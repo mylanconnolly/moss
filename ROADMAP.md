@@ -895,10 +895,15 @@ not fix, each verified by reading:
       (two frame buffers), but the results themselves are behind
       Google's bot wall — its scripts navigate to an opaque path that
       answers 404, shown as such. Scripts off for google.com (the
-      site switch) gets the basic results. Residual: the parser spends
+      site switch) gets the basic results. Its search box edits like
+      the chrome's fields now (2026-10-09, DESIGN "A field in the
+      page"): a blinking caret, the caret from a click, the word from
+      a double-click, the Emacs kills, copy/cut/paste through the
+      window. Residual: the parser spends
       ~3.3 KB of stack per nested call (`parsePrimary` alone 1.1 KB);
       slimmer frames would raise `max_depth` past 160 without more
-      stack.
+      stack; a textarea edits as one line (its caret and selection
+      follow the editor, its text is painted as one run).
     - ✅ *Polish (asked for and landed 2026-09-18):* the Web app's chrome
       buttons are Phosphor glyphs — carets back and forward, a refresh
       arrow, the accent arrow for Go, plus and X for tabs, the bookmark

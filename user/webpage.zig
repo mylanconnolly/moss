@@ -13,6 +13,7 @@ const std = @import("std");
 const shared = @import("shared");
 const mosslib = @import("mosslib");
 const usys = @import("usys.zig");
+const textkeys = @import("textkeys.zig");
 const web = mosslib.web;
 const font = mosslib.font;
 const ui = mosslib.ui;
@@ -504,6 +505,8 @@ fn scheduleWake() void {
     var due: ?f64 = if (scripts_up) scripts.nextDue() else null;
     // A running transition or animation wants the next frame.
     if (anim.running()) due = @min(due orelse std.math.inf(f64), now + web.animate.frame_ms);
+    // A caret blinks: the field's next turn.
+    if (has_pixels and focusedField() != null) due = @min(due orelse std.math.inf(f64), @as(f64, @floatFromInt(caret_turned_ms + blink_ms)));
     const at = due orelse return;
     const delay: u64 = if (at > now) @intFromFloat(at - now) else 0;
     event(.wake, delay, 0);
@@ -517,10 +520,17 @@ fn tick() void {
         afterScript();
     }
     // A frame of what animates: the restyle applies this moment's values.
-    if (anim.running()) {
-        relayout(false);
-        scheduleWake();
-    }
+    if (anim.running()) relayout(false);
+    // The caret's turn: shown or hidden for the next half second.
+    if (has_pixels) if (focusedField()) |id| {
+        const now = usys.nowMs();
+        if (now >= caret_turned_ms + blink_ms) {
+            caret_on = !caret_on;
+            caret_turned_ms = now;
+            paintField(id);
+        }
+    };
+    scheduleWake();
 }
 
 /// Rasterized glyphs, kept across navigations.
@@ -1049,6 +1059,8 @@ fn fresh() void {
     stopScripts();
     nav_pending = false;
     page = .{};
+    field_node = null;
+    field_drag = false;
     anim.reset();
     resetDocument();
     resetLayout();
@@ -1654,7 +1666,7 @@ fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
 /// never during one, so the scratch is free then).
 fn paintOpts() web.paint.Options {
     picture_scratch_fba.reset();
-    return .{ .highlights = highlightsNow(), .focus = page.focus, .scratch = picture_scratch_fba.allocator() };
+    return .{ .highlights = highlightsNow(), .focus = page.focus, .caret = caretOpts(), .scratch = picture_scratch_fba.allocator() };
 }
 
 fn scrollBy(dy: f64) void {
@@ -1852,15 +1864,25 @@ fn moveFocus(backwards: bool) void {
         at = i;
     };
     const next = if (at) |i| (if (backwards) (i + n - 1) % n else (i + 1) % n) else (if (backwards) n - 1 else 0);
-    setFocus(list[next]);
+    setFocus(list[next], true);
 }
 
-fn setFocus(target: ?dom.NodeId) void {
+/// Focus moves to `target` (none: away). A field reached by the
+/// keyboard has its text selected, as browsers do; one clicked gets
+/// its caret from the pointer (`fieldPress`).
+fn setFocus(target: ?dom.NodeId, select_all: bool) void {
     page.focus = target;
     const doc = page.doc orelse return;
     var name: []const u8 = "";
     var rect: u64 = 0;
+    field_node = null;
     if (target) |id| {
+        if (fieldKind(id) != null) {
+            fieldSync(id);
+            if (select_all) field.apply(.select_all);
+            caret_on = true;
+            caret_turned_ms = usys.nowMs();
+        }
         name = kindName(doc, id);
         if (doc.getAttr(id, "name")) |nm| name = nm;
         if (nodeRect(id)) |r| {
@@ -1877,6 +1899,7 @@ fn setFocus(target: ?dom.NodeId) void {
     @memcpy(data[0..n], name[0..n]);
     event(.focus, n, rect);
     paintAll();
+    scheduleWake();
 }
 
 // -------------------------------------------------------------- forms
@@ -1888,29 +1911,232 @@ fn setValue(id: dom.NodeId, value: []const u8) void {
     doc.setAttr(id, "value", kept) catch outOfMemory();
 }
 
-fn typeInto(id: dom.NodeId, ch: u8) void {
-    const doc = page.doc orelse return;
-    const cur = doc.getAttr(id, "value") orelse (if (doc.isHtml(id, "textarea")) (doc.textContent(id, arena()) catch "") else "");
-    var buf: [4096]u8 = undefined;
-    const n = @min(cur.len, buf.len);
-    @memcpy(buf[0..n], cur[0..n]);
-    var len = n;
-    if (ch == 8 or ch == 127) {
-        // Backspace: the last code point goes.
-        while (len > 0) {
-            len -= 1;
-            if (buf[len] & 0xc0 != 0x80) break;
-        }
-    } else if (len < buf.len) {
-        buf[len] = ch;
-        len += 1;
-    }
-    setValue(id, buf[0..len]);
-    relayout(false);
+// ------------------------------------------------------------- fields
+//
+// A text control is edited by the chrome's rules (lib/ui/text.zig: the
+// caret and the selection, the word and line motions, the Emacs kill
+// ring, undo) with the chrome's key table (user/textkeys.zig), so
+// Ctrl-W kills a word here as in the address bar. Before 2026-10-09 a
+// field appended bytes and took Backspace, and showed no caret.
+
+/// The field being edited: the focused text control's value, seeded
+/// from the DOM when the focus lands and written back after every edit.
+/// 2 KB: a query, a message, a comment.
+const FieldEditor = ui.text.EditorOf(2048);
+var field: FieldEditor = .{};
+/// The node the editor's text belongs to (none: no field is edited).
+var field_node: ?dom.NodeId = null;
+/// How far the field's text is scrolled left, in pixels, so the caret
+/// stays in its box (the painter draws where this says).
+var field_shift: f64 = 0;
+/// The caret blinks: shown or hidden now, and when it last turned.
+var caret_on: bool = true;
+var caret_turned_ms: u64 = 0;
+const blink_ms: u64 = 530;
+/// A drag in the field moves the selection's end with the pointer.
+var field_drag: bool = false;
+/// Clicks in a row on one field: a second selects the word, a third
+/// the line.
+var click_ms: u64 = 0;
+var click_node: ?dom.NodeId = null;
+var click_count: u32 = 0;
+const multi_click_ms: u64 = 450;
+/// A password's text as painted: dots.
+const field_dots: [256]u8 = @splat('*');
+
+/// The control, if `id` is a text control (a field, a password, a
+/// textarea).
+fn fieldKind(id: dom.NodeId) ?web.paint.Control {
+    const doc = page.doc orelse return null;
+    const k = web.paint.controlOf(doc, id) orelse return null;
+    return if (k == .text or k == .password or k == .textarea) k else null;
+}
+
+/// The focused element, if it is a field.
+fn focusedField() ?dom.NodeId {
+    const f = page.focus orelse return null;
+    if (fieldKind(f) == null) return null;
+    return f;
+}
+
+/// The field's value as the DOM has it.
+fn fieldValue(id: dom.NodeId) []const u8 {
+    const doc = page.doc orelse return "";
+    return doc.getAttr(id, "value") orelse (if (doc.isHtml(id, "textarea")) (doc.textContent(id, arena()) catch "") else "");
+}
+
+/// Bring the editor to the field: seeded from the DOM when the field is
+/// new to it or a script changed the value behind it (the caret goes
+/// to the end then).
+fn fieldSync(id: dom.NodeId) void {
+    const value = fieldValue(id);
+    if (field_node == id and std.mem.eql(u8, value, field.buf[0..field.len])) return;
+    const kind = fieldKind(id) orelse return;
+    field = .{ .multiline = kind == .textarea };
+    field.seed(value);
+    field_node = id;
+    field_shift = 0;
+}
+
+/// The field's text as painted (a password's is dots).
+fn fieldShown() []const u8 {
+    const id = field_node orelse return "";
+    if (fieldKind(id) == .password) return field_dots[0..@min(field.len, field_dots.len)];
+    return field.buf[0..field.len];
+}
+
+/// Write the editor's text back into the DOM when it changed, and tell
+/// the page's scripts (`input`).
+fn fieldCommit(id: dom.NodeId) void {
+    if (std.mem.eql(u8, fieldValue(id), field.buf[0..field.len])) return;
+    setValue(id, field.buf[0..field.len]);
     if (scripts_up) {
         scripts.fireInput(id);
         afterScript();
     }
+}
+
+/// After an edit or a caret move: the caret shows solid again, the
+/// field is painted, and the blink is rescheduled.
+fn fieldChanged(id: dom.NodeId) void {
+    caret_on = true;
+    caret_turned_ms = usys.nowMs();
+    fieldCommit(id);
+    paintField(id);
+    scheduleWake();
+}
+
+/// A key in the focused field. True when the field took it: Enter
+/// submits (a textarea takes a newline), Copy and Cut send the selection
+/// to the window for the clipboard (never a password's), the rest is
+/// the editor's table.
+fn fieldKey(id: dom.NodeId, ch: u8) bool {
+    fieldSync(id);
+    click_node = null; // a key between clicks: the next click is a first
+    if (ch == '\n') {
+        if (field.multiline) {
+            field.paste("\n");
+            fieldChanged(id);
+        } else activate(id, true);
+        return true;
+    }
+    if (textkeys.isClipboardKey(ch)) {
+        if (textkeys.isPasteKey(ch)) return true; // the window sends `paste` with the text
+        if (field.low() == field.high() or fieldKind(id) == .password) return true;
+        const n = @min(field.high() - field.low(), data_len);
+        @memcpy(data[0..n], field.buf[field.low()..][0..n]);
+        event(.selection, n, 1);
+        if (textkeys.isCutKey(ch)) {
+            field.apply(.backspace);
+            fieldChanged(id);
+        }
+        return true;
+    }
+    const cmd = textkeys.textCommand(ch) orelse return false;
+    field.apply(cmd);
+    fieldChanged(id);
+    return true;
+}
+
+/// The window's paste: its clipboard's text into the focused field.
+fn pasteText(text: []const u8) void {
+    const id = focusedField() orelse return;
+    fieldSync(id);
+    field.paste(text);
+    fieldChanged(id);
+}
+
+/// A press in a field: it takes the focus, and the caret goes to the
+/// code-point boundary nearest the pointer; a second click in a row
+/// selects the word there, a third the line; a drag from the first
+/// extends the selection.
+fn fieldPress(id: dom.NodeId, x: u64) void {
+    if (page.focus != id) setFocus(id, false);
+    fieldSync(id);
+    const now = usys.nowMs();
+    click_count = if (click_node == id and now - click_ms < multi_click_ms) click_count + 1 else 1;
+    click_node = id;
+    click_ms = now;
+    const pos = fieldPosAt(id, x);
+    switch (click_count) {
+        1 => field.move(pos, false),
+        2 => field.selectWordAt(pos),
+        else => field.selectLine(),
+    }
+    field_drag = click_count == 1;
+    fieldChanged(id);
+}
+
+/// Where in the field's value a viewport x falls: the code-point
+/// boundary nearest to it, measured with the field's font.
+fn fieldPosAt(id: dom.NodeId, x: u64) usize {
+    const l = page.layout orelse return field.len;
+    const bid = boxOfNode(l, id) orelse return field.len;
+    const b = l.get(bid);
+    const fnt = web.layout.fontOf(b.style);
+    const cx = b.x + b.border[3] + b.padding[3];
+    const target = @as(f64, @floatFromInt(x)) - cx + field_shift;
+    const shown = fieldShown();
+    var best: usize = 0;
+    var best_d: f64 = std.math.inf(f64);
+    var pos: usize = 0;
+    while (true) {
+        const d = @abs(l.fonts.advance(fnt, shown[0..@min(pos, shown.len)]) - target);
+        if (d < best_d) {
+            best_d = d;
+            best = pos;
+        }
+        if (pos >= field.len) break;
+        pos = field.next(pos);
+    }
+    return best;
+}
+
+/// The painter's view of the editor, for the focused field — with its
+/// text scrolled so the caret is in the box.
+fn caretOpts() ?web.paint.Caret {
+    const id = focusedField() orelse return null;
+    if (field_node != id) return null;
+    if (page.layout) |l| if (boxOfNode(l, id)) |bid| {
+        const b = l.get(bid);
+        const fnt = web.layout.fontOf(b.style);
+        const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
+        const shown = fieldShown();
+        const at = l.fonts.advance(fnt, shown[0..@min(field.cursor, shown.len)]);
+        const bar: f64 = 2;
+        if (at - field_shift > cw - bar) field_shift = at - (cw - bar);
+        if (at - field_shift < 0) field_shift = at;
+        field_shift = @max(0, field_shift);
+    };
+    return .{ .node = id, .lo = field.low(), .hi = field.high(), .cursor = field.cursor, .shift = field_shift, .shown = caret_on };
+}
+
+/// Paint the field's box in place: into the frame the window shows,
+/// which a caret's blink may do (no white fill precedes it, and a blit
+/// landing mid-way shows a bar half-drawn for one frame at worst). The
+/// other buffer would cost a copy of the whole frame every half second.
+fn paintField(id: dom.NodeId) void {
+    const l = page.layout orelse return;
+    if (!has_pixels) return;
+    const bid = boxOfNode(l, id) orelse return paintAll();
+    const b = l.get(bid);
+    const y0 = b.y - page.scroll_y;
+    const x0 = @max(0, @floor(b.x - 2));
+    const x1 = @min(@as(f64, @floatFromInt(vw)), @ceil(b.x + b.w + 2));
+    const ry0 = @max(0, @floor(y0 - 2));
+    const ry1 = @min(@as(f64, @floatFromInt(vh)), @ceil(y0 + b.h + 2));
+    if (x1 <= x0 or ry1 <= ry0) return;
+    const t_paint = usys.nowMs();
+    defer last_paint_ms = usys.nowMs() - t_paint;
+    var canvas = ui.Canvas.init(shownBuffer(), vw, vh);
+    canvas.clip_x0 = @intFromFloat(x0);
+    canvas.clip_x1 = @intFromFloat(x1);
+    canvas.clip_y0 = @intFromFloat(ry0);
+    canvas.clip_y1 = @intFromFloat(ry1);
+    canvas.fillRect(canvas.clip_x0, canvas.clip_y0, canvas.clip_x1 - canvas.clip_x0, canvas.clip_y1 - canvas.clip_y0, 0xffffff);
+    web.paint.paintWith(l, &canvas, page.scroll_y, paintOpts()) catch outOfMemory();
+    // The shown frame again, as it is now: no flip.
+    event(.commit, shared.packPair(front, 0), shared.packPair(@intCast(vw), @intCast(vh)));
 }
 
 fn toggle(id: dom.NodeId) void {
@@ -2089,7 +2315,7 @@ fn keyInfo(ch: u8) script.KeyInfo {
 }
 
 fn key(ch: u8) void {
-    const doc = page.doc orelse return;
+    if (page.doc == null) return;
     const kb = shared.keyboard;
     // The script sees the key first: a listener that prevents the
     // default keeps it from typing, moving focus or scrolling.
@@ -2104,18 +2330,9 @@ fn key(ch: u8) void {
         else => {},
     }
     if (page.focus) |f| {
-        const kind = web.paint.controlOf(doc, f);
-        if (kind == .text or kind == .password or kind == .textarea) {
-            if (ch == '\n') {
-                if (kind == .textarea) typeInto(f, ch) else activate(f, true);
-                return;
-            }
-            if ((ch >= 0x20 and ch < 0x7f) or ch == 8 or ch == 127 or ch >= 0x80 and ch < 0xc0 or ch >= 0xc0) {
-                if (ch < 0x80 or ch >= 0xc0 or true) typeInto(f, ch);
-                return;
-            }
-        }
-        if (ch == '\n' or ch == ' ') {
+        if (fieldKind(f) != null) {
+            if (fieldKey(f, ch)) return;
+        } else if (ch == '\n' or ch == ' ') {
             activate(f, true);
             return;
         }
@@ -2185,6 +2402,16 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
     page.ptr_y = y;
     switch (kind) {
         .move => {
+            if (field_drag) {
+                if (focusedField()) |id| {
+                    const pos = fieldPosAt(id, x);
+                    if (pos != field.cursor) {
+                        field.move(pos, true);
+                        fieldChanged(id);
+                    }
+                }
+                return;
+            }
             if (page.dragging) {
                 const dx = @as(i64, @intCast(x)) - @as(i64, @intCast(page.press_x));
                 const dy = @as(i64, @intCast(y)) - @as(i64, @intCast(page.press_y));
@@ -2210,11 +2437,19 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             page.dragging = true;
             activeChanged(page.pressed);
             const had = page.sel_from != null;
-            page.sel_from = hitFragment(x, y);
+            page.sel_from = null;
             page.sel_to = null;
+            if (page.pressed) |hit| if (fieldKind(hit) != null) {
+                // A field takes the press: the caret, not a text selection.
+                if (had) paintAll();
+                fieldPress(hit, x);
+                return;
+            };
+            page.sel_from = hitFragment(x, y);
             if (had) paintAll();
         },
         .up => {
+            field_drag = false;
             const was = page.pressed;
             page.pressed = null;
             page.dragging = false;
@@ -2242,9 +2477,9 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             var target: ?dom.NodeId = now;
             while (target) |t| : (target = doc.get(t).parent) if (isFocusable(doc, t)) break;
             if (target) |t| {
-                if (page.focus != t) setFocus(t);
+                if (page.focus != t) setFocus(t, false);
                 activate(t, false);
-            } else if (page.focus != null) setFocus(null);
+            } else if (page.focus != null) setFocus(null, false);
         },
     }
 }
@@ -2349,6 +2584,7 @@ fn serve() noreturn {
                 @memcpy(text[0..n], data[0..n]);
                 find(text[0..n], f.index);
             },
+            .paste => |t| pasteText(data[0..@min(t.len, data_len)]),
             .idle => loadPictures(idle_picture_budget),
             .tick => tick(),
             .scripts => |s| scripting = s.on != 0,

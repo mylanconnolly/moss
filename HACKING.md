@@ -189,8 +189,9 @@ no QEMU. Toolkit code may import only `std` and its siblings: no
 `ui.paint.<widget>(wf.brush(), …)` — `user/widgets.zig` is the binding
 for native controls, `user/guicmds.zig` for the mshl tree (the desktop
 chrome is `user/guibar.zig` and `user/guidock.zig`); if the widget needs
-a key, map the byte to a semantic command there (`widgets.textCommand`
-is the pattern).
+a key, map the byte to a semantic command there (`textkeys.textCommand`
+is the pattern: the one table the chrome's fields and a web page's form
+fields share, so a rule lands in both).
 
 **A service**: serve one channel; scope per-client state by **badge**
 (mint scoped caps with `chanMint`, hand them out in replies, drop your

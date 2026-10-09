@@ -205,6 +205,8 @@ pub const Command = union(enum) {
     resize: struct { w: u32, h: u32 },
     /// Find `text` (empty clears), showing match `index`.
     find: struct { text: []const u8, index: u32 },
+    /// Insert `text` into the page's focused field (the clipboard's).
+    paste: []const u8,
     zoom: u32,
     theme: u64,
     idle,
@@ -222,7 +224,7 @@ pub const Command = union(enum) {
 const Queued = struct {
     cmd: Command,
 };
-const text_slots = 3; // 0: the queued load's URL, 1: the queued find's text, 2: a dump's selector
+const text_slots = 4; // 0: the queued load's URL, 1: the queued find's text, 2: a dump's selector, 3: a paste's text
 
 pub const Page = struct {
     used: bool = false,
@@ -923,9 +925,19 @@ pub const Host = struct {
         // the caller's memory; a newer load or find supersedes a queued
         // one, which leaves the queue.
         var stored = cmd;
-        if (cmd == .load or cmd == .find or cmd == .dump) {
-            const slot: usize = if (cmd == .load) 0 else if (cmd == .find) 1 else 2;
-            const text = if (cmd == .load) cmd.load else if (cmd == .find) cmd.find.text else cmd.dump.select;
+        if (cmd == .load or cmd == .find or cmd == .dump or cmd == .paste) {
+            const slot: usize = switch (cmd) {
+                .load => 0,
+                .find => 1,
+                .dump => 2,
+                else => 3,
+            };
+            const text = switch (cmd) {
+                .load => |t| t,
+                .find => |f| f.text,
+                .dump => |d| d.select,
+                else => cmd.paste,
+            };
             var i: usize = 0;
             while (i < p.qlen) {
                 if (std.meta.activeTag(p.queue[i].cmd) == std.meta.activeTag(cmd)) {
@@ -935,7 +947,12 @@ pub const Host = struct {
             }
             p.text_len[slot] = @min(text.len, p.texts[slot].len);
             @memcpy(p.texts[slot][0..p.text_len[slot]], text[0..p.text_len[slot]]);
-            stored = if (cmd == .load) .{ .load = "" } else if (cmd == .find) .{ .find = .{ .text = "", .index = cmd.find.index } } else .{ .dump = .{ .what = cmd.dump.what, .select = "" } };
+            stored = switch (cmd) {
+                .load => .{ .load = "" },
+                .find => |f| .{ .find = .{ .text = "", .index = f.index } },
+                .dump => |d| .{ .dump = .{ .what = d.what, .select = "" } },
+                else => .{ .paste = "" },
+            };
         }
         p.queue[p.qlen] = .{ .cmd = stored };
         p.qlen += 1;
@@ -971,6 +988,12 @@ pub const Host = struct {
                 const n = @min(text.len, p.data_len);
                 @memcpy(p.data()[0..n], text[0..n]);
                 break :blk .{ .find = .{ .len = n, .index = f.index } };
+            },
+            .paste => blk: {
+                const text = p.texts[3][0..p.text_len[3]];
+                const n = @min(text.len, p.data_len);
+                @memcpy(p.data()[0..n], text[0..n]);
+                break :blk .{ .paste = .{ .len = n } };
             },
             .zoom => |z| .{ .zoom = .{ .percent = z } },
             .theme => |t| .{ .theme = .{ .flags = t } },
@@ -1515,6 +1538,7 @@ pub const Host = struct {
                 .find => if (pl.len >= 4) {
                     _ = h.sendLocked(id, .{ .find = .{ .text = pl[4..], .index = @intCast(wire.getU32(pl)) } });
                 },
+                .paste => _ = h.sendLocked(id, .{ .paste = pl }),
                 .zoom => if (pl.len >= 2) {
                     _ = h.sendLocked(id, .{ .zoom = @intCast(wire.getU16(pl)) });
                 },
@@ -1968,6 +1992,7 @@ pub const Host = struct {
                 wire.putU32(&b, f.index);
                 break :blk w.put2(.find, &b, p.texts[1][0..p.text_len[1]]);
             },
+            .paste => w.put(.paste, p.texts[3][0..p.text_len[3]]),
             .zoom => |z| blk: {
                 var b: [2]u8 = undefined;
                 wire.putU16(&b, z);

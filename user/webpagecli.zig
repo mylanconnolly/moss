@@ -141,6 +141,61 @@ fn countColour(id: webhost.PageId, colour: u32) usize {
     return n;
 }
 
+/// Pixels of a colour inside a viewport rect (x, y, w, h).
+fn countColourIn(id: webhost.PageId, colour: u32, r: [4]u64) usize {
+    const p = host.page(id);
+    const px = p.pixels();
+    var n: usize = 0;
+    var y = r[1];
+    while (y < r[1] + r[3] and y < p.h) : (y += 1) {
+        var x = r[0];
+        while (x < r[0] + r[2] and x < p.w) : (x += 1) if (px[y * p.w + x] & 0xffffff == colour) {
+            n += 1;
+        };
+    }
+    return n;
+}
+
+/// Serve until the page reports focus on the control named `name`;
+/// its viewport rect.
+fn waitFocus(id: webhost.PageId, name: []const u8) [4]u64 {
+    var n: usize = 0;
+    while (n < 400) : (n += 1) {
+        switch (host.step()) {
+            .event => |e| if (e.page == id and e.kind == .focus and std.mem.eql(u8, host.page(id).noteText(), name)) return wire.unpackRect(e.b),
+            .dead => |d| if (d == id) fail("the page died", 76),
+            .failed, .idle => fail("the host stopped", 77),
+            else => {},
+        }
+    }
+    fail("the focus never landed", 78);
+}
+
+/// One key, taken by the page before the next.
+fn pressKey(id: webhost.PageId, ch: u8) void {
+    demand(host.send(id, .{ .key = .{ .code = ch, .ch = ch } }), "send key", 79);
+    serveUntilParked(id);
+}
+
+fn typeKeys(id: webhost.PageId, text: []const u8) void {
+    for (text) |ch| pressKey(id, ch);
+}
+
+/// A click at a viewport point.
+fn click(id: webhost.PageId, x: u64, y: u64) void {
+    demand(host.send(id, .{ .pointer = .{ .kind = .down, .x = @intCast(x), .y = @intCast(y) } }), "send down", 80);
+    serveUntilParked(id);
+    demand(host.send(id, .{ .pointer = .{ .kind = .up, .x = @intCast(x), .y = @intCast(y) } }), "send up", 81);
+    serveUntilParked(id);
+}
+
+/// Whether the document holds a field whose value is `expect`.
+fn fieldIs(id: webhost.PageId, comptime expect: []const u8) bool {
+    demand(host.send(id, .{ .dump = .{ .what = .html } }), "send dump", 82);
+    waitEvent(id, .dumped, 100);
+    return std.mem.indexOf(u8, host.page(id).dumped(), "value=\"" ++ expect ++ "\"") != null;
+}
+
 fn endsWith(s: []const u8, suffix: []const u8) bool {
     return std.mem.endsWith(u8, s, suffix);
 }
@@ -309,6 +364,83 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     demand(mid, "the width never showed a value between its ends", 70);
     demand(countColour(a, 0xff0000) == 200 * 20, "the transition did not end at 200 px", 71);
     _ = usys.log(glog, "webpagecli: the hover transition ran to its end");
+
+    // 6. A field edits by the chrome's rules: Tab focuses the name field,
+    // typing fills it, Ctrl-W kills the word before the caret, the
+    // arrows move it, Ctrl-A/Ctrl-K/Ctrl-Y are the Emacs line kills, a
+    // click puts the caret where the pointer is, a second click takes
+    // the word, a paste inserts at the caret, Copy sends the selection
+    // to the window for the clipboard; the caret is a bar of the text's
+    // colour that blinks on the host's ticks.
+    loadPage(a, "http://www.moss.test:8080/form.html");
+    const kb = shared.keyboard;
+    demand(host.send(a, .{ .key = .{ .code = '\t', .ch = '\t' } }), "send tab", 83);
+    const box = waitFocus(a, "name");
+    webhost.logf(glog, "webpagecli: the name field at {d},{d} size {d}x{d}", .{ box[0], box[1], box[2], box[3] });
+    demand(box[2] > 20 and box[3] > 8, "the field's rect is empty", 84);
+    typeKeys(a, "hello world");
+    demand(fieldIs(a, "hello world"), "typing did not fill the field", 85);
+    pressKey(a, 23); // Ctrl-W
+    demand(fieldIs(a, "hello "), "Ctrl-W did not kill the word", 86);
+    pressKey(a, kb.left);
+    pressKey(a, kb.left);
+    pressKey(a, 'X');
+    demand(fieldIs(a, "hellXo "), "the arrows did not move the caret", 87);
+    pressKey(a, 1); // Ctrl-A
+    pressKey(a, 11); // Ctrl-K
+    demand(fieldIs(a, ""), "Ctrl-A, Ctrl-K did not clear the line", 88);
+    pressKey(a, 25); // Ctrl-Y
+    demand(fieldIs(a, "hellXo "), "Ctrl-Y did not yank the line back", 89);
+    // The caret: black inside the field (the border is grey, the ring
+    // outside) with nothing typed is the bar — on, then off, then on.
+    pressKey(a, 1);
+    pressKey(a, 11);
+    const inside: [4]u64 = .{ box[0] + 3, box[1] + 3, box[2] -| 6, box[3] -| 6 };
+    demand(countColourIn(a, 0x000000, inside) > 0, "no caret in the empty field", 90);
+    var seen_off = false;
+    var seen_on = false;
+    const t_blink = usys.nowMs();
+    while (usys.nowMs() - t_blink < 4000 and !(seen_off and seen_on)) {
+        if (host.wakeDelay(a)) |d| if (d > 0) usys.sleepMs(@min(d, 30));
+        host.tickWakes();
+        if (pa.parked == null) serveUntilParked(a);
+        const bar = countColourIn(a, 0x000000, inside);
+        if (!seen_off and bar == 0) seen_off = true;
+        if (seen_off and bar > 0) seen_on = true;
+        if (host.wakeDelay(a) == null) usys.sleepMs(20);
+    }
+    demand(seen_off, "the caret never blinked off", 91);
+    demand(seen_on, "the caret never came back", 92);
+    pressKey(a, 25);
+    // A click at the field's left edge puts the caret first; two in a
+    // row select the word there.
+    click(a, box[0] + 4, box[1] + box[3] / 2);
+    pressKey(a, 'Z');
+    demand(fieldIs(a, "ZhellXo "), "the click did not place the caret first", 93);
+    click(a, box[0] + 4, box[1] + box[3] / 2);
+    click(a, box[0] + 4, box[1] + box[3] / 2);
+    pressKey(a, 'Q');
+    demand(fieldIs(a, "Q "), "the double click did not select the word", 94);
+    demand(host.send(a, .{ .paste = "pasted" }), "send paste", 95);
+    serveUntilParked(a);
+    demand(fieldIs(a, "Qpasted "), "the paste did not insert at the caret", 96);
+    pressKey(a, kb.select_all);
+    demand(host.send(a, .{ .key = .{ .code = kb.copy, .ch = kb.copy } }), "send copy", 97);
+    var copied = false;
+    var steps: usize = 0;
+    while (steps < 400 and !copied) : (steps += 1) {
+        switch (host.step()) {
+            .event => |e| if (e.page == a and e.kind == .selection) {
+                demand(e.b == 1, "the field's copy is not marked for the clipboard", 98);
+                demand(std.mem.eql(u8, pa.noteText(), "Qpasted "), "the copied text is not the selection", 99);
+                copied = true;
+            },
+            .dead, .failed, .idle => fail("the page stopped before the copy", 100),
+            else => {},
+        }
+    }
+    demand(copied, "Copy sent no selection", 101);
+    _ = usys.log(glog, "webpagecli: the field edits by the chrome's rules and its caret blinks");
 
     _ = usys.log(glog, "webpagecli: page domains ok");
     host.deinit();

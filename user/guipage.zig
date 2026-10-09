@@ -25,6 +25,7 @@ const progload = @import("progload.zig");
 const loader = @import("loader.zig");
 const fscmds = @import("fscmds.zig");
 const netcmds = @import("netcmds.zig");
+const clip = @import("clipboard.zig");
 const wire = shared.web;
 
 pub const max_slots = webhost.max_pages;
@@ -267,7 +268,11 @@ fn serve(_: u64) callconv(.c) void {
                             s.sel_len = @min(p.noteText().len, s.sel.len);
                             @memcpy(s.sel[0..s.sel_len], p.noteText()[0..s.sel_len]);
                         }
-                        push(e.page, .selection, e.a, p.noteText());
+                        // A field's selection copied or cut with the
+                        // keyboard is for the clipboard now (`b` = 1,
+                        // kept in the code's high word; `take` sets it
+                        // on the GUI thread); a drag's waits for Copy.
+                        push(e.page, .selection, e.a | (e.b << 32), p.noteText());
                     },
                     .focus => push(e.page, .focus, e.b, p.noteText()),
                     // The page wants another idle: the next tick sends one
@@ -313,6 +318,10 @@ pub fn take() ?Event {
     if (ev_head == ev_tail) return null;
     const e = events[ev_head % events.len];
     ev_head +%= 1;
+    // The clipboard client has one buffer and one channel, used from
+    // the GUI thread: a selection marked for it is set here, not on the
+    // serving thread that queued it.
+    if (e.kind == .selection and (e.code >> 32) == 1 and e.text_len > 0) _ = clip.set(e.textOf());
     return e;
 }
 
@@ -553,6 +562,13 @@ pub fn scroll(s: *Slot, dy: i64) void {
 
 pub fn key(s: *Slot, ch: u8) void {
     _ = host.send(s.page, .{ .key = .{ .code = ch, .ch = ch } });
+    s.touched();
+}
+
+/// Paste into the page's focused field: the clipboard's text goes over
+/// the wire (the page holds no clipboard of its own).
+pub fn paste(s: *Slot, text: []const u8) void {
+    _ = host.send(s.page, .{ .paste = text });
     s.touched();
 }
 

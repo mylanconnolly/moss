@@ -2585,6 +2585,39 @@ which refused four more drills' scripts. The worker is 8.5 MB now and
 the default 9, with the sum beside each (HACKING, "budgeted to the
 edge").
 
+**A field in the page, edited by the chrome's rules (2026-10-09).**
+Next on Google's box: no caret, and none of the desktop's text rules —
+a click did not place anything, Ctrl-W did nothing. The page's fields
+appended bytes and took Backspace, nothing more (stage 7 said so), and
+the Web app forwarded only printable keys to the page, never the
+control codes. The page now edits a field with the toolkit's editor —
+`ui.text.EditorOf(2048)`, the chrome's `Editor` made generic over its
+capacity (64 bytes holds a URL, not a query), with a `multiline` mode
+for a textarea whose paste keeps its line breaks — and the chrome's key
+table, moved from `user/widgets.zig` to `user/textkeys.zig` so both
+share the one mapping of seat keys and Emacs codes to commands. The
+editor is seeded from the DOM when focus lands (a Tab selects all, as
+browsers do; a click puts the caret at the code-point boundary nearest
+the pointer, a second click in 450 ms takes the word, a third the
+line, a drag extends) and written back after every edit, when the
+page's scripts hear `input`; a script that changes the value behind it
+reseeds the editor at the next key. The painter draws what the page
+tells it (`paint.Caret`: the selection's run, the caret's offset, the
+pixels the text is scrolled left by so the caret stays in the box,
+whether the bar shows): a bar of the text's colour, one pixel at 16 px
+and wider with the font. It blinks every 530 ms on the host's clock —
+the page asks for a `wake` like a script's timer — and the blink
+repaints only the field's box, in place, into the frame the window
+shows: no white fill precedes it, so the one-buffer flash cannot
+return, and the alternative was a copy of the whole frame every half
+second. The clipboard stays the window's: Copy and Cut in a field send
+the selection up as a `selection` event marked for the clipboard
+(never a password's), and Paste travels down as a `paste` command
+with the text (a slot in the host's command queue, like a find's). The
+page drill types, kills, yanks, clicks, double-clicks, pastes and
+copies in the fixture's form, and watches the caret's black pixels
+go, and come back, through the ticks.
+
 The ABI is IPv6-native: addresses are always 128 bits (two words), IPv4
 rides v4-mapped, and there is no v4-only path to fossilize. Local
 destinations (own addresses, ::1, 127/8) short-circuit through the stack,
@@ -4388,8 +4421,9 @@ must not know the wire. Key *bytes* are wire — inputsvc, the compositor
 and every application agree on `shared/keyboard.zig` — so the text editor
 takes a semantic `text.Command` (`.home`, `.select_word_left`,
 `.kill_to_end`, `.{ .insert = 'a' }` …) and the one place that owns the
-keyboard, `user/widgets.zig`, maps bytes to commands, Emacs control codes
-included. Menu profiles and their enabled-bit masks are wire with the
+keyboard, `user/textkeys.zig` (since 2026-10-09; `user/widgets.zig`
+before, and still the chrome's binding), maps bytes to commands, Emacs
+control codes included — for the chrome's fields and a web page's alike. Menu profiles and their enabled-bit masks are wire with the
 compositor; display modes are wire with the kernel; both stay in
 `shared/`. App manifests name icons by catalog name: the wire record
 (`shared/apps.zig`) checks only that a name is present, and init checks it
@@ -5006,9 +5040,10 @@ form: the runtime fires the next button after the field in focus order
 with no button advances the focus as before, and a field's own
 `submit:` still wins. The drills' shared sign-in presses Enter in the
 password field now, and the browser drill replaces the address bar
-with a triple-click. The web page's own inputs are another matter:
-they have no caret or selection yet, typing appends and Enter already
-submits.
+with a triple-click. The web page's own inputs were another matter —
+no caret or selection, typing appended — until 2026-10-09, when they
+took the same editor and the same key table ("A field in the page",
+above).
 
 **Stage 3 (as built, 2026-09-08).** The GUI login on the trusted path —
 the vision's "users log in via the GUI", made safe. The two halves were
