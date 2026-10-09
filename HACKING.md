@@ -489,12 +489,32 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   with it. Since 2026-10-09 each core watches the others' tick counts
   from its own tick (`timer.watchCores`): three seconds of silence from
   a core prints "core N has not ticked", the thread it was running, and
-  the dumps, from the core that noticed. And a QMP-driven drill's
+  the dumps, from the core that noticed (quiet once a panic is in
+  progress: the hang dump halts the other cores, and the watchdog
+  panicked a second time over that until 2026-10-09). And a QMP-driven drill's
   failure (every driver that connects to QMP sets `fail_qmp`) writes every
   vCPU's registers to `zig-out/check/<drill>-vcpus.txt` and prints the
   PCs — symbolize them with `objdump -d zig-out/bin/moss-kernel.elf`
   (or the user image's `.elf` for an EL0 PC); a PC that is the same in
   two dumps is a spin.
+- An EL0 fault dump prints the faulting thread's frame chain under
+  the fault line — `user frames (N): …` with the innermost 24 return
+  addresses and, past 24, `outermost: …` with the last 8 — walked from
+  x29 through the domain's stack and windows (`trap.userBacktrace`).
+  A stack overflow's one PC is the leaf; the chain shows the
+  recursion and what holds the rest of the stack. Symbolize with
+  `nm -n .zig-cache/o/*/<program>.elf` (the newest) and a bisect, or
+  `objdump -d -l --start-address=… --stop-address=…` for the line;
+  the frame sizes are the prologues (`sub sp, sp, #…`, a `lsl #12`
+  pair for a big one), and `objdump -d -l` over a function with a
+  huge frame names the line that owns it (a struct returned by value
+  into a global is a temporary as big as the struct on the caller's
+  stack; an inlined callee's buffers are the caller's frame).
+- The kernel takes a log line of up to 256 bytes and refuses a longer
+  one (`sysLog`). `usys.log` cuts at 256 and `webhost.logf` prints what
+  fits, since 2026-10-09 — before that a line with a long URL in it
+  was simply not there, which hid the reload loop it was written to
+  show. Put the facts before the URL.
 - `zig build test` printing `+- run test w` over the lib tests' output
   and ending with `failed command: …/test --listen=-` is not a failure:
   Zig 0.16's build runner shows any step's stderr under that heading
@@ -591,7 +611,17 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   every mshrun on the system — the shells' worker hosts are budgeted to
   the edge — so read the BSS (`objdump -h`, `nm -S | sort`) after adding
   one: a 720 KB host struct twice over was what the browser's serving
-  stack and render scratch had to be paid for by.
+  stack and render scratch had to be paid for by. The arithmetic is
+  the image header's: `load_size` (eager pages) + (`mem_size` −
+  `load_size`, the lazily populated .bss, charged whole at spawn) +
+  `stack_pages` × 4 KB, against the spawn's `user` limit — 8252 KB for
+  mshrun on 2026-10-09, when a 64 KB growth (page-event records that
+  hold a whole URL) met a worker budget of 8 MB with 4 KB to spare and
+  refused every remote spawn on the guest node and every unit without
+  a budget key (init's default was 8 MB too); `workcmds.worker_user_kb`
+  is 8.5 MB now and init's default 9 MB, with the sum written next to
+  each. A refusal whose chain
+  dump shows every parent with room is the child's own account.
 - A variant added to a wire enum or tagged union in `shared/` (`enum(u64)`,
   `union(enum(u64))`: syscalls, `GpuReq`, `InitRequest`, `CapTag`, the
   lot) goes at the END, never inserted or prepended. The tag is the

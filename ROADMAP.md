@@ -889,6 +889,16 @@ not fix, each verified by reading:
       107 ms setup — interfaces 29, storage proxies 24, prelude 49 —
       real work at TCG's ratio (a probe compile is 4 µs on the host);
       a snapshot of the set-up realm is the lever, or HVF.
+      Google (2026-10-09, DESIGN "A page's stack"): the page no longer
+      crashes on the results page (the parser's nesting, a megabyte of
+      stack with nothing else on it) and no longer flashes on a click
+      (two frame buffers), but the results themselves are behind
+      Google's bot wall — its scripts navigate to an opaque path that
+      answers 404, shown as such. Scripts off for google.com (the
+      site switch) gets the basic results. Residual: the parser spends
+      ~3.3 KB of stack per nested call (`parsePrimary` alone 1.1 KB);
+      slimmer frames would raise `max_depth` past 160 without more
+      stack.
     - ✅ *Polish (asked for and landed 2026-09-18):* the Web app's chrome
       buttons are Phosphor glyphs — carets back and forward, a refresh
       arrow, the accent arrow for Go, plus and X for tabs, the bookmark
@@ -2651,6 +2661,16 @@ not fix, each verified by reading:
   had ticked ten times too often). Each core now watches the others'
   tick counts (`timer.watchCores`) and a QMP-driven drill's failure
   dumps every vCPU's registers, so the next one carries evidence.
+  The watchdog has fired once since: a headless `guishell` boot under
+  HVF (QEMU's emulated GIC with an ITS, the host busy with another
+  QEMU), four seconds in, right after fssvc verified its key — cores
+  0, 1 and 2 had ticked 14–16 times and core 3 had reached 314, so
+  three cores' timer interrupts stopped at the same moment, with
+  `idle`, `blk` and `fs` current on them. No register dump that time
+  (QEMU was killed before `info registers`); twelve more boots were
+  clean. A scratch boot script that dumps the vCPUs on a panic is the
+  way to catch it (`tools/guidrive.py`'s QEMU line, `-qmp`, then
+  `human-monitor-command info registers -a`).
 - One notification per interrupt line (`irq.bind` answers Busy to a
   second): fine with an ITS, where every device has its own LPIs, but
   on four shared INTx lines (HVF's hardware vGIC, a board without an

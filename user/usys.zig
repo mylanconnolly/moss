@@ -52,8 +52,14 @@ pub inline fn barrier() void {
     }
 }
 
+/// The kernel takes a line of up to 256 bytes and refuses a longer one;
+/// a line that is too long is cut here, not lost — a page's URL in a
+/// log line hid the very reload loop it was meant to show (2026-10-09).
+pub const log_line_max: usize = 256;
+
 pub fn log(handle: u64, msg: []const u8) shared.Errno {
-    return @enumFromInt(syscall3(.log, handle, @intFromPtr(msg.ptr), msg.len));
+    const n = @min(msg.len, log_line_max);
+    return @enumFromInt(syscall3(.log, handle, @intFromPtr(msg.ptr), n));
 }
 
 /// The kernel's tick, the unit of `sleep` and `timerArm`: a tenth of

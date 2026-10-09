@@ -21,6 +21,16 @@ const Node = ast.Node;
 
 pub const Error = error{ SyntaxError, OutOfMemory };
 
+/// How deep expressions and statements may nest before the parse fails
+/// with a SyntaxError rather than the stack: each level of `f(g(h(…)))`
+/// costs the recursive descent ~3.3 KB of native stack (parsePrimary
+/// alone holds 1.1 KB) and a statement inside a function inside a
+/// statement ~5 KB for two levels, so 160 levels are ~530 KB, within
+/// the page domain's 1 MB stack with the lexer's 3 KB and a runtime
+/// stub compile's callers left over. Google's results page nests calls
+/// 60 deep, which overflowed the 512 KB the page had then (2026-10-09).
+pub const max_depth: u32 = 160;
+
 pub const Options = struct {
     module: bool = false,
     /// Code already strict (a class body, a "use strict" caller): eval.
@@ -105,6 +115,9 @@ pub const Parser = struct {
     no_arrow: bool = false,
     /// Function nesting, the outermost body at 1 (`Options.keep_outer`).
     fn_depth: u32 = 0,
+    /// Syntactic nesting: every assignment expression and statement
+    /// parsed inside another, against `max_depth`.
+    depth: u32 = 0,
     /// A module's exported names (each once) and the local names its
     /// `export { x }` clauses name, resolved against the top scope at the
     /// end.
@@ -520,6 +533,12 @@ pub const Parser = struct {
     }
 
     fn parseStatement(p: *Parser) Error!*Node {
+        try p.enter();
+        defer p.depth -= 1;
+        return p.parseStatementInner();
+    }
+
+    fn parseStatementInner(p: *Parser) Error!*Node {
         const pos = p.tok.start;
         switch (p.tok.kind) {
             .lbrace => return p.parseBlockStatement(),
@@ -1905,6 +1924,18 @@ pub const Parser = struct {
     }
 
     fn parseAssignment(p: *Parser, allow_in: bool) Error!*Node {
+        try p.enter();
+        defer p.depth -= 1;
+        return p.parseAssignmentInner(allow_in);
+    }
+
+    /// One level deeper, or the nesting error.
+    fn enter(p: *Parser) Error!void {
+        if (p.depth >= max_depth) return p.fail("too much nesting", p.tok.start);
+        p.depth += 1;
+    }
+
+    fn parseAssignmentInner(p: *Parser, allow_in: bool) Error!*Node {
         const pos = p.tok.start;
         // yield
         if (p.atWord("yield") and p.in_generator) return p.parseYield(allow_in);

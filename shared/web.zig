@@ -33,6 +33,11 @@ pub const PageReq = union(enum(u64)) {
     /// The viewport's pixel buffer (XRGB, `w` × `h`); the reply carries
     /// the cap, or `none` for a host that wants no pixels.
     attach_pixels: void,
+    /// The viewport's second pixel buffer, the same size: the page paints
+    /// into one while the window shows the other, and each `commit` names
+    /// the one to show. `none` from a host with one buffer to give; the
+    /// page then paints in place.
+    attach_back: void,
     /// The fonts the page may rasterize: a buffer of font files (see
     /// `FontPack`), or `none` when the host has none to give.
     attach_fonts: void,
@@ -119,6 +124,9 @@ pub const Event = enum(u64) {
     /// HTTP status.
     load = 3,
     /// The pixels changed in the rect (x, y) = unpack(a), (w, h) = unpack(b).
+    /// A page commits its whole viewport, and its `x` is the buffer the
+    /// frame is in (0 the first, 1 the `attach_back` one): the window
+    /// shows that one and the page paints the next frame into the other.
     commit = 4,
     /// The pointer is over a link whose URL is the text (empty = none).
     hover = 5,

@@ -2532,6 +2532,59 @@ graphical seat drill runs in 0.6 s (4.4 under TCG), fs 1.0 (3.0), the
 browser 6.4 (18.0), the page drill 10.9 (26.8). TCG stays the gate:
 deterministic, and the one with a hypervisor.
 
+**A frame the window never sees half-painted (2026-10-09).** Clicking
+Google's search box flashed white. The page painted straight into the
+one pixel buffer it shares with the window — first stroke the white
+fill, then the boxes — and the window blits that buffer whenever it
+re-renders, which a click makes it do; a re-render during the 50–400 ms
+repaint showed the fill. The host now gives a page two buffers of the
+viewport (`attach_back`, the same size as `attach_pixels`): a paint
+goes into the one the window is not showing, and the `commit` names
+the one to show (its `x`); a scroll takes the rows it keeps from the
+shown buffer into the other and paints the band. No copy, no flag the
+window has to poll, and the second buffer costs the shared-memory
+account one more viewport for the visible page only — a hidden tab has
+no buffer at all. A static back buffer in the page was tried first: at
+9 MB of .bss it did not fit the page's budget, which is charged for the
+whole lazily populated .bss at spawn.
+
+**A page's stack, and what sat on it (2026-10-09).** Submitting the
+search crashed the page: a data abort 496 bytes under its 512 KB
+stack. The fault dump named one PC (`Lexer.next`); the new user frame
+chain (`userBacktrace`, HACKING) named the whole recursion — 361
+frames of `parsePrimary → parseLeftHandSide → parseArguments →
+parseAssignment → parseBinary → parseUnary → …`, Google's script
+nesting calls sixty deep at ~3.3 KB a level — and, outermost,
+`umain` holding a 235 KB frame and `present` 74 KB. The 235 KB was
+`page_fonts = FaceFonts.init(…)`: a 230 KB struct returned by value
+travels through a temporary on the caller's stack, and `umain` never
+returns, so the temporary lived as long as the page (`initIn` now
+builds it in place). The 74 KB was WOFF's inflate window, inlined from
+`loadFontFaces` into `present` and so on the stack under every
+script's parse (`noinline`). The parser then got 190 KB of 512; it
+gets a megabyte less 2 KB now (`stack_pages` 256, the budget 118 MB),
+and refuses nesting past `max_depth` (160 levels, a SyntaxError
+"too much nesting") rather than overflowing: ~530 KB at the measured
+cost, with the lexer's 3 KB frame and a runtime stub compile's callers
+left over. Then the results page: Google's scripts navigate twice
+(`sei=`, then `sg_ss=`), the second answered by a redirect to a
+2026-byte opaque path that answers 404 — its bot wall, and ours to show
+honestly. Showing it found two more things: the app's page-event
+record held 512 bytes of URL, so the leaf saw a URL the page did not
+show and reloaded the cut one every 800 ms (2048 now, the system's
+URL size); and the host's 20 KB per-request scratch had no room for a
+redirect's URL work after a 16 KB head (`url_work`, 8 KB more). Every
+refusal on the way is named now: a redirect that does not parse,
+resolve or fit, a request that does not fit, the server's status with
+the URL, and each navigation's source (a script, a form, a link).
+The 2048-byte records and the host's 8 KB of URL work grew `mshrun` by
+64 KB, and the gate's guest node refused every worker spawn: the
+worker's 8 MB budget had held mshrun's 8252 KB image with 4 KB to
+spare — and so had init's 8 MB default for a unit without a budget key,
+which refused four more drills' scripts. The worker is 8.5 MB now and
+the default 9, with the sum beside each (HACKING, "budgeted to the
+edge").
+
 The ABI is IPv6-native: addresses are always 128 bits (two words), IPv4
 rides v4-mapped, and there is no v4-only path to fossilize. Local
 destinations (own addresses, ::1, 127/8) short-circuit through the stack,
@@ -7280,7 +7333,8 @@ log said `command queue full; scroll dropped`. Four things, measured
 on Wikipedia's article page in the headless desktop
 (`tools/guidrive.py`). (1) A scroll repainted the whole viewport. Now
 `scrollBy` moves the rows it keeps (`copyForwards`/`copyBackwards`
-over the pixel buffer) and paints only the band that came in, the
+from the shown buffer into the one being painted, since 2026-10-09 —
+the same buffer before that) and paints only the band that came in, the
 canvas clipped to it — the painter skips text fragments, rounded
 rects, gradients and bitmap rows outside the clip, and `fonts.draw` a
 glyph outside it — with a full paint only for a jump of a viewport or

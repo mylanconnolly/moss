@@ -98,7 +98,11 @@ pub const Event = struct {
     id_len: usize = 0,
     kind: Kind,
     code: u64 = 0,
-    text: [512]u8 = undefined,
+    /// As long as a URL may be (the page's and the host's buffers): a
+    /// 2026-byte URL cut to 512 here left the app showing a URL the page
+    /// did not, so the leaf reloaded the cut one (Google's bot wall,
+    /// 2026-10-09).
+    text: [2048]u8 = undefined,
     text_len: usize = 0,
 
     pub const Kind = enum { title, url, load, hover, crashed, unavailable, download, found, selection, focus };
@@ -512,6 +516,7 @@ pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, 
         @memcpy(s.url[0..s.url_len], url[0..s.url_len]);
         s.nav = nav;
         s.loaded_once = true;
+        webhost.logf(log_h, "page {s}: the leaf loads (shown={} changed={} nav {d}>{d} first={} url {d} bytes) {s}", .{ s.idText(), shown, changed, s.nav, nav, !s.loaded_once, url.len, s.urlText() });
         _ = host.send(s.page, .{ .load = s.urlText() });
         s.touched();
     }

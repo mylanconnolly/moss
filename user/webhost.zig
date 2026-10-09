@@ -45,14 +45,16 @@ pub const Lock = struct {
 /// A page's memory: its arenas — the document-and-layout region (40 MB),
 /// the glyph cache (2), the picture store (6) and the picture scratch
 /// (6), the user-agent sheet (0.5), the script engine's heap (8) and its
-/// bookkeeping (16) — plus the image and its 512K stack: 78.5 MB of
+/// bookkeeping (16) — plus the image and its 1 MB stack (the parser's
+/// recursive descent: Google's results page nests calls 60 deep, and
+/// each level costs ~3.3 KB; 512K overflowed, 2026-10-09): 78.5 MB of
 /// statics under an 84 MB budget, 5 MB of headroom. Wikipedia's front page,
 /// the first real site opened, died twice of a 28 MB page: of the
 /// pictures it decoded into the document arena, then of an 8 MB layout
 /// arena a 3900-node page asks 10 MB of (2026-09-18); a 1.2 MB article
 /// died of a 24 MB region a 17,800-node page asks 29 MB of, once its
 /// lists stopped leaving their old buffers behind (2026-09-24).
-pub const page_user_kb: u64 = 116 << 10;
+pub const page_user_kb: u64 = 118 << 10;
 /// A connection key: scheme|host|port, a host name's worst case.
 const conn_key_max = 320;
 pub const page_kobj_kb: u64 = 2 << 10;
@@ -79,6 +81,7 @@ const slow_body_ms: u64 = 250;
 const max_redirects = 10;
 const head_max = 16 << 10;
 const request_max = 4 << 10;
+const url_work = 8 << 10;
 
 const Conn = union(enum) {
     plain: u64,
@@ -231,6 +234,11 @@ pub const Page = struct {
     data_len: usize = 0,
     px_shm: u64 = 0,
     px_va: u64 = 0,
+    /// The second pixel buffer: the page paints into the one the window
+    /// is not showing, and its commit names the one to show (`front`).
+    back_shm: u64 = 0,
+    back_va: u64 = 0,
+    front: u8 = 0,
     w: u32 = 0,
     h: u32 = 0,
     parked: ?u64 = null,
@@ -306,10 +314,16 @@ pub const Page = struct {
     pub fn noteType(p: *const Page) []const u8 {
         return p.note[p.note_len .. p.note_len + p.note2_len];
     }
-    /// The page's pixels, XRGB rows of `w`.
+    /// The page's pixels, XRGB rows of `w`: the buffer its last commit
+    /// named.
     pub fn pixels(p: *const Page) []const u32 {
-        if (p.px_va == 0) return &.{};
-        return @as([*]const u32, @ptrFromInt(p.px_va))[0 .. @as(usize, p.w) * p.h];
+        const va = p.frontVa();
+        if (va == 0) return &.{};
+        return @as([*]const u32, @ptrFromInt(va))[0 .. @as(usize, p.w) * p.h];
+    }
+    /// The shown buffer's address (0 when the page has none).
+    pub fn frontVa(p: *const Page) u64 {
+        return if (p.front == 1 and p.back_va != 0) p.back_va else p.px_va;
     }
     /// The last dump, as it sits in the page's data buffer (valid until
     /// the page's next message).
@@ -474,7 +488,10 @@ pub const Host = struct {
     loaded: [32]u64 = @splat(0),
     n_loaded: usize = 0,
     lock: Lock = .{},
-    scratch: [head_max + request_max]u8 = undefined,
+    /// A hop's head, its request, and the URL work a redirect to a long
+    /// URL needs (parse, resolve, href of 2 KB each: Google's bot wall
+    /// redirects to a 2026-byte path, 2026-10-09).
+    scratch: [head_max + request_max + url_work]u8 = undefined,
     /// Relay mode: pages are served here for windows on other nodes
     /// (the `webnode` service); their opens, reads and storage are
     /// recorded for the window's broker instead of fetched.
@@ -713,6 +730,17 @@ pub const Host = struct {
             }
             p.px_shm = s.data[0];
             p.px_va = m.data[0];
+            // The second buffer, so a frame is never shown half-painted.
+            const s2 = usys.shmCreate(pages);
+            if (s2.err != .ok) return false;
+            const m2 = usys.shmMap(s2.data[0]);
+            if (m2.err != .ok) {
+                _ = usys.capDrop(s2.data[0]);
+                return false;
+            }
+            p.back_shm = s2.data[0];
+            p.back_va = m2.data[0];
+            p.front = 0;
             if (h.relay) {
                 const sh = usys.shmCreate(pages);
                 if (sh.err != .ok) return false;
@@ -742,9 +770,14 @@ pub const Host = struct {
         if (p.w == w and p.h == height) return true;
         if (p.px_va != 0) _ = usys.shmUnmap(p.px_va);
         if (p.px_shm != 0) _ = usys.capDrop(p.px_shm);
+        if (p.back_va != 0) _ = usys.shmUnmap(p.back_va);
+        if (p.back_shm != 0) _ = usys.capDrop(p.back_shm);
         if (p.shadow_va != 0) _ = usys.shmUnmap(p.shadow_va);
         p.px_va = 0;
         p.px_shm = 0;
+        p.back_va = 0;
+        p.back_shm = 0;
+        p.front = 0;
         p.shadow_va = 0;
         p.shadow_len = 0;
         p.dmg = null;
@@ -794,6 +827,8 @@ pub const Host = struct {
         if (p.data_shm != 0) _ = usys.capDrop(p.data_shm);
         if (p.px_va != 0) _ = usys.shmUnmap(p.px_va);
         if (p.px_shm != 0) _ = usys.capDrop(p.px_shm);
+        if (p.back_va != 0) _ = usys.shmUnmap(p.back_va);
+        if (p.back_shm != 0) _ = usys.capDrop(p.back_shm);
         if (p.shadow_va != 0) _ = usys.shmUnmap(p.shadow_va);
         if (p.twin_va != 0) _ = usys.shmUnmap(p.twin_va);
         if (p.out_va != 0) _ = usys.shmUnmap(p.out_va);
@@ -1009,6 +1044,7 @@ pub const Host = struct {
         switch (req) {
             .attach_data => h.reply(.{ .data_buf = .{ .pages = wire.data_pages } }, p.data_shm),
             .attach_pixels => if (p.px_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h } }, p.px_shm) else h.reply(.none, 0),
+            .attach_back => if (p.back_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h } }, p.back_shm) else h.reply(.none, 0),
             .attach_fonts => if (h.fonts_shm != 0) h.reply(.{ .fonts = .{ .len = h.fonts_len } }, h.fonts_shm) else h.reply(.none, 0),
             .next => {
                 if (p.qlen > 0) h.answerNext(id, r.token) else p.parked = r.token;
@@ -1235,7 +1271,12 @@ pub const Host = struct {
                 p.load_state = std.enums.fromInt(wire.LoadState, a) orelse .failed;
                 p.load_code = b;
             },
-            .commit => p.commits += 1,
+            .commit => {
+                p.commits += 1;
+                // A page names the buffer its frame is in; a remote page's
+                // pieces land in the one buffer its window-side record has.
+                if (p.remote == null) p.front = @intCast(shared.unpackHi(a) & 1);
+            },
             .extent => p.extent = a,
             .dumped => {
                 p.dumped_len = @min(a, d.len);
@@ -1574,7 +1615,7 @@ pub const Host = struct {
             } else {
                 const lz_in = h.lzIn();
                 const lz_out = h.lzOut();
-                const px = @as([*]const u8, @ptrFromInt(p.px_va));
+                const px = @as([*]const u8, @ptrFromInt(p.frontVa()));
                 const sh = @as([*]u8, @ptrFromInt(p.shadow_va));
                 const row_bytes: usize = @as(usize, dmg.w) * 4;
                 const max_rows: u32 = @intCast(@max(1, lz_max / row_bytes));
@@ -2183,7 +2224,10 @@ pub const Host = struct {
             const headers_post = headers_get ++ [_]http.Header{.{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" }};
             const origin_hdr = [_]http.Header{.{ .name = "Origin", .value = origin }};
             const hdrs: []const http.Header = if (origin.len == 0) (if (post) &headers_post else &headers_get) else if (post) &(headers_post ++ origin_hdr) else &(headers_get ++ origin_hdr);
-            http.formatRequest(a, &req, if (post) "POST" else "GET", target.path, host_text, hdrs, body, true) catch return .{ .refused = .memory };
+            http.formatRequest(a, &req, if (post) "POST" else "GET", target.path, host_text, hdrs, body, true) catch {
+                logf(h.log, "webhost: {s}: {s}: the request does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, h.scratch.len, hops });
+                return .{ .refused = .memory };
+            };
             if (conn.send(h.net, req.items)) |_| {
                 conn.close(h.net);
                 if (reused) {
@@ -2260,10 +2304,22 @@ pub const Host = struct {
             if (head.status >= 300 and head.status < 400) if (http.headerValue(head.headers, "location")) |loc| {
                 // A redirect's body is left unread: the connection goes.
                 conn.close(h.net);
-                const base = web.url.parse(a, url, null) catch return .{ .refused = .bad_url };
-                const next = web.url.resolve(a, loc, &base) catch return .{ .refused = .bad_url };
-                const text = next.href(a) catch return .{ .refused = .memory };
-                if (text.len > h.url_buf.len) return .{ .refused = .bad_url };
+                const base = web.url.parse(a, url, null) catch {
+                    logf(h.log, "webhost: {s}: {s}: redirect from a URL that does not parse", .{ tag, url });
+                    return .{ .refused = .bad_url };
+                };
+                const next = web.url.resolve(a, loc, &base) catch {
+                    logf(h.log, "webhost: {s}: {s}: redirect to \"{s}\" does not resolve", .{ tag, url, loc[0..@min(loc.len, 300)] });
+                    return .{ .refused = .bad_url };
+                };
+                const text = next.href(a) catch {
+                    logf(h.log, "webhost: {s}: {s}: the redirect's URL does not fit the scratch ({d} of {d} used at hop {d})", .{ tag, url, fba.end_index, h.scratch.len, hops });
+                    return .{ .refused = .memory };
+                };
+                if (text.len > h.url_buf.len) {
+                    logf(h.log, "webhost: {s}: {s}: redirect to a {d}-byte URL (the most is {d})", .{ tag, url, text.len, h.url_buf.len });
+                    return .{ .refused = .bad_url };
+                }
                 @memcpy(h.url_buf[0..text.len], text);
                 url = h.url_buf[0..text.len];
                 // A redirected POST is followed as a GET, as browsers do.
@@ -2634,8 +2690,10 @@ pub const Host = struct {
     }
 };
 
+/// A line that does not fit is cut at the buffer, not dropped.
 pub fn logf(log: u64, comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    _ = usys.log(log, text);
+    var w: std.Io.Writer = .fixed(&buf);
+    w.print(fmt, args) catch {};
+    _ = usys.log(log, w.buffered());
 }

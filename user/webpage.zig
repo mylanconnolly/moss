@@ -22,7 +22,7 @@ const js = mosslib.js;
 const script = web.script;
 
 comptime {
-    asm (usys.imageHeaderStack("webpage", 128));
+    asm (usys.imageHeaderStack("webpage", 256));
 }
 
 pub const panic = std.debug.FullPanic(uPanic);
@@ -362,6 +362,8 @@ fn scriptNavigate(_: *anyopaque, abs_url: []const u8) void {
 fn runPendingNavigation() void {
     if (!nav_pending) return;
     nav_pending = false;
+    var line: [1024]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script navigates to {s}", .{nav_url[0..@min(nav_len, 180)]}) catch "webpage: script navigates");
     load(nav_url[0..nav_len], false, "");
 }
 
@@ -561,6 +563,51 @@ var data: [*]u8 = undefined;
 var data_len: usize = 0;
 var px: [*]u32 = undefined;
 var has_pixels = false;
+/// The second buffer, when the host gives one (`attach_back`): a paint
+/// goes into the buffer the window is not showing, and the commit names
+/// it. The window blits the shown buffer whenever it re-renders, and a
+/// repaint in progress in the one buffer there was showed as a white
+/// flash — its first stroke is the white fill — on every click that
+/// refocused (2026-10-09).
+var back: [*]u32 = undefined;
+var has_back = false;
+/// Which buffer the window shows: 0 is `px`, 1 is `back`.
+var front: u32 = 0;
+
+/// The buffer the window shows now.
+fn shownBuffer() [*]u32 {
+    return if (front == 1) back else px;
+}
+
+/// Where a paint draws: the buffer the window is not showing, or the
+/// one buffer there is.
+fn paintTarget() [*]u32 {
+    if (!has_back) return px;
+    return if (front == 0) back else px;
+}
+
+/// Take the second buffer after `px`; without one the page paints in
+/// place.
+fn attachBack() void {
+    has_back = false;
+    front = 0;
+    const b = callCap(.attach_back);
+    switch (b.rep) {
+        .pixels => |bb| if (b.cap != 0) {
+            const bm = usys.shmMap(b.cap);
+            _ = usys.capDrop(b.cap);
+            if (bm.err == .ok and bb.w * bb.h * 4 <= bm.data[1] * 4096 and bb.w == vw and bb.h == vh) {
+                back = @ptrFromInt(bm.data[0]);
+                has_back = true;
+            } else if (bm.err == .ok) {
+                _ = usys.shmUnmap(bm.data[0]);
+            }
+        },
+        else => if (b.cap != 0) {
+            _ = usys.capDrop(b.cap);
+        },
+    }
+}
 var vw: usize = 0;
 var vh: usize = 0;
 
@@ -616,6 +663,7 @@ fn attach() void {
             has_pixels = true;
             vw = pp.w;
             vh = pp.h;
+            attachBack();
         },
         else => {
             // Headless: a nominal viewport to lay out for, no pixels.
@@ -940,6 +988,10 @@ var body_keep: [8192]u8 = undefined;
 /// unread and reported as a download, the page shown staying as it is
 /// — then the old page goes and the new one is read and presented.
 fn load(url_text: []const u8, post: bool, body_text: []const u8) void {
+    {
+        var line: [1024]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loading {s}", .{url_text[0..@min(url_text.len, 180)]}) catch "webpage: loading");
+    }
     const n = @min(url_text.len, url_keep.len);
     @memcpy(url_keep[0..n], url_text[0..n]);
     const target = url_keep[0..n];
@@ -1006,13 +1058,15 @@ fn fresh() void {
 }
 
 fn showError(code: wire.RefuseCode) void {
-    var buf: [512]u8 = undefined;
+    var buf: [2560]u8 = undefined;
     const markup = std.fmt.bufPrint(&buf, "<!DOCTYPE html><title>Cannot open</title><h1>Cannot open the page</h1><p>{s}: <code>{s}</code></p>", .{ @tagName(code), page.url() }) catch "<p>Cannot open the page</p>";
     present(markup, @intFromEnum(code));
 }
 
 fn showStatus(status: u64) void {
-    var buf: [512]u8 = undefined;
+    var line: [256]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the server answered {d} for the {d}-byte {s}", .{ status, page.url().len, page.url()[0..@min(page.url().len, 180)] }) catch "webpage: the server answered an error");
+    var buf: [2560]u8 = undefined;
     const markup = std.fmt.bufPrint(&buf, "<!DOCTYPE html><title>{d}</title><h1>{d}</h1><p>The server answered {d} for <code>{s}</code>.</p>", .{ status, status, status, page.url() }) catch "<p>The server refused</p>";
     present(markup, status);
 }
@@ -1064,7 +1118,9 @@ fn present(markup: []const u8, failure: u64) void {
 /// The sheets' `@font-face` rules: each face fetched through the host,
 /// normalised to SFNT (WOFF and WOFF2 decompress into the arena) and
 /// parsed by `lib/font` into a face the layout picks by family.
-fn loadFontFaces() void {
+/// Not inlined: WOFF's inflate holds a 64 KB window, and inlined into
+/// `present` it sat on the stack under every script's parse.
+noinline fn loadFontFaces() void {
     if (page.fonts_loaded) return;
     page.fonts_loaded = true;
     const base = &(page.base orelse return);
@@ -1439,6 +1495,11 @@ fn resize(w: u64, h: u64) void {
         _ = usys.shmUnmap(@intFromPtr(px));
         has_pixels = false;
     }
+    if (has_back) {
+        _ = usys.shmUnmap(@intFromPtr(back));
+        has_back = false;
+    }
+    front = 0;
     vw = @intCast(w);
     vh = @intCast(h);
     if (scripts_up) scripts.setViewport(@intCast(vw), @intCast(vh));
@@ -1453,6 +1514,7 @@ fn resize(w: u64, h: u64) void {
                     has_pixels = true;
                     vw = @intCast(pp.w);
                     vh = @intCast(pp.h);
+                    attachBack();
                 }
             },
             else => if (p.cap != 0) {
@@ -1475,7 +1537,7 @@ fn paintAll() void {
     if (!has_pixels) return;
     const t_paint = usys.nowMs();
     defer last_paint_ms = usys.nowMs() - t_paint;
-    const canvas = ui.Canvas.init(px, vw, vh);
+    const canvas = ui.Canvas.init(paintTarget(), vw, vh);
     // White unless the page says otherwise: a page that knows nothing
     // of dark mode keeps black text, so the session's theme reaches it
     // only as `prefers-color-scheme`, never as a canvas it did not ask for.
@@ -1608,13 +1670,17 @@ fn scrollBy(dy: f64) void {
     } else {
         const n: usize = @intCast(@abs(moved));
         const rows = vh - n;
-        const canvas = ui.Canvas.init(px, vw, vh);
+        // The rows that stay come from the shown frame — the same buffer
+        // when there is only one, so the moves overlap.
+        const fb = paintTarget();
+        const shown = shownBuffer();
+        const canvas = ui.Canvas.init(fb, vw, vh);
         if (moved > 0) {
             // Down: rows move up; the bottom band is new.
-            std.mem.copyForwards(u32, px[0 .. rows * vw], px[n * vw .. vh * vw]);
+            std.mem.copyForwards(u32, fb[0 .. rows * vw], shown[n * vw .. vh * vw]);
             paintBand(rows, vh, &canvas);
         } else {
-            std.mem.copyBackwards(u32, px[n * vw .. vh * vw], px[0 .. rows * vw]);
+            std.mem.copyBackwards(u32, fb[n * vw .. vh * vw], shown[0 .. rows * vw]);
             paintBand(0, n, &canvas);
         }
     }
@@ -1631,7 +1697,10 @@ var last_commit_ms: u64 = 0;
 
 fn commitAll() void {
     const t = usys.nowMs();
-    event(.commit, shared.packPair(0, 0), shared.packPair(@intCast(vw), @intCast(vh)));
+    // The frame just painted is the one to show; the next paint goes
+    // into the other buffer.
+    if (has_back) front ^= 1;
+    event(.commit, shared.packPair(front, 0), shared.packPair(@intCast(vw), @intCast(vh)));
     last_commit_ms = usys.nowMs() - t;
 }
 
@@ -1971,6 +2040,8 @@ fn submitFormOf(f: dom.NodeId, submitter: ?dom.NodeId) void {
         action.fragment = null;
     }
     const target = action.href(arena()) catch outOfMemory();
+    var line: [1024]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: form submits {s} to {s}", .{ if (post) "POST" else "GET", target[0..@min(target.len, 180)] }) catch "webpage: form submits");
     load(target, post, if (post) query.items else "");
 }
 
@@ -1978,6 +2049,10 @@ fn submitFormOf(f: dom.NodeId, submitter: ?dom.NodeId) void {
 fn activate(id: dom.NodeId, from_keyboard: bool) void {
     const doc = page.doc orelse return;
     if (linkOf(id)) |link| {
+        {
+            var line: [1024]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: link activated: {s}", .{link[0..@min(link.len, 180)]}) catch "webpage: link activated");
+        }
         load(link, false, "");
         return;
     }
@@ -2305,7 +2380,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     }
     picture_fba = std.heap.FixedBufferAllocator.init(&picture_heap);
     picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
-    page_fonts = web.fonts.FaceFonts.init(&glyph_heap);
+    page_fonts.initIn(&glyph_heap);
     page_fonts.on_web_face_used = webFaceUsed;
     attach();
     _ = usys.log(glog, "webpage: up");

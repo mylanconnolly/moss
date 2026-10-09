@@ -2415,6 +2415,7 @@ fn notifHelper(arg: u64) void {
 fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     // Mask all interrupt classes: nothing may preempt panic reporting.
     arch.cpu.irqMaskAll();
+    @atomicStore(bool, &log.panicking, true, .seq_cst);
     log.print("\n!! KERNEL PANIC: {s}\n", .{msg});
     if (first_trace_addr) |addr| {
         log.print("!! first trace address: 0x{x}\n", .{addr});
