@@ -557,6 +557,24 @@ barriers in the virtio drivers, and `user/vmm.zig`.
 
 ## Conventions and invariants (the short list)
 
+- **An intermittent drill failure is a bug until its log says
+  otherwise.** Read the failing run's kernel log to the end before
+  calling it a flake: a watchdog line ("core N has not ticked") or a
+  panic after the drill's own message means the kernel stopped, and
+  the drill's message is only where it happened to be standing.
+  `zig-out/check/<name>-vcpus.txt` has every core's PC and link
+  register at the failure; `llvm-nm -n` on the drill's ELF
+  (`.zig-cache/o/*/moss-check-<name>.elf`, the aarch64 one) names
+  them. `-Donly=<name> -Dsoak=N -Djobs=1` reproduces without the
+  gate's load, and a failure that reproduces alone is not load. The
+  same message twice is not the same cause twice: on 2026-11-30 one
+  drill name hid a scheduler deadlock and a test race, and fixing the
+  first only unmasked the second.
+- **Never wait without bound on another core while holding a lock
+  with interrupts masked** — that core may be waiting on you, the same
+  way (the scheduler's `switching` wait, 2026-11-30). Spin briefly,
+  then back out to a state that lets your own side finish.
+
 - **Which domain owns it, by what capability?** Answer that before
   adding a syscall or any kernel code that touches a device or does
   work for a program. The kernel is never in a device's data path

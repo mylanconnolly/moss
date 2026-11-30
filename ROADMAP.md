@@ -2810,33 +2810,17 @@ not fix, each verified by reading:
   off core 3 in 349 (`island false ... bad=1`). It passes soaked alone
   (12 of 12, 8 of 8 on 2026-11-30). A load-sensitive placement race or
   a too-strict assertion; not yet investigated.
-- **`guishellro` fails intermittently on aarch64, and did before
-  2026-11-30's work.** Soaked alone (`-Djobs=1`, the host at 56°C) on
-  `17a5d57` — the tree before any of that day's kernel changes — it
-  failed on run 5 of 8: after `theme-dark` the dock at (20,1020) is
-  still white, "chrome did not follow the appearance change". The same
-  drill failed the full gate three times that day with that symptom
-  and two others ("Cmd S did not fire the Apply item", "the Appearance
-  submenu did not reopen"). Roughly one run in five to eight; a race
-  in the appearance change reaching the chrome, or in the menu the
-  drill drives, not load and not heat. Uninvestigated, and the main
-  reason a full aarch64 gate is not reliably green.
-- `guishell` failed one full aarch64 gate on 2026-11-30 ("Files did
-  not relaunch for persistence check") on a change that touches
-  nothing it runs; it passed alone minutes earlier. Another of the GUI
-  drills' intermittents; with `guishellro` it means the last five full
-  aarch64 gates of that day each failed exactly one GUI or cluster
-  drill, a different one almost every time.
-- Seen once each in full aarch64 gates on 2026-11-30 and not
-  reproduced alone (4 of 4, 6 of 6, 3 of 3 in soaks): `webexit` ("the
-  tab's fetches did not move to node 2", twice) and `largetext`
-  (HANG: the system had not shut down after 60 s, a filepicker call
-  pending). The `largetext` hang also left the runner itself waiting
-  ten minutes on a QEMU whose kernel had already panicked — the runner
-  should have seen the panic line and failed the drill; a runner bug
-  to find. The gate grew from 83 to 98 rows that day on the same four
-  slots; whether these two are deadlines made tight by that is not
-  known.
+- **What is left of 2026-11-30's intermittent failures** after the
+  scheduler deadlock and the two drill races were fixed (see Landed):
+  `webexit` ("the tab's fetches did not move to node 2", twice under
+  the full gate, never alone) and `guishell` ("Files did not relaunch
+  for persistence check", once) were not diagnosed from a log; either
+  may have been the deadlock, which strikes whatever is running. And
+  the runner bug is open: when `largetext` hung and its kernel
+  panicked, the runner waited ten minutes on that QEMU instead of
+  seeing the panic line and failing the drill.
+- The `cpu` drill's x86_64 failure (one sample of the pinned domain
+  off core 3) is separate and still uninvestigated.
 - Desktop polish validation exposed an intermittent `guishell` menu-open
   stall. Popup allocation/mapping failures now log instead of silently
   returning; preserve failed logs if this recurs. The separate post-logout
@@ -2997,6 +2981,40 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **A scheduler deadlock, and two drills that guessed
+  (2026-11-30).** Five full aarch64 gates in a row each failed one GUI
+  or cluster drill, a different one nearly every time, and it was
+  being called flakiness. `guishellro`, soaked alone, failed about one
+  run in five even on that morning's tree, with four different
+  messages. Three things were behind one name. **The kernel bug:** one
+  failing log ended with the watchdog — three of four cores had
+  stopped ticking — and the register dump put two of them in
+  `scheduleLocked` at `waitSwitched(next)` and the third spinning for
+  a run-queue lock. A thread that blocks is marked `switching` until
+  its core has saved it; a core that picks it up meanwhile waited for
+  that flag, without bound, holding its run-queue lock with interrupts
+  masked. Two threads on two cores that block at once and are each
+  woken onto the other's queue — a call and its reply crossing — leave
+  each core waiting for a flag only the other can clear by finishing
+  its own switch, and every other core queues behind the two locks.
+  Now the wait is a short spin; past it the thread goes back to the
+  head of the queue, the core runs something whose context is
+  certainly at rest (what it was running, or idle), and kicks itself
+  to reschedule. It strikes whatever is running, which is why it wore
+  so many messages. **A drill race:** with that fixed the same drill
+  still failed one run in four, with no stall: after an appearance
+  change it slept 700 ms and photographed the dock, which repaints on
+  its own once-a-second tick. The dock now logs `dock: appearance
+  applied` after its commit and the drill waits for it. **Another:**
+  `display` on x86_64 took one screendump a fixed pause after a mode
+  change and sometimes got the emulator's old surface ("maximized
+  screenshot width"); it now retakes until the picture is the new
+  width. After: `guishellro` 14 of 14 alone, `display` 8 of 8, and
+  full aarch64 gates green three times running. The lesson is in
+  HACKING: a drill that fails intermittently is read to the end of its
+  kernel log before it is called a flake, and the same message twice
+  is not the same cause twice.
 
 - ✅ **RP1 reached: the start of the Pi's PCIe driver (2026-11-30).**
   Everything on the Raspberry Pi 5 that is not the SoC — Ethernet, USB

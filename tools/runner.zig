@@ -3851,7 +3851,12 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const apply = widgetCenter(readLog(log_path), "apply") orelse return sfail(spec, log_path, "Apply geometry");
         if (!clickScanout(&q, apply[0], apply[1])) return sfail(spec, log_path, "apply the appearance");
         if (!try waitLogN(log_path, "gui: ready", 5 + i, "Settings did not reopen after the appearance change", spec, polls)) return false;
-        sleepMs(700); // the bar, the dock and the ground follow the appearance tick
+        // The ground follows at once and the bar within its 100 ms tick,
+        // but the dock repaints on its own once-a-second tick: wait for
+        // it to say it has, not for a guess at how long that takes (a
+        // fixed 700 ms photographed the old dock about one run in six).
+        if (!try waitLogN(log_path, "dock: appearance applied", 1 + i, "the dock did not follow the appearance change", spec, polls)) return false;
+        sleepMs(250); // the bar's tick, and the compositor's flush of both
         var pb: [80]u8 = undefined;
         const ppm = std.fmt.bufPrint(&pb, "{s}/settings-{s}.ppm", .{ check_dir, pass.name }) catch return false;
         if (!q.screendump(ppm)) return sfail(spec, log_path, "appearance screendump");
@@ -6458,9 +6463,21 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
             sleepMs(300);
             const grid_at = std.mem.lastIndexOf(u8, readLog(log_path), "term: grid ") orelse return false;
             const oy = parseAfter(readLog(log_path)[grid_at..], "oy=") orelse return false;
-            _ = q.screendump(check_dir ++ "/display-1920-term-max.ppm");
-            const img = readPpm(check_dir ++ "/display-1920-term-max.ppm") orelse return sfail(spec, log_path, "read maximized terminal screenshot");
-            if (img.w != 1920) return sfail(spec, log_path, "maximized screenshot width");
+            // The emulator's display surface follows the guest's new mode a
+            // moment after the guest has finished with it, and a dump
+            // taken in between is still the old size: photograph until
+            // the picture is the width the guest set (a single dump after
+            // a fixed pause failed about one x86_64 gate in six).
+            var img: Ppm = undefined;
+            var shots: u32 = 0;
+            while (true) : (shots += 1) {
+                _ = q.screendump(check_dir ++ "/display-1920-term-max.ppm");
+                img = readPpm(check_dir ++ "/display-1920-term-max.ppm") orelse return sfail(spec, log_path, "read maximized terminal screenshot");
+                if (img.w == 1920) break;
+                if (shots == 25) return sfail(spec, log_path, "maximized screenshot width");
+                sleepMs(200);
+                polls.* += 2;
+            }
             const bar_y = oy -| 6; // inside the title band
             const near = pixelAt(img, 600, bar_y);
             const far = pixelAt(img, 1700, bar_y); // past the old 1280

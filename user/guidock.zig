@@ -40,6 +40,9 @@ const dock_gap = 10;
 const DockHit = struct { unit: []const u8, title: []const u8, running: bool = false, bx: usize, bw: usize };
 var dock_items: [12]DockHit = undefined;
 var dock_nitems: usize = 0;
+/// The palette changed at the last tick and the dock has not yet said
+/// it repainted in it.
+var appearance_changed = false;
 var dock_running_known = false; // false until the first render logs a baseline
 
 /// Draw the dock — a resident bottom bar of app buttons (rounded pills),
@@ -174,6 +177,14 @@ pub fn runDock(it: *mshl.Interp, view: Value, update: Value, init_state: Value, 
         }
         renderDock(tree);
         if (!wf.commitSurface()) return it.fail("gui: dock commit failed", .{});
+        // Said after the commit, so whoever waits for it (a drill about
+        // to photograph the screen) sees the dock already in the new
+        // palette: the dock follows an appearance change on its own
+        // tick, up to a second after the rest of the desktop.
+        if (appearance_changed) {
+            appearance_changed = false;
+            _ = usys.log(core.log_h, "dock: appearance applied");
+        }
         // A pill came or went (an app not on the dock started or exited):
         // the centres moved, so they are announced again.
         if (dock_nitems != announced_n) announced = false;
@@ -194,7 +205,8 @@ pub fn runDock(it: *mshl.Interp, view: Value, update: Value, init_state: Value, 
         input: while (true) {
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
             if (ev.kind == 2 or ev.kind == 7) {
-                _ = wf.refreshAppearance(); // the appearance tick: the next render wears the new palette
+                // The appearance tick: the next render wears the new palette.
+                if (wf.refreshAppearance()) appearance_changed = true;
                 tree = try it.callValue(view, &.{state}, null, null); // tick refresh
                 evaluated = true;
                 break :input;
