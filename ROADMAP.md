@@ -2815,13 +2815,16 @@ not fix, each verified by reading:
 
 **x86_64 emulator compatibility**
 
-- The previously tested Mac QEMU 11.1.1 no longer accepts `x-scalable-mode` / `x-flts`.
-  Renaming them to `scalable-mode` / `fsts` boots the CPU drills, but device
-  drills fault with invalid PASID entry (0x5b): QEMU now validates the
-  default PASID entry, while this port shares one PASID table and uses a
-  distinct RID_PASID per device. Adapting the port must preserve per-device
-  DMA isolation. The relevant upstream check is
-  `vtd_ce_pasid_0_check` in [QEMU 11.1.1](https://github.com/qemu/qemu/blob/v11.1.1/hw/i386/intel_iommu.c).
+- QEMU 11 renamed `x-scalable-mode` / `x-flts` to `scalable-mode` / `fsts`
+  and ignores RID_PASID: a request without a PASID is PASID 0, and a present
+  context entry whose PASID 0 is not valid faults 0x5b
+  (`vtd_ce_pasid_0_check`). The port now keeps a PASID directory and table
+  per device and binds at PASID 0. Passed on QEMU 11.1.3 under KVM
+  (2026-11-30). QEMU 11 is now the minimum: the runner, `run` and the
+  validation preflight use the new names only.
+- **Hosted smoke needs QEMU 11.** Ubuntu 26.04's QEMU is 10.2, so the
+  workflow's `smoke` job fails its preflight until the runner image (or the
+  job's install step) supplies QEMU 11 or newer.
 - **Full KVM CI hardware.** Native tests and dual-port TCG smoke use GitHub
   hosted runners. The complete runtime job still needs a dedicated AMD Linux
   runner with labels `self-hosted`, `Linux`, `X64`, `moss-amd64`, then the
@@ -2830,10 +2833,7 @@ not fix, each verified by reading:
   host. Follow tools/README's provisioning steps when hardware is available,
   dispatch Validation and inspect both architecture artifacts. Keep running
   both complete gates locally until then.
-- **Next emulator/hardware work:** complete newer-QEMU VT-d compatibility
-  using per-device translation contexts; prove unauthorized DMA remains
-  refused and teardown/rebind invalidations work. Exercise the supported old
-  and new emulator versions, then resume the real-hardware arc. A KVM pass
+- **Next emulator/hardware work:** resume the real-hardware arc. A KVM pass
   on an AMD host still uses emulated Intel VT-d; it does not validate AMD-Vi
   or the Framework's physical display, storage or network devices.
 

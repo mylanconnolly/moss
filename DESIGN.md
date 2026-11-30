@@ -10069,11 +10069,16 @@ stage walks require the user bit, so the kernel half is out of a
 device's reach by construction, and a page the driver was not given
 is "not present" to the device as to the driver. The structures: a
 root table whose bus-0 entry names one scalable-mode context table,
-one PASID directory and one PASID table shared by every device —
-device table index `i` takes PASID `i + 1` as its RID_PASID, so the
-PASID entry *is* the binding (first-stage, DID = the domain's ASID,
-FLPTPTR = the domain's root) and an unbound slot resolves to a
-non-present entry. Attach fills the PASID entry then the context entry
+and a PASID directory and a PASID table per device slot — a request
+without a PASID is looked up at PASID 0 of the requester's own table,
+so that entry *is* the binding (first-stage, DID = the domain's ASID,
+FLPTPTR = the domain's root) and an unbound device has no present
+context entry. The first design shared one table and gave device `i`
+the RID_PASID `i + 1`; that only works on an IOMMU with ECAP.RPS, and
+QEMU 11 stopped honouring the field (every such request is PASID 0,
+and a present context entry whose PASID 0 is not valid faults 0x5b),
+so the isolation moved from the PASID number to the table. Thirty-two
+frames at boot buy it. Attach fills the PASID entry then the context entry
 and invalidates (context cache by device, PASID cache and PASID-IOTLB
 by PASID) through the invalidation queue — scalable mode allows no
 register-based invalidation — with a wait descriptor whose status word
@@ -10086,8 +10091,9 @@ same statistics the smmu drill reads on either port. Devices' MSI
 writes never meet the translation: QEMU (as the architecture) routes
 the interrupt address range to the interrupt path, so no doorbell
 mapping matters here. The IOMMU comes from the DMAR's first DRHD;
-QEMU is asked for `intel-iommu,x-scalable-mode=on,x-flts=on`, placed
-before the devices it fronts. Every drill runs through it — the
+QEMU is asked for `intel-iommu,scalable-mode=on,fsts=on` (QEMU 11's
+names; 10 spelled them `x-scalable-mode` / `x-flts` and is no longer
+supported), placed before the devices it fronts. Every drill runs through it — the
 whole gate, twenty now, with the smmu drill's rogue refused on its
 write to a kernel page and every honest DMA translated.
 

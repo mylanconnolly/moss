@@ -1108,7 +1108,7 @@ pub fn build(b: *std.Build) void {
         const run_x86 = b.addSystemCommand(&.{ "qemu-system-x86_64", "-machine", "q35" });
         if (!force_tcg) run_x86.addArgs(&.{ "-accel", "kvm" });
         run_x86.addArgs(&.{ "-accel", "tcg", "-cpu", "max" });
-        run_x86.addArgs(&.{ "-device", "intel-iommu,x-scalable-mode=on,x-flts=on" });
+        run_x86.addArgs(&.{ "-device", "intel-iommu,scalable-mode=on,fsts=on" });
         run_x86.addArgs(&qemu_common);
         run_x86.addArgs(&.{ "-drive", b.fmt("if=pflash,format=raw,readonly=on,file={s}", .{ovmf_code}) });
         run_x86.addArg("-drive");

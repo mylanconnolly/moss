@@ -89,8 +89,8 @@ host with readable/writable `/dev/kvm` and nested AMD-V enabled; a QMP
 probe verifies acceleration, and `-Drequire-kvm` forbids TCG fallback in
 the AMD64 gate itself. Runtime
 preflight checks both QEMUs, OpenSSL, and the supported VT-d properties.
-The tested QEMU version is 10.2.3; the newer-QEMU compatibility problem in
-ROADMAP remains open.
+The tested QEMU version is 11.1.3; QEMU 11 is the minimum (its VT-d
+property names and PASID 0 lookup are what the port is built for).
 
 On Linux, loader and firmware defaults are `/usr/share/limine/BOOTX64.EFI`,
 `/usr/share/qemu/edk2-x86_64-code.fd` and
@@ -110,7 +110,8 @@ raw `zig build check` processes must also be kept sequential.
 `.github/workflows/validation.yml` runs the native AMD64 tests on GitHub's
 Ubuntu runner for pushes to main, pull requests, manual runs and a weekly
 schedule. A separate hosted `smoke` job boots both ports under TCG on Ubuntu
-26.04 (its QEMU 10.2 provides the required VT-d properties; 24.04's does not).
+26.04. Its QEMU 10.2 predates the VT-d properties the port now uses, so the
+job fails its preflight until it is given QEMU 11 or newer (ROADMAP).
 It installs distro QEMU/OVMF and checksum-verifies the pinned Limine 12.9.3
 release. The hosted jobs need no self-hosted runner or KVM. Each uploads its
 own evidence for 14 days, including failure logs and screenshots.

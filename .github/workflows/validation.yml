@@ -30,7 +30,8 @@ jobs:
           retention-days: 14
 
   smoke:
-    # 26.04 supplies QEMU 10.2; 24.04's QEMU lacks x-flts.
+    # Needs QEMU 11+ (scalable-mode/fsts); 26.04 supplies 10.2, so this
+    # job fails its preflight until a newer QEMU is installed here.
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:

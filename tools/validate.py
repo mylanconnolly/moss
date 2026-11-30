@@ -69,7 +69,7 @@ def preflight(mode):
     for executable in ("qemu-system-x86_64", "qemu-system-aarch64", "openssl"):
         info[executable] = capture(executable, "version" if executable == "openssl" else "--version").splitlines()[0]
     properties = capture("qemu-system-x86_64", "-device", "intel-iommu,help")
-    if "x-scalable-mode=" not in properties or "x-flts=" not in properties:
+    if "  scalable-mode=" not in properties or "  fsts=" not in properties:
         raise RuntimeError("QEMU lacks the VT-d properties this port supports; see ROADMAP")
     share = Path("/opt/homebrew/share" if sys.platform == "darwin" else "/usr/share")
     files = {

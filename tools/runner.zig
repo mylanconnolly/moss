@@ -6277,7 +6277,7 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         // scalable mode with first-stage translation, so the domain's own
         // page tables are what devices walk.
         "-device",
-        "intel-iommu,x-scalable-mode=on,x-flts=on",
+        "intel-iommu,scalable-mode=on,fsts=on",
         "-device",
         "virtio-rng-pci,disable-legacy=on,iommu_platform=on",
         "-serial",

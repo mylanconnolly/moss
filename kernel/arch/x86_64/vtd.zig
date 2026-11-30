@@ -10,10 +10,14 @@
 //! register, which the kernel reads on the IOMMU's interrupt.
 //!
 //! Layout: a root table (bus 0's entry points at one scalable-mode
-//! context table for devfn 0..127), one PASID directory and one PASID
-//! table shared by every device — device table index `i` uses PASID
-//! `i + 1` as its RID_PASID, so its PASID entry is its binding: PGTT =
-//! first-stage, DID = the domain's ASID, FLPTPTR = the domain's root.
+//! context table for devfn 0..127), and a PASID directory and a PASID
+//! table per device slot. A request without a PASID is looked up at
+//! PASID 0 of the requester's own table, so that one entry is the
+//! device's binding: PGTT = first-stage, DID = the domain's ASID,
+//! FLPTPTR = the domain's root. RID_PASID stays 0: an IOMMU without
+//! ECAP.RPS ignores the field and uses PASID 0 whatever it says (QEMU
+//! from 11 on), which is why the tables are per device and not one
+//! table indexed by a per-device RID_PASID.
 //! Invalidations go through the queue (scalable mode allows nothing
 //! else): PASID-cache, PASID-IOTLB and context-cache descriptors, then
 //! a wait descriptor whose status word the kernel polls.
@@ -40,8 +44,10 @@ const log_first_events = 4;
 var base: u64 = 0;
 var root_pa: u64 = 0;
 var ctx_pa: u64 = 0;
-var pasid_dir_pa: u64 = 0;
-var pasid_tbl_pa: u64 = 0;
+/// Per device slot: a PASID directory whose entry 0 names the slot's
+/// PASID table, whose entry 0 is the binding.
+var pasid_dir_pa: [pci.max_devices]u64 = @splat(0);
+var pasid_tbl_pa: [pci.max_devices]u64 = @splat(0);
 var iq_pa: u64 = 0;
 var status_pa: u64 = 0;
 var iq_tail: u32 = 0;
@@ -117,16 +123,18 @@ pub fn init() void {
     }
     root_pa = pmem.allocZeroed() orelse @panic("vtd: no frames");
     ctx_pa = pmem.allocZeroed() orelse @panic("vtd: no frames");
-    pasid_dir_pa = pmem.allocZeroed() orelse @panic("vtd: no frames");
-    pasid_tbl_pa = pmem.allocZeroed() orelse @panic("vtd: no frames");
+    for (&pasid_dir_pa, &pasid_tbl_pa) |*dir, *tbl| {
+        dir.* = pmem.allocZeroed() orelse @panic("vtd: no frames");
+        tbl.* = pmem.allocZeroed() orelse @panic("vtd: no frames");
+        mem.physToPtr([*]volatile u64, dir.*)[0] = tbl.* | 1;
+    }
     iq_pa = pmem.allocZeroed() orelse @panic("vtd: no frames");
     status_pa = pmem.allocZeroed() orelse @panic("vtd: no frames");
-    // Bus 0's root entry -> the context table; every context entry ->
-    // the one PASID directory -> the one PASID table (entries filled at
-    // attach). RID_PASID = index + 1, so an unbound device (or one whose
-    // slot was never registered) resolves to a non-present PASID entry.
+    // Bus 0's root entry -> the context table; a bound device's context
+    // entry -> its slot's PASID directory -> its slot's PASID table,
+    // entry 0 filled at attach. An unbound device (or one whose slot was
+    // never registered) has no present context entry.
     mem.physToPtr([*]volatile u64, root_pa)[0] = ctx_pa | 1;
-    mem.physToPtr([*]volatile u64, pasid_dir_pa)[0] = pasid_tbl_pa | 1;
 
     // The fault interrupt: a message to the boot core, a vector of ours.
     fault_vector = msi.route(0xffff) orelse @panic("vtd: no vector for faults");
@@ -187,8 +195,11 @@ fn invalidateDevice(sid: u32, did: u16, pasid: u32) void {
 
 // ------------------------------------------------------ attach/detach
 
+/// The PASID a request without one is looked up at.
+const rid_pasid: u32 = 0;
+
 fn pasidEntry(idx: u64) [*]volatile u64 {
-    return mem.physToPtr([*]volatile u64, pasid_tbl_pa + (idx + 1) * 64);
+    return mem.physToPtr([*]volatile u64, pasid_tbl_pa[idx]);
 }
 
 fn contextEntry(sid: u32) [*]volatile u64 {
@@ -202,7 +213,6 @@ pub fn attach(idx: u64, root: u64, asid: u16, who: *anyopaque) void {
     const irqs = cmd_lock.lockIrqSave();
     defer cmd_lock.unlockRestore(irqs);
     const dev = &pci.devices[idx];
-    const pasid: u32 = @intCast(idx + 1);
     const pe = pasidEntry(idx);
     pe[2] = root & 0x000f_ffff_ffff_f000; // FLPTPTR, 4-level (FLPM 0)
     pe[1] = asid; // DID
@@ -215,12 +225,12 @@ pub fn attach(idx: u64, root: u64, asid: u16, who: *anyopaque) void {
     // came back as "non-canonical" (fault 0x80) until this was set.
     pe[0] = 1 | (1 << 6) | (2 << 2);
     const ce = contextEntry(dev.sid);
-    ce[1] = pasid; // RID_PASID
+    ce[1] = rid_pasid;
     ce[2] = 0;
     ce[3] = 0;
     asm volatile ("" ::: .{ .memory = true });
-    ce[0] = pasid_dir_pa | 1; // present, PDTS 0 (one page)
-    invalidateDevice(dev.sid, asid, pasid);
+    ce[0] = pasid_dir_pa[idx] | 1; // present, PDTS 0 (one page)
+    invalidateDevice(dev.sid, asid, rid_pasid);
     sync();
     holder[idx] = who;
 }
@@ -250,7 +260,7 @@ pub fn detachIfHolder(idx: u64, who: *anyopaque, asid: u16) void {
     contextEntry(dev.sid)[0] = 0;
     pasidEntry(idx)[0] = 0;
     asm volatile ("" ::: .{ .memory = true });
-    invalidateDevice(dev.sid, asid, @intCast(idx + 1));
+    invalidateDevice(dev.sid, asid, rid_pasid);
     sync();
 }
 

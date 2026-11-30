@@ -353,7 +353,10 @@ Verify in QEMU rather than reason from memory.
   QEMU presents it as a FAT volume on virtio-blk; OVMF's variable store
   is a scratch copy per drill (per node, for the multi-node drills,
   each labelled `<name>-nodeN`), and every boot carries
-  `intel-iommu,x-scalable-mode=on,x-flts=on` ahead of its devices.
+  `intel-iommu,scalable-mode=on,fsts=on` ahead of its devices. That
+  needs QEMU 11 or newer: an older QEMU does not know the properties
+  and exits before the guest runs, so every drill fails with an empty
+  serial log.
   The same 83 rows run there, with the port's own fault-dump and
   DMA-refusal markers, under KVM when the host has it; `--tcg` (build:
   `-Dtcg`) leaves KVM out, which is how the gate runs on a host of
