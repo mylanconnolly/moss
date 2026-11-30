@@ -10,10 +10,16 @@
 //! there, write is synchronous. Raw bytes; echo and line discipline
 //! belong to the client.
 //!
-//! The kernel prints its log on this same UART, polled, and never
-//! receives on it. The driver leaves the line settings as it finds them
-//! (firmware's, or the kernel's own on a UART it found disabled) and
-//! only enables the receive interrupts.
+//! The device is this driver's alone once it has claimed the console
+//! (`console_claim`): the kernel, which printed its log here polled
+//! until then, stops touching the UART and only appends log lines to
+//! its ring; the driver reads them (`console_read`) and transmits them
+//! between whatever the shell writes, each on a line of its own. One
+//! writer per device — two, each polling "the FIFO has room", lost and
+//! interleaved bytes on the Raspberry Pi 5. The kernel takes the
+//! console back if this driver dies, and to panic. The driver leaves
+//! the line settings as it finds them (firmware's, or the kernel's own
+//! on a UART it found disabled) and only enables the receive interrupts.
 
 const shared = @import("shared");
 const usys = @import("usys.zig");
@@ -80,6 +86,10 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     reg(imsc).* = int_rx | int_rt;
     drainRx();
     _ = usys.log(log_h, "uart: PL011 console up");
+    // From here the console is ours: the log is read, not written past us.
+    const claim = usys.consoleClaim(dev_h);
+    if (claim.err != .ok) usys.exit(164);
+    log_from = claim.data[0];
 
     while (true) {
         const r = usys.recvMsg(chan_h);
@@ -121,24 +131,60 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                     _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 2 } }, 0);
                     continue;
                 }
+                // What was logged before this was written goes first.
+                drainLog();
                 const src: [*]const volatile u8 = @ptrFromInt(shm_va);
-                for (0..w.len) |i| {
-                    while (reg(fr).* & fr_txff != 0) {}
-                    reg(dr).* = src[i];
-                }
+                for (0..w.len) |i| put(src[i]);
                 _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .n = .{ .n = w.len } }, 0);
             },
         }
     }
 }
 
-/// The interrupt fired: take what the UART holds, clear its causes, and
-/// let the line (level-triggered, masked by the kernel at delivery)
-/// through again.
+/// Woken — by the UART's interrupt, or by the kernel with log lines to
+/// print (the same notification): take what the UART holds, clear its
+/// causes, let the line (level-triggered, masked by the kernel at
+/// delivery) through again, and print the log.
 fn service() void {
     drainRx();
     reg(icr).* = int_rx | int_rt;
     _ = usys.irqAck(dev_h, 0);
+    drainLog();
+}
+
+/// The log offset the next read starts at: everything before it has
+/// been transmitted.
+var log_from: u64 = 0;
+/// Whether the terminal's cursor is past the start of a line.
+var mid_line = false;
+
+fn put(byte: u8) void {
+    while (reg(fr).* & fr_txff != 0) {}
+    reg(dr).* = byte;
+    mid_line = byte != '\n' and byte != '\r';
+}
+
+/// Transmit every log line the kernel holds for us, each on a line of
+/// its own: if the shell left the cursor mid-line (a prompt, a partial
+/// line of output), a line break goes first.
+fn drainLog() void {
+    var buf: [512]u8 = undefined;
+    while (true) {
+        const r = usys.consoleRead(dev_h, log_from, &buf);
+        if (r.err != .ok or r.data[0] == 0) return;
+        if (r.data[1] > log_from and log_from != 0) {
+            for ("\r\n[uart: log lines lost — the console fell behind]\r\n") |c| put(c);
+        }
+        if (mid_line) {
+            put('\r');
+            put('\n');
+        }
+        for (buf[0..r.data[0]]) |c| {
+            if (c == '\n') put('\r');
+            put(c);
+        }
+        log_from = r.data[1] + r.data[0];
+    }
 }
 
 /// Empty the receive FIFO into ours; with ours full, input is dropped.

@@ -9818,8 +9818,12 @@ the `platform` capability (`platform_device`). Both arrive at init as
 device capabilities filed by kind and reach a driver through its unit
 file (`{ tag: device, device: uart }`); a platform device has one MMIO
 range and one interrupt, no configuration page, and no DMA identity.
-The serial console is `user/uart.zig` on that capability, sharing the
-PL011 with the kernel's polled log output. A machine with no storage
+The serial console is `user/uart.zig` on that capability. The kernel
+prints its log on that PL011 only until the driver claims it
+(`console_claim`); after that the device has one writer, the driver,
+which reads the kernel's log ring and prints it between the shell's
+output, and the kernel writes the UART again only if the driver dies
+or to panic. A machine with no storage
 driver runs mossfs on `user/ramblk.zig`, chosen by the boot profile in
 the `fs` unit's own give list, never as a silent fallback.
 

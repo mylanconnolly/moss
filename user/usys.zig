@@ -266,6 +266,17 @@ pub fn windowMap(window: u64, page_off: u64, pages: u64) IpcResult {
 /// data[0] = device handle, data[1] = the message interrupt id (0 =
 /// none), data[2] = the doorbell address, data[3] = the data word the
 /// device writes to it.
+/// console_claim(uart device): data[0] = the log offset to read from.
+pub fn consoleClaim(uart: u64) IpcResult {
+    return syscall6(.console_claim, uart, 0, 0, 0, 0, 0);
+}
+
+/// console_read(uart device, from, buf): data[0] = bytes copied,
+/// data[1] = their offset, data[2] = the log's head.
+pub fn consoleRead(uart: u64, from: u64, buf: []u8) IpcResult {
+    return syscall6(.console_read, uart, from, @intFromPtr(buf.ptr), buf.len, 0, 0);
+}
+
 /// platform_device(platform, index): data[0] = device handle,
 /// data[1] = DeviceKind; bad_arg past the last platform device.
 pub fn platformDevice(platform: u64, index: u64) IpcResult {

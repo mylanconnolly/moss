@@ -1269,6 +1269,7 @@ fn systemDrillWithin(comptime name: []const u8, comptime hang_seconds: u64) void
         sched.sleep(2);
         waited += 2;
         if (waited > hang_ticks) {
+            log.takeover(); // a hung system's console driver may be part of the hang
             sched.debugDump();
             domain.debugDump();
             ipc.debugDumpNotifications();
@@ -2438,6 +2439,7 @@ fn notifHelper(arg: u64) void {
 fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     // Mask all interrupt classes: nothing may preempt panic reporting.
     arch.cpu.irqMaskAll();
+    log.takeover();
     log.print("\n!! KERNEL PANIC: {s}\n", .{msg});
     if (first_trace_addr) |addr| {
         log.print("!! first trace address: 0x{x}\n", .{addr});

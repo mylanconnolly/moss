@@ -545,6 +545,20 @@ barriers in the virtio drivers, and `user/vmm.zig`.
 
 ## Conventions and invariants (the short list)
 
+- **Which domain owns it, by what capability?** Answer that before
+  adding a syscall or any kernel code that touches a device or does
+  work for a program. The kernel is never in a device's data path
+  (ROADMAP invariant 11): a device has one owner, a userspace driver,
+  and the kernel's part ends at the capability. A fix that is easiest
+  in the kernel, or that mirrors what Unix does (a kernel TTY, a
+  write-through-the-kernel call, a global name, an `ioctl`), is the
+  wrong shape here however well it works — CLAUDE.md's "The design is
+  the point" section has the list and the case that prompted it. The
+  console is the worked example: `console_claim` hands the UART to its
+  driver and the kernel then only appends to the log ring
+  (`kernel/log.zig`); it writes the device again only if the driver
+  dies, or to panic.
+
 - Assembly may only call `export`/`callconv(.c)` functions. Zig's
   unspecified convention has hidden parameters in Debug builds.
 - A service never `call`s on a cap a client handed it unless it has

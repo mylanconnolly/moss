@@ -2810,6 +2810,12 @@ not fix, each verified by reading:
   off core 3 in 349 (`island false ... bad=1`). It passes soaked alone
   (12 of 12, 8 of 8 on 2026-11-30). A load-sensitive placement race or
   a too-strict assertion; not yet investigated.
+- One full aarch64 gate on 2026-11-30 failed two drills that passed
+  4 of 4 soaked alone and in the next full gate: `guishellro` (the
+  dock still light at (20,1020) after `theme-dark`) and `webexit` (the
+  tab's fetches did not move to node 2). The gate has grown from 83 to
+  98 rows on the same four slots; these look like deadlines that are
+  tight under that load, not yet investigated.
 - Desktop polish validation exposed an intermittent `guishell` menu-open
   stall. Popup allocation/mapping failures now log instead of silently
   returning; preserve failed logs if this recurs. The separate post-logout
@@ -2883,16 +2889,16 @@ Order (each step ends gate-green):
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
 
-- **The Pi's console garbles when the kernel and the shell both
-  write.** The kernel prints its log on the UART, polled, while
-  `uart` (userspace) transmits msh's output on the same one; both test
-  "FIFO not full" and write, so lines interleave and bytes are lost
-  (the boot banner, and any log line printed while the shell is
-  drawing). Cosmetic for the shell, but it hides log lines — the
-  RNG200 driver's "already running / started" line has never been read
-  intact. The fix is one writer: once a userspace driver owns the
-  UART, the kernel's log reaches it through the log ring (`log_read`),
-  and the kernel writes directly only to panic.
+- **Platform devices are registered by the kernel.** A PCI endpoint is
+  found and registered by `pcisvc`, a program; the devicetree's UART
+  and RNG are registered by the kernel itself at boot (`platform.zig`
+  `registerDevices`), because the kernel already parses the tree. It is
+  a few lines and grants nothing by itself (root still needs the
+  `platform` capability), but it is discovery done in the kernel, and
+  it grows with every non-PCI device the Pi needs (the PCIe controller,
+  RP1). The shape that matches `pcisvc` is a userspace enumerator
+  handed the tree read-only and a registration call. To decide before
+  the next platform device, not after.
 - **Entropy on the Pi is one source, trusted.** The RNG200 passes the
   driver's health tests and the statistics below, which catch a broken
   source and cannot certify a good one; its own failure paths (a
@@ -2968,6 +2974,31 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **One writer for the console: the driver owns the UART
+  (2026-11-30).** On the Pi the kernel printed its log on the UART,
+  polled, while `uart` (userspace) transmitted msh's output on the same
+  one; each tested "the FIFO has room" and wrote, so bytes interleaved
+  and were lost — the boot banner, and every log line printed while the
+  shell was drawing (the RNG200's first report among them). The first
+  fix written was a `console_write` syscall: the driver handing its
+  bytes to the kernel to send under the log's lock. It worked and was
+  the wrong way round — the kernel in a terminal's data path — and was
+  dropped before it landed, at the user's prompting; invariant 11 and
+  CLAUDE.md's "The design is the point" exist because of it. What
+  landed: `console_claim(uart device)` gives the device to its driver
+  outright. From then the kernel does not touch the UART; a log line
+  is only appended to the ring, the timekeeper's tick pokes the
+  device's interrupt notification when the ring has grown (never from
+  `print`, which may be called under anything), and the driver reads
+  the ring (`console_read`, whose `from` acknowledges what came before)
+  and transmits each line on a line of its own between whatever the
+  shell writes. The kernel takes the console back when the driver's
+  domain is destroyed and in a panic or hang dump, first reprinting
+  whatever was never acknowledged: a line may show twice across a
+  handover, never not at all. A side effect worth having: with a
+  driver in place a log line no longer costs the caller a polled
+  transmit with interrupts masked (9 ms a line at 115200 baud).
 
 - ✅ **Entropy on the Raspberry Pi 5: the RNG200 (2026-11-30).** The
   SoC's hardware generator (`brcm,bcm2711-rng200` at 0x10_7d20_8000,
@@ -4370,3 +4401,4 @@ Order (each step ends gate-green):
 8. Per-core kernel structures; nothing may assume a single core.
 9. W^X, NX, per-domain address spaces — unconditionally.
 10. One `build.zig`; the Zig version stays pinned and bumps are deliberate commits.
+11. The kernel is never in a device's data path. A device has one owner and it is a userspace driver; the kernel's part ends at the capability (its registers mapped, its interrupt as a notification, its DMA granted). No syscall performs device I/O on a caller's behalf. The kernel drives hardware itself only where nothing can be delegated — the interrupt controller, the timer, the MMU, the IOMMU — and its own boot and panic console, which it gives up the moment a driver claims the device.

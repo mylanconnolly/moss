@@ -4,6 +4,7 @@
 //! is what happens when it fires.
 
 const arch = @import("arch.zig");
+const irq = @import("irq.zig");
 const log = @import("log.zig");
 const sched = @import("sched.zig");
 const domain = @import("domain.zig");
@@ -26,6 +27,7 @@ pub fn handleIrq() void {
             log.info("timer: {d}min uptime", .{uptime_ticks / ticks_per_second / 60});
         }
     }
+    if (cpu == 0) if (log.wakeLine()) |intid| irq.poke(intid);
     sched.onTick(cpu == 0);
     watchCores(cpu);
     arch.timer.rearm();
@@ -58,6 +60,7 @@ fn watchCores(me: u32) void {
         still[me][c] += 1;
         if (still[me][c] < stall_ticks) continue;
         reported = true;
+        log.takeover(); // no driver is going to print this
         log.err("timer: core {d} has not ticked for {d}s (seen by core {d}); it was running {s}", .{ c, stall_seconds, me, sched.coreCurrentName(c) });
         sched.debugDump();
         domain.debugDump();

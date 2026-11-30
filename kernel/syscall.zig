@@ -66,6 +66,8 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .vm_cpu_on => sysVmCpuOn(d, frame),
         .device_register => sysDeviceRegister(d, frame),
         .platform_device => sysPlatformDevice(d, frame),
+        .console_claim => sysConsoleClaim(d, frame),
+        .console_read => sysConsoleRead(d, frame),
         .irq_bind => sysIrqBind(d, frame.arg(0), frame.arg(1), frame.arg(2)),
         .irq_ack => sysIrqAck(d, frame.arg(0), frame.arg(1)),
         .dma_alloc => sysDmaAlloc(d, frame),
@@ -238,6 +240,39 @@ fn sysPlatformDevice(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const dh = d.captable.?.insert(.device, idx) orelse return errno(.no_space);
     frame.set(1, @bitCast(dh));
     frame.set(2, @intFromEnum(pci.devices[idx].kind));
+    return errno(.ok);
+}
+
+/// The console UART's device capability, or null: the one platform
+/// device of kind `uart`.
+fn consoleUart(d: *domain.Domain, handle_bits: u64) ?usize {
+    const h: shared.Handle = @bitCast(handle_bits);
+    const idx = d.captable.?.lookup(h, .device) orelse return null;
+    return if (pci.devices[idx].kind == .uart) idx else null;
+}
+
+fn sysConsoleClaim(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const idx = consoleUart(d, frame.arg(0)) orelse return errno(.bad_handle);
+    const from = log.claim(@ptrCast(d), pci.devices[idx].intid) orelse return errno(.busy);
+    frame.set(1, from);
+    return errno(.ok);
+}
+
+fn sysConsoleRead(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    _ = consoleUart(d, frame.arg(0)) orelse return errno(.bad_handle);
+    const from = frame.arg(1);
+    const ptr = frame.arg(2);
+    const len = frame.arg(3);
+    if (len == 0 or len > log_read_max) return errno(.bad_arg);
+    domain.uaccessEnter(d);
+    defer domain.uaccessLeave(d);
+    if (!userRangeWritable(d, ptr, len)) return errno(.fault);
+    var tmp: [log_read_max]u8 = undefined;
+    const r = log.consoleRead(@ptrCast(d), from, tmp[0..len]) orelse return errno(.denied);
+    arch.uaccess.copyToUser(ptr, tmp[0..r.n]);
+    frame.set(1, r.n);
+    frame.set(2, r.start);
+    frame.set(3, r.head);
     return errno(.ok);
 }
 

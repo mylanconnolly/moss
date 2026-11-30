@@ -217,6 +217,20 @@ pub const Syscall = enum(u64) {
     /// Root's boot grant, as the PCI windows are: it forwards these
     /// beside the devices the enumerator registers.
     platform_device = 47,
+    /// console_claim(uart_device_handle) -> x1 = the log offset to read
+    /// from. The caller's driver now owns the console UART outright: the
+    /// kernel stops writing it and only appends log lines to its ring,
+    /// which the owner prints (console_read). The device's interrupt
+    /// notification is signalled when there are lines to print. busy if
+    /// another domain holds the console; the kernel takes it back when
+    /// the owner dies, and to panic.
+    console_claim = 48,
+    /// console_read(uart_device_handle, from, buf, len) -> x1 = bytes
+    /// copied (whole lines), x2 = the offset they start at, x3 = the
+    /// log's head. The console owner's log_read; `from` also
+    /// acknowledges every byte before it as printed, which is what the
+    /// kernel reprints if it has to take the console back.
+    console_read = 49,
     _,
 };
 

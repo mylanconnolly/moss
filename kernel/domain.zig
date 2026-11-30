@@ -755,6 +755,8 @@ pub fn destroy(d: *Domain) void {
     }
     const freed = sched.destroyThreadsOf(d);
     if (freed > 0) _ = d.threads_alive.fetchSub(freed, .acq_rel);
+    // A console driver's death gives the console back to the kernel.
+    log.release(@ptrCast(d));
     // Threads are gone (or marked dead); now the authority dies with them.
     // A held device is unbound from these tables first: they are freed
     // in finishTeardown and the SMMU must never walk them afterwards.
