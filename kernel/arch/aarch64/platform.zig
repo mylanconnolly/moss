@@ -7,7 +7,7 @@
 const std = @import("std");
 const board = @import("board.zig");
 const cpuinfo = @import("cpu.zig");
-const dt = @import("../../dt.zig");
+const dt = @import("shared").dt;
 const fbcon = @import("../../fbcon.zig");
 const gic = @import("gic.zig");
 const its = @import("its.zig");
@@ -15,7 +15,6 @@ const log = @import("../../log.zig");
 const mem = @import("../../mem.zig");
 const smmu = @import("smmu.zig");
 const mmu = @import("mmu.zig");
-const pci = @import("../../pci.zig");
 const pl011 = @import("pl011.zig");
 
 pub const MemRegion = dt.MemRegion;
@@ -36,11 +35,8 @@ pub const Info = struct {
     framebuffer: ?fbcon.Framebuffer = null,
     /// The PL031 real-time clock, when the tree has one.
     rtc: ?Reg = null,
-    /// The console UART's interrupt, when the tree has a node at the
-    /// board's console address.
-    uart_intid: ?u32 = null,
-    /// The SoC's hardware random number generator (the Pi 5's RNG200).
-    hwrng: ?Reg = null,
+    /// The devicetree blob itself, for the userspace enumerator.
+    dtb: Reg = .{ .base = 0, .size = 0 },
 };
 
 var region_buf: [8]MemRegion = undefined;
@@ -69,7 +65,7 @@ pub fn discover(boot_arg: u64) Info {
     log.info("board: {s}, {d} cores in the devicetree; console divisor {d}/64 (a {d} Hz clock at 115200)", .{ board.name(), cpuinfo.core_count, pl011.divisor(), @as(u64, pl011.divisor()) * 115200 / 4 });
     const pcie = fdt.pcieHost();
     if (pcie == null) log.warn("devicetree: no PCIe host; userspace drivers will find no devices", .{});
-    return .{
+    known = .{
         .regions = regions,
         .reserved = reserved_buf[0 .. 3 + kept.len],
         .bootargs = fdt.bootargs(),
@@ -78,9 +74,9 @@ pub fn discover(boot_arg: u64) Info {
         .its = fdt.findReg("arm,gic-v3-its"),
         .gic = fdt.gic(),
         .rtc = fdt.findReg("arm,pl031"),
-        .uart_intid = if (fdt.deviceAt(board.uartPhys())) |d| d.intid else null,
-        .hwrng = fdt.findReg("brcm,bcm2711-rng200"),
+        .dtb = .{ .base = boot_arg, .size = fdt.totalSize() },
     };
+    return known;
 }
 
 /// The real-time clock, read once: Unix seconds from the PL031's data
@@ -92,17 +88,43 @@ pub fn rtcSeconds(info: *const Info) ?u64 {
     return dr.*;
 }
 
-/// The devices the platform itself describes, into the device table —
-/// before any enumerator registers a PCI one. The console UART, which a
-/// userspace driver takes for input (the kernel only ever transmits on
-/// it, polled), and the SoC's random number generator where there is
-/// one.
-pub fn registerDevices(info: *const Info) void {
-    if (info.uart_intid) |intid| {
-        pci.registerPlatform(.uart, mem.alignDown(board.uartPhys(), mem.page_size), mem.page_size, intid);
-    } else log.warn("devicetree: no interrupt for the console UART; no serial console in userspace", .{});
-    // Polled by its driver: no interrupt line is handed over.
-    if (info.hwrng) |r| pci.registerPlatform(.hwrng, mem.alignDown(r.base, mem.page_size), mem.page_size, 0);
+/// The machine as discovered, kept for the questions asked later.
+var known: Info = undefined;
+
+/// The devicetree blob (physical): what `devicetree_map` shows the
+/// enumerator, read-only.
+pub fn devicetree() Reg {
+    return known.dtb;
+}
+
+fn overlaps(base: u64, size: u64, r_base: u64, r_size: u64) bool {
+    return r_size != 0 and base < r_base + r_size and r_base < base + size;
+}
+
+/// Whether a userspace enumerator may register [pa, pa+len) with
+/// interrupt `intid` (0 = none) as a device for a driver to map. The
+/// tree it reads is firmware's and it is a program: the kernel takes
+/// neither on trust. Refused: anything that is RAM (a "device" there
+/// would be a window onto every domain's memory), anything the kernel
+/// drives itself (the interrupt controller, the ITS, the SMMU), the PCI
+/// windows (pcisvc's), and an interrupt that is not a shared peripheral
+/// line or is one the kernel takes (the SMMU's).
+pub fn platformDeviceAllowed(pa: u64, len: u64, intid: u32) bool {
+    if (len == 0 or len > (16 << 20) or pa % mem.page_size != 0 or len % mem.page_size != 0) return false;
+    for (known.regions) |r| if (overlaps(pa, len, r.base, r.size)) return false;
+    if (known.gic) |g| {
+        if (overlaps(pa, len, g.dist.base, g.dist.size) or overlaps(pa, len, g.cpu.base, g.cpu.size)) return false;
+    }
+    if (known.its) |r| if (overlaps(pa, len, r.base, r.size)) return false;
+    if (known.smmu) |i| if (overlaps(pa, len, i.base, i.size)) return false;
+    if (known.pcie) |h| {
+        if (overlaps(pa, len, h.ecam_base, h.ecam_size) or overlaps(pa, len, h.mmio_base, h.mmio_size)) return false;
+    }
+    if (intid != 0) {
+        if (intid < 32 or intid >= 32 + 256) return false;
+        if (known.smmu) |i| for (i.irqs) |q| if (q == intid) return false;
+    }
+    return true;
 }
 
 /// The IOMMU, once the memory map is up (its registers need a mapping).

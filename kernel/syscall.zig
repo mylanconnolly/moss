@@ -65,7 +65,8 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .window_map => sysWindowMap(d, frame),
         .vm_cpu_on => sysVmCpuOn(d, frame),
         .device_register => sysDeviceRegister(d, frame),
-        .platform_device => sysPlatformDevice(d, frame),
+        .platform_register => sysPlatformRegister(d, frame),
+        .devicetree_map => sysDevicetreeMap(d, frame),
         .console_claim => sysConsoleClaim(d, frame),
         .console_read => sysConsoleRead(d, frame),
         .irq_bind => sysIrqBind(d, frame.arg(0), frame.arg(1), frame.arg(2)),
@@ -232,14 +233,32 @@ fn sysDeviceRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     return errno(.ok);
 }
 
-fn sysPlatformDevice(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const h: shared.Handle = @bitCast(frame.arg(0));
     _ = d.captable.?.lookup(h, .platform) orelse return errno(.bad_handle);
-    const idx = frame.arg(1);
-    if (idx >= pci.platform_count) return errno(.bad_arg);
+    if (!@hasDecl(arch.platform, "platformDeviceAllowed")) return errno(.bad_state);
+    const kind = std.enums.fromInt(shared.DeviceKind, frame.arg(1)) orelse return errno(.bad_arg);
+    // The platform's kinds only: a virtio kind is a PCI function's.
+    if (kind != .uart and kind != .hwrng) return errno(.bad_arg);
+    const pa = frame.arg(2);
+    const len = frame.arg(3);
+    const intid = frame.arg(4);
+    if (intid > 0xffff or !arch.platform.platformDeviceAllowed(pa, len, @intCast(intid))) return errno(.denied);
+    const idx = pci.registerPlatform(kind, pa, len, @intCast(intid)) catch return errno(.no_space);
     const dh = d.captable.?.insert(.device, idx) orelse return errno(.no_space);
     frame.set(1, @bitCast(dh));
-    frame.set(2, @intFromEnum(pci.devices[idx].kind));
+    return errno(.ok);
+}
+
+fn sysDevicetreeMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    _ = d.captable.?.lookup(h, .platform) orelse return errno(.bad_handle);
+    if (!@hasDecl(arch.platform, "devicetree")) return errno(.bad_state);
+    const blob = arch.platform.devicetree();
+    if (blob.size == 0) return errno(.bad_state);
+    const va = domain.mapReadOnly(d, blob.base, blob.size) catch return errno(.no_space);
+    frame.set(1, va);
+    frame.set(2, blob.size);
     return errno(.ok);
 }
 
@@ -253,6 +272,8 @@ fn consoleUart(d: *domain.Domain, handle_bits: u64) ?usize {
 
 fn sysConsoleClaim(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const idx = consoleUart(d, frame.arg(0)) orelse return errno(.bad_handle);
+    // The console's own UART, not merely a device someone called one.
+    if (!@hasDecl(arch.console, "page") or pci.devices[idx].bar_pa != arch.console.page()) return errno(.bad_handle);
     const from = log.claim(@ptrCast(d), pci.devices[idx].intid) orelse return errno(.busy);
     frame.set(1, from);
     return errno(.ok);
@@ -768,7 +789,7 @@ fn attachCap(d: *domain.Domain, handle_bits: u64, msg: *ipc.Msg) ?shared.Errno {
     if (handle.slot < cap.slots) {
         const e = &d.captable.?.entries[handle.slot];
         if (e.generation == handle.generation) switch (e.cap_type) {
-            .debug_log, .spawner, .device, .entropy, .introspect, .hypervisor, .window, .clock => {
+            .debug_log, .spawner, .device, .entropy, .introspect, .hypervisor, .window, .clock, .platform => {
                 msg.cap_type = @intFromEnum(e.cap_type);
                 msg.cap_obj = e.object;
                 return null;

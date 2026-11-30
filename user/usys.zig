@@ -277,10 +277,16 @@ pub fn consoleRead(uart: u64, from: u64, buf: []u8) IpcResult {
     return syscall6(.console_read, uart, from, @intFromPtr(buf.ptr), buf.len, 0, 0);
 }
 
-/// platform_device(platform, index): data[0] = device handle,
-/// data[1] = DeviceKind; bad_arg past the last platform device.
-pub fn platformDevice(platform: u64, index: u64) IpcResult {
-    return syscall6(.platform_device, platform, index, 0, 0, 0, 0);
+/// platform_register(platform, kind, mmio_pa, mmio_len, intid):
+/// data[0] = the device handle.
+pub fn platformRegister(platform: u64, kind: u64, mmio_pa: u64, mmio_len: u64, intid: u64) IpcResult {
+    return syscall6(.platform_register, platform, kind, mmio_pa, mmio_len, intid, 0);
+}
+
+/// devicetree_map(platform): data[0] = the blob's address (read-only),
+/// data[1] = its length.
+pub fn devicetreeMap(platform: u64) IpcResult {
+    return syscall6(.devicetree_map, platform, 0, 0, 0, 0, 0);
 }
 
 pub fn deviceRegister(ecam: u64, sid: u64, kind: u64, bar_pa: u64, bar_len: u64, pin_bar: u64) IpcResult {

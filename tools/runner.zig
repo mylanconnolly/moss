@@ -175,7 +175,7 @@ const specs = [_]Spec{
         .second_run_extra = "fabric identity restored from state",
         .timeout_s = 120,
     },
-    .{ .name = "serial", .kind = .serial, .pass = "serial-test: PASS", .extra = "uart: PL011 console up", .always_extra = "ramblk: a 32 MB disk in memory", .append = "profile=serial", .timeout_s = 120 },
+    .{ .name = "serial", .kind = .serial, .pass = "serial-test: PASS", .extra = "uart: PL011 console up", .always_extra = "as a device is refused", .append = "profile=serial", .timeout_s = 120 },
     .{ .name = "fabric", .kind = .cluster, .pass = "fabric-test: PASS", .extra = "fabsvc: revoked identity refused", .timeout_s = 150 },
 };
 

@@ -20,7 +20,7 @@
 //! releasing capabilities.
 
 const std = @import("std");
-const dt = @import("../../dt.zig");
+const dt = @import("shared").dt;
 const gic = @import("gic.zig");
 const lock = @import("../../lock.zig");
 const log = @import("../../log.zig");

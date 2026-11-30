@@ -492,6 +492,10 @@ pub fn build(b: *std.Build) void {
     const shared_mod = b.createModule(.{
         .root_source_file = b.path("shared/lib.zig"),
     });
+    // The devicetree parser: pure code the kernel reads its machine with
+    // and dtsvc (userspace) enumerates devices with — one copy, reached
+    // as `shared.dt` by both.
+    shared_mod.addImport("dt", b.createModule(.{ .root_source_file = b.path("lib/dt.zig") }));
 
     // Static libraries (lib/): pure freestanding-safe modules — the locked
     // code-sharing model (no dynamic loader).
@@ -644,6 +648,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "uart", .src = "user/uart.zig" },
         .{ .name = "ramblk", .src = "user/ramblk.zig" },
         .{ .name = "rng200", .src = "user/rng200.zig" },
+        .{ .name = "dtsvc", .src = "user/dtsvc.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -1407,7 +1412,7 @@ pub fn build(b: *std.Build) void {
     });
     const shared_tests = b.addTest(.{ .root_module = shared_test_mod });
     const dt_test_mod = b.createModule(.{
-        .root_source_file = b.path("kernel/dt.zig"),
+        .root_source_file = b.path("lib/dt.zig"),
         .target = host_target,
         .optimize = optimize,
     });

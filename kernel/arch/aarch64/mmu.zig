@@ -9,7 +9,7 @@
 
 const board = @import("board.zig");
 const std = @import("std");
-const dt = @import("../../dt.zig");
+const dt = @import("shared").dt;
 const kalloc = @import("../../kalloc.zig");
 const log = @import("../../log.zig");
 const mem = @import("../../mem.zig");

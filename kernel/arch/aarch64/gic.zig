@@ -13,7 +13,7 @@
 //! which hold whether or not firmware kept the secure half for itself.
 
 const cpuinfo = @import("cpu.zig");
-const dt = @import("../../dt.zig");
+const dt = @import("shared").dt;
 const its = @import("its.zig");
 const log = @import("../../log.zig");
 const mem = @import("../../mem.zig");

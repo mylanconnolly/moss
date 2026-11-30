@@ -6,6 +6,12 @@
 //! (layout, text editing, icons) lives in the toolkit, lib/ui.
 
 const std = @import("std");
+
+/// The flattened-devicetree parser (lib/dt.zig), for the two that read
+/// one: the kernel (its memory, cores and interrupt controller) and
+/// dtsvc (the devices). Only builds that wire the `dt` module in may
+/// name it.
+pub const dt = @import("dt");
 pub const picker = @import("filepicker.zig");
 pub const apps = @import("apps.zig");
 pub const menus = @import("menus.zig");
@@ -211,12 +217,15 @@ pub const Syscall = enum(u64) {
     /// printed — in a ring; the introspect cap (or a spawner) reads it,
     /// the same authority that sees the ledger.
     log_read = 46,
-    /// platform_device(platform_handle, index) -> x1 = a device handle,
-    /// x2 = its DeviceKind: the index-th device firmware describes
-    /// outside any bus (a devicetree UART); bad_arg past the last one.
-    /// Root's boot grant, as the PCI windows are: it forwards these
-    /// beside the devices the enumerator registers.
-    platform_device = 47,
+    /// platform_register(platform_handle, kind, mmio_pa, mmio_len, intid)
+    /// -> x1 = a device handle: register a device the platform describes
+    /// outside any bus (a devicetree UART) — one page-aligned register
+    /// range and at most one interrupt (0 = none). The devicetree
+    /// enumerator's call (dtsvc), as device_register is pcisvc's; the
+    /// platform capability is root's boot grant, handed to it. The
+    /// kernel refuses a range that is RAM, one it drives itself or the
+    /// PCI windows, and an interrupt that is not a free shared line.
+    platform_register = 47,
     /// console_claim(uart_device_handle) -> x1 = the log offset to read
     /// from. The caller's driver now owns the console UART outright: the
     /// kernel stops writing it and only appends log lines to its ring,
@@ -231,6 +240,10 @@ pub const Syscall = enum(u64) {
     /// acknowledges every byte before it as printed, which is what the
     /// kernel reprints if it has to take the console back.
     console_read = 49,
+    /// devicetree_map(platform_handle) -> x1 = the address of the
+    /// firmware's devicetree blob, mapped read-only into the caller,
+    /// x2 = its length. bad_state on a machine that has none.
+    devicetree_map = 50,
     _,
 };
 
@@ -501,6 +514,7 @@ pub const ImageId = enum(u64) {
     uart = 46,
     ramblk = 47,
     rng200 = 48,
+    dtsvc = 49,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -903,9 +917,12 @@ pub const CapTag = enum(u64) {
     /// program that speaks TLS or rasterizes text itself needs, and what
     /// a session forwards to its apps — the browser is the first.
     assets = 34,
+    /// The platform capability: for the devicetree enumerator, which
+    /// maps the tree with it and registers the devices it finds.
+    platform = 35,
 };
 
-pub const cap_tag_count = 35;
+pub const cap_tag_count = 36;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver

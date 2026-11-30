@@ -2810,12 +2810,27 @@ not fix, each verified by reading:
   off core 3 in 349 (`island false ... bad=1`). It passes soaked alone
   (12 of 12, 8 of 8 on 2026-11-30). A load-sensitive placement race or
   a too-strict assertion; not yet investigated.
-- One full aarch64 gate on 2026-11-30 failed two drills that passed
-  4 of 4 soaked alone and in the next full gate: `guishellro` (the
-  dock still light at (20,1020) after `theme-dark`) and `webexit` (the
-  tab's fetches did not move to node 2). The gate has grown from 83 to
-  98 rows on the same four slots; these look like deadlines that are
-  tight under that load, not yet investigated.
+- **`guishellro` fails intermittently on aarch64, and did before
+  2026-11-30's work.** Soaked alone (`-Djobs=1`, the host at 56°C) on
+  `17a5d57` — the tree before any of that day's kernel changes — it
+  failed on run 5 of 8: after `theme-dark` the dock at (20,1020) is
+  still white, "chrome did not follow the appearance change". The same
+  drill failed the full gate three times that day with that symptom
+  and two others ("Cmd S did not fire the Apply item", "the Appearance
+  submenu did not reopen"). Roughly one run in five to eight; a race
+  in the appearance change reaching the chrome, or in the menu the
+  drill drives, not load and not heat. Uninvestigated, and the main
+  reason a full aarch64 gate is not reliably green.
+- Seen once each in full aarch64 gates on 2026-11-30 and not
+  reproduced alone (4 of 4, 6 of 6, 3 of 3 in soaks): `webexit` ("the
+  tab's fetches did not move to node 2", twice) and `largetext`
+  (HANG: the system had not shut down after 60 s, a filepicker call
+  pending). The `largetext` hang also left the runner itself waiting
+  ten minutes on a QEMU whose kernel had already panicked — the runner
+  should have seen the panic line and failed the drill; a runner bug
+  to find. The gate grew from 83 to 98 rows that day on the same four
+  slots; whether these two are deadlines made tight by that is not
+  known.
 - Desktop polish validation exposed an intermittent `guishell` menu-open
   stall. Popup allocation/mapping failures now log instead of silently
   returning; preserve failed logs if this recurs. The separate post-logout
@@ -2889,16 +2904,6 @@ Order (each step ends gate-green):
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
 
-- **Platform devices are registered by the kernel.** A PCI endpoint is
-  found and registered by `pcisvc`, a program; the devicetree's UART
-  and RNG are registered by the kernel itself at boot (`platform.zig`
-  `registerDevices`), because the kernel already parses the tree. It is
-  a few lines and grants nothing by itself (root still needs the
-  `platform` capability), but it is discovery done in the kernel, and
-  it grows with every non-PCI device the Pi needs (the PCIe controller,
-  RP1). The shape that matches `pcisvc` is a userspace enumerator
-  handed the tree read-only and a registration call. To decide before
-  the next platform device, not after.
 - **Entropy on the Pi is one source, trusted.** The RNG200 passes the
   driver's health tests and the statistics below, which catch a broken
   source and cannot certify a good one; its own failure paths (a
@@ -2974,6 +2979,33 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **dtsvc: the devicetree read by a program (2026-11-30).** The
+  first platform devices (the console UART, the RNG200) were
+  registered by the kernel itself, because it already parsed the tree
+  — discovery in the kernel, where PCI's had always been a program's
+  (`pcisvc`), and a list that would have grown with every Raspberry Pi
+  driver. Now the kernel reads from the tree only what it needs to run
+  at all (memory, cores, the interrupt controller, the IOMMU, the PCI
+  host) and `user/dtsvc.zig` reads the rest: root hands it the
+  `platform` capability, it maps the firmware's blob read-only
+  (`devicetree_map`), finds the nodes it knows a driver for — the
+  console by /chosen's `stdout-path` through /aliases, checked to be a
+  PL011; others by compatible, from a table — and registers each
+  (`platform_register`), then serves the capabilities to root as
+  pcisvc does. A new board device is a table row and a driver; no
+  kernel change. The kernel takes neither the tree nor the program on
+  trust: a range that is RAM, the interrupt controller, the ITS, the
+  SMMU or the PCI windows is refused, as is a part-page range and an
+  interrupt that is not a free shared line (the serial drill asserts
+  the refusals), and `console_claim` accepts only the device at the
+  kernel's own console address. The parser moved to `lib/dt.zig`, one
+  copy, reached as `shared.dt` by the kernel and dtsvc; it gained
+  lookup by path, `stdout-path` resolution and a node's compatible
+  list. x86_64 has no tree and gets no such enumerator until an ACPI
+  one is written (`acpisvc`). Checked against the Pi's real blob:
+  `stdout-path` resolves to `/soc@107c000000/serial@7d001000`, a PL011
+  on interrupt 153; the RNG200 at 0x10_7d20_8000.
 
 - ✅ **One writer for the console: the driver owns the UART
   (2026-11-30).** On the Pi the kernel printed its log on the UART,

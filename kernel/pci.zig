@@ -40,15 +40,16 @@ pub fn canDma(idx: usize) bool {
     return idx < count and devices[idx].sid != no_sid;
 }
 
-/// The first platform device's index; they are registered at boot,
-/// before any enumerator, so they are the table's first entries.
-pub var platform_count: usize = 0;
-
-/// Register a device the platform itself describes (the kernel's own
-/// call, at boot): one MMIO range and one interrupt, no configuration
-/// space, no requester id.
-pub fn registerPlatform(kind: shared.DeviceKind, mmio_pa: u64, mmio_len: u64, intid: u32) void {
-    if (count != platform_count or count == max_devices) return;
+/// Register a device the platform describes outside any bus — the
+/// devicetree enumerator's call (dtsvc, through `platform_register`):
+/// one MMIO range and at most one interrupt, no configuration space, no
+/// requester id. The port has already vetted the range and the line.
+/// Registering a range again returns the existing entry.
+pub fn registerPlatform(kind: shared.DeviceKind, mmio_pa: u64, mmio_len: u64, intid: u32) Error!usize {
+    for (devices[0..count], 0..) |d, i| {
+        if (d.sid == no_sid and d.bar_pa == mmio_pa) return i;
+    }
+    if (count == max_devices) return Error.TableFull;
     devices[count] = .{
         .slot = 0,
         .kind = kind,
@@ -60,8 +61,8 @@ pub fn registerPlatform(kind: shared.DeviceKind, mmio_pa: u64, mmio_len: u64, in
         .sid = no_sid,
     };
     count += 1;
-    platform_count = count;
     log.info("platform: {t} at 0x{x}, interrupt {d}", .{ kind, mmio_pa, intid });
+    return count - 1;
 }
 
 pub var devices: [max_devices]Device = undefined;

@@ -1,7 +1,9 @@
-//! Minimal flattened devicetree (FDT) parsing: RAM, bootargs, the PCIe
-//! host bridge (whose endpoints become device capabilities) and the
-//! SMMU. Pure code over a byte buffer — no MMIO, no allocation — so it
-//! also runs in host-side unit tests.
+//! Minimal flattened devicetree (FDT) parsing. Pure code over a byte
+//! buffer — no MMIO, no allocation — shared by its two readers and run
+//! in host-side unit tests: the kernel (RAM, cores, the interrupt
+//! controller, the PCIe host bridge, the SMMU: what it needs to run at
+//! all) and dtsvc, the userspace enumerator (the devices: a node by its
+//! compatible or its path, with its registers and interrupt).
 
 const std = @import("std");
 
@@ -386,26 +388,101 @@ pub const Fdt = struct {
     /// `ranges`, under each bus's own #address-cells / #size-cells. Null
     /// when no node matches or the match has no reg.
     pub fn regsOf(self: Fdt, compats: []const []const u8, out: []Reg) ?[]Reg {
-        var spi: ?u32 = null;
-        return self.scan(compats, null, out, &spi);
+        var info: Found = .{};
+        return self.scan(compats, null, out, &info);
     }
 
-    /// The device whose first `reg` entry translates to the CPU-physical
-    /// address `base`: that entry's size, and the interrupt id of its
-    /// first interrupt when that is a GIC shared peripheral interrupt
-    /// (`interrupts = <0 n flags>` is intid n + 32). Null when no node
-    /// sits there.
-    pub fn deviceAt(self: Fdt, base: u64) ?struct { size: u64, intid: ?u32 } {
+    /// A device node as an enumerator needs it: its first `reg` entry as
+    /// a CPU-physical range, and its first interrupt when that is a GIC
+    /// shared peripheral interrupt (`interrupts = <0 n flags>` is
+    /// interrupt id n + 32).
+    pub const Device = struct {
+        base: u64,
+        size: u64,
+        intid: ?u32,
+        /// The node's compatible list as the tree holds it (strings,
+        /// each nul-terminated); empty when it has none.
+        compatible: []const u8,
+
+        /// Whether the node's compatible list holds `name` exactly.
+        pub fn is(d: Device, name: []const u8) bool {
+            var it = std.mem.splitScalar(u8, d.compatible, 0);
+            while (it.next()) |entry| if (std.mem.eql(u8, entry, name)) return true;
+            return false;
+        }
+    };
+
+    /// What `scan` reports about the node it matched, beyond its regs.
+    const Found = struct { spi: ?u32 = null, compatible: []const u8 = "" };
+
+    /// The first node whose compatible list holds one of `compats`.
+    pub fn deviceByCompatible(self: Fdt, compats: []const []const u8) ?Device {
         var out: [1]Reg = undefined;
-        var spi: ?u32 = null;
-        const found = self.scan(&.{}, base, &out, &spi) orelse return null;
+        var info: Found = .{};
+        const found = self.scan(compats, null, &out, &info) orelse return null;
         if (found.len == 0) return null;
-        return .{ .size = found[0].size, .intid = spi };
+        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible };
     }
 
-    /// The walk behind `regsOf` and `deviceAt`: the first node matching
-    /// by compatible (when `at` is null) or by translated address.
-    fn scan(self: Fdt, compats: []const []const u8, at: ?u64, out: []Reg, spi: *?u32) ?[]Reg {
+    /// The node at `path` ("/soc@107c000000/serial@7d001000": every
+    /// component the node's full name, unit address included).
+    pub fn deviceByPath(self: Fdt, path: []const u8) ?Device {
+        var out: [1]Reg = undefined;
+        var info: Found = .{};
+        const found = self.scan(&.{}, path, &out, &info) orelse return null;
+        if (found.len == 0) return null;
+        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible };
+    }
+
+    /// The console the firmware names: /chosen `stdout-path`, less any
+    /// ":options", resolved through /aliases when it is not a path. A
+    /// slice of the blob. Null when the tree names none.
+    pub fn stdoutPath(self: Fdt) ?[]const u8 {
+        const raw = self.stringProp("chosen", "stdout-path") orelse return null;
+        const name = raw[0 .. std.mem.indexOfScalar(u8, raw, ':') orelse raw.len];
+        if (name.len == 0) return null;
+        if (name[0] == '/') return name;
+        return self.stringProp("aliases", name);
+    }
+
+    /// A string property of a top-level node (nul-terminated in the
+    /// tree; returned without the nul).
+    fn stringProp(self: Fdt, node: []const u8, prop: []const u8) ?[]const u8 {
+        var depth: i32 = 0;
+        var in_node = false;
+        var pos: usize = self.struct_off;
+        while (true) {
+            const tok = self.word(&pos) catch return null;
+            switch (tok) {
+                tok_begin_node => {
+                    const name = self.nodeName(&pos) catch return null;
+                    depth += 1;
+                    if (depth == 2) in_node = std.mem.eql(u8, name, node);
+                },
+                tok_end_node => {
+                    if (depth == 2) in_node = false;
+                    depth -= 1;
+                    if (depth <= 0) return null;
+                },
+                tok_prop => {
+                    const len = self.word(&pos) catch return null;
+                    const name_off = self.word(&pos) catch return null;
+                    const data = self.bytes(&pos, len) catch return null;
+                    const name = self.string(name_off) catch return null;
+                    if (in_node and depth == 2 and std.mem.eql(u8, name, prop) and data.len > 0) {
+                        return data[0 .. std.mem.indexOfScalar(u8, data, 0) orelse data.len];
+                    }
+                },
+                tok_nop => {},
+                else => return null,
+            }
+        }
+    }
+
+    /// The walk behind `regsOf` and the device lookups: the first node
+    /// matching by compatible (when `path` is null) or the node at
+    /// `path`.
+    fn scan(self: Fdt, compats: []const []const u8, path: ?[]const u8, out: []Reg, info: *Found) ?[]Reg {
         // What the node at each depth declares for its children (the
         // spec's defaults until it says otherwise), and its own pending
         // match: a node's properties come in any order, so the verdict
@@ -417,6 +494,10 @@ pub const Fdt = struct {
             match: bool = false,
             reg: ?[]const u8 = null,
             interrupts: ?[]const u8 = null,
+            compatible: []const u8 = "",
+            /// Where in `path` this node's name ends, when the node and
+            /// every ancestor match the path so far.
+            path_end: ?usize = null,
         };
         var levels: [16]Level = @splat(.{});
         var depth: usize = 0;
@@ -425,26 +506,36 @@ pub const Fdt = struct {
             const tok = self.word(&pos) catch return null;
             switch (tok) {
                 tok_begin_node => {
-                    _ = self.nodeName(&pos) catch return null;
+                    const name = self.nodeName(&pos) catch return null;
                     depth += 1;
                     if (depth >= levels.len) return null;
                     levels[depth] = .{};
+                    if (path) |want| {
+                        // The root is "" and stands for the path's start;
+                        // below it, "/name" must follow where the parent
+                        // left off, and the whole path must be used up.
+                        if (depth == 1) {
+                            levels[1].path_end = 0;
+                        } else if (levels[depth - 1].path_end) |from| {
+                            const rest = want[from..];
+                            if (rest.len > name.len and rest[0] == '/' and std.mem.startsWith(u8, rest[1..], name) and
+                                (rest.len == name.len + 1 or rest[name.len + 1] == '/'))
+                            {
+                                levels[depth].path_end = from + 1 + name.len;
+                                levels[depth].match = from + 1 + name.len == want.len;
+                            }
+                        }
+                    }
                 },
                 tok_end_node => {
                     if (depth == 0) return null;
                     const node = levels[depth];
                     candidate: {
-                        if (at == null and !node.match) break :candidate;
-                        const reg = node.reg orelse {
-                            if (at == null) return null;
-                            break :candidate;
-                        };
+                        if (!node.match) break :candidate;
+                        const reg = node.reg orelse return null;
                         const parent = levels[depth - 1];
                         const stride = (parent.ac + parent.sc) * 4;
-                        if (stride == 0) {
-                            if (at == null) return null;
-                            break :candidate;
-                        }
+                        if (stride == 0) return null;
                         var n: usize = 0;
                         var off: usize = 0;
                         while (off + stride <= reg.len and n < out.len) : (off += stride) {
@@ -461,19 +552,14 @@ pub const Fdt = struct {
                                     break;
                                 };
                             }
-                            if (!ok) {
-                                if (at == null) return null;
-                                break :candidate;
-                            }
+                            if (!ok) return null;
                             out[n] = .{ .base = addr, .size = size };
                             n += 1;
                         }
-                        if (at) |want| {
-                            if (n == 0 or out[0].base != want) break :candidate;
-                        }
                         if (node.interrupts) |irq| {
-                            if (irq.len >= 12 and be32(irq[0..4]) == 0) spi.* = be32(irq[4..8]) + 32;
+                            if (irq.len >= 12 and be32(irq[0..4]) == 0) info.spi = be32(irq[4..8]) + 32;
                         }
+                        info.compatible = node.compatible;
                         return out[0..n];
                     }
                     depth -= 1;
@@ -487,10 +573,13 @@ pub const Fdt = struct {
                     if (depth == 0) continue;
                     const node = &levels[depth];
                     if (std.mem.eql(u8, name, "compatible")) {
-                        var it = std.mem.splitScalar(u8, data, 0);
-                        while (it.next()) |entry| {
-                            for (compats) |c| {
-                                if (std.mem.eql(u8, entry, c)) node.match = true;
+                        node.compatible = data;
+                        if (path == null) {
+                            var it = std.mem.splitScalar(u8, data, 0);
+                            while (it.next()) |entry| {
+                                for (compats) |c| {
+                                    if (std.mem.eql(u8, entry, c)) node.match = true;
+                                }
                             }
                         }
                     } else if (std.mem.eql(u8, name, "reg")) {
@@ -826,6 +915,13 @@ test "a device under a bus is found at its CPU-physical address" {
     try t.propCells("reg", &.{ 0, 0, 0 });
     try t.end();
     try t.end();
+    try t.begin("chosen");
+    try t.prop("stdout-path", "serial10:115200n8\x00");
+    try t.end();
+    try t.begin("aliases");
+    try t.prop("serial0", "/soc@107c000000/serial@7d000000\x00");
+    try t.prop("serial10", "/soc@107c000000/serial@7d001000\x00");
+    try t.end();
     try t.begin("soc@107c000000");
     try t.prop("compatible", "simple-bus\x00");
     try t.propCells("#address-cells", &.{1});
@@ -884,12 +980,24 @@ test "a device under a bus is found at its CPU-physical address" {
     try std.testing.expectEqual(@as(u64, 0), reserved[1].base); // atf@0
     try std.testing.expectEqual(@as(u64, 0x8_0000), reserved[1].size);
 
-    // By address: the debug UART's node, its size and its SPI as an
-    // interrupt id; nothing where there is no device.
-    const at = fdt.deviceAt(0x10_7d00_1000).?;
+    // The console the firmware names, through /aliases, and the node at
+    // that path: its registers and its SPI as an interrupt id.
+    const console = fdt.stdoutPath().?;
+    try std.testing.expectEqualStrings("/soc@107c000000/serial@7d001000", console);
+    const at = fdt.deviceByPath(console).?;
+    try std.testing.expectEqual(@as(u64, 0x10_7d00_1000), at.base);
     try std.testing.expectEqual(@as(u64, 0x200), at.size);
     try std.testing.expectEqual(@as(?u32, 153), at.intid);
-    try std.testing.expect(fdt.deviceAt(0x10_7d00_2000) == null);
+    try std.testing.expect(at.is("arm,pl011") and at.is("arm,primecell") and !at.is("arm,pl01"));
+    // A path names one node exactly: not a prefix of a name, not a
+    // parent, not a sibling.
+    try std.testing.expect(fdt.deviceByPath("/soc@107c000000/serial@7d00") == null);
+    try std.testing.expect(fdt.deviceByPath("/soc@107c000000/serial@7d001000/x") == null);
+    try std.testing.expect(fdt.deviceByPath("/serial@7d001000") == null);
+    // By compatible, with the interrupt.
+    const by_compat = fdt.deviceByCompatible(&.{"arm,pl011"}).?;
+    try std.testing.expectEqual(@as(u64, 0x10_7d00_1000), by_compat.base);
+    try std.testing.expectEqual(@as(?u32, 153), by_compat.intid);
 
     // Compatible entries match whole, not by prefix.
     try std.testing.expect(fdt.findReg("arm,pl01") == null);

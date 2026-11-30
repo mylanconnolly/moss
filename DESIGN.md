@@ -9810,11 +9810,15 @@ Pi 5 kernel (`zig build -Dboard=rpi5 rpi5-boot` assembles its boot
 partition in `zig-out/rpi5-boot/`) differs from the QEMU one in those
 symbols only.
 
-Devices come from two places. A PCI endpoint is found, placed and
-registered by `pcisvc`, a program. A device the platform describes
-outside any bus — the console UART in the devicetree — is registered by
-the kernel at boot, first in the same table, and root takes it through
-the `platform` capability (`platform_device`). Both arrive at init as
+Devices are found by programs, never by the kernel. A PCI endpoint is
+found, placed and registered by `pcisvc`. A device the platform
+describes outside any bus — the console UART, an SoC's generator — is
+found in the firmware's devicetree by `dtsvc`, which root hands the
+`platform` capability: it maps the blob read-only (`devicetree_map`)
+and registers what it has a driver for (`platform_register`). The
+kernel reads the tree only for what it cannot run without, and vets
+every registration (not RAM, not a device it drives itself, whole
+pages, a free shared interrupt line). Both arrive at init as
 device capabilities filed by kind and reach a driver through its unit
 file (`{ tag: device, device: uart }`); a platform device has one MMIO
 range and one interrupt, no configuration page, and no DMA identity.
@@ -9875,7 +9879,7 @@ and an `asid`, a domain `user_root_pa`, a lock saves an
 `arch.cpu.IrqState` — and the port's names stay in the port (TTBR0,
 DAIF, the GIC's SPIs and the ITS's LPIs are `arch.intc` lines and
 `arch.msi` messages outside it). The devicetree parser stays a
-library (`kernel/dt.zig`, host-tested); `arch/aarch64/platform.zig` is
+library (`lib/dt.zig`, host-tested); `arch/aarch64/platform.zig` is
 what reads it.
 
 What the extraction found: the boundary had been honest in spirit —

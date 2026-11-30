@@ -67,7 +67,6 @@ export fn kmain(boot_arg: u64) noreturn {
     // Devices come from firmware, not from constants: the PCIe host is
     // enumerated once the memory map is up (its ECAM needs a mapping).
     if (plat.pcie) |h| pci.init(h);
-    if (@hasDecl(arch.platform, "registerDevices")) arch.platform.registerDevices(&plat);
     arch.platform.initIommu(&plat);
     clock.init(arch.platform.rtcSeconds(&plat));
 
@@ -1186,6 +1185,18 @@ fn shellTestWorker(_: u64) void {
 /// device in use. The runner types on the serial line; PASS means the
 /// shell answered, exited cleanly and nothing leaked.
 fn serialTestWorker(_: u64) void {
+    // The enumerator that registers the UART is a program reading
+    // firmware's tree: what it may not register, it may not, whatever
+    // the tree says. RAM (a "device" there is a window onto everyone's
+    // memory), the interrupt controller, a range that is not whole
+    // pages, an interrupt that is not a shared line.
+    if (@hasDecl(arch.platform, "platformDeviceAllowed")) {
+        const ok = arch.platform.platformDeviceAllowed;
+        const ram = mem.virtToPhys(mem.kernelStart()) & ~@as(u64, 0xfff);
+        if (ok(ram, 0x1000, 0) or ok(0x0800_0000, 0x1000, 0) or ok(0x0900_0800, 0x1000, 33) or ok(0x0900_0000, 0x1000, 27) or !ok(0x0900_0000, 0x1000, 33))
+            @panic("serial-test: FAIL — the platform registration check let through what it must refuse (or refused the UART)");
+        log.info("serial-test: registering RAM, the interrupt controller, a part-page range or a per-core interrupt as a device is refused", .{});
+    }
     systemDrill("serial");
 }
 

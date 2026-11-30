@@ -123,6 +123,18 @@ in the boot archive). To spawn it from userspace, stage it with
 `loader.Stage.load(...)` from the granted archive and pass the stage's
 shm handle to `usys.spawn`; kernel boot drivers use `img(.name)`.
 
+**A board device** (anything in the devicetree that is not on a PCI
+bus): a row in `user/dtsvc.zig`'s `known` table (its `compatible`, the
+`shared.DeviceKind` it becomes — add one if it is a new kind and let
+`sysPlatformRegister` accept it — and whether its driver takes the
+interrupt), a driver program that receives it as
+`setup.device(.kind)` and maps it with `usys.mmioMap`, and a unit file
+giving it `{ tag: device, device: kind }`. Nothing in the kernel
+changes: it does not know what the device is. `lib/dt.zig` is the
+parser (host-tested; `zig test lib/dt.zig`); to check a lookup against
+a real board, fetch its blob (`tools/fetch-rpi5-dtb.sh`) and
+`dtc -I dtb -O dts` it.
+
 **A unit** (anything init starts): a file `boot/conf/units/<name>.msh` —
 an mshl record with `image`, optional `arg`/`budget` (`kobj`, `user`,
 `cpu` in permille of a core or `"25%"`)/`cores` (a partition)/`grant`/`restart`,

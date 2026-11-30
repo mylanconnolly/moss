@@ -52,6 +52,12 @@ fn setup() void {
     reg(cr).* = control | 0x301; // UARTEN | TXE | RXE
 }
 
+/// The page of physical address space the console UART's registers
+/// are in: the one device a driver may claim the console with.
+pub fn page() u64 {
+    return mem.alignDown(board.uartPhys(), mem.page_size);
+}
+
 /// The baud divisor as the UART holds it, in 64ths (for the boot log:
 /// with the baud rate, it says what clock the UART really runs on).
 pub fn divisor() u32 {
