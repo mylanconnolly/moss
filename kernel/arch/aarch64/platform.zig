@@ -39,6 +39,8 @@ pub const Info = struct {
     /// The console UART's interrupt, when the tree has a node at the
     /// board's console address.
     uart_intid: ?u32 = null,
+    /// The SoC's hardware random number generator (the Pi 5's RNG200).
+    hwrng: ?Reg = null,
 };
 
 var region_buf: [8]MemRegion = undefined;
@@ -77,6 +79,7 @@ pub fn discover(boot_arg: u64) Info {
         .gic = fdt.gic(),
         .rtc = fdt.findReg("arm,pl031"),
         .uart_intid = if (fdt.deviceAt(board.uartPhys())) |d| d.intid else null,
+        .hwrng = fdt.findReg("brcm,bcm2711-rng200"),
     };
 }
 
@@ -90,15 +93,16 @@ pub fn rtcSeconds(info: *const Info) ?u64 {
 }
 
 /// The devices the platform itself describes, into the device table —
-/// before any enumerator registers a PCI one. Today: the console UART,
-/// which a userspace driver takes for input (the kernel only ever
-/// transmits on it, polled).
+/// before any enumerator registers a PCI one. The console UART, which a
+/// userspace driver takes for input (the kernel only ever transmits on
+/// it, polled), and the SoC's random number generator where there is
+/// one.
 pub fn registerDevices(info: *const Info) void {
-    const intid = info.uart_intid orelse {
-        log.warn("devicetree: no interrupt for the console UART; no serial console in userspace", .{});
-        return;
-    };
-    pci.registerPlatform(.uart, mem.alignDown(board.uartPhys(), mem.page_size), mem.page_size, intid);
+    if (info.uart_intid) |intid| {
+        pci.registerPlatform(.uart, mem.alignDown(board.uartPhys(), mem.page_size), mem.page_size, intid);
+    } else log.warn("devicetree: no interrupt for the console UART; no serial console in userspace", .{});
+    // Polled by its driver: no interrupt line is handed over.
+    if (info.hwrng) |r| pci.registerPlatform(.hwrng, mem.alignDown(r.base, mem.page_size), mem.page_size, 0);
 }
 
 /// The IOMMU, once the memory map is up (its registers need a mapping).

@@ -1,0 +1,10 @@
+# A diagnostic, started by hand (`start rng200-dump`): 256 KB of the
+# RNG200's raw output to the log as hex, for statistics on another
+# machine. It seeds nothing and exits.
+{
+  image: rng200
+  arg:   2
+  give: [
+    { tag: device, device: hwrng }
+  ]
+}

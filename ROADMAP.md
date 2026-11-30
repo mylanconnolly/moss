@@ -2869,8 +2869,7 @@ Order (each step ends gate-green):
    Gate-proven on QEMU's serial port, and on the board the user reports
    a working terminal over the Debug Probe (`cmdline.txt` is
    `profile=serial interactive`); no log of that session was kept.
-   Owed after it: entropy on the Pi (nothing in this profile
-   draws on the pool; the fabric and TLS will — the SoC has an RNG).
+   Entropy followed the same day (the RNG200, see Landed).
 5. HDMI: the firmware framebuffer (the mailbox property interface;
    the tree carries no `simple-framebuffer`) under `fbcon`, then a
    dumb-framebuffer backend for the display service.
@@ -2883,6 +2882,23 @@ Order (each step ends gate-green):
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
+
+- **The Pi's console garbles when the kernel and the shell both
+  write.** The kernel prints its log on the UART, polled, while
+  `uart` (userspace) transmits msh's output on the same one; both test
+  "FIFO not full" and write, so lines interleave and bytes are lost
+  (the boot banner, and any log line printed while the shell is
+  drawing). Cosmetic for the shell, but it hides log lines — the
+  RNG200 driver's "already running / started" line has never been read
+  intact. The fix is one writer: once a userspace driver owns the
+  UART, the kernel's log reaches it through the log ring (`log_read`),
+  and the kernel writes directly only to panic.
+- **Entropy on the Pi is one source, trusted.** The RNG200 passes the
+  driver's health tests and the statistics below, which catch a broken
+  source and cannot certify a good one; its own failure paths (a
+  reported health failure, silence) have never been exercised. A
+  second, independent source mixed into the pool (timer jitter) is the
+  usual defence in depth; not started.
 
 **x86_64 emulator compatibility**
 
@@ -2952,6 +2968,33 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Entropy on the Raspberry Pi 5: the RNG200 (2026-11-30).** The
+  SoC's hardware generator (`brcm,bcm2711-rng200` at 0x10_7d20_8000,
+  from the devicetree by its compatible) is the second platform
+  device, and `user/rng200.zig` is to it what rngd is to virtio-rng:
+  64 bytes to key the kernel pool at boot, a reseed every 30 s, through
+  the `entropy` capability. The register sequence is Linux's
+  iproc-rng200's, read from its source for the layout. The part is not
+  taken on trust: every byte drawn passes the two continuous health
+  tests of NIST SP 800-90B 4.4 (repetition count, adaptive proportion;
+  `lib/rnghealth.zig`, host-tested — a stuck source fails on its sixth
+  byte, a quarter-biased one inside a window, and a counter passes,
+  which is the test saying what these cannot show), set for a claimed
+  4 bits per byte at alpha 2^-20, with 1024 bytes through them before
+  the first seed; a generator that fails, stalls or stays failed seeds
+  nothing, and getrandom keeps refusing. QEMU has no such part, so the
+  register code was proven on the board: the pool is seeded 0.96 s
+  into boot, and `start rng200-dump` (256 KB of raw output as hex log
+  lines, read off the serial port; `tools/rngstat.py`) gave, on two
+  separate power-ons: ones fraction 0.50005 / 0.49980, no bit position
+  off by more than 1.8 sigma, byte chi-square 287.5 / 240.1 on 255
+  degrees of freedom, min-entropy estimates 7.76 / 7.79 bits per byte,
+  lag correlations within 2 sigma, incompressible, no repeated 32- or
+  64-bit value; and between the two boots no shared prefix, no shared
+  8-byte sequence, half the bits different. The first hardware test
+  the user ran — `rand` twice, different answers — would have passed
+  with a counter for a generator; that is what prompted the dump.
 
 - ✅ **A shell on a serial line: platform devices, `uart`, `ramblk`
   (2026-11-30).** Every device so far was virtio on a PCI bus, found

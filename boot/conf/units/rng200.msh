@@ -1,0 +1,13 @@
+# The SoC's hardware random number generator (the Raspberry Pi 5's
+# RNG200) seeding the kernel pool: what rngd is for virtio-rng, on a
+# machine without one. getrandom is fail-closed until it has. The
+# device is optional so the same profile runs where there is no such
+# part (QEMU's serial port drill): the driver says so and exits.
+{
+  image:    rng200
+  profiles: [serial]
+  give: [
+    { tag: device, device: hwrng, optional: true }
+    { tag: entropy, device: entropy }
+  ]
+}

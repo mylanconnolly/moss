@@ -486,6 +486,7 @@ pub const ImageId = enum(u64) {
     webexit = 45,
     uart = 46,
     ramblk = 47,
+    rng200 = 48,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -913,6 +914,9 @@ pub const DeviceKind = enum(u64) {
     /// reached through the platform capability. One page of registers
     /// and an interrupt line; it cannot DMA.
     uart = 32,
+    /// A hardware random number generator the platform describes (the
+    /// Pi 5's RNG200): a page of registers, as `uart` is.
+    hwrng = 33,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -920,7 +924,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 33;
+pub const device_kind_count = 34;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

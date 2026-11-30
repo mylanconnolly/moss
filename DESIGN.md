@@ -9823,6 +9823,17 @@ PL011 with the kernel's polled log output. A machine with no storage
 driver runs mossfs on `user/ramblk.zig`, chosen by the boot profile in
 the `fs` unit's own give list, never as a silent fallback.
 
+Entropy has one door, the `entropy` capability, and a driver per
+source behind it: rngd on virtio-rng, `rng200` on the Raspberry Pi 5's
+SoC generator (a platform device, polled). A hardware source is fed
+through `lib/rnghealth.zig` — SP 800-90B's repetition-count and
+adaptive-proportion tests, with a startup run — before a byte of it
+reaches the pool, and a source that fails seeds nothing: getrandom
+stays fail-closed. The lesson from bringing it up: output that differs
+from call to call proves the pool is keyed, not that the source is
+random — the raw output has to be taken off the machine and measured,
+across more than one power-on (`start rng200-dump`, `tools/rngstat.py`).
+
 First target: aarch64 on QEMU `virt` (GICv3, generic timer, PSCI, virtio),
 chosen because Hypervisor.framework makes the edit-compile-boot loop
 near-native on the Apple Silicon dev machine and the platform has essentially

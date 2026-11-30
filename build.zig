@@ -643,6 +643,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "jsrun", .src = "user/jsrun.zig" },
         .{ .name = "uart", .src = "user/uart.zig" },
         .{ .name = "ramblk", .src = "user/ramblk.zig" },
+        .{ .name = "rng200", .src = "user/rng200.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -881,7 +882,8 @@ pub fn build(b: *std.Build) void {
         "conf/sessiongui/filepicker.msh", "conf/units/editor-filepicker.msh",
         "conf/sessiongui/chooser.msh",    "conf/units/chooser.msh",
         "conf/units/uart.msh",            "conf/units/ramblk.msh",
-        "conf/units/msh-serial.msh",
+        "conf/units/msh-serial.msh",      "conf/units/rng200.msh",
+        "conf/units/rng200-dump.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
