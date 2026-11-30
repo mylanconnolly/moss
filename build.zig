@@ -1740,13 +1740,15 @@ fn boardScript(b: *std.Build, id: BoardId) std.Build.LazyPath {
         ,
         // Raspberry Pi 5 (bcm2712.dtsi): RAM from 0 (firmware keeps the
         // first 0x80000); uart10, the debug connector's PL011, at
-        // soc + 0x7d001000 = 0x10_7d00_1000 on the 9.216 MHz clk_uart —
-        // the 66th GB, which also holds the GIC-400.
+        // soc + 0x7d001000 = 0x10_7d00_1000 — the 66th GB, which also
+        // holds the GIC-400. Its clock is 44.2368 MHz as the bootloader
+        // leaves it (divisor 24.0 at 115200, read on the board), not the
+        // 9.216 MHz the tree's clk_uart states.
         .rpi5 =>
         \\BOARD_ID = 1;
         \\BOARD_RAM_BASE = 0;
         \\BOARD_UART_PHYS = 0x107d001000;
-        \\BOARD_UART_CLOCK = 9216000;
+        \\BOARD_UART_CLOCK = 44236800;
         \\BOARD_DEV_L1 = 65;
         \\
         ,

@@ -15,6 +15,7 @@ const log = @import("../../log.zig");
 const mem = @import("../../mem.zig");
 const smmu = @import("smmu.zig");
 const mmu = @import("mmu.zig");
+const pl011 = @import("pl011.zig");
 
 pub const MemRegion = dt.MemRegion;
 pub const PcieHost = dt.PcieHost;
@@ -59,7 +60,7 @@ pub fn discover(boot_arg: u64) Info {
     const kept = fdt.reservedRegions(reserved_buf[3..]);
     for (kept) |r| log.info("devicetree: firmware keeps 0x{x} + {d}KB", .{ r.base, r.size >> 10 });
     cpuinfo.setCores(fdt.cpus(&cpu_buf));
-    log.info("board: {s}, {d} cores in the devicetree", .{ board.name(), cpuinfo.core_count });
+    log.info("board: {s}, {d} cores in the devicetree; console divisor {d}/64 (a {d} Hz clock at 115200)", .{ board.name(), cpuinfo.core_count, pl011.divisor(), @as(u64, pl011.divisor()) * 115200 / 4 });
     const pcie = fdt.pcieHost();
     if (pcie == null) log.warn("devicetree: no PCIe host; userspace drivers will find no devices", .{});
     return .{

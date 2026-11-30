@@ -1,12 +1,14 @@
-//! aarch64 on QEMU virt: GICv3 (+ITS), the generic timer, PSCI, SMMUv3,
-//! a PL011 console, devicetree discovery, and the VHE hypervisor. This
+//! aarch64 — QEMU virt and the Raspberry Pi 5: GICv3 (+ITS) or GICv2,
+//! the generic timer, PSCI, SMMUv3, a PL011 console, devicetree
+//! discovery, and the VHE hypervisor. This
 //! file maps the port's modules onto the HAL's names (kernel/arch.zig).
 
 const gic = @import("gic.zig");
 const its = @import("its.zig");
 const psci = @import("psci.zig");
 
-pub const name = "aarch64 / qemu-virt";
+/// The board is named beside it in the boot log (board.zig).
+pub const name = "aarch64";
 pub const kvirt_offset: u64 = 0xffffff80_0000_0000;
 
 /// The image lives inside the direct map on this port.

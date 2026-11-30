@@ -18,7 +18,7 @@ const impl = switch (builtin.cpu.arch) {
     else => @compileError("moss has no port for this architecture"),
 };
 
-/// A short name for the banner ("aarch64 / qemu-virt").
+/// A short name for the banner ("aarch64").
 pub const name = impl.name;
 /// The kernel's direct map: virt = phys + kvirt_offset.
 pub const kvirt_offset = impl.kvirt_offset;

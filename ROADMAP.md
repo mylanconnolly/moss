@@ -2852,12 +2852,13 @@ Order (each step ends gate-green):
 2. ✅ The board choice (2026-11-30, see Landed): `-Dboard=rpi5` builds
    the Pi's kernel and `rpi5-boot` its boot partition. Nothing in it
    has run on the board yet.
-3. The hardware loop: a drill on the Pi, driven over the debug UART —
-   first by SD card, then network boot so no card is swapped. The
-   first boot is where step 2's untested half is found out: the
-   bootloader's entry state (EL2 is assumed; SCTLR is inherited, only
-   M|C|I set), whether `uart_2ndstage` reaches the debug connector,
-   where the bootloader puts the tree, PSCI CPU_ON by Aff1.
+3. The hardware loop. ✅ By SD card (2026-11-30): `tools/rpi5-sd.sh`
+   builds and writes the card, the Debug Probe's serial port is read
+   from the dev machine, and the kernel boots to "boot complete" on the
+   board (see Landed). Still owed: a drill that drives the Pi and reads
+   its verdict, and network boot so no card is swapped. The EEPROM is
+   set to `BOOT_ORDER=0xf461` (SD, NVMe, USB): card in is moss, card out
+   is the Raspberry Pi OS on the NVMe.
 4. Serial boot to an msh shell on the Pi. No devices.
 5. HDMI: the firmware framebuffer (the mailbox property interface;
    the tree carries no `simple-framebuffer`) under `fbcon`, then a
@@ -2940,6 +2941,27 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **First boot on real hardware: the kernel on a Raspberry Pi 5
+  (2026-11-30).** From the SD card, the bootloader's log and the
+  kernel's on the Debug Probe: entered at EL2 and made itself the VHE
+  host, the first page table and the MMU, the devicetree as the
+  bootloader fills it (8 GB in three ranges, of which the frame
+  allocator's 4 GB limit takes 4), the GIC-400 at 0x10_7fff_9000 with
+  320 lines, the 54 MHz generic timer, and all four cores through PSCI
+  CPU_ON by their Aff1 affinities — to "boot complete; core 0 idling",
+  second attempt. The first attempt printed noise: the console set
+  115200 from the 9.216 MHz the devicetree's `clk_uart` states, and
+  the UART actually runs on 44.2368 MHz (divisor 24.0, read back on
+  the board). The console now leaves a UART that firmware has enabled
+  exactly as it finds it and only programs one it finds disabled; the
+  boot log prints the divisor. Also learned from the bootloader's log:
+  it honours `BOOT_UART=1` on the debug connector, loads TF-A BL31
+  v2.6 itself (PSCI 1.1 over SMC), and puts the tree near 0x2efec400.
+  And from the Raspberry Pi OS on the NVMe: Linux does drive the
+  `bcm2712-iommu` instances, the PCIe2/RP1 one included — so the
+  "trusted DMA" question stays open, not settled against. The default
+  kernel starts no userspace, here as on QEMU; that is step 4.
 
 - ✅ **The board choice: a Raspberry Pi 5 kernel that builds
   (2026-11-30).** What must be known before there is a devicetree to

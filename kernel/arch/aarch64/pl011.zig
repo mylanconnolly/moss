@@ -2,10 +2,12 @@
 //! (and the clock behind its baud rate) is the board's to say
 //! (board.zig) — the kernel prints before it has read a devicetree.
 //!
-//! On first use the line is set to 115200 8N1 from the board's clock.
-//! QEMU's model transmits whatever the divisors say; a real one prints
-//! garbage unless they are right, and firmware need not have left them
-//! so (or left the UART enabled at all).
+//! On first use: a UART firmware left enabled and transmitting is used
+//! as it is — the Pi 5's bootloader logs on this one, and the clock it
+//! divides is not the 9.216 MHz the devicetree's `clk_uart` claims
+//! (setting 115200 from that figure turned the first boot's log into
+//! noise). Only a UART found disabled is set to 115200 8N1 from the
+//! board's clock; QEMU's model transmits whatever the divisors say.
 //!
 //! This lives in the kernel only for boot logging and panic output; real
 //! serial ownership moves to a userspace driver in Phase 7.
@@ -21,7 +23,6 @@ const ibrd = 0x24;
 const fbrd = 0x28;
 const lcrh = 0x2c;
 const cr = 0x30;
-const imsc = 0x38;
 
 const fr_busy: u32 = 1 << 3;
 const fr_txff: u32 = 1 << 5;
@@ -35,11 +36,12 @@ var ready = false;
 
 fn setup() void {
     ready = true;
-    // Let a character firmware was sending finish (bounded: a UART that
-    // was never enabled may report anything).
+    const control = reg(cr).*;
+    if (control & 0x101 == 0x101) return; // UARTEN | TXE: firmware's line settings stand
+    // Let a character in flight finish (bounded: a UART that was never
+    // enabled may report anything).
     var spins: u32 = 0;
     while (reg(fr).* & fr_busy != 0 and spins < 1_000_000) : (spins += 1) {}
-    const control = reg(cr).*;
     reg(cr).* = 0;
     // Divisor in 64ths: clock / (16 * baud), rounded.
     const div = (board.uartClock() * 8 / baud + 1) / 2;
@@ -47,8 +49,13 @@ fn setup() void {
     reg(fbrd).* = @intCast(div & 0x3f);
     reg(lcrh).* = 0x70; // 8 bits, FIFOs on (written after the divisors: it latches them)
     // Interrupt masks stay as found: the userspace console driver owns them.
-    _ = imsc;
     reg(cr).* = control | 0x301; // UARTEN | TXE | RXE
+}
+
+/// The baud divisor as the UART holds it, in 64ths (for the boot log:
+/// with the baud rate, it says what clock the UART really runs on).
+pub fn divisor() u32 {
+    return (reg(ibrd).* << 6) | (reg(fbrd).* & 0x3f);
 }
 
 pub fn putByte(byte: u8) void {
