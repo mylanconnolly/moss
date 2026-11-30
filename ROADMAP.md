@@ -3006,6 +3006,15 @@ Order (each step ends gate-green):
   one is written (`acpisvc`). Checked against the Pi's real blob:
   `stdout-path` resolves to `/soc@107c000000/serial@7d001000`, a PL011
   on interrupt 153; the RNG200 at 0x10_7d20_8000.
+  Confirmed on the board the same day (kernel8.img 42421056 bytes,
+  matched to the bootloader's read): dtsvc registers both devices
+  after root starts, the banner and every log line around the prompt
+  are whole, and the line that had never been read intact says the
+  RNG200 "was already running (the bootloader's); taken as found".
+  Cosmetic and owed: a log line that arrives while msh sits at its
+  prompt leaves the cursor on an empty line (the shell does not know to
+  redraw the prompt), and the `interactive` boot still says "interact
+  in the QEMU window".
 
 - ✅ **One writer for the console: the driver owns the UART
   (2026-11-30).** On the Pi the kernel printed its log on the UART,
