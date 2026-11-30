@@ -105,6 +105,15 @@ root and init from unit files — also require root's exit code to be 0.
 | `login` | Two users at two consoles at once, each session an init instance with msh on its home; `run` from the system store, `install` into the home's own; a share offered, accepted, read through, refused a write, and withdrawn; seats freed | login |
 | `flogin` (also: a script on node 2 runs three pipeline stages on node 1 through the bulk transport; prints the remote home's write, warm-read and cold-read times) | Fabric login and the one home: node 1 applies the users and publishes its session manager, node 2 (a fresh disk, a console) joins and alice logs in there — her record fetched, her home leased on node 1 and mounted on node 2 through the bulk transport, a file written; then node 2's disk is wiped, both boot again, and the file is still there | flogin (two QEMUs on one segment, two boots) |
 
+Seven boot again with 6 GB of RAM, on both ports — the `+6g` rows:
+`sched`, `domain`, `blk`, `fs`, `net`, `gui`, `guest`. The frame
+allocator hands out memory above 4 GB first once the kernel's page
+tables are live, so in these rows page tables, kernel objects, user
+pages and DMA buffers sit above 4 GB, as on real machines and never in
+a 512 MB drill. (On x86_64 it also moves the PCI window onto the
+display adapter's firmware-assigned BAR, which is how a BAR-placement
+bug was found.)
+
 On aarch64, six boot again on a GICv2 machine (`gic-version=2`) — the
 `+gicv2` rows: `sched`, `ipc`, `blk`, `fs`, `net`, `gui`. That is the
 interrupt controller the Raspberry Pi 5 has, with devices on INTx (no

@@ -62,7 +62,12 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     mmio_size = m.data[2];
     mmio_next = mmio_base;
 
+    // Firmware's placements first, across the whole bus: a BAR placed
+    // here must not land on one that is being kept, whichever slot comes
+    // first.
     var slot: u8 = 0;
+    while (slot < 32) : (slot += 1) noteKept(slot);
+    slot = 0;
     while (slot < 32) : (slot += 1) probe(log_h, slot);
     if (nfound == 0) _ = usys.log(log_h, "pcisvc: no endpoints on bus 0");
     if (arg == 1) usys.exit(0);
@@ -91,6 +96,90 @@ fn cfg(comptime T: type, slot: u8, off: u64) *volatile T {
     return @ptrFromInt(ecam_va + (@as(u64, slot) << 15) + off);
 }
 
+/// One memory BAR of an endpoint: where firmware put it (0 = nowhere),
+/// its size, and whether it spans two slots.
+const Bar = struct { orig_pa: u64, size: u64, is64: bool };
+
+/// Size BAR `i` of `slot` by writing all-ones (restored). Null for an
+/// unimplemented or I/O BAR.
+fn sizeBar(slot: u8, i: u64) ?Bar {
+    const off = 0x10 + i * 4;
+    const r = cfg(u32, slot, off);
+    const orig = r.*;
+    r.* = 0xffff_ffff;
+    const mask = r.*;
+    r.* = orig;
+    if (mask == 0 or mask & 1 != 0) return null;
+    const is64 = (mask >> 1) & 3 == 2;
+    var size_mask: u64 = mask & ~@as(u32, 0xf);
+    var orig_pa: u64 = orig & ~@as(u32, 0xf);
+    if (is64) {
+        const rh = cfg(u32, slot, off + 4);
+        const origh = rh.*;
+        rh.* = 0xffff_ffff;
+        size_mask |= @as(u64, rh.*) << 32;
+        rh.* = origh;
+        orig_pa |= @as(u64, origh) << 32;
+    } else {
+        size_mask |= 0xffff_ffff_0000_0000;
+    }
+    return .{ .orig_pa = orig_pa, .size = ~size_mask + 1, .is64 = is64 };
+}
+
+/// Firmware's placement stands when it has one inside the window (UEFI
+/// assigns every BAR; the display's framebuffer is one of them, and the
+/// kernel is already drawing there). A BAR firmware left empty — every
+/// BAR on a devicetree machine — or put outside the window is placed
+/// here.
+fn keeps(b: Bar) bool {
+    const align_to = @max(b.size, 4096);
+    return b.orig_pa != 0 and b.orig_pa % align_to == 0 and b.orig_pa >= mmio_base and b.orig_pa + b.size <= mmio_base + mmio_size;
+}
+
+fn isEndpoint(slot: u8) bool {
+    if (cfg(u16, slot, 0).* == 0xffff) return false;
+    const class = cfg(u32, slot, 8).* >> 16;
+    const header = cfg(u8, slot, 0xe).* & 0x7f;
+    return header == 0 and class != 0x0600; // not a bridge, not the host bridge
+}
+
+const Range = struct { base: u64, len: u64 };
+var kept: [max_devices * 6]Range = undefined;
+var nkept: usize = 0;
+
+fn noteKept(slot: u8) void {
+    if (!isEndpoint(slot)) return;
+    var i: u64 = 0;
+    while (i < 6) {
+        const b = sizeBar(slot, i) orelse {
+            i += 1;
+            continue;
+        };
+        if (keeps(b) and nkept < kept.len) {
+            kept[nkept] = .{ .base = b.orig_pa, .len = b.size };
+            nkept += 1;
+        }
+        i += if (b.is64) 2 else 1;
+    }
+}
+
+/// The lowest size-aligned address from the allocation point up that
+/// meets no kept BAR.
+fn place(size: u64, align_to: u64) u64 {
+    var pa = (mmio_next + align_to - 1) & ~(align_to - 1);
+    var moved = true;
+    while (moved) {
+        moved = false;
+        for (kept[0..nkept]) |k| {
+            if (pa < k.base + k.len and pa + size > k.base) {
+                pa = (k.base + k.len + align_to - 1) & ~(align_to - 1);
+                moved = true;
+            }
+        }
+    }
+    return pa;
+}
+
 fn probe(log_h: u64, slot: u8) void {
     const vendor = cfg(u16, slot, 0).*;
     if (vendor == 0xffff) return;
@@ -100,51 +189,27 @@ fn probe(log_h: u64, slot: u8) void {
     if (header != 0 or class == 0x0600) return; // bridges, the host bridge
     if (nfound == max_devices) return;
 
-    // BARs: size by writing all-ones, then place, size-aligned, in the
-    // 32-bit window. 64-bit BARs take two slots; I/O BARs are ignored.
+    // BARs: sized, then kept where firmware put them or placed,
+    // size-aligned, in the 32-bit window — from its base up, around
+    // whatever is kept. 64-bit BARs take two slots; I/O BARs are ignored.
     var bars: [6]struct { pa: u64, len: u64 } = @splat(.{ .pa = 0, .len = 0 });
     var i: u64 = 0;
     while (i < 6) {
-        const off = 0x10 + i * 4;
-        const r = cfg(u32, slot, off);
-        const orig = r.*;
-        r.* = 0xffff_ffff;
-        const mask = r.*;
-        r.* = orig;
-        if (mask == 0 or mask & 1 != 0) {
+        const b = sizeBar(slot, i) orelse {
             i += 1;
             continue;
-        }
-        const is64 = (mask >> 1) & 3 == 2;
-        var size_mask: u64 = mask & ~@as(u32, 0xf);
-        var orig_pa: u64 = orig & ~@as(u32, 0xf);
-        if (is64) {
-            const rh = cfg(u32, slot, off + 4);
-            const origh = rh.*;
-            rh.* = 0xffff_ffff;
-            size_mask |= @as(u64, rh.*) << 32;
-            rh.* = origh;
-            orig_pa |= @as(u64, origh) << 32;
-        } else {
-            size_mask |= 0xffff_ffff_0000_0000;
-        }
-        const size = ~size_mask + 1;
-        const align_to = @max(size, 4096);
-        // Firmware's placement stands when it has one inside the window
-        // (UEFI assigns every BAR; the display's framebuffer is one of
-        // them, and the kernel is already drawing there). A BAR firmware
-        // left empty — every BAR on a devicetree machine — is placed
-        // here, from the window's base up.
-        const keep = orig_pa != 0 and orig_pa % align_to == 0 and orig_pa >= mmio_base and orig_pa + size <= mmio_base + mmio_size;
-        const pa = if (keep) orig_pa else (mmio_next + align_to - 1) & ~(align_to - 1);
-        if (pa + size > mmio_base + mmio_size) return;
+        };
+        const keep = keeps(b);
+        const pa = if (keep) b.orig_pa else place(b.size, @max(b.size, 4096));
+        if (pa + b.size > mmio_base + mmio_size) return;
         if (!keep) {
-            r.* = @truncate(pa);
-            if (is64) cfg(u32, slot, off + 4).* = @truncate(pa >> 32);
-            mmio_next = pa + size;
+            const off = 0x10 + i * 4;
+            cfg(u32, slot, off).* = @truncate(pa);
+            if (b.is64) cfg(u32, slot, off + 4).* = @truncate(pa >> 32);
+            mmio_next = pa + b.size;
         }
-        bars[i] = .{ .pa = pa, .len = size };
-        i += if (is64) 2 else 1;
+        bars[i] = .{ .pa = pa, .len = b.size };
+        i += if (b.is64) 2 else 1;
     }
     cfg(u16, slot, 4).* = cfg(u16, slot, 4).* | 0x6; // memory decoding + bus master
 

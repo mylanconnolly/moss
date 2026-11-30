@@ -1,25 +1,71 @@
 //! Physical frame allocator: a bitmap over 4K frames, fed by the memory
-//! map the port discovers (arch.platform).
+//! map the port discovers (arch.platform). The bitmap is sized at boot
+//! for the highest RAM address firmware reports — 32 KB per GB — and
+//! lives in that RAM itself, so a machine's memory is used whatever its
+//! size, up to what the kernel's direct map can reach.
 
 const std = @import("std");
 const arch = @import("arch.zig");
 const lock = @import("lock.zig");
 const mem = @import("mem.zig");
 
-/// Highest physical address tracked. 4GB covers QEMU virt configurations we
-/// use; raising it costs 32KB of bitmap per extra GB.
-const max_phys: u64 = 4 << 30;
-const frame_count = max_phys / mem.page_size;
+/// What every port's boot-time mapping reaches before the kernel's own
+/// page tables are live (aarch64's first table maps exactly this much).
+/// The bitmap is placed below it, and until `useAllMemory` nothing above
+/// it is handed out: the frames the page tables are built from must be
+/// writable while they are being built.
+const boot_reach: u64 = 4 << 30;
 
-/// Bit set = frame is free. Zero-initialized in BSS, so everything is
-/// "used" until init() frees the devicetree's RAM regions.
-var bitmap: [frame_count / 8]u8 = @splat(0);
+/// Bit set = frame is free. Empty until init() places it.
+var bitmap: []u8 = &.{};
+var frame_count: usize = 0;
+/// Frames at or above this are not allocated (yet).
+var alloc_limit: usize = 0;
 var free_frames: usize = 0;
 var total_frames: usize = 0;
 var cursor: usize = 0;
 var lk: lock.SpinLock = .{};
 
-pub fn init(regions: []const arch.platform.MemRegion) void {
+/// Take the machine's RAM (`regions`) less what is already spoken for
+/// (`reserved`: the kernel image, firmware's data). Panics when the
+/// bitmap fits nowhere: there is no machine to run on.
+pub fn init(regions: []const arch.platform.MemRegion, reserved: []const arch.platform.Reg) void {
+    var top: u64 = 0;
+    for (regions) |r| top = @max(top, r.base + r.size);
+    frame_count = @intCast(mem.alignUp(top, mem.page_size) / mem.page_size);
+    const bytes = mem.alignUp(frame_count / 8 + 1, mem.page_size);
+
+    // The bitmap's home: the highest fit under boot_reach, clear of
+    // everything reserved — away from low memory, which is where the
+    // early allocations come from and where firmware keeps its things.
+    var home: ?u64 = null;
+    for (regions) |r| {
+        const start = mem.alignUp(r.base, mem.page_size);
+        const end = mem.alignDown(@min(r.base + r.size, boot_reach), mem.page_size);
+        if (end < start or end - start < bytes) continue;
+        var at = end - bytes;
+        var moved = true;
+        while (moved) {
+            moved = false;
+            for (reserved) |x| {
+                if (x.size == 0 or at >= x.base + x.size or at + bytes <= x.base) continue;
+                const below = mem.alignDown(x.base, mem.page_size);
+                if (below < start + bytes) {
+                    at = 0;
+                    break;
+                }
+                at = below - bytes;
+                moved = true;
+            }
+            if (at == 0) break;
+        }
+        if (at == 0 or at < start) continue;
+        if (home == null or at > home.?) home = at;
+    }
+    const at = home orelse @panic("pmem: no room below 4 GB for the frame bitmap");
+    bitmap = mem.physToPtr([*]u8, at)[0..bytes];
+    @memset(bitmap, 0);
+
     for (regions) |r| {
         const first = mem.alignUp(r.base, mem.page_size) / mem.page_size;
         const last = mem.alignDown(r.base + r.size, mem.page_size) / mem.page_size;
@@ -32,6 +78,20 @@ pub fn init(regions: []const arch.platform.MemRegion) void {
             }
         }
     }
+    reserve(at, bytes);
+    for (reserved) |r| reserve(r.base, r.size);
+    alloc_limit = @min(frame_count, boot_reach / mem.page_size);
+}
+
+/// The kernel's own page tables are live and reach every frame: lift the
+/// boot-time limit, and start handing out the memory above it first —
+/// what sits below 4 GB is the only memory a device limited to 32-bit
+/// addresses can use, so it is the last to go.
+pub fn useAllMemory() void {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    if (frame_count > alloc_limit) cursor = alloc_limit;
+    alloc_limit = frame_count;
 }
 
 /// Mark a physical range as permanently allocated (kernel image, DTB, ...).
@@ -53,8 +113,8 @@ pub fn alloc() ?u64 {
     defer lk.unlockRestore(irqs);
     var scanned: usize = 0;
     var f = cursor;
-    while (scanned < frame_count) : (scanned += 1) {
-        if (f >= frame_count) f = 0;
+    while (scanned < alloc_limit) : (scanned += 1) {
+        if (f >= alloc_limit) f = 0;
         if (testBit(f)) {
             clearBit(f);
             free_frames -= 1;
@@ -73,7 +133,14 @@ pub fn allocContiguous(n: usize) ?u64 {
     defer lk.unlockRestore(irqs);
     var run: usize = 0;
     var f: usize = 0;
-    while (f < frame_count) : (f += 1) {
+    while (f < alloc_limit) : (f += 1) {
+        // A byte with nothing free: step over it whole (most of a big
+        // machine's bitmap, once memory is in use).
+        if (f % 8 == 0 and f + 8 <= alloc_limit and bitmap[f / 8] == 0) {
+            run = 0;
+            f += 7;
+            continue;
+        }
         if (testBit(f)) {
             run += 1;
             if (run == n) {

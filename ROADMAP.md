@@ -2805,6 +2805,11 @@ not fix, each verified by reading:
   so run the two architecture gates sequentially and preserve their logs.
 - Timing races have no deterministic replay; the soak and the trace
   ring are the tools. `-Dsoak` repeats whole drills, not steps.
+- The `cpu` drill fails about once in a few full x86_64 gates under
+  KVM, always the same way: one sample of the pinned "island" domain
+  off core 3 in 349 (`island false ... bad=1`). It passes soaked alone
+  (12 of 12, 8 of 8 on 2026-11-30). A load-sensitive placement race or
+  a too-strict assertion; not yet investigated.
 - Desktop polish validation exposed an intermittent `guishell` menu-open
   stall. Popup allocation/mapping failures now log instead of silently
   returning; preserve failed logs if this recurs. The separate post-logout
@@ -2941,6 +2946,24 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **All of a machine's RAM (2026-11-30).** The frame allocator's
+  bitmap was a compile-time array covering physical addresses below
+  4 GB; the Pi 5's first boot showed 4 of its 8 GB. The bitmap is now
+  sized at boot for the highest RAM address firmware reports (32 KB
+  per GB) and placed in that RAM, at the highest fit under 4 GB clear
+  of everything reserved. Until the kernel's own page tables are live
+  nothing above 4 GB is handed out — the frames those tables are built
+  from must be reachable through the boot-time mapping — and after
+  that the memory above 4 GB goes first, leaving the low memory that a
+  32-bit-DMA device could need for last. Seven `+6g` rows (both ports)
+  boot drills with RAM past 4 GB so that path is executed. They found
+  a bug at once, on x86_64 and not in the allocator: with more RAM the
+  PCI window starts at 0x80000000, exactly where UEFI had put the
+  display adapter's 16 MB BAR, and `pcisvc` placed the virtio BARs
+  from the window's base without looking — on top of it. It now
+  collects every firmware placement it is keeping across the bus
+  first and places around them. Not yet re-run on the Pi.
 
 - ✅ **First boot on real hardware: the kernel on a Raspberry Pi 5
   (2026-11-30).** From the SD card, the bootloader's log and the

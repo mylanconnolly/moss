@@ -47,14 +47,15 @@ export fn kmain(boot_arg: u64) noreturn {
         interactive_boot = std.mem.indexOf(u8, args, "interactive") != null;
     }
 
-    pmem.init(plat.regions);
-    // The image and firmware's data: the port knows where it put them.
-    for (plat.reserved) |r| pmem.reserve(r.base, r.size);
+    // The image and firmware's data are not the allocator's to give: the
+    // port knows where it put them.
+    pmem.init(plat.regions, plat.reserved);
     const s = pmem.stats();
     log.info("pmem: {d}MB free of {d}MB", .{ s.free_bytes >> 20, s.total_bytes >> 20 });
 
     arch.mmu.init(plat.regions) catch |e| std.debug.panic("mmu build failed: {t}", .{e});
     arch.mmu.activate();
+    pmem.useAllMemory();
     log.info("mmu: W^X kernel map active, boot identity map dropped", .{});
     // A screen, if firmware left one: from here on the log is drawn too.
     if (plat.framebuffer) |f| {

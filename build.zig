@@ -1621,6 +1621,9 @@ pub fn build(b: *std.Build) void {
     const release_variants = [_][]const u8{
         "sched", "domain", "ipc", "sandbox", "fs", "users",
     };
+    const bigmem_variants = [_][]const u8{
+        "sched", "domain", "blk", "fs", "net", "gui", "guest",
+    };
     const gicv2_variants = [_][]const u8{
         "sched", "ipc", "blk", "fs", "net", "gui",
     };
@@ -1711,6 +1714,16 @@ pub fn build(b: *std.Build) void {
     // Raspberry Pi 5's — which no other row would ever execute.
     if (arch == .aarch64 and !force_hvf) for (gicv2_variants) |vn| {
         const label = b.fmt("{s}+gicv2", .{vn});
+        if (!check_filter.selected(only, label)) continue;
+        _ = Variant.add(b, run_check, vn, label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    };
+    // And with 6 GB of RAM (the `+6g` rows, both ports): memory above
+    // 4 GB, which the frame allocator hands out first once the kernel's
+    // page tables are live — page tables, kernel objects, user pages and
+    // DMA buffers all land there, as they do on real machines and never
+    // do in a 512 MB drill.
+    if (!force_hvf) for (bigmem_variants) |vn| {
+        const label = b.fmt("{s}+6g", .{vn});
         if (!check_filter.selected(only, label)) continue;
         _ = Variant.add(b, run_check, vn, label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
     };

@@ -6228,7 +6228,9 @@ fn appendBase(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []con
         "-smp",
         "4",
         "-m",
-        "512M",
+        // A `+6g` row: RAM that reaches past 4 GB, which the frame
+        // allocator hands out first.
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else "512M",
         "-display",
         "none",
         "-nic",
@@ -6268,7 +6270,9 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         "-smp",
         "4",
         "-m",
-        "512M",
+        // A `+6g` row: RAM that reaches past 4 GB, which the frame
+        // allocator hands out first.
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else "512M",
         "-display",
         "none",
         "-monitor",
