@@ -26,6 +26,7 @@ pub const Info = struct {
     pcie: ?PcieHost,
     smmu: ?dt.Smmu = null,
     its: ?Reg = null,
+    gic: ?dt.Gic = null,
     /// A firmware framebuffer for the console; QEMU virt's devicetree
     /// boot brings none.
     framebuffer: ?fbcon.Framebuffer = null,
@@ -57,6 +58,7 @@ pub fn discover(boot_arg: u64) Info {
         .pcie = pcie,
         .smmu = fdt.smmu(),
         .its = fdt.findReg("arm,gic-v3-its"),
+        .gic = fdt.gic(),
         .rtc = fdt.findReg("arm,pl031"),
     };
 }
@@ -72,6 +74,8 @@ pub fn rtcSeconds(info: *const Info) ?u64 {
 
 /// The IOMMU, once the memory map is up (its registers need a mapping).
 pub fn initIommu(info: *const Info) void {
+    // The SMMU configures its interrupt lines: the controller first.
+    gic.adopt(info.gic orelse @panic("devicetree: no interrupt controller (GICv3 or GICv2)"));
     if (info.smmu) |i| smmu.init(i) else log.warn("devicetree: no SMMU; device DMA is untranslated", .{});
 }
 

@@ -64,6 +64,12 @@ comptime {
         \\        orr     x2, x2, #(1 << 27)              // TGE
         \\        msr     hcr_el2, x2
         \\        isb
+        \\        // The GIC's system-register interface, where the core has
+        \\        // one (ID_AA64PFR0_EL1.GIC): a GICv2 machine does not, and
+        \\        // ICC_SRE_EL2 is undefined there.
+        \\        mrs     x2, id_aa64pfr0_el1
+        \\        ubfx    x2, x2, #24, #4
+        \\        cbz     x2, 20f
         \\        mov     x2, #0x9                        // ICC_SRE_EL2: SRE | Enable
         \\        msr     icc_sre_el2, x2
         \\        isb
@@ -130,6 +136,9 @@ comptime {
         \\        orr     x2, x2, #(1 << 27)              // TGE
         \\        msr     hcr_el2, x2
         \\        isb
+        \\        mrs     x2, id_aa64pfr0_el1
+        \\        ubfx    x2, x2, #24, #4
+        \\        cbz     x2, 21f
         \\        mov     x2, #0x9                        // ICC_SRE_EL2: SRE | Enable
         \\        msr     icc_sre_el2, x2
         \\        isb

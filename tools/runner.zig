@@ -304,7 +304,7 @@ pub fn main(init: std.process.Init) !u8 {
     while (i + 1 < argv.len) : (i += 2) {
         const label = argv[i];
         const bin = argv[i + 1];
-        const base = if (std.mem.endsWith(u8, label, "+rs")) label[0 .. label.len - 3] else label;
+        const base = @import("check_filter.zig").baseName(label);
         if (!@import("check_filter.zig").selected(only, label)) continue;
         var spec = specByName(base) orelse {
             std.debug.print("[FAIL] {s}: no spec for this test\n", .{label});
@@ -6220,7 +6220,9 @@ fn appendBase(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []con
     try args.appendSlice(gpa, &.{
         "qemu-system-aarch64",
         "-machine",
-        if (force_hvf) "virt,gic-version=3,iommu=smmuv3,accel=hvf,kernel-irqchip=off,its=on" else "virt,gic-version=3,iommu=smmuv3,virtualization=on",
+        // A `+gicv2` row boots the same drill on a GICv2: no ITS, so
+        // devices interrupt on INTx, and no ICH registers, so no guests.
+        if (force_hvf) "virt,gic-version=3,iommu=smmuv3,accel=hvf,kernel-irqchip=off,its=on" else if (std.mem.endsWith(u8, label, "+gicv2")) "virt,gic-version=2,iommu=smmuv3,virtualization=on" else "virt,gic-version=3,iommu=smmuv3,virtualization=on",
         "-cpu",
         if (force_hvf) "host" else "cortex-a76",
         "-smp",

@@ -2813,6 +2813,62 @@ not fix, each verified by reading:
 - Host unit tests cover the pure libraries and the ABI, not the
   kernel; kernel code is tested only under QEMU.
 
+**Raspberry Pi 5: the first real board** (decided 2026-11-30)
+
+The goals: the desktop on the Pi's HDMI output; a headless Pi reachable
+from other operating systems; later, an installer for it and for most
+hosts, so nothing is set up by copying a disk image. The board: BCM2712,
+four Cortex-A76, a GIC-400 (GICv2), a PL011 debug UART on the 3-pin
+connector (the user's Debug Probe reads it), PSCI over SMC, the RP1
+(Ethernet, USB) behind one PCIe controller and the NVMe HAT behind
+another. No QEMU model exists, so everything that can be written under
+the gate is, and the board gets its own hardware loop. Facts below are
+from the Pi's devicetree (raspberrypi/linux `rpi-6.12.y`,
+`bcm2712*.dtsi`), not from memory.
+
+Decisions:
+
+- **One aarch64 kernel, devicetree-driven.** The interrupt controller,
+  UART, memory and cores come from the tree. What cannot — the image's
+  load address (RAM starts at 0 on the Pi, 0x40000000 on virt) and the
+  console the first instructions print on — is a build-time board
+  choice, and nothing else is.
+- **DMA trust is a property of the machine, never a setting.** With an
+  IOMMU the kernel enforces as today and nothing can opt out. Without
+  one, DMA grants are refused unless the board is one the port names as
+  "no usable IOMMU, DMA drivers trusted"; an unknown board fails closed.
+  The mode is logged at boot and readable from userspace. The Pi 5 has
+  Broadcom IOMMUs (`brcm,bcm2712-iommu`; one is labelled for PCIe2/RP1)
+  but its tree attaches none to the PCIe controllers: whether one can
+  confine RP1 or NVMe DMA is an open question to answer on hardware
+  before the Pi is declared a trusted-DMA board. QEMU without an SMMU
+  today only warns ("DMA is untranslated"); that becomes a refusal.
+- **Remote access is standard protocols:** SSH for a shell, RFB (VNC)
+  through it for the desktop later. The fabric stays moss-to-moss.
+
+Order (each step ends gate-green):
+
+1. ✅ GICv2 beside GICv3, chosen from the tree (2026-11-30, see Landed).
+2. The board choice: load address, early console, PL011 set up from
+   its clock, cores by their devicetree MPIDR (the Pi numbers them in
+   Aff1; the port reads Aff0), `reserved-memory` honoured (the Pi keeps
+   firmware at 0..0x80000), the UART found through `stdout-path`.
+3. The hardware loop: a drill on the Pi, driven over the debug UART —
+   first by SD card, then network boot so no card is swapped.
+4. Serial boot to an msh shell on the Pi. No devices.
+5. HDMI: the firmware framebuffer (the mailbox property interface;
+   the tree carries no `simple-framebuffer`) under `fbcon`, then a
+   dumb-framebuffer backend for the display service.
+6. NVMe, written under QEMU (`-device nvme`) on both ports; then the
+   `brcm,bcm2712-pcie` controller and its MSI (`brcm,bcm2712-mip`).
+7. RP1 and its Ethernet (`cdns,macb`): headless is complete. SSH in
+   parallel, under QEMU.
+8. xHCI (RP1's are `snps,dwc3`; QEMU's `qemu-xhci` for the gate), hubs,
+   HID keyboard and mouse: the desktop is usable.
+9. The installer: partitioning and each platform's boot partition (the
+   Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
+   as the first install source.
+
 **x86_64 emulator compatibility**
 
 - QEMU 11 renamed `x-scalable-mode` / `x-flts` to `scalable-mode` / `fsts`
@@ -2881,6 +2937,30 @@ not fix, each verified by reading:
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **GICv2 beside GICv3, from the devicetree (2026-11-30).** The first
+  Raspberry Pi 5 prerequisite, and the one QEMU can test. `gic.zig` is
+  one driver that adopts whichever controller the tree names; the two
+  share the distributor's enable/pending/config layout and differ in
+  core bring-up, SPI routing (ITARGETSR bytes for IROUTER), the SGI
+  (GICD_SGIR for ICC_SGI1R) and take/retire (GICC_IAR/EOIR, with the
+  whole IAR kept per core because an SGI's end-of-interrupt must carry
+  its source core). Addresses come from the tree through a new
+  `dt.regsOf`, which translates `reg` up through every enclosing bus's
+  `ranges` under each bus's own cell counts — the Pi's controller sits
+  under a one-cell `soc` bus that lifts it above 64 GB — and matches
+  compatible entries whole (the old substring match would take
+  `arm,gic-v3` for its own ITS child). Six `+gicv2` rows join the
+  aarch64 gate (`sched`, `ipc`, `blk`, `fs`, `net`, `gui` on
+  `gic-version=2`): no ITS there, so devices run on INTx, and no ICH
+  registers, so `vm.isHost()` is false. Three things the fixed
+  addresses had been hiding: the SMMU configures its interrupt lines
+  before the distributor's init, so the controller is adopted (bases,
+  mappings) ahead of the IOMMU; the boot path wrote ICC_SRE_EL2
+  unconditionally, undefined on a core without the system-register
+  interface, now behind ID_AA64PFR0_EL1.GIC; and the VMM's devicetree
+  for a moss guest named no interrupt controller at all — the guest
+  had been finding its emulated GIC by the same constants.
 
 - ✅ **TCG editing and hosted runtime coverage (2026-10-20).** Raw QEMU
   traces caught the 32-entry virtio-input queue overflowing around select-all;

@@ -10,7 +10,8 @@ frontier — every unstarted arc and every residual, kept current; the
 
 - `zig build check` — THE gate: every drill in build.zig's `variants`
   list under QEMU (77 today), 6 of them again under a ReleaseSafe kernel
-  (`+rs` rows), + host unit tests; drills run 3 at a time on the M3
+  (`+rs` rows) and, on aarch64, 6 on a GICv2 machine (`+gicv2` rows),
+  + host unit tests; drills run 3 at a time on the M3
   (`-Djobs=N`, default cores/4), ~2 min; the net drill needs `openssl`
   on PATH. Run before every commit. Failure logs: `zig-out/check/*.log`.
   `-Donly=a,b+rs` for a subset, `-Dsoak=N` to repeat (flaky hunts),

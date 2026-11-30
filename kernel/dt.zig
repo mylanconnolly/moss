@@ -23,6 +23,14 @@ pub const PcieHost = struct {
     intx_base: u32,
 };
 
+/// The interrupt controller's two windows: the distributor, and the
+/// redistributors (v3) or the CPU interface (v2).
+pub const Gic = struct {
+    version: enum { v2, v3 },
+    dist: Reg,
+    cpu: Reg,
+};
+
 pub const Smmu = struct {
     base: u64,
     size: u64,
@@ -226,59 +234,112 @@ pub const Fdt = struct {
     }
 
     /// The reg window of the first node, at any depth, whose compatible
-    /// list names `compat` — assuming 2/2 address/size cells all the way
-    /// down (true of the GIC's `its@` child on QEMU virt).
+    /// list names `compat`, as a CPU-physical address.
     pub fn findReg(self: Fdt, compat: []const u8) ?Reg {
-        var depth: i32 = 0;
+        var out: [1]Reg = undefined;
+        const found = self.regsOf(&.{compat}, &out) orelse return null;
+        return if (found.len > 0) found[0] else null;
+    }
+
+    /// The interrupt controller: a GICv3 (distributor, redistributors)
+    /// or a GICv2 (distributor, CPU interface). Null when the tree names
+    /// neither.
+    pub fn gic(self: Fdt) ?Gic {
+        var out: [2]Reg = undefined;
+        if (self.regsOf(&.{"arm,gic-v3"}, &out)) |r| {
+            if (r.len == 2) return .{ .version = .v3, .dist = r[0], .cpu = r[1] };
+        }
+        if (self.regsOf(&.{ "arm,gic-400", "arm,cortex-a15-gic" }, &out)) |r| {
+            if (r.len == 2) return .{ .version = .v2, .dist = r[0], .cpu = r[1] };
+        }
+        return null;
+    }
+
+    /// The `reg` entries (as many as fit in `out`) of the first node, at
+    /// any depth, whose compatible list holds one of `compats` exactly —
+    /// translated to CPU-physical addresses through every enclosing bus's
+    /// `ranges`, under each bus's own #address-cells / #size-cells. Null
+    /// when no node matches or the match has no reg.
+    pub fn regsOf(self: Fdt, compats: []const []const u8, out: []Reg) ?[]Reg {
+        // What the node at each depth declares for its children (the
+        // spec's defaults until it says otherwise), and its own pending
+        // match: a node's properties come in any order, so the verdict
+        // waits for its end.
+        const Level = struct {
+            ac: u32 = 2,
+            sc: u32 = 1,
+            ranges: ?[]const u8 = null,
+            match: bool = false,
+            reg: ?[]const u8 = null,
+        };
+        var levels: [16]Level = @splat(.{});
+        var depth: usize = 0;
         var pos: usize = self.struct_off;
-        var match = false;
-        var base: u64 = 0;
-        var size: u64 = 0;
-        // Properties may precede or follow `compatible` within a node, so
-        // a node's reg is remembered until its end.
-        var have_reg = false;
-        var stack_match: [16]bool = @splat(false);
-        var stack_reg: [16]struct { b: u64, s: u64, ok: bool } = undefined;
         while (true) {
             const tok = self.word(&pos) catch return null;
             switch (tok) {
                 tok_begin_node => {
                     _ = self.nodeName(&pos) catch return null;
-                    if (depth >= 0 and depth < 16) {
-                        stack_match[@intCast(depth)] = match;
-                        stack_reg[@intCast(depth)] = .{ .b = base, .s = size, .ok = have_reg };
-                    }
                     depth += 1;
-                    match = false;
-                    have_reg = false;
+                    if (depth >= levels.len) return null;
+                    levels[depth] = .{};
                 },
                 tok_end_node => {
-                    if (match and have_reg) return .{ .base = base, .size = size };
+                    if (depth == 0) return null;
+                    const node = levels[depth];
+                    if (node.match) {
+                        const reg = node.reg orelse return null;
+                        const parent = levels[depth - 1];
+                        const stride = (parent.ac + parent.sc) * 4;
+                        if (stride == 0) return null;
+                        var n: usize = 0;
+                        var off: usize = 0;
+                        while (off + stride <= reg.len and n < out.len) : (off += stride) {
+                            var addr = cells(reg[off..], parent.ac);
+                            const size = cells(reg[off + parent.ac * 4 ..], parent.sc);
+                            // Up through each enclosing bus: the node at
+                            // depth k maps its children's addresses into
+                            // its parent's space.
+                            var k = depth - 1;
+                            while (k >= 2) : (k -= 1) {
+                                addr = translate(levels[k].ranges, levels[k].ac, levels[k - 1].ac, levels[k].sc, addr) orelse return null;
+                            }
+                            out[n] = .{ .base = addr, .size = size };
+                            n += 1;
+                        }
+                        return out[0..n];
+                    }
                     depth -= 1;
-                    if (depth <= 0) break;
-                    match = stack_match[@intCast(depth)];
-                    base = stack_reg[@intCast(depth)].b;
-                    size = stack_reg[@intCast(depth)].s;
-                    have_reg = stack_reg[@intCast(depth)].ok;
+                    if (depth == 0) return null;
                 },
                 tok_prop => {
                     const len = self.word(&pos) catch return null;
                     const name_off = self.word(&pos) catch return null;
                     const data = self.bytes(&pos, len) catch return null;
                     const name = self.string(name_off) catch return null;
+                    if (depth == 0) continue;
+                    const node = &levels[depth];
                     if (std.mem.eql(u8, name, "compatible")) {
-                        if (std.mem.indexOf(u8, data, compat) != null) match = true;
-                    } else if (std.mem.eql(u8, name, "reg") and data.len >= 16) {
-                        base = be64(data[0..8]);
-                        size = be64(data[8..16]);
-                        have_reg = true;
+                        var it = std.mem.splitScalar(u8, data, 0);
+                        while (it.next()) |entry| {
+                            for (compats) |c| {
+                                if (std.mem.eql(u8, entry, c)) node.match = true;
+                            }
+                        }
+                    } else if (std.mem.eql(u8, name, "reg")) {
+                        node.reg = data;
+                    } else if (std.mem.eql(u8, name, "ranges")) {
+                        node.ranges = data;
+                    } else if (std.mem.eql(u8, name, "#address-cells") and data.len == 4) {
+                        node.ac = be32(data[0..4]);
+                    } else if (std.mem.eql(u8, name, "#size-cells") and data.len == 4) {
+                        node.sc = be32(data[0..4]);
                     }
                 },
                 tok_nop => {},
-                else => break,
+                else => return null,
             }
         }
-        return null;
     }
 
     /// The /chosen bootargs string (QEMU -append), if present.
@@ -347,6 +408,29 @@ pub const Fdt = struct {
         return self.blob[start..end];
     }
 };
+
+/// A big-endian value of `n` cells; of a wider one, the low 64 bits.
+fn cells(data: []const u8, n: u32) u64 {
+    var v: u64 = 0;
+    for (0..n) |i| v = (v << 32) | be32(data[i * 4 ..][0..4]);
+    return v;
+}
+
+/// A child-bus address through one bus's `ranges`: absent, the bus does
+/// not translate (null); empty, it is the identity.
+fn translate(ranges: ?[]const u8, child_ac: u32, parent_ac: u32, child_sc: u32, addr: u64) ?u64 {
+    const r = ranges orelse return null;
+    if (r.len == 0) return addr;
+    const stride = (child_ac + parent_ac + child_sc) * 4;
+    var off: usize = 0;
+    while (off + stride <= r.len) : (off += stride) {
+        const child = cells(r[off..], child_ac);
+        const parent = cells(r[off + child_ac * 4 ..], parent_ac);
+        const size = cells(r[off + (child_ac + parent_ac) * 4 ..], child_sc);
+        if (addr >= child and addr - child < size) return parent + (addr - child);
+    }
+    return null;
+}
 
 fn be32(b: *const [4]u8) u32 {
     return std.mem.readInt(u32, b, .big);
@@ -451,4 +535,126 @@ test "parses memory regions from a synthetic FDT" {
     try std.testing.expectEqual(@as(u64, 0x2eff_0000), host.mmio_size);
     try std.testing.expectEqual(@as(u32, 3), host.intx_base);
     try std.testing.expect(fdt.smmu() == null);
+}
+
+/// A flattened tree assembled in a test: nodes and properties in call
+/// order, the strings block built as names are first used.
+const TestTree = struct {
+    a: std.mem.Allocator,
+    body: std.ArrayList(u8) = .empty,
+    strings: std.ArrayList(u8) = .empty,
+    blob: std.ArrayList(u8) = .empty,
+
+    fn deinit(t: *TestTree) void {
+        t.body.deinit(t.a);
+        t.strings.deinit(t.a);
+        t.blob.deinit(t.a);
+    }
+
+    fn word(t: *TestTree, v: u32) !void {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, v, .big);
+        try t.body.appendSlice(t.a, &buf);
+    }
+
+    fn pad(t: *TestTree) !void {
+        while (t.body.items.len % 4 != 0) try t.body.append(t.a, 0);
+    }
+
+    fn begin(t: *TestTree, name: []const u8) !void {
+        try t.word(tok_begin_node);
+        try t.body.appendSlice(t.a, name);
+        try t.body.append(t.a, 0);
+        try t.pad();
+    }
+
+    fn end(t: *TestTree) !void {
+        try t.word(tok_end_node);
+    }
+
+    fn prop(t: *TestTree, name: []const u8, data: []const u8) !void {
+        var needle: [64]u8 = undefined;
+        @memcpy(needle[0..name.len], name);
+        needle[name.len] = 0;
+        const off = std.mem.indexOf(u8, t.strings.items, needle[0 .. name.len + 1]) orelse blk: {
+            const at = t.strings.items.len;
+            try t.strings.appendSlice(t.a, needle[0 .. name.len + 1]);
+            break :blk at;
+        };
+        try t.word(tok_prop);
+        try t.word(@intCast(data.len));
+        try t.word(@intCast(off));
+        try t.body.appendSlice(t.a, data);
+        try t.pad();
+    }
+
+    fn propCells(t: *TestTree, name: []const u8, values: []const u32) !void {
+        var buf: [64]u8 = undefined;
+        for (values, 0..) |v, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], v, .big);
+        try t.prop(name, buf[0 .. values.len * 4]);
+    }
+
+    fn finish(t: *TestTree) !Fdt {
+        try t.word(tok_end);
+        try t.blob.appendSlice(t.a, &[_]u8{0} ** 40);
+        try t.blob.appendSlice(t.a, t.body.items);
+        const strings_off: u32 = @intCast(t.blob.items.len);
+        try t.blob.appendSlice(t.a, t.strings.items);
+        std.mem.writeInt(u32, t.blob.items[0..4], magic, .big);
+        std.mem.writeInt(u32, t.blob.items[4..8], @intCast(t.blob.items.len), .big);
+        std.mem.writeInt(u32, t.blob.items[8..12], 40, .big);
+        std.mem.writeInt(u32, t.blob.items[12..16], strings_off, .big);
+        return Fdt.parse(t.blob.items.ptr);
+    }
+};
+
+test "a device under a bus is found at its CPU-physical address" {
+    // The Raspberry Pi 5's shape: the interrupt controller and the debug
+    // UART sit under a one-cell bus whose ranges lift them above 64 GB.
+    var t: TestTree = .{ .a = std.testing.allocator };
+    defer t.deinit();
+    try t.begin("");
+    try t.propCells("#address-cells", &.{2});
+    try t.propCells("#size-cells", &.{2});
+    try t.begin("soc@107c000000");
+    try t.prop("compatible", "simple-bus\x00");
+    try t.propCells("#address-cells", &.{1});
+    try t.propCells("#size-cells", &.{1});
+    try t.propCells("ranges", &.{ 0, 0x10, 0, 0x80000000 });
+    try t.begin("interrupt-controller@7fff9000");
+    try t.prop("compatible", "arm,gic-400\x00");
+    try t.propCells("reg", &.{ 0x7fff9000, 0x1000, 0x7fffa000, 0x2000, 0x7fffc000, 0x2000, 0x7fffe000, 0x2000 });
+    try t.end();
+    // reg before compatible: a node's properties come in any order.
+    try t.begin("serial@7d001000");
+    try t.propCells("reg", &.{ 0x7d001000, 0x200 });
+    try t.prop("compatible", "arm,pl011-axi\x00arm,pl011\x00arm,primecell\x00");
+    try t.end();
+    try t.end();
+    // A bus without ranges translates nothing: its children have no
+    // CPU-physical address.
+    try t.begin("i2c@0");
+    try t.propCells("#address-cells", &.{1});
+    try t.propCells("#size-cells", &.{0});
+    try t.begin("rtc@68");
+    try t.prop("compatible", "arm,pl031\x00");
+    try t.propCells("reg", &.{0x68});
+    try t.end();
+    try t.end();
+    try t.end();
+    const fdt = try t.finish();
+
+    const g = fdt.gic().?;
+    try std.testing.expect(g.version == .v2);
+    try std.testing.expectEqual(@as(u64, 0x10_7fff_9000), g.dist.base);
+    try std.testing.expectEqual(@as(u64, 0x1000), g.dist.size);
+    try std.testing.expectEqual(@as(u64, 0x10_7fff_a000), g.cpu.base);
+    try std.testing.expectEqual(@as(u64, 0x2000), g.cpu.size);
+
+    const uart = fdt.findReg("arm,pl011").?;
+    try std.testing.expectEqual(@as(u64, 0x10_7d00_1000), uart.base);
+    try std.testing.expectEqual(@as(u64, 0x200), uart.size);
+    // Compatible entries match whole, not by prefix.
+    try std.testing.expect(fdt.findReg("arm,pl01") == null);
+    try std.testing.expect(fdt.findReg("arm,pl031") == null);
 }

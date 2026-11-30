@@ -9786,6 +9786,19 @@ device) — the seat model is the same either way.
 
 ## Platform and boot
 
+The interrupt controller is whichever the devicetree names: a GICv3
+(QEMU `virt`, with its ITS) or a GICv2 (the Raspberry Pi 5's GIC-400;
+`virt` under `gic-version=2`, which is how the gate's `+gicv2` rows
+exercise it). `gic.zig` holds both behind one set of calls and a
+boot-time flag; its windows are mapped from the tree's `reg`, translated
+through the enclosing buses' `ranges` (`dt.regsOf`), not from constants.
+On a v2 there is no ITS (devices interrupt on INTx) and no virtual CPU
+interface this port drives (no guests). The lesson of putting it in:
+three callers had been leaning on the fixed addresses without saying so
+— the SMMU enabling its lines before the distributor was initialised,
+the boot path's unconditional ICC_SRE_EL2, and the VMM's guest
+devicetree, which described no controller at all.
+
 First target: aarch64 on QEMU `virt` (GICv3, generic timer, PSCI, virtio),
 chosen because Hypervisor.framework makes the edit-compile-boot loop
 near-native on the Apple Silicon dev machine and the platform has essentially

@@ -1582,6 +1582,9 @@ pub fn build(b: *std.Build) void {
     const release_variants = [_][]const u8{
         "sched", "domain", "ipc", "sandbox", "fs", "users",
     };
+    const gicv2_variants = [_][]const u8{
+        "sched", "ipc", "blk", "fs", "net", "gui",
+    };
     const Variant = struct {
         fn add(
             bb: *std.Build,
@@ -1664,7 +1667,15 @@ pub fn build(b: *std.Build) void {
         if (!check_filter.selected(only, label)) continue;
         _ = Variant.add(b, run_check, vn, label, .ReleaseSafe, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
     }
-    // The gate: every drill and the +rs rows, on whichever port -Darch names.
+    // And on a GICv2 machine (the `+gicv2` rows, aarch64 only): the
+    // interrupt controller real boards without a GICv3 have — the
+    // Raspberry Pi 5's — which no other row would ever execute.
+    if (arch == .aarch64 and !force_hvf) for (gicv2_variants) |vn| {
+        const label = b.fmt("{s}+gicv2", .{vn});
+        if (!check_filter.selected(only, label)) continue;
+        _ = Variant.add(b, run_check, vn, label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    };
+    // The gate: every drill and the suffixed rows, on whichever port -Darch names.
     const check_step = b.step("check", "Run the full OS test suite in QEMU (plus host unit tests); -Darch=x86_64 runs it on the x86_64 port");
     check_step.dependOn(test_step);
     check_step.dependOn(&run_check.step);
