@@ -2864,11 +2864,12 @@ Order (each step ends gate-green):
    its verdict, and network boot so no card is swapped. The EEPROM is
    set to `BOOT_ORDER=0xf461` (SD, NVMe, USB): card in is moss, card out
    is the Raspberry Pi OS on the NVMe.
-4. Serial boot to an msh shell on the Pi. No devices. Built and
-   gate-proven on QEMU's serial port (2026-11-30, see Landed: platform
-   devices, the `uart` driver, `ramblk`, profile `serial`); the Pi's
-   `cmdline.txt` is `profile=serial interactive`. Not yet run on the
-   board. Owed after it: entropy on the Pi (nothing in this profile
+4. ✅ Serial boot to an msh shell on the Pi (2026-11-30, see Landed:
+   platform devices, the `uart` driver, `ramblk`, profile `serial`).
+   Gate-proven on QEMU's serial port, and on the board the user reports
+   a working terminal over the Debug Probe (`cmdline.txt` is
+   `profile=serial interactive`); no log of that session was kept.
+   Owed after it: entropy on the Pi (nothing in this profile
    draws on the pool; the fabric and TLS will — the SoC has an RNG).
 5. HDMI: the firmware framebuffer (the mailbox property interface;
    the tree carries no `simple-framebuffer`) under `fbcon`, then a
