@@ -2821,6 +2821,12 @@ not fix, each verified by reading:
   in the appearance change reaching the chrome, or in the menu the
   drill drives, not load and not heat. Uninvestigated, and the main
   reason a full aarch64 gate is not reliably green.
+- `guishell` failed one full aarch64 gate on 2026-11-30 ("Files did
+  not relaunch for persistence check") on a change that touches
+  nothing it runs; it passed alone minutes earlier. Another of the GUI
+  drills' intermittents; with `guishellro` it means the last five full
+  aarch64 gates of that day each failed exactly one GUI or cluster
+  drill, a different one almost every time.
 - Seen once each in full aarch64 gates on 2026-11-30 and not
   reproduced alone (4 of 4, 6 of 6, 3 of 3 in soaks): `webexit` ("the
   tab's fetches did not move to node 2", twice) and `largetext`
@@ -2897,7 +2903,19 @@ Order (each step ends gate-green):
 6. NVMe, written under QEMU (`-device nvme`) on both ports; then the
    `brcm,bcm2712-pcie` controller and its MSI (`brcm,bcm2712-mip`).
 7. RP1 and its Ethernet (`cdns,macb`): headless is complete. SSH in
-   parallel, under QEMU.
+   parallel, under QEMU. RP1 is reachable (2026-11-30, see Landed:
+   `pciebrcm`); the controller answers and its clocks are already on.
+   Still to do, in order: where `netsvc`'s device half ends and its
+   stack begins (it is virtio-net's today); confinement of RP1's DMA
+   before it is made a bus master — the SoC's `bcm2712-iommu` for this
+   link with its bypass range off (Linux runs it with the bypass on;
+   one table for everything behind RP1, so one domain owns RP1's DMA,
+   or the table is the union), proven by a refused access as the smmu
+   drill proves the SMMU, with "DMA drivers trusted" only if that
+   fails; the GEM driver and its PHY, polled first; RP1's interrupts
+   (MSI-X through `brcm,bcm2712-mip`). The NVMe HAT is on the other
+   link, which has no IOMMU: the candidate there is this controller's
+   inbound window, limited to a block reserved for the driver.
 8. xHCI (RP1's are `snps,dwc3`; QEMU's `qemu-xhci` for the gate), hubs,
    HID keyboard and mouse: the desktop is usable.
 9. The installer: partitioning and each platform's boot partition (the
@@ -2979,6 +2997,37 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **RP1 reached: the start of the Pi's PCIe driver (2026-11-30).**
+  Everything on the Raspberry Pi 5 that is not the SoC — Ethernet, USB
+  — is inside RP1, behind a PCIe link moss had no driver for. The
+  bootloader brings that link up and loads RP1's firmware, and
+  `pciex4_reset=0` in config.txt keeps it from resetting the link
+  before the kernel starts (its log stops printing "PCI2 reset"). Three
+  boots found out what that leaves. A probe reading the Ethernet
+  controller at the devicetree's address got 0xdeaddead four times —
+  not data: the host controller's "read failed" value (Linux's driver
+  overwrites it with all ones, which is how it was identified). A
+  second probe read the host controller itself: link up, but the
+  bootloader's outbound window sends CPU 0x1c_0000_0000 to PCI
+  0x8000_0000 where the tree has CPU 0x1f_0000_0000 to PCI 0, and the
+  root port's bus numbers are zero, so RP1's configuration space
+  answered all ones. The tree describes what Linux programs, not what
+  firmware leaves. `user/pciebrcm.zig` makes the hardware match the
+  tree: the window, the root port's bus and forwarded memory, RP1's
+  BARs (BAR1, the peripherals, at PCI 0), memory decoding on, failed
+  reads as all ones. RP1 is deliberately not made a bus master: it
+  can be read and written and cannot touch memory, until a driver that
+  needs DMA turns that on with something confining it. Third boot:
+  RP1's clock block reads, the Ethernet clocks are already enabled
+  (`clk_eth ctrl` 0x10000800), and the controller's module ID is
+  0x00070109 — a Cadence GEM. `dtsvc` gained the three devices (the
+  controller by its path: the Pi has three with one compatible); a
+  driver behind a bus asks the bus driver `BusReq.ready` before it
+  touches anything, which is the whole of start ordering; `rp1probe`
+  stays as the diagnostic (`start rp1probe`). None of this exists
+  under QEMU, so none of it is in the gate: it was proven on the
+  board, by hand.
 
 - ✅ **dtsvc: the devicetree read by a program (2026-11-30).** The
   first platform devices (the console UART, the RNG200) were

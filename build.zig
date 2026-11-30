@@ -649,6 +649,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ramblk", .src = "user/ramblk.zig" },
         .{ .name = "rng200", .src = "user/rng200.zig" },
         .{ .name = "dtsvc", .src = "user/dtsvc.zig" },
+        .{ .name = "rp1probe", .src = "user/rp1probe.zig" },
+        .{ .name = "pciebrcm", .src = "user/pciebrcm.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -888,7 +890,8 @@ pub fn build(b: *std.Build) void {
         "conf/sessiongui/chooser.msh",    "conf/units/chooser.msh",
         "conf/units/uart.msh",            "conf/units/ramblk.msh",
         "conf/units/msh-serial.msh",      "conf/units/rng200.msh",
-        "conf/units/rng200-dump.msh",
+        "conf/units/rng200-dump.msh",     "conf/units/rp1probe.msh",
+        "conf/units/pcie-rp1.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -1096,6 +1099,9 @@ pub fn build(b: *std.Build) void {
         // os_check=0: the bootloader otherwise refuses a kernel that is
         // not a Linux it recognises. uart_2ndstage: its own progress on
         // the UART, so a silent kernel can be told from a failed load.
+        // pciex4_reset=0: do not reset the PCIe link to RP1 before
+        // starting the kernel — the bootloader has brought it up and
+        // loaded RP1's firmware, and moss has no driver to do it again.
         pi_step.dependOn(&b.addInstallFileWithDir(pi_files.add("config.txt",
             \\# moss on a Raspberry Pi 5 (written by `zig build -Dboard=rpi5 rpi5-boot`).
             \\kernel=kernel8.img
@@ -1103,6 +1109,7 @@ pub fn build(b: *std.Build) void {
             \\os_check=0
             \\enable_uart=1
             \\uart_2ndstage=1
+            \\pciex4_reset=0
             \\
         ), pi_dir, "config.txt").step);
         // The kernel's boot arguments: the bootloader puts this line in

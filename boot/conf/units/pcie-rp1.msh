@@ -1,0 +1,10 @@
+# The PCIe link to RP1 (Raspberry Pi 5): Broadcom's host controller,
+# made to match the devicetree's addressing so that RP1's peripherals
+# are where dtsvc registered them. Started by whatever needs a device
+# behind it (a `{ tag: bus, unit: pcie-rp1 }` give).
+{
+  image: pciebrcm
+  give: [
+    { tag: device, device: pcie_brcm }
+  ]
+}

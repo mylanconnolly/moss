@@ -45,6 +45,20 @@ const Known = struct {
 const known = [_]Known{
     // The Raspberry Pi 5's hardware random number generator (rng200).
     .{ .compatible = "brcm,bcm2711-rng200", .kind = .hwrng, .interrupt = false },
+    // The Raspberry Pi 5's Ethernet controller, inside RP1 behind a PCIe
+    // link the bootloader brought up. Its interrupt is RP1's own, not a
+    // GIC line the tree can name here, so none is handed over yet.
+    .{ .compatible = "raspberrypi,rp1-gem", .kind = .gem, .interrupt = false },
+    // RP1's clock block.
+    .{ .compatible = "raspberrypi,rp1-clocks", .kind = .rp1_clocks, .interrupt = false },
+};
+
+/// Devices found by where they are, when what they are does not single
+/// one out: the Pi 5 has three PCIe controllers with one compatible, and
+/// the one RP1 sits behind is the node at this path.
+const KnownPath = struct { path: []const u8, kind: shared.DeviceKind };
+const known_paths = [_]KnownPath{
+    .{ .path = "/axi/pcie@1000120000", .kind = .pcie_brcm },
 };
 
 const max_found = 16;
@@ -105,6 +119,10 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
     for (known) |k| {
         const d = fdt.deviceByCompatible(&.{k.compatible}) orelse continue;
         register(log_h, k.kind, d, if (k.interrupt) d.intid orelse 0 else 0);
+    }
+    for (known_paths) |k| {
+        const d = fdt.deviceByPath(k.path) orelse continue;
+        register(log_h, k.kind, d, 0);
     }
 }
 

@@ -267,6 +267,18 @@ pub const CapKind = enum(u64) {
     platform = 15,
 };
 
+/// A bus driver's service to the drivers of the devices behind it.
+pub const BusReq = union(enum(u64)) {
+    /// Answered once the bus is configured: `up` when the devices behind
+    /// it can be reached at the addresses the platform describes.
+    ready: void,
+};
+
+pub const BusResp = union(enum(u64)) {
+    up: void,
+    down: void,
+};
+
 /// The enumerator's service: `next` hands over the next device cap.
 pub const PciReq = union(enum(u64)) {
     next: void,
@@ -515,6 +527,8 @@ pub const ImageId = enum(u64) {
     ramblk = 47,
     rng200 = 48,
     dtsvc = 49,
+    rp1probe = 50,
+    pciebrcm = 51,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -920,9 +934,13 @@ pub const CapTag = enum(u64) {
     /// The platform capability: for the devicetree enumerator, which
     /// maps the tree with it and registers the devices it finds.
     platform = 35,
+    /// The driver of the bus a device sits behind (a PCIe link's host
+    /// controller): a program whose device is reached through that bus
+    /// asks it `BusReq.ready` first and proceeds on `up`.
+    bus = 36,
 };
 
-pub const cap_tag_count = 36;
+pub const cap_tag_count = 37;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
@@ -948,6 +966,16 @@ pub const DeviceKind = enum(u64) {
     /// A hardware random number generator the platform describes (the
     /// Pi 5's RNG200): a page of registers, as `uart` is.
     hwrng = 33,
+    /// An Ethernet controller of the Cadence GEM family the platform
+    /// describes (the Raspberry Pi 5's, inside RP1).
+    gem = 34,
+    /// Broadcom's PCIe host controller (`brcm,bcm2712-pcie`): the
+    /// Raspberry Pi 5's links to RP1 and to the external connector.
+    /// Whoever holds it programs what the link's devices may reach.
+    pcie_brcm = 35,
+    /// RP1's clock block: what gates and divides the clocks of RP1's
+    /// peripherals (the Ethernet controller's among them).
+    rp1_clocks = 36,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -955,7 +983,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 34;
+pub const device_kind_count = 37;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

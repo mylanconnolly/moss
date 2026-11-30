@@ -239,7 +239,10 @@ fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     if (!@hasDecl(arch.platform, "platformDeviceAllowed")) return errno(.bad_state);
     const kind = std.enums.fromInt(shared.DeviceKind, frame.arg(1)) orelse return errno(.bad_arg);
     // The platform's kinds only: a virtio kind is a PCI function's.
-    if (kind != .uart and kind != .hwrng) return errno(.bad_arg);
+    switch (kind) {
+        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks => {},
+        else => return errno(.bad_arg),
+    }
     const pa = frame.arg(2);
     const len = frame.arg(3);
     const intid = frame.arg(4);
