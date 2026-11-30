@@ -77,7 +77,25 @@ const Give = struct {
     /// machine does not have, a settings view on a boot with no disk)
     /// is skipped, not fatal — the program sees the tag absent.
     optional: bool = false,
+    /// `profiles: [...]`: made only under these boot profiles (bit per
+    /// shared.BootProfile; 0 = any). `except: [...]`: not under these.
+    /// How one unit takes a different dependency on a different machine
+    /// — the filesystem's disk is the memory disk under `serial`.
+    only: u64 = 0,
+    except: u64 = 0,
 };
+
+/// A list of boot profile names as a bit per shared.BootProfile.
+fn profileMask(v: ?mshl.Value) u64 {
+    const list = v orelse return 0;
+    if (list != .list) return 0;
+    var mask: u64 = 0;
+    for (list.list) |item| {
+        const pn = str(item) orelse continue;
+        if (std.meta.stringToEnum(shared.BootProfile, pn)) |bp| mask |= @as(u64, 1) << @intCast(@intFromEnum(bp));
+    }
+    return mask;
+}
 
 fn parseV4(s: []const u8) ?u32 {
     var v: u32 = 0;
@@ -402,6 +420,8 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             } else continue;
             if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
             if (gr.get("optional")) |ov| give.optional = ov.asBool();
+            give.only = profileMask(gr.get("profiles"));
+            give.except = profileMask(gr.get("except"));
             u.gives[u.ngives] = give;
             u.ngives += 1;
         };
@@ -516,6 +536,7 @@ fn activate(u: *Unit) bool {
     var ok = true;
     for (u.gives[0..u.ngives]) |g| {
         if (!ok) break;
+        if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) continue;
         ok = giveOne(u, g);
         if (!ok and g.optional) {
             logLine("init: optional give skipped: ", @tagName(g.kind));

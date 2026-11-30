@@ -356,6 +356,11 @@ pub fn build(b: *std.Build) void {
         "fabric-test",
         "Run the multi-node fabric demo (use run-cluster)",
     ) orelse false;
+    const serial_test = b.option(
+        bool,
+        "serial-test",
+        "Run the serial-console drill: msh on the platform's UART (a userspace PL011 driver), its filesystem on the memory disk; boot with profile=serial",
+    ) orelse false;
     const shell_test = b.option(
         bool,
         "shell-test",
@@ -563,6 +568,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "net_test", net_test);
     build_opts.addOption(bool, "fabric_test", fabric_test);
     build_opts.addOption(bool, "shell_test", shell_test);
+    build_opts.addOption(bool, "serial_test", serial_test);
     build_opts.addOption(bool, "rng_test", rng_test);
     build_opts.addOption(bool, "users_test", users_test);
     build_opts.addOption(bool, "login_test", login_test);
@@ -635,6 +641,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "webnode", .src = "user/webnode.zig" },
         .{ .name = "webexit", .src = "user/webexit.zig" },
         .{ .name = "jsrun", .src = "user/jsrun.zig" },
+        .{ .name = "uart", .src = "user/uart.zig" },
+        .{ .name = "ramblk", .src = "user/ramblk.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -872,6 +880,8 @@ pub fn build(b: *std.Build) void {
         "conf/sessiongui/medit.msh",      "conf/units/gui-medit.msh",
         "conf/sessiongui/filepicker.msh", "conf/units/editor-filepicker.msh",
         "conf/sessiongui/chooser.msh",    "conf/units/chooser.msh",
+        "conf/units/uart.msh",            "conf/units/ramblk.msh",
+        "conf/units/msh-serial.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -1000,26 +1010,26 @@ pub fn build(b: *std.Build) void {
         const guest_blobs_src = guest_blobs.add("user_blobs.zig", "pub const bootfs = @embedFile(\"bootfs.marc\");\n");
         const gopts = b.addOptions();
         for ([_][]const u8{
-            "panic_test",      "fault_test",     "sched_test",      "domain_test",
-            "ipc_test",        "init_test",      "sandbox_test",    "flap_test",
-            "blk_test",        "gpu_test",       "term_test",       "input_test",
-            "seat_test",       "gseat_test",     "comp_test",       "focus_test",
-            "trust_test",      "readers_test",   "gui_test",        "guilogin_test",
-            "gtrust_test",     "gsession_test",  "lconsole_test",   "gisession_test",
-            "fs_test",         "net_test",       "fabric_test",     "shell_test",
-            "rng_test",        "smmu_test",      "vm_test",         "guest_test",
-            "vmnode_test",     "pan_test",       "cpu_test",        "users_test",
-            "login_test",      "flogin_test",    "dot_test",        "gboom_test",
-            "fontrescan_test", "ptr_test",       "pointer_test",    "guiclick_test",
-            "fontscale_test",  "guishell_test",  "guishellro_test", "display_test",
-            "largetext_test",  "power_test",     "restart_test",    "fabgui_test",
-            "fabsignal_test",  "locale_test",    "localeupd_test",  "desktop_test",
-            "topbar_test",     "dock_test",      "listdemo_test",   "explorer_test",
-            "browse_test",     "netbrowse_test", "cascade_test",    "terminal_test",
-            "editor_test",     "activity_test",  "netconf_test",    "console_test",
-            "nodes_test",      "nodevm_test",    "web_test",        "webpage_test",
-            "browser_test",    "jsrun_test",     "acid3_test",      "webfab_test",
-            "webexit_test",
+            "panic_test",    "fault_test",      "sched_test",     "domain_test",
+            "ipc_test",      "init_test",       "sandbox_test",   "flap_test",
+            "blk_test",      "gpu_test",        "term_test",      "input_test",
+            "seat_test",     "gseat_test",      "comp_test",      "focus_test",
+            "trust_test",    "readers_test",    "gui_test",       "guilogin_test",
+            "gtrust_test",   "gsession_test",   "lconsole_test",  "gisession_test",
+            "fs_test",       "net_test",        "fabric_test",    "shell_test",
+            "serial_test",   "rng_test",        "smmu_test",      "vm_test",
+            "guest_test",    "vmnode_test",     "pan_test",       "cpu_test",
+            "users_test",    "login_test",      "flogin_test",    "dot_test",
+            "gboom_test",    "fontrescan_test", "ptr_test",       "pointer_test",
+            "guiclick_test", "fontscale_test",  "guishell_test",  "guishellro_test",
+            "display_test",  "largetext_test",  "power_test",     "restart_test",
+            "fabgui_test",   "fabsignal_test",  "locale_test",    "localeupd_test",
+            "desktop_test",  "topbar_test",     "dock_test",      "listdemo_test",
+            "explorer_test", "browse_test",     "netbrowse_test", "cascade_test",
+            "terminal_test", "editor_test",     "activity_test",  "netconf_test",
+            "console_test",  "nodes_test",      "nodevm_test",    "web_test",
+            "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
+            "webfab_test",   "webexit_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1089,8 +1099,10 @@ pub fn build(b: *std.Build) void {
             \\
         ), pi_dir, "config.txt").step);
         // The kernel's boot arguments: the bootloader puts this line in
-        // the devicetree's /chosen/bootargs.
-        pi_step.dependOn(&b.addInstallFileWithDir(pi_files.add("cmdline.txt", "profile=system\n"), pi_dir, "cmdline.txt").step);
+        // the devicetree's /chosen/bootargs. The serial profile: msh on
+        // the debug UART, the filesystem on a memory disk; `interactive`
+        // starts it with no drill around it.
+        pi_step.dependOn(&b.addInstallFileWithDir(pi_files.add("cmdline.txt", "profile=serial interactive\n"), pi_dir, "cmdline.txt").step);
     }
 
     // QEMU virt only provides a DTB for Linux-boot-protocol payloads, so the
@@ -1578,26 +1590,26 @@ pub fn build(b: *std.Build) void {
     if (only) |o| run_check.addArgs(&.{ "--only", o });
 
     const all_test_opts = [_][]const u8{
-        "panic_test",      "fault_test",     "sched_test",      "domain_test",
-        "ipc_test",        "init_test",      "sandbox_test",    "flap_test",
-        "blk_test",        "gpu_test",       "term_test",       "input_test",
-        "seat_test",       "gseat_test",     "comp_test",       "focus_test",
-        "trust_test",      "readers_test",   "gui_test",        "guilogin_test",
-        "gtrust_test",     "gsession_test",  "lconsole_test",   "gisession_test",
-        "fs_test",         "net_test",       "fabric_test",     "shell_test",
-        "rng_test",        "smmu_test",      "vm_test",         "guest_test",
-        "vmnode_test",     "pan_test",       "cpu_test",        "users_test",
-        "login_test",      "flogin_test",    "dot_test",        "gboom_test",
-        "fontrescan_test", "ptr_test",       "pointer_test",    "guiclick_test",
-        "fontscale_test",  "guishell_test",  "guishellro_test", "display_test",
-        "largetext_test",  "power_test",     "restart_test",    "fabgui_test",
-        "fabsignal_test",  "locale_test",    "localeupd_test",  "desktop_test",
-        "topbar_test",     "dock_test",      "listdemo_test",   "explorer_test",
-        "browse_test",     "netbrowse_test", "cascade_test",    "terminal_test",
-        "editor_test",     "activity_test",  "netconf_test",    "console_test",
-        "nodes_test",      "nodevm_test",    "web_test",        "webpage_test",
-        "browser_test",    "jsrun_test",     "acid3_test",      "webfab_test",
-        "webexit_test",
+        "panic_test",    "fault_test",      "sched_test",     "domain_test",
+        "ipc_test",      "init_test",       "sandbox_test",   "flap_test",
+        "blk_test",      "gpu_test",        "term_test",      "input_test",
+        "seat_test",     "gseat_test",      "comp_test",      "focus_test",
+        "trust_test",    "readers_test",    "gui_test",       "guilogin_test",
+        "gtrust_test",   "gsession_test",   "lconsole_test",  "gisession_test",
+        "fs_test",       "net_test",        "fabric_test",    "shell_test",
+        "serial_test",   "rng_test",        "smmu_test",      "vm_test",
+        "guest_test",    "vmnode_test",     "pan_test",       "cpu_test",
+        "users_test",    "login_test",      "flogin_test",    "dot_test",
+        "gboom_test",    "fontrescan_test", "ptr_test",       "pointer_test",
+        "guiclick_test", "fontscale_test",  "guishell_test",  "guishellro_test",
+        "display_test",  "largetext_test",  "power_test",     "restart_test",
+        "fabgui_test",   "fabsignal_test",  "locale_test",    "localeupd_test",
+        "desktop_test",  "topbar_test",     "dock_test",      "listdemo_test",
+        "explorer_test", "browse_test",     "netbrowse_test", "cascade_test",
+        "terminal_test", "editor_test",     "activity_test",  "netconf_test",
+        "console_test",  "nodes_test",      "nodevm_test",    "web_test",
+        "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
+        "webfab_test",   "webexit_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1712,6 +1724,12 @@ pub fn build(b: *std.Build) void {
     // And on a GICv2 machine (the `+gicv2` rows, aarch64 only): the
     // interrupt controller real boards without a GICv3 have — the
     // Raspberry Pi 5's — which no other row would ever execute.
+    // The serial console (aarch64 only: the platform UART is a
+    // devicetree device), once on each interrupt controller.
+    if (arch == .aarch64 and !force_hvf) for ([_][]const u8{ "serial", "serial+gicv2" }) |label| {
+        if (!check_filter.selected(only, label)) continue;
+        _ = Variant.add(b, run_check, "serial", label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    };
     if (arch == .aarch64 and !force_hvf) for (gicv2_variants) |vn| {
         const label = b.fmt("{s}+gicv2", .{vn});
         if (!check_filter.selected(only, label)) continue;

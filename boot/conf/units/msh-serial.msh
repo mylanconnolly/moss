@@ -1,0 +1,17 @@
+# The shell on a serial line (profile serial): msh with its console on
+# the platform's UART and the whole filesystem on the memory disk — a
+# machine with no virtio console, no disk and no network (the Raspberry
+# Pi 5 before its drivers; QEMU virt's serial port in the drill).
+# Essential: when it exits, the system shuts down.
+{
+  image:     shell
+  budget:    { user: 48mb }
+  grant:     [log, spawner]
+  profiles:  [serial]
+  essential: true
+  give: [
+    { tag: console, unit: uart }
+    { tag: view, fs: "", ro: false }
+    { tag: init, self: true }
+  ]
+}

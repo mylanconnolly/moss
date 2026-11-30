@@ -1,0 +1,9 @@
+# The UART console driver (a PL011 the platform describes: the Pi 5's
+# debug connector, QEMU virt's serial port). The same console service as
+# cons, for a machine whose console is a serial line.
+{
+  image: uart
+  give: [
+    { tag: device, device: uart }
+  ]
+}

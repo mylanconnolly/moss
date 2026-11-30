@@ -9810,6 +9810,19 @@ Pi 5 kernel (`zig build -Dboard=rpi5 rpi5-boot` assembles its boot
 partition in `zig-out/rpi5-boot/`) differs from the QEMU one in those
 symbols only.
 
+Devices come from two places. A PCI endpoint is found, placed and
+registered by `pcisvc`, a program. A device the platform describes
+outside any bus — the console UART in the devicetree — is registered by
+the kernel at boot, first in the same table, and root takes it through
+the `platform` capability (`platform_device`). Both arrive at init as
+device capabilities filed by kind and reach a driver through its unit
+file (`{ tag: device, device: uart }`); a platform device has one MMIO
+range and one interrupt, no configuration page, and no DMA identity.
+The serial console is `user/uart.zig` on that capability, sharing the
+PL011 with the kernel's polled log output. A machine with no storage
+driver runs mossfs on `user/ramblk.zig`, chosen by the boot profile in
+the `fs` unit's own give list, never as a silent fallback.
+
 First target: aarch64 on QEMU `virt` (GICv3, generic timer, PSCI, virtio),
 chosen because Hypervisor.framework makes the edit-compile-boot loop
 near-native on the Apple Silicon dev machine and the platform has essentially

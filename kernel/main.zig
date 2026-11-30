@@ -67,6 +67,7 @@ export fn kmain(boot_arg: u64) noreturn {
     // Devices come from firmware, not from constants: the PCIe host is
     // enumerated once the memory map is up (its ECAM needs a mapping).
     if (plat.pcie) |h| pci.init(h);
+    if (@hasDecl(arch.platform, "registerDevices")) arch.platform.registerDevices(&plat);
     arch.platform.initIommu(&plat);
     clock.init(arch.platform.rtcSeconds(&plat));
 
@@ -397,6 +398,12 @@ export fn kmain(boot_arg: u64) noreturn {
 
     if (build_options.users_test) {
         _ = sched.spawn("boot-watch", usersTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
+    if (build_options.serial_test) {
+        _ = sched.spawn("boot-watch", serialTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
         };
     }
@@ -1171,6 +1178,15 @@ fn floginTestWorker(_: u64) void {
 /// exits cleanly and nothing leaked.
 fn shellTestWorker(_: u64) void {
     systemDrill("shell");
+}
+
+/// The serial-console drill (profile serial): the machine as a board
+/// with nothing but a UART presents it — msh on the platform's PL011
+/// through the userspace driver, mossfs on the memory disk, no virtio
+/// device in use. The runner types on the serial line; PASS means the
+/// shell answered, exited cleanly and nothing leaked.
+fn serialTestWorker(_: u64) void {
+    systemDrill("serial");
 }
 
 /// A system boot: root gets the boot grants — log, spawn authority, the

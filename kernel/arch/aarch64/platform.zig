@@ -15,6 +15,7 @@ const log = @import("../../log.zig");
 const mem = @import("../../mem.zig");
 const smmu = @import("smmu.zig");
 const mmu = @import("mmu.zig");
+const pci = @import("../../pci.zig");
 const pl011 = @import("pl011.zig");
 
 pub const MemRegion = dt.MemRegion;
@@ -35,6 +36,9 @@ pub const Info = struct {
     framebuffer: ?fbcon.Framebuffer = null,
     /// The PL031 real-time clock, when the tree has one.
     rtc: ?Reg = null,
+    /// The console UART's interrupt, when the tree has a node at the
+    /// board's console address.
+    uart_intid: ?u32 = null,
 };
 
 var region_buf: [8]MemRegion = undefined;
@@ -72,6 +76,7 @@ pub fn discover(boot_arg: u64) Info {
         .its = fdt.findReg("arm,gic-v3-its"),
         .gic = fdt.gic(),
         .rtc = fdt.findReg("arm,pl031"),
+        .uart_intid = if (fdt.deviceAt(board.uartPhys())) |d| d.intid else null,
     };
 }
 
@@ -82,6 +87,18 @@ pub fn rtcSeconds(info: *const Info) ?u64 {
     mmu.mapDeviceLive(r.base, mem.page_size) catch return null;
     const dr: *volatile u32 = @ptrFromInt(mem.physToVirt(r.base));
     return dr.*;
+}
+
+/// The devices the platform itself describes, into the device table —
+/// before any enumerator registers a PCI one. Today: the console UART,
+/// which a userspace driver takes for input (the kernel only ever
+/// transmits on it, polled).
+pub fn registerDevices(info: *const Info) void {
+    const intid = info.uart_intid orelse {
+        log.warn("devicetree: no interrupt for the console UART; no serial console in userspace", .{});
+        return;
+    };
+    pci.registerPlatform(.uart, mem.alignDown(board.uartPhys(), mem.page_size), mem.page_size, intid);
 }
 
 /// The IOMMU, once the memory map is up (its registers need a mapping).

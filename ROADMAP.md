@@ -2864,7 +2864,12 @@ Order (each step ends gate-green):
    its verdict, and network boot so no card is swapped. The EEPROM is
    set to `BOOT_ORDER=0xf461` (SD, NVMe, USB): card in is moss, card out
    is the Raspberry Pi OS on the NVMe.
-4. Serial boot to an msh shell on the Pi. No devices.
+4. Serial boot to an msh shell on the Pi. No devices. Built and
+   gate-proven on QEMU's serial port (2026-11-30, see Landed: platform
+   devices, the `uart` driver, `ramblk`, profile `serial`); the Pi's
+   `cmdline.txt` is `profile=serial interactive`. Not yet run on the
+   board. Owed after it: entropy on the Pi (nothing in this profile
+   draws on the pool; the fabric and TLS will — the SoC has an RNG).
 5. HDMI: the firmware framebuffer (the mailbox property interface;
    the tree carries no `simple-framebuffer`) under `fbcon`, then a
    dumb-framebuffer backend for the display service.
@@ -2946,6 +2951,33 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **A shell on a serial line: platform devices, `uart`, `ramblk`
+  (2026-11-30).** Every device so far was virtio on a PCI bus, found
+  by `pcisvc`; a board's own UART is neither. The kernel now registers
+  the devices the platform describes directly — today the console
+  PL011, with the interrupt the devicetree gives the node at the
+  board's console address (`dt.deviceAt`) — in the same device table,
+  ahead of any enumerator, and root collects them through a new
+  `platform` capability and `platform_device` syscall beside the PCI
+  windows (root's slots moved: platform 3, ECAM 4, MMIO 5). Such a
+  device is a page of registers and an interrupt line: no
+  configuration space, no requester id, never bound to the IOMMU.
+  `user/uart.zig` is a PL011 driver speaking the virtio console's
+  ConsReq, so msh does not know the difference; the kernel keeps
+  printing its log on the same UART, polled, and never receives.
+  `user/ramblk.zig` is a 32 MB disk in memory speaking the block
+  protocol on both transports, so mossfs, the program store and
+  everything above run unchanged on a machine with no storage driver
+  (and it is where an installer's own system will live). A give in a
+  unit file can now be limited to boot profiles (`profiles:` /
+  `except:`): the one `fs` unit takes `ramblk` as its disk under
+  `serial` and `blk` everywhere else, explicitly — not a fallback, so a
+  failed disk driver can never quietly become a disk that forgets.
+  Profile `serial`: `uart`, `ramblk`, `fs`, msh. Drill `serial`
+  (aarch64, on GICv3 and GICv2): the runner types on QEMU's serial
+  port and msh answers; a file written to the memory disk reads back;
+  the usual leak bar holds.
 
 - ✅ **All of a machine's RAM (2026-11-30).** The frame allocator's
   bitmap was a compile-time array covering physical addresses below

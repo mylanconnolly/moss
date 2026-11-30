@@ -386,6 +386,26 @@ pub const Fdt = struct {
     /// `ranges`, under each bus's own #address-cells / #size-cells. Null
     /// when no node matches or the match has no reg.
     pub fn regsOf(self: Fdt, compats: []const []const u8, out: []Reg) ?[]Reg {
+        var spi: ?u32 = null;
+        return self.scan(compats, null, out, &spi);
+    }
+
+    /// The device whose first `reg` entry translates to the CPU-physical
+    /// address `base`: that entry's size, and the interrupt id of its
+    /// first interrupt when that is a GIC shared peripheral interrupt
+    /// (`interrupts = <0 n flags>` is intid n + 32). Null when no node
+    /// sits there.
+    pub fn deviceAt(self: Fdt, base: u64) ?struct { size: u64, intid: ?u32 } {
+        var out: [1]Reg = undefined;
+        var spi: ?u32 = null;
+        const found = self.scan(&.{}, base, &out, &spi) orelse return null;
+        if (found.len == 0) return null;
+        return .{ .size = found[0].size, .intid = spi };
+    }
+
+    /// The walk behind `regsOf` and `deviceAt`: the first node matching
+    /// by compatible (when `at` is null) or by translated address.
+    fn scan(self: Fdt, compats: []const []const u8, at: ?u64, out: []Reg, spi: *?u32) ?[]Reg {
         // What the node at each depth declares for its children (the
         // spec's defaults until it says otherwise), and its own pending
         // match: a node's properties come in any order, so the verdict
@@ -396,6 +416,7 @@ pub const Fdt = struct {
             ranges: ?[]const u8 = null,
             match: bool = false,
             reg: ?[]const u8 = null,
+            interrupts: ?[]const u8 = null,
         };
         var levels: [16]Level = @splat(.{});
         var depth: usize = 0;
@@ -412,11 +433,18 @@ pub const Fdt = struct {
                 tok_end_node => {
                     if (depth == 0) return null;
                     const node = levels[depth];
-                    if (node.match) {
-                        const reg = node.reg orelse return null;
+                    candidate: {
+                        if (at == null and !node.match) break :candidate;
+                        const reg = node.reg orelse {
+                            if (at == null) return null;
+                            break :candidate;
+                        };
                         const parent = levels[depth - 1];
                         const stride = (parent.ac + parent.sc) * 4;
-                        if (stride == 0) return null;
+                        if (stride == 0) {
+                            if (at == null) return null;
+                            break :candidate;
+                        }
                         var n: usize = 0;
                         var off: usize = 0;
                         while (off + stride <= reg.len and n < out.len) : (off += stride) {
@@ -426,11 +454,25 @@ pub const Fdt = struct {
                             // depth k maps its children's addresses into
                             // its parent's space.
                             var k = depth - 1;
+                            var ok = true;
                             while (k >= 2) : (k -= 1) {
-                                addr = translate(levels[k].ranges, levels[k].ac, levels[k - 1].ac, levels[k].sc, addr) orelse return null;
+                                addr = translate(levels[k].ranges, levels[k].ac, levels[k - 1].ac, levels[k].sc, addr) orelse {
+                                    ok = false;
+                                    break;
+                                };
+                            }
+                            if (!ok) {
+                                if (at == null) return null;
+                                break :candidate;
                             }
                             out[n] = .{ .base = addr, .size = size };
                             n += 1;
+                        }
+                        if (at) |want| {
+                            if (n == 0 or out[0].base != want) break :candidate;
+                        }
+                        if (node.interrupts) |irq| {
+                            if (irq.len >= 12 and be32(irq[0..4]) == 0) spi.* = be32(irq[4..8]) + 32;
                         }
                         return out[0..n];
                     }
@@ -455,6 +497,8 @@ pub const Fdt = struct {
                         node.reg = data;
                     } else if (std.mem.eql(u8, name, "ranges")) {
                         node.ranges = data;
+                    } else if (std.mem.eql(u8, name, "interrupts")) {
+                        node.interrupts = data;
                     } else if (std.mem.eql(u8, name, "#address-cells") and data.len == 4) {
                         node.ac = be32(data[0..4]);
                     } else if (std.mem.eql(u8, name, "#size-cells") and data.len == 4) {
@@ -795,6 +839,7 @@ test "a device under a bus is found at its CPU-physical address" {
     try t.begin("serial@7d001000");
     try t.propCells("reg", &.{ 0x7d001000, 0x200 });
     try t.prop("compatible", "arm,pl011-axi\x00arm,pl011\x00arm,primecell\x00");
+    try t.propCells("interrupts", &.{ 0, 121, 4 });
     try t.end();
     try t.end();
     // A bus without ranges translates nothing: its children have no
@@ -838,6 +883,13 @@ test "a device under a bus is found at its CPU-physical address" {
     try std.testing.expectEqual(@as(u64, 0x1_0000), reserved[0].size);
     try std.testing.expectEqual(@as(u64, 0), reserved[1].base); // atf@0
     try std.testing.expectEqual(@as(u64, 0x8_0000), reserved[1].size);
+
+    // By address: the debug UART's node, its size and its SPI as an
+    // interrupt id; nothing where there is no device.
+    const at = fdt.deviceAt(0x10_7d00_1000).?;
+    try std.testing.expectEqual(@as(u64, 0x200), at.size);
+    try std.testing.expectEqual(@as(?u32, 153), at.intid);
+    try std.testing.expect(fdt.deviceAt(0x10_7d00_2000) == null);
 
     // Compatible entries match whole, not by prefix.
     try std.testing.expect(fdt.findReg("arm,pl01") == null);

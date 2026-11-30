@@ -1,5 +1,6 @@
 # The filesystem service: mossfs on the block driver, encrypted with the
-# key below (test material). Installs the program store into img/.
+# key below (test material). Installs the program store into img/. Under
+# the serial profile its disk is the memory disk, formatted every boot.
 {
   image:  fs
   arg:    1
@@ -8,7 +9,9 @@
   give: [
     { tag: buf, shm: 1 }
     { secret: conf/fs.key }
-    { tag: disk, unit: blk }
+    { tag: disk, unit: blk, except: [serial] }
+    # A machine with no storage driver yet: the memory disk (ramblk).
+    { tag: disk, unit: ramblk, profiles: [serial] }
   ]
   install: true
 }

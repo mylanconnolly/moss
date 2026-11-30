@@ -105,6 +105,12 @@ root and init from unit files — also require root's exit code to be 0.
 | `login` | Two users at two consoles at once, each session an init instance with msh on its home; `run` from the system store, `install` into the home's own; a share offered, accepted, read through, refused a write, and withdrawn; seats freed | login |
 | `flogin` (also: a script on node 2 runs three pipeline stages on node 1 through the bulk transport; prints the remote home's write, warm-read and cold-read times) | Fabric login and the one home: node 1 applies the users and publishes its session manager, node 2 (a fresh disk, a console) joins and alice logs in there — her record fetched, her home leased on node 1 and mounted on node 2 through the bulk transport, a file written; then node 2's disk is wiped, both boot again, and the file is still there | flogin (two QEMUs on one segment, two boots) |
 
+`serial` (aarch64 only, and again as `serial+gicv2`) is the machine as
+a bare board presents it: msh on the platform's UART through the
+userspace PL011 driver, mossfs on the memory disk, no virtio device in
+use. The runner types on QEMU's serial port (a TCP chardev that also
+writes the drill's log).
+
 Seven boot again with 6 GB of RAM, on both ports — the `+6g` rows:
 `sched`, `domain`, `blk`, `fs`, `net`, `gui`, `guest`. The frame
 allocator hands out memory above 4 GB first once the kernel's page

@@ -93,7 +93,8 @@ pub const Manifest = struct {
     grant_spawner: bool = false,
     /// Handle slots follow the fixed insert order the grants are applied
     /// in (see `applyManifest`): log, channel, spawner, entropy,
-    /// introspect, clock, the two platform windows, hypervisor, then the
+    /// introspect, clock, the platform cap and the two platform windows
+    /// (with grant_windows), hypervisor, then the
     /// devices — user programs name their slots by this order.
     /// The platform windows (ECAM, MMIO) — root's boot grant; it hands
     /// them to the enumerator and forwards the devices that registers.
@@ -637,6 +638,12 @@ pub fn spawn(name: ?[]const u8, image: ImageSource, manifest: Manifest) Error!*D
     }
     if (manifest.grant_clock) {
         _ = table.insert(.clock, 0) orelse return Error.CapTableFull;
+    }
+    // The platform's own devices: always there for the holder of the
+    // windows grant (a machine may have these and no PCI host), and
+    // ahead of the windows, so root's slots do not depend on the machine.
+    if (manifest.grant_windows) {
+        _ = table.insert(.platform, 0) orelse return Error.CapTableFull;
     }
     if (manifest.grant_windows and pci.have_host) {
         _ = table.insert(.window, 0) orelse return Error.CapTableFull;

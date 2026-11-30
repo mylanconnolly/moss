@@ -28,8 +28,9 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 
 const spawner: u64 = @bitCast(shared.Handle{ .slot = 1, .generation = 1 });
 const entropy_h: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
-const ecam_h: u64 = @bitCast(shared.Handle{ .slot = 3, .generation = 1 });
-const mmio_h: u64 = @bitCast(shared.Handle{ .slot = 4, .generation = 1 });
+const platform_h: u64 = @bitCast(shared.Handle{ .slot = 3, .generation = 1 });
+const ecam_h: u64 = @bitCast(shared.Handle{ .slot = 4, .generation = 1 });
+const mmio_h: u64 = @bitCast(shared.Handle{ .slot = 5, .generation = 1 });
 const max_devices = 16;
 var devices: [max_devices]struct { cap: u64, kind: u64 } = undefined;
 var ndevices: usize = 0;
@@ -128,6 +129,15 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
 /// windows and collect the device capabilities it registers. A machine
 /// without a PCI host has no windows, and no devices.
 fn enumerate(log_h: u64) void {
+    // What the platform describes directly (a devicetree UART) first:
+    // the kernel registered those; no enumerator is involved.
+    var pi: u64 = 0;
+    while (ndevices < max_devices) : (pi += 1) {
+        const p = usys.platformDevice(platform_h, pi);
+        if (p.err != .ok) break;
+        devices[ndevices] = .{ .cap = p.data[0], .kind = p.data[1] };
+        ndevices += 1;
+    }
     if (usys.windowMap(ecam_h, 0, 0).err != .ok) return;
     if (!stage.load(blob_va, blob_len, .pcisvc)) {
         _ = usys.log(log_h, "root: pcisvc image missing from the boot archive");

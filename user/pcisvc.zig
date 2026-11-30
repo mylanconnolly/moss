@@ -233,7 +233,7 @@ fn probe(log_h: u64, slot: u8) void {
         }
     }
     const pin = cfg(u8, slot, 0x3d).*;
-    const kind: u64 = if (vendor == virtio_vendor and device >= virtio_modern_base and device < virtio_modern_base + shared.device_kind_count)
+    const kind: u64 = if (vendor == virtio_vendor and device >= virtio_modern_base and device < virtio_modern_base + shared.virtio_kind_count)
         device - virtio_modern_base
     else
         0;

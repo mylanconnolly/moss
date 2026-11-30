@@ -65,6 +65,7 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .window_map => sysWindowMap(d, frame),
         .vm_cpu_on => sysVmCpuOn(d, frame),
         .device_register => sysDeviceRegister(d, frame),
+        .platform_device => sysPlatformDevice(d, frame),
         .irq_bind => sysIrqBind(d, frame.arg(0), frame.arg(1), frame.arg(2)),
         .irq_ack => sysIrqAck(d, frame.arg(0), frame.arg(1)),
         .dma_alloc => sysDmaAlloc(d, frame),
@@ -111,7 +112,8 @@ fn sysMmioMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     if (dev.bar_len == 0) return errno(.bad_state);
     const pages = (dev.bar_len + 4095) / 4096;
     const va = domain.mapMmio(d, dev.bar_pa, pages) catch return errno(.no_space);
-    const cfg = domain.mapMmio(d, dev.cfg_pa, 1) catch return errno(.no_space);
+    // A platform device has no configuration space.
+    const cfg = if (dev.cfg_pa == 0) 0 else domain.mapMmio(d, dev.cfg_pa, 1) catch return errno(.no_space);
     frame.set(1, va);
     frame.set(2, pages * 4096);
     frame.set(3, cfg);
@@ -225,6 +227,17 @@ fn sysDeviceRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     frame.set(2, reg.lpi);
     frame.set(3, if (reg.lpi != 0) arch.msi.translater() else 0);
     frame.set(4, if (reg.lpi != 0) arch.msi.data(reg.lpi) else 0);
+    return errno(.ok);
+}
+
+fn sysPlatformDevice(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    _ = d.captable.?.lookup(h, .platform) orelse return errno(.bad_handle);
+    const idx = frame.arg(1);
+    if (idx >= pci.platform_count) return errno(.bad_arg);
+    const dh = d.captable.?.insert(.device, idx) orelse return errno(.no_space);
+    frame.set(1, @bitCast(dh));
+    frame.set(2, @intFromEnum(pci.devices[idx].kind));
     return errno(.ok);
 }
 
@@ -683,6 +696,7 @@ fn sysCapKind(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
         .hypervisor => .hypervisor,
         .clock => .clock,
         .vm => .vm,
+        .platform => .platform,
     };
     frame.set(1, @intFromEnum(kind));
     return errno(.ok);
@@ -766,7 +780,8 @@ fn deliver(d: *domain.Domain, msg: ipc.Msg, frame: *arch.trap.TrapFrame) void {
             frame.set(5, @bitCast(h));
             // Receiving a device binds its DMA to this address space: the
             // last holder handed the cap is the one whose memory it sees.
-            if (ct == .device) {
+            // (A platform device has no DMA to bind.)
+            if (ct == .device and pci.canDma(msg.cap_obj)) {
                 domain.ensureMsiDoorbell(d);
                 // The device translates through this domain's tables, and a
                 // DMA into a page never touched would be refused, not

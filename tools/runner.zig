@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit };
+const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial };
 
 const Spec = struct {
     name: []const u8,
@@ -175,6 +175,7 @@ const specs = [_]Spec{
         .second_run_extra = "fabric identity restored from state",
         .timeout_s = 120,
     },
+    .{ .name = "serial", .kind = .serial, .pass = "serial-test: PASS", .extra = "uart: PL011 console up", .always_extra = "ramblk: a 32 MB disk in memory", .append = "profile=serial", .timeout_s = 120 },
     .{ .name = "fabric", .kind = .cluster, .pass = "fabric-test: PASS", .extra = "fabsvc: revoked identity refused", .timeout_s = 150 },
 };
 
@@ -469,6 +470,7 @@ fn specByName(name: []const u8) ?Spec {
 fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .cluster) return runCluster(spec, bin, polls);
     if (spec.kind == .shell) return runShell(spec, bin, polls);
+    if (spec.kind == .serial) return runSerial(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -4721,6 +4723,81 @@ fn runShell(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (!try runShellOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
     if (spec.second_run_extra) |extra2| return runShellOnce(spec, bin, disk, 2, extra2, polls);
     return true;
+}
+
+/// The serial console: what is typed and what must come back, on the
+/// machine's UART. The filesystem is the memory disk, so a file written
+/// reads back; `ps` shows the two programs that make this a different
+/// machine from the shell drill's.
+const serial_script = [_]Step{
+    .{ .send = "help", .expect = "commands" },
+    .{ .send = "ps", .expect = "uart" },
+    .{ .send = "ps", .expect = "ramblk" },
+    .{ .send = "df", .expect = "encrypted: true" },
+    .{ .send = "mkdir data/serial", .expect = "" },
+    .{ .send = "write data/serial/hi.txt \"typed on a serial line\"", .expect = "" },
+    .{ .send = "cat data/serial/hi.txt", .expect = "typed on a serial line" },
+};
+
+/// The serial-console drill: QEMU's serial port is a TCP chardev that
+/// also logs to the drill's log file, so the kernel's log is watched as
+/// ever while this types on the same line msh answers on.
+fn runSerial(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const log_path = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+    cwd.deleteFile(io, log_path) catch {};
+
+    var args: std.ArrayList([]const u8) = .empty;
+    try appendBase(&args, log_path, bin, spec.name, spec.append);
+    for (args.items, 0..) |a, i| {
+        if (std.mem.eql(u8, a, "-serial")) args.items[i + 1] = "chardev:s0";
+    }
+    try args.appendSlice(gpa, &.{
+        "-chardev", try std.fmt.allocPrint(gpa, "socket,id=s0,host=127.0.0.1,port={d},server=on,wait=off,logfile={s}", .{ shellPort(), log_path }),
+    });
+
+    var child = try spawnQemu(args.items);
+    defer child.kill(io);
+
+    var fd: ?Io.net.Stream = null;
+    for (0..50) |_| {
+        fd = tcpConnect(shellPort()) catch {
+            sleepMs(100);
+            polls.* += 1;
+            continue;
+        };
+        break;
+    }
+    const sock = fd orelse {
+        reportFailure(spec.name, "serial socket never accepted", log_path);
+        return false;
+    };
+    var tap = try gpa.create(ConsoleTap);
+    tap.* = .{ .stream = sock };
+    const th = try std.Thread.spawn(.{}, ConsoleTap.readerLoop, .{tap});
+    th.detach();
+
+    if (!waitFor(tap, "Welcome to moss", 300, polls) or !waitFor(tap, "msh> ", 300, polls)) {
+        reportFailure(spec.name, "no startup banner / shell prompt on the serial line", log_path);
+        return false;
+    }
+    for (&serial_script) |step| {
+        tap.clear();
+        sockSend(sock, step.send);
+        sockSend(sock, "\r");
+        const got = step.expect.len == 0 or waitFor(tap, step.expect, 300, polls);
+        if (!(got and waitFor(tap, "msh> ", 300, polls))) {
+            std.debug.print("[FAIL] {s}: serial step '{s}' missing '{s}'\n", .{ spec.name, step.send, step.expect });
+            tap.dumpRecent();
+            reportFailure(spec.name, "serial script step failed", log_path);
+            return false;
+        }
+    }
+    tap.clear();
+    sockSend(sock, "exit\r");
+
+    const verdict = watch(log_path, spec, spec.extra, polls);
+    if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
+    return verdict.ok;
 }
 
 fn runShellOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[]const u8, polls: *u64) !bool {

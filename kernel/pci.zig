@@ -27,9 +27,42 @@ pub const Device = struct {
     /// The device's interrupt id: a message interrupt when the port routed
     /// one (the enumerator then programs MSI-X), else its INTx line.
     intid: u32,
-    /// Requester id: bus << 8 | slot << 3 | function.
+    /// Requester id: bus << 8 | slot << 3 | function. `no_sid` for a
+    /// platform device: it is on no bus the IOMMU fronts, and has no
+    /// DMA to bind.
     sid: u32,
 };
+
+pub const no_sid: u32 = 0xffff_ffff;
+
+/// Whether device `idx` can be bound to an address space by the IOMMU.
+pub fn canDma(idx: usize) bool {
+    return idx < count and devices[idx].sid != no_sid;
+}
+
+/// The first platform device's index; they are registered at boot,
+/// before any enumerator, so they are the table's first entries.
+pub var platform_count: usize = 0;
+
+/// Register a device the platform itself describes (the kernel's own
+/// call, at boot): one MMIO range and one interrupt, no configuration
+/// space, no requester id.
+pub fn registerPlatform(kind: shared.DeviceKind, mmio_pa: u64, mmio_len: u64, intid: u32) void {
+    if (count != platform_count or count == max_devices) return;
+    devices[count] = .{
+        .slot = 0,
+        .kind = kind,
+        .cfg_pa = 0,
+        .bar_index = 0,
+        .bar_pa = mmio_pa,
+        .bar_len = mmio_len,
+        .intid = intid,
+        .sid = no_sid,
+    };
+    count += 1;
+    platform_count = count;
+    log.info("platform: {t} at 0x{x}, interrupt {d}", .{ kind, mmio_pa, intid });
+}
 
 pub var devices: [max_devices]Device = undefined;
 pub var count: usize = 0;

@@ -43,6 +43,9 @@ pub const CapType = enum(u8) {
     /// One virtual machine (object = index into vm.vms): run it, set
     /// its vCPU; dropping the last cap tears it down.
     vm,
+    /// The devices firmware describes outside any bus (platform_device
+    /// hands them out): root's, beside the PCI windows.
+    platform,
 };
 
 pub const Entry = struct {
