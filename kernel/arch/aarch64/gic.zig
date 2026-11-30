@@ -53,6 +53,11 @@ pub const spurious_intid: u32 = 1023;
 /// Interrupts do not nest, so one word per core.
 var v2_taken: [sched.max_cpus]u32 = @splat(spurious_intid);
 
+/// v2: each core's CPU-interface bit — what an SPI's target byte and an
+/// SGI's target list name it by. Read back from the controller (a core's
+/// view of ITARGETSR0 is its own bit), not assumed to be the core index.
+var v2_target: [sched.max_cpus]u8 = @splat(0);
+
 fn gicd(offset: u64) *volatile u32 {
     return mem.physToPtr(*volatile u32, gicd_base + offset);
 }
@@ -114,6 +119,8 @@ pub fn initCore(cpu: u32) void {
         // (enabled per-core or cross-core wakeup kicks silently vanish).
         var off: u64 = 0;
         while (off < 32) : (off += 4) gicd(0x400 + off).* = v2_priority;
+        const own: u8 = @truncate(gicd(0x800).*);
+        v2_target[cpu] = if (own != 0) own else @as(u8, 1) << @intCast(cpu);
         gicd(0x100).* = @as(u32, 1) << @intCast(resched_sgi);
         gicc(gicc_pmr).* = v2_priority_mask;
         gicc(gicc_bpr).* = 0;
@@ -164,7 +171,7 @@ pub fn enableSpi(intid: u32) void {
     const bit = @as(u32, 1) << @intCast(intid % 32);
     if (v2) {
         // ITARGETSR: a byte per line, a bit per CPU interface.
-        mem.physToPtr(*volatile u8, gicd_base + 0x800 + intid).* = 1;
+        mem.physToPtr(*volatile u8, gicd_base + 0x800 + intid).* = if (v2_target[0] != 0) v2_target[0] else 1;
         gicd(0x100 + reg * 4).* = bit; // ISENABLER
         return;
     }
@@ -195,11 +202,11 @@ pub fn disableSpi(intid: u32) void {
 /// SGI used only to nudge a core into its preemption path.
 pub const resched_sgi: u32 = 1;
 
-/// Send the resched SGI to one core (affinity 0.0.0.cpu on a v3, CPU
-/// interface `cpu` on a v2 — core index either way, as on QEMU virt).
+/// Send the resched SGI to one core (affinity 0.0.0.cpu on a v3, as on
+/// QEMU virt; the core's own CPU-interface bit on a v2).
 pub fn sendSgi(cpu: u32) void {
     if (v2) {
-        gicd(0xf00).* = (@as(u32, 1) << @intCast(16 + cpu)) | resched_sgi; // GICD_SGIR
+        gicd(0xf00).* = (@as(u32, v2_target[cpu]) << 16) | resched_sgi; // GICD_SGIR
         return;
     }
     const val: u64 = (@as(u64, resched_sgi) << 24) | (@as(u64, 1) << @intCast(cpu));

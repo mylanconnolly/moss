@@ -116,10 +116,51 @@ pub fn setThisCpu(p: usize) void {
     );
 }
 
-/// This core's index (MPIDR Aff0 — QEMU virt numbers cores linearly).
-pub fn id() u32 {
+/// The affinity fields of MPIDR (Aff3, Aff2..Aff0): what the devicetree
+/// and PSCI name a core by.
+const mpidr_affinity: u64 = 0xff_00ff_ffff;
+
+/// Every core's affinity as the devicetree lists them, the boot core
+/// first: a core's index is its place here. Empty when the tree lists
+/// none (a moss guest's does not) — then the index is Aff0, as QEMU
+/// virt numbers its cores.
+pub var affinities: [8]u64 = @splat(0);
+pub var core_count: u32 = 0;
+
+/// Adopt the tree's cores. From the boot core, before any other runs.
+pub fn setCores(list: []const u64) void {
+    const self_aff = affinity();
+    var n: u32 = 0;
+    for (list) |a| {
+        if (n == affinities.len) break;
+        affinities[n] = a & mpidr_affinity;
+        n += 1;
+    }
+    // The boot core is index 0 whatever order the tree has.
+    for (affinities[0..n], 0..) |a, i| {
+        if (a == self_aff) {
+            affinities[i] = affinities[0];
+            affinities[0] = self_aff;
+            core_count = n;
+            return;
+        }
+    }
+    // A list without the core that is running is not this machine's.
+    core_count = 0;
+}
+
+pub fn affinity() u64 {
     const mpidr = asm volatile ("mrs %[v], mpidr_el1"
         : [v] "=r" (-> u64),
     );
-    return @intCast(mpidr & 0xff);
+    return mpidr & mpidr_affinity;
+}
+
+/// This core's index.
+pub fn id() u32 {
+    const a = affinity();
+    for (affinities[0..core_count], 0..) |known, i| {
+        if (known == a) return @intCast(i);
+    }
+    return @intCast(a & 0xff);
 }

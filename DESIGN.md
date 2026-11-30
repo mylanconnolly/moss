@@ -9799,6 +9799,17 @@ three callers had been leaning on the fixed addresses without saying so
 the boot path's unconditional ICC_SRE_EL2, and the VMM's guest
 devicetree, which described no controller at all.
 
+A board fixes two things at build time and nothing else: where RAM
+starts (so where the image is linked and runs) and the console UART the
+kernel prints on before it has parsed a devicetree. `-Dboard=virt|rpi5`
+writes them as linker symbols ahead of the port's one linker script;
+`board.zig` and the boot assembly's first page table read them. Cores
+(by MPIDR affinity, the boot core index 0), memory, firmware's reserved
+regions and the interrupt controller come from the tree. The Raspberry
+Pi 5 kernel (`zig build -Dboard=rpi5 rpi5-boot` assembles its boot
+partition in `zig-out/rpi5-boot/`) differs from the QEMU one in those
+symbols only.
+
 First target: aarch64 on QEMU `virt` (GICv3, generic timer, PSCI, virtio),
 chosen because Hypervisor.framework makes the edit-compile-boot loop
 near-native on the Apple Silicon dev machine and the platform has essentially

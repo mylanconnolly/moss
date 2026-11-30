@@ -7,6 +7,7 @@
 //! rodata RO, data/bss/stack RW, all non-executable except text. Device MMIO
 //! (UART, GIC) is mapped 4K at direct-map addresses with device attributes.
 
+const board = @import("board.zig");
 const std = @import("std");
 const dt = @import("../../dt.zig");
 const kalloc = @import("../../kalloc.zig");
@@ -75,7 +76,7 @@ pub fn init(regions: []const dt.MemRegion) Error!void {
     // Device windows, 4K pages at direct-map addresses.
     // The console only: the interrupt controller maps its own windows
     // from the devicetree (gic.initDistributor).
-    try mapDeviceRange(0x0900_0000, 0x1000); // PL011 UART
+    try mapDeviceRange(mem.alignDown(board.uartPhys(), mem.page_size), mem.page_size); // the console PL011
 }
 
 /// Map one 2MB span overlapping the kernel image as 4K pages with W^X perms.

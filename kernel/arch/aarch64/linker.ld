@@ -1,8 +1,13 @@
 /* The kernel links in the high half: TTBR1 with T1SZ=25 gives a 512GB
  * kernel space at 0xffffff8000000000, and the direct map places
- * virt = phys + 0xffffff8000000000. QEMU virt RAM starts at 0x40000000 and
- * the arm64 Image header (boot.zig) requests loading at RAM base + 0x80000,
- * so the image runs at physical 0x40080000 until boot.zig enables the MMU. */
+ * virt = phys + 0xffffff8000000000. The arm64 Image header (boot.zig)
+ * requests loading at RAM base + 0x80000, so the image runs at physical
+ * BOARD_RAM_BASE + 0x80000 until boot.zig enables the MMU.
+ *
+ * The BOARD_* symbols are the whole of what a board fixes at build time
+ * (build.zig's `boards` table writes them ahead of this text): where RAM
+ * starts, and the console the first instructions print on — both needed
+ * before there is a devicetree to ask. Everything else is discovered. */
 
 KERNEL_VIRT_OFFSET = 0xffffff8000000000;
 
@@ -10,7 +15,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-    . = KERNEL_VIRT_OFFSET + 0x40080000;
+    . = KERNEL_VIRT_OFFSET + BOARD_RAM_BASE + 0x80000;
     __kernel_start = .;
 
     .text : {
@@ -23,6 +28,11 @@ SECTIONS
     __text_end = .;
 
     .rodata : {
+        /* board.zig reads these three words. */
+        __board_info = .;
+        QUAD(BOARD_ID)
+        QUAD(BOARD_UART_PHYS)
+        QUAD(BOARD_UART_CLOCK)
         *(.rodata*)
     }
     . = ALIGN(4096);

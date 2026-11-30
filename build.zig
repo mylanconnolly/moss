@@ -419,7 +419,17 @@ pub fn build(b: *std.Build) void {
     if (arch != .aarch64 and arch != .x86_64) std.debug.panic("moss has no port for {s}", .{@tagName(arch)});
     if (require_kvm and (arch != .x86_64 or force_tcg))
         std.debug.panic("-Drequire-kvm needs -Darch=x86_64 without -Dtcg", .{});
-    const linker_script = b.path(b.fmt("kernel/arch/{s}/linker.ld", .{@tagName(arch)}));
+    // The board (aarch64): what must be known before there is a
+    // devicetree to ask — where RAM starts (so where the image runs) and
+    // the console's UART. Written ahead of the port's linker script as
+    // symbols; kernel/arch/aarch64/board.zig and the boot assembly read
+    // them. The drills, the guest kernel and every `run` step are QEMU's
+    // `virt`; `-Dboard=rpi5` changes the installed kernel only.
+    const board = b.option(BoardId, "board", "aarch64 board the installed kernel is built for: virt (QEMU, default), rpi5 (Raspberry Pi 5: zig-out/bin/moss-kernel.bin is its kernel8.img)") orelse .virt;
+    if (board != .virt and arch != .aarch64) std.debug.panic("-Dboard={s} needs -Darch=aarch64", .{@tagName(board)});
+    const plain_script = b.path(b.fmt("kernel/arch/{s}/linker.ld", .{@tagName(arch)}));
+    const linker_script = if (arch == .aarch64) boardScript(b, .virt) else plain_script;
+    const board_script = if (arch == .aarch64) boardScript(b, board) else plain_script;
     // The kernel never touches FP/SIMD outside the scheduler's
     // hand-written save/restore stubs, so compiled kernel code must not
     // use those registers (no vector state on kernel paths). aarch64:
@@ -1051,8 +1061,37 @@ pub fn build(b: *std.Build) void {
         // without it, by LLVM.
         .use_llvm = if (arch == .x86_64) true else null,
     });
-    kernel.setLinkerScript(linker_script);
+    kernel.setLinkerScript(board_script);
     b.installArtifact(kernel);
+
+    // The Raspberry Pi 5's boot partition, as a directory: the kernel
+    // under the name its bootloader looks for, the board's devicetree
+    // (tools/fetch-rpi5-dtb.sh), and the two text files the bootloader
+    // reads. Copy its contents onto a FAT partition (SD card, or served
+    // over TFTP for a network boot).
+    if (board == .rpi5) {
+        const pi_dir: std.Build.InstallDir = .{ .custom = "rpi5-boot" };
+        const pi_bin = b.addObjCopy(kernel.getEmittedBin(), .{ .format = .bin, .basename = "kernel8.img" });
+        const pi_files = b.addWriteFiles();
+        const pi_step = b.step("rpi5-boot", "Assemble the Raspberry Pi 5 boot partition in zig-out/rpi5-boot (needs -Dboard=rpi5 and tools/fetch-rpi5-dtb.sh run once)");
+        pi_step.dependOn(&b.addInstallFileWithDir(pi_bin.getOutput(), pi_dir, "kernel8.img").step);
+        pi_step.dependOn(&b.addInstallFileWithDir(b.path("tools/testdata/rpi5/bcm2712-rpi-5-b.dtb"), pi_dir, "bcm2712-rpi-5-b.dtb").step);
+        // os_check=0: the bootloader otherwise refuses a kernel that is
+        // not a Linux it recognises. uart_2ndstage: its own progress on
+        // the UART, so a silent kernel can be told from a failed load.
+        pi_step.dependOn(&b.addInstallFileWithDir(pi_files.add("config.txt",
+            \\# moss on a Raspberry Pi 5 (written by `zig build -Dboard=rpi5 rpi5-boot`).
+            \\kernel=kernel8.img
+            \\arm_64bit=1
+            \\os_check=0
+            \\enable_uart=1
+            \\uart_2ndstage=1
+            \\
+        ), pi_dir, "config.txt").step);
+        // The kernel's boot arguments: the bootloader puts this line in
+        // the devicetree's /chosen/bootargs.
+        pi_step.dependOn(&b.addInstallFileWithDir(pi_files.add("cmdline.txt", "profile=system\n"), pi_dir, "cmdline.txt").step);
+    }
 
     // QEMU virt only provides a DTB for Linux-boot-protocol payloads, so the
     // bootable artifact is the raw arm64 Image; the ELF is kept for symbols.
@@ -1683,6 +1722,39 @@ pub fn build(b: *std.Build) void {
 
 /// Every .msh file under boot/ and lib/msh/ (the standard library),
 /// sorted, as build-root-relative paths.
+const BoardId = enum(u8) { virt, rpi5 };
+
+/// The aarch64 linker script for one board: its BOARD_* symbols, then
+/// kernel/arch/aarch64/linker.ld. The ids are board.zig's.
+fn boardScript(b: *std.Build, id: BoardId) std.Build.LazyPath {
+    const defs = switch (id) {
+        // QEMU virt: RAM from 1GB; the PL011 at 0x09000000 (in the first
+        // GB, with the GIC) on a 24 MHz clock.
+        .virt =>
+        \\BOARD_ID = 0;
+        \\BOARD_RAM_BASE = 0x40000000;
+        \\BOARD_UART_PHYS = 0x09000000;
+        \\BOARD_UART_CLOCK = 24000000;
+        \\BOARD_DEV_L1 = 0;
+        \\
+        ,
+        // Raspberry Pi 5 (bcm2712.dtsi): RAM from 0 (firmware keeps the
+        // first 0x80000); uart10, the debug connector's PL011, at
+        // soc + 0x7d001000 = 0x10_7d00_1000 on the 9.216 MHz clk_uart —
+        // the 66th GB, which also holds the GIC-400.
+        .rpi5 =>
+        \\BOARD_ID = 1;
+        \\BOARD_RAM_BASE = 0;
+        \\BOARD_UART_PHYS = 0x107d001000;
+        \\BOARD_UART_CLOCK = 9216000;
+        \\BOARD_DEV_L1 = 65;
+        \\
+        ,
+    };
+    const wf = b.addWriteFiles();
+    return wf.add(b.fmt("linker-{s}.ld", .{@tagName(id)}), b.fmt("{s}{s}", .{ defs, @embedFile("kernel/arch/aarch64/linker.ld") }));
+}
+
 fn mshFiles(b: *std.Build) []const []const u8 {
     const io = b.graph.io;
     var found: std.ArrayList([]const u8) = .empty;

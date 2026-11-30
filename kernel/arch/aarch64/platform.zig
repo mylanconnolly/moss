@@ -5,6 +5,8 @@
 //! outside this directory reads the tree.
 
 const std = @import("std");
+const board = @import("board.zig");
+const cpuinfo = @import("cpu.zig");
 const dt = @import("../../dt.zig");
 const fbcon = @import("../../fbcon.zig");
 const gic = @import("gic.zig");
@@ -35,7 +37,8 @@ pub const Info = struct {
 };
 
 var region_buf: [8]MemRegion = undefined;
-var reserved_buf: [2]Reg = undefined;
+var reserved_buf: [16]Reg = undefined;
+var cpu_buf: [8]u64 = undefined;
 
 /// Parse the tree at physical `boot_arg`. Panics on a bad tree: there is
 /// no machine to run on without one.
@@ -49,11 +52,19 @@ pub fn discover(boot_arg: u64) Info {
     reserved_buf[0] = .{ .base = boot_arg, .size = fdt.totalSize() };
     // The image lives inside the direct map on this port.
     reserved_buf[1] = .{ .base = mem.virtToPhys(mem.kernelStart()), .size = mem.kernelEnd() - mem.kernelStart() };
+    // Physical page 0 is never handed out: an address of zero reads as
+    // "none" too easily (a board whose RAM starts at 0 has one).
+    reserved_buf[2] = .{ .base = 0, .size = mem.page_size };
+    // What firmware keeps for itself (the Pi's lives below the image).
+    const kept = fdt.reservedRegions(reserved_buf[3..]);
+    for (kept) |r| log.info("devicetree: firmware keeps 0x{x} + {d}KB", .{ r.base, r.size >> 10 });
+    cpuinfo.setCores(fdt.cpus(&cpu_buf));
+    log.info("board: {s}, {d} cores in the devicetree", .{ board.name(), cpuinfo.core_count });
     const pcie = fdt.pcieHost();
     if (pcie == null) log.warn("devicetree: no PCIe host; userspace drivers will find no devices", .{});
     return .{
         .regions = regions,
-        .reserved = &reserved_buf,
+        .reserved = reserved_buf[0 .. 3 + kept.len],
         .bootargs = fdt.bootargs(),
         .pcie = pcie,
         .smmu = fdt.smmu(),

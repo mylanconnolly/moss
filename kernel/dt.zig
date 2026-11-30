@@ -74,13 +74,14 @@ pub const Fdt = struct {
     }
 
     /// Collect the "reg" entries of every top-level node named "memory" or
-    /// "memory@...". Assumes 2 address cells and 2 size cells, which the
-    /// root node on every 64-bit platform we target declares; the assumption
-    /// is checked when the root declares otherwise.
+    /// "memory@...", under the root's own #address-cells / #size-cells
+    /// (2 and 2 on QEMU virt; a Raspberry Pi 5 tree may say 2 and 1).
     pub fn memoryRegions(self: Fdt, out: []MemRegion) Error![]MemRegion {
         var count: usize = 0;
         var depth: i32 = 0;
         var in_memory_node = false;
+        var ac: u32 = 2;
+        var sc: u32 = 1;
         var pos: usize = self.struct_off;
 
         while (true) {
@@ -105,20 +106,24 @@ pub const Fdt = struct {
                     const name_off = try self.word(&pos);
                     const data = try self.bytes(&pos, len);
                     const name = try self.string(name_off);
-                    if (depth == 1 and
-                        (std.mem.eql(u8, name, "#address-cells") or
-                            std.mem.eql(u8, name, "#size-cells")))
-                    {
-                        if (data.len != 4 or be32(data[0..4]) != 2) return Error.Malformed;
+                    if (depth == 1 and data.len == 4) {
+                        const v = be32(data[0..4]);
+                        if (std.mem.eql(u8, name, "#address-cells")) {
+                            if (v == 0 or v > 2) return Error.Malformed;
+                            ac = v;
+                        } else if (std.mem.eql(u8, name, "#size-cells")) {
+                            if (v == 0 or v > 2) return Error.Malformed;
+                            sc = v;
+                        }
                     }
                     if (in_memory_node and depth == 2 and std.mem.eql(u8, name, "reg")) {
+                        const stride = (ac + sc) * 4;
                         var off: usize = 0;
-                        while (off + 16 <= data.len) : (off += 16) {
+                        while (off + stride <= data.len) : (off += stride) {
+                            const size = cells(data[off + ac * 4 ..], sc);
+                            if (size == 0) continue; // a placeholder firmware did not fill
                             if (count == out.len) return Error.TooManyRegions;
-                            out[count] = .{
-                                .base = be64(data[off..][0..8]),
-                                .size = be64(data[off + 8 ..][0..8]),
-                            };
+                            out[count] = .{ .base = cells(data[off..], ac), .size = size };
                             count += 1;
                         }
                     }
@@ -128,6 +133,126 @@ pub const Fdt = struct {
                 else => return Error.Malformed,
             }
         }
+    }
+
+    /// Memory firmware keeps for itself: the header's memory reservation
+    /// block, and every child of /reserved-memory with a fixed `reg`
+    /// (one sized but not placed is the OS's to allocate, and moss does
+    /// not). As many as fit in `out`.
+    pub fn reservedRegions(self: Fdt, out: []Reg) []Reg {
+        var count: usize = 0;
+        // The reservation block: (address, size) pairs of 64 bits, ended
+        // by a pair of zeroes.
+        var rpos: usize = be32(self.blob[16..20]);
+        if (rpos < 40) rpos = self.blob.len; // no block
+        while (rpos + 16 <= self.blob.len and count < out.len) : (rpos += 16) {
+            const base = be64(self.blob[rpos..][0..8]);
+            const size = be64(self.blob[rpos + 8 ..][0..8]);
+            if (base == 0 and size == 0) break;
+            if (size == 0) continue;
+            out[count] = .{ .base = base, .size = size };
+            count += 1;
+        }
+        var depth: i32 = 0;
+        var in_reserved = false;
+        var ac: u32 = 2;
+        var sc: u32 = 1;
+        var pos: usize = self.struct_off;
+        while (count < out.len) {
+            const tok = self.word(&pos) catch break;
+            switch (tok) {
+                tok_begin_node => {
+                    const name = self.nodeName(&pos) catch break;
+                    depth += 1;
+                    if (depth == 2) in_reserved = std.mem.eql(u8, name, "reserved-memory");
+                },
+                tok_end_node => {
+                    if (depth == 2) in_reserved = false;
+                    depth -= 1;
+                    if (depth <= 0) break;
+                },
+                tok_prop => {
+                    const len = self.word(&pos) catch break;
+                    const name_off = self.word(&pos) catch break;
+                    const data = self.bytes(&pos, len) catch break;
+                    const name = self.string(name_off) catch break;
+                    if (!in_reserved) continue;
+                    // The reserved-memory node's cells govern its children.
+                    if (depth == 2 and data.len == 4) {
+                        if (std.mem.eql(u8, name, "#address-cells")) ac = be32(data[0..4]);
+                        if (std.mem.eql(u8, name, "#size-cells")) sc = be32(data[0..4]);
+                    }
+                    if (depth == 3 and std.mem.eql(u8, name, "reg")) {
+                        const stride = (ac + sc) * 4;
+                        if (stride == 0) continue;
+                        var off: usize = 0;
+                        while (off + stride <= data.len and count < out.len) : (off += stride) {
+                            const size = cells(data[off + ac * 4 ..], sc);
+                            if (size == 0) continue; // a placeholder firmware fills in or leaves
+                            out[count] = .{ .base = cells(data[off..], ac), .size = size };
+                            count += 1;
+                        }
+                    }
+                },
+                tok_nop => {},
+                else => break,
+            }
+        }
+        return out[0..count];
+    }
+
+    /// The MPIDR affinity of every core (`reg` of each /cpus child whose
+    /// device_type is "cpu"), in tree order. As many as fit in `out`.
+    pub fn cpus(self: Fdt, out: []u64) []u64 {
+        var count: usize = 0;
+        var depth: i32 = 0;
+        var in_cpus = false;
+        var ac: u32 = 2;
+        var is_cpu = false;
+        var reg: ?[]const u8 = null;
+        var pos: usize = self.struct_off;
+        while (true) {
+            const tok = self.word(&pos) catch break;
+            switch (tok) {
+                tok_begin_node => {
+                    const name = self.nodeName(&pos) catch break;
+                    depth += 1;
+                    if (depth == 2) in_cpus = std.mem.eql(u8, name, "cpus");
+                    if (depth == 3) {
+                        is_cpu = false;
+                        reg = null;
+                    }
+                },
+                tok_end_node => {
+                    if (depth == 3 and in_cpus and is_cpu and count < out.len) {
+                        if (reg) |r| {
+                            if (r.len >= ac * 4 and ac > 0) {
+                                out[count] = cells(r, ac);
+                                count += 1;
+                            }
+                        }
+                    }
+                    if (depth == 2 and in_cpus) break;
+                    depth -= 1;
+                    if (depth <= 0) break;
+                },
+                tok_prop => {
+                    const len = self.word(&pos) catch break;
+                    const name_off = self.word(&pos) catch break;
+                    const data = self.bytes(&pos, len) catch break;
+                    const name = self.string(name_off) catch break;
+                    if (!in_cpus) continue;
+                    if (depth == 2 and data.len == 4 and std.mem.eql(u8, name, "#address-cells")) ac = be32(data[0..4]);
+                    if (depth == 3) {
+                        if (std.mem.eql(u8, name, "device_type")) is_cpu = std.mem.startsWith(u8, data, "cpu\x00");
+                        if (std.mem.eql(u8, name, "reg")) reg = data;
+                    }
+                },
+                tok_nop => {},
+                else => break,
+            }
+        }
+        return out[0..count];
     }
 
     /// The PCIe host bridge (pci-host-ecam-generic): its ECAM window, the
@@ -597,13 +722,21 @@ const TestTree = struct {
     fn finish(t: *TestTree) !Fdt {
         try t.word(tok_end);
         try t.blob.appendSlice(t.a, &[_]u8{0} ** 40);
+        // The reservation block: one entry (0x20000000 + 64K), then the
+        // terminating pair.
+        var rsv: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, rsv[0..8], 0x2000_0000, .big);
+        std.mem.writeInt(u64, rsv[8..16], 0x1_0000, .big);
+        try t.blob.appendSlice(t.a, &rsv);
+        const struct_off: u32 = @intCast(t.blob.items.len);
         try t.blob.appendSlice(t.a, t.body.items);
         const strings_off: u32 = @intCast(t.blob.items.len);
         try t.blob.appendSlice(t.a, t.strings.items);
         std.mem.writeInt(u32, t.blob.items[0..4], magic, .big);
         std.mem.writeInt(u32, t.blob.items[4..8], @intCast(t.blob.items.len), .big);
-        std.mem.writeInt(u32, t.blob.items[8..12], 40, .big);
+        std.mem.writeInt(u32, t.blob.items[8..12], struct_off, .big);
         std.mem.writeInt(u32, t.blob.items[12..16], strings_off, .big);
+        std.mem.writeInt(u32, t.blob.items[16..20], 40, .big);
         return Fdt.parse(t.blob.items.ptr);
     }
 };
@@ -616,6 +749,39 @@ test "a device under a bus is found at its CPU-physical address" {
     try t.begin("");
     try t.propCells("#address-cells", &.{2});
     try t.propCells("#size-cells", &.{2});
+    // Memory under 2/2 cells with an entry firmware left empty; cores
+    // numbered in MPIDR Aff1; firmware's own memory at the bottom, and a
+    // pool that is sized but not placed.
+    try t.begin("memory@0");
+    try t.prop("device_type", "memory\x00");
+    try t.propCells("reg", &.{ 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 1, 0, 0, 0x80000000 });
+    try t.end();
+    try t.begin("cpus");
+    try t.propCells("#address-cells", &.{1});
+    try t.propCells("#size-cells", &.{0});
+    for ([_]u32{ 0x000, 0x100, 0x200, 0x300 }) |mpidr| {
+        try t.begin("cpu");
+        try t.prop("device_type", "cpu\x00");
+        try t.propCells("reg", &.{mpidr});
+        try t.end();
+    }
+    try t.begin("l2-cache");
+    try t.propCells("reg", &.{0x999});
+    try t.end();
+    try t.end();
+    try t.begin("reserved-memory");
+    try t.propCells("#address-cells", &.{2});
+    try t.propCells("#size-cells", &.{1});
+    try t.begin("atf@0");
+    try t.propCells("reg", &.{ 0, 0, 0x80000 });
+    try t.end();
+    try t.begin("linux,cma");
+    try t.propCells("size", &.{0x4000000});
+    try t.end();
+    try t.begin("nvram@0");
+    try t.propCells("reg", &.{ 0, 0, 0 });
+    try t.end();
+    try t.end();
     try t.begin("soc@107c000000");
     try t.prop("compatible", "simple-bus\x00");
     try t.propCells("#address-cells", &.{1});
@@ -654,6 +820,25 @@ test "a device under a bus is found at its CPU-physical address" {
     const uart = fdt.findReg("arm,pl011").?;
     try std.testing.expectEqual(@as(u64, 0x10_7d00_1000), uart.base);
     try std.testing.expectEqual(@as(u64, 0x200), uart.size);
+    var regions: [4]MemRegion = undefined;
+    const ram = try fdt.memoryRegions(&regions);
+    try std.testing.expectEqual(@as(usize, 2), ram.len);
+    try std.testing.expectEqual(@as(u64, 0), ram[0].base);
+    try std.testing.expectEqual(@as(u64, 0x3f80_0000), ram[0].size);
+    try std.testing.expectEqual(@as(u64, 0x1_0000_0000), ram[1].base);
+    try std.testing.expectEqual(@as(u64, 0x8000_0000), ram[1].size);
+
+    var ids: [8]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{ 0x000, 0x100, 0x200, 0x300 }, fdt.cpus(&ids));
+
+    var kept: [4]Reg = undefined;
+    const reserved = fdt.reservedRegions(&kept);
+    try std.testing.expectEqual(@as(usize, 2), reserved.len);
+    try std.testing.expectEqual(@as(u64, 0x2000_0000), reserved[0].base); // the reservation block
+    try std.testing.expectEqual(@as(u64, 0x1_0000), reserved[0].size);
+    try std.testing.expectEqual(@as(u64, 0), reserved[1].base); // atf@0
+    try std.testing.expectEqual(@as(u64, 0x8_0000), reserved[1].size);
+
     // Compatible entries match whole, not by prefix.
     try std.testing.expect(fdt.findReg("arm,pl01") == null);
     try std.testing.expect(fdt.findReg("arm,pl031") == null);

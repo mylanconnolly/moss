@@ -2849,12 +2849,15 @@ Decisions:
 Order (each step ends gate-green):
 
 1. ✅ GICv2 beside GICv3, chosen from the tree (2026-11-30, see Landed).
-2. The board choice: load address, early console, PL011 set up from
-   its clock, cores by their devicetree MPIDR (the Pi numbers them in
-   Aff1; the port reads Aff0), `reserved-memory` honoured (the Pi keeps
-   firmware at 0..0x80000), the UART found through `stdout-path`.
+2. ✅ The board choice (2026-11-30, see Landed): `-Dboard=rpi5` builds
+   the Pi's kernel and `rpi5-boot` its boot partition. Nothing in it
+   has run on the board yet.
 3. The hardware loop: a drill on the Pi, driven over the debug UART —
-   first by SD card, then network boot so no card is swapped.
+   first by SD card, then network boot so no card is swapped. The
+   first boot is where step 2's untested half is found out: the
+   bootloader's entry state (EL2 is assumed; SCTLR is inherited, only
+   M|C|I set), whether `uart_2ndstage` reaches the debug connector,
+   where the bootloader puts the tree, PSCI CPU_ON by Aff1.
 4. Serial boot to an msh shell on the Pi. No devices.
 5. HDMI: the firmware framebuffer (the mailbox property interface;
    the tree carries no `simple-framebuffer`) under `fbcon`, then a
@@ -2937,6 +2940,35 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The board choice: a Raspberry Pi 5 kernel that builds
+  (2026-11-30).** What must be known before there is a devicetree to
+  ask is two things — where RAM starts, so where the image runs, and
+  the console's UART — and `-Dboard=virt|rpi5` fixes exactly those:
+  build.zig writes BOARD_* symbols ahead of the one aarch64 linker
+  script, `board.zig` and the boot assembly read them. The first page
+  table maps the first 4 GB as RAM and the board's console gigabyte as
+  a device (entry 0 on virt, 65 on the Pi, whose devices sit above
+  64 GB), and now invalidates the TLB and instruction cache before the
+  MMU goes on. The PL011 sets 115200 8N1 from the board's clock on
+  first use (QEMU's ignores the divisors; a real one does not). From
+  the tree: cores by their MPIDR affinity (the Pi numbers them in Aff1;
+  the port had read Aff0 as the index), memory under the root's own
+  cell counts and skipping entries firmware left empty, and what
+  firmware keeps — the reservation block and fixed `/reserved-memory`
+  children (the Pi's TF-A at 0..0x80000). Physical page 0 is never
+  handed out. A GICv2 core's SGI/SPI target is read back from the
+  controller, not assumed to be its index. The parser was run against
+  the Pi's real blob (raspberrypi/firmware at a pinned commit,
+  `tools/fetch-rpi5-dtb.sh`): GIC-400 at 0x10_7fff_9000, uart10 at
+  0x10_7d00_1000, four cores at 0x000..0x300 — and its
+  `/reserved-memory` carries two zero-sized placeholders, which the
+  first version reserved as real regions. `zig build -Dboard=rpi5
+  rpi5-boot` assembles `zig-out/rpi5-boot/`: `kernel8.img`, the blob,
+  `config.txt` (`os_check=0`, without which the bootloader refuses a
+  kernel it does not recognise) and `cmdline.txt`. The drills, the
+  guest kernel and every `run` step stay `virt`; all of this is
+  gate-proven on virt and unproven on the board.
 
 - ✅ **GICv2 beside GICv3, from the devicetree (2026-11-30).** The first
   Raspberry Pi 5 prerequisite, and the one QEMU can test. `gic.zig` is
