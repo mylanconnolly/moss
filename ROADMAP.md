@@ -2936,7 +2936,17 @@ Order (each step ends gate-green):
    RP1's view of its own peripherals and the message-interrupt page
    stay closed until needed), and the probe sends a real 60-byte frame,
    so success is the controller writing "used" back into the page.
-   STILL NOT PROVEN ON THE BOARD.
+   Second run (2026-12-01): PROVEN ON THE BOARD. From the ungranted
+   page the kernel logged a refusal (no grant, write refused) and the
+   descriptor in memory stayed as written; from the granted page the
+   frame was sent and the controller wrote "used" back. So
+   `iommu@5280` is in Ethernet's DMA path although the devicetree
+   names it only for RP1's camera and display nodes, and RP1 drivers
+   are confined like any other: no "DMA drivers trusted" exception is
+   needed on the Pi for RP1. (A refused read is not an error to the
+   device: the IOMMU answers from its trap page, and the controller
+   reported a frame sent, with its bus-corruption bit set.) The
+   controller clocks a frame out with no link.
    Learned on the way: devices on this board read memory behind the
    CPU's caches (the vendor tree marks none of them coherent), so a
    driver cleans what it writes for a device out of the cache itself

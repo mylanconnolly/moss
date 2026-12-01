@@ -331,10 +331,15 @@ pub fn poll() void {
     lk.unlock();
     if (c & ctrl_refusals == 0) return;
     refusals += 1;
-    log.warn("iommu: bcm2712: refused DMA from RP1 ({s}{s}{s}); violation register {x:0>8}", .{
-        if (c & ctrl_pt_invalid != 0) "no grant for the address" else "",
-        if (c & ctrl_cap_exceeded != 0) " address past the table's reach" else "",
-        if (c & ctrl_write_violation != 0) " write to a read-only grant" else "",
+    // The violation register is not documented. Read on the board
+    // (2026-12-01): a refused access to 0x05393000 left 0x0029c980 in
+    // it, the address shifted right by five. One sample; the raw value
+    // is logged beside the guess.
+    log.warn("iommu: bcm2712: refused DMA from RP1 ({s}{s}{s} ); near address {x} (violation register {x:0>8})", .{
+        if (c & ctrl_pt_invalid != 0) " no grant for the address;" else "",
+        if (c & ctrl_cap_exceeded != 0) " address past the table's reach;" else "",
+        if (c & ctrl_write_violation != 0) " write refused;" else "",
+        @as(u64, vio) << 5,
         vio,
     });
 }
