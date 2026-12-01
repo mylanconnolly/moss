@@ -2968,6 +2968,13 @@ Order (each step ends gate-green):
    tenth-of-a-second clock: correct, and slow (32 receive buffers a
    tick). `rp1probe` is gone: a device has one owner, and its
    questions are answered above.
+   From the shell on the board (2026-12-01; the serial shell is given
+   a view of `net-rp1`, which starts it at boot): `net-ifaces` shows
+   the lease, `resolve` answers from the lease's resolvers, `fetch`
+   over http works. https fails: the board has no clock, so no
+   certificate is in date. `clock-rp1` (SNTP over this card, started
+   by hand, not yet run on the board) is the stopgap; the board's own
+   clock is a driver not yet written.
    Residuals of this step:
    - RP1's interrupts (MSI-X through `brcm,bcm2712-mip`; the inbound
      window for the message page is closed in `pciebrcm` until then).

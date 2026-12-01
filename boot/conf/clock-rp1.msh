@@ -1,0 +1,3 @@
+# The time service's settings on a Raspberry Pi 5: public SNTP servers,
+# asked in order; this machine serves the time to nobody.
+{ servers: [pool.ntp.org, time.cloudflare.com], serve: false, interval: 3600 }

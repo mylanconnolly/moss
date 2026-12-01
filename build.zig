@@ -892,7 +892,8 @@ pub fn build(b: *std.Build) void {
         "conf/units/msh-serial.msh",      "conf/units/rng200.msh",
         "conf/units/rng200-dump.msh",     "conf/units/rp1-pins.msh",
         "conf/units/pcie-rp1.msh",        "conf/units/net-rp1.msh",
-        "conf/net-rp1.msh",
+        "conf/net-rp1.msh",               "conf/units/clock-rp1.msh",
+        "conf/clock-rp1.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
