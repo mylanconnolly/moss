@@ -976,6 +976,10 @@ pub const DeviceKind = enum(u64) {
     /// RP1's clock block: what gates and divides the clocks of RP1's
     /// peripherals (the Ethernet controller's among them).
     rp1_clocks = 36,
+    /// RP1's pin block: the function select, level and pad of each of
+    /// its 54 pins (the 40-pin header's, and board lines such as the
+    /// Ethernet PHY's reset).
+    rp1_gpio = 37,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -983,7 +987,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 37;
+pub const device_kind_count = 38;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

@@ -3,10 +3,12 @@
 # Ethernet controller to see that they answer, then asks the Ethernet
 # PHY for its identifier and link state over the management port.
 {
-  image: rp1probe
+  image:   rp1probe
+  oneshot: true
   give: [
     { tag: bus, unit: pcie-rp1 }
     { tag: device, device: rp1_clocks, optional: true }
     { tag: device, device: gem, optional: true }
+    { tag: device, device: rp1_gpio, optional: true }
   ]
 }

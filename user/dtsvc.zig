@@ -41,6 +41,9 @@ const Known = struct {
     /// Whether its driver takes the node's interrupt (a polled device's
     /// line is not handed over).
     interrupt: bool,
+    /// The device's extent when it is more than the node's first `reg`
+    /// entry (several entries, one block): 0 takes the first entry's.
+    span: u64 = 0,
 };
 const known = [_]Known{
     // The Raspberry Pi 5's hardware random number generator (rng200).
@@ -51,6 +54,9 @@ const known = [_]Known{
     .{ .compatible = "raspberrypi,rp1-gem", .kind = .gem, .interrupt = false },
     // RP1's clock block.
     .{ .compatible = "raspberrypi,rp1-clocks", .kind = .rp1_clocks, .interrupt = false },
+    // RP1's pins: three `reg` entries (function select, levels, pads)
+    // 64 KiB apart, taken as the one block they are.
+    .{ .compatible = "raspberrypi,rp1-gpio", .kind = .rp1_gpio, .interrupt = false, .span = 0x30000 },
 };
 
 /// Devices found by where they are, when what they are does not single
@@ -117,7 +123,8 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
         }
     }
     for (known) |k| {
-        const d = fdt.deviceByCompatible(&.{k.compatible}) orelse continue;
+        var d = fdt.deviceByCompatible(&.{k.compatible}) orelse continue;
+        if (k.span != 0) d.size = k.span;
         register(log_h, k.kind, d, if (k.interrupt) d.intid orelse 0 else 0);
     }
     for (known_paths) |k| {
