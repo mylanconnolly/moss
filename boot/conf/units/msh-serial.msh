@@ -3,6 +3,9 @@
 # machine with no virtio console, no disk and no network (the Raspberry
 # Pi 5 before its drivers; QEMU virt's serial port in the drill).
 # Essential: when it exits, the system shuts down.
+# Where the board has the Pi's Ethernet it is also given the network
+# (optional: on a machine without that card the give is skipped), which
+# starts `net-rp1` at boot and holds the prompt until it serves.
 {
   image:     shell
   budget:    { user: 48mb }
@@ -13,5 +16,6 @@
     { tag: console, unit: uart }
     { tag: view, fs: "", ro: false }
     { tag: init, self: true }
+    { tag: net, netview: net-rp1, optional: true }
   ]
 }
