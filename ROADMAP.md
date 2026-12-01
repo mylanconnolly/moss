@@ -2897,6 +2897,13 @@ Order (each step ends gate-green):
    holds the device capability — one owner, no channel per frame, as
    virtio-net always has. A driver domain of its own behind a frame
    ring stays possible at that interface and is not planned.
+   The IOMMUs as the bootloader leaves them (read on the board,
+   2026-11-30, `bcmiommu.zig`): all three switched off (control 0, no
+   table), so every device's DMA is untranslated until the kernel
+   turns one on; identification 0x20804774 — version 4, the two-level
+   format the vendor driver expects, 37-bit addresses, a bypass range
+   in 256 MB steps. Nothing there contradicts the plan; whether a
+   switched-on IOMMU with no bypass stops the GEM is still unproven.
    Still to do, in order: confinement of RP1's DMA
    before it is made a bus master — the SoC's `bcm2712-iommu` for this
    link with its bypass range off (Linux runs it with the bypass on;
