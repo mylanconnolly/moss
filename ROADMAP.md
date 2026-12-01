@@ -312,7 +312,8 @@ not fix, each verified by reading:
 - **Document workflow follow-through.** The native editor and capability-scoped
   Open/Save picker, Files handoff, and shared document tabs have landed. Extend
   Files with rename and sharing; add syntax highlighting, external-edit conflict
-  detection, and session restoration. Retain selection-scoped document authority
+  detection, and session restoration (how medit does each: "medit, the rest"
+  below). Retain selection-scoped document authority
   and verify document persistence across a complete session restart.
 - **Capacity and long-session reliability.** Extend the GUI resource-capacity
   work below to other small global pools (kernel objects, filesystem views,
@@ -3084,6 +3085,54 @@ Order (each step ends gate-green):
   256 live badges) still limit concurrent applications. Replace these pools
   with quota-accounted growing storage before claiming memory-only capacity.
 
+**medit, the rest**
+
+What medit has that the Editor does not, after the editing core
+(2026-12-01). In the order they are worth doing:
+
+- **Syntax highlighting.** medit parses with the tree-sitter C runtime and
+  grammars it downloads and compiles; Moss has no C in userspace and no
+  compiler on the machine. A native highlighter per language (mshl and Zig
+  first), fed by the buffer's change log (`takeChanges`, already kept and
+  not yet read) so only edited lines re-lex, drawing with medit's theme
+  capture names. Comments in italics come with it.
+- **Document lifecycle.** External-change detection (clean buffers reload,
+  dirty ones warn once), session restore of the open tabs, scratch files,
+  the jump list, `file:line:col` on open. The first two are already in
+  "Document workflow follow-through" above; they touch the document
+  broker's protocol, since the editor holds a selected-document endpoint
+  and not a path it can stat.
+- **A project.** File tree, fuzzy finder (medit's fzf-v1 scoring is pure
+  and ports as it is), project-wide search, tree file operations. The
+  design question comes first: the Editor has no filesystem view, by
+  intent, and a project is a directory view — which capability, granted by
+  whom (the picker's "open folder", a derived read-write view like the
+  explorer's), and what the tree may do with it.
+- **Large documents.** The buffer no longer cares about size; the 256 KiB
+  / 8192-line limit is now the document transport's and the pool's
+  (`shared/filepicker.zig`, the 8 MiB editor pool, one allocation per
+  line from a 64-byte-chunk first-fit pool). medit opens 256 MB.
+- **Multiple cursors, snippets, split panes, soft wrap, the outline
+  panel's layout, scrollbar dragging, the shortcut overlay, a config
+  file and themes** — editor UI with no Moss design question in it.
+- **Typography.** Ligature shaping (HarfBuzz upstream) belongs with the
+  text-shaping residual of the font arc, not the editor.
+- **Not mappable yet** — each needs a thing Moss does not have, and none
+  should be approximated in the editor process:
+  - *The LSP client* (completion, hover, diagnostics, definition, rename,
+    format on save, signature help, document symbols for the outline).
+    medit spawns language servers as subprocesses and installs them from
+    the network. On Moss a server is a domain the editor reaches over a
+    channel; `mshls` (tools/, host-side today) built as a Moss program is
+    the first one, and it wants incremental sync, which the change log
+    gives. The servers for other languages do not run here.
+  - *The git gutter* shells out to `git`. It needs a git implementation or
+    a diff against a base the document service can hand over.
+  - *ripgrep-backed listing and search.* medit's own walker fallback is
+    what ports; `.gitignore` semantics would have to be written.
+  - *Tree-sitter grammar download and compile*, the macOS application
+    bundle, the title-bar tint.
+
 **GUI editing residuals**
 
 - Unicode word/grapheme navigation (the editor's word class is ASCII
@@ -3094,6 +3143,22 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **medit's editing core, brought up to date (2026-12-01).** The
+  Editor had medit's buffer as of September and a history of whole-document
+  snapshots around it. Now: medit's current buffer (a terminator per line —
+  LF, CRLF and bare CR all end one and a mixed file saves byte for byte;
+  edits as line splices), an undo history of those splices (a step costs
+  its text, not the document; it restores the selection; "modified" is a
+  depth, so undoing to the save point clears it), and medit's commands:
+  auto-pairs, move/duplicate/delete line, indent/dedent, comment toggle by
+  the document's name, smart Home, triple-click and drag by word or line,
+  smart-case search with a match count, and find-and-replace. New seat
+  chords and Edit-menu items carry them; the editor drill checks the saved
+  bytes. Found: a refused allocation in upstream's multi-line delete left
+  the first line truncated (every splice now allocates before it moves a
+  byte), and `takeChanges` returned a slice it had just cleared, which a
+  safe build poisons. DESIGN, "medit's editing core".
 
 - ✅ **A scheduler deadlock, and two drills that guessed
   (2026-11-30).** Five full aarch64 gates in a row each failed one GUI

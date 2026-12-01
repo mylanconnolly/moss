@@ -2680,8 +2680,9 @@ clipboard service with Terminal. Command-C/X/V (and Ctrl-C/X/V in fields)
 copy/cut/paste; cut deletes only after a successful copy. Secret fields refuse
 copy/cut, including their Control aliases, but permit paste. Command-Z and
 Command-Shift-Z undo/redo; Ctrl-Z also undoes, while Ctrl-Y remains local yank.
-The editor keeps 32 bounded snapshots in each direction, restoring text and
-selection. Contiguous typing is grouped until navigation/focus changes; paste
+A field keeps 32 bounded snapshots in each direction, restoring text and
+selection (the document editor's history is its own: see "medit's editing
+core"). Contiguous typing is grouped until navigation/focus changes; paste
 is one transaction. A new edit clears redo. Paste validates UTF-8, flattens
 newlines/tabs for single-line fields, and truncates at code-point boundaries.
 Clipboard service client mappings are reclaimed on badge death, and its badge
@@ -5905,20 +5906,96 @@ The desktop launches it as **Editor**. `lib/editor.zig` adapts medit's line
 buffer and Unicode-width logic (source revision recorded in `lib/medit/`),
 without SDL, host filesystem APIs, dynamic grammars, or a language server.
 Selection, visual-column movement, word navigation, grouped typing, find,
-undo/redo, and saved-state tracking are independent of the UI. Replacement
-buffers are built before publishing changes: allocation failure leaves the
-live document intact. A reclaiming pool supports sustained editing; a
-history holds up to 64 revisions, and every tab's undo and redo stacks
-draw on one 2 MiB budget (`editor.Budget`, 2026-09-17: it was 2 MiB per
-stack per tab against the one 8 MiB pool, so a handful of busy tabs could
-starve the document itself). Over budget, the oldest snapshot in the whole
+undo/redo, and saved-state tracking are independent of the UI. An edit is
+all-or-nothing: allocation failure leaves the live document intact. A
+reclaiming pool supports sustained editing, and every tab's undo and redo
+stacks draw on one 2 MiB budget (`editor.Budget`, 2026-09-17: it was 2 MiB
+per stack per tab against the one 8 MiB pool, so a handful of busy tabs
+could starve the document itself). Over budget, the oldest step in the whole
 window goes first, whichever tab holds it, so the tab being edited keeps
-its recent history and an idle tab pays; the newest snapshot is never the
+its recent history and an idle tab pays; the newest step is never the
 one evicted. Documents are valid UTF-8,
 without NULs, up to 256 KiB and 8192 lines. Existing line endings and trailing
-newlines survive load/save; CRLF is one editing boundary and Enter copies
+newlines survive load/save, and Enter copies
 the local line ending and indentation. The current clipboard transport is limited to
 4 KiB; an oversized cut is refused without deleting the selection.
+
+**medit's editing core, brought up to date (2026-12-01).** The first import
+took medit's buffer as it stood in September and Moss wrote the rest: an
+edit rebuilt the whole document (snapshot the text, concatenate, reload)
+and undo kept up to 64 whole-document copies. medit has since made its
+buffer cheap to edit and grown the commands an editor is used for; this
+round takes both. What is still not taken is listed in ROADMAP's Open
+list under "medit, the rest".
+
+*The buffer* (`lib/medit/buffer.zig`, medit `627837c`) stores a terminator
+per line. LF, CRLF and a bare CR each end a line and the line never
+contains it, so the renderer, the cursor and the search stopped knowing
+about `\r`, and a file that mixes terminators — an HL7 v2 batch, CR
+between segments and LF between messages — shows a segment per line and
+saves byte for byte. A line break typed or pasted takes the terminator of
+the line it lands on. Edits are line splices: the cost of a keystroke is
+the line it is on. `lib/medit/README.md` lists what Moss changed from
+upstream and why; the two that matter are that undo is not in the buffer,
+and that every splice does all its allocating before it moves a byte.
+
+*History* (`lib/editor.zig`) records the splices. One record serves both
+directions — undoing an insert removes exactly its text, undoing a delete
+puts it back — so an op moves between the undo and redo stacks without its
+text being copied, and a step costs its text plus a 136-byte record
+rather than a copy of the document: the host test that used to keep 64 of
+512 edits keeps all 512 in a thirtieth of the budget. A command's splices
+share a group and undo as one step, and the step remembers the selection
+on both sides of it, so undo puts the selection back as it was. Typing
+merges into the previous step up to 64 bytes. "Modified" is the undo depth
+compared with the depth at the last save, not a comparison with a kept
+copy of the saved text: undoing back to the saved state clears it, and
+evicting the steps that led back there makes it permanent. Replacing a
+selection is two splices that must both happen or neither: the text goes
+in first and the old range, pushed along by it, comes out after, because
+taking an insert back out needs no memory (the line it split still has
+room for its tail) and putting a delete back would. Multi-splice commands
+(a comment toggle over forty lines) are not rolled back if memory runs out
+partway: what was done is one undo step and the footer says that Undo
+takes it back. The
+allocation-failure sweep in the host tests covers both claims.
+
+*The commands*, all medit's and all one undo step: brackets and quotes
+bring their pair, a closer already there is stepped over, an opener wraps
+a selection, Backspace in an empty pair takes both, and Enter between a
+bracket pair opens an indented block (pairs close only before whitespace,
+a closer or the line's end, and a quote never pairs beside a word
+character, so `don't` types as written; pasted text is never paired);
+Alt-Up/Down move the selected lines, Shift-Cmd-D duplicates them,
+Shift-Cmd-K deletes them; Tab indents a selection that spans lines and
+Shift-Tab dedents; Cmd-/ comments the selected lines at their common
+indent or uncomments them, with the syntax chosen by the document's name
+(`editor.commentFor`: medit's language table less everything but the
+markers, plus `#` for `.msh`); Home goes to the first character and then
+column 0; a triple click takes the line, and a drag after a double or
+triple click extends by word or line. Search is smart-case (exact only
+when the query has an uppercase letter), opens seeded with a one-line
+selection and reports its match count; Alt-Cmd-F, or Tab from the find
+field, shows a replace field — Enter replaces the selected match and
+selects the next (the first press only selects, so what will change is
+seen), Cmd-Enter replaces every match as one step. The footer names the
+cursor line's terminator when it is CR or CRLF.
+
+The chords are new seat keys (`shared/keyboard.zig`: 173–175, 178–179,
+212–213) and the menu items are the editor profile's Edit menu
+(`shared/menus.zig`), so the compositor validates a menu invocation of
+"Delete Line" the way it validates Save; the line commands are disabled
+while a search field has the keyboard, and Toggle Comment while the
+document's name has no comment syntax. The editor drill drives move,
+duplicate, replace-all, a pair and a comment by chord and checks the
+saved file's digest.
+
+Lesson: `std.ArrayList.clearRetainingCapacity` writes `undefined` over
+the items it drops in a safe build. A function that returns `list.items`
+and then clears the list hands its caller poison — medit's `takeChanges`
+does (its default build is ReleaseFast, where the write is skipped). The
+first host test that folded the taken log found it. Hand out a list the callee no
+longer writes (here: swap two lists).
 
 The editor has **no filesystem view**. The session's `filepicker` unit owns
 its home view and draws Open/Save dialogs with folder browsing and filename

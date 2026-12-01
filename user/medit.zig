@@ -28,7 +28,7 @@ var receiver: u64 = 0;
 var test_mode = false;
 var pool: ml.pool.Pool(64, 131072) = .{};
 /// One undo/redo budget for every tab: a dozen documents share the
-/// history a single one used to have, and the oldest snapshot anywhere
+/// history a single one used to have, and the oldest step anywhere
 /// goes first, not the active tab's.
 var history_budget: core.Budget = .{};
 const Tab = struct {
@@ -39,6 +39,11 @@ const Tab = struct {
     needs_reveal: bool = true,
     finding: bool = false,
     query: ml.ui.text.Editor = .{},
+    /// The replace field under the find field, and which of the two has
+    /// the keyboard.
+    replacing: bool = false,
+    with: ml.ui.text.Editor = .{},
+    in_with: bool = false,
     message: [180]u8 = undefined,
     message_len: usize = 0,
     untitled: [32]u8 = undefined,
@@ -68,6 +73,10 @@ var line_h: usize = 24;
 var area: ui.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
 var gutter: usize = 50;
 var find_rect: ui.Rect = undefined;
+var with_rect: ui.Rect = undefined;
+/// Clicks at one place inside the double-click window: two select the
+/// word, three the line.
+var click_run: usize = 0;
 const Pending = enum { none, close_tab, close_window };
 const Action = enum { new, open, close_tab, close_window };
 var pending: Pending = .none;
@@ -88,7 +97,7 @@ fn status(text: []const u8) void {
 }
 fn failed(err: anyerror) void {
     status(switch (err) {
-        error.OutOfMemory => "Not enough memory. Your document is unchanged.",
+        error.OutOfMemory => "Not enough memory. If an edit was left half done, Undo takes it back.",
         error.FileNotFound => "The selected file was not found. Your document is unchanged.",
         error.InvalidPath => "Choose a valid file name within the selected folder.",
         error.NotFile => "Choose a regular text file.",
@@ -140,7 +149,7 @@ fn drawLine(index: usize, y: usize) void {
         const end = step.next;
         const nc = step.col;
         if (col >= active.left + cols()) break;
-        if (col >= active.left and nc <= active.left + cols() and s[i] != '\r') {
+        if (col >= active.left and nc <= active.left + cols()) {
             const yes = if (selection) |r| !core.Pos.lessThan(.{ .line = index, .col = i }, r.start) and core.Pos.lessThan(.{ .line = index, .col = i }, r.end) else false;
             if (started and yes != selected) {
                 drawRun(area.x + gutter + (run_start - active.left) * cell, y, b[0..n], selected, (col - run_start) * cell);
@@ -178,11 +187,15 @@ fn publishMenu() void {
         // The confirmation owns document state until explicitly resolved.
         enabled = 0;
     } else {
-        const selected = if (active.finding) active.query.low() != active.query.high() else active.ed.selection() != null;
-        const undo_count = if (active.finding) active.query.undo_len else active.ed.undo_history.len;
-        const redo_count = if (active.finding) active.query.redo_len else active.ed.redo_history.len;
-        if (undo_count == 0) enabled &= ~menu.bit(k.undo);
-        if (redo_count == 0) enabled &= ~menu.bit(k.redo);
+        const field = focusedField();
+        const selected = if (field) |f| f.low() != f.high() else active.ed.selection() != null;
+        const can_undo = if (field) |f| f.undo_len != 0 else active.ed.canUndo();
+        const can_redo = if (field) |f| f.redo_len != 0 else active.ed.canRedo();
+        if (!can_undo) enabled &= ~menu.bit(k.undo);
+        if (!can_redo) enabled &= ~menu.bit(k.redo);
+        // The line commands act on the document, not on a search field.
+        if (field != null) enabled &= ~(menu.bit(k.toggle_comment) | menu.bit(k.move_line_up) | menu.bit(k.move_line_down) | menu.bit(k.duplicate_line) | menu.bit(k.delete_line));
+        if (commentStyle() == null) enabled &= ~menu.bit(k.toggle_comment);
         if (!selected or clip.authority == 0) enabled &= ~(menu.bit(k.cut) | menu.bit(k.copy));
         if (clip.authority == 0) enabled &= ~menu.bit(k.paste);
         if (active.doc) |d| if (d.read_only) {
@@ -191,6 +204,15 @@ fn publishMenu() void {
     }
     if (tabs.items.len < 2) enabled &= ~(menu.bit(k.next_tab) | menu.bit(k.previous_tab));
     wf.setMenuProfile(.editor, enabled);
+}
+/// The search field that has the keyboard, when the find bar is open.
+fn focusedField() ?*ml.ui.text.Editor {
+    if (!active.finding) return null;
+    return if (active.replacing and active.in_with) &active.with else &active.query;
+}
+/// Comment syntax goes by the document's name; an unsaved one has none.
+fn commentStyle() ?core.Comment {
+    return core.commentFor(active.title());
 }
 fn logFrame() void {
     log("editor: frame x={d} y={d} w={d} h={d} title={d} maximized={}", .{ wf.win_x, wf.win_y, wf.win_w, wf.win_h, wf.title_h, wf.maximized });
@@ -219,9 +241,15 @@ fn render() void {
     }
     if (active.finding) {
         find_rect = .{ .x = pad, .y = y, .w = wf.win_w -| pad * 2, .h = h };
-        ui.input(find_rect, &active.query, true);
-        if (active.query.len == 0) wf.drawStrTrunc(find_rect.x + 10, find_rect.y + (find_rect.h -| wf.lineOf(wf.R_UI)) / 2, wf.R_UI, "Find in document · Enter next · Esc close", find_rect.w -| 20, wf.pal.text_muted, wf.pal.field_bg);
+        ui.input(find_rect, &active.query, !(active.replacing and active.in_with));
+        if (active.query.len == 0) wf.drawStrTrunc(find_rect.x + 10, find_rect.y + (find_rect.h -| wf.lineOf(wf.R_UI)) / 2, wf.R_UI, "Find in document · Enter next · Shift Tab previous · Esc close", find_rect.w -| 20, wf.pal.text_muted, wf.pal.field_bg);
         y += h + 10;
+        if (active.replacing) {
+            with_rect = .{ .x = pad, .y = y, .w = wf.win_w -| pad * 2, .h = h };
+            ui.input(with_rect, &active.with, active.in_with);
+            if (active.with.len == 0) wf.drawStrTrunc(with_rect.x + 10, with_rect.y + (with_rect.h -| wf.lineOf(wf.R_UI)) / 2, wf.R_UI, "Replace with · Enter replaces and moves on · Cmd Enter all · Tab switches", with_rect.w -| 20, wf.pal.text_muted, wf.pal.field_bg);
+            y += h + 10;
+        }
     }
     const status_h = wf.lineOf(wf.R_UI) + 20;
     area = .{ .x = 0, .y = y, .w = wf.win_w, .h = wf.win_h -| status_h -| y };
@@ -258,7 +286,14 @@ fn render() void {
     wf.fillRect(0, wf.win_h - status_h, wf.win_w, 1, wf.pal.border);
     var foot: [200]u8 = undefined;
     const read_only = if (selected_document) |d| d.read_only else false;
-    const text = if (active.message_len > 0) active.message[0..active.message_len] else std.fmt.bufPrint(&foot, "{s}Ln {d}, Col {d}   ·   UTF-8   ·   {d} lines", .{ if (read_only) "Read-only · " else "", active.ed.cursor.line + 1, visualCol(active.ed.buffer.lineSlice(active.ed.cursor.line), active.ed.cursor.col) + 1, active.ed.buffer.lineCount() }) catch "UTF-8";
+    // The cursor line's terminator is named when it is not LF: a file
+    // that mixes them (HL7: CR between segments) shows which is which.
+    const eol: []const u8 = switch (active.ed.buffer.eolAt(active.ed.cursor.line)) {
+        .cr => "   ·   CR",
+        .crlf => "   ·   CRLF",
+        .lf, .none => "",
+    };
+    const text = if (active.message_len > 0) active.message[0..active.message_len] else std.fmt.bufPrint(&foot, "{s}Ln {d}, Col {d}   ·   UTF-8{s}   ·   {d} lines", .{ if (read_only) "Read-only · " else "", active.ed.cursor.line + 1, visualCol(active.ed.buffer.lineSlice(active.ed.cursor.line), active.ed.cursor.col) + 1, eol, active.ed.buffer.lineCount() }) catch "UTF-8";
     wf.drawStrTrunc(pad, wf.win_h - status_h + 10, wf.R_UI, text, wf.win_w -| pad * 2, wf.pal.text_muted, wf.pal.bg);
     if (pending != .none) {
         const mw = @min(wf.win_w -| 32, @as(usize, 620));
@@ -288,8 +323,7 @@ fn save(as: bool) bool {
         failed(e);
         return false;
     };
-    var transferred = false;
-    defer if (!transferred) pool.allocator().free(text);
+    defer pool.allocator().free(text);
     if (active.doc == null) active.doc = Document.init(authority) catch |e| {
         failed(e);
         return false;
@@ -298,8 +332,7 @@ fn save(as: bool) bool {
         failed(e);
         return false;
     })) return false;
-    active.ed.markSavedOwned(text);
-    transferred = true;
+    active.ed.markSaved();
     status("Saved");
     log("editor: saved {s} bytes={d}", .{ active.doc.?.title(), text.len });
     return true;
@@ -313,6 +346,7 @@ fn activate(index: usize) void {
     drag_select = false;
     confirm_pressed = null;
     last_click = 0;
+    click_run = 0;
     tab_close_pressed = null;
     log("editor: tab {d}/{d} {s}", .{ index + 1, tabs.items.len, active.title() });
 }
@@ -357,7 +391,7 @@ fn canReplaceInitial() bool {
     if (tabs.items.len != 1) return false;
     const tab = tabs.items[0];
     return tab.initial_placeholder and tab.doc == null and !tab.ed.dirty() and
-        tab.ed.undo_history.len == 0 and tab.ed.redo_history.len == 0 and
+        !tab.ed.canUndo() and !tab.ed.canRedo() and
         tab.ed.buffer.lineCount() == 1 and tab.ed.buffer.lineSlice(0).len == 0;
 }
 
@@ -498,13 +532,63 @@ fn confirm(which: usize) void {
 }
 fn findNext(back: bool) void {
     if (active.query.len == 0) return;
-    if (active.ed.find(active.query.buf[0..active.query.len], back) catch |e| {
+    const query = active.query.buf[0..active.query.len];
+    if (active.ed.find(query, back) catch |e| {
         failed(e);
         return;
     }) {
-        status("");
+        matchStatus(query);
         reveal();
     } else status("No matches");
+}
+fn matchStatus(query: []const u8) void {
+    var b: [48]u8 = undefined;
+    const n = active.ed.countMatches(query);
+    status(std.fmt.bufPrint(&b, "{d} match{s}", .{ n, if (n == 1) "" else "es" }) catch "");
+}
+/// Enter in the replace field: replace the selected match and select the
+/// next (the first press only selects one, so what will change is seen).
+fn replaceOne() void {
+    const query = active.query.buf[0..active.query.len];
+    if (query.len == 0) return;
+    const did = active.ed.replaceNext(query, active.with.buf[0..active.with.len]) catch |e| {
+        failed(e);
+        return;
+    };
+    if (active.ed.selection() == null) status(if (did) "Replaced the last match" else "No matches") else matchStatus(query);
+    reveal();
+}
+fn replaceEvery() void {
+    const query = active.query.buf[0..active.query.len];
+    if (query.len == 0) return;
+    const n = active.ed.replaceAll(query, active.with.buf[0..active.with.len]) catch |e| {
+        failed(e);
+        return;
+    };
+    var b: [48]u8 = undefined;
+    status(std.fmt.bufPrint(&b, "Replaced {d} occurrence{s}", .{ n, if (n == 1) "" else "s" }) catch "");
+    log("editor: replaced {d}", .{n});
+    reveal();
+}
+/// Open the find bar, seeded with a selection that sits on one line.
+fn openFind(replacing: bool) void {
+    if (!active.finding) {
+        active.query = .{};
+        if (active.ed.selection()) |r| if (r.start.line == r.end.line and r.end.col - r.start.col <= 128) {
+            active.query.paste(active.ed.buffer.lineSlice(r.start.line)[r.start.col..r.end.col]);
+        };
+    }
+    active.finding = true;
+    active.replacing = active.replacing or replacing;
+    active.in_with = false;
+}
+/// One of the editing model's commands, with the footer told of a refusal.
+fn edit(result: anyerror!void) bool {
+    result catch |e| {
+        failed(e);
+        return false;
+    };
+    return true;
 }
 fn key(ch: u8) void {
     if (ch != 0) active.initial_placeholder = false;
@@ -552,27 +636,37 @@ fn key(ch: u8) void {
         _ = save(true);
         return;
     }
-    if (ch == k.find) {
-        active.finding = true;
-        active.query = .{};
+    if (ch == k.find or ch == k.replace) {
+        openFind(ch == k.replace);
         return;
     }
     if (active.finding) {
         if (ch == 27) {
             active.finding = false;
-        } else if (ch == '\n') findNext(false) else if (ch == k.back_tab) findNext(true) else {
-            _ = ui.fieldKey(&active.query, ch);
+            active.replacing = false;
+        } else if (ch == k.replace_all) {
+            if (active.replacing) replaceEvery();
+        } else if (ch == '\n') {
+            if (active.replacing and active.in_with) replaceOne() else findNext(false);
+        } else if (ch == k.back_tab) findNext(true) else if (ch == '\t') {
+            // Tab from the find field reveals the replace field, then
+            // switches between the two.
+            active.in_with = !(active.replacing and active.in_with);
+            active.replacing = true;
+        } else if (focusedField()) |f| {
+            _ = ui.fieldKey(f, ch);
         }
         return;
     }
-    if (ch == k.back_tab) return;
     active.message_len = 0;
     const movement: ?core.Movement = switch (ch) {
         k.left, k.select_left, 2 => .left,
         k.right, k.select_right, 6 => .right,
         k.up, k.select_up, 16 => .up,
         k.down, k.select_down, 14 => .down,
-        k.home, k.select_home, 1 => .line_start,
+        // Home is smart (first character, then column 0); Ctrl-A is not.
+        k.home, k.select_home => .line_home,
+        1 => .line_start,
         k.end, k.select_end, 5 => .line_end,
         k.word_left, k.select_word_left => .word_left,
         k.word_right, k.select_word_right => .word_right,
@@ -663,25 +757,30 @@ fn key(ch: u8) void {
         0x1e, 0x1f => {
             for (0..rows()) |_| active.ed.move(if (ch == 0x1e) .up else .down, false);
         },
-        '\n' => active.ed.newline() catch |e| {
-            failed(e);
-            return;
-        },
-        '\t' => {
-            const n = 4 - visualCol(active.ed.buffer.lineSlice(active.ed.cursor.line), active.ed.cursor.col) % 4;
-            active.ed.breakGroup();
-            active.ed.insert("    "[0..n]) catch |e| {
+        '\n' => if (!edit(active.ed.newline())) return,
+        '\t' => if (!edit(active.ed.tab())) return,
+        k.back_tab => if (!edit(active.ed.dedentLines())) return,
+        k.duplicate_line => if (!edit(active.ed.duplicateLines())) return,
+        k.delete_line => if (!edit(active.ed.deleteLines())) return,
+        k.move_line_up, k.move_line_down => {
+            _ = active.ed.moveLines(ch == k.move_line_up) catch |e| {
                 failed(e);
                 return;
             };
-            active.ed.breakGroup();
+        },
+        k.toggle_comment => {
+            const style = commentStyle() orelse {
+                status("No comment syntax for this document.");
+                return;
+            };
+            _ = active.ed.toggleComment(style) catch |e| {
+                failed(e);
+                return;
+            };
         },
         27 => active.ed.setCursor(active.ed.cursor, false),
         else => if (ch >= 32 and ch < 127) {
-            active.ed.insert(&.{ch}) catch |e| {
-                failed(e);
-                return;
-            };
+            if (!edit(active.ed.typed(&.{ch}))) return;
         },
     }
     reveal();
@@ -702,7 +801,7 @@ fn pointer(ev: wf.Event) void {
     }
     if (drag_select) {
         if (down) {
-            active.ed.setCursor(hitPos(ev.x, ev.y), true);
+            active.ed.dragTo(hitPos(ev.x, ev.y));
             reveal();
         } else drag_select = false;
     }
@@ -762,18 +861,34 @@ fn pointer(ev: wf.Event) void {
         }
         return;
     }
+    if (press and active.finding) {
+        if (ui.contains(find_rect, ev.x, ev.y)) {
+            active.in_with = false;
+            return;
+        }
+        if (active.replacing and ui.contains(with_rect, ev.x, ev.y)) {
+            active.in_with = true;
+            return;
+        }
+    }
     if (press) {
         if (ui.contains(area, ev.x, ev.y)) {
             active.finding = false;
+            active.replacing = false;
             const pos = hitPos(ev.x, ev.y);
-            active.ed.setCursor(pos, false);
             const now = usys.nowMs();
-            if (pos.eql(click_pos) and now - last_click < ml.ui.pointer.double_click_ms) {
-                active.ed.selectWordAt(pos);
-                last_click = 0;
-            } else {
-                last_click = now;
-                click_pos = pos;
+            // Two clicks in one place take the word, three the line; a
+            // drag that follows extends by the same unit.
+            click_run = if (pos.eql(click_pos) and now - last_click < ml.ui.pointer.double_click_ms) click_run + 1 else 1;
+            last_click = now;
+            click_pos = pos;
+            switch (click_run) {
+                1 => active.ed.setCursor(pos, false),
+                2 => active.ed.selectWordAt(pos),
+                else => {
+                    active.ed.selectLineAt(pos);
+                    click_run = 0;
+                },
             }
             drag_select = true;
         }
