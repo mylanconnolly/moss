@@ -138,7 +138,10 @@ fn register(log_h: u64, kind: shared.DeviceKind, d: dt.Fdt.Device, intid: u32) v
     if (nfound == max_found) return;
     const first = d.base & ~@as(u64, 4095);
     const len = ((d.base + @max(d.size, 1) + 4095) & ~@as(u64, 4095)) - first;
-    const r = usys.platformRegister(platform_h, @intFromEnum(kind), first, len, intid);
+    // A network card's address goes with the device: the firmware
+    // wrote it into the tree, and the card itself may not hold it.
+    const ident: u64 = if (d.mac) |m| shared.macIdent(m) else 0;
+    const r = usys.platformRegister(platform_h, @intFromEnum(kind), first, len, intid, ident);
     if (r.err != .ok) {
         _ = usys.log(log_h, if (r.err == .denied) "dtsvc: the kernel refused a device the devicetree describes (its range or interrupt is not a device's to have)" else "dtsvc: a device could not be registered");
         return;

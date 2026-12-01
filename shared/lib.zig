@@ -283,6 +283,22 @@ pub const BusResp = union(enum(u64)) {
     down: void,
 };
 
+/// A network card's address as the word a platform device carries
+/// (`platform_register`'s last argument, `device_info`'s fourth
+/// result): the six bytes, first in the low byte. 0 is "none".
+pub fn macIdent(mac: [6]u8) u64 {
+    var v: u64 = 0;
+    for (mac, 0..) |b, i| v |= @as(u64, b) << @intCast(i * 8);
+    return v;
+}
+
+pub fn identMac(ident: u64) ?[6]u8 {
+    if (ident == 0 or ident >> 48 != 0) return null;
+    var mac: [6]u8 = undefined;
+    for (&mac, 0..) |*b, i| b.* = @truncate(ident >> @intCast(i * 8));
+    return mac;
+}
+
 /// A pin driver's service. Which pin is the channel's badge, never a
 /// word in the message.
 pub const PinReq = union(enum(u64)) {

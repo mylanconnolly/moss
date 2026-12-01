@@ -2976,12 +2976,19 @@ Order (each step ends gate-green):
      CPU also writes (see `Gem`'s header), at the cost of a lost
      receive frame when the two collide. The fix is DMA pages mapped
      uncached for a domain whose devices are not coherent.
-   - The card's address: the bootloader leaves none in the
-     controller's filter (read on the board), so one is made up at
-     each boot: a different lease each boot, and the persisted
-     interface settings, keyed by address, never match. The board's
-     real address is in the devicetree the firmware hands over; how
-     the driver comes to hold it is undecided.
+   - The card's address: DECIDED AND WRITTEN (2026-12-01), NOT YET
+     RUN ON THE BOARD. The bootloader leaves none in the controller
+     (read on the board); the firmware's devicetree holds it
+     (`local-mac-address`). `dtsvc` attaches it to the device when it
+     registers it — one opaque word the kernel keeps and never reads
+     (`platform_register`'s last argument, `device_info`'s fourth
+     result) — so the driver reads it from the capability it already
+     holds. Default: the card's real address. Option, off unless asked
+     for: `private_address: true` in the network settings (one
+     interface, or all) puts a made-up address on the wire, new each
+     boot; the card's own stays what settings are keyed by and status
+     reports. Not known: whether the Settings app keeps a key it does
+     not know when it rewrites the file.
    - `net-rp1` is a unit of its own, so clients that name the unit
      `net` do not find it. How a board chooses its network unit is
      open.
@@ -2993,6 +3000,21 @@ Order (each step ends gate-green):
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
+
+- **The Pi has no thermal management (noticed 2026-12-01: the board
+  is warm at an idle shell, official active cooler fitted).** Nothing
+  reads the SoC's temperature, nothing drives the fan, nothing lowers
+  the clock. Not known: how hot it is, whether the fan turns at all
+  (the bootloader's log shows it spinning at hand-over; nobody sets it
+  afterwards), and whether the cores are in fact idle. In order: (1)
+  the temperature sensor (`brcm,bcm2711-thermal`, a register read) as
+  a userspace driver with a shell command, so there is a number; (2)
+  the fan — a PWM inside RP1 and one pin from `rp1pins` — stepped by
+  temperature as the devicetree's `cooling-maps` describe; (3) per-core
+  idle time, to see whether anything spins (a 10 ms tick on every core
+  and services polled on timers are the suspects); (4) clock and
+  voltage scaling, which is the firmware's mailbox and a larger piece.
+  The idle loop does wait for an interrupt (`wfi`).
 
 - **Entropy on the Pi is one source, trusted.** The RNG200 passes the
   driver's health tests and the statistics below, which catch a broken

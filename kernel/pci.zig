@@ -31,6 +31,11 @@ pub const Device = struct {
     /// platform device: it is on no bus the IOMMU fronts, and has no
     /// DMA to bind.
     sid: u32,
+    /// A word whoever described a platform device attached to it (a
+    /// network card's address, where the firmware knows it and the
+    /// card does not). The kernel keeps it and never reads it; the
+    /// device's holder gets it from `device_info`.
+    ident: u64 = 0,
 };
 
 pub const no_sid: u32 = 0xffff_ffff;
@@ -45,7 +50,7 @@ pub fn canDma(idx: usize) bool {
 /// one MMIO range and at most one interrupt, no configuration space, no
 /// requester id. The port has already vetted the range and the line.
 /// Registering a range again returns the existing entry.
-pub fn registerPlatform(kind: shared.DeviceKind, mmio_pa: u64, mmio_len: u64, intid: u32) Error!usize {
+pub fn registerPlatform(kind: shared.DeviceKind, mmio_pa: u64, mmio_len: u64, intid: u32, ident: u64) Error!usize {
     for (devices[0..count], 0..) |d, i| {
         if (d.sid == no_sid and d.bar_pa == mmio_pa) return i;
     }
@@ -59,6 +64,7 @@ pub fn registerPlatform(kind: shared.DeviceKind, mmio_pa: u64, mmio_len: u64, in
         .bar_len = mmio_len,
         .intid = intid,
         .sid = no_sid,
+        .ident = ident,
     };
     count += 1;
     log.info("platform: {t} at 0x{x}, interrupt {d}", .{ kind, mmio_pa, intid });

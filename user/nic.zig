@@ -67,6 +67,14 @@ pub const Nic = union(enum) {
         };
     }
 
+    /// Use `mac` on the wire from now on; false when this kind of card
+    /// keeps the one it has.
+    pub fn setMac(n: *Nic, to: [6]u8) bool {
+        return switch (n.*) {
+            inline else => |*c| c.setMac(to),
+        };
+    }
+
     pub fn counters(n: *const Nic) Counters {
         return switch (n.*) {
             inline else => |*c| c.counters,
@@ -91,6 +99,18 @@ pub const Nic = union(enum) {
         }
     }
 };
+
+/// An address from the kernel's generator, marked locally administered
+/// and not a group address — the form a made-up address must take.
+pub fn randomMac() [6]u8 {
+    var mac: [6]u8 = undefined;
+    if (usys.getrandom(&mac) != .ok) {
+        const r = usys.cycles() *% 0x9e37_79b9_7f4a_7c15;
+        mac = .{ @truncate(r), @truncate(r >> 8), @truncate(r >> 16), @truncate(r >> 24), @truncate(r >> 32), @truncate(r >> 40) };
+    }
+    mac[0] = (mac[0] & 0xfc) | 0x02;
+    return mac;
+}
 
 // ----------------------------------------------------------- virtio-net
 
@@ -217,6 +237,12 @@ pub const VirtioNet = struct {
         c.dev.notify(@intCast(txq.idx));
         c.counters.tx_frames += 1;
         return true;
+    }
+
+    /// The address is the device's to say (config space, read-only
+    /// without a feature this driver does not negotiate).
+    fn setMac(_: *VirtioNet, _: [6]u8) bool {
+        return false;
     }
 
     fn reclaim(c: *VirtioNet) void {
@@ -481,17 +507,17 @@ pub const Gem = struct {
         // Negotiate afresh with those in place.
         c.phyWrite(0, 0x1200);
 
-        // The address: the bootloader's, if it left one in the filter;
-        // else one made up and marked locally administered.
-        const lo = c.reg(r_sa1b).*;
-        const hi = c.reg(r_sa1t).* & 0xffff;
-        if ((lo == 0 and hi == 0) or (lo == 0xffff_ffff and hi == 0xffff)) {
-            const r = usys.cycles() *% 0x9e37_79b9_7f4a_7c15;
-            c.mac = .{ 0x02, @truncate(r >> 8), @truncate(r >> 16), @truncate(r >> 24), @truncate(r >> 32), @truncate(r >> 40) };
-            c.say("no address left by the bootloader; made one up", .{});
-        } else c.mac = .{ @truncate(lo), @truncate(lo >> 8), @truncate(lo >> 16), @truncate(lo >> 24), @truncate(hi), @truncate(hi >> 8) };
-        c.reg(r_sa1b).* = @as(u32, c.mac[0]) | (@as(u32, c.mac[1]) << 8) | (@as(u32, c.mac[2]) << 16) | (@as(u32, c.mac[3]) << 24);
-        c.reg(r_sa1t).* = @as(u32, c.mac[4]) | (@as(u32, c.mac[5]) << 8);
+        // The address: the board's, which came with the device (the
+        // firmware's devicetree holds it; the bootloader leaves none in
+        // the controller — read on the board). A board that names none,
+        // or all zeroes, gets one made up.
+        const info = usys.deviceInfo(dev_h);
+        const named = if (info.err == .ok) shared.identMac(info.data[3]) else null;
+        if (named) |given| c.mac = given else {
+            c.mac = randomMac();
+            c.say("the board names no address for this card; made one up", .{});
+        }
+        c.writeMac();
         // Every multicast group (IPv6's neighbour discovery needs its
         // own; the stack drops what is not for it).
         c.reg(r_hrb).* = 0xffff_ffff;
@@ -509,6 +535,17 @@ pub const Gem = struct {
         c.reg(r_ncr).* = ncr_mpe | ncr_re | ncr_te;
         c.say("up, polled; {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, PHY {x:0>4} {x:0>4}", .{ c.mac[0], c.mac[1], c.mac[2], c.mac[3], c.mac[4], c.mac[5], id1, id2 });
         return c;
+    }
+
+    fn writeMac(c: *Gem) void {
+        c.reg(r_sa1b).* = @as(u32, c.mac[0]) | (@as(u32, c.mac[1]) << 8) | (@as(u32, c.mac[2]) << 16) | (@as(u32, c.mac[3]) << 24);
+        c.reg(r_sa1t).* = @as(u32, c.mac[4]) | (@as(u32, c.mac[5]) << 8);
+    }
+
+    fn setMac(c: *Gem, to: [6]u8) bool {
+        c.mac = to;
+        c.writeMac();
+        return true;
     }
 
     fn busAsk(bus: u64, what: shared.BusReq) bool {

@@ -226,7 +226,8 @@ pub fn mmioMap(handle: u64) IpcResult {
 }
 
 /// device_info(device): data[0] = DeviceKind, data[1] = requester id,
-/// data[2] = BAR bytes.
+/// data[2] = BAR bytes, data[3] = the word its describer attached (a
+/// platform network card's address: `shared.macIdent`), 0 for none.
 pub fn deviceInfo(handle: u64) IpcResult {
     return syscall6(.device_info, handle, 0, 0, 0, 0, 0);
 }
@@ -279,8 +280,8 @@ pub fn consoleRead(uart: u64, from: u64, buf: []u8) IpcResult {
 
 /// platform_register(platform, kind, mmio_pa, mmio_len, intid):
 /// data[0] = the device handle.
-pub fn platformRegister(platform: u64, kind: u64, mmio_pa: u64, mmio_len: u64, intid: u64) IpcResult {
-    return syscall6(.platform_register, platform, kind, mmio_pa, mmio_len, intid, 0);
+pub fn platformRegister(platform: u64, kind: u64, mmio_pa: u64, mmio_len: u64, intid: u64, ident: u64) IpcResult {
+    return syscall6(.platform_register, platform, kind, mmio_pa, mmio_len, intid, ident);
 }
 
 /// devicetree_map(platform): data[0] = the blob's address (read-only),

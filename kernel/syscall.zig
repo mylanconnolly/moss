@@ -247,7 +247,7 @@ fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const len = frame.arg(3);
     const intid = frame.arg(4);
     if (intid > 0xffff or !arch.platform.platformDeviceAllowed(pa, len, @intCast(intid))) return errno(.denied);
-    const idx = pci.registerPlatform(kind, pa, len, @intCast(intid)) catch return errno(.no_space);
+    const idx = pci.registerPlatform(kind, pa, len, @intCast(intid), frame.arg(5)) catch return errno(.no_space);
     const dh = d.captable.?.insert(.device, idx) orelse return errno(.no_space);
     frame.set(1, @bitCast(dh));
     return errno(.ok);
@@ -307,6 +307,7 @@ fn sysDeviceInfo(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     frame.set(1, @intFromEnum(dev.kind));
     frame.set(2, dev.sid);
     frame.set(3, dev.bar_len);
+    frame.set(4, dev.ident);
     return errno(.ok);
 }
 

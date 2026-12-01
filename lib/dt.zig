@@ -403,6 +403,10 @@ pub const Fdt = struct {
         /// The node's compatible list as the tree holds it (strings,
         /// each nul-terminated); empty when it has none.
         compatible: []const u8,
+        /// The node's `local-mac-address`, when it has one of six
+        /// bytes: a network card's address, where the firmware knows it
+        /// and the card does not.
+        mac: ?[6]u8 = null,
 
         /// Whether the node's compatible list holds `name` exactly.
         pub fn is(d: Device, name: []const u8) bool {
@@ -413,7 +417,7 @@ pub const Fdt = struct {
     };
 
     /// What `scan` reports about the node it matched, beyond its regs.
-    const Found = struct { spi: ?u32 = null, compatible: []const u8 = "" };
+    const Found = struct { spi: ?u32 = null, compatible: []const u8 = "", mac: ?[6]u8 = null };
 
     /// The first node whose compatible list holds one of `compats`.
     pub fn deviceByCompatible(self: Fdt, compats: []const []const u8) ?Device {
@@ -421,7 +425,7 @@ pub const Fdt = struct {
         var info: Found = .{};
         const found = self.scan(compats, null, &out, &info) orelse return null;
         if (found.len == 0) return null;
-        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible };
+        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible, .mac = info.mac };
     }
 
     /// The node at `path` ("/soc@107c000000/serial@7d001000": every
@@ -431,7 +435,7 @@ pub const Fdt = struct {
         var info: Found = .{};
         const found = self.scan(&.{}, path, &out, &info) orelse return null;
         if (found.len == 0) return null;
-        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible };
+        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible, .mac = info.mac };
     }
 
     /// The console the firmware names: /chosen `stdout-path`, less any
@@ -494,6 +498,7 @@ pub const Fdt = struct {
             match: bool = false,
             reg: ?[]const u8 = null,
             interrupts: ?[]const u8 = null,
+            mac: ?[6]u8 = null,
             compatible: []const u8 = "",
             /// Where in `path` this node's name ends, when the node and
             /// every ancestor match the path so far.
@@ -560,6 +565,7 @@ pub const Fdt = struct {
                             if (irq.len >= 12 and be32(irq[0..4]) == 0) info.spi = be32(irq[4..8]) + 32;
                         }
                         info.compatible = node.compatible;
+                        info.mac = node.mac;
                         return out[0..n];
                     }
                     depth -= 1;
@@ -588,6 +594,8 @@ pub const Fdt = struct {
                         node.ranges = data;
                     } else if (std.mem.eql(u8, name, "interrupts")) {
                         node.interrupts = data;
+                    } else if (std.mem.eql(u8, name, "local-mac-address") and data.len == 6) {
+                        node.mac = data[0..6].*;
                     } else if (std.mem.eql(u8, name, "#address-cells") and data.len == 4) {
                         node.ac = be32(data[0..4]);
                     } else if (std.mem.eql(u8, name, "#size-cells") and data.len == 4) {

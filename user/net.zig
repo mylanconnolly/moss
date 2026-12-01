@@ -101,16 +101,28 @@ var nic_aux: @import("nic.zig").Aux = .{};
 // `conf` view when there is one — the persisted file's entries win:
 //
 //   { resolvers: [addr, …]
-//     interfaces: [ { mac: "52:54:00:12:34:56", mode: dhcp }
+//     private_address: true
+//     interfaces: [ { mac: "52:54:00:12:34:56", mode: dhcp,
+//                     private_address: true }
 //                   { mac: "…", mode: static, address: "10.0.3.15/24",
 //                     gateway: "10.0.3.2", address6: "fdcc::5/64",
 //                     gateway6: "fdcc::1", resolvers: [addr, …] } ] }
 //
 // Interfaces are keyed by MAC, the one identity a NIC keeps across
 // boots and slot order. One not listed gets the mode's default.
+//
+// `private_address: true` — on one interface, or at the top for every
+// interface that does not say — puts a made-up address on the wire, a
+// new one each boot, so the network cannot recognise the machine by
+// its card. The card's own address stays what settings are keyed by
+// and what status reports; it is never sent. Off unless asked for: a
+// stable address is what a lease reservation or a server wants.
+
+var conf_private_default = false;
 
 const IfaceConf = struct {
     used: bool = false,
+    private: ?bool = null,
     mac: [6]u8 = @splat(0),
     cfg: shared.IfaceConfig = .{},
 };
@@ -159,6 +171,9 @@ fn readSettings(text: []const u8) void {
             conf_n_resolvers += 1;
         }
     };
+    if (v.record.get("private_address")) |pv| if (pv == .bool) {
+        conf_private_default = pv.bool;
+    };
     const ifs = v.record.get("interfaces") orelse return;
     if (ifs != .list) return;
     for (ifs.list) |item| {
@@ -170,6 +185,9 @@ fn readSettings(text: []const u8) void {
         const modev = r.get("mode") orelse continue;
         if (modev != .str) continue;
         entry.cfg.mode = std.meta.stringToEnum(shared.IfaceMode, modev.str) orelse continue;
+        if (r.get("private_address")) |pv| if (pv == .bool) {
+            entry.private = pv.bool;
+        };
         var a: Addr = undefined;
         var p: u8 = 0;
         if (r.get("address")) |av| if (av == .str and parsePrefixed(av.str, &a, &p) and isV4Mapped(a)) {
@@ -323,7 +341,11 @@ const Iface = struct {
     dev_h: u64 = 0,
     kind: shared.DeviceKind = .net,
     nic: Nic = undefined,
+    /// The address on the wire.
     mac: [6]u8 = @splat(0),
+    /// The card's own: what settings are keyed by and status reports.
+    /// The same as `mac` unless a private address was asked for.
+    hw_mac: [6]u8 = @splat(0),
     // Addressing.
     mode: shared.IfaceMode = .off,
     up: bool = false,
@@ -1110,7 +1132,7 @@ fn ip6Input(f: *Iface, p: []const u8) void {
 /// Apply the boot settings (or the mode's defaults) to a NIC once its
 /// MAC is known.
 fn configureAtBoot(f: *Iface) void {
-    if (confFor(f.mac)) |c| {
+    if (confFor(f.hw_mac)) |c| {
         applyConfig(f, c.cfg);
         return;
     }
@@ -1208,7 +1230,7 @@ fn addResolver(r: Addr) void {
 
 /// What an interface looks like to a status reader.
 fn statusOf(f: *Iface) shared.IfaceStatus {
-    var st: shared.IfaceStatus = .{ .mac = f.mac, .mode = f.mode, .prefix4 = f.prefix4, .prefix6 = f.prefix6, .ip4 = f.ip4, .gw4 = f.gw4, .ip6 = f.ip6, .gw6 = f.gw6, .rx_frames = f.nic.counters().rx_frames, .tx_frames = f.nic.counters().tx_frames };
+    var st: shared.IfaceStatus = .{ .mac = f.hw_mac, .mode = f.mode, .prefix4 = f.prefix4, .prefix6 = f.prefix6, .ip4 = f.ip4, .gw4 = f.gw4, .ip6 = f.ip6, .gw6 = f.gw6, .rx_frames = f.nic.counters().rx_frames, .tx_frames = f.nic.counters().tx_frames };
     var nb: [8]u8 = undefined;
     const name = f.name(&nb);
     @memcpy(st.name[0..name.len], name);
@@ -2334,6 +2356,15 @@ fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     for (ifaces[0..n_ifaces]) |*f| {
         f.nic = Nic.open(f.kind, f.dev_h, irq_notif, nic_aux);
         f.mac = f.nic.mac();
+        f.hw_mac = f.mac;
+        const private = if (confFor(f.hw_mac)) |c| c.private orelse conf_private_default else conf_private_default;
+        if (private) {
+            var nb: [8]u8 = undefined;
+            if (f.nic.setMac(@import("nic.zig").randomMac())) {
+                f.mac = f.nic.mac();
+                logf("netsvc: {s} private address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2} on the wire, new each boot", .{ f.name(&nb), f.mac[0], f.mac[1], f.mac[2], f.mac[3], f.mac[4], f.mac[5] });
+            } else logf("netsvc: {s} a private address was asked for and this card cannot change its own; using the card's", .{f.name(&nb)});
+        }
         configureAtBoot(f);
     }
     logf("netsvc: {d} nic(s) up, resolving gateways", .{n_ifaces});
