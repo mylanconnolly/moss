@@ -639,7 +639,13 @@ fn dhcpScan() void {
         if (f.mode != .dhcp) continue;
         switch (f.dhcp.state) {
             .off => {},
-            .discover, .request => if (now >= f.dhcp.next_ms) {
+            .discover, .request => if (!f.nic.link()) {
+                // Nothing to ask while the cable is out, and no waiting
+                // out a backoff once it is in: the first question goes
+                // the tick the link comes up.
+                f.dhcp.backoff_ms = 1000;
+                f.dhcp.next_ms = now;
+            } else if (now >= f.dhcp.next_ms) {
                 if (f.dhcp.state == .request and f.dhcp.backoff_ms >= 8000) {
                     // The offer went unacknowledged: discover again.
                     f.dhcp.state = .discover;
@@ -1250,7 +1256,7 @@ fn statusOf(f: *Iface) shared.IfaceStatus {
     var nb: [8]u8 = undefined;
     const name = f.name(&nb);
     @memcpy(st.name[0..name.len], name);
-    st.flags = shared.IfaceStatus.flag_link; // virtio-net has no link state; it is up when driven
+    if (f.nic.link()) st.flags = shared.IfaceStatus.flag_link; // virtio-net has no link state; it is up when driven
     if (f.up) st.flags |= shared.IfaceStatus.flag_up;
     if (f.gw4 != 0) st.flags |= shared.IfaceStatus.flag_gw4;
     if (f.hasIp6()) st.flags |= shared.IfaceStatus.flag_ip6;

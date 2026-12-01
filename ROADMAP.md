@@ -2991,6 +2991,20 @@ Order (each step ends gate-green):
    than the commit date of the source it was built from, which stops
    the date being turned back past that. Authenticated time (NTS) is
    the real answer and is not started.
+   Two timing bugs the board showed (2026-12-01), fixed, not yet run
+   there: DHCP asked on its backoff whether or not there was a link,
+   so a cable seated five seconds in waited for the sixteen-second
+   question (it now asks the tick the link comes up; a card reports
+   its link, virtio-net always yes); and the time service, with no
+   answer yet, slept a tenth of its interval — six minutes — instead
+   of the ten seconds its retry is due in.
+   OPEN, a design question: the time service finds out the network is
+   ready by asking again. The owner of that state is the network
+   service; what is missing is a way for a holder of a network view to
+   wait for an interface to change (a lease bound, a link lost), as
+   it already can for a socket. Not a start-order graph in init:
+   units already pull in what their capabilities come from, and
+   "started" is not "ready".
    Seen while gating this (2026-12-01): the x86_64 `display` row fails
    about one run in four ("maximized screenshot width"), with or
    without this change; `guishellro` stopped once on aarch64 without

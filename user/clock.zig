@@ -283,7 +283,10 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
             last_try = syscmds.nowMs();
         }
         serveWaiting();
-        // Sleep until a datagram or a tenth of the interval, whichever first.
-        _ = net.waitFor(@max(interval_s * 100, 1000));
+        // Sleep until a datagram or a tenth of the interval, whichever
+        // first — or, with no answer yet, until the next try is due
+        // (this slept the tenth regardless, so a machine that asked
+        // before its network was up asked again six minutes later).
+        _ = net.waitFor(if (synced) @max(interval_s * 100, 1000) else 10_000);
     }
 }

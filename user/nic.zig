@@ -75,6 +75,14 @@ pub const Nic = union(enum) {
         };
     }
 
+    /// Whether the card has a link; a card with no such notion says yes.
+    pub fn link(n: *const Nic) bool {
+        return switch (n.*) {
+            .gem => |*c| c.link_up,
+            else => true,
+        };
+    }
+
     pub fn counters(n: *const Nic) Counters {
         return switch (n.*) {
             inline else => |*c| c.counters,
