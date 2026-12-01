@@ -2955,12 +2955,14 @@ Order (each step ends gate-green):
    cleans a DMA page when it grants it. QEMU needs neither and proves
    neither.
    The driver (2026-12-01, `Gem` in `user/nic.zig`, unit `net-rp1`,
-   started by hand). Run on the board with no cable: the pin driver
-   hands over pin 32, the PHY answers, the controller comes up and the
-   service serves after waiting ten seconds for a lease. RECEIVE,
-   TRANSMIT TO A PEER AND DHCP ARE NOT YET PROVEN (no cable), and no
-   gate row can cover any of it (QEMU's virt machine has no such
-   card). It resets the PHY through its pin, sets the PHY's RGMII
+   started by hand). PROVEN ON THE BOARD 2026-12-01, cable in: the pin
+   driver hands over pin 32, the PHY answers, the link comes up at
+   1000 Mb/s full duplex and DHCP binds a lease from the router
+   (192.168.0.29/24), which is transmit and receive both, through the
+   IOMMU's grants. About eleven seconds passed between link up and the
+   lease; the stack's DHCP retry, not the card, is the first suspect
+   and it is not looked at. No gate row can cover any of it (QEMU's
+   virt machine has no such card). It resets the PHY through its pin, sets the PHY's RGMII
    clock delays (the tree's `rgmii-id`), polls the link once a second
    and sets the controller's speed, and runs polled on the stack's
    tenth-of-a-second clock: correct, and slow (32 receive buffers a
@@ -2976,8 +2978,10 @@ Order (each step ends gate-green):
      CPU also writes (see `Gem`'s header), at the cost of a lost
      receive frame when the two collide. The fix is DMA pages mapped
      uncached for a domain whose devices are not coherent.
-   - The card's address: DECIDED AND WRITTEN (2026-12-01), NOT YET
-     RUN ON THE BOARD. The bootloader leaves none in the controller
+   - The card's address: DECIDED, WRITTEN AND RUN ON THE BOARD
+     (2026-12-01; the firmware does fill the node in, and the card came
+     up as d8:3a:dd:..., the board's own; `private_address` has not
+     been run there). The bootloader leaves none in the controller
      (read on the board); the firmware's devicetree holds it
      (`local-mac-address`). `dtsvc` attaches it to the device when it
      registers it — one opaque word the kernel keeps and never reads
