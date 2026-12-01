@@ -5,6 +5,7 @@
 //! outside this directory reads the tree.
 
 const std = @import("std");
+const bcmiommu = @import("bcmiommu.zig");
 const board = @import("board.zig");
 const cpuinfo = @import("cpu.zig");
 const dt = @import("shared").dt;
@@ -63,6 +64,7 @@ pub fn discover(boot_arg: u64) Info {
     for (kept) |r| log.info("devicetree: firmware keeps 0x{x} + {d}KB", .{ r.base, r.size >> 10 });
     cpuinfo.setCores(fdt.cpus(&cpu_buf));
     log.info("board: {s}, {d} cores in the devicetree; console divisor {d}/64 (a {d} Hz clock at 115200)", .{ board.name(), cpuinfo.core_count, pl011.divisor(), @as(u64, pl011.divisor()) * 115200 / 4 });
+    _ = bcmiommu.find(fdt);
     const pcie = fdt.pcieHost();
     if (pcie == null) log.warn("devicetree: no PCIe host; userspace drivers will find no devices", .{});
     known = .{
@@ -120,6 +122,9 @@ pub fn platformDeviceAllowed(pa: u64, len: u64, intid: u32) bool {
     if (known.pcie) |h| {
         if (overlaps(pa, len, h.ecam_base, h.ecam_size) or overlaps(pa, len, h.mmio_base, h.mmio_size)) return false;
     }
+    if (bcmiommu.page) |i| {
+        if (overlaps(pa, len, i.base, i.size)) return false;
+    }
     if (intid != 0) {
         if (intid < 32 or intid >= 32 + 256) return false;
         if (known.smmu) |i| for (i.irqs) |q| if (q == intid) return false;
@@ -132,6 +137,9 @@ pub fn initIommu(info: *const Info) void {
     // The SMMU configures its interrupt lines: the controller first.
     gic.adopt(info.gic orelse @panic("devicetree: no interrupt controller (GICv3 or GICv2)"));
     if (info.smmu) |i| smmu.init(i) else log.warn("devicetree: no SMMU; device DMA is untranslated", .{});
+    if (bcmiommu.page != null) {
+        if (dt.Fdt.parse(mem.physToPtr([*]const u8, info.dtb.base))) |fdt| bcmiommu.report(fdt) else |_| {}
+    }
 }
 
 /// The interrupt controller's global part and the MSI translator, from

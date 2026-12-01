@@ -4,7 +4,11 @@
 //! bus driver whether the link is ready, then reads RP1's clock block
 //! (is the Ethernet clock running?) and the Ethernet controller (a
 //! Cadence GEM: its module ID's top half is 0x0007). All ones means the
-//! link answers and that block does not. It writes nothing.
+//! link answers and that block does not. Then it asks the Ethernet PHY
+//! who it is, over the controller's management port (MDIO): the one
+//! thing it writes is that port's enable bit and clock divider, which
+//! move no frames. The Pi 5's PHY is a BCM54213PE at address 1
+//! (identifier 0x600d 0x84a2).
 
 const shared = @import("shared");
 const usys = @import("usys.zig");
@@ -86,6 +90,51 @@ const gem_regs = [_]Reg{
     .{ .off = 0x280, .name = "gem: design config 1" },
 };
 
+// The GEM's management port (clause 22 MDIO).
+const gem_ncr = 0x000;
+const gem_ncfgr = 0x004;
+const gem_nsr = 0x008;
+const gem_man = 0x034;
+const ncr_mpe: u32 = 1 << 4; // management port enable
+const nsr_idle: u32 = 1 << 2; // no management frame in flight
+/// MDC must stay under 2.5 MHz; RP1 clocks the controller at 200 MHz,
+/// and divider code 5 is /96.
+const mdc_div96: u32 = 5 << 18;
+const mdc_mask: u32 = 7 << 18;
+
+fn gemReg(gem: u64, off: u64) *volatile u32 {
+    return @ptrFromInt(gem + off);
+}
+
+fn mdioRead(gem: u64, phy: u32, reg: u32) ?u16 {
+    gemReg(gem, gem_man).* = (1 << 30) | (2 << 28) | (phy << 23) | (reg << 18) | (2 << 16);
+    var spins: u32 = 0;
+    while (gemReg(gem, gem_nsr).* & nsr_idle == 0) : (spins += 1) {
+        if (spins > 1_000_000) return null;
+    }
+    return @truncate(gemReg(gem, gem_man).*);
+}
+
+fn phyProbe(gem: u64) void {
+    const ncfgr = gemReg(gem, gem_ncfgr).*;
+    gemReg(gem, gem_ncfgr).* = (ncfgr & ~mdc_mask) | mdc_div96;
+    gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* | ncr_mpe;
+    const Ask = struct { reg: u32, name: []const u8 };
+    const asks = [_]Ask{
+        .{ .reg = 2, .name = "phy 1: identifier 1 (0x600d on the Pi 5)" },
+        .{ .reg = 3, .name = "phy 1: identifier 2 (0x84a2 on the Pi 5)" },
+        .{ .reg = 1, .name = "phy 1: status (latched)" },
+        .{ .reg = 1, .name = "phy 1: status (bit 2 = link up, bit 5 = negotiated)" },
+        .{ .reg = 0, .name = "phy 1: control" },
+    };
+    for (asks) |a| {
+        if (mdioRead(gem, 1, a.reg)) |v| say(a.name, v) else {
+            _ = usys.log(glog, "rp1probe: the management port never went idle");
+            return;
+        }
+    }
+}
+
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     glog = log_h;
     const setup = boot.take(chan_h);
@@ -102,7 +151,10 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         .err => usys.exit(171),
     }
     if (map(setup.device(.rp1_clocks), "RP1's clock block")) |clocks| dump(clocks, &clock_regs);
-    if (map(setup.device(.gem), "the Ethernet controller")) |gem| dump(gem, &gem_regs);
+    if (map(setup.device(.gem), "the Ethernet controller")) |gem| {
+        dump(gem, &gem_regs);
+        phyProbe(gem);
+    }
     _ = usys.log(log_h, "rp1probe: done");
     usys.exit(0);
 }

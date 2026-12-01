@@ -1,6 +1,7 @@
 # A diagnostic, started by hand (`start rp1probe`): with the PCIe link
 # to RP1 configured (pcie-rp1), reads RP1's clock block and the
-# Ethernet controller to see that they answer. It writes nothing.
+# Ethernet controller to see that they answer, then asks the Ethernet
+# PHY for its identifier and link state over the management port.
 {
   image: rp1probe
   give: [
