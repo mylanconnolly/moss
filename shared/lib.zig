@@ -1758,6 +1758,11 @@ pub const NetReq = union(enum(u64)) {
     iface_count: void,
     iface_status: struct { iface: u64 },
     iface_configure: struct { iface: u64 },
+    /// + notification cap: the view's doorbell for the interfaces,
+    /// signaled (bit 1) when one of them changes — an address bound or
+    /// lost, the link up or down. How a client learns the network is
+    /// ready without asking again. One per view; dropped with it.
+    iface_watch: void,
 };
 
 /// How an interface is addressed.

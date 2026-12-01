@@ -2998,13 +2998,18 @@ Order (each step ends gate-green):
    its link, virtio-net always yes); and the time service, with no
    answer yet, slept a tenth of its interval — six minutes — instead
    of the ten seconds its retry is due in.
-   OPEN, a design question: the time service finds out the network is
-   ready by asking again. The owner of that state is the network
-   service; what is missing is a way for a holder of a network view to
-   wait for an interface to change (a lease bound, a link lost), as
-   it already can for a socket. Not a start-order graph in init:
-   units already pull in what their capabilities come from, and
-   "started" is not "ready".
+   Readiness (2026-12-01; decided and built, not yet run on the
+   board): the time service found out the network was ready by asking
+   again, and on the board that cost twenty seconds after the lease.
+   The owner of that state is the network service, so a holder of a
+   network view can now ask for a doorbell that rings when an
+   interface changes (`iface_watch`: an address bound or lost, the
+   link up or down), as it already could for a socket; the time
+   service asks nobody until an interface has an address and asks the
+   moment one does. Not a start-order graph in init: units already
+   pull in what their capabilities come from, and "started" is not
+   "ready". No gate row covers the wait itself (every gate machine's
+   interface is up before the time service starts).
    Seen while gating this (2026-12-01): the x86_64 `display` row fails
    about one run in four ("maximized screenshot width"), with or
    without this change; `guishellro` stopped once on aarch64 without

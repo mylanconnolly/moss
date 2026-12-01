@@ -128,21 +128,9 @@ fn believed() u64 {
 
 /// The time servers the leases name, in interface order.
 fn leaseServers(out: *[8]u32) usize {
-    if (!net.attach()) return 0;
-    const count = switch (usys.callTyped(shared.NetReq, shared.NetResp, net.chan, .iface_count, 0)) {
-        .ok => |rep| switch (rep) {
-            .num => |q| q.n,
-            else => return 0,
-        },
-        .err => return 0,
-    };
     var n: usize = 0;
-    for (0..@min(count, 8)) |i| {
-        switch (usys.callTyped(shared.NetReq, shared.NetResp, net.chan, .{ .iface_status = .{ .iface = i } }, 0)) {
-            .ok => |rep| if (rep != .ok) continue,
-            .err => continue,
-        }
-        const st = shared.IfaceStatus.decode(net.buf[0..shared.IfaceStatus.size]);
+    for (0..net.ifaceCount() orelse 0) |i| {
+        const st = net.ifaceStatus(i) orelse continue;
         for (st.time_servers[0..st.n_time_servers]) |ip| {
             if (n == out.len) return n;
             out[n] = ip;
@@ -273,12 +261,17 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     // Serving whoever asks, asking again every interval; until the
     // first answer (a peer that is still booting, a machine with no
     // RTC) asking again every ten seconds.
+    // Nobody is asked before an interface has an address: the network
+    // service rings this view's bell when one changes, so the first
+    // question goes when the lease arrives and not ten seconds of
+    // unanswerable lookups later.
+    net.watchIfaces();
     var last_try: ?i64 = null;
     var synced = false;
     while (true) {
         const now = syscmds.nowMs();
         const due: i64 = if (!synced) 10_000 else @intCast(interval_s * 1000);
-        if ((n_servers > 0 or lease_servers) and (last_try == null or now - last_try.? >= due)) {
+        if ((n_servers > 0 or lease_servers) and (synced or net.anyIfaceUp()) and (last_try == null or now - last_try.? >= due)) {
             synced = sync(client) or synced;
             last_try = syscmds.nowMs();
         }

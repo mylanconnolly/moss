@@ -80,6 +80,46 @@ pub const Net = struct {
         _ = usys.callTyped(shared.NetReq, shared.NetResp, n.chan, .{ .watch = .{ .sock = sock } }, n.bell);
     }
 
+    // Interfaces.
+
+    /// How many interfaces the service drives; null when it cannot be asked.
+    pub fn ifaceCount(n: *Net) ?u64 {
+        if (!n.attach()) return null;
+        return switch (usys.callTyped(shared.NetReq, shared.NetResp, n.chan, .iface_count, 0)) {
+            .ok => |rep| switch (rep) {
+                .num => |q| q.n,
+                else => null,
+            },
+            .err => null,
+        };
+    }
+
+    /// One interface's status; null when there is no such interface.
+    pub fn ifaceStatus(n: *Net, i: u64) ?shared.IfaceStatus {
+        if (!n.attach()) return null;
+        switch (usys.callTyped(shared.NetReq, shared.NetResp, n.chan, .{ .iface_status = .{ .iface = i } }, 0)) {
+            .ok => |rep| if (rep != .ok) return null,
+            .err => return null,
+        }
+        return shared.IfaceStatus.decode(n.buf[0..shared.IfaceStatus.size]);
+    }
+
+    /// Ring this view's bell when an interface changes (an address
+    /// bound or lost, the link up or down).
+    pub fn watchIfaces(n: *Net) void {
+        if (!n.attach()) return;
+        _ = usys.callTyped(shared.NetReq, shared.NetResp, n.chan, .iface_watch, n.bell);
+    }
+
+    /// Whether any interface has an address.
+    pub fn anyIfaceUp(n: *Net) bool {
+        for (0..n.ifaceCount() orelse 0) |i| {
+            const st = n.ifaceStatus(i) orelse continue;
+            if (st.flags & shared.IfaceStatus.flag_up != 0) return true;
+        }
+        return false;
+    }
+
     pub fn wait(n: *Net) void {
         _ = usys.notifyWait(n.bell);
     }
@@ -584,21 +624,10 @@ fn prefixed(text: []const u8, out: *[16]u8, prefix: *u8) bool {
 fn ifaceRows(n: *Net, it: *mshl.Interp) mshl.Error!Value {
     const a = it.arena;
     if (n.chan == 0) return .{ .list = &.{} };
-    if (!n.attach()) return it.fail("net-ifaces: cannot attach a buffer to the network view", .{});
-    const count = switch (usys.callTyped(shared.NetReq, shared.NetResp, n.chan, .iface_count, 0)) {
-        .ok => |rep| switch (rep) {
-            .num => |q| q.n,
-            else => return it.fail("net-ifaces: bad reply", .{}),
-        },
-        .err => return it.fail("net-ifaces: the network service is unreachable", .{}),
-    };
+    const count = n.ifaceCount() orelse return it.fail("net-ifaces: the network service is unreachable", .{});
     const rows = try a.alloc(Value, @intCast(@min(count, 8)));
     for (rows, 0..) |*row, i| {
-        switch (usys.callTyped(shared.NetReq, shared.NetResp, n.chan, .{ .iface_status = .{ .iface = i } }, 0)) {
-            .ok => |rep| if (rep != .ok) return it.fail("net-ifaces: no such interface", .{}),
-            .err => return it.fail("net-ifaces: the network service is unreachable", .{}),
-        }
-        const st = shared.IfaceStatus.decode(n.buf[0..shared.IfaceStatus.size]);
+        const st = n.ifaceStatus(i) orelse return it.fail("net-ifaces: no such interface", .{});
         const resolvers = try a.alloc(Value, st.n_resolvers);
         for (resolvers, 0..) |*r, k| r.* = .{ .str = try addrText(a, st.resolvers[k]) };
         const time_servers = try a.alloc(Value, st.n_time_servers);

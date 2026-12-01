@@ -346,6 +346,8 @@ const Iface = struct {
     /// The card's own: what settings are keyed by and status reports.
     /// The same as `mac` unless a private address was asked for.
     hw_mac: [6]u8 = @splat(0),
+    /// What the views watching the interfaces were last told of.
+    told: u64 = 0,
     // Addressing.
     mode: shared.IfaceMode = .off,
     up: bool = false,
@@ -821,6 +823,22 @@ fn netTick() void {
     retransmitScan();
     lookupScan();
     dhcpScan();
+    ifaceScan();
+}
+
+/// Tell the views watching the interfaces when one has changed: its
+/// address, whether it has one, its link.
+fn ifaceScan() void {
+    var changed = false;
+    for (ifaces[0..n_ifaces]) |*f| {
+        const now: u64 = (@as(u64, f.ip4) << 8) | (@as(u64, @intFromBool(f.up)) << 1) | @intFromBool(f.nic.link());
+        if (now != f.told) changed = true;
+        f.told = now;
+    }
+    if (!changed) return;
+    for (&views) |*v| {
+        if (v.used and v.iface_bell != 0) _ = usys.notifySignal(v.iface_bell, 1);
+    }
 }
 
 /// One doorbell for every NIC: whichever raised it, all are drained.
@@ -1278,6 +1296,13 @@ fn opIfaceStatus(v: *NetView, iface: u64) shared.NetResp {
     if (v.buf == 0) return nerr(.bad);
     const out: *[shared.IfaceStatus.size]u8 = @ptrFromInt(v.buf);
     statusOf(f).encode(out);
+    return .ok;
+}
+
+fn opIfaceWatch(v: *NetView, bell: u64) shared.NetResp {
+    if (bell == 0) return nerr(.bad);
+    if (v.iface_bell != 0) _ = usys.capDrop(v.iface_bell);
+    v.iface_bell = bell;
     return .ok;
 }
 
@@ -2364,6 +2389,8 @@ const NetView = struct {
     allow: Addr = @splat(0),
     allow_port: u16 = 0,
     buf: u64 = 0,
+    /// Signaled when an interface changes (`iface_watch`).
+    iface_bell: u64 = 0,
 };
 /// The last view slot is the control endpoint, minted at start and
 /// handed to the supervisor with `ready`.
@@ -2486,6 +2513,7 @@ fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
             .iface_count => nreply(.{ .num = .{ .n = n_ifaces } }),
             .iface_status => |q| nreply(opIfaceStatus(v, q.iface)),
             .iface_configure => |q| nreply(opIfaceConfigure(v, q.iface)),
+            .iface_watch => nreply(opIfaceWatch(v, r.cap)),
         }
     }
 }
@@ -2771,6 +2799,7 @@ fn releaseView(badge: u64) void {
         }
     }
     if (views[badge].buf != 0) _ = usys.shmUnmap(views[badge].buf);
+    if (views[badge].iface_bell != 0) _ = usys.capDrop(views[badge].iface_bell);
     views[badge] = .{};
 }
 
