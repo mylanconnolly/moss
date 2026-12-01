@@ -283,6 +283,26 @@ pub const BusResp = union(enum(u64)) {
     down: void,
 };
 
+/// A pin driver's service. Which pin is the channel's badge, never a
+/// word in the message.
+pub const PinReq = union(enum(u64)) {
+    /// From the supervisor's unbadged channel only: the reply attaches
+    /// a channel badged for `pin`. Refused while the pin has a holder.
+    derive: struct { pin: u64 },
+    /// Make the pin an output at this level.
+    drive: struct { high: u64 },
+    /// Stop driving it. Also done when the holder's last cap dies.
+    release: void,
+    /// -> level
+    read: void,
+};
+
+pub const PinResp = union(enum(u64)) {
+    ok: void,
+    level: struct { high: u64 },
+    refused: void,
+};
+
 /// The enumerator's service: `next` hands over the next device cap.
 pub const PciReq = union(enum(u64)) {
     next: void,
@@ -942,9 +962,13 @@ pub const CapTag = enum(u64) {
     /// controller): a program whose device is reached through that bus
     /// asks it `BusReq.ready` first and proceeds on `up`.
     bus = 36,
+    /// One pin of a pin controller, as a channel to its driver badged
+    /// for that pin (`PinReq`): the holder drives, reads or lets go of
+    /// that pin and no other.
+    pin = 37,
 };
 
-pub const cap_tag_count = 37;
+pub const cap_tag_count = 38;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver

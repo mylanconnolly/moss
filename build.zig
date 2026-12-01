@@ -649,7 +649,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ramblk", .src = "user/ramblk.zig" },
         .{ .name = "rng200", .src = "user/rng200.zig" },
         .{ .name = "dtsvc", .src = "user/dtsvc.zig" },
-        .{ .name = "rp1probe", .src = "user/rp1probe.zig" },
+        .{ .name = "rp1pins", .src = "user/rp1pins.zig" },
         .{ .name = "pciebrcm", .src = "user/pciebrcm.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
@@ -890,8 +890,9 @@ pub fn build(b: *std.Build) void {
         "conf/sessiongui/chooser.msh",    "conf/units/chooser.msh",
         "conf/units/uart.msh",            "conf/units/ramblk.msh",
         "conf/units/msh-serial.msh",      "conf/units/rng200.msh",
-        "conf/units/rng200-dump.msh",     "conf/units/rp1probe.msh",
-        "conf/units/pcie-rp1.msh",
+        "conf/units/rng200-dump.msh",     "conf/units/rp1-pins.msh",
+        "conf/units/pcie-rp1.msh",        "conf/units/net-rp1.msh",
+        "conf/net-rp1.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

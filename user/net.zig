@@ -81,8 +81,18 @@ fn takeDevices(setup: *const boot.Setup) void {
         ifaces[n_ifaces] = .{ .used = true, .index = @intCast(n_ifaces), .dev_h = h };
         n_ifaces += 1;
     }
+    // A board's own Ethernet (the Raspberry Pi 5's), with what its
+    // driver needs beside the device.
+    const gem = setup.device(.gem);
+    if (gem != 0 and n_ifaces < max_ifaces) {
+        ifaces[n_ifaces] = .{ .used = true, .index = @intCast(n_ifaces), .dev_h = gem, .kind = .gem };
+        n_ifaces += 1;
+    }
+    nic_aux = .{ .log = glog, .bus = setup.cap(.bus), .pin = setup.cap(.pin) };
     if (n_ifaces == 0) usys.exit(169);
 }
+
+var nic_aux: @import("nic.zig").Aux = .{};
 
 // ------------------------------------------------------------- settings
 //
@@ -1109,6 +1119,9 @@ fn configureAtBoot(f: *Iface) void {
         // The cluster segment: the node's fixed address, for the fabric.
         cfg = .{ .mode = .static, .ip4 = shared.nodeIp4(cluster_node), .prefix4 = 24, .ip6 = addrFromWords(0xfdcc_0000_0000_0000, cluster_node), .prefix6 = 64 };
         f.bcast_delivery = true;
+    } else if (f.kind != .net) {
+        // A real card on a real network: a lease, and nothing assumed.
+        cfg = .{ .mode = .dhcp };
     } else if (f.index == 0) {
         // Slirp serves DHCP (and hands out 10.0.2.15 first); the v6 side
         // stays static — no router advertisements are read yet.
@@ -2319,7 +2332,7 @@ fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     if (n.err != .ok) usys.exit(170);
     irq_notif = n.data[0];
     for (ifaces[0..n_ifaces]) |*f| {
-        f.nic = Nic.open(f.kind, f.dev_h, irq_notif);
+        f.nic = Nic.open(f.kind, f.dev_h, irq_notif, nic_aux);
         f.mac = f.nic.mac();
         configureAtBoot(f);
     }

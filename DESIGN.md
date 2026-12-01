@@ -2351,9 +2351,21 @@ syscall is no longer the bottleneck the lock contention hides behind).
 **The card and the stack (2026-11-30):** `user/nic.zig` is everything the
 service knows about a network card — open, MAC, send one Ethernet frame,
 poll for the frames that arrived, acknowledge the interrupt — a tagged
-union with one arm per kind of card (virtio-net today; the Raspberry Pi's
-GEM next). The driver runs in the service's own domain, which holds the
+union with one arm per kind of card (virtio-net, and the Raspberry Pi
+5's GEM). The driver runs in the service's own domain, which holds the
 device capability. `net.zig` below that line names no device.
+
+**A card on a board (2026-12-01):** the Pi's Ethernet needs three things
+virtio-net does not, each a capability in the unit file rather than
+something the driver reaches for: the driver of the bus it sits behind
+(`bus`, asked `ready` and then `master`), one pin (`pin`, the PHY's
+reset — a channel to `rp1pins` badged for pin 32, not the pin block),
+and DMA pages the kernel grants RP1 through its IOMMU because this
+domain holds an RP1 device. Lesson: a device that is not cache-coherent
+cannot share a cache line with the CPU for words both write; four GEM
+descriptors do. The driver is written so that nothing depends on such a
+word (transmit never reads "used" back and never wraps; receive scans
+the whole ring). QEMU models no cache and catches none of this.
 
 **As built (Phase 10):** the net service is one userspace process holding
 the virtio-net driver and a deliberately tiny dual-stack TCP/IP: ARP (v4)

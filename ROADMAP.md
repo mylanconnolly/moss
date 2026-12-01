@@ -2909,12 +2909,13 @@ Order (each step ends gate-green):
    driven and nothing answers on the management bus. Driven low then
    high, the PHY answers at address 1 as a BCM54213PE (identifier
    0x600d 0x84a2), auto-negotiation on. So the Ethernet driver must
-   release that pin itself. Open: who owns RP1's pin block. It is one
-   device (`rp1_gpio`) holding all 54 pins, the header's included;
-   handing it whole to the network service to move one pin is more
-   authority than the job needs. The shape that fits is a pin driver
-   that hands out single pins; until it exists only `rp1probe` holds
-   the block.
+   release that pin itself. Decided (2026-12-01): RP1's pin block is
+   one device (`rp1_gpio`) holding all 54 pins, the header's included,
+   and handing it whole to the network service to move one pin is more
+   authority than the job needs. `rp1pins` is its one owner and hands
+   out single pins: a unit asks `{ tag: pin, unit: rp1-pins, pin: 32 }`
+   and gets a channel badged for that pin (`PinReq`); one holder per
+   pin; a pin is let go when its holder dies.
    Confinement, written and NOT YET RUN ON THE BOARD (2026-11-30):
    the kernel switches RP1's IOMMU on with no bypass and an empty
    table (`bcmiommu.zig`, which says how this differs from the SMMU:
@@ -2953,16 +2954,35 @@ Order (each step ends gate-green):
    (`dc cvac`, allowed to programs from this change on) and the kernel
    cleans a DMA page when it grants it. QEMU needs neither and proves
    neither.
-   Still to do, in order: confinement of RP1's DMA
-   before it is made a bus master — the SoC's `bcm2712-iommu` for this
-   link with its bypass range off (Linux runs it with the bypass on;
-   one table for everything behind RP1, so one domain owns RP1's DMA,
-   or the table is the union), proven by a refused access as the smmu
-   drill proves the SMMU, with "DMA drivers trusted" only if that
-   fails; the GEM driver and its PHY, polled first; RP1's interrupts
-   (MSI-X through `brcm,bcm2712-mip`). The NVMe HAT is on the other
-   link, which has no IOMMU: the candidate there is this controller's
-   inbound window, limited to a block reserved for the driver.
+   The driver (2026-12-01, `Gem` in `user/nic.zig`, unit `net-rp1`,
+   started by hand): WRITTEN, GATE-GREEN, NOT YET RUN ON THE BOARD —
+   and no gate row can cover it (QEMU's virt machine has no such
+   card). It resets the PHY through its pin, sets the PHY's RGMII
+   clock delays (the tree's `rgmii-id`), polls the link once a second
+   and sets the controller's speed, and runs polled on the stack's
+   tenth-of-a-second clock: correct, and slow (32 receive buffers a
+   tick). `rp1probe` is gone: a device has one owner, and its
+   questions are answered above.
+   Residuals of this step:
+   - RP1's interrupts (MSI-X through `brcm,bcm2712-mip`; the inbound
+     window for the message page is closed in `pciebrcm` until then).
+     Polling is the first cut, not the shape to keep.
+   - DMA pages are mapped cached and RP1 is not cache-coherent. The
+     driver flushes around every access and is written not to depend
+     on a descriptor word the controller wrote into a cache line the
+     CPU also writes (see `Gem`'s header), at the cost of a lost
+     receive frame when the two collide. The fix is DMA pages mapped
+     uncached for a domain whose devices are not coherent.
+   - The card's address: taken from the controller's filter if the
+     bootloader left one, else made up at each boot (so a different
+     lease each boot). Whether the bootloader leaves one is not known
+     yet; the devicetree has it, and a driver is not handed the tree.
+   - `net-rp1` is a unit of its own, so clients that name the unit
+     `net` do not find it. How a board chooses its network unit is
+     open.
+   The NVMe HAT is on the other link, which has no IOMMU: the
+   candidate there is this controller's inbound window, limited to a
+   block reserved for the driver.
 8. xHCI (RP1's are `snps,dwc3`; QEMU's `qemu-xhci` for the gate), hubs,
    HID keyboard and mouse: the desktop is usable.
 9. The installer: partitioning and each platform's boot partition (the
@@ -3106,7 +3126,8 @@ Order (each step ends gate-green):
   controller by its path: the Pi has three with one compatible); a
   driver behind a bus asks the bus driver `BusReq.ready` before it
   touches anything, which is the whole of start ordering; `rp1probe`
-  stays as the diagnostic (`start rp1probe`). None of this exists
+  stayed as the diagnostic until the driver took the controller
+  (retired 2026-12-01). None of this exists
   under QEMU, so none of it is in the gate: it was proven on the
   board, by hand.
 

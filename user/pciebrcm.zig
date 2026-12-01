@@ -22,12 +22,13 @@
 //!   - a failed read returns all ones and no bus error.
 //!
 //! After that an RP1 peripheral is at the address the tree gives it,
-//! which is where dtsvc registered it. RP1 is NOT made a bus master:
-//! it can be read and written and cannot touch memory. Turning that on
-//! belongs to the first driver that needs DMA, with whatever confines
-//! it (the inbound windows this controller holds, the SoC's IOMMU).
+//! which is where dtsvc registered it. RP1 is not made a bus master
+//! until a driver asks (`BusReq.master`): until then it can be read
+//! and written and cannot touch memory. When it is, the inbound window
+//! is the tree's too, and what RP1 reaches through it is the kernel's
+//! to grant, page by page, through the SoC's IOMMU.
 //!
-//! It then answers `BusReq.ready` for the drivers of the devices
+//! It answers `BusReq` for the drivers of the devices
 //! behind it. Whoever holds this device decides what the link's
 //! devices can reach; it is handed to this program and no other.
 //!

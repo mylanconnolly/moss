@@ -1,0 +1,18 @@
+# The network service on a Raspberry Pi 5: the same stack as `net`,
+# over the board's own Ethernet (the Cadence controller inside RP1).
+# Started by hand for now (`start net-rp1`). It is given the
+# controller, the driver of the PCIe link RP1 sits behind, and one pin:
+# pin 32, the Ethernet PHY's reset.
+{
+  image:  net
+  arg:    1
+  budget: { user: 8mb }
+  give: [
+    { tag: bus, unit: pcie-rp1 }
+    { tag: device, device: gem }
+    { tag: pin, unit: rp1-pins, pin: 32 }
+    { tag: buf, shm: 1 }
+    { file: conf/net-rp1.msh }
+    { tag: conf, fs: conf/app, ro: true, optional: true }
+  ]
+}
