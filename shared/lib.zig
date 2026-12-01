@@ -551,7 +551,7 @@ pub const ImageId = enum(u64) {
     ramblk = 47,
     rng200 = 48,
     dtsvc = 49,
-    rp1probe = 50,
+    rp1pins = 50,
     pciebrcm = 51,
 };
 
