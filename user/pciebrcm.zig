@@ -72,6 +72,7 @@ const cfg_bus = 0x18;
 const cfg_memory = 0x20;
 const cfg_prefetch = 0x24;
 const command_memory: u32 = 1 << 1;
+const command_master: u32 = 1 << 2;
 
 // The devicetree's arrangement (bcm2712-rpi-5-b: pcie@1000120000
 // `ranges`, and its rp1 child's).
@@ -134,9 +135,38 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         const r = usys.recvMsg(chan_h);
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err != .ok) usys.exit(165);
-        _ = shared.decodeMsg(shared.BusReq, r.data) orelse continue;
+        const req = shared.decodeMsg(shared.BusReq, r.data) orelse continue;
+        switch (req) {
+            .ready => {},
+            .master => if (up) master(),
+        }
         _ = usys.replyTyped(shared.BusResp, chan_h, if (up) .up else .down, 0);
     }
+}
+
+/// Let RP1 read and write memory: bus mastering on RP1 and on the root
+/// port that forwards its requests. This program is only running if
+/// the kernel has RP1's IOMMU on (it is not handed the controller
+/// otherwise), so what RP1 reaches is what the kernel has granted.
+var mastering = false;
+fn master() void {
+    if (mastering) return;
+    mastering = true;
+    // What the bootloader left of the inbound windows (PCI addresses
+    // the controller accepts from RP1, and where it sends them).
+    say("inbound window 1 (low)", reg(0x402c).*);
+    say("inbound window 1 (high)", reg(0x4030).*);
+    say("inbound window 2 (low)", reg(0x4034).*);
+    say("inbound window 2 (high)", reg(0x4038).*);
+    say("inbound window 3 (low)", reg(0x403c).*);
+    say("inbound window 3 (high)", reg(0x4040).*);
+    say("inbound window 1 remap", reg(0x40ac).*);
+    say("inbound window 2 remap", reg(0x40b4).*);
+    say("inbound window 2 remap (high)", reg(0x40b8).*);
+    say("inbound window 3 remap", reg(0x40bc).*);
+    reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_master;
+    rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_master;
+    say("RP1 is now a bus master; command reads", rp1Cfg(cfg_command).* & 0xffff);
 }
 
 /// Make the link's addressing the devicetree's. False when the link is

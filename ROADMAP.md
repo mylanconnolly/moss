@@ -2904,6 +2904,34 @@ Order (each step ends gate-green):
    format the vendor driver expects, 37-bit addresses, a bypass range
    in 256 MB steps. Nothing there contradicts the plan; whether a
    switched-on IOMMU with no bypass stops the GEM is still unproven.
+   The Ethernet PHY (read on the board, 2026-11-30, `rp1probe`): the
+   bootloader leaves it held in reset — RP1 pin 32 (ETH_RST_N) is not
+   driven and nothing answers on the management bus. Driven low then
+   high, the PHY answers at address 1 as a BCM54213PE (identifier
+   0x600d 0x84a2), auto-negotiation on. So the Ethernet driver must
+   release that pin itself. Open: who owns RP1's pin block. It is one
+   device (`rp1_gpio`) holding all 54 pins, the header's included;
+   handing it whole to the network service to move one pin is more
+   authority than the job needs. The shape that fits is a pin driver
+   that hands out single pins; until it exists only `rp1probe` holds
+   the block.
+   Confinement, written and NOT YET RUN ON THE BOARD (2026-11-30):
+   the kernel switches RP1's IOMMU on with no bypass and an empty
+   table (`bcmiommu.zig`, which says how this differs from the SMMU:
+   grants page by page at their physical address, one table for all of
+   RP1, pages under 4 GiB); a domain that holds an RP1 device has its
+   DMA allocations granted and taken back at teardown; refusals are
+   polled once a second and logged. A Pi whose IOMMU cannot be switched
+   on is not handed the link's controller at all. `pciebrcm` turns bus
+   mastering on when a driver asks (`BusReq.master`). The proof is
+   `rp1probe`'s: the controller reads a transmit descriptor from a
+   granted page and must be refused one from an ungranted page.
+   Learned on the way: devices on this board read memory behind the
+   CPU's caches (the vendor tree marks none of them coherent), so a
+   driver cleans what it writes for a device out of the cache itself
+   (`dc cvac`, allowed to programs from this change on) and the kernel
+   cleans a DMA page when it grants it. QEMU needs neither and proves
+   neither.
    Still to do, in order: confinement of RP1's DMA
    before it is made a bus master — the SoC's `bcm2712-iommu` for this
    link with its bypass range off (Linux runs it with the bypass on;

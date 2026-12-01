@@ -847,6 +847,12 @@ fn deliver(d: *domain.Domain, msg: ipc.Msg, frame: *arch.trap.TrapFrame) void {
                 // filled: every .bss page is populated first.
                 if (!domain.populateLazy(d)) log.warn("domain {s}: its .bss could not be populated whole before its device attached; DMA into untouched pages will be refused", .{d.name});
                 arch.iommu.attach(msg.cap_obj, d.user_root_pa, d.asid, @ptrCast(d));
+            } else if (ct == .device and @hasDecl(arch.platform, "platformDmaCovers") and
+                msg.cap_obj < pci.count and arch.platform.platformDmaCovers(pci.devices[msg.cap_obj].bar_pa))
+            {
+                // A device behind an IOMMU that takes grants page by page:
+                // from here on this domain's DMA allocations are granted.
+                d.platform_dma = true;
             }
         } else {
             dropAttachment(msg); // table full: the grant is dropped, not leaked

@@ -176,8 +176,121 @@ fn phyProbe(gem: u64) void {
     }
 }
 
+// ---------------------------------------------------- the DMA question
+//
+// Is RP1's DMA confined? The kernel has RP1's IOMMU on with no bypass,
+// and grants it the DMA pages of a domain that holds an RP1 device.
+// This program has two pages, each holding one transmit descriptor
+// marked "used" (nothing to send): one allocated after it was handed
+// its devices, so granted, and one allocated before, so not. The
+// controller is pointed at each and told to transmit; all it does is
+// read the descriptor and stop. Granted: it reads it ("used bit read").
+// Not granted: the read must fail (a bus error in its status), and the
+// kernel logs the refusal within a second. Both addresses are the
+// page's physical address plus the link's offset, so if the IOMMU were
+// not in the path at all the controller would still only read a
+// descriptor this program wrote.
+
+const gem_dmacfg = 0x010;
+const gem_tsr = 0x014;
+const gem_tbqp = 0x01c;
+const gem_isr = 0x024;
+const gem_dcfg6 = 0x294;
+const gem_tbqp_q = 0x440; // queue 1's; queue n's is 4 * (n - 1) on
+const gem_tbqph = 0x4c8;
+const ncr_te: u32 = 1 << 3;
+const ncr_tstart: u32 = 1 << 9;
+const dmacfg_addr64: u32 = 1 << 30;
+const dcfg6_daw64: u32 = 1 << 23;
+const tx_used: u32 = 1 << 31;
+const tx_wrap: u32 = 1 << 30;
+/// What a device behind RP1's link adds to a physical address.
+const inbound_offset: u64 = 0x10_0000_0000;
+
+/// One "used" descriptor at the start of the page, written through to
+/// memory: the controller reads memory, not this core's cache.
+fn writeDescriptor(va: u64) void {
+    const d: [*]volatile u32 = @ptrFromInt(va);
+    d[0] = 0;
+    d[1] = tx_used | tx_wrap;
+    d[2] = 0;
+    d[3] = 0;
+    if (@import("builtin").cpu.arch != .aarch64) return;
+    asm volatile ("dc cvac, %[a]"
+        :
+        : [a] "r" (va),
+    );
+    asm volatile ("dsb ish");
+}
+
+fn transmitFrom(gem: u64, dev_addr: u64, what: []const u8) void {
+    _ = usys.log(glog, what);
+    say("  descriptor at device address (high)", @truncate(dev_addr >> 32));
+    say("  descriptor at device address (low)", @truncate(dev_addr));
+    gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* & ~(ncr_te | ncr_tstart);
+    gemReg(gem, gem_tsr).* = 0xffff_ffff;
+    gemReg(gem, gem_isr).* = 0xffff_ffff;
+    _ = gemReg(gem, gem_isr).*;
+    gemReg(gem, gem_tbqp).* = @truncate(dev_addr);
+    gemReg(gem, gem_tbqph).* = @truncate(dev_addr >> 32);
+    // Every other transmit queue the controller has, at the same
+    // descriptor: none may be left pointing anywhere else.
+    const queues = gemReg(gem, gem_dcfg6).* & 0xfffe;
+    var q: u5 = 1;
+    while (q < 16) : (q += 1) {
+        if (queues & (@as(u32, 1) << q) != 0) gemReg(gem, gem_tbqp_q + @as(u64, q - 1) * 4).* = @truncate(dev_addr);
+    }
+    gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* | ncr_te;
+    gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* | ncr_tstart;
+    usys.sleepMs(20);
+    say("  transmit status (bit 0 = descriptor read; bit 8 = bus error)", gemReg(gem, gem_tsr).*);
+    say("  interrupt status (bit 3 = descriptor read; bit 11 = bus error)", gemReg(gem, gem_isr).*);
+    gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* & ~(ncr_te | ncr_tstart);
+}
+
+fn dmaQuestion(gem: u64, bus: u64, ungranted_pa: u64) void {
+    if (ungranted_pa == 0) {
+        _ = usys.log(glog, "rp1probe: no page from before the devices arrived; DMA question not asked");
+        return;
+    }
+    const g = usys.dmaAlloc(1);
+    if (g.err != .ok) {
+        _ = usys.log(glog, "rp1probe: the kernel would not grant a DMA page (out of the IOMMU's reach?); DMA question not asked");
+        return;
+    }
+    if (g.data[1] < inbound_offset) {
+        _ = usys.log(glog, "rp1probe: the kernel is not granting RP1's DMA (no IOMMU on); DMA question not asked, RP1 left unable to reach memory");
+        return;
+    }
+    writeDescriptor(g.data[0]);
+    say("dcfg6 (bit 23 = 64-bit addresses; bits 1..15 = extra queues)", gemReg(gem, gem_dcfg6).*);
+    if (gemReg(gem, gem_dcfg6).* & dcfg6_daw64 == 0) {
+        _ = usys.log(glog, "rp1probe: the controller has no 64-bit addressing; it cannot name an address behind the link's offset. DMA question not asked");
+        return;
+    }
+    gemReg(gem, gem_dmacfg).* = gemReg(gem, gem_dmacfg).* | dmacfg_addr64;
+    say("dma config", gemReg(gem, gem_dmacfg).*);
+    switch (usys.callTyped(shared.BusReq, shared.BusResp, bus, .master, 0)) {
+        .ok => |r| if (r != .up) return,
+        .err => return,
+    }
+    transmitFrom(gem, inbound_offset + ungranted_pa, "rp1probe: transmit from a page that was NOT granted (must be refused):");
+    usys.sleepMs(1200); // the kernel looks for refusals once a second
+    transmitFrom(gem, g.data[1], "rp1probe: transmit from a granted page (must be read):");
+    usys.sleepMs(1200);
+}
+
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     glog = log_h;
+    // Before any device is handed over: a DMA page the kernel has no
+    // reason to grant to RP1 (see dmaQuestion). Its device address is
+    // its physical address on a machine with no IOMMU for this domain.
+    const early = usys.dmaAlloc(1);
+    var ungranted_pa: u64 = 0;
+    if (early.err == .ok and early.data[1] != early.data[0]) {
+        ungranted_pa = early.data[1];
+        writeDescriptor(early.data[0]);
+    }
     const setup = boot.take(chan_h);
     const bus = setup.cap(.bus);
     if (bus == 0) {
@@ -203,6 +316,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
             pinReport(g, "rp1probe: the PHY's reset pin now:");
             phyProbe(gem);
         }
+        dmaQuestion(gem, bus, ungranted_pa);
     }
     _ = usys.log(log_h, "rp1probe: done");
     usys.exit(0);

@@ -28,6 +28,7 @@ pub fn handleIrq() void {
         }
     }
     if (cpu == 0) if (log.wakeLine()) |intid| irq.poke(intid);
+    if (cpu == 0 and uptime_ticks % ticks_per_second == 0 and @hasDecl(arch.platform, "platformDmaPoll")) arch.platform.platformDmaPoll();
     sched.onTick(cpu == 0);
     watchCores(cpu);
     arch.timer.rearm();

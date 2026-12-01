@@ -124,7 +124,7 @@ comptime {
         \\        dsb     ish
         \\        isb
         \\        mrs     x2, sctlr_el1
-        \\        ldr     x3, =0x1005                     // M | C | I (SPAN stays 0: exception entry arms PAN)
+        \\        ldr     x3, =0x4001005                  // UCI | M | C | I (SPAN stays 0: exception entry arms PAN). UCI: a driver cleans its own DMA buffers out of the cache (dc cvac) on a machine whose devices read memory behind it
         \\        orr     x2, x2, x3
         \\        msr     sctlr_el1, x2
         \\        isb
@@ -172,7 +172,7 @@ comptime {
         \\        dsb     ish
         \\        isb
         \\        mrs     x2, sctlr_el1
-        \\        ldr     x3, =0x1005
+        \\        ldr     x3, =0x4001005
         \\        orr     x2, x2, x3
         \\        msr     sctlr_el1, x2
         \\        isb

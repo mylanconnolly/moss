@@ -23,6 +23,10 @@ const shared = @import("shared");
 const lock = @import("lock.zig");
 const trace = @import("trace.zig");
 
+/// A port whose IOMMU takes DMA grants page by page (aarch64, for the
+/// Raspberry Pi 5's) provides the platformDma* functions.
+const has_platform_dma = @hasDecl(arch.platform, "platformDmaMap");
+
 // 32, not 16: the base system is ~14 domains, and a script may now spawn
 // workers (up to four each, itself a child of the shell) — nested
 // spawning that 16 could not host. Each slot is a Domain (~3K, mostly its
@@ -162,6 +166,10 @@ pub const Domain = struct {
     blob_va: u64 = 0,
     blob_len: u64 = 0,
     msi_doorbell_mapped: bool = false,
+    /// Holds (or held) a device behind a platform IOMMU that takes
+    /// grants page by page (the Pi 5's): its DMA allocations are
+    /// granted to that IOMMU, and taken back at teardown.
+    platform_dma: bool = false,
     supervisor: ?*ipc.Channel = null,
     threads_alive: std.atomic.Value(u32) = .init(0),
     exit_code: u64 = 0,
@@ -757,6 +765,8 @@ pub fn destroy(d: *Domain) void {
     if (freed > 0) _ = d.threads_alive.fetchSub(freed, .acq_rel);
     // A console driver's death gives the console back to the kernel.
     log.release(@ptrCast(d));
+    // Its DMA grants end before any of its pages can be freed.
+    if (has_platform_dma and d.platform_dma) arch.platform.platformDmaRelease(@ptrCast(d));
     // Threads are gone (or marked dead); now the authority dies with them.
     // A held device is unbound from these tables first: they are freed
     // in finishTeardown and the SMMU must never walk them afterwards.
@@ -1187,6 +1197,14 @@ pub fn mapDma(d: *Domain, npages: u64) !struct { va: u64, dev: u64 } {
     errdefer d.user_mem.credit(npages * mem.page_size);
     const bytes = mem.physToPtr([*]u8, pa);
     pmem.zeroPages(bytes, npages * mem.page_size);
+    // A device behind an IOMMU that takes grants page by page: granted
+    // now, before the pages are anyone's, or the allocation fails (out
+    // of the IOMMU's reach, or no room to record it).
+    var platform_dev: ?u64 = null;
+    if (has_platform_dma and d.platform_dma) {
+        platform_dev = arch.platform.platformDmaMap(@ptrCast(d), pa, npages) orelse return Error.OutOfFrames;
+    }
+    errdefer if (has_platform_dma and platform_dev != null) arch.platform.platformDmaUnmap(pa, npages);
     const base = try reserveWindow(d, npages, null, true);
     for (0..npages) |i| {
         try arch.mmu.mapUserPage(
@@ -1198,6 +1216,7 @@ pub fn mapDma(d: *Domain, npages: u64) !struct { va: u64, dev: u64 } {
         );
     }
     arch.mmu.publishTables(); // the IOMMU walks these tables too
+    if (platform_dev) |dev| return .{ .va = base, .dev = dev };
     return .{ .va = base, .dev = if (arch.iommu.active) base else pa };
 }
 

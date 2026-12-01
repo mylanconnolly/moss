@@ -272,6 +272,10 @@ pub const BusReq = union(enum(u64)) {
     /// Answered once the bus is configured: `up` when the devices behind
     /// it can be reached at the addresses the platform describes.
     ready: void,
+    /// Let the devices behind the bus read and write memory (PCI bus
+    /// mastering). What they can reach is the kernel's to confine, not
+    /// the bus driver's; `up` when it is on.
+    master: void,
 };
 
 pub const BusResp = union(enum(u64)) {

@@ -125,11 +125,33 @@ pub fn platformDeviceAllowed(pa: u64, len: u64, intid: u32) bool {
     if (bcmiommu.page) |i| {
         if (overlaps(pa, len, i.base, i.size)) return false;
     }
+    if (bcmiommu.refusesLink(pa, len)) return false;
     if (intid != 0) {
         if (intid < 32 or intid >= 32 + 256) return false;
         if (known.smmu) |i| for (i.irqs) |q| if (q == intid) return false;
     }
     return true;
+}
+
+/// A platform device's DMA, on a machine whose IOMMU does not walk the
+/// holder's page tables (the Pi 5's, see bcmiommu.zig): whether the
+/// device at `pa` is behind it, a grant of pages to such devices
+/// (null: refused), the end of every grant a domain was given, and the
+/// once-a-second look for refused accesses.
+pub fn platformDmaCovers(pa: u64) bool {
+    return bcmiommu.covers(pa);
+}
+pub fn platformDmaMap(who: *anyopaque, pa: u64, npages: u64) ?u64 {
+    return bcmiommu.map(who, pa, npages);
+}
+pub fn platformDmaUnmap(pa: u64, npages: u64) void {
+    bcmiommu.unmap(pa, npages);
+}
+pub fn platformDmaRelease(who: *anyopaque) void {
+    bcmiommu.release(who);
+}
+pub fn platformDmaPoll() void {
+    bcmiommu.poll();
 }
 
 /// The IOMMU, once the memory map is up (its registers need a mapping).
@@ -138,7 +160,10 @@ pub fn initIommu(info: *const Info) void {
     gic.adopt(info.gic orelse @panic("devicetree: no interrupt controller (GICv3 or GICv2)"));
     if (info.smmu) |i| smmu.init(i) else log.warn("devicetree: no SMMU; device DMA is untranslated", .{});
     if (bcmiommu.page != null) {
-        if (dt.Fdt.parse(mem.physToPtr([*]const u8, info.dtb.base))) |fdt| bcmiommu.report(fdt) else |_| {}
+        if (dt.Fdt.parse(mem.physToPtr([*]const u8, info.dtb.base))) |fdt| {
+            bcmiommu.report(fdt);
+            bcmiommu.enable(fdt);
+        } else |_| {}
     }
 }
 
