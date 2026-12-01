@@ -982,6 +982,17 @@ pub fn build(b: *std.Build) void {
         });
         prog_mod.addImport("shared", shared_mod);
         prog_mod.addImport("mosslib", lib_mod);
+        // The time service is told when its source was committed: no
+        // server's answer earlier than that is believed. The commit's
+        // date and not the build's, so the same source builds the same
+        // image; 0 (no floor) outside a git checkout.
+        if (std.mem.eql(u8, p.name, "clock")) {
+            var code: u8 = 0;
+            const out = b.runAllowFail(&.{ "git", "log", "-1", "--format=%ct" }, &code, .ignore) catch "0";
+            const info = b.addOptions();
+            info.addOption(u64, "source_epoch_s", std.fmt.parseInt(u64, std.mem.trim(u8, out, " \r\n"), 10) catch 0);
+            prog_mod.addOptions("build_info", info);
+        }
         const prog = b.addExecutable(.{
             .name = b.fmt("{s}.elf", .{p.name}),
             .root_module = prog_mod,

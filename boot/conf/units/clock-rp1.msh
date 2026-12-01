@@ -1,7 +1,8 @@
-# The time service on a Raspberry Pi 5: the board has no clock driver
-# yet, so the time comes from the network (SNTP, over `net-rp1`).
-# Started by hand (`start clock-rp1`): asking a server on the internet
-# is a choice, not a default. SNTP is not authenticated; whoever can
-# answer for the server sets this machine's date.
-{ image: clock, grant: [log, clock],
+# The time service on a Raspberry Pi 5: the board's own clock keeps no
+# time without a battery and has no driver yet, so the time comes from
+# the network (SNTP, over `net-rp1`), at boot. Where the board has no
+# such card the unit does not start. SNTP is not authenticated; whoever
+# can answer for a server sets this machine's date, though not to one
+# before the system was built.
+{ image: clock, profiles: [serial], grant: [log, clock],
   give: [{ tag: net, netview: net-rp1 }, { tag: buf, shm: 1 }, { file: conf/clock-rp1.msh }] }

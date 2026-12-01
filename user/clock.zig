@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const build_info = @import("build_info");
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
 const netcmds = @import("netcmds.zig");
@@ -195,6 +196,15 @@ fn syncFrom(client: u64, to: [2]u64, name: []const u8) bool {
         return false;
     }
     const base: i64 = if (c.source == .none) 0 else @intCast(c.boot_epoch_ms);
+    // Nobody's clock reads earlier than this system's source was
+    // written. SNTP is not authenticated: this stops whoever answers
+    // from turning the date back past that, to a time when a
+    // certificate since expired or revoked was still good.
+    const said_ms: i64 = @as(i64, @intCast(believed())) + best.offset_ms;
+    if (said_ms < @as(i64, @intCast(build_info.source_epoch_s)) * 1000) {
+        logLine("clock: {s} says a date before this system was built; not believed", .{name});
+        return false;
+    }
     if (usys.clockSet(clock_h, @intCast(@max(base + best.offset_ms, 0))) != .ok) {
         logLine("clock: the kernel refused clock_set (no grant?)", .{});
         return false;

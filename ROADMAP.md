@@ -2972,8 +2972,9 @@ Order (each step ends gate-green):
    a view of `net-rp1`, which starts it at boot): `net-ifaces` shows
    the lease, `resolve` answers from the lease's resolvers, `fetch`
    over http works. https fails: the board has no clock, so no
-   certificate is in date. `clock-rp1` (SNTP over this card, started
-   by hand, not yet run on the board) is the stopgap; the board's own
+   certificate is in date. `clock-rp1` (SNTP over this card; run on the board
+   2026-12-01, https works after it; started at boot since, which is
+   not yet run there) is the stopgap; the board's own
    clock is a driver not yet written. The time service asks the time
    servers the DHCP lease names first (option 42, which the network
    service now asks for and reports in an interface's status;
@@ -2985,6 +2986,11 @@ Order (each step ends gate-green):
    day off. Without a clock it now counts from boot and believes the
    first answer. NO GATE ROW COVERS EITHER: QEMU's DHCP server names
    no time server and every gate machine has an RTC.
+   SNTP is not authenticated, so whoever answers sets the date. One
+   guard (2026-12-01): the time service believes no answer earlier
+   than the commit date of the source it was built from, which stops
+   the date being turned back past that. Authenticated time (NTS) is
+   the real answer and is not started.
    Seen while gating this (2026-12-01): the x86_64 `display` row fails
    about one run in four ("maximized screenshot width"), with or
    without this change; `guishellro` stopped once on aarch64 without
