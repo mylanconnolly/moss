@@ -65,6 +65,10 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .window_map => sysWindowMap(d, frame),
         .vm_cpu_on => sysVmCpuOn(d, frame),
         .device_register => sysDeviceRegister(d, frame),
+        .platform_register => sysPlatformRegister(d, frame),
+        .devicetree_map => sysDevicetreeMap(d, frame),
+        .console_claim => sysConsoleClaim(d, frame),
+        .console_read => sysConsoleRead(d, frame),
         .irq_bind => sysIrqBind(d, frame.arg(0), frame.arg(1), frame.arg(2)),
         .irq_ack => sysIrqAck(d, frame.arg(0), frame.arg(1)),
         .dma_alloc => sysDmaAlloc(d, frame),
@@ -111,7 +115,8 @@ fn sysMmioMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     if (dev.bar_len == 0) return errno(.bad_state);
     const pages = (dev.bar_len + 4095) / 4096;
     const va = domain.mapMmio(d, dev.bar_pa, pages) catch return errno(.no_space);
-    const cfg = domain.mapMmio(d, dev.cfg_pa, 1) catch return errno(.no_space);
+    // A platform device has no configuration space.
+    const cfg = if (dev.cfg_pa == 0) 0 else domain.mapMmio(d, dev.cfg_pa, 1) catch return errno(.no_space);
     frame.set(1, va);
     frame.set(2, pages * 4096);
     frame.set(3, cfg);
@@ -225,6 +230,73 @@ fn sysDeviceRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     frame.set(2, reg.lpi);
     frame.set(3, if (reg.lpi != 0) arch.msi.translater() else 0);
     frame.set(4, if (reg.lpi != 0) arch.msi.data(reg.lpi) else 0);
+    return errno(.ok);
+}
+
+fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    _ = d.captable.?.lookup(h, .platform) orelse return errno(.bad_handle);
+    if (!@hasDecl(arch.platform, "platformDeviceAllowed")) return errno(.bad_state);
+    const kind = std.enums.fromInt(shared.DeviceKind, frame.arg(1)) orelse return errno(.bad_arg);
+    // The platform's kinds only: a virtio kind is a PCI function's.
+    switch (kind) {
+        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio => {},
+        else => return errno(.bad_arg),
+    }
+    const pa = frame.arg(2);
+    const len = frame.arg(3);
+    const intid = frame.arg(4);
+    if (intid > 0xffff or !arch.platform.platformDeviceAllowed(pa, len, @intCast(intid))) return errno(.denied);
+    const idx = pci.registerPlatform(kind, pa, len, @intCast(intid)) catch return errno(.no_space);
+    const dh = d.captable.?.insert(.device, idx) orelse return errno(.no_space);
+    frame.set(1, @bitCast(dh));
+    return errno(.ok);
+}
+
+fn sysDevicetreeMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    _ = d.captable.?.lookup(h, .platform) orelse return errno(.bad_handle);
+    if (!@hasDecl(arch.platform, "devicetree")) return errno(.bad_state);
+    const blob = arch.platform.devicetree();
+    if (blob.size == 0) return errno(.bad_state);
+    const va = domain.mapReadOnly(d, blob.base, blob.size) catch return errno(.no_space);
+    frame.set(1, va);
+    frame.set(2, blob.size);
+    return errno(.ok);
+}
+
+/// The console UART's device capability, or null: the one platform
+/// device of kind `uart`.
+fn consoleUart(d: *domain.Domain, handle_bits: u64) ?usize {
+    const h: shared.Handle = @bitCast(handle_bits);
+    const idx = d.captable.?.lookup(h, .device) orelse return null;
+    return if (pci.devices[idx].kind == .uart) idx else null;
+}
+
+fn sysConsoleClaim(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const idx = consoleUart(d, frame.arg(0)) orelse return errno(.bad_handle);
+    // The console's own UART, not merely a device someone called one.
+    if (!@hasDecl(arch.console, "page") or pci.devices[idx].bar_pa != arch.console.page()) return errno(.bad_handle);
+    const from = log.claim(@ptrCast(d), pci.devices[idx].intid) orelse return errno(.busy);
+    frame.set(1, from);
+    return errno(.ok);
+}
+
+fn sysConsoleRead(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    _ = consoleUart(d, frame.arg(0)) orelse return errno(.bad_handle);
+    const from = frame.arg(1);
+    const ptr = frame.arg(2);
+    const len = frame.arg(3);
+    if (len == 0 or len > log_read_max) return errno(.bad_arg);
+    domain.uaccessEnter(d);
+    defer domain.uaccessLeave(d);
+    if (!userRangeWritable(d, ptr, len)) return errno(.fault);
+    var tmp: [log_read_max]u8 = undefined;
+    const r = log.consoleRead(@ptrCast(d), from, tmp[0..len]) orelse return errno(.denied);
+    arch.uaccess.copyToUser(ptr, tmp[0..r.n]);
+    frame.set(1, r.n);
+    frame.set(2, r.start);
+    frame.set(3, r.head);
     return errno(.ok);
 }
 
@@ -683,6 +755,7 @@ fn sysCapKind(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
         .hypervisor => .hypervisor,
         .clock => .clock,
         .vm => .vm,
+        .platform => .platform,
     };
     frame.set(1, @intFromEnum(kind));
     return errno(.ok);
@@ -719,7 +792,7 @@ fn attachCap(d: *domain.Domain, handle_bits: u64, msg: *ipc.Msg) ?shared.Errno {
     if (handle.slot < cap.slots) {
         const e = &d.captable.?.entries[handle.slot];
         if (e.generation == handle.generation) switch (e.cap_type) {
-            .debug_log, .spawner, .device, .entropy, .introspect, .hypervisor, .window, .clock => {
+            .debug_log, .spawner, .device, .entropy, .introspect, .hypervisor, .window, .clock, .platform => {
                 msg.cap_type = @intFromEnum(e.cap_type);
                 msg.cap_obj = e.object;
                 return null;
@@ -766,13 +839,20 @@ fn deliver(d: *domain.Domain, msg: ipc.Msg, frame: *arch.trap.TrapFrame) void {
             frame.set(5, @bitCast(h));
             // Receiving a device binds its DMA to this address space: the
             // last holder handed the cap is the one whose memory it sees.
-            if (ct == .device) {
+            // (A platform device has no DMA to bind.)
+            if (ct == .device and pci.canDma(msg.cap_obj)) {
                 domain.ensureMsiDoorbell(d);
                 // The device translates through this domain's tables, and a
                 // DMA into a page never touched would be refused, not
                 // filled: every .bss page is populated first.
                 if (!domain.populateLazy(d)) log.warn("domain {s}: its .bss could not be populated whole before its device attached; DMA into untouched pages will be refused", .{d.name});
                 arch.iommu.attach(msg.cap_obj, d.user_root_pa, d.asid, @ptrCast(d));
+            } else if (ct == .device and @hasDecl(arch.platform, "platformDmaCovers") and
+                msg.cap_obj < pci.count and arch.platform.platformDmaCovers(pci.devices[msg.cap_obj].bar_pa))
+            {
+                // A device behind an IOMMU that takes grants page by page:
+                // from here on this domain's DMA allocations are granted.
+                d.platform_dma = true;
             }
         } else {
             dropAttachment(msg); // table full: the grant is dropped, not leaked

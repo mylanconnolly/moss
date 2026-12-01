@@ -2825,10 +2825,27 @@ not fix, each verified by reading:
 
 **Testing**
 
-- The gate is serial and binds fixed TCP ports (31901–31905), so two
-  cannot run on one machine at once.
+- Drills within one gate run in parallel with separate port slots.
+  Independent gate processes still share those slots and `zig-out/check`,
+  so run the two architecture gates sequentially and preserve their logs.
 - Timing races have no deterministic replay; the soak and the trace
   ring are the tools. `-Dsoak` repeats whole drills, not steps.
+- The `cpu` drill fails about once in a few full x86_64 gates under
+  KVM, always the same way: one sample of the pinned "island" domain
+  off core 3 in 349 (`island false ... bad=1`). It passes soaked alone
+  (12 of 12, 8 of 8 on 2026-11-30). A load-sensitive placement race or
+  a too-strict assertion; not yet investigated.
+- **What is left of 2026-11-30's intermittent failures** after the
+  scheduler deadlock and the two drill races were fixed (see Landed):
+  `webexit` ("the tab's fetches did not move to node 2", twice under
+  the full gate, never alone) and `guishell` ("Files did not relaunch
+  for persistence check", once) were not diagnosed from a log; either
+  may have been the deadlock, which strikes whatever is running. And
+  the runner bug is open: when `largetext` hung and its kernel
+  panicked, the runner waited ten minutes on that QEMU instead of
+  seeing the panic line and failing the drill.
+- The `cpu` drill's x86_64 failure (one sample of the pinned domain
+  off core 3) is separate and still uninvestigated.
 - Desktop polish validation exposed an intermittent `guishell` menu-open
   stall. Popup allocation/mapping failures now log instead of silently
   returning; preserve failed logs if this recurs. The separate post-logout
@@ -2837,29 +2854,201 @@ not fix, each verified by reading:
 - Host unit tests cover the pure libraries and the ABI, not the
   kernel; kernel code is tested only under QEMU.
 
+**Raspberry Pi 5: the first real board** (decided 2026-11-30)
+
+The goals: the desktop on the Pi's HDMI output; a headless Pi reachable
+from other operating systems; later, an installer for it and for most
+hosts, so nothing is set up by copying a disk image. The board: BCM2712,
+four Cortex-A76, a GIC-400 (GICv2), a PL011 debug UART on the 3-pin
+connector (the user's Debug Probe reads it), PSCI over SMC, the RP1
+(Ethernet, USB) behind one PCIe controller and the NVMe HAT behind
+another. No QEMU model exists, so everything that can be written under
+the gate is, and the board gets its own hardware loop. Facts below are
+from the Pi's devicetree (raspberrypi/linux `rpi-6.12.y`,
+`bcm2712*.dtsi`), not from memory.
+
+Decisions:
+
+- **One aarch64 kernel, devicetree-driven.** The interrupt controller,
+  UART, memory and cores come from the tree. What cannot — the image's
+  load address (RAM starts at 0 on the Pi, 0x40000000 on virt) and the
+  console the first instructions print on — is a build-time board
+  choice, and nothing else is.
+- **DMA trust is a property of the machine, never a setting.** With an
+  IOMMU the kernel enforces as today and nothing can opt out. Without
+  one, DMA grants are refused unless the board is one the port names as
+  "no usable IOMMU, DMA drivers trusted"; an unknown board fails closed.
+  The mode is logged at boot and readable from userspace. The Pi 5 has
+  Broadcom IOMMUs (`brcm,bcm2712-iommu`; one is labelled for PCIe2/RP1)
+  but its tree attaches none to the PCIe controllers: whether one can
+  confine RP1 or NVMe DMA is an open question to answer on hardware
+  before the Pi is declared a trusted-DMA board. QEMU without an SMMU
+  today only warns ("DMA is untranslated"); that becomes a refusal.
+- **Remote access is standard protocols:** SSH for a shell, RFB (VNC)
+  through it for the desktop later. The fabric stays moss-to-moss.
+
+Order (each step ends gate-green):
+
+1. ✅ GICv2 beside GICv3, chosen from the tree (2026-11-30, see Landed).
+2. ✅ The board choice (2026-11-30, see Landed): `-Dboard=rpi5` builds
+   the Pi's kernel and `rpi5-boot` its boot partition. Nothing in it
+   has run on the board yet.
+3. The hardware loop. ✅ By SD card (2026-11-30): `tools/rpi5-sd.sh`
+   builds and writes the card, the Debug Probe's serial port is read
+   from the dev machine, and the kernel boots to "boot complete" on the
+   board (see Landed). Still owed: a drill that drives the Pi and reads
+   its verdict, and network boot so no card is swapped. The EEPROM is
+   set to `BOOT_ORDER=0xf461` (SD, NVMe, USB): card in is moss, card out
+   is the Raspberry Pi OS on the NVMe.
+4. ✅ Serial boot to an msh shell on the Pi (2026-11-30, see Landed:
+   platform devices, the `uart` driver, `ramblk`, profile `serial`).
+   Gate-proven on QEMU's serial port, and on the board the user reports
+   a working terminal over the Debug Probe (`cmdline.txt` is
+   `profile=serial interactive`); no log of that session was kept.
+   Entropy followed the same day (the RNG200, see Landed).
+5. HDMI: the firmware framebuffer (the mailbox property interface;
+   the tree carries no `simple-framebuffer`) under `fbcon`, then a
+   dumb-framebuffer backend for the display service.
+6. NVMe, written under QEMU (`-device nvme`) on both ports; then the
+   `brcm,bcm2712-pcie` controller and its MSI (`brcm,bcm2712-mip`).
+7. RP1 and its Ethernet (`cdns,macb`): headless is complete. SSH in
+   parallel, under QEMU. RP1 is reachable (2026-11-30, see Landed:
+   `pciebrcm`); the controller answers and its clocks are already on.
+   The card is split from the stack (2026-11-30): `user/nic.zig` is
+   the whole of what `netsvc` asks of a network card (open, MAC, send
+   a frame, poll for arrived frames, acknowledge the interrupt), with
+   virtio-net as its one arm; the GEM is a second arm. Decided with
+   it: a card's driver runs inside the network service's domain, which
+   holds the device capability — one owner, no channel per frame, as
+   virtio-net always has. A driver domain of its own behind a frame
+   ring stays possible at that interface and is not planned.
+   The IOMMUs as the bootloader leaves them (read on the board,
+   2026-11-30, `bcmiommu.zig`): all three switched off (control 0, no
+   table), so every device's DMA is untranslated until the kernel
+   turns one on; identification 0x20804774 — version 4, the two-level
+   format the vendor driver expects, 37-bit addresses, a bypass range
+   in 256 MB steps. Nothing there contradicts the plan; whether a
+   switched-on IOMMU with no bypass stops the GEM is still unproven.
+   The Ethernet PHY (read on the board, 2026-11-30, `rp1probe`): the
+   bootloader leaves it held in reset — RP1 pin 32 (ETH_RST_N) is not
+   driven and nothing answers on the management bus. Driven low then
+   high, the PHY answers at address 1 as a BCM54213PE (identifier
+   0x600d 0x84a2), auto-negotiation on. So the Ethernet driver must
+   release that pin itself. Decided (2026-12-01): RP1's pin block is
+   one device (`rp1_gpio`) holding all 54 pins, the header's included,
+   and handing it whole to the network service to move one pin is more
+   authority than the job needs. `rp1pins` is its one owner and hands
+   out single pins: a unit asks `{ tag: pin, unit: rp1-pins, pin: 32 }`
+   and gets a channel badged for that pin (`PinReq`); one holder per
+   pin; a pin is let go when its holder dies.
+   Confinement, written and NOT YET RUN ON THE BOARD (2026-11-30):
+   the kernel switches RP1's IOMMU on with no bypass and an empty
+   table (`bcmiommu.zig`, which says how this differs from the SMMU:
+   grants page by page at their physical address, one table for all of
+   RP1, pages under 4 GiB); a domain that holds an RP1 device has its
+   DMA allocations granted and taken back at teardown; refusals are
+   polled once a second and logged. A Pi whose IOMMU cannot be switched
+   on is not handed the link's controller at all. `pciebrcm` turns bus
+   mastering on when a driver asks (`BusReq.master`). The proof is
+   `rp1probe`'s: the controller reads a transmit descriptor from a
+   granted page and must be refused one from an ungranted page.
+   First run (2026-12-01): the IOMMU switched on at boot and nothing
+   else was disturbed, but the question went unanswered. The bootloader
+   leaves the link's inbound window at PCI 0 (64 GB onto CPU 0), not at
+   the devicetree's PCI 0x10_0000_0000, so neither address reached
+   memory; and a descriptor marked "used" could not tell a read from a
+   failed read (both showed "used descriptor read", no bus error).
+   `pciebrcm` now sets the inbound window to the tree's (memory only;
+   RP1's view of its own peripherals and the message-interrupt page
+   stay closed until needed), and the probe sends a real 60-byte frame,
+   so success is the controller writing "used" back into the page.
+   Second run (2026-12-01): PROVEN ON THE BOARD. From the ungranted
+   page the kernel logged a refusal (no grant, write refused) and the
+   descriptor in memory stayed as written; from the granted page the
+   frame was sent and the controller wrote "used" back. So
+   `iommu@5280` is in Ethernet's DMA path although the devicetree
+   names it only for RP1's camera and display nodes, and RP1 drivers
+   are confined like any other: no "DMA drivers trusted" exception is
+   needed on the Pi for RP1. (A refused read is not an error to the
+   device: the IOMMU answers from its trap page, and the controller
+   reported a frame sent, with its bus-corruption bit set.) The
+   controller clocks a frame out with no link.
+   Learned on the way: devices on this board read memory behind the
+   CPU's caches (the vendor tree marks none of them coherent), so a
+   driver cleans what it writes for a device out of the cache itself
+   (`dc cvac`, allowed to programs from this change on) and the kernel
+   cleans a DMA page when it grants it. QEMU needs neither and proves
+   neither.
+   The driver (2026-12-01, `Gem` in `user/nic.zig`, unit `net-rp1`,
+   started by hand). Run on the board with no cable: the pin driver
+   hands over pin 32, the PHY answers, the controller comes up and the
+   service serves after waiting ten seconds for a lease. RECEIVE,
+   TRANSMIT TO A PEER AND DHCP ARE NOT YET PROVEN (no cable), and no
+   gate row can cover any of it (QEMU's virt machine has no such
+   card). It resets the PHY through its pin, sets the PHY's RGMII
+   clock delays (the tree's `rgmii-id`), polls the link once a second
+   and sets the controller's speed, and runs polled on the stack's
+   tenth-of-a-second clock: correct, and slow (32 receive buffers a
+   tick). `rp1probe` is gone: a device has one owner, and its
+   questions are answered above.
+   Residuals of this step:
+   - RP1's interrupts (MSI-X through `brcm,bcm2712-mip`; the inbound
+     window for the message page is closed in `pciebrcm` until then).
+     Polling is the first cut, not the shape to keep.
+   - DMA pages are mapped cached and RP1 is not cache-coherent. The
+     driver flushes around every access and is written not to depend
+     on a descriptor word the controller wrote into a cache line the
+     CPU also writes (see `Gem`'s header), at the cost of a lost
+     receive frame when the two collide. The fix is DMA pages mapped
+     uncached for a domain whose devices are not coherent.
+   - The card's address: the bootloader leaves none in the
+     controller's filter (read on the board), so one is made up at
+     each boot: a different lease each boot, and the persisted
+     interface settings, keyed by address, never match. The board's
+     real address is in the devicetree the firmware hands over; how
+     the driver comes to hold it is undecided.
+   - `net-rp1` is a unit of its own, so clients that name the unit
+     `net` do not find it. How a board chooses its network unit is
+     open.
+   The NVMe HAT is on the other link, which has no IOMMU: the
+   candidate there is this controller's inbound window, limited to a
+   block reserved for the driver.
+8. xHCI (RP1's are `snps,dwc3`; QEMU's `qemu-xhci` for the gate), hubs,
+   HID keyboard and mouse: the desktop is usable.
+9. The installer: partitioning and each platform's boot partition (the
+   Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
+   as the first install source.
+
+- **Entropy on the Pi is one source, trusted.** The RNG200 passes the
+  driver's health tests and the statistics below, which catch a broken
+  source and cannot certify a good one; its own failure paths (a
+  reported health failure, silence) have never been exercised. A
+  second, independent source mixed into the pool (timer jitter) is the
+  usual defence in depth; not started.
+
 **x86_64 emulator compatibility**
 
-- The installed QEMU 11.1.1 no longer accepts `x-scalable-mode` / `x-flts`.
-  Renaming them to `scalable-mode` / `fsts` boots the CPU drills, but device
-  drills fault with invalid PASID entry (0x5b): QEMU now validates the
-  default PASID entry, while this port shares one PASID table and uses a
-  distinct RID_PASID per device. Adapting the port must preserve per-device
-  DMA isolation. The relevant upstream check is
-  `vtd_ce_pasid_0_check` in [QEMU 11.1.1](https://github.com/qemu/qemu/blob/v11.1.1/hw/i386/intel_iommu.c).
-- **Outstanding (2026-09-16): the x86_64 gate has not run on anything since
-  310e3bb.** The GUI polish range 310e3bb..4f3c961 (20 commits, 2026-09-11
-  to 09-15) and the review fixes after it changed `kernel/domain.zig`
-  (domain-slot reservation), `kernel/ipc.zig`, `kernel/main.zig` and most
-  of user/ and shared/; every one of those commits only compiled for
-  x86_64. The machine that owns the port is boxed for a move, so this is
-  deliberately parked, not forgotten: when it is back, run
-  `zig build -Darch=x86_64 check` (or `-Dtcg`) on HEAD first, before any
-  new x86_64 work, and expect the QEMU property work above to be the first
-  thing in the way. (2026-09-18: the web arc's stage 0 changed the image
-  header, `kernel/domain.zig`, `kernel/syscall.zig` and the aarch64 trap
-  path too; `-Dtcg` on the M3 now gives empty logs and timeouts for every
-  row, on the previous commit as well, so it is the Framework's run that
-  will tell.)
+- QEMU 11 renamed `x-scalable-mode` / `x-flts` to `scalable-mode` / `fsts`
+  and ignores RID_PASID: a request without a PASID is PASID 0, and a present
+  context entry whose PASID 0 is not valid faults 0x5b
+  (`vtd_ce_pasid_0_check`). The port now keeps a PASID directory and table
+  per device and binds at PASID 0. Passed on QEMU 11.1.3 under KVM
+  (2026-11-30). QEMU 11 is now the minimum: the runner, `run` and the
+  validation preflight use the new names only.
+- **Hosted smoke needs QEMU 11.** Ubuntu 26.04's QEMU is 10.2, so the
+  workflow's `smoke` job fails its preflight until the runner image (or the
+  job's install step) supplies QEMU 11 or newer.
+- **Full KVM CI hardware.** Native tests and dual-port TCG smoke use GitHub
+  hosted runners. The complete runtime job still needs a dedicated AMD Linux
+  runner with labels `self-hosted`, `Linux`, `X64`, `moss-amd64`, then the
+  repository Actions variable `MOSS_KVM_RUNNER_ENABLED=true`. No suitable
+  machine is currently available; the Framework stays a local development
+  host. Follow tools/README's provisioning steps when hardware is available,
+  dispatch Validation and inspect both architecture artifacts. Keep running
+  both complete gates locally until then.
+- **Next emulator/hardware work:** resume the real-hardware arc. A KVM pass
+  on an AMD host still uses emulated Intel VT-d; it does not validate AMD-Vi
+  or the Framework's physical display, storage or network devices.
 
 **Unified GUI framework and polish**
 
@@ -2905,6 +3094,344 @@ not fix, each verified by reading:
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **A scheduler deadlock, and two drills that guessed
+  (2026-11-30).** Five full aarch64 gates in a row each failed one GUI
+  or cluster drill, a different one nearly every time, and it was
+  being called flakiness. `guishellro`, soaked alone, failed about one
+  run in five even on that morning's tree, with four different
+  messages. Three things were behind one name. **The kernel bug:** one
+  failing log ended with the watchdog — three of four cores had
+  stopped ticking — and the register dump put two of them in
+  `scheduleLocked` at `waitSwitched(next)` and the third spinning for
+  a run-queue lock. A thread that blocks is marked `switching` until
+  its core has saved it; a core that picks it up meanwhile waited for
+  that flag, without bound, holding its run-queue lock with interrupts
+  masked. Two threads on two cores that block at once and are each
+  woken onto the other's queue — a call and its reply crossing — leave
+  each core waiting for a flag only the other can clear by finishing
+  its own switch, and every other core queues behind the two locks.
+  Now the wait is a short spin; past it the thread goes back to the
+  head of the queue, the core runs something whose context is
+  certainly at rest (what it was running, or idle), and kicks itself
+  to reschedule. It strikes whatever is running, which is why it wore
+  so many messages. **A drill race:** with that fixed the same drill
+  still failed one run in four, with no stall: after an appearance
+  change it slept 700 ms and photographed the dock, which repaints on
+  its own once-a-second tick. The dock now logs `dock: appearance
+  applied` after its commit and the drill waits for it. **Another:**
+  `display` on x86_64 took one screendump a fixed pause after a mode
+  change and sometimes got the emulator's old surface ("maximized
+  screenshot width"); it now retakes until the picture is the new
+  width. After: `guishellro` 14 of 14 alone, `display` 8 of 8, and
+  full aarch64 gates green three times running. The lesson is in
+  HACKING: a drill that fails intermittently is read to the end of its
+  kernel log before it is called a flake, and the same message twice
+  is not the same cause twice.
+
+- ✅ **RP1 reached: the start of the Pi's PCIe driver (2026-11-30).**
+  Everything on the Raspberry Pi 5 that is not the SoC — Ethernet, USB
+  — is inside RP1, behind a PCIe link moss had no driver for. The
+  bootloader brings that link up and loads RP1's firmware, and
+  `pciex4_reset=0` in config.txt keeps it from resetting the link
+  before the kernel starts (its log stops printing "PCI2 reset"). Three
+  boots found out what that leaves. A probe reading the Ethernet
+  controller at the devicetree's address got 0xdeaddead four times —
+  not data: the host controller's "read failed" value (Linux's driver
+  overwrites it with all ones, which is how it was identified). A
+  second probe read the host controller itself: link up, but the
+  bootloader's outbound window sends CPU 0x1c_0000_0000 to PCI
+  0x8000_0000 where the tree has CPU 0x1f_0000_0000 to PCI 0, and the
+  root port's bus numbers are zero, so RP1's configuration space
+  answered all ones. The tree describes what Linux programs, not what
+  firmware leaves. `user/pciebrcm.zig` makes the hardware match the
+  tree: the window, the root port's bus and forwarded memory, RP1's
+  BARs (BAR1, the peripherals, at PCI 0), memory decoding on, failed
+  reads as all ones. RP1 is deliberately not made a bus master: it
+  can be read and written and cannot touch memory, until a driver that
+  needs DMA turns that on with something confining it. Third boot:
+  RP1's clock block reads, the Ethernet clocks are already enabled
+  (`clk_eth ctrl` 0x10000800), and the controller's module ID is
+  0x00070109 — a Cadence GEM. `dtsvc` gained the three devices (the
+  controller by its path: the Pi has three with one compatible); a
+  driver behind a bus asks the bus driver `BusReq.ready` before it
+  touches anything, which is the whole of start ordering; `rp1probe`
+  stayed as the diagnostic until the driver took the controller
+  (retired 2026-12-01). None of this exists
+  under QEMU, so none of it is in the gate: it was proven on the
+  board, by hand.
+
+- ✅ **dtsvc: the devicetree read by a program (2026-11-30).** The
+  first platform devices (the console UART, the RNG200) were
+  registered by the kernel itself, because it already parsed the tree
+  — discovery in the kernel, where PCI's had always been a program's
+  (`pcisvc`), and a list that would have grown with every Raspberry Pi
+  driver. Now the kernel reads from the tree only what it needs to run
+  at all (memory, cores, the interrupt controller, the IOMMU, the PCI
+  host) and `user/dtsvc.zig` reads the rest: root hands it the
+  `platform` capability, it maps the firmware's blob read-only
+  (`devicetree_map`), finds the nodes it knows a driver for — the
+  console by /chosen's `stdout-path` through /aliases, checked to be a
+  PL011; others by compatible, from a table — and registers each
+  (`platform_register`), then serves the capabilities to root as
+  pcisvc does. A new board device is a table row and a driver; no
+  kernel change. The kernel takes neither the tree nor the program on
+  trust: a range that is RAM, the interrupt controller, the ITS, the
+  SMMU or the PCI windows is refused, as is a part-page range and an
+  interrupt that is not a free shared line (the serial drill asserts
+  the refusals), and `console_claim` accepts only the device at the
+  kernel's own console address. The parser moved to `lib/dt.zig`, one
+  copy, reached as `shared.dt` by the kernel and dtsvc; it gained
+  lookup by path, `stdout-path` resolution and a node's compatible
+  list. x86_64 has no tree and gets no such enumerator until an ACPI
+  one is written (`acpisvc`). Checked against the Pi's real blob:
+  `stdout-path` resolves to `/soc@107c000000/serial@7d001000`, a PL011
+  on interrupt 153; the RNG200 at 0x10_7d20_8000.
+  Confirmed on the board the same day (kernel8.img 42421056 bytes,
+  matched to the bootloader's read): dtsvc registers both devices
+  after root starts, the banner and every log line around the prompt
+  are whole, and the line that had never been read intact says the
+  RNG200 "was already running (the bootloader's); taken as found".
+  Cosmetic and owed: a log line that arrives while msh sits at its
+  prompt leaves the cursor on an empty line (the shell does not know to
+  redraw the prompt), and the `interactive` boot still says "interact
+  in the QEMU window".
+
+- ✅ **One writer for the console: the driver owns the UART
+  (2026-11-30).** On the Pi the kernel printed its log on the UART,
+  polled, while `uart` (userspace) transmitted msh's output on the same
+  one; each tested "the FIFO has room" and wrote, so bytes interleaved
+  and were lost — the boot banner, and every log line printed while the
+  shell was drawing (the RNG200's first report among them). The first
+  fix written was a `console_write` syscall: the driver handing its
+  bytes to the kernel to send under the log's lock. It worked and was
+  the wrong way round — the kernel in a terminal's data path — and was
+  dropped before it landed, at the user's prompting; invariant 11 and
+  CLAUDE.md's "The design is the point" exist because of it. What
+  landed: `console_claim(uart device)` gives the device to its driver
+  outright. From then the kernel does not touch the UART; a log line
+  is only appended to the ring, the timekeeper's tick pokes the
+  device's interrupt notification when the ring has grown (never from
+  `print`, which may be called under anything), and the driver reads
+  the ring (`console_read`, whose `from` acknowledges what came before)
+  and transmits each line on a line of its own between whatever the
+  shell writes. The kernel takes the console back when the driver's
+  domain is destroyed and in a panic or hang dump, first reprinting
+  whatever was never acknowledged: a line may show twice across a
+  handover, never not at all. A side effect worth having: with a
+  driver in place a log line no longer costs the caller a polled
+  transmit with interrupts masked (9 ms a line at 115200 baud).
+
+- ✅ **Entropy on the Raspberry Pi 5: the RNG200 (2026-11-30).** The
+  SoC's hardware generator (`brcm,bcm2711-rng200` at 0x10_7d20_8000,
+  from the devicetree by its compatible) is the second platform
+  device, and `user/rng200.zig` is to it what rngd is to virtio-rng:
+  64 bytes to key the kernel pool at boot, a reseed every 30 s, through
+  the `entropy` capability. The register sequence is Linux's
+  iproc-rng200's, read from its source for the layout. The part is not
+  taken on trust: every byte drawn passes the two continuous health
+  tests of NIST SP 800-90B 4.4 (repetition count, adaptive proportion;
+  `lib/rnghealth.zig`, host-tested — a stuck source fails on its sixth
+  byte, a quarter-biased one inside a window, and a counter passes,
+  which is the test saying what these cannot show), set for a claimed
+  4 bits per byte at alpha 2^-20, with 1024 bytes through them before
+  the first seed; a generator that fails, stalls or stays failed seeds
+  nothing, and getrandom keeps refusing. QEMU has no such part, so the
+  register code was proven on the board: the pool is seeded 0.96 s
+  into boot, and `start rng200-dump` (256 KB of raw output as hex log
+  lines, read off the serial port; `tools/rngstat.py`) gave, on two
+  separate power-ons: ones fraction 0.50005 / 0.49980, no bit position
+  off by more than 1.8 sigma, byte chi-square 287.5 / 240.1 on 255
+  degrees of freedom, min-entropy estimates 7.76 / 7.79 bits per byte,
+  lag correlations within 2 sigma, incompressible, no repeated 32- or
+  64-bit value; and between the two boots no shared prefix, no shared
+  8-byte sequence, half the bits different. The first hardware test
+  the user ran — `rand` twice, different answers — would have passed
+  with a counter for a generator; that is what prompted the dump.
+
+- ✅ **A shell on a serial line: platform devices, `uart`, `ramblk`
+  (2026-11-30).** Every device so far was virtio on a PCI bus, found
+  by `pcisvc`; a board's own UART is neither. The kernel now registers
+  the devices the platform describes directly — today the console
+  PL011, with the interrupt the devicetree gives the node at the
+  board's console address (`dt.deviceAt`) — in the same device table,
+  ahead of any enumerator, and root collects them through a new
+  `platform` capability and `platform_device` syscall beside the PCI
+  windows (root's slots moved: platform 3, ECAM 4, MMIO 5). Such a
+  device is a page of registers and an interrupt line: no
+  configuration space, no requester id, never bound to the IOMMU.
+  `user/uart.zig` is a PL011 driver speaking the virtio console's
+  ConsReq, so msh does not know the difference; the kernel keeps
+  printing its log on the same UART, polled, and never receives.
+  `user/ramblk.zig` is a 32 MB disk in memory speaking the block
+  protocol on both transports, so mossfs, the program store and
+  everything above run unchanged on a machine with no storage driver
+  (and it is where an installer's own system will live). A give in a
+  unit file can now be limited to boot profiles (`profiles:` /
+  `except:`): the one `fs` unit takes `ramblk` as its disk under
+  `serial` and `blk` everywhere else, explicitly — not a fallback, so a
+  failed disk driver can never quietly become a disk that forgets.
+  Profile `serial`: `uart`, `ramblk`, `fs`, msh. Drill `serial`
+  (aarch64, on GICv3 and GICv2): the runner types on QEMU's serial
+  port and msh answers; a file written to the memory disk reads back;
+  the usual leak bar holds.
+
+- ✅ **All of a machine's RAM (2026-11-30).** The frame allocator's
+  bitmap was a compile-time array covering physical addresses below
+  4 GB; the Pi 5's first boot showed 4 of its 8 GB. The bitmap is now
+  sized at boot for the highest RAM address firmware reports (32 KB
+  per GB) and placed in that RAM, at the highest fit under 4 GB clear
+  of everything reserved. Until the kernel's own page tables are live
+  nothing above 4 GB is handed out — the frames those tables are built
+  from must be reachable through the boot-time mapping — and after
+  that the memory above 4 GB goes first, leaving the low memory that a
+  32-bit-DMA device could need for last. Seven `+6g` rows (both ports)
+  boot drills with RAM past 4 GB so that path is executed. They found
+  a bug at once, on x86_64 and not in the allocator: with more RAM the
+  PCI window starts at 0x80000000, exactly where UEFI had put the
+  display adapter's 16 MB BAR, and `pcisvc` placed the virtio BARs
+  from the window's base without looking — on top of it. It now
+  collects every firmware placement it is keeping across the bus
+  first and places around them. Not yet re-run on the Pi.
+
+- ✅ **First boot on real hardware: the kernel on a Raspberry Pi 5
+  (2026-11-30).** From the SD card, the bootloader's log and the
+  kernel's on the Debug Probe: entered at EL2 and made itself the VHE
+  host, the first page table and the MMU, the devicetree as the
+  bootloader fills it (8 GB in three ranges, of which the frame
+  allocator's 4 GB limit takes 4), the GIC-400 at 0x10_7fff_9000 with
+  320 lines, the 54 MHz generic timer, and all four cores through PSCI
+  CPU_ON by their Aff1 affinities — to "boot complete; core 0 idling",
+  second attempt. The first attempt printed noise: the console set
+  115200 from the 9.216 MHz the devicetree's `clk_uart` states, and
+  the UART actually runs on 44.2368 MHz (divisor 24.0, read back on
+  the board). The console now leaves a UART that firmware has enabled
+  exactly as it finds it and only programs one it finds disabled; the
+  boot log prints the divisor. Also learned from the bootloader's log:
+  it honours `BOOT_UART=1` on the debug connector, loads TF-A BL31
+  v2.6 itself (PSCI 1.1 over SMC), and puts the tree near 0x2efec400.
+  And from the Raspberry Pi OS on the NVMe: Linux does drive the
+  `bcm2712-iommu` instances, the PCIe2/RP1 one included — so the
+  "trusted DMA" question stays open, not settled against. The default
+  kernel starts no userspace, here as on QEMU; that is step 4.
+
+- ✅ **The board choice: a Raspberry Pi 5 kernel that builds
+  (2026-11-30).** What must be known before there is a devicetree to
+  ask is two things — where RAM starts, so where the image runs, and
+  the console's UART — and `-Dboard=virt|rpi5` fixes exactly those:
+  build.zig writes BOARD_* symbols ahead of the one aarch64 linker
+  script, `board.zig` and the boot assembly read them. The first page
+  table maps the first 4 GB as RAM and the board's console gigabyte as
+  a device (entry 0 on virt, 65 on the Pi, whose devices sit above
+  64 GB), and now invalidates the TLB and instruction cache before the
+  MMU goes on. The PL011 sets 115200 8N1 from the board's clock on
+  first use (QEMU's ignores the divisors; a real one does not). From
+  the tree: cores by their MPIDR affinity (the Pi numbers them in Aff1;
+  the port had read Aff0 as the index), memory under the root's own
+  cell counts and skipping entries firmware left empty, and what
+  firmware keeps — the reservation block and fixed `/reserved-memory`
+  children (the Pi's TF-A at 0..0x80000). Physical page 0 is never
+  handed out. A GICv2 core's SGI/SPI target is read back from the
+  controller, not assumed to be its index. The parser was run against
+  the Pi's real blob (raspberrypi/firmware at a pinned commit,
+  `tools/fetch-rpi5-dtb.sh`): GIC-400 at 0x10_7fff_9000, uart10 at
+  0x10_7d00_1000, four cores at 0x000..0x300 — and its
+  `/reserved-memory` carries two zero-sized placeholders, which the
+  first version reserved as real regions. `zig build -Dboard=rpi5
+  rpi5-boot` assembles `zig-out/rpi5-boot/`: `kernel8.img`, the blob,
+  `config.txt` (`os_check=0`, without which the bootloader refuses a
+  kernel it does not recognise) and `cmdline.txt`. The drills, the
+  guest kernel and every `run` step stay `virt`; all of this is
+  gate-proven on virt and unproven on the board.
+
+- ✅ **GICv2 beside GICv3, from the devicetree (2026-11-30).** The first
+  Raspberry Pi 5 prerequisite, and the one QEMU can test. `gic.zig` is
+  one driver that adopts whichever controller the tree names; the two
+  share the distributor's enable/pending/config layout and differ in
+  core bring-up, SPI routing (ITARGETSR bytes for IROUTER), the SGI
+  (GICD_SGIR for ICC_SGI1R) and take/retire (GICC_IAR/EOIR, with the
+  whole IAR kept per core because an SGI's end-of-interrupt must carry
+  its source core). Addresses come from the tree through a new
+  `dt.regsOf`, which translates `reg` up through every enclosing bus's
+  `ranges` under each bus's own cell counts — the Pi's controller sits
+  under a one-cell `soc` bus that lifts it above 64 GB — and matches
+  compatible entries whole (the old substring match would take
+  `arm,gic-v3` for its own ITS child). Six `+gicv2` rows join the
+  aarch64 gate (`sched`, `ipc`, `blk`, `fs`, `net`, `gui` on
+  `gic-version=2`): no ITS there, so devices run on INTx, and no ICH
+  registers, so `vm.isHost()` is false. Three things the fixed
+  addresses had been hiding: the SMMU configures its interrupt lines
+  before the distributor's init, so the controller is adopted (bases,
+  mappings) ahead of the IOMMU; the boot path wrote ICC_SRE_EL2
+  unconditionally, undefined on a core without the system-register
+  interface, now behind ID_AA64PFR0_EL1.GIC; and the VMM's devicetree
+  for a moss guest named no interrupt controller at all — the guest
+  had been finding its emulated GIC by the same constants.
+
+- ✅ **TCG editing and hosted runtime coverage (2026-10-20).** Raw QEMU
+  traces caught the 32-entry virtio-input queue overflowing around select-all;
+  buffered semantic traces showed the missing command, with either a duplicate
+  paste or a literal `v` in the final field. The gallery now opts into numbered
+  render acknowledgements and the driver waits after each key/chord, retaining
+  the exact clipboard/password/undo/redo/dialog assertions and failing wrong
+  final states immediately. Input/overflow traces are archived with the logs.
+  This exposed a second AMD64 TCG cost: firmware-console scrolling repainted a
+  whole screen per log line with interrupts masked, about 0.9 s per line. It
+  now paints only changed character cells. A native regression compares every
+  pixel with a moved rendered image, including a one-row console, padded pitch
+  and repeated blank scrolls. Queue sizes, quotas and watchdogs are unchanged.
+  The workflow adds hosted dual-port TCG smoke on Ubuntu 26.04/QEMU 10.2 with
+  distro OVMF and checksum-verified Limine 12.9.3, alongside native Debug and
+  ReleaseSafe. Build and runner share exact drill selection, so smoke compiles
+  only its selected kernels rather than two complete sets; base names retain
+  their ReleaseSafe rows and explicit `+rs` names remain exclusive. Smoke includes the compositor and interactive gallery. Full KVM
+  CI remains Open pending dedicated hardware; no local runner is installed.
+  Final gates: **83/83 AMD64 KVM, 83/83 ARM64 TCG**, all six ReleaseSafe
+  rows. Native Debug/ReleaseSafe pass 347 tests (three optional skips), shell
+  tooling 20, helper integration five. The repaired AMD64 TCG gallery passes
+  three two-worker repetitions alongside ReleaseSafe storage, about 10 s each,
+  with no QEMU queue overflow. Expanded TCG smoke passes 11/11 per port. Evidence: `20261020T140520.962134Z-full/`
+  (including `amd64-final/`) and `tcg-edit-fixed-soak3/` under
+  `zig-out/validation/`.
+
+- ✅ **Framework recovery after the ARM-only stretch (2026-10-20).**
+  Revalidation started at `cf5e28b`: Ryzen 9 7940HS, Linux 7.2.6, Zig
+  0.16.0, QEMU 10.2.3, Limine 12.9.3, KVM with nested AMD-V. Commit
+  `bffb67f` restored fresh FP control masks, corrected image budgets and
+  selected the virtio GPU for screenshots; native x86 assembly needed a
+  literal constrained RAX base. Gates then reached 80/83 AMD64 and 82/83
+  ARM64. All residuals reproduced with one worker; the failing baseline
+  evidence remains under `zig-out/validation/`.
+  The follow-up ports demand-zero BSS to x86 while retaining full admission
+  charges, touch-time failure rollback and eager population before DMA.
+  The domain drill checks the accounting and teardown on both ports.
+  Resident chrome now transfers its strut before destroying the old surface,
+  so Settings retains its position across scale round trips. Packet captures
+  traced the fabric timeout to TCP counting packets refused by a full TX
+  ring as sent: refused data now stays queued and retries on completions,
+  with FIN after the queued tail. The net drill compares a 32 KB wire and
+  loopback transfer. Remote page destruction waits through the pump's IPC,
+  record replay and goodbye; host deinit stops the pump before releasing
+  its resources.
+  The complete ARM64 sweep also exposed the session wait helper replying
+  before freeing its worker slot, briefly refusing the next user's wait.
+  It now snapshots the token and releases the slot before publishing the
+  reply; the existing two-session drill covers the handoff in both modes.
+  No timeout, pixel assertion, quota check or watchdog was relaxed.
+  `tools/validate.py` runs native Debug/ReleaseSafe, dual-port TCG smoke,
+  or full AMD64 KVM then ARM64 TCG, retaining fresh per-port evidence,
+  versions, revision/dirty state, firmware hashes and actual acceleration.
+  GitHub Actions defines hosted native tests per change and an opt-in
+  runtime runner on main and weekly; provisioning remains Open above.
+  Final gates: **83/83 AMD64 KVM and 83/83 ARM64 TCG**, all ReleaseSafe
+  rows included, four jobs. Browser/chrome/relay pass three isolated runs
+  per port; users pass three per mode on AMD64 and five on ARM64. Native
+  Debug/ReleaseSafe each pass 345 tests with three optional skips, shell
+  tooling 20, helper integration five, and compositor TCG smoke 10/10 on
+  both ports. The subsequent entry above closes the interactive AMD64 TCG
+  editing residual while retaining its complete-gate assertions.
+  See DESIGN's Framework sections and tools/README for the contracts and
+  activation steps.
 
 - ✅ **The GUI foundations list, worked through (2026-10-08).** Four
   commits after the switches/grids/sheets one: one button painter (the
@@ -4096,3 +4623,4 @@ not fix, each verified by reading:
 8. Per-core kernel structures; nothing may assume a single core.
 9. W^X, NX, per-domain address spaces — unconditionally.
 10. One `build.zig`; the Zig version stays pinned and bumps are deliberate commits.
+11. The kernel is never in a device's data path. A device has one owner and it is a userspace driver; the kernel's part ends at the capability (its registers mapped, its interrupt as a notification, its DMA granted). No syscall performs device I/O on a caller's behalf. The kernel drives hardware itself only where nothing can be delegated — the interrupt controller, the timer, the MMU, the IOMMU — and its own boot and panic console, which it gives up the moment a driver claims the device.

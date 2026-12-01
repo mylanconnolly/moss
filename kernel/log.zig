@@ -1,6 +1,22 @@
 //! Boot/panic logger over the port's console (arch.console). Formats into a fixed stack buffer so it
 //! works with no allocator and inside the panic path. A spinlock keeps lines
 //! from different cores whole; never call while holding the scheduler lock.
+//!
+//! Who writes the console. Until a driver exists, and again in a panic,
+//! the kernel does, polled — there is nobody else. Once a userspace
+//! driver claims the console's UART (`claim`: the serial console driver
+//! on a machine whose console is a platform UART), the device is that
+//! driver's alone: the kernel stops touching it, a log line is only
+//! appended to the ring, and the driver reads the ring (`consoleRead`)
+//! and transmits it between whatever its client writes. One writer per
+//! device, and it is the driver — two writers each polling "the FIFO
+//! has room" lost and interleaved bytes on the Raspberry Pi 5.
+//!
+//! The kernel takes the console back when the driver dies (`release`)
+//! or the machine is past helping (`takeover`: a panic, a hang dump),
+//! and first prints whatever the driver had not yet confirmed — the
+//! `from` of each read acknowledges all before it — so a line can be
+//! shown twice across a handover and is never lost.
 
 const std = @import("std");
 const lock = @import("lock.zig");
@@ -69,11 +85,88 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
     };
     const irqs = lk.lockIrqSave();
     defer lk.unlockRestore(irqs);
-    arch.console.write(line);
+    if (owner == null) arch.console.write(line);
     for (line) |c| {
         ring[ring_head % ring_size] = c;
         ring_head += 1;
     }
+}
+
+// ------------------------------------------------- the console's owner
+
+/// The domain whose driver holds the console (an opaque token), or null
+/// while the kernel writes it.
+var owner: ?*anyopaque = null;
+/// The interrupt line whose notification wakes the owner: its device's.
+var owner_intid: u32 = 0;
+/// Everything in the ring before this offset has reached the console.
+var acked: u64 = 0;
+/// The ring head the owner was last woken for.
+var woken_for: u64 = 0;
+
+/// Hand the console to a driver: from here on, log lines only enter the
+/// ring. Returns the offset the driver reads from (everything before it
+/// the kernel has already printed). False when another driver holds it.
+pub fn claim(who: *anyopaque, intid: u32) ?u64 {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    if (owner != null and owner != who) return null;
+    owner = who;
+    owner_intid = intid;
+    acked = ring_head;
+    woken_for = ring_head;
+    return ring_head;
+}
+
+/// The owner's read: `from` acknowledges everything before it as
+/// printed. Null for anyone but the owner.
+pub fn consoleRead(who: *anyopaque, from: u64, buf: []u8) ?Read {
+    {
+        const irqs = lk.lockIrqSave();
+        defer lk.unlockRestore(irqs);
+        if (owner != who) return null;
+        acked = @max(acked, @min(from, ring_head));
+    }
+    return read(from, buf);
+}
+
+/// The owner is gone (its domain destroyed): the kernel writes the
+/// console again, starting with what was never confirmed.
+pub fn release(who: *anyopaque) void {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    if (owner != who) return;
+    reclaimLocked();
+}
+
+/// The machine is past helping (a panic, a hang dump): whoever owned
+/// the console, the kernel writes it from now on.
+pub fn takeover() void {
+    const irqs = lk.lockIrqSave();
+    defer lk.unlockRestore(irqs);
+    if (owner != null) reclaimLocked();
+}
+
+fn reclaimLocked() void {
+    owner = null;
+    // The terminal may be mid-line (a prompt): start clean.
+    arch.console.write("\n");
+    const oldest = if (ring_head > ring_size) ring_head - ring_size else 0;
+    var at = @max(acked, oldest);
+    while (at < ring_head) : (at += 1) arch.console.write(&.{ring[at % ring_size]});
+    acked = ring_head;
+}
+
+/// From the timekeeper's tick: the interrupt line to poke when the ring
+/// holds lines the owner has not been woken for — at most one wakeup a
+/// tick however much is logged. (Signalling from `print` itself would
+/// take scheduler locks under any caller's.)
+pub fn wakeLine() ?u32 {
+    if (owner == null) return null;
+    const head = @atomicLoad(u64, &ring_head, .monotonic);
+    if (head == woken_for) return null;
+    woken_for = head;
+    return owner_intid;
 }
 
 // The recent log as bytes: every line printed, kernel's and domains',

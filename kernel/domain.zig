@@ -23,6 +23,10 @@ const shared = @import("shared");
 const lock = @import("lock.zig");
 const trace = @import("trace.zig");
 
+/// A port whose IOMMU takes DMA grants page by page (aarch64, for the
+/// Raspberry Pi 5's) provides the platformDma* functions.
+const has_platform_dma = @hasDecl(arch.platform, "platformDmaMap");
+
 // 32, not 16: the base system is ~14 domains, and a script may now spawn
 // workers (up to four each, itself a child of the shell) — nested
 // spawning that 16 could not host. Each slot is a Domain (~3K, mostly its
@@ -93,7 +97,8 @@ pub const Manifest = struct {
     grant_spawner: bool = false,
     /// Handle slots follow the fixed insert order the grants are applied
     /// in (see `applyManifest`): log, channel, spawner, entropy,
-    /// introspect, clock, the two platform windows, hypervisor, then the
+    /// introspect, clock, the platform cap and the two platform windows
+    /// (with grant_windows), hypervisor, then the
     /// devices — user programs name their slots by this order.
     /// The platform windows (ECAM, MMIO) — root's boot grant; it hands
     /// them to the enumerator and forwards the devices that registers.
@@ -161,6 +166,10 @@ pub const Domain = struct {
     blob_va: u64 = 0,
     blob_len: u64 = 0,
     msi_doorbell_mapped: bool = false,
+    /// Holds (or held) a device behind a platform IOMMU that takes
+    /// grants page by page (the Pi 5's): its DMA allocations are
+    /// granted to that IOMMU, and taken back at teardown.
+    platform_dma: bool = false,
     supervisor: ?*ipc.Channel = null,
     threads_alive: std.atomic.Value(u32) = .init(0),
     exit_code: u64 = 0,
@@ -638,6 +647,12 @@ pub fn spawn(name: ?[]const u8, image: ImageSource, manifest: Manifest) Error!*D
     if (manifest.grant_clock) {
         _ = table.insert(.clock, 0) orelse return Error.CapTableFull;
     }
+    // The platform's own devices: always there for the holder of the
+    // windows grant (a machine may have these and no PCI host), and
+    // ahead of the windows, so root's slots do not depend on the machine.
+    if (manifest.grant_windows) {
+        _ = table.insert(.platform, 0) orelse return Error.CapTableFull;
+    }
     if (manifest.grant_windows and pci.have_host) {
         _ = table.insert(.window, 0) orelse return Error.CapTableFull;
         _ = table.insert(.window, 1) orelse return Error.CapTableFull;
@@ -748,6 +763,10 @@ pub fn destroy(d: *Domain) void {
     }
     const freed = sched.destroyThreadsOf(d);
     if (freed > 0) _ = d.threads_alive.fetchSub(freed, .acq_rel);
+    // A console driver's death gives the console back to the kernel.
+    log.release(@ptrCast(d));
+    // Its DMA grants end before any of its pages can be freed.
+    if (has_platform_dma and d.platform_dma) arch.platform.platformDmaRelease(@ptrCast(d));
     // Threads are gone (or marked dead); now the authority dies with them.
     // A held device is unbound from these tables first: they are freed
     // in finishTeardown and the SMMU must never walk them afterwards.
@@ -869,6 +888,41 @@ pub fn testSpawnReservations() void {
     const after_failure = allocSlot(null) catch @panic("reuse failed spawn");
     std.debug.assert(after_failure == first);
     abortSpawn(after_failure);
+}
+
+/// Exercise lazy admission, failed page-table allocation, repeated faults,
+/// kernel-copy range population and the eager population required by DMA.
+pub fn testLazyPages() void {
+    if (comptime !arch.mmu.demand_zero) return;
+    const before = pmem.stats().free_bytes;
+    const d = allocSlot(null) catch @panic("reserve lazy probe");
+    d.name = "lazy-probe";
+    d.kobj.limit = 16 * mem.page_size;
+    d.user_mem.limit = 4 * mem.page_size;
+    const root = kalloc.allocPage(&d.kobj) catch @panic("lazy probe root");
+    d.user_root_pa = mem.virtToPhys(@intFromPtr(root));
+    d.lazy_base = shared.user_image_base;
+    d.lazy_end = d.lazy_base + d.user_mem.limit;
+    d.lazy_left = 4;
+    d.user_mem.charge(d.user_mem.limit) catch unreachable;
+    std.debug.assert(!faultIn(d, d.lazy_base - 1) and !faultIn(d, d.lazy_end));
+    std.debug.assert(!arch.mmu.userPagePresent(d.user_root_pa, d.lazy_base));
+    const reserved = d.user_mem.balance();
+    const unmapped = pmem.stats().free_bytes;
+    d.kobj.limit = d.kobj.balance(); // no room for an intermediate table
+    std.debug.assert(!faultIn(d, d.lazy_base));
+    std.debug.assert(d.lazy_left == 4 and d.user_mem.balance() == reserved);
+    std.debug.assert(pmem.stats().free_bytes == unmapped);
+    d.kobj.limit = 16 * mem.page_size;
+    std.debug.assert(touchRange(d, d.lazy_base + mem.page_size - 8, 16));
+    std.debug.assert(d.lazy_left == 2 and d.user_mem.balance() == reserved);
+    const touched = pmem.stats().free_bytes;
+    std.debug.assert(faultIn(d, d.lazy_base)); // a racing/repeated fault
+    std.debug.assert(pmem.stats().free_bytes == touched and d.lazy_left == 2);
+    std.debug.assert(populateLazy(d) and d.lazy_left == 0);
+    std.debug.assert(d.user_mem.balance() == reserved);
+    abortSpawn(d);
+    std.debug.assert(pmem.stats().free_bytes == before);
 }
 
 /// Kernel-thread entry for a domain's initial thread: drop to EL0 at the
@@ -1090,6 +1144,15 @@ pub fn mapMmio(d: *Domain, base_pa: u64, pages: u64) !u64 {
     return mapFrames(d, base_pa, pages, .device);
 }
 
+/// Map [pa, pa + len) of memory the kernel keeps (firmware's devicetree)
+/// into the domain read-only, unowned. Returns the address of `pa`
+/// itself, which need not be page-aligned.
+pub fn mapReadOnly(d: *Domain, pa: u64, len: u64) !u64 {
+    const first = mem.alignDown(pa, mem.page_size);
+    const pages = (mem.alignUp(pa + len, mem.page_size) - first) / mem.page_size;
+    return try mapFrames(d, first, pages, .rodata) + (pa - first);
+}
+
 /// A device this domain holds signals interrupts by writing the ITS
 /// doorbell; that write is DMA through the domain's tables, so the
 /// doorbell page is mapped at its own address, privileged-only.
@@ -1134,6 +1197,14 @@ pub fn mapDma(d: *Domain, npages: u64) !struct { va: u64, dev: u64 } {
     errdefer d.user_mem.credit(npages * mem.page_size);
     const bytes = mem.physToPtr([*]u8, pa);
     pmem.zeroPages(bytes, npages * mem.page_size);
+    // A device behind an IOMMU that takes grants page by page: granted
+    // now, before the pages are anyone's, or the allocation fails (out
+    // of the IOMMU's reach, or no room to record it).
+    var platform_dev: ?u64 = null;
+    if (has_platform_dma and d.platform_dma) {
+        platform_dev = arch.platform.platformDmaMap(@ptrCast(d), pa, npages) orelse return Error.OutOfFrames;
+    }
+    errdefer if (has_platform_dma and platform_dev != null) arch.platform.platformDmaUnmap(pa, npages);
     const base = try reserveWindow(d, npages, null, true);
     for (0..npages) |i| {
         try arch.mmu.mapUserPage(
@@ -1145,6 +1216,7 @@ pub fn mapDma(d: *Domain, npages: u64) !struct { va: u64, dev: u64 } {
         );
     }
     arch.mmu.publishTables(); // the IOMMU walks these tables too
+    if (platform_dev) |dev| return .{ .va = base, .dev = dev };
     return .{ .va = base, .dev = if (arch.iommu.active) base else pa };
 }
 

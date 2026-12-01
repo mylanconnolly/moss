@@ -10,8 +10,9 @@
 //! The kernel links in the high half, so this code runs below its link
 //! address until the MMU is on: it must stay position-independent, converting
 //! linker symbols to physical with the KERNEL_VIRT_OFFSET constant and never
-//! using adrp. It builds one coarse L1 table — 1GB blocks: [0] device (UART,
-//! GIC), [1..3] normal RAM, executable — shared by TTBR0 (identity, for the
+//! using adrp. It builds one coarse L1 table — 1GB blocks: the first 4GB
+//! as normal RAM, executable, and the board's console GB as a device
+//! (the linker script's BOARD_DEV_L1) — shared by TTBR0 (identity, for the
 //! enable transition) and TTBR1 (direct map; both halves index identically
 //! here, so one table serves). kmain later rebuilds TTBR1 with 4K-granular
 //! W^X from the real memory map and disables TTBR0 via TCR.EPD0.
@@ -21,8 +22,10 @@
 //! below names its EL2 counterpart and EL0 traps straight to EL2; the
 //! rest of the kernel is unchanged. Entered at EL1, it runs there.
 //!
-//! Cache/TLB invalidation before enable is minimal (QEMU-clean, not yet
-//! real-hardware-clean).
+//! Before the enable: the TLB and the instruction cache are invalidated
+//! (firmware ran its own translation regime). The data cache is not —
+//! the Image protocol has the loader hand over with it off and the image
+//! cleaned to memory. Not yet proven on real hardware.
 //!
 //! TCR 0x2b5193519: T0SZ=T1SZ=25 (39-bit), 4K granules both halves, WB WA
 //! inner-shareable walks, 40-bit IPS. MAIR: idx0 Device-nGnRnE, idx1 Normal
@@ -64,6 +67,12 @@ comptime {
         \\        orr     x2, x2, #(1 << 27)              // TGE
         \\        msr     hcr_el2, x2
         \\        isb
+        \\        // The GIC's system-register interface, where the core has
+        \\        // one (ID_AA64PFR0_EL1.GIC): a GICv2 machine does not, and
+        \\        // ICC_SRE_EL2 is undefined there.
+        \\        mrs     x2, id_aa64pfr0_el1
+        \\        ubfx    x2, x2, #24, #4
+        \\        cbz     x2, 20f
         \\        mov     x2, #0x9                        // ICC_SRE_EL2: SRE | Enable
         \\        msr     icc_sre_el2, x2
         \\        isb
@@ -80,14 +89,14 @@ comptime {
         \\        str     xzr, [x1], #8
         \\        b       3b
         \\4:
-        \\        // Coarse boot L1: [0] = 1GB device block at PA 0
-        \\        //                 [1..3] = 1GB normal RAM blocks
+        \\        // Coarse boot L1: [0..3] = 1GB normal RAM blocks, then the
+        \\        // board's console block (BOARD_DEV_L1: its GB, as a device)
+        \\        // over whichever entry that is — entry 0 on virt, whose RAM
+        \\        // starts at 1GB; entry 65 on the Pi 5, whose RAM starts at 0.
         \\        ldr     x1, =__boot_l1_table
         \\        sub     x1, x1, x10
-        \\        ldr     x2, =0x0060000000000401         // device: UXN|PXN|AF|AttrIdx0|block
-        \\        str     x2, [x1]
         \\        ldr     x2, =0x0040000000000705         // normal: UXN|AF|SH=inner|AttrIdx1|block
-        \\        mov     x3, #1
+        \\        mov     x3, #0
         \\5:      cmp     x3, #4
         \\        b.hs    6f
         \\        lsl     x4, x3, #30
@@ -96,6 +105,16 @@ comptime {
         \\        add     x3, x3, #1
         \\        b       5b
         \\6:
+        \\        ldr     x2, =0x0060000000000401         // device: UXN|PXN|AF|AttrIdx0|block
+        \\        ldr     x3, =BOARD_DEV_L1
+        \\        lsl     x4, x3, #30
+        \\        orr     x2, x2, x4
+        \\        str     x2, [x1, x3, lsl #3]
+        \\        // Nothing stale from firmware's own translation regime.
+        \\        tlbi    vmalle1
+        \\        ic      iallu
+        \\        dsb     nsh
+        \\        isb
         \\        ldr     x2, =0xff00
         \\        msr     mair_el1, x2
         \\        ldr     x2, =0x2b5193519
@@ -105,7 +124,7 @@ comptime {
         \\        dsb     ish
         \\        isb
         \\        mrs     x2, sctlr_el1
-        \\        ldr     x3, =0x1005                     // M | C | I (SPAN stays 0: exception entry arms PAN)
+        \\        ldr     x3, =0x4001005                  // UCI | M | C | I (SPAN stays 0: exception entry arms PAN). UCI: a driver cleans its own DMA buffers out of the cache (dc cvac) on a machine whose devices read memory behind it
         \\        orr     x2, x2, x3
         \\        msr     sctlr_el1, x2
         \\        isb
@@ -130,6 +149,9 @@ comptime {
         \\        orr     x2, x2, #(1 << 27)              // TGE
         \\        msr     hcr_el2, x2
         \\        isb
+        \\        mrs     x2, id_aa64pfr0_el1
+        \\        ubfx    x2, x2, #24, #4
+        \\        cbz     x2, 21f
         \\        mov     x2, #0x9                        // ICC_SRE_EL2: SRE | Enable
         \\        msr     icc_sre_el2, x2
         \\        isb
@@ -137,6 +159,10 @@ comptime {
         \\        ldr     x10, =0xffffff8000000000
         \\        ldr     x1, =__boot_l1_table
         \\        sub     x1, x1, x10
+        \\        tlbi    vmalle1
+        \\        ic      iallu
+        \\        dsb     nsh
+        \\        isb
         \\        ldr     x2, =0xff00
         \\        msr     mair_el1, x2
         \\        ldr     x2, =0x2b5193519
@@ -146,7 +172,7 @@ comptime {
         \\        dsb     ish
         \\        isb
         \\        mrs     x2, sctlr_el1
-        \\        ldr     x3, =0x1005
+        \\        ldr     x3, =0x4001005
         \\        orr     x2, x2, x3
         \\        msr     sctlr_el1, x2
         \\        isb

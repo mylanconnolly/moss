@@ -25,11 +25,14 @@ var online = std.atomic.Value(u32).init(1);
 
 extern const _secondary_start: anyopaque;
 
-/// Bring up secondaries until PSCI reports no such core. QEMU virt numbers
-/// cores linearly in MPIDR Aff0.
+/// Bring up the devicetree's other cores, each by its MPIDR affinity
+/// (the Pi 5 numbers its cores in Aff1). A tree that lists none — a moss
+/// guest's — gets the old probe: Aff0 upward until PSCI reports no such
+/// core.
 pub fn bringUp() void {
+    const listed = cpuinfo.core_count;
     var cpu: u64 = 1;
-    while (cpu < sched.max_cpus) : (cpu += 1) {
+    while (cpu < sched.max_cpus and (listed == 0 or cpu < listed)) : (cpu += 1) {
         const stack_pa = pmem.allocContiguous(stack_pages) orelse {
             log.warn("smp: out of frames for core {d} stack", .{cpu});
             return;
@@ -39,7 +42,7 @@ pub fn bringUp() void {
 
         const entry_pa = mem.virtToPhys(@intFromPtr(&_secondary_start));
         const expect = online.load(.acquire) + 1;
-        psci.cpuOn(cpu, entry_pa, 0) catch |e| {
+        psci.cpuOn(if (listed == 0) cpu else cpuinfo.affinities[cpu], entry_pa, 0) catch |e| {
             pmem.freeContiguous(stack_pa, stack_pages);
             if (e != psci.Error.InvalidParameters) {
                 log.warn("smp: CPU_ON core {d} failed: {t}", .{ cpu, e });

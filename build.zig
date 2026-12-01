@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const check_filter = @import("tools/check_filter.zig");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -17,6 +18,7 @@ pub fn build(b: *std.Build) void {
     const jobs = b.option(u16, "jobs", "check: run this many OS tests at once (default cores/4, at most 4; 1 = sequential)") orelse 0;
     const only = b.option([]const u8, "only", "check: run only these OS tests (comma-separated; `name+rs` = ReleaseSafe pass)");
     const force_tcg = b.option(bool, "tcg", "check (x86_64): software emulation even where KVM exists — QEMU's full `max` CPU (PCIDs) instead of the host's") orelse false;
+    const require_kvm = b.option(bool, "require-kvm", "check (x86_64): require KVM; fail instead of falling back to TCG") orelse false;
     const force_hvf = b.option(bool, "hvf", "check (aarch64): Hypervisor.framework instead of TCG (-cpu host, no EL2: skip the hypervisor drills with -Donly)") orelse false;
     const user_optimize = b.option(
         std.builtin.OptimizeMode,
@@ -354,6 +356,11 @@ pub fn build(b: *std.Build) void {
         "fabric-test",
         "Run the multi-node fabric demo (use run-cluster)",
     ) orelse false;
+    const serial_test = b.option(
+        bool,
+        "serial-test",
+        "Run the serial-console drill: msh on the platform's UART (a userspace PL011 driver), its filesystem on the memory disk; boot with profile=serial",
+    ) orelse false;
     const shell_test = b.option(
         bool,
         "shell-test",
@@ -415,7 +422,19 @@ pub fn build(b: *std.Build) void {
     // port is compiled. aarch64 is the first target (ROADMAP.md).
     const arch = b.option(std.Target.Cpu.Arch, "arch", "target architecture (aarch64, x86_64)") orelse .aarch64;
     if (arch != .aarch64 and arch != .x86_64) std.debug.panic("moss has no port for {s}", .{@tagName(arch)});
-    const linker_script = b.path(b.fmt("kernel/arch/{s}/linker.ld", .{@tagName(arch)}));
+    if (require_kvm and (arch != .x86_64 or force_tcg))
+        std.debug.panic("-Drequire-kvm needs -Darch=x86_64 without -Dtcg", .{});
+    // The board (aarch64): what must be known before there is a
+    // devicetree to ask — where RAM starts (so where the image runs) and
+    // the console's UART. Written ahead of the port's linker script as
+    // symbols; kernel/arch/aarch64/board.zig and the boot assembly read
+    // them. The drills, the guest kernel and every `run` step are QEMU's
+    // `virt`; `-Dboard=rpi5` changes the installed kernel only.
+    const board = b.option(BoardId, "board", "aarch64 board the installed kernel is built for: virt (QEMU, default), rpi5 (Raspberry Pi 5: zig-out/bin/moss-kernel.bin is its kernel8.img)") orelse .virt;
+    if (board != .virt and arch != .aarch64) std.debug.panic("-Dboard={s} needs -Darch=aarch64", .{@tagName(board)});
+    const plain_script = b.path(b.fmt("kernel/arch/{s}/linker.ld", .{@tagName(arch)}));
+    const linker_script = if (arch == .aarch64) boardScript(b, .virt) else plain_script;
+    const board_script = if (arch == .aarch64) boardScript(b, board) else plain_script;
     // The kernel never touches FP/SIMD outside the scheduler's
     // hand-written save/restore stubs, so compiled kernel code must not
     // use those registers (no vector state on kernel paths). aarch64:
@@ -473,6 +492,10 @@ pub fn build(b: *std.Build) void {
     const shared_mod = b.createModule(.{
         .root_source_file = b.path("shared/lib.zig"),
     });
+    // The devicetree parser: pure code the kernel reads its machine with
+    // and dtsvc (userspace) enumerates devices with — one copy, reached
+    // as `shared.dt` by both.
+    shared_mod.addImport("dt", b.createModule(.{ .root_source_file = b.path("lib/dt.zig") }));
 
     // Static libraries (lib/): pure freestanding-safe modules — the locked
     // code-sharing model (no dynamic loader).
@@ -549,6 +572,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "net_test", net_test);
     build_opts.addOption(bool, "fabric_test", fabric_test);
     build_opts.addOption(bool, "shell_test", shell_test);
+    build_opts.addOption(bool, "serial_test", serial_test);
     build_opts.addOption(bool, "rng_test", rng_test);
     build_opts.addOption(bool, "users_test", users_test);
     build_opts.addOption(bool, "login_test", login_test);
@@ -621,6 +645,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "webnode", .src = "user/webnode.zig" },
         .{ .name = "webexit", .src = "user/webexit.zig" },
         .{ .name = "jsrun", .src = "user/jsrun.zig" },
+        .{ .name = "uart", .src = "user/uart.zig" },
+        .{ .name = "ramblk", .src = "user/ramblk.zig" },
+        .{ .name = "rng200", .src = "user/rng200.zig" },
+        .{ .name = "dtsvc", .src = "user/dtsvc.zig" },
+        .{ .name = "rp1pins", .src = "user/rp1pins.zig" },
+        .{ .name = "pciebrcm", .src = "user/pciebrcm.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -750,114 +780,119 @@ pub fn build(b: *std.Build) void {
     // (etc/ identity, conf/ boot configuration: unit files under
     // conf/units/, test key material beside them).
     for ([_][]const u8{
-        "etc/motd",                         "etc/version",
-        "conf/fs.key",                      "conf/fabric/root.seed",
-        "conf/units/rngd.msh",              "conf/units/blk.msh",
-        "conf/units/fs.msh",                "conf/units/net.msh",
-        "conf/units/fabroot.msh",           "conf/units/fabsvc.msh",
-        "conf/units/cons.msh",              "conf/units/msh.msh",
-        "conf/units/logsvc.msh",            "conf/units/greeter.msh",
-        "conf/units/ps.msh",                "conf/units/ls.msh",
-        "conf/units/net-cluster.msh",       "conf/units/blk-drill.msh",
-        "conf/units/fs-alice.msh",          "conf/units/fs-bob.msh",
-        "conf/units/fs-churn.msh",          "conf/units/fs-churn2.msh",
-        "conf/units/net-echosrv.msh",       "conf/units/net-echocli.msh",
-        "conf/units/net-boxed.msh",         "conf/msh/startup.msh",
-        "conf/units/guest-hello.msh",       "conf/units/usersvc.msh",
-        "conf/units/apply.msh",             "conf/units/users-drill.msh",
-        "conf/system.msh",                  "conf/units/cons1.msh",
-        "conf/units/usersvc-login.msh",     "conf/session/msh.msh",
-        "conf/units/usersvc-flogin.msh",    "conf/units/usersvc-fjoin.msh",
-        "conf/units/mshrun.msh",            "conf/units/script-hello.msh",
-        "scripts/hello.msh",                "conf/units/net-script.msh",
-        "scripts/net-drill.msh",            "conf/units/fab-script.msh",
-        "scripts/fab-drill.msh",            "conf/net.msh",
-        "conf/net-cluster.msh",             "conf/units/dnsd.msh",
-        "conf/units/dnsd-cluster.msh",      "conf/dns.msh",
-        "conf/units/clock.msh",             "conf/clock.msh",
-        "conf/units/clock-cluster.msh",     "conf/clock-cluster.msh",
-        "conf/units/dotd.msh",              "conf/dot.msh",
-        "conf/units/dot-script.msh",        "scripts/dot-drill.msh",
-        "conf/units/webfix.msh",            "scripts/webfix.msh",
-        "conf/units/acid3-script.msh",      "scripts/acid3-drill.msh",
-        "conf/units/webfix-tls.msh",        "scripts/webfix-tls.msh",
-        "conf/units/web-script.msh",        "scripts/web-drill.msh",
-        "conf/units/jsrun-script.msh",      "scripts/jsrun-drill.msh",
-        "conf/units/webpagecli.msh",        "conf/units/usersvc-browser.msh",
-        "conf/units/gui-browser.msh",       "conf/sessiongui/browser.msh",
-        "scripts/browser.msh",              "web/spoof.html",
-        "web/form.html",                    "web/notes.txt",
-        "web/scroll.html",                  "web/anim.html",
-        "web/images.html",                  "web/linked.html", "web/linked.css", "web/css/imported.css", "web/img/solid.png",
-        "web/img/grad.jpg",                 "web/img/blue.gif",
-        "web/img/prog.jpg",                 "web/img/plexserif.woff",
-        "web/index.html",                   "web/about.html",
-        "web/app.html",                     "web/app.js",
-        "web/churn.html",
-        "web/mod.js",                       "web/mod2.js",
-        "web/hello.txt.gz",                 "scripts/worker-demo.msh",
-        "conf/units/svc-pub.msh",           "scripts/svc-pub.msh",
-        "conf/units/doubler.msh",           "scripts/doubler.msh",
-        "conf/units/gpusvc.msh",            "conf/units/gpucli.msh",
-        "conf/units/term.msh",              "conf/units/inputsvc.msh",
-        "conf/units/kbd.msh",               "conf/units/termsvc.msh",
-        "conf/units/gsh.msh",               "conf/units/gshell.msh",
-        "conf/units/compcli.msh",           "conf/units/compositor.msh",
-        "conf/units/focuscli.msh",          "conf/units/trust-greeter.msh",
-        "conf/units/trust-fake.msh",        "conf/trust.token",
-        "conf/units/readers-reader.msh",    "conf/units/readers-mover.msh",
-        "conf/units/gui-demo.msh",          "scripts/gui-demo.msh",
-        "conf/units/gui-listdemo.msh",      "scripts/listdemo.msh",
-        "conf/units/gui-explorer.msh",      "scripts/explorer.msh",
-        "conf/units/browse.msh",            "scripts/activity.msh",
-        "conf/units/gui-activity.msh",      "scripts/netconf.msh",
-        "conf/units/netconf-script.msh",    "conf/sessiongui/activity.msh",
-        "scripts/browse.msh",               "scripts/console.msh",
-        "conf/units/gui-console.msh",       "conf/sessiongui/console.msh",
-        "scripts/nodes.msh",                "conf/units/gui-nodes.msh",
-        "conf/sessiongui/nodes.msh",        "conf/units/vmnode.msh",
-        "conf/units/gui-nodevm.msh",        "conf/units/browse-client.msh",
-        "scripts/browse-cli.msh",           "conf/units/gui-netbrowse.msh",
-        "conf/units/webnode.msh",           "conf/units/usersvc-webfab.msh",
-        "conf/units/gui-webfab.msh",        "conf/units/webfix-cluster.msh",
-        "conf/units/webexit.msh",
-        "conf/units/cascade-a.msh",         "scripts/win-mid.msh",
-        "conf/units/cascade-b.msh",         "conf/units/gui-term.msh",
-        "conf/units/gui-tshell.msh",        "conf/units/gui-login.msh",
-        "scripts/gui-login.msh",            "conf/units/gui-tlogin.msh",
-        "scripts/gui-tlogin.msh",           "conf/units/gui-session.msh",
-        "scripts/gui-session.msh",          "conf/units/usersvc-gui.msh",
-        "conf/units/login-console.msh",     "scripts/lconsole.msh",
-        "conf/units/gui-isession.msh",      "conf/units/gui-boom.msh",
-        "scripts/gui-boom.msh",             "conf/units/fontsvc.msh",
-        "conf/font.msh",                    "conf/units/fontsvc-fs.msh",
-        "conf/units/fontcli.msh",           "conf/units/ptr-drill.msh",
-        "conf/units/ptr.msh",               "conf/units/compositor-ptr.msh",
-        "conf/units/ptrcli.msh",            "conf/units/gui-click.msh",
-        "conf/units/fontpush.msh",          "conf/userscale.msh",
-        "conf/units/usersvc-guishell.msh",  "conf/units/gui-guishell.msh",
-        "conf/units/fabgui-app.msh",        "scripts/fabgui.msh",
-        "conf/units/fabsig.msh",            "conf/units/fabsigtx.msh",
-        "scripts/fabsig-wait.msh",          "scripts/fabsig-send.msh",
-        "conf/units/fabname.msh",           "scripts/fabname.msh",
-        "conf/units/netroute.msh",          "scripts/netroute.msh",
-        "conf/units/locale-drill.msh",      "scripts/locale-drill.msh",
-        "conf/units/localeupd.msh",         "conf/locale.msh",
-        "conf/units/localesvc.msh",         "conf/units/clipsvc.msh",
-        "conf/units/win-alpha.msh",         "conf/units/win-beta.msh",
-        "scripts/win-alpha.msh",            "scripts/win-beta.msh",
-        "conf/units/topbar.msh",            "scripts/topbar.msh",
-        "conf/units/dock.msh",              "scripts/dock.msh",
-        "conf/sessiongui/topbar.msh",       "scripts/dtopbar.msh",
-        "conf/sessiongui/dock.msh",         "scripts/ddock.msh",
-        "conf/sessiongui/settings.msh",     "conf/sessiongui/win-demo.msh",
-        "conf/sessiongui/explorer.msh",     "conf/sessiongui/sterm.msh",
-        "conf/sessiongui/terminal.msh",     "conf/sessiongui/clipsvc.msh",
-        "scripts/demo.msh",                 "scripts/gui-shell.msh",
-        "conf/skel/font.msh",               "conf/sessiongui/medit.msh",
-        "conf/units/gui-medit.msh",         "conf/sessiongui/filepicker.msh",
-        "conf/units/editor-filepicker.msh", "conf/sessiongui/chooser.msh",
-        "conf/units/chooser.msh",
+        "etc/motd",                       "etc/version",
+        "conf/fs.key",                    "conf/fabric/root.seed",
+        "conf/units/rngd.msh",            "conf/units/blk.msh",
+        "conf/units/fs.msh",              "conf/units/net.msh",
+        "conf/units/fabroot.msh",         "conf/units/fabsvc.msh",
+        "conf/units/cons.msh",            "conf/units/msh.msh",
+        "conf/units/logsvc.msh",          "conf/units/greeter.msh",
+        "conf/units/ps.msh",              "conf/units/ls.msh",
+        "conf/units/net-cluster.msh",     "conf/units/blk-drill.msh",
+        "conf/units/fs-alice.msh",        "conf/units/fs-bob.msh",
+        "conf/units/fs-churn.msh",        "conf/units/fs-churn2.msh",
+        "conf/units/net-echosrv.msh",     "conf/units/net-echocli.msh",
+        "conf/units/net-boxed.msh",       "conf/msh/startup.msh",
+        "conf/units/guest-hello.msh",     "conf/units/usersvc.msh",
+        "conf/units/apply.msh",           "conf/units/users-drill.msh",
+        "conf/system.msh",                "conf/units/cons1.msh",
+        "conf/units/usersvc-login.msh",   "conf/session/msh.msh",
+        "conf/units/usersvc-flogin.msh",  "conf/units/usersvc-fjoin.msh",
+        "conf/units/mshrun.msh",          "conf/units/script-hello.msh",
+        "scripts/hello.msh",              "conf/units/net-script.msh",
+        "scripts/net-drill.msh",          "conf/units/fab-script.msh",
+        "scripts/fab-drill.msh",          "conf/net.msh",
+        "conf/net-cluster.msh",           "conf/units/dnsd.msh",
+        "conf/units/dnsd-cluster.msh",    "conf/dns.msh",
+        "conf/units/clock.msh",           "conf/clock.msh",
+        "conf/units/clock-cluster.msh",   "conf/clock-cluster.msh",
+        "conf/units/dotd.msh",            "conf/dot.msh",
+        "conf/units/dot-script.msh",      "scripts/dot-drill.msh",
+        "conf/units/webfix.msh",          "scripts/webfix.msh",
+        "conf/units/acid3-script.msh",    "scripts/acid3-drill.msh",
+        "conf/units/webfix-tls.msh",      "scripts/webfix-tls.msh",
+        "conf/units/web-script.msh",      "scripts/web-drill.msh",
+        "conf/units/jsrun-script.msh",    "scripts/jsrun-drill.msh",
+        "conf/units/webpagecli.msh",      "conf/units/usersvc-browser.msh",
+        "conf/units/gui-browser.msh",     "conf/sessiongui/browser.msh",
+        "scripts/browser.msh",            "web/spoof.html",
+        "web/form.html",                  "web/notes.txt",
+        "web/scroll.html",                "web/anim.html",
+        "web/images.html",                "web/linked.html",
+        "web/linked.css",                 "web/css/imported.css",
+        "web/img/solid.png",              "web/img/grad.jpg",
+        "web/img/blue.gif",               "web/img/prog.jpg",
+        "web/img/plexserif.woff",         "web/index.html",
+        "web/about.html",                 "web/app.html",
+        "web/app.js",                     "web/churn.html",
+        "web/mod.js",                     "web/mod2.js",
+        "web/hello.txt.gz",               "scripts/worker-demo.msh",
+        "conf/units/svc-pub.msh",         "scripts/svc-pub.msh",
+        "conf/units/doubler.msh",         "scripts/doubler.msh",
+        "conf/units/gpusvc.msh",          "conf/units/gpucli.msh",
+        "conf/units/term.msh",            "conf/units/inputsvc.msh",
+        "conf/units/kbd.msh",             "conf/units/termsvc.msh",
+        "conf/units/gsh.msh",             "conf/units/gshell.msh",
+        "conf/units/compcli.msh",         "conf/units/compositor.msh",
+        "conf/units/focuscli.msh",        "conf/units/trust-greeter.msh",
+        "conf/units/trust-fake.msh",      "conf/trust.token",
+        "conf/units/readers-reader.msh",  "conf/units/readers-mover.msh",
+        "conf/units/gui-demo.msh",        "scripts/gui-demo.msh",
+        "conf/units/gui-listdemo.msh",    "scripts/listdemo.msh",
+        "conf/units/gui-explorer.msh",    "scripts/explorer.msh",
+        "conf/units/browse.msh",          "scripts/activity.msh",
+        "conf/units/gui-activity.msh",    "scripts/netconf.msh",
+        "conf/units/netconf-script.msh",  "conf/sessiongui/activity.msh",
+        "scripts/browse.msh",             "scripts/console.msh",
+        "conf/units/gui-console.msh",     "conf/sessiongui/console.msh",
+        "scripts/nodes.msh",              "conf/units/gui-nodes.msh",
+        "conf/sessiongui/nodes.msh",      "conf/units/vmnode.msh",
+        "conf/units/gui-nodevm.msh",      "conf/units/browse-client.msh",
+        "scripts/browse-cli.msh",         "conf/units/gui-netbrowse.msh",
+        "conf/units/webnode.msh",         "conf/units/usersvc-webfab.msh",
+        "conf/units/gui-webfab.msh",      "conf/units/webfix-cluster.msh",
+        "conf/units/webexit.msh",         "conf/units/cascade-a.msh",
+        "scripts/win-mid.msh",            "conf/units/cascade-b.msh",
+        "conf/units/gui-term.msh",        "conf/units/gui-tshell.msh",
+        "conf/units/gui-login.msh",       "scripts/gui-login.msh",
+        "conf/units/gui-tlogin.msh",      "scripts/gui-tlogin.msh",
+        "conf/units/gui-session.msh",     "scripts/gui-session.msh",
+        "conf/units/usersvc-gui.msh",     "conf/units/login-console.msh",
+        "scripts/lconsole.msh",           "conf/units/gui-isession.msh",
+        "conf/units/gui-boom.msh",        "scripts/gui-boom.msh",
+        "conf/units/fontsvc.msh",         "conf/font.msh",
+        "conf/units/fontsvc-fs.msh",      "conf/units/fontcli.msh",
+        "conf/units/ptr-drill.msh",       "conf/units/ptr.msh",
+        "conf/units/compositor-ptr.msh",  "conf/units/ptrcli.msh",
+        "conf/units/gui-click.msh",       "conf/units/fontpush.msh",
+        "conf/userscale.msh",             "conf/units/usersvc-guishell.msh",
+        "conf/units/gui-guishell.msh",    "conf/units/fabgui-app.msh",
+        "scripts/fabgui.msh",             "conf/units/fabsig.msh",
+        "conf/units/fabsigtx.msh",        "scripts/fabsig-wait.msh",
+        "scripts/fabsig-send.msh",        "conf/units/fabname.msh",
+        "scripts/fabname.msh",            "conf/units/netroute.msh",
+        "scripts/netroute.msh",           "conf/units/locale-drill.msh",
+        "scripts/locale-drill.msh",       "conf/units/localeupd.msh",
+        "conf/locale.msh",                "conf/units/localesvc.msh",
+        "conf/units/clipsvc.msh",         "conf/units/win-alpha.msh",
+        "conf/units/win-beta.msh",        "scripts/win-alpha.msh",
+        "scripts/win-beta.msh",           "conf/units/topbar.msh",
+        "scripts/topbar.msh",             "conf/units/dock.msh",
+        "scripts/dock.msh",               "conf/sessiongui/topbar.msh",
+        "scripts/dtopbar.msh",            "conf/sessiongui/dock.msh",
+        "scripts/ddock.msh",              "conf/sessiongui/settings.msh",
+        "conf/sessiongui/win-demo.msh",   "conf/sessiongui/explorer.msh",
+        "conf/sessiongui/sterm.msh",      "conf/sessiongui/terminal.msh",
+        "conf/sessiongui/clipsvc.msh",    "scripts/demo.msh",
+        "scripts/gui-shell.msh",          "conf/skel/font.msh",
+        "conf/sessiongui/medit.msh",      "conf/units/gui-medit.msh",
+        "conf/sessiongui/filepicker.msh", "conf/units/editor-filepicker.msh",
+        "conf/sessiongui/chooser.msh",    "conf/units/chooser.msh",
+        "conf/units/uart.msh",            "conf/units/ramblk.msh",
+        "conf/units/msh-serial.msh",      "conf/units/rng200.msh",
+        "conf/units/rng200-dump.msh",     "conf/units/rp1-pins.msh",
+        "conf/units/pcie-rp1.msh",        "conf/units/net-rp1.msh",
+        "conf/net-rp1.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -986,26 +1021,26 @@ pub fn build(b: *std.Build) void {
         const guest_blobs_src = guest_blobs.add("user_blobs.zig", "pub const bootfs = @embedFile(\"bootfs.marc\");\n");
         const gopts = b.addOptions();
         for ([_][]const u8{
-            "panic_test",      "fault_test",     "sched_test",      "domain_test",
-            "ipc_test",        "init_test",      "sandbox_test",    "flap_test",
-            "blk_test",        "gpu_test",       "term_test",       "input_test",
-            "seat_test",       "gseat_test",     "comp_test",       "focus_test",
-            "trust_test",      "readers_test",   "gui_test",        "guilogin_test",
-            "gtrust_test",     "gsession_test",  "lconsole_test",   "gisession_test",
-            "fs_test",         "net_test",       "fabric_test",     "shell_test",
-            "rng_test",        "smmu_test",      "vm_test",         "guest_test",
-            "vmnode_test",     "pan_test",       "cpu_test",        "users_test",
-            "login_test",      "flogin_test",    "dot_test",        "gboom_test",
-            "fontrescan_test", "ptr_test",       "pointer_test",    "guiclick_test",
-            "fontscale_test",  "guishell_test",  "guishellro_test", "display_test",
-            "largetext_test",  "power_test",     "restart_test",    "fabgui_test",
-            "fabsignal_test",  "locale_test",    "localeupd_test",  "desktop_test",
-            "topbar_test",     "dock_test",      "listdemo_test",   "explorer_test",
-            "browse_test",     "netbrowse_test", "cascade_test",    "terminal_test",
-            "editor_test",     "activity_test",  "netconf_test",    "console_test",
-            "nodes_test",      "nodevm_test",    "web_test",        "webpage_test",
-            "browser_test",    "jsrun_test",     "acid3_test",      "webfab_test",
-            "webexit_test",
+            "panic_test",    "fault_test",      "sched_test",     "domain_test",
+            "ipc_test",      "init_test",       "sandbox_test",   "flap_test",
+            "blk_test",      "gpu_test",        "term_test",      "input_test",
+            "seat_test",     "gseat_test",      "comp_test",      "focus_test",
+            "trust_test",    "readers_test",    "gui_test",       "guilogin_test",
+            "gtrust_test",   "gsession_test",   "lconsole_test",  "gisession_test",
+            "fs_test",       "net_test",        "fabric_test",    "shell_test",
+            "serial_test",   "rng_test",        "smmu_test",      "vm_test",
+            "guest_test",    "vmnode_test",     "pan_test",       "cpu_test",
+            "users_test",    "login_test",      "flogin_test",    "dot_test",
+            "gboom_test",    "fontrescan_test", "ptr_test",       "pointer_test",
+            "guiclick_test", "fontscale_test",  "guishell_test",  "guishellro_test",
+            "display_test",  "largetext_test",  "power_test",     "restart_test",
+            "fabgui_test",   "fabsignal_test",  "locale_test",    "localeupd_test",
+            "desktop_test",  "topbar_test",     "dock_test",      "listdemo_test",
+            "explorer_test", "browse_test",     "netbrowse_test", "cascade_test",
+            "terminal_test", "editor_test",     "activity_test",  "netconf_test",
+            "console_test",  "nodes_test",      "nodevm_test",    "web_test",
+            "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
+            "webfab_test",   "webexit_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1047,8 +1082,43 @@ pub fn build(b: *std.Build) void {
         // without it, by LLVM.
         .use_llvm = if (arch == .x86_64) true else null,
     });
-    kernel.setLinkerScript(linker_script);
+    kernel.setLinkerScript(board_script);
     b.installArtifact(kernel);
+
+    // The Raspberry Pi 5's boot partition, as a directory: the kernel
+    // under the name its bootloader looks for, the board's devicetree
+    // (tools/fetch-rpi5-dtb.sh), and the two text files the bootloader
+    // reads. Copy its contents onto a FAT partition (SD card, or served
+    // over TFTP for a network boot).
+    if (board == .rpi5) {
+        const pi_dir: std.Build.InstallDir = .{ .custom = "rpi5-boot" };
+        const pi_bin = b.addObjCopy(kernel.getEmittedBin(), .{ .format = .bin, .basename = "kernel8.img" });
+        const pi_files = b.addWriteFiles();
+        const pi_step = b.step("rpi5-boot", "Assemble the Raspberry Pi 5 boot partition in zig-out/rpi5-boot (needs -Dboard=rpi5 and tools/fetch-rpi5-dtb.sh run once)");
+        pi_step.dependOn(&b.addInstallFileWithDir(pi_bin.getOutput(), pi_dir, "kernel8.img").step);
+        pi_step.dependOn(&b.addInstallFileWithDir(b.path("tools/testdata/rpi5/bcm2712-rpi-5-b.dtb"), pi_dir, "bcm2712-rpi-5-b.dtb").step);
+        // os_check=0: the bootloader otherwise refuses a kernel that is
+        // not a Linux it recognises. uart_2ndstage: its own progress on
+        // the UART, so a silent kernel can be told from a failed load.
+        // pciex4_reset=0: do not reset the PCIe link to RP1 before
+        // starting the kernel — the bootloader has brought it up and
+        // loaded RP1's firmware, and moss has no driver to do it again.
+        pi_step.dependOn(&b.addInstallFileWithDir(pi_files.add("config.txt",
+            \\# moss on a Raspberry Pi 5 (written by `zig build -Dboard=rpi5 rpi5-boot`).
+            \\kernel=kernel8.img
+            \\arm_64bit=1
+            \\os_check=0
+            \\enable_uart=1
+            \\uart_2ndstage=1
+            \\pciex4_reset=0
+            \\
+        ), pi_dir, "config.txt").step);
+        // The kernel's boot arguments: the bootloader puts this line in
+        // the devicetree's /chosen/bootargs. The serial profile: msh on
+        // the debug UART, the filesystem on a memory disk; `interactive`
+        // starts it with no drill around it.
+        pi_step.dependOn(&b.addInstallFileWithDir(pi_files.add("cmdline.txt", "profile=serial interactive\n"), pi_dir, "cmdline.txt").step);
+    }
 
     // QEMU virt only provides a DTB for Linux-boot-protocol payloads, so the
     // bootable artifact is the raw arm64 Image; the ELF is kept for symbols.
@@ -1104,7 +1174,7 @@ pub fn build(b: *std.Build) void {
         const run_x86 = b.addSystemCommand(&.{ "qemu-system-x86_64", "-machine", "q35" });
         if (!force_tcg) run_x86.addArgs(&.{ "-accel", "kvm" });
         run_x86.addArgs(&.{ "-accel", "tcg", "-cpu", "max" });
-        run_x86.addArgs(&.{ "-device", "intel-iommu,x-scalable-mode=on,x-flts=on" });
+        run_x86.addArgs(&.{ "-device", "intel-iommu,scalable-mode=on,fsts=on" });
         run_x86.addArgs(&qemu_common);
         run_x86.addArgs(&.{ "-drive", b.fmt("if=pflash,format=raw,readonly=on,file={s}", .{ovmf_code}) });
         run_x86.addArg("-drive");
@@ -1350,11 +1420,18 @@ pub fn build(b: *std.Build) void {
     });
     const shared_tests = b.addTest(.{ .root_module = shared_test_mod });
     const dt_test_mod = b.createModule(.{
-        .root_source_file = b.path("kernel/dt.zig"),
+        .root_source_file = b.path("lib/dt.zig"),
         .target = host_target,
         .optimize = optimize,
     });
     const dt_tests = b.addTest(.{ .root_module = dt_test_mod });
+    const fbcon_test_mod = b.createModule(.{
+        .root_source_file = b.path("kernel/fbcon.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    fbcon_test_mod.addImport("shared", shared_test_mod);
+    const fbcon_tests = b.addTest(.{ .root_module = fbcon_test_mod });
     // Host baseline benchmarks (`zig build bench`): primitives + the
     // mossfs core over a RAM device, ReleaseFast. `bench-soft` strips the
     // CPU's AES feature to approximate today's no-NEON moss userspace.
@@ -1491,11 +1568,18 @@ pub fn build(b: *std.Build) void {
     guieval_test_mod.addImport("mosslib", lib_test_mod);
     const guieval_tests = b.addTest(.{ .root_module = guieval_test_mod });
     const test_step = b.step("test", "Run host-side unit tests");
+    const check_filter_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/check_filter.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = check_filter_test_mod })).step);
     test_step.dependOn(&b.addRunArtifact(guieval_tests).step);
     test_step.dependOn(&b.addRunArtifact(medit_tests).step);
     test_step.dependOn(&b.addRunArtifact(editorfile_tests).step);
     test_step.dependOn(&b.addRunArtifact(shared_tests).step);
     test_step.dependOn(&b.addRunArtifact(dt_tests).step);
+    test_step.dependOn(&b.addRunArtifact(fbcon_tests).step);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
     test_step.dependOn(&b.addRunArtifact(mossfs_tests).step);
 
@@ -1521,26 +1605,26 @@ pub fn build(b: *std.Build) void {
     if (only) |o| run_check.addArgs(&.{ "--only", o });
 
     const all_test_opts = [_][]const u8{
-        "panic_test",      "fault_test",     "sched_test",      "domain_test",
-        "ipc_test",        "init_test",      "sandbox_test",    "flap_test",
-        "blk_test",        "gpu_test",       "term_test",       "input_test",
-        "seat_test",       "gseat_test",     "comp_test",       "focus_test",
-        "trust_test",      "readers_test",   "gui_test",        "guilogin_test",
-        "gtrust_test",     "gsession_test",  "lconsole_test",   "gisession_test",
-        "fs_test",         "net_test",       "fabric_test",     "shell_test",
-        "rng_test",        "smmu_test",      "vm_test",         "guest_test",
-        "vmnode_test",     "pan_test",       "cpu_test",        "users_test",
-        "login_test",      "flogin_test",    "dot_test",        "gboom_test",
-        "fontrescan_test", "ptr_test",       "pointer_test",    "guiclick_test",
-        "fontscale_test",  "guishell_test",  "guishellro_test", "display_test",
-        "largetext_test",  "power_test",     "restart_test",    "fabgui_test",
-        "fabsignal_test",  "locale_test",    "localeupd_test",  "desktop_test",
-        "topbar_test",     "dock_test",      "listdemo_test",   "explorer_test",
-        "browse_test",     "netbrowse_test", "cascade_test",    "terminal_test",
-        "editor_test",     "activity_test",  "netconf_test",    "console_test",
-        "nodes_test",      "nodevm_test",    "web_test",        "webpage_test",
-        "browser_test",    "jsrun_test",     "acid3_test",      "webfab_test",
-        "webexit_test",
+        "panic_test",    "fault_test",      "sched_test",     "domain_test",
+        "ipc_test",      "init_test",       "sandbox_test",   "flap_test",
+        "blk_test",      "gpu_test",        "term_test",      "input_test",
+        "seat_test",     "gseat_test",      "comp_test",      "focus_test",
+        "trust_test",    "readers_test",    "gui_test",       "guilogin_test",
+        "gtrust_test",   "gsession_test",   "lconsole_test",  "gisession_test",
+        "fs_test",       "net_test",        "fabric_test",    "shell_test",
+        "serial_test",   "rng_test",        "smmu_test",      "vm_test",
+        "guest_test",    "vmnode_test",     "pan_test",       "cpu_test",
+        "users_test",    "login_test",      "flogin_test",    "dot_test",
+        "gboom_test",    "fontrescan_test", "ptr_test",       "pointer_test",
+        "guiclick_test", "fontscale_test",  "guishell_test",  "guishellro_test",
+        "display_test",  "largetext_test",  "power_test",     "restart_test",
+        "fabgui_test",   "fabsignal_test",  "locale_test",    "localeupd_test",
+        "desktop_test",  "topbar_test",     "dock_test",      "listdemo_test",
+        "explorer_test", "browse_test",     "netbrowse_test", "cascade_test",
+        "terminal_test", "editor_test",     "activity_test",  "netconf_test",
+        "console_test",  "nodes_test",      "nodevm_test",    "web_test",
+        "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
+        "webfab_test",   "webexit_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1564,10 +1648,16 @@ pub fn build(b: *std.Build) void {
     const release_variants = [_][]const u8{
         "sched", "domain", "ipc", "sandbox", "fs", "users",
     };
+    const bigmem_variants = [_][]const u8{
+        "sched", "domain", "blk", "fs", "net", "gui", "guest",
+    };
+    const gicv2_variants = [_][]const u8{
+        "sched", "ipc", "blk", "fs", "net", "gui",
+    };
     const Variant = struct {
         fn add(
             bb: *std.Build,
-            run: *std.Build.Step.Run,
+            run: ?*std.Build.Step.Run,
             vn: []const u8,
             label: []const u8,
             opt: std.builtin.OptimizeMode,
@@ -1600,17 +1690,17 @@ pub fn build(b: *std.Build) void {
                 .use_llvm = if (port == .x86_64) true else null,
             });
             vexe.setLinkerScript(script);
-            run.addArg(label);
+            if (run) |r| r.addArg(label);
             // x86_64 boots the ELF through Limine; aarch64 the raw Image.
             if (port == .x86_64) {
-                run.addFileArg(vexe.getEmittedBin());
+                if (run) |r| r.addFileArg(vexe.getEmittedBin());
                 return vexe.getEmittedBin();
             }
             const vbin = bb.addObjCopy(vexe.getEmittedBin(), .{
                 .format = .bin,
                 .basename = bb.fmt("moss-check-{s}.bin", .{label}),
             });
-            run.addFileArg(vbin.getOutput());
+            if (run) |r| r.addFileArg(vbin.getOutput());
             return vbin.getOutput();
         }
     };
@@ -1620,10 +1710,16 @@ pub fn build(b: *std.Build) void {
     if (arch == .x86_64) {
         run_check.addArgs(&.{ "--arch", "x86_64", "--limine", limine_dir, "--ovmf", ovmf_code, "--ovmf-vars", ovmf_vars });
         if (force_tcg) run_check.addArg("--tcg");
+        if (require_kvm) run_check.addArg("--require-kvm");
     }
     if (arch == .aarch64 and force_hvf) run_check.addArg("--hvf");
     for (variants) |vn| {
-        const vbin = Variant.add(b, run_check, vn, vn, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+        const selected = check_filter.selected(only, vn);
+        const interactive = arch == .aarch64 and (std.mem.eql(u8, vn, "shell") or std.mem.eql(u8, vn, "login"));
+        if (!selected and !interactive) continue;
+        // Interactive targets retain their own dependency without forcing
+        // those kernels into a filtered check's build or argument list.
+        const vbin = Variant.add(b, if (selected) run_check else null, vn, vn, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
         if (arch != .aarch64) continue;
         // Plain `zig build run-shell` boots this variant — no flag needed.
         if (std.mem.eql(u8, vn, "shell")) {
@@ -1636,9 +1732,35 @@ pub fn build(b: *std.Build) void {
         }
     }
     for (release_variants) |vn| {
-        _ = Variant.add(b, run_check, vn, b.fmt("{s}+rs", .{vn}), .ReleaseSafe, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+        const label = b.fmt("{s}+rs", .{vn});
+        if (!check_filter.selected(only, label)) continue;
+        _ = Variant.add(b, run_check, vn, label, .ReleaseSafe, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
     }
-    // The gate: every drill and the +rs rows, on whichever port -Darch names.
+    // And on a GICv2 machine (the `+gicv2` rows, aarch64 only): the
+    // interrupt controller real boards without a GICv3 have — the
+    // Raspberry Pi 5's — which no other row would ever execute.
+    // The serial console (aarch64 only: the platform UART is a
+    // devicetree device), once on each interrupt controller.
+    if (arch == .aarch64 and !force_hvf) for ([_][]const u8{ "serial", "serial+gicv2" }) |label| {
+        if (!check_filter.selected(only, label)) continue;
+        _ = Variant.add(b, run_check, "serial", label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    };
+    if (arch == .aarch64 and !force_hvf) for (gicv2_variants) |vn| {
+        const label = b.fmt("{s}+gicv2", .{vn});
+        if (!check_filter.selected(only, label)) continue;
+        _ = Variant.add(b, run_check, vn, label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    };
+    // And with 6 GB of RAM (the `+6g` rows, both ports): memory above
+    // 4 GB, which the frame allocator hands out first once the kernel's
+    // page tables are live — page tables, kernel objects, user pages and
+    // DMA buffers all land there, as they do on real machines and never
+    // do in a 512 MB drill.
+    if (!force_hvf) for (bigmem_variants) |vn| {
+        const label = b.fmt("{s}+6g", .{vn});
+        if (!check_filter.selected(only, label)) continue;
+        _ = Variant.add(b, run_check, vn, label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    };
+    // The gate: every drill and the suffixed rows, on whichever port -Darch names.
     const check_step = b.step("check", "Run the full OS test suite in QEMU (plus host unit tests); -Darch=x86_64 runs it on the x86_64 port");
     check_step.dependOn(test_step);
     check_step.dependOn(&run_check.step);
@@ -1646,6 +1768,41 @@ pub fn build(b: *std.Build) void {
 
 /// Every .msh file under boot/ and lib/msh/ (the standard library),
 /// sorted, as build-root-relative paths.
+const BoardId = enum(u8) { virt, rpi5 };
+
+/// The aarch64 linker script for one board: its BOARD_* symbols, then
+/// kernel/arch/aarch64/linker.ld. The ids are board.zig's.
+fn boardScript(b: *std.Build, id: BoardId) std.Build.LazyPath {
+    const defs = switch (id) {
+        // QEMU virt: RAM from 1GB; the PL011 at 0x09000000 (in the first
+        // GB, with the GIC) on a 24 MHz clock.
+        .virt =>
+        \\BOARD_ID = 0;
+        \\BOARD_RAM_BASE = 0x40000000;
+        \\BOARD_UART_PHYS = 0x09000000;
+        \\BOARD_UART_CLOCK = 24000000;
+        \\BOARD_DEV_L1 = 0;
+        \\
+        ,
+        // Raspberry Pi 5 (bcm2712.dtsi): RAM from 0 (firmware keeps the
+        // first 0x80000); uart10, the debug connector's PL011, at
+        // soc + 0x7d001000 = 0x10_7d00_1000 — the 66th GB, which also
+        // holds the GIC-400. Its clock is 44.2368 MHz as the bootloader
+        // leaves it (divisor 24.0 at 115200, read on the board), not the
+        // 9.216 MHz the tree's clk_uart states.
+        .rpi5 =>
+        \\BOARD_ID = 1;
+        \\BOARD_RAM_BASE = 0;
+        \\BOARD_UART_PHYS = 0x107d001000;
+        \\BOARD_UART_CLOCK = 44236800;
+        \\BOARD_DEV_L1 = 65;
+        \\
+        ,
+    };
+    const wf = b.addWriteFiles();
+    return wf.add(b.fmt("linker-{s}.ld", .{@tagName(id)}), b.fmt("{s}{s}", .{ defs, @embedFile("kernel/arch/aarch64/linker.ld") }));
+}
+
 fn mshFiles(b: *std.Build) []const []const u8 {
     const io = b.graph.io;
     var found: std.ArrayList([]const u8) = .empty;

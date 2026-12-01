@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit };
+const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial };
 
 const Spec = struct {
     name: []const u8,
@@ -51,6 +51,8 @@ var limine_dir: []const u8 = "/usr/share/limine";
 /// the x86_64 drills on a CPU model the host's KVM does not offer (PCIDs
 /// on a host kernel that hid them, say).
 var force_tcg: bool = false;
+/// Validation on a KVM runner must fail rather than silently use TCG.
+var require_kvm: bool = false;
 /// `--hvf` (aarch64): Hypervisor.framework instead of TCG — `-cpu host`,
 /// no EL2 for the guest (HVF has no nested virtualization), so the
 /// hypervisor drills are not for this mode. Ten times the speed of TCG;
@@ -173,12 +175,13 @@ const specs = [_]Spec{
         .second_run_extra = "fabric identity restored from state",
         .timeout_s = 120,
     },
+    .{ .name = "serial", .kind = .serial, .pass = "serial-test: PASS", .extra = "uart: PL011 console up", .always_extra = "as a device is refused", .append = "profile=serial", .timeout_s = 120 },
     .{ .name = "fabric", .kind = .cluster, .pass = "fabric-test: PASS", .extra = "fabsvc: revoked identity refused", .timeout_s = 150 },
 };
 
 const check_dir = "zig-out/check";
 /// The display drills' GPU: the boot-time scanout the desktop starts on.
-const gpu_device = "virtio-gpu-pci,disable-legacy=on,iommu_platform=on,xres=1280,yres=1024";
+const gpu_device = "virtio-gpu-pci,id=moss-gpu,disable-legacy=on,iommu_platform=on,xres=1280,yres=1024";
 /// The launcher lists every `app:` unit of the session template
 /// (boot/conf/sessiongui): five today. A new app changes this once.
 /// The launcher's ready line, without its catalog size: adding an app is
@@ -274,6 +277,10 @@ pub fn main(init: std.process.Init) !u8 {
             force_tcg = true;
             i += 1;
             continue;
+        } else if (std.mem.eql(u8, argv[i], "--require-kvm")) {
+            require_kvm = true;
+            i += 1;
+            continue;
         } else if (std.mem.eql(u8, argv[i], "--hvf")) {
             force_hvf = true;
             i += 1;
@@ -287,8 +294,8 @@ pub fn main(init: std.process.Init) !u8 {
         } else break;
         i += 2;
     }
-    if (repeat == 0 or jobs_n == 0 or argv.len - i < 2 or (argv.len - i) % 2 != 0) {
-        std.debug.print("usage: runner [--repeat N] [--jobs N] [--only a,b] [--arch aarch64|x86_64] [--tcg] [--limine DIR] [--ovmf FD] [--ovmf-vars FD] <name> <kernel> ...\n", .{});
+    if ((require_kvm and (target_arch != .x86_64 or force_tcg)) or repeat == 0 or jobs_n == 0 or argv.len - i < 2 or (argv.len - i) % 2 != 0) {
+        std.debug.print("usage: runner [--repeat N] [--jobs N] [--only a,b] [--arch aarch64|x86_64] [--tcg | --require-kvm] [--limine DIR] [--ovmf FD] [--ovmf-vars FD] <name> <kernel> ...\n", .{});
         return 2;
     }
     cwd.createDirPath(io, check_dir) catch {};
@@ -298,10 +305,8 @@ pub fn main(init: std.process.Init) !u8 {
     while (i + 1 < argv.len) : (i += 2) {
         const label = argv[i];
         const bin = argv[i + 1];
-        const base = if (std.mem.endsWith(u8, label, "+rs")) label[0 .. label.len - 3] else label;
-        if (only) |list| {
-            if (!listed(list, label) and !listed(list, base)) continue;
-        }
+        const base = @import("check_filter.zig").baseName(label);
+        if (!@import("check_filter.zig").selected(only, label)) continue;
         var spec = specByName(base) orelse {
             std.debug.print("[FAIL] {s}: no spec for this test\n", .{label});
             failures += 1;
@@ -455,15 +460,6 @@ fn keepFailedLog(label: []const u8) void {
     std.debug.print("       (log kept as {s})\n", .{dst});
 }
 
-/// Is `name` one of the comma-separated entries of `list`?
-fn listed(list: []const u8, name: []const u8) bool {
-    var it = std.mem.splitScalar(u8, list, ',');
-    while (it.next()) |entry| {
-        if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), name)) return true;
-    }
-    return false;
-}
-
 fn specByName(name: []const u8) ?Spec {
     for (specs) |s| {
         if (std.mem.eql(u8, s.name, name)) return s;
@@ -474,6 +470,7 @@ fn specByName(name: []const u8) ?Spec {
 fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .cluster) return runCluster(spec, bin, polls);
     if (spec.kind == .shell) return runShell(spec, bin, polls);
+    if (spec.kind == .serial) return runSerial(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -677,6 +674,8 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         },
         else => {},
     }
+    // Keep raw input and queue-overflow evidence alongside the GUI assertions.
+    if (spec.kind == .gui) try args.appendSlice(gpa, &.{ "-D", "zig-out/check/gui-qmp-keys.log", "-trace", "enable=input_event_key_qcode", "-trace", "enable=virtio_input_queue_full" });
     // net and dot keep their assets (trust roots) in mossfs, so they
     // boot a scratch disk alongside the NIC.
     if (spec.kind == .net or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .topbar) try appendDisk(&args, disk);
@@ -1972,6 +1971,7 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(120);
     _ = q.screendump(check_dir ++ "/editor-flush-restored.ppm");
     const rounded = readPpm(check_dir ++ "/editor-flush-restored.ppm") orelse return sfail(spec, log_path, "read rounded Editor screenshot");
+    if (rounded.w != 1280 or rounded.h != 1024) return sfail(spec, log_path, "unexpected Editor screenshot dimensions");
     const ground = pixelAt(rounded, original[0] -| 1, original[1]);
     for ([_][2]usize{ .{ original[0], original[1] }, .{ original[0] + original[2] - 1, original[1] }, .{ original[0], original[1] + original[3] - 1 }, .{ original[0] + original[2] - 1, original[1] + original[3] - 1 } }) |corner| {
         if (!std.mem.eql(u8, &ground, &pixelAt(rounded, corner[0], corner[1]))) return sfail(spec, log_path, "rounded corner did not reveal desktop");
@@ -2835,12 +2835,37 @@ fn trustDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     return true;
 }
 
+/// One semantic input at a time: QMP acceptance is not guest consumption.
+/// The gallery opts into render sequence acknowledgements, so TCG cannot
+/// accumulate modifier/key frames faster than the bounded virtqueue drains.
+const GuiInput = struct {
+    q: *Qmp,
+    spec: Spec,
+    log_path: []const u8,
+    polls: *u64,
+    serial: usize = 0,
+
+    fn settled(self: *GuiInput) !bool {
+        const needle = try std.fmt.allocPrint(gpa, "gui: input settled {d}.", .{self.serial});
+        return waitLogN(self.log_path, needle, 1, "the gui input was not consumed and rendered", self.spec, self.polls);
+    }
+    fn ack(self: *GuiInput) !bool {
+        self.serial += 1;
+        return self.settled();
+    }
+    fn key(self: *GuiInput, code: []const u8) !bool {
+        return self.q.sendKey(code) and try self.ack();
+    }
+    fn chord(self: *GuiInput, modifier: []const u8, code: []const u8) !bool {
+        return self.q.chord(modifier, code) and try self.ack();
+    }
+};
+
 /// The mshl GUI drill (`gui`): mshrun runs a GUI defined in mshl as a
-/// pure view/update service. Once the window is up we type Enter (fire
-/// the focused "increment" button), Tab (move focus to "quit"), Enter
-/// (fire "quit"); the app increments its state, re-renders, and closes,
-/// and mshrun logs the final value. Proves a GUI written entirely in
-/// mshl renders, routes the keyboard, and threads state through update.
+/// pure view/update service. Exercise increment, field editing, clipboard,
+/// password protection, undo/redo, switches and dialog confirmation, then
+/// quit and assert the exact final state. Each semantic input waits for
+/// the guest's completed render; the final quit is acknowledged by exit.
 fn guiDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     var n: u64 = 0;
     while (true) {
@@ -2861,52 +2886,35 @@ fn guiDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     defer q.close();
     fail_qmp = &q;
     defer fail_qmp = null;
-    // Enter fires "increment" (count -> 1). Give the app a moment to
-    // update + re-render, then keep a screendump of the live window for
-    // the record — before we close it.
-    if (!q.sendKey("ret")) {
-        reportFailure(spec.name, "QMP could not type Enter", log_path);
-        return false;
-    }
-    sleepMs(300);
+    var input = GuiInput{ .q = &q, .spec = spec, .log_path = log_path, .polls = polls };
+    if (!try input.settled()) return false;
+    // Enter fires "increment" (count -> 1). Capture the completed render.
+    if (!try input.key("ret")) return false;
     const ppm_path = try std.fmt.allocPrint(gpa, "{s}/{s}.ppm", .{ check_dir, spec.name });
     _ = q.screendump(ppm_path);
-    // Traverse past the disabled action into the field, edit it, then
-    // Shift-Tab returns to Close. A disabled button must never take focus.
+    // Traverse past the disabled action into the field and edit it.
+    // A disabled button must never take focus.
     for ([_][]const u8{ "tab", "tab", "x" }) |k| {
-        if (!q.sendKey(k)) return false;
-        sleepMs(150);
+        if (!try input.key(k)) return false;
     }
     // Cross-field clipboard transfer, cut/undo and redo, plus focus reveal
     // into the nested scroll viewport. Control-A keeps Emacs semantics;
     // the Command modifier selects all and owns the familiar shortcuts.
     for ([_][]const u8{ "a", "c", "x", "z" }) |key| {
-        if (!q.chord("meta_l", key)) return false;
-        sleepMs(150);
+        if (!try input.chord("meta_l", key)) return false;
     }
-    if (!q.sendKey("tab")) return false;
-    sleepMs(150);
-    if (!q.chord("meta_l", "v")) return false;
-    sleepMs(150);
-    if (!q.chord("meta_l", "z")) return false;
-    sleepMs(150);
-    // Hold Shift around Command-Z for redo.
-    if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
-    if (!q.chord("meta_l", "z")) return false;
-    if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
-    sleepMs(200);
+    if (!try input.key("tab")) return false;
+    if (!try input.chord("meta_l", "v")) return false;
+    if (!try input.chord("meta_l", "z")) return false;
+    if (!q.chord2("shift", "meta_l", "z") or !try input.ack()) return false;
     _ = q.screendump(check_dir ++ "/gui-edit-scroll.ppm");
     // A password selection must neither replace the clipboard nor be cut.
-    if (!q.sendKey("tab")) return false;
-    sleepMs(150);
+    if (!try input.key("tab")) return false;
     for ([_][]const u8{ "a", "c", "x" }) |key| {
-        if (!q.chord("meta_l", key)) return false;
-        sleepMs(100);
+        if (!try input.chord("meta_l", key)) return false;
     }
-    if (!q.chord("shift", "tab")) return false;
-    sleepMs(150);
-    if (!q.chord("meta_l", "a") or !q.chord("meta_l", "v")) return false;
-    sleepMs(150);
+    if (!try input.chord("shift", "tab")) return false;
+    if (!try input.chord("meta_l", "a") or !try input.chord("meta_l", "v")) return false;
     // The switches: Tab past the password to "dark" and flip it with
     // Space, "notify" with Enter, the "agree" checkbox with Space; the
     // disabled "managed" switch is never reached. Then the dialog: Enter on
@@ -2915,19 +2923,18 @@ fn guiDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // Tab reaches Delete, Enter confirms. The focus returns to the button
     // again, so two Tabs reach "quit" by wrapping through "inc".
     for ([_][]const u8{ "tab", "tab", "spc", "tab", "ret", "tab", "spc", "tab", "ret", "esc", "ret" }) |k| {
-        if (!q.sendKey(k)) return false;
-        sleepMs(200);
+        if (!try input.key(k)) return false;
     }
     _ = q.screendump(check_dir ++ "/gui-dialog.ppm");
     for ([_][]const u8{ "tab", "ret" }) |k| {
-        if (!q.sendKey(k)) return false;
-        sleepMs(200);
+        if (!try input.key(k)) return false;
     }
     _ = q.screendump(check_dir ++ "/gui-switches.ppm");
-    for ([_][]const u8{ "tab", "tab", "ret" }) |k| {
-        if (!q.sendKey(k)) return false;
-        sleepMs(150);
+    for ([_][]const u8{ "tab", "tab" }) |k| {
+        if (!try input.key(k)) return false;
     }
+    // Quit has no next render; the exact final-state assertion acknowledges it.
+    if (!q.sendKey("ret")) return false;
     var m: u64 = 0;
     while (true) {
         sleepMs(poll_ms);
@@ -2940,6 +2947,10 @@ fn guiDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
                 return false;
             }
             break;
+        }
+        if (std.mem.indexOf(u8, content, "gui: done count=") != null) {
+            reportFailure(spec.name, "the gui app closed with the wrong final editing state", log_path);
+            return false;
         }
         if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
             reportFailure(spec.name, "the gui app never updated its state and closed", log_path);
@@ -3840,7 +3851,12 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const apply = widgetCenter(readLog(log_path), "apply") orelse return sfail(spec, log_path, "Apply geometry");
         if (!clickScanout(&q, apply[0], apply[1])) return sfail(spec, log_path, "apply the appearance");
         if (!try waitLogN(log_path, "gui: ready", 5 + i, "Settings did not reopen after the appearance change", spec, polls)) return false;
-        sleepMs(700); // the bar, the dock and the ground follow the appearance tick
+        // The ground follows at once and the bar within its 100 ms tick,
+        // but the dock repaints on its own once-a-second tick: wait for
+        // it to say it has, not for a guess at how long that takes (a
+        // fixed 700 ms photographed the old dock about one run in six).
+        if (!try waitLogN(log_path, "dock: appearance applied", 1 + i, "the dock did not follow the appearance change", spec, polls)) return false;
+        sleepMs(250); // the bar's tick, and the compositor's flush of both
         var pb: [80]u8 = undefined;
         const ppm = std.fmt.bufPrint(&pb, "{s}/settings-{s}.ppm", .{ check_dir, pass.name }) catch return false;
         if (!q.screendump(ppm)) return sfail(spec, log_path, "appearance screendump");
@@ -4714,6 +4730,81 @@ fn runShell(spec: Spec, bin: []const u8, polls: *u64) !bool {
     return true;
 }
 
+/// The serial console: what is typed and what must come back, on the
+/// machine's UART. The filesystem is the memory disk, so a file written
+/// reads back; `ps` shows the two programs that make this a different
+/// machine from the shell drill's.
+const serial_script = [_]Step{
+    .{ .send = "help", .expect = "commands" },
+    .{ .send = "ps", .expect = "uart" },
+    .{ .send = "ps", .expect = "ramblk" },
+    .{ .send = "df", .expect = "encrypted: true" },
+    .{ .send = "mkdir data/serial", .expect = "" },
+    .{ .send = "write data/serial/hi.txt \"typed on a serial line\"", .expect = "" },
+    .{ .send = "cat data/serial/hi.txt", .expect = "typed on a serial line" },
+};
+
+/// The serial-console drill: QEMU's serial port is a TCP chardev that
+/// also logs to the drill's log file, so the kernel's log is watched as
+/// ever while this types on the same line msh answers on.
+fn runSerial(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const log_path = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+    cwd.deleteFile(io, log_path) catch {};
+
+    var args: std.ArrayList([]const u8) = .empty;
+    try appendBase(&args, log_path, bin, spec.name, spec.append);
+    for (args.items, 0..) |a, i| {
+        if (std.mem.eql(u8, a, "-serial")) args.items[i + 1] = "chardev:s0";
+    }
+    try args.appendSlice(gpa, &.{
+        "-chardev", try std.fmt.allocPrint(gpa, "socket,id=s0,host=127.0.0.1,port={d},server=on,wait=off,logfile={s}", .{ shellPort(), log_path }),
+    });
+
+    var child = try spawnQemu(args.items);
+    defer child.kill(io);
+
+    var fd: ?Io.net.Stream = null;
+    for (0..50) |_| {
+        fd = tcpConnect(shellPort()) catch {
+            sleepMs(100);
+            polls.* += 1;
+            continue;
+        };
+        break;
+    }
+    const sock = fd orelse {
+        reportFailure(spec.name, "serial socket never accepted", log_path);
+        return false;
+    };
+    var tap = try gpa.create(ConsoleTap);
+    tap.* = .{ .stream = sock };
+    const th = try std.Thread.spawn(.{}, ConsoleTap.readerLoop, .{tap});
+    th.detach();
+
+    if (!waitFor(tap, "Welcome to moss", 300, polls) or !waitFor(tap, "msh> ", 300, polls)) {
+        reportFailure(spec.name, "no startup banner / shell prompt on the serial line", log_path);
+        return false;
+    }
+    for (&serial_script) |step| {
+        tap.clear();
+        sockSend(sock, step.send);
+        sockSend(sock, "\r");
+        const got = step.expect.len == 0 or waitFor(tap, step.expect, 300, polls);
+        if (!(got and waitFor(tap, "msh> ", 300, polls))) {
+            std.debug.print("[FAIL] {s}: serial step '{s}' missing '{s}'\n", .{ spec.name, step.send, step.expect });
+            tap.dumpRecent();
+            reportFailure(spec.name, "serial script step failed", log_path);
+            return false;
+        }
+    }
+    tap.clear();
+    sockSend(sock, "exit\r");
+
+    const verdict = watch(log_path, spec, spec.extra, polls);
+    if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
+    return verdict.ok;
+}
+
 fn runShellOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[]const u8, polls: *u64) !bool {
     const log_path = try std.fmt.allocPrint(gpa, "{s}/{s}-{d}.log", .{ check_dir, spec.name, run_no });
     cwd.deleteFile(io, log_path) catch {};
@@ -5308,6 +5399,7 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     try args1.appendSlice(gpa, &.{
         "-netdev", "hubport,id=h1,hubid=0",
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=h1",
+        "-object", try std.fmt.allocPrint(gpa, "filter-dump,id=webfab1,netdev=h1,file={s}/webfab-node1.pcap", .{check_dir}),
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
         "-device", gpu_device,
@@ -5326,6 +5418,7 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     try args2.appendSlice(gpa, &.{
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
+        "-object", try std.fmt.allocPrint(gpa, "filter-dump,id=webfab2,netdev=n0,file={s}/webfab-node2.pcap", .{check_dir}),
     });
     var c2 = try spawnQemu(args2.items);
     defer c2.kill(io);
@@ -5859,7 +5952,9 @@ const Qmp = struct {
 
     /// Write the current scanout to `ppm_path` (QEMU's binary P6).
     fn screendump(q: *Qmp, ppm_path: []const u8) bool {
-        const cmd = std.fmt.allocPrint(gpa, "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{s}\"}}}}", .{ppm_path}) catch return false;
+        // x86 also has the firmware's VGA console. QMP's default display
+        // is that console, not the virtio scanout the graphical drill uses.
+        const cmd = std.fmt.allocPrint(gpa, "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{s}\",\"device\":\"moss-gpu\"}}}}", .{ppm_path}) catch return false;
         return q.execute(cmd);
     }
 
@@ -6207,13 +6302,17 @@ fn appendBase(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []con
     try args.appendSlice(gpa, &.{
         "qemu-system-aarch64",
         "-machine",
-        if (force_hvf) "virt,gic-version=3,iommu=smmuv3,accel=hvf,kernel-irqchip=off,its=on" else "virt,gic-version=3,iommu=smmuv3,virtualization=on",
+        // A `+gicv2` row boots the same drill on a GICv2: no ITS, so
+        // devices interrupt on INTx, and no ICH registers, so no guests.
+        if (force_hvf) "virt,gic-version=3,iommu=smmuv3,accel=hvf,kernel-irqchip=off,its=on" else if (std.mem.endsWith(u8, label, "+gicv2")) "virt,gic-version=2,iommu=smmuv3,virtualization=on" else "virt,gic-version=3,iommu=smmuv3,virtualization=on",
         "-cpu",
         if (force_hvf) "host" else "cortex-a76",
         "-smp",
         "4",
         "-m",
-        "512M",
+        // A `+6g` row: RAM that reaches past 4 GB, which the frame
+        // allocator hands out first.
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else "512M",
         "-display",
         "none",
         "-nic",
@@ -6246,15 +6345,16 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
     try cwd.copyFile(ovmf_vars, cwd, vars, io, .{});
     try args.appendSlice(gpa, &.{ "qemu-system-x86_64", "-machine", "q35" });
     if (!force_tcg) try args.appendSlice(gpa, &.{ "-accel", "kvm" });
+    if (!require_kvm) try args.appendSlice(gpa, &.{ "-accel", "tcg" });
     try args.appendSlice(gpa, &.{
-        "-accel",
-        "tcg",
         "-cpu",
         "max",
         "-smp",
         "4",
         "-m",
-        "512M",
+        // A `+6g` row: RAM that reaches past 4 GB, which the frame
+        // allocator hands out first.
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else "512M",
         "-display",
         "none",
         "-monitor",
@@ -6265,7 +6365,7 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         // scalable mode with first-stage translation, so the domain's own
         // page tables are what devices walk.
         "-device",
-        "intel-iommu,x-scalable-mode=on,x-flts=on",
+        "intel-iommu,scalable-mode=on,fsts=on",
         "-device",
         "virtio-rng-pci,disable-legacy=on,iommu_platform=on",
         "-serial",
@@ -6363,9 +6463,21 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
             sleepMs(300);
             const grid_at = std.mem.lastIndexOf(u8, readLog(log_path), "term: grid ") orelse return false;
             const oy = parseAfter(readLog(log_path)[grid_at..], "oy=") orelse return false;
-            _ = q.screendump(check_dir ++ "/display-1920-term-max.ppm");
-            const img = readPpm(check_dir ++ "/display-1920-term-max.ppm") orelse return sfail(spec, log_path, "read maximized terminal screenshot");
-            if (img.w != 1920) return sfail(spec, log_path, "maximized screenshot width");
+            // The emulator's display surface follows the guest's new mode a
+            // moment after the guest has finished with it, and a dump
+            // taken in between is still the old size: photograph until
+            // the picture is the width the guest set (a single dump after
+            // a fixed pause failed about one x86_64 gate in six).
+            var img: Ppm = undefined;
+            var shots: u32 = 0;
+            while (true) : (shots += 1) {
+                _ = q.screendump(check_dir ++ "/display-1920-term-max.ppm");
+                img = readPpm(check_dir ++ "/display-1920-term-max.ppm") orelse return sfail(spec, log_path, "read maximized terminal screenshot");
+                if (img.w == 1920) break;
+                if (shots == 25) return sfail(spec, log_path, "maximized screenshot width");
+                sleepMs(200);
+                polls.* += 2;
+            }
             const bar_y = oy -| 6; // inside the title band
             const near = pixelAt(img, 600, bar_y);
             const far = pixelAt(img, 1700, bar_y); // past the old 1280

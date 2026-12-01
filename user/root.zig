@@ -4,13 +4,16 @@
 //! the system's resource ledger with it — so the ledger-holder does nothing
 //! else.
 //!
-//! Grant layout (fresh table, insert order log→spawner→entropy→windows):
-//! log arrives in x0; spawner at slot 1; entropy at slot 2; the ECAM and
-//! MMIO windows at slots 3 and 4 (when the machine has a PCI host). Root
-//! hands the windows to the enumerator (pcisvc), collects the device
-//! capabilities it registers, and forwards them to init over init's
-//! boot channel, each filed by kind — root never uses them.
+//! Grant layout (fresh table, insert order
+//! log→spawner→entropy→platform→windows): log arrives in x0; spawner at
+//! slot 1; entropy at slot 2; the platform capability at slot 3; the
+//! ECAM and MMIO windows at slots 4 and 5 (when the machine has a PCI
+//! host). Root hands the platform capability to the devicetree
+//! enumerator (dtsvc) and the windows to the PCI one (pcisvc), collects
+//! the device capabilities they register, and forwards them to init
+//! over init's boot channel, each filed by kind — root never uses them.
 
+const builtin = @import("builtin");
 const shared = @import("shared");
 const usys = @import("usys.zig");
 const loader = @import("loader.zig");
@@ -28,8 +31,9 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 
 const spawner: u64 = @bitCast(shared.Handle{ .slot = 1, .generation = 1 });
 const entropy_h: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
-const ecam_h: u64 = @bitCast(shared.Handle{ .slot = 3, .generation = 1 });
-const mmio_h: u64 = @bitCast(shared.Handle{ .slot = 4, .generation = 1 });
+const platform_h: u64 = @bitCast(shared.Handle{ .slot = 3, .generation = 1 });
+const ecam_h: u64 = @bitCast(shared.Handle{ .slot = 4, .generation = 1 });
+const mmio_h: u64 = @bitCast(shared.Handle{ .slot = 5, .generation = 1 });
 const max_devices = 16;
 var devices: [max_devices]struct { cap: u64, kind: u64 } = undefined;
 var ndevices: usize = 0;
@@ -124,22 +128,49 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
     return r.data[0];
 }
 
-/// Firmware's job, in a program: spawn the enumerator with the platform
-/// windows and collect the device capabilities it registers. A machine
-/// without a PCI host has no windows, and no devices.
+/// Firmware's job, in programs: spawn each enumerator with what it may
+/// enumerate and collect the device capabilities it registers. Root
+/// holds the authority (the platform capability, the PCI windows) and
+/// uses none of it.
 fn enumerate(log_h: u64) void {
+    // What the machine's devicetree describes outside any bus (a UART,
+    // an SoC's generator): dtsvc's. A machine described another way
+    // (x86_64: ACPI) has no tree, and no such enumerator yet.
+    if (builtin.cpu.arch == .aarch64) {
+        if (startEnumerator(log_h, .dtsvc, "dtsvc")) |e| {
+            if (boot.giveCap(e.chan, .platform, platform_h) and boot.give(e.chan, .go, 0)) collect(e.chan);
+            _ = usys.capDrop(e.chan);
+            _ = usys.capDrop(e.ctl);
+        }
+    }
+    // The PCI bus: pcisvc's. A machine without a PCI host has no windows.
     if (usys.windowMap(ecam_h, 0, 0).err != .ok) return;
-    if (!stage.load(blob_va, blob_len, .pcisvc)) {
-        _ = usys.log(log_h, "root: pcisvc image missing from the boot archive");
-        usys.exit(108);
+    const e = startEnumerator(log_h, .pcisvc, "pcisvc") orelse usys.exit(108);
+    if (!(boot.giveCap(e.chan, .ecam, ecam_h) and boot.giveCap(e.chan, .mmio, mmio_h) and boot.give(e.chan, .go, 0))) usys.exit(111);
+    collect(e.chan);
+    _ = usys.capDrop(e.chan);
+    _ = usys.capDrop(e.ctl);
+}
+
+const Enumerator = struct { chan: u64, ctl: u64 };
+
+/// Spawn an enumerator with a log and its boot channel; what it may
+/// enumerate arrives over that channel.
+fn startEnumerator(log_h: u64, image: shared.ImageId, comptime name: []const u8) ?Enumerator {
+    if (!stage.load(blob_va, blob_len, image)) {
+        _ = usys.log(log_h, "root: " ++ name ++ " image missing from the boot archive");
+        return null;
     }
     const ch = usys.chanCreate();
     if (ch.err != .ok) usys.exit(109);
     const r = usys.spawn(spawner, stage.handle, 0, ch.data[0], shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a, usys.kbLimits(1 << 10, 2 << 10));
     _ = usys.capDrop(ch.data[0]);
     if (r.err != .ok) usys.exit(110);
-    const b = ch.data[1];
-    if (!(boot.giveCap(b, .ecam, ecam_h) and boot.giveCap(b, .mmio, mmio_h) and boot.give(b, .go, 0))) usys.exit(111);
+    return .{ .chan = ch.data[1], .ctl = r.data[0] };
+}
+
+/// Take every device an enumerator registered: its capability and kind.
+fn collect(b: u64) void {
     while (ndevices < max_devices) {
         switch (usys.callTypedCap(shared.PciReq, shared.PciResp, b, .next, 0)) {
             .ok => |ok| switch (ok.rep) {
@@ -153,6 +184,4 @@ fn enumerate(log_h: u64) void {
             .err => break,
         }
     }
-    _ = usys.capDrop(b);
-    _ = usys.capDrop(r.data[0]);
 }

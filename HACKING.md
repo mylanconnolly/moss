@@ -60,6 +60,43 @@ done without rediscovering the sharp edges.
   `help`; kernel log lands in zig-out/shell-kernel.log; the `exit`
   command powers the machine off — Ctrl-C goes to the guest, not QEMU).
 
+## Validating both ports
+
+Use `python3 tools/validate.py host` for native Debug and ReleaseSafe,
+`python3 tools/validate.py smoke` for both ports under TCG, and
+`python3 tools/validate.py full` for the complete AMD64 KVM and ARM64 TCG
+gates. Python 3.11+ is required. The runtime modes default to two drill
+workers (`--jobs 1` for isolation). They check Zig, QEMU, loader and
+firmware first; `full` also probes actual KVM acceleration and nested AMD-V.
+Each invocation retains metadata, commands, timings, build output, serial
+logs, pixel captures and packet captures in a fresh timestamped directory
+under `zig-out/validation/`. A failed phase stays failed while the other
+architecture still runs. The helper serializes invocations: the gates share
+ports and `zig-out/check`. Do not run a raw gate alongside it.
+
+The underlying commands remain `zig build -Darch=x86_64 check` and
+`zig build check`; archive the first port's evidence before the second.
+`zig build test` and `zig build test -Doptimize=ReleaseSafe` exercise the
+native host compiler: cross-compiling on a Mac does not cover Zig's native
+x86 backend. See [tools/README.md](tools/README.md#repeatable-validation)
+for hosted native/TCG CI and optional full KVM runner provisioning. Smoke
+includes compositor pixels and the interactive gallery. The gallery uses
+`trace_input: true` to log a render sequence acknowledgement after each
+semantic key; the runner waits for it before sending the next chord. QMP
+acceptance does not mean the guest drained its bounded input queue. The
+trace contains sequence numbers, never keystrokes or field contents.
+The gallery's raw QEMU input/overflow trace is `gui-qmp-keys.log`.
+For AMD64 failures, a user-mode SIMD exception at ordinary arithmetic
+can mean bad initial MXCSR masks, not unsupported instructions. A
+1280x800 QMP capture while virtio-gpu logs 1280x1024 can mean the wrong
+display was captured. A spawn refusal can be the child's own image
+plus stack exceeding its budget even when the parent's ledger has
+plenty of room. Check those before changing a timeout or a global pool.
+The `webfab` drill keeps `webfab-node1.pcap` and `webfab-node2.pcap`:
+a transmit-ring refusal must leave TCP bytes queued, rather than advancing
+`snd_nxt` past a packet the NIC never accepted. Hardware acceleration can
+make a burst outrun descriptor completion even when TCG hides it.
+
 ## Adding things
 
 **A syscall**: number + doc in `shared/lib.zig` (`Syscall` enum) → dispatch
@@ -85,6 +122,18 @@ both by name (nothing is order-coupled: the image becomes `img/<name>`
 in the boot archive). To spawn it from userspace, stage it with
 `loader.Stage.load(...)` from the granted archive and pass the stage's
 shm handle to `usys.spawn`; kernel boot drivers use `img(.name)`.
+
+**A board device** (anything in the devicetree that is not on a PCI
+bus): a row in `user/dtsvc.zig`'s `known` table (its `compatible`, the
+`shared.DeviceKind` it becomes — add one if it is a new kind and let
+`sysPlatformRegister` accept it — and whether its driver takes the
+interrupt), a driver program that receives it as
+`setup.device(.kind)` and maps it with `usys.mmioMap`, and a unit file
+giving it `{ tag: device, device: kind }`. Nothing in the kernel
+changes: it does not know what the device is. `lib/dt.zig` is the
+parser (host-tested; `zig test lib/dt.zig`); to check a lookup against
+a real board, fetch its blob (`tools/fetch-rpi5-dtb.sh`) and
+`dtc -I dtb -O dts` it.
 
 **A unit** (anything init starts): a file `boot/conf/units/<name>.msh` —
 an mshl record with `image`, optional `arg`/`budget` (`kobj`, `user`,
@@ -528,6 +577,38 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   of chasing a "1-in-3 flake" that was the cache.
 
 ## Conventions and invariants (the short list)
+
+- **An intermittent drill failure is a bug until its log says
+  otherwise.** Read the failing run's kernel log to the end before
+  calling it a flake: a watchdog line ("core N has not ticked") or a
+  panic after the drill's own message means the kernel stopped, and
+  the drill's message is only where it happened to be standing.
+  `zig-out/check/<name>-vcpus.txt` has every core's PC and link
+  register at the failure; `llvm-nm -n` on the drill's ELF
+  (`.zig-cache/o/*/moss-check-<name>.elf`, the aarch64 one) names
+  them. `-Donly=<name> -Dsoak=N -Djobs=1` reproduces without the
+  gate's load, and a failure that reproduces alone is not load. The
+  same message twice is not the same cause twice: on 2026-11-30 one
+  drill name hid a scheduler deadlock and a test race, and fixing the
+  first only unmasked the second.
+- **Never wait without bound on another core while holding a lock
+  with interrupts masked** — that core may be waiting on you, the same
+  way (the scheduler's `switching` wait, 2026-11-30). Spin briefly,
+  then back out to a state that lets your own side finish.
+
+- **Which domain owns it, by what capability?** Answer that before
+  adding a syscall or any kernel code that touches a device or does
+  work for a program. The kernel is never in a device's data path
+  (ROADMAP invariant 11): a device has one owner, a userspace driver,
+  and the kernel's part ends at the capability. A fix that is easiest
+  in the kernel, or that mirrors what Unix does (a kernel TTY, a
+  write-through-the-kernel call, a global name, an `ioctl`), is the
+  wrong shape here however well it works — CLAUDE.md's "The design is
+  the point" section has the list and the case that prompted it. The
+  console is the worked example: `console_claim` hands the UART to its
+  driver and the kernel then only appends to the log ring
+  (`kernel/log.zig`); it writes the device again only if the driver
+  dies, or to panic.
 
 - Assembly may only call `export`/`callconv(.c)` functions. Zig's
   unspecified convention has hidden parameters in Debug builds.

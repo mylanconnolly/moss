@@ -47,14 +47,15 @@ export fn kmain(boot_arg: u64) noreturn {
         interactive_boot = std.mem.indexOf(u8, args, "interactive") != null;
     }
 
-    pmem.init(plat.regions);
-    // The image and firmware's data: the port knows where it put them.
-    for (plat.reserved) |r| pmem.reserve(r.base, r.size);
+    // The image and firmware's data are not the allocator's to give: the
+    // port knows where it put them.
+    pmem.init(plat.regions, plat.reserved);
     const s = pmem.stats();
     log.info("pmem: {d}MB free of {d}MB", .{ s.free_bytes >> 20, s.total_bytes >> 20 });
 
     arch.mmu.init(plat.regions) catch |e| std.debug.panic("mmu build failed: {t}", .{e});
     arch.mmu.activate();
+    pmem.useAllMemory();
     log.info("mmu: W^X kernel map active, boot identity map dropped", .{});
     // A screen, if firmware left one: from here on the log is drawn too.
     if (plat.framebuffer) |f| {
@@ -400,6 +401,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.serial_test) {
+        _ = sched.spawn("boot-watch", serialTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.shell_test) {
         _ = sched.spawn("boot-watch", shellTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -520,6 +527,8 @@ fn domainTestWorker(_: u64) void {
     const frames_before = pmem.stats().free_bytes;
     domain.testSpawnReservations();
     log.info("domain-test: concurrent reservations remain distinct; rollback recycles safely", .{});
+    domain.testLazyPages();
+    log.info("domain-test: lazy pages charged once; failed population rolls back; DMA population and teardown balanced", .{});
 
     log.info("domain-test: spawning 'hello' (debug_log granted)", .{});
     const hello = domain.spawn("hello", .{ .blob = img(.hello) }, .{
@@ -1170,6 +1179,27 @@ fn shellTestWorker(_: u64) void {
     systemDrill("shell");
 }
 
+/// The serial-console drill (profile serial): the machine as a board
+/// with nothing but a UART presents it — msh on the platform's PL011
+/// through the userspace driver, mossfs on the memory disk, no virtio
+/// device in use. The runner types on the serial line; PASS means the
+/// shell answered, exited cleanly and nothing leaked.
+fn serialTestWorker(_: u64) void {
+    // The enumerator that registers the UART is a program reading
+    // firmware's tree: what it may not register, it may not, whatever
+    // the tree says. RAM (a "device" there is a window onto everyone's
+    // memory), the interrupt controller, a range that is not whole
+    // pages, an interrupt that is not a shared line.
+    if (@hasDecl(arch.platform, "platformDeviceAllowed")) {
+        const ok = arch.platform.platformDeviceAllowed;
+        const ram = mem.virtToPhys(mem.kernelStart()) & ~@as(u64, 0xfff);
+        if (ok(ram, 0x1000, 0) or ok(0x0800_0000, 0x1000, 0) or ok(0x0900_0800, 0x1000, 33) or ok(0x0900_0000, 0x1000, 27) or !ok(0x0900_0000, 0x1000, 33))
+            @panic("serial-test: FAIL — the platform registration check let through what it must refuse (or refused the UART)");
+        log.info("serial-test: registering RAM, the interrupt controller, a part-page range or a per-core interrupt as a device is refused", .{});
+    }
+    systemDrill("serial");
+}
+
 /// A system boot: root gets the boot grants — log, spawn authority, the
 /// boot archive, and the device capabilities — plus the profile from
 /// the boot arguments, and init starts that profile's eager units from
@@ -1250,6 +1280,7 @@ fn systemDrillWithin(comptime name: []const u8, comptime hang_seconds: u64) void
         sched.sleep(2);
         waited += 2;
         if (waited > hang_ticks) {
+            log.takeover(); // a hung system's console driver may be part of the hang
             sched.debugDump();
             domain.debugDump();
             ipc.debugDumpNotifications();
@@ -1740,6 +1771,8 @@ fn vmnodeTestWorker(_: u64) void {
         .grant_spawner = true,
         .grant_bootfs = true,
         .auto_reap = true,
+        .kobj_limit = 4 << 20,
+        .user_limit = 16 << 20,
     }) catch |e| std.debug.panic("spawn fabsvc: {t}", .{e});
     const root = spawnFabroot(false);
     const pathbuf = ipc.createShm(1) orelse @panic("shm pool empty");
@@ -2164,6 +2197,8 @@ fn spawnFabroot(bad_root: bool) FabRoot {
         .grant_debug_log = true,
         .grant_channel_a = ch,
         .auto_reap = true,
+        // The AMD64 fabric image plus its stack is larger than 1 MB.
+        .user_limit = 2 << 20,
     }) catch |e| std.debug.panic("spawn fabroot: {t}", .{e});
     const buf = ipc.createShm(1) orelse @panic("shm pool empty");
     const pb = mem.physToPtr([*]u8, buf.pages[0]);
@@ -2416,6 +2451,7 @@ fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     // Mask all interrupt classes: nothing may preempt panic reporting.
     arch.cpu.irqMaskAll();
     @atomicStore(bool, &log.panicking, true, .seq_cst);
+    log.takeover();
     log.print("\n!! KERNEL PANIC: {s}\n", .{msg});
     if (first_trace_addr) |addr| {
         log.print("!! first trace address: 0x{x}\n", .{addr});

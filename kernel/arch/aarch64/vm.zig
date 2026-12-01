@@ -175,9 +175,11 @@ var vms_lock: lock.SpinLock = .{};
 
 pub const Error = error{ NoVms, OutOfFrames, NotHost };
 
-/// Whether this kernel can run guests (it is the EL2 host).
+/// Whether this kernel can run guests: it is the EL2 host, and the
+/// interrupt controller is a GICv3 — a guest's virtual interface is the
+/// ICH system registers, which a GICv2 machine does not have.
 pub fn isHost() bool {
-    return atEl2();
+    return atEl2() and !gic.v2;
 }
 
 fn atEl2() bool {
@@ -189,7 +191,7 @@ fn atEl2() bool {
 /// Create a VM with `pages` of RAM at IPA 0x40000000, owned by `owner`
 /// (RAM charged to its user account, tables to its kernel-object one).
 pub fn create(owner: *anyopaque, kobj: *kalloc.Account, user_mem: *kalloc.Account, pages: u64, nvcpus: u64) Error!*Vm {
-    if (!atEl2()) return Error.NotHost;
+    if (!isHost()) return Error.NotHost;
     const daif = vms_lock.lockIrqSave();
     var slot: ?*Vm = null;
     for (&vms, 0..) |*v, i| {

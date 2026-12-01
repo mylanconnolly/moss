@@ -63,6 +63,17 @@ pub fn bind(intid: u32, n: *ipc.Notification) Error!void {
     if (!isLpi(intid)) arch.intc.enableLine(intid);
 }
 
+/// Wake whoever is bound to `intid` without the line having fired (and
+/// without masking it): the console's owner, for log lines to print.
+/// The driver's interrupt path runs and finds what there is to do.
+pub fn poke(intid: u32) void {
+    const s = slot(intid) orelse return;
+    const irqs = irq_lock.lockIrqSave();
+    const target = s.*;
+    irq_lock.unlockRestore(irqs);
+    if (target == .notif) ipc.signal(target.notif, 1);
+}
+
 /// Route `intid` into a guest as virtual SPI `vintid` (a passed-through
 /// device's interrupt; replaces whatever binding the host held).
 pub fn bindGuest(intid: u32, token: *anyopaque, vintid: u32) Error!void {

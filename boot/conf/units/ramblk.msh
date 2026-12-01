@@ -1,0 +1,7 @@
+# A disk made of memory (32 MB): the block protocol with no device
+# behind it, for a machine with no storage driver yet. Nothing on it
+# survives a reboot.
+{
+  image:  ramblk
+  budget: { user: 36mb }
+}

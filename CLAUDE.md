@@ -10,7 +10,8 @@ frontier — every unstarted arc and every residual, kept current; the
 
 - `zig build check` — THE gate: every drill in build.zig's `variants`
   list under QEMU (77 today), 6 of them again under a ReleaseSafe kernel
-  (`+rs` rows), + host unit tests; drills run 3 at a time on the M3
+  (`+rs` rows), 7 with 6 GB of RAM (`+6g` rows) and, on aarch64, 6 on
+  a GICv2 machine (`+gicv2` rows), + host unit tests; drills run 3 at a time on the M3
   (`-Djobs=N`, default cores/4), ~2 min; the net drill needs `openssl`
   on PATH. Run before every commit. Failure logs: `zig-out/check/*.log`.
   `-Donly=a,b+rs` for a subset, `-Dsoak=N` to repeat (flaky hunts),
@@ -41,8 +42,8 @@ frontier — every unstarted arc and every residual, kept current; the
   No drill harness (the `interactive` cmdline key, not a `-test` flag);
   closing the window or the app's exit ends it. Kernel log:
   `zig-out/gui-run-kernel.log`. M3.
-- `zig build -Darch=x86_64 check` — the x86_64 port's gate: the same 30
-  rows on OVMF + Limine with VT-d and nested AMD-V under KVM, ~4 min;
+- `zig build -Darch=x86_64 check` — the x86_64 port's gate: the same
+  rows less `+gicv2` and `serial` (90 to aarch64's 98) on OVMF + Limine with VT-d and nested AMD-V under KVM, ~4 min;
   `-Dtcg` runs it without KVM (how it runs on the Mac; also passes,
   ~6 min). Run it too when kernel/, user/, shared/ or the runner
   change. `-Darch=x86_64 run` boots the port interactively.
@@ -65,6 +66,43 @@ frontier — every unstarted arc and every residual, kept current; the
   starvation, doorbell draining). A hung drill dumps threads, domains,
   notifications and the lock-free trace ring (`kernel/trace.zig`) after
   60s — read that before guessing.
+
+## The design is the point — do not trade it for a shortcut
+
+moss is a capability microkernel. When a change is easiest to make in
+the kernel, or looks like something Unix does, that ease is the warning,
+not the argument. Before writing it, name **which domain owns the thing
+and which capability gives it that**; if the answer is "the kernel, for
+convenience", stop and redesign. ROADMAP's locked decisions, non-goals
+and invariants (bottom) are the authority; these are the ones that get
+broken by accident:
+
+- **The kernel is never in a device's data path** (invariant 11). A
+  device has one owner, a userspace driver. No syscall that reads or
+  writes a device for a caller, no "the kernel already has a driver for
+  this, route it through there", no second writer sharing a device.
+- **No kernel services.** The kernel does not parse, format, buffer or
+  multiplex on anyone's behalf: no TTY or line discipline, no file
+  descriptors, no global names or paths, no `/dev`, no `ioctl`-style
+  catch-all, no `fork`/signals (see Non-goals). A service is a domain
+  reached over a channel, and discovery is a protocol over caps.
+- **No ambient authority, no silent fallback.** A new syscall is gated
+  by a capability whose holder is meant to have that power. Nothing
+  quietly substitutes a weaker thing when the real one fails (a memory
+  disk for a failed disk driver, direct access for a missing IOMMU):
+  the alternative is chosen explicitly, in a unit file or a decision.
+- **Robustness is not a licence.** "It keeps working if userspace is
+  stuck" is true of every monolithic design. The kernel keeps only what
+  it must have when nothing else runs: its boot and panic output.
+
+What this looked like going wrong (2026-11-30): the Pi's console
+garbled because the kernel's log and the userspace UART driver both
+transmitted. The first fix written was a `console_write` syscall — the
+driver handing its bytes to the kernel to send. It worked, and it put
+the kernel in the terminal's data path. The fix that landed is the
+other way round: the driver claims the UART and owns it outright, the
+kernel only appends to its log ring, and the driver prints the log.
+If you catch yourself adding the first kind of fix, say so and ask.
 
 ## Habits that fit this repo
 

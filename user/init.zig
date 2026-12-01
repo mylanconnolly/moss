@@ -55,10 +55,10 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 // ------------------------------------------------------------------ units
 
 // Includes lazy GUI services as well as the drill profiles in the archive.
-const max_units = 128;
+const max_units = 160;
 const max_gives = 16;
 
-const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, self_init, session_cap };
+const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, self_init, session_cap };
 
 const Give = struct {
     tag: shared.CapTag,
@@ -77,7 +77,25 @@ const Give = struct {
     /// machine does not have, a settings view on a boot with no disk)
     /// is skipped, not fatal — the program sees the tag absent.
     optional: bool = false,
+    /// `profiles: [...]`: made only under these boot profiles (bit per
+    /// shared.BootProfile; 0 = any). `except: [...]`: not under these.
+    /// How one unit takes a different dependency on a different machine
+    /// — the filesystem's disk is the memory disk under `serial`.
+    only: u64 = 0,
+    except: u64 = 0,
 };
+
+/// A list of boot profile names as a bit per shared.BootProfile.
+fn profileMask(v: ?mshl.Value) u64 {
+    const list = v orelse return 0;
+    if (list != .list) return 0;
+    var mask: u64 = 0;
+    for (list.list) |item| {
+        const pn = str(item) orelse continue;
+        if (std.meta.stringToEnum(shared.BootProfile, pn)) |bp| mask |= @as(u64, 1) << @intCast(@intFromEnum(bp));
+    }
+    return mask;
+}
 
 fn parseV4(s: []const u8) ?u32 {
     var v: u32 = 0;
@@ -126,14 +144,16 @@ const Unit = struct {
     app: ?shared.apps.Record = null,
     arg: u64 = 0,
     kobj_kb: u64 = 1 << 10,
-    // 9 MB: mshrun (the biggest image) with its 512K stack and a working
+    // 12 MB: mshrun (the biggest image) with its 512K stack and a working
     // heap. It was 4 MB, sized when the stack was 256K; the web drill's
     // script unit was refused at spawn the day the stack grew. Then 8 MB
-    // held mshrun's 8252 KB (2328 loaded + 5412 of lazy .bss + 512 of
-    // stack, charged whole at spawn) with 4 KB to spare, and a 64 KB
-    // growth of its statics refused every unit without a budget key
-    // (2026-10-09; HACKING, "budgeted to the edge").
-    user_kb: u64 = 9 << 10,
+    // held aarch64 mshrun's 8252 KB (2328 loaded + 5412 of lazy .bss +
+    // 512 of stack, charged whole at spawn) with 4 KB to spare, and a
+    // 64 KB growth of its statics refused every unit without a budget
+    // key (2026-10-09; HACKING, "budgeted to the edge"). The AMD64 image
+    // plus its stack exceeds 8 MB outright: 12 MB leaves room on either
+    // port; units with larger needs still declare their own budget.
+    user_kb: u64 = 12 << 10,
     /// CPU budget in permille of one core per period (0 = none of its
     /// own) and a partition: cores reserved for this unit alone.
     cpu_permille: u64 = 0,
@@ -383,6 +403,11 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             var give: Give = .{ .tag = tag, .kind = .unit, .control = if (gr.get("control")) |cv| cv.asBool() else false };
             if (gr.get("unit")) |x| {
                 give.name = poolDup(str(x) orelse continue);
+                // `pin: N` beside a unit: one pin of that pin driver.
+                if (gr.get("pin")) |pn| {
+                    give.kind = .pin;
+                    give.port = @intCast(@max(int(pn) orelse continue, 0));
+                }
             } else if (gr.get("device")) |x| {
                 give.kind = .device;
                 give.name = poolDup(str(x) orelse continue);
@@ -406,6 +431,8 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             } else continue;
             if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
             if (gr.get("optional")) |ov| give.optional = ov.asBool();
+            give.only = profileMask(gr.get("profiles"));
+            give.except = profileMask(gr.get("except"));
             u.gives[u.ngives] = give;
             u.ngives += 1;
         };
@@ -520,6 +547,7 @@ fn activate(u: *Unit) bool {
     var ok = true;
     for (u.gives[0..u.ngives]) |g| {
         if (!ok) break;
+        if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) continue;
         ok = giveOne(u, g);
         if (!ok and g.optional) {
             logLine("init: optional give skipped: ", @tagName(g.kind));
@@ -660,6 +688,19 @@ fn giveOne(u: *Unit, g: Give) bool {
             switch (usys.callTypedCap(shared.NetReq, shared.NetResp, net.chan_b, .{
                 .derive = .{ .ip_hi = words[0], .ip_lo = words[1], .port = if (g.allow != 0) g.port else 0 },
             }, 0)) {
+                .ok => |ok| {
+                    if (ok.cap == 0) return false;
+                    const given = boot.giveCap(u.chan_b, g.tag, ok.cap);
+                    _ = usys.capDrop(ok.cap);
+                    return given;
+                },
+                .err => return false,
+            }
+        },
+        .pin => {
+            const pins = unitByName(g.name) orelse return false;
+            if (!ensureUp(pins)) return false;
+            switch (usys.callTypedCap(shared.PinReq, shared.PinResp, pins.chan_b, .{ .derive = .{ .pin = g.port } }, 0)) {
                 .ok => |ok| {
                     if (ok.cap == 0) return false;
                     const given = boot.giveCap(u.chan_b, g.tag, ok.cap);

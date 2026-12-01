@@ -2348,6 +2348,25 @@ syscall is no longer the bottleneck the lock contention hides behind).
 
 ## Networking
 
+**The card and the stack (2026-11-30):** `user/nic.zig` is everything the
+service knows about a network card — open, MAC, send one Ethernet frame,
+poll for the frames that arrived, acknowledge the interrupt — a tagged
+union with one arm per kind of card (virtio-net, and the Raspberry Pi
+5's GEM). The driver runs in the service's own domain, which holds the
+device capability. `net.zig` below that line names no device.
+
+**A card on a board (2026-12-01):** the Pi's Ethernet needs three things
+virtio-net does not, each a capability in the unit file rather than
+something the driver reaches for: the driver of the bus it sits behind
+(`bus`, asked `ready` and then `master`), one pin (`pin`, the PHY's
+reset — a channel to `rp1pins` badged for pin 32, not the pin block),
+and DMA pages the kernel grants RP1 through its IOMMU because this
+domain holds an RP1 device. Lesson: a device that is not cache-coherent
+cannot share a cache line with the CPU for words both write; four GEM
+descriptors do. The driver is written so that nothing depends on such a
+word (transmit never reads "used" back and never wraps; receive scans
+the whole ring). QEMU models no cache and catches none of this.
+
 **As built (Phase 10):** the net service is one userspace process holding
 the virtio-net driver and a deliberately tiny dual-stack TCP/IP: ARP (v4)
 and NDP/ICMPv6 (v6) resolve the slirp gateways at startup; TCP was
@@ -9875,6 +9894,62 @@ device) — the seat model is the same either way.
 
 ## Platform and boot
 
+The interrupt controller is whichever the devicetree names: a GICv3
+(QEMU `virt`, with its ITS) or a GICv2 (the Raspberry Pi 5's GIC-400;
+`virt` under `gic-version=2`, which is how the gate's `+gicv2` rows
+exercise it). `gic.zig` holds both behind one set of calls and a
+boot-time flag; its windows are mapped from the tree's `reg`, translated
+through the enclosing buses' `ranges` (`dt.regsOf`), not from constants.
+On a v2 there is no ITS (devices interrupt on INTx) and no virtual CPU
+interface this port drives (no guests). The lesson of putting it in:
+three callers had been leaning on the fixed addresses without saying so
+— the SMMU enabling its lines before the distributor was initialised,
+the boot path's unconditional ICC_SRE_EL2, and the VMM's guest
+devicetree, which described no controller at all.
+
+A board fixes two things at build time and nothing else: where RAM
+starts (so where the image is linked and runs) and the console UART the
+kernel prints on before it has parsed a devicetree. `-Dboard=virt|rpi5`
+writes them as linker symbols ahead of the port's one linker script;
+`board.zig` and the boot assembly's first page table read them. Cores
+(by MPIDR affinity, the boot core index 0), memory, firmware's reserved
+regions and the interrupt controller come from the tree. The Raspberry
+Pi 5 kernel (`zig build -Dboard=rpi5 rpi5-boot` assembles its boot
+partition in `zig-out/rpi5-boot/`) differs from the QEMU one in those
+symbols only.
+
+Devices are found by programs, never by the kernel. A PCI endpoint is
+found, placed and registered by `pcisvc`. A device the platform
+describes outside any bus — the console UART, an SoC's generator — is
+found in the firmware's devicetree by `dtsvc`, which root hands the
+`platform` capability: it maps the blob read-only (`devicetree_map`)
+and registers what it has a driver for (`platform_register`). The
+kernel reads the tree only for what it cannot run without, and vets
+every registration (not RAM, not a device it drives itself, whole
+pages, a free shared interrupt line). Both arrive at init as
+device capabilities filed by kind and reach a driver through its unit
+file (`{ tag: device, device: uart }`); a platform device has one MMIO
+range and one interrupt, no configuration page, and no DMA identity.
+The serial console is `user/uart.zig` on that capability. The kernel
+prints its log on that PL011 only until the driver claims it
+(`console_claim`); after that the device has one writer, the driver,
+which reads the kernel's log ring and prints it between the shell's
+output, and the kernel writes the UART again only if the driver dies
+or to panic. A machine with no storage
+driver runs mossfs on `user/ramblk.zig`, chosen by the boot profile in
+the `fs` unit's own give list, never as a silent fallback.
+
+Entropy has one door, the `entropy` capability, and a driver per
+source behind it: rngd on virtio-rng, `rng200` on the Raspberry Pi 5's
+SoC generator (a platform device, polled). A hardware source is fed
+through `lib/rnghealth.zig` — SP 800-90B's repetition-count and
+adaptive-proportion tests, with a startup run — before a byte of it
+reaches the pool, and a source that fails seeds nothing: getrandom
+stays fail-closed. The lesson from bringing it up: output that differs
+from call to call proves the pool is keyed, not that the source is
+random — the raw output has to be taken off the machine and measured,
+across more than one power-on (`start rng200-dump`, `tools/rngstat.py`).
+
 First target: aarch64 on QEMU `virt` (GICv3, generic timer, PSCI, virtio),
 chosen because Hypervisor.framework makes the edit-compile-boot loop
 near-native on the Apple Silicon dev machine and the platform has essentially
@@ -9912,7 +9987,7 @@ and an `asid`, a domain `user_root_pa`, a lock saves an
 `arch.cpu.IrqState` — and the port's names stay in the port (TTBR0,
 DAIF, the GIC's SPIs and the ITS's LPIs are `arch.intc` lines and
 `arch.msi` messages outside it). The devicetree parser stays a
-library (`kernel/dt.zig`, host-tested); `arch/aarch64/platform.zig` is
+library (`lib/dt.zig`, host-tested); `arch/aarch64/platform.zig` is
 what reads it.
 
 What the extraction found: the boundary had been honest in spirit —
@@ -10158,11 +10233,16 @@ stage walks require the user bit, so the kernel half is out of a
 device's reach by construction, and a page the driver was not given
 is "not present" to the device as to the driver. The structures: a
 root table whose bus-0 entry names one scalable-mode context table,
-one PASID directory and one PASID table shared by every device —
-device table index `i` takes PASID `i + 1` as its RID_PASID, so the
-PASID entry *is* the binding (first-stage, DID = the domain's ASID,
-FLPTPTR = the domain's root) and an unbound slot resolves to a
-non-present entry. Attach fills the PASID entry then the context entry
+and a PASID directory and a PASID table per device slot — a request
+without a PASID is looked up at PASID 0 of the requester's own table,
+so that entry *is* the binding (first-stage, DID = the domain's ASID,
+FLPTPTR = the domain's root) and an unbound device has no present
+context entry. The first design shared one table and gave device `i`
+the RID_PASID `i + 1`; that only works on an IOMMU with ECAP.RPS, and
+QEMU 11 stopped honouring the field (every such request is PASID 0,
+and a present context entry whose PASID 0 is not valid faults 0x5b),
+so the isolation moved from the PASID number to the table. Thirty-two
+frames at boot buy it. Attach fills the PASID entry then the context entry
 and invalidates (context cache by device, PASID cache and PASID-IOTLB
 by PASID) through the invalidation queue — scalable mode allows no
 register-based invalidation — with a wait descriptor whose status word
@@ -10175,8 +10255,9 @@ same statistics the smmu drill reads on either port. Devices' MSI
 writes never meet the translation: QEMU (as the architecture) routes
 the interrupt address range to the interrupt path, so no doorbell
 mapping matters here. The IOMMU comes from the DMAR's first DRHD;
-QEMU is asked for `intel-iommu,x-scalable-mode=on,x-flts=on`, placed
-before the devices it fronts. Every drill runs through it — the
+QEMU is asked for `intel-iommu,scalable-mode=on,fsts=on` (QEMU 11's
+names; 10 spelled them `x-scalable-mode` / `x-flts` and is no longer
+supported), placed before the devices it fronts. Every drill runs through it — the
 whole gate, twenty now, with the smmu drill's rogue refused on its
 write to a kernel page and every honest DMA translated.
 
@@ -10361,9 +10442,9 @@ grid at its native 12 px without anti-aliasing to lose (SIL Open Font
 License 1.1; the notice and license sit beside it in `kernel/font/`,
 `tools/mkfont.py` regenerates it); three candidates were rendered and
 looked at before choosing. A shadow of the text (rows by columns of
-bytes) is what a scroll redraws the whole screen from — no reads of
-the framebuffer, which through a WC mapping are uncached and slow, and
-no second pixel buffer to size to the mode. The log is UTF-8 and the
+bytes) lets a scroll compare each old/new character and redraw only changed
+cells — no reads of the framebuffer, which through a WC mapping are uncached
+and slow, and no second pixel buffer to size to the mode. The log is UTF-8 and the
 font is ASCII, so a multibyte sequence is gathered and drawn as one
 stand-in — a hyphen for the dashes, an angle bracket for an arrow,
 `?` for the rest — after the first screenshot showed the em dash in
@@ -10375,8 +10456,9 @@ serial port already has it.
 Verification was by looking: QEMU's monitor `screendump` of the panic
 drill (the boot log and the panic, legible) and of the sched drill
 mid-run (a scrolled screenful, every row where it should be). The
-gate cannot look, so the panic drill asserts the console's attach line
-on x86_64 and the rest is the eye's, as it should be for a console.
+panic drill asserts the console's attach line on x86_64. A native regression
+also compares scroll output pixel-for-pixel with moving the rendered image,
+including padded pitch, a one-row console and repeated empty scrolls.
 
 The gate found what the eye could not. With the console on, the users,
 login and fabric drills stalled for a minute at a time while the
@@ -10450,6 +10532,171 @@ guests as well (INVPCID shows, PCID does not), so no machine to hand
 can exercise a tagged TLB, and an unverified TLB-tagging scheme is not
 one to ship. The design is written down in ROADMAP for the day a host
 can test it.
+
+### AMD64 revalidation on the Framework (2026-10-19)
+
+Running the port again after the ARM-only development stretch exposed
+three independent assumptions that compilation had not checked:
+
+- A fresh FXSAVE area cannot be all zero. FXRSTOR restores the x87
+  control word and MXCSR along with the registers; zero unmasks every
+  exception, including the precision exception from an ordinary inexact
+  division. Font rendering stopped at `divss`, and JavaScript failed the
+  same way. Fresh thread and vCPU state now has x87 control `0x037f`
+  and MXCSR `0x1f80`, with register contents still clear. The IPC probe
+  checks the initial MXCSR masks as well as vector survival across switches.
+- Image sizes differ between ports. The AMD64 mshrun image was 8,159,232
+  bytes before its 512 KB stack, already over an 8 MB child budget when
+  combined. Init's default, local workers, shell children and remote
+  stages now allow 12 MB. The kernel's fabric-root helper allows 2 MB,
+  and the VM-node fabric service has the same explicit 16 MB budget as
+  the ordinary fabric drill. Accounting still charges actual allocations
+  through the parent chain; a larger limit does not allocate it in advance.
+- On x86 QEMU exposes both firmware VGA and the virtio GPU. An unqualified
+  QMP screendump captures VGA, which stayed at 1280x800 while the desktop
+  rendered at 1280x1024 or changed resolution. The runner names its GPU
+  `moss-gpu` and selects that device when capturing pixels. The editor
+  also validates screenshot dimensions before sampling its window corners,
+  so a display mismatch reports a failure instead of aborting the gate.
+
+The native x86 host tests found a fourth issue before boot: Zig's native
+assembler rejected a named register inside the collector's memory operand.
+The spill uses a literal RAX base, constrained to its output pointer; RAX
+is caller-saved, leaving the callee-saved roots intact. Both Debug and
+ReleaseSafe host suites pass with that spelling.
+
+At this checkpoint, the complete gates finished at 80/83 on AMD64 KVM
+and 82/83 on aarch64 TCG; every ReleaseSafe kernel row passed on both.
+The residual browser memory exhaustion, Settings placement race and shared
+remote-page failure led to the follow-up repairs described below.
+All three AMD64 failures reproduce with one runner worker. Native host
+Debug and ReleaseSafe each pass 345 tests with three optional fixture
+skips; shell tooling passes 20. These results do not establish native
+Framework device support.
+
+The lesson is a validation requirement: cross-compilation establishes
+neither a port's runtime state nor the host tools' native-backend behavior.
+Keep both architecture gates and both native host optimization modes in
+the validation matrix. The recovery story and remaining emulator compatibility work are tracked
+in ROADMAP's Landed and Open lists.
+
+### Framework residual repairs (2026-10-20)
+
+AMD64 now uses the existing demand-zero contract for image BSS. Spawn
+charges the entire image against the user budget, while untouched pages
+consume no frames. Non-present user data faults alone call `domain.faultIn`;
+protection and instruction-fetch faults still terminate the domain. The
+x86 page-table presence walk allocates nothing. Publishing a new present
+entry reloads local CR3 without a synchronous shootdown: non-present entries
+are not cached in the x86 TLB, and an IPI rendezvous can deadlock concurrent
+fault handlers with interrupts masked. Kernel user copies touch lazy ranges;
+DMA grants still populate all lazy pages before attaching the device.
+The domain drill checks a denied page-table allocation rolls the frame back,
+repeated faults allocate once, a cross-page copy touches both pages, DMA
+population consumes the reservation once, and teardown returns every frame.
+This lets the browser's second tab fit the existing 512 MB machine without
+changing its budget or the quota/leak assertions.
+
+Chrome replacement keeps the old top-bar or dock surface alive while opening
+the replacement, transfers the compositor's strut to that new surface, then
+destroys the old one. Settings cannot mistake the temporary absence of a
+strut for a settled work area. No readiness delay or wire protocol changed;
+the existing scale round-trip drill checks placement and chrome pixels.
+
+Packet captures found the fabric timeout below the relay: TCP's sliding
+window could emit more packets than the NIC's eight TX descriptors. `wireTx`
+silently refused the excess, but `tcpOutput` advanced `snd_nxt` anyway. A
+32 KB burst then recovered one missing segment per 200 ms timeout, exceeding
+the fabric's three-second call deadline on fast KVM. TX admission now returns
+through Ethernet, IP and TCP; a refused packet stays queued, and descriptor
+completion/ticks retry it. FIN waits behind queued data. Loopback still
+advances sequence bookkeeping before synchronous delivery/ACK. The lesson
+is that a queued write is not a transmitted packet: a larger ring or deadline
+would hide the accounting error, and slower TCG execution had hidden it too.
+The `webfab` runner retains both nodes' packet captures for future failures.
+The net drill now compares 32 KB wire and loopback transfers, exceeding the
+eight-descriptor TX ring while checking synchronous delivery too.
+
+A second, shared close race let a browser process exit while its pump was
+inside a relay call. `destroy` now waits, releasing the host lock, until the
+pump finishes IPC and record replay, sends the deferred goodbye and releases
+the page slot. Broker cancellation follows replay too: cancelling earlier
+would let a replayed open recreate resources after cleanup. Host deinit
+stops the pump and waits for its final access before freeing host resources;
+the pump stack remains mapped until domain exit because its thread still
+returns through it. The page's "reaped" note follows destruction, and the
+remote node must report close before logout. The existing watchdog remains.
+
+The full ARM64 sweep then caught a session-wait handoff race in the
+ReleaseSafe kernel row: the helper replied to Alice's wait before clearing
+`wait_active`, so her caller could issue Bob's wait on another core and
+receive "busy". The helper now snapshots its session and reply token,
+finishes cleanup, releases the worker slot, then replies using that snapshot.
+The next request may replace shared handoff fields as soon as it is accepted.
+The existing users drill's consecutive waits exercise the boundary; refusals
+now include their code in its diagnostic log. The lesson is that an IPC reply
+publishes completion to the caller before the replying syscall returns.
+
+`tools/validate.py` provides repeatable native, TCG smoke and full dual-port
+runs with preflight checks and separate timestamped evidence directories.
+It probes KVM acceleration and forbids fallback with `-Drequire-kvm` in
+the AMD64 full gate, and records firmware hashes, tool versions, revision,
+dirty state and commands, and preserves failed status while running the other
+port. GitHub Actions defines native AMD64 Debug/ReleaseSafe and hosted TCG
+smoke on both ports per change, manual run and weekly. The smoke image is
+Ubuntu 26.04 with distro QEMU 10.2/OVMF and checksum-verified Limine 12.9.3.
+Build and execution share `tools/check_filter.zig`: base names include their
+ReleaseSafe row and explicit `+rs` names select only that row. Filtered checks
+compile only selected kernels; interactive shell/login targets retain their
+own dependencies. This avoids compiling both full 83-kernel sets (about 91 MB
+per AMD64 variant) on a hosted smoke runner with limited disk and CPU.
+A separately enabled dedicated AMD KVM runner can perform both full gates on
+main and weekly; that job remains disabled pending hardware. Provisioning is
+documented in tools/README.
+
+Validation of the initial recovery: **83/83 AMD64 KVM and 83/83
+ARM64 TCG**, four drills at a time, including all six ReleaseSafe rows.
+Browser, chrome scale round trips and remote-page rendering/closure each
+passed three isolated repetitions on each port. Users passed three per mode
+on AMD64 and five per mode on ARM64. Native Debug and ReleaseSafe each pass
+345 tests (three optional fixture skips); shell tooling passes 20 and the
+validation helper passes five integration checks. The fast TCG smoke passes
+10/10 rows on each port, using compositor pixel assertions.
+
+The interactive `gui` drill also runs in TCG smoke. QEMU traces exposed
+`virtio_input_queue_full` exactly around the second select-all: raw modifier
+and A frames were dropped, producing either `MossxMossx` or a literal trailing
+`v`. Buffered semantic traces confirmed the editor never received select-all;
+this was input admission, not clipboard replacement. The gallery now opts into
+`trace_input: true`: completed renders log a numbered acknowledgement with
+no key or field contents. The driver waits for each semantic input's render,
+then checks the same exact final state, password protection and two dialog
+round trips. A wrong final state fails immediately. Raw QEMU key/overflow
+traces remain in the evidence.
+
+The acknowledgement run also exposed why the guest fell behind: after the
+firmware console filled, every log line repainted a full screen while the
+logger masked interrupts, about 0.9 seconds under AMD64 TCG. Waiting for each
+render made that cost cross the existing 60-second watchdog. Console scrolls
+now repaint only changed character cells, retaining every log line and the
+same memory bound. The native pixel comparison covers the optimization; the
+QEMU sequence still uses the original queues and watchdog. A QMP reply means
+emulator acceptance, not guest consumption; harnesses must observe progress,
+and kernel diagnostics must avoid needless MMIO under an interrupt lock.
+
+The original full-gate metadata, source hashes and per-node captures are in
+`zig-out/validation/20261020T124145.622370Z-full/`. The queue-overflow trace is
+in `zig-out/validation/tcg-edit-overflow/`, and the acknowledged run before
+the console fix in `zig-out/validation/tcg-edit-ack-before-console/`.
+The final follow-up gates pass **83/83 AMD64 KVM and 83/83 ARM64 TCG**;
+`zig-out/validation/20261020T140520.962134Z-full/` retains the final ARM64
+run and an `amd64-final/` revalidation after sharing the build filter.
+Native Debug and ReleaseSafe pass 347 tests with three optional fixture
+skips; shell tooling passes 20 and validation-helper integration passes five.
+The repaired AMD64 TCG gallery passes three repetitions alongside ReleaseSafe
+storage, about 10 seconds per gallery run with no input-queue overflow. Expanded
+TCG smoke passes 11/11 rows on each port, retained in
+`zig-out/validation/20261020T144353.897429Z-smoke/`.
 
 Boot contract (Phase 0): the bootable artifact is a raw arm64 Image (Linux
 boot protocol) objcopy'd from the kernel ELF, which is kept for symbols and

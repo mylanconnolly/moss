@@ -592,6 +592,23 @@ fn waitSwitched(t: *Thread) void {
     while (t.switching.load(.acquire)) std.atomic.spinLoopHint();
 }
 
+/// Whether `t` has finished switching away on whatever core last ran
+/// it, given a moment: the other side of a switch is a few dozen
+/// instructions, so a short spin is nearly always enough. False means
+/// it is not safe to run `t` yet and the caller must not keep waiting
+/// (see scheduleLocked).
+fn switchedSoon(t: *Thread) bool {
+    var spins: u32 = 0;
+    while (t.switching.load(.acquire)) : (spins += 1) {
+        if (spins == 2000) return false;
+        std.atomic.spinLoopHint();
+    }
+    return true;
+}
+/// Times a core put a still-switching thread back and ran something
+/// else (the debug dump shows it).
+var deferred_switches: u64 = 0;
+
 /// Timer-tick hook, called from IRQ context (IRQs masked) on every core.
 /// Core 0 additionally advances global time and wakes due sleepers.
 pub fn onTick(is_timekeeper: bool) void {
@@ -920,7 +937,7 @@ fn scheduleLocked() void {
         }
         break :blk null;
     };
-    const next: *Thread = if (picked) |t| t else if (prev.state == .running and !(prev != cpu.idle and overBudget(prev))) {
+    var next: *Thread = if (picked) |t| t else if (prev.state == .running and !(prev != cpu.idle and overBudget(prev))) {
         prev.switching.store(false, .release);
         cpu.lock.unlock();
         return; // nothing else to run, keep going
@@ -934,8 +951,41 @@ fn scheduleLocked() void {
         return;
     }
     // Woken while still switching away on another core: let that core
-    // finish saving it before we run it here.
-    waitSwitched(next);
+    // finish saving it before we run it here — but never wait for it
+    // without bound. The other core may be standing exactly here,
+    // waiting for OUR outgoing thread, which it was handed the same way:
+    // two threads on two cores that block at once and are each woken
+    // onto the other's queue (a call and its reply crossing). Each core
+    // then holds its run-queue lock, interrupts masked, waiting for a
+    // flag only the other can clear by finishing its own switch, and
+    // every other core queues up behind the two locks. (2026-11-30: the
+    // desktop drills' intermittent failures, three cores stalled, the
+    // watchdog's dump naming this line on two of them.) So: a short
+    // spin, which is all the common case needs, and then the thread
+    // goes back to the head of the queue and this core runs something
+    // whose context is certainly at rest — the thread it was running,
+    // if that can go on, or its idle thread — and asks to be
+    // rescheduled at once. Its own switch then completes, the other
+    // core's wait ends, and the thread is picked up a moment later.
+    if (!switchedSoon(next)) {
+        next.queued_on = cpu.id;
+        cpu.queue.prepend(&next.node);
+        deferred_switches += 1;
+        cpu.need_resched = true;
+        arch.intc.kick(cpu.id);
+        if (prev.state == .running and !(prev != cpu.idle and overBudget(prev))) {
+            prev.switching.store(false, .release);
+            cpu.lock.unlock();
+            return;
+        }
+        next = cpu.idle;
+        if (next == prev) {
+            prev.state = .running;
+            prev.switching.store(false, .release);
+            cpu.lock.unlock();
+            return;
+        }
+    }
 
     chargeRun(prev, now);
     next.run_start = now;

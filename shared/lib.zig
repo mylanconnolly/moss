@@ -6,6 +6,12 @@
 //! (layout, text editing, icons) lives in the toolkit, lib/ui.
 
 const std = @import("std");
+
+/// The flattened-devicetree parser (lib/dt.zig), for the two that read
+/// one: the kernel (its memory, cores and interrupt controller) and
+/// dtsvc (the devices). Only builds that wire the `dt` module in may
+/// name it.
+pub const dt = @import("dt");
 pub const picker = @import("filepicker.zig");
 pub const apps = @import("apps.zig");
 pub const menus = @import("menus.zig");
@@ -211,6 +217,33 @@ pub const Syscall = enum(u64) {
     /// printed — in a ring; the introspect cap (or a spawner) reads it,
     /// the same authority that sees the ledger.
     log_read = 46,
+    /// platform_register(platform_handle, kind, mmio_pa, mmio_len, intid)
+    /// -> x1 = a device handle: register a device the platform describes
+    /// outside any bus (a devicetree UART) — one page-aligned register
+    /// range and at most one interrupt (0 = none). The devicetree
+    /// enumerator's call (dtsvc), as device_register is pcisvc's; the
+    /// platform capability is root's boot grant, handed to it. The
+    /// kernel refuses a range that is RAM, one it drives itself or the
+    /// PCI windows, and an interrupt that is not a free shared line.
+    platform_register = 47,
+    /// console_claim(uart_device_handle) -> x1 = the log offset to read
+    /// from. The caller's driver now owns the console UART outright: the
+    /// kernel stops writing it and only appends log lines to its ring,
+    /// which the owner prints (console_read). The device's interrupt
+    /// notification is signalled when there are lines to print. busy if
+    /// another domain holds the console; the kernel takes it back when
+    /// the owner dies, and to panic.
+    console_claim = 48,
+    /// console_read(uart_device_handle, from, buf, len) -> x1 = bytes
+    /// copied (whole lines), x2 = the offset they start at, x3 = the
+    /// log's head. The console owner's log_read; `from` also
+    /// acknowledges every byte before it as printed, which is what the
+    /// kernel reprints if it has to take the console back.
+    console_read = 49,
+    /// devicetree_map(platform_handle) -> x1 = the address of the
+    /// firmware's devicetree blob, mapped read-only into the caller,
+    /// x2 = its length. bad_state on a machine that has none.
+    devicetree_map = 50,
     _,
 };
 
@@ -231,6 +264,43 @@ pub const CapKind = enum(u64) {
     hypervisor = 12,
     clock = 13,
     vm = 14,
+    platform = 15,
+};
+
+/// A bus driver's service to the drivers of the devices behind it.
+pub const BusReq = union(enum(u64)) {
+    /// Answered once the bus is configured: `up` when the devices behind
+    /// it can be reached at the addresses the platform describes.
+    ready: void,
+    /// Let the devices behind the bus read and write memory (PCI bus
+    /// mastering). What they can reach is the kernel's to confine, not
+    /// the bus driver's; `up` when it is on.
+    master: void,
+};
+
+pub const BusResp = union(enum(u64)) {
+    up: void,
+    down: void,
+};
+
+/// A pin driver's service. Which pin is the channel's badge, never a
+/// word in the message.
+pub const PinReq = union(enum(u64)) {
+    /// From the supervisor's unbadged channel only: the reply attaches
+    /// a channel badged for `pin`. Refused while the pin has a holder.
+    derive: struct { pin: u64 },
+    /// Make the pin an output at this level.
+    drive: struct { high: u64 },
+    /// Stop driving it. Also done when the holder's last cap dies.
+    release: void,
+    /// -> level
+    read: void,
+};
+
+pub const PinResp = union(enum(u64)) {
+    ok: void,
+    level: struct { high: u64 },
+    refused: void,
 };
 
 /// The enumerator's service: `next` hands over the next device cap.
@@ -477,6 +547,12 @@ pub const ImageId = enum(u64) {
     jsrun = 43,
     webnode = 44,
     webexit = 45,
+    uart = 46,
+    ramblk = 47,
+    rng200 = 48,
+    dtsvc = 49,
+    rp1pins = 50,
+    pciebrcm = 51,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -879,9 +955,20 @@ pub const CapTag = enum(u64) {
     /// program that speaks TLS or rasterizes text itself needs, and what
     /// a session forwards to its apps — the browser is the first.
     assets = 34,
+    /// The platform capability: for the devicetree enumerator, which
+    /// maps the tree with it and registers the devices it finds.
+    platform = 35,
+    /// The driver of the bus a device sits behind (a PCIe link's host
+    /// controller): a program whose device is reached through that bus
+    /// asks it `BusReq.ready` first and proceeds on `up`.
+    bus = 36,
+    /// One pin of a pin controller, as a channel to its driver badged
+    /// for that pin (`PinReq`): the holder drives, reads or lets go of
+    /// that pin and no other.
+    pin = 37,
 };
 
-pub const cap_tag_count = 35;
+pub const cap_tag_count = 38;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
@@ -899,11 +986,36 @@ pub const DeviceKind = enum(u64) {
     rng = 4,
     gpu = 16,
     input = 18,
+    /// Not virtio and not on a PCI bus: a UART the platform describes
+    /// (a PL011 from the devicetree), registered by the kernel and
+    /// reached through the platform capability. One page of registers
+    /// and an interrupt line; it cannot DMA.
+    uart = 32,
+    /// A hardware random number generator the platform describes (the
+    /// Pi 5's RNG200): a page of registers, as `uart` is.
+    hwrng = 33,
+    /// An Ethernet controller of the Cadence GEM family the platform
+    /// describes (the Raspberry Pi 5's, inside RP1).
+    gem = 34,
+    /// Broadcom's PCIe host controller (`brcm,bcm2712-pcie`): the
+    /// Raspberry Pi 5's links to RP1 and to the external connector.
+    /// Whoever holds it programs what the link's devices may reach.
+    pcie_brcm = 35,
+    /// RP1's clock block: what gates and divides the clocks of RP1's
+    /// peripherals (the Ethernet controller's among them).
+    rp1_clocks = 36,
+    /// RP1's pin block: the function select, level and pad of each of
+    /// its 54 pins (the 40-pin header's, and board lines such as the
+    /// Ethernet PHY's reset).
+    rp1_gpio = 37,
 };
 
-/// One past the highest DeviceKind value: pcisvc's range pre-filter for
+/// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
 /// virtio functions. Membership is what actually gates (intToEnum).
-pub const device_kind_count = 19;
+pub const virtio_kind_count = 19;
+
+/// One past the highest DeviceKind value: what a per-kind table holds.
+pub const device_kind_count = 38;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a
@@ -2468,7 +2580,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

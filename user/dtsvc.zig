@@ -1,0 +1,148 @@
+//! The devicetree enumerator: firmware's description of the machine,
+//! read by a program. What pcisvc is for the PCI bus, for the devices a
+//! board has outside any bus — its console UART, an SoC's random number
+//! generator, and as drivers are written, the rest of a Raspberry Pi.
+//!
+//! Root hands it the platform capability. With that it maps the
+//! firmware's devicetree read-only (`devicetree_map`), finds the nodes
+//! it knows a driver for, and registers each as a platform device
+//! (`platform_register`: one register range, at most one interrupt) —
+//! the kernel vets every range and line it is asked for, since the tree
+//! is firmware's and this is a program. It then serves the device
+//! capabilities to root in the order found (the enumerator protocol,
+//! `PciReq.next`), exactly as pcisvc does. It drives nothing.
+//!
+//! A new board device is a row in `known` (or, for a device the tree
+//! singles out some other way, a few lines like the console's) and a
+//! driver program — no kernel change. A machine described by ACPI
+//! rather than a devicetree gets an enumerator of its own.
+
+const std = @import("std");
+const shared = @import("shared");
+const usys = @import("usys.zig");
+const boot = @import("boot.zig");
+
+const dt = shared.dt;
+
+comptime {
+    asm (usys.imageHeader("dtsvc"));
+}
+
+pub const panic = std.debug.FullPanic(uPanic);
+
+fn uPanic(_: []const u8, _: ?usize) noreturn {
+    usys.exit(255);
+}
+
+/// Devices found by what they are: the first node with this compatible.
+const Known = struct {
+    compatible: []const u8,
+    kind: shared.DeviceKind,
+    /// Whether its driver takes the node's interrupt (a polled device's
+    /// line is not handed over).
+    interrupt: bool,
+    /// The device's extent when it is more than the node's first `reg`
+    /// entry (several entries, one block): 0 takes the first entry's.
+    span: u64 = 0,
+};
+const known = [_]Known{
+    // The Raspberry Pi 5's hardware random number generator (rng200).
+    .{ .compatible = "brcm,bcm2711-rng200", .kind = .hwrng, .interrupt = false },
+    // The Raspberry Pi 5's Ethernet controller, inside RP1 behind a PCIe
+    // link the bootloader brought up. Its interrupt is RP1's own, not a
+    // GIC line the tree can name here, so none is handed over yet.
+    .{ .compatible = "raspberrypi,rp1-gem", .kind = .gem, .interrupt = false },
+    // RP1's clock block.
+    .{ .compatible = "raspberrypi,rp1-clocks", .kind = .rp1_clocks, .interrupt = false },
+    // RP1's pins: three `reg` entries (function select, levels, pads)
+    // 64 KiB apart, taken as the one block they are.
+    .{ .compatible = "raspberrypi,rp1-gpio", .kind = .rp1_gpio, .interrupt = false, .span = 0x30000 },
+};
+
+/// Devices found by where they are, when what they are does not single
+/// one out: the Pi 5 has three PCIe controllers with one compatible, and
+/// the one RP1 sits behind is the node at this path.
+const KnownPath = struct { path: []const u8, kind: shared.DeviceKind };
+const known_paths = [_]KnownPath{
+    .{ .path = "/axi/pcie@1000120000", .kind = .pcie_brcm },
+};
+
+const max_found = 16;
+const Found = struct { cap: u64, kind: u64 };
+var found: [max_found]Found = undefined;
+var nfound: usize = 0;
+
+var platform_h: u64 = 0;
+
+export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
+    const setup = boot.take(chan_h);
+    platform_h = setup.cap(.platform);
+    if (platform_h == 0) {
+        _ = usys.log(log_h, "dtsvc: not handed the platform capability; nothing to enumerate");
+        usys.exit(0);
+    }
+    const m = usys.devicetreeMap(platform_h);
+    if (m.err == .ok) {
+        if (dt.Fdt.parse(@ptrFromInt(m.data[0]))) |fdt| {
+            if (fdt.totalSize() <= m.data[1]) enumerate(log_h, fdt);
+        } else |_| _ = usys.log(log_h, "dtsvc: the firmware's devicetree does not parse");
+    }
+    if (nfound == 0) _ = usys.log(log_h, "dtsvc: no devices this system has a driver for in the devicetree");
+
+    // Serve the devices to root, in the order found.
+    var next: usize = 0;
+    while (true) {
+        const r = usys.recvMsg(chan_h);
+        if (r.err == .peer_dead) usys.exit(0);
+        if (r.err != .ok) usys.exit(162);
+        const req = shared.decodeMsg(shared.PciReq, r.data) orelse continue;
+        switch (req) {
+            .next => {
+                if (next < nfound) {
+                    _ = usys.replyTyped(shared.PciResp, chan_h, .{ .device = .{ .kind = found[next].kind } }, found[next].cap);
+                    next += 1;
+                } else {
+                    _ = usys.replyTyped(shared.PciResp, chan_h, .done, 0);
+                }
+            },
+        }
+    }
+}
+
+fn enumerate(log_h: u64, fdt: dt.Fdt) void {
+    // The console: the node /chosen's stdout-path names — a tree may
+    // hold several UARTs, and only the firmware says which is the
+    // console. A PL011 is what the serial console driver drives.
+    if (fdt.stdoutPath()) |path| {
+        if (fdt.deviceByPath(path)) |d| {
+            if (!d.is("arm,pl011")) {
+                _ = usys.log(log_h, "dtsvc: the console the firmware names is not a PL011; no serial console driver for it");
+            } else if (d.intid) |intid| {
+                register(log_h, .uart, d, intid);
+            } else _ = usys.log(log_h, "dtsvc: the console UART has no interrupt in the devicetree; not registered");
+        }
+    }
+    for (known) |k| {
+        var d = fdt.deviceByCompatible(&.{k.compatible}) orelse continue;
+        if (k.span != 0) d.size = k.span;
+        register(log_h, k.kind, d, if (k.interrupt) d.intid orelse 0 else 0);
+    }
+    for (known_paths) |k| {
+        const d = fdt.deviceByPath(k.path) orelse continue;
+        register(log_h, k.kind, d, 0);
+    }
+}
+
+/// Register one device: the pages its registers lie in, and its line.
+fn register(log_h: u64, kind: shared.DeviceKind, d: dt.Fdt.Device, intid: u32) void {
+    if (nfound == max_found) return;
+    const first = d.base & ~@as(u64, 4095);
+    const len = ((d.base + @max(d.size, 1) + 4095) & ~@as(u64, 4095)) - first;
+    const r = usys.platformRegister(platform_h, @intFromEnum(kind), first, len, intid);
+    if (r.err != .ok) {
+        _ = usys.log(log_h, if (r.err == .denied) "dtsvc: the kernel refused a device the devicetree describes (its range or interrupt is not a device's to have)" else "dtsvc: a device could not be registered");
+        return;
+    }
+    found[nfound] = .{ .cap = r.data[0], .kind = @intFromEnum(kind) };
+    nfound += 1;
+}

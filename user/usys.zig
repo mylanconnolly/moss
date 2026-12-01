@@ -272,6 +272,29 @@ pub fn windowMap(window: u64, page_off: u64, pages: u64) IpcResult {
 /// data[0] = device handle, data[1] = the message interrupt id (0 =
 /// none), data[2] = the doorbell address, data[3] = the data word the
 /// device writes to it.
+/// console_claim(uart device): data[0] = the log offset to read from.
+pub fn consoleClaim(uart: u64) IpcResult {
+    return syscall6(.console_claim, uart, 0, 0, 0, 0, 0);
+}
+
+/// console_read(uart device, from, buf): data[0] = bytes copied,
+/// data[1] = their offset, data[2] = the log's head.
+pub fn consoleRead(uart: u64, from: u64, buf: []u8) IpcResult {
+    return syscall6(.console_read, uart, from, @intFromPtr(buf.ptr), buf.len, 0, 0);
+}
+
+/// platform_register(platform, kind, mmio_pa, mmio_len, intid):
+/// data[0] = the device handle.
+pub fn platformRegister(platform: u64, kind: u64, mmio_pa: u64, mmio_len: u64, intid: u64) IpcResult {
+    return syscall6(.platform_register, platform, kind, mmio_pa, mmio_len, intid, 0);
+}
+
+/// devicetree_map(platform): data[0] = the blob's address (read-only),
+/// data[1] = its length.
+pub fn devicetreeMap(platform: u64) IpcResult {
+    return syscall6(.devicetree_map, platform, 0, 0, 0, 0, 0);
+}
+
 pub fn deviceRegister(ecam: u64, sid: u64, kind: u64, bar_pa: u64, bar_len: u64, pin_bar: u64) IpcResult {
     return syscall6(.device_register, ecam, sid, kind, bar_pa, bar_len, pin_bar);
 }

@@ -1,0 +1,10 @@
+# RP1's pins (Raspberry Pi 5): the one holder of the pin block, which
+# hands out single pins. Started by whatever is given one
+# (`{ tag: pin, unit: rp1-pins, pin: 32 }`).
+{
+  image: rp1pins
+  give: [
+    { tag: bus, unit: pcie-rp1 }
+    { tag: device, device: rp1_gpio }
+  ]
+}

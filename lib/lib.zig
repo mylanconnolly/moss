@@ -28,8 +28,10 @@ pub const image = @import("image.zig");
 pub const svg = @import("svg.zig");
 pub const woff2 = @import("woff2.zig");
 pub const xts = @import("xts.zig");
+pub const rnghealth = @import("rnghealth.zig");
 
 test {
+    _ = rnghealth;
     _ = editor;
     _ = edid;
     _ = ui;

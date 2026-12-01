@@ -436,8 +436,8 @@ fn uartByte(b: u8) void {
 
 // ---------------------------------------------------------- devicetree
 
-/// A flattened devicetree for the moss guest: memory, bootargs, PSCI
-/// over HVC, and for a pool node the PCIe host (ECAM, MMIO window, INTx
+/// A flattened devicetree for the moss guest: memory, bootargs, the
+/// interrupt controller, PSCI over HVC, and for a pool node the PCIe host (ECAM, MMIO window, INTx
 /// base) its passed-through devices sit behind. Returns the bytes
 /// written (0 = the buffer was too small).
 fn writeDtb(buf: []u8, ram_bytes: u64, node: bool) usize {
@@ -488,6 +488,14 @@ fn writeDtb(buf: []u8, ram_bytes: u64, node: bool) usize {
         for ([_]u32{ 0, 0, 0, 1, 0, 0, 0, 0, intx_base, 4 }) |c| w.word(c);
         w.word(2);
     }
+    // The interrupt controller the VMM emulates: a GICv3's distributor
+    // and one redistributor frame per possible vCPU.
+    w.word(1);
+    w.str("intc@8000000");
+    w.propStr(s_compat, "arm,gic-v3");
+    w.prop(s_reg, 32);
+    for ([_]u32{ 0, @truncate(gicd_base), 0, 0x1_0000, 0, @truncate(gicr_base), 0, 0x10_0000 }) |c| w.word(c);
+    w.word(2);
     w.word(1);
     w.str("psci");
     w.propStr(s_compat, "arm,psci-1.0");

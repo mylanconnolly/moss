@@ -1,11 +1,12 @@
 //! Networking, by x2:
-//!   1 "netsvc"  — virtio-net driver + a deliberately tiny dual-stack
-//!                 TCP/IP in one userspace process. The ABI is IPv6-native
+//!   1 "netsvc"  — a network card (`nic.zig`; virtio-net today) and a
+//!                 deliberately tiny dual-stack TCP/IP in one userspace
+//!                 process. The ABI is IPv6-native
 //!                 (every address is 128 bits; IPv4 rides v4-mapped), and
 //!                 the wire speaks both families: ARP for v4, NDP/ICMPv6
-//!                 for v6. TCP is stop-and-wait (one unacked segment per
-//!                 socket), in-order receive only, fixed windows, no
-//!                 options — enough for the fabric protocol and a demo,
+//!                 for v6. TCP has a bounded sliding send window, queued
+//!                 output under NIC backpressure, bounded out-of-order
+//!                 receive and MSS negotiation — enough for the fabric,
 //!                 not an RFC museum. Network access is a badged view;
 //!                 filtered views hold a one-destination outbound allowlist
 //!                 and may not listen or derive. Local destinations (own
@@ -22,7 +23,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const usys = @import("usys.zig");
-const virtio = @import("virtio.zig");
+const Nic = @import("nic.zig").Nic;
 const fsc = @import("fsclient.zig");
 const boot = @import("boot.zig");
 const mosslib = @import("mosslib");
@@ -80,8 +81,18 @@ fn takeDevices(setup: *const boot.Setup) void {
         ifaces[n_ifaces] = .{ .used = true, .index = @intCast(n_ifaces), .dev_h = h };
         n_ifaces += 1;
     }
+    // A board's own Ethernet (the Raspberry Pi 5's), with what its
+    // driver needs beside the device.
+    const gem = setup.device(.gem);
+    if (gem != 0 and n_ifaces < max_ifaces) {
+        ifaces[n_ifaces] = .{ .used = true, .index = @intCast(n_ifaces), .dev_h = gem, .kind = .gem };
+        n_ifaces += 1;
+    }
+    nic_aux = .{ .log = glog, .bus = setup.cap(.bus), .pin = setup.cap(.pin) };
     if (n_ifaces == 0) usys.exit(169);
 }
+
+var nic_aux: @import("nic.zig").Aux = .{};
 
 // ------------------------------------------------------------- settings
 //
@@ -310,25 +321,9 @@ const Iface = struct {
     index: u8 = 0,
     // The device.
     dev_h: u64 = 0,
-    dev: virtio.Dev = undefined,
-    vq_va: u64 = 0,
-    vq_dev: u64 = 0,
-    rx_va: u64 = 0,
-    rx_dev: u64 = 0,
-    tx_va: u64 = 0,
-    tx_dev: u64 = 0,
-    rx_shadow: u16 = 0,
-    rx_seen: u16 = 0,
-    tx_shadow: u16 = 0,
-    tx_seen: u16 = 0,
-    tx_free: u8 = (1 << n_tx) - 1,
+    kind: shared.DeviceKind = .net,
+    nic: Nic = undefined,
     mac: [6]u8 = @splat(0),
-    rx_frames: u64 = 0,
-    tx_frames: u64 = 0,
-    /// Drains that found the receive ring entirely used: the device had
-    /// nowhere to put the next frame until this drain (a dropped frame
-    /// shows as a retransmission, not here).
-    rx_ring_full: u64 = 0,
     // Addressing.
     mode: shared.IfaceMode = .off,
     up: bool = false,
@@ -757,144 +752,28 @@ fn nextHopMac(f: *Iface, hop: Addr) ?[6]u8 {
     return null;
 }
 
-// ---------------------------------------------------------------- virtio
-
-const Desc = extern struct { addr: u64, len: u32, flags: u16, next: u16 };
-const desc_f_write = 2;
-const qn = 8;
-const vnet_hdr = 12;
-const frame_cap = 2048;
-const n_rx = 8;
-const n_tx = 4;
+// ----------------------------------------------------------------- the card
+//
+// Everything about the device is in `nic.zig`; from here down the
+// service names no hardware.
 
 var irq_notif: u64 = 0;
 
 const bit_irq: u64 = 1;
 const bit_tick: u64 = 2;
 
-const Q = struct { desc: u64, avail: u64, used: u64, idx: u32 };
-const rxq: Q = .{ .desc = 0, .avail = 128, .used = 256, .idx = 0 };
-const txq: Q = .{ .desc = 512, .avail = 640, .used = 768, .idx = 1 };
-
-fn qDescs(f: *Iface, q: Q) [*]volatile Desc {
-    return @ptrFromInt(f.vq_va + q.desc);
-}
-fn qAvailIdx(f: *Iface, q: Q) *volatile u16 {
-    return @ptrFromInt(f.vq_va + q.avail + 2);
-}
-fn qAvailRing(f: *Iface, q: Q) [*]volatile u16 {
-    return @ptrFromInt(f.vq_va + q.avail + 4);
-}
-fn qUsedIdx(f: *Iface, q: Q) *volatile u16 {
-    return @ptrFromInt(f.vq_va + q.used + 2);
-}
-fn qUsedElem(f: *Iface, q: Q, i: u16) *volatile extern struct { id: u32, len: u32 } {
-    return @ptrFromInt(f.vq_va + q.used + 4 + @as(u64, i % qn) * 8);
-}
-
-/// Bring one NIC up: queues, the MAC from config space, receive buffers.
-fn netInit(f: *Iface) void {
-    f.dev = virtio.Dev.open(f.dev_h, .net) orelse {
-        usys.exit(172);
-    };
-    if (usys.irqBind(f.dev_h, irq_notif, 0) != .ok) usys.exit(173);
-
-    const dma = usys.dmaAlloc(7);
-    if (dma.err != .ok) usys.exit(174);
-    f.vq_va = dma.data[0];
-    f.vq_dev = dma.data[1];
-    f.rx_va = f.vq_va + 4096;
-    f.rx_dev = f.vq_dev + 4096;
-    f.tx_va = f.vq_va + 5 * 4096;
-    f.tx_dev = f.vq_dev + 5 * 4096;
-
-    _ = f.dev.negotiate(1 << 5, 0) orelse usys.exit(175); // MAC
-    for ([_]Q{ rxq, txq }) |q| {
-        if (!f.dev.queueSetup(@intCast(q.idx), qn, f.vq_dev + q.desc, f.vq_dev + q.avail, f.vq_dev + q.used)) usys.exit(176);
-    }
-    f.dev.driverOk();
-
-    // Config space is read in aligned words (unaligned MMIO faults).
-    const m0 = f.dev.devRead32(0);
-    const m1 = f.dev.devRead32(4);
-    f.mac = .{
-        @truncate(m0),       @truncate(m0 >> 8),
-        @truncate(m0 >> 16), @truncate(m0 >> 24),
-        @truncate(m1),       @truncate(m1 >> 8),
-    };
-
-    for (0..n_rx) |i| {
-        qDescs(f, rxq)[i] = .{
-            .addr = f.rx_dev + i * frame_cap,
-            .len = frame_cap,
-            .flags = desc_f_write,
-            .next = 0,
-        };
-        qAvailRing(f, rxq)[f.rx_shadow % qn] = @intCast(i);
-        f.rx_shadow +%= 1;
-    }
-    usys.barrier();
-    qAvailIdx(f, rxq).* = f.rx_shadow;
-    usys.barrier();
-    f.dev.notify(@intCast(rxq.idx));
-}
-
-fn wireTx(f: *Iface, frame: []const u8) void {
-    if (f.tx_free == 0) drainTxUsed(f);
-    if (f.tx_free == 0) return; // drop; stop-and-wait retransmits recover
-    var slot: u3 = 0;
-    while (f.tx_free & (@as(u8, 1) << slot) == 0) slot += 1;
-    f.tx_free &= ~(@as(u8, 1) << slot);
-
-    const buf: [*]u8 = @ptrFromInt(f.tx_va + @as(u64, slot) * frame_cap);
-    @memset(buf[0..vnet_hdr], 0);
-    @memcpy(buf[vnet_hdr .. vnet_hdr + frame.len], frame);
-    qDescs(f, txq)[slot] = .{
-        .addr = f.tx_dev + @as(u64, slot) * frame_cap,
-        .len = @intCast(vnet_hdr + frame.len),
-        .flags = 0,
-        .next = 0,
-    };
-    qAvailRing(f, txq)[f.tx_shadow % qn] = slot;
-    f.tx_shadow +%= 1;
-    usys.barrier();
-    qAvailIdx(f, txq).* = f.tx_shadow;
-    usys.barrier();
-    f.dev.notify(@intCast(txq.idx));
-    f.tx_frames += 1;
-}
-
-fn drainTxUsed(f: *Iface) void {
-    while (f.tx_seen != qUsedIdx(f, txq).*) {
-        const e = qUsedElem(f, txq, f.tx_seen);
-        f.tx_free |= @as(u8, 1) << @intCast(e.id);
-        f.tx_seen +%= 1;
-    }
-}
-
-fn drainRxUsed(f: *Iface) void {
-    if (qUsedIdx(f, rxq).* -% f.rx_seen >= qn) f.rx_ring_full += 1;
-    while (f.rx_seen != qUsedIdx(f, rxq).*) {
-        usys.barrier();
-        const e = qUsedElem(f, rxq, f.rx_seen);
-        const buf: [*]const u8 = @ptrFromInt(f.rx_va + @as(u64, e.id) * frame_cap);
-        if (e.len > vnet_hdr) {
-            f.rx_frames += 1;
-            etherInput(f, buf[vnet_hdr..e.len]);
-        }
-        qAvailRing(f, rxq)[f.rx_shadow % qn] = @intCast(e.id);
-        f.rx_shadow +%= 1;
-        usys.barrier();
-        qAvailIdx(f, rxq).* = f.rx_shadow;
-        f.rx_seen +%= 1;
-    }
-    f.dev.notify(@intCast(rxq.idx));
+fn wireTx(f: *Iface, frame: []const u8) bool {
+    return f.nic.send(frame);
 }
 
 fn netTick() void {
     for (ifaces[0..n_ifaces]) |*f| {
-        drainRxUsed(f);
-        drainTxUsed(f);
+        f.nic.poll(f, etherInput);
+    }
+    // A full TX ring leaves TCP data queued, rather than in flight. Retry
+    // after completions even when no ACK arrives to kick tcpOutput.
+    for (&socks) |*s| {
+        if (s.used) tcpOutput(s);
     }
     retransmitScan();
     lookupScan();
@@ -904,8 +783,7 @@ fn netTick() void {
 /// One doorbell for every NIC: whichever raised it, all are drained.
 fn irqDrain() void {
     for (ifaces[0..n_ifaces]) |*f| {
-        _ = f.dev.isrRead();
-        _ = usys.irqAck(f.dev_h, 0);
+        f.nic.ack();
     }
     netTick();
 }
@@ -924,13 +802,17 @@ fn etherInput(f: *Iface, frame: []const u8) void {
 }
 
 fn ethSend(f: *Iface, dst_mac: []const u8, ethertype: u16, payload: []const u8) void {
+    _ = tryEthSend(f, dst_mac, ethertype, payload);
+}
+
+fn tryEthSend(f: *Iface, dst_mac: []const u8, ethertype: u16, payload: []const u8) bool {
     var frame: [14 + 40 + seg_max + 4]u8 = undefined;
     @memcpy(frame[0..6], dst_mac);
     @memcpy(frame[6..12], &f.mac);
     frame[12] = @truncate(ethertype >> 8);
     frame[13] = @truncate(ethertype);
     @memcpy(frame[14 .. 14 + payload.len], payload);
-    wireTx(f, frame[0 .. 14 + payload.len]);
+    return wireTx(f, frame[0 .. 14 + payload.len]);
 }
 
 // -------------------------------------------------------------- ARP (v4)
@@ -1106,11 +988,15 @@ fn ping4(ip: u32) void {
 /// address when it has one, else the outgoing interface's. Dropped, and
 /// the neighbour asked for, when the next hop's MAC is not known yet.
 fn ipSend4(src: ?u32, dst: u32, proto: u8, payload: []const u8) void {
-    const r = route(v4Addr(dst)) orelse return;
-    const dmac = nextHopMac(r.f, r.hop) orelse return;
+    _ = tryIpSend4(src, dst, proto, payload);
+}
+
+fn tryIpSend4(src: ?u32, dst: u32, proto: u8, payload: []const u8) bool {
+    const r = route(v4Addr(dst)) orelse return false;
+    const dmac = nextHopMac(r.f, r.hop) orelse return false;
     var pkt: [20 + seg_max + 4]u8 = undefined;
     const total = 20 + payload.len;
-    if (total > pkt.len) return;
+    if (total > pkt.len) return false;
     pkt[0] = 0x45;
     pkt[1] = 0;
     pbe16(pkt[2..4], @intCast(total));
@@ -1128,18 +1014,22 @@ fn ipSend4(src: ?u32, dst: u32, proto: u8, payload: []const u8) void {
     pkt[10] = @truncate(ipsum >> 8);
     pkt[11] = @truncate(ipsum);
     @memcpy(pkt[20..total], payload);
-    ethSend(r.f, &dmac, 0x0800, pkt[0..total]);
+    return tryEthSend(r.f, &dmac, 0x0800, pkt[0..total]);
 }
 
 /// An IPv6 packet to `dst` by the route. `checksum_icmp`: the payload is
 /// ICMPv6 whose checksum (over the pseudo-header) is computed here once
 /// the source is known.
 fn ipSend6(src: ?Addr, dst: Addr, proto: u8, hop_limit: u8, payload: []const u8, checksum_icmp: bool) void {
-    const r = route(dst) orelse return;
-    const dmac = nextHopMac(r.f, r.hop) orelse return;
+    _ = tryIpSend6(src, dst, proto, hop_limit, payload, checksum_icmp);
+}
+
+fn tryIpSend6(src: ?Addr, dst: Addr, proto: u8, hop_limit: u8, payload: []const u8, checksum_icmp: bool) bool {
+    const r = route(dst) orelse return false;
+    const dmac = nextHopMac(r.f, r.hop) orelse return false;
     var pkt: [40 + seg_max + 4]u8 = undefined;
     const total = 40 + payload.len;
-    if (total > pkt.len) return;
+    if (total > pkt.len) return false;
     pkt[0] = 0x60;
     pkt[1] = 0;
     pkt[2] = 0;
@@ -1164,7 +1054,7 @@ fn ipSend6(src: ?Addr, dst: Addr, proto: u8, hop_limit: u8, payload: []const u8,
         pkt[42] = @truncate(c >> 8);
         pkt[43] = @truncate(c);
     }
-    ethSend(r.f, &dmac, 0x86dd, pkt[0..total]);
+    return tryEthSend(r.f, &dmac, 0x86dd, pkt[0..total]);
 }
 
 // ------------------------------------------------------------- IP input
@@ -1229,6 +1119,9 @@ fn configureAtBoot(f: *Iface) void {
         // The cluster segment: the node's fixed address, for the fabric.
         cfg = .{ .mode = .static, .ip4 = shared.nodeIp4(cluster_node), .prefix4 = 24, .ip6 = addrFromWords(0xfdcc_0000_0000_0000, cluster_node), .prefix6 = 64 };
         f.bcast_delivery = true;
+    } else if (f.kind != .net) {
+        // A real card on a real network: a lease, and nothing assumed.
+        cfg = .{ .mode = .dhcp };
     } else if (f.index == 0) {
         // Slirp serves DHCP (and hands out 10.0.2.15 first); the v6 side
         // stays static — no router advertisements are read yet.
@@ -1315,7 +1208,7 @@ fn addResolver(r: Addr) void {
 
 /// What an interface looks like to a status reader.
 fn statusOf(f: *Iface) shared.IfaceStatus {
-    var st: shared.IfaceStatus = .{ .mac = f.mac, .mode = f.mode, .prefix4 = f.prefix4, .prefix6 = f.prefix6, .ip4 = f.ip4, .gw4 = f.gw4, .ip6 = f.ip6, .gw6 = f.gw6, .rx_frames = f.rx_frames, .tx_frames = f.tx_frames };
+    var st: shared.IfaceStatus = .{ .mac = f.mac, .mode = f.mode, .prefix4 = f.prefix4, .prefix6 = f.prefix6, .ip4 = f.ip4, .gw4 = f.gw4, .ip6 = f.ip6, .gw6 = f.gw6, .rx_frames = f.nic.counters().rx_frames, .tx_frames = f.nic.counters().tx_frames };
     var nb: [8]u8 = undefined;
     const name = f.name(&nb);
     @memcpy(st.name[0..name.len], name);
@@ -2030,6 +1923,10 @@ fn armTimer(s: *Sock) void {
 /// Build one TCP segment for either family; loopback feeds the stack.
 /// `opts` are TCP options (the SYN's MSS), already padded to 4 bytes.
 fn tcpEmit(s: *Sock, seq: u32, flags: u8, opts: []const u8, payload: []const u8) void {
+    _ = tryTcpEmit(s, seq, flags, opts, payload);
+}
+
+fn tryTcpEmit(s: *Sock, seq: u32, flags: u8, opts: []const u8, payload: []const u8) bool {
     var t: [seg_max + 4]u8 = undefined;
     const doff = 20 + opts.len;
     const tcp_len = doff + payload.len;
@@ -2054,7 +1951,7 @@ fn tcpEmit(s: *Sock, seq: u32, flags: u8, opts: []const u8, payload: []const u8)
     // A connection keeps the address it was made with (its interface's,
     // or the one the peer reached); loopback speaks as the peer.
     const src_addr: Addr = if (local) s.raddr else if (!addrIsZero(s.laddr)) s.laddr else blk: {
-        const r = route(s.raddr) orelse return;
+        const r = route(s.raddr) orelse return false;
         break :blk if (v4) v4Addr(r.f.ip4) else r.f.ip6;
     };
 
@@ -2082,9 +1979,9 @@ fn tcpEmit(s: *Sock, seq: u32, flags: u8, opts: []const u8, payload: []const u8)
 
     if (local) {
         tcpInput(src_addr, s.raddr, t[0..tcp_len]);
-        return;
+        return true;
     }
-    if (v4) ipSend4(v4Of(src_addr), v4Of(s.raddr), 6, t[0..tcp_len]) else ipSend6(src_addr, s.raddr, 6, 64, t[0..tcp_len], false);
+    return if (v4) tryIpSend4(v4Of(src_addr), v4Of(s.raddr), 6, t[0..tcp_len]) else tryIpSend6(src_addr, s.raddr, 6, 64, t[0..tcp_len], false);
 }
 
 /// The MSS option we announce.
@@ -2110,7 +2007,7 @@ fn tcpSendSyn(s: *Sock, flags: u8) void {
 
 /// Send the FIN once everything queued has gone out.
 fn tcpSendFin(s: *Sock) void {
-    if (s.fin_sent) return;
+    if (s.fin_sent or s.unsent() != 0) return;
     s.fin_sent = true;
     s.fin_seq = s.snd_nxt;
     s.snd_nxt +%= 1;
@@ -2161,8 +2058,16 @@ fn tcpOutput(s: *Sock) void {
             s.rto = 0;
             armTimer(s);
         }
-        tcpEmit(s, seq, F_PSH | F_ACK, "", data);
+        if (!tryTcpEmit(s, seq, F_PSH | F_ACK, "", data)) {
+            // Advance before emit for synchronous loopback ACKs, but a
+            // packet refused by the NIC/route has never been in flight.
+            s.snd_nxt = seq;
+            break;
+        }
     }
+    // close() can arrive while descriptors or the peer's window are full.
+    // Keep the queued tail ahead of FIN, including on later tick retries.
+    if (s.lingering and s.unsent() == 0) tcpSendFin(s);
 }
 
 /// Retransmit the oldest unacknowledged thing on every socket whose
@@ -2427,7 +2332,8 @@ fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     if (n.err != .ok) usys.exit(170);
     irq_notif = n.data[0];
     for (ifaces[0..n_ifaces]) |*f| {
-        netInit(f);
+        f.nic = Nic.open(f.kind, f.dev_h, irq_notif, nic_aux);
+        f.mac = f.nic.mac();
         configureAtBoot(f);
     }
     logf("netsvc: {d} nic(s) up, resolving gateways", .{n_ifaces});
@@ -2463,7 +2369,7 @@ fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     }
     if (tries == 100) logf("netsvc: a lease or a gateway did not come; serving anyway", .{});
     if (usys.notifyBind(irq_notif) != .ok) usys.exit(178);
-    _ = usys.log(log_h, "netsvc: virtio-net up, serving");
+    _ = usys.log(log_h, "netsvc: up, serving");
 
     views[control_badge] = .{ .used = true, .control = true };
     views[0] = .{ .used = true }; // badge 0: unrestricted root view
@@ -2768,7 +2674,7 @@ fn opClose(badge: u64, idx: u64) shared.NetResp {
     // for one dropped segment before out-of-order bytes were kept.)
     if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0) {
         var ring_full: u64 = 0;
-        for (ifaces[0..n_ifaces]) |*f| ring_full += f.rx_ring_full;
+        for (ifaces[0..n_ifaces]) |*f| ring_full += f.nic.counters().rx_ring_full;
         logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits, ring full {d}x", .{ sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit, ring_full });
     }
     if (s.state == .established or s.state == .close_wait) {

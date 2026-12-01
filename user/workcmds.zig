@@ -109,9 +109,10 @@ const SpawnOut = union(enum) { conn: Conn, failed: []const u8 };
 /// room: a 64 KB growth of mshrun's statics (page-event records that
 /// hold a whole URL) refused every remote spawn on the guest node, and
 /// the chain dump showed the parent fine — the child's own account was
-/// the one short. A host that spawns a worker budgets for this plus its
-/// own image (20 MB units hold one).
-const worker_user_kb: u64 = 8704;
+/// the one short. The AMD64 image and stack exceed 8 MB outright, so
+/// the budget is 12 MB on either port. A host that spawns a worker
+/// budgets for this plus its own image.
+const worker_user_kb: u64 = 12 << 10;
 const worker_kobj_kb: u64 = 1 << 10;
 
 /// Spawn a worker running `handler_src` (the block's body, a script that
