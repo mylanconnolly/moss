@@ -1,6 +1,7 @@
 //! Networking, by x2:
-//!   1 "netsvc"  — virtio-net driver + a deliberately tiny dual-stack
-//!                 TCP/IP in one userspace process. The ABI is IPv6-native
+//!   1 "netsvc"  — a network card (`nic.zig`; virtio-net today) and a
+//!                 deliberately tiny dual-stack TCP/IP in one userspace
+//!                 process. The ABI is IPv6-native
 //!                 (every address is 128 bits; IPv4 rides v4-mapped), and
 //!                 the wire speaks both families: ARP for v4, NDP/ICMPv6
 //!                 for v6. TCP has a bounded sliding send window, queued
@@ -22,7 +23,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const usys = @import("usys.zig");
-const virtio = @import("virtio.zig");
+const Nic = @import("nic.zig").Nic;
 const fsc = @import("fsclient.zig");
 const boot = @import("boot.zig");
 const mosslib = @import("mosslib");
@@ -310,25 +311,9 @@ const Iface = struct {
     index: u8 = 0,
     // The device.
     dev_h: u64 = 0,
-    dev: virtio.Dev = undefined,
-    vq_va: u64 = 0,
-    vq_dev: u64 = 0,
-    rx_va: u64 = 0,
-    rx_dev: u64 = 0,
-    tx_va: u64 = 0,
-    tx_dev: u64 = 0,
-    rx_shadow: u16 = 0,
-    rx_seen: u16 = 0,
-    tx_shadow: u16 = 0,
-    tx_seen: u16 = 0,
-    tx_free: u8 = (1 << n_tx) - 1,
+    kind: shared.DeviceKind = .net,
+    nic: Nic = undefined,
     mac: [6]u8 = @splat(0),
-    rx_frames: u64 = 0,
-    tx_frames: u64 = 0,
-    /// Drains that found the receive ring entirely used: the device had
-    /// nowhere to put the next frame until this drain (a dropped frame
-    /// shows as a retransmission, not here).
-    rx_ring_full: u64 = 0,
     // Addressing.
     mode: shared.IfaceMode = .off,
     up: bool = false,
@@ -757,145 +742,23 @@ fn nextHopMac(f: *Iface, hop: Addr) ?[6]u8 {
     return null;
 }
 
-// ---------------------------------------------------------------- virtio
-
-const Desc = extern struct { addr: u64, len: u32, flags: u16, next: u16 };
-const desc_f_write = 2;
-const qn = 8;
-const vnet_hdr = 12;
-const frame_cap = 2048;
-const n_rx = 8;
-const n_tx = 4;
+// ----------------------------------------------------------------- the card
+//
+// Everything about the device is in `nic.zig`; from here down the
+// service names no hardware.
 
 var irq_notif: u64 = 0;
 
 const bit_irq: u64 = 1;
 const bit_tick: u64 = 2;
 
-const Q = struct { desc: u64, avail: u64, used: u64, idx: u32 };
-const rxq: Q = .{ .desc = 0, .avail = 128, .used = 256, .idx = 0 };
-const txq: Q = .{ .desc = 512, .avail = 640, .used = 768, .idx = 1 };
-
-fn qDescs(f: *Iface, q: Q) [*]volatile Desc {
-    return @ptrFromInt(f.vq_va + q.desc);
-}
-fn qAvailIdx(f: *Iface, q: Q) *volatile u16 {
-    return @ptrFromInt(f.vq_va + q.avail + 2);
-}
-fn qAvailRing(f: *Iface, q: Q) [*]volatile u16 {
-    return @ptrFromInt(f.vq_va + q.avail + 4);
-}
-fn qUsedIdx(f: *Iface, q: Q) *volatile u16 {
-    return @ptrFromInt(f.vq_va + q.used + 2);
-}
-fn qUsedElem(f: *Iface, q: Q, i: u16) *volatile extern struct { id: u32, len: u32 } {
-    return @ptrFromInt(f.vq_va + q.used + 4 + @as(u64, i % qn) * 8);
-}
-
-/// Bring one NIC up: queues, the MAC from config space, receive buffers.
-fn netInit(f: *Iface) void {
-    f.dev = virtio.Dev.open(f.dev_h, .net) orelse {
-        usys.exit(172);
-    };
-    if (usys.irqBind(f.dev_h, irq_notif, 0) != .ok) usys.exit(173);
-
-    const dma = usys.dmaAlloc(7);
-    if (dma.err != .ok) usys.exit(174);
-    f.vq_va = dma.data[0];
-    f.vq_dev = dma.data[1];
-    f.rx_va = f.vq_va + 4096;
-    f.rx_dev = f.vq_dev + 4096;
-    f.tx_va = f.vq_va + 5 * 4096;
-    f.tx_dev = f.vq_dev + 5 * 4096;
-
-    _ = f.dev.negotiate(1 << 5, 0) orelse usys.exit(175); // MAC
-    for ([_]Q{ rxq, txq }) |q| {
-        if (!f.dev.queueSetup(@intCast(q.idx), qn, f.vq_dev + q.desc, f.vq_dev + q.avail, f.vq_dev + q.used)) usys.exit(176);
-    }
-    f.dev.driverOk();
-
-    // Config space is read in aligned words (unaligned MMIO faults).
-    const m0 = f.dev.devRead32(0);
-    const m1 = f.dev.devRead32(4);
-    f.mac = .{
-        @truncate(m0),       @truncate(m0 >> 8),
-        @truncate(m0 >> 16), @truncate(m0 >> 24),
-        @truncate(m1),       @truncate(m1 >> 8),
-    };
-
-    for (0..n_rx) |i| {
-        qDescs(f, rxq)[i] = .{
-            .addr = f.rx_dev + i * frame_cap,
-            .len = frame_cap,
-            .flags = desc_f_write,
-            .next = 0,
-        };
-        qAvailRing(f, rxq)[f.rx_shadow % qn] = @intCast(i);
-        f.rx_shadow +%= 1;
-    }
-    usys.barrier();
-    qAvailIdx(f, rxq).* = f.rx_shadow;
-    usys.barrier();
-    f.dev.notify(@intCast(rxq.idx));
-}
-
 fn wireTx(f: *Iface, frame: []const u8) bool {
-    if (f.tx_free == 0) drainTxUsed(f);
-    if (f.tx_free == 0) return false;
-    var slot: u3 = 0;
-    while (f.tx_free & (@as(u8, 1) << slot) == 0) slot += 1;
-    f.tx_free &= ~(@as(u8, 1) << slot);
-
-    const buf: [*]u8 = @ptrFromInt(f.tx_va + @as(u64, slot) * frame_cap);
-    @memset(buf[0..vnet_hdr], 0);
-    @memcpy(buf[vnet_hdr .. vnet_hdr + frame.len], frame);
-    qDescs(f, txq)[slot] = .{
-        .addr = f.tx_dev + @as(u64, slot) * frame_cap,
-        .len = @intCast(vnet_hdr + frame.len),
-        .flags = 0,
-        .next = 0,
-    };
-    qAvailRing(f, txq)[f.tx_shadow % qn] = slot;
-    f.tx_shadow +%= 1;
-    usys.barrier();
-    qAvailIdx(f, txq).* = f.tx_shadow;
-    usys.barrier();
-    f.dev.notify(@intCast(txq.idx));
-    f.tx_frames += 1;
-    return true;
-}
-
-fn drainTxUsed(f: *Iface) void {
-    while (f.tx_seen != qUsedIdx(f, txq).*) {
-        const e = qUsedElem(f, txq, f.tx_seen);
-        f.tx_free |= @as(u8, 1) << @intCast(e.id);
-        f.tx_seen +%= 1;
-    }
-}
-
-fn drainRxUsed(f: *Iface) void {
-    if (qUsedIdx(f, rxq).* -% f.rx_seen >= qn) f.rx_ring_full += 1;
-    while (f.rx_seen != qUsedIdx(f, rxq).*) {
-        usys.barrier();
-        const e = qUsedElem(f, rxq, f.rx_seen);
-        const buf: [*]const u8 = @ptrFromInt(f.rx_va + @as(u64, e.id) * frame_cap);
-        if (e.len > vnet_hdr) {
-            f.rx_frames += 1;
-            etherInput(f, buf[vnet_hdr..e.len]);
-        }
-        qAvailRing(f, rxq)[f.rx_shadow % qn] = @intCast(e.id);
-        f.rx_shadow +%= 1;
-        usys.barrier();
-        qAvailIdx(f, rxq).* = f.rx_shadow;
-        f.rx_seen +%= 1;
-    }
-    f.dev.notify(@intCast(rxq.idx));
+    return f.nic.send(frame);
 }
 
 fn netTick() void {
     for (ifaces[0..n_ifaces]) |*f| {
-        drainRxUsed(f);
-        drainTxUsed(f);
+        f.nic.poll(f, etherInput);
     }
     // A full TX ring leaves TCP data queued, rather than in flight. Retry
     // after completions even when no ACK arrives to kick tcpOutput.
@@ -910,8 +773,7 @@ fn netTick() void {
 /// One doorbell for every NIC: whichever raised it, all are drained.
 fn irqDrain() void {
     for (ifaces[0..n_ifaces]) |*f| {
-        _ = f.dev.isrRead();
-        _ = usys.irqAck(f.dev_h, 0);
+        f.nic.ack();
     }
     netTick();
 }
@@ -1333,7 +1195,7 @@ fn addResolver(r: Addr) void {
 
 /// What an interface looks like to a status reader.
 fn statusOf(f: *Iface) shared.IfaceStatus {
-    var st: shared.IfaceStatus = .{ .mac = f.mac, .mode = f.mode, .prefix4 = f.prefix4, .prefix6 = f.prefix6, .ip4 = f.ip4, .gw4 = f.gw4, .ip6 = f.ip6, .gw6 = f.gw6, .rx_frames = f.rx_frames, .tx_frames = f.tx_frames };
+    var st: shared.IfaceStatus = .{ .mac = f.mac, .mode = f.mode, .prefix4 = f.prefix4, .prefix6 = f.prefix6, .ip4 = f.ip4, .gw4 = f.gw4, .ip6 = f.ip6, .gw6 = f.gw6, .rx_frames = f.nic.counters().rx_frames, .tx_frames = f.nic.counters().tx_frames };
     var nb: [8]u8 = undefined;
     const name = f.name(&nb);
     @memcpy(st.name[0..name.len], name);
@@ -2457,7 +2319,8 @@ fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     if (n.err != .ok) usys.exit(170);
     irq_notif = n.data[0];
     for (ifaces[0..n_ifaces]) |*f| {
-        netInit(f);
+        f.nic = Nic.open(f.kind, f.dev_h, irq_notif);
+        f.mac = f.nic.mac();
         configureAtBoot(f);
     }
     logf("netsvc: {d} nic(s) up, resolving gateways", .{n_ifaces});
@@ -2798,7 +2661,7 @@ fn opClose(badge: u64, idx: u64) shared.NetResp {
     // for one dropped segment before out-of-order bytes were kept.)
     if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0) {
         var ring_full: u64 = 0;
-        for (ifaces[0..n_ifaces]) |*f| ring_full += f.rx_ring_full;
+        for (ifaces[0..n_ifaces]) |*f| ring_full += f.nic.counters().rx_ring_full;
         logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits, ring full {d}x", .{ sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit, ring_full });
     }
     if (s.state == .established or s.state == .close_wait) {

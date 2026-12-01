@@ -2889,8 +2889,15 @@ Order (each step ends gate-green):
 7. RP1 and its Ethernet (`cdns,macb`): headless is complete. SSH in
    parallel, under QEMU. RP1 is reachable (2026-11-30, see Landed:
    `pciebrcm`); the controller answers and its clocks are already on.
-   Still to do, in order: where `netsvc`'s device half ends and its
-   stack begins (it is virtio-net's today); confinement of RP1's DMA
+   The card is split from the stack (2026-11-30): `user/nic.zig` is
+   the whole of what `netsvc` asks of a network card (open, MAC, send
+   a frame, poll for arrived frames, acknowledge the interrupt), with
+   virtio-net as its one arm; the GEM is a second arm. Decided with
+   it: a card's driver runs inside the network service's domain, which
+   holds the device capability — one owner, no channel per frame, as
+   virtio-net always has. A driver domain of its own behind a frame
+   ring stays possible at that interface and is not planned.
+   Still to do, in order: confinement of RP1's DMA
    before it is made a bus master — the SoC's `bcm2712-iommu` for this
    link with its bypass range off (Linux runs it with the bypass on;
    one table for everything behind RP1, so one domain owns RP1's DMA,

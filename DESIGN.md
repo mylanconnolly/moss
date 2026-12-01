@@ -2348,6 +2348,13 @@ syscall is no longer the bottleneck the lock contention hides behind).
 
 ## Networking
 
+**The card and the stack (2026-11-30):** `user/nic.zig` is everything the
+service knows about a network card — open, MAC, send one Ethernet frame,
+poll for the frames that arrived, acknowledge the interrupt — a tagged
+union with one arm per kind of card (virtio-net today; the Raspberry Pi's
+GEM next). The driver runs in the service's own domain, which holds the
+device capability. `net.zig` below that line names no device.
+
 **As built (Phase 10):** the net service is one userspace process holding
 the virtio-net driver and a deliberately tiny dual-stack TCP/IP: ARP (v4)
 and NDP/ICMPv6 (v6) resolve the slirp gateways at startup; TCP was
