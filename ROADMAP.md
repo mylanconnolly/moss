@@ -2954,7 +2954,7 @@ Order (each step ends gate-green):
    (`dc cvac`, allowed to programs from this change on) and the kernel
    cleans a DMA page when it grants it. QEMU needs neither and proves
    neither.
-   The driver (2026-12-01, `Gem` in `user/nic.zig`, unit `net-rp1`,
+   The driver (2026-12-01, `Gem`, now `user/nic/gem.zig`, unit `net-rp1`,
    started by hand). PROVEN ON THE BOARD 2026-12-01, cable in: the pin
    driver hands over pin 32, the PHY answers, the link comes up at
    1000 Mb/s full duplex and DHCP binds a lease from the router

@@ -2355,6 +2355,20 @@ union with one arm per kind of card (virtio-net, and the Raspberry Pi
 5's GEM). The driver runs in the service's own domain, which holds the
 device capability. `net.zig` below that line names no device.
 
+**One file per driver, one per protocol (2026-12-01):** each kind of
+card is a file under `user/nic/` (`virtio.zig`, `gem.zig`); `nic.zig`
+keeps the union and what the arms share. The stack, which had grown to
+3,100 lines in `net.zig`, is under `user/net/` along the sections it
+already had — `serve` (views and the request loop), `conf`, `iface`,
+`dhcp`, `arp`, `ndp`, `ip`, `udp`, `tcp`, `resolver`, `addr`, `util`,
+and `clients` (the drill's other roles) — and `net.zig` is the entry
+point. A function another file calls is `pub` and named for its file
+(`dhcp.start`, `tcp.output`); the rest stay private. The split was
+made by a script over the section markers and changed no behaviour;
+the state is still module-level variables, now each in the file that
+owns it, and the files still reach into each other's (`iface.ifaces`
+from most of them) — narrowing that is not done.
+
 **A card on a board (2026-12-01):** the Pi's Ethernet needs three things
 virtio-net does not, each a capability in the unit file rather than
 something the driver reaches for: the driver of the bus it sits behind

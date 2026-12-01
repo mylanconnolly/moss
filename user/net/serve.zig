@@ -1,0 +1,496 @@
+//! The service: network views (who may reach what), and the loop that answers their requests.
+//! Part of the network service (`../net.zig`).
+
+const std = @import("std");
+const shared = @import("shared");
+const usys = @import("../usys.zig");
+const Nic = @import("../nic.zig").Nic;
+const addr = @import("addr.zig");
+const conf = @import("conf.zig");
+const dhcp = @import("dhcp.zig");
+const iface = @import("iface.zig");
+const ndp = @import("ndp.zig");
+const resolver = @import("resolver.zig");
+const tcp = @import("tcp.zig");
+const udp = @import("udp.zig");
+const util = @import("util.zig");
+
+const max_views = 16;
+pub const NetView = struct {
+    used: bool = false,
+    filtered: bool = false,
+    /// The control view (badge control_badge): may configure interfaces.
+    control: bool = false,
+    allow: addr.Addr = @splat(0),
+    allow_port: u16 = 0,
+    buf: u64 = 0,
+    /// Signaled when an interface changes (`iface_watch`).
+    iface_bell: u64 = 0,
+};
+/// The last view slot is the control endpoint, minted at start and
+/// handed to the supervisor with `ready`.
+pub const control_badge: u64 = max_views - 1;
+
+pub var views: [max_views]NetView = @splat(.{});
+var serve_a: u64 = 0;
+
+pub fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
+    iface.cluster_node = node;
+    serve_a = chan_h;
+    resolver.resolverInit();
+    const n = usys.notifyCreate();
+    if (n.err != .ok) usys.exit(170);
+    iface.irq_notif = n.data[0];
+    for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+        f.nic = Nic.open(f.kind, f.dev_h, iface.irq_notif, iface.nic_aux);
+        f.mac = f.nic.mac();
+        f.hw_mac = f.mac;
+        const private = if (conf.confFor(f.hw_mac)) |c| c.private orelse conf.conf_private_default else conf.conf_private_default;
+        if (private) {
+            var nb: [8]u8 = undefined;
+            if (f.nic.setMac(@import("../nic.zig").randomMac())) {
+                f.mac = f.nic.mac();
+                util.logf("netsvc: {s} private address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2} on the wire, new each boot", .{ f.name(&nb), f.mac[0], f.mac[1], f.mac[2], f.mac[3], f.mac[4], f.mac[5] });
+            } else util.logf("netsvc: {s} a private address was asked for and this card cannot change its own; using the card's", .{f.name(&nb)});
+        }
+        conf.configureAtBoot(f);
+    }
+    util.logf("netsvc: {d} nic(s) up, resolving gateways", .{iface.n_ifaces});
+
+    // The clock: retransmission must run even when nobody calls and no
+    // frame arrives — a client sleeping on its doorbell after a lost SYN
+    // waits for exactly that. Every tick (a tenth of a second), bit_tick
+    // — the first cut asked for ten of them, believing a tick was 10 ms.
+    // Armed before the wait below, whose DHCP retransmits need it.
+    if (usys.timerArm(iface.irq_notif, usys.msToTicks(100), iface.bit_tick) != .ok) usys.exit(180);
+    // Before serving anyone: every DHCP interface bound and every
+    // configured gateway resolved, so the first client's first packet is
+    // not the one that asks. Bounded (ten seconds): a NIC on a dead
+    // segment is given up on, not waited for forever; the first
+    // interface's lease is what the boot's clients rely on.
+    var tries: u32 = 0;
+    while (tries < 100) : (tries += 1) {
+        var pending = false;
+        for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+            if (f.mode == .dhcp and f.dhcp.state != .bound and f.index == 0) pending = true;
+            if (!f.up or f.bcast_delivery) continue;
+            if (f.gw4 != 0 and iface.nextHopMac(f, addr.v4Addr(f.gw4)) == null) pending = true;
+            if (f.hasGw6() and iface.nextHopMac(f, f.gw6) == null) pending = true;
+            // The resolvers on this link too: the first query would
+            // otherwise be dropped while their MAC is asked for.
+            for (f.resolvers[0..f.n_resolvers]) |r| if (dhcp.onLink(f, r) and !resolver.isLoopback(r) and iface.nextHopMac(f, r) == null) {
+                pending = true;
+            };
+        }
+        if (!pending) break;
+        const w = usys.notifyWait(iface.irq_notif);
+        if (w.err == .ok and w.data[0] & iface.bit_irq != 0) iface.irqDrain() else iface.netTick();
+    }
+    if (tries == 100) util.logf("netsvc: a lease or a gateway did not come; serving anyway", .{});
+    if (usys.notifyBind(iface.irq_notif) != .ok) usys.exit(178);
+    _ = usys.log(log_h, "netsvc: up, serving");
+
+    views[control_badge] = .{ .used = true, .control = true };
+    views[0] = .{ .used = true }; // badge 0: unrestricted root view
+
+    while (true) {
+        const r = usys.recvMsg(serve_a);
+        if (r.err == .interrupted) {
+            const w = usys.notifyWait(iface.irq_notif);
+            if (w.err == .ok and w.data[0] & iface.bit_irq != 0) iface.irqDrain() else iface.netTick();
+            continue;
+        }
+        if (r.err == .peer_dead) usys.exit(0);
+        if (r.err == .client_dead) {
+            releaseView(r.badge);
+            continue;
+        }
+        if (r.err != .ok) usys.exit(179);
+        iface.netTick();
+        const req = shared.decodeMsg(shared.NetReq, r.data) orelse {
+            nreply(nerr(.bad));
+            continue;
+        };
+        const v = if (r.badge < max_views and views[r.badge].used) &views[r.badge] else {
+            nreply(nerr(.bad));
+            continue;
+        };
+        switch (req) {
+            .attach_buf => {
+                if (r.cap != 0) {
+                    const m = usys.shmMap(r.cap);
+                    if (m.err == .ok) {
+                        if (v.buf != 0) _ = usys.shmUnmap(v.buf);
+                        v.buf = m.data[0];
+                    }
+                    _ = usys.capDrop(r.cap); // the mapping keeps its own ref
+                }
+                nreply(.ok);
+            },
+            .tcp_listen => |q| nreply(opListen(v, r.badge, q.port)),
+            .tcp_connect => |q| nreply(opConnect(v, r.badge, q.ip_hi, q.ip_lo, q.port)),
+            .tcp_status => |q| nreply(opStatus(r.badge, q.sock)),
+            .tcp_accept => |q| nreply(opAccept(r.badge, q.sock)),
+            .tcp_poll => |q| nreply(opPoll(r.badge, q.sock)),
+            .tcp_send => |q| nreply(opSend(v, r.badge, q.sock, q.len)),
+            .tcp_recv => |q| nreply(opRecv(v, r.badge, q.sock, q.len)),
+            .tcp_close => |q| nreply(if (udp.udpOf(r.badge, q.sock)) |u| udp.opUdpClose(u) else opClose(r.badge, q.sock)),
+            .udp_bind => |q| nreply(udp.opUdpBind(v, r.badge, q.port)),
+            .udp_send => |q| nreply(udp.opUdpSend(v, r.badge, q.sock, q.port, q.len)),
+            .udp_recv => |q| nreply(udp.opUdpRecv(v, r.badge, q.sock, q.len)),
+            .resolve => |q| nreply(resolver.opResolve(v, r.badge, q.len)),
+            .resolve_check => |q| nreply(resolver.opResolveCheck(v, r.badge, q.lookup)),
+            .ping => |q| nreply(opPing(v, q.ip_hi, q.ip_lo)),
+            .ping_check => nreply(.{ .num = .{ .n = ndp.ping_replies } }),
+            .derive => |q| opDerive(v, q.ip_hi, q.ip_lo, q.port),
+            .handoff => |q| opHandoff(r.badge, q.sock),
+            .watch => |q| nreply(opWatch(r.badge, q.sock, r.cap)),
+            .iface_count => nreply(.{ .num = .{ .n = iface.n_ifaces } }),
+            .iface_status => |q| nreply(conf.opIfaceStatus(v, q.iface)),
+            .iface_configure => |q| nreply(conf.opIfaceConfigure(v, q.iface)),
+            .iface_watch => nreply(conf.opIfaceWatch(v, r.cap)),
+        }
+    }
+}
+
+fn nreply(resp: shared.NetResp) void {
+    _ = usys.replyTyped(shared.NetResp, serve_a, resp, 0);
+}
+
+pub fn nerr(code: shared.NetErr) shared.NetResp {
+    return .{ .net_err = .{ .code = @intFromEnum(code) } };
+}
+
+fn sockOf(badge: u64, idx: u64) ?*tcp.Sock {
+    if (idx >= tcp.max_socks) return null;
+    const s = &tcp.socks[idx];
+    if (!s.used or s.lingering or s.badge != badge) return null;
+    return s;
+}
+
+fn opListen(v: *NetView, badge: u64, port: u64) shared.NetResp {
+    if (v.filtered) return nerr(.denied);
+    if (port == 0 or port > 65535) return nerr(.bad);
+    const i = tcp.sockAlloc() orelse return nerr(.no_space);
+    tcp.socks[i].badge = badge;
+    tcp.socks[i].state = .listen;
+    tcp.socks[i].lport = @intCast(port);
+    return .{ .num = .{ .n = i } };
+}
+
+fn opConnect(v: *NetView, badge: u64, hi: u64, lo: u64, port: u64) shared.NetResp {
+    if (port == 0 or port > 65535) return nerr(.bad);
+    const dst = addr.fromWords(hi, lo);
+    if (v.filtered) {
+        if (!addr.eq(dst, v.allow) or port != v.allow_port) return nerr(.denied);
+    }
+    // No interface can reach it: refused now rather than a SYN to nowhere.
+    const laddr: addr.Addr = if (dhcp.isLocalAddr(dst)) dst else blk: {
+        const r = dhcp.route(dst) orelse return nerr(.refused);
+        break :blk if (addr.isV4Mapped(dst)) addr.v4Addr(r.f.ip4) else r.f.ip6;
+    };
+    const i = tcp.sockAlloc() orelse return nerr(.no_space);
+    const s = &tcp.socks[i];
+    s.badge = badge;
+    s.state = .syn_sent;
+    s.lport = tcp.next_eph;
+    tcp.next_eph +%= 1;
+    if (tcp.next_eph < 40000) tcp.next_eph = 40000;
+    s.laddr = laddr;
+    s.raddr = dst;
+    s.rport = @intCast(port);
+    s.snd_nxt = @truncate(usys.cycles());
+    tcp.sendSyn(s, tcp.F_SYN);
+    return .{ .num = .{ .n = i } };
+}
+
+fn opStatus(badge: u64, idx: u64) shared.NetResp {
+    const s = sockOf(badge, idx) orelse return nerr(.bad);
+    return .{ .num = .{ .n = @intFromEnum(s.state) } };
+}
+
+fn opAccept(badge: u64, idx: u64) shared.NetResp {
+    const l = sockOf(badge, idx) orelse return nerr(.bad);
+    if (l.state != .listen) return nerr(.bad);
+    // Heads that never completed (SYN|ACK retransmits exhausted) are
+    // discarded so they cannot block the queue behind them.
+    while (l.backlog_n > 0 and tcp.socks[l.backlog[0]].state == .closed) {
+        tcp.socks[l.backlog[0]] = .{};
+        backlogPop(l);
+    }
+    if (l.backlog_n == 0) return nerr(.would_block);
+    const ci: u64 = l.backlog[0];
+    // A head that the peer already closed (close_wait) is still a
+    // connection with data to read; only an unfinished handshake waits.
+    if (tcp.socks[ci].state != .established and tcp.socks[ci].state != .close_wait) return nerr(.would_block);
+    backlogPop(l);
+    return .{ .num = .{ .n = ci } };
+}
+
+/// Readiness as recv/accept would see it, without taking anything:
+/// the answer a client holding several sockets on one bell uses to
+/// find the one that rang.
+fn opPoll(badge: u64, idx: u64) shared.NetResp {
+    const s = sockOf(badge, idx) orelse return nerr(.bad);
+    var flags: u64 = 0;
+    if (s.state == .listen) {
+        while (s.backlog_n > 0 and tcp.socks[s.backlog[0]].state == .closed) {
+            tcp.socks[s.backlog[0]] = .{};
+            backlogPop(s);
+        }
+        if (s.backlog_n > 0) {
+            const head = tcp.socks[s.backlog[0]].state;
+            if (head == .established or head == .close_wait) flags |= shared.poll_acceptable;
+        }
+        return .{ .num = .{ .n = flags } };
+    }
+    if (s.rx_len > 0) flags |= shared.poll_readable;
+    if (s.rx_len == 0 and (s.peer_closed or s.state == .closed)) flags |= shared.poll_closed;
+    return .{ .num = .{ .n = flags } };
+}
+
+fn backlogPop(l: *tcp.Sock) void {
+    for (1..l.backlog_n) |i| l.backlog[i - 1] = l.backlog[i];
+    l.backlog_n -= 1;
+}
+
+/// Queue the payload whole (or would_block: a partial send would leave
+/// a client that assumes all-or-nothing with a torn message) and send
+/// what the window allows.
+fn opSend(v: *NetView, badge: u64, idx: u64, len: u64) shared.NetResp {
+    const s = sockOf(badge, idx) orelse return nerr(.bad);
+    if (s.state != .established and s.state != .close_wait) return nerr(.closed);
+    if (v.buf == 0 or len == 0 or len > shared.net_max_send) return nerr(.bad);
+    if (s.fin_sent) return nerr(.closed);
+    const free = tcp.snd_cap - s.queued();
+    if (len > free) return nerr(.would_block);
+    const src = @as([*]const u8, @ptrFromInt(v.buf))[0..len];
+    const tail = (s.snd_head + s.queued()) % tcp.snd_cap;
+    for (src, 0..) |c, i| tcp.sndBuf(s)[(tail + i) % tcp.snd_cap] = c;
+    s.snd_end +%= @intCast(len);
+    tcp.output(s);
+    return .{ .num = .{ .n = len } };
+}
+
+/// Keep an out-of-order segment at `off64` from the buffer's first byte.
+/// Overlapping or adjacent ranges merge; the data is copied into place.
+pub fn oooStore(s: *tcp.Sock, off64: u64, payload: []const u8) bool {
+    if (off64 + payload.len > tcp.rx_cap) return false;
+    const off: u32 = @intCast(off64);
+    const end: u32 = off + @as(u32, @intCast(payload.len));
+    @memcpy(tcp.rxBuf(s)[off..end], payload);
+    // Merge into a touching range, else take a free one.
+    var i: usize = 0;
+    while (i < s.n_ooo) : (i += 1) {
+        const r = &s.ooo[i];
+        if (off <= r.off + r.len and end >= r.off) {
+            const lo = @min(r.off, off);
+            const hi = @max(r.off + r.len, end);
+            r.* = .{ .off = lo, .len = hi - lo };
+            return true;
+        }
+    }
+    if (s.n_ooo == tcp.max_ooo) return false;
+    s.ooo[s.n_ooo] = .{ .off = off, .len = end - off };
+    s.n_ooo += 1;
+    return true;
+}
+/// In-order bytes arrived: any kept range that now touches the end of
+/// the in-order run joins it (repeat: ranges may chain).
+pub fn oooAbsorb(s: *tcp.Sock) void {
+    var merged = true;
+    while (merged) {
+        merged = false;
+        var i: usize = 0;
+        while (i < s.n_ooo) : (i += 1) {
+            const r = s.ooo[i];
+            if (r.off <= s.rx_len and r.off + r.len > s.rx_len) {
+                const gain = r.off + r.len - @as(u32, @intCast(s.rx_len));
+                s.rx_len += gain;
+                s.rcv_nxt +%= gain;
+                s.st_bytes += gain;
+                s.ooo[i] = s.ooo[s.n_ooo - 1];
+                s.n_ooo -= 1;
+                merged = true;
+                break;
+            } else if (r.off + r.len <= s.rx_len) {
+                // Entirely behind the run already (a retransmission filled it).
+                s.ooo[i] = s.ooo[s.n_ooo - 1];
+                s.n_ooo -= 1;
+                merged = true;
+                break;
+            }
+        }
+    }
+}
+
+/// The buffer's last used byte: the in-order run, or the farthest kept range.
+fn oooEnd(s: *tcp.Sock) usize {
+    var end: usize = s.rx_len;
+    for (s.ooo[0..s.n_ooo]) |r| end = @max(end, r.off + r.len);
+    return end;
+}
+
+fn opRecv(v: *NetView, badge: u64, idx: u64, len: u64) shared.NetResp {
+    const s = sockOf(badge, idx) orelse return nerr(.bad);
+    if (v.buf == 0 or len == 0 or len > shared.net_max_recv) return nerr(.bad);
+    if (s.rx_len == 0) {
+        if (s.peer_closed or s.state == .closed) return nerr(.closed);
+        return nerr(.would_block);
+    }
+    const n = @min(len, s.rx_len);
+    const dst = @as([*]u8, @ptrFromInt(v.buf))[0..n];
+    @memcpy(dst, tcp.rxBuf(s)[0..n]);
+    // The run and every kept range slide down with it: the buffer is
+    // the window's bytes from rcv_nxt - rx_len on.
+    const tail = oooEnd(s);
+    if (n < tail) std.mem.copyForwards(u8, tcp.rxBuf(s)[0 .. tail - n], tcp.rxBuf(s)[n..tail]);
+    for (s.ooo[0..s.n_ooo]) |*r| r.off -= @intCast(n);
+    const was_free = tcp.rx_cap - s.rx_len;
+    s.rx_len -= n;
+    // A window update: the peer last saw a window under one segment
+    // (a page reads slower than a site sends), and a sender in that
+    // state waits for us to say the room is back — or for its persist
+    // timer, five seconds later (Wikipedia's body, 2026-09-18).
+    if (was_free < s.mss and tcp.rx_cap - s.rx_len >= s.mss and s.state == .established) tcp.tcpEmit(s, s.snd_nxt, tcp.F_ACK, "", "");
+    return .{ .num = .{ .n = n } };
+}
+
+fn opWatch(badge: u64, idx: u64, bell: u64) shared.NetResp {
+    if (resolver.lookupOf(badge, idx)) |l| {
+        if (bell == 0) return nerr(.bad);
+        if (l.bell != 0) _ = usys.capDrop(l.bell);
+        l.bell = bell;
+        if (l.done) resolver.lookupRing(l);
+        return .ok;
+    }
+    if (udp.udpOf(badge, idx)) |u| {
+        if (bell == 0) return nerr(.bad);
+        if (u.bell != 0) _ = usys.capDrop(u.bell);
+        u.bell = bell;
+        if (u.q_n > 0) udp.udpRing(u);
+        return .ok;
+    }
+    const s = sockOf(badge, idx) orelse return nerr(.bad);
+    if (bell == 0) return nerr(.bad);
+    if (s.bell != 0) _ = usys.capDrop(s.bell);
+    s.bell = bell;
+    // Anything already waiting is news the client has not heard yet.
+    if (s.rx_len > 0 or s.backlog_n > 0 or s.peer_closed) tcp.ring(s);
+    return .ok;
+}
+
+/// The client is done with the socket. A connection sends its FIN and
+/// lingers in the stack, unaddressable, until the FIN is acknowledged
+/// (queued data goes first, the FIN after it) or retransmission gives
+/// up; anything else is freed on the spot.
+fn opClose(badge: u64, idx: u64) shared.NetResp {
+    const s = sockOf(badge, idx) orelse return nerr(.bad);
+    if (s.bell != 0) _ = usys.capDrop(s.bell);
+    s.bell = 0;
+    // The connection's story when it was not a clean one: what came in,
+    // what was dropped and why, what had to be sent twice, and whether
+    // the NIC's ring ran full under it. (acid3's 180 KB body took 4.7 s
+    // for one dropped segment before out-of-order bytes were kept.)
+    if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0) {
+        var ring_full: u64 = 0;
+        for (iface.ifaces[0..iface.n_ifaces]) |*f| ring_full += f.nic.counters().rx_ring_full;
+        util.logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits, ring full {d}x", .{ tcp.sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit, ring_full });
+    }
+    if (s.state == .established or s.state == .close_wait) {
+        s.lingering = true;
+        s.badge = 0;
+        s.rx_len = 0;
+        s.n_ooo = 0;
+        s.closed_at = usys.cycles();
+        tcp.sendFin(s);
+        return .ok;
+    }
+    s.* = .{};
+    return .ok;
+}
+
+fn opPing(v: *NetView, hi: u64, lo: u64) shared.NetResp {
+    if (v.filtered) return nerr(.denied);
+    const dst = addr.fromWords(hi, lo);
+    if (addr.isV4Mapped(dst)) ndp.ping4(addr.v4Of(dst)) else ndp.ping6(dst);
+    return .ok;
+}
+
+/// A client identity died: its sockets close as if it had asked (a FIN
+/// where a connection stands), its buffer is unmapped, its slot freed.
+fn releaseView(badge: u64) void {
+    if (badge == 0 or badge >= max_views or !views[badge].used) return;
+    for (&tcp.socks, 0..) |*s, i| {
+        if (s.used and !s.lingering and s.badge == badge) _ = opClose(badge, i);
+    }
+    for (&udp.udps) |*u| {
+        if (u.used and u.badge == badge) _ = udp.opUdpClose(u);
+    }
+    for (&resolver.lookups) |*l| {
+        if (l.used and l.badge == badge) {
+            if (l.bell != 0) _ = usys.capDrop(l.bell);
+            l.* = .{};
+        }
+    }
+    if (views[badge].buf != 0) _ = usys.shmUnmap(views[badge].buf);
+    if (views[badge].iface_bell != 0) _ = usys.capDrop(views[badge].iface_bell);
+    views[badge] = .{};
+}
+
+fn opDerive(v: *NetView, hi: u64, lo: u64, port: u64) void {
+    if (v.filtered) {
+        nreply(nerr(.denied));
+        return;
+    }
+    var slot: usize = 0;
+    while (slot < max_views and views[slot].used) slot += 1;
+    if (slot == max_views) {
+        nreply(nerr(.no_space));
+        return;
+    }
+    // derive(::, 0) clones unrestricted; anything else is an allowlist.
+    views[slot] = .{
+        .used = true,
+        .filtered = !(hi == 0 and lo == 0 and port == 0),
+        .allow = addr.fromWords(hi, lo),
+        .allow_port = @intCast(port),
+    };
+    const minted = usys.chanMint(serve_a, slot);
+    if (minted.err != .ok) {
+        views[slot].used = false;
+        nreply(nerr(.no_space));
+        return;
+    }
+    _ = usys.replyTyped(shared.NetResp, serve_a, .ok, minted.data[1]);
+    _ = usys.capDrop(minted.data[1]);
+}
+
+/// Hand socket `idx` (owned by `badge`) to a fresh net view: reassign it
+/// to a new badge and reply with a channel cap to that view. The socket
+/// keeps its number and its connection; only its owner changes. The new
+/// owner re-`watch`es it (its bell is cleared here).
+fn opHandoff(badge: u64, idx: u64) void {
+    const s = sockOf(badge, idx) orelse {
+        nreply(nerr(.bad));
+        return;
+    };
+    var slot: usize = 0;
+    while (slot < max_views and views[slot].used) slot += 1;
+    if (slot == max_views) {
+        nreply(nerr(.no_space));
+        return;
+    }
+    views[slot] = .{ .used = true, .filtered = true };
+    s.badge = slot;
+    s.bell = 0;
+    const minted = usys.chanMint(serve_a, slot);
+    if (minted.err != .ok) {
+        views[slot].used = false;
+        s.badge = badge;
+        nreply(nerr(.no_space));
+        return;
+    }
+    _ = usys.replyTyped(shared.NetResp, serve_a, .ok, minted.data[1]);
+    _ = usys.capDrop(minted.data[1]);
+}
