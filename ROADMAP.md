@@ -3051,20 +3051,46 @@ Order (each step ends gate-green):
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
 
-- **The Pi has no thermal management (noticed 2026-12-01: the board
-  is warm at an idle shell, official active cooler fitted).** Nothing
-  reads the SoC's temperature, nothing drives the fan, nothing lowers
-  the clock. Not known: how hot it is, whether the fan turns at all
-  (the bootloader's log shows it spinning at hand-over; nobody sets it
-  afterwards), and whether the cores are in fact idle. In order: (1)
-  the temperature sensor (`brcm,bcm2711-thermal`, a register read) as
-  a userspace driver with a shell command, so there is a number; (2)
-  the fan — a PWM inside RP1 and one pin from `rp1pins` — stepped by
-  temperature as the devicetree's `cooling-maps` describe; (3) per-core
-  idle time, to see whether anything spins (a 10 ms tick on every core
-  and services polled on timers are the suspects); (4) clock and
-  voltage scaling, which is the firmware's mailbox and a larger piece.
-  The idle loop does wait for an interrupt (`wfi`).
+- **The network service's files share their state (2026-12-01).** The
+  split into `user/net/` put each module-level variable in the file
+  that owns it, and the other files still read and write them directly
+  (`iface.ifaces` from nearly all of them, `serve.views`, the socket
+  tables). To do: an interface between the pieces — what `iface` offers
+  the protocols (send a frame, the addresses, the next hop), what a
+  protocol offers `serve` — so a file's variables are its own. Same for
+  the card drivers once a third arrives.
+
+- **The Pi's thermal and power management (asked for 2026-12-01).**
+  First piece written the same day, NOT YET RUN ON THE BOARD: the
+  thermal service (`user/thermal.zig`, unit `thermal`) owns the SoC's
+  temperature sensor and the cooling fan (channel 3 of RP1's second
+  PWM block, and pin 45 from `rp1pins`, which learned to hand a pin to
+  a peripheral function). Once a second it reads the temperature and
+  steps the fan as the board's devicetree prescribes (off below 50 C,
+  then 29/49/69/98% at 50/60/67.5/75 C, five degrees of hysteresis);
+  `temp` in the shell asks it. Read-only to everyone else: nobody
+  tells it what to do. No gate row covers the sensor or the fan (QEMU
+  has neither; there the service answers that there is none).
+  Not known until it runs: what the bootloader leaves in the PWM block
+  (the service logs it), whether the block's clock is still running
+  after hand-over (the service keeps the period it finds and does not
+  own RP1's clocks), whether the fan's polarity is the tree's
+  (inverted), and whether the speed register at 0x3c reads as rpm.
+  Still to do, in order:
+  1. What happens at the critical temperature (110 C): today a log
+     line and the fan flat out. It needs the authority to slow the
+     processor or power off, which is the next two items.
+  2. Per-core idle time, to see whether an idle system is in fact
+     idle (a 10 ms tick on every core and services polled on timers —
+     the network card's among them, ten times a second — are the
+     suspects). The idle loop does wait for an interrupt (`wfi`).
+  3. Processor clock and voltage: on this board the firmware's
+     mailbox. A userspace driver that owns it, and a policy (by load,
+     capped by temperature) in the thermal service or beside it.
+  4. Fewer wake-ups: no tick on a core with nothing to run; RP1's
+     interrupts, so the network card is not polled.
+  5. Devices nobody uses switched off (the second PCIe link, HDMI,
+     USB until there are drivers), and the power button.
 
 - **Entropy on the Pi is one source, trusted.** The RNG200 passes the
   driver's health tests and the statistics below, which catch a broken

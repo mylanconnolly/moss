@@ -648,6 +648,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "uart", .src = "user/uart.zig" },
         .{ .name = "ramblk", .src = "user/ramblk.zig" },
         .{ .name = "rng200", .src = "user/rng200.zig" },
+        .{ .name = "thermal", .src = "user/thermal.zig" },
         .{ .name = "dtsvc", .src = "user/dtsvc.zig" },
         .{ .name = "rp1pins", .src = "user/rp1pins.zig" },
         .{ .name = "pciebrcm", .src = "user/pciebrcm.zig" },
@@ -893,7 +894,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/rng200-dump.msh",     "conf/units/rp1-pins.msh",
         "conf/units/pcie-rp1.msh",        "conf/units/net-rp1.msh",
         "conf/net-rp1.msh",               "conf/units/clock-rp1.msh",
-        "conf/clock-rp1.msh",
+        "conf/clock-rp1.msh",             "conf/units/thermal.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

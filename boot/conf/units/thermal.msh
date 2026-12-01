@@ -1,0 +1,17 @@
+# The thermal service (the Raspberry Pi 5's): reads the SoC's
+# temperature once a second and steps the cooling fan by it. It is
+# given the sensor, the PWM block the fan is on, the driver of the bus
+# that block sits behind, and one pin: pin 45, the fan's PWM line.
+# Every give is optional, so the same profile runs where there is no
+# such part: with no sensor it says so and answers that there is none;
+# with a sensor and no fan it only reports.
+{
+  image:    thermal
+  profiles: [serial]
+  give: [
+    { tag: device, device: thermal, optional: true }
+    { tag: device, device: rp1_pwm, optional: true }
+    { tag: bus, unit: pcie-rp1, optional: true }
+    { tag: pin, unit: rp1-pins, pin: 45, optional: true }
+  ]
+}

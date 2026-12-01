@@ -145,6 +145,7 @@ export fn umain(log_h: u64, boot_chan: u64, _: u64) callconv(.c) noreturn {
     httpcmds.fs = &fs_ctx;
     httpcmds.log_h = log_h;
     syscmds.log_h = log_h;
+    if (setup.has(.thermal)) syscmds.thermal = setup.cap(.thermal);
     init_chan = setup.cap(.init);
     fab_chan = setup.cap(.fabric);
     fab_ctx.chan = fab_chan;

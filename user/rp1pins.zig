@@ -92,6 +92,14 @@ fn drive(pin: u64, high: bool) void {
     ctrl(w).* = (ctrl(w).* & ~ctrl_claimed) | funcsel_gpio;
 }
 
+/// The pin handed to peripheral function `alt`: the peripheral decides
+/// its level and whether it drives.
+fn function(pin: u64, alt: u32) void {
+    const w = where(pin);
+    pad(w).* = pad(w).* & ~pad_out_disable;
+    ctrl(w).* = (ctrl(w).* & ~ctrl_claimed) | alt;
+}
+
 /// As the bootloader leaves a pin nobody uses: no function, its output
 /// off.
 fn release(pin: u64) void {
@@ -178,6 +186,16 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 reply(chan_h, .ok);
             },
             .read => reply(chan_h, .{ .level = .{ .high = @intFromBool(level(pin)) } }),
+            .function => |q| {
+                // Functions 0..4 are peripherals' on every pin; 5 and up
+                // are the pin block's own and not asked for this way.
+                if (q.alt > 4) {
+                    reply(chan_h, .refused);
+                    continue;
+                }
+                function(pin, @intCast(q.alt));
+                reply(chan_h, .ok);
+            },
             .derive => reply(chan_h, .refused),
         }
     }

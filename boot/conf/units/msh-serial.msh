@@ -17,5 +17,6 @@
     { tag: view, fs: "", ro: false }
     { tag: init, self: true }
     { tag: net, netview: net-rp1, optional: true }
+    { tag: thermal, unit: thermal, optional: true }
   ]
 }

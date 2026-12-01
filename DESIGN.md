@@ -2355,6 +2355,17 @@ union with one arm per kind of card (virtio-net, and the Raspberry Pi
 5's GEM). The driver runs in the service's own domain, which holds the
 device capability. `net.zig` below that line names no device.
 
+**Temperature and the fan (2026-12-01):** one service, `thermal`, owns
+the SoC's temperature sensor and the fan, and holds the policy between
+them, because the fan exists for nothing else. It is given the sensor,
+the PWM block, the bus driver (asked `ready`, never `master`: a PWM
+block reads no memory) and one pin; the numbers are the board's
+devicetree's, as constants. Its protocol (`ThermReq`) has one request,
+`status`, so a capability to it is the right to read and nothing more.
+The pin driver gained `function`: a pin's holder may hand it to one of
+RP1's peripherals (functions 0..4), which is how the fan's line becomes
+the PWM block's.
+
 **One file per driver, one per protocol (2026-12-01):** each kind of
 card is a file under `user/nic/` (`virtio.zig`, `gem.zig`); `nic.zig`
 keeps the union and what the arms share. The stack, which had grown to

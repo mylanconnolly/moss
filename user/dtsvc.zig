@@ -57,6 +57,8 @@ const known = [_]Known{
     // RP1's pins: three `reg` entries (function select, levels, pads)
     // 64 KiB apart, taken as the one block they are.
     .{ .compatible = "raspberrypi,rp1-gpio", .kind = .rp1_gpio, .interrupt = false, .span = 0x30000 },
+    // The SoC's temperature sensor, a register of its AVS monitor block.
+    .{ .compatible = "brcm,bcm2711-avs-monitor", .kind = .thermal, .interrupt = false },
 };
 
 /// Devices found by where they are, when what they are does not single
@@ -65,6 +67,9 @@ const known = [_]Known{
 const KnownPath = struct { path: []const u8, kind: shared.DeviceKind };
 const known_paths = [_]KnownPath{
     .{ .path = "/axi/pcie@1000120000", .kind = .pcie_brcm },
+    // RP1 has two PWM blocks with one compatible; the cooling fan is
+    // on the second.
+    .{ .path = "/axi/pcie@1000120000/rp1/pwm@9c000", .kind = .rp1_pwm },
 };
 
 const max_found = 16;

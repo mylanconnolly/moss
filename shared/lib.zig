@@ -311,12 +311,33 @@ pub const PinReq = union(enum(u64)) {
     release: void,
     /// -> level
     read: void,
+    /// Hand the pin to one of RP1's peripherals: `alt` is the pin's
+    /// alternate function number (pin 45's 0 is PWM1's fourth channel).
+    function: struct { alt: u64 },
 };
 
 pub const PinResp = union(enum(u64)) {
     ok: void,
     level: struct { high: u64 },
     refused: void,
+};
+
+/// The thermal service. Anyone it is given to may ask; nothing here
+/// changes what the service does.
+pub const ThermReq = union(enum(u64)) {
+    status: void,
+};
+
+pub const ThermResp = union(enum(u64)) {
+    /// The SoC's temperature in thousandths of a degree Celsius; the
+    /// fan — its step (0 = off .. 4) in the low byte and its duty in
+    /// percent in the next, or `no_fan` when there is none to drive;
+    /// its speed as measured, in rpm.
+    status: struct { milli_c: u64, fan: u64, rpm: u64 },
+    /// This machine has no sensor the service knows.
+    none: void,
+
+    pub const no_fan: u64 = 0xffff;
 };
 
 /// The enumerator's service: `next` hands over the next device cap.
@@ -569,6 +590,7 @@ pub const ImageId = enum(u64) {
     dtsvc = 49,
     rp1pins = 50,
     pciebrcm = 51,
+    thermal = 52,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -982,9 +1004,12 @@ pub const CapTag = enum(u64) {
     /// for that pin (`PinReq`): the holder drives, reads or lets go of
     /// that pin and no other.
     pin = 37,
+    /// The thermal service (`ThermReq`): the temperature and what the
+    /// fan is doing, to read.
+    thermal = 38,
 };
 
-pub const cap_tag_count = 38;
+pub const cap_tag_count = 39;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
@@ -1024,6 +1049,12 @@ pub const DeviceKind = enum(u64) {
     /// its 54 pins (the 40-pin header's, and board lines such as the
     /// Ethernet PHY's reset).
     rp1_gpio = 37,
+    /// The SoC's temperature sensor (the Raspberry Pi 5's, in its AVS
+    /// monitor block): a page of registers, read only.
+    thermal = 38,
+    /// One of RP1's PWM blocks: four channels, and on the Pi 5 the
+    /// cooling fan's speed as RP1 measures it.
+    rp1_pwm = 39,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1031,7 +1062,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 38;
+pub const device_kind_count = 40;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a
