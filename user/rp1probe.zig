@@ -209,12 +209,35 @@ const inbound_offset: u64 = 0x10_0000_0000;
 
 /// One "used" descriptor at the start of the page, written through to
 /// memory: the controller reads memory, not this core's cache.
-fn writeDescriptor(va: u64) void {
+/// One transmit descriptor at the start of the page at `va` and a
+/// 60-byte frame behind it, as the controller will be told to find
+/// them at `dev`. The controller has to read the descriptor, read the
+/// frame, and write the descriptor's "used" bit back: a read and a
+/// write of this page, which either reach it or do not. (A descriptor
+/// already marked used told nothing: a read that fails comes back all
+/// ones, which is also "used" — seen on the board.)
+fn writeDescriptor(va: u64, dev: u64) void {
+    const frame: [*]volatile u8 = @ptrFromInt(va + frame_at);
+    for (0..60) |i| frame[i] = 0;
+    for (0..6) |i| frame[i] = 0xff; // to everyone; with no cable, to no one
+    frame[6] = 0x02; // from a locally administered address
+    frame[11] = 0x01;
+    frame[12] = 0x88; // an experimental ethertype
+    frame[13] = 0xb5;
     const d: [*]volatile u32 = @ptrFromInt(va);
-    d[0] = 0;
-    d[1] = tx_used | tx_wrap;
-    d[2] = 0;
+    d[0] = @truncate(dev + frame_at);
+    d[1] = 60 | tx_last | tx_wrap;
+    d[2] = @truncate((dev + frame_at) >> 32);
     d[3] = 0;
+    clean(va);
+    clean(va + frame_at);
+}
+
+const frame_at = 64;
+const tx_last: u32 = 1 << 15;
+
+/// Write a cache line out to memory, where a device reads it.
+fn clean(va: u64) void {
     if (@import("builtin").cpu.arch != .aarch64) return;
     asm volatile ("dc cvac, %[a]"
         :
@@ -223,7 +246,17 @@ fn writeDescriptor(va: u64) void {
     asm volatile ("dsb ish");
 }
 
-fn transmitFrom(gem: u64, dev_addr: u64, what: []const u8) void {
+/// Drop a cache line, so the next read sees what a device wrote.
+fn drop(va: u64) void {
+    if (@import("builtin").cpu.arch != .aarch64) return;
+    asm volatile ("dc civac, %[a]"
+        :
+        : [a] "r" (va),
+    );
+    asm volatile ("dsb ish");
+}
+
+fn transmitFrom(gem: u64, va: u64, dev_addr: u64, what: []const u8) void {
     _ = usys.log(glog, what);
     say("  descriptor at device address (high)", @truncate(dev_addr >> 32));
     say("  descriptor at device address (low)", @truncate(dev_addr));
@@ -242,13 +275,16 @@ fn transmitFrom(gem: u64, dev_addr: u64, what: []const u8) void {
     }
     gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* | ncr_te;
     gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* | ncr_tstart;
-    usys.sleepMs(20);
-    say("  transmit status (bit 0 = descriptor read; bit 8 = bus error)", gemReg(gem, gem_tsr).*);
-    say("  interrupt status (bit 3 = descriptor read; bit 11 = bus error)", gemReg(gem, gem_isr).*);
+    usys.sleepMs(50);
+    say("  transmit status (bit 5 = frame sent; bit 0 = used descriptor read; bit 8 = bus error)", gemReg(gem, gem_tsr).*);
+    say("  interrupt status (bit 7 = frame sent; bit 11 = bus error)", gemReg(gem, gem_isr).*);
     gemReg(gem, gem_ncr).* = gemReg(gem, gem_ncr).* & ~(ncr_te | ncr_tstart);
+    drop(va);
+    const d: [*]volatile u32 = @ptrFromInt(va);
+    say("  the descriptor in memory afterwards (bit 31 set = the controller wrote to this page)", d[1]);
 }
 
-fn dmaQuestion(gem: u64, bus: u64, ungranted_pa: u64) void {
+fn dmaQuestion(gem: u64, bus: u64, ungranted_va: u64, ungranted_pa: u64) void {
     if (ungranted_pa == 0) {
         _ = usys.log(glog, "rp1probe: no page from before the devices arrived; DMA question not asked");
         return;
@@ -262,7 +298,7 @@ fn dmaQuestion(gem: u64, bus: u64, ungranted_pa: u64) void {
         _ = usys.log(glog, "rp1probe: the kernel is not granting RP1's DMA (no IOMMU on); DMA question not asked, RP1 left unable to reach memory");
         return;
     }
-    writeDescriptor(g.data[0]);
+    writeDescriptor(g.data[0], g.data[1]);
     say("dcfg6 (bit 23 = 64-bit addresses; bits 1..15 = extra queues)", gemReg(gem, gem_dcfg6).*);
     if (gemReg(gem, gem_dcfg6).* & dcfg6_daw64 == 0) {
         _ = usys.log(glog, "rp1probe: the controller has no 64-bit addressing; it cannot name an address behind the link's offset. DMA question not asked");
@@ -274,9 +310,9 @@ fn dmaQuestion(gem: u64, bus: u64, ungranted_pa: u64) void {
         .ok => |r| if (r != .up) return,
         .err => return,
     }
-    transmitFrom(gem, inbound_offset + ungranted_pa, "rp1probe: transmit from a page that was NOT granted (must be refused):");
+    transmitFrom(gem, ungranted_va, inbound_offset + ungranted_pa, "rp1probe: transmit from a page that was NOT granted (must be refused, the descriptor left as written):");
     usys.sleepMs(1200); // the kernel looks for refusals once a second
-    transmitFrom(gem, g.data[1], "rp1probe: transmit from a granted page (must be read):");
+    transmitFrom(gem, g.data[0], g.data[1], "rp1probe: transmit from a granted page (must be read and written):");
     usys.sleepMs(1200);
 }
 
@@ -287,9 +323,11 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     // its physical address on a machine with no IOMMU for this domain.
     const early = usys.dmaAlloc(1);
     var ungranted_pa: u64 = 0;
+    var ungranted_va: u64 = 0;
     if (early.err == .ok and early.data[1] != early.data[0]) {
+        ungranted_va = early.data[0];
         ungranted_pa = early.data[1];
-        writeDescriptor(early.data[0]);
+        writeDescriptor(ungranted_va, inbound_offset + ungranted_pa);
     }
     const setup = boot.take(chan_h);
     const bus = setup.cap(.bus);
@@ -316,7 +354,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
             pinReport(g, "rp1probe: the PHY's reset pin now:");
             phyProbe(gem);
         }
-        dmaQuestion(gem, bus, ungranted_pa);
+        dmaQuestion(gem, bus, ungranted_va, ungranted_pa);
     }
     _ = usys.log(log_h, "rp1probe: done");
     usys.exit(0);

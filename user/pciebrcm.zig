@@ -152,21 +152,40 @@ var mastering = false;
 fn master() void {
     if (mastering) return;
     mastering = true;
-    // What the bootloader left of the inbound windows (PCI addresses
-    // the controller accepts from RP1, and where it sends them).
-    say("inbound window 1 (low)", reg(0x402c).*);
-    say("inbound window 1 (high)", reg(0x4030).*);
-    say("inbound window 2 (low)", reg(0x4034).*);
-    say("inbound window 2 (high)", reg(0x4038).*);
-    say("inbound window 3 (low)", reg(0x403c).*);
-    say("inbound window 3 (high)", reg(0x4040).*);
-    say("inbound window 1 remap", reg(0x40ac).*);
-    say("inbound window 2 remap", reg(0x40b4).*);
-    say("inbound window 2 remap (high)", reg(0x40b8).*);
-    say("inbound window 3 remap", reg(0x40bc).*);
+    // The inbound windows: which PCI addresses the controller accepts
+    // from RP1, and where in the CPU's address space it sends them.
+    // The bootloader leaves its own (PCI 0 for 64 GB onto CPU 0, read
+    // on the board: window 2 = 0x15, remap 1); the devicetree's
+    // `dma-ranges` has memory at PCI 0x10_0000_0000 instead, and that
+    // is the address the kernel hands a driver for a granted page.
+    // The tree's other two entries are left closed until something
+    // needs them: RP1's view of its own peripherals, and the page its
+    // message interrupts are written to.
+    inbound(1, 0, 0, 0);
+    inbound(2, inbound_pci, inbound_cpu, inbound_log2);
+    inbound(3, 0, 0, 0);
+    say("inbound window 2 (low; 0x15 = 64 GB)", reg(0x4034).*);
+    say("inbound window 2 (high; PCI address)", reg(0x4038).*);
+    say("inbound window 2 remap (bit 0 = open)", reg(0x40b4).*);
     reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_master;
     rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_master;
     say("RP1 is now a bus master; command reads", rp1Cfg(cfg_command).* & 0xffff);
+}
+
+const inbound_pci: u64 = 0x10_0000_0000;
+const inbound_cpu: u64 = 0;
+const inbound_log2: u32 = 36; // 64 GB
+
+/// Inbound window `n` (1..3): 2^`log2` bytes at PCI address `pci` sent
+/// to CPU address `cpu`; `log2` 0 closes it. Sizes of 64 KB and up.
+fn inbound(n: u32, pci: u64, cpu: u64, log2: u32) void {
+    const bar = 0x402c + 8 * @as(u64, n - 1);
+    const remap = 0x40ac + 8 * @as(u64, n - 1);
+    const size: u32 = if (log2 == 0) 0 else log2 - 15;
+    reg(bar).* = (@as(u32, @truncate(pci)) & ~@as(u32, 0x1f)) | size;
+    reg(bar + 4).* = @truncate(pci >> 32);
+    reg(remap).* = (@as(u32, @truncate(cpu)) & ~@as(u32, 0xfff)) | @intFromBool(log2 != 0);
+    reg(remap + 4).* = @truncate(cpu >> 32);
 }
 
 /// Make the link's addressing the devicetree's. False when the link is

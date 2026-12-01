@@ -2926,6 +2926,17 @@ Order (each step ends gate-green):
    mastering on when a driver asks (`BusReq.master`). The proof is
    `rp1probe`'s: the controller reads a transmit descriptor from a
    granted page and must be refused one from an ungranted page.
+   First run (2026-12-01): the IOMMU switched on at boot and nothing
+   else was disturbed, but the question went unanswered. The bootloader
+   leaves the link's inbound window at PCI 0 (64 GB onto CPU 0), not at
+   the devicetree's PCI 0x10_0000_0000, so neither address reached
+   memory; and a descriptor marked "used" could not tell a read from a
+   failed read (both showed "used descriptor read", no bus error).
+   `pciebrcm` now sets the inbound window to the tree's (memory only;
+   RP1's view of its own peripherals and the message-interrupt page
+   stay closed until needed), and the probe sends a real 60-byte frame,
+   so success is the controller writing "used" back into the page.
+   STILL NOT PROVEN ON THE BOARD.
    Learned on the way: devices on this board read memory behind the
    CPU's caches (the vendor tree marks none of them coherent), so a
    driver cleans what it writes for a device out of the cache itself
