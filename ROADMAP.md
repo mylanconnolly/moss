@@ -2955,8 +2955,11 @@ Order (each step ends gate-green):
    cleans a DMA page when it grants it. QEMU needs neither and proves
    neither.
    The driver (2026-12-01, `Gem` in `user/nic.zig`, unit `net-rp1`,
-   started by hand): WRITTEN, GATE-GREEN, NOT YET RUN ON THE BOARD —
-   and no gate row can cover it (QEMU's virt machine has no such
+   started by hand). Run on the board with no cable: the pin driver
+   hands over pin 32, the PHY answers, the controller comes up and the
+   service serves after waiting ten seconds for a lease. RECEIVE,
+   TRANSMIT TO A PEER AND DHCP ARE NOT YET PROVEN (no cable), and no
+   gate row can cover any of it (QEMU's virt machine has no such
    card). It resets the PHY through its pin, sets the PHY's RGMII
    clock delays (the tree's `rgmii-id`), polls the link once a second
    and sets the controller's speed, and runs polled on the stack's
@@ -2973,10 +2976,12 @@ Order (each step ends gate-green):
      CPU also writes (see `Gem`'s header), at the cost of a lost
      receive frame when the two collide. The fix is DMA pages mapped
      uncached for a domain whose devices are not coherent.
-   - The card's address: taken from the controller's filter if the
-     bootloader left one, else made up at each boot (so a different
-     lease each boot). Whether the bootloader leaves one is not known
-     yet; the devicetree has it, and a driver is not handed the tree.
+   - The card's address: the bootloader leaves none in the
+     controller's filter (read on the board), so one is made up at
+     each boot: a different lease each boot, and the persisted
+     interface settings, keyed by address, never match. The board's
+     real address is in the devicetree the firmware hands over; how
+     the driver comes to hold it is undecided.
    - `net-rp1` is a unit of its own, so clients that name the unit
      `net` do not find it. How a board chooses its network unit is
      open.

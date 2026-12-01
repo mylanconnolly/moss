@@ -2369,7 +2369,7 @@ fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     }
     if (tries == 100) logf("netsvc: a lease or a gateway did not come; serving anyway", .{});
     if (usys.notifyBind(irq_notif) != .ok) usys.exit(178);
-    _ = usys.log(log_h, "netsvc: virtio-net up, serving");
+    _ = usys.log(log_h, "netsvc: up, serving");
 
     views[control_badge] = .{ .used = true, .control = true };
     views[0] = .{ .used = true }; // badge 0: unrestricted root view
