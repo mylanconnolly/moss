@@ -1,3 +1,6 @@
-# The time service's settings on a Raspberry Pi 5: public SNTP servers,
-# asked in order; this machine serves the time to nobody.
-{ servers: [pool.ntp.org, time.cloudflare.com], serve: false, interval: 3600 }
+# The time service's settings on a Raspberry Pi 5. The time servers the
+# network's DHCP lease names are asked first (`lease_servers: false`
+# would skip them); then these, in order: the NTP Pool (volunteers'
+# servers), then Netnod's (a Swedish non-profit). This machine serves
+# the time to nobody.
+{ servers: [pool.ntp.org, ntp.se], serve: false, interval: 3600 }

@@ -358,6 +358,9 @@ const Iface = struct {
     bcast_delivery: bool = false,
     resolvers: [max_resolvers]Addr = undefined,
     n_resolvers: usize = 0,
+    /// The time servers the lease names (DHCP option 42).
+    time_servers: [2]u32 = @splat(0),
+    n_time_servers: u8 = 0,
     neigh: [max_neigh]Neigh = @splat(.{}),
     next_neigh: usize = 0,
     dhcp: Dhcp = .{},
@@ -436,10 +439,10 @@ fn dhcpSend(f: *Iface, kind: u8, unicast: bool) void {
     m[o + 2] = 1;
     @memcpy(m[o + 3 .. o + 9], &f.mac);
     o += 9;
-    m[o] = 55; // parameter request: mask, router, dns, lease, server id
-    m[o + 1] = 5;
-    @memcpy(m[o + 2 .. o + 7], &[_]u8{ 1, 3, 6, 51, 54 });
-    o += 7;
+    m[o] = 55; // parameter request: mask, router, dns, time servers, lease, server id
+    m[o + 1] = 6;
+    @memcpy(m[o + 2 .. o + 8], &[_]u8{ 1, 3, 6, 42, 51, 54 });
+    o += 8;
     if (kind == 3 and !unicast) {
         m[o] = 50; // requested address
         m[o + 1] = 4;
@@ -506,6 +509,8 @@ fn dhcpInput(f: *Iface, m: []const u8) void {
     var lease: u32 = 0;
     var servers: [max_resolvers]u32 = @splat(0);
     var ndns: usize = 0;
+    var times: [2]u32 = @splat(0);
+    var ntimes: u8 = 0;
     var o: usize = 240;
     while (o + 2 <= m.len and m[o] != 255) {
         if (m[o] == 0) {
@@ -538,6 +543,13 @@ fn dhcpInput(f: *Iface, m: []const u8) void {
                     ndns += 1;
                 }
             },
+            42 => {
+                var i: usize = 0;
+                while (i + 4 <= len and ntimes < times.len) : (i += 4) {
+                    times[ntimes] = be32(v[i..][0..4]);
+                    ntimes += 1;
+                }
+            },
             else => {},
         }
         o += 2 + len;
@@ -563,6 +575,8 @@ fn dhcpInput(f: *Iface, m: []const u8) void {
                 f.resolvers[f.n_resolvers] = v4Addr(d);
                 f.n_resolvers += 1;
             }
+            f.time_servers = times;
+            f.n_time_servers = ntimes;
             f.up = true;
             f.dhcp.lease_s = lease;
             f.dhcp.bound_ms = now;
@@ -612,6 +626,7 @@ fn dhcpLost(f: *Iface) void {
     f.prefix4 = 0;
     f.gw4 = 0;
     f.n_resolvers = 0;
+    f.n_time_servers = 0;
     f.neigh = @splat(.{});
     rebuildResolvers();
 }
@@ -1163,6 +1178,7 @@ fn applyConfig(f: *Iface, cfg: shared.IfaceConfig) void {
     f.mode = cfg.mode;
     f.neigh = @splat(.{});
     f.n_resolvers = 0;
+    f.n_time_servers = 0;
     f.dhcp = .{};
     switch (cfg.mode) {
         .off, .dhcp => {
@@ -1243,6 +1259,10 @@ fn statusOf(f: *Iface) shared.IfaceStatus {
     for (0..f.n_resolvers) |i| st.resolvers[i] = f.resolvers[i];
     st.dhcp_state = @intFromEnum(f.dhcp.state);
     st.lease_s = leaseLeft(f);
+    if (f.mode == .dhcp and f.up) {
+        st.n_time_servers = f.n_time_servers;
+        st.time_servers = f.time_servers;
+    }
     if (f.mode == .dhcp and f.up and f.ip4 != 0) st.flags |= shared.IfaceStatus.flag_leased;
     return st;
 }

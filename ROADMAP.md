@@ -2974,7 +2974,21 @@ Order (each step ends gate-green):
    over http works. https fails: the board has no clock, so no
    certificate is in date. `clock-rp1` (SNTP over this card, started
    by hand, not yet run on the board) is the stopgap; the board's own
-   clock is a driver not yet written.
+   clock is a driver not yet written. The time service asks the time
+   servers the DHCP lease names first (option 42, which the network
+   service now asks for and reports in an interface's status;
+   `lease_servers: false` in the clock's settings skips them), then
+   its own list — on the Pi the NTP Pool and Netnod, neither a
+   company's. It also could not have worked on a machine with no clock
+   at all: it stamped its questions with the wall time and gave up when
+   there was none, and would not have believed an answer more than a
+   day off. Without a clock it now counts from boot and believes the
+   first answer. NO GATE ROW COVERS EITHER: QEMU's DHCP server names
+   no time server and every gate machine has an RTC.
+   Seen while gating this (2026-12-01): the x86_64 `display` row fails
+   about one run in four ("maximized screenshot width"), with or
+   without this change; `guishellro` stopped once on aarch64 without
+   an error and passed on the next run. Not looked into.
    Residuals of this step:
    - RP1's interrupts (MSI-X through `brcm,bcm2712-mip`; the inbound
      window for the message page is closed in `pciebrcm` until then).

@@ -1785,6 +1785,10 @@ pub const IfaceStatus = struct {
     lease_s: u32 = 0,
     rx_frames: u64 = 0,
     tx_frames: u64 = 0,
+    /// The time servers the lease names (DHCP option 42), v4, in the
+    /// server's order; none when it names none or there is no lease.
+    n_time_servers: u8 = 0,
+    time_servers: [2]u32 = @splat(0),
 
     pub const size = 160;
     pub const flag_up: u8 = 1;
@@ -1812,6 +1816,9 @@ pub const IfaceStatus = struct {
         std.mem.writeInt(u32, out[124..128], r.lease_s, .little);
         std.mem.writeInt(u64, out[128..136], r.rx_frames, .little);
         std.mem.writeInt(u64, out[136..144], r.tx_frames, .little);
+        out[144] = r.n_time_servers;
+        std.mem.writeInt(u32, out[148..152], r.time_servers[0], .little);
+        std.mem.writeInt(u32, out[152..156], r.time_servers[1], .little);
     }
     pub fn decode(b: *const [size]u8) IfaceStatus {
         var r: IfaceStatus = .{};
@@ -1831,6 +1838,9 @@ pub const IfaceStatus = struct {
         r.lease_s = std.mem.readInt(u32, b[124..128], .little);
         r.rx_frames = std.mem.readInt(u64, b[128..136], .little);
         r.tx_frames = std.mem.readInt(u64, b[136..144], .little);
+        r.n_time_servers = @min(b[144], 2);
+        r.time_servers[0] = std.mem.readInt(u32, b[148..152], .little);
+        r.time_servers[1] = std.mem.readInt(u32, b[152..156], .little);
         return r;
     }
     pub fn nameSlice(r: *const IfaceStatus) []const u8 {

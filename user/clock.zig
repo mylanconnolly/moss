@@ -45,6 +45,9 @@ const max_servers = 4;
 var servers: [max_servers][]const u8 = undefined;
 var n_servers: usize = 0;
 var serve = true;
+/// Ask the time servers the network's DHCP lease names before the ones
+/// in the settings (`lease_servers: false` turns it off).
+var lease_servers = true;
 var interval_s: u64 = 3600;
 var settings_mem: [4 << 10]u8 = undefined;
 
@@ -78,6 +81,7 @@ fn readSettings(text: []const u8) void {
         };
     }
     if (v.record.get("serve")) |s| serve = s.asBool();
+    if (v.record.get("lease_servers")) |s| lease_servers = s.asBool();
     if (v.record.get("interval")) |i| {
         if (i == .int and i.int >= 10) interval_s = @intCast(i.int);
     }
@@ -112,9 +116,44 @@ fn serveWaiting() void {
     while (net.udpTryRecvRaw(s)) |d| answer(d);
 }
 
+/// The time this machine believes: the wall clock, or on a machine that
+/// has none yet (no RTC, nothing learned) the time since boot, as if
+/// boot had been the epoch — a server's offset from that is the date.
+fn believed() u64 {
+    if (usys.wallMs()) |ms| return ms;
+    const hz = usys.cycleHz();
+    return if (hz < 1000) 0 else usys.cycles() / (hz / 1000);
+}
+
+/// The time servers the leases name, in interface order.
+fn leaseServers(out: *[8]u32) usize {
+    if (!net.attach()) return 0;
+    const count = switch (usys.callTyped(shared.NetReq, shared.NetResp, net.chan, .iface_count, 0)) {
+        .ok => |rep| switch (rep) {
+            .num => |q| q.n,
+            else => return 0,
+        },
+        .err => return 0,
+    };
+    var n: usize = 0;
+    for (0..@min(count, 8)) |i| {
+        switch (usys.callTyped(shared.NetReq, shared.NetResp, net.chan, .{ .iface_status = .{ .iface = i } }, 0)) {
+            .ok => |rep| if (rep != .ok) continue,
+            .err => continue,
+        }
+        const st = shared.IfaceStatus.decode(net.buf[0..shared.IfaceStatus.size]);
+        for (st.time_servers[0..st.n_time_servers]) |ip| {
+            if (n == out.len) return n;
+            out[n] = ip;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// One exchange with a server: the sample it yields, or null.
 fn ask(client: u64, to: [2]u64) ?sntp.Sample {
-    const sent = usys.wallMs() orelse return null;
+    const sent = believed();
     var req: [sntp.packet_len]u8 = undefined;
     sntp.buildRequest(&req, sent);
     if (net.udpSendRaw(client, to, 123, &req) != null) return null;
@@ -124,7 +163,7 @@ fn ask(client: u64, to: [2]u64) ?sntp.Sample {
         serveWaiting();
         if (net.udpTryRecvRaw(client)) |d| {
             if (d.port != 123 or d.from[0] != to[0] or d.from[1] != to[1]) continue;
-            const got = usys.wallMs() orelse return null;
+            const got = believed();
             const r = sntp.parseReply(d.data) catch continue;
             if (r.originate_ms != sent) continue; // not an answer to this question
             return sntp.sample(r, sent, got);
@@ -134,9 +173,48 @@ fn ask(client: u64, to: [2]u64) ?sntp.Sample {
     return null;
 }
 
-/// Ask each server in turn until one answers well; set the clock by
-/// the median of its best samples. True when one did.
+/// Ask one address; set the clock by the median of its best samples.
+/// True when the clock was set.
+fn syncFrom(client: u64, to: [2]u64, name: []const u8) bool {
+    var samples: [samples_per_server]sntp.Sample = undefined;
+    var n: usize = 0;
+    // An address that never answers the first question is left
+    // after that one (an IPv6 address behind a gateway that
+    // cannot route it); the rest of the questions go to one that does.
+    for (0..samples_per_server) |_| {
+        if (ask(client, to)) |s| {
+            samples[n] = s;
+            n += 1;
+        } else if (n == 0) break;
+    }
+    const best = sntp.choose(samples[0..n]) orelse return false;
+    const c = usys.clockGet();
+    // A machine with no clock has nothing to hold the answer against.
+    if (c.source != .none and (best.offset_ms > max_offset_ms or best.offset_ms < -max_offset_ms)) {
+        logLine("clock: {s} is {d} ms away; not believed", .{ name, best.offset_ms });
+        return false;
+    }
+    const base: i64 = if (c.source == .none) 0 else @intCast(c.boot_epoch_ms);
+    if (usys.clockSet(clock_h, @intCast(@max(base + best.offset_ms, 0))) != .ok) {
+        logLine("clock: the kernel refused clock_set (no grant?)", .{});
+        return false;
+    }
+    var when: [24]u8 = undefined;
+    logLine("clock: synced from {s}: offset {d} ms, delay {d} ms, {d} samples; now {s}", .{ name, best.offset_ms, best.delay_ms, n, isoNow(&when) });
+    return true;
+}
+
+/// Ask the lease's time servers, then each configured one in turn,
+/// until one answers well. True when one did.
 fn sync(client: u64) bool {
+    if (lease_servers) {
+        var ips: [8]u32 = undefined;
+        for (ips[0..leaseServers(&ips)]) |ip| {
+            var nb: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&nb, "the lease's {d}.{d}.{d}.{d}", .{ ip >> 24, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff }) catch "the lease's server";
+            if (syncFrom(client, shared.v4Words(ip), name)) return true;
+        }
+    }
     for (servers[0..n_servers]) |name| {
         const addrs = switch (net.addressesOf(name)) {
             .addresses => |r| r,
@@ -145,35 +223,9 @@ fn sync(client: u64) bool {
                 continue;
             },
         };
-        for (addrs.words[0..addrs.n]) |to| {
-            var samples: [samples_per_server]sntp.Sample = undefined;
-            var n: usize = 0;
-            // An address that never answers the first question is left
-            // after that one (an IPv6 address behind a gateway that
-            // cannot route it); the rest of the questions go to one that does.
-            for (0..samples_per_server) |_| {
-                if (ask(client, to)) |s| {
-                    samples[n] = s;
-                    n += 1;
-                } else if (n == 0) break;
-            }
-            const best = sntp.choose(samples[0..n]) orelse continue;
-            if (best.offset_ms > max_offset_ms or best.offset_ms < -max_offset_ms) {
-                logLine("clock: {s} is {d} ms away; not believed", .{ name, best.offset_ms });
-                continue;
-            }
-            const c = usys.clockGet();
-            const epoch: i64 = @as(i64, @intCast(c.boot_epoch_ms)) + best.offset_ms;
-            if (usys.clockSet(clock_h, @intCast(@max(epoch, 0))) != .ok) {
-                logLine("clock: the kernel refused clock_set (no grant?)", .{});
-                return false;
-            }
-            var when: [24]u8 = undefined;
-            logLine("clock: synced from {s}: offset {d} ms, delay {d} ms, {d} samples; now {s}", .{ name, best.offset_ms, best.delay_ms, n, isoNow(&when) });
-            return true;
-        }
+        for (addrs.words[0..addrs.n]) |to| if (syncFrom(client, to, name)) return true;
     }
-    if (n_servers > 0) logLine("clock: no server answered", .{});
+    logLine("clock: no server answered", .{});
     return false;
 }
 
@@ -207,7 +259,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
             usys.exit(1);
         },
     };
-    if (n_servers > 0 and usys.wallMs() == null) logLine("clock: no RTC; asking the network", .{});
+    if (usys.wallMs() == null) logLine("clock: no RTC; asking the network", .{});
     // Serving whoever asks, asking again every interval; until the
     // first answer (a peer that is still booting, a machine with no
     // RTC) asking again every ten seconds.
@@ -216,7 +268,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     while (true) {
         const now = syscmds.nowMs();
         const due: i64 = if (!synced) 10_000 else @intCast(interval_s * 1000);
-        if (n_servers > 0 and (last_try == null or now - last_try.? >= due)) {
+        if ((n_servers > 0 or lease_servers) and (last_try == null or now - last_try.? >= due)) {
             synced = sync(client) or synced;
             last_try = syscmds.nowMs();
         }

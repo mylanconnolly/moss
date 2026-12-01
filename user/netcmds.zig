@@ -487,7 +487,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "udp-recv")) return .{ .params = &.{.{ .name = "socket", .shape = udp, .optional = true }}, .input = .{ .optional = udp }, .ret = datagram_result };
     // `net-ifaces` lists the service's interfaces — `{ index, name, mac,
     // mode, up, address, prefix, gateway, address6, prefix6, gateway6,
-    // resolvers, rx, tx }` each — and `net-configure INDEX { mode,
+    // resolvers, time_servers, rx, tx }` each — and `net-configure INDEX { mode,
     // address, gateway, address6, gateway6, resolvers }` applies a
     // configuration live (the control cap is the authority; without it
     // the command answers `err not allowed`).
@@ -601,6 +601,8 @@ fn ifaceRows(n: *Net, it: *mshl.Interp) mshl.Error!Value {
         const st = shared.IfaceStatus.decode(n.buf[0..shared.IfaceStatus.size]);
         const resolvers = try a.alloc(Value, st.n_resolvers);
         for (resolvers, 0..) |*r, k| r.* = .{ .str = try addrText(a, st.resolvers[k]) };
+        const time_servers = try a.alloc(Value, st.n_time_servers);
+        for (time_servers, 0..) |*r, k| r.* = .{ .str = try addrText(a, v4Bytes(st.time_servers[k])) };
         var mb: [18]u8 = undefined;
         const mac = std.fmt.bufPrint(&mb, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{ st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5] }) catch "";
         const up = st.flags & shared.IfaceStatus.flag_up != 0;
@@ -624,6 +626,7 @@ fn ifaceRows(n: *Net, it: *mshl.Interp) mshl.Error!Value {
             .prefix6 = @as(i64, st.prefix6),
             .gateway6 = if (st.flags & shared.IfaceStatus.flag_gw6 != 0) try addrText(a, st.gw6) else @as([]const u8, ""),
             .resolvers = Value{ .list = resolvers },
+            .time_servers = Value{ .list = time_servers },
             .lease = @as(i64, st.lease_s),
             .rx = @as(i64, @intCast(st.rx_frames)),
             .tx = @as(i64, @intCast(st.tx_frames)),
