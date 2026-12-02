@@ -6,7 +6,7 @@
 //! It owns both devices, and one pin (the fan's PWM line, handed to it
 //! by the pin driver). Once a second it reads the temperature and steps
 //! the fan as the board's devicetree prescribes; anyone given this
-//! service may ask what the temperature and the fan are (`ThermReq`),
+//! service may ask what the temperature and the fan are (`SensorReq`),
 //! and nobody may tell it what to do.
 //!
 //! It also sets the processor's clock, because the temperature is one
@@ -298,6 +298,45 @@ fn tick(uptime_s: u64) void {
     }
 }
 
+// What this service measures, as any machine's sensors are read
+// (`SensorReq`): the SoC's temperature, and the fan's speed and duty
+// where it drives one. A sample is taken when asked for and stands
+// until the next.
+const Reading = struct { name: []const u8, kind: shared.SensorKind, micro: i64 };
+var sample: [3]Reading = undefined;
+var nsample: usize = 0;
+
+fn answer(req: shared.SensorReq) shared.SensorResp {
+    switch (req) {
+        .sample => {
+            nsample = 0;
+            if (sensor != 0) {
+                sample[0] = .{ .name = "soc", .kind = .celsius, .micro = milli_c * 1000 };
+                nsample = 1;
+                if (pwm != 0) {
+                    sample[1] = .{ .name = "fan", .kind = .rpm, .micro = @intCast(rpm() * 1_000_000) };
+                    sample[2] = .{ .name = "fan", .kind = .percent, .micro = @intCast(@as(u64, duties[step]) * 100_000_000 / 255) };
+                    nsample = 3;
+                }
+            }
+            return .{ .sample = .{ .n = nsample } };
+        },
+        .name => |q| {
+            if (q.index >= nsample) return .none;
+            const w = shared.strToWords(sample[q.index].name);
+            return .{ .name = .{ .a = w[0], .b = w[1], .c = w[2] } };
+        },
+        .read => |q| {
+            if (q.index >= nsample) return .none;
+            return .{ .reading = .{ .kind = @intFromEnum(sample[q.index].kind), .micro = @bitCast(sample[q.index].micro) } };
+        },
+        .source => {
+            const w = shared.strToWords("thermal");
+            return .{ .name = .{ .a = w[0], .b = w[1], .c = w[2] } };
+        },
+    }
+}
+
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     glog = log_h;
     const setup = boot.take(chan_h);
@@ -308,7 +347,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         sensor = m.data[0];
     }
     if (sensor == 0) {
-        logf("thermal: no temperature sensor on this machine; answering that there is none", .{});
+        logf("thermal: no temperature sensor on this machine; answering that it measures nothing", .{});
     } else {
         const fan = takeFan(&setup);
         if (readTemp()) |t| milli_c = t;
@@ -358,15 +397,10 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err == .client_dead) continue;
         if (r.err != .ok) usys.exit(165);
-        _ = shared.decodeMsg(shared.ThermReq, r.data) orelse {
-            _ = usys.replyTyped(shared.ThermResp, chan_h, .none, 0);
+        const req = shared.decodeMsg(shared.SensorReq, r.data) orelse {
+            _ = usys.replyTyped(shared.SensorResp, chan_h, .none, 0);
             continue;
         };
-        const resp: shared.ThermResp = if (sensor == 0) .none else .{ .status = .{
-            .milli_c = @intCast(@max(milli_c, 0)),
-            .fan = if (pwm == 0) shared.ThermResp.no_fan else step | (@as(u64, duties[step] * 100 / 255) << 8),
-            .rpm = rpm(),
-        } };
-        _ = usys.replyTyped(shared.ThermResp, chan_h, resp, 0);
+        _ = usys.replyTyped(shared.SensorResp, chan_h, answer(req), 0);
     }
 }

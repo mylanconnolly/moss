@@ -3082,7 +3082,7 @@ Order (each step ends gate-green):
   a peripheral function). Once a second it reads the temperature and
   steps the fan as the board's devicetree prescribes (off below 50 C,
   then 29/49/69/98% at 50/60/67.5/75 C, five degrees of hysteresis);
-  `temp` in the shell asks it. Read-only to everyone else: nobody
+  `temp` in the shell asked it (now `sensors temp`). Read-only to everyone else: nobody
   tells it what to do. No gate row covers the sensor or the fan (QEMU
   has neither; there the service answers that there is none).
   On the board (2026-12-01): the temperature and the speed register
@@ -3141,7 +3141,14 @@ Order (each step ends gate-green):
   saving when no cable is in, which Linux turns on. Idle with the fan off the SoC sat at 46 C
   after five minutes, which says little: the board's draw in watts
   is not measured yet, and should be before more tuning.
-  For that (2026-12-02): `PowerReq`, power readings as one protocol
+  Later that day the power protocol and the thermal service's own
+  became one, `SensorReq` (kinds: volts, amps, watts, degrees, rpm,
+  percent), answered by both drivers; `sensors [KIND]` in the shell
+  replaces `temp` and `power-stats`, and the power chip's own
+  temperature is a reading. NOT YET RUN ON THE BOARD, nor by hand
+  under QEMU. Other sensors the board has and nothing reads: RP1's
+  (its ADC block, which needs its clock) and an NVMe drive's.
+  As first written (2026-12-02): `PowerReq`, power readings as one protocol
   for any machine, with the Pi's firmware driver as its first provider
   (the power chip's rails) and `power-stats` in the shell (`power` was taken: it turns the machine off).
   On the board: 15 rails read, total 2.75 W, the core rail the

@@ -13,9 +13,10 @@
 //! what it offers everyone else is `FwReq`: questions with numbers for
 //! answers. No message, no address and no tag crosses that channel.
 //!
-//! It is also this board's power meter: the power chip's readings come
-//! through the firmware as text, and this program gives them out as
-//! `PowerReq` readings, the protocol any machine's meter answers.
+//! It is also one of this board's sensors: the power chip's readings
+//! (its rails and its own temperature) come through the firmware as
+//! text, and this program gives them out as `SensorReq` readings, the
+//! protocol any machine's measuring driver answers.
 //!
 //! To read: the processor's clock (now, least, most, and as the
 //! firmware measures it), the core voltage, and the firmware's record
@@ -172,16 +173,16 @@ fn gencmd(command: []const u8) ?[]const u8 {
     return @as([*]const u8, @ptrCast(@volatileCast(text)))[0..n];
 }
 
-// The power chip's readings, as `PowerReq` gives them out. The firmware
+// The power chip's readings, as `SensorReq` gives them out. The firmware
 // lists each rail's current and then each rail's voltage, a line each:
 //    VDD_CORE_A current(7)=0.51794000A
 //    VDD_CORE_V volt(15)=0.75186740V
 // A rail with both gets its watts, and the watts are summed.
-const Reading = struct { name: [24]u8 = @splat(0), len: u8 = 0, kind: shared.PowerKind = .volts, micro: u64 = 0 };
+const Reading = struct { name: [24]u8 = @splat(0), len: u8 = 0, kind: shared.SensorKind = .volts, micro: u64 = 0 };
 var readings: [96]Reading = undefined;
 var nreadings: usize = 0;
 
-fn addReading(name: []const u8, kind: shared.PowerKind, micro: u64) void {
+fn addReading(name: []const u8, kind: shared.SensorKind, micro: u64) void {
     if (nreadings == readings.len) return;
     var r: Reading = .{ .kind = kind, .micro = micro, .len = @intCast(@min(name.len, 24)) };
     @memcpy(r.name[0..r.len], name[0..r.len]);
@@ -213,7 +214,7 @@ fn micros(s: []const u8) ?u64 {
 
 /// Measure: ask the firmware and fill `readings`. Nothing on a board
 /// whose firmware has no such command.
-fn samplePower() void {
+fn sampleSensors() void {
     nreadings = 0;
     const text = gencmd("pmic_read_adc") orelse return;
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
@@ -223,7 +224,7 @@ fn samplePower() void {
         const rest = words.next() orelse continue;
         const eq = std.mem.indexOfScalar(u8, rest, '=') orelse continue;
         if (name.len < 3 or rest.len < eq + 3) continue;
-        const kind: shared.PowerKind = if (std.mem.endsWith(u8, name, "_A")) .amps else if (std.mem.endsWith(u8, name, "_V")) .volts else continue;
+        const kind: shared.SensorKind = if (std.mem.endsWith(u8, name, "_A")) .amps else if (std.mem.endsWith(u8, name, "_V")) .volts else continue;
         const v = micros(rest[eq + 1 .. rest.len - 1]) orelse continue;
         addReading(name[0 .. name.len - 2], kind, v);
     }
@@ -240,12 +241,19 @@ fn samplePower() void {
         }
     }
     if (total != 0) addReading("total", .watts, total);
+    // The power chip's own temperature: "temp=44.0'C".
+    if (gencmd("measure_temp pmic")) |t| {
+        if (std.mem.indexOfScalar(u8, t, '=')) |eq| {
+            const end = std.mem.indexOfScalarPos(u8, t, eq, '\'') orelse t.len;
+            if (micros(t[eq + 1 .. end])) |v| addReading("pmic", .celsius, v);
+        }
+    }
 }
 
-fn answerPower(req: shared.PowerReq) shared.PowerResp {
+fn answerSensors(req: shared.SensorReq) shared.SensorResp {
     switch (req) {
         .sample => {
-            samplePower();
+            sampleSensors();
             return .{ .sample = .{ .n = nreadings } };
         },
         .name => |q| {
@@ -257,6 +265,10 @@ fn answerPower(req: shared.PowerReq) shared.PowerResp {
         .read => |q| {
             if (q.index >= nreadings) return .none;
             return .{ .reading = .{ .kind = @intFromEnum(readings[q.index].kind), .micro = readings[q.index].micro } };
+        },
+        .source => {
+            const w = shared.strToWords("firmware");
+            return .{ .name = .{ .a = w[0], .b = w[1], .c = w[2] } };
         },
     }
 }
@@ -307,7 +319,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     if (!answers) {
         logf("vcfw: the firmware does not answer its mailbox; every question will fail", .{});
     } else {
-        samplePower();
+        sampleSensors();
         logf("vcfw: the power chip gives {d} readings", .{nreadings});
         logf("vcfw: firmware {x}; processor clock {d} Hz now ({d} measured), {d} to {d}; core {d} uV; throttle record {x}", .{ rev[0], clock(tag_clock_rate), clock(tag_clock_measured), clock(tag_min_clock_rate), clock(tag_max_clock_rate), coreMicrovolts(), throttled() });
     }
@@ -319,8 +331,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         if (r.err != .ok) usys.exit(165);
         // The power readings, for whoever was given this driver as the
         // machine's meter.
-        if (shared.decodeMsg(shared.PowerReq, r.data)) |preq| {
-            _ = usys.replyTyped(shared.PowerResp, chan_h, answerPower(preq), 0);
+        if (shared.decodeMsg(shared.SensorReq, r.data)) |preq| {
+            _ = usys.replyTyped(shared.SensorResp, chan_h, answerSensors(preq), 0);
             continue;
         }
         const req = shared.decodeMsg(shared.FwReq, r.data) orelse {

@@ -4,7 +4,7 @@
 //! measuring) and `date` (the wall clock the kernel keeps, as a record:
 //! Unix seconds, ISO text, the calendar fields; an err until the system
 //! knows the time), and `temp` (the temperature and the fan, asked of the
-//! thermal service when the host was given it).
+//! machine's sensors when the host was given any).
 
 const std = @import("std");
 const shared = @import("shared");
@@ -92,26 +92,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
             .source = if (usys.clockGet().source == .rtc) .rtc else .set,
         }));
     }
-    if (std.mem.eql(u8, name, "temp")) {
-        if (thermal == 0) return try it.mkResult(false, .{ .str = "no_sensor" });
-        const st = switch (usys.callTyped(shared.ThermReq, shared.ThermResp, thermal, .status, 0)) {
-            .ok => |rep| switch (rep) {
-                .status => |s| s,
-                .none => return try it.mkResult(false, .{ .str = "no_sensor" }),
-            },
-            .err => return try it.mkResult(false, .{ .str = "no_sensor" }),
-        };
-        const fan = st.fan != shared.ThermResp.no_fan;
-        return try it.mkResult(true, try mshl.toValue(it.arena, Temp{
-            .celsius = @intCast((st.milli_c + 500) / 1000),
-            .millicelsius = @intCast(st.milli_c),
-            .fan = fan,
-            .fan_step = if (fan) @intCast(st.fan & 0xff) else 0,
-            .fan_percent = if (fan) @intCast((st.fan >> 8) & 0xff) else 0,
-            .rpm = @intCast(st.rpm),
-        }));
-    }
-    if (std.mem.eql(u8, name, "power-stats")) return try powerRows(it);
+    if (std.mem.eql(u8, name, "sensors")) return try sensorRows(it, if (args.len > 0) args[0].str else "all");
     if (std.mem.eql(u8, name, "cpu")) {
         if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
         const c = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
@@ -142,7 +123,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu", "power-stats", "burn" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "cpu", "sensors", "burn" };
 
 // `burn SECONDS CORES`: keep that many cores busy for that long, this
 // thread and CORES - 1 more, and answer how many ran. For watching what
@@ -186,58 +167,85 @@ fn spinMhz() u64 {
     return best;
 }
 
-/// The machine's power meter, when this host was given one (`power-stats`).
-pub var power: u64 = 0;
+/// The drivers that measure something, when this host was given any
+/// (`sensors`); 0 where there is none.
+pub var sensor_caps: [4]u64 = @splat(0);
 
-/// One row of `power-stats`: something measured, in thousandths of a volt,
-/// an amp and a watt; a column the meter does not give for it is 0.
-pub const Rail = struct { name: []const u8, mv: i64, ma: i64, mw: i64 };
-const power_result = mshl.resultShape(mshl.shapeOf([]const Rail), .{ .word = "no_meter" });
+/// One row of `sensors`: what is measured, how, the amount in `unit`,
+/// and which driver said so.
+pub const Sensor = struct { name: []const u8, kind: []const u8, value: f64, unit: []const u8, from: []const u8 };
+const sensors_result = mshl.resultShape(mshl.shapeOf([]const Sensor), .{ .word = "no_sensors" });
 
-fn powerRows(it: *mshl.Interp) mshl.Error!Value {
-    const none = Value{ .str = "no_meter" };
-    if (power == 0) return try it.mkResult(false, none);
-    const n = switch (usys.callTyped(shared.PowerReq, shared.PowerResp, power, .sample, 0)) {
-        .ok => |rep| switch (rep) {
-            .sample => |s| s.n,
-            else => return try it.mkResult(false, none),
-        },
-        .err => return try it.mkResult(false, none),
+const SensorWord = struct { kind: shared.SensorKind, word: []const u8, unit: []const u8 };
+const sensor_words = [_]SensorWord{
+    .{ .kind = .celsius, .word = "temp", .unit = "C" },
+    .{ .kind = .rpm, .word = "fan", .unit = "rpm" },
+    .{ .kind = .percent, .word = "duty", .unit = "%" },
+    .{ .kind = .volts, .word = "voltage", .unit = "V" },
+    .{ .kind = .amps, .word = "current", .unit = "A" },
+    .{ .kind = .watts, .word = "power", .unit = "W" },
+};
+
+fn sensorAsk(cap: u64, req: shared.SensorReq) ?shared.SensorResp {
+    return switch (usys.callTyped(shared.SensorReq, shared.SensorResp, cap, req, 0)) {
+        .ok => |rep| rep,
+        .err => null,
     };
-    if (n == 0) return try it.mkResult(false, none);
-    var rows: std.ArrayList(Rail) = .empty;
-    for (0..n) |i| {
-        const w = switch (usys.callTyped(shared.PowerReq, shared.PowerResp, power, .{ .name = .{ .index = i } }, 0)) {
-            .ok => |rep| switch (rep) {
-                .name => |x| x,
-                else => continue,
-            },
-            .err => continue,
-        };
-        const r = switch (usys.callTyped(shared.PowerReq, shared.PowerResp, power, .{ .read = .{ .index = i } }, 0)) {
-            .ok => |rep| switch (rep) {
-                .reading => |x| x,
-                else => continue,
-            },
-            .err => continue,
+}
+
+/// `sensors [KIND]`: every reading of every driver this host was given,
+/// or those of one kind (`temp`, `fan`, `duty`, `voltage`, `current`,
+/// `power`; `all` is the same as none).
+fn sensorRows(it: *mshl.Interp, want: []const u8) mshl.Error!Value {
+    const all = std.mem.eql(u8, want, "all");
+    if (!all) {
+        for (sensor_words) |w| {
+            if (std.mem.eql(u8, w.word, want)) break;
+        } else return it.fail("sensors: kind expected: all, temp, fan, duty, voltage, current or power", .{});
+    }
+    var rows: std.ArrayList(Sensor) = .empty;
+    var asked: usize = 0;
+    for (sensor_caps) |cap| {
+        if (cap == 0) continue;
+        asked += 1;
+        const n = switch (sensorAsk(cap, .sample) orelse continue) {
+            .sample => |x| x.n,
+            else => continue,
         };
         var buf: [24]u8 = undefined;
-        const name = shared.wordsToStr(&buf, .{ w.a, w.b, w.c });
-        // One row for each name, in the order first seen.
-        const row = for (rows.items) |*x| {
-            if (std.mem.eql(u8, x.name, name)) break x;
-        } else blk: {
-            try rows.append(it.arena, .{ .name = try it.arena.dupe(u8, name), .mv = 0, .ma = 0, .mw = 0 });
-            break :blk &rows.items[rows.items.len - 1];
+        const from = switch (sensorAsk(cap, .source) orelse continue) {
+            .name => |w| try it.arena.dupe(u8, shared.wordsToStr(&buf, .{ w.a, w.b, w.c })),
+            else => "",
         };
-        const milli: i64 = @intCast((r.micro + 500) / 1000);
-        switch (std.enums.fromInt(shared.PowerKind, r.kind) orelse continue) {
-            .volts => row.mv = milli,
-            .amps => row.ma = milli,
-            .watts => row.mw = milli,
+        for (0..n) |i| {
+            const w = switch (sensorAsk(cap, .{ .name = .{ .index = i } }) orelse continue) {
+                .name => |x| x,
+                else => continue,
+            };
+            const r = switch (sensorAsk(cap, .{ .read = .{ .index = i } }) orelse continue) {
+                .reading => |x| x,
+                else => continue,
+            };
+            const kind = std.enums.fromInt(shared.SensorKind, r.kind) orelse continue;
+            const word = for (sensor_words) |sw| {
+                if (sw.kind == kind) break sw;
+            } else continue;
+            if (!all and !std.mem.eql(u8, word.word, want)) continue;
+            const micro: i64 = @bitCast(r.micro);
+            try rows.append(it.arena, .{
+                .name = try it.arena.dupe(u8, shared.wordsToStr(&buf, .{ w.a, w.b, w.c })),
+                .kind = word.word,
+                // To the thousandth: what the hardware is good for.
+                .value = @as(f64, @floatFromInt(@divTrunc(micro + (if (micro < 0) @as(i64, -500) else 500), 1000))) / 1000.0,
+                .unit = word.unit,
+                .from = from,
+            });
         }
     }
-    return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const Rail, rows.items)));
+    if (asked == 0) return try it.mkResult(false, .{ .str = "no_sensors" });
+    // A table keeps its columns when it has no rows.
+    if (rows.items.len == 0) return try it.mkResult(true, .{ .table = .{ .cols = &.{ "name", "kind", "value", "unit", "from" }, .rows = &.{} } });
+    return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const Sensor, rows.items)));
 }
 
 /// The board's firmware driver, when this host was given it (`cpu`).
@@ -260,22 +268,6 @@ pub const Cpu = struct {
 };
 const cpu_result = mshl.resultShape(mshl.shapeOf(Cpu), .{ .word = "no_firmware" });
 
-/// The thermal service, when this host was given it (`temp`).
-pub var thermal: u64 = 0;
-
-/// What `temp` answers: the SoC's temperature, and the fan — its step
-/// (0 = off .. 4), duty in percent and measured speed; `fan` is false
-/// (and the three zero) on a machine whose fan the service does not drive.
-pub const Temp = struct {
-    celsius: i64,
-    millicelsius: i64,
-    fan: bool,
-    fan_step: i64,
-    fan_percent: i64,
-    rpm: i64,
-};
-const temp_result = mshl.resultShape(mshl.shapeOf(Temp), .{ .word = "no_sensor" });
-
 /// The host's log for `log TEXT`: a line a script writes as it runs —
 /// what an app says from inside a GUI's `update`, where `echo` would
 /// wait for the window to close.
@@ -289,8 +281,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "now")) return .{ .ret = .int };
     if (std.mem.eql(u8, name, "burn")) return .{ .params = &.{ .{ .name = "seconds", .shape = .int }, .{ .name = "cores", .shape = .int } }, .ret = .int };
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
-    if (std.mem.eql(u8, name, "temp")) return .{ .ret = temp_result };
     if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };
-    if (std.mem.eql(u8, name, "power-stats")) return .{ .ret = power_result };
+    if (std.mem.eql(u8, name, "sensors")) return .{ .params = &.{.{ .name = "kind", .shape = .string, .optional = true }}, .ret = sensors_result };
     return null;
 }

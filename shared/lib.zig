@@ -343,38 +343,41 @@ pub const ClockResp = union(enum(u64)) {
     refused: void,
 };
 
-/// Power readings, the same from any machine: what a board's supply
-/// rails, a laptop's battery or a processor's own meter measure, as a
-/// list of named readings. Whatever driver holds the measuring
-/// hardware answers this, on its own channel beside its own protocol
-/// (the request tags are in a range of their own, so the two cannot be
-/// mistaken); a consumer is given `{ tag: power, unit: <that driver> }`
-/// and names no hardware. A machine with several such drivers wants a
-/// service that gathers them and answers the same protocol.
+/// What a machine measures about itself, the same from any machine: a
+/// board's supply rails, its temperatures, a fan's speed, a laptop's
+/// battery, as a list of named readings. Whatever driver holds the
+/// measuring hardware answers this, on its own channel beside its own
+/// protocol (the request tags are in a range of their own, so the two
+/// cannot be mistaken); a consumer is given `{ tag: sensors, unit: <that
+/// driver>, index: N }` for each and names no hardware.
 ///
 /// `sample` measures and says how many readings there are; `name` and
 /// `read` then index that sample, which stands until the next one.
 /// One thing measured several ways is several readings with one name
-/// (a rail's volts, amps and watts); `total` in watts, when present,
-/// is everything the driver can account for.
-pub const PowerReqTag = enum(u64) { sample = 0x5057_0000, name, read };
+/// (a rail's volts, amps and watts; a fan's speed and its duty);
+/// `total` in watts, when present, is everything the driver can
+/// account for.
+pub const SensorReqTag = enum(u64) { sample = 0x5057_0000, name, read, source };
 
-pub const PowerReq = union(PowerReqTag) {
+pub const SensorReq = union(SensorReqTag) {
     /// -> sample
     sample: void,
     /// -> name
     name: struct { index: u64 },
     /// -> reading
     read: struct { index: u64 },
+    /// Who is answering, for a reader's "from" column. -> name
+    source: void,
 };
 
-pub const PowerKind = enum(u64) { volts = 0, amps = 1, watts = 2 };
+pub const SensorKind = enum(u64) { volts = 0, amps = 1, watts = 2, celsius = 3, rpm = 4, percent = 5 };
 
-pub const PowerResp = union(enum(u64)) {
+pub const SensorResp = union(enum(u64)) {
     sample: struct { n: u64 },
     /// Up to 24 bytes (`wordsToStr`).
     name: struct { a: u64, b: u64, c: u64 },
-    /// A `PowerKind`, and the amount in millionths of its unit.
+    /// A `SensorKind`, and the amount in millionths of its unit, as a
+    /// two's-complement i64 (a temperature can be below zero).
     reading: struct { kind: u64, micro: u64 },
     /// No such reading, or this machine measures nothing.
     none: void,
@@ -403,24 +406,6 @@ pub const FwResp = union(enum(u64)) {
     power: struct { core_uv: u64, measured_hz: u64, throttled: u64 },
     /// The firmware did not answer.
     failed: void,
-};
-
-/// The thermal service. Anyone it is given to may ask; nothing here
-/// changes what the service does.
-pub const ThermReq = union(enum(u64)) {
-    status: void,
-};
-
-pub const ThermResp = union(enum(u64)) {
-    /// The SoC's temperature in thousandths of a degree Celsius; the
-    /// fan — its step (0 = off .. 4) in the low byte and its duty in
-    /// percent in the next, or `no_fan` when there is none to drive;
-    /// its speed as measured, in rpm.
-    status: struct { milli_c: u64, fan: u64, rpm: u64 },
-    /// This machine has no sensor the service knows.
-    none: void,
-
-    pub const no_fan: u64 = 0xffff;
 };
 
 /// The enumerator's service: `next` hands over the next device cap.
@@ -1089,9 +1074,10 @@ pub const CapTag = enum(u64) {
     /// for that pin (`PinReq`): the holder drives, reads or lets go of
     /// that pin and no other.
     pin = 37,
-    /// The thermal service (`ThermReq`): the temperature and what the
-    /// fan is doing, to read.
-    thermal = 38,
+    /// A driver that measures something about the machine
+    /// (`SensorReq`): its temperatures, rails, fans, to read. A
+    /// program may be given several, each at an `index`.
+    sensors = 38,
     /// One clock of a clock controller, as a channel to its driver
     /// badged for that clock (`ClockReq`): the holder runs or stops
     /// that clock and no other.
@@ -1099,12 +1085,9 @@ pub const CapTag = enum(u64) {
     /// The board's firmware driver (`FwReq`): the processor's clock
     /// and voltage, to read.
     firmware = 40,
-    /// A driver that measures power (`PowerReq`): the machine's
-    /// voltages, currents and watts, to read.
-    power = 41,
 };
 
-pub const cap_tag_count = 42;
+pub const cap_tag_count = 41;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver

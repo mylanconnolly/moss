@@ -2360,8 +2360,8 @@ the SoC's temperature sensor and the fan, and holds the policy between
 them, because the fan exists for nothing else. It is given the sensor,
 the PWM block, the bus driver (asked `ready`, never `master`: a PWM
 block reads no memory) and one pin; the numbers are the board's
-devicetree's, as constants. Its protocol (`ThermReq`) has one request,
-`status`, so a capability to it is the right to read and nothing more.
+devicetree's, as constants. It answers `SensorReq` and nothing else, so a capability to it is the
+right to read and nothing more.
 The pin driver gained `function`: a pin's holder may hand it to one of
 RP1's peripherals (functions 0..4), which is how the fan's line becomes
 the PWM block's.
@@ -2394,21 +2394,24 @@ gets it only by `control: true` in its file, and the thermal service
 is the one that does. It holds the policy: load from `sysinfo` under
 an introspect grant, temperature from its own sensor.
 
-**Power readings are one protocol on any machine (2026-12-02):**
-`PowerReq` is a list of named readings in volts, amps and watts
-(`sample`, then `name` and `read` by index into that sample). Whatever
+**What a machine measures is one protocol (2026-12-02):** `SensorReq`
+is a list of named readings, each a kind (volts, amps, watts, degrees,
+rpm, percent) and an amount in millionths (`sample`, then `name` and
+`read` by index into that sample; `source` names the driver). Whatever
 driver holds the measuring hardware answers it on its own channel,
-beside its own protocol: the request tags sit in a range of their own
-(`0x5057_0000`), so a driver tries `PowerReq` first and no message is
-two things. A consumer's unit file says `{ tag: power, unit: <the
-driver> }` and its code names no hardware; `power-stats` in the shell is the
-first. On the Pi the driver is `vcfw`: the power chip's readings come
-through the firmware as text (its `pmic_read_adc` command, in a
-message of two pages), parsed there into a rail's volts and amps, the
-watts of each rail read both ways, and their total. A laptop's battery
-driver or a processor's energy counters would answer the same; a
-machine with more than one meter needs a service that gathers them and
-answers the same protocol, which is not written.
+beside its own protocol if it has one: the request tags sit in a range
+of their own (`0x5057_0000`). A consumer's unit file gives it each
+driver as `{ tag: sensors, unit: <driver>, index: N }` and its code
+names no hardware; `sensors [KIND]` in the shell is the first, a table
+of name, kind, value, unit and from. On the Pi two drivers answer: the
+thermal service (the SoC's temperature, the fan's speed and duty) and
+`vcfw` (the power chip's rails, each rail's watts and their total, and
+the chip's own temperature, all through the firmware as text). It
+began the day before as a power-only protocol beside a thermal one
+that answered exactly one temperature and one fan; a laptop does not
+fit that, and the two became one before anything else was written
+against either. A battery driver or a processor's energy counters
+would answer the same.
 
 **The link to RP1 rests when idle (2026-12-02):** `pciebrcm` advertises
 and enables the L1 link state at the root port and then at RP1, as
