@@ -52,6 +52,15 @@ pub const next_tab = 169;
 pub const previous_tab = 170;
 pub const close_all = 171;
 pub const launcher = 172;
+// The editor's line commands and replace (medit's chords): Cmd-/,
+// Shift-Cmd-D, Shift-Cmd-K, Alt-Up/Down, Alt-Cmd-F, Cmd-Enter.
+pub const toggle_comment = 173;
+pub const duplicate_line = 174;
+pub const delete_line = 175;
+pub const move_line_up = 178;
+pub const move_line_down = 179;
+pub const replace = 212;
+pub const replace_all = 213;
 pub const readonly_view = 176;
 pub const leave_view = 177;
 // 180..211 are the application keys of a custom menu (shared/menus.zig:
@@ -95,7 +104,11 @@ pub const Decoder = struct {
             49 => return new_document,
             24 => return open_document,
             31 => return if (shift) save_as else save_document,
-            33 => return find,
+            33 => return if (alt) replace else find,
+            53 => return toggle_comment,
+            32 => if (shift) return duplicate_line,
+            37 => if (shift) return delete_line,
+            28 => return replace_all,
             17 => return if (shift) close_all else close_window,
             else => {},
         };
@@ -109,6 +122,7 @@ pub const Decoder = struct {
         if (code == 103 or code == 108) {
             const to_up = code == 103;
             if (meta) return if (shift) (if (to_up) select_doc_home else select_doc_end) else (if (to_up) doc_home else doc_end);
+            if (alt and !shift) return if (to_up) move_line_up else move_line_down;
             if (shift) return if (to_up) select_up else select_down;
         }
         if (code == 111) return delete;
@@ -304,4 +318,25 @@ test "application launcher is a seat shortcut and not text" {
     try std.testing.expectEqual(@as(u8, 0), d.feed(57, 0));
     var console: ConsoleKeys = .{};
     try std.testing.expectEqual(@as(?u8, null), console.feed(launcher, false));
+}
+
+test "the editor's line chords" {
+    var d: Decoder = .{};
+    _ = d.feed(56, 1); // Alt
+    try std.testing.expectEqual(@as(u8, move_line_up), d.feed(103, 1));
+    try std.testing.expectEqual(@as(u8, move_line_down), d.feed(108, 1));
+    _ = d.feed(125, 1); // Alt-Cmd
+    try std.testing.expectEqual(@as(u8, replace), d.feed(33, 1));
+    _ = d.feed(56, 0);
+    try std.testing.expectEqual(@as(u8, find), d.feed(33, 1));
+    try std.testing.expectEqual(@as(u8, toggle_comment), d.feed(53, 1));
+    try std.testing.expectEqual(@as(u8, replace_all), d.feed(28, 1));
+    try std.testing.expectEqual(@as(u8, 0), d.feed(32, 1)); // Cmd-D alone is nothing
+    _ = d.feed(42, 1); // Shift-Cmd
+    try std.testing.expectEqual(@as(u8, duplicate_line), d.feed(32, 1));
+    try std.testing.expectEqual(@as(u8, delete_line), d.feed(37, 1));
+    _ = d.feed(125, 0);
+    _ = d.feed(42, 0);
+    try std.testing.expectEqual(@as(u8, up), d.feed(103, 1));
+    try std.testing.expectEqual(@as(u8, '/'), d.feed(53, 1));
 }

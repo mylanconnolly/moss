@@ -2840,6 +2840,92 @@ graphical seat drill runs in 0.6 s (4.4 under TCG), fs 1.0 (3.0), the
 browser 6.4 (18.0), the page drill 10.9 (26.8). TCG stays the gate:
 deterministic, and the one with a hypervisor.
 
+**A frame the window never sees half-painted (2026-10-09).** Clicking
+Google's search box flashed white. The page painted straight into the
+one pixel buffer it shares with the window — first stroke the white
+fill, then the boxes — and the window blits that buffer whenever it
+re-renders, which a click makes it do; a re-render during the 50–400 ms
+repaint showed the fill. The host now gives a page two buffers of the
+viewport (`attach_back`, the same size as `attach_pixels`): a paint
+goes into the one the window is not showing, and the `commit` names
+the one to show (its `x`); a scroll takes the rows it keeps from the
+shown buffer into the other and paints the band. No copy, no flag the
+window has to poll, and the second buffer costs the shared-memory
+account one more viewport for the visible page only — a hidden tab has
+no buffer at all. A static back buffer in the page was tried first: at
+9 MB of .bss it did not fit the page's budget, which is charged for the
+whole lazily populated .bss at spawn.
+
+**A page's stack, and what sat on it (2026-10-09).** Submitting the
+search crashed the page: a data abort 496 bytes under its 512 KB
+stack. The fault dump named one PC (`Lexer.next`); the new user frame
+chain (`userBacktrace`, HACKING) named the whole recursion — 361
+frames of `parsePrimary → parseLeftHandSide → parseArguments →
+parseAssignment → parseBinary → parseUnary → …`, Google's script
+nesting calls sixty deep at ~3.3 KB a level — and, outermost,
+`umain` holding a 235 KB frame and `present` 74 KB. The 235 KB was
+`page_fonts = FaceFonts.init(…)`: a 230 KB struct returned by value
+travels through a temporary on the caller's stack, and `umain` never
+returns, so the temporary lived as long as the page (`initIn` now
+builds it in place). The 74 KB was WOFF's inflate window, inlined from
+`loadFontFaces` into `present` and so on the stack under every
+script's parse (`noinline`). The parser then got 190 KB of 512; it
+gets a megabyte less 2 KB now (`stack_pages` 256, the budget 118 MB),
+and refuses nesting past `max_depth` (160 levels, a SyntaxError
+"too much nesting") rather than overflowing: ~530 KB at the measured
+cost, with the lexer's 3 KB frame and a runtime stub compile's callers
+left over. Then the results page: Google's scripts navigate twice
+(`sei=`, then `sg_ss=`), the second answered by a redirect to a
+2026-byte opaque path that answers 404 — its bot wall, and ours to show
+honestly. Showing it found two more things: the app's page-event
+record held 512 bytes of URL, so the leaf saw a URL the page did not
+show and reloaded the cut one every 800 ms (2048 now, the system's
+URL size); and the host's 20 KB per-request scratch had no room for a
+redirect's URL work after a 16 KB head (`url_work`, 8 KB more). Every
+refusal on the way is named now: a redirect that does not parse,
+resolve or fit, a request that does not fit, the server's status with
+the URL, and each navigation's source (a script, a form, a link).
+The 2048-byte records and the host's 8 KB of URL work grew `mshrun` by
+64 KB, and the gate's guest node refused every worker spawn: the
+worker's 8 MB budget had held mshrun's 8252 KB image with 4 KB to
+spare — and so had init's 8 MB default for a unit without a budget key,
+which refused four more drills' scripts. The worker is 8.5 MB now and
+the default 9, with the sum beside each (HACKING, "budgeted to the
+edge").
+
+**A field in the page, edited by the chrome's rules (2026-10-09).**
+Next on Google's box: no caret, and none of the desktop's text rules —
+a click did not place anything, Ctrl-W did nothing. The page's fields
+appended bytes and took Backspace, nothing more (stage 7 said so), and
+the Web app forwarded only printable keys to the page, never the
+control codes. The page now edits a field with the toolkit's editor —
+`ui.text.EditorOf(2048)`, the chrome's `Editor` made generic over its
+capacity (64 bytes holds a URL, not a query), with a `multiline` mode
+for a textarea whose paste keeps its line breaks — and the chrome's key
+table, moved from `user/widgets.zig` to `user/textkeys.zig` so both
+share the one mapping of seat keys and Emacs codes to commands. The
+editor is seeded from the DOM when focus lands (a Tab selects all, as
+browsers do; a click puts the caret at the code-point boundary nearest
+the pointer, a second click in 450 ms takes the word, a third the
+line, a drag extends) and written back after every edit, when the
+page's scripts hear `input`; a script that changes the value behind it
+reseeds the editor at the next key. The painter draws what the page
+tells it (`paint.Caret`: the selection's run, the caret's offset, the
+pixels the text is scrolled left by so the caret stays in the box,
+whether the bar shows): a bar of the text's colour, one pixel at 16 px
+and wider with the font. It blinks every 530 ms on the host's clock —
+the page asks for a `wake` like a script's timer — and the blink
+repaints only the field's box, in place, into the frame the window
+shows: no white fill precedes it, so the one-buffer flash cannot
+return, and the alternative was a copy of the whole frame every half
+second. The clipboard stays the window's: Copy and Cut in a field send
+the selection up as a `selection` event marked for the clipboard
+(never a password's), and Paste travels down as a `paste` command
+with the text (a slot in the host's command queue, like a find's). The
+page drill types, kills, yanks, clicks, double-clicks, pastes and
+copies in the fixture's form, and watches the caret's black pixels
+go, and come back, through the ticks.
+
 The ABI is IPv6-native: addresses are always 128 bits (two words), IPv4
 rides v4-mapped, and there is no v4-only path to fossilize. Local
 destinations (own addresses, ::1, 127/8) short-circuit through the stack,
@@ -2883,8 +2969,9 @@ clipboard service with Terminal. Command-C/X/V (and Ctrl-C/X/V in fields)
 copy/cut/paste; cut deletes only after a successful copy. Secret fields refuse
 copy/cut, including their Control aliases, but permit paste. Command-Z and
 Command-Shift-Z undo/redo; Ctrl-Z also undoes, while Ctrl-Y remains local yank.
-The editor keeps 32 bounded snapshots in each direction, restoring text and
-selection. Contiguous typing is grouped until navigation/focus changes; paste
+A field keeps 32 bounded snapshots in each direction, restoring text and
+selection (the document editor's history is its own: see "medit's editing
+core"). Contiguous typing is grouped until navigation/focus changes; paste
 is one transaction. A new edit clears redo. Paste validates UTF-8, flattens
 newlines/tabs for single-line fields, and truncates at code-point boundaries.
 Clipboard service client mappings are reclaimed on badge death, and its badge
@@ -4643,8 +4730,9 @@ must not know the wire. Key *bytes* are wire — inputsvc, the compositor
 and every application agree on `shared/keyboard.zig` — so the text editor
 takes a semantic `text.Command` (`.home`, `.select_word_left`,
 `.kill_to_end`, `.{ .insert = 'a' }` …) and the one place that owns the
-keyboard, `user/widgets.zig`, maps bytes to commands, Emacs control codes
-included. Menu profiles and their enabled-bit masks are wire with the
+keyboard, `user/textkeys.zig` (since 2026-10-09; `user/widgets.zig`
+before, and still the chrome's binding), maps bytes to commands, Emacs
+control codes included — for the chrome's fields and a web page's alike. Menu profiles and their enabled-bit masks are wire with the
 compositor; display modes are wire with the kernel; both stay in
 `shared/`. App manifests name icons by catalog name: the wire record
 (`shared/apps.zig`) checks only that a name is present, and init checks it
@@ -5261,9 +5349,10 @@ form: the runtime fires the next button after the field in focus order
 with no button advances the focus as before, and a field's own
 `submit:` still wins. The drills' shared sign-in presses Enter in the
 password field now, and the browser drill replaces the address bar
-with a triple-click. The web page's own inputs are another matter:
-they have no caret or selection yet, typing appends and Enter already
-submits.
+with a triple-click. The web page's own inputs were another matter —
+no caret or selection, typing appended — until 2026-10-09, when they
+took the same editor and the same key table ("A field in the page",
+above).
 
 **Stage 3 (as built, 2026-09-08).** The GUI login on the trusted path —
 the vision's "users log in via the GUI", made safe. The two halves were
@@ -6106,20 +6195,96 @@ The desktop launches it as **Editor**. `lib/editor.zig` adapts medit's line
 buffer and Unicode-width logic (source revision recorded in `lib/medit/`),
 without SDL, host filesystem APIs, dynamic grammars, or a language server.
 Selection, visual-column movement, word navigation, grouped typing, find,
-undo/redo, and saved-state tracking are independent of the UI. Replacement
-buffers are built before publishing changes: allocation failure leaves the
-live document intact. A reclaiming pool supports sustained editing; a
-history holds up to 64 revisions, and every tab's undo and redo stacks
-draw on one 2 MiB budget (`editor.Budget`, 2026-09-17: it was 2 MiB per
-stack per tab against the one 8 MiB pool, so a handful of busy tabs could
-starve the document itself). Over budget, the oldest snapshot in the whole
+undo/redo, and saved-state tracking are independent of the UI. An edit is
+all-or-nothing: allocation failure leaves the live document intact. A
+reclaiming pool supports sustained editing, and every tab's undo and redo
+stacks draw on one 2 MiB budget (`editor.Budget`, 2026-09-17: it was 2 MiB
+per stack per tab against the one 8 MiB pool, so a handful of busy tabs
+could starve the document itself). Over budget, the oldest step in the whole
 window goes first, whichever tab holds it, so the tab being edited keeps
-its recent history and an idle tab pays; the newest snapshot is never the
+its recent history and an idle tab pays; the newest step is never the
 one evicted. Documents are valid UTF-8,
 without NULs, up to 256 KiB and 8192 lines. Existing line endings and trailing
-newlines survive load/save; CRLF is one editing boundary and Enter copies
+newlines survive load/save, and Enter copies
 the local line ending and indentation. The current clipboard transport is limited to
 4 KiB; an oversized cut is refused without deleting the selection.
+
+**medit's editing core, brought up to date (2026-12-01).** The first import
+took medit's buffer as it stood in September and Moss wrote the rest: an
+edit rebuilt the whole document (snapshot the text, concatenate, reload)
+and undo kept up to 64 whole-document copies. medit has since made its
+buffer cheap to edit and grown the commands an editor is used for; this
+round takes both. What is still not taken is listed in ROADMAP's Open
+list under "medit, the rest".
+
+*The buffer* (`lib/medit/buffer.zig`, medit `627837c`) stores a terminator
+per line. LF, CRLF and a bare CR each end a line and the line never
+contains it, so the renderer, the cursor and the search stopped knowing
+about `\r`, and a file that mixes terminators — an HL7 v2 batch, CR
+between segments and LF between messages — shows a segment per line and
+saves byte for byte. A line break typed or pasted takes the terminator of
+the line it lands on. Edits are line splices: the cost of a keystroke is
+the line it is on. `lib/medit/README.md` lists what Moss changed from
+upstream and why; the two that matter are that undo is not in the buffer,
+and that every splice does all its allocating before it moves a byte.
+
+*History* (`lib/editor.zig`) records the splices. One record serves both
+directions — undoing an insert removes exactly its text, undoing a delete
+puts it back — so an op moves between the undo and redo stacks without its
+text being copied, and a step costs its text plus a 136-byte record
+rather than a copy of the document: the host test that used to keep 64 of
+512 edits keeps all 512 in a thirtieth of the budget. A command's splices
+share a group and undo as one step, and the step remembers the selection
+on both sides of it, so undo puts the selection back as it was. Typing
+merges into the previous step up to 64 bytes. "Modified" is the undo depth
+compared with the depth at the last save, not a comparison with a kept
+copy of the saved text: undoing back to the saved state clears it, and
+evicting the steps that led back there makes it permanent. Replacing a
+selection is two splices that must both happen or neither: the text goes
+in first and the old range, pushed along by it, comes out after, because
+taking an insert back out needs no memory (the line it split still has
+room for its tail) and putting a delete back would. Multi-splice commands
+(a comment toggle over forty lines) are not rolled back if memory runs out
+partway: what was done is one undo step and the footer says that Undo
+takes it back. The
+allocation-failure sweep in the host tests covers both claims.
+
+*The commands*, all medit's and all one undo step: brackets and quotes
+bring their pair, a closer already there is stepped over, an opener wraps
+a selection, Backspace in an empty pair takes both, and Enter between a
+bracket pair opens an indented block (pairs close only before whitespace,
+a closer or the line's end, and a quote never pairs beside a word
+character, so `don't` types as written; pasted text is never paired);
+Alt-Up/Down move the selected lines, Shift-Cmd-D duplicates them,
+Shift-Cmd-K deletes them; Tab indents a selection that spans lines and
+Shift-Tab dedents; Cmd-/ comments the selected lines at their common
+indent or uncomments them, with the syntax chosen by the document's name
+(`editor.commentFor`: medit's language table less everything but the
+markers, plus `#` for `.msh`); Home goes to the first character and then
+column 0; a triple click takes the line, and a drag after a double or
+triple click extends by word or line. Search is smart-case (exact only
+when the query has an uppercase letter), opens seeded with a one-line
+selection and reports its match count; Alt-Cmd-F, or Tab from the find
+field, shows a replace field — Enter replaces the selected match and
+selects the next (the first press only selects, so what will change is
+seen), Cmd-Enter replaces every match as one step. The footer names the
+cursor line's terminator when it is CR or CRLF.
+
+The chords are new seat keys (`shared/keyboard.zig`: 173–175, 178–179,
+212–213) and the menu items are the editor profile's Edit menu
+(`shared/menus.zig`), so the compositor validates a menu invocation of
+"Delete Line" the way it validates Save; the line commands are disabled
+while a search field has the keyboard, and Toggle Comment while the
+document's name has no comment syntax. The editor drill drives move,
+duplicate, replace-all, a pair and a comment by chord and checks the
+saved file's digest.
+
+Lesson: `std.ArrayList.clearRetainingCapacity` writes `undefined` over
+the items it drops in a safe build. A function that returns `list.items`
+and then clears the list hands its caller poison — medit's `takeChanges`
+does (its default build is ReleaseFast, where the write is skipped). The
+first host test that folded the taken log found it. Hand out a list the callee no
+longer writes (here: swap two lists).
 
 The editor has **no filesystem view**. The session's `filepicker` unit owns
 its home view and draws Open/Save dialogs with folder browsing and filename
@@ -7588,7 +7753,8 @@ log said `command queue full; scroll dropped`. Four things, measured
 on Wikipedia's article page in the headless desktop
 (`tools/guidrive.py`). (1) A scroll repainted the whole viewport. Now
 `scrollBy` moves the rows it keeps (`copyForwards`/`copyBackwards`
-over the pixel buffer) and paints only the band that came in, the
+from the shown buffer into the one being painted, since 2026-10-09 —
+the same buffer before that) and paints only the band that came in, the
 canvas clipped to it — the painter skips text fragments, rounded
 rects, gradients and bitmap rows outside the clip, and `fonts.draw` a
 glyph outside it — with a full paint only for a jump of a viewport or

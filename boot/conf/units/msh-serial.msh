@@ -8,7 +8,7 @@
 # starts `net-rp1` at boot and holds the prompt until it serves.
 {
   image:     shell
-  budget:    { user: 48mb }
+  budget:    { user: 56mb }
   grant:     [log, spawner]
   profiles:  [serial]
   essential: true

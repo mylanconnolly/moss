@@ -102,6 +102,19 @@ fn slotOf(c: Conn) ?*Worker {
 
 const SpawnOut = union(enum) { conn: Conn, failed: []const u8 };
 
+/// A worker's memory: the mshrun image charged at spawn — 2328 KB
+/// loaded, 5412 KB of lazily populated .bss and a 512 KB stack, 8252 KB
+/// on 2026-10-09 (the image header's `load_size`, `mem_size` and
+/// `stack_pages`) — and ~450 KB over it. The 8 MB before had 4 KB of
+/// room: a 64 KB growth of mshrun's statics (page-event records that
+/// hold a whole URL) refused every remote spawn on the guest node, and
+/// the chain dump showed the parent fine — the child's own account was
+/// the one short. The AMD64 image and stack exceed 8 MB outright, so
+/// the budget is 12 MB on either port. A host that spawns a worker
+/// budgets for this plus its own image.
+const worker_user_kb: u64 = 12 << 10;
+const worker_kobj_kb: u64 = 1 << 10;
+
 /// Spawn a worker running `handler_src` (the block's body, a script that
 /// reads `$in`). The mshrun image must already be staged; `stage_handle`
 /// is what the loader returned.
@@ -115,13 +128,11 @@ fn spawnWorker(stage_handle: u64, handler_src: []const u8) SpawnOut {
     if (ch.err != .ok) return .{ .failed = "out of channels" };
     // A finished worker is reaped asynchronously and its memory charged
     // until then: a refusal for room is retried for a moment first.
-    // The worker is mshrun too: its AMD64 image and stack exceed 8 MB.
-    const limits = usys.kbLimits(1 << 10, 12 << 10);
-    var sp = usys.spawn(spawner, stage_handle, 2, ch.data[0], shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a, limits);
+    var sp = usys.spawn(spawner, stage_handle, 2, ch.data[0], shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a, usys.kbLimits(worker_kobj_kb, worker_user_kb));
     var tries: usize = 0;
     while (sp.err == .no_space and tries < 50) : (tries += 1) {
         usys.sleepMs(20);
-        sp = usys.spawn(spawner, stage_handle, 2, ch.data[0], shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a, limits);
+        sp = usys.spawn(spawner, stage_handle, 2, ch.data[0], shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a, usys.kbLimits(worker_kobj_kb, worker_user_kb));
     }
     _ = usys.capDrop(ch.data[0]);
     if (sp.err != .ok) {

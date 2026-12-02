@@ -38,6 +38,7 @@ const mshl = mosslib.mshl;
 pub const Value = mshl.Value;
 const wf = @import("windowframe.zig");
 const widgets = @import("widgets.zig");
+const textkeys = @import("textkeys.zig");
 const guipage = @import("guipage.zig");
 
 // The window frame — the chrome, the compositor surface, the drawing
@@ -1002,6 +1003,9 @@ fn mkPageEvent(it: *mshl.Interp, pe: guipage.Event) mshl.Error!Value {
         text = @tagName(st);
         code = pe.code & 0xffff_ffff;
     }
+    // `selection`: code is the length; the high word only flags the
+    // clipboard (guipage took it).
+    if (pe.kind == .selection) code = pe.code & 0xffff_ffff;
     // `found`: code is the count, text the index shown ("2" of 5).
     var found_buf: [16]u8 = undefined;
     if (pe.kind == .found) {
@@ -2983,12 +2987,25 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                     reveal_focus = true;
                     break :input;
                 }
-                if (ch == shared.keyboard.copy) {
+                // The clipboard is the window's: Copy and Cut take the
+                // page's drag selection, and go on to the page, whose
+                // focused field answers with its own selection (a
+                // `selection` event marked for the clipboard); Paste sends
+                // the clipboard's text to the page's focused field.
+                if (textkeys.isClipboardKey(ch)) {
+                    if (textkeys.isPasteKey(ch)) {
+                        if (@import("clipboard.zig").get()) |text| guipage.paste(pageOf(c), text);
+                        continue :input;
+                    }
                     const sel = guipage.selectionOf(pageOf(c));
                     if (sel.len > 0) _ = @import("clipboard.zig").set(sel);
+                    guipage.key(pageOf(c), ch);
                     continue :input;
                 }
-                if ((ch >= 0x20 and ch != 0x7f) or ch == key_up or ch == key_down or ch == 0x1e or ch == 0x1f or ch == '\n' or ch == '\t' or ch == shared.keyboard.back_tab or ch == 8 or ch == 0x7f or ch == shared.keyboard.home or ch == shared.keyboard.end) {
+                // Printable keys, the editing keys and chords (the Emacs
+                // control codes among them: a field in the page edits by
+                // the same rules as the chrome's), the arrows and Tab.
+                if ((ch >= 0x20 and ch != 0x7f) or ch == key_up or ch == key_down or ch == 0x1e or ch == 0x1f or ch == '\n' or ch == '\t' or ch == shared.keyboard.back_tab or ch == 8 or ch == 0x7f or ch == shared.keyboard.home or ch == shared.keyboard.end or textkeys.textCommand(ch) != null) {
                     guipage.key(pageOf(c), ch);
                     continue :input;
                 }

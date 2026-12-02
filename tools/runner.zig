@@ -2122,6 +2122,44 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(150);
     if (!q.sendKey("tab") or !q.sendKey("tab") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "editor: discarded", 1, "dirty close did not discard after confirmation", spec, polls)) return false;
+    // medit's editing commands, end to end through the seat's chords: move
+    // a line, duplicate it, replace every match from the replace field,
+    // let a bracket bring its pair, and comment a line by the document's
+    // name. The saved bytes are the proof.
+    if (!q.chord("meta_l", "n")) return false;
+    sleepMs(100);
+    if (!q.typeText("one") or !q.sendKey("ret") or !q.typeText("two")) return false;
+    sleepMs(100);
+    if (!q.chord("alt", "up")) return false; // two / one
+    sleepMs(100);
+    if (!q.chord2("shift", "meta_l", "d")) return false; // two / two / one
+    sleepMs(100);
+    if (!q.chord2("alt", "meta_l", "f") or !q.typeText("two") or !q.sendKey("tab") or !q.typeText("x(y")) return false;
+    sleepMs(100);
+    _ = q.screendump(check_dir ++ "/editor-replace.ppm");
+    if (!q.chord("meta_l", "ret")) return false;
+    if (!try waitLogN(log_path, "editor: replaced 2", 1, "Replace All did not replace both matches", spec, polls)) return false;
+    if (!q.sendKey("esc") or !q.chord("meta_l", "down")) return false;
+    sleepMs(100);
+    if (!q.typeText("(a")) return false; // one(a): the closer came with the opener
+    sleepMs(100);
+    if (!q.chord("meta_l", "s")) return false;
+    if (!try waitLogN(log_path, "chooser: save dialog", 4, "the line-commands document did not ask where to save", spec, polls)) return false;
+    if (!q.chord("meta_l", "a") or !q.typeText("editor-lines.msh") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "editor: saved editor-lines.msh", 1, "the line-commands document did not save", spec, polls)) return false;
+    if (!q.chord("meta_l", "slash")) return false; // # one(a), by the .msh name
+    sleepMs(100);
+    _ = q.screendump(check_dir ++ "/editor-lines.ppm");
+    if (!q.chord("meta_l", "s")) return false;
+    if (!try waitLogN(log_path, "editor: saved editor-lines.msh", 2, "the commented document did not save", spec, polls)) return false;
+    if (!q.chord("meta_l", "o")) return false;
+    if (!try waitLogN(log_path, "chooser: open dialog", 5, "the line-commands document could not be reopened", spec, polls)) return false;
+    if (!q.chord("meta_l", "a") or !q.typeText("editor-lines.msh") or !q.sendKey("ret")) return false;
+    var lines_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("x(y\nx(y\n# one(a)", &lines_digest, .{});
+    const lines_log = try std.fmt.allocPrint(gpa, "editor: digest {s}", .{std.fmt.bytesToHex(lines_digest, .lower)});
+    defer gpa.free(lines_log);
+    if (!try waitLogN(log_path, lines_log, 1, "move, duplicate, replace, pair or comment produced other bytes", spec, polls)) return false;
     // Cmd-W closes one document; the remaining clean tabs stay in the same
     // process until Shift-Cmd-W explicitly closes the complete window.
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;

@@ -1485,7 +1485,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
                     arg,
                     ch.data[0],
                     shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a,
-                    usys.kbLimits(1 << 10, 12 << 10), // a remote mshrun stage, including its AMD64 image and 512K stack
+                    usys.kbLimits(1 << 10, 12 << 10), // a remote stage is mshrun: 8252 KB charged at spawn on aarch64 (2328 loaded, 5412 of lazy .bss, a 512K stack; 2026-10-09), more for the AMD64 image
                 );
                 if (sp.err != .ok) {
                     var l: [64]u8 = undefined;

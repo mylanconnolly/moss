@@ -44,6 +44,11 @@ pub const Level = enum {
 
 /// A line's stamp: the wall clock (`03:14:22.123`) once it is known,
 /// the counter's seconds since boot (`+12.345`) before that.
+/// Set by the panic handler before its first line: the other cores'
+/// ticks stop while a panic reports, and the cross-core watchdog must
+/// not panic over that (`timer.watchCores`).
+pub var panicking: bool = false;
+
 pub fn stamp(buf: []u8) []const u8 {
     const hz = arch.cpu.cycleHz();
     const up_ms: u64 = if (hz == 0) 0 else arch.cpu.cycles() / (hz / 1000);

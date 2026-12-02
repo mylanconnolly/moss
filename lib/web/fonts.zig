@@ -52,6 +52,16 @@ pub const FaceFonts = struct {
         return self;
     }
 
+    /// `init` into a pack that already has its home: the struct is
+    /// 230 KB (the glyph table), and `init`'s value travels through a
+    /// temporary on the caller's stack — the page domain's `umain` held
+    /// one for its whole life, which left its parser 190 KB of a 512 KB
+    /// stack (2026-10-09).
+    pub fn initIn(self: *FaceFonts, glyph_heap: []u8) void {
+        self.* = .{ .glyph_fba = std.heap.FixedBufferAllocator.init(glyph_heap) };
+        self.dropCache();
+    }
+
     fn cacheKey(idx: u8, gid: u16, size_q: u16) u64 {
         // Never zero (the empty slot): the face index is offset by one.
         return (@as(u64, idx) + 1) << 32 | @as(u64, gid) << 16 | size_q;

@@ -48,7 +48,7 @@ var still: [sched.max_cpus][sched.max_cpus]u32 = @splat(@splat(0));
 var reported = false;
 
 fn watchCores(me: u32) void {
-    if (reported) return;
+    if (reported or @atomicLoad(bool, &log.panicking, .seq_cst)) return;
     var c: u32 = 0;
     while (c < sched.max_cpus) : (c += 1) {
         if (c == me) continue;

@@ -7,6 +7,7 @@ const wf = @import("windowframe.zig");
 const shared = @import("shared");
 const ui = @import("mosslib").ui;
 const clip = @import("clipboard.zig");
+const textkeys = @import("textkeys.zig");
 pub const Rect = ui.Rect;
 pub const contains = ui.contains;
 pub fn height() usize {
@@ -21,36 +22,9 @@ pub fn input(r: Rect, ed: *ui.text.Editor, focused: bool) void {
     ui.paint.field(wf.brush(), r, ed, .{ .focused = focused });
 }
 
-/// The wire's key byte as a text command: the private seat keys
-/// (shared/keyboard.zig), the Emacs control codes, printable ASCII.
-/// Null for a byte a text field does not act on.
-pub fn textCommand(ch: u8) ?ui.text.Command {
-    const k = shared.keyboard;
-    return switch (ch) {
-        1, k.home => .home,
-        5, k.end => .end,
-        2, k.left => .left,
-        6, k.right => .right,
-        k.word_left => .word_left,
-        k.word_right => .word_right,
-        k.select_left => .select_left,
-        k.select_right => .select_right,
-        k.select_home => .select_home,
-        k.select_end => .select_end,
-        k.select_word_left => .select_word_left,
-        k.select_word_right => .select_word_right,
-        k.select_all => .select_all,
-        8, 127 => .backspace,
-        4, k.delete => .delete,
-        11 => .kill_to_end,
-        21 => .kill_to_start,
-        23, k.delete_word => .kill_word,
-        25 => .yank,
-        26, k.undo => .undo,
-        k.redo => .redo,
-        else => if (ch >= 32 and ch < 127) .{ .insert = ch } else null,
-    };
-}
+/// The wire's key byte as a text command (user/textkeys.zig: the one
+/// table the chrome's fields and a web page's share).
+pub const textCommand = textkeys.textCommand;
 
 /// A key byte for a focused field: clipboard shortcuts here (they need the
 /// session clipboard), everything else through `textCommand`. True when
@@ -63,13 +37,12 @@ pub const FieldOptions = struct {
     secret: bool = false,
 };
 pub fn fieldKeyOpts(ed: *ui.text.Editor, ch: u8, opts: FieldOptions) bool {
-    const k = shared.keyboard;
-    if (ch == k.copy or ch == k.cut or ch == k.paste or ch == 3 or ch == 24 or ch == 22) {
+    if (textkeys.isClipboardKey(ch)) {
         ed.typing = false;
-        if (ch == k.paste or ch == 22) {
+        if (textkeys.isPasteKey(ch)) {
             if (clip.get()) |text| ed.paste(text);
         } else if (!opts.secret and ed.low() != ed.high()) {
-            if (clip.set(ed.buf[ed.low()..ed.high()]) and (ch == k.cut or ch == 24)) ed.apply(.backspace);
+            if (clip.set(ed.buf[ed.low()..ed.high()]) and textkeys.isCutKey(ch)) ed.apply(.backspace);
         }
         return true;
     }

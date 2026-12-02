@@ -33,6 +33,11 @@ pub const PageReq = union(enum(u64)) {
     /// The viewport's pixel buffer (XRGB, `w` × `h`); the reply carries
     /// the cap, or `none` for a host that wants no pixels.
     attach_pixels: void,
+    /// The viewport's second pixel buffer, the same size: the page paints
+    /// into one while the window shows the other, and each `commit` names
+    /// the one to show. `none` from a host with one buffer to give; the
+    /// page then paints in place.
+    attach_back: void,
     /// The fonts the page may rasterize: a buffer of font files (see
     /// `FontPack`), or `none` when the host has none to give.
     attach_fonts: void,
@@ -99,6 +104,10 @@ pub const HostResp = union(enum(u64)) {
     /// Find the text at data[0..len] (empty clears): highlights every
     /// match, scrolls to the `index`th, and answers with `found`.
     find: struct { len: u64, index: u64 },
+    /// Insert the text at data[0..len] into the focused field: the
+    /// session's clipboard, which the page never sees itself — a paste
+    /// is the window's grant, like a download is the host's.
+    paste: struct { len: u64 },
     /// Text zoom, in percent of the page's own sizes.
     zoom: struct { percent: u64 },
     /// Nothing has happened for a while: a good time for the work that
@@ -119,6 +128,9 @@ pub const Event = enum(u64) {
     /// HTTP status.
     load = 3,
     /// The pixels changed in the rect (x, y) = unpack(a), (w, h) = unpack(b).
+    /// A page commits its whole viewport, and its `x` is the buffer the
+    /// frame is in (0 the first, 1 the `attach_back` one): the window
+    /// shows that one and the page paints the next frame into the other.
     commit = 4,
     /// The pointer is over a link whose URL is the text (empty = none).
     hover = 5,
@@ -133,7 +145,9 @@ pub const Event = enum(u64) {
     download = 8,
     /// A find: `a` matches, the `b`th shown (0-based; a = 0 for none).
     found = 9,
-    /// The text selected by a drag, data[0..a].
+    /// The text selected by a drag, data[0..a]; `b` = 1 when it is a
+    /// field's selection copied or cut with the keyboard, for the
+    /// clipboard now (the page holds no clipboard).
     selection = 10,
     /// The focused element changed: its kind name is data[0..a] (empty
     /// for none); `b` packs its viewport rect as (x, y) in the high and
@@ -292,6 +306,7 @@ pub const Rec = enum(u8) {
     tick = 11,
     scripts = 12, // on u8
     stop = 13,
+    paste = 14, // text
     // host → relay: the broker's answers to the page's requests
     opened = 20, // status u16, url_len u16, url, content type
     refused = 21, // code u8

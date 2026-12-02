@@ -38,214 +38,227 @@ pub const Command = union(enum) {
     redo,
 };
 
-pub const Editor = struct {
-    /// The most text a single-line field holds.
-    pub const capacity = 64;
-    buf: [capacity]u8 = undefined,
-    len: usize = 0,
-    cursor: usize = 0,
-    anchor: usize = 0,
-    first: usize = 0,
-    kill: [64]u8 = undefined,
-    kill_len: usize = 0,
+/// The chrome's fields: a line of a URL, a name, a search.
+pub const Editor = EditorOf(64);
 
-    undo_items: [32]Snapshot = undefined,
-    redo_items: [32]Snapshot = undefined,
-    undo_len: usize = 0,
-    redo_len: usize = 0,
-    typing: bool = false,
+/// An editor holding at most `capacity` bytes. The chrome's fields are
+/// `Editor`; a web page's form fields, which hold a query or a message,
+/// are a larger one with the same rules (2026-10-09).
+pub fn EditorOf(comptime capacity_: usize) type {
+    return struct {
+        const Self = @This();
+        /// The most text the field holds.
+        pub const capacity = capacity_;
+        buf: [capacity]u8 = undefined,
+        len: usize = 0,
+        cursor: usize = 0,
+        anchor: usize = 0,
+        first: usize = 0,
+        kill: [capacity]u8 = undefined,
+        kill_len: usize = 0,
+        /// A multi-line field (a page's textarea): a paste keeps its line
+        /// breaks, and `paste("\n")` is how a newline is typed. A
+        /// single-line field flattens them to spaces.
+        multiline: bool = false,
 
-    const Snapshot = struct { buf: [64]u8, len: usize, cursor: usize, anchor: usize };
+        undo_items: [32]Snapshot = undefined,
+        redo_items: [32]Snapshot = undefined,
+        undo_len: usize = 0,
+        redo_len: usize = 0,
+        typing: bool = false,
 
-    fn snapshot(self: *const Editor) Snapshot {
-        return .{ .buf = self.buf, .len = self.len, .cursor = self.cursor, .anchor = self.anchor };
-    }
-    fn push(items: *[32]Snapshot, len: *usize, value: Snapshot) void {
-        if (len.* == items.len) {
-            std.mem.copyForwards(Snapshot, items[0 .. items.len - 1], items[1..]);
-            len.* -= 1;
+        const Snapshot = struct { buf: [capacity]u8, len: usize, cursor: usize, anchor: usize };
+
+        fn snapshot(self: *const Self) Snapshot {
+            return .{ .buf = self.buf, .len = self.len, .cursor = self.cursor, .anchor = self.anchor };
         }
-        items[len.*] = value;
-        len.* += 1;
-    }
-    fn restore(self: *Editor, value: Snapshot) void {
-        self.buf = value.buf;
-        self.len = value.len;
-        self.cursor = value.cursor;
-        self.anchor = value.anchor;
-        self.first = 0;
-        self.typing = false;
-    }
-    pub fn undo(self: *Editor, redo: bool) void {
-        self.typing = false;
-        const src = if (redo) &self.redo_items else &self.undo_items;
-        const n = if (redo) &self.redo_len else &self.undo_len;
-        if (n.* == 0) return;
-        push(if (redo) &self.undo_items else &self.redo_items, if (redo) &self.undo_len else &self.redo_len, self.snapshot());
-        n.* -= 1;
-        self.restore(src[n.*]);
-    }
-    fn changed(self: *Editor, before: Snapshot, group: bool, was_typing: bool) void {
-        if (std.mem.eql(u8, before.buf[0..before.len], self.buf[0..self.len])) return;
-        if (!group or !was_typing) push(&self.undo_items, &self.undo_len, before);
-        self.redo_len = 0;
-        self.typing = group;
-    }
-    /// Paste is one undo transaction. Reject invalid UTF-8; flatten line breaks
-    /// and tabs for a single-line field, and truncate only at code-point edges.
-    pub fn paste(self: *Editor, text: []const u8) void {
-        if (!std.unicode.utf8ValidateSlice(text)) return;
-        const before = self.snapshot();
-        var clean: [64]u8 = undefined;
-        var n: usize = 0;
-        var i: usize = 0;
-        const room = self.buf.len - (self.len - (self.high() - self.low()));
-        while (i < text.len) {
-            const size = std.unicode.utf8ByteSequenceLength(text[i]) catch return;
-            if (text[i] < 32 or text[i] == 127) {
-                if (text[i] == '\r' or text[i] == '\n' or text[i] == '\t') {
-                    if (n == room) break;
-                    clean[n] = ' ';
-                    n += 1;
-                    if (text[i] == '\r' and i + 1 < text.len and text[i + 1] == '\n') i += 1;
-                }
-            } else {
-                if (n + size > room) break;
-                @memcpy(clean[n..][0..size], text[i..][0..size]);
-                n += size;
+        fn push(items: *[32]Snapshot, len: *usize, value: Snapshot) void {
+            if (len.* == items.len) {
+                std.mem.copyForwards(Snapshot, items[0 .. items.len - 1], items[1..]);
+                len.* -= 1;
             }
-            i += size;
+            items[len.*] = value;
+            len.* += 1;
         }
-        if (n == 0) return;
-        self.insert(clean[0..n]);
-        self.changed(before, false, false);
-        self.typing = false;
-    }
-    pub fn seed(self: *Editor, text: []const u8) void {
-        self.undo_len = 0;
-        self.redo_len = 0;
-        var n = @min(text.len, self.buf.len);
-        while (n < text.len and n > 0 and continuation(text[n])) n -= 1;
-        @memcpy(self.buf[0..n], text[0..n]);
-        self.len = n;
-        self.move(n, false);
-    }
-    pub fn low(self: *const Editor) usize {
-        return @min(self.cursor, self.anchor);
-    }
-    pub fn high(self: *const Editor) usize {
-        return @max(self.cursor, self.anchor);
-    }
-    pub fn prev(self: *const Editor, pos: usize) usize {
-        var p = pos -| 1;
-        while (p > 0 and continuation(self.buf[p])) p -= 1;
-        return p;
-    }
-    pub fn next(self: *const Editor, pos: usize) usize {
-        var p = @min(pos + 1, self.len);
-        while (p < self.len and continuation(self.buf[p])) p += 1;
-        return p;
-    }
-    pub fn move(self: *Editor, pos: usize, select: bool) void {
-        self.typing = false;
-        self.cursor = @min(pos, self.len);
-        if (!select) self.anchor = self.cursor;
-    }
-    /// A word character: letters, digits, underscore, and anything
-    /// beyond ASCII; a double-click selects the run around `pos` of
-    /// whichever class is there (the punctuation between words too).
-    fn wordChar(c: u8) bool {
-        return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
-    }
-    /// Select the run of like characters around `pos` (a double-click).
-    pub fn selectWordAt(self: *Editor, pos: usize) void {
-        if (self.len == 0) return;
-        const at = @min(pos, self.len - 1);
-        const class = wordChar(self.buf[at]);
-        var lo = at;
-        while (lo > 0 and wordChar(self.buf[lo - 1]) == class) lo -= 1;
-        var hi = at + 1;
-        while (hi < self.len and wordChar(self.buf[hi]) == class) hi += 1;
-        self.move(lo, false);
-        self.move(hi, true);
-    }
-    /// Select the line around the cursor: a field is one line, so
-    /// everything (a triple-click); the quadruple click is the same.
-    pub fn selectLine(self: *Editor) void {
-        self.move(0, false);
-        self.move(self.len, true);
-    }
-    fn word(self: *const Editor, left: bool) usize {
-        var p = self.cursor;
-        if (left) {
-            while (p > 0 and self.buf[self.prev(p)] == ' ') p = self.prev(p);
-            while (p > 0 and self.buf[self.prev(p)] != ' ') p = self.prev(p);
-        } else {
-            while (p < self.len and self.buf[p] != ' ') p = self.next(p);
-            while (p < self.len and self.buf[p] == ' ') p = self.next(p);
+        fn restore(self: *Self, value: Snapshot) void {
+            self.buf = value.buf;
+            self.len = value.len;
+            self.cursor = value.cursor;
+            self.anchor = value.anchor;
+            self.first = 0;
+            self.typing = false;
         }
-        return p;
-    }
-    fn erase(self: *Editor, lo: usize, hi: usize, save: bool) void {
-        if (save and hi > lo) {
-            self.kill_len = hi - lo;
-            @memcpy(self.kill[0..self.kill_len], self.buf[lo..hi]);
+        pub fn undo(self: *Self, redo: bool) void {
+            self.typing = false;
+            const src = if (redo) &self.redo_items else &self.undo_items;
+            const n = if (redo) &self.redo_len else &self.undo_len;
+            if (n.* == 0) return;
+            push(if (redo) &self.undo_items else &self.redo_items, if (redo) &self.undo_len else &self.redo_len, self.snapshot());
+            n.* -= 1;
+            self.restore(src[n.*]);
         }
-        std.mem.copyForwards(u8, self.buf[lo..], self.buf[hi..self.len]);
-        self.len -= hi - lo;
-        self.move(lo, false);
-        self.first = @min(self.first, self.cursor);
-    }
-    fn insert(self: *Editor, bytes: []const u8) void {
-        if (self.len - (self.high() - self.low()) + bytes.len > self.buf.len) return;
-        self.erase(self.low(), self.high(), false);
-        std.mem.copyBackwards(u8, self.buf[self.cursor + bytes.len .. self.len + bytes.len], self.buf[self.cursor..self.len]);
-        @memcpy(self.buf[self.cursor..][0..bytes.len], bytes);
-        self.len += bytes.len;
-        self.move(self.cursor + bytes.len, false);
-    }
-    /// Apply one command. Consecutive inserts without a selection group
-    /// into one undo step; anything else ends the group.
-    pub fn apply(self: *Editor, cmd: Command) void {
-        switch (cmd) {
-            .undo => return self.undo(false),
-            .redo => return self.undo(true),
-            else => {},
+        fn changed(self: *Self, before: Snapshot, group: bool, was_typing: bool) void {
+            if (std.mem.eql(u8, before.buf[0..before.len], self.buf[0..self.len])) return;
+            if (!group or !was_typing) push(&self.undo_items, &self.undo_len, before);
+            self.redo_len = 0;
+            self.typing = group;
         }
-        const before = self.snapshot();
-        const was_typing = self.typing;
-        const group = cmd == .insert and self.low() == self.high();
-        self.typing = false;
-        defer self.changed(before, group, was_typing);
-        const selected = self.low() != self.high();
-        switch (cmd) {
-            .insert => |ch| if (ch >= 32 and ch < 127) self.insert(&.{ch}),
-            .home => self.move(0, false),
-            .end => self.move(self.len, false),
-            .left => self.move(if (selected) self.low() else self.prev(self.cursor), false),
-            .right => self.move(if (selected) self.high() else self.next(self.cursor), false),
-            .word_left => self.move(self.word(true), false),
-            .word_right => self.move(self.word(false), false),
-            .select_left => self.move(self.prev(self.cursor), true),
-            .select_right => self.move(self.next(self.cursor), true),
-            .select_home => self.move(0, true),
-            .select_end => self.move(self.len, true),
-            .select_word_left => self.move(self.word(true), true),
-            .select_word_right => self.move(self.word(false), true),
-            .select_all => {
-                self.anchor = 0;
-                self.cursor = self.len;
-            },
-            .backspace => self.erase(if (selected) self.low() else self.prev(self.cursor), self.high(), false),
-            .delete => self.erase(self.low(), if (selected) self.high() else self.next(self.cursor), false),
-            .kill_to_end => self.erase(if (selected) self.low() else self.cursor, if (selected) self.high() else self.len, true),
-            .kill_to_start => self.erase(if (selected) self.low() else 0, self.high(), true),
-            .kill_word => self.erase(if (selected) self.low() else self.word(true), self.high(), true),
-            .yank => self.insert(self.kill[0..self.kill_len]),
-            .undo, .redo => unreachable,
+        /// Paste is one undo transaction. Reject invalid UTF-8; flatten line breaks
+        /// and tabs for a single-line field, and truncate only at code-point edges.
+        pub fn paste(self: *Self, text: []const u8) void {
+            if (!std.unicode.utf8ValidateSlice(text)) return;
+            const before = self.snapshot();
+            var clean: [capacity]u8 = undefined;
+            var n: usize = 0;
+            var i: usize = 0;
+            const room = self.buf.len - (self.len - (self.high() - self.low()));
+            while (i < text.len) {
+                const size = std.unicode.utf8ByteSequenceLength(text[i]) catch return;
+                if (text[i] < 32 or text[i] == 127) {
+                    if (text[i] == '\r' or text[i] == '\n' or text[i] == '\t') {
+                        if (n == room) break;
+                        clean[n] = if (self.multiline and text[i] != '\t') '\n' else ' ';
+                        n += 1;
+                        if (text[i] == '\r' and i + 1 < text.len and text[i + 1] == '\n') i += 1;
+                    }
+                } else {
+                    if (n + size > room) break;
+                    @memcpy(clean[n..][0..size], text[i..][0..size]);
+                    n += size;
+                }
+                i += size;
+            }
+            if (n == 0) return;
+            self.insert(clean[0..n]);
+            self.changed(before, false, false);
+            self.typing = false;
         }
-    }
-};
+        pub fn seed(self: *Self, text: []const u8) void {
+            self.undo_len = 0;
+            self.redo_len = 0;
+            var n = @min(text.len, self.buf.len);
+            while (n < text.len and n > 0 and continuation(text[n])) n -= 1;
+            @memcpy(self.buf[0..n], text[0..n]);
+            self.len = n;
+            self.move(n, false);
+        }
+        pub fn low(self: *const Self) usize {
+            return @min(self.cursor, self.anchor);
+        }
+        pub fn high(self: *const Self) usize {
+            return @max(self.cursor, self.anchor);
+        }
+        pub fn prev(self: *const Self, pos: usize) usize {
+            var p = pos -| 1;
+            while (p > 0 and continuation(self.buf[p])) p -= 1;
+            return p;
+        }
+        pub fn next(self: *const Self, pos: usize) usize {
+            var p = @min(pos + 1, self.len);
+            while (p < self.len and continuation(self.buf[p])) p += 1;
+            return p;
+        }
+        pub fn move(self: *Self, pos: usize, select: bool) void {
+            self.typing = false;
+            self.cursor = @min(pos, self.len);
+            if (!select) self.anchor = self.cursor;
+        }
+        /// A word character: letters, digits, underscore, and anything
+        /// beyond ASCII; a double-click selects the run around `pos` of
+        /// whichever class is there (the punctuation between words too).
+        fn wordChar(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+        }
+        /// Select the run of like characters around `pos` (a double-click).
+        pub fn selectWordAt(self: *Self, pos: usize) void {
+            if (self.len == 0) return;
+            const at = @min(pos, self.len - 1);
+            const class = wordChar(self.buf[at]);
+            var lo = at;
+            while (lo > 0 and wordChar(self.buf[lo - 1]) == class) lo -= 1;
+            var hi = at + 1;
+            while (hi < self.len and wordChar(self.buf[hi]) == class) hi += 1;
+            self.move(lo, false);
+            self.move(hi, true);
+        }
+        /// Select the line around the cursor: a field is one line, so
+        /// everything (a triple-click); the quadruple click is the same.
+        pub fn selectLine(self: *Self) void {
+            self.move(0, false);
+            self.move(self.len, true);
+        }
+        fn word(self: *const Self, left: bool) usize {
+            var p = self.cursor;
+            if (left) {
+                while (p > 0 and self.buf[self.prev(p)] == ' ') p = self.prev(p);
+                while (p > 0 and self.buf[self.prev(p)] != ' ') p = self.prev(p);
+            } else {
+                while (p < self.len and self.buf[p] != ' ') p = self.next(p);
+                while (p < self.len and self.buf[p] == ' ') p = self.next(p);
+            }
+            return p;
+        }
+        fn erase(self: *Self, lo: usize, hi: usize, save: bool) void {
+            if (save and hi > lo) {
+                self.kill_len = hi - lo;
+                @memcpy(self.kill[0..self.kill_len], self.buf[lo..hi]);
+            }
+            std.mem.copyForwards(u8, self.buf[lo..], self.buf[hi..self.len]);
+            self.len -= hi - lo;
+            self.move(lo, false);
+            self.first = @min(self.first, self.cursor);
+        }
+        fn insert(self: *Self, bytes: []const u8) void {
+            if (self.len - (self.high() - self.low()) + bytes.len > self.buf.len) return;
+            self.erase(self.low(), self.high(), false);
+            std.mem.copyBackwards(u8, self.buf[self.cursor + bytes.len .. self.len + bytes.len], self.buf[self.cursor..self.len]);
+            @memcpy(self.buf[self.cursor..][0..bytes.len], bytes);
+            self.len += bytes.len;
+            self.move(self.cursor + bytes.len, false);
+        }
+        /// Apply one command. Consecutive inserts without a selection group
+        /// into one undo step; anything else ends the group.
+        pub fn apply(self: *Self, cmd: Command) void {
+            switch (cmd) {
+                .undo => return self.undo(false),
+                .redo => return self.undo(true),
+                else => {},
+            }
+            const before = self.snapshot();
+            const was_typing = self.typing;
+            const group = cmd == .insert and self.low() == self.high();
+            self.typing = false;
+            defer self.changed(before, group, was_typing);
+            const selected = self.low() != self.high();
+            switch (cmd) {
+                .insert => |ch| if (ch >= 32 and ch < 127) self.insert(&.{ch}),
+                .home => self.move(0, false),
+                .end => self.move(self.len, false),
+                .left => self.move(if (selected) self.low() else self.prev(self.cursor), false),
+                .right => self.move(if (selected) self.high() else self.next(self.cursor), false),
+                .word_left => self.move(self.word(true), false),
+                .word_right => self.move(self.word(false), false),
+                .select_left => self.move(self.prev(self.cursor), true),
+                .select_right => self.move(self.next(self.cursor), true),
+                .select_home => self.move(0, true),
+                .select_end => self.move(self.len, true),
+                .select_word_left => self.move(self.word(true), true),
+                .select_word_right => self.move(self.word(false), true),
+                .select_all => {
+                    self.anchor = 0;
+                    self.cursor = self.len;
+                },
+                .backspace => self.erase(if (selected) self.low() else self.prev(self.cursor), self.high(), false),
+                .delete => self.erase(self.low(), if (selected) self.high() else self.next(self.cursor), false),
+                .kill_to_end => self.erase(if (selected) self.low() else self.cursor, if (selected) self.high() else self.len, true),
+                .kill_to_start => self.erase(if (selected) self.low() else 0, self.high(), true),
+                .kill_word => self.erase(if (selected) self.low() else self.word(true), self.high(), true),
+                .yank => self.insert(self.kill[0..self.kill_len]),
+                .undo, .redo => unreachable,
+            }
+        }
+    };
+}
 fn continuation(ch: u8) bool {
     return ch & 0xc0 == 0x80;
 }
@@ -338,4 +351,22 @@ test "paste refuses malformed data and truncates on UTF-8 boundaries" {
     e.paste("é世界");
     e.undo(false);
     try std.testing.expectEqual(@as(usize, 63), e.len);
+}
+
+test "a larger editor keeps the rules; a multi-line one keeps its line breaks" {
+    var e: EditorOf(2048) = .{};
+    e.seed(&(@as([1000]u8, @splat('q'))));
+    try std.testing.expectEqual(@as(usize, 1000), e.len);
+    e.apply(.{ .insert = '!' });
+    try std.testing.expectEqual(@as(usize, 1001), e.len);
+    e.apply(.kill_word);
+    try std.testing.expectEqual(@as(usize, 0), e.len);
+    e.apply(.yank);
+    try std.testing.expectEqual(@as(usize, 1001), e.len);
+    e.multiline = true;
+    e.apply(.select_all);
+    e.paste("one\r\ntwo\tthree");
+    try std.testing.expectEqualStrings("one\ntwo three", e.buf[0..e.len]);
+    e.paste("\n");
+    try std.testing.expectEqualStrings("one\ntwo three\n", e.buf[0..e.len]);
 }

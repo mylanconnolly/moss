@@ -26,12 +26,30 @@ pub const Error = error{OutOfMemory};
 /// match, a selection).
 pub const Highlight = struct { x: f64, y: f64, w: f64, h: f64, color: u32 };
 
+/// A field's editing state, for the painter: byte offsets into its
+/// value, the pixels its text is scrolled left by so the caret stays in
+/// its box, and whether the caret shows this frame (it blinks).
+pub const Caret = struct {
+    node: NodeId,
+    lo: usize,
+    hi: usize,
+    cursor: usize,
+    shift: f64 = 0,
+    shown: bool = true,
+    /// The selection's ground (the text over it stays its own colour).
+    color: u32 = 0xb4d5fe,
+};
+
 /// What a host of the page adds to the picture: highlights, and the
 /// focused element (its box, or its fragments for an inline one, get
 /// a ring).
 pub const Options = struct {
     highlights: []const Highlight = &.{},
     focus: ?NodeId = null,
+    /// The field being edited: its selection and caret are painted
+    /// over its value (the page keeps the editor; the painter only
+    /// draws where it says).
+    caret: ?Caret = null,
     /// Memory for the layers a translucent, transformed or clipped box
     /// is painted into (freed within the paint; a layer that does not
     /// fit paints plainly, without its effect). None: no layers.
@@ -1188,12 +1206,15 @@ const Painter = struct {
             },
             else => doc.getAttr(node, "value") orelse "",
         };
-        var dots: [64]u8 = undefined;
+        var dots: [256]u8 = undefined;
         if (kind == .password) {
             const n = @min(value.len, dots.len);
             @memset(dots[0..n], '*');
             value = dots[0..n];
         }
+        // The field being edited: its text scrolled so the caret is in
+        // the box, its selection under the text, the caret after it.
+        const caret: ?Caret = if (p.opts.caret) |c| (if (c.node == node and (kind == .text or kind == .password or kind == .textarea)) c else null) else null;
         // What does not fit is cut at the content box; the text sits on
         // its centre line (a textarea's from the top).
         var q = p.*;
@@ -1201,14 +1222,24 @@ const Painter = struct {
         q.canvas.clip_x1 = @min(q.canvas.clip_x1, px(@max(0, cx + cw - p.dx)));
         const inner_h = m.ascent + m.descent;
         const baseline = if (kind == .textarea) cy + m.ascent else cy + (ch - inner_h) / 2 + m.ascent;
-        const tx = if (kind == .button) cx + @max(0, (cw - p.l.fonts.advance(font, value)) / 2) else cx;
+        const tx = if (kind == .button) cx + @max(0, (cw - p.l.fonts.advance(font, value)) / 2) else cx - (if (caret) |c| c.shift else 0);
+        if (caret) |c| {
+            const lo = @min(c.lo, value.len);
+            const hi = @min(c.hi, value.len);
+            if (hi > lo) q.fill(tx + p.l.fonts.advance(font, value[0..lo]), baseline - m.ascent, p.l.fonts.advance(font, value[lo..hi]), inner_h, c.color);
+        }
         // An empty field shows its placeholder, greyed.
         if (value.len == 0 and (kind == .text or kind == .textarea or kind == .password)) if (doc.getAttr(node, "placeholder")) |ph| {
             p.l.fonts.draw(&q.canvas, font, tx - p.dx, baseline - p.scroll, ph, 0x757575);
-            return;
         };
-        p.l.fonts.draw(&q.canvas, font, tx - p.dx, baseline - p.scroll, value, st.color.word());
+        if (value.len > 0) p.l.fonts.draw(&q.canvas, font, tx - p.dx, baseline - p.scroll, value, st.color.word());
         if (kind == .select) p.l.fonts.draw(&q.canvas, font, cx + cw - p.l.fonts.advance(font, "v") - p.dx, baseline - p.scroll, "v", p.opts.frame);
+        // The caret: a bar the text's height and colour, one pixel at
+        // 16 px, wider as the font grows (a zoomed page keeps its look).
+        if (caret) |c| if (c.shown) {
+            const at = tx + p.l.fonts.advance(font, value[0..@min(c.cursor, value.len)]);
+            q.fill(at, baseline - m.ascent, @max(1, @round(st.font_size / 14)), inner_h, st.color.word());
+        };
     }
 
     fn text(p: *const Painter, f: layout.Fragment) void {

@@ -116,6 +116,17 @@ const edit = [_]Item{
     .{ .label = "Select All", .shortcut = "Cmd A", .key = k.select_all },
     .{ .label = "Find…", .shortcut = "Cmd F", .key = k.find },
 };
+/// The editor's Edit menu: the shared one, then replace and medit's line
+/// commands.
+const editor_edit = edit ++ [_]Item{
+    .{ .label = "Replace…", .shortcut = "Alt Cmd F", .key = k.replace },
+    sep,
+    .{ .label = "Toggle Comment", .shortcut = "Cmd /", .key = k.toggle_comment },
+    .{ .label = "Move Line Up", .shortcut = "Alt Up", .key = k.move_line_up },
+    .{ .label = "Move Line Down", .shortcut = "Alt Down", .key = k.move_line_down },
+    .{ .label = "Duplicate Line", .shortcut = "Shift Cmd D", .key = k.duplicate_line },
+    .{ .label = "Delete Line", .shortcut = "Shift Cmd K", .key = k.delete_line },
+};
 const term_edit = [_]Item{
     .{ .label = "Select All", .shortcut = "Cmd A", .key = k.select_all },
     .{ .label = "Copy", .shortcut = "Cmd C", .key = k.copy },
@@ -124,7 +135,7 @@ const term_edit = [_]Item{
 const files_file = [_]Item{ .{ .label = "Open", .shortcut = "Cmd O", .key = k.open_document }, close };
 const files_go = [_]Item{ .{ .label = "Enclosing Folder", .key = up }, .{ .label = "Home", .key = home }, .{ .label = "Refresh", .key = refresh }, sep, .{ .label = "Read-only View", .shortcut = "Shift Cmd L", .key = readonly_view }, .{ .label = "Leave View", .shortcut = "Alt Cmd L", .key = leave_view } };
 const generic = [_]Menu{.{ .title = "Window", .items = &window }};
-const editor = [_]Menu{ .{ .title = "File", .items = &editor_file }, .{ .title = "Edit", .items = &edit }, .{ .title = "Window", .items = &editor_window } };
+const editor = [_]Menu{ .{ .title = "File", .items = &editor_file }, .{ .title = "Edit", .items = &editor_edit }, .{ .title = "Window", .items = &editor_window } };
 const terminal = [_]Menu{ .{ .title = "Edit", .items = &term_edit }, .{ .title = "Window", .items = &window } };
 const files = [_]Menu{ .{ .title = "File", .items = &files_file }, .{ .title = "Go", .items = &files_go }, .{ .title = "Window", .items = &window } };
 const picker = [_]Menu{.{ .title = "File", .items = &.{.{ .label = "Cancel", .shortcut = "Esc", .key = k.close_window }} }};
@@ -142,11 +153,12 @@ pub fn catalog(profile: Profile) []const Menu {
 /// order only has to agree within one build — but append rather than
 /// reorder, so a mask logged by one binary reads the same in the next.
 const catalog_actions = [_]u8{
-    k.select_all,  k.copy,         k.cut,           k.paste,            k.undo,
-    k.redo,        k.new_document, k.open_document, k.save_document,    k.save_as,
-    k.find,        k.close_window, k.minimize,      k.enclosing_folder, k.refresh,
-    k.home_folder, k.next_tab,     k.previous_tab,  k.close_all,        k.readonly_view,
-    k.leave_view,
+    k.select_all,     k.copy,         k.cut,            k.paste,            k.undo,
+    k.redo,           k.new_document, k.open_document,  k.save_document,    k.save_as,
+    k.find,           k.close_window, k.minimize,       k.enclosing_folder, k.refresh,
+    k.home_folder,    k.next_tab,     k.previous_tab,   k.close_all,        k.readonly_view,
+    k.leave_view,     k.replace,      k.toggle_comment, k.move_line_up,     k.move_line_down,
+    k.duplicate_line, k.delete_line,
 };
 /// The catalog's keys, then the application keys, in bit order.
 const actions = catalog_actions ++ blk: {

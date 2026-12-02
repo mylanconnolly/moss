@@ -312,7 +312,8 @@ not fix, each verified by reading:
 - **Document workflow follow-through.** The native editor and capability-scoped
   Open/Save picker, Files handoff, and shared document tabs have landed. Extend
   Files with rename and sharing; add syntax highlighting, external-edit conflict
-  detection, and session restoration. Retain selection-scoped document authority
+  detection, and session restoration (how medit does each: "medit, the rest"
+  below). Retain selection-scoped document authority
   and verify document persistence across a complete session restart.
 - **Capacity and long-session reliability.** Extend the GUI resource-capacity
   work below to other small global pools (kernel objects, filesystem views,
@@ -889,6 +890,21 @@ not fix, each verified by reading:
       107 ms setup — interfaces 29, storage proxies 24, prelude 49 —
       real work at TCG's ratio (a probe compile is 4 µs on the host);
       a snapshot of the set-up realm is the lever, or HVF.
+      Google (2026-10-09, DESIGN "A page's stack"): the page no longer
+      crashes on the results page (the parser's nesting, a megabyte of
+      stack with nothing else on it) and no longer flashes on a click
+      (two frame buffers), but the results themselves are behind
+      Google's bot wall — its scripts navigate to an opaque path that
+      answers 404, shown as such. Scripts off for google.com (the
+      site switch) gets the basic results. Its search box edits like
+      the chrome's fields now (2026-10-09, DESIGN "A field in the
+      page"): a blinking caret, the caret from a click, the word from
+      a double-click, the Emacs kills, copy/cut/paste through the
+      window. Residual: the parser spends
+      ~3.3 KB of stack per nested call (`parsePrimary` alone 1.1 KB);
+      slimmer frames would raise `max_depth` past 160 without more
+      stack; a textarea edits as one line (its caret and selection
+      follow the editor, its text is painted as one run).
     - ✅ *Polish (asked for and landed 2026-09-18):* the Web app's chrome
       buttons are Phosphor glyphs — carets back and forward, a refresh
       arrow, the accent arrow for Go, plus and X for tabs, the bookmark
@@ -2651,6 +2667,16 @@ not fix, each verified by reading:
   had ticked ten times too often). Each core now watches the others'
   tick counts (`timer.watchCores`) and a QMP-driven drill's failure
   dumps every vCPU's registers, so the next one carries evidence.
+  The watchdog has fired once since: a headless `guishell` boot under
+  HVF (QEMU's emulated GIC with an ITS, the host busy with another
+  QEMU), four seconds in, right after fssvc verified its key — cores
+  0, 1 and 2 had ticked 14–16 times and core 3 had reached 314, so
+  three cores' timer interrupts stopped at the same moment, with
+  `idle`, `blk` and `fs` current on them. No register dump that time
+  (QEMU was killed before `info registers`); twelve more boots were
+  clean. A scratch boot script that dumps the vCPUs on a panic is the
+  way to catch it (`tools/guidrive.py`'s QEMU line, `-qmp`, then
+  `human-monitor-command info registers -a`).
 - One notification per interrupt line (`irq.bind` answers Busy to a
   second): fine with an ITS, where every device has its own LPIs, but
   on four shared INTx lines (HVF's hardware vGIC, a board without an
@@ -3259,6 +3285,10 @@ Order (each step ends gate-green):
   before it spawns anything, and a worker needs 8, so 56 KB of static
   data in a command was enough to make `run` fail on x86_64 for want
   of room. The budget, or what the shell holds at rest, wants a look.
+  It ran out for good when this branch met the browser work
+  (2026-12-02: 40.8 of 48 MB at rest, `run mshrun` refused on
+  x86_64): the shell's budget is 56 MB now. What it holds at rest
+  still wants the look.
   And `range` builds its whole list: a `for` over more than about
   50,000 numbers does not fit in a line's 2 MB.
   To do with Wi-Fi (user, 2026-12-02): the Ethernet PHY's power
@@ -3449,6 +3479,54 @@ Order (each step ends gate-green):
   256 live badges) still limit concurrent applications. Replace these pools
   with quota-accounted growing storage before claiming memory-only capacity.
 
+**medit, the rest**
+
+What medit has that the Editor does not, after the editing core
+(2026-12-01). In the order they are worth doing:
+
+- **Syntax highlighting.** medit parses with the tree-sitter C runtime and
+  grammars it downloads and compiles; Moss has no C in userspace and no
+  compiler on the machine. A native highlighter per language (mshl and Zig
+  first), fed by the buffer's change log (`takeChanges`, already kept and
+  not yet read) so only edited lines re-lex, drawing with medit's theme
+  capture names. Comments in italics come with it.
+- **Document lifecycle.** External-change detection (clean buffers reload,
+  dirty ones warn once), session restore of the open tabs, scratch files,
+  the jump list, `file:line:col` on open. The first two are already in
+  "Document workflow follow-through" above; they touch the document
+  broker's protocol, since the editor holds a selected-document endpoint
+  and not a path it can stat.
+- **A project.** File tree, fuzzy finder (medit's fzf-v1 scoring is pure
+  and ports as it is), project-wide search, tree file operations. The
+  design question comes first: the Editor has no filesystem view, by
+  intent, and a project is a directory view — which capability, granted by
+  whom (the picker's "open folder", a derived read-write view like the
+  explorer's), and what the tree may do with it.
+- **Large documents.** The buffer no longer cares about size; the 256 KiB
+  / 8192-line limit is now the document transport's and the pool's
+  (`shared/filepicker.zig`, the 8 MiB editor pool, one allocation per
+  line from a 64-byte-chunk first-fit pool). medit opens 256 MB.
+- **Multiple cursors, snippets, split panes, soft wrap, the outline
+  panel's layout, scrollbar dragging, the shortcut overlay, a config
+  file and themes** — editor UI with no Moss design question in it.
+- **Typography.** Ligature shaping (HarfBuzz upstream) belongs with the
+  text-shaping residual of the font arc, not the editor.
+- **Not mappable yet** — each needs a thing Moss does not have, and none
+  should be approximated in the editor process:
+  - *The LSP client* (completion, hover, diagnostics, definition, rename,
+    format on save, signature help, document symbols for the outline).
+    medit spawns language servers as subprocesses and installs them from
+    the network. On Moss a server is a domain the editor reaches over a
+    channel; `mshls` (tools/, host-side today) built as a Moss program is
+    the first one, and it wants incremental sync, which the change log
+    gives. The servers for other languages do not run here.
+  - *The git gutter* shells out to `git`. It needs a git implementation or
+    a diff against a base the document service can hand over.
+  - *ripgrep-backed listing and search.* medit's own walker fallback is
+    what ports; `.gitignore` semantics would have to be written.
+  - *Tree-sitter grammar download and compile*, the macOS application
+    bundle, the title-bar tint.
+
 **GUI editing residuals**
 
 - Unicode word/grapheme navigation (the editor's word class is ASCII
@@ -3459,6 +3537,22 @@ Order (each step ends gate-green):
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **medit's editing core, brought up to date (2026-12-01).** The
+  Editor had medit's buffer as of September and a history of whole-document
+  snapshots around it. Now: medit's current buffer (a terminator per line —
+  LF, CRLF and bare CR all end one and a mixed file saves byte for byte;
+  edits as line splices), an undo history of those splices (a step costs
+  its text, not the document; it restores the selection; "modified" is a
+  depth, so undoing to the save point clears it), and medit's commands:
+  auto-pairs, move/duplicate/delete line, indent/dedent, comment toggle by
+  the document's name, smart Home, triple-click and drag by word or line,
+  smart-case search with a match count, and find-and-replace. New seat
+  chords and Edit-menu items carry them; the editor drill checks the saved
+  bytes. Found: a refused allocation in upstream's multi-line delete left
+  the first line truncated (every splice now allocates before it moves a
+  byte), and `takeChanges` returned a slice it had just cleared, which a
+  safe build poisons. DESIGN, "medit's editing core".
 
 - ✅ **A scheduler deadlock, and two drills that guessed
   (2026-11-30).** Five full aarch64 gates in a row each failed one GUI

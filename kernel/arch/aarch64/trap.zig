@@ -249,8 +249,56 @@ fn handleUserSync(frame: *TrapFrame) void {
     // address (the web drill's TLS handshake inside a script function,
     // 2026-09-18; Activity's System tab before it).
     if (far < d.stack_base and d.stack_base - far < (1 << 20)) log.warn("  {d} bytes below the stack base: a stack overflow (user_stack_pages in kernel/domain.zig)", .{d.stack_base - far});
+    userBacktrace(d, frame.regs[29]);
     domain.destroy(d);
     sched.exit();
+}
+
+/// The faulting thread's frame chain, for a fault whose one PC is not
+/// enough: a stack overflow names only the innermost function, and a
+/// recursion is only recognizable from the frames above it. x29 links
+/// each frame's saved {fp, lr}; the walk stays inside the domain's
+/// stack or one of its live windows (a pump stack) and stops at the
+/// first frame that is not, so a torn chain costs a short line, never
+/// a kernel fault. The innermost and outermost frames are printed; the
+/// middle of a deep recursion repeats them (symbolize with `objdump -d`
+/// on the program's .elf under .zig-cache, see HACKING).
+fn userBacktrace(d: *domain.Domain, fp0: u64) void {
+    const shown = 24;
+    const kept = 8;
+    var first: [shown]u64 = undefined;
+    var last: [kept]u64 = undefined;
+    var n: usize = 0;
+    var fp = fp0;
+    while (n < 65536) {
+        if (fp == 0 or fp & 0xf != 0) break;
+        const in_stack = fp >= d.stack_base and fp + 16 <= d.stack_top;
+        if (!in_stack and !domain.windowRangeOk(d, fp, 16, false)) break;
+        var pair: [16]u8 = undefined;
+        uaccess.copyFromUser(&pair, fp);
+        const next = std.mem.readInt(u64, pair[0..8], .little);
+        const lr = std.mem.readInt(u64, pair[8..16], .little);
+        if (lr == 0) break;
+        if (n < shown) first[n] = lr;
+        last[n % kept] = lr;
+        n += 1;
+        if (next <= fp) break;
+        fp = next;
+    }
+    if (n == 0) return;
+    var buf: [shown * 12 + 64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.print("  user frames ({d}):", .{n}) catch {};
+    for (first[0..@min(n, shown)]) |pc| w.print(" {x}", .{pc}) catch {};
+    log.warn("{s}", .{w.buffered()});
+    if (n > shown) {
+        var w2: std.Io.Writer = .fixed(&buf);
+        w2.print("  outermost:", .{}) catch {};
+        const tail = @min(n - shown, kept);
+        var i: usize = n - tail;
+        while (i < n) : (i += 1) w2.print(" {x}", .{last[i % kept]}) catch {};
+        log.warn("{s}", .{w2.buffered()});
+    }
 }
 
 fn reportFault(frame: *TrapFrame, kind: Kind) noreturn {

@@ -163,9 +163,15 @@ const Unit = struct {
     app: ?shared.apps.Record = null,
     arg: u64 = 0,
     kobj_kb: u64 = 1 << 10,
-    // The AMD64 mshrun image plus its 512K stack exceeds 8 MB. Leave
-    // room for it and its working allocations on either port; units
-    // with larger needs still declare their own budget.
+    // 12 MB: mshrun (the biggest image) with its 512K stack and a working
+    // heap. It was 4 MB, sized when the stack was 256K; the web drill's
+    // script unit was refused at spawn the day the stack grew. Then 8 MB
+    // held aarch64 mshrun's 8252 KB (2328 loaded + 5412 of lazy .bss +
+    // 512 of stack, charged whole at spawn) with 4 KB to spare, and a
+    // 64 KB growth of its statics refused every unit without a budget
+    // key (2026-10-09; HACKING, "budgeted to the edge"). The AMD64 image
+    // plus its stack exceeds 8 MB outright: 12 MB leaves room on either
+    // port; units with larger needs still declare their own budget.
     user_kb: u64 = 12 << 10,
     /// CPU budget in permille of one core per period (0 = none of its
     /// own) and a partition: cores reserved for this unit alone.
