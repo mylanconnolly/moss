@@ -3076,8 +3076,12 @@ Order (each step ends gate-green):
   asking for off, because the bootloader leaves the PWM block's clock
   stopped. `rp1clocks` (unit `rp1-clocks`) now owns RP1's clock block
   and the thermal service is given clock 18 and runs it at 50 MHz.
-  NOT YET RUN ON THE BOARD with the clock: whether the fan then stops
-  below 50 C, and whether its polarity is the tree's (inverted).
+  Confirmed on the board the same day: clock control 0x01000000 ->
+  0x11000840, the fan's line high 16 readings of 16 at step 0, and
+  the fan stopped at 27 C; the tree's polarity (inverted) is right.
+  Not yet seen: the fan stepping up past 50 C under load. The
+  service starts 11 s into boot, behind the network service's wait
+  for a lease, and the fan runs flat out until then.
   `rp1clocks` knows one clock; each further RP1 peripheral (UARTs,
   I2C, SPI, audio, SD) adds a row, and the ones a PLL feeds need the
   PLLs owned there too.
