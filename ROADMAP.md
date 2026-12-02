@@ -3131,8 +3131,12 @@ Order (each step ends gate-green):
   On the board: 15 rails read, total 2.75 W, the core rail the
   largest at 1.07 W (870 mV, 1.23 A), then 3V3_SYS 0.51, 0V8_SW 0.40,
   1V1_SYS 0.37, 1V8_SYS 0.35. The core rail was at its fast voltage
-  in that sample, so it is not the idle figure; whether asking for
-  the readings is itself what raised the clock is not known.
+  in that sample (taken just after boot), so it is not the idle
+  figure. Idle two minutes later: total 2.21 W, the core rail 0.54 W
+  (719 mV, 0.75 A), the others unchanged at 1.63 W between them.
+  Scaling the clock is worth 0.53 W idle, and asking for the readings
+  does not raise the clock. What is left to find is in the 1.63 W
+  that does not move, and in the core rail's 0.75 A while idle.
   Open: a gathering service for a machine with
   several meters; batteries (charge, not only watts) when there is a
   laptop to read one from.
