@@ -3137,6 +3137,36 @@ Order (each step ends gate-green):
   Scaling the clock is worth 0.53 W idle, and asking for the readings
   does not raise the clock. What is left to find is in the 1.63 W
   that does not move, and in the core rail's 0.75 A while idle.
+  Checked against sources before acting (2026-12-02, user's request):
+  - No Pi 5 schematic is public and none is planned (a Raspberry Pi
+    engineer, forum t=390418). The only rail map is a third party's
+    reverse-engineered CM5 drawing, so it is a guide and not a fact:
+    1V1_SYS is RP1's core, 3V3_SYS and 1V8_SYS are RP1's I/O, the
+    Ethernet PHY and the SoC's I/O, 0V8_SW is the SoC's 0.8 V outside
+    the cores. No rail belongs to USB alone.
+  - Linux does not gate RP1's USB controllers: their nodes name no
+    clock, clk-rp1.c registers none for them, their PLLs are inside
+    the block, and dwc3 forbids runtime PM. "Stop the USB clocks" was
+    a plan with nothing behind it and is dropped.
+  - Linux has no idle state deeper than WFI on this SoC, and its
+    clock steps are 1500 MHz to the most in 100 MHz steps with the
+    firmware choosing the voltage; below 1500 is unsupported and, the
+    documentation says, saves little.
+  - The readings leave out everything on raw 5 V and the power chip's
+    own losses (documentation); one paired measurement puts the rail
+    sum at 70 to 75% of the input.
+  - Raspberry Pi OS idle, Wi-Fi off, on the same readings: about 1.4
+    to 1.7 W. moss is at 2.21 W. The excess is not the cores (0.54 W,
+    inside the spread): it is 3V3_SYS (0.157 A against about 0.06),
+    1V1_SYS (0.33 A against 0.18 to 0.23) and 0V8_SW (0.50 A against
+    0.27 to 0.33). Not known why. Candidates, none tested: the
+    Ethernet link at 1000 Mb/s (the references may have had no
+    cable), the PHY's own power-down with no link, which Linux turns
+    on, link power management on the two PCIe links, which moss never
+    enables, and RP1 blocks Linux resets or leaves unclocked.
+  - Not to be touched: RP1's PLL cores, clk_sys and clk_slow_sys
+    (critical in clk-rp1.c); the RP1 RUN line; the always-on GPIO
+    block's power-chip lines, which are the firmware's.
   Open: a gathering service for a machine with
   several meters; batteries (charge, not only watts) when there is a
   laptop to read one from.
