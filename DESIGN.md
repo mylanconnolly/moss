@@ -826,6 +826,67 @@ shm window minus the blob). Residual, deliberate: getrandom is not
 interposable, like the counter; a domain that must observe deterministic
 randomness needs a manifest option, not a proxy.
 
+### A disk's clients and its partitions (2026-12-02)
+
+A block channel names a run of the disk's sectors, and sector 0 on it
+is the run's first. The driver's own channel is the whole disk;
+`BlkReq.derive { first, count }` on any block channel returns a channel
+to part of the caller's run, badged by the driver. The driver adds the
+run's start to every sector it is asked for and refuses what falls
+outside the count, so nothing a client sends can name a sector it was
+not given: the run comes from the badge, which the kernel attaches.
+When the last cap to a derived channel dies the driver forgets it.
+
+This is all in `user/blkserve.zig`, shared by every disk driver (the
+virtio driver and the memory disk today): the client table (12, the
+driver's own channel among them), each client's buffer window, ring and
+completion bell, the range checks for both transports, and taking ring
+entries from the clients in turn. A driver hands it what its channel
+delivers and gets back reads and writes to carry out, checked and in
+the disk's own sector numbers.
+
+A partition is such a channel. `user/parts.zig` (one instance per
+disk, e.g. unit `blk-parts`) holds the whole disk, reads the table in
+its first sector with `lib/parttable.zig` (the four-slot MBR; GPT is
+not written), and for `PartReq.derive { index }` asks the driver for a
+channel to that slot's sectors and passes it on. A unit asks with
+`{ tag: disk, unit: blk-parts, part: 1 }`. No read or write passes
+through the partition service; it is in no data path. The table is
+read again at every question. Holding the driver's channel is holding
+the whole disk (an installer, a format tool); holding the partition
+service's is being able to reach any partition but not the table or
+the space between; holding a partition is that partition.
+
+Decided on the way:
+
+- **The driver enforces the range, not a service in between.** A
+  service between a filesystem and the driver would copy every block a
+  second time and take the ring away from the pair. The cost of this
+  way is that a driver serves several clients, which is why that part
+  is one shared file.
+- **The submission bell is the driver's.** A thread is woken from
+  `recv` by one bound notification, and a driver now has several ring
+  clients, so `ring_sq_bell` no longer takes the client's notification:
+  its reply hands back the driver's, the same for all. A client that
+  rings it without cause costs the driver one look at each ring.
+- **A buffer belongs to a channel, so a program derives its own.** The
+  driver's channel is also init's and the partition service's. A
+  program that does I/O on the whole disk beside them first derives a
+  channel to all of it.
+- A ring entry that is refused (outside the run, not a read or write)
+  is now completed with an error. Before, it was dropped and its
+  client waited for ever.
+
+Found by the drill: init filed every derived give (`pin:`, `clock:`,
+`netview:`, and now `part:`) at index 0 whatever its `index:` said, so
+a unit given two partitions saw one. Not kept anywhere: which unit
+holds which partition. Two units given the same one both get it.
+
+The drill is the second half of `blk`'s row (`user/partdrill.zig`):
+one step writes a table with two partitions through the whole disk,
+the next is given both by its unit file and checks each against the
+whole disk underneath, over both transports, both rings at once.
+
 ## Filesystems and namespaces
 
 Per-process namespaces are pure capability topology (Plan 9 in spirit): a

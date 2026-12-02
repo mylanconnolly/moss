@@ -1,0 +1,10 @@
+# The partitions of the virtio disk: reads its table and hands out one
+# partition at a time (`{ tag: disk, unit: blk-parts, part: 1 }`). The
+# reads and writes go straight to the block driver, which holds each
+# channel to its partition's sectors.
+{
+  image: parts
+  give: [
+    { tag: disk, unit: blk }
+  ]
+}

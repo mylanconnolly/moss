@@ -322,6 +322,32 @@ pub const PinResp = union(enum(u64)) {
     refused: void,
 };
 
+/// A disk's partitions, asked of the service that read its table
+/// (`parts`). It holds the whole disk and reads only the table; what it
+/// hands out is a channel straight to the disk's driver for one
+/// partition's sectors (`BlkReq.derive`), so no read or write passes
+/// through it. A holder of this channel can reach every partition; the
+/// table itself, and the space between partitions, only the whole
+/// disk's holder can.
+pub const PartReq = union(enum(u64)) {
+    /// -> count: how many slots the table has (4 for an MBR). The table
+    /// is read again at every question, so a rewritten one is seen.
+    count: void,
+    /// -> info, or refused for an empty or unusable slot.
+    info: struct { index: u64 },
+    /// The reply attaches a block channel (`BlkReq`) to partition
+    /// `index` and nothing else.
+    derive: struct { index: u64 },
+};
+
+pub const PartResp = union(enum(u64)) {
+    ok: void,
+    count: struct { n: u64 },
+    /// `kind` is the table's type byte (0x0c FAT32, 0x7f moss).
+    info: struct { kind: u64, first: u64, sectors: u64 },
+    refused: void,
+};
+
 /// One clock of a clock controller, asked of its driver over a channel
 /// badged for that clock (`derive` is the supervisor's, as for pins).
 pub const ClockReq = union(enum(u64)) {
@@ -661,6 +687,8 @@ pub const ImageId = enum(u64) {
     thermal = 52,
     rp1clocks = 53,
     vcfw = 54,
+    parts = 55,
+    partdrill = 56,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1186,6 +1214,14 @@ pub const ProxyCfgReply = union(enum(u64)) {
 /// 1..8, one virtio request) and an offset into that buffer. flush is a
 /// durability barrier (virtio T_FLUSH); if the device did not offer the
 /// flush feature it succeeds as a no-op and the driver logs the weakness.
+///
+/// A channel names a run of the disk's sectors, and sector 0 on it is
+/// the run's first: the driver's own channel is the whole disk, and
+/// `derive` makes a channel to part of the caller's run. The buffer,
+/// the ring and its bells belong to the channel they were set up on,
+/// so two programs never share one: a program that will do I/O beside
+/// another holder of its channel derives its own first (all of its
+/// run, if it wants no less).
 pub const BlkReq = union(enum(u64)) {
     setup: void, // + shm cap attachment
     capacity: void,
@@ -1194,8 +1230,17 @@ pub const BlkReq = union(enum(u64)) {
     flush: void,
     /// Ring transport setup over the sync channel (one cap each):
     ring_setup: void, // + ring shm cap
-    ring_sq_bell: void, // + notification the client rings after submitting
+    /// The reply attaches the notification the client rings after
+    /// submitting. It is the driver's own, the same for every client:
+    /// a thread is woken from recv by one notification, and a driver
+    /// has several clients.
+    ring_sq_bell: void,
     ring_cq_bell: void, // + notification the server rings after completing
+    /// The reply attaches a channel to `count` sectors from `first` of
+    /// the caller's run, and to nothing outside them. Refused
+    /// (`io_err`) when that is not inside the run. When the last cap
+    /// to it dies the driver forgets it.
+    derive: struct { first: u64, count: u64 },
 };
 
 pub const blk_max_sectors: u64 = 64; // 32KB per request (one driver DMA slot)

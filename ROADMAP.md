@@ -2809,7 +2809,8 @@ not fix, each verified by reading:
   KVM, always the same way: one sample of the pinned "island" domain
   off core 3 in 349 (`island false ... bad=1`). It passes soaked alone
   (12 of 12, 8 of 8 on 2026-11-30). A load-sensitive placement race or
-  a too-strict assertion; not yet investigated.
+  a too-strict assertion; not yet investigated. Seen on aarch64 too
+  (2026-12-02, one full gate, the same `on3=349 bad=1`; 6 of 6 alone).
 - **What is left of 2026-11-30's intermittent failures** after the
   scheduler deadlock and the two drill races were fixed (see Landed):
   `webexit` ("the tab's fetches did not move to node 2", twice under
@@ -3068,9 +3069,15 @@ Order (each step ends gate-green):
    read/write, then installing to the NVMe from the card, then other
    drives). The installer speaks only the block protocol, so each new
    kind of drive is one more driver behind it:
-   a. A partition service: owns a whole disk, reads its table, hands
-      out one channel per partition (as `rp1pins` does pins). mossfs
-      gets a partition and sees nothing else.
+   a. ✅ (2026-12-02) Partitions. Not a service in the data path, as
+      first planned: the disk's driver hands out channels held to a
+      run of sectors (`BlkReq.derive`, in `user/blkserve.zig` for
+      every disk driver), and the partition service (`user/parts.zig`)
+      only reads the table and asks for one per partition. A unit
+      asks with `part: N`. See DESIGN, "A disk's clients and its
+      partitions". Drilled in the `blk` row on both ports. MBR only:
+      GPT is needed before x86_64 installs. Nothing records which
+      unit holds which partition.
    b. An SD controller driver in userspace (`brcm,bcm2712-sdhci`; a
       QEMU SD controller for the gate), programmed I/O first so the
       controller writes no memory on its own and needs no DMA trust

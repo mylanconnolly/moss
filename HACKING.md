@@ -139,6 +139,7 @@ a real board, fetch its blob (`tools/fetch-rpi5-dtb.sh`) and
 an mshl record with `image`, optional `arg`/`budget` (`kobj`, `user`,
 `cpu` in permille of a core or `"25%"`)/`cores` (a partition)/`grant`/`restart`,
 `give` lines (`{ tag: device, device: blk }`, `{ tag: disk, unit: blk }`,
+`{ tag: disk, unit: blk-parts, part: 1 }` for one partition of a disk,
 `{ tag: buf, shm: 1 }`, `{ secret: conf/x.key }` (a `secret:` or `file:` give is copied through the unit's `buf`, which must be listed too), `{ tag: view, fs: p,
 ro: true }`, `{ tag: net, netview: net }`, `{ tag: init, self: true }`,
 `{ tag: console, session: true }` for one of a session's own caps; add

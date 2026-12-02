@@ -4,7 +4,7 @@
 //!                 split virtqueue, up to 8 requests in flight), and serves
 //!                 the block protocol over BOTH transports: sync channel
 //!                 call/reply, and an io_uring-style SQ/CQ ring in shared
-//!                 memory with notification doorbells. The ring's SQ bell
+//!                 memory with notification doorbells. The submission bell
 //!                 is bound to the driver thread, so it interrupts a
 //!                 blocked recv — one thread, both transports.
 //!   2 "blkuser" — the client: verifies the protocol over both transports,
@@ -18,6 +18,7 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const virtio = @import("virtio.zig");
 const boot = @import("boot.zig");
+const blkserve = @import("blkserve.zig");
 
 comptime {
     asm (usys.imageHeader("blk"));
@@ -113,10 +114,11 @@ const Desc = extern struct {
     next: u16,
 };
 
-const Op = enum { read, write, flush };
+const Op = blkserve.Op;
 
 const InFlight = struct {
     id: u64, // ring correlation id, or sync_id for channel requests
+    client: *blkserve.Client,
     op: Op,
     shm_off: u64,
     count: u64, // sectors (1..64); 0 for flush
@@ -137,11 +139,6 @@ var used_seen: u16 = 0;
 var avail_shadow: u16 = 0;
 var inflight: [slots]?InFlight = @splat(null);
 var inflight_count: u64 = 0;
-var shm_va: u64 = 0;
-var shm_len: u64 = 0;
-var ring: ?*shared.RingBuf = null;
-var sq_bell_h: u64 = 0;
-var cq_bell: u64 = 0;
 var sync_done: bool = false;
 var sync_status: u64 = 0;
 
@@ -171,61 +168,21 @@ fn blkdrv(log_h: u64, chan_h: u64) noreturn {
     }
 
     initDevice();
-    const capacity = readCap();
+    blkserve.init(readCap());
     _ = usys.log(log_h, "blkdrv: virtio-blk up (8 deep), serving both transports");
 
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .interrupted) {
-            // Submission doorbell: clear the latched bits (or recv will
-            // report interrupted forever), then drain the ring until quiet.
-            if (sq_bell_h != 0) _ = usys.notifyWait(sq_bell_h);
+            // Submission doorbell: drain the rings until quiet.
+            blkserve.bellRang();
             serveRing();
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);
-        if (r.err != .ok) usys.exit(175);
-        const req = shared.decodeMsg(shared.BlkReq, r.data) orelse continue;
-        switch (req) {
-            .setup => {
-                if (r.cap != 0) {
-                    const m = usys.shmMap(r.cap);
-                    if (m.err == .ok) {
-                        if (shm_va != 0) _ = usys.shmUnmap(shm_va); // a restarted client's window replaces the old
-                        shm_va = m.data[0];
-                        shm_len = m.data[1] * 4096;
-                    }
-                    _ = usys.capDrop(r.cap);
-                }
-                _ = usys.replyTyped(shared.BlkResp, chan_h, .ok, 0);
-            },
-            .ring_setup => {
-                if (r.cap != 0) {
-                    const m = usys.shmMap(r.cap);
-                    if (m.err == .ok) ring = @ptrFromInt(m.data[0]);
-                }
-                _ = usys.replyTyped(shared.BlkResp, chan_h, .ok, 0);
-            },
-            .ring_sq_bell => {
-                if (r.cap != 0) {
-                    sq_bell_h = r.cap;
-                    _ = usys.notifyBind(r.cap);
-                }
-                _ = usys.replyTyped(shared.BlkResp, chan_h, .ok, 0);
-            },
-            .ring_cq_bell => {
-                if (r.cap != 0) cq_bell = r.cap;
-                _ = usys.replyTyped(shared.BlkResp, chan_h, .ok, 0);
-            },
-            .capacity => {
-                _ = usys.replyTyped(shared.BlkResp, chan_h, .{
-                    .capacity = .{ .sectors = capacity },
-                }, 0);
-            },
-            .read => |io| _ = usys.replyTyped(shared.BlkResp, chan_h, syncIo(.read, io.sector, io.off, io.count), 0),
-            .write => |io| _ = usys.replyTyped(shared.BlkResp, chan_h, syncIo(.write, io.sector, io.off, io.count), 0),
-            .flush => _ = usys.replyTyped(shared.BlkResp, chan_h, syncFlush(), 0),
-        }
+        if (r.err != .ok and r.err != .client_dead) usys.exit(175);
+        const io = blkserve.receive(chan_h, r) orelse continue;
+        blkserve.reply(chan_h, if (io.op == .flush and !have_flush) .ok else syncIo(io));
     }
 }
 
@@ -263,7 +220,7 @@ fn submitSlot(s: usize, fl: InFlight, sector: u64) void {
     hdr[1] = 0;
     @as(*volatile u64, @ptrFromInt(hva + 8)).* = sector;
     @as(*volatile u8, @ptrFromInt(hva + 32)).* = 0xff; // status
-    if (fl.op == .write) copy(@ptrFromInt(dva), @ptrFromInt(shm_va + fl.shm_off), nbytes);
+    if (fl.op == .write) copy(@ptrFromInt(dva), fl.client.window(fl.shm_off), nbytes);
 
     const descs: [*]volatile Desc = @ptrFromInt(vq_va);
     const d0: u16 = @intCast(3 * s);
@@ -309,7 +266,6 @@ fn freeSlot() ?usize {
 /// (CQ + one doorbell per batch) or the sync waiter.
 fn drainUsed() void {
     const used_idx: *volatile u16 = @ptrFromInt(vq_va + 1024 + 2);
-    var completed_ring = false;
     while (used_seen != used_idx.*) {
         usys.barrier();
         const elem: *volatile extern struct { id: u32, len: u32 } =
@@ -318,21 +274,18 @@ fn drainUsed() void {
         const fl = inflight[s].?;
         const status: u64 = @as(*volatile u8, @ptrFromInt(hdr_va + s * 64 + 32)).*;
         if (fl.op == .read and status == 0) {
-            copy(@ptrFromInt(shm_va + fl.shm_off), @ptrFromInt(slot_va[s]), fl.count * 512);
+            copy(fl.client.window(fl.shm_off), @ptrFromInt(slot_va[s]), fl.count * 512);
         }
         const resp: shared.BlkResp = if (status == 0) .ok else .{ .io_err = .{ .code = status } };
         if (fl.id == sync_id) {
             sync_done = true;
             sync_status = status;
-        } else if (ring) |rb| {
-            _ = rb.cqPush(.{ .id = fl.id, .words = shared.encodeMsg(shared.BlkResp, resp) });
-            completed_ring = true;
-        }
+        } else blkserve.complete(fl.client, fl.id, resp);
         inflight[s] = null;
         inflight_count -= 1;
         used_seen +%= 1;
     }
-    if (completed_ring and cq_bell != 0) _ = usys.notifySignal(cq_bell, 1);
+    blkserve.ringBells();
 }
 
 fn waitIrqAndDrain() void {
@@ -342,57 +295,33 @@ fn waitIrqAndDrain() void {
     drainUsed();
 }
 
-fn ioOk(off: u64, count: u64) bool {
-    // Bounded by the client's ACTUAL mapped window (from shm_map), so a
-    // client granting one page cannot steer the driver past its mapping.
-    return count >= 1 and count <= shared.blk_max_sectors and
-        off % 512 == 0 and off + count * 512 <= shm_len;
-}
-
 /// One request over the sync transport: submit alone, wait it out.
-fn syncIo(op: Op, sector: u64, off: u64, count: u64) shared.BlkResp {
-    if (op != .flush) {
-        if (shm_va == 0) return .{ .io_err = .{ .code = 1 } };
-        if (!ioOk(off, count)) return .{ .io_err = .{ .code = 3 } };
-    }
-    const s = freeSlot() orelse return .{ .io_err = .{ .code = 2 } };
+/// (A flush on a device without the feature is answered before here:
+/// degraded, and logged at startup.)
+fn syncIo(io: blkserve.Io) shared.BlkResp {
+    const s = freeSlot() orelse return blkserve.err(2);
     sync_done = false;
-    submitSlot(s, .{ .id = sync_id, .op = op, .shm_off = off, .count = count }, sector);
+    submitSlot(s, .{ .id = sync_id, .client = io.client, .op = io.op, .shm_off = io.off, .count = io.count }, io.sector);
     kick();
     while (!sync_done) waitIrqAndDrain();
-    return if (sync_status == 0) .ok else .{ .io_err = .{ .code = sync_status } };
+    return if (sync_status == 0) .ok else blkserve.err(sync_status);
 }
 
-fn syncFlush() shared.BlkResp {
-    if (!have_flush) return .ok; // degraded, logged at startup
-    return syncIo(.flush, 0, 0, 0);
-}
-
-/// The async transport: drain SQ entries into free slots (batched kicks),
-/// reap completions, repeat until the ring is quiet.
+/// The async transport: drain the clients' SQ entries into free slots
+/// (batched kicks), reap completions, repeat until the rings are quiet.
 fn serveRing() void {
-    const rb = ring orelse return;
     while (true) {
         var queued: u64 = 0;
         while (freeSlot()) |s| {
-            var e: shared.RingEntry = undefined;
-            if (!rb.sqPop(&e)) break;
-            const req = shared.decodeMsg(shared.BlkReq, e.words) orelse continue;
-            switch (req) {
-                .read => |io| {
-                    if (!ioOk(io.off, io.count)) continue;
-                    submitSlot(s, .{ .id = e.id, .op = .read, .shm_off = io.off, .count = io.count }, io.sector);
-                },
-                .write => |io| {
-                    if (!ioOk(io.off, io.count)) continue;
-                    submitSlot(s, .{ .id = e.id, .op = .write, .shm_off = io.off, .count = io.count }, io.sector);
-                },
-                else => continue,
-            }
+            const io = blkserve.nextRing() orelse break;
+            submitSlot(s, .{ .id = io.id, .client = io.client, .op = io.op, .shm_off = io.off, .count = io.count }, io.sector);
             queued += 1;
         }
+        // Entries refused before they reached the device were completed
+        // too: their clients are told with the rest.
+        blkserve.ringBells();
         if (queued > 0) kick();
-        if (inflight_count == 0) return; // SQ quiet, nothing pending
+        if (inflight_count == 0) return; // SQs quiet, nothing pending
         waitIrqAndDrain();
     }
 }
@@ -431,15 +360,19 @@ fn blkuser(log_h: u64, chan_h: u64) noreturn {
     if (rm.err != .ok) usys.exit(184);
     const rb: *shared.RingBuf = @ptrFromInt(rm.data[0]);
     rb.init();
-    const sq_bell = usys.notifyCreate();
     const cq_bell_n = usys.notifyCreate();
-    if (sq_bell.err != .ok or cq_bell_n.err != .ok) usys.exit(185);
+    if (cq_bell_n.err != .ok) usys.exit(185);
     ringSetupCall(chan_h, .ring_setup, rs.data[0]);
-    ringSetupCall(chan_h, .ring_sq_bell, sq_bell.data[0]);
+    // The submission bell is the driver's, handed back.
+    const sq_bell_h = switch (usys.callTypedCap(shared.BlkReq, shared.BlkResp, chan_h, .ring_sq_bell, 0)) {
+        .ok => |ok| ok.cap,
+        .err => usys.exit(196),
+    };
+    if (sq_bell_h == 0) usys.exit(196);
     ringSetupCall(chan_h, .ring_cq_bell, cq_bell_n.data[0]);
 
     // Protocol test, ring transport.
-    verifyRoundTrip(chan_h, buf, 5, .{ .rb = rb, .sq = sq_bell.data[0], .cq = cq_bell_n.data[0] });
+    verifyRoundTrip(chan_h, buf, 5, .{ .rb = rb, .sq = sq_bell_h, .cq = cq_bell_n.data[0] });
     _ = usys.log(log_h, "blkuser: ring transport verified (sector 5)");
 
     // The race: N sequential sync reads vs N ring reads at depth 8.
@@ -470,7 +403,7 @@ fn blkuser(log_h: u64, chan_h: u64) noreturn {
             submitted += 1;
             pushed = true;
         }
-        if (pushed) _ = usys.notifySignal(sq_bell.data[0], 1);
+        if (pushed) _ = usys.notifySignal(sq_bell_h, 1);
         var e: shared.RingEntry = undefined;
         while (rb.cqPop(&e)) completed += 1;
         if (completed < bench_ops and submitted > completed) {

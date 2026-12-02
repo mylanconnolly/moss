@@ -450,13 +450,16 @@ fn setupDisk(chan: u64) shared.FsResp {
     if (rm.err != .ok) usys.exit(205);
     blk_ring = @ptrFromInt(rm.data[0]);
     blk_ring.init();
-    const sqb = usys.notifyCreate();
     const cqb = usys.notifyCreate();
-    if (sqb.err != .ok or cqb.err != .ok) usys.exit(206);
-    sq_bell = sqb.data[0];
+    if (cqb.err != .ok) usys.exit(206);
     cq_bell = cqb.data[0];
     ringSetup(.ring_setup, rs.data[0]);
-    ringSetup(.ring_sq_bell, sq_bell);
+    // The submission bell is the driver's own, handed back.
+    sq_bell = switch (usys.callTypedCap(shared.BlkReq, shared.BlkResp, blk_chan, .ring_sq_bell, 0)) {
+        .ok => |ok| ok.cap,
+        .err => usys.exit(215),
+    };
+    if (sq_bell == 0) usys.exit(215);
     ringSetup(.ring_cq_bell, cq_bell);
 
     // Geometry.

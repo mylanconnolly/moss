@@ -1,0 +1,4 @@
+# The partition drill, step 1 (profile blk, after the block drill):
+# holds the whole disk, writes a table with two partitions.
+{ image: partdrill, arg: 1, profiles: [blk], after: blk-drill, oneshot: true,
+  give: [{ tag: disk, unit: blk }] }

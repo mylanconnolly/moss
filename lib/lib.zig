@@ -22,6 +22,7 @@ pub const sntp = @import("sntp.zig");
 pub const tls = @import("tls.zig");
 pub const tthint = @import("tthint.zig");
 pub const usercred = @import("usercred.zig");
+pub const parttable = @import("parttable.zig");
 pub const web = @import("web.zig");
 pub const js = @import("js.zig");
 pub const image = @import("image.zig");
@@ -51,6 +52,7 @@ test {
     _ = tls;
     _ = tthint;
     _ = usercred;
+    _ = parttable;
     _ = web;
     _ = js;
     _ = image;

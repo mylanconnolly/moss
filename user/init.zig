@@ -58,7 +58,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 const max_units = 160;
 const max_gives = 16;
 
-const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, self_init, session_cap };
+const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, part, self_init, session_cap };
 
 const Give = struct {
     tag: shared.CapTag,
@@ -402,6 +402,12 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                     give.kind = .pin;
                     give.port = @intCast(@max(int(pn) orelse continue, 0));
                 }
+                // `part: N` beside a unit: one partition of the disk
+                // that partition service reads.
+                if (gr.get("part")) |pn| {
+                    give.kind = .part;
+                    give.port = @intCast(@max(int(pn) orelse continue, 0));
+                }
                 // `clock: N` beside a unit: one clock of that clock driver.
                 if (gr.get("clock")) |cn| {
                     give.kind = .clock;
@@ -689,7 +695,7 @@ fn giveOne(u: *Unit, g: Give) bool {
             }, 0)) {
                 .ok => |ok| {
                     if (ok.cap == 0) return false;
-                    const given = boot.giveCap(u.chan_b, g.tag, ok.cap);
+                    const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
                     _ = usys.capDrop(ok.cap);
                     return given;
                 },
@@ -702,7 +708,20 @@ fn giveOne(u: *Unit, g: Give) bool {
             switch (usys.callTypedCap(shared.PinReq, shared.PinResp, pins.chan_b, .{ .derive = .{ .pin = g.port } }, 0)) {
                 .ok => |ok| {
                     if (ok.cap == 0) return false;
-                    const given = boot.giveCap(u.chan_b, g.tag, ok.cap);
+                    const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
+                    _ = usys.capDrop(ok.cap);
+                    return given;
+                },
+                .err => return false,
+            }
+        },
+        .part => {
+            const parts = unitByName(g.name) orelse return false;
+            if (!ensureUp(parts)) return false;
+            switch (usys.callTypedCap(shared.PartReq, shared.PartResp, parts.chan_b, .{ .derive = .{ .index = g.port } }, 0)) {
+                .ok => |ok| {
+                    if (ok.cap == 0) return false;
+                    const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
                     _ = usys.capDrop(ok.cap);
                     return given;
                 },
@@ -715,7 +734,7 @@ fn giveOne(u: *Unit, g: Give) bool {
             switch (usys.callTypedCap(shared.ClockReq, shared.ClockResp, clocks.chan_b, .{ .derive = .{ .clock = g.port } }, 0)) {
                 .ok => |ok| {
                     if (ok.cap == 0) return false;
-                    const given = boot.giveCap(u.chan_b, g.tag, ok.cap);
+                    const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
                     _ = usys.capDrop(ok.cap);
                     return given;
                 },
