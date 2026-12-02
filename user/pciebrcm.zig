@@ -72,6 +72,15 @@ const cfg_bar0 = 0x10;
 const cfg_bus = 0x18;
 const cfg_memory = 0x20;
 const cfg_prefetch = 0x24;
+const cfg_status = 0x04; // the high half of the command word
+const cfg_cap_ptr = 0x34;
+const cap_pcie: u32 = 0x10;
+const pcie_link_cap = 0x0c; // bits 11:10: which idle states the port has
+const pcie_link_ctl = 0x10; // bits 1:0: which it may enter; status above
+const aspm_l1: u32 = 0b10;
+/// What the root port says it can do, set by the controller's owner.
+const priv1_link_capability = 0x04dc;
+const priv1_aspm_mask: u32 = 0xc00;
 const command_memory: u32 = 1 << 1;
 const command_master: u32 = 1 << 2;
 
@@ -189,6 +198,54 @@ fn inbound(n: u32, pci: u64, cpu: u64, log2: u32) void {
     reg(remap + 4).* = @truncate(cpu >> 32);
 }
 
+const Port = enum { root, rp1 };
+
+fn portCfg(p: Port, off: u64) *volatile u32 {
+    return switch (p) {
+        .root => reg(off),
+        .rp1 => rp1Cfg(off),
+    };
+}
+
+/// Where a port's PCI Express capability is, or null.
+fn pcieCap(p: Port) ?u64 {
+    if (portCfg(p, cfg_status).* & (1 << 20) == 0) return null;
+    var at: u64 = portCfg(p, cfg_cap_ptr).* & 0xfc;
+    var hops: u32 = 0;
+    while (at != 0 and hops < 48) : (hops += 1) {
+        const head = portCfg(p, at).*;
+        if (head & 0xff == cap_pcie) return at;
+        at = (head >> 8) & 0xfc;
+    }
+    return null;
+}
+
+/// Let the link rest when nothing crosses it (the L1 state): both ends
+/// power their transceivers down and wake on the next access, a few
+/// microseconds late. The bootloader leaves the link always on; Linux
+/// on this board turns this on by default (its configuration's policy
+/// is "powersave", and its driver always advertises L1 and, for this
+/// link, never L0s). The deeper L1 sub-states are left alone: they
+/// need a clock-request line the board's tree calls unsafe.
+///
+/// The upstream end is told first, as the specification orders.
+fn restWhenIdle() void {
+    reg(priv1_link_capability).* = (reg(priv1_link_capability).* & ~priv1_aspm_mask) | (aspm_l1 << 10);
+    const root = pcieCap(.root) orelse return say("link rest: the root port has no PCI Express capability; left on. status", reg(cfg_status).*);
+    const rp1 = pcieCap(.rp1) orelse return say("link rest: RP1 has no PCI Express capability; left on. status", rp1Cfg(cfg_status).*);
+    const root_can = (portCfg(.root, root + pcie_link_cap).* >> 10) & 3;
+    const rp1_can = (portCfg(.rp1, rp1 + pcie_link_cap).* >> 10) & 3;
+    say("link rest: the root port's link capabilities", portCfg(.root, root + pcie_link_cap).*);
+    say("link rest: RP1's link capabilities", portCfg(.rp1, rp1 + pcie_link_cap).*);
+    say("link rest: the root port's link control and status, as found", portCfg(.root, root + pcie_link_ctl).*);
+    say("link rest: RP1's link control and status, as found", portCfg(.rp1, rp1 + pcie_link_ctl).*);
+    if (root_can & aspm_l1 == 0 or rp1_can & aspm_l1 == 0) return say("link rest: one end cannot rest (root port, RP1 nibbles); left on", (root_can << 4) | rp1_can);
+    // The status half is write-one-to-clear: written as zeroes.
+    portCfg(.root, root + pcie_link_ctl).* = (portCfg(.root, root + pcie_link_ctl).* & 0xfffc) | aspm_l1;
+    portCfg(.rp1, rp1 + pcie_link_ctl).* = (portCfg(.rp1, rp1 + pcie_link_ctl).* & 0xfffc) | aspm_l1;
+    say("link rest: on at both ends; RP1's link control and status now", portCfg(.rp1, rp1 + pcie_link_ctl).*);
+}
+
 /// Make the link's addressing the devicetree's. False when the link is
 /// down or what is behind it is not RP1.
 fn configure() bool {
@@ -235,5 +292,6 @@ fn configure() bool {
 
     say("RP1 behind the root port, its peripherals at the devicetree's addresses; BAR1 reads", rp1Cfg(cfg_bar0 + 4).*);
     say("RP1 is not a bus master (no DMA until a driver needs it); command reads", rp1Cfg(cfg_command).* & 0xffff);
+    restWhenIdle();
     return true;
 }

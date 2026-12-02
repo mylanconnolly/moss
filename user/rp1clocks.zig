@@ -70,10 +70,10 @@ var clocks = [_]Clock{
     .{ .id = 18, .name = "pwm1", .at = 0x84, .xosc = 2, .max_hz = 76_800_000 },
 };
 
-/// Every clock the block has, by its control register: for the note
+/// Every clock the block can stop (the two system clocks have no
+/// enable: they always run), by its control register: for the note
 /// of what the bootloader left running, and nothing else.
 const all_clocks = [_]struct { name: []const u8, at: u64 }{
-    .{ .name = "sys", .at = 0x14 },           .{ .name = "slow_sys", .at = 0x24 },
     .{ .name = "dma", .at = 0x44 },           .{ .name = "uart", .at = 0x54 },
     .{ .name = "eth", .at = 0x64 },           .{ .name = "pwm0", .at = 0x74 },
     .{ .name = "pwm1", .at = 0x84 },          .{ .name = "audio_in", .at = 0x94 },

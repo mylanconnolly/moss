@@ -3176,7 +3176,27 @@ Order (each step ends gate-green):
     is not it either. Linux stops every clock no driver claims once
     it has booted; moss stops none, so `rp1clocks` now logs at start
     which of RP1's clocks and PLLs the bootloader left running,
-    changing nothing. NOT YET RUN ON THE BOARD.
+    changing nothing. On the board: running are dma, uart, eth,
+    eth_tsu, pcie_aux and the four USB clocks; everything else is
+    stopped and the audio and video PLLs are fully powered down. So
+    RP1's clocks are not the excess; dma, uart and eth_tsu are small
+    and could be stopped by whoever comes to own them.
+  - Read in Linux's source after that: its configuration for this
+    board sets the PCIe link policy to "powersave" and its controller
+    driver always advertises the L1 idle state, so Raspberry Pi OS
+    lets the link to RP1 rest when nothing crosses it. The bootloader
+    leaves it always on and moss never changed that. A resting link
+    powers down the transceivers at both ends, which are on the two
+    rails that are high and do not move (the SoC's 0.8 V and RP1's
+    1.1 V). `pciebrcm` now enables L1 at both ends, upstream first,
+    and logs the capabilities and the control word before and after;
+    no L1 sub-states (the tree marks the clock-request line unsafe).
+    NOT YET RUN ON THE BOARD: whether the rails drop, and whether the
+    polled network card minds the few microseconds a wake costs.
+  - Also read there, not acted on: Linux's USB driver lets both
+    controllers' transceivers suspend once it has initialised them
+    (the SUSPHY bits); what the bootloader leaves in those bits is
+    not known, and nothing in moss holds the controllers to look.
   - Not to be touched: RP1's PLL cores, clk_sys and clk_slow_sys
     (critical in clk-rp1.c); the RP1 RUN line; the always-on GPIO
     block's power-chip lines, which are the firmware's.

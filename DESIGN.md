@@ -2410,6 +2410,17 @@ driver or a processor's energy counters would answer the same; a
 machine with more than one meter needs a service that gathers them and
 answers the same protocol, which is not written.
 
+**The link to RP1 rests when idle (2026-12-02):** `pciebrcm` advertises
+and enables the L1 link state at the root port and then at RP1, as
+Linux does on this board by default. It found this by measurement
+first: the board's rails read about 0.5 W over Raspberry Pi OS's, and
+the cable, the NVMe HAT and RP1's clocks were each ruled out on the
+board before the source was read for what else differs. Lesson: a
+bootloader hands over a machine set up to boot, not to idle; what an
+operating system does once after boot (resting links, stopping unused
+clocks, suspending transceivers) is invisible in a driver that only
+makes the device work.
+
 **One file per driver, one per protocol (2026-12-01):** each kind of
 card is a file under `user/nic/` (`virtio.zig`, `gem.zig`); `nic.zig`
 keeps the union and what the arms share. The stack, which had grown to
