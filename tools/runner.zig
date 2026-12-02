@@ -4785,18 +4785,38 @@ const serial_script = [_]Step{
 /// The serial-console drill: QEMU's serial port is a TCP chardev that
 /// also logs to the drill's log file, so the kernel's log is watched as
 /// ever while this types on the same line msh answers on.
+/// The serial row, three boots:
+///   1. as the unit files stand, no partition named: the system on the
+///      memory disk, the whole console script;
+///   2. `root=` naming a partition of a GPT disk, nobody else to type:
+///      the key service asks for a new passphrase twice on the serial
+///      line, and the system comes up on that partition;
+///   3. the same disk: a wrong passphrase is refused, the right one
+///      opens the volume made in 2.
 fn runSerial(spec: Spec, bin: []const u8, polls: *u64) !bool {
-    const log_path = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+    if (!try runSerialOnce(spec, bin, polls, 1, spec.append, null, .script)) return false;
+    const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
+    try makeSysvolDisk(disk);
+    const rooted = try std.fmt.allocPrint(gpa, "{s} root={s}", .{ spec.append.?, sysvol_root });
+    if (!try runSerialOnce(spec, bin, polls, 2, rooted, disk, .new_passphrase)) return false;
+    return runSerialOnce(spec, bin, polls, 3, rooted, disk, .passphrase);
+}
+
+const serial_passphrase = "typed at the console";
+
+fn runSerialOnce(spec: Spec, bin: []const u8, polls: *u64, run_no: u32, append: ?[]const u8, disk: ?[]const u8, what: enum { script, new_passphrase, passphrase }) !bool {
+    const log_path = try std.fmt.allocPrint(gpa, "{s}/{s}-{d}.log", .{ check_dir, spec.name, run_no });
     cwd.deleteFile(io, log_path) catch {};
 
     var args: std.ArrayList([]const u8) = .empty;
-    try appendBase(&args, log_path, bin, spec.name, spec.append);
+    try appendBase(&args, log_path, bin, spec.name, append);
     for (args.items, 0..) |a, i| {
         if (std.mem.eql(u8, a, "-serial")) args.items[i + 1] = "chardev:s0";
     }
     try args.appendSlice(gpa, &.{
         "-chardev", try std.fmt.allocPrint(gpa, "socket,id=s0,host=127.0.0.1,port={d},server=on,wait=off,logfile={s}", .{ shellPort(), log_path }),
     });
+    if (disk) |d| try appendDisk(&args, d);
 
     var child = try spawnQemu(args.items);
     defer child.kill(io);
@@ -4819,11 +4839,47 @@ fn runSerial(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const th = try std.Thread.spawn(.{}, ConsoleTap.readerLoop, .{tap});
     th.detach();
 
-    if (!waitFor(tap, "Welcome to moss", 300, polls) or !waitFor(tap, "msh> ", 300, polls)) {
+    // The passphrase, asked for before anything that needs the volume.
+    // Each step waits for the console to say something; one with a
+    // `send` then types that line.
+    const Typed = struct { expect: []const u8, send: ?[]const u8 = null };
+    const typed: []const Typed = switch (what) {
+        .script => &.{},
+        .new_passphrase => &.{
+            // An empty one and a pair that differ are turned away first.
+            .{ .expect = "New passphrase: ", .send = "" },
+            .{ .expect = "Again: ", .send = "" },
+            .{ .expect = "A passphrase cannot be empty." },
+            .{ .expect = "New passphrase: ", .send = "one thing" },
+            .{ .expect = "Again: ", .send = "another" },
+            .{ .expect = "Those were not the same." },
+            .{ .expect = "New passphrase: ", .send = serial_passphrase },
+            .{ .expect = "Again: ", .send = serial_passphrase },
+        },
+        .passphrase => &.{
+            .{ .expect = "Passphrase for the system volume: ", .send = "not the passphrase" },
+            .{ .expect = "That passphrase does not open the volume." },
+            .{ .expect = "Passphrase for the system volume: ", .send = serial_passphrase },
+        },
+    };
+    for (typed) |step| {
+        if (!waitFor(tap, step.expect, 600, polls)) {
+            std.debug.print("[FAIL] {s}: boot {d}: the console never said '{s}'\n", .{ spec.name, run_no, step.expect });
+            tap.dumpRecent();
+            reportFailure(spec.name, "the passphrase prompt did not go as expected", log_path);
+            return false;
+        }
+        const line = step.send orelse continue;
+        tap.clear();
+        sockSend(sock, line);
+        sockSend(sock, "\r");
+    }
+
+    if (!waitFor(tap, "Welcome to moss", 600, polls) or !waitFor(tap, "msh> ", 300, polls)) {
         reportFailure(spec.name, "no startup banner / shell prompt on the serial line", log_path);
         return false;
     }
-    for (&serial_script) |step| {
+    if (what == .script) for (&serial_script) |step| {
         tap.clear();
         sockSend(sock, step.send);
         sockSend(sock, "\r");
@@ -4834,12 +4890,25 @@ fn runSerial(spec: Spec, bin: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "serial script step failed", log_path);
             return false;
         }
-    }
+    };
     tap.clear();
     sockSend(sock, "exit\r");
 
-    const verdict = watch(log_path, spec, spec.extra, polls);
+    const want: ?[]const u8 = switch (what) {
+        .script => spec.extra,
+        .new_passphrase => "sysvol: a new key record written",
+        .passphrase => "fssvc: existing mossfs found (encrypted, key verified)",
+    };
+    const verdict = watch(log_path, spec, want, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
+    // Never the archive's passphrase on a boot that did not ask for it.
+    if (verdict.ok) {
+        const text = cwd.readFileAlloc(io, log_path, gpa, .limited(64 << 20)) catch "";
+        if (std.mem.indexOf(u8, text, "sysvol: UNATTENDED") != null) {
+            reportFailure(spec.name, "the key service used the archive's passphrase on an attended boot", log_path);
+            return false;
+        }
+    }
     return verdict.ok;
 }
 

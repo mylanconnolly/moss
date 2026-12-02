@@ -3117,7 +3117,16 @@ Order (each step ends gate-green):
       boot names, behind a passphrase (see DESIGN, "The system
       volume's key"; the `sysvol` row). On the board the volume
       without a key service ran and persisted (above). NOT YET RUN ON
-      THE BOARD: the passphrase prompt on the Pi's console. The card
+      THE BOARD: the passphrase prompt on the Pi's console. The
+      first try there (2026-12-02) asked for nothing: init read no
+      conditions on a `secret:` give, so the archive's passphrase,
+      meant for unattended boots, was handed over on every boot and
+      the Pi's volume was sealed under it. Fixed (`giveConditions`),
+      and the serial row now boots twice more with `root=` and types
+      at the console: a new passphrase (an empty one and a mismatch
+      refused first), then a wrong one and the right one. It fails if
+      the key service says UNATTENDED on such a boot. The drill had
+      only ever run unattended, where the fault changes nothing. The card
       must be laid out again first (`tools/rpi5-sd.sh --format`): the
       volume made this afternoon starts where the key record now
       goes, and the service refuses it rather than wipe it.

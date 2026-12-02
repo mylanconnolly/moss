@@ -973,6 +973,12 @@ filesystem's sectors.
 - With no `root=` there is no key service: the stand-in disk gets the
   archive's test key, as before. A memory disk has nothing to protect.
 
+The attended path is the serial row's second and third boots: the
+runner names a partition with `root=` and types on the serial line as
+a person would (a new passphrase, with an empty one and a mismatch
+turned away first; then a wrong one and the right one), and fails the
+row if the key service used the archive's passphrase.
+
 The `sysvol` row runs the filesystem drill on a GPT disk the runner
 lays out, `root=` naming its system partition, unattended, twice on
 the one disk: the first boot writes the record and formats, the second

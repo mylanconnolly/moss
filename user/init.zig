@@ -93,6 +93,17 @@ const Give = struct {
     except: u64 = 0,
 };
 
+/// When a give is made at all: every kind of give reads these, a
+/// secret or a file as much as a capability. (Secrets once took a path
+/// that read none of them, and a passphrase meant for unattended boots
+/// was handed over on every boot: 2026-12-02, found on the Pi.)
+fn giveConditions(give: *Give, gr: anytype) void {
+    if (gr.get("optional")) |ov| give.optional = ov.asBool();
+    if (gr.get("unattended")) |ov| give.when_unattended = ov.asBool();
+    give.only = profileMask(gr.get("profiles"));
+    give.except = profileMask(gr.get("except"));
+}
+
 /// A list of boot profile names as a bit per shared.BootProfile.
 fn profileMask(v: ?mshl.Value) u64 {
     const list = v orelse return 0;
@@ -399,6 +410,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             // record from the archive), kept rather than wiped.
             if (gr.get("secret")) |x| {
                 u.gives[u.ngives] = .{ .tag = .buf, .kind = .secret, .name = poolDup(str(x) orelse continue) };
+                giveConditions(&u.gives[u.ngives], gr);
                 u.ngives += 1;
                 continue;
             }
@@ -409,6 +421,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                     const tag = std.meta.stringToEnum(shared.CapTag, str(t) orelse continue) orelse continue;
                     u.gives[u.ngives] = .{ .tag = tag, .kind = .file_cap, .name = str(x) orelse continue };
                 } else u.gives[u.ngives] = .{ .tag = .buf, .kind = .file, .name = poolDup(str(x) orelse continue) };
+                giveConditions(&u.gives[u.ngives], gr);
                 u.ngives += 1;
                 continue;
             }
@@ -459,11 +472,8 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 give.kind = .session_cap;
             } else continue;
             if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
-            if (gr.get("optional")) |ov| give.optional = ov.asBool();
             if (gr.get("unlock")) |x| give.unlock = poolDup(str(x) orelse continue);
-            if (gr.get("unattended")) |ov| give.when_unattended = ov.asBool();
-            give.only = profileMask(gr.get("profiles"));
-            give.except = profileMask(gr.get("except"));
+            giveConditions(&give, gr);
             u.gives[u.ngives] = give;
             u.ngives += 1;
         };
