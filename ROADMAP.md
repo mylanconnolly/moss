@@ -3100,7 +3100,18 @@ Order (each step ends gate-green):
   for the shell's view, and the thermal service is pulled in by the
   shell's unit. The network service now answers from its first
   moment and holds only what would use the network until it has
-  settled (see DESIGN). NOT YET RUN ON THE BOARD.
+  settled (see DESIGN). Confirmed on the board the same day: the
+  thermal service and the prompt came up at +1.03 s. The same boot
+  showed the wait was counted wrongly: the link came up at +4.7 s,
+  the lease at +11.9 s, and the service gave up at +11.0 s, so
+  anything typed before the lease would have failed a second short
+  of it. The ten seconds are now counted again from the link coming
+  up (NOT YET RUN ON THE BOARD). Open: on this network the lease
+  comes about 7 s after the link in every boot logged, which is the
+  fourth discover (sent 0, 1, 3 and 7 s after the link); the first
+  three go unanswered. Not known whether the switch port holds
+  frames back after link-up or the board's first frames do not
+  leave; Raspberry Pi OS on the same port would tell.
   Asked for by the user the same day: a way for msh to run a command
   in the background, so a load and its readings can be had at once.
   It has one (`spawn`, `dispatch`, `await`), and it works on the

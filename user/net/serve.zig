@@ -65,7 +65,7 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
     if (usys.timerArm(iface.irq_notif, usys.msToTicks(100), iface.bit_tick) != .ok) usys.exit(180);
     if (usys.notifyBind(iface.irq_notif) != .ok) usys.exit(178);
     settle_until = usys.cycles() +% settle_seconds * usys.cycleHz();
-    util.logf("netsvc: answering; a request that needs the network waits for a lease and the gateways, {d} s at most", .{settle_seconds});
+    util.logf("netsvc: answering; a request that needs the network waits for a lease and the gateways, {d} s from the link coming up at most", .{settle_seconds});
 
     views[control_badge] = .{ .used = true, .control = true };
     views[0] = .{ .used = true }; // badge 0: unrestricted root view
@@ -112,6 +112,11 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
 const settle_seconds = 10;
 var settling = true;
 var settle_until: u64 = 0;
+/// The wait is counted again from the moment the cable's link comes up:
+/// a lease cannot be asked for before that, and on the Pi 5's network
+/// it came 7 s after the link and 11.9 s after the start, a second
+/// past a wait counted from the start alone.
+var link_seen = false;
 const Parked = struct { r: usys.IpcResult };
 /// A channel holds eight callers unanswered; six may be held here, so
 /// the supervisor and one more are always let through.
@@ -137,6 +142,11 @@ fn settlePending() bool {
 
 fn settleCheck() void {
     if (!settling) return;
+    if (!link_seen) for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+        if (f.mode != .dhcp or f.index != 0 or !f.nic.link()) continue;
+        link_seen = true;
+        settle_until = usys.cycles() +% settle_seconds * usys.cycleHz();
+    };
     const late = @as(i64, @bitCast(settle_until -% usys.cycles())) <= 0;
     if (settlePending() and !late) return;
     settling = false;
