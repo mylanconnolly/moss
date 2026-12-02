@@ -2401,7 +2401,7 @@ driver holds the measuring hardware answers it on its own channel,
 beside its own protocol: the request tags sit in a range of their own
 (`0x5057_0000`), so a driver tries `PowerReq` first and no message is
 two things. A consumer's unit file says `{ tag: power, unit: <the
-driver> }` and its code names no hardware; `power` in the shell is the
+driver> }` and its code names no hardware; `power-stats` in the shell is the
 first. On the Pi the driver is `vcfw`: the power chip's readings come
 through the firmware as text (its `pmic_read_adc` command, in a
 message of two pages), parsed there into a rail's volts and amps, the

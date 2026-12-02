@@ -3127,7 +3127,7 @@ Order (each step ends gate-green):
   is not measured yet, and should be before more tuning.
   For that (2026-12-02): `PowerReq`, power readings as one protocol
   for any machine, with the Pi's firmware driver as its first provider
-  (the power chip's rails) and `power` in the shell. NOT YET RUN ON
+  (the power chip's rails) and `power-stats` in the shell (`power` was taken: it turns the machine off). NOT YET RUN ON
   THE BOARD; the firmware's text format was taken from documentation,
   not from this board. Open: a gathering service for a machine with
   several meters; batteries (charge, not only watts) when there is a

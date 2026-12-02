@@ -89,7 +89,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
             .rpm = @intCast(st.rpm),
         }));
     }
-    if (std.mem.eql(u8, name, "power")) return try powerRows(it);
+    if (std.mem.eql(u8, name, "power-stats")) return try powerRows(it);
     if (std.mem.eql(u8, name, "cpu")) {
         if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
         const c = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
@@ -120,7 +120,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu", "power" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu", "power-stats" };
 
 /// Millions of turns a second of a two-instruction loop that these
 /// cores run at one cycle a turn: the processor's clock, near enough,
@@ -146,10 +146,10 @@ fn spinMhz() u64 {
     return best;
 }
 
-/// The machine's power meter, when this host was given one (`power`).
+/// The machine's power meter, when this host was given one (`power-stats`).
 pub var power: u64 = 0;
 
-/// One row of `power`: something measured, in thousandths of a volt,
+/// One row of `power-stats`: something measured, in thousandths of a volt,
 /// an amp and a watt; a column the meter does not give for it is 0.
 pub const Rail = struct { name: []const u8, mv: i64, ma: i64, mw: i64 };
 const power_result = mshl.resultShape(mshl.shapeOf([]const Rail), .{ .word = "no_meter" });
@@ -250,6 +250,6 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
     if (std.mem.eql(u8, name, "temp")) return .{ .ret = temp_result };
     if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };
-    if (std.mem.eql(u8, name, "power")) return .{ .ret = power_result };
+    if (std.mem.eql(u8, name, "power-stats")) return .{ .ret = power_result };
     return null;
 }
