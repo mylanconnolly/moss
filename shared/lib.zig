@@ -330,10 +330,11 @@ pub const PinResp = union(enum(u64)) {
 /// table itself, and the space between partitions, only the whole
 /// disk's holder can.
 pub const PartReq = union(enum(u64)) {
-    /// -> count: how many slots the table has (4 for an MBR). The table
-    /// is read again at every question, so a rewritten one is seen.
+    /// -> count: how many slots the table has (128), or 0 with no
+    /// table. The table is read again at every question, so a
+    /// rewritten one is seen.
     count: void,
-    /// -> info, or refused for an empty or unusable slot.
+    /// -> info, or refused for an unused or unusable slot.
     info: struct { index: u64 },
     /// The reply attaches a block channel (`BlkReq`) to partition
     /// `index` and nothing else.
@@ -343,7 +344,8 @@ pub const PartReq = union(enum(u64)) {
 pub const PartResp = union(enum(u64)) {
     ok: void,
     count: struct { n: u64 },
-    /// `kind` is the table's type byte (0x0c FAT32, 0x7f moss).
+    /// `kind`: 0 another system's, 1 the firmware's boot partition,
+    /// 2 a mossfs volume (`lib/parttable.zig` Kind).
     info: struct { kind: u64, first: u64, sectors: u64 },
     refused: void,
 };

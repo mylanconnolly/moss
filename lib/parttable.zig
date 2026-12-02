@@ -1,134 +1,344 @@
-//! A disk's partition table, read and written as bytes: the classic
-//! MBR (four slots in the disk's first sector), which is what the
-//! Raspberry Pi's bootloader reads a card by. Pure: no I/O, no
-//! allocation. The partition service (`user/parts.zig`) reads with it;
-//! whatever lays a disk out (the installer) writes with it.
+//! A disk's partition table, read and written as bytes: the GUID
+//! partition table (GPT), the one table this system reads or writes.
+//! Pure: no I/O, no allocation. The partition service
+//! (`user/parts.zig`) reads with it; whatever lays a disk out (the
+//! installer) writes with it.
 //!
-//! Not here yet: GPT, which a disk over 2 TiB and x86_64's firmware
-//! want. A GPT disk's protective MBR is recognised and reported as no
-//! table this code can use, never as one partition spanning the disk.
+//! A GPT disk holds, in 512-byte sectors:
+//!   sector 0          a "protective" table in the old four-slot form,
+//!                     one entry covering the disk, so software that
+//!                     knows only that form sees a full disk and leaves
+//!                     it alone. Written here; never read as a table.
+//!   sector 1          the header (checksummed)
+//!   sectors 2..33     128 entries of 128 bytes (checksummed)
+//!   last 33 sectors   the entries again, then the header again
+//!
+//! The older table on its own (a disk with no GPT) is not a table to
+//! this code: such a disk has no partitions here until it is laid out
+//! again. Disks with 4096-byte sectors are not handled; the block
+//! protocol's sector is 512 bytes throughout.
 
 const std = @import("std");
 
 pub const sector_size = 512;
-pub const slots = 4;
+/// Entries a table written here has, and the most one read here may.
+pub const max_parts = 128;
+const entry_size = 128;
+pub const entries_sectors = max_parts * entry_size / sector_size; // 32
+pub const entries_bytes = max_parts * entry_size;
+/// Sectors a table takes at each end of the disk beyond the entries:
+/// the protective sector and the header in front, the header behind.
+pub const first_usable: u64 = 2 + entries_sectors;
 
-/// The type bytes this system cares about.
-pub const kind_fat32: u8 = 0x0c;
-/// moss's own: 0x7f, the value the table's keepers left for systems
-/// under development.
-pub const kind_moss: u8 = 0x7f;
-const kind_gpt_protective: u8 = 0xee;
+pub const Guid = [16]u8;
+
+/// A GUID's bytes as the disk holds them, from its usual text: the
+/// first three groups are stored little-endian, the last two as
+/// written.
+pub fn guid(comptime text: *const [36]u8) Guid {
+    const g: Guid = comptime blk: {
+        var hex: [32]u8 = undefined;
+        var n: usize = 0;
+        for (text) |c| {
+            if (c == '-') continue;
+            hex[n] = c;
+            n += 1;
+        }
+        var raw: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&raw, &hex) catch unreachable;
+        break :blk .{
+            raw[3], raw[2], raw[1],  raw[0],  raw[5],  raw[4],  raw[7],  raw[6],
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        };
+    };
+    return g;
+}
+
+/// The boot partition every firmware reads: FAT, holding what the
+/// machine's firmware loads (the Pi's `config.txt` and kernel, an
+/// x86_64 machine's boot loader).
+pub const type_boot = guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+/// A mossfs volume. This system's own; generated once, 2026-12-02.
+pub const type_moss = guid("59737B65-A8FA-4EC0-A6D9-E521D6DAAD3C");
+
+/// What a partition is for, as the partition service reports it.
+pub const Kind = enum(u64) { other = 0, boot = 1, moss = 2 };
 
 pub const Part = struct {
-    kind: u8,
+    type: Guid,
+    /// This partition's own identity, random.
+    id: Guid,
     first: u64,
     sectors: u64,
+    /// ASCII, zero-padded. (The disk holds 36 UTF-16 units; what is not
+    /// ASCII reads as '?'.)
+    name: [36]u8 = @splat(0),
+
+    pub fn kind(p: *const Part) Kind {
+        if (std.mem.eql(u8, &p.type, &type_boot)) return .boot;
+        if (std.mem.eql(u8, &p.type, &type_moss)) return .moss;
+        return .other;
+    }
 };
 
-pub const Table = [slots]?Part;
+pub fn named(comptime text: []const u8) [36]u8 {
+    var n: [36]u8 = @splat(0);
+    @memcpy(n[0..text.len], text);
+    return n;
+}
 
-/// The table in a disk's first sector, or null when there is none this
-/// code can use (no signature, or a GPT's protective table). A slot is
-/// null when it is empty, runs past the disk, covers the table's own
-/// sector, or overlaps an earlier slot — an unusable entry is dropped,
+pub const Table = [max_parts]?Part;
+
+pub const Header = struct {
+    disk: Guid,
+    /// Where this header says it is, and where the other one is.
+    at: u64,
+    other: u64,
+    entries_at: u64,
+    n_entries: u32,
+    entries_crc: u32,
+    first_usable: u64,
+    last_usable: u64,
+
+    /// Sectors of entries to read at `entries_at`.
+    pub fn sectorsToRead(h: *const Header) u64 {
+        return (@as(u64, h.n_entries) * entry_size + sector_size - 1) / sector_size;
+    }
+};
+
+const signature = "EFI PART";
+const header_len = 92;
+
+/// The header in `sector`, which was read from sector `lba` of a disk
+/// of `disk_sectors`, or null: not a header, a failed checksum, a
+/// header that says it lives elsewhere, or a shape this code does not
+/// read (entries not 128 bytes, more than 128 of them, entries placed
+/// outside the disk).
+pub fn readHeader(sector: *const [sector_size]u8, lba: u64, disk_sectors: u64) ?Header {
+    if (!std.mem.eql(u8, sector[0..8], signature)) return null;
+    const len = std.mem.readInt(u32, sector[12..16], .little);
+    if (len < header_len or len > sector_size) return null;
+    var copy = sector.*;
+    @memset(copy[16..20], 0);
+    if (std.hash.Crc32.hash(copy[0..len]) != std.mem.readInt(u32, sector[16..20], .little)) return null;
+    const h: Header = .{
+        .at = std.mem.readInt(u64, sector[24..32], .little),
+        .other = std.mem.readInt(u64, sector[32..40], .little),
+        .first_usable = std.mem.readInt(u64, sector[40..48], .little),
+        .last_usable = std.mem.readInt(u64, sector[48..56], .little),
+        .disk = sector[56..72].*,
+        .entries_at = std.mem.readInt(u64, sector[72..80], .little),
+        .n_entries = std.mem.readInt(u32, sector[80..84], .little),
+        .entries_crc = std.mem.readInt(u32, sector[88..92], .little),
+    };
+    if (h.at != lba) return null;
+    if (std.mem.readInt(u32, sector[84..88], .little) != entry_size) return null;
+    if (h.n_entries == 0 or h.n_entries > max_parts) return null;
+    if (h.last_usable >= disk_sectors or h.first_usable > h.last_usable) return null;
+    const span = h.sectorsToRead();
+    if (h.entries_at < 2 or h.entries_at >= disk_sectors or span > disk_sectors - h.entries_at) return null;
+    return h;
+}
+
+/// The partitions in `bytes`, the entries read from `h.entries_at`
+/// (`h.sectorsToRead()` sectors), or null when their checksum fails. A
+/// slot is null when it is unused, lies outside what the header calls
+/// usable, or overlaps an earlier slot: an unusable entry is dropped,
 /// not trusted.
-pub fn read(sector: *const [sector_size]u8, disk_sectors: u64) ?Table {
-    if (sector[510] != 0x55 or sector[511] != 0xaa) return null;
+pub fn readEntries(h: *const Header, bytes: []const u8) ?Table {
+    const used = @as(usize, h.n_entries) * entry_size;
+    if (bytes.len < used) return null;
+    if (std.hash.Crc32.hash(bytes[0..used]) != h.entries_crc) return null;
     var t: Table = @splat(null);
-    for (0..slots) |i| {
-        const e = sector[446 + i * 16 ..][0..16];
-        const kind = e[4];
-        if (kind == kind_gpt_protective) return null;
-        const first: u64 = std.mem.readInt(u32, e[8..12], .little);
-        const count: u64 = std.mem.readInt(u32, e[12..16], .little);
-        if (kind == 0 or count == 0 or first == 0) continue;
-        if (first >= disk_sectors or count > disk_sectors - first) continue;
+    for (0..h.n_entries) |i| {
+        const e = bytes[i * entry_size ..][0..entry_size];
+        if (std.mem.allEqual(u8, e[0..16], 0)) continue;
+        const first = std.mem.readInt(u64, e[32..40], .little);
+        const last = std.mem.readInt(u64, e[40..48], .little);
+        if (first < h.first_usable or last > h.last_usable or last < first) continue;
         var clash = false;
         for (t[0..i]) |other| {
             const o = other orelse continue;
-            if (first < o.first + o.sectors and o.first < first + count) clash = true;
+            if (first < o.first + o.sectors and o.first <= last) clash = true;
         }
         if (clash) continue;
-        t[i] = .{ .kind = kind, .first = first, .sectors = count };
+        var p: Part = .{ .type = e[0..16].*, .id = e[16..32].*, .first = first, .sectors = last - first + 1 };
+        for (&p.name, 0..) |*c, k| {
+            const unit = std.mem.readInt(u16, e[56 + k * 2 ..][0..2], .little);
+            c.* = if (unit < 0x80) @intCast(unit) else '?';
+        }
+        t[i] = p;
     }
     return t;
 }
 
-pub const WriteError = error{ TooMany, OutOfRange, Overlap };
+pub const WriteError = error{ TooMany, TooSmall, OutOfRange, Overlap };
 
-/// A first sector holding `parts` in order, the rest of it zero. The
-/// cylinder/head fields are written as "use the sector numbers", which
-/// is all any reader of this century looks at.
-pub fn write(out: *[sector_size]u8, parts: []const Part, disk_sectors: u64) WriteError!void {
-    if (parts.len > slots) return error.TooMany;
+/// Everything a table is, ready to be put on the disk by `place`.
+pub const Image = struct {
+    protective: [sector_size]u8,
+    primary: [sector_size]u8,
+    backup: [sector_size]u8,
+    entries: [entries_bytes]u8,
+};
+
+/// Where each piece of an `Image` goes on a disk of `disk_sectors`.
+pub const Place = struct {
+    pub fn primaryEntries() u64 {
+        return 2;
+    }
+    pub fn backupEntries(disk_sectors: u64) u64 {
+        return disk_sectors - 1 - entries_sectors;
+    }
+    pub fn backupHeader(disk_sectors: u64) u64 {
+        return disk_sectors - 1;
+    }
+    /// The last sector a partition may use.
+    pub fn lastUsable(disk_sectors: u64) u64 {
+        return disk_sectors - 2 - entries_sectors;
+    }
+};
+
+/// A table holding `parts` in order for a disk of `disk_sectors` whose
+/// identity is `disk` (random, the caller's).
+pub fn build(out: *Image, parts: []const Part, disk: Guid, disk_sectors: u64) WriteError!void {
+    if (parts.len > max_parts) return error.TooMany;
+    if (disk_sectors < 2 * first_usable + 1) return error.TooSmall;
+    const last_usable = Place.lastUsable(disk_sectors);
     for (parts, 0..) |p, i| {
-        if (p.kind == 0 or p.first == 0 or p.sectors == 0) return error.OutOfRange;
-        if (p.first > std.math.maxInt(u32) or p.sectors > std.math.maxInt(u32)) return error.OutOfRange;
-        if (p.first >= disk_sectors or p.sectors > disk_sectors - p.first) return error.OutOfRange;
+        if (p.sectors == 0 or std.mem.allEqual(u8, &p.type, 0)) return error.OutOfRange;
+        if (p.first < first_usable or p.first > last_usable or p.sectors > last_usable - p.first + 1) return error.OutOfRange;
         for (parts[0..i]) |o| {
             if (p.first < o.first + o.sectors and o.first < p.first + p.sectors) return error.Overlap;
         }
     }
-    @memset(out, 0);
+
+    @memset(&out.entries, 0);
     for (parts, 0..) |p, i| {
-        const e = out[446 + i * 16 ..][0..16];
-        e[1..4].* = .{ 0xfe, 0xff, 0xff };
-        e[4] = p.kind;
-        e[5..8].* = .{ 0xfe, 0xff, 0xff };
-        std.mem.writeInt(u32, e[8..12], @intCast(p.first), .little);
-        std.mem.writeInt(u32, e[12..16], @intCast(p.sectors), .little);
+        const e = out.entries[i * entry_size ..][0..entry_size];
+        e[0..16].* = p.type;
+        e[16..32].* = p.id;
+        std.mem.writeInt(u64, e[32..40], p.first, .little);
+        std.mem.writeInt(u64, e[40..48], p.first + p.sectors - 1, .little);
+        for (p.name, 0..) |c, k| std.mem.writeInt(u16, e[56 + k * 2 ..][0..2], c, .little);
     }
-    out[510] = 0x55;
-    out[511] = 0xaa;
+    const entries_crc = std.hash.Crc32.hash(&out.entries);
+
+    header(&out.primary, 1, Place.backupHeader(disk_sectors), Place.primaryEntries(), last_usable, disk, entries_crc);
+    header(&out.backup, Place.backupHeader(disk_sectors), 1, Place.backupEntries(disk_sectors), last_usable, disk, entries_crc);
+
+    // One entry of the old form covering the disk (or as much as its
+    // 32 bits can say), type 0xee.
+    @memset(&out.protective, 0);
+    const e = out.protective[446..462];
+    e[1..4].* = .{ 0x00, 0x02, 0x00 };
+    e[4] = 0xee;
+    e[5..8].* = .{ 0xff, 0xff, 0xff };
+    std.mem.writeInt(u32, e[8..12], 1, .little);
+    std.mem.writeInt(u32, e[12..16], @intCast(@min(disk_sectors - 1, std.math.maxInt(u32))), .little);
+    out.protective[510] = 0x55;
+    out.protective[511] = 0xaa;
 }
 
-test "what is written is read back" {
-    var s: [sector_size]u8 = undefined;
-    const parts = [_]Part{
-        .{ .kind = kind_fat32, .first = 2048, .sectors = 1048576 },
-        .{ .kind = kind_moss, .first = 1050624, .sectors = 4096 },
-    };
-    try write(&s, &parts, 2_000_000);
-    const t = read(&s, 2_000_000).?;
-    try std.testing.expectEqual(parts[0], t[0].?);
-    try std.testing.expectEqual(parts[1], t[1].?);
-    try std.testing.expect(t[2] == null and t[3] == null);
+fn header(out: *[sector_size]u8, at: u64, other: u64, entries_at: u64, last_usable: u64, disk: Guid, entries_crc: u32) void {
+    @memset(out, 0);
+    @memcpy(out[0..8], signature);
+    std.mem.writeInt(u32, out[8..12], 0x0001_0000, .little); // revision 1.0
+    std.mem.writeInt(u32, out[12..16], header_len, .little);
+    std.mem.writeInt(u64, out[24..32], at, .little);
+    std.mem.writeInt(u64, out[32..40], other, .little);
+    std.mem.writeInt(u64, out[40..48], first_usable, .little);
+    std.mem.writeInt(u64, out[48..56], last_usable, .little);
+    out[56..72].* = disk;
+    std.mem.writeInt(u64, out[72..80], entries_at, .little);
+    std.mem.writeInt(u32, out[80..84], max_parts, .little);
+    std.mem.writeInt(u32, out[84..88], entry_size, .little);
+    std.mem.writeInt(u32, out[88..92], entries_crc, .little);
+    std.mem.writeInt(u32, out[16..20], std.hash.Crc32.hash(out[0..header_len]), .little);
 }
 
-test "no signature and a GPT's protective table are no table" {
-    var s: [sector_size]u8 = @splat(0);
-    try std.testing.expect(read(&s, 1000) == null);
-    try write(&s, &.{.{ .kind = kind_gpt_protective, .first = 1, .sectors = 999 }}, 1000);
-    try std.testing.expect(read(&s, 1000) == null);
+const test_disk: u64 = 65536;
+const test_parts = [_]Part{
+    .{ .type = type_boot, .id = @splat(0x11), .first = 2048, .sectors = 4096, .name = named("boot") },
+    .{ .type = type_moss, .id = @splat(0x22), .first = 8192, .sectors = 8192, .name = named("moss") },
+};
+
+test "a GUID's text is stored with its first three groups reversed" {
+    const g = guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+    try std.testing.expectEqualSlices(u8, &.{ 0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b }, &g);
 }
 
-test "an entry past the disk, over sector 0, or over another is dropped" {
-    var s: [sector_size]u8 = undefined;
-    try write(&s, &.{
-        .{ .kind = kind_moss, .first = 100, .sectors = 100 },
-        .{ .kind = kind_moss, .first = 300, .sectors = 100 },
-    }, 1000);
-    // The same bytes on a smaller disk: the second runs past its end.
-    const small = read(&s, 350).?;
-    try std.testing.expect(small[0] != null and small[1] == null);
-    // Made to overlap the first by hand.
-    std.mem.writeInt(u32, s[446 + 16 + 8 ..][0..4], 150, .little);
-    const over = read(&s, 1000).?;
-    try std.testing.expect(over[0] != null and over[1] == null);
-    // And to start at the table's own sector.
-    std.mem.writeInt(u32, s[446 + 8 ..][0..4], 0, .little);
-    try std.testing.expect(read(&s, 1000).?[0] == null);
+test "what is built is read back, from either header" {
+    var img: Image = undefined;
+    try build(&img, &test_parts, @splat(0x33), test_disk);
+    inline for (.{ .{ &img.primary, 1 }, .{ &img.backup, test_disk - 1 } }) |which| {
+        const h = readHeader(which[0], which[1], test_disk).?;
+        try std.testing.expectEqual(@as(u32, max_parts), h.n_entries);
+        try std.testing.expectEqual(@as(u64, entries_sectors), h.sectorsToRead());
+        const t = readEntries(&h, &img.entries).?;
+        try std.testing.expectEqual(Kind.boot, t[0].?.kind());
+        try std.testing.expectEqual(Kind.moss, t[1].?.kind());
+        try std.testing.expectEqual(@as(u64, 8192), t[1].?.first);
+        try std.testing.expectEqual(@as(u64, 8192), t[1].?.sectors);
+        try std.testing.expectEqualStrings("moss", std.mem.sliceTo(&t[1].?.name, 0));
+        try std.testing.expect(t[2] == null);
+    }
+    const p = readHeader(&img.primary, 1, test_disk).?;
+    try std.testing.expectEqual(@as(u64, 2), p.entries_at);
+    try std.testing.expectEqual(test_disk - 1, p.other);
+    try std.testing.expectEqual(test_disk - 34, p.last_usable);
+    const b = readHeader(&img.backup, test_disk - 1, test_disk).?;
+    try std.testing.expectEqual(test_disk - 33, b.entries_at);
+    // The protective sector says "one partition, type 0xee".
+    try std.testing.expectEqual(@as(u8, 0xee), img.protective[450]);
 }
 
-test "write refuses what read would drop" {
-    var s: [sector_size]u8 = undefined;
-    try std.testing.expectError(error.OutOfRange, write(&s, &.{.{ .kind = kind_moss, .first = 900, .sectors = 200 }}, 1000));
-    try std.testing.expectError(error.OutOfRange, write(&s, &.{.{ .kind = kind_moss, .first = 0, .sectors = 10 }}, 1000));
-    try std.testing.expectError(error.Overlap, write(&s, &.{
-        .{ .kind = kind_moss, .first = 10, .sectors = 10 },
-        .{ .kind = kind_moss, .first = 15, .sectors = 10 },
-    }, 1000));
-    const five: [5]Part = @splat(.{ .kind = kind_moss, .first = 1, .sectors = 1 });
-    try std.testing.expectError(error.TooMany, write(&s, &five, 1000));
+test "a header that is damaged, misplaced, or on a smaller disk is none" {
+    var img: Image = undefined;
+    try build(&img, &test_parts, @splat(0x33), test_disk);
+    try std.testing.expect(readHeader(&img.primary, 2, test_disk) == null);
+    try std.testing.expect(readHeader(&img.primary, 1, 1000) == null);
+    var bad = img.primary;
+    bad[60] ^= 1;
+    try std.testing.expect(readHeader(&bad, 1, test_disk) == null);
+    const zero: [sector_size]u8 = @splat(0);
+    try std.testing.expect(readHeader(&zero, 1, test_disk) == null);
+    // The old table alone is not a table.
+    try std.testing.expect(readHeader(&img.protective, 0, test_disk) == null);
+}
+
+test "damaged entries are none; an entry outside the usable run or over another is dropped" {
+    var img: Image = undefined;
+    try build(&img, &test_parts, @splat(0x33), test_disk);
+    var h = readHeader(&img.primary, 1, test_disk).?;
+    var bad = img.entries;
+    bad[40] ^= 1;
+    try std.testing.expect(readEntries(&h, &bad) == null);
+    // Entries edited by hand, with the checksum made to match: the
+    // second moved over the first, a third placed over the header.
+    std.mem.writeInt(u64, bad[128 + 32 ..][0..8], 4000, .little);
+    bad[2 * 128 ..][0..16].* = type_moss;
+    std.mem.writeInt(u64, bad[2 * 128 + 32 ..][0..8], 1, .little);
+    std.mem.writeInt(u64, bad[2 * 128 + 40 ..][0..8], 10, .little);
+    bad[40] ^= 1;
+    h.entries_crc = std.hash.Crc32.hash(&bad);
+    const t = readEntries(&h, &bad).?;
+    try std.testing.expect(t[0] != null and t[1] == null and t[2] == null);
+}
+
+test "build refuses what reading would drop" {
+    var img: Image = undefined;
+    const p: Part = .{ .type = type_moss, .id = @splat(1), .first = 2048, .sectors = 100 };
+    var q = p;
+    q.first = 33;
+    try std.testing.expectError(error.OutOfRange, build(&img, &.{q}, @splat(0), test_disk));
+    q.first = test_disk - 100;
+    try std.testing.expectError(error.OutOfRange, build(&img, &.{q}, @splat(0), test_disk));
+    q.first = 2100;
+    try std.testing.expectError(error.Overlap, build(&img, &.{ p, q }, @splat(0), test_disk));
+    try std.testing.expectError(error.TooSmall, build(&img, &.{}, @splat(0), 60));
+    // The last usable sector is usable.
+    q.first = Place.lastUsable(test_disk);
+    q.sectors = 1;
+    try build(&img, &.{q}, @splat(0), test_disk);
 }

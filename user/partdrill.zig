@@ -8,8 +8,9 @@
 //!               sector 0 is its own first, its last is writable and
 //!               lands where the table says, one past it is refused; two
 //!               partitions' rings run at once; a channel derived from a
-//!               partition is held inside it; and a channel let go is
-//!               forgotten by the driver.
+//!               partition is held inside it; a channel let go is
+//!               forgotten by the driver; and the table is still
+//!               read with its first header destroyed.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -28,10 +29,13 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
     usys.exit(255);
 }
 
-const p0: parttable.Part = .{ .kind = parttable.kind_fat32, .first = 2048, .sectors = 4096 };
-const p1: parttable.Part = .{ .kind = parttable.kind_moss, .first = 8192, .sectors = 8192 };
+const p0: parttable.Part = .{ .type = parttable.type_boot, .id = @splat(0xb0), .first = 2048, .sectors = 4096, .name = parttable.named("boot") };
+const p1: parttable.Part = .{ .type = parttable.type_moss, .id = @splat(0x05), .first = 8192, .sectors = 8192, .name = parttable.named("moss") };
 
 var log_h: u64 = 0;
+
+/// Room for a table's entries in one request.
+const buf_pages = parttable.entries_bytes / 4096;
 
 /// One channel to (part of) the disk, with the buffer set up on it.
 const Disk = struct {
@@ -43,7 +47,7 @@ const Disk = struct {
 
     fn open(chan: u64) Disk {
         if (chan == 0) fail("a disk channel is missing");
-        const s = usys.shmCreate(1);
+        const s = usys.shmCreate(buf_pages);
         if (s.err != .ok) fail("no buffer");
         const m = usys.shmMap(s.data[0]);
         if (m.err != .ok) fail("no buffer");
@@ -136,7 +140,7 @@ export fn umain(log: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     switch (role & 0xff) {
         1 => make(setup.cap(.disk)),
-        2 => check(setup.capAt(.disk, 0), setup.capAt(.disk, 1), setup.capAt(.disk, 2)),
+        2 => check(setup.capAt(.disk, 0), setup.capAt(.disk, 1), setup.capAt(.disk, 2), setup.capAt(.disk, 3)),
         else => usys.exit(250),
     }
 }
@@ -154,8 +158,14 @@ fn own(chan: u64) Disk {
 fn make(whole_chan: u64) noreturn {
     const whole = own(whole_chan);
     const sectors = whole.capacity();
-    parttable.write(whole.buf[0..512], &.{ p0, p1 }, sectors) catch fail("the table does not fit the disk");
-    if (whole.call(.{ .write = .{ .sector = 0, .off = 0, .count = 1 } }) != .ok) fail("writing the table failed");
+    var img: parttable.Image = undefined;
+    parttable.build(&img, &.{ p0, p1 }, @splat(0xd1), sectors) catch fail("the table does not fit the disk");
+    const P = parttable.Place;
+    put(&whole, 0, &img.protective);
+    put(&whole, 1, &img.primary);
+    put(&whole, P.primaryEntries(), &img.entries);
+    put(&whole, P.backupEntries(sectors), &img.entries);
+    put(&whole, P.backupHeader(sectors), &img.backup);
     whole.mark(p0.first, 0xa0);
     whole.mark(p1.first, 0xb0);
     whole.mark(p1.first - 1, 0xc0);
@@ -164,7 +174,19 @@ fn make(whole_chan: u64) noreturn {
     usys.exit(0);
 }
 
-fn check(c1: u64, c0: u64, whole_chan: u64) noreturn {
+fn put(d: *const Disk, sector: u64, bytes: []const u8) void {
+    @memcpy(d.buf[0..bytes.len], bytes);
+    if (d.call(.{ .write = .{ .sector = sector, .off = 0, .count = bytes.len / 512 } }) != .ok) fail("writing the table failed");
+}
+
+fn partInfo(parts: u64, index: u64) ?shared.PartResp {
+    return switch (usys.callTyped(shared.PartReq, shared.PartResp, parts, .{ .info = .{ .index = index } }, 0)) {
+        .ok => |rep| rep,
+        .err => null,
+    };
+}
+
+fn check(c1: u64, c0: u64, whole_chan: u64, parts: u64) noreturn {
     var part1 = Disk.open(c1);
     var part0 = Disk.open(c0);
     const whole = own(whole_chan);
@@ -220,6 +242,20 @@ fn check(c1: u64, c0: u64, whole_chan: u64) noreturn {
         const c = part1.derive(0, 1);
         if (c == 0) fail("the driver ran out of clients: a dropped channel was not forgotten");
         _ = usys.capDrop(c);
+    }
+
+    // The service says what each partition is, and with the table at
+    // the front of the disk destroyed it answers from the copy at the
+    // end.
+    for (0..2) |_| {
+        const first_part = partInfo(parts, 0) orelse fail("the partition service did not answer");
+        const second_part = partInfo(parts, 1) orelse fail("the partition service did not answer");
+        if (first_part != .info or first_part.info.kind != @intFromEnum(parttable.Kind.boot) or first_part.info.first != p0.first or first_part.info.sectors != p0.sectors) fail("partition 0 is not described as written");
+        if (second_part != .info or second_part.info.kind != @intFromEnum(parttable.Kind.moss) or second_part.info.first != p1.first or second_part.info.sectors != p1.sectors) fail("partition 1 is not described as written");
+        const third_part = partInfo(parts, 2) orelse fail("the partition service did not answer");
+        if (third_part != .refused) fail("an unused slot was described");
+        @memset(whole.buf[0..512], 0);
+        if (whole.call(.{ .write = .{ .sector = 1, .off = 0, .count = 1 } }) != .ok) fail("the table's header could not be overwritten");
     }
 
     _ = usys.log(log_h, "partdrill: PASS — two partitions given by their unit file, each held to its own sectors over both transports");

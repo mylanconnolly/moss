@@ -8,8 +8,11 @@
 #   tools/rpi5-sd.sh [zig build options...]   build and write the card
 #   tools/rpi5-sd.sh --format /dev/sdX        lay a card out (once; erases it)
 #
-# --format writes one 512 MB FAT32 partition labelled MOSS, with sudo.
-# It refuses a device that is not removable, and asks first.
+# --format writes a GUID partition table (GPT) with two partitions, with
+# sudo: a 512 MB FAT32 boot partition labelled MOSS, which the Pi's
+# bootloader reads, and a 4 GB partition of moss's own type for the
+# system's volume (left blank: moss formats it). It refuses a device
+# that is not removable, and asks first.
 #
 # The last thing printed is the verdict, in one of two unmistakable
 # forms: a green "CARD WRITTEN" block with the kernel's size (the
@@ -63,15 +66,24 @@ if [ "$1" = "--format" ]; then
     [ -b "$part" ] && sudo umount "$part" 2>/dev/null
   done
   WHAT="partitioning $DEV"
-  step "one 512 MB FAT32 partition on $DEV"
-  printf 'label: dos\n,512M,c,*\n' | sudo sfdisk "$DEV" || fail "sfdisk failed"
+  step "a GPT on $DEV: 512 MB boot (FAT32), 4 GB moss"
+  # The second type is moss's own (lib/parttable.zig, type_moss).
+  printf 'label: gpt\n,512M,U,\n,4G,59737B65-A8FA-4EC0-A6D9-E521D6DAAD3C\n' |
+    sudo sfdisk --wipe always "$DEV" || fail "sfdisk failed (is the card smaller than 5 GB?)"
+  sudo sfdisk --part-label "$DEV" 1 boot >/dev/null && sudo sfdisk --part-label "$DEV" 2 moss >/dev/null ||
+    fail "naming the partitions failed"
   sudo partprobe "$DEV" 2>/dev/null || sleep 1
   PART="${DEV}1"
   [ -b "$PART" ] || PART="${DEV}p1"
   WHAT="formatting $PART"
   sudo mformat -i "$PART" -F -v "$LABEL" :: || fail "mformat failed"
+  # An old volume's first blocks must not look like one to moss.
+  MOSSPART="${DEV}2"
+  [ -b "$MOSSPART" ] || MOSSPART="${DEV}p2"
+  WHAT="blanking the start of $MOSSPART"
+  sudo dd if=/dev/zero of="$MOSSPART" bs=1M count=8 status=none || fail "could not blank $MOSSPART"
   DONE=1
-  printf '\n%s  CARD LAID OUT%s  %s: one FAT32 partition labelled %s\n' "$GREEN" "$OFF" "$DEV" "$LABEL"
+  printf '\n%s  CARD LAID OUT%s  %s: a boot partition labelled %s and a blank moss partition\n' "$GREEN" "$OFF" "$DEV" "$LABEL"
   printf '  now run %s to put a kernel on it\n' "$0"
   exit 0
 fi

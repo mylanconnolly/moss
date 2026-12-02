@@ -3075,15 +3075,18 @@ Order (each step ends gate-green):
       every disk driver), and the partition service (`user/parts.zig`)
       only reads the table and asks for one per partition. A unit
       asks with `part: N`. See DESIGN, "A disk's clients and its
-      partitions". Drilled in the `blk` row on both ports. MBR only:
-      GPT is needed before x86_64 installs. Nothing records which
-      unit holds which partition.
+      partitions". Drilled in the `blk` row on both ports. The table
+      is a GPT and only a GPT (the user, the same day: no legacy
+      formats); the SD card script lays cards out that way, with a
+      4 GB moss partition beside the boot one. NOT YET RUN ON THE
+      BOARD: the Pi's bootloader starting from a GPT card. Nothing
+      records which unit holds which partition.
    b. An SD controller driver in userspace (`brcm,bcm2712-sdhci`; a
       QEMU SD controller for the gate), programmed I/O first so the
       controller writes no memory on its own and needs no DMA trust
       decision.
-   c. The Pi's root on a second partition of the card
-      (`tools/rpi5-sd.sh` makes it): formatted on first boot, mounted
+   c. The Pi's root on the card's moss partition (`tools/rpi5-sd.sh
+      --format` makes one, 4 GB): formatted on first boot, mounted
       after. Saved settings and the scaling policy wait on this.
    d. NVMe under QEMU on both ports, then the HAT's link and the DMA
       trust decision for it (item 6 above). The Raspberry Pi OS on the

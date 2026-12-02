@@ -3,7 +3,7 @@
 //!
 //! This program holds the whole disk (its unit file gives it the
 //! driver's channel) and uses that for two things only: reading the
-//! table in the first sector, and asking the driver for a channel to
+//! table (a GPT; see `lib/parttable.zig`), and asking the driver for a channel to
 //! one partition's sectors (`BlkReq.derive`). That channel is what it
 //! passes on. Whoever receives it talks to the driver directly — no
 //! read or write comes through here — and the driver holds it to the
@@ -15,8 +15,10 @@
 //!   - The table is read again at every question, so one that was just
 //!     written (by an installer, holding the whole disk itself) is the
 //!     one answered from.
-//!   - A slot the table library drops (empty, past the disk's end,
-//!     overlapping an earlier one) is refused.
+//!   - When the table at the front of the disk is damaged, the copy
+//!     at its end is used, and the log says so.
+//!   - A slot the table library drops (unused, outside the usable
+//!     sectors, overlapping an earlier one) is refused.
 //!
 //! Not kept here: who holds which partition. Two units given the same
 //! partition both get a channel to it; that is their unit files'
@@ -39,7 +41,11 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 }
 
 var disk: u64 = 0;
-var buf: *[512]u8 = undefined;
+/// A header's sector, then the entries.
+const buf_bytes = 512 + parttable.entries_bytes;
+var buf: [*]u8 = undefined;
+/// The last read used the copy at the end of the disk.
+var from_backup = false;
 var log: u64 = 0;
 
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
@@ -55,7 +61,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         .ok => |ok| if (ok.rep == .ok and ok.cap != 0) ok.cap else usys.exit(171),
         .err => usys.exit(171),
     };
-    const s = usys.shmCreate(1);
+    const s = usys.shmCreate((buf_bytes + 4095) / 4096);
     if (s.err != .ok) usys.exit(172);
     const m = usys.shmMap(s.data[0]);
     if (m.err != .ok) usys.exit(172);
@@ -77,13 +83,13 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         };
         const table = read();
         switch (req) {
-            .count => reply(chan_h, .{ .count = .{ .n = if (table == null) 0 else parttable.slots } }),
+            .count => reply(chan_h, .{ .count = .{ .n = if (table == null) 0 else parttable.max_parts } }),
             .info => |q| {
                 const p = slot(table, q.index) orelse {
                     reply(chan_h, .refused);
                     continue;
                 };
-                reply(chan_h, .{ .info = .{ .kind = p.kind, .first = p.first, .sectors = p.sectors } });
+                reply(chan_h, .{ .info = .{ .kind = @intFromEnum(p.kind()), .first = p.first, .sectors = p.sectors } });
             },
             .derive => |q| {
                 const p = slot(table, q.index) orelse {
@@ -109,7 +115,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
 
 fn slot(table: ?parttable.Table, index: u64) ?parttable.Part {
     const t = table orelse return null;
-    if (index >= parttable.slots) return null;
+    if (index >= parttable.max_parts) return null;
     return t[index];
 }
 
@@ -124,29 +130,44 @@ fn capacity(chan: u64) ?u64 {
 }
 
 /// The table as the disk has it now, or null: none, or the disk did
-/// not answer.
+/// not answer. The header after the protective sector first; if that
+/// one or its entries are damaged, the copy in the disk's last sector.
 fn read() ?parttable.Table {
     const sectors = capacity(disk) orelse return null;
-    switch (usys.callTyped(shared.BlkReq, shared.BlkResp, disk, .{ .read = .{ .sector = 0, .off = 0, .count = 1 } }, 0)) {
-        .ok => |rep| if (rep != .ok) return null,
-        .err => return null,
-    }
-    return parttable.read(buf, sectors);
+    if (sectors < 2) return null;
+    from_backup = false;
+    if (readAt(1, sectors)) |t| return t;
+    from_backup = true;
+    return readAt(sectors - 1, sectors);
+}
+
+fn readAt(lba: u64, sectors: u64) ?parttable.Table {
+    if (!readSectors(lba, 0, 1)) return null;
+    const h = parttable.readHeader(buf[0..512], lba, sectors) orelse return null;
+    if (!readSectors(h.entries_at, 512, h.sectorsToRead())) return null;
+    return parttable.readEntries(&h, buf[512..buf_bytes]);
+}
+
+fn readSectors(sector: u64, off: u64, count: u64) bool {
+    return switch (usys.callTyped(shared.BlkReq, shared.BlkResp, disk, .{ .read = .{ .sector = sector, .off = off, .count = count } }, 0)) {
+        .ok => |rep| rep == .ok,
+        .err => false,
+    };
 }
 
 fn describe(sectors: u64) void {
     const t = read() orelse {
-        say("parts: a disk of {d} sectors with no partition table this reads", .{sectors});
+        say("parts: a disk of {d} sectors with no partition table (a GPT) on it", .{sectors});
         return;
     };
     var n: usize = 0;
     for (t) |p| {
         if (p != null) n += 1;
     }
-    say("parts: a disk of {d} sectors, {d} partition(s)", .{ sectors, n });
+    say("parts: a disk of {d} sectors, {d} partition(s){s}", .{ sectors, n, if (from_backup) "; the table at the front is damaged, read from the copy at the end" else "" });
     for (t, 0..) |p, i| {
         const q = p orelse continue;
-        say("parts: {d}: type 0x{x:0>2}, {d} sectors from {d} ({d} MB)", .{ i, q.kind, q.sectors, q.first, q.sectors / 2048 });
+        say("parts: {d}: {s} '{s}', {d} sectors from {d} ({d} MB)", .{ i, @tagName(q.kind()), @import("std").mem.sliceTo(&q.name, 0), q.sectors, q.first, q.sectors / 2048 });
     }
 }
 

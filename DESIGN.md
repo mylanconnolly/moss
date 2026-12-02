@@ -847,8 +847,8 @@ the disk's own sector numbers.
 
 A partition is such a channel. `user/parts.zig` (one instance per
 disk, e.g. unit `blk-parts`) holds the whole disk, reads the table in
-its first sector with `lib/parttable.zig` (the four-slot MBR; GPT is
-not written), and for `PartReq.derive { index }` asks the driver for a
+with `lib/parttable.zig` (a GPT, the one table this system reads or
+writes; see below), and for `PartReq.derive { index }` asks the driver for a
 channel to that slot's sectors and passes it on. A unit asks with
 `{ tag: disk, unit: blk-parts, part: 1 }`. No read or write passes
 through the partition service; it is in no data path. The table is
@@ -882,10 +882,26 @@ Found by the drill: init filed every derived give (`pin:`, `clock:`,
 a unit given two partitions saw one. Not kept anywhere: which unit
 holds which partition. Two units given the same one both get it.
 
+**The table is a GPT, and only a GPT** (the user, 2026-12-02: modern
+formats, no legacy ones kept beside them). `lib/parttable.zig` reads
+and builds the header, its 128 entries and their checksums, and the
+copies at the disk's end; the partition service falls back to the copy
+when the header at the front or its entries are damaged, and says so in
+the log. The old four-slot table is written only as the protective
+sector a GPT requires and is never read: a disk carrying that table
+alone has no partitions here until it is laid out again. Two partition
+types matter: the firmware's boot partition (FAT; the Pi's bootloader
+and x86_64 firmware both read it from a GPT) and moss's own
+(`59737B65-A8FA-4EC0-A6D9-E521D6DAAD3C`, generated for it). The
+library's tables pass `sgdisk -v`, and it reads what `sfdisk` writes.
+Not handled: 4096-byte sectors. `tools/rpi5-sd.sh --format` lays a card
+out this way: 512 MB boot, 4 GB moss (blank).
+
 The drill is the second half of `blk`'s row (`user/partdrill.zig`):
 one step writes a table with two partitions through the whole disk,
 the next is given both by its unit file and checks each against the
-whole disk underneath, over both transports, both rings at once.
+whole disk underneath, over both transports, both rings at once, then
+destroys the header at the front and asks the service again.
 
 ## Filesystems and namespaces
 
