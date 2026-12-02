@@ -89,6 +89,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
             .rpm = @intCast(st.rpm),
         }));
     }
+    if (std.mem.eql(u8, name, "power")) return try powerRows(it);
     if (std.mem.eql(u8, name, "cpu")) {
         if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
         const c = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
@@ -119,7 +120,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu", "power" };
 
 /// Millions of turns a second of a two-instruction loop that these
 /// cores run at one cycle a turn: the processor's clock, near enough,
@@ -143,6 +144,60 @@ fn spinMhz() u64 {
         best = @max(best, turns * usys.cycleHz() / dt / 1_000_000);
     }
     return best;
+}
+
+/// The machine's power meter, when this host was given one (`power`).
+pub var power: u64 = 0;
+
+/// One row of `power`: something measured, in thousandths of a volt,
+/// an amp and a watt; a column the meter does not give for it is 0.
+pub const Rail = struct { name: []const u8, mv: i64, ma: i64, mw: i64 };
+const power_result = mshl.resultShape(mshl.shapeOf([]const Rail), .{ .word = "no_meter" });
+
+fn powerRows(it: *mshl.Interp) mshl.Error!Value {
+    const none = Value{ .str = "no_meter" };
+    if (power == 0) return try it.mkResult(false, none);
+    const n = switch (usys.callTyped(shared.PowerReq, shared.PowerResp, power, .sample, 0)) {
+        .ok => |rep| switch (rep) {
+            .sample => |s| s.n,
+            else => return try it.mkResult(false, none),
+        },
+        .err => return try it.mkResult(false, none),
+    };
+    if (n == 0) return try it.mkResult(false, none);
+    var rows: std.ArrayList(Rail) = .empty;
+    for (0..n) |i| {
+        const w = switch (usys.callTyped(shared.PowerReq, shared.PowerResp, power, .{ .name = .{ .index = i } }, 0)) {
+            .ok => |rep| switch (rep) {
+                .name => |x| x,
+                else => continue,
+            },
+            .err => continue,
+        };
+        const r = switch (usys.callTyped(shared.PowerReq, shared.PowerResp, power, .{ .read = .{ .index = i } }, 0)) {
+            .ok => |rep| switch (rep) {
+                .reading => |x| x,
+                else => continue,
+            },
+            .err => continue,
+        };
+        var buf: [24]u8 = undefined;
+        const name = shared.wordsToStr(&buf, .{ w.a, w.b, w.c });
+        // One row for each name, in the order first seen.
+        const row = for (rows.items) |*x| {
+            if (std.mem.eql(u8, x.name, name)) break x;
+        } else blk: {
+            try rows.append(it.arena, .{ .name = try it.arena.dupe(u8, name), .mv = 0, .ma = 0, .mw = 0 });
+            break :blk &rows.items[rows.items.len - 1];
+        };
+        const milli: i64 = @intCast((r.micro + 500) / 1000);
+        switch (std.enums.fromInt(shared.PowerKind, r.kind) orelse continue) {
+            .volts => row.mv = milli,
+            .amps => row.ma = milli,
+            .watts => row.mw = milli,
+        }
+    }
+    return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const Rail, rows.items)));
 }
 
 /// The board's firmware driver, when this host was given it (`cpu`).
@@ -195,5 +250,6 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
     if (std.mem.eql(u8, name, "temp")) return .{ .ret = temp_result };
     if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };
+    if (std.mem.eql(u8, name, "power")) return .{ .ret = power_result };
     return null;
 }

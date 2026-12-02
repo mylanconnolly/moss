@@ -13,6 +13,10 @@
 //! what it offers everyone else is `FwReq`: questions with numbers for
 //! answers. No message, no address and no tag crosses that channel.
 //!
+//! It is also this board's power meter: the power chip's readings come
+//! through the firmware as text, and this program gives them out as
+//! `PowerReq` readings, the protocol any machine's meter answers.
+//!
 //! To read: the processor's clock (now, least, most, and as the
 //! firmware measures it), the core voltage, and the firmware's record
 //! of under-voltage and throttling. To set: the processor's clock, and
@@ -69,7 +73,15 @@ const code_done: u32 = 0x8000_0000;
 
 var glog: u64 = 0;
 var base: u64 = 0;
-/// One page for the message, and the address the firmware knows it by.
+/// The firmware's text commands ("gencmd") answer in up to this many
+/// bytes, after a word of status.
+const gencmd_text = 4096;
+const tag_gencmd = 0x0003_0080;
+/// The message's pages: the longest is a text command's, seven words
+/// around its text.
+const msg_bytes = 2 * 4096;
+
+/// The message, and the address the firmware knows it by.
 var msg: [*]volatile u32 = undefined;
 var msg_addr: u32 = 0;
 
@@ -87,7 +99,7 @@ fn logf(comptime fmt: []const u8, args: anytype) void {
 fn flush() void {
     if (builtin.cpu.arch != .aarch64) return;
     var a = @intFromPtr(msg);
-    const end = a + 256;
+    const end = a + msg_bytes;
     while (a < end) : (a += 64) {
         asm volatile ("dc civac, %[a]"
             :
@@ -108,6 +120,20 @@ fn waitClear(status: u64, bit: u32) bool {
     return true;
 }
 
+/// Hand the message to the firmware and wait for it back.
+fn exchange() bool {
+    flush();
+    if (!waitClear(mail1_status, status_full)) return false;
+    reg(mail1_write).* = msg_addr | channel_property;
+    while (true) {
+        if (!waitClear(mail0_status, status_empty)) return false;
+        const got = reg(mail0_read).*;
+        if (got & 0xf == channel_property) break;
+    }
+    flush();
+    return true;
+}
+
 /// One tag with `values` as its request; the answer's words are left
 /// in `values`. False when the firmware does not answer or refuses.
 fn ask(tag: u32, values: []u32) bool {
@@ -119,18 +145,120 @@ fn ask(tag: u32, values: []u32) bool {
     msg[4] = 0;
     for (values, 0..) |v, i| msg[5 + i] = v;
     msg[5 + n] = 0;
-    flush();
-    if (!waitClear(mail1_status, status_full)) return false;
-    reg(mail1_write).* = msg_addr | channel_property;
-    while (true) {
-        if (!waitClear(mail0_status, status_empty)) return false;
-        const got = reg(mail0_read).*;
-        if (got & 0xf == channel_property) break;
-    }
-    flush();
+    if (!exchange()) return false;
     if (msg[1] != code_done or msg[4] & code_done == 0) return false;
     for (values, 0..) |*v, i| v.* = msg[5 + i];
     return true;
+}
+
+/// A text command; its answer, which stands until the next message, or
+/// null. The firmware's own tool sends exactly this (vcgencmd.c).
+fn gencmd(command: []const u8) ?[]const u8 {
+    msg[1] = code_request;
+    msg[2] = tag_gencmd;
+    msg[3] = gencmd_text + 4;
+    msg[4] = 0;
+    msg[5] = 0;
+    const text: [*]volatile u8 = @ptrCast(msg + 6);
+    for (command, 0..) |c, i| text[i] = c;
+    text[command.len] = 0;
+    const end = 6 + gencmd_text / 4;
+    msg[end] = 0;
+    msg[0] = (end + 1) * 4;
+    if (!exchange()) return null;
+    if (msg[1] != code_done or msg[5] != 0) return null;
+    var n: usize = 0;
+    while (n < gencmd_text and text[n] != 0) n += 1;
+    return @as([*]const u8, @ptrCast(@volatileCast(text)))[0..n];
+}
+
+// The power chip's readings, as `PowerReq` gives them out. The firmware
+// lists each rail's current and then each rail's voltage, a line each:
+//    VDD_CORE_A current(7)=0.51794000A
+//    VDD_CORE_V volt(15)=0.75186740V
+// A rail with both gets its watts, and the watts are summed.
+const Reading = struct { name: [24]u8 = @splat(0), len: u8 = 0, kind: shared.PowerKind = .volts, micro: u64 = 0 };
+var readings: [96]Reading = undefined;
+var nreadings: usize = 0;
+
+fn addReading(name: []const u8, kind: shared.PowerKind, micro: u64) void {
+    if (nreadings == readings.len) return;
+    var r: Reading = .{ .kind = kind, .micro = micro, .len = @intCast(@min(name.len, 24)) };
+    @memcpy(r.name[0..r.len], name[0..r.len]);
+    readings[nreadings] = r;
+    nreadings += 1;
+}
+
+/// "0.51794000" as millionths; null for anything else.
+fn micros(s: []const u8) ?u64 {
+    const dot = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
+    if (dot == 0) return null;
+    var v: u64 = 0;
+    for (s[0..dot]) |c| {
+        if (c < '0' or c > '9' or v > 1_000_000) return null;
+        v = v * 10 + (c - '0');
+    }
+    var frac: u64 = 0;
+    var digits: usize = 0;
+    if (dot < s.len) for (s[dot + 1 ..]) |c| {
+        if (c < '0' or c > '9') return null;
+        if (digits < 6) {
+            frac = frac * 10 + (c - '0');
+            digits += 1;
+        }
+    };
+    while (digits < 6) : (digits += 1) frac *= 10;
+    return v * 1_000_000 + frac;
+}
+
+/// Measure: ask the firmware and fill `readings`. Nothing on a board
+/// whose firmware has no such command.
+fn samplePower() void {
+    nreadings = 0;
+    const text = gencmd("pmic_read_adc") orelse return;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        const name = words.next() orelse continue;
+        const rest = words.next() orelse continue;
+        const eq = std.mem.indexOfScalar(u8, rest, '=') orelse continue;
+        if (name.len < 3 or rest.len < eq + 3) continue;
+        const kind: shared.PowerKind = if (std.mem.endsWith(u8, name, "_A")) .amps else if (std.mem.endsWith(u8, name, "_V")) .volts else continue;
+        const v = micros(rest[eq + 1 .. rest.len - 1]) orelse continue;
+        addReading(name[0 .. name.len - 2], kind, v);
+    }
+    // Watts for each rail read both ways, and their sum.
+    const measured = nreadings;
+    var total: u64 = 0;
+    for (readings[0..measured]) |a| {
+        if (a.kind != .amps) continue;
+        for (readings[0..measured]) |v| {
+            if (v.kind != .volts or !std.mem.eql(u8, v.name[0..v.len], a.name[0..a.len])) continue;
+            const w = a.micro * v.micro / 1_000_000;
+            total += w;
+            addReading(a.name[0..a.len], .watts, w);
+        }
+    }
+    if (total != 0) addReading("total", .watts, total);
+}
+
+fn answerPower(req: shared.PowerReq) shared.PowerResp {
+    switch (req) {
+        .sample => {
+            samplePower();
+            return .{ .sample = .{ .n = nreadings } };
+        },
+        .name => |q| {
+            if (q.index >= nreadings) return .none;
+            const r = &readings[q.index];
+            const w = shared.strToWords(r.name[0..r.len]);
+            return .{ .name = .{ .a = w[0], .b = w[1], .c = w[2] } };
+        },
+        .read => |q| {
+            if (q.index >= nreadings) return .none;
+            return .{ .reading = .{ .kind = @intFromEnum(readings[q.index].kind), .micro = readings[q.index].micro } };
+        },
+    }
 }
 
 /// A clock question: `tag` of the processor's clock, in Hz; 0 when the
@@ -163,7 +291,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const m = usys.mmioMap(dev_h);
     if (m.err != .ok) usys.exit(161);
     base = m.data[0];
-    const d = usys.dmaAlloc(1);
+    const d = usys.dmaAlloc(msg_bytes / 4096);
     if (d.err != .ok) usys.exit(162);
     // The register holds 28 bits of address above the channel's four:
     // the message must sit below 4 GB, sixteen-byte aligned.
@@ -179,6 +307,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     if (!answers) {
         logf("vcfw: the firmware does not answer its mailbox; every question will fail", .{});
     } else {
+        samplePower();
+        logf("vcfw: the power chip gives {d} readings", .{nreadings});
         logf("vcfw: firmware {x}; processor clock {d} Hz now ({d} measured), {d} to {d}; core {d} uV; throttle record {x}", .{ rev[0], clock(tag_clock_rate), clock(tag_clock_measured), clock(tag_min_clock_rate), clock(tag_max_clock_rate), coreMicrovolts(), throttled() });
     }
 
@@ -187,6 +317,12 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err == .client_dead) continue;
         if (r.err != .ok) usys.exit(165);
+        // The power readings, for whoever was given this driver as the
+        // machine's meter.
+        if (shared.decodeMsg(shared.PowerReq, r.data)) |preq| {
+            _ = usys.replyTyped(shared.PowerResp, chan_h, answerPower(preq), 0);
+            continue;
+        }
         const req = shared.decodeMsg(shared.FwReq, r.data) orelse {
             _ = usys.replyTyped(shared.FwResp, chan_h, .failed, 0);
             continue;

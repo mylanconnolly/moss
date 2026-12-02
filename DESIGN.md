@@ -2394,6 +2394,22 @@ gets it only by `control: true` in its file, and the thermal service
 is the one that does. It holds the policy: load from `sysinfo` under
 an introspect grant, temperature from its own sensor.
 
+**Power readings are one protocol on any machine (2026-12-02):**
+`PowerReq` is a list of named readings in volts, amps and watts
+(`sample`, then `name` and `read` by index into that sample). Whatever
+driver holds the measuring hardware answers it on its own channel,
+beside its own protocol: the request tags sit in a range of their own
+(`0x5057_0000`), so a driver tries `PowerReq` first and no message is
+two things. A consumer's unit file says `{ tag: power, unit: <the
+driver> }` and its code names no hardware; `power` in the shell is the
+first. On the Pi the driver is `vcfw`: the power chip's readings come
+through the firmware as text (its `pmic_read_adc` command, in a
+message of two pages), parsed there into a rail's volts and amps, the
+watts of each rail read both ways, and their total. A laptop's battery
+driver or a processor's energy counters would answer the same; a
+machine with more than one meter needs a service that gathers them and
+answers the same protocol, which is not written.
+
 **One file per driver, one per protocol (2026-12-01):** each kind of
 card is a file under `user/nic/` (`virtio.zig`, `gem.zig`); `nic.zig`
 keeps the union and what the arms share. The stack, which had grown to

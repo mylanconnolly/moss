@@ -19,5 +19,6 @@
     { tag: net, netview: net-rp1, optional: true }
     { tag: thermal, unit: thermal, optional: true }
     { tag: firmware, unit: firmware, optional: true }
+    { tag: power, unit: firmware, optional: true }
   ]
 }

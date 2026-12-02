@@ -3125,6 +3125,13 @@ Order (each step ends gate-green):
   has not been watched. Idle with the fan off the SoC sat at 46 C
   after five minutes, which says little: the board's draw in watts
   is not measured yet, and should be before more tuning.
+  For that (2026-12-02): `PowerReq`, power readings as one protocol
+  for any machine, with the Pi's firmware driver as its first provider
+  (the power chip's rails) and `power` in the shell. NOT YET RUN ON
+  THE BOARD; the firmware's text format was taken from documentation,
+  not from this board. Open: a gathering service for a machine with
+  several meters; batteries (charge, not only watts) when there is a
+  laptop to read one from.
   **Asked for by the user (2026-12-02), not started:** tools to choose
   how the clock is scaled, for different uses (hold the least for a
   quiet, cool machine; hold the most for latency; follow the load as
