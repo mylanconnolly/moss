@@ -3164,6 +3164,13 @@ Order (each step ends gate-green):
     cable), the PHY's own power-down with no link, which Linux turns
     on, link power management on the two PCIe links, which moss never
     enables, and RP1 blocks Linux resets or leaves unclocked.
+  - Tested on the board: the cable out, 2.09 W; in at 1000 Mb/s,
+    2.25 W. The link is 0.16 W (3V3_SYS 129 to 157 mA, 1V8_SYS 154
+    to 186 mA) and moves neither 1V1_SYS nor 0V8_SW. With no link
+    3V3_SYS is still twice the references', so the link is a quarter
+    of the excess at most. The references are other people's boards
+    without this one's NVMe HAT; this board's own figure under
+    Raspberry Pi OS is the comparison to have.
   - Not to be touched: RP1's PLL cores, clk_sys and clk_slow_sys
     (critical in clk-rp1.c); the RP1 RUN line; the always-on GPIO
     block's power-chip lines, which are the firmware's.
