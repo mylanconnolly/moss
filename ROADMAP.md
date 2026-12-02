@@ -3145,8 +3145,8 @@ Order (each step ends gate-green):
   became one, `SensorReq` (kinds: volts, amps, watts, degrees, rpm,
   percent), answered by both drivers; `sensors [KIND]` in the shell
   replaces `temp` and `power-stats`, and the power chip's own
-  temperature is a reading. NOT YET RUN ON THE BOARD, nor by hand
-  under QEMU. Other sensors the board has and nothing reads: RP1's
+  temperature is a reading. Run on the board: 43 readings from the
+  two drivers, the SoC at 41 C and the power chip at 42.5 C. Other sensors the board has and nothing reads: RP1's
   (its ADC block, which needs its clock) and an NVMe drive's.
   As first written (2026-12-02): `PowerReq`, power readings as one protocol
   for any machine, with the Pi's firmware driver as its first provider
