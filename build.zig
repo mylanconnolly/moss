@@ -653,6 +653,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "rp1pins", .src = "user/rp1pins.zig" },
         .{ .name = "pciebrcm", .src = "user/pciebrcm.zig" },
         .{ .name = "rp1clocks", .src = "user/rp1clocks.zig" },
+        .{ .name = "vcfw", .src = "user/vcfw.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -896,7 +897,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/pcie-rp1.msh",        "conf/units/net-rp1.msh",
         "conf/net-rp1.msh",               "conf/units/clock-rp1.msh",
         "conf/clock-rp1.msh",             "conf/units/thermal.msh",
-        "conf/units/rp1-clocks.msh",
+        "conf/units/rp1-clocks.msh",      "conf/units/firmware.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

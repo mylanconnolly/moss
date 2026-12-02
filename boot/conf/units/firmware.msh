@@ -1,0 +1,11 @@
+# The Raspberry Pi's firmware: the one holder of the mailbox to the
+# VideoCore, answering what the processor's clock and voltage are. On
+# this board that mailbox is trusted as the kernel is (the firmware
+# reaches all of memory); it is given to this unit and no other.
+# Started by whatever is given it (`{ tag: firmware, unit: firmware }`).
+{
+  image: vcfw
+  give: [
+    { tag: device, device: vc_mailbox }
+  ]
+}

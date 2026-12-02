@@ -59,6 +59,8 @@ const known = [_]Known{
     .{ .compatible = "raspberrypi,rp1-gpio", .kind = .rp1_gpio, .interrupt = false, .span = 0x30000 },
     // The SoC's temperature sensor, a register of its AVS monitor block.
     .{ .compatible = "brcm,bcm2711-avs-monitor", .kind = .thermal, .interrupt = false },
+    // The mailbox to the Raspberry Pi's firmware; polled.
+    .{ .compatible = "brcm,bcm2835-mbox", .kind = .vc_mailbox, .interrupt = false },
 };
 
 /// Devices found by where they are, when what they are does not single

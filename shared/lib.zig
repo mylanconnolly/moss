@@ -343,6 +343,27 @@ pub const ClockResp = union(enum(u64)) {
     refused: void,
 };
 
+/// The board's firmware, asked through its one driver: numbers, never
+/// a firmware message.
+pub const FwReq = union(enum(u64)) {
+    /// -> cpu
+    cpu: void,
+    /// -> power
+    power: void,
+};
+
+pub const FwResp = union(enum(u64)) {
+    /// The processor's clock: now, and the least and most the firmware
+    /// will set.
+    cpu: struct { hz: u64, min_hz: u64, max_hz: u64 },
+    /// The core voltage in microvolts, the processor's clock as the
+    /// firmware measures it, and its under-voltage and throttling
+    /// record (bits 0..3 now, 16..19 since boot).
+    power: struct { core_uv: u64, measured_hz: u64, throttled: u64 },
+    /// The firmware did not answer.
+    failed: void,
+};
+
 /// The thermal service. Anyone it is given to may ask; nothing here
 /// changes what the service does.
 pub const ThermReq = union(enum(u64)) {
@@ -613,6 +634,7 @@ pub const ImageId = enum(u64) {
     pciebrcm = 51,
     thermal = 52,
     rp1clocks = 53,
+    vcfw = 54,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1033,9 +1055,12 @@ pub const CapTag = enum(u64) {
     /// badged for that clock (`ClockReq`): the holder runs or stops
     /// that clock and no other.
     devclock = 39,
+    /// The board's firmware driver (`FwReq`): the processor's clock
+    /// and voltage, to read.
+    firmware = 40,
 };
 
-pub const cap_tag_count = 40;
+pub const cap_tag_count = 41;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
@@ -1081,6 +1106,10 @@ pub const DeviceKind = enum(u64) {
     /// One of RP1's PWM blocks: four channels, and on the Pi 5 the
     /// cooling fan's speed as RP1 measures it.
     rp1_pwm = 39,
+    /// The Raspberry Pi's mailbox to its firmware. The firmware reaches
+    /// all of memory and takes addresses from this register: its holder
+    /// is trusted as the kernel is.
+    vc_mailbox = 40,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1088,7 +1117,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 40;
+pub const device_kind_count = 41;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

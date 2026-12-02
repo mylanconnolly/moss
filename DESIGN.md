@@ -2380,6 +2380,16 @@ crystal; it does not touch RP1's PLLs. Lesson: a register that reads
 back what was written says nothing about whether the block is clocked;
 read the pin.
 
+**The firmware has one driver (2026-12-01):** `vcfw` holds the mailbox
+to the Pi's firmware and a single page for messages (`dma_alloc`, its
+physical address below 4 GB or the program does not serve; written out
+and dropped from the cache around each exchange, as the firmware reads
+behind the caches). It polls the mailbox, one tag per message. Its
+protocol (`FwReq`) asks for the processor's clock and the core voltage
+and answers in numbers; a firmware message never crosses a channel.
+Why this program is trusted as the kernel is, and that it alone is:
+ROADMAP's DMA-trust decision.
+
 **One file per driver, one per protocol (2026-12-01):** each kind of
 card is a file under `user/nic/` (`virtio.zig`, `gem.zig`); `nic.zig`
 keeps the union and what the arms share. The stack, which had grown to

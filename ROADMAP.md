@@ -2859,6 +2859,20 @@ Decisions:
   confine RP1 or NVMe DMA is an open question to answer on hardware
   before the Pi is declared a trusted-DMA board. QEMU without an SMMU
   today only warns ("DMA is untranslated"); that becomes a refusal.
+  **The Pi 5's firmware driver is trusted, by name (decided
+  2026-12-01).** The processor's clock and voltage are the firmware's,
+  reached through a mailbox register that takes the address of a
+  message; the firmware is behind no IOMMU, so the mailbox's holder
+  can have any memory written, and its messages reach every power
+  domain and voltage besides. No kernel check confines that without
+  the kernel carrying the messages itself, which it must not. So one
+  program, `vcfw` (unit `firmware`), is given the mailbox and nothing
+  else is; everyone else gets `FwReq`, numbers only. When DMA grants
+  without an IOMMU become a refusal, this driver's one page (below
+  4 GB, its physical address known to it) is the named exception on
+  this board, gated on the mailbox device and on nothing a program
+  can set. Today `dma_alloc` still answers any domain with a physical
+  address, so nothing was added to the kernel for it.
 - **Remote access is standard protocols:** SSH for a shell, RFB (VNC)
   through it for the desktop later. The fabric stays moss-to-moss.
 
@@ -3085,6 +3099,13 @@ Order (each step ends gate-green):
   `rp1clocks` knows one clock; each further RP1 peripheral (UARTs,
   I2C, SPI, audio, SD) adds a row, and the ones a PLL feeds need the
   PLLs owned there too.
+  Measured on the board (2026-12-01): idle, every core is busy about
+  0.0% of the time (`sys-stats`), so nothing spins; what the board
+  draws idle is the clock and voltage the firmware left, the 100
+  wake-ups a second on each core, and hardware nobody switched off.
+  `vcfw` reads the first of those from the firmware (`cpu` in the
+  shell); NOT YET RUN ON THE BOARD. Setting the clock is next, once
+  what it reads is known.
   Still to do, in order:
   1. What happens at the critical temperature (110 C): today a log
      line and the fan flat out. It needs the authority to slow the

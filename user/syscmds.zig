@@ -89,10 +89,53 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
             .rpm = @intCast(st.rpm),
         }));
     }
+    if (std.mem.eql(u8, name, "cpu")) {
+        if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
+        const c = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
+            .ok => |rep| switch (rep) {
+                .cpu => |x| x,
+                else => return try it.mkResult(false, .{ .str = "no_firmware" }),
+            },
+            .err => return try it.mkResult(false, .{ .str = "no_firmware" }),
+        };
+        const p = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .power, 0)) {
+            .ok => |rep| switch (rep) {
+                .power => |x| x,
+                else => return try it.mkResult(false, .{ .str = "no_firmware" }),
+            },
+            .err => return try it.mkResult(false, .{ .str = "no_firmware" }),
+        };
+        return try it.mkResult(true, try mshl.toValue(it.arena, Cpu{
+            .mhz = @intCast(c.hz / 1_000_000),
+            .min_mhz = @intCast(c.min_hz / 1_000_000),
+            .max_mhz = @intCast(c.max_hz / 1_000_000),
+            .measured_mhz = @intCast(p.measured_hz / 1_000_000),
+            .core_mv = @intCast(p.core_uv / 1000),
+            .under_voltage = p.throttled & 0x1_0001 != 0,
+            .throttled = p.throttled & 0xe_000e != 0,
+        }));
+    }
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu" };
+
+/// The board's firmware driver, when this host was given it (`cpu`).
+pub var firmware: u64 = 0;
+
+/// What `cpu` answers: the processor's clock as set, its limits, and as
+/// the firmware measures it; the core voltage; and whether the firmware
+/// has seen under-voltage, or capped or throttled the clock, since boot.
+pub const Cpu = struct {
+    mhz: i64,
+    min_mhz: i64,
+    max_mhz: i64,
+    measured_mhz: i64,
+    core_mv: i64,
+    under_voltage: bool,
+    throttled: bool,
+};
+const cpu_result = mshl.resultShape(mshl.shapeOf(Cpu), .{ .word = "no_firmware" });
 
 /// The thermal service, when this host was given it (`temp`).
 pub var thermal: u64 = 0;
@@ -123,5 +166,6 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "now")) return .{ .ret = .int };
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
     if (std.mem.eql(u8, name, "temp")) return .{ .ret = temp_result };
+    if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };
     return null;
 }
