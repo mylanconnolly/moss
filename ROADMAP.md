@@ -3128,9 +3128,9 @@ Order (each step ends gate-green):
   busy core does not heat the board enough. `burn SECONDS CORES`
   in the shell is the tool for it (2026-12-02). With it, four cores
   busy for some minutes: the clock rose and fell as before, and at
-  50.1 C the fan went to step 1 (29%). Still unseen: the fan's
-  measured speed at a step, the higher steps, and the steps back
-  down.
+  50.1 C the fan went to step 1 (29%), turned at 2458 rpm there,
+  held the board under 60 C, and stopped at 44.6 C a few seconds
+  after the load ended. Still unseen: the higher steps.
   Found on the way: the interactive shell sits at 40.7 of its 48 MB
   before it spawns anything, and a worker needs 8, so 56 KB of static
   data in a command was enough to make `run` fail on x86_64 for want
