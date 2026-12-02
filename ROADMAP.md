@@ -3110,7 +3110,9 @@ Order (each step ends gate-green):
      pieces exist for logins (`lib/usercred`: scrypt, a sealed seed);
      the system volume would need a sealed key record on the disk and
      a prompt on the console before the filesystem starts. A machine
-     with a passphrase cannot boot unattended.
+     with a passphrase cannot boot unattended. Decided (the user,
+     2026-12-02): a passphrase typed at boot, for now; to be built
+     with step c.
 
 - **The network service's files share their state (2026-12-01).** The
   split into `user/net/` put each module-level variable in the file
