@@ -3124,6 +3124,10 @@ Order (each step ends gate-green):
       Open: changing a passphrase; kernel log lines can land in the
       middle of the prompt; saved settings and the scaling policy can
       now be kept, and are not yet.
+      Decided (the user, 2026-12-02): the network stays after the
+      filesystem. It will need saved configuration to come up at all
+      (Wi-Fi credentials above all), so starting it early would only
+      help the wired case and then have to be undone.
    d. NVMe under QEMU on both ports, then the HAT's link and the DMA
       trust decision for it (item 6 above). The Raspberry Pi OS on the
       NVMe may be overwritten (the user, 2026-12-02).
