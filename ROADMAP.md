@@ -3094,8 +3094,16 @@ Order (each step ends gate-green):
   0x11000840, the fan's line high 16 readings of 16 at step 0, and
   the fan stopped at 27 C; the tree's polarity (inverted) is right.
   Not yet seen: the fan stepping up past 50 C under load. The
-  service starts 11 s into boot, behind the network service's wait
-  for a lease, and the fan runs flat out until then.
+  service started 11 s into boot, and the fan ran flat out until
+  then. Why (2026-12-02): the network service answered nothing while
+  it waited up to ten seconds for a lease, init was blocked asking it
+  for the shell's view, and the thermal service is pulled in by the
+  shell's unit. The network service now answers from its first
+  moment and holds only what would use the network until it has
+  settled (see DESIGN). NOT YET RUN ON THE BOARD.
+  Asked for by the user the same day, not started: a way for msh to
+  run a command in the background, so a load and its readings can be
+  had at once.
   `rp1clocks` knows one clock; each further RP1 peripheral (UARTs,
   I2C, SPI, audio, SD) adds a row, and the ones a PLL feeds need the
   PLLs owned there too.

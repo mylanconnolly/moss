@@ -2413,6 +2413,25 @@ fit that, and the two became one before anything else was written
 against either. A battery driver or a processor's energy counters
 would answer the same.
 
+**The network service answers before it has a lease (2026-12-02):**
+it used to wait, before its first `recv`, for every DHCP interface to
+bind and every gateway to answer for its address (ten seconds at
+most), so that no client's first packet was the one to find no
+address. That also meant nothing was answered: init, asking for a view
+to give the next unit, sat for the whole wait, and on a board whose
+lease is slow every later unit started ten seconds late. Now the
+service serves at once and keeps a "settling" state with the same
+conditions and deadline. A view, a buffer, an interface's status or
+bell are answered immediately; `tcp_listen`, `tcp_connect`,
+`udp_bind`, `udp_send`, `resolve` and `ping` are held (deferred
+replies, six at most of the channel's eight) and answered in order
+when settling ends. Clients keep the guarantee and change nothing.
+Paid for: with a caller held, a reply with no token goes to whichever
+caller was received first, not the one just received; every reply is
+now by token. And a gate run interrupted from outside leaves QEMU and
+its helpers holding the drills' ports: the next run's rows fail with
+empty logs.
+
 **The link to RP1 rests when idle (2026-12-02):** `pciebrcm` advertises
 and enables the L1 link state at the root port and then at RP1, as
 Linux does on this board by default. It found this by measurement

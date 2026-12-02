@@ -34,7 +34,7 @@ pub const control_badge: u64 = max_views - 1;
 pub var views: [max_views]NetView = @splat(.{});
 var serve_a: u64 = 0;
 
-pub fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
+pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
     iface.cluster_node = node;
     serve_a = chan_h;
     resolver.resolverInit();
@@ -63,58 +63,131 @@ pub fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     // — the first cut asked for ten of them, believing a tick was 10 ms.
     // Armed before the wait below, whose DHCP retransmits need it.
     if (usys.timerArm(iface.irq_notif, usys.msToTicks(100), iface.bit_tick) != .ok) usys.exit(180);
-    // Before serving anyone: every DHCP interface bound and every
-    // configured gateway resolved, so the first client's first packet is
-    // not the one that asks. Bounded (ten seconds): a NIC on a dead
-    // segment is given up on, not waited for forever; the first
-    // interface's lease is what the boot's clients rely on.
-    var tries: u32 = 0;
-    while (tries < 100) : (tries += 1) {
-        var pending = false;
-        for (iface.ifaces[0..iface.n_ifaces]) |*f| {
-            if (f.mode == .dhcp and f.dhcp.state != .bound and f.index == 0) pending = true;
-            if (!f.up or f.bcast_delivery) continue;
-            if (f.gw4 != 0 and iface.nextHopMac(f, addr.v4Addr(f.gw4)) == null) pending = true;
-            if (f.hasGw6() and iface.nextHopMac(f, f.gw6) == null) pending = true;
-            // The resolvers on this link too: the first query would
-            // otherwise be dropped while their MAC is asked for.
-            for (f.resolvers[0..f.n_resolvers]) |r| if (dhcp.onLink(f, r) and !resolver.isLoopback(r) and iface.nextHopMac(f, r) == null) {
-                pending = true;
-            };
-        }
-        if (!pending) break;
-        const w = usys.notifyWait(iface.irq_notif);
-        if (w.err == .ok and w.data[0] & iface.bit_irq != 0) iface.irqDrain() else iface.netTick();
-    }
-    if (tries == 100) util.logf("netsvc: a lease or a gateway did not come; serving anyway", .{});
     if (usys.notifyBind(iface.irq_notif) != .ok) usys.exit(178);
-    _ = usys.log(log_h, "netsvc: up, serving");
+    settle_until = usys.cycles() +% settle_seconds * usys.cycleHz();
+    util.logf("netsvc: answering; a request that needs the network waits for a lease and the gateways, {d} s at most", .{settle_seconds});
 
     views[control_badge] = .{ .used = true, .control = true };
     views[0] = .{ .used = true }; // badge 0: unrestricted root view
 
+    // A machine with nothing to wait for (every address static, no
+    // gateway) is settled before anyone asks.
+    settleCheck();
     while (true) {
         const r = usys.recvMsg(serve_a);
         if (r.err == .interrupted) {
             const w = usys.notifyWait(iface.irq_notif);
             if (w.err == .ok and w.data[0] & iface.bit_irq != 0) iface.irqDrain() else iface.netTick();
+            settleCheck();
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err == .client_dead) {
+            unpark(r.badge);
             releaseView(r.badge);
             continue;
         }
         if (r.err != .ok) usys.exit(179);
         iface.netTick();
+        settleCheck();
+        answer(r);
+    }
+}
+
+// Settling: from start until every DHCP interface the boot relies on
+// is bound and every gateway and on-link resolver has answered for its
+// address, or ten seconds, whichever is first. A NIC on a dead segment
+// is given up on, not waited for forever.
+//
+// The service answers from its first moment all the same: a view to
+// hand out, a buffer to attach, an interface's status or its bell need
+// no lease, and the supervisor wiring the next unit asks only for
+// those. What would put a packet on the wire, or open a socket that
+// will, is held until settling ends and answered then, in the order it
+// came — so a client's first packet is never the one that finds no
+// address or asks for the gateway's, and nothing that does not use the
+// network waits for it. (Once this was a loop before the first recv:
+// on a board whose lease took ten seconds, every unit after this one
+// started ten seconds late, the fan's among them.)
+const settle_seconds = 10;
+var settling = true;
+var settle_until: u64 = 0;
+const Parked = struct { r: usys.IpcResult };
+/// A channel holds eight callers unanswered; six may be held here, so
+/// the supervisor and one more are always let through.
+var parked: [6]Parked = undefined;
+var n_parked: usize = 0;
+/// The caller being answered.
+var reply_token: u64 = 0;
+
+fn settlePending() bool {
+    for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+        if (f.mode == .dhcp and f.dhcp.state != .bound and f.index == 0) return true;
+        if (!f.up or f.bcast_delivery) continue;
+        if (f.gw4 != 0 and iface.nextHopMac(f, addr.v4Addr(f.gw4)) == null) return true;
+        if (f.hasGw6() and iface.nextHopMac(f, f.gw6) == null) return true;
+        // The resolvers on this link too: the first query would
+        // otherwise be dropped while their MAC is asked for.
+        for (f.resolvers[0..f.n_resolvers]) |r| {
+            if (dhcp.onLink(f, r) and !resolver.isLoopback(r) and iface.nextHopMac(f, r) == null) return true;
+        }
+    }
+    return false;
+}
+
+fn settleCheck() void {
+    if (!settling) return;
+    const late = @as(i64, @bitCast(settle_until -% usys.cycles())) <= 0;
+    if (settlePending() and !late) return;
+    settling = false;
+    if (late) util.logf("netsvc: a lease or a gateway did not come; serving anyway", .{});
+    util.logf("netsvc: up, serving", .{});
+    // The held requests, as they came. Each is answered to its own
+    // caller; one whose caller died in the meantime answers nobody.
+    const n = n_parked;
+    n_parked = 0;
+    for (parked[0..n]) |p| answer(p.r);
+}
+
+/// Forget what a view that is gone was waiting for.
+fn unpark(badge: u64) void {
+    var kept: usize = 0;
+    for (parked[0..n_parked]) |p| {
+        if (p.r.badge == badge) continue;
+        parked[kept] = p;
+        kept += 1;
+    }
+    n_parked = kept;
+}
+
+/// Whether a request would send, or open what will.
+fn needsNetwork(req: shared.NetReq) bool {
+    return switch (req) {
+        .tcp_listen, .tcp_connect, .udp_bind, .udp_send, .resolve, .ping => true,
+        else => false,
+    };
+}
+
+fn answer(r: usys.IpcResult) void {
+    // To this caller and no other: with a request held, "whoever was
+    // received first" is not the one just received.
+    reply_token = r.token;
+    {
         const req = shared.decodeMsg(shared.NetReq, r.data) orelse {
             nreply(nerr(.bad));
-            continue;
+            return;
         };
         const v = if (r.badge < max_views and views[r.badge].used) &views[r.badge] else {
             nreply(nerr(.bad));
-            continue;
+            return;
         };
+        // No room to hold it: answered now, as it would have been had
+        // it arrived a moment after settling.
+        if (settling and needsNetwork(req) and n_parked < parked.len) {
+            parked[n_parked] = .{ .r = r };
+            n_parked += 1;
+            return;
+        }
         switch (req) {
             .attach_buf => {
                 if (r.cap != 0) {
@@ -153,8 +226,12 @@ pub fn netsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
     }
 }
 
+fn nreplyCap(resp: shared.NetResp, cap: u64) void {
+    _ = usys.replyTypedTo(shared.NetResp, serve_a, resp, cap, reply_token);
+}
+
 fn nreply(resp: shared.NetResp) void {
-    _ = usys.replyTyped(shared.NetResp, serve_a, resp, 0);
+    nreplyCap(resp, 0);
 }
 
 pub fn nerr(code: shared.NetErr) shared.NetResp {
@@ -462,7 +539,7 @@ fn opDerive(v: *NetView, hi: u64, lo: u64, port: u64) void {
         nreply(nerr(.no_space));
         return;
     }
-    _ = usys.replyTyped(shared.NetResp, serve_a, .ok, minted.data[1]);
+    nreplyCap(.ok, minted.data[1]);
     _ = usys.capDrop(minted.data[1]);
 }
 
@@ -491,6 +568,6 @@ fn opHandoff(badge: u64, idx: u64) void {
         nreply(nerr(.no_space));
         return;
     }
-    _ = usys.replyTyped(shared.NetResp, serve_a, .ok, minted.data[1]);
+    nreplyCap(.ok, minted.data[1]);
     _ = usys.capDrop(minted.data[1]);
 }
