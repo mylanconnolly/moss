@@ -13,9 +13,12 @@
 //! what it offers everyone else is `FwReq`: questions with numbers for
 //! answers. No message, no address and no tag crosses that channel.
 //!
-//! Read-only so far: the processor's clock (now, least, most, and as
-//! the firmware measures it), the core voltage, and the firmware's
-//! record of under-voltage and throttling.
+//! To read: the processor's clock (now, least, most, and as the
+//! firmware measures it), the core voltage, and the firmware's record
+//! of under-voltage and throttling. To set: the processor's clock, and
+//! only on the control endpoint this program exports to init, which a
+//! unit file must ask for (`control: true`); the firmware moves the
+//! voltage with it.
 //!
 //! The registers are bcm2835-mailbox.c's, the messages the firmware's
 //! property interface (raspberrypi-firmware.h), both the vendor
@@ -56,6 +59,9 @@ const tag_max_clock_rate = 0x0003_0004;
 const tag_min_clock_rate = 0x0003_0007;
 const tag_throttled = 0x0003_0046;
 const tag_clock_measured = 0x0003_0047;
+const tag_set_clock_rate = 0x0003_8002;
+/// The badge of the endpoint that may set what the others only read.
+const control_badge: u64 = 1;
 const clock_arm = 3;
 const voltage_core = 1;
 const code_request: u32 = 0;
@@ -148,7 +154,10 @@ fn throttled() u64 {
 
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     glog = log_h;
-    const setup = boot.take(chan_h);
+    const control = usys.chanMint(chan_h, control_badge);
+    if (control.err != .ok) usys.exit(160);
+    const setup = boot.takeExport(chan_h, control.data[1]);
+    _ = usys.capDrop(control.data[1]);
     const dev_h = setup.device(.vc_mailbox);
     if (dev_h == 0) usys.exit(169);
     const m = usys.mmioMap(dev_h);
@@ -192,6 +201,16 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 const uv = coreMicrovolts();
                 if (uv == 0) break :blk .failed;
                 break :blk .{ .power = .{ .core_uv = uv, .measured_hz = clock(tag_clock_measured), .throttled = throttled() } };
+            },
+            .set_cpu => |q| blk: {
+                if (r.badge != control_badge) break :blk .failed;
+                const lo = clock(tag_min_clock_rate);
+                const hi = clock(tag_max_clock_rate);
+                if (lo == 0 or hi < lo) break :blk .failed;
+                // Clock, rate, and "leave turbo as it is" = 0.
+                var v = [_]u32{ clock_arm, @intCast(std.math.clamp(q.hz, lo, hi)), 0 };
+                if (!ask(tag_set_clock_rate, &v)) break :blk .failed;
+                break :blk .{ .cpu = .{ .hz = v[1], .min_hz = lo, .max_hz = hi } };
             },
         };
         _ = usys.replyTyped(shared.FwResp, chan_h, resp, 0);

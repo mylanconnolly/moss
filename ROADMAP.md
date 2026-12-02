@@ -3104,8 +3104,16 @@ Order (each step ends gate-green):
   draws idle is the clock and voltage the firmware left, the 100
   wake-ups a second on each core, and hardware nobody switched off.
   `vcfw` reads the first of those from the firmware (`cpu` in the
-  shell); NOT YET RUN ON THE BOARD. Setting the clock is next, once
-  what it reads is known.
+  shell). On the board: set 1500 MHz, measured 2400 MHz, limits 1500
+  to 2400, core 867 mV: the cores ran flat out. So the thermal service
+  now sets the clock (`FwReq.set_cpu`, on vcfw's control endpoint
+  only): the most when any core is busy half of a 250 ms tick, the
+  least after two seconds with every core under a fifth, and the least
+  at or above 85 C whatever the load. NOT YET RUN ON THE BOARD: whether
+  the firmware obeys, and what the voltage does. Two speeds and a
+  quarter-second reaction are a start, not a governor to keep: steps
+  between, and the kernel telling the service a core woke busy and not
+  being asked four times a second, are open.
   Still to do, in order:
   1. What happens at the critical temperature (110 C): today a log
      line and the fan flat out. It needs the authority to slow the

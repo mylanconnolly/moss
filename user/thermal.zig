@@ -9,6 +9,13 @@
 //! service may ask what the temperature and the fan are (`ThermReq`),
 //! and nobody may tell it what to do.
 //!
+//! It also sets the processor's clock, because the temperature is one
+//! of the two things that decide it: four times a second it reads the
+//! kernel's per-core load (the introspect grant) and asks the firmware
+//! driver's control endpoint for the least or the most clock. The
+//! kernel gives figures and the firmware driver takes a number; the
+//! policy is here and nowhere else.
+//!
 //! The numbers below are the devicetree's (bcm2712-rpi-5-b: the
 //! cpu-thermal zone and the cooling_fan node), written here as
 //! constants: a driver is handed a device, not the tree's properties.
@@ -70,6 +77,110 @@ const default_range: u32 = 2078;
 const fan_pin_function = 0;
 
 const bit_tick: u64 = 1;
+/// The tick: the processor's load is read every one, the temperature
+/// every fourth.
+const tick_ms = 250;
+const ticks_per_s = 1000 / tick_ms;
+
+// The processor's clock. Two speeds, the firmware's least and most:
+// the most as soon as any core is busy half of a tick, the least after
+// two seconds with every core under a fifth, and the least whatever
+// the load while the SoC is at or above `hot` (until `hot_clear`).
+const busy_up_pm = 500;
+const busy_down_pm = 200;
+const quiet_ticks = 2 * ticks_per_s;
+const hot: i64 = 85_000;
+const hot_clear: i64 = 80_000;
+const max_cores = 16;
+/// The introspect grant, where a unit's `grant: [log, introspect]`
+/// puts it.
+const introspect_h: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
+
+var firmware: u64 = 0;
+var cpu_min: u64 = 0;
+var cpu_max: u64 = 0;
+var cpu_fast = true;
+var cpu_hot = false;
+var quiet: u32 = 0;
+var changes: u32 = 0;
+var prev_now: u64 = 0;
+var prev_busy: [max_cores]u64 = @splat(0);
+
+/// The busiest core's load since the last call, in thousandths; null
+/// on the first call or when the kernel does not say.
+fn busiest() ?u64 {
+    const S = shared.SysStats;
+    var words: [S.head_words + max_cores]u64 = undefined;
+    const r = usys.sysStats(introspect_h, &words);
+    if (r.err != .ok or r.data[0] < S.head_words) return null;
+    const cores: usize = @intCast(@min(words[S.cores], @min(max_cores, r.data[0] - S.head_words)));
+    const now = words[S.now_cycles];
+    var most: ?u64 = null;
+    for (0..cores) |i| {
+        const busy = words[S.head_words + i];
+        if (prev_now != 0 and now > prev_now and busy >= prev_busy[i]) {
+            most = @max(most orelse 0, @min((busy - prev_busy[i]) * 1000 / (now - prev_now), 1000));
+        }
+        prev_busy[i] = busy;
+    }
+    prev_now = now;
+    return most;
+}
+
+fn setCpu(fast: bool, why: []const u8) void {
+    const want = if (fast) cpu_max else cpu_min;
+    switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .{ .set_cpu = .{ .hz = want } }, 0)) {
+        .ok => |r| switch (r) {
+            .cpu => |c| {
+                cpu_fast = fast;
+                changes += 1;
+                // The first few are worth reading; after that it is noise.
+                if (changes <= 6) logf("thermal: processor clock to {d} MHz ({s}); the firmware says {d} MHz", .{ want / 1_000_000, why, c.hz / 1_000_000 });
+            },
+            else => if (changes == 0) {
+                changes = 1;
+                logf("thermal: the firmware refused to set the processor clock; it stays as found", .{});
+            },
+        },
+        .err => {},
+    }
+}
+
+/// Take the processor's clock: the firmware driver's control endpoint
+/// and the kernel's load figures. False when either is missing.
+fn takeCpu(setup: *const boot.Setup) bool {
+    firmware = setup.cap(.firmware);
+    if (firmware == 0) return false;
+    switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
+        .ok => |r| switch (r) {
+            .cpu => |c| {
+                cpu_min = c.min_hz;
+                cpu_max = c.max_hz;
+            },
+            else => return false,
+        },
+        .err => return false,
+    }
+    if (cpu_min == 0 or cpu_max <= cpu_min) return false;
+    _ = busiest();
+    return prev_now != 0;
+}
+
+fn govern() void {
+    const load = busiest() orelse return;
+    if (milli_c >= hot) cpu_hot = true else if (milli_c < hot_clear) cpu_hot = false;
+    if (cpu_hot) {
+        if (cpu_fast) setCpu(false, "the SoC is hot");
+        return;
+    }
+    if (load >= busy_up_pm) {
+        quiet = 0;
+        if (!cpu_fast) setCpu(true, "a core is busy");
+    } else if (load < busy_down_pm) {
+        quiet += 1;
+        if (cpu_fast and quiet >= quiet_ticks) setCpu(false, "idle");
+    } else quiet = 0;
+}
 
 var glog: u64 = 0;
 var sensor: u64 = 0;
@@ -79,6 +190,7 @@ var step: usize = 0;
 var milli_c: i64 = 0;
 var warned_critical_s: u64 = 0;
 var ticker: u64 = 0;
+var governing = false;
 
 fn logf(comptime fmt: []const u8, args: anytype) void {
     var line: [160]u8 = undefined;
@@ -176,7 +288,7 @@ fn tick(uptime_s: u64) void {
     }
     if (t >= critical and (warned_critical_s == 0 or uptime_s - warned_critical_s >= 60)) {
         warned_critical_s = @max(uptime_s, 1);
-        logf("thermal: CRITICAL: {d} C, at or above the board's limit of {d} C; nothing here can slow the processor or power off", .{ @divTrunc(t, 1000), @divTrunc(critical, 1000) });
+        logf("thermal: CRITICAL: {d} C, at or above the board's limit of {d} C; the processor is held at its least clock where this service sets it; nothing here can power off", .{ @divTrunc(t, 1000), @divTrunc(critical, 1000) });
     }
 }
 
@@ -217,17 +329,24 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         const n = usys.notifyCreate();
         if (n.err != .ok) usys.exit(162);
         ticker = n.data[0];
-        if (usys.timerArm(ticker, usys.msToTicks(1000), bit_tick) != .ok) usys.exit(163);
+        governing = takeCpu(&setup);
+        if (governing) {
+            logf("thermal: setting the processor clock by load, {d} or {d} MHz", .{ cpu_min / 1_000_000, cpu_max / 1_000_000 });
+        } else {
+            logf("thermal: not setting the processor clock (the firmware driver's control endpoint or the load figures were not given)", .{});
+        }
+        if (usys.timerArm(ticker, usys.msToTicks(tick_ms), bit_tick) != .ok) usys.exit(163);
         if (usys.notifyBind(ticker) != .ok) usys.exit(164);
     }
 
-    var seconds: u64 = 0;
+    var ticks: u64 = 0;
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .interrupted) {
             _ = usys.notifyWait(ticker);
-            seconds += 1;
-            tick(seconds);
+            ticks += 1;
+            if (ticks % ticks_per_s == 0) tick(ticks / ticks_per_s);
+            if (governing) govern();
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);

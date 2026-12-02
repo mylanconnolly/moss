@@ -350,6 +350,10 @@ pub const FwReq = union(enum(u64)) {
     cpu: void,
     /// -> power
     power: void,
+    /// Set the processor's clock, held within the firmware's limits.
+    /// Only on the driver's control endpoint (a unit file's `control:
+    /// true`); refused (`failed`) on any other. -> cpu
+    set_cpu: struct { hz: u64 },
 };
 
 pub const FwResp = union(enum(u64)) {

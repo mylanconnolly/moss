@@ -3,11 +3,15 @@
 # given the sensor, the PWM block the fan is on, the driver of the bus
 # that block sits behind, one pin (pin 45, the fan's PWM line) and one
 # clock (18, that PWM block's).
+# It also sets the processor's clock by load: for that it is given the
+# firmware driver's control endpoint, and the introspect grant for the
+# kernel's per-core load figures.
 # Every give is optional, so the same profile runs where there is no
 # such part: with no sensor it says so and answers that there is none;
 # with a sensor and no fan it only reports.
 {
   image:    thermal
+  grant:    [log, introspect]
   profiles: [serial]
   give: [
     { tag: device, device: thermal, optional: true }
@@ -15,5 +19,6 @@
     { tag: bus, unit: pcie-rp1, optional: true }
     { tag: pin, unit: rp1-pins, pin: 45, optional: true }
     { tag: devclock, unit: rp1-clocks, clock: 18, optional: true }
+    { tag: firmware, unit: firmware, control: true, optional: true }
   ]
 }

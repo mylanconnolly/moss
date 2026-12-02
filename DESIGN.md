@@ -2388,7 +2388,11 @@ behind the caches). It polls the mailbox, one tag per message. Its
 protocol (`FwReq`) asks for the processor's clock and the core voltage
 and answers in numbers; a firmware message never crosses a channel.
 Why this program is trusted as the kernel is, and that it alone is:
-ROADMAP's DMA-trust decision.
+ROADMAP's DMA-trust decision. Setting the clock is on a second
+endpoint (badge 1) that the program exports to init at start; a unit
+gets it only by `control: true` in its file, and the thermal service
+is the one that does. It holds the policy: load from `sysinfo` under
+an introspect grant, temperature from its own sensor.
 
 **One file per driver, one per protocol (2026-12-01):** each kind of
 card is a file under `user/nic/` (`virtio.zig`, `gem.zig`); `nic.zig`
