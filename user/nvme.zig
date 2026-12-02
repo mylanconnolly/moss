@@ -169,8 +169,15 @@ fn run(q: *Queue, cmd: Sqe, ms: u64) bool {
     const end = usys.cycles() +% ms * hz / 1000;
     var spins: u32 = 0;
     while (true) {
-        const e = q.cq[q.head];
-        if (e.status & 1 == q.phase) {
+        // The phase bit is the last thing the controller writes of an
+        // entry. It is looked at alone, and the rest read only once it
+        // has turned: an entry copied whole while it is being written
+        // can pair the new phase with the old command's id (seen under
+        // QEMU with KVM, 2026-12-02: a good write reported failed).
+        const status_now = @as(*volatile u16, @ptrCast(&q.cq[q.head].status)).*;
+        if (status_now & 1 == q.phase) {
+            usys.barrier();
+            const e = q.cq[q.head];
             q.head += 1;
             if (q.head == q_len) {
                 q.head = 0;
@@ -292,6 +299,23 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     const dev_h = setup.device(.nvme);
     if (dev_h == 0) usys.exit(169);
+    // Behind a link with a driver of its own (the Pi 5's external
+    // PCIe link): nothing answers here until that link is up and the
+    // drive found, and the drive cannot do DMA until the link's driver
+    // lets it. On a PCI bus the machine's firmware set up, no such
+    // give.
+    const bus = setup.cap(.bus);
+    if (bus != 0) {
+        for ([_]shared.BusReq{ .ready, .master }) |ask| {
+            switch (usys.callTyped(shared.BusReq, shared.BusResp, bus, ask, 0)) {
+                .ok => |r| if (r != .up) {
+                    say("nvme: the link's driver says there is no drive to use (or it may not be a bus master)", .{});
+                    usys.exit(171);
+                },
+                .err => usys.exit(171),
+            }
+        }
+    }
     const m = usys.mmioMap(dev_h);
     if (m.err != .ok) usys.exit(161);
     base = m.data[0];

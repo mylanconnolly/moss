@@ -3161,6 +3161,10 @@ Order (each step ends gate-green):
       Open: changing a passphrase; kernel log lines can land in the
       middle of the prompt; saved settings and the scaling policy can
       now be kept, and are not yet.
+      The netconf drill read net0's address before its lease once
+      under load (x86_64, 2026-12-02): the network service answers
+      status from its first moment since the boot-wait change, and
+      the script now waits for net0 as it did for net1.
       Decided (the user, 2026-12-02): the network stays after the
       filesystem. It will need saved configuration to come up at all
       (Wi-Fi credentials above all), so starting it early would only
@@ -3175,6 +3179,18 @@ Order (each step ends gate-green):
       pages. Decided (the user, 2026-12-02): the controller is
       confined by the bridge, its inbound window limited to a block
       of memory kept for the driver's DMA; not trusted by name.
+      Written the same day (see DESIGN, "The Pi 5's external PCIe
+      link"): the kernel's block, the bridge driver's bring-up from
+      reset, a reset-line driver, and the NVMe driver asking the link
+      first. NOT YET RUN ON THE BOARD, and none of it can run under
+      QEMU. Unknown until then: whether the shared calibration says
+      done after the bootloader (it is run only if not); whether the
+      slot's 3.3 V is left on (the tree's regulator is `boot-on`, a
+      GPIO nothing here drives); whether the link trains; whether the
+      bridge refuses what is outside the one window (to be tried
+      deliberately). With `root=` on the card the link is tried at
+      every boot, since init asks every partition service; on a Pi
+      with no drive that costs about a second and three log lines.
       The Raspberry Pi OS on the NVMe may be overwritten (the user,
       2026-12-02).
    e. The installer: an ordinary program given the source and target

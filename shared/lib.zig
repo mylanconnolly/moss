@@ -250,6 +250,12 @@ pub const Syscall = enum(u64) {
     /// keys from them and interprets no others; the platform's holder
     /// reads the rest (which partition the system is on).
     boot_args = 51,
+    /// dma_window(device_handle) -> x1 = CPU address, x2 = size, x3 =
+    /// bus address: the block of memory kept for the DMA of the devices
+    /// behind this controller, for its driver to set as the one inbound
+    /// window. Only for the controller of a link that has such a block
+    /// (the Pi 5's external PCIe link); bad_state otherwise.
+    dma_window = 52,
     _,
 };
 
@@ -325,6 +331,28 @@ pub const PinReq = union(enum(u64)) {
 pub const PinResp = union(enum(u64)) {
     ok: void,
     level: struct { high: u64 },
+    refused: void,
+};
+
+/// One reset line of a reset controller, asked of its driver over a
+/// channel badged for that line (`derive` is the supervisor's, as for
+/// pins and clocks). A line held in reset keeps its hardware stopped.
+pub const ResetReq = union(enum(u64)) {
+    /// From the supervisor's unbadged channel only: the reply attaches
+    /// a channel badged for `line`. Refused while the line has a holder
+    /// or for one the driver does not hand out.
+    derive: struct { line: u64 },
+    /// Put the hardware in reset.
+    assert: void,
+    /// Let it out.
+    deassert: void,
+    /// -> held: is it in reset now?
+    status: void,
+};
+
+pub const ResetResp = union(enum(u64)) {
+    ok: void,
+    held: struct { in_reset: u64 },
     refused: void,
 };
 
@@ -725,6 +753,7 @@ pub const ImageId = enum(u64) {
     sdhci = 57,
     unlock = 58,
     nvme = 59,
+    brcmreset = 60,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1149,9 +1178,12 @@ pub const CapTag = enum(u64) {
     /// The board's firmware driver (`FwReq`): the processor's clock
     /// and voltage, to read.
     firmware = 40,
+    /// One reset line of a reset controller, as a channel to its
+    /// driver badged for that line (`ResetReq`).
+    devreset = 41,
 };
 
-pub const cap_tag_count = 41;
+pub const cap_tag_count = 42;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
@@ -1206,6 +1238,14 @@ pub const DeviceKind = enum(u64) {
     sdhci = 41,
     /// An NVMe controller (PCI class 0x0108) with its drive.
     nvme = 42,
+    /// The Raspberry Pi 5 SoC's block of reset lines
+    /// (`brcm,brcmstb-reset`): one owner, which hands out single lines.
+    soc_reset = 43,
+    /// The controller of the Pi 5's external PCIe link (the M.2 HAT's),
+    /// a second instance of `pcie_brcm`'s kind of controller. Its link
+    /// has no IOMMU: its driver sets the bridge's inbound window to the
+    /// block the kernel keeps for that link's DMA (`dma_window`).
+    pcie_ext = 44,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1213,7 +1253,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 43;
+pub const device_kind_count = 45;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

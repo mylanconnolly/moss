@@ -58,7 +58,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 const max_units = 160;
 const max_gives = 16;
 
-const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, part, root, self_init, session_cap };
+const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, root, self_init, session_cap };
 
 const Give = struct {
     tag: shared.CapTag,
@@ -446,6 +446,11 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                     give.kind = .part;
                     give.port = @intCast(@max(int(pn) orelse continue, 0));
                 }
+                // `reset: N` beside a unit: one line of that reset driver.
+                if (gr.get("reset")) |rn| {
+                    give.kind = .reset;
+                    give.port = @intCast(@max(int(rn) orelse continue, 0));
+                }
                 // `clock: N` beside a unit: one clock of that clock driver.
                 if (gr.get("clock")) |cn| {
                     give.kind = .clock;
@@ -670,7 +675,7 @@ fn applicable(u: *const Unit, depth: u32) bool {
                 const kind = std.meta.stringToEnum(shared.DeviceKind, g.name) orelse return false;
                 if (g.index >= boot.max_index or devices[@intFromEnum(kind)][g.index] == 0) return false;
             },
-            .unit, .pin, .clock, .part => {
+            .unit, .pin, .clock, .reset, .part => {
                 const dep = unitByName(g.name) orelse continue;
                 if (!applicable(dep, depth + 1)) return false;
             },
@@ -902,6 +907,19 @@ fn giveOne(u: *Unit, g: Give) bool {
             const given = boot.giveCapAt(u.chan_b, g.tag, g.index, cap);
             _ = usys.capDrop(cap);
             return given;
+        },
+        .reset => {
+            const resets = unitByName(g.name) orelse return false;
+            if (!applicable(resets, 0) or !ensureUp(resets)) return false;
+            switch (usys.callTypedCap(shared.ResetReq, shared.ResetResp, resets.chan_b, .{ .derive = .{ .line = g.port } }, 0)) {
+                .ok => |ok| {
+                    if (ok.cap == 0) return false;
+                    const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
+                    _ = usys.capDrop(ok.cap);
+                    return given;
+                },
+                .err => return false,
+            }
         },
         .clock => {
             const clocks = unitByName(g.name) orelse return false;

@@ -303,6 +303,12 @@ pub fn bootArgs(platform: u64, buf: []u8) []const u8 {
     return if (r.err == .ok) buf[0..@min(r.data[0], buf.len)] else buf[0..0];
 }
 
+/// dma_window(device): data[0] = CPU address, data[1] = size, data[2] =
+/// bus address of the block kept for the link's DMA.
+pub fn dmaWindow(device: u64) IpcResult {
+    return syscall6(.dma_window, device, 0, 0, 0, 0, 0);
+}
+
 pub fn deviceRegister(ecam: u64, sid: u64, kind: u64, bar_pa: u64, bar_len: u64, pin_bar: u64) IpcResult {
     return syscall6(.device_register, ecam, sid, kind, bar_pa, bar_len, pin_bar);
 }

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const bcmiommu = @import("bcmiommu.zig");
+const dmapool = @import("dmapool.zig");
 const board = @import("board.zig");
 const cpuinfo = @import("cpu.zig");
 const dt = @import("shared").dt;
@@ -154,11 +155,31 @@ pub fn platformDmaPoll() void {
     bcmiommu.poll();
 }
 
+/// A link with no IOMMU whose devices get their DMA memory from a block
+/// kept for it (the Pi 5's external PCIe link, see dmapool.zig): whether
+/// the device at `pa` is behind it, an allocation for its holder, the
+/// holder's end, and the block as the link's controller is to see it.
+pub fn platformPoolCovers(pa: u64) bool {
+    return dmapool.covers(pa);
+}
+pub fn platformPoolAlloc(who: *anyopaque, npages: u64) ?dmapool.Grant {
+    return dmapool.alloc(who, npages);
+}
+pub fn platformPoolRelease(who: *anyopaque) void {
+    dmapool.release(who);
+}
+pub fn platformPoolWindow(controller_pa: u64) ?dmapool.Window {
+    return dmapool.window(controller_pa);
+}
+
 /// The IOMMU, once the memory map is up (its registers need a mapping).
 pub fn initIommu(info: *const Info) void {
     // The SMMU configures its interrupt lines: the controller first.
     gic.adopt(info.gic orelse @panic("devicetree: no interrupt controller (GICv3 or GICv2)"));
     if (info.smmu) |i| smmu.init(i) else log.warn("devicetree: no SMMU; device DMA is untranslated", .{});
+    // The SoC with that IOMMU is the one with the unprotected external
+    // link.
+    dmapool.present = bcmiommu.page != null;
     if (bcmiommu.page != null) {
         if (dt.Fdt.parse(mem.physToPtr([*]const u8, info.dtb.base))) |fdt| {
             bcmiommu.report(fdt);

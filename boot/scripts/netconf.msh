@@ -10,14 +10,16 @@ def fail [why] {
   err $why
 }
 
-# The second interface's row, once it is up (a lease takes a moment).
-def wait-up [] {
+# An interface's row, once it is up. A lease takes a moment, and the
+# service answers what it has from its first moment: a status read does
+# not wait for one.
+def wait-up [which] {
   let waited = 0
-  let row = (net-ifaces).1
+  let row = (net-ifaces | first ($which + 1) | last 1).0
   while ((not $row.up) and ($waited < 40)) {
     sleep 250
     let waited = ($waited + 1)
-    let row = (net-ifaces).1
+    let row = (net-ifaces | first ($which + 1) | last 1).0
   }
   $row
 }
@@ -25,13 +27,14 @@ def wait-up [] {
 let ifs = (net-ifaces)
 echo ("netconf: ifaces=" + (str (len $ifs)))
 if ((len $ifs) != 2) { (fail "expected two interfaces")? }
-let net0 = $ifs.0
+let net0 = (wait-up 0)
+if (not $net0.up) { (fail "net0 got no lease at boot")? }
 if ($net0.address != "10.0.2.15") { (fail ("net0 address " + $net0.address))? }
 if ($net0.gateway != "10.0.2.2") { (fail ("net0 gateway " + $net0.gateway))? }
 if ($net0.mode != "dhcp") { (fail ("net0 mode " + $net0.mode))? }
 if ($net0.lease <= 0) { (fail "net0 has no lease")? }
 echo ("netconf: net0 " + $net0.address + "/" + (str $net0.prefix) + " via " + $net0.gateway + " mac " + $net0.mac + " lease " + (str $net0.lease) + "s")
-let net1 = (wait-up)
+let net1 = (wait-up 1)
 if (not $net1.up) { (fail "net1 got no lease at boot")? }
 if ($net1.address != "10.0.3.15") { (fail ("net1 address at boot " + $net1.address))? }
 if ($net1.gateway != "10.0.3.2") { (fail ("net1 gateway at boot " + $net1.gateway))? }
@@ -95,7 +98,7 @@ match (net-configure 1 { mode: dhcp }) {
   ok _ => { echo "netconf: net1 set to dhcp" }
   err $e => { (fail ("net-configure dhcp " + $e))? }
 }
-let relit = (wait-up)
+let relit = (wait-up 1)
 if (not $relit.up) { (fail "net1 got no second lease")? }
 if ($relit.mode != "dhcp") { (fail ("net1 mode " + $relit.mode))? }
 echo ("netconf: net1 leased again " + $relit.address)

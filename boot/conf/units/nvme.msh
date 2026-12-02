@@ -1,8 +1,12 @@
 # An NVMe drive: the one driver of its controller, serving namespace 1
-# as a disk.
+# as a disk. On the Raspberry Pi 5 the drive is behind the external
+# PCIe link, whose driver brings the link up and decides what memory
+# the drive can reach; elsewhere there is no such link and the give is
+# skipped.
 {
   image: nvme
   give: [
     { tag: device, device: nvme }
+    { tag: bus, unit: pcie-ext, optional: true }
   ]
 }

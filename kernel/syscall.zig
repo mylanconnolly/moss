@@ -68,6 +68,7 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .platform_register => sysPlatformRegister(d, frame),
         .devicetree_map => sysDevicetreeMap(d, frame),
         .boot_args => sysBootArgs(d, frame),
+        .dma_window => sysDmaWindow(d, frame),
         .console_claim => sysConsoleClaim(d, frame),
         .console_read => sysConsoleRead(d, frame),
         .irq_bind => sysIrqBind(d, frame.arg(0), frame.arg(1), frame.arg(2)),
@@ -241,7 +242,7 @@ fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const kind = std.enums.fromInt(shared.DeviceKind, frame.arg(1)) orelse return errno(.bad_arg);
     // The platform's kinds only: a virtio kind is a PCI function's.
     switch (kind) {
-        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci => {},
+        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci, .soc_reset, .pcie_ext, .nvme => {},
         else => return errno(.bad_arg),
     }
     const pa = frame.arg(2);
@@ -263,6 +264,17 @@ fn sysDevicetreeMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const va = domain.mapReadOnly(d, blob.base, blob.size) catch return errno(.no_space);
     frame.set(1, va);
     frame.set(2, blob.size);
+    return errno(.ok);
+}
+
+fn sysDmaWindow(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    const idx = d.captable.?.lookup(h, .device) orelse return errno(.bad_handle);
+    if (!@hasDecl(arch.platform, "platformPoolWindow")) return errno(.bad_state);
+    const w = arch.platform.platformPoolWindow(pci.devices[idx].bar_pa) orelse return errno(.bad_state);
+    frame.set(1, w.cpu);
+    frame.set(2, w.size);
+    frame.set(3, w.bus);
     return errno(.ok);
 }
 
@@ -872,6 +884,13 @@ fn deliver(d: *domain.Domain, msg: ipc.Msg, frame: *arch.trap.TrapFrame) void {
                 // A device behind an IOMMU that takes grants page by page:
                 // from here on this domain's DMA allocations are granted.
                 d.platform_dma = true;
+            } else if (ct == .device and @hasDecl(arch.platform, "platformPoolCovers") and
+                msg.cap_obj < pci.count and arch.platform.platformPoolCovers(pci.devices[msg.cap_obj].bar_pa))
+            {
+                // A device on a link with no IOMMU, confined by the
+                // bridge to a block of memory: this domain's DMA
+                // allocations come from that block.
+                d.dma_pool = true;
             }
         } else {
             dropAttachment(msg); // table full: the grant is dropped, not leaked

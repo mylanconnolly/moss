@@ -131,26 +131,35 @@ fn say(text: []const u8, v: u32) void {
     _ = usys.log(glog, line[0..n]);
 }
 
-export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
+/// The unit's arg: 0 the link RP1 is behind (left up by the
+/// bootloader), 1 the external link (brought up here from reset).
+var external = false;
+var dev_h: u64 = 0;
+
+export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     glog = log_h;
+    external = arg & 0xff == 1;
     const setup = boot.take(chan_h);
-    const dev_h = setup.device(.pcie_brcm);
+    dev_h = setup.device(if (external) .pcie_ext else .pcie_brcm);
     if (dev_h == 0) usys.exit(169);
     const m = usys.mmioMap(dev_h);
     if (m.err != .ok) usys.exit(161);
     base = m.data[0];
 
-    const up = configure();
+    const up = if (external) bringUpExternal(setup.cap(.devreset)) else configure();
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err != .ok) usys.exit(165);
         const req = shared.decodeMsg(shared.BusReq, r.data) orelse continue;
+        var ok = up;
         switch (req) {
             .ready => {},
-            .master => if (up) master(),
+            .master => if (up) {
+                if (external) ok = masterExternal() else master();
+            },
         }
-        _ = usys.replyTyped(shared.BusResp, chan_h, if (up) .up else .down, 0);
+        _ = usys.replyTyped(shared.BusResp, chan_h, if (ok) .up else .down, 0);
     }
 }
 
@@ -293,5 +302,256 @@ fn configure() bool {
     say("RP1 behind the root port, its peripherals at the devicetree's addresses; BAR1 reads", rp1Cfg(cfg_bar0 + 4).*);
     say("RP1 is not a bus master (no DMA until a driver needs it); command reads", rp1Cfg(cfg_command).* & 0xffff);
     restWhenIdle();
+    return true;
+}
+
+// ------------------------------------------------------ the external link
+//
+// The single-lane link on the board's FFC connector (the M.2 HAT's;
+// pcie@1000110000). The bootloader resets it on the way out ("PCI1
+// reset"), so everything is done here, in the order and with the values
+// of the vendor kernel's pcie-brcmstb.c for this SoC (rpi-6.12.y,
+// brcm_pcie_setup, brcm_pcie_post_setup_bcm2712, brcm_pcie_start_link),
+// read 2026-12-02.
+//
+// This link has no IOMMU. What a device on it can reach is decided by
+// the inbound window, which is this driver's to set, and it sets
+// exactly one: the block of memory the kernel keeps for this link's
+// DMA (`dma_window`), opened only when a device's driver asks to be a
+// bus master. Everything else a device asks for, the bridge refuses.
+// The kernel hands the device's driver memory from that block and from
+// nowhere else. So the device and its driver are confined by hardware,
+// and it is this program that is trusted to set the window right.
+
+const misc_ctrl = 0x4008;
+const misc_pcie_ctrl = 0x4064; // bit 2: the device's reset line, 1 = released
+const misc_retry_timeout = 0x405c;
+const misc_ctrl_1 = 0x40a0;
+const misc_ubus_timeout = 0x40a8;
+const misc_axi_intf_ctrl = 0x416c;
+const misc_hard_debug = 0x4304;
+const hard_debug_serdes_off: u32 = 1 << 27;
+const hard_debug_clkreq: u32 = 0x0031_0002;
+const priv1_id_val3 = 0x043c;
+const priv1_root_cap = 0x04f8;
+const vendor_reg1 = 0x0188;
+const mdio_addr = 0x1100;
+const mdio_wr_data = 0x1104;
+const phy_ctl_15 = 0x184c;
+const pcie_cap = 0xac; // the root port's PCI Express capability
+const rescal_start = 0x9500;
+const rescal_status = 0x9508;
+
+// The devicetree's arrangement for this link: memory window CPU
+// 0x1b_8000_0000 -> PCI 0x8000_0000, 2 GB. The one device's registers
+// go at the window's start, which is where dtsvc registered an NVMe
+// drive.
+const ext_window_cpu: u64 = 0x1b_8000_0000;
+const ext_window_pci: u64 = 0x8000_0000;
+const ext_window_size: u64 = 0x8000_0000;
+const class_nvme: u32 = 0x010802;
+
+var hz: u64 = 0;
+
+fn delayUs(us: u64) void {
+    const end = usys.cycles() +% us * hz / 1_000_000;
+    while (@as(i64, @bitCast(end -% usys.cycles())) > 0) {}
+}
+
+fn resetLine(chan: u64, req: shared.ResetReq) ?shared.ResetResp {
+    return switch (usys.callTyped(shared.ResetReq, shared.ResetResp, chan, req, 0)) {
+        .ok => |rep| rep,
+        .err => null,
+    };
+}
+
+/// One write to the link's PHY (port 0) over the controller's MDIO.
+fn mdioWrite(regad: u32, data: u32) bool {
+    reg(mdio_addr).* = regad;
+    _ = reg(mdio_addr).*;
+    reg(mdio_wr_data).* = 0x8000_0000 | data;
+    var tries: u32 = 0;
+    while (tries < 100) : (tries += 1) {
+        if (reg(mdio_wr_data).* & 0x8000_0000 == 0) return true;
+        delayUs(10);
+    }
+    return false;
+}
+
+fn bringUpExternal(reset: u64) bool {
+    hz = usys.cycleHz();
+    if (reset == 0) {
+        _ = usys.log(glog, "pciebrcm: external link: not given the bridge's reset line");
+        return false;
+    }
+    // Out of reset before anything is read: the bridge's registers, and
+    // the calibration block that sits with them, answer only then.
+    const was = resetLine(reset, .status);
+    _ = resetLine(reset, .deassert) orelse return false;
+    delayUs(200);
+    say("external link: the bridge was in reset (1) or not (0) as found", if (was) |w| @intCast(w.held.in_reset) else 0xffff_ffff);
+    say("external link: status as found", reg(misc_pcie_status).*);
+    say("external link: calibration start, as found", reg(rescal_start).*);
+    say("external link: calibration status, as found", reg(rescal_status).*);
+
+    // The resistor calibration all three links share. Run once per
+    // boot; the link to RP1 is up, so the bootloader has run it. Run
+    // here only if it does not say done.
+    if (reg(rescal_status).* & 1 == 0) {
+        reg(rescal_start).* = reg(rescal_start).* | 1;
+        var tries: u32 = 0;
+        while (tries < 20 and reg(rescal_status).* & 1 == 0) : (tries += 1) delayUs(100);
+        reg(rescal_start).* = reg(rescal_start).* & ~@as(u32, 1);
+        say("external link: calibration run; status now", reg(rescal_status).*);
+    }
+
+    // A clean start: into reset and out again.
+    _ = resetLine(reset, .assert) orelse return false;
+    delayUs(200);
+    _ = resetLine(reset, .deassert) orelse return false;
+    delayUs(200);
+    // The device's reset line held low through all of this.
+    reg(misc_pcie_ctrl).* = reg(misc_pcie_ctrl).* & ~@as(u32, 4);
+    // The transceiver powered.
+    reg(misc_hard_debug).* = reg(misc_hard_debug).* & ~hard_debug_serdes_off;
+    delayUs(200);
+
+    // Bus access on, a failed configuration read reported as such,
+    // bursts of 512 bytes, the two read-completion-boundary modes.
+    reg(misc_ctrl).* = (reg(misc_ctrl).* & ~@as(u32, 0x0030_0000)) | 0x1000 | 0x2000 | 0x400 | 0x80 | (2 << 20);
+
+    // No inbound window at all until a device's driver asks.
+    inbound(1, 0, 0, 0);
+    inbound(2, 0, 0, 0);
+    inbound(3, 0, 0, 0);
+
+    if (reg(misc_pcie_status).* & 0x80 == 0) {
+        say("external link: the controller is not in root-complex mode; status", reg(misc_pcie_status).*);
+        return false;
+    }
+    // What the root port says of itself: both idle states possible (none
+    // is turned on here), and that it is a PCI bridge.
+    reg(priv1_link_capability).* = reg(priv1_link_capability).* | priv1_aspm_mask;
+    reg(priv1_id_val3).* = (reg(priv1_id_val3).* & 0xff00_0000) | 0x060400;
+
+    // The outbound window, as for the other link.
+    reg(misc_win0_lo).* = @truncate(ext_window_pci);
+    reg(misc_win0_hi).* = @truncate(ext_window_pci >> 32);
+    const base_mb = ext_window_cpu >> 20;
+    const limit_mb = (ext_window_cpu + ext_window_size - 1) >> 20;
+    reg(misc_win0_base_limit).* = (reg(misc_win0_base_limit).* & 0x000f_000f) |
+        (@as(u32, @truncate(base_mb & 0xfff)) << 4) | (@as(u32, @truncate(limit_mb & 0xfff)) << 20);
+    reg(misc_win0_base_hi).* = (reg(misc_win0_base_hi).* & ~@as(u32, 0xff)) | @as(u32, @truncate((base_mb >> 12) & 0xff));
+    reg(misc_win0_limit_hi).* = (reg(misc_win0_limit_hi).* & ~@as(u32, 0xff)) | @as(u32, @truncate((limit_mb >> 12) & 0xff));
+    reg(vendor_reg1).* = reg(vendor_reg1).* & ~@as(u32, 0xc); // little-endian
+
+    // The PHY's clock generator, set for this board's 54 MHz reference.
+    const phy = [_][2]u32{
+        .{ 0x1f, 0x1600 }, .{ 0x16, 0x50b9 }, .{ 0x17, 0xbda1 }, .{ 0x18, 0x0094 },
+        .{ 0x19, 0x97b4 }, .{ 0x1b, 0x5030 }, .{ 0x1c, 0x5030 }, .{ 0x1e, 0x0007 },
+    };
+    for (phy) |w| {
+        if (!mdioWrite(w[0], w[1])) {
+            say("external link: a write to the PHY was not taken; register", w[0]);
+            return false;
+        }
+    }
+    delayUs(200);
+    reg(phy_ctl_15).* = (reg(phy_ctl_15).* & ~@as(u32, 0xff)) | 0x12; // the power-management clock's period, 1/54 MHz
+
+    // A read that fails answers all ones, and not with a bus error; the
+    // bus and configuration-retry timeouts; the bus bridge's fixes.
+    reg(misc_ubus_ctrl).* = reg(misc_ubus_ctrl).* | ubus_reply_err_dis | ubus_reply_decerr_dis;
+    reg(misc_axi_read_error_data).* = 0xffff_ffff;
+    reg(misc_ubus_timeout).* = 0x0b2d_0000;
+    reg(misc_retry_timeout).* = 0x0aba_0000;
+    reg(misc_axi_intf_ctrl).* = (reg(misc_axi_intf_ctrl).* & ~@as(u32, 1 << 7)) | (1 << 13) | (1 << 12) | (1 << 11);
+    if (reg(misc_axi_intf_ctrl).* & (1 << 12) == 0)
+        reg(misc_axi_intf_ctrl).* = (reg(misc_axi_intf_ctrl).* & ~@as(u32, 0x3f)) | 15;
+    reg(misc_ctrl_1).* = reg(misc_ctrl_1).* & ~@as(u32, 1 << 5);
+
+    // The link's speed: generation 2, as the tree says for this link.
+    reg(priv1_link_capability).* = (reg(priv1_link_capability).* & ~@as(u32, 0xf)) | 2;
+    reg(pcie_cap + 0x30).* = (reg(pcie_cap + 0x30).* & ~@as(u32, 0xf)) | 2;
+
+    // The clock-request input ignored, then the device let out of
+    // reset. A hundred milliseconds before anything is asked of it,
+    // then up to a second for the link.
+    reg(misc_hard_debug).* = reg(misc_hard_debug).* & ~hard_debug_clkreq;
+    usys.sleepMs(20);
+    reg(misc_pcie_ctrl).* = reg(misc_pcie_ctrl).* | 4;
+    usys.sleepMs(100);
+    var waited: u32 = 0;
+    while (waited < 100 and reg(misc_pcie_status).* & status_link_up != status_link_up) : (waited += 1) usys.sleepMs(10);
+    if (reg(misc_pcie_status).* & status_link_up != status_link_up) {
+        say("external link: down (no drive, no power to the slot, or it did not train); status", reg(misc_pcie_status).*);
+        say("external link: the link's last states", reg(0x1cf8).*);
+        return false;
+    }
+    // The reference clock driven always and the clock-request line
+    // ignored ("safe" in the board's tree), and the deeper idle states
+    // not offered: a device sent there with that line unconnected does
+    // not come back.
+    reg(misc_hard_debug).* = (reg(misc_hard_debug).* & ~hard_debug_clkreq) | 0x0011_0000;
+    reg(priv1_root_cap).* = (reg(priv1_root_cap).* & ~@as(u32, 0xf8)) | (2 << 3);
+    say("external link: up; link status (speed in the low nibble of the high half)", reg(pcie_cap + 0x10).*);
+
+    // The root port: bus 1 behind it, one megabyte of memory forwarded,
+    // where the device's registers will be.
+    reg(cfg_bus).* = (reg(cfg_bus).* & 0xff00_0000) | 0x0001_0100;
+    const mem_field: u32 = @truncate((ext_window_pci >> 16) & 0xfff0);
+    reg(cfg_memory).* = (mem_field << 16) | mem_field;
+    reg(cfg_prefetch).* = 0x0000_fff0;
+    reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_memory;
+
+    const id = rp1Cfg(cfg_id).*;
+    const class = rp1Cfg(0x08).* >> 8;
+    say("external link: the device behind it; id", id);
+    if (id == 0xffff_ffff or id == 0) return false;
+    if (class != class_nvme) {
+        say("external link: not an NVMe drive, and nothing here drives anything else; class", class);
+        return false;
+    }
+    // Its registers (BAR0, 64-bit) at the window's start; decoding on,
+    // not yet a bus master.
+    rp1Cfg(cfg_command).* = rp1Cfg(cfg_command).* & 0xffff & ~(command_memory | command_master);
+    rp1Cfg(cfg_bar0).* = @truncate(ext_window_pci);
+    rp1Cfg(cfg_bar0 + 4).* = 0;
+    rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_memory;
+    say("external link: an NVMe drive, its registers at the window's start; BAR0 reads", rp1Cfg(cfg_bar0).*);
+    return true;
+}
+
+/// Let the drive read and write memory: the one inbound window, set to
+/// the block the kernel keeps for this link, then bus mastering on the
+/// drive and on the root port. False when there is no such block to be
+/// had: the drive then stays unable to touch memory at all.
+var ext_mastering = false;
+fn masterExternal() bool {
+    if (ext_mastering) return true;
+    const w = usys.dmaWindow(dev_h);
+    if (w.err != .ok) {
+        _ = usys.log(glog, "pciebrcm: external link: the kernel has no block of memory for this link's DMA; the drive is not made a bus master");
+        return false;
+    }
+    const cpu = w.data[0];
+    const size = w.data[1];
+    const bus = w.data[2];
+    var log2: u32 = 0;
+    while ((@as(u64, 1) << @intCast(log2)) < size) log2 += 1;
+    if ((@as(u64, 1) << @intCast(log2)) != size or log2 < 16 or bus & (size - 1) != 0 or cpu & 0xfff != 0) {
+        _ = usys.log(glog, "pciebrcm: external link: the block for this link's DMA is not a shape the inbound window takes");
+        return false;
+    }
+    inbound(1, bus, cpu, log2);
+    inbound(2, 0, 0, 0);
+    inbound(3, 0, 0, 0);
+    say("external link: the one inbound window: size code", reg(0x402c).* & 0x1f);
+    say("external link: the one inbound window: memory it opens (low half)", @truncate(cpu));
+    say("external link: the one inbound window: memory it opens (high half)", @truncate(cpu >> 32));
+    reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_master;
+    rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_master;
+    say("external link: the drive is now a bus master, confined to that window; command reads", rp1Cfg(cfg_command).* & 0xffff);
+    ext_mastering = true;
     return true;
 }

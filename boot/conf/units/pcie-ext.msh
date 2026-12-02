@@ -1,0 +1,16 @@
+# The external PCIe link (Raspberry Pi 5: the M.2 HAT's): the same
+# controller as the link to RP1, brought up from reset (`arg: 1`). It
+# is given the controller and the one reset line that holds its bridge.
+# This link has no IOMMU: this driver sets the bridge's one inbound
+# window to the block of memory the kernel keeps for the link's DMA,
+# which is all a device on the link can then reach.
+# Started by a driver of something behind it (`{ tag: bus, unit:
+# pcie-ext }`).
+{
+  image: pciebrcm
+  arg:   1
+  give: [
+    { tag: device, device: pcie_ext }
+    { tag: devreset, unit: soc-reset, reset: 43 }
+  ]
+}

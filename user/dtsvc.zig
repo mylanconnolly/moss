@@ -63,6 +63,9 @@ const known = [_]Known{
     .{ .compatible = "brcm,bcm2835-mbox", .kind = .vc_mailbox, .interrupt = false },
     // The card slot's SD host controller; polled.
     .{ .compatible = "brcm,bcm2712-sdhci", .kind = .sdhci, .interrupt = false },
+    // The SoC's reset lines, one of which holds the external PCIe
+    // link's bridge.
+    .{ .compatible = "brcm,brcmstb-reset", .kind = .soc_reset, .interrupt = false },
 };
 
 /// Devices found by where they are, when what they are does not single
@@ -71,6 +74,10 @@ const known = [_]Known{
 const KnownPath = struct { path: []const u8, kind: shared.DeviceKind };
 const known_paths = [_]KnownPath{
     .{ .path = "/axi/pcie@1000120000", .kind = .pcie_brcm },
+    // The external link (the M.2 HAT's). The tree marks it disabled,
+    // which is the firmware's word to Linux; its driver here brings it
+    // up when something behind it is asked for.
+    .{ .path = "/axi/pcie@1000110000", .kind = .pcie_ext },
     // RP1 has two PWM blocks with one compatible; the cooling fan is
     // on the second.
     .{ .path = "/axi/pcie@1000120000/rp1/pwm@9c000", .kind = .rp1_pwm },
@@ -139,7 +146,28 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
     for (known_paths) |k| {
         const d = fdt.deviceByPath(k.path) orelse continue;
         register(log_h, k.kind, d, 0);
+        // What can sit on the external link is an NVMe drive, and the
+        // tree does not describe it: its registers are where that
+        // link's driver puts the first device it finds, the start of
+        // the link's memory window (the node's `ranges`). Registered on
+        // the strength of the controller being there; whether a drive
+        // is, its driver learns from the link's.
+        if (k.kind == .pcie_ext) registerAt(log_h, .nvme, ext_link_window, 0x4000);
     }
+}
+
+/// The CPU address of the external PCIe link's memory window.
+const ext_link_window: u64 = 0x1b_8000_0000;
+
+fn registerAt(log_h: u64, kind: shared.DeviceKind, base: u64, len: u64) void {
+    if (nfound == max_found) return;
+    const r = usys.platformRegister(platform_h, @intFromEnum(kind), base, len, 0, 0);
+    if (r.err != .ok) {
+        _ = usys.log(log_h, "dtsvc: a device behind the external PCIe link could not be registered");
+        return;
+    }
+    found[nfound] = .{ .cap = r.data[0], .kind = @intFromEnum(kind) };
+    nfound += 1;
 }
 
 /// Register one device: the pages its registers lie in, and its line.

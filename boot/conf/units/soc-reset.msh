@@ -1,0 +1,9 @@
+# The SoC's reset lines (Raspberry Pi 5): the one holder of the block,
+# which hands out single lines
+# (`{ tag: devreset, unit: soc-reset, reset: 43 }`).
+{
+  image: brcmreset
+  give: [
+    { tag: device, device: soc_reset }
+  ]
+}

@@ -916,7 +916,11 @@ makes one I/O queue pair.
   start. A client's blocks are copied through those eight pages, so no
   address the controller is told is anyone else's, and with an IOMMU
   those pages are all it can reach. The cost is one copy per block.
-- **One command at a time, polled.** The interrupt is not used.
+- **One command at a time, polled.** The interrupt is not used. A
+  completion's phase bit is read alone and the rest of the entry only
+  once it has turned: copying the entry whole paired a new phase with
+  the last command's id under KVM, and a good write was reported
+  failed (once in a 6 GB row).
 - **Refused:** a drive whose blocks are not 512 bytes. Not done:
   other namespaces, trim, power states, the drive's temperature.
 - A device is an `nvme` by PCI class 0x0108 (`pcisvc`).
@@ -926,6 +930,48 @@ Drilled as the third pass of the `blk` row's partition drill, on a
 both ports and under the IOMMU row. Not on the Pi yet: its drive is
 behind the M.2 HAT's own PCIe controller, which nothing here brings
 up, and that link has no IOMMU.
+
+### The Pi 5's external PCIe link, and what confines it (2026-12-02)
+
+The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the
+bootloader resets it on the way out. Three programs and one kernel
+block make an NVMe drive on it usable and confined. NOT YET RUN ON THE
+BOARD.
+
+- **`dmapool` (kernel, aarch64).** 4 MB of memory taken once and never
+  given back. A domain handed a device whose registers lie in that
+  link's memory window gets its `dma_alloc` pages from this block and
+  nowhere else, mapped unowned and not charged to it. One holder at a
+  time; the holder's death frees the block for the next but its pages
+  stay the block's, so a device still writing after its driver died
+  writes there.
+- **`pciebrcm` with `arg: 1` (unit `pcie-ext`).** Brings the link up
+  from reset in the vendor kernel's order (bridge reset, the shared
+  calibration if it does not say done, the PHY's clock generator over
+  MDIO, the device's reset line, the wait for the link), finds the one
+  device behind it and, if it is an NVMe drive, puts its registers at
+  the start of the link's memory window. It opens **no** inbound
+  window until the device's driver asks to be a bus master
+  (`BusReq.master`); then it sets exactly one, to the block
+  (`dma_window`, a syscall for the holder of this controller only).
+- **`brcmreset` (unit `soc-reset`).** The one owner of the SoC's reset
+  block, handing out single lines (`reset: 43`) from a list of one:
+  the external bridge's. RP1's bridge is in the same block and is not
+  on the list.
+- **`nvme`**, unchanged but for asking the link's driver first when it
+  is given one (`{ tag: bus, unit: pcie-ext, optional: true }`).
+
+What is trusted with what: the drive and its driver with the block and
+nothing else, by hardware. The bridge driver with setting one window
+right: the kernel cannot check that register, which is the driver's.
+That is the difference from RP1's link, where the kernel itself
+programs the IOMMU.
+
+Not described by the devicetree, so registered by `dtsvc` on the
+strength of the controller's node: an `nvme` device at the window's
+start. On a Pi with no drive the units are still "for this machine";
+the link's driver finds it down and says so. The tree marks the
+controller disabled, which is the firmware's word to Linux.
 
 ### Which units a machine runs, and where its system is (2026-12-02)
 
