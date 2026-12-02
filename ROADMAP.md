@@ -3079,18 +3079,17 @@ Order (each step ends gate-green):
       is a GPT and only a GPT (the user, the same day: no legacy
       formats); the SD card script lays cards out that way, with a
       4 GB moss partition beside the boot one. NOT YET RUN ON THE
-      BOARD: the Pi's bootloader starting from a GPT card. Nothing
+      BOARD at first; it does (the same day, see b). Nothing
       records which unit holds which partition.
    b. ✅ under QEMU (2026-12-02): `user/sdhci.zig`, a standard SD
       host controller's card as a disk, programmed I/O and polled
-      (see DESIGN, "The SD card driver"). NOT YET RUN ON THE BOARD:
-      `sd-parts` starts under the serial profile there, so a boot
-      logs the controller as found, the card, and its partitions.
-      Unknown until then: whether the Pi's controller reports its
-      base clock (if not, `arg: 200` in `sd.msh`; the bootloader's
-      log says 200 MHz), whether it reports the card present (its
-      card-detect is a GPIO; the driver tries regardless and logs
-      it), and whether the bootloader's settings survive the reset.
+      (see DESIGN, "The SD card driver"). Run on the board the same
+      day, first try: the bootloader started from the GPT card
+      (matching the boot partition by its type GUID), the controller
+      reported its clock (capabilities 55eec832, version 1002) and
+      the card present, and the driver brought up a 29608 MB card at
+      50 MHz in 27 ms; `parts` listed boot (512 MB) and moss
+      (4096 MB). Nothing has been written to the card by moss yet.
       Open: the interrupt instead of polling; DMA with the board's
       IOMMU if speed asks for it; the QEMU serial row logs that
       `sd-parts` did not start (no controller there), because a
@@ -3165,7 +3164,8 @@ Order (each step ends gate-green):
   the lease at +11.9 s, and the service gave up at +11.0 s, so
   anything typed before the lease would have failed a second short
   of it. The ten seconds are now counted again from the link coming
-  up (NOT YET RUN ON THE BOARD). Open: on this network the lease
+  up (confirmed on the board the same day: link at +5.7 s, lease at
+  +12.9 s, no giving up). Open: on this network the lease
   comes about 7 s after the link in every boot logged, which is the
   fourth discover (sent 0, 1, 3 and 7 s after the link); the first
   three go unanswered. Not known whether the switch port holds
