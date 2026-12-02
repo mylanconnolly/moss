@@ -3121,8 +3121,14 @@ Order (each step ends gate-green):
   The service now asks for the most first, and `cpu` times a loop
   itself (`spin_mhz`) so the firmware's word is not the only evidence.
   Confirmed on the board: idle it reads 1500 MHz set and measured,
-  1499 by the loop, core 720 mV (from 868). The step up under load
-  has not been watched. Idle with the fan off the SoC sat at 46 C
+  1499 by the loop, core 720 mV (from 868). The step up was watched
+  later that day: a shell loop on one core took the clock to 2400
+  MHz as it started and it fell back to 1500 two seconds after the
+  loop ended. The fan stepping up past 50 C is still unseen: one
+  busy core does not heat the board enough, and a command that
+  loads every core for a set time is the tool for it.
+  To do with Wi-Fi (user, 2026-12-02): the Ethernet PHY's power
+  saving when no cable is in, which Linux turns on. Idle with the fan off the SoC sat at 46 C
   after five minutes, which says little: the board's draw in watts
   is not measured yet, and should be before more tuning.
   For that (2026-12-02): `PowerReq`, power readings as one protocol
