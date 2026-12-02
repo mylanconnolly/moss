@@ -3125,8 +3125,15 @@ Order (each step ends gate-green):
   later that day: a shell loop on one core took the clock to 2400
   MHz as it started and it fell back to 1500 two seconds after the
   loop ended. The fan stepping up past 50 C is still unseen: one
-  busy core does not heat the board enough, and a command that
-  loads every core for a set time is the tool for it.
+  busy core does not heat the board enough. `burn SECONDS CORES`
+  in the shell is the tool for it (2026-12-02; not yet run on the
+  board).
+  Found on the way: the interactive shell sits at 40.7 of its 48 MB
+  before it spawns anything, and a worker needs 8, so 56 KB of static
+  data in a command was enough to make `run` fail on x86_64 for want
+  of room. The budget, or what the shell holds at rest, wants a look.
+  And `range` builds its whole list: a `for` over more than about
+  50,000 numbers does not fit in a line's 2 MB.
   To do with Wi-Fi (user, 2026-12-02): the Ethernet PHY's power
   saving when no cable is in, which Linux turns on. Idle with the fan off the SoC sat at 46 C
   after five minutes, which says little: the board's draw in watts

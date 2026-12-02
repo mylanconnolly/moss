@@ -46,6 +46,28 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
         usys.sleepMs(@intCast(args[0].int));
         return .nothing;
     }
+    if (std.mem.eql(u8, name, "burn")) {
+        const secs = args[0].int;
+        const cores = args[1].int;
+        if (secs < 1 or secs > 3600) return it.fail("burn: 1 to 3600 seconds expected", .{});
+        if (cores < 1 or cores > max_burners) return it.fail("burn: 1 to {d} cores expected", .{max_burners});
+        if (burners.load(.acquire) != 0) return it.fail("burn: the last one has not finished", .{});
+        const until = usys.cycles() +% @as(u64, @intCast(secs)) * usys.cycleHz();
+        var started: i64 = 1;
+        while (started < cores) : (started += 1) {
+            // The stack is the line's memory: every burner is gone
+            // before this command answers.
+            const stack = it.arena.alignedAlloc(u8, .@"16", burner_stack) catch break;
+            _ = burners.fetchAdd(1, .acq_rel);
+            if (usys.threadCreate(burnUntil, until, stack) != .ok) {
+                _ = burners.fetchSub(1, .acq_rel);
+                break;
+            }
+        }
+        spinUntil(until);
+        while (burners.load(.acquire) != 0) usys.sleep(1);
+        return .{ .int = started };
+    }
     if (std.mem.eql(u8, name, "now")) {
         if (args.len != 0) return it.fail("now: takes no arguments", .{});
         return .{ .int = nowMs() };
@@ -120,7 +142,25 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu", "power-stats" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu", "power-stats", "burn" };
+
+// `burn SECONDS CORES`: keep that many cores busy for that long, this
+// thread and CORES - 1 more, and answer how many ran. For watching what
+// the machine does under load (its clock, its fan, its power); it does
+// no work and spends only this program's own processor time.
+const max_burners = 8;
+const burner_stack = 8 << 10;
+var burners: std.atomic.Value(u32) = .init(0);
+
+fn spinUntil(until: u64) void {
+    // The counter can wrap; the difference cannot be more than an hour.
+    while (@as(i64, @bitCast(until -% usys.cycles())) > 0) std.atomic.spinLoopHint();
+}
+
+fn burnUntil(until: u64) callconv(.c) void {
+    spinUntil(until);
+    _ = burners.fetchSub(1, .acq_rel);
+}
 
 /// Millions of turns a second of a two-instruction loop that these
 /// cores run at one cycle a turn: the processor's clock, near enough,
@@ -247,6 +287,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "log")) return .{ .params = &.{.{ .name = "text", .shape = .string }}, .ret = .nothing };
     if (std.mem.eql(u8, name, "sleep")) return .{ .params = &.{.{ .name = "ms", .shape = .int }}, .ret = .nothing };
     if (std.mem.eql(u8, name, "now")) return .{ .ret = .int };
+    if (std.mem.eql(u8, name, "burn")) return .{ .params = &.{ .{ .name = "seconds", .shape = .int }, .{ .name = "cores", .shape = .int } }, .ret = .int };
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
     if (std.mem.eql(u8, name, "temp")) return .{ .ret = temp_result };
     if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };

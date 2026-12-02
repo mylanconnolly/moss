@@ -266,7 +266,7 @@ fn repl() noreturn {
                 tty.out("bye\r\n");
                 usys.exit(0);
             },
-            error.OutOfMemory => tty.out("error: out of memory (line too large)\r\n"),
+            error.OutOfMemory => tty.out("error: out of memory: the line's values did not fit in what one line may use (2 MB)\r\n"),
             error.Syntax, error.Runtime => {
                 tty.out("error: ");
                 tty.out(interp.err_msg);
