@@ -3191,8 +3191,15 @@ Order (each step ends gate-green):
     1.1 V). `pciebrcm` now enables L1 at both ends, upstream first,
     and logs the capabilities and the control word before and after;
     no L1 sub-states (the tree marks the clock-request line unsafe).
-    NOT YET RUN ON THE BOARD: whether the rails drop, and whether the
-    polled network card minds the few microseconds a wake costs.
+    On the board: both ends took it (RP1's link control 0x0000 to
+    0x0002), and idle with the cable in the rails read 1.79 W, from
+    2.25 W: 1V1_SYS 333 to 176 mA, 0V8_SW 500 to 344 mA, 3V3_SYS 163
+    to 128 mA. A lease, name resolution, the time and HTTPS fetches
+    all worked over the polled card. That was the excess: the board
+    is now where Raspberry Pi OS's figures are, and 35% under the
+    2.75 W it drew before the clock was scaled. What still reads
+    high against them is 3V3_SYS (128 mA with a gigabit link, about
+    100 without, against about 60).
   - Also read there, not acted on: Linux's USB driver lets both
     controllers' transceivers suspend once it has initialised them
     (the SUSPHY bits); what the bootloader leaves in those bits is
