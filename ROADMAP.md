@@ -3171,6 +3171,12 @@ Order (each step ends gate-green):
     of the excess at most. The references are other people's boards
     without this one's NVMe HAT; this board's own figure under
     Raspberry Pi OS is the comparison to have.
+  - Tested on the board: with the NVMe HAT's ribbon out the rails
+    read the same (2.10 W no cable, 2.25 W with), so the HAT's link
+    is not it either. Linux stops every clock no driver claims once
+    it has booted; moss stops none, so `rp1clocks` now logs at start
+    which of RP1's clocks and PLLs the bootloader left running,
+    changing nothing. NOT YET RUN ON THE BOARD.
   - Not to be touched: RP1's PLL cores, clk_sys and clk_slow_sys
     (critical in clk-rp1.c); the RP1 RUN line; the always-on GPIO
     block's power-chip lines, which are the firmware's.

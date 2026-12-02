@@ -70,6 +70,55 @@ var clocks = [_]Clock{
     .{ .id = 18, .name = "pwm1", .at = 0x84, .xosc = 2, .max_hz = 76_800_000 },
 };
 
+/// Every clock the block has, by its control register: for the note
+/// of what the bootloader left running, and nothing else.
+const all_clocks = [_]struct { name: []const u8, at: u64 }{
+    .{ .name = "sys", .at = 0x14 },           .{ .name = "slow_sys", .at = 0x24 },
+    .{ .name = "dma", .at = 0x44 },           .{ .name = "uart", .at = 0x54 },
+    .{ .name = "eth", .at = 0x64 },           .{ .name = "pwm0", .at = 0x74 },
+    .{ .name = "pwm1", .at = 0x84 },          .{ .name = "audio_in", .at = 0x94 },
+    .{ .name = "audio_out", .at = 0xa4 },     .{ .name = "i2s", .at = 0xb4 },
+    .{ .name = "mipi0_cfg", .at = 0xc4 },     .{ .name = "mipi1_cfg", .at = 0xd4 },
+    .{ .name = "pcie_aux", .at = 0xe4 },      .{ .name = "usbh0_uframe", .at = 0xf4 },
+    .{ .name = "usbh1_uframe", .at = 0x104 }, .{ .name = "usbh0_susp", .at = 0x114 },
+    .{ .name = "usbh1_susp", .at = 0x124 },   .{ .name = "eth_tsu", .at = 0x134 },
+    .{ .name = "adc", .at = 0x144 },          .{ .name = "sdio_timer", .at = 0x154 },
+    .{ .name = "sdio_alt", .at = 0x164 },     .{ .name = "gp0", .at = 0x174 },
+    .{ .name = "gp1", .at = 0x184 },          .{ .name = "gp2", .at = 0x194 },
+    .{ .name = "gp3", .at = 0x1a4 },          .{ .name = "gp4", .at = 0x1b4 },
+    .{ .name = "gp5", .at = 0x1c4 },
+};
+/// The three PLLs: status at +0 (bit 31 locked), power-downs at +4
+/// (six bits, all set = off), the two output dividers at +0x10, +0x14.
+const plls = [_]struct { name: []const u8, at: u64 }{
+    .{ .name = "sys", .at = 0x8000 }, .{ .name = "audio", .at = 0xc000 }, .{ .name = "video", .at = 0x10000 },
+};
+
+/// Say what was found running, changing nothing: what the bootloader
+/// leaves on is what this board pays for until something stops it.
+fn noteAsFound() void {
+    var line: [200]u8 = undefined;
+    for ([_]bool{ true, false }) |want| {
+        var n: usize = 0;
+        for (if (want) "rp1clocks: found running:" else "rp1clocks: found stopped:") |ch| {
+            line[n] = ch;
+            n += 1;
+        }
+        for (all_clocks) |c| {
+            if ((reg(c.at).* & ctrl_enable != 0) != want) continue;
+            if (n + 1 + c.name.len > line.len) break;
+            line[n] = ' ';
+            @memcpy(line[n + 1 ..][0..c.name.len], c.name);
+            n += 1 + c.name.len;
+        }
+        _ = usys.log(glog, line[0..n]);
+    }
+    for (plls) |p| {
+        logf("rp1clocks: found pll_{s}: status {x:0>8}, power-downs {x:0>2}, outputs {x:0>8} {x:0>8}", .{ p.name, reg(p.at).*, reg(p.at + 4).* & 0x3f, reg(p.at + 0x10).*, reg(p.at + 0x14).* });
+    }
+    logf("rp1clocks: found sys control {x:0>8}, eth control {x:0>8}, output enables {x:0>8}", .{ reg(0x14).*, reg(0x64).*, reg(0x0).* });
+}
+
 var glog: u64 = 0;
 var base: u64 = 0;
 
@@ -131,6 +180,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     if (m.err != .ok) usys.exit(161);
     base = m.data[0];
     _ = usys.log(log_h, "rp1clocks: RP1's clock block held; handing its clocks out one at a time");
+    noteAsFound();
 
     while (true) {
         const r = usys.recvMsg(chan_h);
