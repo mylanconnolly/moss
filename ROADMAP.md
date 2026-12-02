@@ -3101,9 +3101,13 @@ Order (each step ends gate-green):
   shell's unit. The network service now answers from its first
   moment and holds only what would use the network until it has
   settled (see DESIGN). NOT YET RUN ON THE BOARD.
-  Asked for by the user the same day, not started: a way for msh to
-  run a command in the background, so a load and its readings can be
-  had at once.
+  Asked for by the user the same day: a way for msh to run a command
+  in the background, so a load and its readings can be had at once.
+  It has one (`spawn`, `dispatch`, `await`), and it works on the
+  board: with `burn` in a worker the rails read 3.40 W, the core
+  rail 2.11 W of it, against 1.8 W idle. (`burn` spins on the
+  processor's pause hint; real work would draw more.) A short form
+  (`bg { ... }`) is not written.
   `rp1clocks` knows one clock; each further RP1 peripheral (UARTs,
   I2C, SPI, audio, SD) adds a row, and the ones a PLL feeds need the
   PLLs owned there too.
