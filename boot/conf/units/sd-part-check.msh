@@ -1,0 +1,8 @@
+# The partition drill on the SD card, step 2. Its exit ends the boot.
+{ image: partdrill, arg: 258, profiles: [blk], after: sd-part-make, oneshot: true, essential: true,
+  give: [
+    { tag: disk, unit: sd-parts, part: 1 }
+    { tag: disk, unit: sd-parts, part: 0, index: 1 }
+    { tag: disk, unit: sd, index: 2 }
+    { tag: disk, unit: sd-parts, index: 3 }
+  ] }

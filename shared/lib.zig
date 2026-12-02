@@ -691,6 +691,7 @@ pub const ImageId = enum(u64) {
     vcfw = 54,
     parts = 55,
     partdrill = 56,
+    sdhci = 57,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1167,6 +1168,9 @@ pub const DeviceKind = enum(u64) {
     /// all of memory and takes addresses from this register: its holder
     /// is trusted as the kernel is.
     vc_mailbox = 40,
+    /// A standard SD host controller with its card: the Pi's card slot,
+    /// or a PCI function of that class.
+    sdhci = 41,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1174,7 +1178,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 41;
+pub const device_kind_count = 42;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

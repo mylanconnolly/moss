@@ -903,6 +903,35 @@ the next is given both by its unit file and checks each against the
 whole disk underneath, over both transports, both rings at once, then
 destroys the header at the front and asks the service again.
 
+### The SD card driver (2026-12-02)
+
+`user/sdhci.zig` (unit `sd`): an SD card behind a standard SD host
+controller, serving the block protocol through `blkserve`, so the card
+is derived and partitioned like any disk (`sd-parts`). It resets the
+controller, powers the card at 3.3 V, runs the start-up at 400 kHz,
+reads the size, widens to four data lines and asks for high speed
+(50 MHz, else 25).
+
+- **Programmed I/O, no DMA.** The driver copies each block through the
+  controller's data register. The controller is never handed an
+  address, so there is nothing to confine and no trust decision for
+  the board. The cost is speed and this program's processor time.
+- **Polled.** The controller's interrupt is not used; every wait is a
+  loop on the status register that yields now and then.
+- **Refused:** cards of 2 GB and under (byte addressing). Not done:
+  1.8 V signalling and the faster modes that need it; a card changed
+  while running.
+- The clock the controller divides comes from its capabilities
+  register; the unit's `arg` gives it in MHz for a board whose
+  controller reports none.
+- A device is an `sdhci` by PCI class 0x0805 (`pcisvc`) or by the
+  devicetree's `brcm,bcm2712-sdhci` (`dtsvc`).
+
+Drilled in the `blk` row, which now has a 4 GB card on QEMU's
+`sdhci-pci` beside the virtio disk: the partition drill runs a second
+time on the card (the table written through the driver, both
+partitions checked against the whole card, both transports).
+
 ## Filesystems and namespaces
 
 Per-process namespaces are pure capability topology (Plan 9 in spirit): a

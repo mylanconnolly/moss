@@ -1,0 +1,11 @@
+# The SD card: the one driver of the card slot's host controller,
+# serving the card as a disk. `arg` is the clock the controller divides,
+# in MHz, for a board whose controller does not report it (0: as
+# reported).
+{
+  image: sdhci
+  arg:   0
+  give: [
+    { tag: device, device: sdhci }
+  ]
+}

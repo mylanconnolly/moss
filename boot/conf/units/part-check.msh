@@ -1,6 +1,6 @@
 # The partition drill, step 2: given each partition of the table step 1
-# wrote, the whole disk to look underneath, and the partition service to ask. Its exit ends the boot.
-{ image: partdrill, arg: 2, profiles: [blk], after: part-make, oneshot: true, essential: true,
+# wrote, the whole disk to look underneath, and the partition service to ask. The same drill on the SD card follows (sd-part-make).
+{ image: partdrill, arg: 2, profiles: [blk], after: part-make, oneshot: true,
   give: [
     { tag: disk, unit: blk-parts, part: 1 }
     { tag: disk, unit: blk-parts, part: 0, index: 1 }

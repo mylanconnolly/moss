@@ -3081,10 +3081,20 @@ Order (each step ends gate-green):
       4 GB moss partition beside the boot one. NOT YET RUN ON THE
       BOARD: the Pi's bootloader starting from a GPT card. Nothing
       records which unit holds which partition.
-   b. An SD controller driver in userspace (`brcm,bcm2712-sdhci`; a
-      QEMU SD controller for the gate), programmed I/O first so the
-      controller writes no memory on its own and needs no DMA trust
-      decision.
+   b. ✅ under QEMU (2026-12-02): `user/sdhci.zig`, a standard SD
+      host controller's card as a disk, programmed I/O and polled
+      (see DESIGN, "The SD card driver"). NOT YET RUN ON THE BOARD:
+      `sd-parts` starts under the serial profile there, so a boot
+      logs the controller as found, the card, and its partitions.
+      Unknown until then: whether the Pi's controller reports its
+      base clock (if not, `arg: 200` in `sd.msh`; the bootloader's
+      log says 200 MHz), whether it reports the card present (its
+      card-detect is a GPIO; the driver tries regardless and logs
+      it), and whether the bootloader's settings survive the reset.
+      Open: the interrupt instead of polling; DMA with the board's
+      IOMMU if speed asks for it; the QEMU serial row logs that
+      `sd-parts` did not start (no controller there), because a
+      board has no way yet to say which units are its own.
    c. The Pi's root on the card's moss partition (`tools/rpi5-sd.sh
       --format` makes one, 4 GB): formatted on first boot, mounted
       after. Saved settings and the scaling policy wait on this.

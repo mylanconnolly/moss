@@ -1,0 +1,12 @@
+# The partitions of the SD card (`{ tag: disk, unit: sd-parts, part: 1 }`).
+# Started at boot under the serial profile, the Raspberry Pi 5's, so
+# the card and its table are in the log there; on a machine with no SD
+# controller the card driver has no device and init says this unit did
+# not start.
+{
+  image:    parts
+  profiles: [serial]
+  give: [
+    { tag: disk, unit: sd }
+  ]
+}

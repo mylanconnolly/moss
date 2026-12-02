@@ -235,6 +235,8 @@ fn probe(log_h: u64, slot: u8) void {
     const pin = cfg(u8, slot, 0x3d).*;
     const kind: u64 = if (vendor == virtio_vendor and device >= virtio_modern_base and device < virtio_modern_base + shared.virtio_kind_count)
         device - virtio_modern_base
+    else if (class == 0x0805) // an SD host controller, whoever made it
+        @intFromEnum(shared.DeviceKind.sdhci)
     else
         0;
     const bar = if (bar_index < 6) bars[bar_index] else bars[0];

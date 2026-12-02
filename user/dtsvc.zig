@@ -61,6 +61,8 @@ const known = [_]Known{
     .{ .compatible = "brcm,bcm2711-avs-monitor", .kind = .thermal, .interrupt = false },
     // The mailbox to the Raspberry Pi's firmware; polled.
     .{ .compatible = "brcm,bcm2835-mbox", .kind = .vc_mailbox, .interrupt = false },
+    // The card slot's SD host controller; polled.
+    .{ .compatible = "brcm,bcm2712-sdhci", .kind = .sdhci, .interrupt = false },
 };
 
 /// Devices found by where they are, when what they are does not single

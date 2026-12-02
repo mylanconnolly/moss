@@ -1,0 +1,4 @@
+# The partition drill again, on the SD card (profile blk, after the
+# virtio disk's): step 1, a table written through the whole card.
+{ image: partdrill, arg: 1, profiles: [blk], after: part-check, oneshot: true,
+  give: [{ tag: disk, unit: sd }] }

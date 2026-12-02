@@ -33,6 +33,8 @@ const p0: parttable.Part = .{ .type = parttable.type_boot, .id = @splat(0xb0), .
 const p1: parttable.Part = .{ .type = parttable.type_moss, .id = @splat(0x05), .first = 8192, .sectors = 8192, .name = parttable.named("moss") };
 
 var log_h: u64 = 0;
+/// The unit's arg, second byte: which disk this run is on, for its last line.
+var on_card = false;
 
 /// Room for a table's entries in one request.
 const buf_pages = parttable.entries_bytes / 4096;
@@ -138,6 +140,7 @@ const Disk = struct {
 export fn umain(log: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
     log_h = log;
     const setup = boot.take(chan_h);
+    on_card = (role >> 8) & 0xff != 0;
     switch (role & 0xff) {
         1 => make(setup.cap(.disk)),
         2 => check(setup.capAt(.disk, 0), setup.capAt(.disk, 1), setup.capAt(.disk, 2), setup.capAt(.disk, 3)),
@@ -258,7 +261,7 @@ fn check(c1: u64, c0: u64, whole_chan: u64, parts: u64) noreturn {
         if (whole.call(.{ .write = .{ .sector = 1, .off = 0, .count = 1 } }) != .ok) fail("the table's header could not be overwritten");
     }
 
-    _ = usys.log(log_h, "partdrill: PASS — two partitions given by their unit file, each held to its own sectors over both transports");
+    _ = usys.log(log_h, if (on_card) "partdrill: PASS (the card) — the same, on the SD card" else "partdrill: PASS — two partitions given by their unit file, each held to its own sectors over both transports");
     usys.exit(0);
 }
 
