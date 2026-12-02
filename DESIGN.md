@@ -938,6 +938,46 @@ policy is to reach it afterwards as a request on its control channel,
 from a step that runs once the filesystem is up, as saved network
 settings are applied; not built yet.
 
+### The system volume's key (2026-12-02)
+
+The partition the boot names is not handed to the filesystem. Its one
+holder is the key service (`user/unlock.zig`, unit `sysvol`), and the
+partition is laid out as a megabyte for a sealed key record
+(`lib/volkey.zig`: sector 0 and a copy in sector 8) followed by the
+filesystem's sectors.
+
+- The record is `usercred`'s, as for a login: a random seed sealed
+  under a key made from the passphrase (scrypt, cost 15 = 32 MB for a
+  new record, then AEGIS-256). The volume's key is derived from the
+  seed, so a passphrase can change without re-encrypting the volume
+  (changing it is not built).
+- The service asks on the console, not echoed. A record area that is
+  all zero is a new volume: the passphrase is asked for twice and the
+  record written, copy first. A record is opened; a wrong passphrase
+  is asked for again after a second. Anything else there is refused
+  and left alone: nothing is wiped to make room.
+- The filesystem service gets, through init (`unlock: sysvol` on its
+  `root:` give), the 32-byte key as its boot secret and a channel to
+  the sectors after the record (`BlkReq.derive`). It cannot read the
+  record or write over it, never sees the passphrase, and mossfs's
+  format is unchanged. Init holds the key for the moment it passes it
+  on, as it has always held the archive's test key.
+- Before starting the service init starts whatever seeds the entropy
+  pool on this machine (the units given `device: entropy`): a new
+  record needs random numbers and `getrandom` is fail-closed.
+- **Unattended** is a word in the boot's arguments. Gives may say
+  `unattended: true` or `false`; the service is then given the
+  archive's `conf/sysvol.pass` instead of the console and logs that
+  whoever has the disk can open the volume. It is for a machine that
+  must restart alone, and for the drill.
+- With no `root=` there is no key service: the stand-in disk gets the
+  archive's test key, as before. A memory disk has nothing to protect.
+
+The `sysvol` row runs the filesystem drill on a GPT disk the runner
+lays out, `root=` naming its system partition, unattended, twice on
+the one disk: the first boot writes the record and formats, the second
+opens both.
+
 ### The SD card driver (2026-12-02)
 
 `user/sdhci.zig` (unit `sd`): an SD card behind a standard SD host

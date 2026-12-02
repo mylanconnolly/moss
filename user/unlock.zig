@@ -1,0 +1,311 @@
+//! The system volume's key: the one holder of the partition the system
+//! is on, turning a passphrase into the volume's key (unit `sysvol`).
+//!
+//! The partition's first megabyte holds a sealed key record
+//! (`lib/volkey.zig`); the filesystem lives in the rest. This program
+//! is given the whole partition and the console. It reads the record,
+//! asks for the passphrase, unseals the volume's key, and then answers
+//! the supervisor with two things for the filesystem service: the key,
+//! and a channel to the partition's sectors after the record
+//! (`BlkReq.derive`) — so the filesystem can neither read the record
+//! nor write over it, and never sees a passphrase.
+//!
+//!   - A partition whose record area is all zero is new: the
+//!     passphrase is asked for twice, a random seed is sealed under it,
+//!     and the record is written (two copies).
+//!   - A record that is there is opened; a wrong passphrase is asked
+//!     for again after a pause, for as long as it takes.
+//!   - Anything else in the record's place (another volume, a damaged
+//!     record with no good copy) is refused and left alone. Nothing is
+//!     ever wiped to make room.
+//!
+//! Unattended: if the unit file hands over a passphrase from the boot
+//! archive (init does so only when the boot's arguments say
+//! `unattended`), it is used instead of the console, and the log says
+//! what that means: whoever has the disk has the passphrase. That is
+//! for a machine that must restart with nobody at it, and for the
+//! drill.
+//!
+//! The unit's arg is scrypt's cost for a NEW record (log2 N; 0 = 15,
+//! 32 MB and about a tenth of a second on the Pi 5). An existing
+//! record carries its own.
+
+const std = @import("std");
+const shared = @import("shared");
+const mosslib = @import("mosslib");
+const volkey = mosslib.volkey;
+const usercred = mosslib.usercred;
+const usys = @import("usys.zig");
+const boot = @import("boot.zig");
+
+comptime {
+    asm (usys.imageHeader("unlock"));
+}
+
+pub const panic = std.debug.FullPanic(uPanic);
+
+fn uPanic(_: []const u8, _: ?usize) noreturn {
+    usys.exit(255);
+}
+
+const max_ln = 15;
+/// scrypt's work area at the highest cost taken (128 * 2^ln * r, r = 8),
+/// and a little for its bookkeeping. In .bss: a page costs memory when
+/// first written, so a cheaper record uses less.
+var kdf_heap: [(128 << max_ln) * 8 + (256 << 10)]u8 = undefined;
+
+var log_h: u64 = 0;
+var part: u64 = 0;
+var buf: [*]u8 = undefined;
+var cons: u64 = 0;
+var cons_buf: [*]u8 = undefined;
+
+fn say(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+fn blk(req: shared.BlkReq) bool {
+    return switch (usys.callTyped(shared.BlkReq, shared.BlkResp, part, req, 0)) {
+        .ok => |rep| rep == .ok,
+        .err => false,
+    };
+}
+
+fn readSector(sector: u64, into: *[512]u8) bool {
+    if (!blk(.{ .read = .{ .sector = sector, .off = 0, .count = 1 } })) return false;
+    @memcpy(into, buf[0..512]);
+    return true;
+}
+
+fn writeSector(sector: u64, from: *const [512]u8) bool {
+    @memcpy(buf[0..512], from);
+    return blk(.{ .write = .{ .sector = sector, .off = 0, .count = 1 } });
+}
+
+// ------------------------------------------------------------ the console
+
+fn consWrite(text: []const u8) void {
+    if (cons == 0) return;
+    @memcpy(cons_buf[0..text.len], text);
+    _ = usys.callTyped(shared.ConsReq, shared.ConsResp, cons, .{ .write = .{ .len = text.len } }, 0);
+}
+
+/// A line typed at the console, not echoed. Its length.
+fn consLine(prompt: []const u8, out: []u8) usize {
+    consWrite(prompt);
+    var n: usize = 0;
+    while (true) {
+        const got = switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cons, .{ .read = .{ .max = 64 } }, 0)) {
+            .ok => |rep| switch (rep) {
+                .n => |r| r.n,
+                else => 0,
+            },
+            .err => usys.exit(176), // the console is gone: nobody can type
+        };
+        for (cons_buf[0..@min(got, 64)]) |c| switch (c) {
+            '\r', '\n' => {
+                consWrite("\r\n");
+                return n;
+            },
+            0x7f, 0x08 => n -|= 1,
+            else => if (c >= 0x20 and n < out.len) {
+                out[n] = c;
+                n += 1;
+            },
+        };
+    }
+}
+
+fn random(out: []u8) void {
+    // Fail-closed until a driver has seeded the pool; the supervisor
+    // starts those first.
+    var tries: usize = 0;
+    while (usys.getrandom(out) != .ok) : (tries += 1) {
+        if (tries == 1000) {
+            say("sysvol: no random numbers after ten seconds (no entropy driver seeded the pool); cannot make a key", .{});
+            usys.exit(177);
+        }
+        usys.sleepMs(10);
+    }
+}
+
+// --------------------------------------------------------------- the key
+
+var key: [32]u8 = undefined;
+var have_key = false;
+var data_first: u64 = 0;
+var data_count: u64 = 0;
+
+/// Everything up to holding the key. False: the partition is not ours
+/// to open, said in the log.
+fn open(given: []const u8, new_ln: u6) bool {
+    const sectors = switch (usys.callTyped(shared.BlkReq, shared.BlkResp, part, .capacity, 0)) {
+        .ok => |rep| switch (rep) {
+            .capacity => |c| c.sectors,
+            else => return false,
+        },
+        .err => return false,
+    };
+    if (sectors < volkey.reserved_sectors + 2048) {
+        say("sysvol: the system's partition is {d} sectors, too small for a key record and a volume", .{sectors});
+        return false;
+    }
+    var first: [512]u8 = undefined;
+    var copy: [512]u8 = undefined;
+    if (!readSector(volkey.record_sectors[0], &first) or !readSector(volkey.record_sectors[1], &copy)) {
+        say("sysvol: the system's partition could not be read", .{});
+        return false;
+    }
+    var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
+    var phrase: [128]u8 = undefined;
+    defer @memset(&phrase, 0);
+    const unattended = given.len != 0;
+    if (unattended) {
+        say("sysvol: UNATTENDED: the passphrase comes from the boot archive; whoever has this disk can open the volume", .{});
+    } else if (cons == 0) {
+        say("sysvol: no console to ask for the passphrase on, and the boot is not unattended", .{});
+        return false;
+    }
+
+    switch (volkey.decodeBoth(&first, &copy)) {
+        .other => {
+            say("sysvol: THE SYSTEM'S PARTITION HOLDS SOMETHING THAT IS NEITHER BLANK NOR A KEY RECORD; refusing to touch it", .{});
+            return false;
+        },
+        .blank => {
+            var n: usize = given.len;
+            if (unattended) {
+                @memcpy(phrase[0..n], given);
+            } else while (true) {
+                consWrite("\r\nThis disk has no system volume yet. Choose the passphrase that will open it.\r\n");
+                n = consLine("New passphrase: ", &phrase);
+                var again: [128]u8 = undefined;
+                defer @memset(&again, 0);
+                const m = consLine("Again: ", &again);
+                if (n != 0 and n == m and std.mem.eql(u8, phrase[0..n], again[0..m])) break;
+                consWrite(if (n == 0) "A passphrase cannot be empty.\r\n" else "Those were not the same.\r\n");
+            }
+            var seed: [usercred.seed_len]u8 = undefined;
+            defer @memset(&seed, 0);
+            var salt: [usercred.salt_len]u8 = undefined;
+            random(&seed);
+            random(&salt);
+            const rec = usercred.create(fba.allocator(), &seed, &salt, phrase[0..n], .{ .ln = new_ln, .r = 8, .p = 1 }) catch {
+                say("sysvol: sealing the new key failed", .{});
+                return false;
+            };
+            const sector = volkey.encode(&rec);
+            // The copy first: if this stops between the two, the record
+            // area is "a record" (the copy), never "blank with a key
+            // already in use".
+            if (!writeSector(volkey.record_sectors[1], &sector) or !writeSector(volkey.record_sectors[0], &sector) or !blk(.flush)) {
+                say("sysvol: writing the key record failed", .{});
+                return false;
+            }
+            const kp = usercred.Ed25519.KeyPair.generateDeterministic(seed) catch return false;
+            key = volkey.volumeKey(kp);
+            say("sysvol: a new key record written; the volume's key is sealed under the passphrase", .{});
+        },
+        .record => |rec| {
+            if (rec.kdf.ln > max_ln or rec.kdf.r != 8) {
+                say("sysvol: the key record asks for more memory than this program has (cost {d}, r {d})", .{ rec.kdf.ln, rec.kdf.r });
+                return false;
+            }
+            while (true) {
+                var n: usize = given.len;
+                if (unattended) @memcpy(phrase[0..n], given) else n = consLine("\r\nPassphrase for the system volume: ", &phrase);
+                fba.reset();
+                if (usercred.unlock(fba.allocator(), &rec, phrase[0..n])) |kp| {
+                    key = volkey.volumeKey(kp);
+                    break;
+                } else |_| {}
+                if (unattended) {
+                    say("sysvol: the boot archive's passphrase does not open this volume", .{});
+                    return false;
+                }
+                usys.sleepMs(1000);
+                consWrite("That passphrase does not open the volume.\r\n");
+            }
+            say("sysvol: the key record opened", .{});
+        },
+    }
+    @memset(&kdf_heap, 0);
+    data_first = volkey.reserved_sectors;
+    data_count = sectors - volkey.reserved_sectors;
+    have_key = true;
+    return true;
+}
+
+export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
+    log_h = log;
+    var setup = boot.take(chan_h);
+    part = setup.cap(.disk);
+    if (part == 0) usys.exit(169);
+    var given_buf: [128]u8 = undefined;
+    // The archive's file may end in a newline; the passphrase does not.
+    const given_raw = std.mem.trimEnd(u8, setup.secret(), "\r\n");
+    const given = given_buf[0..@min(given_raw.len, given_buf.len)];
+    @memcpy(given, given_raw[0..given.len]);
+    setup.wipeSecret();
+
+    const s = usys.shmCreate(1);
+    if (s.err != .ok) usys.exit(172);
+    const m = usys.shmMap(s.data[0]);
+    if (m.err != .ok) usys.exit(172);
+    buf = @ptrFromInt(m.data[0]);
+    switch (usys.callTyped(shared.BlkReq, shared.BlkResp, part, .setup, s.data[0])) {
+        .ok => {},
+        .err => usys.exit(173),
+    }
+    cons = setup.cap(.console);
+    if (cons != 0) {
+        const cs = usys.shmCreate(1);
+        const cm = if (cs.err == .ok) usys.shmMap(cs.data[0]) else cs;
+        if (cm.err != .ok) usys.exit(174);
+        cons_buf = @ptrFromInt(cm.data[0]);
+        switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cons, .setup, cs.data[0])) {
+            .ok => {},
+            .err => cons = 0,
+        }
+    }
+
+    const ln: u6 = if (arg & 0xff == 0 or arg & 0xff > max_ln) max_ln else @intCast(arg & 0xff);
+    _ = open(given, ln);
+    @memset(&given_buf, 0);
+
+    // The supervisor's questions: the key in two halves, then the
+    // filesystem's part of the partition. Refused when there is no key.
+    while (true) {
+        const r = usys.recvMsg(chan_h);
+        if (r.err == .peer_dead) usys.exit(0);
+        if (r.err != .ok) continue;
+        if (r.cap != 0) _ = usys.capDrop(r.cap);
+        const req = shared.decodeMsg(shared.VolReq, r.data);
+        if (req == null or !have_key or r.badge != 0) {
+            _ = usys.replyTyped(shared.VolResp, chan_h, .refused, 0);
+            continue;
+        }
+        switch (req.?) {
+            .key_lo => _ = usys.replyTyped(shared.VolResp, chan_h, .{ .words = .{
+                .a = std.mem.readInt(u64, key[0..8], .little),
+                .b = std.mem.readInt(u64, key[8..16], .little),
+            } }, 0),
+            .key_hi => _ = usys.replyTyped(shared.VolResp, chan_h, .{ .words = .{
+                .a = std.mem.readInt(u64, key[16..24], .little),
+                .b = std.mem.readInt(u64, key[24..32], .little),
+            } }, 0),
+            .disk => switch (usys.callTypedCap(shared.BlkReq, shared.BlkResp, part, .{ .derive = .{ .first = data_first, .count = data_count } }, 0)) {
+                .ok => |ok| {
+                    if (ok.rep != .ok or ok.cap == 0) {
+                        _ = usys.replyTyped(shared.VolResp, chan_h, .refused, 0);
+                        continue;
+                    }
+                    _ = usys.replyTyped(shared.VolResp, chan_h, .ok, ok.cap);
+                    _ = usys.capDrop(ok.cap);
+                },
+                .err => _ = usys.replyTyped(shared.VolResp, chan_h, .refused, 0),
+            },
+        }
+    }
+}

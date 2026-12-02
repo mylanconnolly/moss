@@ -64,6 +64,15 @@ pub fn guid(comptime text: *const [36]u8) Guid {
     return g;
 }
 
+/// Is `word` one of the boot arguments' space-separated words?
+pub fn hasWord(args: []const u8, word: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, args, " \t\r\n");
+    while (it.next()) |w| {
+        if (std.mem.eql(u8, w, word)) return true;
+    }
+    return false;
+}
+
 /// The GUID a boot's arguments name as the system's partition
 /// (`root=<GUID>` among space-separated words), or null: no such word,
 /// or not a GUID after it.

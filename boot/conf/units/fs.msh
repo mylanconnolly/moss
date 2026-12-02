@@ -1,6 +1,12 @@
-# The filesystem service: mossfs on the block driver, encrypted with the
-# key below (test material). Installs the program store into img/. Under
-# the serial profile its disk is the memory disk, formatted every boot.
+# The filesystem service: mossfs on a disk, encrypted. Installs the
+# program store into img/.
+# Its disk is the partition the boot's arguments name (`root=<its
+# GUID>`), held by the key service: that asks for the passphrase and
+# gives this service the volume's key and the sectors after the key
+# record. When the arguments name none, the disk is the stand-in named
+# here, whole, with the test key below: the virtio disk of the drills,
+# or under the serial profile the memory disk (formatted every boot;
+# what an installer's own system will run on).
 {
   image:  fs
   arg:    1
@@ -9,11 +15,8 @@
   give: [
     { tag: buf, shm: 1 }
     { secret: conf/fs.key }
-    { tag: disk, unit: blk, except: [serial] }
-    # On a real machine: the partition the boot's arguments name
-    # (`root=<its GUID>`). When they name none, the memory disk, which
-    # is what the drill and an installer's own system run on.
-    { tag: disk, root: ramblk, profiles: [serial] }
+    { tag: disk, root: blk, unlock: sysvol, except: [serial] }
+    { tag: disk, root: ramblk, unlock: sysvol, profiles: [serial] }
   ]
   install: true
 }

@@ -140,7 +140,7 @@ an mshl record with `image`, optional `arg`/`budget` (`kobj`, `user`,
 `cpu` in permille of a core or `"25%"`)/`cores` (a partition)/`grant`/`restart`,
 `give` lines (`{ tag: device, device: blk }`, `{ tag: disk, unit: blk }`,
 `{ tag: disk, unit: blk-parts, part: 1 }` for one partition of a disk,
-`{ tag: disk, root: ramblk }` for the partition the boot's `root=` names (the named unit's disk when it names none),
+`{ tag: disk, root: ramblk }` for the partition the boot's `root=` names (the named unit's disk when it names none; with `unlock: sysvol`, that partition's volume key and sectors from the key service),
 `{ tag: buf, shm: 1 }`, `{ secret: conf/x.key }` (a `secret:` or `file:` give is copied through the unit's `buf`, which must be listed too), `{ tag: view, fs: p,
 ro: true }`, `{ tag: net, netview: net }`, `{ tag: init, self: true }`,
 `{ tag: console, session: true }` for one of a session's own caps; add
@@ -187,7 +187,9 @@ Units without it remain services and are omitted from application discovery.
 A give may be `optional: true` — a device the machine lacks (`{ tag:
 device, device: net, index: 1, optional: true }`), a settings view on a
 boot with no disk — and is then skipped with a log line rather than
-failing the unit; the program sees the tag absent. A service's control
+failing the unit; the program sees the tag absent. A give may also be
+`unattended: true` or `false`: made only on a boot whose arguments say
+`unattended`, or only on one that does not. A service's control
 endpoint (the compositor's `display_control`, the network service's
 `net_control`) is minted by the service, handed to init with `ready`,
 and given on with `{ tag: …, unit: …, control: true }`.

@@ -77,6 +77,14 @@ const Give = struct {
     /// machine does not have, a settings view on a boot with no disk)
     /// is skipped, not fatal — the program sees the tag absent.
     optional: bool = false,
+    /// `unlock: UNIT` on a `root:` give: when the boot named a
+    /// partition, it is UNIT (the key service) that holds it, and the
+    /// receiver gets the volume's key and the sectors after the key
+    /// record.
+    unlock: []const u8 = "",
+    /// `unattended: true|false`: made only on a boot whose arguments
+    /// say `unattended`, or only on one that does not.
+    when_unattended: ?bool = null,
     /// `profiles: [...]`: made only under these boot profiles (bit per
     /// shared.BootProfile; 0 = any). `except: [...]`: not under these.
     /// How one unit takes a different dependency on a different machine
@@ -207,6 +215,8 @@ var devices: [boot.max_device_kinds][boot.max_index]u64 = @splat(@splat(0)); // 
 var entropy_cap: u64 = 0;
 /// The partition the boot's arguments name as the system's (`root=`).
 var root_part: ?[16]u8 = null;
+/// ... and say `unattended`.
+var unattended = false;
 // Session mode: the home view (views derive from it), the session's own
 // caps by tag (handed on with `session: true`), and the unit files read
 // from the home (they must outlive the parser's arena).
@@ -450,6 +460,8 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             } else continue;
             if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
             if (gr.get("optional")) |ov| give.optional = ov.asBool();
+            if (gr.get("unlock")) |x| give.unlock = poolDup(str(x) orelse continue);
+            if (gr.get("unattended")) |ov| give.when_unattended = ov.asBool();
             give.only = profileMask(gr.get("profiles"));
             give.except = profileMask(gr.get("except"));
             u.gives[u.ngives] = give;
@@ -540,6 +552,57 @@ fn ensureUp(u: *Unit) bool {
     return activate(u);
 }
 
+/// The system volume, for the filesystem service: its key (staged
+/// through the unit's buffer as any secret is, replacing one given
+/// before) and a channel to its sectors, both from the key service,
+/// which holds the partition and asks for the passphrase. This call
+/// returns when the passphrase has been typed.
+fn giveUnlocked(u: *Unit, g: Give) bool {
+    const svc = unitByName(g.unlock) orelse return false;
+    if (u.buf_va == 0) return false;
+    // A new key record needs random numbers: whatever seeds the pool on
+    // this machine starts first.
+    for (units[0..nunits]) |*e| {
+        if (e.up or e.activating or !applicable(e, 0)) continue;
+        for (e.gives[0..e.ngives]) |eg| {
+            if (eg.kind == .device and std.mem.eql(u8, eg.name, "entropy")) {
+                _ = ensureUp(e);
+                break;
+            }
+        }
+    }
+    if (!ensureUp(svc)) return false;
+    var key: [32]u8 = undefined;
+    defer @memset(&key, 0);
+    inline for (.{ shared.VolReq.key_lo, shared.VolReq.key_hi }, 0..) |req, half| {
+        switch (usys.callTyped(shared.VolReq, shared.VolResp, svc.chan_b, req, 0)) {
+            .ok => |rep| switch (rep) {
+                .words => |w| {
+                    std.mem.writeInt(u64, key[half * 16 ..][0..8], w.a, .little);
+                    std.mem.writeInt(u64, key[half * 16 + 8 ..][0..8], w.b, .little);
+                },
+                else => {
+                    logLine("init: the system volume was not opened; its key service is unit ", g.unlock);
+                    return false;
+                },
+            },
+            .err => return false,
+        }
+    }
+    const dst: [*]volatile u8 = @ptrFromInt(u.buf_va);
+    for (key, 0..) |b, i| dst[i] = b;
+    if (!boot.give(u.chan_b, .{ .secret = .{ .off = 0, .len = key.len } }, 0)) return false;
+    switch (usys.callTypedCap(shared.VolReq, shared.VolResp, svc.chan_b, .disk, 0)) {
+        .ok => |ok| {
+            if (ok.cap == 0) return false;
+            const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
+            _ = usys.capDrop(ok.cap);
+            return given;
+        },
+        .err => return false,
+    }
+}
+
 /// A channel to the partition with this GUID, asked of every partition
 /// service this machine has a disk for; 0 when none has it, or when
 /// more than one does (a copied disk: which is meant is not guessed).
@@ -584,6 +647,7 @@ fn applicable(u: *const Unit, depth: u32) bool {
     for (u.gives[0..u.ngives]) |g| {
         if (g.optional) continue;
         if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) continue;
+        if (g.when_unattended) |want| if (want != unattended) continue;
         switch (g.kind) {
             .device => {
                 if (std.mem.eql(u8, g.name, "entropy")) continue;
@@ -629,6 +693,7 @@ fn activate(u: *Unit) bool {
     for (u.gives[0..u.ngives]) |g| {
         if (!ok) break;
         if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) continue;
+        if (g.when_unattended) |want| if (want != unattended) continue;
         ok = giveOne(u, g);
         if (!ok and g.optional) {
             logLine("init: optional give skipped: ", @tagName(g.kind));
@@ -671,6 +736,9 @@ fn giveOne(u: *Unit, g: Give) bool {
     switch (g.kind) {
         .unit => {
             const dep = unitByName(g.name) orelse return false;
+            // A unit this machine has no device for is not started to
+            // find that out.
+            if (!applicable(dep, 0)) return false;
             if (!ensureUp(dep)) return false;
             const endpoint = if (g.control) dep.control_cap else dep.chan_b;
             return endpoint != 0 and boot.giveCapAt(u.chan_b, g.tag, g.index, endpoint);
@@ -812,6 +880,7 @@ fn giveOne(u: *Unit, g: Give) bool {
                 if (!ensureUp(dep)) return false;
                 return dep.chan_b != 0 and boot.giveCapAt(u.chan_b, g.tag, g.index, dep.chan_b);
             };
+            if (g.unlock.len != 0) return giveUnlocked(u, g);
             const cap = rootPartition(id);
             if (cap == 0) return false;
             const given = boot.giveCapAt(u.chan_b, g.tag, g.index, cap);
@@ -1194,6 +1263,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     devices = setup.devices;
     entropy_cap = setup.cap(.entropy);
     root_part = setup.root_part;
+    unattended = setup.unattended;
     _ = usys.capDrop(chan_h);
 
     const notif = usys.notifyCreate();

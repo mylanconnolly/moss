@@ -123,11 +123,13 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
     // Which partition the system is on, if the boot's arguments say:
     // root reads them (it holds the platform) and passes that one fact.
     var args_buf: [512]u8 = undefined;
-    if (parttable.rootArg(usys.bootArgs(platform_h, &args_buf))) |id| {
+    const args = usys.bootArgs(platform_h, &args_buf);
+    if (parttable.rootArg(args)) |id| {
         const std = @import("std");
         ok = ok and boot.give(b, .{ .root_part = .{
             .lo = std.mem.readInt(u64, id[0..8], .little),
             .hi = std.mem.readInt(u64, id[8..16], .little),
+            .flags = @intFromBool(parttable.hasWord(args, "unattended")),
         } }, 0);
     }
     ok = ok and boot.give(b, .go, 0);

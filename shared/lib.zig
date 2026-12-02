@@ -360,6 +360,27 @@ pub const PartResp = union(enum(u64)) {
     refused: void,
 };
 
+/// The system volume's key service (`user/unlock.zig`), asked by the
+/// supervisor on the filesystem service's behalf once a passphrase has
+/// opened the key record. Answered on the unbadged channel only.
+pub const VolReq = union(enum(u64)) {
+    /// -> words: the volume key's first and second eight bytes.
+    key_lo: void,
+    /// -> words: its third and fourth.
+    key_hi: void,
+    /// The reply attaches a block channel to the partition's sectors
+    /// after the key record: the filesystem's.
+    disk: void,
+};
+
+pub const VolResp = union(enum(u64)) {
+    ok: void,
+    words: struct { a: u64, b: u64 },
+    /// No key: the passphrase was never right, or the partition is not
+    /// a system volume's.
+    refused: void,
+};
+
 /// One clock of a clock controller, asked of its driver over a channel
 /// badged for that clock (`derive` is the supervisor's, as for pins).
 pub const ClockReq = union(enum(u64)) {
@@ -702,6 +723,7 @@ pub const ImageId = enum(u64) {
     parts = 55,
     partdrill = 56,
     sdhci = 57,
+    unlock = 58,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1206,7 +1228,9 @@ pub const BootReq = union(enum(u64)) {
     /// The partition the boot's arguments name as the system's
     /// (`root=<its GUID>`), as the 16 bytes a partition table holds.
     /// Root tells init; absent when the arguments name none.
-    root_part: struct { lo: u64, hi: u64 },
+    /// `flags` bit 0: the arguments also say `unattended` (the system
+    /// volume's passphrase is to come from the boot archive).
+    root_part: struct { lo: u64, hi: u64, flags: u64 },
 };
 
 pub const BootResp = union(enum(u64)) {

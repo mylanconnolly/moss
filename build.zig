@@ -100,6 +100,11 @@ pub fn build(b: *std.Build) void {
         "blk-test",
         "Run the virtio-blk demo (use with zig build run-blk, which attaches a disk)",
     ) orelse false;
+    const sysvol_test = b.option(
+        bool,
+        "sysvol-test",
+        "Run the filesystem drill on a GPT partition behind the system volume's key service (twice on one disk)",
+    ) orelse false;
     const fs_test = b.option(
         bool,
         "fs-test",
@@ -550,6 +555,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "netbrowse_test", netbrowse_test);
     build_opts.addOption(bool, "webfab_test", webfab_test);
     build_opts.addOption(bool, "webexit_test", webexit_test);
+    build_opts.addOption(bool, "sysvol_test", sysvol_test);
     build_opts.addOption(bool, "cascade_test", cascade_test);
     build_opts.addOption(bool, "terminal_test", terminal_test);
     build_opts.addOption(bool, "editor_test", editor_test);
@@ -656,6 +662,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "parts", .src = "user/parts.zig" },
         .{ .name = "partdrill", .src = "user/partdrill.zig" },
         .{ .name = "sdhci", .src = "user/sdhci.zig" },
+        .{ .name = "unlock", .src = "user/unlock.zig" },
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
@@ -904,7 +911,8 @@ pub fn build(b: *std.Build) void {
         "conf/units/blk-parts.msh",       "conf/units/part-make.msh",
         "conf/units/part-check.msh",      "conf/units/sd.msh",
         "conf/units/sd-parts.msh",        "conf/units/sd-part-make.msh",
-        "conf/units/sd-part-check.msh",
+        "conf/units/sd-part-check.msh",   "conf/units/sysvol.msh",
+        "conf/sysvol.pass",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -1063,7 +1071,7 @@ pub fn build(b: *std.Build) void {
             "terminal_test", "editor_test",     "activity_test",  "netconf_test",
             "console_test",  "nodes_test",      "nodevm_test",    "web_test",
             "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
-            "webfab_test",   "webexit_test",
+            "webfab_test",   "webexit_test",    "sysvol_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1616,6 +1624,8 @@ pub fn build(b: *std.Build) void {
         .target = host_target,
         .optimize = .Debug,
     });
+    // It lays out a partitioned disk for the system-volume row.
+    runner_mod.addImport("parttable", b.createModule(.{ .root_source_file = b.path("lib/parttable.zig"), .target = host_target, .optimize = .Debug }));
     const runner = b.addExecutable(.{ .name = "moss-check", .root_module = runner_mod });
     // The runner's own tests (log stamp stripping) ride with the host suite.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = runner_mod })).step);
@@ -1647,7 +1657,7 @@ pub fn build(b: *std.Build) void {
         "terminal_test", "editor_test",     "activity_test",  "netconf_test",
         "console_test",  "nodes_test",      "nodevm_test",    "web_test",
         "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
-        "webfab_test",   "webexit_test",
+        "webfab_test",   "webexit_test",    "sysvol_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1662,7 +1672,7 @@ pub fn build(b: *std.Build) void {
         "localeupd", "desktop",   "topbar",    "dock",     "listdemo",   "explorer",
         "browse",    "netbrowse", "cascade",   "terminal", "editor",     "activity",
         "netconf",   "console",   "nodes",     "nodevm",   "web",        "webpage",
-        "browser",   "jsrun",     "acid3",     "webfab",   "webexit",
+        "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

@@ -1,0 +1,23 @@
+# The system volume's key (the partition the boot's `root=` names): the
+# one holder of that partition. It asks for the passphrase on the
+# console, unseals the volume's key, and gives the filesystem service
+# the key and the sectors after the key record. Started by the
+# filesystem unit's `unlock: sysvol`, and only when the boot names a
+# partition.
+# `arg` is the cost of a NEW key record (scrypt's log2 N; 0 = 15, which
+# takes 32 MB).
+# On a boot whose arguments say `unattended` the passphrase is the boot
+# archive's instead, and the console is not used: for a machine that
+# must restart with nobody at it, and the drill. The volume is then
+# only as private as the disk.
+{
+  image:  unlock
+  arg:    0
+  budget: { user: 40mb }
+  give: [
+    { tag: buf, shm: 1 }
+    { tag: disk, root: ramblk }
+    { tag: console, unit: uart, unattended: false }
+    { secret: conf/sysvol.pass, unattended: true }
+  ]
+}

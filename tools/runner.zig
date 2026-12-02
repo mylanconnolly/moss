@@ -16,7 +16,10 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial };
+const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol };
+
+/// The system partition's own GUID on the sysvol row's disk.
+const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
 
 const Spec = struct {
     name: []const u8,
@@ -123,6 +126,21 @@ const specs = [_]Spec{
     .{ .name = "vm", .pass = "vm-test: PASS", .extra = "guest> guest: tick 3" },
     .{ .name = "guest", .pass = "guest-test: PASS", .extra = "guest| [info ] smp: 4 cores online", .always_extra = "guest-hello: hello from EL0, inside a moss guest of moss" },
     .{ .name = "vmnode", .kind = .vmnode, .pass = "vmnode-test: PASS", .extra = "fabric-test: node 2 joined the fabric via seed 1", .always_extra = "guest| [info ] smp: 4 cores online", .timeout_s = 180 },
+    // The fs drill again, on a partition of a GPT disk the runner lays
+    // out: found by the GUID in `root=`, opened by the key service with
+    // the archive's passphrase (`unattended`), and opened again on the
+    // second run.
+    .{
+        .name = "sysvol",
+        .kind = .sysvol,
+        .pass = "sysvol-test: PASS",
+        .extra = "sysvol: a new key record written",
+        .always_extra = "alice: v2 ops verified",
+        .extra2 = "init: the system partition named at boot is on blk-parts",
+        .second_run_extra = "sysvol: the key record opened",
+        .append = "profile=fs unattended root=" ++ sysvol_root,
+        .timeout_s = 180,
+    },
     .{
         .name = "fs",
         .kind = .blk,
@@ -484,6 +502,8 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
     if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser) try makeDisk(disk);
 
+    if (spec.kind == .sysvol) try makeSysvolDisk(disk);
+
     if (!try runOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
     if (spec.second_run_extra) |extra2| {
         return runOnce(spec, bin, disk, 2, extra2, polls);
@@ -498,6 +518,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     var args: std.ArrayList([]const u8) = .empty;
     try appendBase(&args, log_path, bin, spec.name, spec.append);
     switch (spec.kind) {
+        .sysvol => try appendDisk(&args, disk),
         .blk => {
             try appendDisk(&args, disk);
             // An SD card behind a standard host controller, for the
@@ -6403,6 +6424,28 @@ fn appendDisk(args: *std.ArrayList([]const u8), disk: []const u8) !void {
         "-device",
         "virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=hd",
     });
+}
+
+/// A 64 MB disk with a GPT: a 2 MB boot partition and the rest for the
+/// system, whose GUID is `sysvol_root`. Everything else zero, so the
+/// key service finds no record and the filesystem no volume.
+fn makeSysvolDisk(path: []const u8) !void {
+    const parttable = @import("parttable");
+    const sectors: u64 = (64 << 20) / 512;
+    const first: u64 = 2048 + 4096;
+    var img: parttable.Image = undefined;
+    try parttable.build(&img, &.{
+        .{ .type = parttable.type_boot, .id = @splat(0xb0), .first = 2048, .sectors = 4096, .name = parttable.named("boot") },
+        .{ .type = parttable.type_moss, .id = parttable.parseGuid(sysvol_root).?, .first = first, .sectors = parttable.Place.lastUsable(sectors) - first + 1, .name = parttable.named("moss") },
+    }, @splat(0xd1), sectors);
+    const f = try cwd.createFile(io, path, .{ .truncate = true });
+    defer f.close(io);
+    try f.setLength(io, sectors * 512);
+    try f.writePositionalAll(io, &img.protective, 0);
+    try f.writePositionalAll(io, &img.primary, 512);
+    try f.writePositionalAll(io, &img.entries, parttable.Place.primaryEntries() * 512);
+    try f.writePositionalAll(io, &img.entries, parttable.Place.backupEntries(sectors) * 512);
+    try f.writePositionalAll(io, &img.backup, parttable.Place.backupHeader(sectors) * 512);
 }
 
 /// A fresh scratch disk — unless MOSS_KEEP_DISK is set and one exists,

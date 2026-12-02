@@ -382,6 +382,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.sysvol_test) {
+        _ = sched.spawn("boot-watch", sysvolTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.fs_test) {
         _ = sched.spawn("boot-watch", fsTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1145,6 +1151,14 @@ fn fontrescanTestWorker(_: u64) void {
 /// The fs drill: a system boot under profile "fs" — root, init, and the
 /// unit files do everything; the kernel spawns root and holds the leak
 /// bar when the drill's essential unit has exited.
+/// The system-volume drill: the filesystem drill's profile, booted with
+/// `root=` naming a partition of a GPT disk and `unattended`, so the
+/// volume is found by its GUID, opened by the key service, and (on the
+/// second run) opened again.
+fn sysvolTestWorker(_: u64) void {
+    systemDrill("sysvol");
+}
+
 fn fsTestWorker(_: u64) void {
     systemDrill("fs");
 }

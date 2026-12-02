@@ -3113,9 +3113,17 @@ Order (each step ends gate-green):
    archive's test key, so it is not protected, and that step changes
    the partition's layout: what the card holds until then is thrown
    away.
-   c. The Pi's root on the card's moss partition (`tools/rpi5-sd.sh
-      --format` makes one, 4 GB): formatted on first boot, mounted
-      after. Saved settings and the scaling policy wait on this.
+   c. ✅ under QEMU (2026-12-02): the system on the partition the
+      boot names, behind a passphrase (see DESIGN, "The system
+      volume's key"; the `sysvol` row). On the board the volume
+      without a key service ran and persisted (above). NOT YET RUN ON
+      THE BOARD: the passphrase prompt on the Pi's console. The card
+      must be laid out again first (`tools/rpi5-sd.sh --format`): the
+      volume made this afternoon starts where the key record now
+      goes, and the service refuses it rather than wipe it.
+      Open: changing a passphrase; kernel log lines can land in the
+      middle of the prompt; saved settings and the scaling policy can
+      now be kept, and are not yet.
    d. NVMe under QEMU on both ports, then the HAT's link and the DMA
       trust decision for it (item 6 above). The Raspberry Pi OS on the
       NVMe may be overwritten (the user, 2026-12-02).

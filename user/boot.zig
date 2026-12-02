@@ -30,6 +30,8 @@ pub const Setup = struct {
     arg_buf: [24]u8 = @splat(0),
     /// The partition the boot named as the system's, if it named one.
     root_part: ?[16]u8 = null,
+    /// ... and that the boot is unattended.
+    unattended: bool = false,
     arg_len: usize = 0,
 
     pub fn cap(s: *const Setup, tag: shared.CapTag) u64 {
@@ -160,6 +162,7 @@ pub fn takeExport(chan_h: u64, exported: u64) Setup {
                 @import("std").mem.writeInt(u64, id[0..8], p.lo, .little);
                 @import("std").mem.writeInt(u64, id[8..16], p.hi, .little);
                 s.root_part = id;
+                s.unattended = p.flags & 1 != 0;
             },
         }
         _ = usys.replyTyped(shared.BootResp, chan_h, if (ok) .ok else .refused, 0);
