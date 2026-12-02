@@ -3120,7 +3120,11 @@ Order (each step ends gate-green):
   cores ran at 2400, so the request may have been taken as no change.
   The service now asks for the most first, and `cpu` times a loop
   itself (`spin_mhz`) so the firmware's word is not the only evidence.
-  NOT YET RUN ON THE BOARD.
+  Confirmed on the board: idle it reads 1500 MHz set and measured,
+  1499 by the loop, core 720 mV (from 868). The step up under load
+  has not been watched. Idle with the fan off the SoC sat at 46 C
+  after five minutes, which says little: the board's draw in watts
+  is not measured yet, and should be before more tuning.
   **Asked for by the user (2026-12-02), not started:** tools to choose
   how the clock is scaled, for different uses (hold the least for a
   quiet, cool machine; hold the most for latency; follow the load as
