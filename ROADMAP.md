@@ -3114,6 +3114,24 @@ Order (each step ends gate-green):
   quarter-second reaction are a start, not a governor to keep: steps
   between, and the kernel telling the service a core woke busy and not
   being asked four times a second, are open.
+  On the board (2026-12-02) the firmware answered "1500 MHz" to the
+  first request and nothing changed: measured 2400 MHz and 868 mV
+  before and after. Its own record said 1500 at hand-over while the
+  cores ran at 2400, so the request may have been taken as no change.
+  The service now asks for the most first, and `cpu` times a loop
+  itself (`spin_mhz`) so the firmware's word is not the only evidence.
+  NOT YET RUN ON THE BOARD.
+  **Asked for by the user (2026-12-02), not started:** tools to choose
+  how the clock is scaled, for different uses (hold the least for a
+  quiet, cool machine; hold the most for latency; follow the load as
+  now, with its thresholds), and the choice kept across boots once
+  the board has storage that survives one. The shape that fits: the
+  thermal service's policy becomes a setting it reads from a conf
+  file as other services do (`conf/thermal.msh`) and can be told to
+  re-read; a shell command and a Settings page write that file
+  through the settings path, so the authority to change the policy is
+  the authority to write that file and the service still takes no
+  orders over its channel from whoever can merely read it.
   Still to do, in order:
   1. What happens at the critical temperature (110 C): today a log
      line and the fan flat out. It needs the authority to slow the

@@ -110,6 +110,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
             .min_mhz = @intCast(c.min_hz / 1_000_000),
             .max_mhz = @intCast(c.max_hz / 1_000_000),
             .measured_mhz = @intCast(p.measured_hz / 1_000_000),
+            .spin_mhz = @intCast(spinMhz()),
             .core_mv = @intCast(p.core_uv / 1000),
             .under_voltage = p.throttled & 0x1_0001 != 0,
             .throttled = p.throttled & 0xe_000e != 0,
@@ -119,6 +120,30 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
 }
 
 pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "temp", "cpu" };
+
+/// Millions of turns a second of a two-instruction loop that these
+/// cores run at one cycle a turn: the processor's clock, near enough,
+/// from nothing the firmware says. The best of three, as an interrupt
+/// can only make a run slower. 0 where there is no such loop.
+fn spinMhz() u64 {
+    if (@import("builtin").cpu.arch != .aarch64) return 0;
+    const turns: u64 = 4_000_000;
+    var best: u64 = 0;
+    for (0..3) |_| {
+        const t0 = usys.cycles();
+        asm volatile (
+            \\   mov x9, %[n]
+            \\1: subs x9, x9, #1
+            \\   b.ne 1b
+            :
+            : [n] "r" (turns),
+            : .{ .x9 = true, .nzcv = true });
+        const dt = usys.cycles() -% t0;
+        if (dt == 0) continue;
+        best = @max(best, turns * usys.cycleHz() / dt / 1_000_000);
+    }
+    return best;
+}
 
 /// The board's firmware driver, when this host was given it (`cpu`).
 pub var firmware: u64 = 0;
@@ -131,6 +156,9 @@ pub const Cpu = struct {
     min_mhz: i64,
     max_mhz: i64,
     measured_mhz: i64,
+    /// The clock as this program finds it: a loop of one cycle a turn,
+    /// timed against the counter. Not the firmware's word.
+    spin_mhz: i64,
     core_mv: i64,
     under_voltage: bool,
     throttled: bool,

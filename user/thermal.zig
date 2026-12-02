@@ -163,7 +163,13 @@ fn takeCpu(setup: *const boot.Setup) bool {
     }
     if (cpu_min == 0 or cpu_max <= cpu_min) return false;
     _ = busiest();
-    return prev_now != 0;
+    if (prev_now == 0) return false;
+    // Start from the most, asked for and not assumed: the firmware
+    // hands over at its most with its own record saying the least
+    // (read on the board, 2026-12-02), and asking it for the least
+    // then changed nothing.
+    setCpu(true, "start");
+    return true;
 }
 
 fn govern() void {
