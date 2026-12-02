@@ -3172,7 +3172,9 @@ Order (each step ends gate-green):
       leave up as it does RP1's: reset, link training, its windows),
       and the DMA trust decision for it (item 6 above), since that
       link has no IOMMU. The driver confines itself to its own DMA
-      pages; what confines the controller there is the open question.
+      pages. Decided (the user, 2026-12-02): the controller is
+      confined by the bridge, its inbound window limited to a block
+      of memory kept for the driver's DMA; not trusted by name.
       The Raspberry Pi OS on the NVMe may be overwritten (the user,
       2026-12-02).
    e. The installer: an ordinary program given the source and target
