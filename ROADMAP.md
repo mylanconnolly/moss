@@ -3106,8 +3106,10 @@ Order (each step ends gate-green):
    service was up at +0.60 s (before the card), and the filesystem
    formatted the 4096 MB partition and took the store: 60 images in
    5.3 s and the assets in 1.7 s, the prompt at +8.0 s. That is about
-   2.6 MB/s written through the polled, block-at-a-time driver. NOT
-   YET SEEN: a second boot opening the same volume. Until the passphrase step it is formatted with the
+   2.6 MB/s written through the polled, block-at-a-time driver. The
+   second boot opened the same volume (`existing mossfs found
+   (encrypted, key verified)`), installed nothing, and had the
+   prompt at +1.0 s. Until the passphrase step it is formatted with the
    archive's test key, so it is not protected, and that step changes
    the partition's layout: what the card holds until then is thrown
    away.
