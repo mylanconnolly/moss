@@ -3126,8 +3126,11 @@ Order (each step ends gate-green):
   MHz as it started and it fell back to 1500 two seconds after the
   loop ended. The fan stepping up past 50 C is still unseen: one
   busy core does not heat the board enough. `burn SECONDS CORES`
-  in the shell is the tool for it (2026-12-02; not yet run on the
-  board).
+  in the shell is the tool for it (2026-12-02). With it, four cores
+  busy for some minutes: the clock rose and fell as before, and at
+  50.1 C the fan went to step 1 (29%). Still unseen: the fan's
+  measured speed at a step, the higher steps, and the steps back
+  down.
   Found on the way: the interactive shell sits at 40.7 of its 48 MB
   before it spawns anything, and a worker needs 8, so 56 KB of static
   data in a command was enough to make `run` fail on x86_64 for want
