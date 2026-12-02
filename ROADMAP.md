@@ -3126,7 +3126,9 @@ Order (each step ends gate-green):
       at the console: a new passphrase (an empty one and a mismatch
       refused first), then a wrong one and the right one. It fails if
       the key service says UNATTENDED on such a boot. The drill had
-      only ever run unattended, where the fault changes nothing. The card
+      only ever run unattended, where the fault changes nothing.
+      With the fix the prompt worked on the board (the user, the
+      same day). The card
       must be laid out again first (`tools/rpi5-sd.sh --format`): the
       volume made this afternoon starts where the key record now
       goes, and the service refuses it rather than wipe it.
