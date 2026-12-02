@@ -3101,8 +3101,13 @@ Order (each step ends gate-green):
    memory disk on purpose. Built and drilled (the `blk` row finds a
    partition by its GUID; the serial row takes the stand-in). The
    thermal service starts before the filesystem (`early: true`).
-   NOT YET RUN ON THE BOARD: the Pi's system on the card's moss
-   partition. Until the passphrase step it is formatted with the
+   Run on the board the same day, first boot: the bootloader passed
+   `root=50dfd010-...`, init found it on `sd-parts`, the thermal
+   service was up at +0.60 s (before the card), and the filesystem
+   formatted the 4096 MB partition and took the store: 60 images in
+   5.3 s and the assets in 1.7 s, the prompt at +8.0 s. That is about
+   2.6 MB/s written through the polled, block-at-a-time driver. NOT
+   YET SEEN: a second boot opening the same volume. Until the passphrase step it is formatted with the
    archive's test key, so it is not protected, and that step changes
    the partition's layout: what the card holds until then is thrown
    away.
