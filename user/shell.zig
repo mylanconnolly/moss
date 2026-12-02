@@ -456,7 +456,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (is(name, "mem")) {
         const r = usys.sysInfo(spawner_h);
         if (r.err != .ok) return it.fail("mem: introspection denied", .{});
-        return try mshl.toValue(a, Mem{ .free_mb = @intCast(r.data[0] >> 20), .total_mb = @intCast(r.data[1] >> 20), .cores = @intCast(r.data[2]), .uptime_s = @intCast(r.data[3] / 10) });
+        return try mshl.toValue(a, Mem{ .free_mb = @intCast(r.data[0] >> 20), .total_mb = @intCast(r.data[1] >> 20), .cores = @intCast(r.data[2]), .uptime_s = @intCast(r.data[3] * usys.tick_ms / 1000) });
     }
     if (is(name, "svc")) return try svcTable(it);
     if (is(name, "start") or is(name, "stop")) {

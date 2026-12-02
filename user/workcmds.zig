@@ -749,7 +749,7 @@ fn sysStats(it: *mshl.Interp) mshl.Error!Value {
     pushHistory(&stat_cpu_hist, @intCast(cpu_pm));
     pushHistory(&stat_mem_hist, @intCast(mem_pm));
     if (stat_hist_len < history_len) stat_hist_len += 1;
-    const uptime_s = words[S.uptime_ticks] / 10;
+    const uptime_s = words[S.uptime_ticks] * usys.tick_ms / 1000;
     if (!stat_announced and log_h != 0) {
         stat_announced = true;
         var l: [80]u8 = undefined;

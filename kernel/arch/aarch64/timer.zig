@@ -1,4 +1,4 @@
-//! Generic timer, per core: fixed 100ms tick driving preemption
+//! Generic timer, per core: fixed 10 ms tick driving preemption
 //! everywhere; core 0 is the timekeeper (uptime, sleeper wakeups). At EL1
 //! it is the virtual timer, CNTV (PPI 27) — the one a hypervisor can
 //! hand a guest without trapping, and identical to the physical one when

@@ -130,7 +130,7 @@ pub const Syscall = enum(u64) {
     /// The entropy cap gates it (the virtio-rng driver holds one).
     rng_seed = 28,
     /// timer_arm(notification, period_ticks, bits): signal the
-    /// notification with `bits` every `period_ticks` (100ms ticks); 0
+    /// notification with `bits` every `period_ticks` (10 ms ticks); 0
     /// disarms. A clock as a notification — the same wake path as an
     /// IRQ, so a serving thread's recv is interrupted on time.
     timer_arm = 29,

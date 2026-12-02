@@ -35,7 +35,7 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 var dev_h: u64 = 0;
 var entropy_h: u64 = 0;
 
-const default_reseed_ticks: u64 = 300; // 30s on the 100ms tick
+const default_reseed_ticks: u64 = 300; // 30 s, in tenths of a second
 
 export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     switch (arg & 0xff) {
