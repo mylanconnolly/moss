@@ -3064,6 +3064,43 @@ Order (each step ends gate-green):
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
+   The plan agreed 2026-12-02 (the user's order: the SD card
+   read/write, then installing to the NVMe from the card, then other
+   drives). The installer speaks only the block protocol, so each new
+   kind of drive is one more driver behind it:
+   a. A partition service: owns a whole disk, reads its table, hands
+      out one channel per partition (as `rp1pins` does pins). mossfs
+      gets a partition and sees nothing else.
+   b. An SD controller driver in userspace (`brcm,bcm2712-sdhci`; a
+      QEMU SD controller for the gate), programmed I/O first so the
+      controller writes no memory on its own and needs no DMA trust
+      decision.
+   c. The Pi's root on a second partition of the card
+      (`tools/rpi5-sd.sh` makes it): formatted on first boot, mounted
+      after. Saved settings and the scaling policy wait on this.
+   d. NVMe under QEMU on both ports, then the HAT's link and the DMA
+      trust decision for it (item 6 above). The Raspberry Pi OS on the
+      NVMe may be overwritten (the user, 2026-12-02).
+   e. The installer: an ordinary program given the source and target
+      disks by its unit. It writes the target's table, copies the boot
+      partition block for block (no FAT code yet; the target's boot
+      partition is then the source's size), formats mossfs and copies
+      the system. The Pi's bootloader reads the NVMe's FAT itself.
+   f. USB mass storage later, the same protocol.
+   Asked for by the user the same day, not started and not scheduled:
+   - Tools for a user with the permission to format and erase drives,
+     as separate small commands over the same capabilities the
+     installer holds.
+   - Growing a mossfs volume into a larger partition.
+   - Tuning mossfs to the medium (SD card, NVMe, USB drive, spinning
+     disk): what the knobs are is not designed.
+   - A passphrase for the system volume. Today its key is the file
+     `conf/fs.key` in the boot archive (test material), so on a real
+     disk the key sits beside the data and protects nothing. The
+     pieces exist for logins (`lib/usercred`: scrypt, a sealed seed);
+     the system volume would need a sealed key record on the disk and
+     a prompt on the console before the filesystem starts. A machine
+     with a passphrase cannot boot unattended.
 
 - **The network service's files share their state (2026-12-01).** The
   split into `user/net/` put each module-level variable in the file
