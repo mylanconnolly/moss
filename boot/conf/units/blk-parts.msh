@@ -3,7 +3,8 @@
 # reads and writes go straight to the block driver, which holds each
 # channel to its partition's sectors.
 {
-  image: parts
+  image:      parts
+  partitions: true
   give: [
     { tag: disk, unit: blk }
   ]

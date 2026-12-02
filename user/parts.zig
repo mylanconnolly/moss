@@ -24,6 +24,7 @@
 //! partition both get a channel to it; that is their unit files'
 //! mistake to avoid, as it is for two units given the same whole disk.
 
+const std = @import("std");
 const shared = @import("shared");
 const mosslib = @import("mosslib");
 const parttable = mosslib.parttable;
@@ -34,7 +35,7 @@ comptime {
     asm (usys.imageHeader("parts"));
 }
 
-pub const panic = @import("std").debug.FullPanic(uPanic);
+pub const panic = std.debug.FullPanic(uPanic);
 
 fn uPanic(_: []const u8, _: ?usize) noreturn {
     usys.exit(255);
@@ -96,20 +97,42 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                     reply(chan_h, .refused);
                     continue;
                 };
-                switch (usys.callTypedCap(shared.BlkReq, shared.BlkResp, disk, .{ .derive = .{ .first = p.first, .count = p.sectors } }, 0)) {
-                    .ok => |ok| {
-                        if (ok.rep != .ok or ok.cap == 0) {
-                            if (ok.cap != 0) _ = usys.capDrop(ok.cap);
-                            reply(chan_h, .refused);
-                            continue;
-                        }
-                        _ = usys.replyTyped(shared.PartResp, chan_h, .ok, ok.cap);
-                        _ = usys.capDrop(ok.cap);
-                    },
-                    .err => reply(chan_h, .refused),
-                }
+                handOut(chan_h, p);
+            },
+            .derive_id => |q| {
+                var id: [16]u8 = undefined;
+                std.mem.writeInt(u64, id[0..8], q.lo, .little);
+                std.mem.writeInt(u64, id[8..16], q.hi, .little);
+                const t = table orelse {
+                    reply(chan_h, .refused);
+                    continue;
+                };
+                const p = for (t) |maybe| {
+                    const cand = maybe orelse continue;
+                    if (std.mem.eql(u8, &cand.id, &id)) break cand;
+                } else {
+                    reply(chan_h, .refused);
+                    continue;
+                };
+                handOut(chan_h, p);
             },
         }
+    }
+}
+
+/// Reply with a channel to `p`'s sectors, from the driver.
+fn handOut(chan_h: u64, p: parttable.Part) void {
+    switch (usys.callTypedCap(shared.BlkReq, shared.BlkResp, disk, .{ .derive = .{ .first = p.first, .count = p.sectors } }, 0)) {
+        .ok => |ok| {
+            if (ok.rep != .ok or ok.cap == 0) {
+                if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+                reply(chan_h, .refused);
+                return;
+            }
+            _ = usys.replyTyped(shared.PartResp, chan_h, .ok, ok.cap);
+            _ = usys.capDrop(ok.cap);
+        },
+        .err => reply(chan_h, .refused),
     }
 }
 
@@ -167,13 +190,13 @@ fn describe(sectors: u64) void {
     say("parts: a disk of {d} sectors, {d} partition(s){s}", .{ sectors, n, if (from_backup) "; the table at the front is damaged, read from the copy at the end" else "" });
     for (t, 0..) |p, i| {
         const q = p orelse continue;
-        say("parts: {d}: {s} '{s}', {d} sectors from {d} ({d} MB)", .{ i, @tagName(q.kind()), @import("std").mem.sliceTo(&q.name, 0), q.sectors, q.first, q.sectors / 2048 });
+        say("parts: {d}: {s} '{s}', {d} sectors from {d} ({d} MB)", .{ i, @tagName(q.kind()), std.mem.sliceTo(&q.name, 0), q.sectors, q.first, q.sectors / 2048 });
     }
 }
 
 fn say(comptime fmt: []const u8, args: anytype) void {
     var line: [160]u8 = undefined;
-    _ = usys.log(log, @import("std").fmt.bufPrint(&line, fmt, args) catch return);
+    _ = usys.log(log, std.fmt.bufPrint(&line, fmt, args) catch return);
 }
 
 fn reply(chan_h: u64, resp: shared.PartResp) void {

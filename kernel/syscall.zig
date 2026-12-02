@@ -67,6 +67,7 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .device_register => sysDeviceRegister(d, frame),
         .platform_register => sysPlatformRegister(d, frame),
         .devicetree_map => sysDevicetreeMap(d, frame),
+        .boot_args => sysBootArgs(d, frame),
         .console_claim => sysConsoleClaim(d, frame),
         .console_read => sysConsoleRead(d, frame),
         .irq_bind => sysIrqBind(d, frame.arg(0), frame.arg(1), frame.arg(2)),
@@ -262,6 +263,23 @@ fn sysDevicetreeMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const va = domain.mapReadOnly(d, blob.base, blob.size) catch return errno(.no_space);
     frame.set(1, va);
     frame.set(2, blob.size);
+    return errno(.ok);
+}
+
+/// What firmware passed at boot, kept by main as it found it.
+pub var boot_args_buf: [512]u8 = undefined;
+pub var boot_args_len: usize = 0;
+
+fn sysBootArgs(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    _ = d.captable.?.lookup(h, .platform) orelse return errno(.bad_handle);
+    const ptr = frame.arg(1);
+    const len = @min(frame.arg(2), boot_args_len);
+    domain.uaccessEnter(d);
+    defer domain.uaccessLeave(d);
+    if (!userRangeWritable(d, ptr, len)) return errno(.fault);
+    arch.uaccess.copyToUser(ptr, boot_args_buf[0..len]);
+    frame.set(1, len);
     return errno(.ok);
 }
 

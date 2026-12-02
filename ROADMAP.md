@@ -3091,9 +3091,21 @@ Order (each step ends gate-green):
       50 MHz in 27 ms; `parts` listed boot (512 MB) and moss
       (4096 MB). Nothing has been written to the card by moss yet.
       Open: the interrupt instead of polling; DMA with the board's
-      IOMMU if speed asks for it; the QEMU serial row logs that
-      `sd-parts` did not start (no controller there), because a
-      board has no way yet to say which units are its own.
+      IOMMU if speed asks for it. (`sd-parts` no longer starts
+      under the serial profile: init starts it when the boot names a
+      partition.)
+   Decided on the way (2026-12-02, see DESIGN "Which units a machine
+   runs"): unit files do not name machines. A unit is for a machine
+   that has its devices; the system's partition is named by the
+   boot's arguments (`root=<partition GUID>`); no `root=` is the
+   memory disk on purpose. Built and drilled (the `blk` row finds a
+   partition by its GUID; the serial row takes the stand-in). The
+   thermal service starts before the filesystem (`early: true`).
+   NOT YET RUN ON THE BOARD: the Pi's system on the card's moss
+   partition. Until the passphrase step it is formatted with the
+   archive's test key, so it is not protected, and that step changes
+   the partition's layout: what the card holds until then is thrown
+   away.
    c. The Pi's root on the card's moss partition (`tools/rpi5-sd.sh
       --format` makes one, 4 GB): formatted on first boot, mounted
       after. Saved settings and the scaling policy wait on this.

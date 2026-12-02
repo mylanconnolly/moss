@@ -10,8 +10,10 @@
     { tag: buf, shm: 1 }
     { secret: conf/fs.key }
     { tag: disk, unit: blk, except: [serial] }
-    # A machine with no storage driver yet: the memory disk (ramblk).
-    { tag: disk, unit: ramblk, profiles: [serial] }
+    # On a real machine: the partition the boot's arguments name
+    # (`root=<its GUID>`). When they name none, the memory disk, which
+    # is what the drill and an installer's own system run on.
+    { tag: disk, root: ramblk, profiles: [serial] }
   ]
   install: true
 }

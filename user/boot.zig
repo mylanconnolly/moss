@@ -15,7 +15,7 @@ pub const max_device_kinds = shared.device_kind_count;
 /// How many caps of one tag (or devices of one kind) a program can be
 /// handed: the cap message's `kind` word is the index for ordinary
 /// tags; devices are filed by kind and take the next free index.
-pub const max_index = 4;
+pub const max_index = 6;
 
 pub const Setup = struct {
     caps: [shared.cap_tag_count][max_index]u64 = @splat(@splat(0)),
@@ -28,6 +28,8 @@ pub const Setup = struct {
     data_buf: [max_data]u8 = @splat(0),
     data_len: usize = 0,
     arg_buf: [24]u8 = @splat(0),
+    /// The partition the boot named as the system's, if it named one.
+    root_part: ?[16]u8 = null,
     arg_len: usize = 0,
 
     pub fn cap(s: *const Setup, tag: shared.CapTag) u64 {
@@ -152,6 +154,12 @@ pub fn takeExport(chan_h: u64, exported: u64) Setup {
             .go => {
                 _ = usys.replyTyped(shared.BootResp, chan_h, .ok, exported);
                 return s;
+            },
+            .root_part => |p| {
+                var id: [16]u8 = undefined;
+                @import("std").mem.writeInt(u64, id[0..8], p.lo, .little);
+                @import("std").mem.writeInt(u64, id[8..16], p.hi, .little);
+                s.root_part = id;
             },
         }
         _ = usys.replyTyped(shared.BootResp, chan_h, if (ok) .ok else .refused, 0);

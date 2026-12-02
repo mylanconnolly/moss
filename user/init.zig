@@ -58,7 +58,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 const max_units = 160;
 const max_gives = 16;
 
-const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, part, self_init, session_cap };
+const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, part, root, self_init, session_cap };
 
 const Give = struct {
     tag: shared.CapTag,
@@ -160,6 +160,13 @@ const Unit = struct {
     profiles: u64 = 0,
     essential: bool = false,
     install: bool = false,
+    /// `partitions: true`: a partition service (`PartReq`), one of
+    /// those asked for the partition the boot named as the system's.
+    partitions: bool = false,
+    /// `early: true`: among the profile's eager units, started before
+    /// the rest — for what must not wait on the others (the fan's
+    /// control must not wait for a passphrase to be typed).
+    early: bool = false,
     /// One-shot (a drill step): exit 0 starts the units that wait on it
     /// (`after: name`); a non-zero exit takes the system down.
     oneshot: bool = false,
@@ -198,6 +205,8 @@ var front_a: u64 = 0;
 var front_b: u64 = 0;
 var devices: [boot.max_device_kinds][boot.max_index]u64 = @splat(@splat(0)); // device caps by kind, from root
 var entropy_cap: u64 = 0;
+/// The partition the boot's arguments name as the system's (`root=`).
+var root_part: ?[16]u8 = null;
 // Session mode: the home view (views derive from it), the session's own
 // caps by tag (handed on with `session: true`), and the unit files read
 // from the home (they must outlive the parser's arena).
@@ -413,6 +422,11 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                     give.kind = .clock;
                     give.port = @intCast(@max(int(cn) orelse continue, 0));
                 }
+            } else if (gr.get("root")) |x| {
+                // `root: UNIT`: the partition the boot named as the
+                // system's; when it named none, UNIT's disk.
+                give.kind = .root;
+                give.name = poolDup(str(x) orelse continue);
             } else if (gr.get("device")) |x| {
                 give.kind = .device;
                 give.name = poolDup(str(x) orelse continue);
@@ -458,6 +472,8 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (r.get("after")) |a| u.after = poolDup(str(a) orelse "");
     if (r.get("script")) |sc| u.script = poolDup(str(sc) orelse "");
     if (r.get("install")) |e| u.install = e.asBool();
+    if (r.get("partitions")) |e| u.partitions = e.asBool();
+    if (r.get("early")) |e| u.early = e.asBool();
     if (r.get("certify")) |c| {
         if (c == .record) {
             var flags: u64 = 0;
@@ -522,6 +538,66 @@ fn ensureUp(u: *Unit) bool {
     }
     if (u.activating) return false; // a dependency cycle in the unit files
     return activate(u);
+}
+
+/// A channel to the partition with this GUID, asked of every partition
+/// service this machine has a disk for; 0 when none has it, or when
+/// more than one does (a copied disk: which is meant is not guessed).
+fn rootPartition(id: [16]u8) u64 {
+    const req: shared.PartReq = .{ .derive_id = .{
+        .lo = std.mem.readInt(u64, id[0..8], .little),
+        .hi = std.mem.readInt(u64, id[8..16], .little),
+    } };
+    var found: u64 = 0;
+    var where: []const u8 = "";
+    for (units[0..nunits]) |*p| {
+        if (!p.partitions or !applicable(p, 0)) continue;
+        if (!ensureUp(p)) continue;
+        switch (usys.callTypedCap(shared.PartReq, shared.PartResp, p.chan_b, req, 0)) {
+            .ok => |ok| {
+                if (ok.cap == 0) continue;
+                if (found != 0) {
+                    logLine("init: the system partition named at boot is on two disks; using neither. The second: ", p.name);
+                    _ = usys.capDrop(ok.cap);
+                    _ = usys.capDrop(found);
+                    return 0;
+                }
+                found = ok.cap;
+                where = p.name;
+            },
+            .err => {},
+        }
+    }
+    if (found == 0) {
+        _ = usys.log(glog, "init: the system partition named at boot (root=) is on no disk this machine has a driver for");
+    } else logLine("init: the system partition named at boot is on ", where);
+    return found;
+}
+
+/// Is this unit for this machine: does every device it must be given
+/// exist, and is every unit it must be given for this machine too? A
+/// driver's unit names its device, so a machine without the device has
+/// no use for the unit or for what is built on it; that is not a
+/// failure.
+fn applicable(u: *const Unit, depth: u32) bool {
+    if (depth > 8) return true; // a cycle is activation's to report
+    for (u.gives[0..u.ngives]) |g| {
+        if (g.optional) continue;
+        if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) continue;
+        switch (g.kind) {
+            .device => {
+                if (std.mem.eql(u8, g.name, "entropy")) continue;
+                const kind = std.meta.stringToEnum(shared.DeviceKind, g.name) orelse return false;
+                if (g.index >= boot.max_index or devices[@intFromEnum(kind)][g.index] == 0) return false;
+            },
+            .unit, .pin, .clock, .part => {
+                const dep = unitByName(g.name) orelse continue;
+                if (!applicable(dep, depth + 1)) return false;
+            },
+            else => {},
+        }
+    }
+    return true;
 }
 
 /// Spawn a unit and wire it: stage the image, spawn with its grants and
@@ -727,6 +803,20 @@ fn giveOne(u: *Unit, g: Give) bool {
                 },
                 .err => return false,
             }
+        },
+        .root => {
+            const id = root_part orelse {
+                // No partition named: the unit file's stand-in, said so.
+                const dep = unitByName(g.name) orelse return false;
+                logLine("init: the boot names no system partition (root=); the system's disk is unit ", g.name);
+                if (!ensureUp(dep)) return false;
+                return dep.chan_b != 0 and boot.giveCapAt(u.chan_b, g.tag, g.index, dep.chan_b);
+            };
+            const cap = rootPartition(id);
+            if (cap == 0) return false;
+            const given = boot.giveCapAt(u.chan_b, g.tag, g.index, cap);
+            _ = usys.capDrop(cap);
+            return given;
         },
         .clock => {
             const clocks = unitByName(g.name) orelse return false;
@@ -1103,6 +1193,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     const setup = boot.take(chan_h);
     devices = setup.devices;
     entropy_cap = setup.cap(.entropy);
+    root_part = setup.root_part;
     _ = usys.capDrop(chan_h);
 
     const notif = usys.notifyCreate();
@@ -1144,9 +1235,14 @@ fn system(notif: u64, profile: u64) noreturn {
     _ = usys.log(glog, "init: system boot; starting the profile's eager units");
     const bit = @as(u64, 1) << @intCast(profile & 63);
     profile_bit = bit;
-    for (units[0..nunits]) |*u| {
-        if (u.profiles & bit != 0 and u.after.len == 0 and !ensureUp(u)) logLine("init: eager unit failed to start: ", u.name);
-    }
+    for ([_]bool{ true, false }) |early| for (units[0..nunits]) |*u| {
+        if (u.profiles & bit == 0 or u.after.len != 0 or u.early != early) continue;
+        if (!applicable(u, 0)) {
+            logLine("init: not for this machine (it has no such device): ", u.name);
+            continue;
+        }
+        if (!ensureUp(u)) logLine("init: eager unit failed to start: ", u.name);
+    };
     _ = usys.log(glog, "init: system up");
     while (true) {
         const r = usys.recvMsg(front_a);

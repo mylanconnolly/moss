@@ -32,26 +32,47 @@ pub const first_usable: u64 = 2 + entries_sectors;
 
 pub const Guid = [16]u8;
 
-/// A GUID's bytes as the disk holds them, from its usual text: the
-/// first three groups are stored little-endian, the last two as
-/// written.
-pub fn guid(comptime text: *const [36]u8) Guid {
-    const g: Guid = comptime blk: {
-        var hex: [32]u8 = undefined;
-        var n: usize = 0;
-        for (text) |c| {
-            if (c == '-') continue;
-            hex[n] = c;
-            n += 1;
+/// A GUID's bytes as the disk holds them, from its usual text
+/// (8-4-4-4-12 hex digits, either case): the first three groups are
+/// stored little-endian, the last two as written. Null for any other
+/// shape.
+pub fn parseGuid(text: []const u8) ?Guid {
+    if (text.len != 36) return null;
+    var raw: [16]u8 = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < 36) {
+        if (i == 8 or i == 13 or i == 18 or i == 23) {
+            if (text[i] != '-') return null;
+            i += 1;
+            continue;
         }
-        var raw: [16]u8 = undefined;
-        _ = std.fmt.hexToBytes(&raw, &hex) catch unreachable;
-        break :blk .{
-            raw[3], raw[2], raw[1],  raw[0],  raw[5],  raw[4],  raw[7],  raw[6],
-            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-        };
+        const hi = std.fmt.charToDigit(text[i], 16) catch return null;
+        const lo = std.fmt.charToDigit(text[i + 1], 16) catch return null;
+        raw[n] = hi << 4 | lo;
+        n += 1;
+        i += 2;
+    }
+    return .{
+        raw[3], raw[2], raw[1],  raw[0],  raw[5],  raw[4],  raw[7],  raw[6],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
     };
+}
+
+pub fn guid(comptime text: *const [36]u8) Guid {
+    const g: Guid = comptime parseGuid(text).?;
     return g;
+}
+
+/// The GUID a boot's arguments name as the system's partition
+/// (`root=<GUID>` among space-separated words), or null: no such word,
+/// or not a GUID after it.
+pub fn rootArg(args: []const u8) ?Guid {
+    var it = std.mem.tokenizeAny(u8, args, " \t\r\n");
+    while (it.next()) |word| {
+        if (std.mem.startsWith(u8, word, "root=")) return parseGuid(word[5..]);
+    }
+    return null;
 }
 
 /// The boot partition every firmware reads: FAT, holding what the
@@ -266,6 +287,16 @@ const test_parts = [_]Part{
 test "a GUID's text is stored with its first three groups reversed" {
     const g = guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
     try std.testing.expectEqualSlices(u8, &.{ 0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b }, &g);
+}
+
+test "the boot arguments' root word" {
+    const want = guid("05050505-0505-0505-0505-050505050505");
+    try std.testing.expectEqual(@as(?Guid, want), rootArg("profile=serial interactive root=05050505-0505-0505-0505-050505050505\n"));
+    try std.testing.expectEqual(@as(?Guid, type_moss), rootArg("root=59737b65-a8fa-4ec0-a6d9-e521d6daad3c"));
+    try std.testing.expect(rootArg("profile=serial interactive") == null);
+    try std.testing.expect(rootArg("root=/dev/sda2") == null);
+    try std.testing.expect(rootArg("root=59737b65a8fa4ec0a6d9e521d6daad3c0000") == null);
+    try std.testing.expect(rootArg("groot=59737b65-a8fa-4ec0-a6d9-e521d6daad3c") == null);
 }
 
 test "what is built is read back, from either header" {

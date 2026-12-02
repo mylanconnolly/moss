@@ -17,6 +17,7 @@ const pci = @import("pci.zig");
 const pmem = @import("pmem.zig");
 const rng = @import("rng.zig");
 const sched = @import("sched.zig");
+const syscall = @import("syscall.zig");
 const sched_test = @import("sched_test.zig");
 const timer = @import("timer.zig");
 const trace = @import("trace.zig");
@@ -45,6 +46,10 @@ export fn kmain(boot_arg: u64) noreturn {
         if (boot_node != 0) log.info("bootargs: node id {d}", .{boot_node});
         boot_profile = parseProfile(args);
         interactive_boot = std.mem.indexOf(u8, args, "interactive") != null;
+        // Kept as given for the platform's holder (boot_args).
+        const keep = @min(args.len, syscall.boot_args_buf.len);
+        @memcpy(syscall.boot_args_buf[0..keep], args[0..keep]);
+        syscall.boot_args_len = keep;
     }
 
     // The image and firmware's data are not the allocator's to give: the

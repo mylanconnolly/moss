@@ -116,6 +116,23 @@ fi
 SIZE="$(stat -c %s zig-out/rpi5-boot/kernel8.img)"
 note "kernel8.img: $SIZE bytes, from $REV"
 
+# What goes on the card: the build's files, with the boot arguments
+# naming the card's moss partition as the system's (root=<its GUID>) if
+# the card has one. A card with none boots on the memory disk.
+WHAT="preparing the boot files"
+STAGE="$(mktemp -d)" || fail "mktemp failed"
+cp zig-out/rpi5-boot/* "$STAGE/" || fail "could not stage the boot files"
+MOSS_TYPE=59737b65-a8fa-4ec0-a6d9-e521d6daad3c
+ROOT_ID="$(lsblk -rno PARTUUID,PARTTYPE "/dev/$DISK" | awk -v t="$MOSS_TYPE" 'tolower($2) == t { print tolower($1); exit }')"
+if [ -n "$ROOT_ID" ]; then
+  printf '%s root=%s\n' "$(tr -d '\n' < "$STAGE/cmdline.txt")" "$ROOT_ID" > "$STAGE/cmdline.txt.new" &&
+    mv "$STAGE/cmdline.txt.new" "$STAGE/cmdline.txt" || fail "could not write cmdline.txt"
+  note "the system's partition: root=$ROOT_ID"
+else
+  warn "this card has no moss partition; the system will run on the memory disk ($0 --format lays one out)"
+fi
+note "cmdline.txt: $(cat "$STAGE/cmdline.txt")"
+
 WHAT="mounting $PART"
 step "mounting $PART"
 MNT="$(findmnt -no TARGET "$PART" 2>/dev/null)"
@@ -128,7 +145,7 @@ note "at $MNT"
 
 WHAT="copying the boot files to the card"
 step "copying"
-for f in zig-out/rpi5-boot/*; do
+for f in "$STAGE"/*; do
   cp "$f" "$MNT/" || fail "could not copy $(basename "$f") (is the card full or write-protected?)"
   note "$(basename "$f")"
 done
@@ -141,7 +158,7 @@ step "verifying (unmount, mount again, compare)"
 udisksctl unmount -b "$PART" >/dev/null || fail "could not unmount $PART to verify"
 udisksctl mount -b "$PART" >/dev/null || fail "could not mount $PART again to verify"
 MNT="$(findmnt -no TARGET "$PART" 2>/dev/null)"
-for f in zig-out/rpi5-boot/*; do
+for f in "$STAGE"/*; do
   cmp -s "$f" "$MNT/$(basename "$f")" || fail "$(basename "$f") on the card differs from the one just built"
 done
 

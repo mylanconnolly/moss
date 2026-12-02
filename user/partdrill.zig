@@ -143,7 +143,7 @@ export fn umain(log: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
     on_card = (role >> 8) & 0xff != 0;
     switch (role & 0xff) {
         1 => make(setup.cap(.disk)),
-        2 => check(setup.capAt(.disk, 0), setup.capAt(.disk, 1), setup.capAt(.disk, 2), setup.capAt(.disk, 3)),
+        2 => check(setup.capAt(.disk, 0), setup.capAt(.disk, 1), setup.capAt(.disk, 2), setup.capAt(.disk, 3), setup.capAt(.disk, 4)),
         else => usys.exit(250),
     }
 }
@@ -189,10 +189,25 @@ fn partInfo(parts: u64, index: u64) ?shared.PartResp {
     };
 }
 
-fn check(c1: u64, c0: u64, whole_chan: u64, parts: u64) noreturn {
+fn check(c1: u64, c0: u64, whole_chan: u64, parts: u64, by_root: u64) noreturn {
     var part1 = Disk.open(c1);
     var part0 = Disk.open(c0);
     const whole = own(whole_chan);
+
+    // The partition the boot's arguments name (`root=` partition 1's
+    // GUID; the runner passes it) is found by init on whichever disk
+    // has it. Only the virtio disk's run is given one.
+    if (by_root != 0) {
+        const named = Disk.open(by_root);
+        if (named.capacity() == whole.capacity()) {
+            // A row that shares this profile without the argument: the
+            // give was its stand-in, the whole disk. Nothing to check.
+        } else {
+            if (named.capacity() != p1.sectors) fail("the partition named at boot is not partition 1");
+            named.expect(0, 0xb0, "the partition named at boot does not start where partition 1 does");
+            _ = usys.log(log_h, "partdrill: the partition named at boot (root=) was found by its GUID");
+        }
+    } else if (!on_card) fail("the partition named at boot was not given");
 
     // Each is its partition's size and starts at its partition.
     if (part0.capacity() != p0.sectors or part1.capacity() != p1.sectors) fail("a partition is not the size the table gives");

@@ -18,6 +18,7 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const loader = @import("loader.zig");
 const boot = @import("boot.zig");
+const parttable = @import("mosslib").parttable;
 
 comptime {
     asm (usys.imageHeader("root"));
@@ -118,6 +119,16 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
     for (devices[0..ndevices]) |dev| {
         if (!ok) break;
         ok = boot.giveDevice(b, dev.cap, dev.kind);
+    }
+    // Which partition the system is on, if the boot's arguments say:
+    // root reads them (it holds the platform) and passes that one fact.
+    var args_buf: [512]u8 = undefined;
+    if (parttable.rootArg(usys.bootArgs(platform_h, &args_buf))) |id| {
+        const std = @import("std");
+        ok = ok and boot.give(b, .{ .root_part = .{
+            .lo = std.mem.readInt(u64, id[0..8], .little),
+            .hi = std.mem.readInt(u64, id[8..16], .little),
+        } }, 0);
     }
     ok = ok and boot.give(b, .go, 0);
     if (!ok) {

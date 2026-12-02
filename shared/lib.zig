@@ -244,6 +244,12 @@ pub const Syscall = enum(u64) {
     /// firmware's devicetree blob, mapped read-only into the caller,
     /// x2 = its length. bad_state on a machine that has none.
     devicetree_map = 50,
+    /// boot_args(platform_handle, buf, len) -> x1 = bytes copied: the
+    /// arguments firmware passed at boot (the Pi's cmdline.txt, the
+    /// boot loader's command line), as given. The kernel reads its own
+    /// keys from them and interprets no others; the platform's holder
+    /// reads the rest (which partition the system is on).
+    boot_args = 51,
     _,
 };
 
@@ -339,6 +345,10 @@ pub const PartReq = union(enum(u64)) {
     /// The reply attaches a block channel (`BlkReq`) to partition
     /// `index` and nothing else.
     derive: struct { index: u64 },
+    /// The same for the partition whose own GUID is these 16 bytes
+    /// (`lo` the first eight, little-endian); refused when the table
+    /// has none.
+    derive_id: struct { lo: u64, hi: u64 },
 };
 
 pub const PartResp = union(enum(u64)) {
@@ -1193,6 +1203,10 @@ pub const BootReq = union(enum(u64)) {
     /// Up to 24 bytes of argument text.
     arg: struct { a: u64, b: u64, c: u64 },
     go: void,
+    /// The partition the boot's arguments name as the system's
+    /// (`root=<its GUID>`), as the 16 bytes a partition table holds.
+    /// Root tells init; absent when the arguments name none.
+    root_part: struct { lo: u64, hi: u64 },
 };
 
 pub const BootResp = union(enum(u64)) {

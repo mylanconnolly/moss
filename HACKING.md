@@ -140,6 +140,7 @@ an mshl record with `image`, optional `arg`/`budget` (`kobj`, `user`,
 `cpu` in permille of a core or `"25%"`)/`cores` (a partition)/`grant`/`restart`,
 `give` lines (`{ tag: device, device: blk }`, `{ tag: disk, unit: blk }`,
 `{ tag: disk, unit: blk-parts, part: 1 }` for one partition of a disk,
+`{ tag: disk, root: ramblk }` for the partition the boot's `root=` names (the named unit's disk when it names none),
 `{ tag: buf, shm: 1 }`, `{ secret: conf/x.key }` (a `secret:` or `file:` give is copied through the unit's `buf`, which must be listed too), `{ tag: view, fs: p,
 ro: true }`, `{ tag: net, netview: net }`, `{ tag: init, self: true }`,
 `{ tag: console, session: true }` for one of a session's own caps; add
@@ -151,7 +152,7 @@ channel or an `after:` step names it) / `essential: true`
 / `certify` (with `seeds: [..]`, members the fabric dials once
 certified) / `node: boot` (the boot's `node=N` becomes the program's
 node: arg = role | node << 8, and the certification names it) /
-`install` / `run: true` (the unit is also a program the shell can `run`
+`install` / `partitions: true` (a partition service init asks for the `root=` partition) / `early: true` (started before the profile's other eager units) / `run: true` (the unit is also a program the shell can `run`
 under its name: init writes a manifest for it into the store) as
 needed — added to the boot-file list in
 `build.zig`. A step that starts `after:` another must list the

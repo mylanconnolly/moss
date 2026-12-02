@@ -72,7 +72,7 @@ const specs = [_]Spec{
     .{ .name = "init", .pass = "init-test: PASS" },
     .{ .name = "sandbox", .pass = "sandbox-test: PASS" },
     .{ .name = "flap", .pass = "flap-test: PASS" },
-    .{ .name = "blk", .kind = .blk, .pass = "blk-test: PASS", .extra = "blkuser: ring speedup", .always_extra = "partdrill: PASS", .extra2 = "sdhci: a card of 4096 MB", .extra3 = "partdrill: PASS (the card)", .append = "profile=blk" },
+    .{ .name = "blk", .kind = .blk, .pass = "blk-test: PASS", .extra = "blkuser: ring speedup", .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID", .extra2 = "sdhci: a card of 4096 MB", .extra3 = "partdrill: PASS (the card)", .append = "profile=blk root=05050505-0505-0505-0505-050505050505" },
     .{ .name = "gpu", .kind = .gpu, .pass = "gpu-test: PASS", .extra = "gpu: surface committed", .append = "profile=gpu" },
     .{ .name = "term", .kind = .term, .pass = "term-test: PASS", .extra = "term: rendered", .always_extra = "fontsvc: hinting 'IBM Plex Mono'", .append = "profile=term" },
     .{ .name = "input", .kind = .input, .pass = "input-test: PASS", .extra = "input: key", .append = "profile=input" },

@@ -290,6 +290,13 @@ pub fn devicetreeMap(platform: u64) IpcResult {
     return syscall6(.devicetree_map, platform, 0, 0, 0, 0, 0);
 }
 
+/// boot_args(platform, buf): the bytes of firmware's boot arguments
+/// that fit, or none.
+pub fn bootArgs(platform: u64, buf: []u8) []const u8 {
+    const r = syscall6(.boot_args, platform, @intFromPtr(buf.ptr), buf.len, 0, 0, 0);
+    return if (r.err == .ok) buf[0..@min(r.data[0], buf.len)] else buf[0..0];
+}
+
 pub fn deviceRegister(ecam: u64, sid: u64, kind: u64, bar_pa: u64, bar_len: u64, pin_bar: u64) IpcResult {
     return syscall6(.device_register, ecam, sid, kind, bar_pa, bar_len, pin_bar);
 }

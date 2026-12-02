@@ -903,6 +903,41 @@ the next is given both by its unit file and checks each against the
 whole disk underneath, over both transports, both rings at once, then
 destroys the header at the front and asks the service again.
 
+### Which units a machine runs, and where its system is (2026-12-02)
+
+Unit files do not name machines. Three rules decide what runs where,
+so that another board or a PC needs drivers and no lists:
+
+- **A unit is for a machine that has its devices.** A driver's unit
+  names the device it is given; `init.applicable` is false for a unit
+  when a device it must be given is absent, or a unit it must be given
+  is itself not for this machine. Such a unit is passed over at boot
+  with one line (`not for this machine`), not reported as a failure.
+  (Optional gives do not count: the thermal service's are all optional
+  and it runs everywhere.)
+- **The system's partition is named by the boot's arguments**, not
+  guessed: `root=<the partition's own GUID>` (the Pi's `cmdline.txt`;
+  a boot loader's command line). The kernel keeps the arguments as
+  given and reads only its own keys; `boot_args` hands them to the
+  platform capability's holder, root, which passes init that one fact
+  (`BootReq.root_part`). A give `{ tag: disk, root: ramblk }` is then
+  that partition: init asks every partition service
+  (`partitions: true`) this machine has a disk for
+  (`PartReq.derive_id`). Found on two disks, it is given from neither.
+  `tools/rpi5-sd.sh` writes the argument for the card's moss
+  partition.
+- **No `root=` is the memory disk, on purpose**: the unit named after
+  `root:` is the stand-in, and init says so. That is the QEMU serial
+  boot and, later, an installer's own system.
+
+`early: true` starts a unit before the profile's other eager units.
+The thermal service has it: it reads nothing from the filesystem, so
+the fan is under control before a disk is mounted (and, when the
+system volume asks for a passphrase, while it is typed). A saved
+policy is to reach it afterwards as a request on its control channel,
+from a step that runs once the filesystem is up, as saved network
+settings are applied; not built yet.
+
 ### The SD card driver (2026-12-02)
 
 `user/sdhci.zig` (unit `sd`): an SD card behind a standard SD host

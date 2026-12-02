@@ -6,4 +6,5 @@
     { tag: disk, unit: blk-parts, part: 0, index: 1 }
     { tag: disk, unit: blk, index: 2 }
     { tag: disk, unit: blk-parts, index: 3 }
+    { tag: disk, root: blk, index: 4 }
   ] }

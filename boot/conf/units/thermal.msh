@@ -6,6 +6,8 @@
 # It also sets the processor's clock by load: for that it is given the
 # firmware driver's control endpoint, and the introspect grant for the
 # kernel's per-core load figures.
+# It reads nothing from the filesystem, so it does not wait for one; a
+# saved policy is to be sent to it once the filesystem is up.
 # Every give is optional, so the same profile runs where there is no
 # such part: with no sensor it says so and answers that there is none;
 # with a sensor and no fan it only reports.
@@ -13,6 +15,9 @@
   image:    thermal
   grant:    [log, introspect]
   profiles: [serial]
+  # Before the filesystem and whatever it waits for: the fan runs flat
+  # out until this starts.
+  early: true
   give: [
     { tag: device, device: thermal, optional: true }
     { tag: device, device: rp1_pwm, optional: true }
