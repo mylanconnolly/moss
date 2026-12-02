@@ -1,0 +1,8 @@
+# An NVMe drive: the one driver of its controller, serving namespace 1
+# as a disk.
+{
+  image: nvme
+  give: [
+    { tag: device, device: nvme }
+  ]
+}

@@ -1,0 +1,10 @@
+# The partitions of the NVMe drive
+# (`{ tag: disk, unit: nvme-parts, part: 1 }`). One of the partition
+# services init asks for the partition the boot names as the system's.
+{
+  image:      parts
+  partitions: true
+  give: [
+    { tag: disk, unit: nvme }
+  ]
+}

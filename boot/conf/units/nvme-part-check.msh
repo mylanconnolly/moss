@@ -1,0 +1,8 @@
+# The partition drill on the NVMe drive, step 2. Its exit ends the boot.
+{ image: partdrill, arg: 514, profiles: [blk], after: nvme-part-make, oneshot: true, essential: true,
+  give: [
+    { tag: disk, unit: nvme-parts, part: 1 }
+    { tag: disk, unit: nvme-parts, part: 0, index: 1 }
+    { tag: disk, unit: nvme, index: 2 }
+    { tag: disk, unit: nvme-parts, index: 3 }
+  ] }

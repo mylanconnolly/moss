@@ -34,7 +34,7 @@ const p1: parttable.Part = .{ .type = parttable.type_moss, .id = @splat(0x05), .
 
 var log_h: u64 = 0;
 /// The unit's arg, second byte: which disk this run is on, for its last line.
-var on_card = false;
+var which_disk: u64 = 0;
 
 /// Room for a table's entries in one request.
 const buf_pages = parttable.entries_bytes / 4096;
@@ -140,7 +140,7 @@ const Disk = struct {
 export fn umain(log: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
     log_h = log;
     const setup = boot.take(chan_h);
-    on_card = (role >> 8) & 0xff != 0;
+    which_disk = (role >> 8) & 0xff;
     switch (role & 0xff) {
         1 => make(setup.cap(.disk)),
         2 => check(setup.capAt(.disk, 0), setup.capAt(.disk, 1), setup.capAt(.disk, 2), setup.capAt(.disk, 3), setup.capAt(.disk, 4)),
@@ -207,7 +207,7 @@ fn check(c1: u64, c0: u64, whole_chan: u64, parts: u64, by_root: u64) noreturn {
             named.expect(0, 0xb0, "the partition named at boot does not start where partition 1 does");
             _ = usys.log(log_h, "partdrill: the partition named at boot (root=) was found by its GUID");
         }
-    } else if (!on_card) fail("the partition named at boot was not given");
+    } else if (which_disk == 0) fail("the partition named at boot was not given");
 
     // Each is its partition's size and starts at its partition.
     if (part0.capacity() != p0.sectors or part1.capacity() != p1.sectors) fail("a partition is not the size the table gives");
@@ -276,7 +276,11 @@ fn check(c1: u64, c0: u64, whole_chan: u64, parts: u64, by_root: u64) noreturn {
         if (whole.call(.{ .write = .{ .sector = 1, .off = 0, .count = 1 } }) != .ok) fail("the table's header could not be overwritten");
     }
 
-    _ = usys.log(log_h, if (on_card) "partdrill: PASS (the card) — the same, on the SD card" else "partdrill: PASS — two partitions given by their unit file, each held to its own sectors over both transports");
+    _ = usys.log(log_h, switch (which_disk) {
+        1 => "partdrill: PASS (the card) — the same, on the SD card",
+        2 => "partdrill: PASS (nvme) — the same, on the NVMe drive",
+        else => "partdrill: PASS — two partitions given by their unit file, each held to its own sectors over both transports",
+    });
     usys.exit(0);
 }
 

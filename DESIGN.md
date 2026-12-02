@@ -903,6 +903,30 @@ the next is given both by its unit file and checks each against the
 whole disk underneath, over both transports, both rings at once, then
 destroys the header at the front and asks the service again.
 
+### The NVMe driver (2026-12-02)
+
+`user/nvme.zig` (unit `nvme`): one namespace of one NVMe controller as
+a disk, through `blkserve`, so it is derived and partitioned like the
+others (`nvme-parts`). It stops the controller, gives it an admin
+queue pair, starts it, reads namespace 1's size and block size, and
+makes one I/O queue pair.
+
+- **The controller does DMA, and only into this driver's own memory.**
+  Queues, a page list and eight data pages are allocated once at
+  start. A client's blocks are copied through those eight pages, so no
+  address the controller is told is anyone else's, and with an IOMMU
+  those pages are all it can reach. The cost is one copy per block.
+- **One command at a time, polled.** The interrupt is not used.
+- **Refused:** a drive whose blocks are not 512 bytes. Not done:
+  other namespaces, trim, power states, the drive's temperature.
+- A device is an `nvme` by PCI class 0x0108 (`pcisvc`).
+
+Drilled as the third pass of the `blk` row's partition drill, on a
+64 MB QEMU `nvme` drive beside the virtio disk and the SD card, on
+both ports and under the IOMMU row. Not on the Pi yet: its drive is
+behind the M.2 HAT's own PCIe controller, which nothing here brings
+up, and that link has no IOMMU.
+
 ### Which units a machine runs, and where its system is (2026-12-02)
 
 Unit files do not name machines. Three rules decide what runs where,

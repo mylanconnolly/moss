@@ -75,7 +75,7 @@ const specs = [_]Spec{
     .{ .name = "init", .pass = "init-test: PASS" },
     .{ .name = "sandbox", .pass = "sandbox-test: PASS" },
     .{ .name = "flap", .pass = "flap-test: PASS" },
-    .{ .name = "blk", .kind = .blk, .pass = "blk-test: PASS", .extra = "blkuser: ring speedup", .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID", .extra2 = "sdhci: a card of 4096 MB", .extra3 = "partdrill: PASS (the card)", .append = "profile=blk root=05050505-0505-0505-0505-050505050505" },
+    .{ .name = "blk", .kind = .blk, .pass = "blk-test: PASS", .extra = "blkuser: ring speedup", .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID", .extra2 = "sdhci: a card of 4096 MB", .extra3 = "partdrill: PASS (nvme)", .append = "profile=blk root=05050505-0505-0505-0505-050505050505" },
     .{ .name = "gpu", .kind = .gpu, .pass = "gpu-test: PASS", .extra = "gpu: surface committed", .append = "profile=gpu" },
     .{ .name = "term", .kind = .term, .pass = "term-test: PASS", .extra = "term: rendered", .always_extra = "fontsvc: hinting 'IBM Plex Mono'", .append = "profile=term" },
     .{ .name = "input", .kind = .input, .pass = "input-test: PASS", .extra = "input: key", .append = "profile=input" },
@@ -535,6 +535,17 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
                 "-drive",  try std.fmt.allocPrint(gpa, "if=none,file={s},format=raw,id=sdcard", .{card}),
                 "-device", "sdhci-pci",
                 "-device", "sd-card,drive=sdcard",
+            });
+            // And an NVMe drive, for that driver's third of the row.
+            const nvme = try std.fmt.allocPrint(gpa, "{s}.nvme", .{disk});
+            {
+                const f = try cwd.createFile(io, nvme, .{ .truncate = true });
+                defer f.close(io);
+                try f.setLength(io, 64 << 20);
+            }
+            try args.appendSlice(gpa, &.{
+                "-drive",  try std.fmt.allocPrint(gpa, "if=none,file={s},format=raw,id=nvme0", .{nvme}),
+                "-device", "nvme,serial=moss-check,drive=nvme0",
             });
         },
         // The wire echo (cat), a canned HTTP server for `fetch`, and a

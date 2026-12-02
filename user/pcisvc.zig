@@ -237,6 +237,8 @@ fn probe(log_h: u64, slot: u8) void {
         device - virtio_modern_base
     else if (class == 0x0805) // an SD host controller, whoever made it
         @intFromEnum(shared.DeviceKind.sdhci)
+    else if (class == 0x0108) // an NVMe controller
+        @intFromEnum(shared.DeviceKind.nvme)
     else
         0;
     const bar = if (bar_index < 6) bars[bar_index] else bars[0];

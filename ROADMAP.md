@@ -3165,9 +3165,16 @@ Order (each step ends gate-green):
       filesystem. It will need saved configuration to come up at all
       (Wi-Fi credentials above all), so starting it early would only
       help the wired case and then have to be undone.
-   d. NVMe under QEMU on both ports, then the HAT's link and the DMA
-      trust decision for it (item 6 above). The Raspberry Pi OS on the
-      NVMe may be overwritten (the user, 2026-12-02).
+   d. NVMe. ✅ under QEMU on both ports (2026-12-02): `user/nvme.zig`
+      (see DESIGN, "The NVMe driver"), the third pass of the `blk`
+      row. Still to do for the Pi: the HAT's link (the second
+      `brcm,bcm2712-pcie` controller, which the firmware does not
+      leave up as it does RP1's: reset, link training, its windows),
+      and the DMA trust decision for it (item 6 above), since that
+      link has no IOMMU. The driver confines itself to its own DMA
+      pages; what confines the controller there is the open question.
+      The Raspberry Pi OS on the NVMe may be overwritten (the user,
+      2026-12-02).
    e. The installer: an ordinary program given the source and target
       disks by its unit. It writes the target's table, copies the boot
       partition block for block (no FAT code yet; the target's boot

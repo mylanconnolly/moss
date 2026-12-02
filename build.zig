@@ -663,6 +663,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "partdrill", .src = "user/partdrill.zig" },
         .{ .name = "sdhci", .src = "user/sdhci.zig" },
         .{ .name = "unlock", .src = "user/unlock.zig" },
+        .{ .name = "nvme", .src = "user/nvme.zig" },
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
@@ -912,7 +913,9 @@ pub fn build(b: *std.Build) void {
         "conf/units/part-check.msh",      "conf/units/sd.msh",
         "conf/units/sd-parts.msh",        "conf/units/sd-part-make.msh",
         "conf/units/sd-part-check.msh",   "conf/units/sysvol.msh",
-        "conf/sysvol.pass",
+        "conf/sysvol.pass",               "conf/units/nvme.msh",
+        "conf/units/nvme-parts.msh",      "conf/units/nvme-part-make.msh",
+        "conf/units/nvme-part-check.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

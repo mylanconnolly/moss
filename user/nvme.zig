@@ -1,0 +1,315 @@
+//! An NVMe drive: the block protocol over one namespace of one
+//! controller, the one owner of both. For the Raspberry Pi 5's M.2 HAT
+//! and any PC's drive; drilled on QEMU's `nvme` device.
+//!
+//! What it does, in order: stops the controller, gives it an admin
+//! queue pair, starts it, asks what namespace 1 is (its size, and that
+//! its blocks are 512 bytes), and makes one I/O queue pair. A read or
+//! write is then one command naming up to 64 blocks.
+//!
+//! The controller reads and writes memory itself (DMA): the queues and
+//! every block of data. All of it is this program's own DMA memory,
+//! allocated once at start: four queue pages, one for a list of data
+//! pages, one for the controller's answers about itself, and eight of
+//! data. A client's blocks are copied between its buffer and those
+//! eight pages, so the controller is never told an address that is not
+//! this driver's. Where the machine has an IOMMU that is also all the
+//! controller can reach.
+//!
+//! Kept simple on purpose, and the first things to change for speed:
+//!   - One command at a time, each waited for by polling the completion
+//!     queue. The controller's interrupt is not used.
+//!   - One copy per block moved, through the eight data pages.
+//!
+//! Not done: namespaces other than 1; block sizes other than 512 (a
+//! drive formatted with 4096-byte blocks is refused with a log line);
+//! telling the drive which blocks are free (trim); its power states;
+//! its temperature (to be a sensor).
+//!
+//! From the NVM Express Base Specification 1.4: the register map (3.1),
+//! queue setup (7.6.1), and the Identify, Create I/O Queue, Read, Write
+//! and Flush commands.
+
+const std = @import("std");
+const shared = @import("shared");
+const usys = @import("usys.zig");
+const boot = @import("boot.zig");
+const blkserve = @import("blkserve.zig");
+
+comptime {
+    asm (usys.imageHeader("nvme"));
+}
+
+pub const panic = std.debug.FullPanic(uPanic);
+
+fn uPanic(_: []const u8, _: ?usize) noreturn {
+    usys.exit(255);
+}
+
+// Controller registers.
+const r_cap = 0x00; // u64
+const r_cc = 0x14;
+const r_csts = 0x1c;
+const r_aqa = 0x24;
+const r_asq = 0x28; // u64
+const r_acq = 0x30; // u64
+const r_doorbells = 0x1000;
+
+const cc_enable: u32 = 1;
+/// Submission entries of 64 bytes (2^6), completion entries of 16 (2^4).
+const cc_entry_sizes: u32 = (6 << 16) | (4 << 20);
+const csts_ready: u32 = 1;
+const csts_fatal: u32 = 2;
+
+/// Entries in every queue. One command is ever outstanding; a queue
+/// must hold at least two.
+const q_len = 16;
+
+const Sqe = extern struct {
+    opcode: u8,
+    flags: u8 = 0,
+    cid: u16 = 0,
+    nsid: u32 = 0,
+    rsvd: [2]u64 = .{ 0, 0 },
+    prp1: u64 = 0,
+    prp2: u64 = 0,
+    cdw10: u32 = 0,
+    cdw11: u32 = 0,
+    cdw12: u32 = 0,
+    cdw13: u32 = 0,
+    cdw14: u32 = 0,
+    cdw15: u32 = 0,
+};
+
+const Cqe = extern struct {
+    result: u32,
+    rsvd: u32,
+    sq_head: u16,
+    sq_id: u16,
+    cid: u16,
+    /// Bit 0 is the phase; the rest is the status (0 = done).
+    status: u16,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Sqe) == 64 and @sizeOf(Cqe) == 16);
+}
+
+const Queue = struct {
+    id: u16,
+    sq: [*]volatile Sqe,
+    cq: [*]volatile Cqe,
+    tail: u16 = 0,
+    head: u16 = 0,
+    phase: u16 = 1,
+};
+
+const data_pages = 8; // 32 KB: one request of 64 blocks
+
+var base: u64 = 0;
+var log_h: u64 = 0;
+var hz: u64 = 0;
+var stride: u6 = 0;
+var admin: Queue = undefined;
+var io: Queue = undefined;
+/// The data pages, the page listing them, and the page for Identify:
+/// where this program sees them, and where the controller does.
+var data_va: u64 = 0;
+var data_dev: u64 = 0;
+var list_dev: u64 = 0;
+var ident_va: u64 = 0;
+var ident_dev: u64 = 0;
+var sectors: u64 = 0;
+var next_cid: u16 = 1;
+/// The last failed command's status.
+var last_status: u16 = 0;
+
+fn r32(off: u64) *volatile u32 {
+    return @ptrFromInt(base + off);
+}
+fn r64(off: u64) *align(4) volatile u64 {
+    return @ptrFromInt(base + off);
+}
+
+fn say(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// The doorbell register for a queue's submission tail or completion
+/// head.
+fn doorbell(qid: u16, completion: bool) *volatile u32 {
+    const n: u64 = 2 * @as(u64, qid) + @intFromBool(completion);
+    return r32(r_doorbells + n * (@as(u64, 4) << stride));
+}
+
+fn waitReady(want: bool, ms: u64) bool {
+    const end = usys.cycles() +% ms * hz / 1000;
+    while (true) {
+        const st = r32(r_csts).*;
+        if (st & csts_fatal != 0) return false;
+        if ((st & csts_ready != 0) == want) return true;
+        if (@as(i64, @bitCast(end -% usys.cycles())) <= 0) return false;
+        usys.yield();
+    }
+}
+
+/// Submit one command on `q` and wait for its answer. False on any
+/// status but success, or no answer in `ms`; `last_status` says which
+/// (0xffff: no answer).
+fn run(q: *Queue, cmd: Sqe, ms: u64) bool {
+    var c = cmd;
+    c.cid = next_cid;
+    next_cid +%= 1;
+    q.sq[q.tail] = c;
+    q.tail = (q.tail + 1) % q_len;
+    usys.barrier();
+    doorbell(q.id, false).* = q.tail;
+
+    const end = usys.cycles() +% ms * hz / 1000;
+    var spins: u32 = 0;
+    while (true) {
+        const e = q.cq[q.head];
+        if (e.status & 1 == q.phase) {
+            q.head += 1;
+            if (q.head == q_len) {
+                q.head = 0;
+                q.phase ^= 1;
+            }
+            doorbell(q.id, true).* = q.head;
+            last_status = e.status >> 1;
+            return e.cid == c.cid and last_status == 0;
+        }
+        if (@as(i64, @bitCast(end -% usys.cycles())) <= 0) {
+            last_status = 0xffff;
+            return false;
+        }
+        spins += 1;
+        if (spins % 4096 == 0) usys.yield();
+    }
+}
+
+fn bringUp() bool {
+    const cap = r64(r_cap).*;
+    stride = @intCast((cap >> 32) & 0xf);
+    const max_entries = (cap & 0xffff) + 1;
+    // The controller's own time limit for a change of its enable bit,
+    // in units of 500 ms.
+    const timeout_ms = @max(((cap >> 24) & 0xff) * 500, 1000);
+    say("nvme: as found: capabilities {x:0>16}, configuration {x:0>8}, status {x:0>8}", .{ cap, r32(r_cc).*, r32(r_csts).* });
+    if (max_entries < q_len) return failed("the controller's queues are shorter than this driver's");
+    // Memory pages of 4096 bytes: the smallest the controller takes
+    // must not be larger.
+    if ((cap >> 48) & 0xf != 0) return failed("the controller wants memory pages larger than 4096 bytes");
+
+    // Four queue pages, the data-page list, the Identify page; then the
+    // data. Contiguous as the controller sees them. Zeroed here: an
+    // unused completion entry must not look like an answer.
+    const meta = usys.dmaAlloc(6);
+    const data = usys.dmaAlloc(data_pages);
+    if (meta.err != .ok or data.err != .ok) return failed("no DMA memory");
+    const mva = meta.data[0];
+    @memset(@as([*]u8, @ptrFromInt(mva))[0 .. 6 * 4096], 0);
+    const mdev = meta.data[1];
+    admin = .{ .id = 0, .sq = @ptrFromInt(mva), .cq = @ptrFromInt(mva + 4096) };
+    io = .{ .id = 1, .sq = @ptrFromInt(mva + 2 * 4096), .cq = @ptrFromInt(mva + 3 * 4096) };
+    const list: [*]volatile u64 = @ptrFromInt(mva + 4 * 4096);
+    list_dev = mdev + 4 * 4096;
+    ident_va = mva + 5 * 4096;
+    ident_dev = mdev + 5 * 4096;
+    data_va = data.data[0];
+    data_dev = data.data[1];
+    // Every data page after the first, for a command that spans more
+    // than two.
+    for (1..data_pages) |i| list[i - 1] = data_dev + i * 4096;
+
+    // Stopped, given its admin queues, started.
+    r32(r_cc).* = r32(r_cc).* & ~cc_enable;
+    if (!waitReady(false, timeout_ms)) return failed("the controller did not stop");
+    r32(r_aqa).* = ((q_len - 1) << 16) | (q_len - 1);
+    r64(r_asq).* = mdev;
+    r64(r_acq).* = mdev + 4096;
+    r32(r_cc).* = cc_entry_sizes | cc_enable;
+    if (!waitReady(true, timeout_ms)) return failed("the controller did not start");
+
+    // Namespace 1: its size in blocks, and the block size of the format
+    // in use.
+    if (!run(&admin, .{ .opcode = 0x06, .nsid = 1, .prp1 = ident_dev, .cdw10 = 0 }, 2000)) return failed("Identify (namespace 1)");
+    const ident: [*]const u8 = @ptrFromInt(ident_va);
+    const blocks = std.mem.readInt(u64, ident[0..8], .little);
+    const format = ident[26] & 0xf;
+    const lbaf = std.mem.readInt(u32, ident[128 + @as(usize, format) * 4 ..][0..4], .little);
+    const block_shift = (lbaf >> 16) & 0xff;
+    if (blocks == 0) return failed("namespace 1 is empty or absent");
+    if (block_shift != 9) {
+        say("nvme: the drive's blocks are {d} bytes; this system's are 512 and the drive is not read", .{@as(u64, 1) << @intCast(block_shift)});
+        return false;
+    }
+    sectors = blocks;
+
+    // One I/O queue pair: the completion queue first, then the
+    // submission queue that reports to it. Neither raises an interrupt.
+    const size: u32 = (q_len - 1) << 16;
+    if (!run(&admin, .{ .opcode = 0x05, .prp1 = mdev + 3 * 4096, .cdw10 = size | 1, .cdw11 = 1 }, 2000)) return failed("Create I/O Completion Queue");
+    if (!run(&admin, .{ .opcode = 0x01, .prp1 = mdev + 2 * 4096, .cdw10 = size | 1, .cdw11 = (1 << 16) | 1 }, 2000)) return failed("Create I/O Submission Queue");
+
+    say("nvme: a drive of {d} MB, 512-byte blocks; one command at a time, polled, the controller's interrupt unused", .{sectors / 2048});
+    return true;
+}
+
+fn failed(what: []const u8) bool {
+    say("nvme: {s} failed (status {x:0>4}, controller status {x:0>8})", .{ what, last_status, r32(r_csts).* });
+    return false;
+}
+
+/// One checked request from a client, carried out.
+fn transfer(req: blkserve.Io) shared.BlkResp {
+    if (req.op == .flush) {
+        return if (run(&io, .{ .opcode = 0x00, .nsid = 1 }, 30_000)) .ok else blkserve.err(8);
+    }
+    const bytes = req.count * 512;
+    const data: [*]u8 = @ptrFromInt(data_va);
+    if (req.op == .write) @memcpy(data[0..bytes], req.client.window(req.off)[0..bytes]);
+    // One page: its address. Two: both addresses. More: the first and
+    // the list of the rest.
+    const prp2: u64 = if (bytes <= 4096) 0 else if (bytes <= 8192) data_dev + 4096 else list_dev;
+    const ok = run(&io, .{
+        .opcode = if (req.op == .read) 0x02 else 0x01,
+        .nsid = 1,
+        .prp1 = data_dev,
+        .prp2 = prp2,
+        .cdw10 = @truncate(req.sector),
+        .cdw11 = @truncate(req.sector >> 32),
+        .cdw12 = @intCast(req.count - 1),
+    }, 30_000);
+    if (!ok) return blkserve.err(8);
+    if (req.op == .read) @memcpy(req.client.window(req.off)[0..bytes], data[0..bytes]);
+    return .ok;
+}
+
+export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
+    log_h = log;
+    const setup = boot.take(chan_h);
+    const dev_h = setup.device(.nvme);
+    if (dev_h == 0) usys.exit(169);
+    const m = usys.mmioMap(dev_h);
+    if (m.err != .ok) usys.exit(161);
+    base = m.data[0];
+    hz = usys.cycleHz();
+    if (!bringUp()) usys.exit(170);
+    blkserve.init(sectors);
+
+    while (true) {
+        const r = usys.recvMsg(chan_h);
+        if (r.err == .interrupted) {
+            blkserve.bellRang();
+            while (blkserve.nextRing()) |req| blkserve.complete(req.client, req.id, transfer(req));
+            blkserve.ringBells();
+            continue;
+        }
+        if (r.err == .peer_dead) usys.exit(0);
+        if (r.err != .ok and r.err != .client_dead) usys.exit(175);
+        const req = blkserve.receive(chan_h, r) orelse continue;
+        blkserve.reply(chan_h, transfer(req));
+    }
+}

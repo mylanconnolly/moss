@@ -1,0 +1,4 @@
+# The partition drill once more, on the NVMe drive (profile blk, after
+# the SD card's): step 1, a table written through the whole drive.
+{ image: partdrill, arg: 1, profiles: [blk], after: sd-part-check, oneshot: true,
+  give: [{ tag: disk, unit: nvme }] }
