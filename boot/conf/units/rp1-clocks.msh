@@ -1,0 +1,11 @@
+# RP1's clocks (Raspberry Pi 5): the one holder of the clock block,
+# which hands out single clocks. Started by whatever is given one
+# (`{ tag: devclock, unit: rp1-clocks, clock: 18 }`; the number is the
+# devicetree binding's, 18 being the second PWM block's).
+{
+  image: rp1clocks
+  give: [
+    { tag: bus, unit: pcie-rp1 }
+    { tag: device, device: rp1_clocks }
+  ]
+}

@@ -58,7 +58,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 const max_units = 160;
 const max_gives = 16;
 
-const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, self_init, session_cap };
+const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, self_init, session_cap };
 
 const Give = struct {
     tag: shared.CapTag,
@@ -402,6 +402,11 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                     give.kind = .pin;
                     give.port = @intCast(@max(int(pn) orelse continue, 0));
                 }
+                // `clock: N` beside a unit: one clock of that clock driver.
+                if (gr.get("clock")) |cn| {
+                    give.kind = .clock;
+                    give.port = @intCast(@max(int(cn) orelse continue, 0));
+                }
             } else if (gr.get("device")) |x| {
                 give.kind = .device;
                 give.name = poolDup(str(x) orelse continue);
@@ -695,6 +700,19 @@ fn giveOne(u: *Unit, g: Give) bool {
             const pins = unitByName(g.name) orelse return false;
             if (!ensureUp(pins)) return false;
             switch (usys.callTypedCap(shared.PinReq, shared.PinResp, pins.chan_b, .{ .derive = .{ .pin = g.port } }, 0)) {
+                .ok => |ok| {
+                    if (ok.cap == 0) return false;
+                    const given = boot.giveCap(u.chan_b, g.tag, ok.cap);
+                    _ = usys.capDrop(ok.cap);
+                    return given;
+                },
+                .err => return false,
+            }
+        },
+        .clock => {
+            const clocks = unitByName(g.name) orelse return false;
+            if (!ensureUp(clocks)) return false;
+            switch (usys.callTypedCap(shared.ClockReq, shared.ClockResp, clocks.chan_b, .{ .derive = .{ .clock = g.port } }, 0)) {
                 .ok => |ok| {
                     if (ok.cap == 0) return false;
                     const given = boot.giveCap(u.chan_b, g.tag, ok.cap);

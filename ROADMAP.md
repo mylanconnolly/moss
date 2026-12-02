@@ -3061,7 +3061,7 @@ Order (each step ends gate-green):
   the card drivers once a third arrives.
 
 - **The Pi's thermal and power management (asked for 2026-12-01).**
-  First piece written the same day, NOT YET RUN ON THE BOARD: the
+  First piece written the same day: the
   thermal service (`user/thermal.zig`, unit `thermal`) owns the SoC's
   temperature sensor and the cooling fan (channel 3 of RP1's second
   PWM block, and pin 45 from `rp1pins`, which learned to hand a pin to
@@ -3071,11 +3071,16 @@ Order (each step ends gate-green):
   `temp` in the shell asks it. Read-only to everyone else: nobody
   tells it what to do. No gate row covers the sensor or the fan (QEMU
   has neither; there the service answers that there is none).
-  Not known until it runs: what the bootloader leaves in the PWM block
-  (the service logs it), whether the block's clock is still running
-  after hand-over (the service keeps the period it finds and does not
-  own RP1's clocks), whether the fan's polarity is the tree's
-  (inverted), and whether the speed register at 0x3c reads as rpm.
+  On the board (2026-12-01): the temperature and the speed register
+  (rpm at 0x3c) read correctly; the fan ran flat out with the service
+  asking for off, because the bootloader leaves the PWM block's clock
+  stopped. `rp1clocks` (unit `rp1-clocks`) now owns RP1's clock block
+  and the thermal service is given clock 18 and runs it at 50 MHz.
+  NOT YET RUN ON THE BOARD with the clock: whether the fan then stops
+  below 50 C, and whether its polarity is the tree's (inverted).
+  `rp1clocks` knows one clock; each further RP1 peripheral (UARTs,
+  I2C, SPI, audio, SD) adds a row, and the ones a PLL feeds need the
+  PLLs owned there too.
   Still to do, in order:
   1. What happens at the critical temperature (110 C): today a log
      line and the fan flat out. It needs the authority to slow the

@@ -2366,6 +2366,20 @@ The pin driver gained `function`: a pin's holder may hand it to one of
 RP1's peripherals (functions 0..4), which is how the fan's line becomes
 the PWM block's.
 
+**RP1's clocks have an owner (2026-12-01):** the first boot of the
+thermal service read the temperature and the fan's speed and drove
+nothing: every PWM register took its value and the fan's line read low
+sixteen times of sixteen, the fan flat out at 23 C. The bootloader
+leaves the PWM block's clock stopped. `rp1clocks` holds RP1's clock
+block and hands out single clocks as `rp1pins` hands out pins: init
+asks `derive { clock }` for a unit's `{ tag: devclock, unit:
+rp1-clocks, clock: 18 }` (the binding's number) and the holder may run
+that clock at a rate or stop it; a dead holder's clock is stopped. Only
+clocks in its table are handed out, each taken whole from the 50 MHz
+crystal; it does not touch RP1's PLLs. Lesson: a register that reads
+back what was written says nothing about whether the block is clocked;
+read the pin.
+
 **One file per driver, one per protocol (2026-12-01):** each kind of
 card is a file under `user/nic/` (`virtio.zig`, `gem.zig`); `nic.zig`
 keeps the union and what the arms share. The stack, which had grown to

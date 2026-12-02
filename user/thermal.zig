@@ -61,8 +61,10 @@ const pwm_duty = 0x20 + fan_channel * 16;
 const ctrl_trailing_edge: u32 = (1 << 8) | (1 << 0);
 const ctrl_inverted: u32 = 1 << 3;
 const global_update: u32 = 1 << 31;
+/// The rate the tree assigns the block's clock.
+const pwm_clock_hz: u64 = 50_000_000;
 /// The period when the bootloader left none: the tree's 41566 ns in
-/// ticks of the block's 50 MHz clock.
+/// ticks of that clock.
 const default_range: u32 = 2078;
 /// The fan's line is pin 45; PWM1 is its alternate function 0.
 const fan_pin_function = 0;
@@ -122,16 +124,27 @@ fn rpm() u64 {
 }
 
 /// Take the fan: the PWM block behind the bus driver's link, and its
-/// pin. False (and nothing driven) when any of the three is missing.
+/// pin. False (and nothing driven) when any of the four is missing.
 fn takeFan(setup: *const boot.Setup) bool {
     const dev = setup.device(.rp1_pwm);
     const bus = setup.cap(.bus);
     const pin = setup.cap(.pin);
-    if (dev == 0 or bus == 0 or pin == 0) return false;
+    const clock = setup.cap(.devclock);
+    if (dev == 0 or bus == 0 or pin == 0 or clock == 0) return false;
     // RP1 is behind the PCIe link: nothing answers until its driver
     // has the link's addressing in place.
     switch (usys.callTyped(shared.BusReq, shared.BusResp, bus, .ready, 0)) {
         .ok => |r| if (r != .up) return false,
+        .err => return false,
+    }
+    // The block counts nothing until its clock runs, and the bootloader
+    // leaves that clock stopped (read on the board, 2026-12-01: every
+    // register took its value and the fan's line never moved).
+    switch (usys.callTyped(shared.ClockReq, shared.ClockResp, clock, .{ .run = .{ .hz = pwm_clock_hz } }, 0)) {
+        .ok => |r| switch (r) {
+            .running => |c| if (c.hz != pwm_clock_hz) return false,
+            else => return false,
+        },
         .err => return false,
     }
     const m = usys.mmioMap(dev);
@@ -185,8 +198,21 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
             // Start from the step the temperature calls for, not from off.
             setFan(stepFor(milli_c, 0));
             logf("thermal: {d}.{d} C; fan at step {d} of 4 ({d}%), set once a second from here", .{ @divTrunc(milli_c, 1000), @divTrunc(@mod(milli_c, 1000), 100), step, duties[step] * 100 / 255 });
+            // What the block holds after the first setting, and what is
+            // on the fan's line: sixteen readings of the pin.
+            var high: u32 = 0;
+            for (0..16) |_| {
+                switch (usys.callTyped(shared.PinReq, shared.PinResp, setup.cap(.pin), .read, 0)) {
+                    .ok => |r| switch (r) {
+                        .level => |l| high += @intFromBool(l.high != 0),
+                        else => {},
+                    },
+                    .err => {},
+                }
+            }
+            logf("thermal: after setting: global {x:0>8}, control {x:0>8}, period {d}, duty {d}; the line read high {d} times of 16", .{ preg(pwm_global).*, preg(pwm_ctrl).*, preg(pwm_range).*, preg(pwm_duty).*, high });
         } else {
-            logf("thermal: {d}.{d} C; no fan to drive (its PWM block, the bus driver or its pin was not given), so the temperature is only reported", .{ @divTrunc(milli_c, 1000), @divTrunc(@mod(milli_c, 1000), 100) });
+            logf("thermal: {d}.{d} C; no fan to drive (its PWM block, the bus driver, its pin or its clock was not given), so the temperature is only reported", .{ @divTrunc(milli_c, 1000), @divTrunc(@mod(milli_c, 1000), 100) });
         }
         const n = usys.notifyCreate();
         if (n.err != .ok) usys.exit(162);

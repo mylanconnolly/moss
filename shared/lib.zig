@@ -322,6 +322,27 @@ pub const PinResp = union(enum(u64)) {
     refused: void,
 };
 
+/// One clock of a clock controller, asked of its driver over a channel
+/// badged for that clock (`derive` is the supervisor's, as for pins).
+pub const ClockReq = union(enum(u64)) {
+    /// From the supervisor's unbadged channel only: the reply attaches
+    /// a channel badged for `clock` (the devicetree binding's number).
+    /// Refused while the clock has a holder or for one the driver does
+    /// not know.
+    derive: struct { clock: u64 },
+    /// Run the clock as near `hz` as its divider reaches. -> running
+    run: struct { hz: u64 },
+    /// Stop it. Also done when the holder's last cap dies.
+    stop: void,
+};
+
+pub const ClockResp = union(enum(u64)) {
+    ok: void,
+    /// The rate it now runs at.
+    running: struct { hz: u64 },
+    refused: void,
+};
+
 /// The thermal service. Anyone it is given to may ask; nothing here
 /// changes what the service does.
 pub const ThermReq = union(enum(u64)) {
@@ -591,6 +612,7 @@ pub const ImageId = enum(u64) {
     rp1pins = 50,
     pciebrcm = 51,
     thermal = 52,
+    rp1clocks = 53,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1007,9 +1029,13 @@ pub const CapTag = enum(u64) {
     /// The thermal service (`ThermReq`): the temperature and what the
     /// fan is doing, to read.
     thermal = 38,
+    /// One clock of a clock controller, as a channel to its driver
+    /// badged for that clock (`ClockReq`): the holder runs or stops
+    /// that clock and no other.
+    devclock = 39,
 };
 
-pub const cap_tag_count = 39;
+pub const cap_tag_count = 40;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
