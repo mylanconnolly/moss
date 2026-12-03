@@ -2806,6 +2806,23 @@ descriptors do. The driver is written so that nothing depends on such a
 word (transmit never reads "used" back and never wraps; receive scans
 the whole ring). QEMU models no cache and catches none of this.
 
+**A lease after the link comes up (2026-12-03):** on the Pi a lease
+always arrived 7.2 s after the link. Measured rather than guessed
+(the controller's own counters and the destination of every received
+frame, logged once a second after link-up, since removed): every
+question left the controller, nothing was received damaged or
+dropped, and until the lease the only frames arriving were to the
+bridge group address. The switch was running its spanning-tree
+exchange on the new port and forwarding nothing else, for between 4
+and 5 seconds. The client had asked at 0, 1, 3 and 7 s, doubling from
+the start, so its longest gap sat where the port opened. It now asks
+once a second for the first eight questions and doubles after that;
+the lease came 5.2 s after the link. What is left of those seconds is
+the switch's. A question that goes unanswered is logged, the first is
+not. Lesson: a link that is up is not yet a network; and a driver's
+log line must fit its buffer (the first diagnostic image dropped its
+"received" line whole, being 130 characters into 120).
+
 **As built (Phase 10):** the net service is one userspace process holding
 the virtio-net driver and a deliberately tiny dual-stack TCP/IP: ARP (v4)
 and NDP/ICMPv6 (v6) resolve the slirp gateways at startup; TCP was

@@ -21,6 +21,10 @@ const util = @import("util.zig");
 // to port 68 (broadcast, or to the address being offered) and are
 // handed here before the socket layer.
 
+/// Questions asked a second apart after the link comes up, before the
+/// interval starts doubling.
+const quick_tries = 8;
+
 const DhcpState = enum(u8) { off = 0, discover = 1, request = 2, bound = 3, renew = 4, rebind = 5 };
 
 pub const Dhcp = struct {
@@ -35,6 +39,8 @@ pub const Dhcp = struct {
     expiry_ms: i64 = 0,
     next_ms: i64 = 0,
     backoff_ms: i64 = 1000,
+    /// Questions asked since the link came up with no lease yet.
+    asked: u32 = 0,
 };
 
 pub const dhcp_client_port: u16 = 68;
@@ -190,8 +196,10 @@ pub fn input(f: *iface.Iface, m: []const u8) void {
             f.dhcp.server = server;
             f.dhcp.state = .request;
             f.dhcp.backoff_ms = 1000;
+            f.dhcp.asked = 0;
             f.dhcp.next_ms = now;
             dhcpSend(f, 3, false);
+            f.dhcp.asked = 1;
             f.dhcp.next_ms = now + f.dhcp.backoff_ms;
         },
         5 => { // ACK: the lease
@@ -274,6 +282,7 @@ pub fn dhcpScan() void {
                 // the tick the link comes up.
                 f.dhcp.backoff_ms = 1000;
                 f.dhcp.next_ms = now;
+                f.dhcp.asked = 0;
             } else if (now >= f.dhcp.next_ms) {
                 if (f.dhcp.state == .request and f.dhcp.backoff_ms >= 8000) {
                     // The offer went unacknowledged: discover again.
@@ -281,8 +290,24 @@ pub fn dhcpScan() void {
                     f.dhcp.backoff_ms = 1000;
                 }
                 dhcpSend(f, if (f.dhcp.state == .discover) 1 else 3, false);
+                // Said from the second try on: a first question that is
+                // answered needs no line, one that is not is worth one.
+                if (f.dhcp.asked > 0) {
+                    var nb: [8]u8 = undefined;
+                    util.logf("netsvc: {s} dhcp: no answer to {d} question(s); asked again ({s})", .{ f.name(&nb), f.dhcp.asked, if (f.dhcp.state == .discover) "discover" else "request" });
+                }
+                f.dhcp.asked += 1;
+                // Once a second for the first `quick_tries`, then
+                // doubling to 16 s. A switch commonly holds a port
+                // back for some seconds after its link comes up and
+                // drops what arrives meanwhile: on the Pi (2026-12-03)
+                // the questions at 0, 1 and 3 s left the controller
+                // and went unanswered, the one at 7 s was answered in
+                // 0.2 s, and nothing was received damaged. Doubling
+                // from the start leaves its longest gap just where the
+                // port opens.
                 f.dhcp.next_ms = now + f.dhcp.backoff_ms;
-                f.dhcp.backoff_ms = @min(f.dhcp.backoff_ms * 2, 16000);
+                if (f.dhcp.asked >= quick_tries) f.dhcp.backoff_ms = @min(f.dhcp.backoff_ms * 2, 16000);
             },
             .bound => if (now >= f.dhcp.t1_ms) {
                 f.dhcp.state = .renew;
