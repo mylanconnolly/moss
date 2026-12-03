@@ -15,13 +15,27 @@ const F_RST: u8 = 4;
 const F_PSH: u8 = 8;
 pub const F_ACK: u8 = 16;
 
-/// 16 sockets of 96 KB: a fabric node holds a handful of links and a
+/// 16 sockets of 288 KB (receive 256, send 32): a fabric node holds a handful of links and a
 /// few sessions; a script, a few sockets.
 pub const max_socks = 16;
 const backlog_len = 8;
-/// Receive buffer: also the window we advertise (free space in it) —
-/// two full exchanges of the fabric's bulk transport.
-pub const rx_cap = 65536;
+/// Receive buffer: also the window we advertise (free space in it).
+/// A sender never has more than this in flight, so a connection's
+/// rate is at most this much a round trip: at 64 KB, 11.7 MB/s from a
+/// server 5.4 ms away, measured on the Pi on 2026-12-03 against a
+/// gigabit link. Every socket's buffer is charged to the service
+/// when it starts (the units' budgets), so this is not made huge.
+pub const rx_cap = 262144;
+/// The window field is 16 bits; a buffer larger than it can say is
+/// advertised in units of 2^rx_shift bytes (RFC 7323's window scale),
+/// when the peer's SYN offered the same. Otherwise the field says at
+/// most 65535 and the rest of the buffer is only slack.
+pub const rx_shift: u4 = 3;
+comptime {
+    if ((rx_cap >> rx_shift) > 65535) @compileError("rx_shift too small for rx_cap");
+}
+/// The largest shift a peer may ask for (RFC 7323 §2.3).
+const shift_max: u4 = 14;
 /// Out-of-order ranges a socket keeps (a burst past one hole is one
 /// range; more holes than this and the rest is dropped as before).
 pub const max_ooo = 8;
@@ -62,10 +76,17 @@ pub const Sock = struct {
     snd_una: u32 = 0,
     snd_nxt: u32 = 0,
     snd_end: u32 = 0,
-    /// The peer's advertised window (no scaling), and its MSS. Zero
+    /// The peer's advertised window in bytes, and its MSS. Zero
     /// defaults keep the table in .bss (sockAlloc sets them).
     snd_wnd: u32 = 0,
     mss: u32 = 0,
+    /// Window scaling, agreed in the SYNs or not at all: `scaled` once
+    /// both have offered it; then the peer's window field is in units
+    /// of 2^snd_shift bytes and ours in 2^rx_shift. A listener's
+    /// connection has `scaled` from the peer's SYN on, so its SYN+ACK
+    /// (and that segment's retransmissions) answer in kind.
+    scaled: bool = false,
+    snd_shift: u4 = 0,
     /// Control segments in flight: the SYN (syn_sent, syn_rcvd) and the
     /// FIN, which take one sequence number each.
     fin_sent: bool = false,
@@ -128,7 +149,7 @@ pub fn ring(s: *Sock) void {
 
 pub var socks: [max_socks]Sock = @splat(.{});
 /// The buffers live beside the table, not in it: a Sock stays a few
-/// hundred bytes, so resetting one is not a 96 KB copy through the
+/// hundred bytes, so resetting one is not a 288 KB copy through the
 /// stack (which is exactly what a struct literal of a big record is).
 var snd_bufs: [max_socks][snd_cap]u8 = undefined;
 var rx_bufs: [max_socks][rx_cap]u8 = undefined;
@@ -190,10 +211,13 @@ fn tryTcpEmit(s: *Sock, seq: u32, flags: u8, opts: []const u8, payload: []const 
     util.pbe32(t[8..12], if (flags & F_ACK != 0) s.rcv_nxt else 0);
     t[12] = @intCast((doff / 4) << 4);
     t[13] = flags;
-    // The window field is 16 bits (no scaling): a 64 KB buffer advertises
-    // at most 65535 — the checked cast that first caught this panicked the
-    // whole service, silently.
-    util.pbe16(t[14..16], @intCast(@min(rx_cap - s.rx_len, 65535)));
+    // The window field is 16 bits: the free space in units the peer
+    // agreed to, or in bytes; never scaled in a SYN (RFC 7323 §2.2).
+    // At most 65535 either way — the checked cast that first caught
+    // this panicked the whole service, silently.
+    const free: usize = rx_cap - s.rx_len;
+    const field: usize = if (s.scaled and flags & F_SYN == 0) free >> rx_shift else free;
+    util.pbe16(t[14..16], @intCast(@min(field, 65535)));
     t[16] = 0;
     t[17] = 0;
     util.pbe16(t[18..20], 0);
@@ -238,9 +262,24 @@ fn tryTcpEmit(s: *Sock, seq: u32, flags: u8, opts: []const u8, payload: []const 
     return if (v4) ip.tryIpSend4(addr.v4Of(src_addr), addr.v4Of(s.raddr), 6, t[0..tcp_len]) else ip.tryIpSend6(src_addr, s.raddr, 6, 64, t[0..tcp_len], false);
 }
 
-/// The MSS option we announce.
-fn mssOption() [4]u8 {
-    return .{ 2, 4, mss_max >> 8, mss_max & 0xff };
+/// The options of a SYN: the MSS we take, and the window scale we
+/// would use. A SYN we send first always offers the scale; a SYN+ACK
+/// only if the peer's SYN did (RFC 7323 §2.2).
+const SynOptions = struct {
+    bytes: [8]u8,
+    len: usize,
+
+    fn slice(o: *const SynOptions) []const u8 {
+        return o.bytes[0..o.len];
+    }
+};
+
+fn synOptions(s: *const Sock) SynOptions {
+    const offer = s.state == .syn_sent or s.scaled;
+    return .{
+        .bytes = .{ 2, 4, mss_max >> 8, mss_max & 0xff, 1, 3, 3, rx_shift },
+        .len = if (offer) 8 else 4,
+    };
 }
 
 /// Send the SYN (or SYN+ACK): tracked by state, retransmitted by the
@@ -256,7 +295,7 @@ pub fn sendSyn(s: *Sock, flags: u8) void {
     s.rexmits = 0;
     s.rto = 0;
     armTimer(s);
-    tcpEmit(s, seq, flags, &mssOption(), "");
+    tcpEmit(s, seq, flags, synOptions(s).slice(), "");
 }
 
 /// Send the FIN once everything queued has gone out.
@@ -347,8 +386,8 @@ pub fn retransmitScan() void {
         s.rto = @min(s.rto * 2, rtoInitial() * 16);
         s.sent_at = now;
         switch (s.state) {
-            .syn_sent => tcpEmit(s, s.snd_una, F_SYN, &mssOption(), ""),
-            .syn_rcvd => tcpEmit(s, s.snd_una, F_SYN | F_ACK, &mssOption(), ""),
+            .syn_sent => tcpEmit(s, s.snd_una, F_SYN, synOptions(s).slice(), ""),
+            .syn_rcvd => tcpEmit(s, s.snd_una, F_SYN | F_ACK, synOptions(s).slice(), ""),
             else => {
                 if (s.inFlight() != 0 and !(s.fin_sent and s.snd_una == s.fin_seq)) {
                     var scratch: [mss_max]u8 = undefined;
@@ -416,6 +455,10 @@ pub fn tcpInput(src: addr.Addr, dst: addr.Addr, seg: []const u8) void {
             c.rcv_nxt = seq +% 1;
             c.snd_wnd = wnd;
             c.mss = peerMss(seg[20..doff]);
+            if (peerShift(seg[20..doff])) |shift| {
+                c.scaled = true;
+                c.snd_shift = shift;
+            }
             c.snd_nxt = @truncate(usys.cycles());
             l.backlog[l.backlog_n] = @intCast(ci);
             l.backlog_n += 1;
@@ -449,8 +492,8 @@ fn reset(src: addr.Addr, dst: addr.Addr, sport: u16, dport: u16, seq: u32, ack: 
     }
 }
 
-/// The peer's MSS option, if it sent one; capped at what we send.
-fn peerMss(opts: []const u8) u32 {
+/// The body of the first option of this kind and length, if there.
+fn option(opts: []const u8, want: u8, want_len: u8) ?[]const u8 {
     var i: usize = 0;
     while (i < opts.len) {
         const kind = opts[i];
@@ -462,13 +505,23 @@ fn peerMss(opts: []const u8) u32 {
         if (i + 1 >= opts.len) break;
         const len = opts[i + 1];
         if (len < 2 or i + len > opts.len) break;
-        if (kind == 2 and len == 4) {
-            const m = util.be16(opts[i + 2 .. i + 4]);
-            return @min(@max(m, 64), mss_max);
-        }
+        if (kind == want and len == want_len) return opts[i + 2 .. i + len];
         i += len;
     }
-    return mss_default;
+    return null;
+}
+
+/// The peer's MSS option, if it sent one; capped at what we send.
+fn peerMss(opts: []const u8) u32 {
+    const o = option(opts, 2, 4) orelse return mss_default;
+    return @min(@max(util.be16(o[0..2]), 64), mss_max);
+}
+
+/// The peer's window scale, if its SYN offered one; a shift past the
+/// largest allowed is taken as the largest (RFC 7323 §2.3).
+fn peerShift(opts: []const u8) ?u4 {
+    const o = option(opts, 3, 3) orelse return null;
+    return @intCast(@min(o[0], shift_max));
 }
 
 fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8, payload: []const u8) void {
@@ -497,13 +550,18 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
                 }
             }
         }
-        s.snd_wnd = wnd;
+        // In a SYN the field is bytes whatever was agreed.
+        s.snd_wnd = if (s.scaled and flags & F_SYN == 0) @as(u32, wnd) << s.snd_shift else wnd;
     }
     switch (s.state) {
         .syn_sent => {
             if (flags & F_SYN != 0 and flags & F_ACK != 0 and ack == s.snd_nxt) {
                 s.rcv_nxt = seq +% 1;
                 s.mss = peerMss(opts);
+                if (peerShift(opts)) |shift| {
+                    s.scaled = true;
+                    s.snd_shift = shift;
+                }
                 s.state = .established;
                 tcpEmit(s, s.snd_nxt, F_ACK, "", "");
             }

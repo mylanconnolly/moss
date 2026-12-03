@@ -1278,6 +1278,21 @@ download 42.6 MB, with a silent console. Two lessons:
   except the card's own once-a-second link check, which counted polls
   (and a poll also comes with every client request): it goes by the
   clock now.
+- **A window larger than the field (2026-12-03).** With the card
+  taking interrupts the same download ran at 11.7 MB/s on a gigabit
+  link. The server was 5.4 ms away (measured from it, over its
+  wireless), and 64 KB every 5.4 ms is 11.8: the bound was the
+  receive window, the most a sender may have in flight. A socket's
+  receive buffer is now 256 KB and its window is advertised in units
+  of 8 bytes (RFC 7323: the option goes in every SYN this stack sends
+  first, and in a SYN+ACK only when the peer's SYN had it; a SYN's own
+  window field is never scaled; the peer's field is shifted by what it
+  asked). A peer that does not offer gets the 16-bit field in bytes as
+  before, and the rest of the buffer is slack. The buffers are static
+  and a domain's .bss is charged whole when it starts, so sixteen
+  sockets of 288 KB took the three network units' budgets from 8 to
+  12 MB: that charge, not the hardware, is why the window is 256 KB
+  and not a megabyte.
 - **A command that takes a while must say so while it runs.** A
   command's value is shown when its line is done, which is the wrong
   moment for the only sign of life. `note TEXT` writes a line now

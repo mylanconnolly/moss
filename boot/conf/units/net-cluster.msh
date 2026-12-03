@@ -4,7 +4,7 @@
   image:  net
   arg:    1
   node:   boot
-  budget: { user: 8mb }
+  budget: { user: 12mb }
   give: [
     { tag: device, device: net }
     # The third NIC, when there is one: the desktop's way out (QEMU's user

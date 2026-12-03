@@ -4,7 +4,7 @@
 {
   image:  net
   arg:    1
-  budget: { user: 8mb }
+  budget: { user: 12mb }
   give: [
     { tag: device, device: net }
     { tag: device, device: net, index: 1, optional: true }

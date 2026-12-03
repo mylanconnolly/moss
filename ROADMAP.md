@@ -3272,8 +3272,16 @@ Order (each step ends gate-green):
         second RP1 device takes interrupts); the external link's
         message block, for the NVMe drive's interrupt, is the same
         work again.
-      - TCP's window is 64 KB with no scaling: the next bound after
-        polling.
+      - TCP's window was 64 KB with no scaling, and it was the next
+        bound after polling: 11.7 MB/s from a server 5.4 ms away is
+        64 KB a round trip. Window scaling ✅ under QEMU on both ports
+        (2026-12-03; DESIGN, "A window larger than the field"): 256 KB
+        a socket, offered in every SYN, used when the peer offers too.
+        NOT YET RUN ON THE BOARD, and no gate row has a peer that
+        scales other than moss itself (QEMU's user network does not).
+        Residuals: the receive buffer is a line, not a ring, so a read
+        moves what is left (up to 256 KB a read under a slow reader);
+        the buffer is one size for every socket, charged at start.
       - The 9.6 s after the download (two hashes of the file, the
         write, the read back, over a drive driven one command at a
         time) is not broken down.
