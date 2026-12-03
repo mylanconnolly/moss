@@ -159,6 +159,12 @@ pub fn platformDmaPoll() void {
 /// kept for it (the Pi 5's external PCIe link, see dmapool.zig): whether
 /// the device at `pa` is behind it, an allocation for its holder, the
 /// holder's end, and the block as the link's controller is to see it.
+/// Where a domain's DMA memory is mapped (see domain.zig): 32 GB,
+/// above every 32-bit PCI memory window a machine of this port has
+/// (QEMU virt's is 0x1000_0000..0x3eff_ffff) and inside the 39 bits
+/// that the page tables and the SMMU's context both cover.
+pub const dma_window_base: u64 = 0x8_0000_0000;
+
 pub fn platformPoolCovers(pa: u64) bool {
     return dmapool.covers(pa);
 }

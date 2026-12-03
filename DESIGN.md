@@ -927,9 +927,14 @@ makes one I/O queue pair.
 
 Drilled as the third pass of the `blk` row's partition drill, on a
 64 MB QEMU `nvme` drive beside the virtio disk and the SD card, on
-both ports and under the IOMMU row. Not on the Pi yet: its drive is
-behind the M.2 HAT's own PCIe controller, which nothing here brings
-up, and that link has no IOMMU.
+both ports and under the IOMMU row. On the Pi (2026-12-03, behind
+the HAT's link, next section): a 488 GB drive identified and read.
+The first image never saw a command complete, because the driver did
+not clean the CPU's cache around what it shares with the drive (the
+Ethernet driver's lesson, and QEMU models no cache). It now flushes a
+submission entry after writing it, drops a completion entry before
+each look, and does the same for data either way; no cache line is
+written by both sides.
 
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
@@ -972,6 +977,81 @@ strength of the controller's node: an `nvme` device at the window's
 start. On a Pi with no drive the units are still "for this machine";
 the link's driver finds it down and says so. The tree marks the
 controller disabled, which is the firmware's word to Linux.
+
+### The installer (2026-12-03)
+
+`sysinstall` puts the system a machine booted from onto another disk.
+It is a unit like any other (`user/sysinstall.zig`,
+`conf/units/sysinstall.msh`): its file gives it the source's boot
+partition and the whole target disk, and that is all it holds. No
+filesystem, no console, no network. Which disks are a unit file's
+decision (today one file: the SD card's boot partition onto the NVMe
+drive); a USB drive as target is another unit running the same program,
+because the program speaks only the block protocol.
+
+What it does, and what it leaves to the first boot:
+
+- "The system" is the boot partition. The kernel image there carries
+  the boot archive, and a system partition is filled from the archive
+  on its first boot (init's store install). So the installer copies the
+  boot partition and leaves the new system partition blank (its first
+  4 MB zeroed: no key record, no filesystem). The first boot from the
+  target asks for a new passphrase, formats, installs. What was written
+  on the source since it was installed (settings, users, homes) is NOT
+  carried over.
+- The copy stops at the last cluster in use (`lib/fat.zig` reads the
+  table; the Pi's 512 MB partition holds about 45 MB). The target's
+  boot partition is the source's size.
+- The copy's `cmdline.txt` has its `root=` GUID rewritten to the new
+  system partition's, in place: the same 36 characters in the file's
+  first sector, so no FAT structure is written. `lib/fat.zig` is a
+  reader and stays one. A command line with no `root=` is refused.
+- New GUIDs for the disk and both partitions (the kernel's generator).
+  Source and target can both be present at the next boot without two
+  partitions answering to one name, which init refuses.
+- The old table (both copies) is destroyed first and the new one is
+  written last, its front header last of all. A run that stops part way
+  leaves a disk with no table, which nothing takes for a system.
+
+Consent. The unit is lazy and writes nothing when started. The shell's
+`sysinstall` (in `workcmds`, so scripts have it too) reaches it through
+init: with no argument it returns the plan (the target's size, whether
+it has a table now, how much will be copied); `sysinstall N` runs it,
+and N must be the target's size in MB as the plan gave it. Who may do
+this is who holds the machine's init: the console shell does, a user's
+session (its own init) does not. The protocol underneath is the
+shell's service call (`WorkReq`), a string in and a record out, in
+steps of about 2 MB so no call is long.
+
+The drill (`install` row, both ports): a card whose boot partition the
+runner builds (a FAT32 volume with a command line, a kernel of a known
+pattern, and unused clusters between), a drive carrying another
+system's table and junk where the new system partition will start. A
+script asks for the plan, is refused a run with the wrong number, and
+installs. The runner then reads the drive from the host (the table,
+the copy byte for byte, the command line, the blanked start) and boots
+from the drive alone under the fs drill, the system partition found by
+its new GUID.
+
+Lesson, found by this drill and nothing to do with installing: **a
+DMA address is a bus address, and a bus has addresses that are not
+memory.** With an SMMU the address a device uses for a driver's DMA
+page is the page's address in the driver (the device walks the
+driver's own tables). Those were handed out from 0x1000_0000, which is
+also where QEMU's aarch64 machine puts its PCI memory window, so a
+drive's registers and a driver's DMA page could have the same bus
+address. The installer's first write (34 sectors, five pages) put its
+fifth page on the NVMe drive's own BAR, and the drive refused the
+transfer. Nothing had moved more than four pages through that driver.
+DMA memory is now mapped from a base the port names
+(`dma_window_base`, 32 GB on aarch64), outside every 32-bit PCI
+window. x86_64 keeps the ordinary base: its PCI windows start at 2 GB,
+which a domain's windows do not reach today; that is a margin, not a
+rule, and is on the Open list.
+
+Not yet: run on the Pi. Unknown there: whether the bootloader boots
+the copy from the NVMe drive (it reads GPT and FAT32 on the card), and
+how long the card takes to read.
 
 ### Which units a machine runs, and where its system is (2026-12-02)
 

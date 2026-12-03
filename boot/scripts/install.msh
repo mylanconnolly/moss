@@ -1,0 +1,16 @@
+# The installer drill: the card's boot partition onto the NVMe drive.
+let p = (sysinstall)?
+echo ("install: plan: a target of " + (str $p.target_mb) + " MB, table " + $p.target_table + ", " + (str $p.copy_kb) + " KB to copy")
+
+# A run that does not name the target's size is refused, and writes
+# nothing: the plan afterwards is the same.
+match (sysinstall ($p.confirm + 1)) {
+  ok _ => { (err "an unconfirmed run was made")? }
+  err $why => { echo ("install: refused: " + $why) }
+}
+let again = (sysinstall)?
+if $again.target_table != $p.target_table { (err "a refused run wrote to the target")? }
+
+let r = (sysinstall $p.confirm)?
+if $r.state != "done" { (err "the installation did not finish")? }
+echo ("install: done; the system partition is " + $r.root)

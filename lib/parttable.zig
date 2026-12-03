@@ -59,6 +59,30 @@ pub fn parseGuid(text: []const u8) ?Guid {
     };
 }
 
+/// The usual text of a GUID's bytes, lower case: `parseGuid` backwards.
+pub fn guidText(g: Guid) [36]u8 {
+    const order = [16]u8{ 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const digits = "0123456789abcdef";
+    var out: [36]u8 = undefined;
+    var at: usize = 0;
+    for (order, 0..) |src, n| {
+        if (n == 4 or n == 6 or n == 8 or n == 10) {
+            out[at] = '-';
+            at += 1;
+        }
+        out[at] = digits[g[src] >> 4];
+        out[at + 1] = digits[g[src] & 0xf];
+        at += 2;
+    }
+    return out;
+}
+
+test "a GUID's text and its bytes go both ways" {
+    const text = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    const g = parseGuid(text).?;
+    try std.testing.expectEqualStrings(text, &guidText(g));
+}
+
 pub fn guid(comptime text: *const [36]u8) Guid {
     const g: Guid = comptime parseGuid(text).?;
     return g;

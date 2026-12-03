@@ -361,6 +361,11 @@ pub fn build(b: *std.Build) void {
         "fabric-test",
         "Run the multi-node fabric demo (use run-cluster)",
     ) orelse false;
+    const install_test = b.option(
+        bool,
+        "install-test",
+        "Run the installer drill: the SD card's boot partition installed onto an NVMe drive (profile=install), then a boot from that drive",
+    ) orelse false;
     const serial_test = b.option(
         bool,
         "serial-test",
@@ -579,6 +584,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "fabric_test", fabric_test);
     build_opts.addOption(bool, "shell_test", shell_test);
     build_opts.addOption(bool, "serial_test", serial_test);
+    build_opts.addOption(bool, "install_test", install_test);
     build_opts.addOption(bool, "rng_test", rng_test);
     build_opts.addOption(bool, "users_test", users_test);
     build_opts.addOption(bool, "login_test", login_test);
@@ -665,6 +671,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "unlock", .src = "user/unlock.zig" },
         .{ .name = "nvme", .src = "user/nvme.zig" },
         .{ .name = "brcmreset", .src = "user/brcmreset.zig" },
+        .{ .name = "sysinstall", .src = "user/sysinstall.zig" },
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
@@ -917,7 +924,8 @@ pub fn build(b: *std.Build) void {
         "conf/sysvol.pass",               "conf/units/nvme.msh",
         "conf/units/nvme-parts.msh",      "conf/units/nvme-part-make.msh",
         "conf/units/nvme-part-check.msh", "conf/units/soc-reset.msh",
-        "conf/units/pcie-ext.msh",
+        "conf/units/pcie-ext.msh",        "conf/units/sysinstall.msh",
+        "conf/units/install-script.msh",  "scripts/install.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -1077,6 +1085,7 @@ pub fn build(b: *std.Build) void {
             "console_test",  "nodes_test",      "nodevm_test",    "web_test",
             "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
             "webfab_test",   "webexit_test",    "sysvol_test",
+        "install_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1631,6 +1640,7 @@ pub fn build(b: *std.Build) void {
     });
     // It lays out a partitioned disk for the system-volume row.
     runner_mod.addImport("parttable", b.createModule(.{ .root_source_file = b.path("lib/parttable.zig"), .target = host_target, .optimize = .Debug }));
+    runner_mod.addImport("fat", b.createModule(.{ .root_source_file = b.path("lib/fat.zig"), .target = host_target, .optimize = .Debug }));
     const runner = b.addExecutable(.{ .name = "moss-check", .root_module = runner_mod });
     // The runner's own tests (log stamp stripping) ride with the host suite.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = runner_mod })).step);
@@ -1663,6 +1673,7 @@ pub fn build(b: *std.Build) void {
         "console_test",  "nodes_test",      "nodevm_test",    "web_test",
         "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
         "webfab_test",   "webexit_test",    "sysvol_test",
+        "install_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1678,6 +1689,7 @@ pub fn build(b: *std.Build) void {
         "browse",    "netbrowse", "cascade",   "terminal", "editor",     "activity",
         "netconf",   "console",   "nodes",     "nodevm",   "web",        "webpage",
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
+        "install",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

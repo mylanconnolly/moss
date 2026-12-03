@@ -1,0 +1,13 @@
+# The installer: this system, from the SD card it booted from, onto the
+# NVMe drive. It holds the card's boot partition (which it only reads)
+# and the whole drive (which it overwrites), and nothing else. Lazy:
+# started when the `sysinstall` command first asks for it, and it
+# writes nothing until that command confirms. Another pair of disks is
+# another unit running the same program.
+{
+  image: sysinstall
+  give: [
+    { tag: disk, unit: sd-parts, part: 0 }
+    { tag: disk, unit: nvme, index: 1 }
+  ]
+}

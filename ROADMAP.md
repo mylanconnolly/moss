@@ -3200,11 +3200,23 @@ Order (each step ends gate-green):
       lines.
       The Raspberry Pi OS on the NVMe may be overwritten (the user,
       2026-12-02).
-   e. The installer: an ordinary program given the source and target
-      disks by its unit. It writes the target's table, copies the boot
-      partition block for block (no FAT code yet; the target's boot
-      partition is then the source's size), formats mossfs and copies
-      the system. The Pi's bootloader reads the NVMe's FAT itself.
+   e. The installer. ✅ under QEMU on both ports (2026-12-03; see
+      DESIGN, "The installer"): the `sysinstall` unit holds the card's
+      boot partition and the NVMe drive; the shell's `sysinstall`
+      shows the plan and `sysinstall N` (N = the target's size in MB)
+      runs it. It writes a new table, copies the boot partition up to
+      its last used cluster, points the copy's `root=` at the new
+      system partition and leaves that partition blank for its first
+      boot (which asks for a passphrase, formats and installs from the
+      archive). No FAT is written (`lib/fat.zig` only reads). NOT YET
+      RUN ON THE BOARD. Residuals:
+      - Nothing written on the source since it was installed is
+        carried over (settings, users, homes).
+      - One pairing only (card to NVMe); another is another unit file.
+      - The target's boot partition is the source's size.
+      - x86_64's DMA memory is still mapped from the ordinary window
+        base, which no PCI window of its machines reaches today (see
+        the lesson in DESIGN); it should name a base as aarch64 does.
    f. USB mass storage later, the same protocol.
    Asked for by the user the same day, not started and not scheduled:
    - Tools for a user with the permission to format and erase drives,

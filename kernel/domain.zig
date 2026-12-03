@@ -937,6 +937,22 @@ pub fn testLazyPages() void {
 /// mapped (first fit over the table), recorded before any page is
 /// mapped so two threads mapping at once never collide.
 fn reserveWindow(d: *Domain, npages: u64, s: ?*ipc.Shm, writable: bool) !u64 {
+    return reserveWindowFrom(d, shm_window_base, npages, s, writable);
+}
+
+/// Where a domain's DMA memory is mapped. With an IOMMU that walks the
+/// domain's own tables this address is also the one the device uses, so
+/// it must not be an address the device's bus gives another meaning: a
+/// port whose PCI memory window covers the ordinary window's addresses
+/// names another base (`dma_window_base`). Found 2026-12-03 under QEMU's
+/// aarch64 machine, whose PCI window starts at 0x1000_0000, exactly
+/// where the ordinary window does: an NVMe drive's fifth data page had
+/// the address of the drive's own registers, and the drive refused the
+/// transfer (it does not do DMA to itself). Transfers of four pages or
+/// fewer had missed it by luck.
+const dma_window_base: u64 = if (@hasDecl(arch.platform, "dma_window_base")) arch.platform.dma_window_base else shm_window_base;
+
+fn reserveWindowFrom(d: *Domain, from: u64, npages: u64, s: ?*ipc.Shm, writable: bool) !u64 {
     const bytes = npages * mem.page_size;
     const irqs = d.windows_lock.lockIrqSave();
     defer d.windows_lock.unlockRestore(irqs);
@@ -948,7 +964,7 @@ fn reserveWindow(d: *Domain, npages: u64, s: ?*ipc.Shm, writable: bool) !u64 {
         }
     }
     const slot = free orelse return Error.NoMapSlots;
-    var base: u64 = shm_window_base;
+    var base: u64 = from;
     var moved = true;
     while (moved) {
         moved = false;
@@ -1220,7 +1236,7 @@ pub fn mapDma(d: *Domain, npages: u64) !struct { va: u64, dev: u64 } {
         platform_dev = arch.platform.platformDmaMap(@ptrCast(d), pa, npages) orelse return Error.OutOfFrames;
     }
     errdefer if (has_platform_dma and platform_dev != null) arch.platform.platformDmaUnmap(pa, npages);
-    const base = try reserveWindow(d, npages, null, true);
+    const base = try reserveWindowFrom(d, dma_window_base, npages, null, true);
     for (0..npages) |i| {
         try arch.mmu.mapUserPage(
             d.user_root_pa,

@@ -412,6 +412,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.install_test) {
+        _ = sched.spawn("boot-watch", installTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.serial_test) {
         _ = sched.spawn("boot-watch", serialTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1155,6 +1161,13 @@ fn fontrescanTestWorker(_: u64) void {
 /// `root=` naming a partition of a GPT disk and `unattended`, so the
 /// volume is found by its GUID, opened by the key service, and (on the
 /// second run) opened again.
+/// The installer drill: a system boot under profile "install" (a script
+/// runs `sysinstall` from the SD card onto the NVMe drive), then one
+/// under profile "fs" from the drive it installed to.
+fn installTestWorker(_: u64) void {
+    systemDrill("install");
+}
+
 fn sysvolTestWorker(_: u64) void {
     systemDrill("sysvol");
 }

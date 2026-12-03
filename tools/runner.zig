@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol };
+const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -139,6 +139,21 @@ const specs = [_]Spec{
         .extra2 = "init: the system partition named at boot is on blk-parts",
         .second_run_extra = "sysvol: the key record opened",
         .append = "profile=fs unattended root=" ++ sysvol_root,
+        .timeout_s = 180,
+    },
+    // The installer: a script runs `sysinstall` from an SD card (a GPT,
+    // a FAT boot partition the runner builds) onto an NVMe drive that
+    // has another system's table on it. The runner then reads the
+    // drive (table, copy, command line, blanked system partition) and
+    // boots from it alone, under the fs drill.
+    .{
+        .name = "install",
+        .kind = .install,
+        .pass = "install-test: PASS",
+        .extra = "install: done; the system partition is",
+        .always_extra = "install: refused: not confirmed",
+        .extra2 = "sysinstall: done: boot partition copied",
+        .append = "profile=install",
         .timeout_s = 180,
     },
     .{
@@ -489,6 +504,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .cluster) return runCluster(spec, bin, polls);
     if (spec.kind == .shell) return runShell(spec, bin, polls);
     if (spec.kind == .serial) return runSerial(spec, bin, polls);
+    if (spec.kind == .install) return runInstall(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -519,6 +535,19 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     try appendBase(&args, log_path, bin, spec.name, spec.append);
     switch (spec.kind) {
         .sysvol => try appendDisk(&args, disk),
+        // Run 1: the card to install from and the drive to install to.
+        // Run 2: the drive alone.
+        .install => {
+            if (run_no == 1) try args.appendSlice(gpa, &.{
+                "-drive",  try std.fmt.allocPrint(gpa, "if=none,file={s}.sd,format=raw,id=sdcard", .{disk}),
+                "-device", "sdhci-pci",
+                "-device", "sd-card,drive=sdcard",
+            });
+            try args.appendSlice(gpa, &.{
+                "-drive",  try std.fmt.allocPrint(gpa, "if=none,file={s},format=raw,id=nvme0", .{disk}),
+                "-device", "nvme,serial=moss-check,drive=nvme0",
+            });
+        },
         .blk => {
             try appendDisk(&args, disk);
             // An SD card behind a standard host controller, for the
@@ -6564,6 +6593,115 @@ fn makeSysvolDisk(path: []const u8) !void {
     try f.writePositionalAll(io, &img.entries, parttable.Place.primaryEntries() * 512);
     try f.writePositionalAll(io, &img.entries, parttable.Place.backupEntries(sectors) * 512);
     try f.writePositionalAll(io, &img.backup, parttable.Place.backupHeader(sectors) * 512);
+}
+
+const install_old_root = "01d01d01-01d0-41d0-81d0-01d01d01d01d";
+const install_boot_sectors: u64 = 4096;
+const install_kernel_len = 150_000;
+
+/// The card's boot partition as the drill has it: a command line that
+/// names the card's own system partition, and a "kernel" of a known
+/// pattern placed after a run of unused clusters.
+fn installBootImage() ![]u8 {
+    const fat = @import("fat");
+    const img = try gpa.alloc(u8, install_boot_sectors * 512);
+    const kernel = try gpa.alloc(u8, install_kernel_len);
+    for (kernel, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 9));
+    fat.buildTest(img, &.{
+        .{ .name = fat.shortName("cmdline.txt"), .bytes = "profile=serial interactive root=" ++ install_old_root ++ "\n" },
+        .{ .name = fat.shortName("kernel8.img"), .bytes = kernel },
+    }, 300);
+    return img;
+}
+
+/// The installer drill: see its Spec.
+fn runInstall(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const parttable = @import("parttable");
+    const fat = @import("fat");
+    const drive = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
+    const card = try std.fmt.allocPrint(gpa, "{s}.sd", .{drive});
+
+    // The drive: another system's table (the sysvol row's), and
+    // something where the new system partition will start.
+    try makeSysvolDisk(drive);
+    const junk = try gpa.alloc(u8, 1 << 20);
+    @memset(junk, 0xa5);
+    {
+        const f = try cwd.openFile(io, drive, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, junk, (2048 + install_boot_sectors) * 512);
+    }
+    // The card: 4 GB (sparse; see the blk row), a GPT, the boot
+    // partition above and a system partition after it.
+    const boot_img = try installBootImage();
+    {
+        const sectors: u64 = (4 << 30) / 512;
+        const first = 2048 + install_boot_sectors;
+        var img: parttable.Image = undefined;
+        try parttable.build(&img, &.{
+            .{ .type = parttable.type_boot, .id = @splat(0xb0), .first = 2048, .sectors = install_boot_sectors, .name = parttable.named("boot") },
+            .{ .type = parttable.type_moss, .id = parttable.parseGuid(install_old_root).?, .first = first, .sectors = 65536, .name = parttable.named("moss") },
+        }, @splat(0xd2), sectors);
+        const f = try cwd.createFile(io, card, .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, sectors * 512);
+        try f.writePositionalAll(io, &img.protective, 0);
+        try f.writePositionalAll(io, &img.primary, 512);
+        try f.writePositionalAll(io, &img.entries, parttable.Place.primaryEntries() * 512);
+        try f.writePositionalAll(io, &img.entries, parttable.Place.backupEntries(sectors) * 512);
+        try f.writePositionalAll(io, &img.backup, parttable.Place.backupHeader(sectors) * 512);
+        try f.writePositionalAll(io, boot_img, 2048 * 512);
+    }
+
+    if (!try runOnce(spec, bin, drive, 1, spec.extra, polls)) return false;
+    const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+
+    // What the drive holds now, read from the host.
+    const bytes = try cwd.readFileAlloc(io, drive, gpa, .limited(128 << 20));
+    const sectors = bytes.len / 512;
+    const header = parttable.readHeader(bytes[512..1024], 1, sectors) orelse return sfail(spec, log1, "the drive has no table after the installation");
+    const at = header.entries_at * 512;
+    const table = parttable.readEntries(&header, bytes[at..][0 .. header.sectorsToRead() * 512]) orelse return sfail(spec, log1, "the drive's table does not read");
+    const boot_part = table[0] orelse return sfail(spec, log1, "the drive has no boot partition");
+    const system = table[1] orelse return sfail(spec, log1, "the drive has no system partition");
+    if (boot_part.kind() != .boot or boot_part.first != 2048 or boot_part.sectors != install_boot_sectors) return sfail(spec, log1, "the drive's boot partition is not the card's size at 1 MB");
+    if (system.kind() != .moss or system.first != 2048 + install_boot_sectors) return sfail(spec, log1, "the drive's system partition is not after its boot partition");
+    const root = parttable.guidText(system.id);
+    if (std.mem.eql(u8, &root, sysvol_root) or std.mem.eql(u8, &root, install_old_root)) return sfail(spec, log1, "the new system partition has an old one's identity");
+    if (std.mem.indexOf(u8, readLog(log1), &root) == null) return sfail(spec, log1, "the installer reported another partition than it wrote");
+
+    // The copy: everything in use, the same, but for the command line,
+    // which names the new system partition and is otherwise unchanged.
+    const copy = bytes[2048 * 512 ..][0 .. install_boot_sectors * 512];
+    const vol = fat.parse(copy[0..512]) orelse return sfail(spec, log1, "the copied boot partition is not FAT32");
+    const root_dir = copy[vol.clusterSector(vol.root_cluster) * 512 ..][0..512];
+    const cmd = switch (fat.findInSector(root_dir, &fat.shortName("cmdline.txt"))) {
+        .found => |f| f,
+        else => return sfail(spec, log1, "the copy has no cmdline.txt"),
+    };
+    const cmd_at = vol.clusterSector(cmd.cluster) * 512;
+    const want_cmd = try std.fmt.allocPrint(gpa, "profile=serial interactive root={s}\n", .{root});
+    if (!std.mem.eql(u8, copy[cmd_at..][0..cmd.size], want_cmd)) return sfail(spec, log1, "the copy's command line does not name the new system partition");
+    const kernel = switch (fat.findInSector(root_dir, &fat.shortName("kernel8.img"))) {
+        .found => |f| f,
+        else => return sfail(spec, log1, "the copy has no kernel"),
+    };
+    const kernel_at = vol.clusterSector(kernel.cluster) * 512;
+    if (!std.mem.eql(u8, copy[kernel_at..][0..kernel.size], boot_img[kernel_at..][0..kernel.size])) return sfail(spec, log1, "the copied kernel differs");
+    if (!std.mem.eql(u8, copy[0..cmd_at], boot_img[0..cmd_at])) return sfail(spec, log1, "the copy's tables or directory differ");
+    // Blank where the system partition starts (the runner put 1 MB of
+    // 0xa5 there).
+    for (bytes[system.first * 512 ..][0 .. 1 << 20]) |b| {
+        if (b != 0) return sfail(spec, log1, "the new system partition's start was not blanked");
+    }
+
+    // And the drive boots: found by its new GUID, given a key record,
+    // formatted, the fs drill run on it.
+    var second = spec;
+    second.append = try std.fmt.allocPrint(gpa, "profile=fs unattended root={s}", .{root});
+    second.always_extra = "alice: v2 ops verified";
+    second.extra2 = "init: the system partition named at boot is on nvme-parts";
+    return runOnce(second, bin, drive, 2, "sysvol: a new key record written", polls);
 }
 
 /// A fresh scratch disk — unless MOSS_KEEP_DISK is set and one exists,

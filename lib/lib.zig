@@ -24,6 +24,7 @@ pub const tthint = @import("tthint.zig");
 pub const usercred = @import("usercred.zig");
 pub const parttable = @import("parttable.zig");
 pub const volkey = @import("volkey.zig");
+pub const fat = @import("fat.zig");
 pub const web = @import("web.zig");
 pub const js = @import("js.zig");
 pub const image = @import("image.zig");
@@ -55,6 +56,7 @@ test {
     _ = usercred;
     _ = parttable;
     _ = volkey;
+    _ = fat;
     _ = web;
     _ = js;
     _ = image;

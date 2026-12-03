@@ -317,7 +317,10 @@ fn transfer(req: blkserve.Io) shared.BlkResp {
         .cdw11 = @truncate(req.sector >> 32),
         .cdw12 = @intCast(req.count - 1),
     }, 30_000);
-    if (!ok) return blkserve.err(8);
+    if (!ok) {
+        say("nvme: a {s} of {d} blocks at {d} failed (status {x:0>4})", .{ @tagName(req.op), req.count, req.sector, last_status });
+        return blkserve.err(8);
+    }
     if (req.op == .read) {
         flush(data_va, bytes);
         @memcpy(req.client.window(req.off)[0..bytes], data[0..bytes]);

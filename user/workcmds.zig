@@ -1192,6 +1192,52 @@ fn machineStop(name: []const u8) bool {
     return ok;
 }
 
+const install_result = mshl.resultShape(.any, .string);
+
+/// `sysinstall`: what the machine's installer unit would do (a record:
+/// the target's size, whether it has a table now, how much is copied).
+/// `sysinstall N`: do it, N being the target's size in MB as that
+/// record's `confirm` gives it — overwriting the target is consented to
+/// by naming it. Returns when the installation is done or has failed;
+/// the installer logs its own progress.
+///
+/// The installer is a unit (`sysinstall`) holding the two disks; this
+/// command holds neither. It reaches the unit through init, so it works
+/// only where the caller's init is the machine's and the machine has
+/// such a unit.
+fn sysInstall(it: *mshl.Interp, confirm: ?i64) mshl.Error!Value {
+    const w = shared.strToWords("sysinstall");
+    const chan = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, init_chan, .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
+        .ok => |ok| if (ok.rep == .connected and ok.cap != 0) ok.cap else return try errResult(it, "no installer here: init has no sysinstall unit, or it could not be started (are both disks present?)"),
+        .err => return try errResult(it, "init did not answer"),
+    };
+    var sv: Service = .{ .used = true, .chan = chan };
+    defer {
+        if (sv.attached) _ = usys.shmUnmap(@intFromPtr(sv.buf));
+        if (sv.shm != 0) _ = usys.capDrop(sv.shm);
+        _ = usys.capDrop(chan);
+    }
+    const n = confirm orelse {
+        const rep = installerCall(&sv, "plan") orelse return try errResult(it, "the installer vanished");
+        return try replyToValue(it, sv.buf, sv.buf_len, rep);
+    };
+    var text: [40]u8 = undefined;
+    var rep = installerCall(&sv, std.fmt.bufPrint(&text, "begin {d}", .{n}) catch "begin 0") orelse return try errResult(it, "the installer vanished");
+    while (rep == .value and std.mem.indexOf(u8, sv.buf[0..@min(rep.value.len, sv.buf_len)], "\"copying\"") != null) {
+        rep = installerCall(&sv, "step") orelse return try errResult(it, "the installer vanished part way; the target has no partition table");
+    }
+    return try replyToValue(it, sv.buf, sv.buf_len, rep);
+}
+
+fn installerCall(sv: *Service, req: []const u8) ?shared.WorkResp {
+    if (!ensureServiceBuf(sv)) return null;
+    @memcpy(sv.buf[0..req.len], req);
+    return switch (usys.callTyped(shared.WorkReq, shared.WorkResp, sv.chan, .{ .call = .{ .len = req.len } }, 0)) {
+        .ok => |rep| rep,
+        .err => null,
+    };
+}
+
 /// Dial a durable service unit through init: init starts it (or restarts
 /// a stopped one) and supervises it, and hands back a channel we wrap as
 /// a callable `service` handle. The service outlives us — it is init's.
@@ -1494,6 +1540,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // domain alive) — the desktop dock polls it to clear a pill's *running*
     // mark when the app it launched exits. Reachable only from a program
     // that holds init's front channel.
+    if (std.mem.eql(u8, name, "sysinstall")) return .{ .params = &.{.{ .name = "confirm", .shape = .int, .optional = true }}, .ret = install_result };
     if (std.mem.eql(u8, name, "unit-up")) return .{ .params = &.{.{ .name = "unit", .shape = .string }}, .ret = .bool };
     // The machine's units, through the machine's init (see machine_init):
     // start one, ask whether it is up, stop one.
@@ -1684,6 +1731,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         };
         return .{ .bool = ok };
     }
+    if (is(u8, name, "sysinstall")) return try sysInstall(it, if (args.len > 0 and args[0] == .int) args[0].int else null);
     if (is(u8, name, "unit-up")) {
         if (init_chan == 0) return it.fail("unit-up: this program cannot reach init", .{});
         if (args.len == 0 or args[0] != .str) return it.fail("unit-up: a unit name expected", .{});
@@ -2049,4 +2097,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop" };
+pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall" };

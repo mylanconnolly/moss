@@ -1,0 +1,5 @@
+# The installer drill (profile install): a script that asks for the
+# plan, is refused a run it does not confirm, and installs. Its exit
+# ends the boot; the runner then reads the drive and boots from it.
+{ image: mshrun, script: scripts/install.msh, grant: [log, bootfs], budget: { user: 16mb }, profiles: [install], essential: true,
+  give: [{ tag: init, self: true }] }
