@@ -840,6 +840,10 @@ const FileSink = struct {
     buf: [*]u8,
     fd: u64,
     off: u64 = 0,
+    /// Time spent inside the filesystem's writes, in counter cycles:
+    /// a download's rate is the slower of the network and the disk,
+    /// and the last progress line says which.
+    writing: u64 = 0,
 
     fn open(it: *mshl.Interp, path: []const u8) mshl.Error!union(enum) { sink: FileSink, failed: []const u8 } {
         const f = fs orelse return .{ .failed = "fetch: no filesystem to write into" };
@@ -854,7 +858,10 @@ const FileSink = struct {
         var done: usize = 0;
         while (done < data.len) {
             const len = @min(shared.fs_max_io, data.len - done);
-            if (!fsc.fsWriteAt(s.chan, s.buf, s.fd, s.off, data[done .. done + len])) return false;
+            const began = usys.cycles();
+            const wrote = fsc.fsWriteAt(s.chan, s.buf, s.fd, s.off, data[done .. done + len]);
+            s.writing +%= usys.cycles() -% began;
+            if (!wrote) return false;
             s.off += len;
             done += len;
         }
@@ -954,6 +961,9 @@ const Progress = struct {
     started_ms: u64,
     shown_ms: u64 = 0,
     shown: bool = false,
+    /// Of the whole time, what went on writing the file (the last
+    /// line says it).
+    writing_ms: u64 = 0,
 
     fn tenths(bytes: u64) struct { u64, u64 } {
         const t = bytes * 10 / (1 << 20);
@@ -973,7 +983,7 @@ const Progress = struct {
         const r = tenths(got * 1000 / ms);
         var line: [160]u8 = undefined;
         const text = if (last)
-            std.fmt.bufPrint(&line, "  {s}: {d}.{d} MB in {d} s ({d}.{d} MB/s)", .{ p.name, g[0], g[1], (ms + 500) / 1000, r[0], r[1] })
+            std.fmt.bufPrint(&line, "  {s}: {d}.{d} MB in {d}.{d} s ({d}.{d} MB/s); {d}.{d} s of it writing the file", .{ p.name, g[0], g[1], ms / 1000, ms % 1000 / 100, r[0], r[1], p.writing_ms / 1000, p.writing_ms % 1000 / 100 })
         else if (p.total) |total| blk: {
             const t = tenths(total);
             break :blk std.fmt.bufPrint(&line, "  {s}: {d}.{d} of {d}.{d} MB, {d}% ({d}.{d} MB/s)", .{ p.name, g[0], g[1], t[0], t[1], got * 100 / @max(total, 1), r[0], r[1] });
@@ -1023,7 +1033,10 @@ fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *co
         .total = if (head.framing == .length) head.framing.length else null,
         .started_ms = usys.nowMs(),
     };
-    defer watch.report(got, true);
+    defer {
+        if (sink_ptr) |s| watch.writing_ms = s.writing * 1000 / @max(usys.cycleHz(), 1);
+        watch.report(got, true);
+    }
     while (!done) {
         switch (head.framing) {
             .none => {
