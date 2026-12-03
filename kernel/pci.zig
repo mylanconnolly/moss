@@ -13,7 +13,7 @@ const arch = @import("arch.zig");
 const log = @import("log.zig");
 const shared = @import("shared");
 
-pub const max_devices = 16;
+pub const max_devices = 32; // the Pi 5 registers 16 platform devices
 
 pub const Device = struct {
     slot: u8,

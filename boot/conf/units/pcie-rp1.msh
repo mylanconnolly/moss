@@ -6,5 +6,11 @@
   image: pciebrcm
   give: [
     { tag: device, device: pcie_brcm }
+    # RP1's interrupts: the SoC's message block for this link, RP1's
+    # interrupt registers and its MSI-X table. Without them the devices
+    # behind the link are polled, and say so.
+    { tag: device, device: mip, optional: true }
+    { tag: device, device: rp1_irqcfg, optional: true }
+    { tag: device, device: rp1_msix, optional: true }
   ]
 }

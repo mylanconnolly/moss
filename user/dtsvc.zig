@@ -49,8 +49,8 @@ const known = [_]Known{
     // The Raspberry Pi 5's hardware random number generator (rng200).
     .{ .compatible = "brcm,bcm2711-rng200", .kind = .hwrng, .interrupt = false },
     // The Raspberry Pi 5's Ethernet controller, inside RP1 behind a PCIe
-    // link the bootloader brought up. Its interrupt is RP1's own, not a
-    // GIC line the tree can name here, so none is handed over yet.
+    // link the bootloader brought up. Its interrupt is RP1's own, which
+    // reaches the SoC's controller as a message: see `rp1_line`.
     .{ .compatible = "raspberrypi,rp1-gem", .kind = .gem, .interrupt = false },
     // RP1's clock block.
     .{ .compatible = "raspberrypi,rp1-clocks", .kind = .rp1_clocks, .interrupt = false },
@@ -81,9 +81,31 @@ const known_paths = [_]KnownPath{
     // RP1 has two PWM blocks with one compatible; the cooling fan is
     // on the second.
     .{ .path = "/axi/pcie@1000120000/rp1/pwm@9c000", .kind = .rp1_pwm },
+    // The message-interrupt block of the link RP1 is behind (that
+    // link's `msi-parent`; the external link has one of its own).
+    .{ .path = "/axi/msi-controller@1000130000", .kind = .mip },
 };
 
-const max_found = 16;
+/// RP1's interrupts. RP1 sends its source n as message n (its driver
+/// writes the table so), and the SoC's block for that link turns
+/// message n into shared peripheral interrupt 128 + n, as a pulse (the
+/// block's node: `msi-ranges = <&gic SPI 128 EDGE_RISING 64>`, offset
+/// 0). The tree gives the Ethernet controller source 6.
+fn rp1Line(source: u32) u32 {
+    return 32 + 128 + source;
+}
+const rp1_source_eth: u32 = 6;
+
+/// RP1's blocks the tree has no node for, by where they are from the
+/// Ethernet controller's registers, which it does (RP1's memory map:
+/// Ethernet at 0x100000 of its peripherals, its interrupt registers at
+/// 0x108000; its first BAR, the MSI-X table, is put at 0x410000 by the
+/// link's driver, after the peripherals and the second BAR).
+const rp1_eth_at: u64 = 0x10_0000;
+const rp1_irqcfg_at: u64 = 0x10_8000;
+const rp1_msix_at: u64 = 0x41_0000;
+
+const max_found = 24;
 const Found = struct { cap: u64, kind: u64 };
 var found: [max_found]Found = undefined;
 var nfound: usize = 0;
@@ -141,6 +163,13 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
     for (known) |k| {
         var d = fdt.deviceByCompatible(&.{k.compatible}) orelse continue;
         if (k.span != 0) d.size = k.span;
+        if (k.kind == .gem) {
+            register(log_h, .gem, d, rp1Line(rp1_source_eth) | @as(u32, @intCast(shared.platform_intid_edge)));
+            const rp1 = d.base - rp1_eth_at;
+            registerAt(log_h, .rp1_irqcfg, rp1 + rp1_irqcfg_at, 0x1000);
+            registerAt(log_h, .rp1_msix, rp1 + rp1_msix_at, 0x4000);
+            continue;
+        }
         register(log_h, k.kind, d, if (k.interrupt) d.intid orelse 0 else 0);
     }
     for (known_paths) |k| {
@@ -163,7 +192,7 @@ fn registerAt(log_h: u64, kind: shared.DeviceKind, base: u64, len: u64) void {
     if (nfound == max_found) return;
     const r = usys.platformRegister(platform_h, @intFromEnum(kind), base, len, 0, 0);
     if (r.err != .ok) {
-        _ = usys.log(log_h, "dtsvc: a device behind the external PCIe link could not be registered");
+        _ = usys.log(log_h, "dtsvc: a device the tree has no node for (behind a PCIe link) could not be registered");
         return;
     }
     found[nfound] = .{ .cap = r.data[0], .kind = @intFromEnum(kind) };

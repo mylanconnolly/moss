@@ -12,14 +12,23 @@ const Aux = nic.Aux;
 /// Raspberry Pi 5, with the board's Broadcom BCM54213PE PHY on its
 /// management port.
 ///
-/// Polled: RP1's interrupts are not routed yet, so nothing is bound to
-/// the notification and the stack's clock is what calls `poll`. A
-/// polled card's clock is the kernel's tick (10 ms), and the receive
+/// Its interrupt. The controller is RP1's source 6, which RP1 sends as
+/// a message to the SoC's controller; the driver of the link RP1 is
+/// behind arms it (`BusReq.interrupt`) and the line it arrives on is
+/// this device capability's, bound like any other card's. RP1 sends
+/// once and waits: each interrupt is answered by clearing the
+/// controller's status, telling the bus (`interrupt_ack`), and telling
+/// the kernel, in that order, so an event in between is a new message
+/// and not a lost one. The stack's tenth-of-a-second clock still calls
+/// `poll`, which is what catches anything that was.
+///
+/// Polled, when the bus cannot arm it (said in the log, never
+/// silently): nothing is bound and the stack's clock is what calls
+/// `poll`, at the kernel's tick (10 ms) for such a card; the receive
 /// ring holds more than a TCP window (64 frames, 92 KB, to the
-/// window's 64 KB), so what bounds a transfer is one window a tick:
-/// about 6 MB/s. The first cut polled every tenth of a second into 32
-/// frames, and a 43 MB download ran at 290 KB/s (2026-12-03, the first
-/// update on the board). Still not the shape to keep: interrupts are.
+/// window's 64 KB), so a transfer is bounded by one window a tick. On
+/// the board that was 2.8 MB/s; the first cut, a tenth of a second
+/// into 32 frames, was 266 KB/s (2026-12-03).
 ///
 /// Memory the controller reads and writes: one page of descriptors
 /// (receive ring, then transmit ring) and the buffers after it, all
@@ -55,6 +64,15 @@ pub const Gem = struct {
     /// When the PHY was last asked about the link (ms).
     link_asked_ms: u64 = 0,
     link_up: bool = false,
+    dev_h: u64 = 0,
+    bus: u64 = 0,
+    /// Whether the controller's interrupt is armed and bound.
+    irq: bool = false,
+    irqs: u64 = 0,
+    /// Interrupts in the second that began at `irq_second_ms`: a
+    /// source that will not go quiet is turned off, not obeyed.
+    irq_second_ms: u64 = 0,
+    irq_this_second: u32 = 0,
     mac: [6]u8 = @splat(0),
     counters: Counters = .{},
 
@@ -77,7 +95,10 @@ pub const Gem = struct {
     const r_rbqp = 0x018;
     const r_tbqp = 0x01c;
     const r_rsr = 0x020;
+    const r_isr = 0x024;
+    const r_ier = 0x028;
     const r_idr = 0x02c;
+    const r_dcfg1 = 0x280;
     const r_man = 0x034;
     const r_hrb = 0x080;
     const r_hrt = 0x084;
@@ -86,6 +107,13 @@ pub const Gem = struct {
     const r_dcfg6 = 0x294;
     const r_tbqph = 0x4c8;
     const r_rbqph = 0x4d4;
+
+    /// RP1's number for this controller's interrupt.
+    const rp1_source: u64 = 6;
+    /// What wakes the stack: a frame received, the receive ring found
+    /// full or overrun, a bus error.
+    const int_wanted: u32 = (1 << 1) | (1 << 2) | (1 << 10) | (1 << 11);
+    const storm_per_second: u32 = 20_000;
 
     const ncr_re: u32 = 1 << 2;
     const ncr_te: u32 = 1 << 3;
@@ -174,7 +202,7 @@ pub const Gem = struct {
         };
     }
 
-    pub fn open(dev_h: u64, aux: Aux) Gem {
+    pub fn open(dev_h: u64, notif: u64, aux: Aux) Gem {
         // RP1 is behind the PCIe link; its driver says when the
         // controller is reachable, and lets RP1 touch memory.
         if (!busAsk(aux.bus, .ready)) usys.exit(181);
@@ -264,9 +292,32 @@ pub const Gem = struct {
         c.reg(r_rbqph).* = @truncate((c.ring_dev + rx_descs) >> 32);
 
         if (!busAsk(aux.bus, .master)) usys.exit(188);
+        c.dev_h = dev_h;
+        c.bus = aux.bus;
+        c.irq = c.interruptOn(notif);
         c.reg(r_ncr).* = ncr_mpe | ncr_re | ncr_te;
-        c.say("up, polled; {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, PHY {x:0>4} {x:0>4}", .{ c.mac[0], c.mac[1], c.mac[2], c.mac[3], c.mac[4], c.mac[5], id1, id2 });
+        c.say("up, {s}; {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, PHY {x:0>4} {x:0>4}", .{ if (c.irq) "interrupts" else "polled", c.mac[0], c.mac[1], c.mac[2], c.mac[3], c.mac[4], c.mac[5], id1, id2 });
         return c;
+    }
+
+    /// Arm and bind the interrupt; false (and why, in the log) when
+    /// this card is to be polled.
+    fn interruptOn(c: *Gem, notif: u64) bool {
+        if (!busAsk(c.bus, .{ .interrupt = .{ .line = rp1_source } })) {
+            c.say("the bus did not arm the interrupt; polled", .{});
+            return false;
+        }
+        if (usys.irqBind(c.dev_h, notif, 0) != .ok) {
+            c.say("the kernel did not bind the interrupt (no line with this device); polled", .{});
+            return false;
+        }
+        // Status is cleared by writing it back, or by the read itself
+        // (design config 1 says which; both are done).
+        const stale = c.reg(r_isr).*;
+        c.reg(r_isr).* = stale;
+        c.reg(r_ier).* = int_wanted;
+        c.say("interrupt armed: status was {x}, cleared by {s}", .{ stale, if (c.reg(r_dcfg1).* & (1 << 23) != 0) "reading" else "writing" });
+        return true;
     }
 
     fn writeMac(c: *Gem) void {
@@ -423,5 +474,30 @@ pub const Gem = struct {
         c.say("link up, {d} Mb/s {s} duplex", .{ speed, if (full) "full" else "half" });
     }
 
-    pub fn ack(_: *Gem) void {}
+    /// The interrupt was delivered: quiet the controller, then let RP1
+    /// send again, then let the kernel deliver again. `poll` follows.
+    pub fn ack(c: *Gem) void {
+        if (!c.irq) return;
+        const status = c.reg(r_isr).*;
+        c.reg(r_isr).* = status;
+        c.irqs += 1;
+        if (c.irqs == 1) c.say("first interrupt: status {x}", .{status});
+        if (c.irqs == 1000) c.say("1000 interrupts taken", .{});
+
+        const now = usys.nowMs();
+        if (now - c.irq_second_ms >= 1000) {
+            c.irq_second_ms = now;
+            c.irq_this_second = 0;
+        }
+        c.irq_this_second += 1;
+        if (c.irq_this_second > storm_per_second) {
+            // Not masked at the kernel again: the line stays unacked.
+            c.reg(r_idr).* = 0xffff_ffff;
+            c.irq = false;
+            c.say("{d} interrupts in a second (status {x}): turned off; polled slowly from here", .{ c.irq_this_second, status });
+            return;
+        }
+        _ = busAsk(c.bus, .{ .interrupt_ack = .{ .line = rp1_source } });
+        _ = usys.irqAck(c.dev_h, 0);
+    }
 };

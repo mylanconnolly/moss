@@ -58,7 +58,7 @@ pub const Nic = union(enum) {
     pub fn open(kind: shared.DeviceKind, dev_h: u64, notif: u64, aux: Aux) Nic {
         return switch (kind) {
             .net => .{ .virtio = VirtioNet.open(dev_h, notif) },
-            .gem => .{ .gem = Gem.open(dev_h, aux) },
+            .gem => .{ .gem = Gem.open(dev_h, notif, aux) },
             else => usys.exit(171),
         };
     }
@@ -86,11 +86,12 @@ pub const Nic = union(enum) {
     }
 
     /// Whether nothing wakes the stack when a frame arrives: the card
-    /// raises no interrupt here, and receives when `poll` is called.
+    /// raises no interrupt here (the Pi's, when its bus cannot arm
+    /// one), and receives when `poll` is called.
     /// The stack then calls it as often as its clock allows.
     pub fn polled(n: *const Nic) bool {
         return switch (n.*) {
-            .gem => true,
+            .gem => |*c| !c.irq,
             else => false,
         };
     }

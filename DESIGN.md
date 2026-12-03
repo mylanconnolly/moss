@@ -936,6 +936,67 @@ submission entry after writing it, drops a completion entry before
 each look, and does the same for data either way; no cache line is
 written by both sides.
 
+### RP1's interrupts (2026-12-03; not yet run on the board)
+
+RP1 has no interrupt wire to the SoC. Each of its 61 sources is sent
+as an MSI-X message, which is a memory write by RP1: the source's
+number, to a PCI address. Three things turn that write into an
+interrupt line, and the question was who owns each.
+
+- **The SoC's message block for this link** (`mip`, a platform device
+  dtsvc registers): a write to its page with value n raises shared
+  peripheral interrupt 128 + n, as a pulse. Six register writes at
+  start (every message to the host, none to the firmware's processor,
+  pulses), nothing per interrupt.
+- **The host bridge's third inbound window**: the one PCI page
+  (0xff_ffff_f000) sent to that block's page. Until now this window
+  was closed, with a comment saying what it was for.
+- **RP1's MSI-X table and its own interrupt registers** (`rp1_msix`,
+  its first BAR; `rp1_irqcfg`, a page of its peripherals): for a
+  source, where the message goes and what it says, and that the source
+  is a level with acknowledgement: RP1 sends once and waits to be
+  told the interrupt was serviced.
+
+All three go to `pciebrcm` for this link (the `pcie-rp1` unit), which
+already owned the link, RP1's configuration space and the decision to
+let RP1 write memory at all. A device's driver asks it over the bus
+channel it already holds: `BusReq.interrupt { line }` arms a source,
+`interrupt_ack { line }` lets RP1 send again.
+
+**The kernel learned one bit.** The line a source arrives on belongs
+to the device capability (dtsvc registers the Ethernet controller with
+line 32 + 128 + 6), is bound with `irq_bind` and masked from delivery
+until `irq_ack`, as for every other device. What is new is that
+`platform_register` can say a line carries pulses
+(`platform_intid_edge`), and the interrupt controller is told so
+before anything binds it. A pulse that arrives while the line is
+masked is kept by the controller and delivered at the acknowledgement,
+which is what makes the order below safe. The kernel knows nothing of
+RP1, MSI-X or the message block; a message block's page is a device's
+registers like any other, and the kernel never writes it.
+
+**The order of an interrupt** (the Ethernet driver, `Gem.ack`): clear
+the controller's status; tell the bus (RP1 may send again, and does at
+once if something else is already pending); tell the kernel (the line
+is delivered again). An event between any two steps is a new message
+on a line that keeps it, not a lost one. The stack's
+tenth-of-a-second clock still calls `poll`, which catches whatever
+was lost anyway (four descriptors share a cache line; see above).
+
+**When it cannot be armed**, the card is polled as before and the log
+says which step said no: the units' gives are `optional`, the bus
+answers `down`, the driver logs "polled". A source that will not go
+quiet (20 000 interrupts in a second) is turned off at the controller
+and left unacknowledged, with a log line: the console stays usable
+for reading it.
+
+Not built: one capability a source. Any holder of the bus capability
+can arm or acknowledge any source. Arming one nobody bound delivers
+nothing (the kernel masks an unbound line), and acknowledging
+another's early costs that device a spurious interrupt; but it should
+be as pins are, a channel badged for the one source, before a second
+RP1 device takes interrupts.
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the

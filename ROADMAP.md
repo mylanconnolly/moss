@@ -3256,7 +3256,19 @@ Order (each step ends gate-green):
       - Progress while the boot partition is written and read back
         (asked for by the user, 2026-12-03: nice to have).
       - RP1's interrupts, so the card is not polled at all (item 4 of
-        the power list below is the same work).
+        the power list below is the same work). WRITTEN 2026-12-03,
+        NOT YET RUN ON THE BOARD (DESIGN, "RP1's interrupts"): the
+        link's driver owns the SoC's message block, the inbound window
+        the messages cross and RP1's MSI-X table, and arms a source
+        when a device's driver asks; the Ethernet driver binds its
+        line (shared peripheral interrupt 134) and falls back to
+        polling, saying so, when the bus cannot arm it. No gate row
+        can cover any of it. Residuals: any holder of the bus
+        capability can arm or acknowledge any of RP1's sources (they
+        should be one capability a source, as pins are, before a
+        second RP1 device takes interrupts); the external link's
+        message block, for the NVMe drive's interrupt, is the same
+        work again.
       - TCP's window is 64 KB with no scaling: the next bound after
         polling.
       - The 9.6 s after the download (two hashes of the file, the

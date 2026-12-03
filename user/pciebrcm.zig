@@ -28,6 +28,27 @@
 //! is the tree's too, and what RP1 reaches through it is the kernel's
 //! to grant, page by page, through the SoC's IOMMU.
 //!
+//! RP1's interrupts (`BusReq.interrupt`). RP1 sends each of its 61
+//! sources as an MSI-X message: a write of the source's number to a
+//! PCI address. This program owns the three things that make such a
+//! write an interrupt line of the SoC's controller, and nothing else
+//! does:
+//!   - the SoC's message block for this link (`mip`), told to pass
+//!     every message to the host as a pulse; message n is shared
+//!     peripheral interrupt 128 + n;
+//!   - the third inbound window: the one PCI page the messages are
+//!     written to (0xff_ffff_f000), sent to that block's page;
+//!   - RP1's MSI-X table (`rp1_msix`, RP1's first BAR) and RP1's own
+//!     interrupt registers (`rp1_irqcfg`): for an armed source, the
+//!     table entry says where and what, and the source is enabled as a
+//!     level with acknowledgement, so RP1 sends once and waits for
+//!     `interrupt_ack`.
+//! The kernel's part is what it does for any device: the line belongs
+//! to the device capability its driver holds, and is masked from
+//! delivery until that driver acknowledges. Registers and values are
+//! Linux's (irq-bcm2712-mip.c, pcie-brcmstb.c, mfd/rp1.c), read
+//! 2026-12-03.
+//!
 //! It answers `BusReq` for the drivers of the devices
 //! behind it. Whoever holds this device decides what the link's
 //! devices can reach; it is handed to this program and no other.
@@ -146,6 +167,11 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (m.err != .ok) usys.exit(161);
     base = m.data[0];
 
+    if (!external) {
+        mip_h = setup.device(.mip);
+        irqcfg_h = setup.device(.rp1_irqcfg);
+        msix_h = setup.device(.rp1_msix);
+    }
     const up = if (external) bringUpExternal(setup.cap(.devreset)) else configure();
     while (true) {
         const r = usys.recvMsg(chan_h);
@@ -158,6 +184,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             .master => if (up) {
                 if (external) ok = masterExternal() else master();
             },
+            // The external link's drive is polled; its message block
+            // is another, not set up here.
+            .interrupt => |q| ok = up and !external and interruptArm(q.line),
+            .interrupt_ack => |q| ok = up and !external and interruptAck(q.line),
         }
         _ = usys.replyTyped(shared.BusResp, chan_h, if (ok) .up else .down, 0);
     }
@@ -182,7 +212,7 @@ fn master() void {
     // message interrupts are written to.
     inbound(1, 0, 0, 0);
     inbound(2, inbound_pci, inbound_cpu, inbound_log2);
-    inbound(3, 0, 0, 0);
+    if (!messages) inbound(3, 0, 0, 0);
     say("inbound window 2 (low; 0x15 = 64 GB)", reg(0x4034).*);
     say("inbound window 2 (high; PCI address)", reg(0x4038).*);
     say("inbound window 2 remap (bit 0 = open)", reg(0x40b4).*);
@@ -197,15 +227,166 @@ const inbound_cpu: u64 = 0;
 const inbound_log2: u32 = 36; // 64 GB
 
 /// Inbound window `n` (1..3): 2^`log2` bytes at PCI address `pci` sent
-/// to CPU address `cpu`; `log2` 0 closes it. Sizes of 64 KB and up.
+/// to CPU address `cpu`; `log2` 0 closes it. Sizes of 4 KB and up.
 fn inbound(n: u32, pci: u64, cpu: u64, log2: u32) void {
     const bar = 0x402c + 8 * @as(u64, n - 1);
     const remap = 0x40ac + 8 * @as(u64, n - 1);
-    const size: u32 = if (log2 == 0) 0 else log2 - 15;
+    // The size field: 64 KB and up count from 1; 4 KB to 32 KB are
+    // 0x1c to 0x1f.
+    const size: u32 = if (log2 == 0) 0 else if (log2 < 16) log2 - 12 + 0x1c else log2 - 15;
     reg(bar).* = (@as(u32, @truncate(pci)) & ~@as(u32, 0x1f)) | size;
     reg(bar + 4).* = @truncate(pci >> 32);
     reg(remap).* = (@as(u32, @truncate(cpu)) & ~@as(u32, 0xfff)) | @intFromBool(log2 != 0);
     reg(remap + 4).* = @truncate(cpu >> 32);
+}
+
+// ------------------------------------------------- RP1's interrupts
+
+var mip_h: u64 = 0;
+var irqcfg_h: u64 = 0;
+var msix_h: u64 = 0;
+var irqcfg: u64 = 0; // RP1's interrupt registers, mapped
+var msix: u64 = 0; // RP1's MSI-X table, mapped
+/// Whether RP1's messages have somewhere to go: tried once.
+var messages = false;
+var messages_tried = false;
+
+const rp1_sources = 61;
+const cap_msix: u32 = 0x11;
+const command_intx_off: u32 = 1 << 10;
+
+// Where RP1 writes a message, as a PCI address, and where the SoC's
+// block for this link is.
+const msg_pci: u64 = 0xff_ffff_f000;
+const mip_cpu: u64 = 0x10_0013_0000;
+
+// The SoC's message block.
+const mip_cfgl_host = 0x20;
+const mip_cfgh_host = 0x30;
+const mip_maskl_host = 0x40;
+const mip_maskh_host = 0x50;
+const mip_maskl_vpu = 0x60;
+const mip_maskh_vpu = 0x70;
+
+// RP1's interrupt registers: one word a source from 0x008, and the
+// same words where a write sets bits (0x800 on) or clears them.
+const irqcfg_set = 0x800;
+const irqcfg_first = 0x008;
+const irqcfg_stat_lo = 0x108;
+const irqcfg_stat_hi = 0x10c;
+const source_enable: u32 = 1 << 0;
+const source_ack: u32 = 1 << 2;
+const source_ack_wanted: u32 = 1 << 3;
+
+fn sourceReg(line: u64, alias: u64) *volatile u32 {
+    return @ptrFromInt(irqcfg + alias + irqcfg_first + 4 * line);
+}
+
+fn tableEntry(line: u64, word: u64) *volatile u32 {
+    return @ptrFromInt(msix + 16 * line + 4 * word);
+}
+
+/// Where a capability of RP1's is, or null.
+fn rp1Capability(id: u32) ?u64 {
+    if (rp1Cfg(cfg_status).* & (1 << 20) == 0) return null;
+    var at: u64 = rp1Cfg(cfg_cap_ptr).* & 0xfc;
+    var hops: u32 = 0;
+    while (at != 0 and hops < 48) : (hops += 1) {
+        const head = rp1Cfg(at).*;
+        if (head & 0xff == id) return at;
+        at = (head >> 8) & 0xfc;
+    }
+    return null;
+}
+
+/// Everything between an RP1 source and a line of the SoC's
+/// controller that is the same for every source. Once; false when this
+/// machine's RP1 cannot send messages the way this program knows.
+fn messagesSetUp() bool {
+    if (messages_tried) return messages;
+    messages_tried = true;
+    if (mip_h == 0 or irqcfg_h == 0 or msix_h == 0) {
+        _ = usys.log(glog, "pciebrcm: not given the message block or RP1's interrupt registers; RP1's devices stay polled");
+        return false;
+    }
+    const cap = rp1Capability(cap_msix) orelse {
+        _ = usys.log(glog, "pciebrcm: RP1 has no MSI-X capability; its devices stay polled");
+        return false;
+    };
+    const control = rp1Cfg(cap).* >> 16;
+    const where = rp1Cfg(cap + 4).*;
+    say("RP1 messages: MSI-X control as found (table size - 1 in the low bits)", control);
+    say("RP1 messages: table place (BAR in the low 3 bits, offset above)", where);
+    // The table is where dtsvc registered it only if it is in the
+    // first BAR, and all of it within what was registered.
+    if (where & 7 != 0 or (where & ~@as(u32, 7)) + 16 * rp1_sources > 0x4000 or (control & 0x7ff) + 1 < rp1_sources) {
+        _ = usys.log(glog, "pciebrcm: RP1's MSI-X table is not where this program looks; its devices stay polled");
+        return false;
+    }
+    const mm = usys.mmioMap(mip_h);
+    const cm = usys.mmioMap(irqcfg_h);
+    const tm = usys.mmioMap(msix_h);
+    if (mm.err != .ok or cm.err != .ok or tm.err != .ok) {
+        _ = usys.log(glog, "pciebrcm: the message block or RP1's interrupt registers did not map; RP1's devices stay polled");
+        return false;
+    }
+    const mip = mm.data[0];
+    irqcfg = cm.data[0];
+    msix = tm.data[0] + (where & ~@as(u32, 7));
+
+    // The SoC's block: every message to the host, none to the
+    // firmware's processor, each a pulse.
+    const m: [*]volatile u32 = @ptrFromInt(mip);
+    say("message block: host mask (low half) as found", m[mip_maskl_host / 4]);
+    say("message block: pulse or level (low half) as found", m[mip_cfgl_host / 4]);
+    m[mip_maskl_host / 4] = 0;
+    m[mip_maskh_host / 4] = 0;
+    m[mip_maskl_vpu / 4] = 0xffff_ffff;
+    m[mip_maskh_vpu / 4] = 0xffff_ffff;
+    m[mip_cfgl_host / 4] = 0xffff_ffff;
+    m[mip_cfgh_host / 4] = 0xffff_ffff;
+
+    // RP1 writes its messages as it writes anything: as a bus master,
+    // through an inbound window. The third: the one page.
+    messages = true;
+    master();
+    say("inbound window 3 as found (low)", reg(0x403c).*);
+    inbound(3, msg_pci, mip_cpu, 12);
+    say("inbound window 3 (low; the message page, 4 KB = 0x1c)", reg(0x403c).*);
+    say("inbound window 3 remap (bit 0 = open)", reg(0x40bc).*);
+
+    // Nothing sends until its source is armed: every entry masked,
+    // every source off, then messages on in place of the old lines.
+    for (0..rp1_sources) |i| {
+        tableEntry(i, 3).* = 1;
+        sourceReg(i, 0).* = 0;
+    }
+    rp1Cfg(cap).* = (rp1Cfg(cap).* & 0x3fff_ffff) | (1 << 31);
+    rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_intx_off;
+    say("RP1 messages: on; MSI-X control now", rp1Cfg(cap).* >> 16);
+    say("RP1 messages: sources asserted now (0..31)", @as(*volatile u32, @ptrFromInt(irqcfg + irqcfg_stat_lo)).*);
+    return true;
+}
+
+/// Arm one source: its message goes to the page above saying the
+/// source's number, and RP1 sends it once per acknowledgement.
+fn interruptArm(line: u64) bool {
+    if (line >= rp1_sources or !messagesSetUp()) return false;
+    tableEntry(line, 0).* = @truncate(msg_pci);
+    tableEntry(line, 1).* = @truncate(msg_pci >> 32);
+    tableEntry(line, 2).* = @intCast(line);
+    tableEntry(line, 3).* = 0;
+    sourceReg(line, irqcfg_set).* = source_enable | source_ack_wanted;
+    sourceReg(line, irqcfg_set).* = source_ack;
+    say("RP1 messages: a source armed; its register reads", sourceReg(line, 0).*);
+    say("RP1 messages: its table entry's address (low) reads", tableEntry(line, 0).*);
+    return true;
+}
+
+fn interruptAck(line: u64) bool {
+    if (line >= rp1_sources or !messages) return false;
+    sourceReg(line, irqcfg_set).* = source_ack;
+    return true;
 }
 
 const Port = enum { root, rp1 };

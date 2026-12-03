@@ -288,7 +288,23 @@ pub const BusReq = union(enum(u64)) {
     /// mastering). What they can reach is the kernel's to confine, not
     /// the bus driver's; `up` when it is on.
     master: void,
+    /// Have the device behind the bus deliver its interrupt `line` (the
+    /// bus's own numbering of its devices' sources) to the machine's
+    /// interrupt controller, as a level: one delivery, then nothing
+    /// until `interrupt_ack`. `up` when it is armed; `down` when this
+    /// bus cannot (the caller then has no interrupt, and says so).
+    /// Which line of the machine's controller it arrives on is the
+    /// device capability's, bound through the kernel as any other.
+    interrupt: struct { line: u64 },
+    /// The device's interrupt was serviced: deliver again if the
+    /// source is still asserted, and on its next assertion.
+    interrupt_ack: struct { line: u64 },
 };
+
+/// `platform_register`'s interrupt argument: the line, and this bit
+/// when the line carries pulses, not a level (a message interrupt
+/// turned into a line).
+pub const platform_intid_edge: u64 = 1 << 16;
 
 pub const BusResp = union(enum(u64)) {
     up: void,
@@ -1252,6 +1268,18 @@ pub const DeviceKind = enum(u64) {
     /// has no IOMMU: its driver sets the bridge's inbound window to the
     /// block the kernel keeps for that link's DMA (`dma_window`).
     pcie_ext = 44,
+    /// The Raspberry Pi 5 SoC's message-interrupt block for the link
+    /// RP1 is behind (`brcm,bcm2712-mip`): a write RP1 makes to its
+    /// page becomes an interrupt line of the SoC's controller. Held
+    /// by that link's driver.
+    mip = 45,
+    /// RP1's own registers for its interrupts: which of its sources
+    /// send a message, and the acknowledging of one. Held by the
+    /// driver of the link RP1 is behind.
+    rp1_irqcfg = 46,
+    /// RP1's MSI-X table (its first BAR): where each message is sent
+    /// and what it says. Held by the driver of the link RP1 is behind.
+    rp1_msix = 47,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1259,7 +1287,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 45;
+pub const device_kind_count = 48;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

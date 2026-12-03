@@ -242,14 +242,18 @@ fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const kind = std.enums.fromInt(shared.DeviceKind, frame.arg(1)) orelse return errno(.bad_arg);
     // The platform's kinds only: a virtio kind is a PCI function's.
     switch (kind) {
-        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci, .soc_reset, .pcie_ext, .nvme => {},
+        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci, .soc_reset, .pcie_ext, .nvme, .mip, .rp1_irqcfg, .rp1_msix => {},
         else => return errno(.bad_arg),
     }
     const pa = frame.arg(2);
     const len = frame.arg(3);
-    const intid = frame.arg(4);
+    // The line, and whether it carries pulses (a message interrupt
+    // made a line): the controller is told before anything binds it.
+    const edge = frame.arg(4) & shared.platform_intid_edge != 0;
+    const intid = frame.arg(4) & ~shared.platform_intid_edge;
     if (intid > 0xffff or !arch.platform.platformDeviceAllowed(pa, len, @intCast(intid))) return errno(.denied);
     const idx = pci.registerPlatform(kind, pa, len, @intCast(intid), frame.arg(5)) catch return errno(.no_space);
+    if (edge and intid != 0) arch.intc.configureEdge(@intCast(intid));
     const dh = d.captable.?.insert(.device, idx) orelse return errno(.no_space);
     frame.set(1, @bitCast(dh));
     return errno(.ok);
