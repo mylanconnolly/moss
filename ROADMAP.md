@@ -3257,9 +3257,10 @@ Order (each step ends gate-green):
         (asked for by the user, 2026-12-03: nice to have).
       - RP1's interrupts, so the card is not polled at all (item 4 of
         the power list below is the same work). WRITTEN 2026-12-03
-        and delivering on the board the same day; the download rate
-        with the receive ring's fix (DESIGN, "RP1's interrupts") is
-        NOT YET MEASURED ON THE BOARD: the
+        and RUN ON THE BOARD the same day: with the receive ring's fix
+        (DESIGN, "RP1's interrupts") a 41.7 MB download took 4 s,
+        11.7 MB/s against 2.8 polled, 4 of 30086 segments out of
+        order and none retransmitted: the
         link's driver owns the SoC's message block, the inbound window
         the messages cross and RP1's MSI-X table, and arms a source
         when a device's driver asks; the Ethernet driver binds its

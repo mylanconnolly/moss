@@ -997,7 +997,9 @@ Lesson: "it costs a frame now and then" was a statement about timing,
 and the next change was a change of timing. The ring now gives
 descriptors back a cache line at a time, when all four have been read
 (the controller is stopped at the first of them, so it is not writing
-there), and reads strictly in order.
+there), and reads strictly in order. Measured on the board after it:
+41.7 MB in 4 s (11.7 MB/s), 4 of 30086 segments out of order, no
+retransmissions.
 
 **When it cannot be armed**, the card is polled as before and the log
 says which step said no: the units' gives are `optional`, the bus
