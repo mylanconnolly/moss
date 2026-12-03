@@ -3256,8 +3256,10 @@ Order (each step ends gate-green):
       - Progress while the boot partition is written and read back
         (asked for by the user, 2026-12-03: nice to have).
       - RP1's interrupts, so the card is not polled at all (item 4 of
-        the power list below is the same work). WRITTEN 2026-12-03,
-        NOT YET RUN ON THE BOARD (DESIGN, "RP1's interrupts"): the
+        the power list below is the same work). WRITTEN 2026-12-03
+        and delivering on the board the same day; the download rate
+        with the receive ring's fix (DESIGN, "RP1's interrupts") is
+        NOT YET MEASURED ON THE BOARD: the
         link's driver owns the SoC's message block, the inbound window
         the messages cross and RP1's MSI-X table, and arms a source
         when a device's driver asks; the Ethernet driver binds its

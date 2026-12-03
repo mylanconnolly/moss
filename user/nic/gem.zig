@@ -40,15 +40,23 @@ const Aux = nic.Aux;
 /// controller is written out and dropped from the cache (`flush`), and
 /// everything it may have written is dropped before it is read. One
 /// thing that cannot fix: four descriptors share a cache line, so
-/// writing one back can overwrite the controller's newer word in a
-/// neighbour. Nothing here relies on such a word arriving:
+/// writing one back writes the other three as the CPU last saw them,
+/// over whatever the controller has put there since. So:
 ///   - transmit never reads "used" back; the ring is filled front to
 ///     back, never wraps into a sent frame (its last entry is a
 ///     permanent stop), and is started over when the transmitter is
 ///     idle;
-///   - receive looks at every descriptor on every poll, not only the
-///     next expected, so a lost "used" costs that frame (a
-///     retransmission) and not the ring.
+///   - receive never writes a line the controller may write. A
+///     descriptor that has been read is kept, still marked used,
+///     until the other three in its line have been read too; then
+///     all four go back at once, last one first. The controller
+///     stops at the first used descriptor, which is the first of the
+///     line, so it is not in that line while it is written. Up to
+///     three buffers are out of the ring at a time for it.
+///     (Until 2026-12-03 each went back on its own and a lost "used"
+///     was called the price of one frame. Polled between bursts that
+///     was rare. Woken by the card's interrupt the driver reads in
+///     the middle of a burst, and half of a download's frames went.)
 /// The proper fix is these pages mapped uncached; see ROADMAP.
 pub const Gem = struct {
     base: u64,
@@ -81,6 +89,7 @@ pub const Gem = struct {
     const buf_size = 2048;
     const frame_max = 1514;
     const rx_descs = 0;
+    const per_line = 4; // 16-byte descriptors in a 64-byte cache line; rx_descs is line-aligned
     const tx_descs = 2048;
     const ring_pages = 1;
     const rx_pages = n_rx * buf_size / 4096;
@@ -286,6 +295,7 @@ pub const Gem = struct {
         // The rings. Receive: every buffer the controller's. Transmit:
         // nothing to send.
         for (0..n_rx) |i| c.rxGive(@intCast(i));
+        flush(c.ring_va + rx_descs, n_rx * 16);
         c.txStartOver();
         c.reg(r_dmacfg).* = dmacfg;
         c.reg(r_rbqp).* = @truncate(c.ring_dev + rx_descs);
@@ -340,13 +350,25 @@ pub const Gem = struct {
     }
 
     /// Receive buffer `i` back to the controller.
+    /// Descriptor `i` free again, in the cache only.
     fn rxGive(c: *Gem, i: u32) void {
         const addr = c.rx_dev + @as(u64, i) * buf_size;
         const d = c.desc(rx_descs, i);
         d[1] = 0;
         d[2] = @truncate(addr >> 32);
         d[0] = @as(u32, @truncate(addr)) | (if (i == n_rx - 1) rx_wrap else 0);
-        flush(@intFromPtr(d), 16);
+    }
+
+    /// The four descriptors of one cache line free again, the first
+    /// of them last: if the line is written out early, the controller
+    /// is still stopped at the first.
+    fn rxGiveLine(c: *Gem, first: u32) void {
+        var j: u32 = per_line;
+        while (j > 0) {
+            j -= 1;
+            c.rxGive(first + j);
+        }
+        flush(@intFromPtr(c.desc(rx_descs, first)), per_line * 16);
     }
 
     /// The transmit ring empty and the controller back at its start.
@@ -409,28 +431,27 @@ pub const Gem = struct {
             c.linkCheck();
         }
 
-        // Every descriptor, from the one expected next: see the note
-        // on the cache above.
-        flush(c.ring_va + rx_descs, n_rx * 16);
+        // In order from the one expected next, stopping at the first
+        // the controller has not filled. Each is dropped from the
+        // cache before it is read; the line is clean, so nothing is
+        // written. See the note on the cache above.
         var used: u32 = 0;
-        var i = c.rx_head;
-        for (0..n_rx) |_| {
+        while (used < n_rx) {
+            const i = c.rx_head;
             const d = c.desc(rx_descs, i);
-            const next = (i + 1) % n_rx;
-            if (d[0] & rx_used != 0) {
-                used += 1;
-                const status = d[1];
-                const len = status & 0x1fff;
-                if (status & (rx_sof | rx_eof) == (rx_sof | rx_eof) and len >= 14 and len <= buf_size) {
-                    const buf: [*]const u8 = @ptrFromInt(c.rx_va + @as(u64, i) * buf_size);
-                    flush(@intFromPtr(buf), len);
-                    c.counters.rx_frames += 1;
-                    onFrame(ctx, buf[0..len]);
-                }
-                c.rxGive(i);
-                c.rx_head = next;
+            flush(@intFromPtr(d), 16);
+            if (d[0] & rx_used == 0) break;
+            used += 1;
+            const status = d[1];
+            const len = status & 0x1fff;
+            if (status & (rx_sof | rx_eof) == (rx_sof | rx_eof) and len >= 14 and len <= buf_size) {
+                const buf: [*]const u8 = @ptrFromInt(c.rx_va + @as(u64, i) * buf_size);
+                flush(@intFromPtr(buf), len);
+                c.counters.rx_frames += 1;
+                onFrame(ctx, buf[0..len]);
             }
-            i = next;
+            c.rx_head = (i + 1) % n_rx;
+            if (i % per_line == per_line - 1) c.rxGiveLine(i + 1 - per_line);
         }
         if (used == n_rx) c.counters.rx_ring_full += 1;
         c.reg(r_rsr).* = 0xf;

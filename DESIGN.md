@@ -936,7 +936,7 @@ submission entry after writing it, drops a completion entry before
 each look, and does the same for data either way; no cache line is
 written by both sides.
 
-### RP1's interrupts (2026-12-03; not yet run on the board)
+### RP1's interrupts (2026-12-03; on the board the same day)
 
 RP1 has no interrupt wire to the SoC. Each of its 61 sources is sent
 as an MSI-X message, which is a memory write by RP1: the source's
@@ -980,8 +980,24 @@ the controller's status; tell the bus (RP1 may send again, and does at
 once if something else is already pending); tell the kernel (the line
 is delivered again). An event between any two steps is a new message
 on a line that keeps it, not a lost one. The stack's
-tenth-of-a-second clock still calls `poll`, which catches whatever
-was lost anyway (four descriptors share a cache line; see above).
+tenth-of-a-second clock still calls `poll`.
+
+**First boot on the board:** every step read back as written (the
+MSI-X table is in RP1's first BAR at offset 0, 61 entries; the source
+register read enabled-with-acknowledge; the controller's status clears
+by writing) and the first interrupt was a received frame. Then a
+download ran at under 0.1 MB/s, where polling had given 2.8: 94 of 183
+segments out of order. The interrupts were fine. They had exposed the
+receive ring: a buffer was given back by writing its descriptor, which
+writes the whole cache line, three neighbours included, as the CPU
+last saw them. Polled every 10 ms the driver mostly ran between
+bursts. Woken by the interrupt it runs in the middle of one, and wrote
+stale neighbours over descriptors the controller had just filled.
+Lesson: "it costs a frame now and then" was a statement about timing,
+and the next change was a change of timing. The ring now gives
+descriptors back a cache line at a time, when all four have been read
+(the controller is stopped at the first of them, so it is not writing
+there), and reads strictly in order.
 
 **When it cannot be armed**, the card is polled as before and the log
 says which step said no: the units' gives are `optional`, the bus
@@ -3024,8 +3040,11 @@ and DMA pages the kernel grants RP1 through its IOMMU because this
 domain holds an RP1 device. Lesson: a device that is not cache-coherent
 cannot share a cache line with the CPU for words both write; four GEM
 descriptors do. The driver is written so that nothing depends on such a
-word (transmit never reads "used" back and never wraps; receive scans
-the whole ring). QEMU models no cache and catches none of this.
+word: transmit never reads "used" back and never wraps; receive gives
+descriptors back only a whole cache line at a time, when the
+controller cannot be in it (it first scanned the whole ring and
+accepted a lost frame, which the interrupt turned into half of them;
+see "RP1's interrupts"). QEMU models no cache and catches none of this.
 
 **A lease after the link comes up (2026-12-03):** on the Pi a lease
 always arrived 7.2 s after the link. Measured rather than guessed
