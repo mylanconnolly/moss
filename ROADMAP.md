@@ -3182,15 +3182,22 @@ Order (each step ends gate-green):
       Written the same day (see DESIGN, "The Pi 5's external PCIe
       link"): the kernel's block, the bridge driver's bring-up from
       reset, a reset-line driver, and the NVMe driver asking the link
-      first. NOT YET RUN ON THE BOARD, and none of it can run under
-      QEMU. Unknown until then: whether the shared calibration says
-      done after the bootloader (it is run only if not); whether the
-      slot's 3.3 V is left on (the tree's regulator is `boot-on`, a
-      GPIO nothing here drives); whether the link trains; whether the
-      bridge refuses what is outside the one window (to be tried
-      deliberately). With `root=` on the card the link is tried at
-      every boot, since init asks every partition service; on a Pi
-      with no drive that costs about a second and three log lines.
+      first. ✅ ON THE BOARD (2026-12-03, the second image): the
+      calibration had not been run and was; the slot had power; the
+      link trained (generation 2, one lane); the drive (126f:2263,
+      488386 MB) was identified and its first sector read through the
+      partition service, 0.34 s after the units started. The first
+      image never saw the first DMA command complete: the driver did
+      not clean the CPU's cache around what it shares with the drive
+      (fixed; the Ethernet driver's lesson, not applied). The memory
+      size field of the bridge's bus control word is zero on this
+      link (0xa8... on RP1's, the bootloader's) and DMA works.
+      Still unknown: whether the bridge refuses what is outside the
+      one window (to be tried deliberately), and a write (none has
+      been issued on the board). With `root=` on the card the link is
+      tried at every boot, since init asks every partition service;
+      on a Pi with no drive that costs about a second and three log
+      lines.
       The Raspberry Pi OS on the NVMe may be overwritten (the user,
       2026-12-02).
    e. The installer: an ordinary program given the source and target
