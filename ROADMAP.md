@@ -3213,8 +3213,17 @@ Order (each step ends gate-green):
       card onto the HAT's drive, and the Pi then booted from the
       drive. That is also the first write to the drive on the board,
       and the bootloader reading our GPT and the copied FAT from
-      NVMe. No log was kept of the two boots, so timings are not
-      recorded. Residuals:
+      NVMe. The first boot from the drive: a 487873 MB system
+      partition formatted in 2.0 s, the store's 64 images installed in
+      0.8 s (5.3 s on the card). The second: a wrong passphrase turned
+      away, the right one opening it, 0.1 s from the key to the
+      filesystem up. With no card in the slot the bootloader spends
+      about 1.3 s retrying it before NVMe, and `sd` and `sd-parts` run
+      out their restart budgets (two log lines). Seen once on that
+      second boot and not explained: the Ethernet link came up 13 s
+      after the driver started and at 100 Mb/s (4 s and 1000 Mb/s
+      every other time), so the network's 10 s wait ran out first.
+      Residuals:
       - Nothing written on the source since it was installed is
         carried over (settings, users, homes).
       - One pairing only (card to NVMe); another is another unit file.
