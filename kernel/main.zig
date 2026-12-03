@@ -412,6 +412,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.updkey_test) {
+        _ = sched.spawn("boot-watch", updkeyTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.update_test) {
         _ = sched.spawn("boot-watch", updateTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1179,6 +1185,13 @@ fn installTestWorker(_: u64) void {
 /// the boot partition.
 fn updateTestWorker(_: u64) void {
     systemDrill("update");
+}
+
+/// The signed-update drill (profile `updkey`): the same system, whose
+/// update service holds the drill's key; a script offers it manifests
+/// signed, unsigned, altered and signed by someone else.
+fn updkeyTestWorker(_: u64) void {
+    systemDrill("updkey");
 }
 
 fn sysvolTestWorker(_: u64) void {

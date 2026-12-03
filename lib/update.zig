@@ -1,8 +1,10 @@
 //! A system update's manifest: the one small file that says what an
 //! update is. Everything else an update brings is checked against it
 //! (each file's size and SHA-256), so whoever can vouch for the
-//! manifest vouches for the update, and a signature over the manifest
-//! (not yet made) is all that authenticating an update needs.
+//! manifest vouches for the update: a signature over the manifest's
+//! bytes (`lib/updatesig.zig`, kept beside it as `manifest.sig`) is all
+//! that authenticating an update takes. Whether a system asks for one,
+//! and whose, is its image's to say (`Trust`, from `conf/update.key`).
 //!
 //! The text is mshl data, like every other file of settings:
 //!
@@ -23,10 +25,11 @@
 
 const std = @import("std");
 const mshl = @import("mshl.zig");
+pub const sig = @import("updatesig.zig");
 
 pub const format: u64 = 1;
 pub const manifest_name = "manifest.msh";
-pub const max_manifest = 16 << 10;
+pub const max_manifest = sig.max_manifest;
 pub const max_files = 4;
 
 pub const FileEntry = struct {
@@ -98,6 +101,67 @@ pub fn parse(text: []const u8, scratch: []u8) Parsed {
     return .{ .ok = m };
 }
 
+/// Whose updates a system takes: what its image says
+/// (`conf/update.key`), one of
+///
+///     { updates: "signed", key: "64 hex digits" }
+///     { updates: "unsigned" }
+///
+/// The second is a choice somebody made when the image was built, said
+/// in so many words; a file that reads as neither is no answer, and
+/// the update service does not start on one.
+pub const Trust = union(enum) {
+    key: [sig.key_len]u8,
+    unsigned,
+};
+
+pub fn parseTrust(text: []const u8, scratch: []u8) ?Trust {
+    var fba = std.heap.FixedBufferAllocator.init(scratch);
+    var it = mshl.Interp.init(fba.allocator(), fba.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = noHost });
+    const v = it.parseData(text) catch return null;
+    if (v != .record) return null;
+    const how = text_of(v.record.get("updates")) orelse return null;
+    if (std.mem.eql(u8, how, "unsigned")) {
+        return if (v.record.get("key") == null) .unsigned else null;
+    }
+    if (!std.mem.eql(u8, how, "signed")) return null;
+    const digits = text_of(v.record.get("key")) orelse return null;
+    return .{ .key = sig.parseHex32(digits) orelse return null };
+}
+
+pub const Auth = enum {
+    /// The trusted key's holder signed this manifest.
+    signed,
+    /// This system takes unsigned updates, and this is one: nobody
+    /// vouches for it.
+    unsigned,
+    /// A signature is asked for and there is none.
+    missing,
+    /// There is one, and it is not a signature.
+    malformed,
+    /// There is one, and it is not the trusted key's over these bytes.
+    forged,
+
+    pub fn accepted(a: Auth) bool {
+        return a == .signed or a == .unsigned;
+    }
+};
+
+/// Whether `manifest` (its bytes exactly as found) is one this system
+/// takes. A system that takes unsigned updates does not look at a
+/// signature: it has no key to hold one against, and says "unsigned"
+/// of whatever arrives.
+pub fn authenticate(trust: Trust, manifest: []const u8, sig_text: ?[]const u8) Auth {
+    return switch (trust) {
+        .unsigned => .unsigned,
+        .key => |key| switch (sig.verify(key, manifest, sig_text orelse return .missing)) {
+            .signed => .signed,
+            .malformed => .malformed,
+            .forged => .forged,
+        },
+    };
+}
+
 fn text_of(v: ?mshl.Value) ?[]const u8 {
     const x = v orelse return null;
     return if (x == .str) x.str else null;
@@ -156,4 +220,38 @@ test "what is not a manifest is refused, and says why" {
     try std.testing.expectEqual(Refusal.file_digest, try refused("ccddeeff\" }", "ccddee\" }"));
     try std.testing.expectEqual(Refusal.file_digest, try refused("0011223344", "zz11223344"));
     try std.testing.expectEqual(Refusal.files, try refused("files: [{", "files: [5, {"));
+}
+
+test "whose updates a system takes is said in full or not at all" {
+    var scratch: [4096]u8 = undefined;
+    const key = sig.publicOf(sig.drill_seed).?;
+    const key_hex = std.fmt.bytesToHex(key, .lower);
+    try std.testing.expectEqualSlices(u8, &key, &parseTrust("{ updates: \"signed\", key: \"" ++ key_hex ++ "\" }\n", &scratch).?.key);
+    try std.testing.expect(parseTrust("{ updates: \"unsigned\" }\n", &scratch).? == .unsigned);
+    // Neither: no key, half a key, a key beside "unsigned", nothing.
+    try std.testing.expect(parseTrust("{ updates: \"signed\" }", &scratch) == null);
+    try std.testing.expect(parseTrust("{ updates: \"signed\", key: \"" ++ key_hex[0..40] ++ "\" }", &scratch) == null);
+    try std.testing.expect(parseTrust("{ updates: \"unsigned\", key: \"" ++ key_hex ++ "\" }", &scratch) == null);
+    try std.testing.expect(parseTrust("{ updates: \"maybe\" }", &scratch) == null);
+    try std.testing.expect(parseTrust("{ }", &scratch) == null);
+    try std.testing.expect(parseTrust("", &scratch) == null);
+}
+
+test "a system with a key takes its holder's manifests and no others" {
+    const trust: Trust = .{ .key = sig.publicOf(sig.drill_seed).? };
+    const signature = sig.sign(sig.drill_seed, good).?;
+    try std.testing.expectEqual(Auth.signed, authenticate(trust, good, &signature));
+    try std.testing.expectEqual(Auth.missing, authenticate(trust, good, null));
+    try std.testing.expectEqual(Auth.malformed, authenticate(trust, good, "not a signature"));
+    try std.testing.expectEqual(Auth.forged, authenticate(trust, good ++ "\n", &signature));
+    try std.testing.expectEqual(Auth.forged, authenticate(trust, good, &sig.sign(sig.stranger_seed, good).?));
+    for ([_]Auth{ .missing, .malformed, .forged }) |a| try std.testing.expect(!a.accepted());
+}
+
+test "a system that takes unsigned updates says so of every one" {
+    const signature = sig.sign(sig.drill_seed, good).?;
+    try std.testing.expectEqual(Auth.unsigned, authenticate(.unsigned, good, null));
+    // A signature it cannot check is not a reason to say "signed".
+    try std.testing.expectEqual(Auth.unsigned, authenticate(.unsigned, good, &signature));
+    try std.testing.expect(Auth.unsigned.accepted());
 }

@@ -1242,17 +1242,22 @@ fn sysInstall(it: *mshl.Interp, confirm: ?i64) mshl.Error!Value {
     return try replyToValue(it, sv.buf, sv.buf_len, rep);
 }
 
+const UpdateAsk = union(enum) { digest: []const u8, check, apply };
+
 /// `update-apply DIR`: hand the update service a read-only view of
 /// DIR and ask it to apply the manifest there (`manifest.msh`, and the
 /// files it names beside it). `update-digest DIR FILE`: the size and
-/// SHA-256 of a file there, as that service reads it.
+/// SHA-256 of a file there, as that service reads it. `update-verify
+/// DIR`: whether the manifest there is one the service would take (its
+/// signature, its board), with nothing written: what an update is and
+/// who vouches for it, for a person to be shown before they are asked.
 ///
 /// These are the low half of updating: getting the files into DIR is
 /// someone else's work (the `update` command's, over the network), and
 /// deciding whether they are an update is the service's, which trusts
 /// nothing this command says. All this command holds is a filesystem
 /// view; the boot partition is the service's alone.
-fn sysUpdate(it: *mshl.Interp, dir: []const u8, file: ?[]const u8) mshl.Error!Value {
+fn sysUpdate(it: *mshl.Interp, dir: []const u8, ask_for: UpdateAsk) mshl.Error!Value {
     if (fs_chan == 0) return try errResult(it, "this program has no filesystem to hand a directory from");
     if (dir.len == 0 or dir.len > 200) return try errResult(it, "a directory's path expected");
     const w = shared.strToWords("sysupdate");
@@ -1274,7 +1279,11 @@ fn sysUpdate(it: *mshl.Interp, dir: []const u8, file: ?[]const u8) mshl.Error!Va
     _ = usys.capDrop(dir_view);
     if (!handed) return try errResult(it, "the update service did not take the directory");
     var text: [80]u8 = undefined;
-    const req = if (file) |f| std.fmt.bufPrint(&text, "digest {s}", .{f}) catch return try errResult(it, "the file's name is too long") else "apply";
+    const req = switch (ask_for) {
+        .digest => |f| std.fmt.bufPrint(&text, "digest {s}", .{f}) catch return try errResult(it, "the file's name is too long"),
+        .check => "check",
+        .apply => "apply",
+    };
     const rep = installerCall(&sv, req) orelse return try errResult(it, "the update service vanished; the boot partition has the old file or the new one, whole");
     return try replyToValue(it, sv.buf, sv.buf_len, rep);
 }
@@ -1594,6 +1603,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "note")) return .{ .params = &.{.{ .name = "line", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
     if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
+    if (std.mem.eql(u8, name, "update-verify")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
     if (std.mem.eql(u8, name, "sysinstall")) return .{ .params = &.{.{ .name = "confirm", .shape = .int, .optional = true }}, .ret = install_result };
     if (std.mem.eql(u8, name, "unit-up")) return .{ .params = &.{.{ .name = "unit", .shape = .string }}, .ret = .bool };
     // The machine's units, through the machine's init (see machine_init):
@@ -1790,8 +1800,9 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         if (tell) |f| f(args[0].str) else if (log_h != 0) _ = usys.log(log_h, args[0].str);
         return .{ .bool = true };
     }
-    if (is(u8, name, "update-digest")) return try sysUpdate(it, args[0].str, args[1].str);
-    if (is(u8, name, "update-apply")) return try sysUpdate(it, args[0].str, null);
+    if (is(u8, name, "update-digest")) return try sysUpdate(it, args[0].str, .{ .digest = args[1].str });
+    if (is(u8, name, "update-apply")) return try sysUpdate(it, args[0].str, .apply);
+    if (is(u8, name, "update-verify")) return try sysUpdate(it, args[0].str, .check);
     if (is(u8, name, "sysinstall")) return try sysInstall(it, if (args.len > 0 and args[0] == .int) args[0].int else null);
     if (is(u8, name, "unit-up")) {
         if (init_chan == 0) return it.fail("unit-up: this program cannot reach init", .{});
@@ -2158,4 +2169,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "confirm", "note" };
+pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "confirm", "note" };

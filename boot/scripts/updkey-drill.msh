@@ -1,0 +1,74 @@
+# The signed-update drill: an update service that holds a key takes a
+# manifest that key's holder signed, and nothing else.
+def fail [why] {
+  echo ("updkey: FAIL " + $why)
+  err $why
+}
+
+# What the service must say no to, both when asked what it thinks and
+# when asked to write.
+def refused [what] {
+  match (update-verify state/update) {
+    ok _ => (fail ($what + " was vouched for"))
+    err _ => (match (update-apply state/update) {
+        ok _ => (fail ($what + " was applied"))
+        err $why => (ok ("updkey: refused " + $what + ": " + $why))
+      })
+  }
+}
+
+source boot/conf/msh/update.msh
+let mine = ((open boot/conf/build.msh)? | from-data)
+let base = ("http://10.0.2.100:9002/" + $mine.board + "/")
+(update-server "http://10.0.2.100:9002")?
+
+# What the server offers: fetched with its signature, and vouched for.
+echo ("updkey: check: " + (update-check)?)
+
+# The server's manifest and its signature, as they were published.
+def published {
+  let m = (fetch ($base + "manifest.msh") { to: "state/update/manifest.msh" })?
+  let s = (fetch ($base + "manifest.sig") { to: "state/update/manifest.sig" })?
+  if $m.status != 200 or $s.status != 200 { (fail "the server's manifest or its signature did not arrive")? }
+  ok "published"
+}
+
+# The same manifest with one byte more.
+let text = (open state/update/manifest.msh)?
+(($text + " ") | save state/update/manifest.msh)?
+echo (refused "an altered manifest")?
+(published)?
+
+# With no signature; with something that is not one; with someone
+# else's signature over these very bytes.
+(rm state/update/manifest.sig)?
+echo (refused "an unsigned manifest")?
+("signed, honest\n" | save state/update/manifest.sig)?
+echo (refused "a signature that is not one")?
+let got = (fetch ($base + "stranger.sig") { to: "state/update/manifest.sig" })?
+if $got.status != 200 { (fail "the server has no stranger's signature")? }
+echo (refused "a stranger's signature")?
+
+# An older update, truly signed: the signature holds, and it is still
+# not written (a genuine old update is how a fixed fault comes back).
+let got = (fetch ($base + "old.msh") { to: "state/update/manifest.msh" })?
+if $got.status != 200 { (fail "the server has no older manifest")? }
+let got = (fetch ($base + "old.sig") { to: "state/update/manifest.sig" })?
+if $got.status != 200 { (fail "the server has no older signature")? }
+let old = (update-verify state/update)?
+if not $old.signed { (fail "the older manifest's true signature was not recognised")? }
+match (update-apply state/update) {
+  ok _ => { (fail "an older update was applied")? }
+  err $why => { echo ("updkey: refused an older update with a true signature: " + $why) }
+}
+
+# The signed manifest again, and a kernel image that is not its.
+(published)?
+("not the kernel the manifest describes\n" | save state/update/kernel8.img)?
+match (update-apply state/update) {
+  ok _ => { (fail "another image was applied under a signed manifest")? }
+  err $why => { echo ("updkey: refused another image under a signed manifest: " + $why) }
+}
+
+# The real thing, as a person runs it.
+echo ("updkey: " + (update-now)?)

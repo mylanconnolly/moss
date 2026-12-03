@@ -1065,7 +1065,8 @@ otherwise (settings, users, homes) is untouched.
 data giving the board, a version for people, a build number that only
 grows (the build's time in seconds), what changed, and for each file
 its name, size and SHA-256. Everything else is checked against it, so
-authenticating an update is authenticating that one file.
+authenticating an update is authenticating that one file: a signature
+over its bytes, `manifest.sig` beside it (below).
 
 **Who does what.**
 - The server is any web server holding `BOARD/manifest.msh` and the
@@ -1089,7 +1090,8 @@ authenticating an update is authenticating that one file.
   on the disk that holds the system partition the boot named). It has
   no network. `update-apply DIR` hands it a read-only view of the
   directory, and everything that decides is done there, from what it
-  reads itself: the manifest parses; it is for this board and not
+  reads itself: the manifest is signed by the key this image trusts
+  (below); the manifest parses; it is for this board and not
   older than what is running (from `conf/build.msh` given by its own
   unit file, not said by the caller); every file named is one an
   update replaces (the kernel image: no manifest rewrites the command
@@ -1099,11 +1101,61 @@ authenticating an update is authenticating that one file.
 
 So a shell that is wrong, or a network that lies, can make an update
 fail and cannot make the service write something the manifest does not
-describe. What they can do today is present a manifest of their own:
-**the manifest is not authenticated yet.** The check goes in the
-service, first (a signature over the manifest's bytes against a key
-from the service's unit file), and until it is there the service's
-answer carries `signed: false`.
+describe; and with a key in the image, cannot present a manifest of
+its own either.
+
+**Who vouches for an update** (`lib/updatesig.zig`). A manifest is
+signed with Ed25519 over a label and its bytes exactly as published;
+the signature is `manifest.sig`, 128 hex digits. The private half is a
+seed in a file on the publisher's machine (`tools/rpi5-update.sh
+keygen`: `~/.config/moss/update.key`, never in the repository or on
+the server; `moss-updatesign` makes it, says its public half, signs).
+The public half is built into every image as `conf/update.key`
+(`-Dupdate-key`, which the Pi's scripts pass when the key file is
+there), and `sysupdate` is given that file by its own unit (`{ tag:
+trust, file: conf/update.key }`): whose word it takes is the image's
+to say, never the caller's and never the server's.
+
+- The service checks the signature first, before the manifest is read
+  as anything but bytes: what an unknown party wrote is not parsed. No
+  signature, something that is not one, or one that is not this key's
+  over these bytes are three refusals with three reasons.
+- The check is in the service because that is where the write is. The
+  shell asks for the same verdict before it shows anything
+  (`update-verify DIR`, the service's "check": nothing written), so a
+  forged update stops before its changelog is shown and before 43 MB is
+  fetched; but that is a courtesy, and `update-apply` decides again.
+- **An image built without a key takes unsigned updates, and that is
+  written down, not defaulted:** `conf/update.key` then reads `{
+  updates: "unsigned" }`, the service says so when it starts, the
+  description a person is asked about says "NOT signed ... nobody
+  vouches for this one", and every answer carries `signed: false`. A
+  file that reads as neither (missing, half a key, a key beside
+  "unsigned") is no answer: the service does not start. There is no
+  path from "could not read my key" to "unsigned will do".
+- A true signature does not make an old update new: the build number
+  is inside the signed bytes, and a manifest older than what is running
+  is refused after its signature holds. That is the answer to a server
+  (or a network) replaying a genuine old update to bring a fixed fault
+  back.
+- Plain HTTP is then enough for integrity: whoever alters the manifest
+  cannot sign the result, and every file is held against the manifest.
+  What HTTP still gives away is what is being fetched, and it lets the
+  path hold an update back (a system told "nothing newer" cannot tell);
+  those are HTTPS's and a freshness check's to fix, not the
+  signature's.
+- What the key does not cover: a system first takes signed updates
+  from the first image built with the key (one built before has to take
+  that image once, unsigned or from the card); changing the key is the
+  same step again (an update signed by the old key whose image carries
+  the new one); and whoever can write the boot partition was never
+  held out by any of this.
+
+The gate's key: `conf/update-drill.key` is in every image, with its
+private half in the source (`drill_seed`), and the service is given it
+in place of the image's own only under the boot profile `updkey`. A
+profile is named on the kernel's command line, which is a file on the
+boot partition: whoever can change it can already replace the kernel.
 
 **Replacing a file on FAT without a window** (`replace`): the new
 bytes go into free clusters; the clusters are chained in both tables;
@@ -1123,7 +1175,18 @@ good one, then uses the commands against a server the runner provides
 server set, a check that names the newer build and its changes, and
 the install. The runner reads the boot partition from the host: the
 server's kernel to the byte, the command line unchanged, both tables
-alike, no cluster without an owner.
+alike, no cluster without an owner. Its image has no key, and the row
+also holds it to saying so at each step.
+
+The signed drill (`updkey` row, both ports): the same system with the
+drill's key. The runner signs what its server holds. The script checks
+the offer (described as signed), then hands the service the manifest
+with one byte more, with no signature, with a signature file that is
+not one, with a stranger's signature over the same bytes, an older
+manifest truly signed, and the signed manifest beside another image:
+six refusals, each for its own reason, each asked both ways (`check`
+and `apply`). Then `update-now`, and the same reading of the boot
+partition from the host.
 
 On the board (2026-12-03) the first update worked and took 160 s to
 download 42.6 MB, with a silent console. Two lessons:

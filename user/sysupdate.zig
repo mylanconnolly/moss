@@ -2,15 +2,28 @@
 //! system started from.
 //!
 //! What it holds, from its unit file: that boot partition (`{ tag:
-//! disk, boot: UNIT }`), and nothing else. No network. What it is
-//! handed by a caller, per update: a read-only view of one directory,
-//! in which the caller has put an update's manifest and the files the
-//! manifest names. Fetching them was the caller's business; this
-//! program trusts none of it.
+//! disk, boot: UNIT }`), what the running system is (`conf/build.msh`)
+//! and whose updates it takes (`{ tag: trust, file: conf/update.key }`:
+//! a public key, or the image's statement that it takes unsigned
+//! ones). No network. What it is handed by a caller, per update: a
+//! read-only view of one directory, in which the caller has put an
+//! update's manifest, its signature and the files the manifest names.
+//! Fetching them was the caller's business; this program trusts none
+//! of it.
 //!
 //! Applying is this program's decision, made from what it reads
-//! itself:
+//! itself, in this order:
+//!   - the manifest's bytes carry the signature of the key this image
+//!     trusts (`lib/updatesig.zig`), checked before the manifest is
+//!     read as anything but bytes: what an unknown party wrote is not
+//!     parsed. An image that takes unsigned updates skips this, and
+//!     every answer about such an update says `signed: false`: the
+//!     digests then guard against a damaged download, not a forged
+//!     update;
 //!   - the manifest parses (`lib/update.zig`);
+//!   - it is for this board, and is not older than the system that is
+//!     running (what the running system is, is not the caller's to
+//!     say);
 //!   - every file it names is one this program replaces (`replaceable`:
 //!     the kernel image, and nothing else, so no manifest can rewrite
 //!     the command line or the firmware's files);
@@ -19,18 +32,12 @@
 //!   - each is then written (`lib/fat.zig` `replace`: the old file or
 //!     the new, whole, whenever it stops), read back from the boot
 //!     partition through its own chain, and hashed again.
-//!   - the manifest is for this board, and is not older than the
-//!     system that is running (`conf/build.msh`, from this unit's own
-//!     file: what the running system is, is not the caller's to say);
-//! Where authentication goes: here, before the first of those, a
-//! signature over the manifest's bytes checked against a key from this
-//! unit's own file. Until that is written the manifest is trusted as
-//! found (the digests then guard against a damaged download, not a
-//! forged update), and the reply says so: `signed: false`.
 //!
 //! The protocol is the shell's service call (`WorkReq`): `attach_view`
 //! hands the directory over; a request is a string, an answer a record.
 //!   "digest NAME"  a file in the view: { size, sha256 }
+//!   "check"        the manifest in the view, vouched for or refused,
+//!                  nothing written: { signed, board, version, build }
 //!   "apply"        the manifest in the view, applied:
 //!                  { state: "done", version, build, signed }
 
@@ -316,28 +323,71 @@ fn noHost(_: *anyopaque, _: *mosslib.mshl.Interp, _: []const u8, _: []const moss
     return null;
 }
 
-var applied_version: [64]u8 = undefined;
-var applied_version_len: usize = 0;
-var applied_build: u64 = 0;
+/// Whose updates this system takes (`conf/update.key`).
+var trust: update.Trust = .unsigned;
 
-fn apply() ?Refusal {
-    if (view == 0) return "no directory was handed over";
-    const text = fsc.readWhole(view, view_buf, update.manifest_name, &manifest_text) orelse return "the directory has no manifest that can be read";
+var sig_text: [512]u8 = undefined;
+
+/// The manifest in the view, as far as it can be taken at its word.
+const Examined = union(enum) {
+    ok: struct { m: update.Manifest, signed: bool },
+    no: Refusal,
+};
+
+/// The manifest in the view: vouched for, then read, then held against
+/// what is running. `for_writing` adds what only matters to an update
+/// about to be applied: that it is not older than what is running.
+fn examine(for_writing: bool) Examined {
+    if (view == 0) return .{ .no = "no directory was handed over" };
+    const text = fsc.readWhole(view, view_buf, update.manifest_name, &manifest_text) orelse return .{ .no = "the directory has no manifest that can be read" };
+    // Before the manifest is anything but bytes. A signature file too
+    // long to be one reads as none.
+    const signature: ?[]const u8 = if (trust == .key) fsc.readWhole(view, view_buf, update.sig.sig_name, &sig_text) else null;
+    const auth = update.authenticate(trust, text, signature);
+    switch (auth) {
+        .signed, .unsigned => {},
+        .missing => {
+            say("sysupdate: the manifest has no signature ({s}); this system takes signed updates only", .{update.sig.sig_name});
+            return .{ .no = "the update is not signed, and this system takes signed updates only" };
+        },
+        .malformed => {
+            say("sysupdate: {s} is not a signature", .{update.sig.sig_name});
+            return .{ .no = "the update's signature is not a signature" };
+        },
+        .forged => {
+            say("sysupdate: the manifest's signature is NOT this system's update key's: it was altered, or someone else made it", .{});
+            return .{ .no = "the update is not signed by this system's update key; nothing of it was read" };
+        },
+    }
     const m = switch (update.parse(text, &manifest_scratch)) {
         .ok => |m| m,
         .no => |why| {
             say("sysupdate: the manifest is refused: {s}", .{@tagName(why)});
-            return "the manifest is not one this system reads";
+            return .{ .no = "the manifest is not one this system reads" };
         },
     };
     if (!std.mem.eql(u8, m.board, own_board[0..own_board_len])) {
         say("sysupdate: the manifest is for board {s}; this is {s}", .{ m.board, own_board[0..own_board_len] });
-        return "the update is for another board";
+        return .{ .no = "the update is for another board" };
     }
-    if (m.build < own_build) {
+    if (for_writing and m.build < own_build) {
         say("sysupdate: the manifest is build {d}; build {d} is running", .{ m.build, own_build });
-        return "the update is older than the system that is running";
+        return .{ .no = "the update is older than the system that is running" };
     }
+    return .{ .ok = .{ .m = m, .signed = auth == .signed } };
+}
+
+var applied_version: [64]u8 = undefined;
+var applied_version_len: usize = 0;
+var applied_build: u64 = 0;
+var applied_signed: bool = false;
+
+fn apply() ?Refusal {
+    const examined = switch (examine(true)) {
+        .ok => |e| e,
+        .no => |why| return why,
+    };
+    const m = examined.m;
     // Everything is checked before anything is written.
     for (m.files[0..m.nfiles]) |f| {
         if (!isReplaceable(f.name)) {
@@ -379,7 +429,8 @@ fn apply() ?Refusal {
     applied_version_len = m.version.len;
     @memcpy(applied_version[0..m.version.len], m.version);
     applied_build = m.build;
-    say("sysupdate: {s} is on the boot partition, read back and checked; it runs from the next start", .{m.version});
+    applied_signed = examined.signed;
+    say("sysupdate: {s} ({s}) is on the boot partition, read back and checked; it runs from the next start", .{ m.version, if (examined.signed) "signed" else "NOT signed" });
     return null;
 }
 
@@ -400,13 +451,21 @@ fn answer(req: []const u8, out: []u8) struct { ok: bool, len: usize } {
             }
             refusal = "the file could not be read";
         } else refusal = "no such file in the directory handed over";
+    } else if (std.mem.eql(u8, verb, "check")) {
+        switch (examine(false)) {
+            .ok => |e| {
+                const text = std.fmt.bufPrint(out, "{{ signed: {}, board: \"{s}\", version: \"{s}\", build: {d} }}", .{ e.signed, e.m.board, e.m.version, e.m.build }) catch return .{ .ok = false, .len = 0 };
+                return .{ .ok = true, .len = text.len };
+            },
+            .no => |why| refusal = why,
+        }
     } else if (std.mem.eql(u8, verb, "apply")) {
         refusal = apply();
         if (refusal == null) {
-            const text = std.fmt.bufPrint(out, "{{ state: \"done\", version: \"{s}\", build: {d}, signed: false }}", .{ applied_version[0..applied_version_len], applied_build }) catch return .{ .ok = false, .len = 0 };
+            const text = std.fmt.bufPrint(out, "{{ state: \"done\", version: \"{s}\", build: {d}, signed: {} }}", .{ applied_version[0..applied_version_len], applied_build, applied_signed }) catch return .{ .ok = false, .len = 0 };
             return .{ .ok = true, .len = text.len };
         }
-    } else refusal = "sysupdate takes \"digest NAME\" or \"apply\"";
+    } else refusal = "sysupdate takes \"digest NAME\", \"check\" or \"apply\"";
 
     const why = refusal.?;
     const n = @min(why.len, out.len);
@@ -425,7 +484,18 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         _ = usys.log(log_h, "sysupdate: this system does not say what it is (conf/build.msh); no update can be compared with it");
         usys.exit(1);
     }
+    // Whose updates: this image's own word, or no service. Never a
+    // quiet "unsigned" because the file was missing or unreadable.
+    var trust_scratch: [4096]u8 = undefined;
+    trust = update.parseTrust(setup.file(.trust) orelse "", &trust_scratch) orelse {
+        _ = usys.log(log_h, "sysupdate: this image does not say whose updates it takes (conf/update.key); none are taken");
+        usys.exit(1);
+    };
     say("sysupdate: holding the boot partition this system started from ({d} MB), board {s}, build {d}; nothing is written until asked", .{ part.sectors / 2048, own_board[0..own_board_len], own_build });
+    switch (trust) {
+        .key => |k| say("sysupdate: updates signed by key {s} are taken, and no others", .{std.fmt.bytesToHex(k, .lower)[0..16]}),
+        .unsigned => _ = usys.log(log_h, "sysupdate: this image takes UNSIGNED updates (built without an update key): nobody vouches for what it installs"),
+    }
 
     var buf: ?[*]u8 = null;
     var buf_len: usize = 0;

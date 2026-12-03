@@ -110,7 +110,19 @@ step "building the Pi 5 boot directory"
 # compared with this.
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 [ -n "$(git status --porcelain 2>/dev/null)" ] && COMMIT="$COMMIT+"
-zig build -Dboard=rpi5 rpi5-boot "-Dbuild-version=$(date -u +%Y.%m.%d.%H%M)-$COMMIT" "-Dbuild-stamp=$(date +%s)" "$@" ||
+# With an update key on this machine (tools/rpi5-update.sh keygen), the
+# image carries its public half and takes only updates it signed;
+# without one the image takes unsigned updates, and says so.
+UPDATE_KEY="${MOSS_UPDATE_KEY:-$HOME/.config/moss/update.key}"
+UPDATE_PUB=""
+if [ -f "$UPDATE_KEY" ]; then
+  zig build updatesign || fail "the signing tool did not build"
+  UPDATE_PUB="$(zig-out/bin/moss-updatesign public "$UPDATE_KEY")" || fail "the update key $UPDATE_KEY does not read"
+  note "updates: only those signed by the key $(printf %s "$UPDATE_PUB" | cut -c1-16) ($UPDATE_KEY)"
+else
+  note "updates: UNSIGNED ones are taken (no update key at $UPDATE_KEY)"
+fi
+zig build -Dboard=rpi5 rpi5-boot "-Dbuild-version=$(date -u +%Y.%m.%d.%H%M)-$COMMIT" "-Dbuild-stamp=$(date +%s)" ${UPDATE_PUB:+"-Dupdate-key=$UPDATE_PUB"} "$@" ||
   fail "the build failed; the card still holds its previous kernel"
 [ -f zig-out/rpi5-boot/kernel8.img ] || fail "the build left no zig-out/rpi5-boot/kernel8.img"
 if [ -n "$(git status --porcelain 2>/dev/null)" ]; then

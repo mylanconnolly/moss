@@ -171,6 +171,24 @@ const specs = [_]Spec{
         .append = "profile=update unattended root=" ++ sysvol_root,
         .timeout_s = 180,
     },
+    // A signed update: the same system with an update service that
+    // holds the drill's key. The server's manifest is signed by it; the
+    // script offers the service that manifest altered, unsigned, with a
+    // signature that is not one and with a stranger's, then an older
+    // manifest truly signed and another image under the signed
+    // manifest, and at last takes the update. The runner signs what
+    // the server holds, and reads the boot partition afterwards.
+    .{
+        .name = "updkey",
+        .kind = .update,
+        .pass = "updkey-test: PASS",
+        .extra = "updkey: moss drill-7 is on the boot partition, read back and checked; restart to run it",
+        .always_extra = "updkey: refused an altered manifest: the update is not signed by this system's update key; nothing of it was read",
+        .extra2 = "sysupdate: drill-7 (signed) is on the boot partition",
+        .extra3 = "updkey: refused an older update with a true signature: the update is older than the system that is running",
+        .append = "profile=updkey unattended root=" ++ sysvol_root,
+        .timeout_s = 180,
+    },
     .{
         .name = "fs",
         .kind = .blk,
@@ -557,7 +575,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
             try appendDisk(&args, disk);
             try args.appendSlice(gpa, &.{
                 "-netdev",
-                try std.fmt.allocPrint(gpa, "user,id=n0,guestfwd=tcp:10.0.2.100:9002-cmd:sh {s}/update-serve.sh {s}/update-server", .{ check_dir, check_dir }),
+                try std.fmt.allocPrint(gpa, "user,id=n0,guestfwd=tcp:10.0.2.100:9002-cmd:sh {s}/{s}-serve.sh {s}/{s}-server", .{ check_dir, spec.name, check_dir, spec.name }),
                 "-device",
                 "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
             });
@@ -5804,7 +5822,12 @@ fn runWebExit(spec: Spec, bin: []const u8, polls: *u64) !bool {
         }
         const site = widgetCenter(readLog(log1), "site") orelse return sfail(spec, log1, "find the Site button");
         if (!clickScanout(&q, site[0], site[1])) return sfail(spec, log1, "click Site");
-        sleepMs(1000);
+        // Site toggles its panel: a second click on a panel that was
+        // only slow to draw closes it, and the row's click then lands
+        // on the page. Wait for the list for as long as a loaded host
+        // can take before deciding the click opened nothing new.
+        var waited: u32 = 0;
+        while (waited < 4000 and listCount(readLog(log1), "exit") < 2) : (waited += 100) sleepMs(100);
     }
     const g = parseListGeom(readLog(log1), "exit") orelse {
         reportFailure(spec.name, "could not parse the Fetch-via list's geometry", log1);
@@ -6666,30 +6689,47 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
 
     // The update server's files: a manifest for this port's board and
     // the kernel it describes, and the script that answers a request.
+    // The signed row's server also holds the manifest's signature by
+    // the drill's key, a stranger's signature over the same bytes, and
+    // an older manifest with a true signature.
+    const updatesig = @import("updatesig");
+    const keyed = std.mem.eql(u8, spec.name, "updkey");
     const board: []const u8 = if (target_arch == .x86_64) "pc" else "virt";
     const served = try gpa.alloc(u8, 300_000);
-    for (served, 0..) |*b, i| b.* = @truncate(i *% 17 +% (i >> 7));
+    for (served, 0..) |*b, i| b.* = @truncate(i *% 17 +% (i >> 7) +% @intFromBool(keyed));
     var served_sum: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(served, &served_sum, .{});
-    const server_dir = try std.fmt.allocPrint(gpa, "{s}/update-server/{s}", .{ check_dir, board });
+    const server_dir = try std.fmt.allocPrint(gpa, "{s}/{s}-server/{s}", .{ check_dir, spec.name, board });
     try cwd.createDirPath(io, server_dir);
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}/kernel8.img", .{server_dir}), .data = served });
+    const manifest_fmt =
+        \\{{
+        \\  format: 1
+        \\  board: "{s}"
+        \\  version: "drill-{d}"
+        \\  build: {d}
+        \\  changes: ["the first thing that changed", "the second"]
+        \\  files: [{{ name: "kernel8.img", size: {d}, sha256: "{s}" }}]
+        \\}}
+        \\
+    ;
+    const build_no: u64 = if (keyed) 7 else 5;
+    const manifest = try std.fmt.allocPrint(gpa, manifest_fmt, .{ board, build_no, build_no, served.len, std.fmt.bytesToHex(served_sum, .lower) });
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}/manifest.msh", .{server_dir}), .data = manifest });
+    if (keyed) {
+        const old = try std.fmt.allocPrint(gpa, manifest_fmt, .{ board, 0, 0, served.len, std.fmt.bytesToHex(served_sum, .lower) });
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}/old.msh", .{server_dir}), .data = old });
+        for ([_]struct { name: []const u8, seed: [32]u8, over: []const u8 }{
+            .{ .name = "manifest.sig", .seed = updatesig.drill_seed, .over = manifest },
+            .{ .name = "stranger.sig", .seed = updatesig.stranger_seed, .over = manifest },
+            .{ .name = "old.sig", .seed = updatesig.drill_seed, .over = old },
+        }) |sg| {
+            const hex = updatesig.sign(sg.seed, sg.over) orelse return error.SignFailed;
+            try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ server_dir, sg.name }), .data = try std.fmt.allocPrint(gpa, "{s}\n", .{&hex}) });
+        }
+    }
     try cwd.writeFile(io, .{
-        .sub_path = try std.fmt.allocPrint(gpa, "{s}/manifest.msh", .{server_dir}),
-        .data = try std.fmt.allocPrint(gpa,
-            \\{{
-            \\  format: 1
-            \\  board: "{s}"
-            \\  version: "drill-5"
-            \\  build: 5
-            \\  changes: ["the first thing that changed", "the second"]
-            \\  files: [{{ name: "kernel8.img", size: {d}, sha256: "{s}" }}]
-            \\}}
-            \\
-        , .{ board, served.len, std.fmt.bytesToHex(served_sum, .lower) }),
-    });
-    try cwd.writeFile(io, .{
-        .sub_path = try std.fmt.allocPrint(gpa, "{s}/update-serve.sh", .{check_dir}),
+        .sub_path = try std.fmt.allocPrint(gpa, "{s}/{s}-serve.sh", .{ check_dir, spec.name }),
         .data =
         \\# One HTTP request on stdin, its answer on stdout: the file under $1.
         \\read -r method path version
@@ -6707,7 +6747,31 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
 
     if (!try runOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
     const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
-    if (std.mem.indexOf(u8, readLog(log1), "update: applied drill-2, sha256 ") == null) return sfail(spec, log1, "the drill's own update was not applied");
+    if (keyed) {
+        for ([_][]const u8{
+            "sysupdate: updates signed by key ",
+            "updkey: check: moss dev is running; drill-7 is available",
+            "signed by this system's update key",
+            "updkey: refused an unsigned manifest: the update is not signed, and this system takes signed updates only",
+            "updkey: refused a signature that is not one: the update's signature is not a signature",
+            "updkey: refused a stranger's signature: the update is not signed by this system's update key; nothing of it was read",
+            "updkey: refused another image under a signed manifest: a file is not the size the manifest gives",
+        }) |want| {
+            if (std.mem.indexOf(u8, readLog(log1), want) == null) return sfail(spec, log1, try std.fmt.allocPrint(gpa, "the log lacks: {s}", .{want}));
+        }
+    } else {
+        // The image built without a key says so, of itself and of each
+        // update it takes.
+        for ([_][]const u8{
+            "update: applied drill-2, sha256 ",
+            "update: an update server is given as http://HOST:PORT, bare or in double quotes; this is not one: 'http://10.0.2.100:9002'",
+            "sysupdate: this image takes UNSIGNED updates",
+            "NOT signed: this system takes unsigned updates, and nobody vouches for this one",
+            "sysupdate: drill-5 (NOT signed) is on the boot partition",
+        }) |want| {
+            if (std.mem.indexOf(u8, readLog(log1), want) == null) return sfail(spec, log1, try std.fmt.allocPrint(gpa, "the log lacks: {s}", .{want}));
+        }
+    }
 
     const bytes = try cwd.readFileAlloc(io, disk, gpa, .limited(128 << 20));
     const part = bytes[2048 * 512 ..][0..boot_bytes];

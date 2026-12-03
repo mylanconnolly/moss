@@ -50,6 +50,10 @@ match (update-check) {
   ok _ => { (fail "a check with no server set answered")? }
   err $why => { echo ("update: " + $why) }
 }
+match (update-server "'http://10.0.2.100:9002'") {
+  ok _ => { (fail "a server in quote marks was kept")? }
+  err $why => { echo ("update: " + $why) }
+}
 (update-server "http://10.0.2.100:9002")?
 echo ("update: check: " + (update-check)?)
 echo ("update: " + (update-now)?)

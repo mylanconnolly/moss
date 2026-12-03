@@ -7,10 +7,14 @@
 #
 # The server is a plain web server holding, for each board, a directory
 # with a manifest (manifest.msh: the version, what changed, and each
-# file's size and SHA-256) and the files it names. These commands fetch
-# them into state/update and hand that directory to the update service
-# (`update-apply`), which holds the boot partition and trusts nothing
-# said here: it reads the manifest and the files itself.
+# file's size and SHA-256), its signature (manifest.sig) and the files
+# the manifest names. These commands fetch them into state/update and
+# hand that directory to the update service (`update-verify`,
+# `update-apply`), which holds the boot partition and the key updates
+# must be signed by, and trusts nothing said here: it reads the
+# manifest, the signature and the files itself. Nothing below decides
+# whether an update is genuine; it only carries the service's answer
+# to the person being asked.
 
 # What the server offers, beside what is running.
 def update-offer {
@@ -26,13 +30,29 @@ def update-offer {
   let base = ($server + "/" + $mine.board + "/")
   let got = (fetch ($base + "manifest.msh") { to: "state/update/manifest.msh" })?
   if $got.status != 200 { (err ("the update server answered " + (str $got.status) + " for " + $base + "manifest.msh"))? }
+  # The manifest's signature, when the server has one; never one left
+  # from an earlier update.
+  let sig = (fetch ($base + "manifest.sig") { to: "state/update/manifest.sig" })?
+  if $sig.status != 200 {
+    match (rm state/update/manifest.sig) {
+      _ => ""
+    }
+  }
+  # The update service's word on it, before anything is shown or
+  # fetched: a manifest it would not take stops here.
+  let seen = (update-verify state/update)?
   let manifest = ((open state/update/manifest.msh)? | from-data)
-  ok { base: $base, mine: $mine, manifest: $manifest }
+  ok { base: $base, mine: $mine, manifest: $manifest, signed: $seen.signed }
+}
+
+# Who vouches for an update, in the update service's word.
+def update-vouched [signed] {
+  if $signed { "signed by this system's update key" } else { "NOT signed: this system takes unsigned updates, and nobody vouches for this one" }
 }
 
 def update-describe [o] {
   let changes = ($o.manifest.changes | map { "  - " + $it } | join "\n")
-  "moss " + $o.mine.version + " is running; " + $o.manifest.version + " is available\n" + $changes
+  "moss " + $o.mine.version + " is running; " + $o.manifest.version + " is available\n" + (update-vouched $o.signed) + "\n" + $changes
 }
 
 def update-install [o] {
@@ -53,7 +73,11 @@ def update-install [o] {
   ok ("moss " + $r.version + " is on the boot partition, read back and checked; restart to run it")
 }
 
+# A word in single quotes is a word with quote marks in it (mshl's
+# strings are double-quoted), so what is kept is looked at first.
 def update-server [url] {
+  let scheme = ($url | split "://" | first 1).0
+  if $scheme != "http" and $scheme != "https" { (err ("an update server is given as http://HOST:PORT, bare or in double quotes; this is not one: " + $url))? }
   (("{ server: \"" + $url + "\" }\n") | save conf/update.msh)?
   ok $url
 }

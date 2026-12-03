@@ -143,6 +143,7 @@ an mshl record with `image`, optional `arg`/`budget` (`kobj`, `user`,
 `{ tag: devreset, unit: soc-reset, reset: 43 }` for one reset line (as `pin:` and `clock:` are one pin and one clock),
 `{ tag: disk, root: ramblk }` for the partition the boot's `root=` names (the named unit's disk when it names none; with `unlock: sysvol`, that partition's volume key and sectors from the key service),
 `{ tag: disk, boot: blk }` for the firmware's boot partition beside that system partition (no stand-in: with no `root=` the give fails),
+`{ tag: trust, file: conf/update.key }` for a file of the archive as a buffer of its own under a tag (here whose updates the update service takes; `profiles:` / `except:` on a give choose between two by boot profile),
 `{ tag: buf, shm: 1 }`, `{ secret: conf/x.key }` (a `secret:` or `file:` give is copied through the unit's `buf`, which must be listed too), `{ tag: view, fs: p,
 ro: true }`, `{ tag: net, netview: net }`, `{ tag: init, self: true }`,
 `{ tag: console, session: true }` for one of a session's own caps; add

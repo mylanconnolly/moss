@@ -3,6 +3,11 @@
 # system partition the boot named). It has no network and no
 # filesystem of its own: a caller hands it a directory holding an
 # update's manifest and files, and it decides from what it reads there.
+# Whose updates it takes is this image's to say, in conf/update.key (a
+# public key the manifest must be signed by, or the statement that this
+# build takes unsigned ones; build.zig writes it from -Dupdate-key).
+# Under the signed-update drill's profile it is given the drill's key
+# instead.
 # Lazy: started when `update-apply` first asks for it. On a system not
 # started from such a disk the give fails and there is no update
 # service.
@@ -13,5 +18,7 @@
     { tag: disk, boot: blk }
     { tag: buf, shm: 1 }
     { file: conf/build.msh }
+    { tag: trust, file: conf/update.key, except: [updkey] }
+    { tag: trust, file: conf/update-drill.key, profiles: [updkey] }
   ]
 }

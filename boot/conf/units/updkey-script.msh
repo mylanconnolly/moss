@@ -1,0 +1,8 @@
+# The signed-update drill (profile updkey): the update service holds
+# the drill's key here (see sysupdate.msh); a script takes an update
+# from a server whose manifest that key signed, after offering the
+# service the same manifest altered, unsigned, signed by someone else,
+# and an older one truly signed. Its exit ends the boot; the runner
+# then reads the boot partition.
+{ image: mshrun, script: scripts/updkey-drill.msh, grant: [log, bootfs], budget: { user: 24mb }, profiles: [updkey], essential: true,
+  give: [{ tag: init, self: true }, { tag: view, fs: "", ro: false }, { tag: net, netview: net }, { tag: buf, shm: 1 }] }

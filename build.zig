@@ -366,6 +366,11 @@ pub fn build(b: *std.Build) void {
         "update-test",
         "Run the update drill: a manifest and a kernel image applied to the boot partition the system started from (profile=update)",
     ) orelse false;
+    const updkey_test = b.option(
+        bool,
+        "updkey-test",
+        "Run the signed-update drill: an update service that holds a key takes its holder's manifest and refuses the rest (profile=updkey)",
+    ) orelse false;
     const install_test = b.option(
         bool,
         "install-test",
@@ -591,6 +596,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "serial_test", serial_test);
     build_opts.addOption(bool, "install_test", install_test);
     build_opts.addOption(bool, "update_test", update_test);
+    build_opts.addOption(bool, "updkey_test", updkey_test);
     build_opts.addOption(bool, "rng_test", rng_test);
     build_opts.addOption(bool, "users_test", users_test);
     build_opts.addOption(bool, "login_test", login_test);
@@ -764,6 +770,18 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    // The publisher's tool: makes an update key, says its public half,
+    // signs a manifest (tools/rpi5-update.sh drives it).
+    const updatesign = b.addExecutable(.{
+        .name = "moss-updatesign",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/updatesign.zig"),
+            .target = host_target,
+            .optimize = .Debug,
+        }),
+    });
+    updatesign.root_module.addImport("updatesig", b.createModule(.{ .root_source_file = b.path("lib/updatesig.zig"), .target = host_target, .optimize = .Debug }));
+    b.step("updatesign", "Build moss-updatesign: an update key made, its public half, a manifest signed").dependOn(&b.addInstallArtifact(updatesign, .{}).step);
     // The gate's DNS-over-TLS server: a host tool QEMU spawns per
     // connection, moss's own TLS server (lib/tls.zig) over stdio.
     const host_lib_mod = b.createModule(.{
@@ -818,6 +836,28 @@ pub fn build(b: *std.Build) void {
     const marc_guest_out = pack_guest.addOutputFileArg("bootfs-guest.marc");
     pack.addPrefixedFileArg("conf/build.msh=", build_id);
     pack_guest.addPrefixedFileArg("conf/build.msh=", build_id);
+    // Whose updates this build takes (`conf/update.key`, which the
+    // update service is given): the public half of the key its
+    // publisher signs manifests with (-Dupdate-key, 64 hex digits), or,
+    // built without one, the statement that it takes unsigned updates.
+    // Beside it the drill's key, which the service is given under the
+    // drill's boot profile and no other (`lib/updatesig.zig`: its
+    // private half is in the source, so it vouches for nothing).
+    const updatesig = @import("lib/updatesig.zig");
+    const update_key = b.option([]const u8, "update-key", "The public key (64 hex digits) this build's updates must be signed by; without it the build takes unsigned updates");
+    if (update_key) |k| {
+        if (updatesig.parseHex32(k) == null) std.debug.panic("-Dupdate-key takes a public key as 64 hex digits, not \"{s}\"", .{k});
+    }
+    const trust_files = b.addWriteFiles();
+    const update_trust = trust_files.add("update.key", if (update_key) |k|
+        b.fmt("{{ updates: \"signed\", key: \"{s}\" }}\n", .{k})
+    else
+        "{ updates: \"unsigned\" }\n");
+    const drill_trust = trust_files.add("update-drill.key", b.fmt("{{ updates: \"signed\", key: \"{s}\" }}\n", .{std.fmt.bytesToHex(updatesig.publicOf(updatesig.drill_seed).?, .lower)}));
+    pack.addPrefixedFileArg("conf/update.key=", update_trust);
+    pack_guest.addPrefixedFileArg("conf/update.key=", update_trust);
+    pack.addPrefixedFileArg("conf/update-drill.key=", drill_trust);
+    pack_guest.addPrefixedFileArg("conf/update-drill.key=", drill_trust);
     // The boot tree: boot/ in the repo, laid out as the archive serves it
     // (etc/ identity, conf/ boot configuration: unit files under
     // conf/units/, test key material beside them).
@@ -948,6 +988,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/install-script.msh",  "scripts/install.msh",
         "conf/units/sysupdate.msh",       "conf/units/update-script.msh",
         "scripts/update-drill.msh",       "conf/msh/update.msh",
+        "conf/units/updkey-script.msh",   "scripts/updkey-drill.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -1107,7 +1148,7 @@ pub fn build(b: *std.Build) void {
             "console_test",  "nodes_test",      "nodevm_test",    "web_test",
             "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
             "webfab_test",   "webexit_test",    "sysvol_test",
-        "install_test",  "update_test",
+        "install_test",  "update_test",    "updkey_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1663,6 +1704,8 @@ pub fn build(b: *std.Build) void {
     // It lays out a partitioned disk for the system-volume row.
     runner_mod.addImport("parttable", b.createModule(.{ .root_source_file = b.path("lib/parttable.zig"), .target = host_target, .optimize = .Debug }));
     runner_mod.addImport("fat", b.createModule(.{ .root_source_file = b.path("lib/fat.zig"), .target = host_target, .optimize = .Debug }));
+    // It signs the manifests the signed-update row's server offers.
+    runner_mod.addImport("updatesig", b.createModule(.{ .root_source_file = b.path("lib/updatesig.zig"), .target = host_target, .optimize = .Debug }));
     const runner = b.addExecutable(.{ .name = "moss-check", .root_module = runner_mod });
     // The runner's own tests (log stamp stripping) ride with the host suite.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = runner_mod })).step);
@@ -1670,6 +1713,9 @@ pub fn build(b: *std.Build) void {
     //   zig build -D<name>-test && zig-out/bin/moss-check <name> zig-out/bin/moss-kernel.bin
     b.installArtifact(runner);
     const run_check = b.addRunArtifact(runner);
+    // The dot row's QEMU starts zig-out/bin/dot-responder: installed by
+    // the gate itself, so a fresh checkout's first `check` has it.
+    run_check.step.dependOn(&b.addInstallArtifact(dot_responder, .{}).step);
     if (soak > 1) run_check.addArgs(&.{ "--repeat", b.fmt("{d}", .{soak}) });
     if (jobs > 0) run_check.addArgs(&.{ "--jobs", b.fmt("{d}", .{jobs}) });
     if (only) |o| run_check.addArgs(&.{ "--only", o });
@@ -1695,7 +1741,7 @@ pub fn build(b: *std.Build) void {
         "console_test",  "nodes_test",      "nodevm_test",    "web_test",
         "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
         "webfab_test",   "webexit_test",    "sysvol_test",
-        "install_test",  "update_test",
+        "install_test",  "update_test",    "updkey_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1711,7 +1757,7 @@ pub fn build(b: *std.Build) void {
         "browse",    "netbrowse", "cascade",   "terminal", "editor",     "activity",
         "netconf",   "console",   "nodes",     "nodevm",   "web",        "webpage",
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
-        "install",   "update",
+        "install",   "update",    "updkey",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

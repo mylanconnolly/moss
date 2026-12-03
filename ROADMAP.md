@@ -3245,12 +3245,16 @@ Order (each step ends gate-green):
       was also slow and silent, and the user said so: 160 s for the
       42.6 MB download (266 KB/s; "ring full 72x") with nothing on the
       console after the question, then 9.6 s to check, write and read
-      back. Answered the same day, NOT YET RUN ON THE BOARD: the polled
-      card is polled every kernel tick (10 ms, was 100) into 64 receive
-      buffers (was 32), which bounds a transfer at a 64 KB window a
-      tick, about 6 MB/s; a download to a file shows a line of progress
-      (bytes, percent, rate) and `update` says each step as it starts
-      (`note`). Still owed here:
+      back. Answered the same day and ✅ on the board: the polled card
+      is polled every kernel tick (10 ms, was 100) into 64 receive
+      buffers (was 32), and the next update downloaded at about
+      2.8 MB/s by the user's reading of the progress line (ten times
+      the first; the bound of a 64 KB window a tick would be 6); a
+      download to a file shows a line of progress (bytes, percent,
+      rate) and `update` says each step as it starts (`note`). Still
+      owed here:
+      - Progress while the boot partition is written and read back
+        (asked for by the user, 2026-12-03: nice to have).
       - RP1's interrupts, so the card is not polled at all (item 4 of
         the power list below is the same work).
       - TCP's window is 64 KB with no scaling: the next bound after
@@ -3258,11 +3262,19 @@ Order (each step ends gate-green):
       - The 9.6 s after the download (two hashes of the file, the
         write, the read back, over a drive driven one command at a
         time) is not broken down.
+      Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
+      "Who vouches for an update"): Ed25519 over the manifest's bytes,
+      the public key built into the image (`-Dupdate-key`) and given
+      to the update service by its own unit, checked there before the
+      manifest is read; `tools/rpi5-update.sh keygen` makes the key and
+      publishing signs. An image built without a key takes unsigned
+      updates and says so at every step. NOT YET RUN ON THE BOARD.
       Not done, in the order meant:
-      - The manifest is not authenticated. The place is built (the
-        update service, before it reads anything else; its reply says
-        `signed: false`); the signature, the key in the image and the
-        signing step in the publish script are not.
+      - Freshness: a path that holds an update back is not noticed (a
+        signed "this is the latest as of" from the server would be).
+      - Changing the update key is an update like any other (signed by
+        the old key, carrying the new one); nothing helps with a key
+        that is lost, short of the card.
       - HTTPS to the server (the client has TLS; the dev server does
         not).
       - The previous kernel kept, to fall back to (the Pi's bootloader
