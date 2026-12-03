@@ -1049,9 +1049,9 @@ window. x86_64 keeps the ordinary base: its PCI windows start at 2 GB,
 which a domain's windows do not reach today; that is a margin, not a
 rule, and is on the Open list.
 
-Not yet: run on the Pi. Unknown there: whether the bootloader boots
-the copy from the NVMe drive (it reads GPT and FAT32 on the card), and
-how long the card takes to read.
+On the Pi (the user, 2026-12-03): installed from the card onto the
+HAT's NVMe drive, and the board booted from the drive. The bootloader
+reads the table and the copied FAT there as it does on the card.
 
 ### Which units a machine runs, and where its system is (2026-12-02)
 

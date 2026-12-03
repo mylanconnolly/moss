@@ -3208,8 +3208,13 @@ Order (each step ends gate-green):
       its last used cluster, points the copy's `root=` at the new
       system partition and leaves that partition blank for its first
       boot (which asks for a passphrase, formats and installs from the
-      archive). No FAT is written (`lib/fat.zig` only reads). NOT YET
-      RUN ON THE BOARD. Residuals:
+      archive). No FAT is written (`lib/fat.zig` only reads). ✅ ON
+      THE BOARD (the user, 2026-12-03): `sysinstall` ran from the
+      card onto the HAT's drive, and the Pi then booted from the
+      drive. That is also the first write to the drive on the board,
+      and the bootloader reading our GPT and the copied FAT from
+      NVMe. No log was kept of the two boots, so timings are not
+      recorded. Residuals:
       - Nothing written on the source since it was installed is
         carried over (settings, users, homes).
       - One pairing only (card to NVMe); another is another unit file.
