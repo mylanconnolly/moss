@@ -1,0 +1,5 @@
+# The update drill (profile update): a script that puts an update's
+# files in a directory and has the update service apply them. Its exit
+# ends the boot; the runner then reads the boot partition.
+{ image: mshrun, script: scripts/update-drill.msh, grant: [log, bootfs], budget: { user: 16mb }, profiles: [update], essential: true,
+  give: [{ tag: init, self: true }, { tag: view, fs: "", ro: false }] }

@@ -221,12 +221,19 @@ pub const Dev = struct {
     ctx: *anyopaque,
     readFn: *const fn (ctx: *anyopaque, sector: u64, buf: *[sector_size]u8) bool,
     writeFn: *const fn (ctx: *anyopaque, sector: u64, buf: *const [sector_size]u8) bool,
+    /// Everything written so far is on the medium (not in a driver's
+    /// or a drive's cache) when this returns true. Null: the device
+    /// keeps nothing back.
+    syncFn: ?*const fn (ctx: *anyopaque) bool = null,
 
     fn read(d: Dev, sector: u64, buf: *[sector_size]u8) Error!void {
         if (!d.readFn(d.ctx, sector, buf)) return Error.Io;
     }
     fn write(d: Dev, sector: u64, buf: *const [sector_size]u8) Error!void {
         if (!d.writeFn(d.ctx, sector, buf)) return Error.Io;
+    }
+    fn sync(d: Dev) Error!void {
+        if (d.syncFn) |f| if (!f(d.ctx)) return Error.Io;
     }
 };
 
@@ -360,7 +367,9 @@ pub fn replace(dev: Dev, name: *const [11]u8, size: u32, src: Source, scratch: [
         for (0..v.fats) |k| try dev.write(v.reserved + k * v.fat_sectors + sector, &buf);
     }
 
-    // 3. The switch.
+    // 3. The switch: with everything it points at on the medium first,
+    // and itself there before anything it replaced is let go.
+    try dev.sync();
     try dev.read(where.dir_sector, &buf);
     const e = buf[where.dir_offset..][0..32];
     const first: u32 = if (need == 0) 0 else chain[0];
@@ -368,6 +377,7 @@ pub fn replace(dev: Dev, name: *const [11]u8, size: u32, src: Source, scratch: [
     std.mem.writeInt(u16, e[26..28], @truncate(first), .little);
     std.mem.writeInt(u32, e[28..32], size, .little);
     try dev.write(where.dir_sector, &buf);
+    try dev.sync();
 
     // 4. The old chain, freed from its head.
     var c = where.file.cluster;
@@ -384,6 +394,7 @@ pub fn replace(dev: Dev, name: *const [11]u8, size: u32, src: Source, scratch: [
         }
         for (0..v.fats) |k| try dev.write(v.reserved + k * v.fat_sectors + sector, &buf);
     }
+    try dev.sync();
 }
 
 /// A table entry's 28 bits; the top four are kept, as the format asks.

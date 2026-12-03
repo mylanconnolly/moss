@@ -361,6 +361,11 @@ pub fn build(b: *std.Build) void {
         "fabric-test",
         "Run the multi-node fabric demo (use run-cluster)",
     ) orelse false;
+    const update_test = b.option(
+        bool,
+        "update-test",
+        "Run the update drill: a manifest and a kernel image applied to the boot partition the system started from (profile=update)",
+    ) orelse false;
     const install_test = b.option(
         bool,
         "install-test",
@@ -585,6 +590,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "shell_test", shell_test);
     build_opts.addOption(bool, "serial_test", serial_test);
     build_opts.addOption(bool, "install_test", install_test);
+    build_opts.addOption(bool, "update_test", update_test);
     build_opts.addOption(bool, "rng_test", rng_test);
     build_opts.addOption(bool, "users_test", users_test);
     build_opts.addOption(bool, "login_test", login_test);
@@ -672,6 +678,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "nvme", .src = "user/nvme.zig" },
         .{ .name = "brcmreset", .src = "user/brcmreset.zig" },
         .{ .name = "sysinstall", .src = "user/sysinstall.zig" },
+        .{ .name = "sysupdate", .src = "user/sysupdate.zig" },
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
@@ -926,6 +933,8 @@ pub fn build(b: *std.Build) void {
         "conf/units/nvme-part-check.msh", "conf/units/soc-reset.msh",
         "conf/units/pcie-ext.msh",        "conf/units/sysinstall.msh",
         "conf/units/install-script.msh",  "scripts/install.msh",
+        "conf/units/sysupdate.msh",       "conf/units/update-script.msh",
+        "scripts/update-drill.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -1085,7 +1094,7 @@ pub fn build(b: *std.Build) void {
             "console_test",  "nodes_test",      "nodevm_test",    "web_test",
             "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
             "webfab_test",   "webexit_test",    "sysvol_test",
-        "install_test",
+        "install_test",  "update_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1673,7 +1682,7 @@ pub fn build(b: *std.Build) void {
         "console_test",  "nodes_test",      "nodevm_test",    "web_test",
         "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
         "webfab_test",   "webexit_test",    "sysvol_test",
-        "install_test",
+        "install_test",  "update_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1689,7 +1698,7 @@ pub fn build(b: *std.Build) void {
         "browse",    "netbrowse", "cascade",   "terminal", "editor",     "activity",
         "netconf",   "console",   "nodes",     "nodevm",   "web",        "webpage",
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
-        "install",
+        "install",   "update",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

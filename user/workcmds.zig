@@ -1229,6 +1229,43 @@ fn sysInstall(it: *mshl.Interp, confirm: ?i64) mshl.Error!Value {
     return try replyToValue(it, sv.buf, sv.buf_len, rep);
 }
 
+/// `update-apply DIR`: hand the update service a read-only view of
+/// DIR and ask it to apply the manifest there (`manifest.msh`, and the
+/// files it names beside it). `update-digest DIR FILE`: the size and
+/// SHA-256 of a file there, as that service reads it.
+///
+/// These are the low half of updating: getting the files into DIR is
+/// someone else's work (the `update` command's, over the network), and
+/// deciding whether they are an update is the service's, which trusts
+/// nothing this command says. All this command holds is a filesystem
+/// view; the boot partition is the service's alone.
+fn sysUpdate(it: *mshl.Interp, dir: []const u8, file: ?[]const u8) mshl.Error!Value {
+    if (fs_chan == 0) return try errResult(it, "this program has no filesystem to hand a directory from");
+    if (dir.len == 0 or dir.len > 200) return try errResult(it, "a directory's path expected");
+    const w = shared.strToWords("sysupdate");
+    const chan = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, init_chan, .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
+        .ok => |ok| if (ok.rep == .connected and ok.cap != 0) ok.cap else return try errResult(it, "no update service here: init has no sysupdate unit, or the system was not started from a disk with a boot partition"),
+        .err => return try errResult(it, "init did not answer"),
+    };
+    var sv: Service = .{ .used = true, .chan = chan };
+    defer {
+        if (sv.attached) _ = usys.shmUnmap(@intFromPtr(sv.buf));
+        if (sv.shm != 0) _ = usys.capDrop(sv.shm);
+        _ = usys.capDrop(chan);
+    }
+    const dir_view = fsc.fsDerive(fs_chan, fs_buf, dir, true) orelse return try errResult(it, "no such directory");
+    const handed = switch (usys.callTyped(shared.WorkReq, shared.WorkResp, chan, .attach_view, dir_view)) {
+        .ok => |rep| rep == .ok,
+        .err => false,
+    };
+    _ = usys.capDrop(dir_view);
+    if (!handed) return try errResult(it, "the update service did not take the directory");
+    var text: [80]u8 = undefined;
+    const req = if (file) |f| std.fmt.bufPrint(&text, "digest {s}", .{f}) catch return try errResult(it, "the file's name is too long") else "apply";
+    const rep = installerCall(&sv, req) orelse return try errResult(it, "the update service vanished; the boot partition has the old file or the new one, whole");
+    return try replyToValue(it, sv.buf, sv.buf_len, rep);
+}
+
 fn installerCall(sv: *Service, req: []const u8) ?shared.WorkResp {
     if (!ensureServiceBuf(sv)) return null;
     @memcpy(sv.buf[0..req.len], req);
@@ -1540,6 +1577,8 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // domain alive) — the desktop dock polls it to clear a pill's *running*
     // mark when the app it launched exits. Reachable only from a program
     // that holds init's front channel.
+    if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
+    if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
     if (std.mem.eql(u8, name, "sysinstall")) return .{ .params = &.{.{ .name = "confirm", .shape = .int, .optional = true }}, .ret = install_result };
     if (std.mem.eql(u8, name, "unit-up")) return .{ .params = &.{.{ .name = "unit", .shape = .string }}, .ret = .bool };
     // The machine's units, through the machine's init (see machine_init):
@@ -1731,6 +1770,8 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         };
         return .{ .bool = ok };
     }
+    if (is(u8, name, "update-digest")) return try sysUpdate(it, args[0].str, args[1].str);
+    if (is(u8, name, "update-apply")) return try sysUpdate(it, args[0].str, null);
     if (is(u8, name, "sysinstall")) return try sysInstall(it, if (args.len > 0 and args[0] == .int) args[0].int else null);
     if (is(u8, name, "unit-up")) {
         if (init_chan == 0) return it.fail("unit-up: this program cannot reach init", .{});
@@ -2097,4 +2138,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall" };
+pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply" };

@@ -58,7 +58,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 const max_units = 160;
 const max_gives = 16;
 
-const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, root, self_init, session_cap };
+const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, root, bootpart, self_init, session_cap };
 
 const Give = struct {
     tag: shared.CapTag,
@@ -89,8 +89,8 @@ const Give = struct {
     /// shared.BootProfile; 0 = any). `except: [...]`: not under these.
     /// How one unit takes a different dependency on a different machine
     /// — the filesystem's disk is the memory disk under `serial`.
-    only: u64 = 0,
-    except: u64 = 0,
+    only: u128 = 0,
+    except: u128 = 0,
 };
 
 /// When a give is made at all: every kind of give reads these, a
@@ -105,13 +105,13 @@ fn giveConditions(give: *Give, gr: anytype) void {
 }
 
 /// A list of boot profile names as a bit per shared.BootProfile.
-fn profileMask(v: ?mshl.Value) u64 {
+fn profileMask(v: ?mshl.Value) u128 {
     const list = v orelse return 0;
     if (list != .list) return 0;
-    var mask: u64 = 0;
+    var mask: u128 = 0;
     for (list.list) |item| {
         const pn = str(item) orelse continue;
-        if (std.meta.stringToEnum(shared.BootProfile, pn)) |bp| mask |= @as(u64, 1) << @intCast(@intFromEnum(bp));
+        if (std.meta.stringToEnum(shared.BootProfile, pn)) |bp| mask |= @as(u128, 1) << @intCast(@intFromEnum(bp));
     }
     return mask;
 }
@@ -182,7 +182,7 @@ const Unit = struct {
     ngives: usize = 0,
     max_restarts: u64 = 0,
     /// Eager under these profiles (bit per shared.BootProfile).
-    profiles: u64 = 0,
+    profiles: u128 = 0,
     essential: bool = false,
     install: bool = false,
     /// `partitions: true`: a partition service (`PartReq`), one of
@@ -246,7 +246,7 @@ var session_caps: [shared.cap_tag_count]u64 = @splat(0);
 var session_text: [32 << 10]u8 = undefined;
 var session_text_len: usize = 0;
 /// The boot profile's bit: `after` steps start only under a profile they list.
-var profile_bit: u64 = 0;
+var profile_bit: u128 = 0;
 
 // The unit parser's memory: a small arena, reset per file.
 var heap: [256 << 10]u8 = undefined;
@@ -456,6 +456,14 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                     give.kind = .clock;
                     give.port = @intCast(@max(int(cn) orelse continue, 0));
                 }
+            } else if (gr.get("boot")) |x| {
+                // `boot: UNIT`: the firmware's boot partition on the
+                // disk that holds the system partition the boot named.
+                // UNIT is only what the give is written beside (the
+                // same name a `root:` give carries); with no partition
+                // named there is no such thing, and the give fails.
+                give.kind = .bootpart;
+                give.name = poolDup(str(x) orelse continue);
             } else if (gr.get("root")) |x| {
                 // `root: UNIT`: the partition the boot named as the
                 // system's; when it named none, UNIT's disk.
@@ -497,7 +505,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (r.get("profiles")) |pl| {
         if (pl == .list) for (pl.list) |item| {
             const pn = str(item) orelse continue;
-            if (std.meta.stringToEnum(shared.BootProfile, pn)) |bp| u.profiles |= @as(u64, 1) << @intCast(@intFromEnum(bp));
+            if (std.meta.stringToEnum(shared.BootProfile, pn)) |bp| u.profiles |= @as(u128, 1) << @intCast(@intFromEnum(bp));
         };
     }
     if (r.get("essential")) |e| u.essential = e.asBool();
@@ -627,6 +635,44 @@ fn giveUnlocked(u: *Unit, g: Give) bool {
 /// A channel to the partition with this GUID, asked of every partition
 /// service this machine has a disk for; 0 when none has it, or when
 /// more than one does (a copied disk: which is meant is not guessed).
+/// The partition service that answered for the system partition, the
+/// last time it was asked for.
+var root_parts: ?*Unit = null;
+
+/// A channel to the firmware's boot partition on the disk the system
+/// partition is on: the first partition of that kind in its table. 0
+/// when the boot named no system partition, or that disk has none.
+fn bootPartition() u64 {
+    const id = root_part orelse return 0;
+    if (root_parts == null) {
+        const probe = rootPartition(id);
+        if (probe != 0) _ = usys.capDrop(probe);
+    }
+    const p = root_parts orelse return 0;
+    if (!ensureUp(p)) return 0;
+    const n = switch (usys.callTyped(shared.PartReq, shared.PartResp, p.chan_b, .count, 0)) {
+        .ok => |rep| switch (rep) {
+            .count => |c| c.n,
+            else => return 0,
+        },
+        .err => return 0,
+    };
+    for (0..n) |i| {
+        switch (usys.callTyped(shared.PartReq, shared.PartResp, p.chan_b, .{ .info = .{ .index = i } }, 0)) {
+            .ok => |rep| switch (rep) {
+                .info => |x| if (x.kind != 1) continue,
+                else => continue,
+            },
+            .err => return 0,
+        }
+        return switch (usys.callTypedCap(shared.PartReq, shared.PartResp, p.chan_b, .{ .derive = .{ .index = i } }, 0)) {
+            .ok => |ok| ok.cap,
+            .err => 0,
+        };
+    }
+    return 0;
+}
+
 fn rootPartition(id: [16]u8) u64 {
     const req: shared.PartReq = .{ .derive_id = .{
         .lo = std.mem.readInt(u64, id[0..8], .little),
@@ -648,6 +694,7 @@ fn rootPartition(id: [16]u8) u64 {
                 }
                 found = ok.cap;
                 where = p.name;
+                root_parts = p;
             },
             .err => {},
         }
@@ -904,6 +951,16 @@ fn giveOne(u: *Unit, g: Give) bool {
             if (g.unlock.len != 0) return giveUnlocked(u, g);
             const cap = rootPartition(id);
             if (cap == 0) return false;
+            const given = boot.giveCapAt(u.chan_b, g.tag, g.index, cap);
+            _ = usys.capDrop(cap);
+            return given;
+        },
+        .bootpart => {
+            const cap = bootPartition();
+            if (cap == 0) {
+                _ = usys.log(glog, "init: no boot partition beside the system partition (or the boot named none); not given");
+                return false;
+            }
             const given = boot.giveCapAt(u.chan_b, g.tag, g.index, cap);
             _ = usys.capDrop(cap);
             return given;
@@ -1337,7 +1394,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
 /// essential unit exits.
 fn system(notif: u64, profile: u64) noreturn {
     _ = usys.log(glog, "init: system boot; starting the profile's eager units");
-    const bit = @as(u64, 1) << @intCast(profile & 63);
+    // A bit per profile: 128 of them (there were 64 until the 65th
+    // profile, 2026-12-03, whose bit was the first one's).
+    const bit = @as(u128, 1) << @intCast(profile & 127);
     profile_bit = bit;
     for ([_]bool{ true, false }) |early| for (units[0..nunits]) |*u| {
         if (u.profiles & bit == 0 or u.after.len != 0 or u.early != early) continue;

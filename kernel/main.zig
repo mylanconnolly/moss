@@ -412,6 +412,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.update_test) {
+        _ = sched.spawn("boot-watch", updateTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.install_test) {
         _ = sched.spawn("boot-watch", installTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1166,6 +1172,13 @@ fn fontrescanTestWorker(_: u64) void {
 /// under profile "fs" from the drive it installed to.
 fn installTestWorker(_: u64) void {
     systemDrill("install");
+}
+
+/// The update drill: a system boot under profile "update" from a GPT
+/// disk; a script has the update service replace the kernel image on
+/// the boot partition.
+fn updateTestWorker(_: u64) void {
+    systemDrill("update");
 }
 
 fn sysvolTestWorker(_: u64) void {

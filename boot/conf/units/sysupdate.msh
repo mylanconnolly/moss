@@ -1,0 +1,15 @@
+# The update service: the one writer of the boot partition this system
+# started from (the firmware's partition on the disk that holds the
+# system partition the boot named). It has no network and no
+# filesystem of its own: a caller hands it a directory holding an
+# update's manifest and files, and it decides from what it reads there.
+# Lazy: started when `update-apply` first asks for it. On a system not
+# started from such a disk the give fails and there is no update
+# service.
+{
+  image:  sysupdate
+  budget: { user: 8mb }
+  give: [
+    { tag: disk, boot: blk }
+  ]
+}

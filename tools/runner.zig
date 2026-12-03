@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install };
+const Kind = enum { plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -154,6 +154,21 @@ const specs = [_]Spec{
         .always_extra = "install: refused: not confirmed",
         .extra2 = "sysinstall: done: boot partition copied",
         .append = "profile=install",
+        .timeout_s = 180,
+    },
+    // An update: a script puts a manifest and a new kernel image in a
+    // directory of the system volume and has the update service apply
+    // them to the boot partition the system started from, after three
+    // manifests it must refuse. The runner then reads that partition.
+    .{
+        .name = "update",
+        .kind = .update,
+        .pass = "update-test: PASS",
+        .extra = "update: applied drill-2, sha256 ",
+        .always_extra = "sysupdate: the manifest names cmdline.txt, which an update does not replace",
+        .extra2 = "update: refused: a file is not the one the manifest describes (SHA-256 differs)",
+        .extra3 = "update: refused: a file is not the size the manifest gives",
+        .append = "profile=update unattended root=" ++ sysvol_root,
         .timeout_s = 180,
     },
     .{
@@ -505,6 +520,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .shell) return runShell(spec, bin, polls);
     if (spec.kind == .serial) return runSerial(spec, bin, polls);
     if (spec.kind == .install) return runInstall(spec, bin, polls);
+    if (spec.kind == .update) return runUpdate(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -534,7 +550,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     var args: std.ArrayList([]const u8) = .empty;
     try appendBase(&args, log_path, bin, spec.name, spec.append);
     switch (spec.kind) {
-        .sysvol => try appendDisk(&args, disk),
+        .sysvol, .update => try appendDisk(&args, disk),
         // Run 1: the card to install from and the drive to install to.
         // Run 2: the drive alone.
         .install => {
@@ -6612,6 +6628,63 @@ fn installBootImage() ![]u8 {
         .{ .name = fat.shortName("kernel8.img"), .bytes = kernel },
     }, 300);
     return img;
+}
+
+const update_cmdline = "profile=update unattended root=" ++ sysvol_root ++ "\n";
+
+/// The update drill: see its Spec.
+fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const fat = @import("fat");
+    const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
+    // The sysvol row's disk, with a boot partition as a card has it:
+    // 4 KB clusters, two tables, a command line and an old kernel.
+    try makeSysvolDisk(disk);
+    const boot_bytes = 4096 * 512;
+    const before = try gpa.alloc(u8, boot_bytes);
+    const old_kernel = try gpa.alloc(u8, 40_000);
+    @memset(old_kernel, 0x6f);
+    fat.buildTestWith(before, &.{
+        .{ .name = fat.shortName("cmdline.txt"), .bytes = update_cmdline },
+        .{ .name = fat.shortName("kernel8.img"), .bytes = old_kernel },
+    }, 3, 8, 2);
+    {
+        const f = try cwd.openFile(io, disk, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, before, 2048 * 512);
+    }
+
+    if (!try runOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
+    const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+
+    const bytes = try cwd.readFileAlloc(io, disk, gpa, .limited(128 << 20));
+    const part = bytes[2048 * 512 ..][0..boot_bytes];
+    var mem: fat.MemDev = .{ .bytes = part };
+    const vol = fat.parse(part[0..512]) orelse return sfail(spec, log1, "the boot partition is no longer FAT32");
+    const kernel = fat.locate(mem.dev(), &vol, &fat.shortName("kernel8.img")) catch return sfail(spec, log1, "the boot partition has no kernel image");
+    const got = try gpa.alloc(u8, kernel.file.size);
+    fat.readAll(mem.dev(), &vol, kernel.file, got) catch return sfail(spec, log1, "the kernel image's chain does not read");
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(got, &sum, .{});
+    const said = try std.fmt.allocPrint(gpa, "update: applied drill-2, sha256 {s}", .{std.fmt.bytesToHex(sum, .lower)});
+    if (std.mem.indexOf(u8, readLog(log1), said) == null) return sfail(spec, log1, "the kernel image on the boot partition is not the one the drill applied");
+    if (std.mem.indexOf(u8, got, "moss update drill: the new kernel image, line 399") == null) return sfail(spec, log1, "the kernel image is not the drill's text");
+    // The command line as it was, the tables the same as each other,
+    // and no cluster left marked used that no file owns.
+    const cmd = fat.locate(mem.dev(), &vol, &fat.shortName("cmdline.txt")) catch return sfail(spec, log1, "the command line is gone");
+    const cmd_bytes = try gpa.alloc(u8, cmd.file.size);
+    fat.readAll(mem.dev(), &vol, cmd.file, cmd_bytes) catch return sfail(spec, log1, "the command line does not read");
+    if (!std.mem.eql(u8, cmd_bytes, update_cmdline)) return sfail(spec, log1, "the command line changed");
+    const table = vol.fat_sectors * 512;
+    if (!std.mem.eql(u8, part[vol.reserved * 512 ..][0..table], part[(vol.reserved + vol.fat_sectors) * 512 ..][0..table])) return sfail(spec, log1, "the two tables differ");
+    var used: u64 = 0;
+    for (2..vol.clusters() + 2) |c| {
+        const e = vol.fatEntry(@intCast(c));
+        if (fat.entryAt(part[e.sector * 512 ..][0..512], e.offset) != 0) used += 1;
+    }
+    const cluster_bytes = vol.sectors_per_cluster * 512;
+    const want = 2 + (got.len + cluster_bytes - 1) / cluster_bytes; // the root directory, the command line, the kernel
+    if (used != want) return sfail(spec, log1, "clusters are marked used that no file owns");
+    return true;
 }
 
 /// The installer drill: see its Spec.

@@ -1,0 +1,40 @@
+# The update drill: a new kernel image for the boot partition this
+# system started from, by its manifest.
+def fail [why] {
+  echo ("update: FAIL " + $why)
+  err $why
+}
+
+def manifest [size, sha] {
+  "{ format: 1, board: \"drill\", version: \"drill-2\", build: 2, changes: [\"a new kernel\"], files: [{ name: \"kernel8.img\", size: " + (str $size) + ", sha256: \"" + $sha + "\" }] }"
+}
+
+let made = (mkdir state/update)
+let image = ((range 0 400) | map { "moss update drill: the new kernel image, line " + (str $it) } | join "\n")
+($image | save state/update/kernel8.img)?
+let d = (update-digest state/update kernel8.img)?
+echo ("update: the image is " + (str $d.size) + " bytes, " + $d.sha256)
+
+# A manifest that describes another file is refused, and so is one that
+# names a file an update does not replace.
+((manifest $d.size "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff") | save state/update/manifest.msh)?
+match (update-apply state/update) {
+  ok _ => { (fail "a file that is not the manifest's was applied")? }
+  err $why => { echo ("update: refused: " + $why) }
+}
+((manifest ($d.size + 1) $d.sha256) | save state/update/manifest.msh)?
+match (update-apply state/update) {
+  ok _ => { (fail "a file of another size was applied")? }
+  err $why => { echo ("update: refused: " + $why) }
+}
+("{ format: 1, board: \"drill\", version: \"x\", build: 3, files: [{ name: \"cmdline.txt\", size: " + (str $d.size) + ", sha256: \"" + $d.sha256 + "\" }] }" | save state/update/manifest.msh)?
+match (update-apply state/update) {
+  ok _ => { (fail "the command line was replaced")? }
+  err $why => { echo ("update: refused: " + $why) }
+}
+
+# The real one.
+((manifest $d.size $d.sha256) | save state/update/manifest.msh)?
+let r = (update-apply state/update)?
+if $r.state != "done" or $r.version != "drill-2" { (fail "the update did not finish")? }
+echo ("update: applied " + $r.version + ", sha256 " + $d.sha256)
