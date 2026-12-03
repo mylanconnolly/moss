@@ -1125,6 +1125,26 @@ the install. The runner reads the boot partition from the host: the
 server's kernel to the byte, the command line unchanged, both tables
 alike, no cluster without an owner.
 
+On the board (2026-12-03) the first update worked and took 160 s to
+download 42.6 MB, with a silent console. Two lessons:
+- **A polled card's ceiling is ring size over poll period, and it is
+  low.** 32 receive buffers emptied every 100 ms is 460 KB/s at best
+  whatever the link speed; the log's "ring full 72x" was the card
+  saying it. The clock for a polled card (`Nic.polled`) is now the
+  kernel's tick and the ring holds more than one TCP window. Every
+  scan a tick runs already went by the time, not by counting ticks,
+  except the card's own once-a-second link check, which counted polls
+  (and a poll also comes with every client request): it goes by the
+  clock now.
+- **A command that takes a while must say so while it runs.** A
+  command's value is shown when its line is done, which is the wrong
+  moment for the only sign of life. `note TEXT` writes a line now
+  (the shell's console; a program without one, its log), and a
+  download to a file reports through `httpcmds.on_progress`, which the
+  shell draws as one line rewritten in place. Both are hooks a program
+  with a console sets, like `confirm`'s: the commands do not know what
+  a console is.
+
 Found on the way: the drill's profile was the 65th and init kept a bit
 per profile in a u64 (128 now); and a command's output is shown when
 its line is done, so a question's text must go with the question

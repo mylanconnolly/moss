@@ -942,6 +942,46 @@ const Dechunker = struct {
 /// at `path` as it arrives — the arena holds the head and nothing more,
 /// so a download is bounded by the disk, not the budget. A redirect's
 /// body is drained and dropped, so no file is made for it.
+/// How a download to a file is going, for whoever is watching: set by
+/// a program with a console (the shell), called with a line to show in
+/// place of the last one, and at the end with `last` so the line is
+/// kept. Nothing is reported for a download done within a second.
+pub var on_progress: ?*const fn (line: []const u8, last: bool) void = null;
+
+const Progress = struct {
+    name: []const u8,
+    total: ?u64,
+    started_ms: u64,
+    shown_ms: u64 = 0,
+    shown: bool = false,
+
+    fn tenths(bytes: u64) struct { u64, u64 } {
+        const t = bytes * 10 / (1 << 20);
+        return .{ t / 10, t % 10 };
+    }
+
+    fn report(p: *Progress, got: u64, last: bool) void {
+        const show = on_progress orelse return;
+        const now = usys.nowMs();
+        if (last) {
+            if (!p.shown) return;
+        } else if (now - p.started_ms < 1000 or now - p.shown_ms < 500) return;
+        p.shown_ms = now;
+        p.shown = true;
+        const ms = @max(now - p.started_ms, 1);
+        const g = tenths(got);
+        const r = tenths(got * 1000 / ms);
+        var line: [160]u8 = undefined;
+        const text = if (last)
+            std.fmt.bufPrint(&line, "  {s}: {d}.{d} MB in {d} s ({d}.{d} MB/s)", .{ p.name, g[0], g[1], (ms + 500) / 1000, r[0], r[1] })
+        else if (p.total) |total| blk: {
+            const t = tenths(total);
+            break :blk std.fmt.bufPrint(&line, "  {s}: {d}.{d} of {d}.{d} MB, {d}% ({d}.{d} MB/s)", .{ p.name, g[0], g[1], t[0], t[1], got * 100 / @max(total, 1), r[0], r[1] });
+        } else std.fmt.bufPrint(&line, "  {s}: {d}.{d} MB ({d}.{d} MB/s)", .{ p.name, g[0], g[1], r[0], r[1] });
+        show(text catch return, last);
+    }
+};
+
 fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *const FetchOpts, path: []const u8, head_only: bool) mshl.Error!ExchangeOut {
     if (c.send(n, req)) |m| return .{ .failed = m, .early = true };
     var buf: std.ArrayList(u8) = .empty;
@@ -978,6 +1018,12 @@ fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *co
     var pending: []const u8 = buf.items[head.len..];
     var done = bodiless;
     var clean = true; // the message ended where the framing said
+    var watch: Progress = .{
+        .name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path,
+        .total = if (head.framing == .length) head.framing.length else null,
+        .started_ms = usys.nowMs(),
+    };
+    defer watch.report(got, true);
     while (!done) {
         switch (head.framing) {
             .none => {
@@ -999,6 +1045,7 @@ fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *co
             },
         }
         if (opts.max != std.math.maxInt(usize) and got > opts.max) return .{ .failed = "response too large" };
+        if (sink_ptr != null) watch.report(got, false);
         if (done) break;
         if (closed) {
             clean = false;

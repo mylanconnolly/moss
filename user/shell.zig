@@ -196,6 +196,8 @@ export fn umain(log_h: u64, boot_chan: u64, _: u64) callconv(.c) noreturn {
     // the system store, so a `spawn`ed handler can read files and `use`.
     workcmds.setup(spawner_h, loadWorkerStage, fs_chan, fs_buf, fab_chan, init_chan);
     workcmds.ask = askConsole;
+    workcmds.tell = tellConsole;
+    httpcmds.on_progress = progressConsole;
     sess_chan = setup.cap(.sess);
     if (sess_chan != 0) {
         const sh = usys.shmCreate(1);
@@ -328,6 +330,20 @@ fn askConsole(question: []const u8) bool {
     }
     tty.out("\r\n");
     return typed > 0 and (first == 'y' or first == 'Y');
+}
+
+/// `note`: a line on the console, now.
+fn tellConsole(line: []const u8) void {
+    printText(line);
+    tty.out("\r\n");
+}
+
+/// A download's progress: one line, written over itself until the last.
+fn progressConsole(line: []const u8, last: bool) void {
+    tty.out("\r");
+    tty.out(line);
+    tty.out("\x1b[K");
+    if (last) tty.out("\r\n");
 }
 
 fn consRead(max: u64) u64 {

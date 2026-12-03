@@ -1201,6 +1201,12 @@ const install_result = mshl.resultShape(.any, .string);
 /// answered no.
 pub var ask: ?*const fn (question: []const u8) bool = null;
 
+/// `note TEXT`: a line for the person watching, shown now. A command's
+/// result is shown when its line is done; a command that takes a while
+/// says what it is doing with this. A program with no console writes
+/// the line to its log.
+pub var tell: ?*const fn (line: []const u8) void = null;
+
 /// `sysinstall`: what the machine's installer unit would do (a record:
 /// the target's size, whether it has a table now, how much is copied).
 /// `sysinstall N`: do it, N being the target's size in MB as that
@@ -1585,6 +1591,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // mark when the app it launched exits. Reachable only from a program
     // that holds init's front channel.
     if (std.mem.eql(u8, name, "confirm")) return .{ .params = &.{.{ .name = "question", .shape = .string }}, .ret = .bool };
+    if (std.mem.eql(u8, name, "note")) return .{ .params = &.{.{ .name = "line", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
     if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
     if (std.mem.eql(u8, name, "sysinstall")) return .{ .params = &.{.{ .name = "confirm", .shape = .int, .optional = true }}, .ret = install_result };
@@ -1779,6 +1786,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         return .{ .bool = ok };
     }
     if (is(u8, name, "confirm")) return .{ .bool = if (ask) |f| f(args[0].str) else false };
+    if (is(u8, name, "note")) {
+        if (tell) |f| f(args[0].str) else if (log_h != 0) _ = usys.log(log_h, args[0].str);
+        return .{ .bool = true };
+    }
     if (is(u8, name, "update-digest")) return try sysUpdate(it, args[0].str, args[1].str);
     if (is(u8, name, "update-apply")) return try sysUpdate(it, args[0].str, null);
     if (is(u8, name, "sysinstall")) return try sysInstall(it, if (args.len > 0 and args[0] == .int) args[0].int else null);
@@ -2147,4 +2158,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "confirm" };
+pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "confirm", "note" };

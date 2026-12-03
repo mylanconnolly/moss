@@ -13,9 +13,13 @@ const Aux = nic.Aux;
 /// management port.
 ///
 /// Polled: RP1's interrupts are not routed yet, so nothing is bound to
-/// the notification and the stack's clock (a tenth of a second) is what
-/// calls `poll`. That bounds every exchange at a tenth of a second a
-/// step; it is the first cut, not the shape to keep.
+/// the notification and the stack's clock is what calls `poll`. A
+/// polled card's clock is the kernel's tick (10 ms), and the receive
+/// ring holds more than a TCP window (64 frames, 92 KB, to the
+/// window's 64 KB), so what bounds a transfer is one window a tick:
+/// about 6 MB/s. The first cut polled every tenth of a second into 32
+/// frames, and a 43 MB download ran at 290 KB/s (2026-12-03, the first
+/// update on the board). Still not the shape to keep: interrupts are.
 ///
 /// Memory the controller reads and writes: one page of descriptors
 /// (receive ring, then transmit ring) and the buffers after it, all
@@ -48,12 +52,13 @@ pub const Gem = struct {
     tx_dev: u64,
     rx_head: u32 = 0,
     tx_next: u32 = 0,
-    polls: u32 = 0,
+    /// When the PHY was last asked about the link (ms).
+    link_asked_ms: u64 = 0,
     link_up: bool = false,
     mac: [6]u8 = @splat(0),
     counters: Counters = .{},
 
-    const n_rx = 32;
+    const n_rx = 64; // with the transmit side, the 64 pages one dmaAlloc gives
     const n_tx = 32; // the last is the stop, so 31 frames a run
     const buf_size = 2048;
     const frame_max = 1514;
@@ -345,8 +350,13 @@ pub const Gem = struct {
     }
 
     pub fn poll(c: *Gem, ctx: anytype, comptime onFrame: fn (@TypeOf(ctx), []const u8) void) void {
-        c.polls +%= 1;
-        if (c.polls % 10 == 1) c.linkCheck();
+        // By the clock, not by counting polls: a poll comes with every
+        // tick and with every request a client makes.
+        const now = usys.nowMs();
+        if (c.link_asked_ms == 0 or now - c.link_asked_ms >= 1000) {
+            c.link_asked_ms = @max(now, 1);
+            c.linkCheck();
+        }
 
         // Every descriptor, from the one expected next: see the note
         // on the cache above.

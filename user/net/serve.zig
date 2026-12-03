@@ -62,7 +62,18 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
     // waits for exactly that. Every tick (a tenth of a second), bit_tick
     // — the first cut asked for ten of them, believing a tick was 10 ms.
     // Armed before the wait below, whose DHCP retransmits need it.
-    if (usys.timerArm(iface.irq_notif, usys.msToTicks(100), iface.bit_tick) != .ok) usys.exit(180);
+    //
+    // A card that raises no interrupt receives only when it is polled,
+    // and the tick is what polls it: with one of those the clock runs
+    // at the kernel's own tick (10 ms), the shortest there is. Every
+    // scan a tick runs goes by the time, not by how many ticks it has
+    // seen, so nothing else changes pace.
+    var tick_ms: u64 = 100;
+    for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+        if (f.nic.polled()) tick_ms = usys.tick_ms;
+    }
+    if (tick_ms != 100) util.logf("netsvc: a card here is polled; the clock runs every {d} ms for it", .{tick_ms});
+    if (usys.timerArm(iface.irq_notif, usys.msToTicks(tick_ms), iface.bit_tick) != .ok) usys.exit(180);
     if (usys.notifyBind(iface.irq_notif) != .ok) usys.exit(178);
     settle_until = usys.cycles() +% settle_seconds * usys.cycleHz();
     util.logf("netsvc: answering; a request that needs the network waits for a lease and the gateways, {d} s from the link coming up at most", .{settle_seconds});

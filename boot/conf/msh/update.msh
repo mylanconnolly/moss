@@ -40,12 +40,15 @@ def update-install [o] {
   let i = 0
   while ($i < ($files | len)) {
     let f = ($files | first ($i + 1) | last 1).0
+    note ("fetching " + $f.name)
     let got = (fetch ($o.base + $f.name) { to: ("state/update/" + $f.name) })?
     if $got.status != 200 { (err ("the update server answered " + (str $got.status) + " for " + $f.name))? }
+    note ("checking " + $f.name + " against the manifest")
     let d = (update-digest state/update $f.name)?
     if $d.sha256 != $f.sha256 { (err ($f.name + " did not arrive as the manifest describes it (SHA-256 differs); nothing was written"))? }
     let i = ($i + 1)
   }
+  note "writing the boot partition and reading it back"
   let r = (update-apply state/update)?
   ok ("moss " + $r.version + " is on the boot partition, read back and checked; restart to run it")
 }

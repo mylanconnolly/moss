@@ -11,8 +11,9 @@
 //!
 //! What an arm provides:
 //!   open(dev_h, notif, aux)  bring the card up, bind its interrupt to
-//!                       the notification (a card with none is polled
-//!                       on the stack's clock); exits the service when
+//!                       the notification (a card with none says so,
+//!                       `polled`, and the stack's clock runs at the
+//!                       kernel's tick for it); exits the service when
 //!                       it cannot
 //!   mac                 the card's address
 //!   send(frame)         queue one frame; false when the card has no room
@@ -81,6 +82,16 @@ pub const Nic = union(enum) {
         return switch (n.*) {
             .gem => |*c| c.link_up,
             else => true,
+        };
+    }
+
+    /// Whether nothing wakes the stack when a frame arrives: the card
+    /// raises no interrupt here, and receives when `poll` is called.
+    /// The stack then calls it as often as its clock allows.
+    pub fn polled(n: *const Nic) bool {
+        return switch (n.*) {
+            .gem => true,
+            else => false,
         };
     }
 

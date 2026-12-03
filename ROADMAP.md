@@ -3006,8 +3006,9 @@ Order (each step ends gate-green):
    virt machine has no such card). It resets the PHY through its pin, sets the PHY's RGMII
    clock delays (the tree's `rgmii-id`), polls the link once a second
    and sets the controller's speed, and runs polled on the stack's
-   tenth-of-a-second clock: correct, and slow (32 receive buffers a
-   tick). `rp1probe` is gone: a device has one owner, and its
+   clock: correct, and slow. (At first a tenth of a second and 32
+   receive buffers a tick, which made the first update's download
+   266 KB/s; since 2026-12-03 the kernel's 10 ms tick and 64 buffers.) `rp1probe` is gone: a device has one owner, and its
    questions are answered above.
    From the shell on the board (2026-12-01; the serial shell is given
    a view of `net-rp1`, which starts it at boot): `net-ifaces` shows
@@ -3237,8 +3238,27 @@ Order (each step ends gate-green):
       board's manifest, says what is newer and what changed, asks,
       downloads, checks and has the update service write the kernel
       image to the boot partition the system started from.
-      `tools/rpi5-update.sh` builds, publishes and serves. NOT YET RUN
-      ON THE BOARD. Not done, in the order meant:
+      `tools/rpi5-update.sh` builds, publishes and serves.
+      ✅ on the board (2026-12-03): the Pi, started from its NVMe
+      drive, took a newer build from the dev machine and restarted
+      into it (the bootloader read the published 43600960 bytes). It
+      was also slow and silent, and the user said so: 160 s for the
+      42.6 MB download (266 KB/s; "ring full 72x") with nothing on the
+      console after the question, then 9.6 s to check, write and read
+      back. Answered the same day, NOT YET RUN ON THE BOARD: the polled
+      card is polled every kernel tick (10 ms, was 100) into 64 receive
+      buffers (was 32), which bounds a transfer at a 64 KB window a
+      tick, about 6 MB/s; a download to a file shows a line of progress
+      (bytes, percent, rate) and `update` says each step as it starts
+      (`note`). Still owed here:
+      - RP1's interrupts, so the card is not polled at all (item 4 of
+        the power list below is the same work).
+      - TCP's window is 64 KB with no scaling: the next bound after
+        polling.
+      - The 9.6 s after the download (two hashes of the file, the
+        write, the read back, over a drive driven one command at a
+        time) is not broken down.
+      Not done, in the order meant:
       - The manifest is not authenticated. The place is built (the
         update service, before it reads anything else; its reply says
         `signed: false`); the signature, the key in the image and the
