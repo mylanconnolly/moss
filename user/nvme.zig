@@ -157,11 +157,33 @@ fn waitReady(want: bool, ms: u64) bool {
 /// Submit one command on `q` and wait for its answer. False on any
 /// status but success, or no answer in `ms`; `last_status` says which
 /// (0xffff: no answer).
+/// Write these bytes out to memory and drop them from the CPU's cache.
+/// A drive on a board whose devices are not cache-coherent (the Pi 5)
+/// reads and writes memory behind the cache: this is done after writing
+/// anything the controller will read, and before reading anything it
+/// has written (those lines are clean, and are only dropped). Nothing
+/// here shares a cache line between the two: a submission entry is one
+/// whole line and only this program writes it, a completion entry only
+/// the controller. Found on the board, 2026-12-02: without it the first
+/// command was never seen to complete.
+fn flush(va: u64, len: u64) void {
+    if (@import("builtin").cpu.arch != .aarch64) return;
+    var a = va & ~@as(u64, 63);
+    while (a < va + len) : (a += 64) {
+        asm volatile ("dc civac, %[a]"
+            :
+            : [a] "r" (a),
+        );
+    }
+    asm volatile ("dsb ish");
+}
+
 fn run(q: *Queue, cmd: Sqe, ms: u64) bool {
     var c = cmd;
     c.cid = next_cid;
     next_cid +%= 1;
     q.sq[q.tail] = c;
+    flush(@intFromPtr(&q.sq[q.tail]), @sizeOf(Sqe));
     q.tail = (q.tail + 1) % q_len;
     usys.barrier();
     doorbell(q.id, false).* = q.tail;
@@ -174,6 +196,7 @@ fn run(q: *Queue, cmd: Sqe, ms: u64) bool {
         // has turned: an entry copied whole while it is being written
         // can pair the new phase with the old command's id (seen under
         // QEMU with KVM, 2026-12-02: a good write reported failed).
+        flush(@intFromPtr(&q.cq[q.head]), @sizeOf(Cqe));
         const status_now = @as(*volatile u16, @ptrCast(&q.cq[q.head].status)).*;
         if (status_now & 1 == q.phase) {
             usys.barrier();
@@ -229,6 +252,7 @@ fn bringUp() bool {
     // Every data page after the first, for a command that spans more
     // than two.
     for (1..data_pages) |i| list[i - 1] = data_dev + i * 4096;
+    flush(mva, 6 * 4096);
 
     // Stopped, given its admin queues, started.
     r32(r_cc).* = r32(r_cc).* & ~cc_enable;
@@ -242,6 +266,7 @@ fn bringUp() bool {
     // Namespace 1: its size in blocks, and the block size of the format
     // in use.
     if (!run(&admin, .{ .opcode = 0x06, .nsid = 1, .prp1 = ident_dev, .cdw10 = 0 }, 2000)) return failed("Identify (namespace 1)");
+    flush(ident_va, 4096);
     const ident: [*]const u8 = @ptrFromInt(ident_va);
     const blocks = std.mem.readInt(u64, ident[0..8], .little);
     const format = ident[26] & 0xf;
@@ -276,7 +301,10 @@ fn transfer(req: blkserve.Io) shared.BlkResp {
     }
     const bytes = req.count * 512;
     const data: [*]u8 = @ptrFromInt(data_va);
-    if (req.op == .write) @memcpy(data[0..bytes], req.client.window(req.off)[0..bytes]);
+    if (req.op == .write) {
+        @memcpy(data[0..bytes], req.client.window(req.off)[0..bytes]);
+        flush(data_va, bytes);
+    }
     // One page: its address. Two: both addresses. More: the first and
     // the list of the rest.
     const prp2: u64 = if (bytes <= 4096) 0 else if (bytes <= 8192) data_dev + 4096 else list_dev;
@@ -290,7 +318,10 @@ fn transfer(req: blkserve.Io) shared.BlkResp {
         .cdw12 = @intCast(req.count - 1),
     }, 30_000);
     if (!ok) return blkserve.err(8);
-    if (req.op == .read) @memcpy(req.client.window(req.off)[0..bytes], data[0..bytes]);
+    if (req.op == .read) {
+        flush(data_va, bytes);
+        @memcpy(req.client.window(req.off)[0..bytes], data[0..bytes]);
+    }
     return .ok;
 }
 

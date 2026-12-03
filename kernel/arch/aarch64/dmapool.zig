@@ -59,9 +59,34 @@ pub fn covers(pa: u64) bool {
 
 fn ensure() bool {
     if (base_pa != 0) return true;
-    base_pa = pmem.allocContiguous(@intCast(pages)) orelse return false;
-    pmem.zeroPages(mem.physToPtr([*]u8, base_pa), pages * mem.page_size);
+    // Aligned to its own size, as the bridge's inbound window wants a
+    // range to be: twice the block is taken and what lies either side
+    // of the aligned part is given back.
+    const size = pages * mem.page_size;
+    const got = pmem.allocContiguous(@intCast(2 * pages)) orelse return false;
+    const aligned = (got + size - 1) & ~(size - 1);
+    var pa = got;
+    while (pa < got + 2 * size) : (pa += mem.page_size) {
+        if (pa < aligned or pa >= aligned + size) pmem.free(pa);
+    }
+    base_pa = aligned;
+    pmem.zeroPages(mem.physToPtr([*]u8, base_pa), size);
+    clean(base_pa, size);
     return true;
+}
+
+/// Write what the CPU's caches hold of [pa, pa+len) out to memory: a
+/// device on this board reads memory behind them.
+fn clean(pa: u64, len: u64) void {
+    var a = mem.physToVirt(pa);
+    const end = a + len;
+    while (a < end) : (a += 64) {
+        asm volatile ("dc cvac, %[a]"
+            :
+            : [a] "r" (a),
+        );
+    }
+    asm volatile ("dsb ish");
 }
 
 pub const Grant = struct { pa: u64, dev: u64 };
@@ -80,6 +105,7 @@ pub fn alloc(who: *anyopaque, npages: u64) ?Grant {
     const off = next * mem.page_size;
     next += npages;
     pmem.zeroPages(mem.physToPtr([*]u8, pa), npages * mem.page_size);
+    clean(pa, npages * mem.page_size);
     return .{ .pa = pa, .dev = bus_base + off };
 }
 

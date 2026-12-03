@@ -186,6 +186,7 @@ fn master() void {
     say("inbound window 2 (low; 0x15 = 64 GB)", reg(0x4034).*);
     say("inbound window 2 (high; PCI address)", reg(0x4038).*);
     say("inbound window 2 remap (bit 0 = open)", reg(0x40b4).*);
+    say("bus control, as the bootloader left it", reg(misc_ctrl).*);
     reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_master;
     rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_master;
     say("RP1 is now a bus master; command reads", rp1Cfg(cfg_command).* & 0xffff);
@@ -547,6 +548,8 @@ fn masterExternal() bool {
     inbound(2, 0, 0, 0);
     inbound(3, 0, 0, 0);
     say("external link: the one inbound window: size code", reg(0x402c).* & 0x1f);
+    say("external link: the one inbound window: remap as read back (bit 0 = open)", reg(0x40ac).*);
+    say("external link: bus control (the top five bits are the memory size the bridge believes)", reg(misc_ctrl).*);
     say("external link: the one inbound window: memory it opens (low half)", @truncate(cpu));
     say("external link: the one inbound window: memory it opens (high half)", @truncate(cpu >> 32));
     reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_master;
