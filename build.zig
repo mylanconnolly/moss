@@ -801,10 +801,23 @@ pub fn build(b: *std.Build) void {
 
     const pack = b.addRunArtifact(mkmarc);
     const marc_out = pack.addOutputFileArg("bootfs.marc");
+    // What this build is, for the system to say and for an update to be
+    // compared with (`conf/build.msh`): the board it is for, a version
+    // for people, and a number that only grows (the build's time, in
+    // seconds), which is the order of two builds. A plain `zig build`
+    // is "dev", build 1, so that the gate's images do not change with
+    // the clock; the scripts that make an image for a machine pass the
+    // real ones (-Dbuild-version, -Dbuild-stamp).
+    const build_version = b.option([]const u8, "build-version", "This build's version, for conf/build.msh (default: dev)") orelse "dev";
+    const build_stamp = b.option(u64, "build-stamp", "This build's time in seconds, for conf/build.msh: the order of two builds (default: 1)") orelse 1;
+    const build_board: []const u8 = if (arch == .aarch64) @tagName(board) else "pc";
+    const build_id = b.addWriteFiles().add("build.msh", b.fmt("{{ board: \"{s}\", version: \"{s}\", build: {d} }}\n", .{ build_board, build_version, build_stamp }));
     // The guest kernel's archive: the same tree minus the guest kernel
     // itself (which the host archive carries as img/moss-guest).
     const pack_guest = b.addRunArtifact(mkmarc);
     const marc_guest_out = pack_guest.addOutputFileArg("bootfs-guest.marc");
+    pack.addPrefixedFileArg("conf/build.msh=", build_id);
+    pack_guest.addPrefixedFileArg("conf/build.msh=", build_id);
     // The boot tree: boot/ in the repo, laid out as the archive serves it
     // (etc/ identity, conf/ boot configuration: unit files under
     // conf/units/, test key material beside them).
@@ -934,7 +947,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/pcie-ext.msh",        "conf/units/sysinstall.msh",
         "conf/units/install-script.msh",  "scripts/install.msh",
         "conf/units/sysupdate.msh",       "conf/units/update-script.msh",
-        "scripts/update-drill.msh",
+        "scripts/update-drill.msh",       "conf/msh/update.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

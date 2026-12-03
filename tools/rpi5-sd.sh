@@ -106,7 +106,12 @@ sh tools/fetch-rpi5-dtb.sh || fail "tools/fetch-rpi5-dtb.sh failed"
 
 WHAT="building the kernel (zig build -Dboard=rpi5 rpi5-boot)"
 step "building the Pi 5 boot directory"
-zig build -Dboard=rpi5 rpi5-boot "$@" || fail "the build failed; the card still holds its previous kernel"
+# Stamped with what it is (conf/build.msh in the image): an update is
+# compared with this.
+COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+[ -n "$(git status --porcelain 2>/dev/null)" ] && COMMIT="$COMMIT+"
+zig build -Dboard=rpi5 rpi5-boot "-Dbuild-version=$(date -u +%Y.%m.%d.%H%M)-$COMMIT" "-Dbuild-stamp=$(date +%s)" "$@" ||
+  fail "the build failed; the card still holds its previous kernel"
 [ -f zig-out/rpi5-boot/kernel8.img ] || fail "the build left no zig-out/rpi5-boot/kernel8.img"
 if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
   REV="$(git rev-parse --short HEAD 2>/dev/null) + uncommitted changes"

@@ -1053,6 +1053,83 @@ On the Pi (the user, 2026-12-03): installed from the card onto the
 HAT's NVMe drive, and the board booted from the drive. The bootloader
 reads the table and the copied FAT there as it does on the card.
 
+### Updating a system (2026-12-03)
+
+A system is updated by replacing the kernel image on the boot
+partition it started from: the image carries the boot archive, so the
+next start runs the new programs and init's store install brings the
+system partition's copies along. What is on the system partition
+otherwise (settings, users, homes) is untouched.
+
+**An update is a manifest** (`lib/update.zig`): one small file of mshl
+data giving the board, a version for people, a build number that only
+grows (the build's time in seconds), what changed, and for each file
+its name, size and SHA-256. Everything else is checked against it, so
+authenticating an update is authenticating that one file.
+
+**Who does what.**
+- The server is any web server holding `BOARD/manifest.msh` and the
+  files beside it. `tools/rpi5-update.sh` builds the Pi's image
+  stamped with what it is, writes the manifest (the changes are git's
+  commit subjects since the last one published) and serves the
+  directory.
+- Every image says what it is in `conf/build.msh` (board, version,
+  build), written by the build. A plain `zig build` is "dev", build 1,
+  so the gate's images do not change with the clock.
+- The shell's `update` (mshl, `conf/msh/update.msh`, sourced at the
+  prompt's start) is the part with the network: it reads the server
+  from `conf/update.msh` (`update-server URL` writes it), fetches the
+  manifest into `state/update`, compares builds, shows the changes,
+  asks (`confirm`, new: a yes or no from the console; a program with
+  no console is answered no), fetches the files, and calls
+  `update-apply`. `update-check` stops after saying what there is;
+  `update-now` does not ask.
+- `sysupdate` (`user/sysupdate.zig`) is the one holder of the boot
+  partition (`{ tag: disk, boot: blk }`, new: the firmware's partition
+  on the disk that holds the system partition the boot named). It has
+  no network. `update-apply DIR` hands it a read-only view of the
+  directory, and everything that decides is done there, from what it
+  reads itself: the manifest parses; it is for this board and not
+  older than what is running (from `conf/build.msh` given by its own
+  unit file, not said by the caller); every file named is one an
+  update replaces (the kernel image: no manifest rewrites the command
+  line); each file has the manifest's size and digest; each is written
+  (`lib/fat.zig` `replace`), read back through its own chain and
+  hashed again.
+
+So a shell that is wrong, or a network that lies, can make an update
+fail and cannot make the service write something the manifest does not
+describe. What they can do today is present a manifest of their own:
+**the manifest is not authenticated yet.** The check goes in the
+service, first (a signature over the manifest's bytes against a key
+from the service's unit file), and until it is there the service's
+answer carries `signed: false`.
+
+**Replacing a file on FAT without a window** (`replace`): the new
+bytes go into free clusters; the clusters are chained in both tables;
+the device is synced; ONE sector is written, the directory entry with
+its first cluster and size changed together; synced again; the old
+chain is freed. Firmware finds a file through its directory entry and
+nothing else, so at every point the file is the old one or the new
+one, whole. A host test cuts the sequence after each possible number
+of writes and reads the file back. What a cut can leave is clusters no
+file owns: space, which a checker reclaims.
+
+The drill (`update` row, both ports): a script writes an image and
+five manifests the service must refuse (another digest, another size,
+the command line as target, another board, an older build), applies a
+good one, then uses the commands against a server the runner provides
+(a shell script behind QEMU's network, one request at a time): no
+server set, a check that names the newer build and its changes, and
+the install. The runner reads the boot partition from the host: the
+server's kernel to the byte, the command line unchanged, both tables
+alike, no cluster without an owner.
+
+Found on the way: the drill's profile was the 65th and init kept a bit
+per profile in a u64 (128 now); and a command's output is shown when
+its line is done, so a question's text must go with the question
+(`confirm TEXT`), not before it.
+
 ### Which units a machine runs, and where its system is (2026-12-02)
 
 Unit files do not name machines. Three rules decide what runs where,

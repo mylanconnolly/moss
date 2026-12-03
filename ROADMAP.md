@@ -3231,6 +3231,27 @@ Order (each step ends gate-green):
       - x86_64's DMA memory is still mapped from the ordinary window
         base, which no PCI window of its machines reaches today (see
         the lesson in DESIGN); it should name a base as aarch64 does.
+   g. Updating an installed system, over the network. ✅ under QEMU
+      on both ports (2026-12-03; see DESIGN, "Updating a system"):
+      `update` asks the server set with `update-server` for the
+      board's manifest, says what is newer and what changed, asks,
+      downloads, checks and has the update service write the kernel
+      image to the boot partition the system started from.
+      `tools/rpi5-update.sh` builds, publishes and serves. NOT YET RUN
+      ON THE BOARD. Not done, in the order meant:
+      - The manifest is not authenticated. The place is built (the
+        update service, before it reads anything else; its reply says
+        `signed: false`); the signature, the key in the image and the
+        signing step in the publish script are not.
+      - HTTPS to the server (the client has TLS; the dev server does
+        not).
+      - The previous kernel kept, to fall back to (the Pi's bootloader
+        has `tryboot`); today a kernel that does not start needs the
+        card.
+      - Only the kernel image is replaced: not the firmware's files,
+        not the command line.
+      - An installed system that predates the update service cannot
+        take an update: it is installed once more from the card.
    f. USB mass storage later, the same protocol.
    Asked for by the user the same day, not started and not scheduled:
    - Tools for a user with the permission to format and erase drives,

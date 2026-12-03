@@ -19,6 +19,9 @@
 //!   - each is then written (`lib/fat.zig` `replace`: the old file or
 //!     the new, whole, whenever it stops), read back from the boot
 //!     partition through its own chain, and hashed again.
+//!   - the manifest is for this board, and is not older than the
+//!     system that is running (`conf/build.msh`, from this unit's own
+//!     file: what the running system is, is not the caller's to say);
 //! Where authentication goes: here, before the first of those, a
 //! signature over the manifest's bytes checked against a key from this
 //! unit's own file. Until that is written the manifest is trusted as
@@ -289,6 +292,30 @@ var manifest_text: [update.max_manifest]u8 = undefined;
 var manifest_scratch: [update.max_manifest * 4]u8 = undefined;
 var chain_scratch: [1 << 17]u32 = undefined; // 512 MB of 4 KB clusters
 
+/// What is running (`conf/build.msh`).
+var own_board: [32]u8 = undefined;
+var own_board_len: usize = 0;
+var own_build: u64 = 0;
+
+fn readIdentity(text: []const u8) bool {
+    var scratch: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    var it = mosslib.mshl.Interp.init(fba.allocator(), fba.allocator(), .{ .ctx = @ptrCast(&own_build), .call = noHost });
+    const v = it.parseData(text) catch return false;
+    if (v != .record) return false;
+    const b = v.record.get("board") orelse return false;
+    const n = v.record.get("build") orelse return false;
+    if (b != .str or b.str.len == 0 or b.str.len > own_board.len or n != .int or n.int < 0) return false;
+    own_board_len = b.str.len;
+    @memcpy(own_board[0..b.str.len], b.str);
+    own_build = @intCast(n.int);
+    return true;
+}
+
+fn noHost(_: *anyopaque, _: *mosslib.mshl.Interp, _: []const u8, _: []const mosslib.mshl.Value, _: ?mosslib.mshl.Value) mosslib.mshl.Error!?mosslib.mshl.Value {
+    return null;
+}
+
 var applied_version: [64]u8 = undefined;
 var applied_version_len: usize = 0;
 var applied_build: u64 = 0;
@@ -303,6 +330,14 @@ fn apply() ?Refusal {
             return "the manifest is not one this system reads";
         },
     };
+    if (!std.mem.eql(u8, m.board, own_board[0..own_board_len])) {
+        say("sysupdate: the manifest is for board {s}; this is {s}", .{ m.board, own_board[0..own_board_len] });
+        return "the update is for another board";
+    }
+    if (m.build < own_build) {
+        say("sysupdate: the manifest is build {d}; build {d} is running", .{ m.build, own_build });
+        return "the update is older than the system that is running";
+    }
     // Everything is checked before anything is written.
     for (m.files[0..m.nfiles]) |f| {
         if (!isReplaceable(f.name)) {
@@ -386,7 +421,11 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         _ = usys.log(log_h, "sysupdate: the boot partition was not given or does not answer");
         usys.exit(1);
     };
-    say("sysupdate: holding the boot partition this system started from ({d} MB); nothing is written until asked", .{part.sectors / 2048});
+    if (!readIdentity(setup.data())) {
+        _ = usys.log(log_h, "sysupdate: this system does not say what it is (conf/build.msh); no update can be compared with it");
+        usys.exit(1);
+    }
+    say("sysupdate: holding the boot partition this system started from ({d} MB), board {s}, build {d}; nothing is written until asked", .{ part.sectors / 2048, own_board[0..own_board_len], own_build });
 
     var buf: ?[*]u8 = null;
     var buf_len: usize = 0;

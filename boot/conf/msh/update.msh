@@ -1,0 +1,79 @@
+# `update`: this system brought up to date from an update server.
+#
+#   update-server URL   set the server (kept in conf/update.msh)
+#   update-check        say whether the server has something newer
+#   update              the same, then ask, download, check and install
+#   update-now          install what the server has without asking
+#
+# The server is a plain web server holding, for each board, a directory
+# with a manifest (manifest.msh: the version, what changed, and each
+# file's size and SHA-256) and the files it names. These commands fetch
+# them into state/update and hand that directory to the update service
+# (`update-apply`), which holds the boot partition and trusts nothing
+# said here: it reads the manifest and the files itself.
+
+# What the server offers, beside what is running.
+def update-offer {
+  let server = (match (open conf/update.msh) {
+      ok $text => (from-data $text | get server)
+      err _ => ""
+    })
+  if $server == "" { (err "no update server is set; set one with: update-server http://HOST:PORT")? }
+  let mine = ((open boot/conf/build.msh)? | from-data)
+  match (mkdir state/update) {
+    _ => ""
+  }
+  let base = ($server + "/" + $mine.board + "/")
+  let got = (fetch ($base + "manifest.msh") { to: "state/update/manifest.msh" })?
+  if $got.status != 200 { (err ("the update server answered " + (str $got.status) + " for " + $base + "manifest.msh"))? }
+  let manifest = ((open state/update/manifest.msh)? | from-data)
+  ok { base: $base, mine: $mine, manifest: $manifest }
+}
+
+def update-describe [o] {
+  let changes = ($o.manifest.changes | map { "  - " + $it } | join "\n")
+  "moss " + $o.mine.version + " is running; " + $o.manifest.version + " is available\n" + $changes
+}
+
+def update-install [o] {
+  let files = $o.manifest.files
+  let i = 0
+  while ($i < ($files | len)) {
+    let f = ($files | first ($i + 1) | last 1).0
+    let got = (fetch ($o.base + $f.name) { to: ("state/update/" + $f.name) })?
+    if $got.status != 200 { (err ("the update server answered " + (str $got.status) + " for " + $f.name))? }
+    let d = (update-digest state/update $f.name)?
+    if $d.sha256 != $f.sha256 { (err ($f.name + " did not arrive as the manifest describes it (SHA-256 differs); nothing was written"))? }
+    let i = ($i + 1)
+  }
+  let r = (update-apply state/update)?
+  ok ("moss " + $r.version + " is on the boot partition, read back and checked; restart to run it")
+}
+
+def update-server [url] {
+  (("{ server: \"" + $url + "\" }\n") | save conf/update.msh)?
+  ok $url
+}
+
+def update-check {
+  let o = (update-offer)?
+  if $o.manifest.build <= $o.mine.build {
+    ok ("moss " + $o.mine.version + " is running; the server has nothing newer")
+  } else {
+    ok (update-describe $o)
+  }
+}
+
+def update {
+  let o = (update-offer)?
+  if $o.manifest.build <= $o.mine.build {
+    ok ("moss " + $o.mine.version + " is running; the server has nothing newer")
+  } else {
+    if (confirm ((update-describe $o) + "\nInstall it?")) { update-install $o } else { ok "not installed" }
+  }
+}
+
+def update-now {
+  let o = (update-offer)?
+  update-install $o
+}

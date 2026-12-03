@@ -164,10 +164,10 @@ const specs = [_]Spec{
         .name = "update",
         .kind = .update,
         .pass = "update-test: PASS",
-        .extra = "update: applied drill-2, sha256 ",
-        .always_extra = "sysupdate: the manifest names cmdline.txt, which an update does not replace",
-        .extra2 = "update: refused: a file is not the one the manifest describes (SHA-256 differs)",
-        .extra3 = "update: refused: a file is not the size the manifest gives",
+        .extra = "update: moss drill-5 is on the boot partition, read back and checked; restart to run it",
+        .always_extra = "update: refused: the update is older than the system that is running",
+        .extra2 = "update: no update server is set; set one with: update-server http://HOST:PORT",
+        .extra3 = "update: check: moss dev is running; drill-5 is available",
         .append = "profile=update unattended root=" ++ sysvol_root,
         .timeout_s = 180,
     },
@@ -550,7 +550,18 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     var args: std.ArrayList([]const u8) = .empty;
     try appendBase(&args, log_path, bin, spec.name, spec.append);
     switch (spec.kind) {
-        .sysvol, .update => try appendDisk(&args, disk),
+        .sysvol => try appendDisk(&args, disk),
+        // The disk, and a network whose 10.0.2.100:9002 is the update
+        // server: a script the runner writes, started once a request.
+        .update => {
+            try appendDisk(&args, disk);
+            try args.appendSlice(gpa, &.{
+                "-netdev",
+                try std.fmt.allocPrint(gpa, "user,id=n0,guestfwd=tcp:10.0.2.100:9002-cmd:sh {s}/update-serve.sh {s}/update-server", .{ check_dir, check_dir }),
+                "-device",
+                "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
+            });
+        },
         // Run 1: the card to install from and the drive to install to.
         // Run 2: the drive alone.
         .install => {
@@ -6653,8 +6664,50 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
         try f.writePositionalAll(io, before, 2048 * 512);
     }
 
+    // The update server's files: a manifest for this port's board and
+    // the kernel it describes, and the script that answers a request.
+    const board: []const u8 = if (target_arch == .x86_64) "pc" else "virt";
+    const served = try gpa.alloc(u8, 300_000);
+    for (served, 0..) |*b, i| b.* = @truncate(i *% 17 +% (i >> 7));
+    var served_sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(served, &served_sum, .{});
+    const server_dir = try std.fmt.allocPrint(gpa, "{s}/update-server/{s}", .{ check_dir, board });
+    try cwd.createDirPath(io, server_dir);
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}/kernel8.img", .{server_dir}), .data = served });
+    try cwd.writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(gpa, "{s}/manifest.msh", .{server_dir}),
+        .data = try std.fmt.allocPrint(gpa,
+            \\{{
+            \\  format: 1
+            \\  board: "{s}"
+            \\  version: "drill-5"
+            \\  build: 5
+            \\  changes: ["the first thing that changed", "the second"]
+            \\  files: [{{ name: "kernel8.img", size: {d}, sha256: "{s}" }}]
+            \\}}
+            \\
+        , .{ board, served.len, std.fmt.bytesToHex(served_sum, .lower) }),
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(gpa, "{s}/update-serve.sh", .{check_dir}),
+        .data =
+        \\# One HTTP request on stdin, its answer on stdout: the file under $1.
+        \\read -r method path version
+        \\while IFS= read -r line; do [ "${line%?}" = "" ] && break; done
+        \\f="$1$path"
+        \\if [ -f "$f" ]; then
+        \\  printf 'HTTP/1.1 200 OK\r\nContent-Length: %s\r\nConnection: close\r\n\r\n' "$(($(wc -c < "$f")))"
+        \\  cat "$f"
+        \\else
+        \\  printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+        \\fi
+        \\
+        ,
+    });
+
     if (!try runOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
     const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+    if (std.mem.indexOf(u8, readLog(log1), "update: applied drill-2, sha256 ") == null) return sfail(spec, log1, "the drill's own update was not applied");
 
     const bytes = try cwd.readFileAlloc(io, disk, gpa, .limited(128 << 20));
     const part = bytes[2048 * 512 ..][0..boot_bytes];
@@ -6663,11 +6716,8 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const kernel = fat.locate(mem.dev(), &vol, &fat.shortName("kernel8.img")) catch return sfail(spec, log1, "the boot partition has no kernel image");
     const got = try gpa.alloc(u8, kernel.file.size);
     fat.readAll(mem.dev(), &vol, kernel.file, got) catch return sfail(spec, log1, "the kernel image's chain does not read");
-    var sum: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(got, &sum, .{});
-    const said = try std.fmt.allocPrint(gpa, "update: applied drill-2, sha256 {s}", .{std.fmt.bytesToHex(sum, .lower)});
-    if (std.mem.indexOf(u8, readLog(log1), said) == null) return sfail(spec, log1, "the kernel image on the boot partition is not the one the drill applied");
-    if (std.mem.indexOf(u8, got, "moss update drill: the new kernel image, line 399") == null) return sfail(spec, log1, "the kernel image is not the drill's text");
+    // The last update applied was the server's: that kernel, to the byte.
+    if (!std.mem.eql(u8, got, served)) return sfail(spec, log1, "the kernel image on the boot partition is not the one the server offered");
     // The command line as it was, the tables the same as each other,
     // and no cluster left marked used that no file owns.
     const cmd = fat.locate(mem.dev(), &vol, &fat.shortName("cmdline.txt")) catch return sfail(spec, log1, "the command line is gone");

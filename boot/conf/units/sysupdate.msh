@@ -11,5 +11,7 @@
   budget: { user: 8mb }
   give: [
     { tag: disk, boot: blk }
+    { tag: buf, shm: 1 }
+    { file: conf/build.msh }
   ]
 }

@@ -195,6 +195,7 @@ export fn umain(log_h: u64, boot_chan: u64, _: u64) callconv(.c) noreturn {
     // Workers are the shell's agents: hand them its filesystem view and
     // the system store, so a `spawn`ed handler can read files and `use`.
     workcmds.setup(spawner_h, loadWorkerStage, fs_chan, fs_buf, fab_chan, init_chan);
+    workcmds.ask = askConsole;
     sess_chan = setup.cap(.sess);
     if (sess_chan != 0) {
         const sh = usys.shmCreate(1);
@@ -299,6 +300,34 @@ fn edRead(_: *anyopaque, buf: []u8) usize {
 
 fn edWrite(_: *anyopaque, bytes: []const u8) void {
     tty.out(bytes);
+}
+
+/// `confirm`: the text, then "[y/N]", then a line from the console.
+/// Yes is a line that starts with y.
+fn askConsole(question: []const u8) bool {
+    printText(question);
+    tty.out(" [y/N] ");
+    var first: u8 = 0;
+    var typed: usize = 0;
+    while (true) {
+        const got = consRead(1);
+        if (got == 0) continue;
+        const c = @as(*const volatile u8, @ptrFromInt(cons_buf)).*;
+        if (c == '\r' or c == '\n') break;
+        if (c == 0x7f or c == 8) {
+            if (typed > 0) {
+                typed -= 1;
+                tty.out("\x08 \x08");
+            }
+            continue;
+        }
+        if (c < 0x20) continue;
+        if (typed == 0) first = c;
+        typed += 1;
+        tty.out(&.{c});
+    }
+    tty.out("\r\n");
+    return typed > 0 and (first == 'y' or first == 'Y');
 }
 
 fn consRead(max: u64) u64 {
