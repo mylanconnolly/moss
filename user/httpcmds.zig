@@ -1032,7 +1032,11 @@ const Progress = struct {
         const show = on_progress orelse return;
         const now = usys.nowMs();
         if (last) {
-            if (!p.shown) return;
+            // A download to a file done within a second says nothing.
+            // One to nowhere was asked for to be timed: it always
+            // says. (Its first run on the Pi took half a second and
+            // printed no rate at all.)
+            if (!p.shown and !p.discarded) return;
         } else if (now - p.started_ms < 1000 or now - p.shown_ms < 500) return;
         p.shown_ms = now;
         p.shown = true;
