@@ -39,7 +39,7 @@ const shift_max: u4 = 14;
 /// Out-of-order ranges a socket keeps (a burst past one hole is one
 /// range; more holes than this and the rest is dropped as before).
 pub const max_ooo = 8;
-const OooRange = struct { off: u32 = 0, len: u32 = 0 };
+pub const OooRange = struct { off: u32 = 0, len: u32 = 0 };
 /// Send buffer: unacknowledged and not-yet-sent bytes, in order; one
 /// whole tcp_send (net_max_send) fits when it is empty.
 pub const snd_cap = 32768;
@@ -87,6 +87,11 @@ pub const Sock = struct {
     /// (and that segment's retransmissions) answer in kind.
     scaled: bool = false,
     snd_shift: u4 = 0,
+    /// Selective acknowledgement (RFC 2018), agreed in the SYNs the
+    /// same way: our ACKs then name the ranges held past a hole, so
+    /// the peer sends the hole again and not everything after it.
+    /// (Only that half: what the peer says of ours is not read.)
+    sack: bool = false,
     /// Control segments in flight: the SYN (syn_sent, syn_rcvd) and the
     /// FIN, which take one sequence number each.
     fin_sent: bool = false,
@@ -280,7 +285,7 @@ fn tryTcpEmit(s: *Sock, seq: u32, flags: u8, opts: []const u8, payload: []const 
 /// would use. A SYN we send first always offers the scale; a SYN+ACK
 /// only if the peer's SYN did (RFC 7323 §2.2).
 const SynOptions = struct {
-    bytes: [8]u8,
+    bytes: [12]u8,
     len: usize,
 
     fn slice(o: *const SynOptions) []const u8 {
@@ -289,11 +294,37 @@ const SynOptions = struct {
 };
 
 fn synOptions(s: *const Sock) SynOptions {
-    const offer = s.state == .syn_sent or s.scaled;
-    return .{
-        .bytes = .{ 2, 4, mss_max >> 8, mss_max & 0xff, 1, 3, 3, rx_shift },
-        .len = if (offer) 8 else 4,
-    };
+    var o: SynOptions = .{ .bytes = .{ 2, 4, mss_max >> 8, mss_max & 0xff, 0, 0, 0, 0, 0, 0, 0, 0 }, .len = 4 };
+    if (s.state == .syn_sent or s.scaled) {
+        o.bytes[o.len..][0..4].* = .{ 1, 3, 3, rx_shift };
+        o.len += 4;
+    }
+    if (s.state == .syn_sent or s.sack) {
+        o.bytes[o.len..][0..4].* = .{ 1, 1, 4, 2 };
+        o.len += 4;
+    }
+    return o;
+}
+
+/// An acknowledgement of what has come in: with the ranges held past
+/// a hole named, if the peer takes that (at most three; the one the
+/// last segment went into is first, as oooStore keeps it).
+pub fn ackEmit(s: *Sock) void {
+    var opts: [28]u8 = undefined;
+    var n: usize = 0;
+    if (s.sack) {
+        for (s.ooo[0..s.n_ooo]) |r| {
+            if (n == 3) break;
+            if (r.off <= s.rx_len) continue;
+            const left = s.rcv_nxt +% (r.off - @as(u32, @intCast(s.rx_len)));
+            util.pbe32(opts[4 + n * 8 ..][0..4], left);
+            util.pbe32(opts[8 + n * 8 ..][0..4], left +% r.len);
+            n += 1;
+        }
+    }
+    if (n == 0) return tcpEmit(s, s.snd_nxt, F_ACK, "", "");
+    opts[0..4].* = .{ 1, 1, 5, @intCast(2 + n * 8) };
+    tcpEmit(s, s.snd_nxt, F_ACK, opts[0 .. 4 + n * 8], "");
 }
 
 /// Send the SYN (or SYN+ACK): tracked by state, retransmitted by the
@@ -473,6 +504,7 @@ pub fn tcpInput(src: addr.Addr, dst: addr.Addr, seg: []const u8) void {
                 c.scaled = true;
                 c.snd_shift = shift;
             }
+            c.sack = option(seg[20..doff], 4, 2) != null;
             c.snd_nxt = @truncate(usys.cycles());
             l.backlog[l.backlog_n] = @intCast(ci);
             l.backlog_n += 1;
@@ -576,6 +608,7 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
                     s.scaled = true;
                     s.snd_shift = shift;
                 }
+                s.sack = option(opts, 4, 2) != null;
                 s.state = .established;
                 tcpEmit(s, s.snd_nxt, F_ACK, "", "");
             }
@@ -630,9 +663,7 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
         s.state = .close_wait;
         advance = true;
     }
-    if (advance or payload.len > 0) {
-        tcpEmit(s, s.snd_nxt, F_ACK, "", "");
-    }
+    if (advance or payload.len > 0) ackEmit(s);
     // A lingering socket is done once its FIN is acknowledged and the
     // peer has closed too; a peer that never closes is given up on by
     // the scan (lingerMax).

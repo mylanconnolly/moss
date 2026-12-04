@@ -385,11 +385,13 @@ pub fn oooStore(s: *tcp.Sock, off64: u64, payload: []const u8) bool {
             const lo = @min(r.off, off);
             const hi = @max(r.off + r.len, end);
             r.* = .{ .off = lo, .len = hi - lo };
+            std.mem.swap(tcp.OooRange, r, &s.ooo[0]);
             return true;
         }
     }
     if (s.n_ooo == tcp.max_ooo) return false;
     s.ooo[s.n_ooo] = .{ .off = off, .len = end - off };
+    std.mem.swap(tcp.OooRange, &s.ooo[s.n_ooo], &s.ooo[0]);
     s.n_ooo += 1;
     return true;
 }
@@ -452,7 +454,7 @@ fn opRecv(v: *NetView, badge: u64, idx: u64, len: u64) shared.NetResp {
     // timer, five seconds later (Wikipedia's body, 2026-09-18).
     if (was_free < s.mss and tcp.rx_cap - s.rx_len >= s.mss and s.state == .established) {
         s.st_wupd += 1;
-        tcp.tcpEmit(s, s.snd_nxt, tcp.F_ACK, "", "");
+        tcp.ackEmit(s);
     }
     return .{ .num = .{ .n = n } };
 }
@@ -500,9 +502,10 @@ fn opClose(badge: u64, idx: u64) shared.NetResp {
             ring_full += f.nic.counters().rx_ring_full;
             no_buffer += f.nic.counters().rx_no_buffer;
         }
-        util.logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits, ring full {d}x, the card out of buffers {d}x", .{ tcp.sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit, ring_full, no_buffer });
-        util.logf("netsvc:   {d} segments kept past a hole, {d} window updates; waited 50 ms or more for the next byte {d}x, {d} ms in all", .{ s.st_held, s.st_wupd, s.st_waits, s.st_wait_ms });
-        if (s.st_waits > 0) util.logf("netsvc:   the longest {d} ms, with {d} ranges held past a hole and the peer last told of {d} KB of room", .{ s.st_worst_ms, s.st_worst_held, s.st_worst_free / 1024 });
+        util.logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits", .{ tcp.sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit });
+        util.logf("netsvc:   ring full {d}x, the card out of buffers {d}x, {d} segments kept past a hole, {d} window updates", .{ ring_full, no_buffer, s.st_held, s.st_wupd });
+        if (s.st_waits > 0) util.logf("netsvc:   waited 50 ms or more for the next byte {d}x, {d} ms in all; the longest {d} ms", .{ s.st_waits, s.st_wait_ms, s.st_worst_ms });
+        if (s.st_waits > 0) util.logf("netsvc:   during it {d} ranges held past a hole, the peer last told of {d} KB of room", .{ s.st_worst_held, s.st_worst_free / 1024 });
     }
     if (s.state == .established or s.state == .close_wait) {
         s.lingering = true;

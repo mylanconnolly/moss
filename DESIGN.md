@@ -1293,6 +1293,19 @@ download 42.6 MB, with a silent console. Two lessons:
   sockets of 288 KB took the three network units' budgets from 8 to
   12 MB: that charge, not the hardware, is why the window is 256 KB
   and not a megabyte.
+- **Saying what is held (2026-12-04).** With the larger window and a
+  faster filesystem the same download began to stall: twice in 42 MB,
+  about 210 ms each, nothing arriving. The close line (which now says
+  what a connection waited for) had 1 553 segments kept past a hole
+  and two ranges held during the longest wait: frames had been lost,
+  everything after them had arrived, and the sender found out from
+  its timer. Our duplicate ACKs do not reliably count as duplicates
+  to it (the window they carry moves as the reader drains the
+  buffer). ACKs now carry selective acknowledgement (RFC 2018,
+  offered and accepted in the SYNs like the window scale): up to
+  three of the ranges held past a hole, the one the last segment
+  joined first. Only the receiving half: what a peer says it holds
+  of ours is not read, and our own retransmission is the timer's.
 - **A command that takes a while must say so while it runs.** A
   command's value is shown when its line is done, which is the wrong
   moment for the only sign of life. `note TEXT` writes a line now

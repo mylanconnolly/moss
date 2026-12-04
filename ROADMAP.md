@@ -2752,10 +2752,13 @@ not fix, each verified by reading:
 
 **Networking**
 
-- A minimal stack by design: no congestion control, no TCP options
-  beyond MSS — out-of-order segments are kept (up to eight ranges per
-  socket, since 2026-10-08) but without SACK the sender still learns of
-  a loss only from its retransmit timer; UDP sockets keep eight datagrams
+- A minimal stack by design: no congestion control; TCP options are
+  MSS, window scale and selective acknowledgement of what we hold
+  (2026-12-04; NOT YET RUN ON THE BOARD) — what a peer says it holds
+  of ours is not read, so our own sender still learns of a loss only
+  from its retransmit timer. Where the Pi's frames are lost (the
+  card's 64-frame ring, or before it) is NOT MEASURED: the count was
+  on a log line too long to print. UDP sockets keep eight datagrams
   and drop the rest; the
   resolver holds eight lookups and a cache of sixteen names; a
   truncated DNS answer is not retried over TCP.
