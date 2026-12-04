@@ -5113,6 +5113,15 @@ fn runShellOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extr
             reportFailure(spec.name, "the first boot's history was not this shell's on the second", log_path);
             return false;
         }
+        // And the last line of all, typed as the system went down:
+        // nothing but the shutdown itself could have committed it.
+        tap.clear();
+        sockSend(sock, "\x12exit\x07");
+        if (!(waitFor(tap, "search> exit  ->  exit", 300, polls) and waitFor(tap, "msh> ", 300, polls))) {
+            tap.dumpRecent();
+            reportFailure(spec.name, "the line typed as the first boot went down was not kept", log_path);
+            return false;
+        }
     }
     for (&shell_script) |step| {
         tap.clear();

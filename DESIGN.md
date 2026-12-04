@@ -1614,6 +1614,18 @@ is the barrier ack).
   explicit barrier. A crash loses recent unsynced acks, never structure.
   (Run QEMU disks with default writeback cache — never `cache=unsafe`,
   which drops the FLUSH barriers the design depends on.)
+  A shutdown is not a crash, and until 2026-12-04 it was treated as
+  one: a power request had init destroy every unit and exit, the
+  filesystem among them, with whatever it had acknowledged since its
+  last commit. On the Pi the line that restarted the machine was never
+  in the shell's history, and it would have been any file written just
+  before `power off`. Init now asks the filesystem to sync (it holds
+  the service's root view, having started it) and has the answer
+  before anything is destroyed; it says which way that went. The
+  shell drill types `exit` to end its first boot and its second finds
+  that line in the history, which failed before the change. A write
+  the service takes between its answer and its end is still a
+  crash's; a service that never answers holds the shutdown.
 
 **Hashed directories (as built, format v4):** a directory that fits one
 block is a flat array of 64-byte entries scanned in insertion order —

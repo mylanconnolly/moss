@@ -2760,17 +2760,16 @@ not fix, each verified by reading:
   is one line at a time and gets the one-line form, so a list there
   needs cursor-up in `term`; two shells on one view each write the
   whole file, the last one's wins; no `history` command.
-- OPEN, seen on the board 2026-12-04: a line that restarts the
-  machine (`restart-with "debug=nvme"`) is not in the history after
-  the restart. The shell writes the history before it runs the line,
-  so the write was made; what loses it is wider than the shell. A
-  power request has init destroy every unit and exit (`shutdown` in
-  user/init.zig), the filesystem service among them, and nothing asks
-  it to sync first: whatever it has acknowledged and not yet committed
-  is gone, for any file, on every `power restart` and `power off`.
-  (Read from the code; NOT YET REPRODUCED in a drill.) The fix is in
-  the shutdown's order, not in the shell: the filesystem is asked to
-  sync, and answers, before its domain is destroyed.
+- A restart lost what the filesystem had not committed (seen on the
+  board 2026-12-04: the line `restart-with "debug=nvme"` was not in
+  the history afterwards). FIXED the same day under QEMU on both ports
+  (DESIGN, "Durability is batched"): init asks the filesystem to sync,
+  and has its answer, before it destroys anything. The shell drill's
+  second boot now requires the `exit` that ended the first. NOT YET
+  RUN ON THE BOARD. Open: a filesystem that never answers holds the
+  shutdown for ever (no call has a time limit); writers run until
+  they are destroyed, so a write taken after the answer is not
+  covered.
 
 **The log**
 

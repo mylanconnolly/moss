@@ -1357,7 +1357,32 @@ fn superviseDeaths() void {
     }
 }
 
+/// The system is going down: every unit is destroyed, and then init
+/// exits with `code`.
+///
+/// The filesystem is asked first to put on its medium what it has
+/// acknowledged, and answers before anything is destroyed. It commits
+/// in groups, between operations, so without this whatever it had
+/// taken since its last commit went with its domain: on the Pi the
+/// line that restarted the machine was never in the shell's history
+/// (2026-12-04), and it would have been any file written just before
+/// `power off`. Init holds the service's root view because it started
+/// it; it asks as the holder of that, like any client's `sync`.
+///
+/// A write the service takes after it answers and before it is
+/// destroyed is not covered: its writers are still running. That is
+/// the same promise a crash gets (recent acknowledgements may be lost,
+/// never structure), over a few microseconds.
 fn shutdown(code: u64) noreturn {
+    if (unitByName("fs")) |fs| {
+        if (fs.chan_b != 0 and liveUp(fs)) {
+            if (fsc.fsSync(fs.chan_b)) {
+                _ = usys.log(glog, "init: the filesystem has committed; going down");
+            } else {
+                _ = usys.warn(glog, "init: the filesystem did not commit before going down; what it had not written is lost");
+            }
+        }
+    }
     for (units[0..nunits]) |*u| {
         if (u.up and u.ctl != 0) _ = usys.domainDestroy(u.ctl);
     }
