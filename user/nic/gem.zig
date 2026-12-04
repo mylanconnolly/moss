@@ -429,6 +429,7 @@ pub const Gem = struct {
         if (c.link_asked_ms == 0 or now - c.link_asked_ms >= 1000) {
             c.link_asked_ms = @max(now, 1);
             c.linkCheck();
+            c.tally();
         }
 
         // In order from the one expected next, stopping at the first
@@ -449,7 +450,7 @@ pub const Gem = struct {
                 flush(@intFromPtr(buf), len);
                 c.counters.rx_frames += 1;
                 onFrame(ctx, buf[0..len]);
-            }
+            } else c.counters.rx_skipped += 1;
             c.rx_head = (i + 1) % n_rx;
             if (i % per_line == per_line - 1) c.rxGiveLine(i + 1 - per_line);
         }
@@ -457,6 +458,18 @@ pub const Gem = struct {
         // Bit 0: a frame came and the next descriptor was still used.
         if (c.reg(r_rsr).* & 1 != 0) c.counters.rx_no_buffer += 1;
         c.reg(r_rsr).* = 0xf;
+    }
+
+    /// The controller's statistics registers (the vendor kernel's
+    /// macb.h, 0x158 to 0x1a4); each clears when read.
+    pub fn tally(c: *Gem) void {
+        c.counters.mac_good += c.reg(0x158).*;
+        // Undersize, oversize, jabber, check sequence, length, symbol,
+        // alignment.
+        for ([_]u64{ 0x184, 0x188, 0x18c, 0x190, 0x194, 0x198, 0x19c }) |r| c.counters.mac_damaged += c.reg(r).*;
+        // No buffer to put it in, and its own FIFO overrun.
+        c.counters.mac_no_room += c.reg(0x1a0).*;
+        c.counters.mac_no_room += c.reg(0x1a4).*;
     }
 
     /// Ask the PHY about the link once a second, and set the

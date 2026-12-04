@@ -41,6 +41,19 @@ pub const Counters = struct {
     /// Polls that found the card saying it had a frame and no buffer
     /// to put it in: frames were lost. (Only a card that says so.)
     rx_no_buffer: u64 = 0,
+    /// Descriptors the driver passed over: not one whole frame, or a
+    /// length that cannot be.
+    rx_skipped: u64 = 0,
+    /// The card's own tally, for one that keeps it: frames it received
+    /// whole, frames that arrived damaged (check sequence, symbol,
+    /// alignment, length), and frames it took off the wire and had
+    /// nowhere to put. `rx_frames` short of `mac_good` with the other
+    /// two at zero is a loss between the card and the driver; all
+    /// three agreeing while a connection saw holes puts the loss
+    /// before the card.
+    mac_good: u64 = 0,
+    mac_damaged: u64 = 0,
+    mac_no_room: u64 = 0,
 };
 
 /// What a card on a board needs besides its own device, each a
@@ -97,6 +110,14 @@ pub const Nic = union(enum) {
             .gem => |*c| !c.irq,
             else => false,
         };
+    }
+
+    /// Bring the card's own tally up to date (it is read and cleared).
+    pub fn tally(n: *Nic) void {
+        switch (n.*) {
+            .gem => |*c| c.tally(),
+            else => {},
+        }
     }
 
     pub fn counters(n: *const Nic) Counters {

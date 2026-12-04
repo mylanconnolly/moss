@@ -12,6 +12,7 @@ const iface = @import("iface.zig");
 const ndp = @import("ndp.zig");
 const resolver = @import("resolver.zig");
 const tcp = @import("tcp.zig");
+const nic = @import("../nic.zig");
 const udp = @import("udp.zig");
 const util = @import("util.zig");
 
@@ -495,15 +496,25 @@ fn opClose(badge: u64, idx: u64) shared.NetResp {
     // what was dropped and why, what had to be sent twice, and whether
     // the NIC's ring ran full under it. (acid3's 180 KB body took 4.7 s
     // for one dropped segment before out-of-order bytes were kept.)
-    if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0 or s.st_waits > 0) {
+    if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0 or s.st_waits > 0 or s.st_held > 0) {
         var ring_full: u64 = 0;
         var no_buffer: u64 = 0;
+        var card: nic.Counters = .{};
         for (iface.ifaces[0..iface.n_ifaces]) |*f| {
-            ring_full += f.nic.counters().rx_ring_full;
-            no_buffer += f.nic.counters().rx_no_buffer;
+            f.nic.tally();
+            const k = f.nic.counters();
+            ring_full += k.rx_ring_full;
+            no_buffer += k.rx_no_buffer;
+            card.rx_frames += k.rx_frames;
+            card.rx_skipped += k.rx_skipped;
+            card.mac_good += k.mac_good;
+            card.mac_damaged += k.mac_damaged;
+            card.mac_no_room += k.mac_no_room;
         }
         util.logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits", .{ tcp.sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit });
         util.logf("netsvc:   ring full {d}x, the card out of buffers {d}x, {d} segments kept past a hole, {d} window updates", .{ ring_full, no_buffer, s.st_held, s.st_wupd });
+        if (card.mac_good > 0) util.logf("netsvc:   since boot the card took {d} frames whole, {d} damaged, {d} it had no room for", .{ card.mac_good, card.mac_damaged, card.mac_no_room });
+        if (card.mac_good > 0) util.logf("netsvc:   and the driver took {d} from it, passing over {d}", .{ card.rx_frames, card.rx_skipped });
         if (s.st_waits > 0) util.logf("netsvc:   waited 50 ms or more for the next byte {d}x, {d} ms in all; the longest {d} ms", .{ s.st_waits, s.st_wait_ms, s.st_worst_ms });
         if (s.st_waits > 0) util.logf("netsvc:   during it {d} ranges held past a hole, the peer last told of {d} KB of room", .{ s.st_worst_held, s.st_worst_free / 1024 });
     }
