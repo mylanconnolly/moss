@@ -3487,7 +3487,22 @@ Order (each step ends gate-green):
         side keeping up. A tally of the service's own time while
         frames arrive (`debug=net`: every 8 192 frames, the time in
         wakes for the card, in clients' requests and in ticks) is
-        written; seen to print under QEMU, NOT YET RUN ON THE BOARD. A longer stride is faster and stores more (650
+        written. On the board (the user, 2026-12-04): 8 192 frames
+        in 157 ms, the service awake 97 of them, 87 in 5 900 wakes
+        for the card (15 microseconds a wake, three wakes for four
+        frames), 9 in the clients' 1 250 requests. And the run broke
+        the card: the gem driver turned its interrupt off as a storm
+        at 20 001 in a second, and the download finished polled at
+        0.7 MB/s, as did the next. The limit counted every
+        interrupt; a download at 53 000 frames a second is 38 000 of
+        them, and earlier downloads had been under it only by being
+        done in two thirds of a second.
+        Both fixed in code 2026-12-04 (DESIGN, "RP1's interrupts"):
+        a storm is interrupts that brought no frame, and the service
+        takes frames from the ring while they keep coming (30
+        microseconds without one, or 500 in all) before it lets the
+        card interrupt again. The gem driver runs on the Pi alone:
+        the gates do not run this code. NOT YET RUN ON THE BOARD. A longer stride is faster and stores more (650
         MB/s and 4% more; 1 100 and 10%): not taken; the user will
         see this setting on the board first. ASKED FOR (the user,
         2026-12-04): how hard a volume compresses is chosen when the

@@ -77,10 +77,12 @@ pub const Gem = struct {
     /// Whether the controller's interrupt is armed and bound.
     irq: bool = false,
     irqs: u64 = 0,
-    /// Interrupts in the second that began at `irq_second_ms`: a
-    /// source that will not go quiet is turned off, not obeyed.
+    /// Interrupts that brought nothing, in the second that began at
+    /// `irq_second_ms` (see `ack`).
     irq_second_ms: u64 = 0,
-    irq_this_second: u32 = 0,
+    idle_this_second: u32 = 0,
+    /// Frames in and out as of the last interrupt.
+    moved_at_irq: u64 = 0,
     mac: [6]u8 = @splat(0),
     counters: Counters = .{},
 
@@ -517,8 +519,19 @@ pub const Gem = struct {
         c.say("link up, {d} Mb/s {s} duplex", .{ speed, if (full) "full" else "half" });
     }
 
-    /// The interrupt was delivered: quiet the controller, then let RP1
-    /// send again, then let the kernel deliver again. `poll` follows.
+    /// The interrupt was delivered: quiet the controller. Whoever
+    /// called takes its frames (`poll`), and may go on taking them
+    /// while more come (`quietAgain`, `waiting`), before `rearm` lets
+    /// the next interrupt through.
+    ///
+    /// A source that will not go quiet is turned off, not obeyed: one
+    /// that keeps interrupting with nothing to show for it. What is
+    /// counted is the wakes that found no frame come or gone since the
+    /// last one. (It was every wake, and twenty thousand in a second
+    /// was the limit: a download at 53 000 frames a second is 38 000
+    /// interrupts a second, and the first one that lasted a whole
+    /// second had the card turned off under it and finished at
+    /// 0.7 MB/s, polled. Pi 5, 2026-12-04.)
     pub fn ack(c: *Gem) void {
         if (!c.irq) return;
         const status = c.reg(r_isr).*;
@@ -532,16 +545,39 @@ pub const Gem = struct {
         const now = usys.nowMs();
         if (now - c.irq_second_ms >= 1000) {
             c.irq_second_ms = now;
-            c.irq_this_second = 0;
+            c.idle_this_second = 0;
         }
-        c.irq_this_second += 1;
-        if (c.irq_this_second > storm_per_second) {
+        const moved = c.counters.rx_frames +% c.counters.tx_frames +% c.counters.rx_skipped;
+        if (moved == c.moved_at_irq) c.idle_this_second += 1;
+        c.moved_at_irq = moved;
+        if (c.idle_this_second > storm_per_second) {
             // Not masked at the kernel again: the line stays unacked.
             c.reg(r_idr).* = 0xffff_ffff;
             c.irq = false;
-            c.warn("{d} interrupts in a second (status {x}): turned off; polled slowly from here", .{ c.irq_this_second, status });
-            return;
+            c.warn("{d} interrupts in a second that brought nothing (status {x}): turned off; polled slowly from here", .{ c.idle_this_second, status });
         }
+    }
+
+    /// Whatever the controller has raised since is taken as seen: the
+    /// caller is about to look at the ring itself.
+    pub fn quietAgain(c: *Gem) void {
+        if (!c.irq) return;
+        c.reg(r_isr).* = c.reg(r_isr).*;
+    }
+
+    /// Whether a frame is in the ring, not yet taken.
+    pub fn waiting(c: *Gem) bool {
+        if (!c.irq) return false;
+        const d = c.desc(rx_descs, c.rx_head);
+        flush(@intFromPtr(d), 16);
+        return d[0] & rx_used != 0;
+    }
+
+    /// Let RP1 send the next interrupt, then let the kernel deliver
+    /// it. A frame that came since the controller was last quieted has
+    /// its status raised, and RP1 sends for it at once.
+    pub fn rearm(c: *Gem) void {
+        if (!c.irq) return;
         _ = busAsk(c.bus, .{ .interrupt_ack = .{ .line = rp1_source } });
         _ = usys.irqAck(c.dev_h, 0);
     }

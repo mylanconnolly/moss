@@ -1015,6 +1015,31 @@ another's early costs that device a spurious interrupt; but it should
 be as pins are, a channel badged for the one source, before a second
 RP1 device takes interrupts.
 
+**An interrupt for every frame cost more than the frame
+(2026-12-04).** A download to nowhere ran at 63 MB/s where Raspberry
+Pi OS took 82 to 110 from the same server. The service's tally
+(`debug=net`): 8 192 frames in 157 ms, awake for 97 of them, 87 in
+5 900 wakes for the card. Letting the card interrupt again is a call
+to RP1's driver and a system call, 15 microseconds, paid three times
+for every four frames. So after an interrupt the service now takes
+frames from the ring for as long as they keep coming (`irqDrain`):
+until 30 microseconds pass without one, or 500 in all so that clients
+and the clock are answered; only then is the card let through
+(`rearm`). The card is quieted before each look at its ring, so a
+frame that comes after the last look has its status raised and RP1
+sends for it at once. The virtio card is acknowledged whole before its
+frames are taken, as before, and does not linger.
+
+The same run broke the card. The driver's guard against a source that
+will not go quiet counted every interrupt and turned the card off at
+20 000 in a second; 53 000 frames a second is 38 000 interrupts. The
+first download that lasted a whole second finished polled at
+0.7 MB/s, and so did the next. Earlier ones had passed by being over
+in two thirds of a second. The guard now counts interrupts that found
+no frame come or gone since the last. Neither change can run under
+QEMU (the driver is the Pi's), and neither has a test.
+
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the

@@ -170,4 +170,12 @@ pub const VirtioNet = struct {
         _ = c.dev.isrRead();
         _ = usys.irqAck(c.dev_h, 0);
     }
+
+    // This device is acknowledged whole before its frames are taken,
+    // as it always was: nothing is held back for a later `rearm`.
+    pub fn quietAgain(_: *VirtioNet) void {}
+    pub fn waiting(_: *VirtioNet) bool {
+        return false;
+    }
+    pub fn rearm(_: *VirtioNet) void {}
 };

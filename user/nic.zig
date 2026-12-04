@@ -143,6 +143,34 @@ pub const Nic = union(enum) {
             inline else => |*c| c.ack(),
         }
     }
+
+    /// After `ack`, for a card whose next interrupt waits for `rearm`:
+    /// see nic/gem.zig.
+    pub fn quietAgain(n: *Nic) void {
+        switch (n.*) {
+            inline else => |*c| c.quietAgain(),
+        }
+    }
+
+    /// Whether this card's next interrupt waits for `rearm`.
+    pub fn rearms(n: *const Nic) bool {
+        return switch (n.*) {
+            .gem => |*c| c.irq,
+            else => false,
+        };
+    }
+
+    pub fn waiting(n: *Nic) bool {
+        switch (n.*) {
+            inline else => |*c| return c.waiting(),
+        }
+    }
+
+    pub fn rearm(n: *Nic) void {
+        switch (n.*) {
+            inline else => |*c| c.rearm(),
+        }
+    }
 };
 
 /// An address from the kernel's generator, marked locally administered

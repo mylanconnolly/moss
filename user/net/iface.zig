@@ -166,11 +166,49 @@ fn scan() void {
 }
 
 /// One doorbell for every NIC: whichever raised it, all are drained.
+///
+/// A card whose next interrupt waits to be let through (the Pi's, a
+/// call to RP1's driver and a system call each time) is not let
+/// through at once. While frames keep coming they are taken straight
+/// from its ring: an interrupt for each cost more than the frame did
+/// (5 900 wakes for 8 192 frames, 15 microseconds a wake and most of
+/// the service's time; Pi 5, 2026-12-04). The card is let through
+/// again when nothing has come for `linger_gap_us`, or after
+/// `linger_max_us` so that clients and the clock are not kept waiting.
+/// The card is quieted before each look at its ring, so a frame that
+/// comes after the last look still has its interrupt raised when the
+/// card is let through.
+const linger_gap_us = 30;
+const linger_max_us = 500;
+
 pub fn irqDrain() void {
     for (ifaces[0..n_ifaces]) |*f| {
         f.nic.ack();
     }
     netTick();
+    var lingers = false;
+    for (ifaces[0..n_ifaces]) |*f| {
+        if (f.nic.rearms()) lingers = true;
+    }
+    if (!lingers) return;
+    const per_us = @max(usys.cycleHz() / 1_000_000, 1);
+    const began = usys.cycles();
+    var last = began;
+    while (true) {
+        var any = false;
+        for (ifaces[0..n_ifaces]) |*f| {
+            if (!f.nic.waiting()) continue;
+            any = true;
+            f.nic.quietAgain();
+            f.nic.poll(f, etherInput);
+        }
+        const now = usys.cycles();
+        if (any) last = now;
+        if (now -% last > linger_gap_us * per_us or now -% began > linger_max_us * per_us) break;
+    }
+    for (ifaces[0..n_ifaces]) |*f| {
+        f.nic.rearm();
+    }
 }
 
 fn etherInput(f: *Iface, frame: []const u8) void {
