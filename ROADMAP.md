@@ -3306,11 +3306,21 @@ Order (each step ends gate-green):
         joining them into 32 KB requests (it joins only runs that
         touch). Padding over the gap is not safe as it stands: the
         sectors may be another block's, or freed in the last
-        transaction and still its data. Whether the service's time is
-        its own work (compression, encryption, the allocator's scan
-        from the group's start for every block) or waiting on those
-        11 300 exchanges is NOT MEASURED; that is the next step, a
-        tally in the service like the driver's.
+        transaction and still its data.
+        On the board cause (1)'s fix took the reads from 155 to 40 in
+        a thousand commands and the rate did not move (and emptying
+        the old 42 MB file first cost 1.3 s of its own, 48 frees a
+        commit): the service is bound by its own work. Profiled on the
+        host (perf, the same trace): a third of mossfs's time was
+        `scanGroup`, the allocator walking a group's bitmap from its
+        first byte for every block, twice for one that compressed.
+        FIXED 2026-12-04: the scan starts where it is known nothing
+        earlier will do (`AllocHint`); the sectors chosen are the same
+        (the trace's writes hash identically when the same bitmap
+        blocks are loaded) and bitmap blocks a scan no longer walks
+        are no longer loaded and rewritten every commit. NOT YET RUN
+        ON THE BOARD. What the rest of the service's time is, on the
+        board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
       "Who vouches for an update"): Ed25519 over the manifest's bytes,
       the public key built into the image (`-Dupdate-key`) and given

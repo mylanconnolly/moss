@@ -339,6 +339,11 @@ pub const Fs = struct {
     /// exact metadata/raw-block capacity, and the ENOSPC currency.
     gfree: [max_groups]u32 = @splat(0),
 
+    /// Where the allocator's scan of a group may start, for the few
+    /// groups being allocated from. See `AllocHint`.
+    hints: [hint_groups]AllocHint = @splat(.{}),
+    hint_next: u8 = 0,
+
     // Encryption state (volume key; per-subtree keys are a reserved hook).
     enc: bool = false,
     key_ok: bool = false,
@@ -1284,12 +1289,90 @@ pub const Fs = struct {
 
     const ScanMode = enum { partial, free_byte };
 
+    /// What is already known about a group's bitmap, so that a scan
+    /// need not start at the group's first byte every time. The
+    /// allocator takes the first byte that will do, so every call
+    /// walked past everything allocated before it: for each 4 KB block
+    /// of a stream, the whole group's 32 KB of bitmap, twice when the
+    /// block had compressed (once looking for a part-used byte, once
+    /// for a free one). A third of this filesystem's time writing a
+    /// 42 MB file on the host, more on the Pi (2026-12-04).
+    ///
+    /// `free`: no byte below this index is free. `part[n-1]`: no byte
+    /// below this index is part-used with n free sectors in a row.
+    /// Both are lower bounds on where the old scan would have stopped,
+    /// so the byte chosen is the one it would have chosen. A byte
+    /// passed over only because its sectors are quarantined holds its
+    /// bound down: it becomes usable at the next commit. Nothing else
+    /// changes a bitmap but `scanGroup` and `freeInBitmap`, and both
+    /// keep these; a group without an entry is scanned from its start.
+    const hint_groups = 8;
+    const AllocHint = struct {
+        used: bool = false,
+        group: u32 = 0,
+        free: u32 = 0,
+        part: [spb - 1]u32 = @splat(0),
+    };
+
+    fn hintFind(fs: *Fs, group: u32) ?*AllocHint {
+        for (&fs.hints) |*h| {
+            if (h.used and h.group == group) return h;
+        }
+        return null;
+    }
+
+    fn hintOf(fs: *Fs, group: u32) *AllocHint {
+        if (fs.hintFind(group)) |h| return h;
+        const h = &fs.hints[fs.hint_next];
+        fs.hint_next = (fs.hint_next + 1) % hint_groups;
+        h.* = .{ .used = true, .group = group };
+        return h;
+    }
+
+    /// The longest run of free sectors in a bitmap byte.
+    fn freeRun(b: u8) u32 {
+        var best: u32 = 0;
+        var run: u32 = 0;
+        for (0..8) |bit| {
+            if (b & (@as(u8, 1) << @intCast(bit)) == 0) {
+                run += 1;
+                best = @max(best, run);
+            } else run = 0;
+        }
+        return best;
+    }
+
+    /// Byte `gi` of the group now reads `b`: lower whatever bounds it
+    /// has come under.
+    fn hintByte(h: *AllocHint, gi: u32, b: u8) void {
+        if (b == 0) {
+            h.free = @min(h.free, gi);
+            return;
+        }
+        const run = freeRun(b);
+        for (1..spb) |n| {
+            if (run >= n) h.part[n - 1] = @min(h.part[n - 1], gi);
+        }
+    }
+
     fn scanGroup(fs: *Fs, group: u32, n: u64, mode: ScanMode) Error!?u64 {
         const g_start = @as(u64, group) * fs.group_secs;
-        for (0..fs.bblocks_per_group) |sub| {
-            const w = try fs.wbbGet(group, @intCast(sub));
+        const h = fs.hintOf(group);
+        const bound: *u32 = switch (mode) {
+            .free_byte => &h.free,
+            .partial => &h.part[@intCast(n - 1)],
+        };
+        const start = bound.*;
+        const end: u32 = @intCast(@as(u64, fs.bblocks_per_group) * block_size);
+        // The first byte from `start` that would have done but for the
+        // quarantine: the bound may not pass it.
+        var held: ?u32 = null;
+        var sub: u32 = start / block_size;
+        while (sub < fs.bblocks_per_group) : (sub += 1) {
+            const w = try fs.wbbGet(group, sub);
             const first_sec = @as(u64, sub) * bits_per_bblock;
-            for (0..block_size) |bi| {
+            const bi0: usize = if (sub == start / block_size) start % block_size else 0;
+            for (bi0..block_size) |bi| {
                 const inner = first_sec + bi * 8;
                 if (inner + spb > fs.group_secs) break; // partial tail: format marked it used
                 const sec0 = g_start + inner;
@@ -1299,26 +1382,40 @@ pub const Fs = struct {
                     .free_byte => if (b != 0) continue,
                     .partial => if (b == 0 or b == 0xff) continue,
                 }
+                const gi: u32 = sub * block_size + @as(u32, @intCast(bi));
                 if (n == spb) {
-                    if (fs.quarantineOverlaps(sec0, spb)) continue;
+                    if (fs.quarantineOverlaps(sec0, spb)) {
+                        if (held == null) held = gi;
+                        continue;
+                    }
                     w.data[bi] = 0xff;
                     fs.gfree[group] -= 1;
+                    bound.* = held orelse gi + 1;
                     return sec0;
                 }
                 // Find n contiguous free bits inside this byte.
                 var shift: usize = 0;
+                var fits = false;
                 const mask_base: u8 = @intCast((@as(u16, 1) << @intCast(n)) - 1);
                 while (shift + n <= 8) : (shift += 1) {
                     const mask = mask_base << @intCast(shift);
                     if (b & mask != 0) continue;
+                    fits = true;
                     const sec = sec0 + shift;
                     if (fs.quarantineOverlaps(sec, n)) continue;
                     if (b == 0) fs.gfree[group] -= 1; // byte leaves the free pool
                     w.data[bi] |= mask;
+                    // A part-used byte may take another run of n; a
+                    // free byte has just stopped being one, and is
+                    // part-used from here.
+                    bound.* = held orelse (if (mode == .partial) gi else gi + 1);
+                    hintByte(h, gi, w.data[bi]);
                     return sec;
                 }
+                if (fits and held == null) held = gi;
             }
         }
+        bound.* = held orelse end;
         return null;
     }
 
@@ -1335,6 +1432,7 @@ pub const Fs = struct {
         for (0..len) |i| mask |= @as(u8, 1) << @intCast(off + i);
         w.data[bi] &= ~mask;
         if (was != 0 and w.data[bi] == 0) fs.gfree[group] += 1; // byte fully free again
+        if (fs.hintFind(group)) |h| hintByte(h, @intCast(inner / 8), w.data[bi]);
     }
 
     // ------------------------------------------------------------ commit
