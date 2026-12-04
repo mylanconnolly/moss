@@ -3335,13 +3335,15 @@ Order (each step ends gate-green):
         past the cut are made holes before the dirty ones are looked
         for; the old node, already the deleting set's, is freed
         again). On the board it corrupted the volume: 412e357 and
-        699deb7 must not be run. OPEN, in this order: (a) a host test
-        that empties and rewrites a large file in one txg and reads
-        it back, and a check that every allocated block is reachable
-        exactly once; (b) the rebuild made right for it (a draft
-        passes the read-back and differs from the old path by one
-        block of free space, not understood); (c) only then the
-        commit-per-slice cost.
+        699deb7 must not be run. Since (2026-12-04): the host tests
+        have an audit of a volume (every stored run reached exactly
+        once, and the bitmaps agreeing) and a file cut and rewritten
+        past the cut, in one txg and in two, read back and audited;
+        the rebuild is fixed, and so is a leak the audit found in
+        the deleting set's own truncation (DESIGN, same entry). OPEN:
+        the commit per slice itself, to be tried again only against
+        those tests. The audit runs on the 8 MB test volume only; a
+        tool that audits a real volume does not exist.
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,

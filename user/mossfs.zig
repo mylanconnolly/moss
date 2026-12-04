@@ -705,6 +705,25 @@ pub const Fs = struct {
 
     // -------------------------------------------------- deleting set
 
+    /// Hand a committed subtree cut from `obj` to the deleting set — or,
+    /// when it is the deleting set's own, free it here and now. The set
+    /// cannot take its own blocks: the entry would be written at its
+    /// old end, in the very block being cut, and the truncate then sets
+    /// the size below it, so the entry was lost and the block with it
+    /// (found by the audit, 2026-12-04; a block leaked each time the
+    /// set shrank across one). Its tree is small, so freeing it whole
+    /// is bounded, and the frees are quarantined like any other.
+    fn cutSubtree(fs: *Fs, obj: u32, p: BlockPtr, level: u8, now: u64) Error!void {
+        if (obj != delset_obj) return fs.delsetPush(p, level, now);
+        if (p.isHole()) return;
+        if (level > 0) {
+            var copy: [block_size]u8 = undefined;
+            try fs.readPtrCopy(p, &copy);
+            for (0..ptrs_per_block) |i| try fs.cutSubtree(obj, getPtr(copy[i * 16 ..]), level - 1, now);
+        }
+        try fs.freeCommitted(p);
+    }
+
     fn delsetPush(fs: *Fs, p: BlockPtr, level: u8, now: u64) Error!void {
         if (p.isHole()) return;
         var ent: [del_entry_size]u8 = @splat(0);
@@ -791,19 +810,19 @@ pub const Fs = struct {
         // here; the drain pays it off over future commits).
         for (0..3) |i| {
             if (i >= keep_blocks and i < e.trim and !e.orig.direct[i].isHole()) {
-                try fs.delsetPush(e.orig.direct[i], 0, now);
+                try fs.cutSubtree(obj, e.orig.direct[i], 0, now);
             }
             if (i >= keep_blocks) e.dn.direct[i] = .{};
         }
         if (keep_blocks <= 3) {
             if (e.trim > 3 and !e.orig.indirect.isHole()) {
-                try fs.delsetPush(e.orig.indirect, e.orig.level, now);
+                try fs.cutSubtree(obj, e.orig.indirect, e.orig.level, now);
             }
             e.dn.indirect = .{};
             e.dn.level = 0;
         } else if (keep_blocks < e.trim) {
             // Push right-of-boundary subtrees along the old boundary path.
-            try fs.pushRightOf(&e.orig, keep_blocks - 3, @min(e.trim, e.orig.size / block_size + 1), now);
+            try fs.pushRightOf(obj, &e.orig, keep_blocks - 3, @min(e.trim, e.orig.size / block_size + 1), now);
         }
         if (keep_blocks < e.trim) e.trim = keep_blocks;
         // Zero the tail of the kept boundary block.
@@ -817,7 +836,7 @@ pub const Fs = struct {
 
     /// Push every committed subtree fully at/right of leaf index `keep`
     /// (in idxp units) onto the deleting set, walking the boundary path.
-    fn pushRightOf(fs: *Fs, orig: *const Dnode, keep_idxp: u64, hint_end: u64, now: u64) Error!void {
+    fn pushRightOf(fs: *Fs, obj: u32, orig: *const Dnode, keep_idxp: u64, hint_end: u64, now: u64) Error!void {
         _ = hint_end;
         if (orig.level == 0 or orig.indirect.isHole()) return;
         var node = orig.indirect;
@@ -834,7 +853,7 @@ pub const Fs = struct {
             var i: usize = @intCast(d + 1);
             while (i < ptrs_per_block) : (i += 1) {
                 const child = getPtr(copy[i * 16 ..]);
-                if (!child.isHole()) try fs.delsetPush(child, h - 1, now);
+                if (!child.isHole()) try fs.cutSubtree(obj, child, h - 1, now);
             }
             boundary = boundary % stride;
             node = getPtr(copy[@as(usize, @intCast(d)) * 16 ..]);
@@ -1575,7 +1594,15 @@ pub const Fs = struct {
     fn rebuildFileNode(fs: *Fs, e: *DirtyDnode, h: u8, nid: u64) Error!BlockPtr {
         const child_span = treeCapacity(h - 1); // idxp per child
         const base_idxp = nid * treeCapacity(h);
-        const old = try fs.origFileNodePtr(&e.orig, h, nid);
+        const keep_idxp: u64 = if (e.trim == std.math.maxInt(u64))
+            std.math.maxInt(u64)
+        else if (e.trim > 3) e.trim - 3 else 0;
+        // A node wholly past the cut was handed over by the truncate:
+        // it is not this node's old content and is not freed here. One
+        // rebuilt there holds what was written after the truncate, in
+        // the same txg.
+        const gone = base_idxp >= keep_idxp;
+        const old: BlockPtr = if (gone) .{} else try fs.origFileNodePtr(&e.orig, h, nid);
 
         const spine = h > e.orig.level and nid == 0 and e.orig.level > 0;
         const trims = e.trim != std.math.maxInt(u64) and
@@ -1586,18 +1613,19 @@ pub const Fs = struct {
         var content: [block_size]u8 = undefined;
         try fs.readPtrCopy(old, &content);
 
-        const keep_idxp: u64 = if (e.trim == std.math.maxInt(u64))
-            std.math.maxInt(u64)
-        else if (e.trim > 3) e.trim - 3 else 0;
-
         for (0..ptrs_per_block) |c| {
             const c_base = base_idxp + c * child_span;
-            const child_old = getPtr(content[c * 16 ..]);
+            var child_old = getPtr(content[c * 16 ..]);
             // Fully truncated child subtrees become holes (the deleting
-            // set owns their blocks; do not free here).
+            // set owns their blocks; do not free here), and then take
+            // whatever was written there since. (That second half was
+            // missing until 2026-12-04: such writes were dropped. It
+            // could not happen to a file while a truncate always had
+            // a txg to itself; it could to the deleting set.)
             if (c_base >= keep_idxp) {
                 putPtr(content[c * 16 ..], .{});
-                continue;
+                child_old = .{};
+                if (!fs.anyDirtyLeafIn(e.obj, c_base + 3, child_span)) continue;
             }
             if (h == 1) {
                 const blkidx = c_base + 3;
@@ -1624,7 +1652,7 @@ pub const Fs = struct {
         }
         // When this node is new spine above the old root, slot 0 must
         // carry the (possibly rebuilt) old-root chain even if untouched.
-        if (h > e.orig.level and nid == 0 and e.orig.level > 0) {
+        if (h > e.orig.level and nid == 0 and e.orig.level > 0 and keep_idxp > 0) {
             const slot0 = getPtr(content[0..]);
             if (slot0.isHole()) {
                 const np = try fs.rebuildFileNode(e, h - 1, 0);
@@ -2280,6 +2308,108 @@ fn mountKeyed(f: *Fs, dev: BlockDev) !void {
     if (t_key) |k| try f.setKey(k);
 }
 
+/// What a committed volume holds, walked from the superblock's roots:
+/// every stored run is marked in a map of sectors, and none may be
+/// marked twice (a block freed twice and handed out twice is two
+/// owners of one run). Then the map is held against the bitmaps: a
+/// sector in use that nothing reaches is a leak, one reached that the
+/// bitmaps call free is waiting to be handed out again. `f` is freshly
+/// mounted: nothing dirty.
+const Audit = struct {
+    f: *Fs,
+    seen: [test_secs / 8]u8 = @splat(0),
+
+    fn mark(a: *Audit, p: BlockPtr) !void {
+        var i: u64 = 0;
+        while (i < p.psize()) : (i += 1) try a.markSec(p.sec() + i);
+    }
+
+    fn markSec(a: *Audit, sec: u64) !void {
+        if (sec >= test_secs) return error.AuditOutOfRange;
+        const bit = @as(u8, 1) << @intCast(sec % 8);
+        if (a.seen[sec / 8] & bit != 0) {
+            std.debug.print("audit: sector {d} is reached twice\n", .{sec});
+            return error.AuditReachedTwice;
+        }
+        a.seen[sec / 8] |= bit;
+    }
+
+    /// A tree of pointer blocks `level` high over leaves (level 0).
+    fn tree(a: *Audit, p: BlockPtr, level: u8, comptime leaf: ?fn (*Audit, *const [block_size]u8) anyerror!void) anyerror!void {
+        if (p.isHole()) return;
+        try a.mark(p);
+        if (level == 0 and leaf == null) return;
+        var copy: [block_size]u8 = undefined;
+        try a.f.readPtrCopy(p, &copy);
+        if (level == 0) return leaf.?(a, &copy);
+        for (0..ptrs_per_block) |i| try a.tree(getPtr(copy[i * 16 ..]), level - 1, leaf);
+    }
+
+    fn dnodeLeaf(a: *Audit, blk: *const [block_size]u8) anyerror!void {
+        for (0..dnodes_per_block) |i| {
+            const dn = getDnode(blk[i * dnode_size ..]);
+            if (dn.typ == .free) continue;
+            for (dn.direct) |d| try a.tree(d, 0, null);
+            try a.tree(dn.indirect, dn.level, null);
+        }
+    }
+
+    fn gtLeaf(a: *Audit, blk: *const [block_size]u8) anyerror!void {
+        for (0..gt_per_block) |g| {
+            for (0..8) |sub| try a.tree(getPtr(blk[g * gt_entry_size + sub * 16 ..]), 0, null);
+        }
+    }
+
+    fn run(f: *Fs) !void {
+        const a = try testing.allocator.create(Audit);
+        defer testing.allocator.destroy(a);
+        a.* = .{ .f = f };
+        for (0..sb_slots * spb) |sec| try a.markSec(sec);
+        try a.tree(f.obj_root, f.obj_level, dnodeLeaf);
+        try a.tree(f.gt_root, f.gt_level, gtLeaf);
+        // What the deleting set still owes: each entry a subtree.
+        const dn = try f.dnodeOf(delset_obj);
+        var off: u64 = 0;
+        while (off + del_entry_size <= dn.size) : (off += del_entry_size) {
+            var ent: [del_entry_size]u8 = undefined;
+            _ = try f.readObj(delset_obj, off, &ent);
+            try a.tree(.{ .w = leU(u64, ent[0..8]), .csum = leU(u64, ent[8..16]) }, ent[16], null);
+        }
+        // Against the bitmaps.
+        var leaked: u64 = 0;
+        var loose: u64 = 0;
+        var sec: u64 = 0;
+        while (sec < f.nsecs) : (sec += 1) {
+            const group: u32 = @intCast(sec / f.group_secs);
+            const inner = sec % f.group_secs;
+            const bp = try f.groupBitmapPtr(group, @intCast(inner / bits_per_bblock));
+            var bm: [block_size]u8 = undefined;
+            try f.readPtrCopy(bp, &bm);
+            const bit = inner % bits_per_bblock;
+            const used = bm[@intCast(bit / 8)] & (@as(u8, 1) << @intCast(bit % 8)) != 0;
+            const reached = a.seen[sec / 8] & (@as(u8, 1) << @intCast(sec % 8)) != 0;
+            if (used and !reached) leaked += 1;
+            if (reached and !used) loose += 1;
+        }
+        if (leaked != 0 or loose != 0) {
+            std.debug.print("audit: {d} sectors in use that nothing reaches, {d} reached that the bitmaps call free\n", .{ leaked, loose });
+            return error.AuditBitmapsDisagree;
+        }
+    }
+};
+
+test "audit: a fresh volume and a used one hold what their bitmaps say" {
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        var rd: RamDev = undefined;
+        const dev = freshDev(&rd);
+        try fmtDev(dev);
+        try mountKeyed(&t_fs, dev);
+        try Audit.run(&t_fs);
+    }
+}
+
 test "format, mount, small file round trip, remount persistence" {
     var rd: RamDev = undefined;
     const dev = freshDev(&rd);
@@ -2345,8 +2475,79 @@ test "large file through indirect levels, sparse holes, truncate, delete" {
     try t_fs2.freeObject(obj, 6);
     try t_fs2.sync(6);
     try testing.expect(!t_fs2.deletingPending());
+    try t_fs.mount(dev);
+    try Audit.run(&t_fs);
     const st = try t_fs2.statObj(obj);
     try testing.expectEqual(ObjType.free, st.typ);
+}
+
+/// A file into the second indirect level, cut to `keep` blocks and
+/// written again past the cut, read back after a remount and the
+/// volume audited, with the file there and with it deleted. `apart`
+/// gives the truncate a txg of its own, which is how it has always
+/// run in the service (anything in the deleting set made the next
+/// maybeCommit commit); without it the cut, some of the drain and the
+/// writes share one.
+fn truncateThenWrite(keep: u64, apart: bool) !void {
+    var rd: RamDev = undefined;
+    const dev = freshDev(&rd);
+    try fmtDev(dev);
+    try mountKeyed(&t_fs, dev);
+
+    const blocks = 3 + ptrs_per_block + 40;
+    const obj = try t_fs.allocObject(.file, 1);
+    var prng = std.Random.DefaultPrng.init(keep + 1);
+    var a: [block_size]u8 = undefined;
+    for (0..blocks) |i| {
+        prng.random().bytes(&a);
+        _ = try t_fs.writeObj(obj, i * block_size, &a, 1);
+        if (i % 64 == 63) try t_fs.commit();
+    }
+    try t_fs.sync(1);
+
+    try t_fs.truncateObj(obj, keep * block_size, 2);
+    if (apart) try t_fs.sync(2) else _ = try t_fs.drainDeleting(8, 2);
+    var prng2 = std.Random.DefaultPrng.init(keep + 1000);
+    for (keep..blocks) |i| {
+        prng2.random().bytes(&a);
+        _ = try t_fs.writeObj(obj, i * block_size, &a, 2);
+        if (i % 100 == 99) try t_fs.commit();
+    }
+    try t_fs.sync(2);
+
+    try mountKeyed(&t_fs2, dev);
+    var want = std.Random.DefaultPrng.init(keep + 1);
+    var want2 = std.Random.DefaultPrng.init(keep + 1000);
+    var got: [block_size]u8 = undefined;
+    for (0..blocks) |i| {
+        want.random().bytes(&a);
+        if (i >= keep) want2.random().bytes(&a);
+        try testing.expectEqual(block_size, try t_fs2.readObj(obj, i * block_size, &got));
+        try testing.expectEqualSlices(u8, &a, &got);
+    }
+    try Audit.run(&t_fs2);
+    try t_fs2.freeObject(obj, 3);
+    try t_fs2.sync(3);
+    try mountKeyed(&t_fs, dev);
+    try Audit.run(&t_fs);
+}
+
+const truncate_keeps = [_]u64{ 0, 2, 3, 100, 259, 260, 290 };
+
+test "a file cut and written again past the cut, all in one txg" {
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        for (truncate_keeps) |keep| try truncateThenWrite(keep, false);
+    }
+}
+
+test "a file cut and written again past the cut, the truncate in its own txg" {
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        for (truncate_keeps) |keep| try truncateThenWrite(keep, true);
+    }
 }
 
 test "directories: add, lookup, remove, list, emptiness" {
@@ -3021,6 +3222,7 @@ fn modelRun() !void {
             try testing.expectEqualSlices(u8, model.content[slot][0..n], buf[0..n]);
         }
     }
+    try Audit.run(&t_fs2);
 }
 
 test "randomized ops vs model (plaintext)" {

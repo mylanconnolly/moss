@@ -1524,7 +1524,18 @@ is the barrier ack).
   the tree rebuild had never seen. It dropped those writes and freed
   the old root a second time; the Pi's next update failed its SHA-256
   and the volume was no longer to be trusted. No test had read a file
-  back after emptying and rewriting it at that size.
+  back after emptying and rewriting it at that size. The rebuild is
+  right for it now (a node wholly past the cut has no old content and
+  is not freed there; a child past the cut is a hole and then takes
+  what was written since), and the tests have an **audit**: every
+  stored run reached from the superblock's roots and the deleting
+  set's entries is marked, none may be marked twice, and the marks
+  must equal the bitmaps. Its first run found a leak years old: the
+  deleting set, shrinking across one of its own blocks, pushed that
+  block onto itself at an offset the truncate then cut off, so the
+  entry and the block were lost. Its own cut blocks are now freed on
+  the spot (`cutSubtree`). The commit per slice stays until the
+  batching is tried again against the audit.
 - **Durability is batched**: ops are acknowledged in memory and committed
   in groups (between ops only, never inside one); `FsReq.sync` is the
   explicit barrier. A crash loses recent unsynced acks, never structure.
