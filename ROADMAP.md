@@ -3324,11 +3324,22 @@ Order (each step ends gate-green):
         thousand commands in that time, so cause (2) is the next
         limit. The first second of each run was still the old file
         being freed, a commit after every write (130 flushes in a
-        thousand commands). FIXED 2026-12-04: a txg takes up to 384
-        of the deleting set's frees before it commits (DESIGN,
-        "Deletes are asynchronous"); on the host trace an emptied and
-        rewritten 42 MB file goes from 570 flushes to 180. NOT YET
-        RUN ON THE BOARD. What the rest of the service's time is, on
+        thousand commands). A fix was published and REVERTED the same
+        day (2026-12-04; DESIGN, "Deletes are asynchronous"): letting
+        a txg take 384 of the deleting set's frees meant a truncate
+        no longer had a commit to itself, and `rebuildFileNode` is
+        wrong for a truncate and later writes in one txg (children
+        past the cut are made holes before the dirty ones are looked
+        for; the old node, already the deleting set's, is freed
+        again). On the board it corrupted the volume: 412e357 and
+        699deb7 must not be run. OPEN, in this order: (a) a host test
+        that empties and rewrites a large file in one txg and reads
+        it back, and a check that every allocated block is reachable
+        exactly once; (b) the rebuild made right for it (a draft
+        passes the read-back and differs from the old path by one
+        block of free space, not understood); (c) only then the
+        commit-per-slice cost.
+        What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
       "Who vouches for an update"): Ed25519 over the manifest's bytes,

@@ -1503,13 +1503,15 @@ is the barrier ack).
   onto a persisted deleting-set object and return; each later txg drains
   a bounded slice, and mount resumes draining — a TB-scale delete cannot
   stall a commit, and crashing mid-delete is handled for free. `sync`
-  drains fully, then commits. A slice is 48 frees between two
-  operations, and a txg takes up to 384 of them before it commits: a
-  commit per slice made an overwritten 42 MB file cost 230 commits,
-  one after each write that followed (2026-12-04). A volume near its
-  reserve still commits per slice — freed blocks count as free at once
-  but cannot be reused until the commit. The quarantine is sorted, so
-  the allocator's question about a candidate is a binary search.
+  drains fully, then commits. A slice is 48 frees and has a commit to
+  itself, after every operation while anything is left — slow (an
+  overwritten 42 MB file is 230 commits) and, as it turned out, load-
+  bearing: sharing a txg between slices (2026-12-04, reverted the same
+  day) let a truncate and the writes after it land in one txg, which
+  the tree rebuild had never seen. It dropped those writes and freed
+  the old root a second time; the Pi's next update failed its SHA-256
+  and the volume was no longer to be trusted. No test had read a file
+  back after emptying and rewriting it at that size.
 - **Durability is batched**: ops are acknowledged in memory and committed
   in groups (between ops only, never inside one); `FsReq.sync` is the
   explicit barrier. A crash loses recent unsynced acks, never structure.

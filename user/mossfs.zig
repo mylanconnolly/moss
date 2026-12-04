@@ -174,8 +174,7 @@ const max_frees = 768; // quarantined frees per txg
 const max_gt_dirty = 32; // dirty group-table leaves / path nodes per txg
 const commit_data_threshold = 144; // fits a 512K stream in one txg (dd cap 160)
 const commit_dnode_threshold = 32;
-const drain_budget = 48; // deleting-set frees per slice (one between operations)
-const drain_txg_frees = 384; // deleting-set frees one txg takes before it commits
+const drain_budget = 48; // deleting-set frees per commit
 /// Headroom so a commit can always land: what one txg's metadata can
 /// take (dnode leaves and their path, bitmaps, group-table nodes), over
 /// what the data already dirty will take — the gate counts that
@@ -492,38 +491,19 @@ pub const Fs = struct {
         return null;
     }
 
-    /// The quarantine is kept sorted by sector: a txg that drains a
-    /// deleted file holds hundreds of runs, and the allocator asks about
-    /// every candidate it passes.
     fn quarantine(fs: *Fs, sector: u64, len: u64) Error!void {
         if (fs.freed_count >= max_frees) return Error.Overflow;
-        const at = fs.quarantineAt(sector);
-        std.mem.copyBackwards(u64, fs.freed[at + 1 .. fs.freed_count + 1], fs.freed[at..fs.freed_count]);
-        fs.freed[at] = sector | (len << 48);
+        fs.freed[fs.freed_count] = sector | (len << 48);
         fs.freed_count += 1;
         fs.cacheDrop(sector);
     }
 
-    /// Index of the first quarantined run starting at or after `sector`.
-    fn quarantineAt(fs: *Fs, sector: u64) usize {
-        var lo: usize = 0;
-        var hi: usize = fs.freed_count;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            if (fs.freed[mid] & 0xffff_ffff_ffff < sector) lo = mid + 1 else hi = mid;
-        }
-        return lo;
-    }
-
     /// Range-overlap check: may [sector, sector+len) be handed out?
-    /// Runs never overlap each other, so only two can touch the range:
-    /// the last one starting before it and the first one starting in it.
     fn quarantineOverlaps(fs: *Fs, sector: u64, len: u64) bool {
-        const at = fs.quarantineAt(sector);
-        if (at < fs.freed_count and fs.freed[at] & 0xffff_ffff_ffff < sector + len) return true;
-        if (at > 0) {
-            const q = fs.freed[at - 1];
-            if (sector < (q & 0xffff_ffff_ffff) + (q >> 48)) return true;
+        for (fs.freed[0..fs.freed_count]) |q| {
+            const qs = q & 0xffff_ffff_ffff;
+            const ql = q >> 48;
+            if (sector < qs + ql and qs < sector + len) return true;
         }
         return false;
     }
@@ -1478,42 +1458,24 @@ pub const Fs = struct {
         return dn.size >= del_entry_size;
     }
 
-    /// Whether this txg has taken all the deleting-set work it should:
-    /// the quarantine and the working bitmaps are both per-txg tables,
-    /// and what a commit allocates must still fit beside the frees.
-    fn drainFull(fs: *Fs) bool {
-        if (fs.freed_count + drain_budget > drain_txg_frees) return true;
-        var wbbs: u32 = 0;
-        for (&fs.wbb) |*w| {
-            if (w.used) wbbs += 1;
-        }
-        return wbbs > max_wbb / 2;
-    }
-
-    /// One slice of the deleting set, and whether to commit after it.
-    /// The frees of many slices share a txg: a commit per slice made an
-    /// overwritten 42 MB file cost 230 commits, one after every write
-    /// that followed (Pi 5, 2026-12-04). Freed blocks count as free at
-    /// once but cannot be reused until the commit, so a volume near
-    /// its reserve still commits after every slice.
-    fn drainSlice(fs: *Fs, now: u64) Error!void {
-        if (fs.drainFull()) try fs.commit();
-        _ = try fs.drainDeleting(drain_budget, now);
-        const tight = try fs.freeBlocksTotal() < 4 * alloc_reserve + drain_txg_frees;
-        if (tight or fs.drainFull() or fs.dirtyEnough() or !fs.deletingPending()) try fs.commit();
-    }
-
     /// Call between operations (never inside one): drains a slice of the
     /// deleting set and commits when the overlay is full enough.
     pub fn maybeCommit(fs: *Fs, now: u64) Error!void {
-        if (fs.deletingPending()) return fs.drainSlice(now);
+        if (fs.deletingPending()) {
+            _ = try fs.drainDeleting(drain_budget, now);
+            try fs.commit();
+            return;
+        }
         if (fs.dirtyEnough()) try fs.commit();
     }
 
     /// Durability point: everything acknowledged so far is on disk after
     /// this returns (deleting-set work fully paid off too).
     pub fn sync(fs: *Fs, now: u64) Error!void {
-        while (fs.deletingPending()) try fs.drainSlice(now);
+        while (fs.deletingPending()) {
+            _ = try fs.drainDeleting(drain_budget, now);
+            try fs.commit();
+        }
         if (fs.hasWork()) try fs.commit();
     }
 
