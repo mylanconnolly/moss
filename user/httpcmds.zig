@@ -834,7 +834,7 @@ pub var fs: ?*const fscmds.Fs = null;
 pub var log_h: u64 = 0;
 
 /// A file being written in order, `fs_max_io` bytes per exchange
-/// through the view's buffer; truncated to what was written on close.
+/// through the view's buffer; emptied when opened.
 const FileSink = struct {
     chan: u64,
     buf: [*]u8,
@@ -845,11 +845,33 @@ const FileSink = struct {
     /// and the last progress line says which.
     writing: u64 = 0,
 
+    /// Bytes taken and not yet written: the file is written a whole
+    /// request (fs_max_io, a run of whole blocks) at a time, at
+    /// offsets that are multiples of it. The network hands a body
+    /// over in pieces of any size, and a piece written as it came was
+    /// a request each, most of them ending inside a block the next
+    /// one then had to read back.
+    held: []u8 = &.{},
+    held_len: usize = 0,
+    /// Bytes written to the file so far; `off` counts those taken.
+    written: u64 = 0,
+    failed: bool = false,
+
+    /// The file opened and emptied: what it held before is not wanted,
+    /// and writing over it a block at a time made the filesystem read
+    /// each old block to find that out.
     fn open(it: *mshl.Interp, path: []const u8) mshl.Error!union(enum) { sink: FileSink, failed: []const u8 } {
         const f = fs orelse return .{ .failed = "fetch: no filesystem to write into" };
         const t = try f.resolve(it, path);
+        const held = try it.arena.alloc(u8, shared.fs_max_io);
         return switch (fsc.fsOpen(t.chan, t.buf, t.path, 1)) {
-            .fd => |fd| .{ .sink = .{ .chan = t.chan, .buf = t.buf, .fd = fd } },
+            .fd => |fd| blk: {
+                if (!fsc.fsTruncate(t.chan, fd, 0)) {
+                    fsc.fsClose(t.chan, fd);
+                    break :blk .{ .failed = try std.fmt.allocPrint(it.arena, "fetch: cannot empty {s}", .{path}) };
+                }
+                break :blk .{ .sink = .{ .chan = t.chan, .buf = t.buf, .fd = fd, .held = held } };
+            },
             .err => |e| .{ .failed = try std.fmt.allocPrint(it.arena, "fetch: cannot open {s}: {t}", .{ path, e }) },
         };
     }
@@ -857,19 +879,35 @@ const FileSink = struct {
     fn write(s: *FileSink, data: []const u8) bool {
         var done: usize = 0;
         while (done < data.len) {
-            const len = @min(shared.fs_max_io, data.len - done);
-            const began = usys.cycles();
-            const wrote = fsc.fsWriteAt(s.chan, s.buf, s.fd, s.off, data[done .. done + len]);
-            s.writing +%= usys.cycles() -% began;
-            if (!wrote) return false;
+            const len = @min(s.held.len - s.held_len, data.len - done);
+            @memcpy(s.held[s.held_len..][0..len], data[done..][0..len]);
+            s.held_len += len;
             s.off += len;
             done += len;
+            if (s.held_len == s.held.len and !s.flush()) return false;
         }
         return true;
     }
 
+    /// What is held, written. False (and from then on) if the
+    /// filesystem refused.
+    fn flush(s: *FileSink) bool {
+        if (s.failed) return false;
+        if (s.held_len == 0) return true;
+        const began = usys.cycles();
+        const wrote = fsc.fsWriteAt(s.chan, s.buf, s.fd, s.written, s.held[0..s.held_len]);
+        s.writing +%= usys.cycles() -% began;
+        if (!wrote) {
+            s.failed = true;
+            return false;
+        }
+        s.written += s.held_len;
+        s.held_len = 0;
+        return true;
+    }
+
     fn close(s: *FileSink) void {
-        _ = fsc.fsTruncate(s.chan, s.fd, s.off);
+        _ = s.flush();
         fsc.fsClose(s.chan, s.fd);
     }
 };
@@ -1074,6 +1112,9 @@ fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *co
             .timeout => return .{ .failed = "timed out mid-body" },
         }
     }
+    // The last piece: a file that could not take it is a failure
+    // here, not something `close` swallows.
+    if (sink_ptr) |sp| if (!sp.flush()) return .{ .failed = "fetch: writing the file failed" };
     return .{ .status = head.status, .headers = head.headers, .bytes = got, .kept = opts.keep and head.keep and head.framing != .none and !closed and clean };
 }
 

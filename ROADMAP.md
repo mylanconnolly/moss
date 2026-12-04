@@ -3285,6 +3285,32 @@ Order (each step ends gate-green):
       - The 9.6 s after the download (two hashes of the file, the
         write, the read back, over a drive driven one command at a
         time) is not broken down.
+      - A download writes at 13 MB/s and the network is no longer why
+        (measured on the board, 2026-12-04: 41.7 MB in 3.1 s, 2.8 s of
+        it in the file's writes; the network's own share is 100 MB/s).
+        The drive is not why either: the nvme driver's tally has it
+        busy 70 ms in every 280, its write cache on. The filesystem
+        service is where the time goes, and it sends the drive 11 300
+        commands for that one file, 9 400 of them writes of 3.6 KB.
+        Reproduced on the host with the same image as the data
+        (a scratch trace over mossfs, not kept): 11 736 requests,
+        against 1 650 for data that does not compress. Two causes.
+        (1) `fetch` wrote each piece as the network gave it, over the
+        file's old contents, so most writes ended inside a block and
+        the next read the old one back: 2 000 reads of 32 KB, each
+        draining the write pipeline. FIXED 2026-12-04 (the file is
+        emptied when opened and written 32 KB at a time); NOT YET RUN
+        ON THE BOARD. (2) OPEN: a block that compresses takes 1 to 7
+        sectors of its 4 KB place and the next block starts at the
+        next place, so the gap keeps the service's staging from
+        joining them into 32 KB requests (it joins only runs that
+        touch). Padding over the gap is not safe as it stands: the
+        sectors may be another block's, or freed in the last
+        transaction and still its data. Whether the service's time is
+        its own work (compression, encryption, the allocator's scan
+        from the group's start for every block) or waiting on those
+        11 300 exchanges is NOT MEASURED; that is the next step, a
+        tally in the service like the driver's.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
       "Who vouches for an update"): Ed25519 over the manifest's bytes,
       the public key built into the image (`-Dupdate-key`) and given
