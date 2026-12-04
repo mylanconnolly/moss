@@ -3340,10 +3340,20 @@ Order (each step ends gate-green):
         once, and the bitmaps agreeing) and a file cut and rewritten
         past the cut, in one txg and in two, read back and audited;
         the rebuild is fixed, and so is a leak the audit found in
-        the deleting set's own truncation (DESIGN, same entry). OPEN:
-        the commit per slice itself, to be tried again only against
-        those tests. The audit runs on the 8 MB test volume only; a
-        tool that audits a real volume does not exist.
+        the deleting set's own truncation (DESIGN, same entry). The
+        batching is back on top of that (384 frees a txg), with a
+        test that drives it as the service does; on the host trace
+        an emptied and rewritten 42 MB file is 182 flushes for 570
+        and reads back whole over four rewrites. NOT YET RUN ON THE
+        BOARD. The audit runs on the 8 MB test volume only; a tool
+        that audits a real volume does not exist.
+        The network's part, measured on the board 2026-12-04: no
+        waits once ACKs carried SACK (22 MB/s, 1.5 s of 1.8 writing
+        the file); the card took 30 559 frames whole, none damaged,
+        none without room, and the driver took 30 559 — so the
+        segments that arrive past a hole (500 in 30 000) are lost or
+        reordered before the Pi's card. Where is NOT MEASURED (it
+        would take a capture on the sender).
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,

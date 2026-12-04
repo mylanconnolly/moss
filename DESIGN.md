@@ -1534,8 +1534,15 @@ is the barrier ack).
   deleting set, shrinking across one of its own blocks, pushed that
   block onto itself at an offset the truncate then cut off, so the
   entry and the block were lost. Its own cut blocks are now freed on
-  the spot (`cutSubtree`). The commit per slice stays until the
-  batching is tried again against the audit.
+  the spot (`cutSubtree`). With that in place the batching went back
+  in the same day: a txg takes up to 384 of the set's frees (fewer if
+  half the working bitmaps are in use; one slice, as before, on a
+  volume within a thousand blocks of its reserve, since freed blocks
+  count as free at once and cannot be reused until the commit), and
+  the quarantine is sorted and asked by binary search. A test drives
+  it as the service does, maybeCommit after every operation, six
+  rewrites of one file beside another being written and deleted,
+  read back and audited each time.
 - **Durability is batched**: ops are acknowledged in memory and committed
   in groups (between ops only, never inside one); `FsReq.sync` is the
   explicit barrier. A crash loses recent unsynced acks, never structure.

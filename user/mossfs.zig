@@ -174,7 +174,8 @@ const max_frees = 768; // quarantined frees per txg
 const max_gt_dirty = 32; // dirty group-table leaves / path nodes per txg
 const commit_data_threshold = 144; // fits a 512K stream in one txg (dd cap 160)
 const commit_dnode_threshold = 32;
-const drain_budget = 48; // deleting-set frees per commit
+const drain_budget = 48; // deleting-set frees per slice (one between operations)
+const drain_txg_frees = 384; // deleting-set frees one txg takes before it commits
 /// Headroom so a commit can always land: what one txg's metadata can
 /// take (dnode leaves and their path, bitmaps, group-table nodes), over
 /// what the data already dirty will take — the gate counts that
@@ -491,19 +492,38 @@ pub const Fs = struct {
         return null;
     }
 
+    /// The quarantine is kept sorted by sector: a txg that drains a
+    /// deleted file holds hundreds of runs, and the allocator asks about
+    /// every candidate it passes.
     fn quarantine(fs: *Fs, sector: u64, len: u64) Error!void {
         if (fs.freed_count >= max_frees) return Error.Overflow;
-        fs.freed[fs.freed_count] = sector | (len << 48);
+        const at = fs.quarantineAt(sector);
+        std.mem.copyBackwards(u64, fs.freed[at + 1 .. fs.freed_count + 1], fs.freed[at..fs.freed_count]);
+        fs.freed[at] = sector | (len << 48);
         fs.freed_count += 1;
         fs.cacheDrop(sector);
     }
 
+    /// Index of the first quarantined run starting at or after `sector`.
+    fn quarantineAt(fs: *Fs, sector: u64) usize {
+        var lo: usize = 0;
+        var hi: usize = fs.freed_count;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (fs.freed[mid] & 0xffff_ffff_ffff < sector) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
     /// Range-overlap check: may [sector, sector+len) be handed out?
+    /// Runs never overlap each other, so only two can touch the range:
+    /// the last one starting before it and the first one starting in it.
     fn quarantineOverlaps(fs: *Fs, sector: u64, len: u64) bool {
-        for (fs.freed[0..fs.freed_count]) |q| {
-            const qs = q & 0xffff_ffff_ffff;
-            const ql = q >> 48;
-            if (sector < qs + ql and qs < sector + len) return true;
+        const at = fs.quarantineAt(sector);
+        if (at < fs.freed_count and fs.freed[at] & 0xffff_ffff_ffff < sector + len) return true;
+        if (at > 0) {
+            const q = fs.freed[at - 1];
+            if (sector < (q & 0xffff_ffff_ffff) + (q >> 48)) return true;
         }
         return false;
     }
@@ -1477,24 +1497,42 @@ pub const Fs = struct {
         return dn.size >= del_entry_size;
     }
 
+    /// Whether this txg has taken all the deleting-set work it should:
+    /// the quarantine and the working bitmaps are both per-txg tables,
+    /// and what a commit allocates must still fit beside the frees.
+    fn drainFull(fs: *Fs) bool {
+        if (fs.freed_count + drain_budget > drain_txg_frees) return true;
+        var wbbs: u32 = 0;
+        for (&fs.wbb) |*w| {
+            if (w.used) wbbs += 1;
+        }
+        return wbbs > max_wbb / 2;
+    }
+
+    /// One slice of the deleting set, and whether to commit after it.
+    /// The frees of many slices share a txg: a commit per slice made an
+    /// overwritten 42 MB file cost 230 commits, one after every write
+    /// that followed (Pi 5, 2026-12-04). Freed blocks count as free at
+    /// once but cannot be reused until the commit, so a volume near
+    /// its reserve still commits after every slice.
+    fn drainSlice(fs: *Fs, now: u64) Error!void {
+        if (fs.drainFull()) try fs.commit();
+        _ = try fs.drainDeleting(drain_budget, now);
+        const tight = try fs.freeBlocksTotal() < 4 * alloc_reserve + drain_txg_frees;
+        if (tight or fs.drainFull() or fs.dirtyEnough() or !fs.deletingPending()) try fs.commit();
+    }
+
     /// Call between operations (never inside one): drains a slice of the
     /// deleting set and commits when the overlay is full enough.
     pub fn maybeCommit(fs: *Fs, now: u64) Error!void {
-        if (fs.deletingPending()) {
-            _ = try fs.drainDeleting(drain_budget, now);
-            try fs.commit();
-            return;
-        }
+        if (fs.deletingPending()) return fs.drainSlice(now);
         if (fs.dirtyEnough()) try fs.commit();
     }
 
     /// Durability point: everything acknowledged so far is on disk after
     /// this returns (deleting-set work fully paid off too).
     pub fn sync(fs: *Fs, now: u64) Error!void {
-        while (fs.deletingPending()) {
-            _ = try fs.drainDeleting(drain_budget, now);
-            try fs.commit();
-        }
+        while (fs.deletingPending()) try fs.drainSlice(now);
         if (fs.hasWork()) try fs.commit();
     }
 
@@ -2547,6 +2585,62 @@ test "a file cut and written again past the cut, the truncate in its own txg" {
         t_key = key;
         defer t_key = null;
         for (truncate_keeps) |keep| try truncateThenWrite(keep, true);
+    }
+}
+
+test "a file emptied and rewritten the way the service does it, over and over" {
+    // maybeCommit after every operation, as fssvc calls it: the cut,
+    // the slices of the deleting set and the 32 KB writes share txgs
+    // however maybeCommit decides. A second file is written and
+    // deleted alongside so the frees have somewhere wrong to go.
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        var rd: RamDev = undefined;
+        const dev = freshDev(&rd);
+        try fmtDev(dev);
+        try mountKeyed(&t_fs, dev);
+        const blocks = 3 + ptrs_per_block + 40;
+        const obj = try t_fs.allocObject(.file, 1);
+        try t_fs.dirAdd(root_obj, "big", obj, .file, 1);
+        var chunk: [8 * block_size]u8 = undefined;
+        var got: [8 * block_size]u8 = undefined;
+        for (0..6) |round| {
+            var prng = std.Random.DefaultPrng.init(round + 1);
+            // Half of each chunk compresses, so both stored forms are cut.
+            try t_fs.truncateObj(obj, if (round % 3 == 2) 5 * block_size else 0, round);
+            try t_fs.maybeCommit(round);
+            const other = try t_fs.allocObject(.file, round);
+            try t_fs.dirAdd(root_obj, "other", other, .file, round);
+            var off: u64 = 0;
+            while (off < blocks * block_size) : (off += chunk.len) {
+                prng.random().bytes(chunk[0 .. chunk.len / 2]);
+                @memset(chunk[chunk.len / 2 ..], @intCast(round));
+                _ = try t_fs.writeObj(obj, off, &chunk, round);
+                try t_fs.maybeCommit(round);
+                if (off % (4 * chunk.len) == 0) {
+                    _ = try t_fs.writeObj(other, off / 4, chunk[0..block_size], round);
+                    try t_fs.maybeCommit(round);
+                }
+            }
+            _ = try t_fs.dirRemove(root_obj, "other", round);
+            try t_fs.freeObject(other, round);
+            try t_fs.maybeCommit(round);
+            if (round % 2 == 1) try t_fs.sync(round);
+
+            // Read back through the live filesystem, then from disk.
+            try t_fs.sync(round);
+            try mountKeyed(&t_fs2, dev);
+            var want = std.Random.DefaultPrng.init(round + 1);
+            off = 0;
+            while (off < blocks * block_size) : (off += chunk.len) {
+                want.random().bytes(chunk[0 .. chunk.len / 2]);
+                @memset(chunk[chunk.len / 2 ..], @intCast(round));
+                try testing.expectEqual(chunk.len, try t_fs2.readObj(obj, off, &got));
+                try testing.expectEqualSlices(u8, &chunk, &got);
+            }
+            try Audit.run(&t_fs2);
+        }
     }
 }
 
