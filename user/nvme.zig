@@ -123,6 +123,64 @@ var sectors: u64 = 0;
 var next_cid: u16 = 1;
 /// The last failed command's status.
 var last_status: u16 = 0;
+/// The first word of the last command's answer (what Get Features
+/// answers with).
+var last_result: u32 = 0;
+
+/// Where the time goes, a thousand commands at a time: how many of
+/// each kind, how much they moved, how long the drive took to answer
+/// (`waited`, from the doorbell to the completion) and how long the
+/// whole request took here (the copies and cache work as well). On
+/// the Pi a download wrote at 14 MB/s through a link that does 100
+/// (2026-12-03) and nothing said whether the drive, this driver or
+/// the filesystem above was the slow one.
+const Tally = struct {
+    writes: u32 = 0,
+    reads: u32 = 0,
+    flushes: u32 = 0,
+    write_kb: u64 = 0,
+    read_kb: u64 = 0,
+    write_waited: u64 = 0,
+    read_waited: u64 = 0,
+    flush_waited: u64 = 0,
+    whole: u64 = 0,
+    began: u64 = 0,
+};
+var tally: Tally = .{};
+var waited: u64 = 0;
+const tally_every = 1024;
+
+fn toMs(cycles: u64) u64 {
+    return cycles * 1000 / @max(hz, 1);
+}
+
+fn tallied(op: blkserve.Io, began: u64) void {
+    const now = usys.cycles();
+    if (tally.began == 0) tally.began = began;
+    tally.whole +%= now -% began;
+    switch (op.op) {
+        .write => {
+            tally.writes += 1;
+            tally.write_kb += op.count / 2;
+            tally.write_waited +%= waited;
+        },
+        .read => {
+            tally.reads += 1;
+            tally.read_kb += op.count / 2;
+            tally.read_waited +%= waited;
+        },
+        .flush => {
+            tally.flushes += 1;
+            tally.flush_waited +%= waited;
+        },
+    }
+    if (tally.writes + tally.reads + tally.flushes < tally_every) return;
+    say("nvme: {d} commands over {d} ms, {d} ms of it here", .{ tally_every, toMs(now -% tally.began), toMs(tally.whole) });
+    say("nvme:   {d} writes, {d} KB, the drive took {d} ms", .{ tally.writes, tally.write_kb, toMs(tally.write_waited) });
+    say("nvme:   {d} reads, {d} KB, the drive took {d} ms", .{ tally.reads, tally.read_kb, toMs(tally.read_waited) });
+    say("nvme:   {d} flushes, the drive took {d} ms", .{ tally.flushes, toMs(tally.flush_waited) });
+    tally = .{};
+}
 
 fn r32(off: u64) *volatile u32 {
     return @ptrFromInt(base + off);
@@ -179,6 +237,8 @@ fn flush(va: u64, len: u64) void {
 }
 
 fn run(q: *Queue, cmd: Sqe, ms: u64) bool {
+    const began = usys.cycles();
+    defer waited = usys.cycles() -% began;
     var c = cmd;
     c.cid = next_cid;
     next_cid +%= 1;
@@ -208,6 +268,7 @@ fn run(q: *Queue, cmd: Sqe, ms: u64) bool {
             }
             doorbell(q.id, true).* = q.head;
             last_status = e.status >> 1;
+            last_result = e.result;
             return e.cid == c.cid and last_status == 0;
         }
         if (@as(i64, @bitCast(end -% usys.cycles())) <= 0) {
@@ -286,6 +347,13 @@ fn bringUp() bool {
     if (!run(&admin, .{ .opcode = 0x01, .prp1 = mdev + 2 * 4096, .cdw10 = size | 1, .cdw11 = (1 << 16) | 1 }, 2000)) return failed("Create I/O Submission Queue");
 
     say("nvme: a drive of {d} MB, 512-byte blocks; one command at a time, polled, the controller's interrupt unused", .{sectors / 2048});
+    // Whether the drive answers a write before it is on the flash (its
+    // volatile write cache; Get Features 6). Off, every write waits
+    // for the flash. Only reported: the filesystem flushes where it
+    // must either way.
+    if (run(&admin, .{ .opcode = 0x0a, .cdw10 = 0x06 }, 2000)) {
+        say("nvme: the drive's write cache is {s}", .{if (last_result & 1 != 0) "on" else "off"});
+    } else say("nvme: the drive does not say whether it has a write cache (status {x:0>4})", .{last_status});
     return true;
 }
 
@@ -294,8 +362,14 @@ fn failed(what: []const u8) bool {
     return false;
 }
 
-/// One checked request from a client, carried out.
+/// One checked request from a client, carried out and counted.
 fn transfer(req: blkserve.Io) shared.BlkResp {
+    const began = usys.cycles();
+    defer tallied(req, began);
+    return carryOut(req);
+}
+
+fn carryOut(req: blkserve.Io) shared.BlkResp {
     if (req.op == .flush) {
         return if (run(&io, .{ .opcode = 0x00, .nsid = 1 }, 30_000)) .ok else blkserve.err(8);
     }
