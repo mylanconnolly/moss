@@ -292,9 +292,13 @@ pub fn dhcpScan() void {
                 dhcpSend(f, if (f.dhcp.state == .discover) 1 else 3, false);
                 // Said from the second try on: a first question that is
                 // answered needs no line, one that is not is worth one.
+                // Asking again is how a lease is got (the Pi's link
+                // takes five or so), so it is no warning; ten
+                // questions unanswered is, once.
                 if (f.dhcp.asked > 0) {
                     var nb: [8]u8 = undefined;
-                    util.warnf("netsvc: {s} dhcp: no answer to {d} question(s); asked again ({s})", .{ f.name(&nb), f.dhcp.asked, if (f.dhcp.state == .discover) "discover" else "request" });
+                    util.logf("netsvc: {s} dhcp: no answer to {d} question(s); asked again ({s})", .{ f.name(&nb), f.dhcp.asked, if (f.dhcp.state == .discover) "discover" else "request" });
+                    if (f.dhcp.asked == 10) util.warnf("netsvc: {s} dhcp: ten questions and no answer; still asking", .{f.name(&nb)});
                 }
                 f.dhcp.asked += 1;
                 // Once a second for the first `quick_tries`, then

@@ -1342,6 +1342,10 @@ download 42.6 MB, with a silent console. Two lessons:
   program with its own formatting helper (`say`, `logf`, `logLine`)
   has a second one for warnings (`warn`, `warnf`, `warnLine`), and the
   info one now returns before it formats when the level is warn.
+  A retry that is how the thing normally gets done is not a failure:
+  DHCP asking again was a warning for an hour, until a quiet boot of
+  the Pi showed five of them before every lease; it is info, and ten
+  questions unanswered is the warning, said once.
   Nothing was moved down to debug: the Pi's drivers still print the
   registers as they found them at info, because the board has no way
   yet to be booted with `debug=`.
