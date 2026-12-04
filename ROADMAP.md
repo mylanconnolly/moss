@@ -3401,7 +3401,13 @@ Order (each step ends gate-green):
         volume): a data block's run begins at the sector after the
         last one's, across a bitmap byte when it has to. The same
         image on the host trace: 1 353 requests for 8 892, 35.0 MB
-        written for 36.7. NOT YET RUN ON THE BOARD.
+        written for 36.7. On the board (the user, 2026-12-04): 35 MB/s
+        for the same file, 0.7 s of 1.1 writing it (28.5 MB/s and 1.0
+        of 1.4 before); about 2 000 commands a download for 11 300,
+        the writes 24 KB each. Of each 640 ms the drive is busy 185.
+        In a thousand commands there are still 130 reads of 32 KB
+        (each drains the write pipeline) and 83 flushes; what is read
+        while a file is only being written is NOT YET LOOKED AT.
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
