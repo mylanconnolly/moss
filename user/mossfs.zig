@@ -117,6 +117,25 @@ pub const BlockDev = struct {
     }
 };
 
+/// Where the time of writing went, in the units of `Fs.clock`, since
+/// whoever reads it last set it to nothing. The parts of a block's way
+/// out are measured one after another, so they add up to less than
+/// `commit` by what a commit does besides: walking and rebuilding the
+/// trees, and the space maps.
+pub const Spent = struct {
+    blocks: u64 = 0, // blocks written, data and metadata
+    data_blocks: u64 = 0,
+    stored_secs: u64 = 0, // sectors those took
+    commits: u64 = 0,
+    commit: u64 = 0, // whole commits, everything below included
+    compress: u64 = 0,
+    alloc: u64 = 0,
+    csum: u64 = 0,
+    encrypt: u64 = 0,
+    dev_write: u64 = 0, // handing runs to the device
+    flush: u64 = 0, // the two barriers
+};
+
 pub const flag_comp: u8 = 1; // stored form is LZ4-compressed
 pub const flag_enc: u8 = 2; // stored form is XTS-encrypted
 
@@ -353,6 +372,10 @@ pub const Fs = struct {
     hints: [hint_groups]AllocHint = @splat(.{}),
     /// The sector after the last data run handed out (`allocData`).
     data_next: u64 = 0,
+    /// A counter that only goes up, in any unit, when someone wants to
+    /// know where the time goes (`Spent`); null and nothing is read.
+    clock: ?*const fn () u64 = null,
+    spent: Spent = .{},
     hint_next: u8 = 0,
 
     // Encryption state (volume key; per-subtree keys are a reserved hook).
@@ -1636,6 +1659,7 @@ pub const Fs = struct {
         var stored: [block_size]u8 = undefined;
         var ps: u64 = spb;
         var fl: u8 = 0;
+        const t0 = fs.tick();
         if (class == .data) {
             // Worth it only if at least one sector is saved.
             if (lz4.compress(data, stored[0 .. (spb - 1) * sector_size], &fs.lz_tbl)) |clen| {
@@ -1649,17 +1673,33 @@ pub const Fs = struct {
             if (!fs.key_ok) return Error.NoKey;
             fl |= flag_enc;
         }
+        const t1 = fs.tick();
         const sector = if (class == .data) try fs.allocData(ps) else try fs.allocMeta();
+        const t2 = fs.tick();
         const cs = fs.storedCsum(stored[0 .. ps * sector_size], fl & flag_enc != 0);
+        const t3 = fs.tick();
         if (fl & flag_enc != 0) {
             var i: u64 = 0;
             while (i < ps) : (i += 1) {
                 fs.xts_ctx.encryptSector(stored[i * sector_size ..][0..sector_size], sector + i);
             }
         }
+        const t4 = fs.tick();
         try fs.writeRun(sector, ps, stored[0 .. ps * sector_size]);
         fs.cacheInsert(sector, data, class == .data);
+        fs.spent.compress +%= t1 -% t0;
+        fs.spent.alloc +%= t2 -% t1;
+        fs.spent.csum +%= t3 -% t2;
+        fs.spent.encrypt +%= t4 -% t3;
+        fs.spent.dev_write +%= fs.tick() -% t4;
+        fs.spent.blocks += 1;
+        fs.spent.data_blocks += @intFromBool(class == .data);
+        fs.spent.stored_secs += ps;
         return .{ .w = BlockPtr.pack(sector, ps, fl), .csum = cs };
+    }
+
+    fn tick(fs: *const Fs) u64 {
+        return if (fs.clock) |c| c() else 0;
     }
 
     /// Write a space-class block at a preallocated byte-aligned run
@@ -1901,6 +1941,11 @@ pub const Fs = struct {
 
     pub fn commit(fs: *Fs) Error!void {
         if (!fs.hasWork()) return;
+        const began = fs.tick();
+        defer {
+            fs.spent.commit +%= fs.tick() -% began;
+            fs.spent.commits += 1;
+        }
         if (dbg_track) dbg_written_n = 0;
 
         // --- A: object subgraph, bottom-up (allocates as it goes). ---
@@ -2013,9 +2058,11 @@ pub const Fs = struct {
         }
 
         // --- D: barrier, superblock, barrier; then swing in-memory. ---
+        const barrier = fs.tick();
         fs.dev.flush() catch return Error.IoError;
         try fs.writeSuper(new_obj_root, new_obj_level, new_gt_root);
         fs.dev.flush() catch return Error.IoError;
+        fs.spent.flush +%= fs.tick() -% barrier;
 
         fs.obj_root = new_obj_root;
         fs.obj_level = new_obj_level;

@@ -170,6 +170,8 @@ fn serve() noreturn {
             _ = usys.replyTyped(shared.FsResp, serve_a, ferr(.bad_fd), 0);
             continue;
         };
+        const timed = disk_ok and usys.debugOn();
+        const began = if (timed) usys.cycles() else 0;
         switch (req) {
             .attach_buf => {
                 if (r.cap != 0) {
@@ -201,7 +203,72 @@ fn serve() noreturn {
         }
         // Batched durability: commit between ops when enough is dirty.
         if (disk_ok) mfs.maybeCommit(nowSec()) catch {};
+        if (timed) tallyAfter(began, switch (req) {
+            .write => |io| io.len,
+            else => 0,
+        }, req == .sync);
     }
+}
+
+// Where the time of writing goes, for whoever is working on its speed
+// (`debug=fs`): said every 16 MB written, and at a sync that ends at
+// least 1 MB. The service's own clock
+// around each request, and the filesystem's around the parts of a
+// block's way out (mossfs.Spent). Nothing is read from the clock, and
+// nothing said, unless debug is on.
+const tally_bytes: u64 = 16 << 20;
+var tally_on = false;
+var tally: struct {
+    began: u64 = 0,
+    here: u64 = 0,
+    writes: u64 = 0,
+    written: u64 = 0,
+    slot_wait: u64 = 0,
+} = .{};
+
+fn tallyClock() u64 {
+    return usys.cycles();
+}
+
+fn tallyMs(cycles: u64) u64 {
+    return cycles * 1000 / @max(usys.cycleHz(), 1);
+}
+
+fn tallySay(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.debug(glog, @import("std").fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+fn tallyAfter(began: u64, wrote: u64, synced: bool) void {
+    const now = usys.cycles();
+    // A mount starts the filesystem's state afresh, its clock with it.
+    if (mfs.clock == null) {
+        mfs.clock = tallyClock;
+        tally_on = true;
+        mfs.spent = .{};
+        tally = .{};
+        tallySay("fssvc: debug: where the time of each {d} MB written went will be said", .{tally_bytes >> 20});
+        return;
+    }
+    if (wrote == 0 and tally.written == 0) return; // nothing being written: nothing to time
+    if (tally.began == 0) tally.began = began;
+    tally.here +%= now -% began;
+    if (wrote != 0) {
+        tally.writes += 1;
+        tally.written += wrote;
+    }
+    // A sync ends what was being written: say the last part of it
+    // too, if it is enough to mean anything.
+    if (tally.written < tally_bytes and !(synced and tally.written >= 1 << 20)) return;
+    const sp = mfs.spent;
+    const parts = sp.compress +% sp.alloc +% sp.csum +% sp.encrypt +% sp.dev_write +% sp.flush;
+    tallySay("fssvc: {d} KB in {d} writes over {d} ms, {d} ms of it here", .{ tally.written >> 10, tally.writes, tallyMs(now -% tally.began), tallyMs(tally.here) });
+    tallySay("fssvc:   {d} ms taking the writes, {d} ms in {d} commits", .{ tallyMs(tally.here -| sp.commit), tallyMs(sp.commit), sp.commits });
+    tallySay("fssvc:   in the commits: compress {d}, checksum {d}, encrypt {d}, allocate {d} ms", .{ tallyMs(sp.compress), tallyMs(sp.csum), tallyMs(sp.encrypt), tallyMs(sp.alloc) });
+    tallySay("fssvc:   to the drive {d} ms ({d} waiting for a free slot), barriers {d}, the rest {d} ms", .{ tallyMs(sp.dev_write), tallyMs(tally.slot_wait), tallyMs(sp.flush), tallyMs(sp.commit -| parts) });
+    tallySay("fssvc:   {d} blocks, {d} of data, stored in {d} KB", .{ sp.blocks, sp.data_blocks, sp.stored_secs / 2 });
+    mfs.spent = .{};
+    tally = .{};
 }
 
 fn reply(resp: shared.FsResp) void {
@@ -366,7 +433,9 @@ fn takeWriteSlot() u32 {
         for (slot_busy[1..], 1..) |b, i| {
             if (!b) return @intCast(i);
         }
+        const began = if (tally_on) usys.cycles() else 0;
         reapOne();
+        if (tally_on) tally.slot_wait +%= usys.cycles() -% began;
     }
 }
 

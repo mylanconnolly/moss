@@ -3427,7 +3427,13 @@ Order (each step ends gate-green):
         a thousand commands for 130, 38.2 MB/s, 0.6 s of 1.0 writing
         the file. The drive is busy 150 ms of each 625; a thousand
         commands hold 100 flushes (70 ms). The rest is the service's
-        own work, still NOT MEASURED on the board.
+        own work. A tally for it (2026-12-04, `debug=fs`; DESIGN,
+        "Where the service's time goes"): every 16 MB written, the
+        time taking the writes and in the commits, and within the
+        commits compressing, checksumming, encrypting, allocating,
+        handing runs to the drive and at the barriers. Seen to print
+        under QEMU; NOT YET RUN ON THE BOARD, so what the numbers are
+        there is still NOT MEASURED.
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,

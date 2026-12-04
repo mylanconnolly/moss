@@ -1777,6 +1777,22 @@ A test writes a file the way the service does, twice over, and allows
 no reads but a group's bitmap on first use. Left: a commit is still
 two flushes for every 576 KB (150 a download).
 
+**Where the service's time goes (2026-12-04).** With the drive busy a
+quarter of the time, what bounds a download is the filesystem service
+itself, and nothing said which part. `debug=fs` has it say, every
+16 MB written (and at a sync that ends at least 1 MB): the time over
+which that was written and how much of it was the service handling
+requests; of that, how much taking the writes into the overlay and
+how much in commits; and within the commits, compressing,
+checksumming, encrypting, allocating, handing runs to the drive (and
+how much of that was waiting for one of the seven write slots to come
+back), the two barriers, and the rest (walking and rebuilding the
+trees, the space maps). The service times each request; the parts of a
+block's way out are timed in mossfs (`Spent`) through a clock the
+service gives it, so the library still knows no clock of its own and
+the host tests run it with none. Without `debug=fs` no clock is read.
+Not a gate: no drill requires the lines.
+
 The read cache is keyed by masked sector address and holds the logical 4K
 plaintext, inserted only after MAC verification — cache hits may skip
 verification precisely because inserts never bypass it (the v2
