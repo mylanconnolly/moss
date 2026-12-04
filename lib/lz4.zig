@@ -30,9 +30,14 @@ const min_match = 4;
 /// the last 5 bytes are always literals.
 const mf_limit = 12;
 const last_literals = 5;
+const skip_shift = 6;
 
 fn hash4(v: u32) u12 {
     return @truncate((v *% 2654435761) >> 20);
+}
+
+fn read64(src: []const u8, i: usize) u64 {
+    return std.mem.readInt(u64, src[i..][0..8], .little);
 }
 
 fn read32(src: []const u8, i: usize) u32 {
@@ -52,22 +57,35 @@ pub fn compress(src: []const u8, dst: []u8, tbl: *EncTable) ?usize {
     if (src.len >= mf_limit + 1) {
         const limit = src.len - mf_limit;
         while (ip < limit) {
-            const h = hash4(read32(src, ip));
+            const here = read32(src, ip);
+            const h = hash4(here);
             const cand = tbl.pos[h];
             tbl.pos[h] = @intCast(ip);
-            if (cand != empty_slot and cand < ip and
-                read32(src, cand) == read32(src, ip))
-            {
-                // Extend the match, never into the final-literals region.
+            if (cand != empty_slot and cand < ip and read32(src, cand) == here) {
+                // Extend the match, never into the final-literals
+                // region: eight bytes at a time, then the odd ones.
                 const max_len = src.len - last_literals - ip;
                 var mlen: usize = min_match;
-                while (mlen < max_len and src[cand + mlen] == src[ip + mlen]) mlen += 1;
+                while (mlen + 8 <= max_len) {
+                    const x = read64(src, cand + mlen) ^ read64(src, ip + mlen);
+                    if (x != 0) {
+                        mlen += @ctz(x) / 8;
+                        break;
+                    }
+                    mlen += 8;
+                } else {
+                    while (mlen < max_len and src[cand + mlen] == src[ip + mlen]) mlen += 1;
+                }
                 op = emitSequence(src[anchor..ip], @intCast(ip - cand), mlen, dst, op) orelse return null;
                 ip += mlen;
                 anchor = ip;
                 continue;
             }
-            ip += 1;
+            // The longer since the last match, the longer the stride:
+            // data that will not compress is crossed quickly instead
+            // of a byte at a time (the reference encoder's skip, one
+            // more byte for every 64 without a match).
+            ip += 1 + ((ip - anchor) >> skip_shift);
         }
     }
     // Final literals-only sequence.
@@ -284,4 +302,37 @@ test "hostile input never overruns" {
         prng.random().bytes(&junk);
         _ = decompress(&junk, &out) catch continue;
     }
+}
+
+test "roundtrip: noise and repeats mixed at every length, the stride and the long compare" {
+    // Blocks made of runs of noise (which the encoder crosses in longer
+    // and longer strides) and runs copied from earlier in the block
+    // (matches found after a stride, extended eight bytes at a time,
+    // some ending in the last bytes of the block).
+    var prng = std.Random.DefaultPrng.init(0x6c7a34);
+    const r = prng.random();
+    var tbl: EncTable = undefined;
+    var src: [4096]u8 = undefined;
+    var enc: [4096 + 64]u8 = undefined;
+    var dec: [4096]u8 = undefined;
+    var compressed: usize = 0;
+    for (0..2000) |round| {
+        const len = if (round % 4 == 0) 4096 else r.intRangeAtMost(usize, 1, 4096);
+        var at: usize = 0;
+        while (at < len) {
+            const n = @min(len - at, r.intRangeAtMost(usize, 1, 700));
+            if (at >= 16 and r.boolean()) {
+                const from = r.uintLessThan(usize, at - 8);
+                for (0..n) |i| src[at + i] = src[from + i];
+            } else {
+                r.bytes(src[at..][0..n]);
+            }
+            at += n;
+        }
+        const clen = compress(src[0..len], &enc, &tbl) orelse return error.TestUnexpectedResult;
+        if (clen < len) compressed += 1;
+        try std.testing.expectEqual(len, try decompress(enc[0..clen], dec[0..len]));
+        try std.testing.expectEqualSlices(u8, src[0..len], dec[0..len]);
+    }
+    try std.testing.expect(compressed > 1000);
 }

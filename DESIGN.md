@@ -1793,6 +1793,20 @@ service gives it, so the library still knows no clock of its own and
 the host tests run it with none. Without `debug=fs` no clock is read.
 Not a gate: no drill requires the lines.
 
+Its first run on the Pi (16 MB of the kernel image, 249 ms in the
+service): compressing 126 ms, the barriers 55, to the drive 20,
+encrypting 16, checksums 9, taking the writes 4. Half of it was LZ4 at
+130 MB/s. The encoder looked at every byte of data that would not
+match and compared matches a byte at a time. It now lengthens its
+stride by a byte for every 64 since the last match (the reference
+encoder's rule), and compares eight bytes at a time. The image a block
+at a time on the host: 482 MB/s for 384, and 0.9% more stored, because
+a stride can step over the start of a match. Halving the 64 is 650
+MB/s for 4% more stored, and again 1 100 for 10%: the first is what a
+4 KB block can afford. The decoder and the format are untouched; a
+test round-trips 2 000 blocks of noise and repeats mixed at every
+length.
+
 The read cache is keyed by masked sector address and holds the logical 4K
 plaintext, inserted only after MAC verification — cache hits may skip
 verification precisely because inserts never bypass it (the v2

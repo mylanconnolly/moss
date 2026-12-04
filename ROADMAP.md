@@ -3431,9 +3431,35 @@ Order (each step ends gate-green):
         "Where the service's time goes"): every 16 MB written, the
         time taking the writes and in the commits, and within the
         commits compressing, checksumming, encrypting, allocating,
-        handing runs to the drive and at the barriers. Seen to print
-        under QEMU; NOT YET RUN ON THE BOARD, so what the numbers are
-        there is still NOT MEASURED.
+        handing runs to the drive and at the barriers. On the board
+        (the user, 2026-12-04), for 16 MB of the kernel image: 407 ms,
+        249 of it in the service; 4 ms taking the writes and 244 in 29
+        commits; of those, compressing 126, the barriers 55, handing
+        runs to the drive 20 (none waiting for a slot), encrypting 16,
+        checksums 9, the rest 14. So half the service's time is LZ4,
+        at 130 MB/s, and the 158 ms outside the service is the
+        network and `fetch`.
+        The encoder (2026-12-04; DESIGN, same entry): a stride that
+        grows across data that does not match, and matches compared
+        eight bytes at a time. On the host, the same image a block at
+        a time: 482 MB/s for 384, 0.9% more stored. NOT YET RUN ON
+        THE BOARD. A longer stride is faster and stores more (650
+        MB/s and 4% more; 1 100 and 10%): not taken; the user will
+        see this setting on the board first. ASKED FOR (the user,
+        2026-12-04): how hard a volume compresses is chosen when the
+        volume is made (off, this stride or a longer one), kept in
+        its superblock, rather than one setting built into every
+        system; and changed on a running volume (the user, same day),
+        by whoever holds the volume's root view. A change is for
+        blocks written from then on: every setting stores the same
+        form and one decoder reads them all, so nothing already
+        stored is touched or needs to be, and a file compresses
+        differently only once it is rewritten. Saying so where the
+        setting is changed, and a way to rewrite a file or a tree
+        under the new setting, belong to the same piece of work.
+        Not started. Open after it:
+        the barriers (two flushes a commit, a commit every 576 KB);
+        compression is one core's work in a service with one thread.
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
