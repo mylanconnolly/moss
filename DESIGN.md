@@ -1503,7 +1503,13 @@ is the barrier ack).
   onto a persisted deleting-set object and return; each later txg drains
   a bounded slice, and mount resumes draining — a TB-scale delete cannot
   stall a commit, and crashing mid-delete is handled for free. `sync`
-  drains fully, then commits.
+  drains fully, then commits. A slice is 48 frees between two
+  operations, and a txg takes up to 384 of them before it commits: a
+  commit per slice made an overwritten 42 MB file cost 230 commits,
+  one after each write that followed (2026-12-04). A volume near its
+  reserve still commits per slice — freed blocks count as free at once
+  but cannot be reused until the commit. The quarantine is sorted, so
+  the allocator's question about a candidate is a binary search.
 - **Durability is batched**: ops are acknowledged in memory and committed
   in groups (between ops only, never inside one); `FsReq.sync` is the
   explicit barrier. A crash loses recent unsynced acks, never structure.
