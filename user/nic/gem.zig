@@ -454,6 +454,8 @@ pub const Gem = struct {
             if (i % per_line == per_line - 1) c.rxGiveLine(i + 1 - per_line);
         }
         if (used == n_rx) c.counters.rx_ring_full += 1;
+        // Bit 0: a frame came and the next descriptor was still used.
+        if (c.reg(r_rsr).* & 1 != 0) c.counters.rx_no_buffer += 1;
         c.reg(r_rsr).* = 0xf;
     }
 

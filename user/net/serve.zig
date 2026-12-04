@@ -450,7 +450,10 @@ fn opRecv(v: *NetView, badge: u64, idx: u64, len: u64) shared.NetResp {
     // (a page reads slower than a site sends), and a sender in that
     // state waits for us to say the room is back — or for its persist
     // timer, five seconds later (Wikipedia's body, 2026-09-18).
-    if (was_free < s.mss and tcp.rx_cap - s.rx_len >= s.mss and s.state == .established) tcp.tcpEmit(s, s.snd_nxt, tcp.F_ACK, "", "");
+    if (was_free < s.mss and tcp.rx_cap - s.rx_len >= s.mss and s.state == .established) {
+        s.st_wupd += 1;
+        tcp.tcpEmit(s, s.snd_nxt, tcp.F_ACK, "", "");
+    }
     return .{ .num = .{ .n = n } };
 }
 
@@ -490,10 +493,16 @@ fn opClose(badge: u64, idx: u64) shared.NetResp {
     // what was dropped and why, what had to be sent twice, and whether
     // the NIC's ring ran full under it. (acid3's 180 KB body took 4.7 s
     // for one dropped segment before out-of-order bytes were kept.)
-    if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0) {
+    if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0 or s.st_waits > 0) {
         var ring_full: u64 = 0;
-        for (iface.ifaces[0..iface.n_ifaces]) |*f| ring_full += f.nic.counters().rx_ring_full;
-        util.logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits, ring full {d}x", .{ tcp.sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit, ring_full });
+        var no_buffer: u64 = 0;
+        for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+            ring_full += f.nic.counters().rx_ring_full;
+            no_buffer += f.nic.counters().rx_no_buffer;
+        }
+        util.logf("netsvc: sock {d} closed: {d} KB in {d} segments, dropped {d} no-room {d} out-of-order, {d} retransmits, ring full {d}x, the card out of buffers {d}x", .{ tcp.sockIdx(s), s.st_bytes / 1024, s.st_in, s.st_noroom, s.st_ooo, s.st_rexmit, ring_full, no_buffer });
+        util.logf("netsvc:   {d} segments kept past a hole, {d} window updates; waited 50 ms or more for the next byte {d}x, {d} ms in all", .{ s.st_held, s.st_wupd, s.st_waits, s.st_wait_ms });
+        if (s.st_waits > 0) util.logf("netsvc:   the longest {d} ms, with {d} ranges held past a hole and the peer last told of {d} KB of room", .{ s.st_worst_ms, s.st_worst_held, s.st_worst_free / 1024 });
     }
     if (s.state == .established or s.state == .close_wait) {
         s.lingering = true;

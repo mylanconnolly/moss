@@ -38,6 +38,9 @@ pub const Counters = struct {
     /// nowhere to put the next frame until this poll (a dropped frame
     /// shows as a retransmission, not here).
     rx_ring_full: u64 = 0,
+    /// Polls that found the card saying it had a frame and no buffer
+    /// to put it in: frames were lost. (Only a card that says so.)
+    rx_no_buffer: u64 = 0,
 };
 
 /// What a card on a board needs besides its own device, each a

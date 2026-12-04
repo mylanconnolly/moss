@@ -105,6 +105,20 @@ pub const Sock = struct {
     st_ooo: u32 = 0,
     st_rexmit: u32 = 0,
     st_bytes: u64 = 0,
+    /// Waits for the next in-order byte of 50 ms or more: how many,
+    /// their sum, and for the longest what the peer was waiting on —
+    /// ranges held past a hole (a lost frame it must send again) and
+    /// the room it had last been told of (a window it found shut).
+    st_last_ms: u64 = 0,
+    st_last_free: u32 = 0,
+    st_waits: u32 = 0,
+    st_wait_ms: u64 = 0,
+    st_worst_ms: u64 = 0,
+    st_worst_held: u8 = 0,
+    st_worst_free: u32 = 0,
+    /// Segments kept past a hole, and window updates sent.
+    st_held: u32 = 0,
+    st_wupd: u32 = 0,
     /// When the client closed: a lingering socket is kept until its FIN
     /// is acknowledged and the peer has closed too, or this long.
     closed_at: u64 = 0,
@@ -578,6 +592,18 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
             s.rcv_nxt +%= @intCast(payload.len);
             advance = true;
         } else if (payload.len <= room) {
+            const now_ms = usys.nowMs();
+            if (s.st_last_ms != 0 and now_ms - s.st_last_ms >= 50) {
+                const waited = now_ms - s.st_last_ms;
+                s.st_waits += 1;
+                s.st_wait_ms += waited;
+                if (waited > s.st_worst_ms) {
+                    s.st_worst_ms = waited;
+                    s.st_worst_held = s.n_ooo;
+                    s.st_worst_free = s.st_last_free;
+                }
+            }
+            s.st_last_ms = now_ms;
             @memcpy(rxBuf(s)[s.rx_len .. s.rx_len + payload.len], payload);
             s.rx_len += payload.len;
             s.rcv_nxt +%= @intCast(payload.len);
@@ -585,6 +611,7 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
             s.st_bytes += payload.len;
             advance = true;
             serve.oooAbsorb(s);
+            s.st_last_free = @intCast(rx_cap - s.rx_len);
         } else s.st_noroom += 1;
     } else if (payload.len > 0 and !s.lingering and seqLe(s.rcv_nxt, seq)) {
         // Past a hole: kept at its place in the window if it fits and a
@@ -595,7 +622,7 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
         // first byte (which overwrote unread bytes under a slow reader
         // and corrupted the fabric's stream in the webfab drill).
         const past_run: u64 = @as(u64, s.rx_len) + @as(u64, seq -% s.rcv_nxt);
-        if (!serve.oooStore(s, past_run, payload)) s.st_ooo += 1;
+        if (serve.oooStore(s, past_run, payload)) s.st_held += 1 else s.st_ooo += 1;
     } else if (payload.len > 0) s.st_ooo += 1;
     if (flags & F_FIN != 0 and seq +% @as(u32, @intCast(payload.len)) == s.rcv_nxt) {
         s.rcv_nxt +%= 1;
