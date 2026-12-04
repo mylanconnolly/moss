@@ -3475,7 +3475,19 @@ Order (each step ends gate-green):
         receive buffer is a line, so each read moves what is left of
         256 KB; and 500 segments in 30 000 arrived past a hole
         (measured earlier the same day), each a duplicate ACK the
-        sender may slow down for. A longer stride is faster and stores more (650
+        sender may slow down for.
+        With `debug=net` (the user, same day): 29 790 segments in
+        order and 860 past a hole in one download, 29 542 and 1 113
+        in the next; nothing dropped for room, the card and driver
+        agreeing frame for frame. The sender (the dev machine, its
+        counters across both): 22 segments sent again in 62 000, and
+        119 times it saw its segments reordered. The dev machine is
+        on Wi-Fi: the reordering is the radio's, and it is not loss.
+        So the rate is not the sender backing off, and is the Pi's
+        side keeping up. A tally of the service's own time while
+        frames arrive (`debug=net`: every 8 192 frames, the time in
+        wakes for the card, in clients' requests and in ticks) is
+        written; seen to print under QEMU, NOT YET RUN ON THE BOARD. A longer stride is faster and stores more (650
         MB/s and 4% more; 1 100 and 10%): not taken; the user will
         see this setting on the board first. ASKED FOR (the user,
         2026-12-04): how hard a volume compresses is chosen when the

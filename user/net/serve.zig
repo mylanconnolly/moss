@@ -85,12 +85,16 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
     // A machine with nothing to wait for (every address static, no
     // gateway) is settled before anyone asks.
     settleCheck();
+    const timed = usys.debugOn();
     while (true) {
         const r = usys.recvMsg(serve_a);
+        const began = if (timed) usys.cycles() else 0;
         if (r.err == .interrupted) {
             const w = usys.notifyWait(iface.irq_notif);
-            if (w.err == .ok and w.data[0] & iface.bit_irq != 0) iface.irqDrain() else iface.netTick();
+            const irq = w.err == .ok and w.data[0] & iface.bit_irq != 0;
+            if (irq) iface.irqDrain() else iface.netTick();
             settleCheck();
+            if (timed) tallyAfter(began, if (irq) .irq else .tick);
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);
@@ -102,8 +106,69 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
         if (r.err != .ok) usys.exit(179);
         iface.netTick();
         settleCheck();
+        const polled = if (timed) usys.cycles() else 0;
         answer(r);
+        if (timed) {
+            tally.req_poll +%= polled -% began;
+            tallyAfter(began, .request);
+        }
     }
+}
+
+// Where the service's time goes while frames are arriving, for whoever
+// is working on its speed (`debug=net`): said every 8192 frames
+// received. The service wakes for three things: the card's interrupt,
+// a client's request and the clock's tick. Each time it takes what
+// frames the card has, so a request's time is partly that
+// (`req_poll`), and the rest is answering it.
+const tally_frames = 8192;
+var tally: struct {
+    began: u64 = 0,
+    rx0: u64 = 0,
+    tx0: u64 = 0,
+    irq: u64 = 0,
+    irqs: u64 = 0,
+    req: u64 = 0,
+    reqs: u64 = 0,
+    req_poll: u64 = 0,
+    tick: u64 = 0,
+    ticks: u64 = 0,
+} = .{};
+
+fn tallyMs(cycles: u64) u64 {
+    return cycles * 1000 / @max(usys.cycleHz(), 1);
+}
+
+fn tallyAfter(began: u64, what: enum { irq, request, tick }) void {
+    const now = usys.cycles();
+    var rx: u64 = 0;
+    var tx: u64 = 0;
+    for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+        const k = f.nic.counters();
+        rx += k.rx_frames;
+        tx += k.tx_frames;
+    }
+    if (tally.began == 0) tally = .{ .began = began, .rx0 = rx, .tx0 = tx };
+    switch (what) {
+        .irq => {
+            tally.irq +%= now -% began;
+            tally.irqs += 1;
+        },
+        .request => {
+            tally.req +%= now -% began;
+            tally.reqs += 1;
+        },
+        .tick => {
+            tally.tick +%= now -% began;
+            tally.ticks += 1;
+        },
+    }
+    if (rx - tally.rx0 < tally_frames) return;
+    const busy = tally.irq +% tally.req +% tally.tick;
+    util.logf("netsvc: {d} frames in and {d} out over {d} ms, {d} ms of it here", .{ rx - tally.rx0, tx - tally.tx0, tallyMs(now -% tally.began), tallyMs(busy) });
+    util.logf("netsvc:   {d} ms in {d} wakes for the card, {d} ms in {d} ticks", .{ tallyMs(tally.irq), tally.irqs, tallyMs(tally.tick), tally.ticks });
+    util.logf("netsvc:   {d} ms in {d} requests: {d} taking frames first, {d} answering", .{ tallyMs(tally.req), tally.reqs, tallyMs(tally.req_poll), tallyMs(tally.req -% tally.req_poll) });
+    tally = .{};
 }
 
 // Settling: from start until every DHCP interface the boot relies on
