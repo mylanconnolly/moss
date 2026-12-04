@@ -3423,7 +3423,11 @@ Order (each step ends gate-green):
         dropped as freed before it was read. FIXED on the host
         2026-12-04 (DESIGN, "What a commit needs is still in the cache
         at the next one"): 200 reads a download on the trace, none
-        after. NOT YET RUN ON THE BOARD.
+        after. On the board (the user, 2026-12-04): 1 to 3 reads in
+        a thousand commands for 130, 38.2 MB/s, 0.6 s of 1.0 writing
+        the file. The drive is busy 150 ms of each 625; a thousand
+        commands hold 100 flushes (70 ms). The rest is the service's
+        own work, still NOT MEASURED on the board.
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
