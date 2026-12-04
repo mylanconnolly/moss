@@ -3395,6 +3395,13 @@ Order (each step ends gate-green):
         segments that arrive past a hole (500 in 30 000) are lost or
         reordered before the Pi's card. Where is NOT MEASURED (it
         would take a capture on the sender).
+        Cause (2) FIXED on the host 2026-12-04 (DESIGN, "A data run
+        starts where the last one ended"; format v5, v3 and v4 volumes
+        mount and are written as v5, an older system refuses a v5
+        volume): a data block's run begins at the sector after the
+        last one's, across a bitmap byte when it has to. The same
+        image on the host trace: 1 353 requests for 8 892, 35.0 MB
+        written for 36.7. NOT YET RUN ON THE BOARD.
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,
@@ -5279,9 +5286,10 @@ What medit has that the Editor does not, after the editing core
   to answer first.
 - ✅ **mossfs v3 — compression + encryption** (done): format rev on v2, no
   migration. Per-block LZ4 (data blocks; stored only when it saves ≥1
-  sector) over sector-granular, byte-aligned allocation (bitmap bit =
-  sector; metadata/raw runs take one full free byte, compressed runs pack
-  inside a byte; the free counter counts free bytes so the ENOSPC reserve
+  sector) over sector-granular allocation (bitmap bit =
+  sector; metadata takes one full free byte; a data run stayed inside
+  a byte until format v5, 2026-12-04, and now starts where the last
+  one ended; the free counter counts free bytes so the ENOSPC reserve
   survives fragmentation; frees and quarantine are range-aware).
   FS-native AES-256-XTS encryption (tweak = absolute sector): object
   data, indirect blocks, and the objmap are ciphertext; superblocks,

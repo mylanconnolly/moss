@@ -26,12 +26,13 @@
 //!   the SB additionally carries a keyed MAC verified at setKey — wrong
 //!   keys fail there, cleanly. Compress, then encrypt.
 //! - Free space: allocation groups with per-group CoW sector bitmaps
-//!   referenced from a CoW group table. Allocation is byte-aligned in the
-//!   bitmap: metadata/raw runs take one full free byte (8 aligned
-//!   sectors); compressed runs pack inside a single byte and never cross
-//!   byte boundaries. The free counter counts free BYTES — an exact lower
-//!   bound on metadata capacity, which keeps the ENOSPC reserve honest
-//!   under fragmentation.
+//!   referenced from a CoW group table. Metadata is byte-aligned in the
+//!   bitmap: one full free byte (8 aligned sectors). A data run (1..8
+//!   sectors) starts where the last one ended when it can (format v5;
+//!   before, it stayed inside one byte), so a stream is contiguous on
+//!   the medium; it never crosses a bitmap block. The free counter
+//!   counts free BYTES — an exact lower bound on metadata capacity,
+//!   which keeps the ENOSPC reserve honest under fragmentation.
 //! - Transactions: overlay -> commit (A) object subgraph bottom-up,
 //!   (B) space-subgraph address fixpoint, (C) bitmaps/group table filled
 //!   and written, (D) FLUSH -> superblock -> FLUSH. Freed runs are
@@ -68,7 +69,13 @@ const sb_magic = "MOS3";
 /// volume mounts unchanged (all its directories are linear) and is
 /// written as v4 from then on; only directories that outgrow one block
 /// take the new layout.
-const fs_version: u32 = 4;
+///
+/// v5 lets a data block's stored run lie across two bitmap bytes
+/// (`allocData`). Nothing a v3 or v4 volume holds reads differently, so
+/// both mount and are written as v5 from then on; a system older than
+/// v5 would trip over such a run when freeing it, and the version keeps
+/// it from mounting one.
+const fs_version: u32 = 5;
 const fs_version_min: u32 = 3;
 
 pub const DevError = error{IoError};
@@ -343,6 +350,8 @@ pub const Fs = struct {
     /// Where the allocator's scan of a group may start, for the few
     /// groups being allocated from. See `AllocHint`.
     hints: [hint_groups]AllocHint = @splat(.{}),
+    /// The sector after the last data run handed out (`allocData`).
+    data_next: u64 = 0,
     hint_next: u8 = 0,
 
     // Encryption state (volume key; per-subtree keys are a reserved hook).
@@ -1240,12 +1249,12 @@ pub const Fs = struct {
 
     // ------------------------------------------------------- allocation
     //
-    // Bitmap bit = one sector. Allocation is byte-aligned: metadata and
-    // raw data take a whole free byte (8 aligned sectors); compressed runs
-    // (psize <= 7) pack inside a single byte and never cross byte
-    // boundaries. The per-group free counter counts free BYTES, so it is
-    // an exact lower bound on full-block capacity — fragmentation from
-    // compressed runs can never starve a commit invisibly.
+    // Bitmap bit = one sector. Metadata takes a whole free byte (8
+    // aligned sectors). A data run (1..8 sectors) may lie across two
+    // bytes, never across a bitmap block. The per-group free counter
+    // counts free BYTES, so it is an exact lower bound on full-block
+    // capacity — fragmentation from data runs can never starve a commit
+    // invisibly.
 
     /// Free bitmap bytes = allocatable full 4K blocks. The ENOSPC gate.
     pub fn freeBlocksTotal(fs: *Fs) Error!u64 {
@@ -1287,43 +1296,102 @@ pub const Fs = struct {
         return getPtr(blk[(group % gt_per_block) * gt_entry_size + sub * 16 ..]);
     }
 
-    /// Allocate a full byte-aligned 8-sector run (metadata / raw blocks).
+    /// Allocate a full byte-aligned 8-sector run (metadata).
     /// Prefers groups whose bitmaps are already dirty this txg; never
     /// hands out anything overlapping a quarantined range.
     fn allocMeta(fs: *Fs) Error!u64 {
         for (&fs.wbb) |*w| {
             if (!w.used) continue;
-            if (try fs.allocRunInGroup(w.group, spb)) |a| return a;
+            if (try fs.scanGroup(w.group, spb, .free_byte)) |a| return a;
         }
         for (0..fs.gcount) |g| {
             if (fs.gfree[g] == 0) continue;
-            if (try fs.allocRunInGroup(@intCast(g), spb)) |a| return a;
+            if (try fs.scanGroup(@intCast(g), spb, .free_byte)) |a| return a;
         }
         return Error.NoSpace;
     }
 
-    /// Allocate `n` (1..7) contiguous sectors inside a single bitmap byte
-    /// (compressed data). Prefers partially-used bytes so free bytes — the
-    /// full-block capacity — are spent last.
-    fn allocSub(fs: *Fs, n: u64) Error!u64 {
-        std.debug.assert(n >= 1 and n < spb);
+    /// Allocate `n` (1..8) sectors for a data block's stored run.
+    ///
+    /// Where the last one ended, if that is free: a stream of blocks is
+    /// then one run of sectors on the medium, whatever each compressed
+    /// to, and whoever writes it out can send it as a few large
+    /// requests. Until format v5 a run stayed inside its own 4 KB place
+    /// (one bitmap byte), so every block that compressed left a gap
+    /// before the next and went to the drive as a command of its own:
+    /// 11 300 commands for a 42 MB file (Pi 5, 2026-12-04).
+    ///
+    /// Otherwise a place to start again. A free byte first, so the
+    /// stream has room after it; the part-used bytes that old runs left
+    /// are taken first only in a group that is running out of free
+    /// bytes, and last in any other. A run from here uses at most one
+    /// free byte (it begins at the start of one, or in a byte the run
+    /// before it already made part-used), which is what the ENOSPC gate
+    /// counts on.
+    fn allocData(fs: *Fs, n: u64) Error!u64 {
+        std.debug.assert(n >= 1 and n <= spb);
+        const a = (try fs.allocAt(fs.data_next, n)) orelse try fs.allocDataFresh(n);
+        fs.data_next = a + n;
+        return a;
+    }
+
+    fn allocDataFresh(fs: *Fs, n: u64) Error!u64 {
         for (&fs.wbb) |*w| {
             if (!w.used) continue;
-            if (try fs.allocRunInGroup(w.group, n)) |a| return a;
+            if (try fs.allocDataInGroup(w.group, n)) |a| return a;
         }
         for (0..fs.gcount) |g| {
             if (fs.gfree[g] == 0) continue; // conservative: free-byte gate
-            if (try fs.allocRunInGroup(@intCast(g), n)) |a| return a;
+            if (try fs.allocDataInGroup(@intCast(g), n)) |a| return a;
         }
         return Error.NoSpace;
     }
 
-    fn allocRunInGroup(fs: *Fs, group: u32, n: u64) Error!?u64 {
-        // Pass 1 (sub-byte runs only): pack into partially-used bytes.
-        if (n < spb) {
+    fn allocDataInGroup(fs: *Fs, group: u32, n: u64) Error!?u64 {
+        if (n == spb) return fs.scanGroup(group, n, .free_byte);
+        const tight = @as(u64, fs.gfree[group]) * 8 < fs.group_secs / 8;
+        if (tight) {
             if (try fs.scanGroup(group, n, .partial)) |a| return a;
         }
-        return fs.scanGroup(group, n, .free_byte);
+        if (try fs.scanGroup(group, n, .free_byte)) |a| return a;
+        if (tight) return null;
+        return fs.scanGroup(group, n, .partial);
+    }
+
+    /// Exactly [sector, sector + n), if every one of them is free, none
+    /// is quarantined, and one bitmap block covers them all. Null when
+    /// not: the caller looks elsewhere.
+    fn allocAt(fs: *Fs, sector: u64, n: u64) Error!?u64 {
+        if (sector < sb_slots * spb or sector + n > fs.nsecs) return null;
+        const group: u32 = @intCast(sector / fs.group_secs);
+        const inner = sector % fs.group_secs;
+        if (inner + n > fs.group_secs) return null;
+        const sub: u32 = @intCast(inner / bits_per_bblock);
+        if ((inner + n - 1) / bits_per_bblock != sub) return null;
+        // A full table of working bitmaps is a reason to look where
+        // one is already loaded, not to fail.
+        const w = fs.wbbFind(group, sub) orelse (fs.wbbGet(group, sub) catch |e| switch (e) {
+            Error.Overflow => return null,
+            else => return e,
+        });
+        const first = inner % bits_per_bblock;
+        for (first..first + n) |bit| {
+            if (w.data[bit / 8] & (@as(u8, 1) << @intCast(bit % 8)) != 0) return null;
+        }
+        if (fs.quarantineOverlaps(sector, n)) return null;
+        const h = fs.hintFind(group);
+        var at = first;
+        while (at < first + n) {
+            const bi: usize = @intCast(at / 8);
+            const off = at % 8;
+            const cnt = @min(8 - off, first + n - at);
+            const mask: u8 = @intCast(((@as(u16, 1) << @intCast(cnt)) - 1) << @intCast(off));
+            if (w.data[bi] == 0) fs.gfree[group] -= 1; // byte leaves the free pool
+            w.data[bi] |= mask;
+            if (h) |hp| hintByte(hp, sub * block_size + @as(u32, @intCast(bi)), w.data[bi]);
+            at += cnt;
+        }
+        return sector;
     }
 
     const ScanMode = enum { partial, free_byte };
@@ -1461,17 +1529,24 @@ pub const Fs = struct {
     fn freeInBitmap(fs: *Fs, sector: u64, len: u64) Error!void {
         const group: u32 = @intCast(sector / fs.group_secs);
         const inner = sector % fs.group_secs;
-        std.debug.assert(inner / 8 == (inner + len - 1) / 8); // never crosses a byte
-        const w = try fs.wbbGet(group, @intCast(inner / bits_per_bblock));
-        const bit_in_bb = inner % bits_per_bblock;
-        const bi: usize = @intCast(bit_in_bb / 8);
-        const off: usize = @intCast(bit_in_bb % 8);
-        const was = w.data[bi];
-        var mask: u8 = 0;
-        for (0..len) |i| mask |= @as(u8, 1) << @intCast(off + i);
-        w.data[bi] &= ~mask;
-        if (was != 0 and w.data[bi] == 0) fs.gfree[group] += 1; // byte fully free again
-        if (fs.hintFind(group)) |h| hintByte(h, @intCast(inner / 8), w.data[bi]);
+        const sub: u32 = @intCast(inner / bits_per_bblock);
+        // A run may cross a bitmap byte (v5), never a bitmap block.
+        std.debug.assert((inner + len - 1) / bits_per_bblock == sub);
+        const w = try fs.wbbGet(group, sub);
+        const h = fs.hintFind(group);
+        const first = inner % bits_per_bblock;
+        var at = first;
+        while (at < first + len) {
+            const bi: usize = @intCast(at / 8);
+            const off = at % 8;
+            const cnt = @min(8 - off, first + len - at);
+            const mask: u8 = @intCast(((@as(u16, 1) << @intCast(cnt)) - 1) << @intCast(off));
+            const was = w.data[bi];
+            w.data[bi] &= ~mask;
+            if (was != 0 and w.data[bi] == 0) fs.gfree[group] += 1; // byte fully free again
+            if (h) |hp| hintByte(hp, sub * block_size + @as(u32, @intCast(bi)), w.data[bi]);
+            at += cnt;
+        }
     }
 
     // ------------------------------------------------------------ commit
@@ -1562,7 +1637,7 @@ pub const Fs = struct {
             if (!fs.key_ok) return Error.NoKey;
             fl |= flag_enc;
         }
-        const sector = if (ps == spb) try fs.allocMeta() else try fs.allocSub(ps);
+        const sector = if (class == .data) try fs.allocData(ps) else try fs.allocMeta();
         const cs = fs.storedCsum(stored[0 .. ps * sector_size], fl & flag_enc != 0);
         if (fl & flag_enc != 0) {
             var i: u64 = 0;
@@ -2433,6 +2508,22 @@ const Audit = struct {
             std.debug.print("audit: {d} sectors in use that nothing reaches, {d} reached that the bitmaps call free\n", .{ leaked, loose });
             return error.AuditBitmapsDisagree;
         }
+        // The free counts are the bitmaps' free bytes, group by group.
+        for (0..f.gcount) |g| {
+            var free_bytes: u32 = 0;
+            for (0..f.bblocks_per_group) |sub| {
+                var bm: [block_size]u8 = undefined;
+                try f.readPtrCopy(try f.groupBitmapPtr(@intCast(g), @intCast(sub)), &bm);
+                for (bm, 0..) |b, bi| {
+                    if (sub * bits_per_bblock + bi * 8 + spb > f.group_secs) break;
+                    if (b == 0) free_bytes += 1;
+                }
+            }
+            if (free_bytes != f.gfree[g]) {
+                std.debug.print("audit: group {d} counts {d} free bytes and has {d}\n", .{ g, f.gfree[g], free_bytes });
+                return error.AuditFreeCountWrong;
+            }
+        }
     }
 };
 
@@ -2969,6 +3060,164 @@ test "superblock rotation: older valid slot wins over a torn newest" {
     var buf: [8]u8 = undefined;
     const n = try t_fs2.readObj(obj, 0, &buf);
     try testing.expectEqualStrings("one", buf[0..n]);
+}
+
+/// Block `i` of a stream whose blocks store as every length from one
+/// sector to eight: so much of it random, the rest one byte.
+fn mixedBlock(i: u64, seed: u64, out: *[block_size]u8) void {
+    var prng = std.Random.DefaultPrng.init(seed *% 1000003 +% i);
+    const noisy: usize = @intCast(((i * 5 + seed) % 9) * sector_size);
+    @memset(out, @truncate(i));
+    prng.random().bytes(out[0..@min(noisy, block_size)]);
+}
+
+/// The requests the recorded writes become when runs that touch are
+/// joined up to 64 sectors: what the service's staging sends a drive.
+fn joinedRequests(rd: *const RamDev) usize {
+    var n: usize = 0;
+    var next: u64 = 0;
+    var len: u64 = 0;
+    for (rd.wlog[0..rd.wlog_len]) |r| {
+        const sec = r & 0xffff_ffff_ffff;
+        const cnt = r >> 48;
+        if (n != 0 and sec == next and len + cnt <= 64) {
+            len += cnt;
+        } else {
+            n += 1;
+            len = cnt;
+        }
+        next = sec + cnt;
+    }
+    return n;
+}
+
+test "a stream of blocks is one run on the medium, whatever each compressed to" {
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        var rd: RamDev = undefined;
+        const dev = freshDev(&rd);
+        try fmtDev(dev);
+        try mountKeyed(&t_fs, dev);
+        const blocks = 120;
+        const obj = try t_fs.allocObject(.file, 1);
+        try t_fs.dirAdd(root_obj, "stream", obj, .file, 1);
+        try t_fs.sync(1);
+
+        var blk: [block_size]u8 = undefined;
+        for (0..blocks) |i| {
+            mixedBlock(i, 1, &blk);
+            _ = try t_fs.writeObj(obj, i * block_size, &blk, 2);
+        }
+        rd.wlog_len = 0;
+        try t_fs.sync(2);
+
+        // Every stored length is there, and the data is end to end.
+        var lens: [spb + 1]u32 = @splat(0);
+        var data_secs: u64 = 0;
+        var expect_next: u64 = 0;
+        var breaks: u32 = 0;
+        for (0..blocks) |i| {
+            const p = try t_fs.origFileBlockPtr(obj, i);
+            lens[@intCast(p.psize())] += 1;
+            data_secs += p.psize();
+            if (i != 0 and p.sec() != expect_next) breaks += 1;
+            expect_next = p.sec() + p.psize();
+        }
+        for (lens[1..]) |c| try testing.expect(c != 0);
+        // A place taken by the file's one indirect block, at most.
+        try testing.expect(breaks <= 2);
+        // 120 commands before v5; now the data's 32 KB requests and
+        // the commit's handful of metadata blocks.
+        const reqs = joinedRequests(&rd);
+        try testing.expect(reqs <= data_secs / 64 + 12);
+
+        // Read back after a remount, and the volume holds what it says.
+        try mountKeyed(&t_fs2, dev);
+        var got: [block_size]u8 = undefined;
+        for (0..blocks) |i| {
+            mixedBlock(i, 1, &blk);
+            try testing.expectEqual(block_size, try t_fs2.readObj(obj, i * block_size, &got));
+            try testing.expectEqualSlices(u8, &blk, &got);
+        }
+        try Audit.run(&t_fs2);
+    }
+}
+
+test "runs across bitmap bytes are freed, reused and counted: rewrites and deletes, audited" {
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        var rd: RamDev = undefined;
+        const dev = freshDev(&rd);
+        try fmtDev(dev);
+        try mountKeyed(&t_fs, dev);
+        // The root directory keeps its one block once it has had a
+        // name in it: measure from there.
+        const tmp = try t_fs.allocObject(.file, 1);
+        try t_fs.dirAdd(root_obj, "tmp", tmp, .file, 1);
+        try t_fs.sync(1);
+        _ = try t_fs.dirRemove(root_obj, "tmp", 1);
+        try t_fs.freeObject(tmp, 1);
+        try t_fs.sync(1);
+        const start_free = try t_fs.freeBlocksTotal();
+        const files = 4;
+        const blocks = 60;
+        var objs: [files]u32 = undefined;
+        var seeds: [files]u64 = undefined;
+        for (&objs, 0..) |*o, f| {
+            o.* = try t_fs.allocObject(.file, 1);
+            var name: [8]u8 = undefined;
+            try t_fs.dirAdd(root_obj, try std.fmt.bufPrint(&name, "f{d}", .{f}), o.*, .file, 1);
+            seeds[f] = f;
+        }
+        var blk: [block_size]u8 = undefined;
+        var got: [block_size]u8 = undefined;
+        var round: u64 = 0;
+        while (round < 12) : (round += 1) {
+            // Files written a block at a time in turn, so their runs
+            // interleave; then one is rewritten in place (its blocks a
+            // different length each), one is cut short, one emptied.
+            const f = round % files;
+            seeds[f] = 100 + round;
+            switch (round % 3) {
+                0 => {},
+                1 => try t_fs.truncateObj(objs[f], 7 * block_size + 100, round),
+                else => try t_fs.truncateObj(objs[f], 0, round),
+            }
+            for (0..blocks) |i| {
+                mixedBlock(i, seeds[f], &blk);
+                _ = try t_fs.writeObj(objs[f], i * block_size, &blk, round);
+                const g = (f + 1) % files;
+                mixedBlock(i, seeds[g], &blk);
+                _ = try t_fs.writeObj(objs[g], i * block_size, &blk, round);
+                try t_fs.maybeCommit(round);
+            }
+            try t_fs.sync(round);
+            try mountKeyed(&t_fs2, dev);
+            try Audit.run(&t_fs2);
+            for (objs, 0..) |o, fi| {
+                const st = try t_fs2.statObj(o);
+                if (st.size == 0) continue;
+                try testing.expectEqual(@as(u64, blocks * block_size), st.size);
+                for (0..blocks) |i| {
+                    mixedBlock(i, seeds[fi], &blk);
+                    try testing.expectEqual(block_size, try t_fs2.readObj(o, i * block_size, &got));
+                    try testing.expectEqualSlices(u8, &blk, &got);
+                }
+            }
+        }
+        // Everything deleted: every byte is free again.
+        for (objs, 0..) |o, f| {
+            var name: [8]u8 = undefined;
+            _ = try t_fs.dirRemove(root_obj, try std.fmt.bufPrint(&name, "f{d}", .{f}), 99);
+            try t_fs.freeObject(o, 99);
+        }
+        try t_fs.sync(99);
+        try mountKeyed(&t_fs2, dev);
+        try Audit.run(&t_fs2);
+        try testing.expectEqual(start_free, try t_fs2.freeBlocksTotal());
+    }
 }
 
 test "compression saves space; incompressible data stays raw" {

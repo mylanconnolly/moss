@@ -287,8 +287,8 @@ fn nowSec() u64 {
 // one rides the blk driver's ring transport (SQ/CQ in shared memory,
 // notification doorbells) over a 256K data window of 8 x 32K slots:
 //
-// - WRITES COALESCE AND PIPELINE: adjacent runs (the byte-aligned
-//   allocator emits mostly-sequential addresses) accumulate into an open
+// - WRITES COALESCE AND PIPELINE: adjacent runs (the allocator starts
+//   a data block's run where the last one ended) accumulate into an open
 //   32K staging slot and ship as one 64-sector request; up to 7 such
 //   requests are in flight at once. This is sound because mossfs orders
 //   writes only at dev.flush() and never reads back a sector written

@@ -1664,16 +1664,47 @@ first consumers of the locked code-sharing model: `lib/lz4.zig` and
 against OpenSSL-generated vectors and interop-checked both directions
 against the reference LZ4.
 
-- **Sector-granular, byte-aligned allocation.** A `BlockPtr` packs
+- **Sector-granular allocation.** A `BlockPtr` packs
   `[flags u8 | psize u8 | sector u48]` + 8-byte csum; the bitmap bit is
-  now a 512B sector. Allocation policy: metadata and raw data take one
-  full free bitmap *byte* (8 aligned sectors); compressed runs (1..7
-  sectors) pack inside a single byte and never cross byte boundaries.
-  The per-group free counter counts free **bytes** — an exact lower bound
-  on full-block capacity — so compressed-run fragmentation can never
-  invisibly starve a commit, and the ENOSPC reserve keeps its guarantee.
-  Frees and the quarantine are range-aware (overlap-checked): a freed
-  5-sector run and a fresh 3-sector allocation must never intersect.
+  a 512B sector. Metadata takes one full free bitmap *byte* (8 aligned
+  sectors). The per-group free counter counts free **bytes** — an exact
+  lower bound on full-block capacity — so fragmentation from data runs
+  can never invisibly starve a commit, and the ENOSPC reserve keeps its
+  guarantee. Frees and the quarantine are range-aware (overlap-checked):
+  a freed 5-sector run and a fresh 3-sector allocation must never
+  intersect.
+- **A data run starts where the last one ended (format v5,
+  2026-12-04).** Through v4 a data block's run (1..7 sectors when it
+  compressed, 8 when not) stayed inside its own bitmap byte. So every
+  block that compressed left a gap before the next, the service's
+  staging joins only runs that touch, and a download went to the drive
+  a block a command: the 42 MB kernel image was 8 892 requests on the
+  host trace, 11 300 on the Pi, where the drive sat idle half the time
+  waiting for the next one. `allocData` now tries the sector after the
+  last data run it handed out (`allocAt`: every sector free, none
+  quarantined, one bitmap block covering them all), and a run may lie
+  across two bitmap bytes. The same image is 1 353 requests and 4.5%
+  fewer sectors (the gaps were also space). When the next sectors are
+  taken it starts again at a free byte, so the stream has room after
+  it; the part-used bytes old runs left are tried first only in a
+  group down to an eighth of its bytes free, and last otherwise. A run
+  uses at most one free byte (it begins at the start of one, or in a
+  byte the run before it made part-used), which is what the write
+  gate counts on. Nothing a v3 or v4 volume holds reads differently:
+  both mount and are written as v5 from then on. A system older than
+  v5 asserts a run sits in one byte when it frees it, so the version
+  keeps it from mounting a v5 volume (it says so and serves the boot
+  archive only; nothing is wiped). The tests: a stream of blocks of
+  every stored length is end to end on the medium and few requests,
+  read back after a remount; four files interleaved, rewritten, cut
+  and emptied over twelve rounds, read back and audited each time,
+  every byte free again once they are deleted; and the audit now also
+  holds each group's free count against its bitmap. Not done: holes
+  that lie across two bytes are reused only when the stream happens
+  to arrive at them; a file's blocks written in one commit are in
+  order on the medium, but two files written together interleave;
+  the read side still fetches 32 KB at a time and has not been
+  measured against the new layout.
 - **Compression** (LZ4, data blocks only — file, dir, and symlink
   content; indirect blocks are pointer+MAC soup and stay raw): a 4K block
   is stored compressed only when that saves at least one sector. The
