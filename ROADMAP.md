@@ -3462,8 +3462,20 @@ Order (each step ends gate-green):
         against the drive). A moss download to nowhere, to compare
         like with like: `fetch URL { discard: true }` (2026-12-04;
         the body streamed as for `to`, counted and dropped; the web
-        drill takes its 4 MB body that way). NOT YET RUN ON THE
-        BOARD. A longer stride is faster and stores more (650
+        drill takes its 4 MB body that way). On the board (the
+        user, 2026-12-04, five runs): 63.4, 63.4, 63.4, 61.5,
+        59.6 MB/s. So moss takes two thirds of what Linux takes from
+        the same server over the same link (82 to 110), and "the
+        network's part is 84 MB/s" above was wrong: time not spent
+        writing the file is not time the network needed, since the
+        stack goes on receiving while the file is written. Three
+        runs alike to the digit says something paces it. What: NOT
+        YET LOOKED AT. Known of the receive path and not measured:
+        an ACK goes out for every segment (30 000 a download); the
+        receive buffer is a line, so each read moves what is left of
+        256 KB; and 500 segments in 30 000 arrived past a hole
+        (measured earlier the same day), each a duplicate ACK the
+        sender may slow down for. A longer stride is faster and stores more (650
         MB/s and 4% more; 1 100 and 10%): not taken; the user will
         see this setting on the board first. ASKED FOR (the user,
         2026-12-04): how hard a volume compresses is chosen when the
