@@ -3442,8 +3442,12 @@ Order (each step ends gate-green):
         The encoder (2026-12-04; DESIGN, same entry): a stride that
         grows across data that does not match, and matches compared
         eight bytes at a time. On the host, the same image a block at
-        a time: 482 MB/s for 384, 0.9% more stored. NOT YET RUN ON
-        THE BOARD. A longer stride is faster and stores more (650
+        a time: 482 MB/s for 384, 0.9% more stored. On the board
+        (the user, 2026-12-04): compressing 100 ms in each 16 MB for
+        126, the service 225 ms for 249, a download 38 to 41 MB/s
+        with 0.5 s of 1.0 writing the file. The first 16 MB of a
+        download over an old copy has 45 commits for 29 and 85 ms of
+        barriers for 55: the old file being freed beside it. A longer stride is faster and stores more (650
         MB/s and 4% more; 1 100 and 10%): not taken; the user will
         see this setting on the board first. ASKED FOR (the user,
         2026-12-04): how hard a volume compresses is chosen when the
