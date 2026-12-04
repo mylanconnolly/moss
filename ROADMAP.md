@@ -3407,7 +3407,12 @@ Order (each step ends gate-green):
         the writes 24 KB each. Of each 640 ms the drive is busy 185.
         In a thousand commands there are still 130 reads of 32 KB
         (each drains the write pipeline) and 83 flushes; what is read
-        while a file is only being written is NOT YET LOOKED AT.
+        while a file is only being written was the commit's own
+        metadata, pushed out of the cache by the data just written or
+        dropped as freed before it was read. FIXED on the host
+        2026-12-04 (DESIGN, "What a commit needs is still in the cache
+        at the next one"): 200 reads a download on the trace, none
+        after. NOT YET RUN ON THE BOARD.
         What the rest of the service's time is, on
         the board, is still NOT MEASURED.
       Signed manifests ✅ under QEMU on both ports (2026-12-03; DESIGN,

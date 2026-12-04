@@ -174,6 +174,7 @@ const del_entry_size = 24; // {ptr word u64, csum u64, level u8, pad}
 // ------------------------------------------------------------ capacities
 
 const rcache_n = 96;
+const rcache_written = rcache_n / 3; // slots a written data block may take
 const max_dirty_data = 160;
 const max_dirty_dnodes = 48;
 const max_wbb = 24; // working (dirty) bitmap blocks per txg
@@ -395,8 +396,12 @@ pub const Fs = struct {
     }
 
     fn cacheSlot(fs: *Fs) *RCacheEnt {
-        var best: *RCacheEnt = &fs.rc[0];
-        for (&fs.rc) |*e| {
+        return cacheSlotIn(fs.rc[rcache_written..]);
+    }
+
+    fn cacheSlotIn(among: []RCacheEnt) *RCacheEnt {
+        var best: *RCacheEnt = &among[0];
+        for (among) |*e| {
             if (e.addr == 0) return e;
             if (e.lru < best.lru) best = e;
         }
@@ -409,9 +414,17 @@ pub const Fs = struct {
         }
     }
 
-    fn cacheInsert(fs: *Fs, addr: u64, data: *const [block_size]u8) void {
+    /// `written`: a data block on its way out, which may or may not be
+    /// read again. It takes a slot from the first third of the cache
+    /// only. A commit writes up to 144 of them, and while they could
+    /// have any of the 96 slots each commit pushed out everything the
+    /// next one needed (the object map's leaf, the file's indirect
+    /// nodes, the bitmaps) and read it back from the medium, every
+    /// read waiting for the writes in flight first: 200 reads for a
+    /// 42 MB file that was only being written (2026-12-04).
+    fn cacheInsert(fs: *Fs, addr: u64, data: *const [block_size]u8, written: bool) void {
         fs.cacheDrop(addr); // never two entries for one addr
-        const e = fs.cacheSlot();
+        const e = if (written) cacheSlotIn(fs.rc[0..rcache_written]) else fs.cacheSlot();
         e.addr = addr;
         fs.lru_tick += 1;
         e.lru = fs.lru_tick;
@@ -510,7 +523,6 @@ pub const Fs = struct {
         std.mem.copyBackwards(u64, fs.freed[at + 1 .. fs.freed_count + 1], fs.freed[at..fs.freed_count]);
         fs.freed[at] = sector | (len << 48);
         fs.freed_count += 1;
-        fs.cacheDrop(sector);
     }
 
     /// Index of the first quarantined run starting at or after `sector`.
@@ -1646,7 +1658,7 @@ pub const Fs = struct {
             }
         }
         try fs.writeRun(sector, ps, stored[0 .. ps * sector_size]);
-        fs.cacheInsert(sector, data);
+        fs.cacheInsert(sector, data, class == .data);
         return .{ .w = BlockPtr.pack(sector, ps, fl), .csum = cs };
     }
 
@@ -1654,7 +1666,7 @@ pub const Fs = struct {
     /// (commit phase C: addresses were fixed in phase B).
     fn writeNewAt(fs: *Fs, sector: u64, data: *const [block_size]u8) Error!BlockPtr {
         try fs.writeRun(sector, spb, data);
-        fs.cacheInsert(sector, data);
+        fs.cacheInsert(sector, data, false);
         return .{ .w = BlockPtr.pack(sector, spb, 0), .csum = xxsum(data) };
     }
 
@@ -2018,6 +2030,13 @@ pub const Fs = struct {
         for (&fs.ddn) |*e| e.used = false;
         for (&fs.wbb) |*w| w.used = false;
         for (&fs.gtd) |*g| g.used = false;
+        // A freed block's cached copy is dropped only now. Its
+        // sectors could not be written while quarantined, so the copy
+        // stayed true, and the commit itself reads blocks it has
+        // already freed: the group table's leaf is freed when its new
+        // address is chosen and read when it is filled in, which was a
+        // read from the medium in every commit.
+        for (fs.freed[0..fs.freed_count]) |q| fs.cacheDrop(q & 0xffff_ffff_ffff);
         fs.freed_count = 0;
     }
 
@@ -2318,6 +2337,8 @@ pub const RamDev = struct {
     wlog_len: usize = 0,
     /// When set, write REQUESTS stop being applied after this many more;
     /// the final request can be torn inside the run at a sector boundary.
+    /// Read requests since last reset.
+    reads: usize = 0,
     cut_after: ?usize = null,
     tear_final: bool = false,
     dropped: usize = 0,
@@ -2336,6 +2357,7 @@ pub const RamDev = struct {
     fn doRead(ctx: *anyopaque, sector: u64, count: u64, dst: []u8) DevError!void {
         const rd: *RamDev = @ptrCast(@alignCast(ctx));
         if (sector + count > rd.secs.len or dst.len != count * sector_size) return DevError.IoError;
+        rd.reads += 1;
         for (0..count) |i| {
             @memcpy(dst[i * sector_size ..][0..sector_size], &rd.secs[@intCast(sector + i)]);
         }
@@ -3139,6 +3161,53 @@ test "a stream of blocks is one run on the medium, whatever each compressed to" 
             mixedBlock(i, 1, &blk);
             try testing.expectEqual(block_size, try t_fs2.readObj(obj, i * block_size, &got));
             try testing.expectEqualSlices(u8, &blk, &got);
+        }
+        try Audit.run(&t_fs2);
+    }
+}
+
+test "a file that is only being written reads nothing back from the medium" {
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        var rd: RamDev = undefined;
+        const dev = freshDev(&rd);
+        try fmtDev(dev);
+        try mountKeyed(&t_fs, dev);
+        const obj = try t_fs.allocObject(.file, 1);
+        try t_fs.dirAdd(root_obj, "stream", obj, .file, 1);
+        try t_fs.sync(1);
+        // As the service is driven: 32 KB a write, maybeCommit after
+        // each. Twice, the second time over the first's contents, so
+        // the deleting set is draining beside the writes.
+        const blocks = 800;
+        var chunk: [8 * block_size]u8 = undefined;
+        for (0..2) |pass| {
+            try t_fs.truncateObj(obj, 0, 2);
+            const commits = t_fs.commits;
+            rd.reads = 0;
+            var i: u64 = 0;
+            while (i < blocks) : (i += 8) {
+                for (0..8) |k| mixedBlock(i + k, pass, chunk[k * block_size ..][0..block_size]);
+                _ = try t_fs.writeObj(obj, i * block_size, &chunk, 2);
+                try t_fs.maybeCommit(2);
+            }
+            try t_fs.sync(2);
+            try testing.expect(t_fs.commits - commits >= 5);
+            // What a commit needs it wrote in the one before: the
+            // object map, the file's nodes, the bitmaps, the group
+            // table. All that is left to read is the bitmap of a
+            // group the stream reaches for the first time (these
+            // groups are 2 MB). 2.7 reads a commit before 2026-12-04.
+            try testing.expect(rd.reads <= 3);
+        }
+        try mountKeyed(&t_fs2, dev);
+        var got: [block_size]u8 = undefined;
+        var want: [block_size]u8 = undefined;
+        for (0..blocks) |i| {
+            mixedBlock(i, 1, &want);
+            try testing.expectEqual(block_size, try t_fs2.readObj(obj, i * block_size, &got));
+            try testing.expectEqualSlices(u8, &want, &got);
         }
         try Audit.run(&t_fs2);
     }

@@ -1746,6 +1746,25 @@ against the reference LZ4.
   AES is the software implementation until FP/SIMD context switching
   lands (ROADMAP), and XTS is tamper-*evident* (with the MAC), not AEAD.
 
+**What a commit needs is still in the cache at the next one
+(2026-12-04).** On the Pi a file that was only being written still had
+130 reads of 32 KB in every thousand commands, each one waiting for the
+writes in flight before it went. Two causes, both found on the host
+trace of the same 42 MB image (200 reads a download; none after).
+(1) Every block written went into the read cache, and a commit writes
+up to 144 data blocks into 96 slots, so each commit pushed out the
+object map's leaf, the file's indirect nodes and the bitmaps that the
+next one read first. A written data block now takes a slot from the
+first third of the cache only, and everything else from the rest.
+(2) Freeing a block dropped its cached copy at once, and the commit
+frees the group table's leaf when it chooses the new address and reads
+it when it fills the new one in: one read a commit by construction.
+The copy is dropped when the commit ends instead; a quarantined
+block's sectors cannot be written before then, so the copy stays true.
+A test writes a file the way the service does, twice over, and allows
+no reads but a group's bitmap on first use. Left: a commit is still
+two flushes for every 576 KB (150 a download).
+
 The read cache is keyed by masked sector address and holds the logical 4K
 plaintext, inserted only after MAC verification — cache hits may skip
 verification precisely because inserts never bypass it (the v2
