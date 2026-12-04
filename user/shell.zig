@@ -250,14 +250,51 @@ fn runScript(text: []const u8) void {
     }
 }
 
-fn repl() noreturn {
-    var editor: lineedit.Editor = .{
-        .io = .{ .ctx = @ptrCast(&host_ctx), .read = edRead, .write = edWrite, .complete = edComplete },
-        .prompt = "msh> ",
+/// Where the lines typed here are kept between sessions: a file in
+/// this shell's own view of the filesystem (a session's is its home).
+/// The editor holds the history; this program only carries it to and
+/// from the file.
+const history_path = "state/msh.history";
+var editor: lineedit.Editor = .{
+    .io = .{ .ctx = @ptrCast(&host_ctx), .read = edRead, .write = edWrite, .complete = edComplete },
+    .prompt = "msh> ",
+    // A line that changes a passphrase holds two of them.
+    .unkept = &.{"passwd"},
+};
+var history_kept = true;
+
+fn loadHistory() void {
+    if (fs_chan == 0) return;
+    line_fba.reset();
+    // No file yet is a shell that has kept nothing: no line for it.
+    const text = switch (fscmds.readFileViaR(&interp, fs_chan, fs_buf, history_path) catch return) {
+        .text => |t| t,
+        .err => return,
     };
+    editor.loadHistory(text);
+}
+
+/// The history as it now is, to its file. A shell that cannot write it
+/// says so once and goes on with what it remembers.
+fn keepHistory() void {
+    if (fs_chan == 0 or !history_kept or !editor.takeChanged()) return;
+    switch (fscmds.writeFileViaR(fs_chan, fs_buf, history_path, editor.history())) {
+        .ok => {},
+        .err => |e| {
+            history_kept = false;
+            tty.out("msh: the history is not kept past this session: cannot write " ++ history_path ++ " (");
+            tty.out(@tagName(e));
+            tty.out(")\r\n");
+        },
+    }
+}
+
+fn repl() noreturn {
+    loadHistory();
     var line: [lineedit.max_line]u8 = undefined;
     while (true) {
         const n = editor.readLine(&line);
+        keepHistory();
         const src = trim(line[0..n]);
         if (src.len == 0) continue;
         line_fba.reset();
@@ -570,7 +607,9 @@ const help_text =
     \\  str v | int text | float text | type v | to-bytes | from-bytes   (strong types: nothing coerces)
     \\  let x: { name: string } = ..; def f [n: int] -> int { .. }; match v: dir | file { .. }   (shapes, checked where they run)
     \\  x | check $Shape; shape { k: int }; signature CMD   (a shape is a value; every command declares one)
-    \\  ctrl-a/e, arrows, history, tab completes commands and paths
+    \\  ctrl-a/e, arrows, tab completes commands and paths
+    \\  history is kept between sessions (state/msh.history; a line that
+    \\  begins with a space is not); ctrl-r searches it as you type
     \\  clear (or ctrl-l) | help | exit
 ;
 

@@ -4896,6 +4896,12 @@ const shell_script = [_]Step{
     // The editor: tab completes a command, ctrl-c abandons the line.
     .{ .send = "mkd\t", .expect = "mkdir", .raw = true },
     .{ .send = "\x03", .expect = "^C", .raw = true },
+    // Ctrl-R searches what was typed: words whole or letters in order,
+    // the match on the prompt's line (this console answers no
+    // question about its cursor); Ctrl-G leaves the line as it was,
+    // Enter takes the match, and a second Enter runs it.
+    .{ .send = "\x12s5 mshrn\x07", .expect = "search> s5 mshrn  ->  run mshrun data/s5.msh", .raw = true },
+    .{ .send = "\x12s5 mshrn\r", .expect = "20" },
 };
 
 fn runShell(spec: Spec, bin: []const u8, polls: *u64) !bool {
@@ -5095,6 +5101,18 @@ fn runShellOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extr
     if (!waitFor(tap, "Welcome to moss", 300, polls) or !waitFor(tap, "msh> ", 300, polls)) {
         reportFailure(spec.name, "no startup banner / shell prompt", log_path);
         return false;
+    }
+    // The second boot of the same volume: what was typed in the first
+    // is this shell's history too (state/msh.history), before a line
+    // is typed here.
+    if (run_no == 2) {
+        tap.clear();
+        sockSend(sock, "\x12smoke hi write\x07");
+        if (!(waitFor(tap, "  ->  write data/smoke/hi.txt", 300, polls) and waitFor(tap, "msh> ", 300, polls))) {
+            tap.dumpRecent();
+            reportFailure(spec.name, "the first boot's history was not this shell's on the second", log_path);
+            return false;
+        }
     }
     for (&shell_script) |step| {
         tap.clear();

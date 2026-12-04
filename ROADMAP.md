@@ -2750,6 +2750,17 @@ not fix, each verified by reading:
   syscall and IPC paths, per-block XTS/MAC call overheads in fssvc's one
   thread, read pipelining beyond one readahead window.
 
+**The shell**
+
+- History kept between sessions, and Ctrl-R (2026-12-04; DESIGN, "The
+  shell's history is kept, and searched"): `state/msh.history` in the
+  shell's own view; the shell drill's second boot finds the first's
+  lines. NOT YET RUN ON THE BOARD, where the listed form (a terminal
+  that answers) is first seen for real. Open: the graphical terminal
+  is one line at a time and gets the one-line form, so a list there
+  needs cursor-up in `term`; two shells on one view each write the
+  whole file, the last one's wins; no `history` command.
+
 **The log**
 
 - How much a program says (2026-12-04; DESIGN, "How much a program

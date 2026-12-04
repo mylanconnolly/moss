@@ -1660,6 +1660,11 @@ pub fn build(b: *std.Build) void {
     });
     editorfile_test_mod.addImport("shared", shared_test_mod);
     const editorfile_tests = b.addTest(.{ .root_module = editorfile_test_mod });
+    const lineedit_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/lineedit.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    }) });
     const medit_test_mod = b.createModule(.{
         .root_source_file = b.path("user/medit.zig"),
         .target = host_target,
@@ -1685,6 +1690,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(guieval_tests).step);
     test_step.dependOn(&b.addRunArtifact(medit_tests).step);
     test_step.dependOn(&b.addRunArtifact(editorfile_tests).step);
+    test_step.dependOn(&b.addRunArtifact(lineedit_tests).step);
     test_step.dependOn(&b.addRunArtifact(shared_tests).step);
     test_step.dependOn(&b.addRunArtifact(dt_tests).step);
     test_step.dependOn(&b.addRunArtifact(fbcon_tests).step);

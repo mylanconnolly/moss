@@ -2,9 +2,30 @@
 //! kill/yank-free editing keys, and tab completion through a host
 //! callback. Terminal-agnostic beyond the basics every terminal speaks
 //! (CR, backspace, CSI arrows/home/end/delete, clear-to-EOL).
+//!
+//! History is text: the lines, oldest first, each ended by a newline,
+//! in a fixed buffer whose oldest lines make room for new ones. That
+//! is also what a host keeps between sessions: `history()` after a
+//! line is read (`takeChanged`), `loadHistory` before the first. This
+//! file touches no filesystem; where the text lives is the host's.
+//! A line that begins with a space is not remembered, nor one that
+//! begins with a word the host names (`unkept`: a command whose
+//! arguments are secrets).
+//!
+//! Ctrl-R searches it as fzf does: every word typed must be found in a
+//! line, its letters in order (case ignored); lines that hold the
+//! words whole come first, then the newest. Up/Down (or Ctrl-R again)
+//! choose, Enter takes the line into the editor to be run or changed,
+//! Ctrl-G or Ctrl-C leaves. The matches are listed under the prompt
+//! when the terminal answers a cursor-position question (asked each
+//! time a search starts; a real terminal answers, and the answer is
+//! its width); one that does not gets the chosen match on the prompt's
+//! own line, which needs nothing but CR and clear-to-EOL.
 
 pub const max_line = 512;
-pub const history_len = 16;
+pub const history_bytes = 16 * 1024;
+pub const max_query = 64;
+pub const max_shown = 8;
 pub const max_candidates = 32;
 pub const candidate_len = 64;
 
@@ -24,23 +45,39 @@ pub const Editor = struct {
     buf: [max_line]u8 = undefined,
     len: usize = 0,
     cursor: usize = 0,
-    hist: [history_len][max_line]u8 = undefined,
-    hist_lens: [history_len]usize = @splat(0),
-    hist_count: usize = 0,
-    /// Browsing position: hist_count = editing the live line.
+    /// Lines whose first word is one of these are not remembered.
+    unkept: []const []const u8 = &.{},
+    hist: [history_bytes]u8 = undefined,
+    hist_len: usize = 0,
+    hist_changed: bool = false,
+    /// Browsing position: where a line starts in `hist`; hist_len =
+    /// editing the live line.
     hist_pos: usize = 0,
     saved: [max_line]u8 = undefined,
     saved_len: usize = 0,
     esc: enum { none, esc, csi } = .none,
     csi_arg: usize = 0,
+    csi_first: usize = 0,
+    searching: bool = false,
+    query: [max_query]u8 = undefined,
+    query_len: usize = 0,
+    /// Which match is chosen (0: the best), and where each shown one
+    /// starts in `hist`.
+    sel: usize = 0,
+    shown: [max_shown]usize = undefined,
+    n_shown: usize = 0,
+    /// The terminal's width, once it has answered; 0: it has not, and
+    /// nothing is drawn below the prompt's line.
+    cols: usize = 0,
 
     /// Edit one line. Returns the line (empty on ctrl-c). The prompt is
     /// printed here so redraws can reproduce it.
     pub fn readLine(e: *Editor, out: []u8) usize {
         e.len = 0;
         e.cursor = 0;
-        e.hist_pos = e.hist_count;
+        e.hist_pos = e.hist_len;
         e.esc = .none;
+        e.searching = false;
         e.io.write(e.io.ctx, e.prompt);
         var chunk: [64]u8 = undefined;
         while (true) {
@@ -72,7 +109,11 @@ pub const Editor = struct {
                 if (c == '[' or c == 'O') {
                     e.esc = .csi;
                     e.csi_arg = 0;
-                } else e.esc = .none;
+                    e.csi_first = 0;
+                } else {
+                    e.esc = .none;
+                    if (e.searching) e.searchEnd(false);
+                }
                 return .none;
             },
             .csi => {
@@ -80,7 +121,29 @@ pub const Editor = struct {
                     e.csi_arg = e.csi_arg * 10 + (c - '0');
                     return .none;
                 }
+                if (c == ';') {
+                    e.csi_first = e.csi_arg;
+                    e.csi_arg = 0;
+                    return .none;
+                }
                 e.esc = .none;
+                if (c == 'R') {
+                    // The terminal's answer to where its cursor is,
+                    // asked from its right edge: its width.
+                    if (e.csi_arg >= 20 and e.cols != e.csi_arg) {
+                        e.cols = e.csi_arg;
+                        if (e.searching) e.searchDraw();
+                    }
+                    return .none;
+                }
+                if (e.searching) {
+                    switch (c) {
+                        'A' => e.searchMove(false),
+                        'B' => e.searchMove(true),
+                        else => {},
+                    }
+                    return .none;
+                }
                 switch (c) {
                     'A' => e.histMove(true),
                     'B' => e.histMove(false),
@@ -106,10 +169,36 @@ pub const Editor = struct {
             },
             .none => {},
         }
+        if (e.searching) {
+            switch (c) {
+                '\r', '\n', 0x09 => e.searchEnd(true),
+                0x03, 0x07 => e.searchEnd(false),
+                0x1b => e.esc = .esc,
+                0x12, 0x0e => e.searchMove(true),
+                0x10 => e.searchMove(false),
+                0x7f, 0x08 => if (e.query_len > 0) {
+                    e.query_len -= 1;
+                    // A whole character, not a byte of one.
+                    while (e.query_len > 0 and e.query[e.query_len] & 0xc0 == 0x80) e.query_len -= 1;
+                    e.searchFind();
+                },
+                0x15 => {
+                    e.query_len = 0;
+                    e.searchFind();
+                },
+                else => if (((c >= 0x20 and c < 0x7f) or c >= 0x80) and e.query_len < max_query) {
+                    e.query[e.query_len] = c;
+                    e.query_len += 1;
+                    e.searchFind();
+                },
+            }
+            return .none;
+        }
         switch (c) {
             '\r', '\n' => return .done,
             0x03 => return .cancel,
             0x1b => e.esc = .esc,
+            0x12 => e.searchBegin(),
             0x7f, 0x08 => if (e.cursor > 0) {
                 e.cursor -= 1;
                 e.deleteAt();
@@ -209,41 +298,205 @@ pub const Editor = struct {
 
     // ------------------------------------------------------------ history
 
-    fn remember(e: *Editor) void {
-        if (e.len == 0) return;
-        if (e.hist_count > 0) {
-            const last = (e.hist_count - 1) % history_len;
-            if (e.hist_lens[last] == e.len and eql(e.hist[last][0..e.len], e.buf[0..e.len])) return;
+    /// The history as text, for a host to keep.
+    pub fn history(e: *const Editor) []const u8 {
+        return e.hist[0..e.hist_len];
+    }
+
+    /// Whether the history changed since this was last asked.
+    pub fn takeChanged(e: *Editor) bool {
+        defer e.hist_changed = false;
+        return e.hist_changed;
+    }
+
+    /// Start from kept history: its lines, the newest that fit.
+    pub fn loadHistory(e: *Editor, text: []const u8) void {
+        e.hist_len = 0;
+        var at: usize = 0;
+        while (at < text.len) {
+            var stop = at;
+            while (stop < text.len and text[stop] != '\n') stop += 1;
+            e.add(text[at..stop]);
+            at = stop + 1;
         }
-        const slot = e.hist_count % history_len;
-        @memcpy(e.hist[slot][0..e.len], e.buf[0..e.len]);
-        e.hist_lens[slot] = e.len;
-        e.hist_count += 1;
+        e.hist_pos = e.hist_len;
+        e.hist_changed = false;
+    }
+
+    /// The line that starts at `at`.
+    fn entry(e: *const Editor, at: usize) []const u8 {
+        var stop = at;
+        while (stop < e.hist_len and e.hist[stop] != '\n') stop += 1;
+        return e.hist[at..stop];
+    }
+
+    /// Where the line before the one at `at` starts (`at` may be
+    /// hist_len); null at the oldest.
+    fn before(e: *const Editor, at: usize) ?usize {
+        if (at == 0) return null;
+        var s = at - 1; // the newline that ends the one before
+        while (s > 0 and e.hist[s - 1] != '\n') s -= 1;
+        return s;
+    }
+
+    fn add(e: *Editor, line: []const u8) void {
+        if (line.len == 0 or line.len > max_line) return;
+        for (line) |c| if (c < 0x20 or c == 0x7f) return;
+        if (e.before(e.hist_len)) |last| if (eql(e.entry(last), line)) return;
+        // The oldest lines make room.
+        while (e.hist_len + line.len + 1 > history_bytes) {
+            const first = e.entry(0).len + 1;
+            for (first..e.hist_len) |i| e.hist[i - first] = e.hist[i];
+            e.hist_len -= first;
+        }
+        @memcpy(e.hist[e.hist_len..][0..line.len], line);
+        e.hist[e.hist_len + line.len] = '\n';
+        e.hist_len += line.len + 1;
+        e.hist_changed = true;
+    }
+
+    fn remember(e: *Editor) void {
+        const line = e.buf[0..e.len];
+        if (line.len == 0 or line[0] == ' ') return;
+        var word: usize = 0;
+        while (word < line.len and line[word] != ' ') word += 1;
+        for (e.unkept) |u| if (eql(u, line[0..word])) return;
+        e.add(line);
     }
 
     fn histMove(e: *Editor, up: bool) void {
-        const oldest = if (e.hist_count > history_len) e.hist_count - history_len else 0;
         if (up) {
-            if (e.hist_pos == oldest) return;
-            if (e.hist_pos == e.hist_count) {
+            const prev = e.before(e.hist_pos) orelse return;
+            if (e.hist_pos == e.hist_len) {
                 @memcpy(e.saved[0..e.len], e.buf[0..e.len]);
                 e.saved_len = e.len;
             }
-            e.hist_pos -= 1;
+            e.hist_pos = prev;
         } else {
-            if (e.hist_pos == e.hist_count) return;
-            e.hist_pos += 1;
+            if (e.hist_pos == e.hist_len) return;
+            e.hist_pos += e.entry(e.hist_pos).len + 1;
         }
-        if (e.hist_pos == e.hist_count) {
+        if (e.hist_pos == e.hist_len) {
             @memcpy(e.buf[0..e.saved_len], e.saved[0..e.saved_len]);
             e.len = e.saved_len;
         } else {
-            const slot = e.hist_pos % history_len;
-            @memcpy(e.buf[0..e.hist_lens[slot]], e.hist[slot][0..e.hist_lens[slot]]);
-            e.len = e.hist_lens[slot];
+            const text = e.entry(e.hist_pos);
+            @memcpy(e.buf[0..text.len], text);
+            e.len = text.len;
         }
         e.cursor = e.len;
         e.redraw();
+    }
+
+    // ------------------------------------------------------------- search
+
+    fn searchBegin(e: *Editor) void {
+        @memcpy(e.saved[0..e.len], e.buf[0..e.len]);
+        e.saved_len = e.len;
+        e.searching = true;
+        e.query_len = 0;
+        // Ask the terminal where its cursor is from its right edge. One
+        // that answers (`CSI row ; col R`, read like any key) has a
+        // width and can be drawn below the prompt; one that does not
+        // never says so, and nothing waits for it.
+        e.io.write(e.io.ctx, "\x1b[999C\x1b[6n");
+        e.searchFind();
+    }
+
+    fn searchFind(e: *Editor) void {
+        e.sel = 0;
+        e.n_shown = 0;
+        var score: [max_shown]u8 = undefined;
+        var at = e.hist_len;
+        while (e.before(at)) |s| : (at = s) {
+            const text = e.entry(s);
+            const sc = matchScore(text, e.query[0..e.query_len]);
+            if (sc == 0) continue;
+            var dup = false;
+            for (e.shown[0..e.n_shown]) |o| {
+                if (eql(e.entry(o), text)) dup = true;
+            }
+            if (dup) continue;
+            // After every line that scores as well: those are newer.
+            var i = e.n_shown;
+            while (i > 0 and score[i - 1] < sc) i -= 1;
+            if (i == max_shown) continue;
+            const last = @min(e.n_shown, max_shown - 1);
+            var k = last;
+            while (k > i) : (k -= 1) {
+                e.shown[k] = e.shown[k - 1];
+                score[k] = score[k - 1];
+            }
+            e.shown[i] = s;
+            score[i] = sc;
+            if (e.n_shown < max_shown) e.n_shown += 1;
+        }
+        e.searchDraw();
+    }
+
+    fn searchMove(e: *Editor, down: bool) void {
+        if (e.n_shown == 0) return;
+        if (down) {
+            if (e.sel + 1 < e.n_shown) e.sel += 1;
+        } else if (e.sel > 0) e.sel -= 1;
+        e.searchDraw();
+    }
+
+    /// Leave the search: with the chosen line in the editor, or with
+    /// the line as it was.
+    fn searchEnd(e: *Editor, take: bool) void {
+        e.searching = false;
+        if (take and e.n_shown > 0) {
+            const text = e.entry(e.shown[e.sel]);
+            @memcpy(e.buf[0..text.len], text);
+            e.len = text.len;
+        } else {
+            @memcpy(e.buf[0..e.saved_len], e.saved[0..e.saved_len]);
+            e.len = e.saved_len;
+        }
+        e.cursor = e.len;
+        e.hist_pos = e.hist_len;
+        e.io.write(e.io.ctx, "\r");
+        if (e.cols != 0) e.io.write(e.io.ctx, "\x1b[J");
+        e.redraw();
+    }
+
+    const search_prompt = "search> ";
+
+    fn searchDraw(e: *Editor) void {
+        const w = e.io.write;
+        const q = e.query[0..e.query_len];
+        w(e.io.ctx, "\r");
+        w(e.io.ctx, search_prompt);
+        w(e.io.ctx, q);
+        if (e.cols == 0) {
+            // One line: the chosen match after the words.
+            if (e.n_shown > 0) {
+                w(e.io.ctx, "  ->  ");
+                w(e.io.ctx, e.entry(e.shown[e.sel]));
+            } else if (e.query_len > 0) w(e.io.ctx, "  (nothing)");
+            w(e.io.ctx, "\x1b[K");
+            return;
+        }
+        w(e.io.ctx, "\x1b[K");
+        // The matches under it, each cut to the width so that none
+        // wraps and the way back up is a known number of lines.
+        w(e.io.ctx, "\r\n\x1b[J");
+        var lines: usize = 1;
+        if (e.n_shown == 0) {
+            w(e.io.ctx, "  (nothing)");
+        } else for (e.shown[0..e.n_shown], 0..) |s, i| {
+            if (i != 0) {
+                w(e.io.ctx, "\r\n");
+                lines += 1;
+            }
+            w(e.io.ctx, if (i == e.sel) "> " else "  ");
+            w(e.io.ctx, cutTo(e.entry(s), e.cols - 3));
+        }
+        var seq: [16]u8 = undefined;
+        w(e.io.ctx, seq[0..fmtCsi(&seq, lines, 'A')]);
+        w(e.io.ctx, "\r");
+        w(e.io.ctx, seq[0..fmtCsi(&seq, search_prompt.len + chars(q), 'C')]);
     }
 
     // --------------------------------------------------------- completion
@@ -304,10 +557,226 @@ pub const Editor = struct {
     }
 };
 
+/// Characters in UTF-8 text (what a terminal's cursor moves by).
+fn chars(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |c| {
+        if (c & 0xc0 != 0x80) n += 1;
+    }
+    return n;
+}
+
+/// The first `max` characters of `text`.
+fn cutTo(text: []const u8, max: usize) []const u8 {
+    var n: usize = 0;
+    for (text, 0..) |c, i| {
+        if (c & 0xc0 == 0x80) continue;
+        if (n == max) return text[0..i];
+        n += 1;
+    }
+    return text;
+}
+
+fn lower(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+/// How well `text` answers `query`: 0, not at all; 1, every word of
+/// the query is in it with its letters in order; 2, every word is in
+/// it whole. An empty query is answered by everything.
+pub fn matchScore(text: []const u8, query: []const u8) u8 {
+    var score: u8 = 2;
+    var at: usize = 0;
+    while (at < query.len) {
+        while (at < query.len and query[at] == ' ') at += 1;
+        var end = at;
+        while (end < query.len and query[end] != ' ') end += 1;
+        const word = query[at..end];
+        at = end;
+        if (word.len == 0) continue;
+        if (holds(text, word)) continue;
+        var k: usize = 0;
+        for (text) |c| {
+            if (k < word.len and lower(c) == lower(word[k])) k += 1;
+        }
+        if (k < word.len) return 0;
+        score = 1;
+    }
+    return score;
+}
+
+fn holds(text: []const u8, word: []const u8) bool {
+    if (word.len > text.len) return false;
+    var i: usize = 0;
+    while (i + word.len <= text.len) : (i += 1) {
+        var k: usize = 0;
+        while (k < word.len and lower(text[i + k]) == lower(word[k])) k += 1;
+        if (k == word.len) return true;
+    }
+    return false;
+}
+
 fn eql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
         if (x != y) return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------- tests
+
+const std = @import("std");
+
+/// A terminal for the tests: keys to be read, and what was written.
+const Fake = struct {
+    keys: []const u8 = "",
+    at: usize = 0,
+    out: [8192]u8 = undefined,
+    n: usize = 0,
+
+    fn read(ctx: *anyopaque, buf: []u8) usize {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        // One key at a time, as a console gives them.
+        buf[0] = f.keys[f.at];
+        f.at += 1;
+        return 1;
+    }
+
+    fn write(ctx: *anyopaque, bytes: []const u8) void {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        const k = @min(bytes.len, f.out.len - f.n);
+        @memcpy(f.out[f.n..][0..k], bytes[0..k]);
+        f.n += k;
+    }
+
+    fn complete(_: *anyopaque, _: []const u8, _: bool, _: *[max_candidates][candidate_len]u8, _: *[max_candidates]usize) usize {
+        return 0;
+    }
+
+    fn editor(f: *Fake) Editor {
+        return .{ .io = .{ .ctx = f, .read = read, .write = write, .complete = complete }, .prompt = "> " };
+    }
+
+    fn line(f: *Fake, e: *Editor, keys: []const u8, buf: *[max_line]u8) []const u8 {
+        f.keys = keys;
+        f.at = 0;
+        f.n = 0;
+        return buf[0..e.readLine(buf)];
+    }
+
+    fn wrote(f: *const Fake, text: []const u8) bool {
+        return std.mem.indexOf(u8, f.out[0..f.n], text) != null;
+    }
+};
+
+test "history is text: lines kept, the same one twice running kept once, and Up walks it" {
+    var f: Fake = .{};
+    var e = f.editor();
+    var b: [max_line]u8 = undefined;
+    _ = f.line(&e, "one\r", &b);
+    _ = f.line(&e, "two\r", &b);
+    _ = f.line(&e, "two\r", &b);
+    try std.testing.expectEqualStrings("one\ntwo\n", e.history());
+    try std.testing.expect(e.takeChanged());
+    try std.testing.expect(!e.takeChanged());
+    try std.testing.expectEqualStrings("one", f.line(&e, "\x1b[A\x1b[A\r", &b));
+    // Up past the oldest stays; Down past the newest is the live line.
+    try std.testing.expectEqualStrings("live", f.line(&e, "live\x1b[A\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\x1b[B\x1b[B\r", &b));
+}
+
+test "a line that begins with a space, or with an unkept word, is not remembered" {
+    var f: Fake = .{};
+    var e = f.editor();
+    e.unkept = &.{"passwd"};
+    var b: [max_line]u8 = undefined;
+    _ = f.line(&e, " secret thing\r", &b);
+    _ = f.line(&e, "passwd old new\r", &b);
+    _ = f.line(&e, "passwdx\r", &b);
+    try std.testing.expectEqualStrings("passwdx\n", e.history());
+}
+
+test "kept history loads, and a full buffer loses its oldest lines whole" {
+    var f: Fake = .{};
+    var e = f.editor();
+    e.loadHistory("alpha\nbeta\n\nbad\x07line\ngamma");
+    try std.testing.expectEqualStrings("alpha\nbeta\ngamma\n", e.history());
+    try std.testing.expect(!e.takeChanged());
+    var b: [max_line]u8 = undefined;
+    try std.testing.expectEqualStrings("gamma", f.line(&e, "\x1b[A\r", &b));
+
+    var big: [history_bytes * 2]u8 = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (n + 40 < big.len) : (i += 1) {
+        n += (std.fmt.bufPrint(big[n..], "command number {d} with some words\n", .{i}) catch unreachable).len;
+    }
+    e.loadHistory(big[0..n]);
+    const h = e.history();
+    try std.testing.expect(h.len <= history_bytes and h.len > history_bytes - 64);
+    try std.testing.expect(std.mem.startsWith(u8, h, "command number "));
+    try std.testing.expect(h[h.len - 1] == '\n');
+    var last: [64]u8 = undefined;
+    const want = std.fmt.bufPrint(&last, "command number {d} with some words\n", .{i - 1}) catch unreachable;
+    try std.testing.expect(std.mem.endsWith(u8, h, want));
+}
+
+test "matching: words whole, letters in order, or not at all" {
+    try std.testing.expectEqual(@as(u8, 2), matchScore("fetch http://host/kernel8.img", ""));
+    try std.testing.expectEqual(@as(u8, 2), matchScore("fetch http://host/kernel8.img", "kernel fetch"));
+    try std.testing.expectEqual(@as(u8, 2), matchScore("Power Restart", "restart"));
+    try std.testing.expectEqual(@as(u8, 1), matchScore("fetch http://host/kernel8.img", "ftch"));
+    try std.testing.expectEqual(@as(u8, 1), matchScore("boot-flags-set quiet", "bfs quiet"));
+    try std.testing.expectEqual(@as(u8, 0), matchScore("update", "fetch"));
+    try std.testing.expectEqual(@as(u8, 0), matchScore("update", "etadpu"));
+}
+
+test "ctrl-r on a terminal that answers nothing: the match on the prompt's line" {
+    var f: Fake = .{};
+    var e = f.editor();
+    e.loadHistory("update\nfetch http://a/kernel8.img\npower restart\nfetch http://b/other\n");
+    var b: [max_line]u8 = undefined;
+    // Words whole beat letters in order; among equals the newest.
+    try std.testing.expectEqualStrings("fetch http://b/other", f.line(&e, "\x12fetch\r\r", &b));
+    try std.testing.expect(f.wrote("search> fetch  ->  fetch http://b/other"));
+    try std.testing.expect(!f.wrote("\x1b[J"));
+    // Ctrl-R again: the next one.
+    try std.testing.expectEqualStrings("fetch http://a/kernel8.img", f.line(&e, "\x12fetch\x12\r\r", &b));
+    // The taken line is in the editor to be changed before it runs.
+    try std.testing.expectEqualStrings("power restart now", f.line(&e, "\x12pwr\r now\r", &b));
+    // Ctrl-G leaves with the line as it was.
+    try std.testing.expectEqualStrings("typed", f.line(&e, "typed\x12fetch\x07\r", &b));
+    // Nothing matches: Enter leaves with the line as it was.
+    try std.testing.expectEqualStrings("", f.line(&e, "\x12zzzz\r\r", &b));
+    try std.testing.expect(f.wrote("(nothing)"));
+    // Backspace takes a letter of the query back.
+    try std.testing.expectEqualStrings("update", f.line(&e, "\x12updx\x7f\r\r", &b));
+}
+
+test "ctrl-r on a terminal that answers: the matches listed under the prompt, cut to its width" {
+    var f: Fake = .{};
+    var e = f.editor();
+    e.loadHistory("update\nfetch http://a/kernel8.img a-very-long-tail-that-would-wrap\nfetch http://b/other\n");
+    var b: [max_line]u8 = undefined;
+    // The terminal's answer (24 rows, 30 wide) arrives as keys do.
+    const got = f.line(&e, "\x12\x1b[24;30Rfetch\x1b[B\r\r", &b);
+    try std.testing.expectEqualStrings("fetch http://a/kernel8.img a-very-long-tail-that-would-wrap", got);
+    try std.testing.expect(f.wrote("\x1b[999C\x1b[6n"));
+    try std.testing.expectEqual(@as(usize, 30), e.cols);
+    try std.testing.expect(f.wrote("> fetch http://b/other"));
+    // Cut to 27 characters: no line of the list wraps.
+    try std.testing.expect(f.wrote("  fetch http://a/kernel8.img \r"));
+    try std.testing.expect(f.wrote("> fetch http://a/kernel8.img \x1b"));
+    // Two lines listed, so back up two; and the list cleared on leaving.
+    try std.testing.expect(f.wrote("\x1b[2A"));
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, f.out[0..f.n], "\r\n"), "a-very-long-tail-that-would-wrap\x1b[K"));
+}
+
+test "the same line many times in history is listed once" {
+    var f: Fake = .{};
+    var e = f.editor();
+    e.loadHistory("update\nls\nupdate\nls\nupdate\n");
+    var b: [max_line]u8 = undefined;
+    _ = f.line(&e, "\x12\x07\r", &b);
+    try std.testing.expectEqual(@as(usize, 2), e.n_shown);
 }

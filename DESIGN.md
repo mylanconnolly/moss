@@ -1902,6 +1902,33 @@ the first prompt. A script renders every top-level statement's value as
 it goes, the way the prompt does — the first cut rendered only the
 last, and a startup script ending in a `def` printed nothing.
 
+**The shell's history is kept, and searched (2026-12-04).** Sixteen
+lines in memory were gone at every restart, on a board whose test
+loop is a restart. History is now text in the editor (the lines,
+oldest first, 16 KB, the oldest making room), and the same text is
+what is kept: the shell writes it to `state/msh.history` after a line
+that changed it and reads it before the first prompt. The editor
+touches no filesystem; the file is in the shell's own view, so a
+session's history is in its home and nobody gained a capability. A
+line that begins with a space is not remembered, nor one whose first
+word the shell names (`passwd`, whose arguments are passphrases). A
+shell that cannot write the file says so once and goes on.
+
+Ctrl-R searches as fzf does: every word typed must be in a line with
+its letters in order, lines holding the words whole come first, then
+the newest; a line is listed once however often it was typed. Enter
+takes the match into the editor rather than running it. Where the
+matches are drawn depends on the terminal, and the editor cannot know
+what it is talking to: moss's own graphical terminal has one active
+line and no cursor-up, a serial line ends in whatever the person runs.
+So it asks: starting a search writes "go to the right edge; where is
+the cursor?" (`CSI 999 C`, `CSI 6 n`), and an answer, which arrives as
+keys do, is both the proof that the terminal moves its cursor and its
+width. Then the matches are listed under the prompt, each cut to the
+width so none wraps and the way back up is a known count. A terminal
+that never answers gets the chosen match on the prompt's own line.
+Nothing waits for the answer, so there is no timeout to get wrong.
+
 **mshl v3, stage 1 (as built, 2026-09-03): the language core.** The
 decisions in ROADMAP's locked table, built on the host first, with the
 shell as the only host so far. *Functions are values*: `fn [params]
