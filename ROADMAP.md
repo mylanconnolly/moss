@@ -3447,7 +3447,16 @@ Order (each step ends gate-green):
         126, the service 225 ms for 249, a download 38 to 41 MB/s
         with 0.5 s of 1.0 writing the file. The first 16 MB of a
         download over an old copy has 45 commits for 29 and 85 ms of
-        barriers for 55: the old file being freed beside it. A longer stride is faster and stores more (650
+        barriers for 55: the old file being freed beside it.
+        Beside Raspberry Pi OS on the same board, link and server
+        (the user, 2026-12-04, one run each, booted from an SD card
+        the dev machine writes at 35 MB/s): the file to /dev/null,
+        83 MB/s (0.53 s); to the card and synced, 1.73 s, 24 MB/s.
+        moss: 1.0 s to the NVMe drive, compressed, encrypted and
+        checksummed, 0.5 s of it not writing, which is the same
+        83 MB/s for the network's part. So the network path is where
+        Linux's is on this link; the storage halves are not
+        comparable (a card against the drive). A longer stride is faster and stores more (650
         MB/s and 4% more; 1 100 and 10%): not taken; the user will
         see this setting on the board first. ASKED FOR (the user,
         2026-12-04): how hard a volume compresses is chosen when the
