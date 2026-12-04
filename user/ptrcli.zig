@@ -47,7 +47,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     disp = setup.cap(.display);
     if (disp == 0) {
-        _ = usys.log(log_h, "ptrcli: no display channel");
+        _ = usys.warn(log_h, "ptrcli: no display channel");
         usys.exit(169);
     }
     const cs = switch (usys.callTypedCap(shared.GpuReq, shared.GpuResp, disp, .{ .create_surface = .{ .xy = shared.packPair(win_x, win_y), .wh = shared.packPair(win_w, win_h) } }, 0)) {

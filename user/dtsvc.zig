@@ -116,14 +116,14 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     platform_h = setup.cap(.platform);
     if (platform_h == 0) {
-        _ = usys.log(log_h, "dtsvc: not handed the platform capability; nothing to enumerate");
+        _ = usys.warn(log_h, "dtsvc: not handed the platform capability; nothing to enumerate");
         usys.exit(0);
     }
     const m = usys.devicetreeMap(platform_h);
     if (m.err == .ok) {
         if (dt.Fdt.parse(@ptrFromInt(m.data[0]))) |fdt| {
             if (fdt.totalSize() <= m.data[1]) enumerate(log_h, fdt);
-        } else |_| _ = usys.log(log_h, "dtsvc: the firmware's devicetree does not parse");
+        } else |_| _ = usys.warn(log_h, "dtsvc: the firmware's devicetree does not parse");
     }
     if (nfound == 0) _ = usys.log(log_h, "dtsvc: no devices this system has a driver for in the devicetree");
 
@@ -154,10 +154,10 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
     if (fdt.stdoutPath()) |path| {
         if (fdt.deviceByPath(path)) |d| {
             if (!d.is("arm,pl011")) {
-                _ = usys.log(log_h, "dtsvc: the console the firmware names is not a PL011; no serial console driver for it");
+                _ = usys.warn(log_h, "dtsvc: the console the firmware names is not a PL011; no serial console driver for it");
             } else if (d.intid) |intid| {
                 register(log_h, .uart, d, intid);
-            } else _ = usys.log(log_h, "dtsvc: the console UART has no interrupt in the devicetree; not registered");
+            } else _ = usys.warn(log_h, "dtsvc: the console UART has no interrupt in the devicetree; not registered");
         }
     }
     for (known) |k| {
@@ -192,7 +192,7 @@ fn registerAt(log_h: u64, kind: shared.DeviceKind, base: u64, len: u64) void {
     if (nfound == max_found) return;
     const r = usys.platformRegister(platform_h, @intFromEnum(kind), base, len, 0, 0);
     if (r.err != .ok) {
-        _ = usys.log(log_h, "dtsvc: a device the tree has no node for (behind a PCIe link) could not be registered");
+        _ = usys.warn(log_h, "dtsvc: a device the tree has no node for (behind a PCIe link) could not be registered");
         return;
     }
     found[nfound] = .{ .cap = r.data[0], .kind = @intFromEnum(kind) };
@@ -209,7 +209,7 @@ fn register(log_h: u64, kind: shared.DeviceKind, d: dt.Fdt.Device, intid: u32) v
     const ident: u64 = if (d.mac) |m| shared.macIdent(m) else 0;
     const r = usys.platformRegister(platform_h, @intFromEnum(kind), first, len, intid, ident);
     if (r.err != .ok) {
-        _ = usys.log(log_h, if (r.err == .denied) "dtsvc: the kernel refused a device the devicetree describes (its range or interrupt is not a device's to have)" else "dtsvc: a device could not be registered");
+        _ = usys.warn(log_h, if (r.err == .denied) "dtsvc: the kernel refused a device the devicetree describes (its range or interrupt is not a device's to have)" else "dtsvc: a device could not be registered");
         return;
     }
     found[nfound] = .{ .cap = r.data[0], .kind = @intFromEnum(kind) };

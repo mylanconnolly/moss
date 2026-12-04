@@ -33,7 +33,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     const disp = setup.cap(.display);
     if (disp == 0) {
-        _ = usys.log(log_h, "gpucli: no display channel");
+        _ = usys.warn(log_h, "gpucli: no display channel");
         usys.exit(169);
     }
 
@@ -48,26 +48,26 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const cs = switch (usys.callTypedCap(shared.GpuReq, shared.GpuResp, disp, .{ .create_surface = .{ .xy = 0, .wh = 0 } }, 0)) {
         .ok => |ok| ok,
         .err => {
-            _ = usys.log(log_h, "gpucli: create_surface failed");
+            _ = usys.warn(log_h, "gpucli: create_surface failed");
             usys.exit(180);
         },
     };
     const surface = switch (cs.rep) {
         .created => |c| c.surface,
         else => {
-            _ = usys.log(log_h, "gpucli: create_surface refused");
+            _ = usys.warn(log_h, "gpucli: create_surface refused");
             usys.exit(181);
         },
     };
     const w: usize = shared.unpackHi(cs.rep.created.wh);
     const h: usize = shared.unpackLo(cs.rep.created.wh);
     if (cs.cap == 0) {
-        _ = usys.log(log_h, "gpucli: no surface buffer");
+        _ = usys.warn(log_h, "gpucli: no surface buffer");
         usys.exit(182);
     }
     const m = usys.shmMap(cs.cap);
     if (m.err != .ok) {
-        _ = usys.log(log_h, "gpucli: cannot map the surface");
+        _ = usys.warn(log_h, "gpucli: cannot map the surface");
         usys.exit(183);
     }
     const px: [*]volatile u32 = @ptrFromInt(m.data[0]);
@@ -76,7 +76,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     // Fill the whole surface with colour A and commit the full rect.
     for (0..w * h) |i| px[i] = colour_a;
     if (!commit(disp, surface, 0, 0, @intCast(w), @intCast(h))) {
-        _ = usys.log(log_h, "gpucli: full commit failed");
+        _ = usys.warn(log_h, "gpucli: full commit failed");
         usys.exit(184);
     }
 
@@ -91,7 +91,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         while (xx < rw) : (xx += 1) px[(ry + yy) * stride + (rx + xx)] = colour_b;
     }
     if (!commit(disp, surface, @intCast(rx), @intCast(ry), @intCast(rw), @intCast(rh))) {
-        _ = usys.log(log_h, "gpucli: rect commit failed");
+        _ = usys.warn(log_h, "gpucli: rect commit failed");
         usys.exit(185);
     }
 

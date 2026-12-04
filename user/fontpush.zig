@@ -28,7 +28,7 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 
 var glog: u64 = 0;
 fn fail(msg: []const u8) noreturn {
-    _ = usys.log(glog, msg);
+    _ = usys.warn(glog, msg);
     usys.exit(1);
 }
 

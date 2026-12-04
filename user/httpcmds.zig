@@ -376,7 +376,7 @@ fn sendFile(n: *Net, it: *mshl.Interp, c: Conn, v: Value, fb: FileBody, keep: bo
             // gets a 404 and the server stays up — one bad route must not
             // end every page it serves.
             var line: [160]u8 = undefined;
-            _ = usys.log(log_h, std.fmt.bufPrint(&line, "http: cannot serve {s}: {t}", .{ fb.path, e }) catch "http: cannot serve a file");
+            _ = usys.warn(log_h, std.fmt.bufPrint(&line, "http: cannot serve {s}: {t}", .{ fb.path, e }) catch "http: cannot serve a file");
             const missing = try record(it, &.{ "status", "body" }, &.{ .{ .int = 404 }, .{ .str = "no such file" } });
             return sendReply(n, it, c, missing, keep, head_only);
         },

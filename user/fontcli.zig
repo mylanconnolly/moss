@@ -23,7 +23,7 @@ var glog: u64 = 0;
 var font_data: [256 << 10]u8 = undefined; // IBM Plex Serif is ~163 KB
 
 fn fail(msg: []const u8) noreturn {
-    _ = usys.log(glog, msg);
+    _ = usys.warn(glog, msg);
     usys.exit(1);
 }
 

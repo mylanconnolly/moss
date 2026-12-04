@@ -85,7 +85,7 @@ fn settledWorkArea() wf.Geom {
         usys.sleepMs(50);
         wa = wf.workArea();
     }
-    if (tries == 12) _ = usys.log(log_h, "gui: work area unsettled; placing anyway");
+    if (tries == 12) _ = usys.warn(log_h, "gui: work area unsettled; placing anyway");
     return wa;
 }
 /// Tell the compositor the edge this chrome reserves, so every window's
@@ -300,7 +300,7 @@ pub fn warnLimit(what: []const u8, cap: usize, id: []const u8) void {
 /// strip that cannot be clicked): named, not fatal.
 pub fn warn(what: []const u8, id: []const u8) void {
     var lb: [128]u8 = undefined;
-    _ = usys.log(log_h, std.fmt.bufPrint(&lb, "gui: limit: {s} ({s})", .{ what, id }) catch "gui: limit");
+    _ = usys.warn(log_h, std.fmt.bufPrint(&lb, "gui: limit: {s} ({s})", .{ what, id }) catch "gui: limit");
 }
 /// The entry to evict when a keyed table is full: one absent from the
 /// latest render, the longest absent first; null when every entry is in
@@ -315,7 +315,7 @@ fn evictable(comptime T: type, entries: []T) ?*T {
 }
 fn logEvict(what: []const u8, old: []const u8, new: []const u8) void {
     var lb: [128]u8 = undefined;
-    _ = usys.log(log_h, std.fmt.bufPrint(&lb, "gui: {s} {s} evicted for {s}", .{ what, old, new }) catch "gui: evicted");
+    _ = usys.warn(log_h, std.fmt.bufPrint(&lb, "gui: {s} {s} evicted for {s}", .{ what, old, new }) catch "gui: evicted");
 }
 var scroll_dirty = false;
 fn containsScroll(node: Value, id: []const u8) bool {
@@ -2074,7 +2074,7 @@ fn stepRemote(it: *mshl.Interp, state: *Value, ev: Value, apply: bool) mshl.Erro
     if (remote_stage == null) return null;
     const in = try wrapStep(it, state.*, ev, apply);
     const res = (try remote_stage.?.call(it, app_src, in)) orelse {
-        _ = usys.log(log_h, "gui: the remote app failed");
+        _ = usys.warn(log_h, "gui: the remote app failed");
         return null;
     };
     if (res != .record) return null;
@@ -2116,10 +2116,10 @@ fn callUpdate(it: *mshl.Interp, update: Value, state: Value, ev: Value) mshl.Err
         // worker down and start a fresh one — a runaway leaves the old
         // worker's heap spent, so we never reuse it — drop the offending
         // event, and keep the last good state. The runtime lives on.
-        _ = usys.log(log_h, "gui: update crashed — recovering");
+        _ = usys.warn(log_h, "gui: update crashed — recovering");
         workcmds.close(c);
         iso_conn = workcmds.spawnBlock(it, iso_src);
-        if (iso_conn == null) _ = usys.log(log_h, "gui: could not re-spawn the update worker; running in-process");
+        if (iso_conn == null) _ = usys.warn(log_h, "gui: could not re-spawn the update worker; running in-process");
         return state;
     }
     return it.callValue(update, &.{ state, ev }, null, null);
@@ -2355,7 +2355,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                     remote_node = @intCast(n.int);
                     _ = usys.log(log_h, "gui: running the app on the fabric");
                 } else {
-                    _ = usys.log(log_h, "gui: the app's node is unreachable; running in-process");
+                    _ = usys.warn(log_h, "gui: the app's node is unreachable; running in-process");
                 }
             }
         };
@@ -2372,7 +2372,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         if (try buildUpdateSrc(it, update.func)) |src| {
             iso_src = src;
             iso_conn = workcmds.spawnBlock(it, iso_src);
-            if (iso_conn == null) _ = usys.log(log_h, "gui: could not spawn the update worker; running in-process");
+            if (iso_conn == null) _ = usys.warn(log_h, "gui: could not spawn the update worker; running in-process");
         }
     }
     defer if (iso_conn) |c| workcmds.close(c);
@@ -2637,7 +2637,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         input: while (true) {
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
             if (ev.kind == 7) {
-                if (!wf.outputChanged(ev, title, minimized)) _ = usys.log(log_h, "gui: output resize failed; keeping the window");
+                if (!wf.outputChanged(ev, title, minimized)) _ = usys.warn(log_h, "gui: output resize failed; keeping the window");
                 hovered = null;
                 pressed = null;
                 reveal_focus = true;
@@ -2859,7 +2859,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                         break :input; // re-render into the new surface
                     },
                     .resize_failed => {
-                        _ = usys.log(log_h, "gui: resize failed; keeping the window");
+                        _ = usys.warn(log_h, "gui: resize failed; keeping the window");
                         break :input; // repaint into the surface we kept
                     },
                 }

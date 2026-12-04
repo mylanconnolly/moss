@@ -122,7 +122,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     // driver has the link's addressing in place.
     switch (usys.callTyped(shared.BusReq, shared.BusResp, setup.cap(.bus), .ready, 0)) {
         .ok => |r| if (r != .up) {
-            _ = usys.log(log_h, "rp1pins: the bus driver says the link to RP1 is not usable");
+            _ = usys.warn(log_h, "rp1pins: the bus driver says the link to RP1 is not usable");
             usys.exit(170);
         },
         .err => usys.exit(171),

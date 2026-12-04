@@ -27,7 +27,7 @@ comptime {
 pub const panic = std.debug.FullPanic(uPanic);
 
 fn uPanic(msg: []const u8, _: ?usize) noreturn {
-    webhost.logf(glog, "webpagecli: panic: {s}", .{msg});
+    webhost.warnf(glog, "webpagecli: panic: {s}", .{msg});
     usys.exit(255);
 }
 
@@ -41,7 +41,7 @@ const boom = "http://www.moss.test:8080/boom";
 const heading: u32 = 0x336699; // index.html's h1 colour
 
 fn fail(comptime why: []const u8, code: u64) noreturn {
-    _ = usys.log(glog, "webpagecli: FAIL: " ++ why);
+    _ = usys.warn(glog, "webpagecli: FAIL: " ++ why);
     usys.exit(code);
 }
 
@@ -64,7 +64,7 @@ fn waitLoad(id: webhost.PageId, steps: usize) Outcome {
             },
             .dead => |d| if (d == id) return .dead,
             .failed => |err| {
-                webhost.logf(glog, "webpagecli: channel failed: {s}", .{@tagName(err)});
+                webhost.warnf(glog, "webpagecli: channel failed: {s}", .{@tagName(err)});
                 fail("the host channel failed", 20);
             },
             .idle => return .dead,
@@ -87,7 +87,7 @@ fn loadPage(id: webhost.PageId, url: []const u8) void {
                 const p = host.page(id);
                 const code = std.enums.fromInt(wire.RefuseCode, p.load_code);
                 if (code == null or (code.? != .connect and code.? != .resolve)) {
-                    webhost.logf(glog, "webpagecli: load failed with code {d}", .{p.load_code});
+                    webhost.warnf(glog, "webpagecli: load failed with code {d}", .{p.load_code});
                     fail("the load failed", 24);
                 }
                 usys.sleepMs(500);
@@ -211,14 +211,14 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     demand((usys.capKind(slot2) orelse .none) == .spawner, "no spawner", 161);
     stage = loader.Stage.init(loader.Stage.default_pages) orelse fail("no stage", 162);
     if (!stage.load(blob_va, blob_len, .webpage)) {
-        webhost.logf(glog, "webpagecli: webpage image: {s}", .{loader.Stage.last_refusal});
+        webhost.warnf(glog, "webpagecli: webpage image: {s}", .{loader.Stage.last_refusal});
         fail("the page image did not stage", 163);
     }
     net = netcmds.Net.init(setup.cap(.net));
     tlscmds.setRootsView(view, view_buf);
     host.reset(glog, slot2, &net);
     demand(host.init(), "no channel", 164);
-    if (host.loadFonts(view, view_buf)) _ = usys.log(glog, "webpagecli: fonts packed for the pages") else _ = usys.log(glog, "webpagecli: no fonts; pages lay out with cells");
+    if (host.loadFonts(view, view_buf)) _ = usys.warn(glog, "webpagecli: fonts packed for the pages") else _ = usys.log(glog, "webpagecli: no fonts; pages lay out with cells");
 
     // 1. A page loads the front page and paints it. The viewport is a
     // short strip, so the page overflows it and scrolling is real.

@@ -107,10 +107,10 @@ const Disk = struct {
         switch (usys.callTyped(shared.BlkReq, shared.BlkResp, d.chan, req, 0)) {
             .ok => |rep| switch (rep) {
                 .ok => return true,
-                .io_err => |e| say("sysinstall: a disk refused {s} (code {d})", .{ @tagName(req), e.code }),
+                .io_err => |e| warn("sysinstall: a disk refused {s} (code {d})", .{ @tagName(req), e.code }),
                 else => {},
             },
-            .err => _ = usys.log(log_h, "sysinstall: a disk's driver is gone"),
+            .err => _ = usys.warn(log_h, "sysinstall: a disk's driver is gone"),
         }
         return false;
     }
@@ -264,7 +264,7 @@ fn step() ?Refusal {
 
 fn stop(why: Refusal) Refusal {
     state = .failed;
-    say("sysinstall: stopped: {s}; the target has no partition table", .{why});
+    warn("sysinstall: stopped: {s}; the target has no partition table", .{why});
     return why;
 }
 
@@ -328,8 +328,15 @@ fn repoint() ?Refusal {
 }
 
 fn say(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [200]u8 = undefined;
     _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
 }
 
 /// The answer to one request, written into `out`: a record, or (false)
@@ -373,11 +380,11 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     log_h = log;
     const setup = boot.take(chan_h);
     src = Disk.open(setup.capAt(.disk, 0)) orelse {
-        _ = usys.log(log_h, "sysinstall: the source's boot partition was not given or does not answer");
+        _ = usys.warn(log_h, "sysinstall: the source's boot partition was not given or does not answer");
         usys.exit(1);
     };
     dst = Disk.open(setup.capAt(.disk, 1)) orelse {
-        _ = usys.log(log_h, "sysinstall: the target disk was not given or does not answer");
+        _ = usys.warn(log_h, "sysinstall: the target disk was not given or does not answer");
         usys.exit(1);
     };
     say("sysinstall: holding a boot partition of {d} MB to read and a disk of {d} MB to overwrite; nothing is written until asked", .{ (src.sectors + 2047) / 2048, targetMb() });

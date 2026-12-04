@@ -61,8 +61,15 @@ var cons: u64 = 0;
 var cons_buf: [*]u8 = undefined;
 
 fn say(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [200]u8 = undefined;
     _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
 }
 
 fn blk(req: shared.BlkReq) bool {
@@ -123,7 +130,7 @@ fn random(out: []u8) void {
     var tries: usize = 0;
     while (usys.getrandom(out) != .ok) : (tries += 1) {
         if (tries == 1000) {
-            say("sysvol: no random numbers after ten seconds (no entropy driver seeded the pool); cannot make a key", .{});
+            warn("sysvol: no random numbers after ten seconds (no entropy driver seeded the pool); cannot make a key", .{});
             usys.exit(177);
         }
         usys.sleepMs(10);
@@ -148,13 +155,13 @@ fn open(given: []const u8, new_ln: u6) bool {
         .err => return false,
     };
     if (sectors < volkey.reserved_sectors + 2048) {
-        say("sysvol: the system's partition is {d} sectors, too small for a key record and a volume", .{sectors});
+        warn("sysvol: the system's partition is {d} sectors, too small for a key record and a volume", .{sectors});
         return false;
     }
     var first: [512]u8 = undefined;
     var copy: [512]u8 = undefined;
     if (!readSector(volkey.record_sectors[0], &first) or !readSector(volkey.record_sectors[1], &copy)) {
-        say("sysvol: the system's partition could not be read", .{});
+        warn("sysvol: the system's partition could not be read", .{});
         return false;
     }
     var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
@@ -162,15 +169,15 @@ fn open(given: []const u8, new_ln: u6) bool {
     defer @memset(&phrase, 0);
     const unattended = given.len != 0;
     if (unattended) {
-        say("sysvol: UNATTENDED: the passphrase comes from the boot archive; whoever has this disk can open the volume", .{});
+        warn("sysvol: UNATTENDED: the passphrase comes from the boot archive; whoever has this disk can open the volume", .{});
     } else if (cons == 0) {
-        say("sysvol: no console to ask for the passphrase on, and the boot is not unattended", .{});
+        warn("sysvol: no console to ask for the passphrase on, and the boot is not unattended", .{});
         return false;
     }
 
     switch (volkey.decodeBoth(&first, &copy)) {
         .other => {
-            say("sysvol: THE SYSTEM'S PARTITION HOLDS SOMETHING THAT IS NEITHER BLANK NOR A KEY RECORD; refusing to touch it", .{});
+            warn("sysvol: THE SYSTEM'S PARTITION HOLDS SOMETHING THAT IS NEITHER BLANK NOR A KEY RECORD; refusing to touch it", .{});
             return false;
         },
         .blank => {
@@ -192,7 +199,7 @@ fn open(given: []const u8, new_ln: u6) bool {
             random(&seed);
             random(&salt);
             const rec = usercred.create(fba.allocator(), &seed, &salt, phrase[0..n], .{ .ln = new_ln, .r = 8, .p = 1 }) catch {
-                say("sysvol: sealing the new key failed", .{});
+                warn("sysvol: sealing the new key failed", .{});
                 return false;
             };
             const sector = volkey.encode(&rec);
@@ -200,7 +207,7 @@ fn open(given: []const u8, new_ln: u6) bool {
             // area is "a record" (the copy), never "blank with a key
             // already in use".
             if (!writeSector(volkey.record_sectors[1], &sector) or !writeSector(volkey.record_sectors[0], &sector) or !blk(.flush)) {
-                say("sysvol: writing the key record failed", .{});
+                warn("sysvol: writing the key record failed", .{});
                 return false;
             }
             const kp = usercred.Ed25519.KeyPair.generateDeterministic(seed) catch return false;
@@ -209,7 +216,7 @@ fn open(given: []const u8, new_ln: u6) bool {
         },
         .record => |rec| {
             if (rec.kdf.ln > max_ln or rec.kdf.r != 8) {
-                say("sysvol: the key record asks for more memory than this program has (cost {d}, r {d})", .{ rec.kdf.ln, rec.kdf.r });
+                warn("sysvol: the key record asks for more memory than this program has (cost {d}, r {d})", .{ rec.kdf.ln, rec.kdf.r });
                 return false;
             }
             while (true) {
@@ -221,7 +228,7 @@ fn open(given: []const u8, new_ln: u6) bool {
                     break;
                 } else |_| {}
                 if (unattended) {
-                    say("sysvol: the boot archive's passphrase does not open this volume", .{});
+                    warn("sysvol: the boot archive's passphrase does not open this volume", .{});
                     return false;
                 }
                 usys.sleepMs(1000);

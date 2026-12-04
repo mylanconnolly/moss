@@ -190,8 +190,15 @@ fn r64(off: u64) *align(4) volatile u64 {
 }
 
 fn say(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [200]u8 = undefined;
     _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
 }
 
 /// The doorbell register for a queue's submission tail or completion
@@ -338,7 +345,7 @@ fn bringUp() bool {
     const block_shift = (lbaf >> 16) & 0xff;
     if (blocks == 0) return failed("namespace 1 is empty or absent");
     if (block_shift != 9) {
-        say("nvme: the drive's blocks are {d} bytes; this system's are 512 and the drive is not read", .{@as(u64, 1) << @intCast(block_shift)});
+        warn("nvme: the drive's blocks are {d} bytes; this system's are 512 and the drive is not read", .{@as(u64, 1) << @intCast(block_shift)});
         return false;
     }
     sectors = blocks;
@@ -362,7 +369,7 @@ fn bringUp() bool {
 }
 
 fn failed(what: []const u8) bool {
-    say("nvme: {s} failed (status {x:0>4}, controller status {x:0>8})", .{ what, last_status, r32(r_csts).* });
+    warn("nvme: {s} failed (status {x:0>4}, controller status {x:0>8})", .{ what, last_status, r32(r_csts).* });
     return false;
 }
 
@@ -399,7 +406,7 @@ fn carryOut(req: blkserve.Io) shared.BlkResp {
         .cdw12 = @intCast(req.count - 1),
     }, 30_000);
     if (!ok) {
-        say("nvme: a {s} of {d} blocks at {d} failed (status {x:0>4})", .{ @tagName(req.op), req.count, req.sector, last_status });
+        warn("nvme: a {s} of {d} blocks at {d} failed (status {x:0>4})", .{ @tagName(req.op), req.count, req.sector, last_status });
         return blkserve.err(8);
     }
     if (req.op == .read) {
@@ -424,7 +431,7 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         for ([_]shared.BusReq{ .ready, .master }) |ask| {
             switch (usys.callTyped(shared.BusReq, shared.BusResp, bus, ask, 0)) {
                 .ok => |r| if (r != .up) {
-                    say("nvme: the link's driver says there is no drive to use (or it may not be a bus master)", .{});
+                    warn("nvme: the link's driver says there is no drive to use (or it may not be a bus master)", .{});
                     usys.exit(171);
                 },
                 .err => usys.exit(171),

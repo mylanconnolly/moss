@@ -44,7 +44,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             dev_h = setup.device(.rng);
             entropy_h = setup.cap(.entropy);
             if (dev_h == 0 or entropy_h == 0) {
-                _ = usys.log(log_h, "rngd: not handed a device (rng device, entropy); exiting");
+                _ = usys.warn(log_h, "rngd: not handed a device (rng device, entropy); exiting");
                 usys.exit(169);
             }
             rngd(log_h, (arg >> 8) & 0xffff);
@@ -88,7 +88,7 @@ fn rngd(log_h: u64, reseed_arg: u64) noreturn {
     irq_notif = n.data[0];
 
     dev = virtio.Dev.open(dev_h, .rng) orelse {
-        _ = usys.log(log_h, "rngd: the device handed to us is not a virtio-rng");
+        _ = usys.warn(log_h, "rngd: the device handed to us is not a virtio-rng");
         usys.exit(172);
     };
     if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);
@@ -174,7 +174,7 @@ fn probeUnseeded(log_h: u64) noreturn {
     var a: [32]u8 = undefined;
     const e = usys.getrandom(&a);
     if (e != .bad_state) {
-        _ = usys.log(log_h, "rngprobe: FAIL — getrandom answered before any seed");
+        _ = usys.warn(log_h, "rngprobe: FAIL — getrandom answered before any seed");
         usys.exit(180);
     }
     _ = usys.log(log_h, "rngprobe: unseeded pool refuses getrandom (bad_state, fail-closed)");
@@ -226,7 +226,7 @@ fn probeSeeded(log_h: u64) noreturn {
         ones += @popCount(x);
     }
     if (distinct < 100 or ones < 900 or ones > 1148) {
-        _ = usys.log(log_h, numLine(&line, "rngprobe: FAIL — degenerate output, distinct=", distinct));
+        _ = usys.warn(log_h, numLine(&line, "rngprobe: FAIL — degenerate output, distinct=", distinct));
         usys.exit(191);
     }
     var n = numLine(&line, "rngprobe: getrandom verified — 256B draw: distinct=", distinct).len;

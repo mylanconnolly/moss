@@ -47,6 +47,13 @@ pub fn csum(data: []const u8, initial: u32) u16 {
 pub var glog: u64 = 0;
 
 pub fn logf(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var l: [128]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&l, fmt, args) catch "netsvc: (log too long)");
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+pub fn warnf(comptime fmt: []const u8, args: anytype) void {
+    var l: [128]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&l, fmt, args) catch "netsvc: (log too long)");
 }

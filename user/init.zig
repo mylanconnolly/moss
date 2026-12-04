@@ -314,7 +314,7 @@ fn liveUp(u: *const Unit) bool {
 /// up with nothing to explain why.
 fn roomForUnit(path: []const u8) bool {
     if (nunits < max_units) return true;
-    logLine("init: TOO MANY UNITS; ignoring ", path);
+    warnLine("init: TOO MANY UNITS; ignoring ", path);
     return false;
 }
 
@@ -326,14 +326,14 @@ fn loadUnits() void {
         const name = e.path[shared.unit_dir.len .. e.path.len - shared.unit_ext.len];
         fba.reset();
         const v = interp.parseData(e.data) catch {
-            logLine("init: unit file refused: ", name);
+            warnLine("init: unit file refused: ", name);
             continue;
         };
         if (parseUnit(name, v)) |u| {
             units[nunits] = u;
             nunits += 1;
         } else {
-            logLine("init: unit file invalid: ", name);
+            warnLine("init: unit file invalid: ", name);
         }
     }
 }
@@ -410,12 +410,12 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             // administrator's to see: a session init grants it only when
             // the session manager marked the session as an admin's.
             if (std.mem.eql(u8, gn, "introspect")) {
-                if (!session_mode or session_admin) u.flags |= shared.SpawnFlags.grant_introspect else logLine("init: introspect grant refused (not an administrator's session): ", name);
+                if (!session_mode or session_admin) u.flags |= shared.SpawnFlags.grant_introspect else warnLine("init: introspect grant refused (not an administrator's session): ", name);
             }
             if (std.mem.eql(u8, gn, "clock")) u.flags |= shared.SpawnFlags.grant_clock;
             // The hypervisor (a VMM unit): the machine's, never a session's.
             if (std.mem.eql(u8, gn, "hypervisor")) {
-                if (!session_mode) u.flags |= shared.SpawnFlags.grant_hypervisor else logLine("init: hypervisor grant refused (a session): ", name);
+                if (!session_mode) u.flags |= shared.SpawnFlags.grant_hypervisor else warnLine("init: hypervisor grant refused (a session): ", name);
             }
         };
     }
@@ -423,7 +423,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
         if (g == .list) for (g.list) |item| {
             if (item != .record) continue;
             if (u.ngives == max_gives) {
-                logLine("init: too many capability grants in ", name);
+                warnLine("init: too many capability grants in ", name);
                 return null;
             }
             const gr = item.record;
@@ -627,7 +627,7 @@ fn giveUnlocked(u: *Unit, g: Give) bool {
                     std.mem.writeInt(u64, key[half * 16 + 8 ..][0..8], w.b, .little);
                 },
                 else => {
-                    logLine("init: the system volume was not opened; its key service is unit ", g.unlock);
+                    warnLine("init: the system volume was not opened; its key service is unit ", g.unlock);
                     return false;
                 },
             },
@@ -703,7 +703,7 @@ fn rootPartition(id: [16]u8) u64 {
             .ok => |ok| {
                 if (ok.cap == 0) continue;
                 if (found != 0) {
-                    logLine("init: the system partition named at boot is on two disks; using neither. The second: ", p.name);
+                    warnLine("init: the system partition named at boot is on two disks; using neither. The second: ", p.name);
                     _ = usys.capDrop(ok.cap);
                     _ = usys.capDrop(found);
                     return 0;
@@ -716,7 +716,7 @@ fn rootPartition(id: [16]u8) u64 {
         }
     }
     if (found == 0) {
-        _ = usys.log(glog, "init: the system partition named at boot (root=) is on no disk this machine has a driver for");
+        _ = usys.warn(glog, "init: the system partition named at boot (root=) is on no disk this machine has a driver for");
     } else logLine("init: the system partition named at boot is on ", where);
     return found;
 }
@@ -755,8 +755,8 @@ fn activate(u: *Unit) bool {
     u.activating = true;
     defer u.activating = false;
     if (!stage.load(boot_va, boot_len, u.image)) {
-        logLine("init: cannot stage the image for unit ", u.name);
-        logLine("init:   the image is ", loader.Stage.last_refusal);
+        warnLine("init: cannot stage the image for unit ", u.name);
+        warnLine("init:   the image is ", loader.Stage.last_refusal);
         return false;
     }
     const ch = usys.chanCreate();
@@ -765,7 +765,7 @@ fn activate(u: *Unit) bool {
     _ = usys.capDrop(ch.data[0]); // the unit owns its serving side alone
     if (r.err != .ok) {
         _ = usys.capDrop(ch.data[1]);
-        logLine("init: spawn refused for unit ", u.name);
+        warnLine("init: spawn refused for unit ", u.name);
         return false;
     }
     if (u.ctl != 0) _ = usys.capDrop(u.ctl);
@@ -782,11 +782,11 @@ fn activate(u: *Unit) bool {
         if (!ok and g.optional) {
             logLine("init: optional give skipped: ", @tagName(g.kind));
             ok = true;
-        } else if (!ok) logLine("init: give failed: ", @tagName(g.kind));
+        } else if (!ok) warnLine("init: give failed: ", @tagName(g.kind));
     }
     if (ok and u.certify != null) {
         ok = certifySecret(u);
-        if (!ok) logLine("init: certify secret failed for unit ", u.name);
+        if (!ok) warnLine("init: certify secret failed for unit ", u.name);
     }
     if (ok and u.script.len > 0) {
         const w = shared.strToWords(u.script);
@@ -805,14 +805,14 @@ fn activate(u: *Unit) bool {
         }
     }
     if (!ok) {
-        logLine("init: could not wire unit ", u.name);
+        warnLine("init: could not wire unit ", u.name);
         _ = usys.domainDestroy(u.ctl);
         return false;
     }
     u.up = true;
     u.stopped = false;
     if (u.certify != null and !certifyFinish(u)) {
-        logLine("init: certification failed for unit ", u.name);
+        warnLine("init: certification failed for unit ", u.name);
     }
     if (u.install) installStore(u);
     if (u.restarts == 0) logLine("init: started unit ", u.name);
@@ -865,7 +865,7 @@ fn giveOne(u: *Unit, g: Give) bool {
             // The file as a buffer of its own: a u64 length, then the
             // bytes; the unit maps it (boot.Setup.file) and keeps it.
             const bytes = shared.marcFind(archive(), g.name) orelse {
-                logLine("init: not in the archive: ", g.name);
+                warnLine("init: not in the archive: ", g.name);
                 return false;
             };
             const pages = (8 + bytes.len + 4095) / 4096;
@@ -886,7 +886,7 @@ fn giveOne(u: *Unit, g: Give) bool {
         },
         .secret, .file => {
             const bytes = shared.marcFind(archive(), g.name) orelse {
-                logLine("init: not in the archive: ", g.name);
+                warnLine("init: not in the archive: ", g.name);
                 return false;
             };
             const limit: usize = if (g.kind == .secret) boot.max_secret else boot.max_data;
@@ -910,7 +910,7 @@ fn giveOne(u: *Unit, g: Give) bool {
             const path = g.name;
             if (g.mkdir and !fsc.fsMkdir(chan, buf, path)) return false;
             const view = fsc.fsDerive(chan, buf, path, g.ro) orelse {
-                logLine("init: view derive failed: ", path);
+                warnLine("init: view derive failed: ", path);
                 return false;
             };
             const ok = boot.giveCap(u.chan_b, g.tag, view);
@@ -1036,13 +1036,13 @@ fn loadSessionUnits() void {
         const kept_name = keep(name) orelse continue;
         fba.reset();
         const v = interp.parseData(text) catch {
-            logLine("init: unit file refused: ", name);
+            warnLine("init: unit file refused: ", name);
             continue;
         };
         if (parseUnit(kept_name, v)) |u| {
             units[nunits] = u;
             nunits += 1;
-        } else logLine("init: unit file invalid: ", name);
+        } else warnLine("init: unit file invalid: ", name);
     }
     if (nunits > 0) return;
     // No per-user units: fall back to the archive template — the graphical
@@ -1138,7 +1138,7 @@ fn dialSeeds(u: *Unit) void {
             }
             usys.sleepMs(500);
         }
-        logLine(if (joined) "init: joined the fabric via a seed for unit " else "init: could not reach a seed for unit ", u.name);
+        if (joined) logLine("init: joined the fabric via a seed for unit ", u.name) else warnLine("init: could not reach a seed for unit ", u.name);
     }
 }
 
@@ -1321,30 +1321,30 @@ fn superviseDeaths() void {
             u.control_cap = 0;
         }
         if (u.essential) {
-            logLine("init: essential unit exited; shutting down: ", u.name);
+            warnLine("init: essential unit exited; shutting down: ", u.name);
             shutdown(st.data[1]);
         }
         if (u.oneshot) {
             if (st.data[1] != 0) {
-                logLine("init: drill step failed: ", u.name);
+                warnLine("init: drill step failed: ", u.name);
                 shutdown(st.data[1]);
             }
             logLine("init: step done: ", u.name);
             for (units[0..nunits]) |*next| {
                 if (!next.up and next.ctl == 0 and std.mem.eql(u8, next.after, u.name) and next.profiles & profile_bit != 0) {
-                    if (!ensureUp(next)) logLine("init: step failed to start: ", next.name);
+                    if (!ensureUp(next)) warnLine("init: step failed to start: ", next.name);
                 }
             }
             continue;
         }
         if (u.restarts >= u.max_restarts) {
-            logLine("init: unit exceeded its restart budget; leaving it down: ", u.name);
+            warnLine("init: unit exceeded its restart budget; leaving it down: ", u.name);
             continue;
         }
         u.restarts += 1;
         usys.sleepMs(100 * u.restarts); // linear backoff, 100 ms per prior death
         if (activate(u)) {
-            logLine("init: unit died; restarted it (one-for-one): ", u.name);
+            warnLine("init: unit died; restarted it (one-for-one): ", u.name);
         }
     }
 }
@@ -1426,7 +1426,7 @@ fn system(notif: u64, profile: u64) noreturn {
             logLine("init: not for this machine (it has no such device): ", u.name);
             continue;
         }
-        if (!ensureUp(u)) logLine("init: eager unit failed to start: ", u.name);
+        if (!ensureUp(u)) warnLine("init: eager unit failed to start: ", u.name);
     };
     _ = usys.log(glog, "init: system up");
     while (true) {
@@ -1736,7 +1736,7 @@ var store_names: [shared.fs_list_max]u8 = undefined;
 /// replacement that never finished. Manifests and anything else stay.
 fn pruneStore(view: u64, buf: [*]u8, live: []const [shared.img_digest_hex_len]u8) u64 {
     const n = fsc.fsList(view, buf, "img") orelse {
-        _ = usys.log(glog, "init: store: img/ could not be listed");
+        _ = usys.warn(glog, "init: store: img/ could not be listed");
         return 0;
     };
     const k: usize = @intCast(@min(n, store_names.len));
@@ -1755,7 +1755,7 @@ fn pruneStore(view: u64, buf: [*]u8, live: []const [shared.img_digest_hex_len]u8
             .ok => removed += 1,
             .err => |e| {
                 var lb: [128]u8 = undefined;
-                _ = usys.log(glog, std.fmt.bufPrint(&lb, "init: store: could not remove {s}: {s}", .{ name, @tagName(e) }) catch "init: store: remove failed");
+                _ = usys.warn(glog, std.fmt.bufPrint(&lb, "init: store: could not remove {s}: {s}", .{ name, @tagName(e) }) catch "init: store: remove failed");
             },
         }
     }
@@ -1890,14 +1890,14 @@ fn flapDrill(notif: u64) noreturn {
         if (st.data[0] != @intFromEnum(shared.DomainState.dead)) continue;
 
         if (restarts == flap_budget) {
-            _ = usys.log(glog, "init: flapper exhausted its restart budget; escalating to my supervisor");
+            _ = usys.warn(glog, "init: flapper exhausted its restart budget; escalating to my supervisor");
             usys.exit(escalate_code);
         }
         restarts += 1;
         usys.sleepMs(100 * restarts); // backoff grows with each death
         _ = usys.capDrop(ctl);
         ctl = spawnFlapper();
-        _ = usys.log(glog, "init: flapper died; restarted (budget shrinking)");
+        _ = usys.warn(glog, "init: flapper died; restarted (budget shrinking)");
     }
 }
 
@@ -1911,9 +1911,19 @@ fn spawnFlapper() u64 {
 // -------------------------------------------------------------- logging
 
 fn logLine(prefix: []const u8, name: []const u8) void {
+    if (usys.log_level == .warn) return;
     var line: [96]u8 = undefined;
     const n = @min(prefix.len + name.len, line.len);
     @memcpy(line[0..prefix.len], prefix);
     @memcpy(line[prefix.len..n], name[0 .. n - prefix.len]);
     _ = usys.log(glog, line[0..n]);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warnLine(prefix: []const u8, name: []const u8) void {
+    var line: [96]u8 = undefined;
+    const n = @min(prefix.len + name.len, line.len);
+    @memcpy(line[0..prefix.len], prefix);
+    @memcpy(line[prefix.len..n], name[0 .. n - prefix.len]);
+    _ = usys.warn(glog, line[0..n]);
 }

@@ -33,12 +33,12 @@ pub const panic = std.debug.FullPanic(uPanic);
 /// `webpage.elf` with `nm -n` / `objdump -d -l` (HACKING.md).
 fn uPanic(msg: []const u8, ret_addr: ?usize) noreturn {
     var line: [240]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: panic: {s} (at 0x{x})", .{ msg, ret_addr orelse 0 }) catch "webpage: panic");
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: panic: {s} (at 0x{x})", .{ msg, ret_addr orelse 0 }) catch "webpage: panic");
     var fp: usize = @frameAddress();
     var depth: usize = 0;
     while (fp != 0 and depth < 12) : (depth += 1) {
         const frame: *const [2]usize = @ptrFromInt(fp);
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "  frame {d}: 0x{x}", .{ depth, frame[1] }) catch "?");
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "  frame {d}: 0x{x}", .{ depth, frame[1] }) catch "?");
         if (frame[0] <= fp) break;
         fp = frame[0];
     }
@@ -460,7 +460,7 @@ fn runScripts(doc: *dom.Document) void {
     // A page's scripts get a shallower stack than the runner's: 64K
     // values and 4,000 frames (the defaults cost 4 MB of the 8 here).
     vm.initWith(&js_region, js_meta.allocator(), .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = js_meta_buf.len / 8 }) catch {
-        _ = usys.log(glog, "webpage: the script engine did not fit its heap");
+        _ = usys.warn(glog, "webpage: the script engine did not fit its heap");
         return;
     };
     vm.host_now = scriptNow;
@@ -469,7 +469,7 @@ fn runScripts(doc: *dom.Document) void {
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
     scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
-        _ = usys.log(glog, "webpage: the bindings did not fit");
+        _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
     scripts.setViewport(@intCast(vw), @intCast(vh));
@@ -557,12 +557,12 @@ fn outOfMemory() noreturn {
     // or its scripts churned the document (the arena never frees:
     // the BBC filled 40 MB on the device with 2 MB of document on the
     // host, 2026-09-28).
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: out of memory while {s} (document {d} KB and layout {d} KB of {d} KB; viewport {d}x{d} at {d}%; {d} nodes, {d} scripts run)", .{ phase, doc_heap.live / 1024, (region.len - reg_hi) / 1024, region.len / 1024, vw, vh, zoom_pct, if (page.doc) |d| d.nodes.len else 0, scripts.scripts_run }) catch "webpage: out of memory");
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: out of memory while {s} (document {d} KB and layout {d} KB of {d} KB; viewport {d}x{d} at {d}%; {d} nodes, {d} scripts run)", .{ phase, doc_heap.live / 1024, (region.len - reg_hi) / 1024, region.len / 1024, vw, vh, zoom_pct, if (page.doc) |d| d.nodes.len else 0, scripts.scripts_run }) catch "webpage: out of memory");
     docCensus();
     // How far a layout got: the counts say whether the page is big or
     // the layout is wasteful.
     if (web.layout.in_progress) |l| {
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: the layout so far: {d} boxes, {d} fragments, {d} nodes", .{ l.boxes.len, l.fragments.len, l.doc.nodes.len }) catch "webpage: layout so far");
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: the layout so far: {d} boxes, {d} fragments, {d} nodes", .{ l.boxes.len, l.fragments.len, l.doc.nodes.len }) catch "webpage: layout so far");
     }
     usys.exit(137);
 }
@@ -626,7 +626,7 @@ fn call(req: wire.PageReq) wire.HostResp {
         .ok => |rep| rep,
         .err => |e| {
             var line: [96]u8 = undefined;
-            _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: host call failed: {s}", .{@tagName(e)}) catch "webpage: host call failed");
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: host call failed: {s}", .{@tagName(e)}) catch "webpage: host call failed");
             usys.exit(0); // the host is gone: so are we
         },
     };
@@ -652,7 +652,7 @@ fn eventText(kind: wire.Event, text: []const u8) void {
 fn attach() void {
     const d = callCap(.attach_data);
     if (d.rep != .data_buf or d.cap == 0) {
-        _ = usys.log(glog, "webpage: no data buffer from the host");
+        _ = usys.warn(glog, "webpage: no data buffer from the host");
         usys.exit(3);
     }
     const dm = usys.shmMap(d.cap);
@@ -2611,7 +2611,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     glog = log_h;
     host = chan_h;
     if (arg != wire.page_arg) {
-        _ = usys.log(glog, "webpage: spawned without a host to serve");
+        _ = usys.warn(glog, "webpage: spawned without a host to serve");
         usys.exit(2);
     }
     picture_fba = std.heap.FixedBufferAllocator.init(&picture_heap);

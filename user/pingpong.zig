@@ -37,7 +37,7 @@ export fn umain(log_h: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
             : [p] "{rax}" (&mxcsr),
             : .{ .memory = true });
         if (mxcsr & 0xffc0 != 0x1f80) {
-            _ = usys.log(log_h, "pingpong: invalid initial FP control state");
+            _ = usys.warn(log_h, "pingpong: invalid initial FP control state");
             usys.exit(42);
         }
     }

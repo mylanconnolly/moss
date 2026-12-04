@@ -114,8 +114,15 @@ fn r8(off: u64) *volatile u8 {
 }
 
 fn say(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [200]u8 = undefined;
     _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
 }
 
 /// Poll until `done()`; false after `ms`.
@@ -244,7 +251,7 @@ fn bringUp() bool {
         base_clock = mhz * 1_000_000;
     }
     if (base_clock == 0) {
-        say("sdhci: the controller does not say what clock it divides, and the unit file gives none (arg: MHz)", .{});
+        warn("sdhci: the controller does not say what clock it divides, and the unit file gives none (arg: MHz)", .{});
         return false;
     }
 
@@ -254,7 +261,7 @@ fn bringUp() bool {
             return r8(r_reset).* & reset_all == 0;
         }
     }.f)) {
-        say("sdhci: the controller did not come out of reset", .{});
+        warn("sdhci: the controller did not come out of reset", .{});
         return false;
     }
     r8(r_power).* = 0x0e; // 3.3 V
@@ -267,7 +274,7 @@ fn bringUp() bool {
     usys.sleepMs(20); // power settling, and the 74 clocks a card wants first
 
     if (r32(r_present).* & present_card == 0)
-        say("sdhci: the controller reports no card (present {x:0>8}); trying all the same", .{r32(r_present).*});
+        warn("sdhci: the controller reports no card (present {x:0>8}); trying all the same", .{r32(r_present).*});
 
     rca = 0;
     _ = command(0, 0, resp_none) orelse return failed("CMD0 (reset)");
@@ -284,7 +291,7 @@ fn bringUp() bool {
     }
     if (ocr & (1 << 31) == 0) return failed("the card stayed busy starting up");
     if (ocr & (1 << 30) == 0) {
-        say("sdhci: a card of 2 GB or under (addressed by byte); not read by this driver", .{});
+        warn("sdhci: a card of 2 GB or under (addressed by byte); not read by this driver", .{});
         return false;
     }
     _ = command(2, 0, resp_r2) orelse return failed("CMD2 (identity)");
@@ -320,14 +327,14 @@ fn bringUp() bool {
             setClock(50_000_000);
             speed = 50;
         }
-    } else say("sdhci: the card did not answer the high-speed question (error bits {x:0>4}); staying at 25 MHz", .{last_error});
+    } else warn("sdhci: the card did not answer the high-speed question (error bits {x:0>4}); staying at 25 MHz", .{last_error});
 
     say("sdhci: a card of {d} MB, four data lines, {d} MHz; blocks moved by this program, the controller's interrupt unused", .{ sectors / 2048, speed });
     return true;
 }
 
 fn failed(what: []const u8) bool {
-    say("sdhci: {s} failed (error bits {x:0>4})", .{ what, last_error });
+    warn("sdhci: {s} failed (error bits {x:0>4})", .{ what, last_error });
     return false;
 }
 

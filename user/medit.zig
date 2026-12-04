@@ -19,7 +19,7 @@ comptime {
 }
 pub const panic = std.debug.FullPanic(uPanic);
 fn uPanic(msg: []const u8, _: ?usize) noreturn {
-    _ = usys.log(log_h, msg);
+    _ = usys.warn(log_h, msg);
     usys.exit(255);
 }
 var log_h: u64 = 0;
@@ -87,9 +87,17 @@ var confirm_pressed: ?usize = null;
 var last_click: u64 = 0; // ms; the toolkit's double-click window
 var click_pos: core.Pos = .{ .line = 0, .col = 0 };
 fn log(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     if (builtin.is_test) return;
     var b: [400]u8 = undefined;
     _ = usys.log(log_h, std.fmt.bufPrint(&b, fmt, args) catch return);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) return;
+    var b: [400]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&b, fmt, args) catch return);
 }
 fn status(text: []const u8) void {
     active.message_len = @min(text.len, active.message.len);
@@ -109,7 +117,7 @@ fn failed(err: anyerror) void {
         error.SaveUncertain => "Save could not be confirmed. Your edits remain unsaved.",
         else => "The document service is unavailable. Your edits are still here.",
     });
-    log("editor: error {s}", .{@errorName(err)});
+    warn("editor: error {s}", .{@errorName(err)});
 }
 fn rows() usize {
     return @max(1, area.h / line_h);
@@ -903,17 +911,17 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     clip.authority = setup.cap(.clip);
     if (test_mode) {
         document.probeQueueAuthority(authority) catch {
-            log("editor: handoff authority FAILED", .{});
+            warn("editor: handoff authority FAILED", .{});
             usys.exit(1);
         };
         log("editor: handoff authority verified", .{});
         document.probeHandoff(authority, receiver, setup.cap(.view)) catch |err| {
-            log("editor: handoff lifecycle FAILED: {s}", .{@errorName(err)});
+            warn("editor: handoff lifecycle FAILED: {s}", .{@errorName(err)});
             usys.exit(1);
         };
         log("editor: handoff lifecycle and readonly scope verified", .{});
         document.probeSelfCall(chan_h) catch |err| {
-            log("editor: self-call guard FAILED: {s}", .{@errorName(err)});
+            warn("editor: self-call guard FAILED: {s}", .{@errorName(err)});
             usys.exit(1);
         };
         log("editor: self-call refused by the kernel", .{});
@@ -930,7 +938,7 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             };
             probe.deinit();
             if (!denied) {
-                log("editor: selection boundary FAILED", .{});
+                warn("editor: selection boundary FAILED", .{});
                 usys.exit(1);
             }
         }

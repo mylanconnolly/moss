@@ -237,7 +237,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     disp = setup.cap(.display);
     if (disp == 0) {
-        _ = usys.log(log_h, "compcli: no display channel");
+        _ = usys.warn(log_h, "compcli: no display channel");
         usys.exit(169);
     }
     menuProbe(setup.cap(.display_control), log_h);

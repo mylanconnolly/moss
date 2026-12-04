@@ -52,7 +52,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     cons = setup.cap(.console);
     if (cons == 0) {
-        _ = usys.log(log_h, "gsh: no console");
+        _ = usys.warn(log_h, "gsh: no console");
         usys.exit(169);
     }
     const s = usys.shmCreate(1);

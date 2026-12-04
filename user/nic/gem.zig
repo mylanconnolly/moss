@@ -169,8 +169,15 @@ pub const Gem = struct {
     }
 
     fn say(c: *const Gem, comptime fmt: []const u8, args: anytype) void {
+        if (usys.log_level == .warn) return;
         var l: [120]u8 = undefined;
         _ = usys.log(c.log, @import("std").fmt.bufPrint(&l, "netsvc: gem: " ++ fmt, args) catch return);
+    }
+
+    /// The same line, said whatever the level: something failed or was refused.
+    fn warn(c: *const Gem, comptime fmt: []const u8, args: anytype) void {
+        var l: [120]u8 = undefined;
+        _ = usys.warn(c.log, @import("std").fmt.bufPrint(&l, "netsvc: gem: " ++ fmt, args) catch return);
     }
 
     /// Write these bytes out to memory and drop them from the cache:
@@ -230,11 +237,11 @@ pub const Gem = struct {
             .tx_dev = dma.data[1] + (ring_pages + rx_pages) * 4096,
         };
         if (c.reg(r_dcfg6).* & dcfg6_daw64 == 0 and c.ring_dev >> 32 != 0) {
-            c.say("no 64-bit addressing, and memory is above 4 GiB on this link", .{});
+            c.warn("no 64-bit addressing, and memory is above 4 GiB on this link", .{});
             usys.exit(184);
         }
         if (c.reg(r_dcfg6).* & 0xfffe != 0) {
-            c.say("more than one queue; this driver knows one", .{});
+            c.warn("more than one queue; this driver knows one", .{});
             usys.exit(185);
         }
 
@@ -250,7 +257,7 @@ pub const Gem = struct {
         // The PHY out of reset (the bootloader leaves it held): low for
         // 10 ms, high, 150 ms to come up. Measured on the board.
         if (!pinDrive(aux.pin, false)) {
-            c.say("no hold on the PHY's reset pin", .{});
+            c.warn("no hold on the PHY's reset pin", .{});
             usys.exit(186);
         }
         usys.sleepMs(10);
@@ -259,7 +266,7 @@ pub const Gem = struct {
         const id1 = c.phyRead(2);
         const id2 = c.phyRead(3);
         if (id1 != phy_id1) {
-            c.say("the PHY does not answer as a Broadcom one (id {x:0>4} {x:0>4})", .{ id1, id2 });
+            c.warn("the PHY does not answer as a Broadcom one (id {x:0>4} {x:0>4})", .{ id1, id2 });
             usys.exit(187);
         }
         // The board wires RGMII with no delay on either clock; the PHY
@@ -284,7 +291,7 @@ pub const Gem = struct {
         const named = if (info.err == .ok) shared.identMac(info.data[3]) else null;
         if (named) |given| c.mac = given else {
             c.mac = nic.randomMac();
-            c.say("the board names no address for this card; made one up", .{});
+            c.warn("the board names no address for this card; made one up", .{});
         }
         c.writeMac();
         // Every multicast group (IPv6's neighbour discovery needs its
@@ -314,11 +321,11 @@ pub const Gem = struct {
     /// this card is to be polled.
     fn interruptOn(c: *Gem, notif: u64) bool {
         if (!busAsk(c.bus, .{ .interrupt = .{ .line = rp1_source } })) {
-            c.say("the bus did not arm the interrupt; polled", .{});
+            c.warn("the bus did not arm the interrupt; polled", .{});
             return false;
         }
         if (usys.irqBind(c.dev_h, notif, 0) != .ok) {
-            c.say("the kernel did not bind the interrupt (no line with this device); polled", .{});
+            c.warn("the kernel did not bind the interrupt (no line with this device); polled", .{});
             return false;
         }
         // Status is cleared by writing it back, or by the read itself
@@ -481,7 +488,7 @@ pub const Gem = struct {
         if (up == c.link_up) return;
         c.link_up = up;
         if (!up) {
-            c.say("link down", .{});
+            c.warn("link down", .{});
             return;
         }
         // What both ends offered: gigabit in registers 9 and 10, the
@@ -532,7 +539,7 @@ pub const Gem = struct {
             // Not masked at the kernel again: the line stays unacked.
             c.reg(r_idr).* = 0xffff_ffff;
             c.irq = false;
-            c.say("{d} interrupts in a second (status {x}): turned off; polled slowly from here", .{ c.irq_this_second, status });
+            c.warn("{d} interrupts in a second (status {x}): turned off; polled slowly from here", .{ c.irq_this_second, status });
             return;
         }
         _ = busAsk(c.bus, .{ .interrupt_ack = .{ .line = rp1_source } });

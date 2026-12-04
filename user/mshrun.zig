@@ -50,12 +50,12 @@ pub const panic = std.debug.FullPanic(uPanic);
 /// build's `mshrun.elf` with `nm -n` / `objdump -d -l` (HACKING.md).
 fn uPanic(msg: []const u8, ret_addr: ?usize) noreturn {
     var buf: [240]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&buf, "panic: {s} (at 0x{x})", .{ msg, ret_addr orelse 0 }) catch "panic");
+    _ = usys.warn(glog, std.fmt.bufPrint(&buf, "panic: {s} (at 0x{x})", .{ msg, ret_addr orelse 0 }) catch "panic");
     var fp: usize = @frameAddress();
     var depth: usize = 0;
     while (fp != 0 and depth < 12) : (depth += 1) {
         const frame: *const [2]usize = @ptrFromInt(fp);
-        _ = usys.log(glog, std.fmt.bufPrint(&buf, "  frame {d}: 0x{x}", .{ depth, frame[1] }) catch "?");
+        _ = usys.warn(glog, std.fmt.bufPrint(&buf, "  frame {d}: 0x{x}", .{ depth, frame[1] }) catch "?");
         if (frame[0] <= fp) break;
         fp = frame[0];
     }
@@ -253,7 +253,7 @@ fn fail(what: []const u8, msg: []const u8) noreturn {
     if (has_console) {
         tty.out(buf[0..n]);
         tty.out("\r\n");
-    } else _ = usys.log(glog, buf[0..n]);
+    } else _ = usys.warn(glog, buf[0..n]);
     usys.exit(1);
 }
 
@@ -431,14 +431,14 @@ fn serveRemote(chan_h: u64) noreturn {
         if (r.err != .ok) usys.exit(2);
         const req = shared.decodeMsg(shared.RunReq, r.data) orelse {
             if (r.cap != 0) _ = usys.capDrop(r.cap);
-            _ = usys.log(glog, "mshrun: remote stage: a message that is not a RunReq; refused");
+            _ = usys.warn(glog, "mshrun: remote stage: a message that is not a RunReq; refused");
             _ = usys.replyTyped(shared.RunResp, chan_h, .refused, 0);
             continue;
         };
         switch (req) {
             .attach_buf => {
                 if (r.cap == 0) {
-                    _ = usys.log(glog, "mshrun: remote stage: attach_buf without a buffer; refused");
+                    _ = usys.warn(glog, "mshrun: remote stage: attach_buf without a buffer; refused");
                     _ = usys.replyTyped(shared.RunResp, chan_h, .refused, 0);
                     continue;
                 }
@@ -446,7 +446,7 @@ fn serveRemote(chan_h: u64) noreturn {
                 _ = usys.capDrop(r.cap);
                 if (m.err != .ok) {
                     var l: [64]u8 = undefined;
-                    _ = usys.log(glog, std.fmt.bufPrint(&l, "mshrun: remote stage: cannot map the buffer ({t}); refused", .{m.err}) catch "mshrun: cannot map");
+                    _ = usys.warn(glog, std.fmt.bufPrint(&l, "mshrun: remote stage: cannot map the buffer ({t}); refused", .{m.err}) catch "mshrun: cannot map");
                     _ = usys.replyTyped(shared.RunResp, chan_h, .refused, 0);
                     continue;
                 }

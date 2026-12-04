@@ -33,7 +33,7 @@ comptime {
 pub const panic = std.debug.FullPanic(uPanic);
 
 fn uPanic(msg: []const u8, _: ?usize) noreturn {
-    webhost.logf(glog, "webnode: panic: {s}", .{msg});
+    webhost.warnf(glog, "webnode: panic: {s}", .{msg});
     usys.exit(255);
 }
 
@@ -46,7 +46,7 @@ var serve_stack: [256 << 10]u8 align(16) = undefined;
 var clock_stack: [16 << 10]u8 align(16) = undefined;
 
 fn fail(comptime why: []const u8, code: u64) noreturn {
-    _ = usys.log(glog, "webnode: " ++ why);
+    _ = usys.warn(glog, "webnode: " ++ why);
     usys.exit(code);
 }
 
@@ -56,7 +56,7 @@ fn serve(_: u64) callconv(.c) void {
     while (true) {
         switch (host.step()) {
             .idle, .failed => usys.sleepMs(20),
-            .dead => |id| webhost.logf(glog, "webnode: page {d} died", .{id}),
+            .dead => |id| webhost.warnf(glog, "webnode: page {d} died", .{id}),
             else => {},
         }
     }
@@ -86,7 +86,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     if ((usys.capKind(slot2) orelse .none) != .spawner) fail("no spawner", 161);
     stage = loader.Stage.init(loader.Stage.default_pages) orelse fail("no stage", 162);
     if (!stage.load(blob_va, blob_len, .webpage)) {
-        webhost.logf(glog, "webnode: webpage image: {s}", .{loader.Stage.last_refusal});
+        webhost.warnf(glog, "webnode: webpage image: {s}", .{loader.Stage.last_refusal});
         fail("the page image did not stage", 163);
     }
     net = netcmds.Net.init(0);
@@ -96,8 +96,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     if (setup.has(.assets)) {
         const view = setup.cap(.assets);
         const buf: [*]u8 = @ptrFromInt(fsc.attachBuf(view).va);
-        if (host.loadFontsFrom(view, buf, "")) _ = usys.log(glog, "webnode: fonts packed for the pages") else _ = usys.log(glog, "webnode: no fonts; pages lay out with cells");
-    } else _ = usys.log(glog, "webnode: no assets view; pages lay out with cells");
+        if (host.loadFontsFrom(view, buf, "")) _ = usys.warn(glog, "webnode: fonts packed for the pages") else _ = usys.log(glog, "webnode: no fonts; pages lay out with cells");
+    } else _ = usys.warn(glog, "webnode: no assets view; pages lay out with cells");
     if (usys.threadCreate(serve, 0, &serve_stack) != .ok) fail("no serving thread", 165);
     if (usys.threadCreate(clock, 0, &clock_stack) != .ok) fail("no clock thread", 166);
     _ = usys.log(glog, "webnode: serving pages for windows on other nodes");

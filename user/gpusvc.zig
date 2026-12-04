@@ -2036,7 +2036,7 @@ fn gpudrv(log_h: u64, chan_h: u64) noreturn {
     irq_notif = n.data[0];
 
     dev = virtio.Dev.open(dev_h, .gpu) orelse {
-        _ = usys.log(log_h, "gpusvc: the device handed to us is not a virtio-gpu");
+        _ = usys.warn(log_h, "gpusvc: the device handed to us is not a virtio-gpu");
         usys.exit(172);
     };
     if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);
@@ -2079,7 +2079,7 @@ fn gpudrv(log_h: u64, chan_h: u64) noreturn {
     dev.driverOk();
 
     if (submitCmd(cmdDisplayInfo(), 1024) != resp_ok_display_info) {
-        _ = usys.log(log_h, "gpusvc: GET_DISPLAY_INFO refused");
+        _ = usys.warn(log_h, "gpusvc: GET_DISPLAY_INFO refused");
         usys.exit(180);
     }
     const host_w = @as(*volatile u32, @ptrFromInt(resp_va + 32)).*;
@@ -2129,7 +2129,7 @@ fn gpudrv(log_h: u64, chan_h: u64) noreturn {
     if (submitCmd(cmdFlush(0, 0, fb_w, fb_h), 64) != resp_ok_nodata) usys.exit(185);
 
     if (!readbackOk()) {
-        _ = usys.log(log_h, "gpusvc: framebuffer readback mismatch");
+        _ = usys.warn(log_h, "gpusvc: framebuffer readback mismatch");
         usys.exit(186);
     }
     _ = usys.log(log_h, "gpu: scanout up");

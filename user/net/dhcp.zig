@@ -256,7 +256,7 @@ fn prefixOfMask(mask: u32) u8 {
 fn lost(f: *iface.Iface) void {
     if (f.up) {
         var nb: [8]u8 = undefined;
-        util.logf("netsvc: {s} dhcp lease lost", .{f.name(&nb)});
+        util.warnf("netsvc: {s} dhcp lease lost", .{f.name(&nb)});
     }
     f.up = false;
     f.ip4 = 0;
@@ -294,7 +294,7 @@ pub fn dhcpScan() void {
                 // answered needs no line, one that is not is worth one.
                 if (f.dhcp.asked > 0) {
                     var nb: [8]u8 = undefined;
-                    util.logf("netsvc: {s} dhcp: no answer to {d} question(s); asked again ({s})", .{ f.name(&nb), f.dhcp.asked, if (f.dhcp.state == .discover) "discover" else "request" });
+                    util.warnf("netsvc: {s} dhcp: no answer to {d} question(s); asked again ({s})", .{ f.name(&nb), f.dhcp.asked, if (f.dhcp.state == .discover) "discover" else "request" });
                 }
                 f.dhcp.asked += 1;
                 // Once a second for the first `quick_tries`, then

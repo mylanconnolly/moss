@@ -29,7 +29,7 @@ comptime {
 pub const panic = std.debug.FullPanic(uPanic);
 
 fn uPanic(msg: []const u8, _: ?usize) noreturn {
-    webhost.logf(glog, "webexit: panic: {s}", .{msg});
+    webhost.warnf(glog, "webexit: panic: {s}", .{msg});
     usys.exit(255);
 }
 
@@ -82,7 +82,7 @@ var clock_stack: [16 << 10]u8 align(16) = undefined;
 var next_key: u64 = 0x0e11_0e11;
 
 fn fail(comptime why: []const u8, code: u64) noreturn {
-    _ = usys.log(glog, "webexit: " ++ why);
+    _ = usys.warn(glog, "webexit: " ++ why);
     usys.exit(code);
 }
 
@@ -182,7 +182,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) no
         const view = setup.cap(.assets);
         tlscmds.setRootsAssetsView(view, @ptrFromInt(fsc.attachBuf(view).va));
         tlscmds.warmRoots();
-    } else _ = usys.log(glog, "webexit: no assets view: no trust roots, https will fail");
+    } else _ = usys.warn(glog, "webexit: no assets view: no trust roots, https will fail");
     host.reset(glog, 0, &net);
     for (&clients, 0..) |*c, i| {
         const b = usys.notifyCreate();

@@ -286,6 +286,6 @@ fn check(c1: u64, c0: u64, whole_chan: u64, parts: u64, by_root: u64) noreturn {
 
 fn fail(what: []const u8) noreturn {
     var line: [160]u8 = undefined;
-    _ = usys.log(log_h, std.fmt.bufPrint(&line, "partdrill: FAIL: {s}", .{what}) catch "partdrill: FAIL");
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, "partdrill: FAIL: {s}", .{what}) catch "partdrill: FAIL");
     usys.exit(1);
 }

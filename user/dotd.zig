@@ -40,20 +40,27 @@ fn uPanic(msg: []const u8, _: ?usize) noreturn {
     @memcpy(buf[0..pre.len], pre);
     const n = @min(msg.len, buf.len - pre.len);
     @memcpy(buf[pre.len .. pre.len + n], msg[0..n]);
-    _ = usys.log(glog, buf[0 .. pre.len + n]);
+    _ = usys.warn(glog, buf[0 .. pre.len + n]);
     usys.exit(255);
 }
 
 var glog: u64 = 0;
 
 fn fail(msg: []const u8) noreturn {
-    _ = usys.log(glog, msg);
+    _ = usys.warn(glog, msg);
     usys.exit(1);
 }
 
 fn logLine(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var buf: [200]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&buf, fmt, args) catch "dotd: (a line too long to log)");
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warnLine(comptime fmt: []const u8, args: anytype) void {
+    var buf: [200]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&buf, fmt, args) catch "dotd: (a line too long to log)");
 }
 
 // -------------------------------------------------------------- settings
@@ -247,7 +254,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         var out: [dns_max]u8 = undefined;
         switch (forward(&net, query[0..d.data.len], &out)) {
             .reply => |r| _ = net.udpSendRaw(sock, from, port, r),
-            .failed => |m| logLine("dotd: {s}", .{m}),
+            .failed => |m| warnLine("dotd: {s}", .{m}),
         }
     }
 }

@@ -276,7 +276,7 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
             4 => wf.win_focused = ev.ch != 0,
             3 => wf.setSurfaceVisible(true),
             7 => {
-                if (!wf.outputChanged(ev, "Choose document", false)) _ = usys.log(glog, "chooser: output resize failed; keeping the dialog");
+                if (!wf.outputChanged(ev, "Choose document", false)) _ = usys.warn(glog, "chooser: output resize failed; keeping the dialog");
             },
             255 => return null,
             else => {},
@@ -342,7 +342,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     view = setup.cap(.view);
     const attached = fs.attachBuf(view);
     if (attached.va == 0) {
-        _ = usys.log(glog, "chooser: filesystem buffer unavailable");
+        _ = usys.warn(glog, "chooser: filesystem buffer unavailable");
         usys.exit(1);
     }
     buffer = @ptrFromInt(attached.va);

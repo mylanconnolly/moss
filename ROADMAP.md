@@ -2756,13 +2756,18 @@ not fix, each verified by reading:
   says"): warn / info / debug per program, told at start from the
   boot's arguments (`quiet`, `debug=a,b`, `debug=all`); the blk drill
   boots `quiet debug=blk,partdrill,sdhci,nvme` and requires nvme's
-  debug-only line and the absence of init's. NOT YET RUN ON THE BOARD.
+  debug-only line and the absence of init's. Run on the board
+  2026-12-04. The failures among the lines written before it are
+  relabelled warnings (some 340; DESIGN, "Which lines are warnings").
   Open, in the order meant:
-  - Failures among the ~700 lines written as plain `usys.log` are
-    relabelled `usys.warn`; until then `quiet` hides them. Then
-    `quiet` becomes what a real boot's arguments say (the Pi's
+  - `quiet` becomes what a real boot's arguments say (the Pi's
     cmdline.txt, the x86_64 image's limine.conf); the drills read
-    info lines and stay as they are.
+    info lines and stay as they are. NOT YET: no boot, drill or board,
+    has been read under `quiet` since the relabelling.
+  - The lines that are only for whoever is debugging a driver (the
+    Pi's `pciebrcm`, `rp1clocks`, `thermal`, `sdhci`, `nvme` printing
+    registers as found) move to debug, once the board can be booted
+    with `debug=`.
   - A command that sets the boot's arguments on an installed system
     (the Pi's cmdline.txt is on the boot partition, which only the
     update service writes): without it, debugging a unit on the board

@@ -98,7 +98,7 @@ fn bringUp(log_h: u64) void {
     irq_notif = n.data[0];
 
     dev = virtio.Dev.open(dev_h, .input) orelse {
-        _ = usys.log(log_h, "inputsvc: the device handed to us is not a virtio-input");
+        _ = usys.warn(log_h, "inputsvc: the device handed to us is not a virtio-input");
         usys.exit(172);
     };
     if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);

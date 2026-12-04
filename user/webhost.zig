@@ -600,7 +600,7 @@ pub const Host = struct {
         const fd = switch (fsc.fsOpen(h.store_view, h.store_buf, path, 1)) {
             .fd => |fd| fd,
             .err => |e| {
-                logf(h.log, "webhost: storage: cannot open {s}: {s}", .{ path, @tagName(e) });
+                warnf(h.log, "webhost: storage: cannot open {s}: {s}", .{ path, @tagName(e) });
                 return;
             },
         };
@@ -613,7 +613,7 @@ pub const Host = struct {
             const size = Rec.size(r);
             if (std.mem.eql(u8, Rec.origin(r), origin)) {
                 if (!fsc.fsWriteAt(h.store_view, h.store_buf, fd, off, r[0..size])) {
-                    logf(h.log, "webhost: storage: writing {s} failed", .{path});
+                    warnf(h.log, "webhost: storage: writing {s} failed", .{path});
                     return;
                 }
                 off += size;
@@ -694,7 +694,7 @@ pub const Host = struct {
         }
         _ = usys.capDrop(minted.data[1]);
         if (sp.err != .ok) {
-            logf(h.log, "webhost: spawn refused: {s}", .{@tagName(sp.err)});
+            warnf(h.log, "webhost: spawn refused: {s}", .{@tagName(sp.err)});
             return null;
         }
         p.* = .{ .used = true, .badge = badge, .ctl = sp.data[0], .w = w, .h = height };
@@ -929,7 +929,7 @@ pub const Host = struct {
             }
         }
         if (p.qlen == p.queue.len) {
-            logf(h.log, "webhost: page {d}: command queue full; {s} dropped", .{ id, @tagName(cmd) });
+            warnf(h.log, "webhost: page {d}: command queue full; {s} dropped", .{ id, @tagName(cmd) });
             return false;
         }
         // A command's text lives in the page's slot for its kind, not in
@@ -1017,7 +1017,7 @@ pub const Host = struct {
         for (1..p.qlen) |i| p.queue[i - 1] = p.queue[i];
         p.qlen -= 1;
         const e = usys.replyTypedTo(wire.HostResp, h.chan, rep, 0, token);
-        if (e != .ok) logf(h.log, "webhost: page {d}: answering {s} with token {x} failed: {s}", .{ id, @tagName(rep), token, @tagName(e) });
+        if (e != .ok) warnf(h.log, "webhost: page {d}: answering {s} with token {x} failed: {s}", .{ id, @tagName(rep), token, @tagName(e) });
     }
 
     fn isResolveFailure(why: []const u8) bool {
@@ -1053,14 +1053,14 @@ pub const Host = struct {
         defer h.lock.release();
         if (r.err == .client_dead) {
             const id = h.byBadge(r.badge) orelse return .stale;
-            logf(h.log, "webhost: page {d} died (badge {d})", .{ id, r.badge });
+            warnf(h.log, "webhost: page {d} died (badge {d})", .{ id, r.badge });
             h.pages[id].dead = true;
             h.brokerCancel(&h.pages[id].client);
             h.dropParked(&h.pages[id].client); // a dead page keeps no socket open
             return .{ .dead = id };
         }
         if (r.err != .ok) {
-            logf(h.log, "webhost: recv failed: {s}", .{@tagName(r.err)});
+            warnf(h.log, "webhost: recv failed: {s}", .{@tagName(r.err)});
             return .{ .failed = r.err };
         }
         h.cur_token = r.token;
@@ -1445,7 +1445,7 @@ pub const Host = struct {
         head[0] = @intCast(@intFromEnum(kind));
         wire.putU64(head[1..9], a);
         wire.putU64(head[9..17], b);
-        if (!h.outPut(p, .event, &head, d[0..n])) logf(h.log, "webhost: page {d}: event {s} dropped (the window has not polled)", .{ p.badge, @tagName(kind) });
+        if (!h.outPut(p, .event, &head, d[0..n])) warnf(h.log, "webhost: page {d}: event {s} dropped (the window has not polled)", .{ p.badge, @tagName(kind) });
         return false;
     }
 
@@ -1515,7 +1515,7 @@ pub const Host = struct {
         for (&h.pages, 0..) |*p, i| {
             if (!p.used or p.twin_va == 0) continue;
             if (now - p.last_pump_ms < relay_stale_ms) continue;
-            logf(h.log, "webhost: page {d}: its window stopped polling; destroyed", .{i});
+            warnf(h.log, "webhost: page {d}: its window stopped polling; destroyed", .{i});
             h.destroyLocked(@intCast(i));
             n += 1;
         }
@@ -1722,13 +1722,13 @@ pub const Host = struct {
             .ok => |ok| switch (ok.rep) {
                 .found => ok.cap,
                 .fab_err => |e| {
-                    logf(h.log, "webhost: node {d}: dialing {s} refused: {s}", .{ node, wire.relay_name, @tagName(std.enums.fromInt(shared.FabErr, e.code) orelse .refused) });
+                    warnf(h.log, "webhost: node {d}: dialing {s} refused: {s}", .{ node, wire.relay_name, @tagName(std.enums.fromInt(shared.FabErr, e.code) orelse .refused) });
                     return null;
                 },
                 else => return null,
             },
             .err => |e| {
-                logf(h.log, "webhost: node {d}: the fabric did not answer: {s}", .{ node, @tagName(e) });
+                warnf(h.log, "webhost: node {d}: the fabric did not answer: {s}", .{ node, @tagName(e) });
                 return null;
             },
         };
@@ -1751,7 +1751,7 @@ pub const Host = struct {
             .ok => |rep| switch (rep) {
                 .page => |pg| pg,
                 .refused => |rf| {
-                    logf(h.log, "webhost: node {d}: the relay refused a page: {s}", .{ node, @tagName(std.enums.fromInt(wire.RelayRefuse, rf.code) orelse .full) });
+                    warnf(h.log, "webhost: node {d}: the relay refused a page: {s}", .{ node, @tagName(std.enums.fromInt(wire.RelayRefuse, rf.code) orelse .full) });
                     _ = usys.shmUnmap(m.data[0]);
                     _ = usys.capDrop(chan);
                     return null;
@@ -1763,7 +1763,7 @@ pub const Host = struct {
                 },
             },
             .err => |e| {
-                logf(h.log, "webhost: node {d}: the relay did not answer the hello: {s}", .{ node, @tagName(e) });
+                warnf(h.log, "webhost: node {d}: the relay did not answer the hello: {s}", .{ node, @tagName(e) });
                 _ = usys.shmUnmap(m.data[0]);
                 _ = usys.capDrop(chan);
                 return null;
@@ -1804,7 +1804,7 @@ pub const Host = struct {
             if (h.pump_stack_va == 0) h.pump_stack_va = mapPages(pump_stack_pages);
             const stack: []u8 = if (h.pump_stack_va != 0) @as([*]u8, @ptrFromInt(h.pump_stack_va))[0 .. pump_stack_pages * 4096] else &.{};
             if (stack.len == 0 or usys.threadCreate(pumpMain, @intFromPtr(h), stack) != .ok) {
-                logf(h.log, "webhost: no thread for the remote pages", .{});
+                warnf(h.log, "webhost: no thread for the remote pages", .{});
                 h.destroyLocked(@intCast(idx));
                 return null;
             }
@@ -1939,13 +1939,13 @@ pub const Host = struct {
             .ok => |rep| switch (rep) {
                 .out => |o| o,
                 .refused => |rf| blk: {
-                    logf(h.log, "webhost: page {d}: the relay refused the poll: {s}", .{ id, @tagName(std.enums.fromInt(wire.RelayRefuse, rf.code) orelse .unknown) });
+                    warnf(h.log, "webhost: page {d}: the relay refused the poll: {s}", .{ id, @tagName(std.enums.fromInt(wire.RelayRefuse, rf.code) orelse .unknown) });
                     break :blk null;
                 },
                 else => null,
             },
             .err => |e| blk: {
-                logf(h.log, "webhost: page {d}: the relay on node {d} is gone: {s}", .{ id, r.node, @tagName(e) });
+                warnf(h.log, "webhost: page {d}: the relay on node {d} is gone: {s}", .{ id, r.node, @tagName(e) });
                 break :blk null;
             },
         } orelse {
@@ -2151,7 +2151,7 @@ pub const Host = struct {
         const p = &h.pages[id];
         if (kind) |k| h.noteEvent(p, k, a, b);
         if (h.posted_tail -% h.posted_head == h.posted.len) {
-            logf(h.log, "webhost: page {d}: event queue full; {s} dropped", .{ id, if (kind) |k| @tagName(k) else "death" });
+            warnf(h.log, "webhost: page {d}: event queue full; {s} dropped", .{ id, if (kind) |k| @tagName(k) else "death" });
             return;
         }
         h.posted[h.posted_tail % h.posted.len] = .{ .page = id, .kind = kind, .a = a, .b = b };
@@ -2585,13 +2585,13 @@ pub const Host = struct {
             .ok => |ok| switch (ok.rep) {
                 .found => ok.cap,
                 .fab_err => |e| {
-                    logf(h.log, "webhost: node {d}: dialing {s} refused: {s}", .{ node, wire.exit_name, @tagName(std.enums.fromInt(shared.FabErr, e.code) orelse .refused) });
+                    warnf(h.log, "webhost: node {d}: dialing {s} refused: {s}", .{ node, wire.exit_name, @tagName(std.enums.fromInt(shared.FabErr, e.code) orelse .refused) });
                     return false;
                 },
                 else => return false,
             },
             .err => |e| {
-                logf(h.log, "webhost: node {d}: the fabric did not answer: {s}", .{ node, @tagName(e) });
+                warnf(h.log, "webhost: node {d}: the fabric did not answer: {s}", .{ node, @tagName(e) });
                 return false;
             },
         };
@@ -2614,9 +2614,9 @@ pub const Host = struct {
                     logf(h.log, "webhost: page {d}: fetching through node {d} (exit client {d})", .{ id, node, cl.id });
                     return true;
                 },
-                else => logf(h.log, "webhost: node {d}: the exit refused a client", .{node}),
+                else => warnf(h.log, "webhost: node {d}: the exit refused a client", .{node}),
             },
-            .err => |e| logf(h.log, "webhost: node {d}: the exit did not answer the hello: {s}", .{ node, @tagName(e) }),
+            .err => |e| warnf(h.log, "webhost: node {d}: the exit did not answer the hello: {s}", .{ node, @tagName(e) }),
         }
         _ = usys.shmUnmap(m.data[0]);
         _ = usys.capDrop(chan);
@@ -2658,7 +2658,7 @@ pub const Host = struct {
                 else => return .{ .refused = .connect },
             },
             .err => |e| {
-                logf(h.log, "webhost: {s}: the exit on node {d} is gone: {s}", .{ tag, x.node, @tagName(e) });
+                warnf(h.log, "webhost: {s}: the exit on node {d} is gone: {s}", .{ tag, x.node, @tagName(e) });
                 return .{ .refused = .connect };
             },
         }
@@ -2682,7 +2682,7 @@ pub const Host = struct {
                 .err => return .{ .refused = .connect },
             }
         }
-        logf(h.log, "webhost: {s}: the exit on node {d} took too long to open", .{ tag, x.node });
+        warnf(h.log, "webhost: {s}: the exit on node {d} took too long to open", .{ tag, x.node });
         _ = usys.callTyped(wire.ExitReq, wire.ExitResp, x.chan, .{ .cancel = .{ .client = x.id, .key = x.key } }, 0);
         return .{ .refused = .connect };
     }
@@ -2701,7 +2701,7 @@ pub const Host = struct {
                 else => return .{ .len = 0, .end = .failed },
             },
             .err => |e| {
-                logf(h.log, "webhost: {s}: the exit on node {d} is gone: {s}", .{ tag, x.node, @tagName(e) });
+                warnf(h.log, "webhost: {s}: the exit on node {d} is gone: {s}", .{ tag, x.node, @tagName(e) });
                 return .{ .len = 0, .end = .failed };
             },
         }
@@ -2721,7 +2721,7 @@ pub const Host = struct {
                 .err => return .{ .len = 0, .end = .failed },
             }
         }
-        logf(h.log, "webhost: {s}: the exit on node {d} took too long to read", .{ tag, x.node });
+        warnf(h.log, "webhost: {s}: the exit on node {d} took too long to read", .{ tag, x.node });
         return .{ .len = 0, .end = .failed };
     }
 
@@ -2742,8 +2742,17 @@ pub const Host = struct {
 
 /// A line that does not fit is cut at the buffer, not dropped.
 pub fn logf(log: u64, comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     w.print(fmt, args) catch {};
     _ = usys.log(log, w.buffered());
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+pub fn warnf(log: u64, comptime fmt: []const u8, args: anytype) void {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.print(fmt, args) catch {};
+    _ = usys.warn(log, w.buffered());
 }

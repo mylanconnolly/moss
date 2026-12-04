@@ -83,12 +83,12 @@ fn greeter(log_h: u64) noreturn {
         .ok => |ok| switch (ok.rep) {
             .trusted => ok.cap,
             else => {
-                _ = usys.log(log_h, "trust: greeter attach refused");
+                _ = usys.warn(log_h, "trust: greeter attach refused");
                 usys.exit(180);
             },
         },
         .err => {
-            _ = usys.log(log_h, "trust: greeter attach error");
+            _ = usys.warn(log_h, "trust: greeter attach error");
             usys.exit(181);
         },
     };
@@ -104,7 +104,7 @@ fn greeter(log_h: u64) noreturn {
     var leaked = false;
     const ch = readKey(tchan, &leaked);
     if (ch == 0) {
-        _ = usys.log(log_h, "trust: greeter got no key");
+        _ = usys.warn(log_h, "trust: greeter got no key");
         usys.exit(184);
     }
     var l: [48]u8 = undefined;
@@ -122,7 +122,7 @@ fn fake(log_h: u64) noreturn {
     switch (usys.callTypedCap(shared.GpuReq, shared.GpuResp, disp, .{ .attach_trusted = .{ .token = 0xdead_beef } }, 0)) {
         .ok => |ok| switch (ok.rep) {
             .trusted => {
-                _ = usys.log(log_h, "trust: FAKE ATTACHED");
+                _ = usys.warn(log_h, "trust: FAKE ATTACHED");
                 usys.exit(190);
             },
             else => _ = usys.log(log_h, "trust: fake refused"),
@@ -140,7 +140,7 @@ fn fake(log_h: u64) noreturn {
         const ch = readKey(disp, &leaked);
         if (leaked) {
             var l: [48]u8 = undefined;
-            _ = usys.log(log_h, std.fmt.bufPrint(&l, "trust: LEAK {c}", .{ch}) catch "trust: LEAK");
+            _ = usys.warn(log_h, std.fmt.bufPrint(&l, "trust: LEAK {c}", .{ch}) catch "trust: LEAK");
             usys.exit(191);
         }
         usys.sleepMs(50);
@@ -159,7 +159,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     const sec = setup.secret();
     if (sec.len >= 8) trust_tok = std.mem.readInt(u64, sec[0..8], .little);
     if (disp == 0) {
-        _ = usys.log(log_h, "trustcli: no display channel");
+        _ = usys.warn(log_h, "trustcli: no display channel");
         usys.exit(169);
     }
     if (arg == 0) greeter(log_h) else fake(log_h);

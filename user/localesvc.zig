@@ -144,7 +144,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         }
     }
     if (!db_ok) {
-        _ = usys.log(glog, "localesvc: no locale data");
+        _ = usys.warn(glog, "localesvc: no locale data");
         usys.exit(166);
     }
     _ = usys.log(glog, "localesvc: up");

@@ -49,7 +49,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     ecam_h = setup.cap(.ecam);
     mmio_h = setup.cap(.mmio);
     if (ecam_h == 0 or mmio_h == 0) {
-        _ = usys.log(log_h, "pcisvc: not handed the ECAM and MMIO windows; nothing to enumerate");
+        _ = usys.warn(log_h, "pcisvc: not handed the ECAM and MMIO windows; nothing to enumerate");
         usys.exit(0);
     }
     // Bus 0's config space (32 slots x 8 functions x 4K = 1M).
@@ -246,7 +246,7 @@ fn probe(log_h: u64, slot: u8) void {
     const msix_usable = msix_cap != 0 and msix_table != 0 and msix_table >= mmio_base;
     const reg = usys.deviceRegister(ecam_h, @as(u64, slot) << 3, kind, bar.pa, bar.len, @as(u64, pin) | (@as(u64, if (bar_index < 6) bar_index else 0) << 8) | (@as(u64, @intFromBool(msix_usable)) << 16));
     if (reg.err != .ok) {
-        _ = usys.log(log_h, "pcisvc: the kernel refused a device registration");
+        _ = usys.warn(log_h, "pcisvc: the kernel refused a device registration");
         return;
     }
     const dev_cap = reg.data[0];

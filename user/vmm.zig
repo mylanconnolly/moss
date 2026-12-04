@@ -99,7 +99,7 @@ export fn umain(log_handle: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: 
         for ([_]shared.DeviceKind{ .rng, .net }) |k| {
             const h = setup.device(k);
             if (h == 0) {
-                _ = usys.log(log_h, "vmm: a pool node needs an entropy device and a NIC to pass through");
+                _ = usys.warn(log_h, "vmm: a pool node needs an entropy device and a NIC to pass through");
                 usys.exit(137);
             }
             const mm = usys.mmioMap(h);
@@ -110,14 +110,14 @@ export fn umain(log_handle: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: 
     }
     const blob: []const u8 = @as([*]const u8, @ptrFromInt(blob_va))[0..blob_len];
     const image = shared.marcFind(blob, if (moss_guest) "img/moss-guest" else "img/guest-hello") orelse {
-        _ = usys.log(log_h, "vmm: guest image missing from the boot archive");
+        _ = usys.warn(log_h, "vmm: guest image missing from the boot archive");
         usys.exit(130);
     };
 
     const ram_pages: u64 = if (moss_guest) 32768 else 2048; // 128M / 8M
     const c = usys.vmCreate(hyp_h, ram_pages, if (moss_guest) g_vcpus else 1);
     if (c.err != .ok) {
-        _ = usys.log(log_h, "vmm: vm_create refused");
+        _ = usys.warn(log_h, "vmm: vm_create refused");
         usys.exit(131);
     }
     const vm_h = c.data[0];
@@ -239,7 +239,7 @@ fn runLoop(vcpu: u64) void {
                 n = put(&msg, n, " esr 0x");
                 n = putHex(&msg, n, r.data[3]);
                 n = put(&msg, n, "); killing the VM");
-                _ = usys.log(log_h, msg[0..n]);
+                _ = usys.warn(log_h, msg[0..n]);
                 usys.exit(134);
             },
         }
@@ -273,7 +273,7 @@ fn psci(fid: u64, x1: u64, x2: u64, x3: u64) ?u64 {
                 else => return psci_invalid,
             }
             if (usys.threadCreate(vcpuThread, idx, &vcpu_stacks[idx]) != .ok) {
-                _ = usys.log(log_h, "vmm: could not start a vCPU thread");
+                _ = usys.warn(log_h, "vmm: could not start a vCPU thread");
                 usys.exit(140);
             }
             _ = usys.log(log_h, "vmm: guest brought a vCPU online");
@@ -281,7 +281,7 @@ fn psci(fid: u64, x1: u64, x2: u64, x3: u64) ?u64 {
         },
         else => {
             if (fid & 0xffff_ffe0 != psci_version and fid & 0xffff_ffe0 != 0xc400_0000) {
-                _ = usys.log(log_h, "vmm: guest hypercall outside PSCI (refused)");
+                _ = usys.warn(log_h, "vmm: guest hypercall outside PSCI (refused)");
             }
             return psci_not_supported;
         },
@@ -309,7 +309,7 @@ fn mmioWrite(ipa: u64, size: u64, v: u64) void {
         n = put(&msg, n, "vmm: guest wrote an address it does not have (0x");
         n = putHex(&msg, n, ipa);
         n = put(&msg, n, "); ignored");
-        _ = usys.log(log_h, msg[0..n]);
+        _ = usys.warn(log_h, msg[0..n]);
     }
 }
 
@@ -377,7 +377,7 @@ fn attach(p: *PtDev) void {
     const pin: u64 = (cfgRead32(p, 0x3c) >> 8) & 0xff;
     const vintid: u64 = if (is_x86) 48 + ((@as(u64, p.slot) + pin - 1) % 4) else 32 + intx_base + ((@as(u64, p.slot) + 1 - 1) % 4);
     if (usys.vmAttachDevice(vm_handle, p.dev_h, ipa, vintid) != .ok) {
-        _ = usys.log(log_h, "vmm: passing a device through failed");
+        _ = usys.warn(log_h, "vmm: passing a device through failed");
         usys.exit(139);
     }
     p.attached = true;

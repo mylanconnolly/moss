@@ -68,8 +68,15 @@ const replaceable = [_][]const u8{"kernel8.img"};
 var log_h: u64 = 0;
 
 fn say(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [200]u8 = undefined;
     _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
 }
 
 // ------------------------------------------------------ the partition
@@ -347,31 +354,31 @@ fn examine(for_writing: bool) Examined {
     switch (auth) {
         .signed, .unsigned => {},
         .missing => {
-            say("sysupdate: the manifest has no signature ({s}); this system takes signed updates only", .{update.sig.sig_name});
+            warn("sysupdate: the manifest has no signature ({s}); this system takes signed updates only", .{update.sig.sig_name});
             return .{ .no = "the update is not signed, and this system takes signed updates only" };
         },
         .malformed => {
-            say("sysupdate: {s} is not a signature", .{update.sig.sig_name});
+            warn("sysupdate: {s} is not a signature", .{update.sig.sig_name});
             return .{ .no = "the update's signature is not a signature" };
         },
         .forged => {
-            say("sysupdate: the manifest's signature is NOT this system's update key's: it was altered, or someone else made it", .{});
+            warn("sysupdate: the manifest's signature is NOT this system's update key's: it was altered, or someone else made it", .{});
             return .{ .no = "the update is not signed by this system's update key; nothing of it was read" };
         },
     }
     const m = switch (update.parse(text, &manifest_scratch)) {
         .ok => |m| m,
         .no => |why| {
-            say("sysupdate: the manifest is refused: {s}", .{@tagName(why)});
+            warn("sysupdate: the manifest is refused: {s}", .{@tagName(why)});
             return .{ .no = "the manifest is not one this system reads" };
         },
     };
     if (!std.mem.eql(u8, m.board, own_board[0..own_board_len])) {
-        say("sysupdate: the manifest is for board {s}; this is {s}", .{ m.board, own_board[0..own_board_len] });
+        warn("sysupdate: the manifest is for board {s}; this is {s}", .{ m.board, own_board[0..own_board_len] });
         return .{ .no = "the update is for another board" };
     }
     if (for_writing and m.build < own_build) {
-        say("sysupdate: the manifest is build {d}; build {d} is running", .{ m.build, own_build });
+        warn("sysupdate: the manifest is build {d}; build {d} is running", .{ m.build, own_build });
         return .{ .no = "the update is older than the system that is running" };
     }
     return .{ .ok = .{ .m = m, .signed = auth == .signed } };
@@ -391,7 +398,7 @@ fn apply() ?Refusal {
     // Everything is checked before anything is written.
     for (m.files[0..m.nfiles]) |f| {
         if (!isReplaceable(f.name)) {
-            say("sysupdate: the manifest names {s}, which an update does not replace", .{f.name});
+            warn("sysupdate: the manifest names {s}, which an update does not replace", .{f.name});
             return "the manifest names a file an update does not replace";
         }
         download = Download.open(f.name) orelse return "a file the manifest names is not in the directory";
@@ -399,7 +406,7 @@ fn apply() ?Refusal {
         if (download.size != f.size) return "a file is not the size the manifest gives";
         const sum = download.digest() orelse return "a file could not be read";
         if (!std.mem.eql(u8, &sum, &f.sha256)) {
-            say("sysupdate: {s} is {s}, the manifest says {s}", .{ f.name, update.hex(sum), update.hex(f.sha256) });
+            warn("sysupdate: {s} is {s}, the manifest says {s}", .{ f.name, update.hex(sum), update.hex(f.sha256) });
             return "a file is not the one the manifest describes (SHA-256 differs)";
         }
     }
@@ -410,7 +417,7 @@ fn apply() ?Refusal {
         if (download.size != f.size) return "a file changed while it was being applied";
         say("sysupdate: writing {s}, {d} KB", .{ f.name, f.size / 1024 });
         fat.replace(part.dev(), &name, @intCast(f.size), .{ .ctx = &download, .fillFn = Download.fill }, &chain_scratch) catch |e| {
-            say("sysupdate: writing {s} stopped: {s}; the boot partition has the old file or the new one, whole", .{ f.name, @errorName(e) });
+            warn("sysupdate: writing {s} stopped: {s}; the boot partition has the old file or the new one, whole", .{ f.name, @errorName(e) });
             return switch (e) {
                 error.NoSpace => "the boot partition has no room for the new file beside the old",
                 error.NoSuchFile => "the boot partition has no such file to replace",
@@ -422,7 +429,7 @@ fn apply() ?Refusal {
         // changed under the write, the medium could have lied.
         const now = digestOnPartition(&name, f.size) orelse return "the new file could not be read back";
         if (!std.mem.eql(u8, &now, &f.sha256)) {
-            say("sysupdate: {s} reads back as {s}: NOT what the manifest describes", .{ f.name, update.hex(now) });
+            warn("sysupdate: {s} reads back as {s}: NOT what the manifest describes", .{ f.name, update.hex(now) });
             return "the new file does not read back as written; do not restart on it";
         }
     }
@@ -477,24 +484,24 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     log_h = log;
     const setup = boot.take(chan_h);
     part = Part.open(setup.cap(.disk)) orelse {
-        _ = usys.log(log_h, "sysupdate: the boot partition was not given or does not answer");
+        _ = usys.warn(log_h, "sysupdate: the boot partition was not given or does not answer");
         usys.exit(1);
     };
     if (!readIdentity(setup.data())) {
-        _ = usys.log(log_h, "sysupdate: this system does not say what it is (conf/build.msh); no update can be compared with it");
+        _ = usys.warn(log_h, "sysupdate: this system does not say what it is (conf/build.msh); no update can be compared with it");
         usys.exit(1);
     }
     // Whose updates: this image's own word, or no service. Never a
     // quiet "unsigned" because the file was missing or unreadable.
     var trust_scratch: [4096]u8 = undefined;
     trust = update.parseTrust(setup.file(.trust) orelse "", &trust_scratch) orelse {
-        _ = usys.log(log_h, "sysupdate: this image does not say whose updates it takes (conf/update.key); none are taken");
+        _ = usys.warn(log_h, "sysupdate: this image does not say whose updates it takes (conf/update.key); none are taken");
         usys.exit(1);
     };
     say("sysupdate: holding the boot partition this system started from ({d} MB), board {s}, build {d}; nothing is written until asked", .{ part.sectors / 2048, own_board[0..own_board_len], own_build });
     switch (trust) {
         .key => |k| say("sysupdate: updates signed by key {s} are taken, and no others", .{std.fmt.bytesToHex(k, .lower)[0..16]}),
-        .unsigned => _ = usys.log(log_h, "sysupdate: this image takes UNSIGNED updates (built without an update key): nobody vouches for what it installs"),
+        .unsigned => _ = usys.warn(log_h, "sysupdate: this image takes UNSIGNED updates (built without an update key): nobody vouches for what it installs"),
     }
 
     var buf: ?[*]u8 = null;

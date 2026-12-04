@@ -34,7 +34,7 @@ fn uPanic(msg: []const u8, _: ?usize) noreturn {
     @memcpy(buf[0..pre.len], pre);
     const n = @min(msg.len, buf.len - pre.len);
     @memcpy(buf[pre.len .. pre.len + n], msg[0..n]);
-    _ = usys.log(glog, buf[0 .. pre.len + n]);
+    _ = usys.warn(glog, buf[0 .. pre.len + n]);
     usys.exit(255);
 }
 
@@ -89,8 +89,15 @@ fn readSettings(text: []const u8) void {
 }
 
 fn logLine(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var buf: [200]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&buf, fmt, args) catch "clock: (a line too long to log)");
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warnLine(comptime fmt: []const u8, args: anytype) void {
+    var buf: [200]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&buf, fmt, args) catch "clock: (a line too long to log)");
 }
 
 fn isoNow(buf: []u8) []const u8 {
@@ -180,7 +187,7 @@ fn syncFrom(client: u64, to: [2]u64, name: []const u8) bool {
     const c = usys.clockGet();
     // A machine with no clock has nothing to hold the answer against.
     if (c.source != .none and (best.offset_ms > max_offset_ms or best.offset_ms < -max_offset_ms)) {
-        logLine("clock: {s} is {d} ms away; not believed", .{ name, best.offset_ms });
+        warnLine("clock: {s} is {d} ms away; not believed", .{ name, best.offset_ms });
         return false;
     }
     const base: i64 = if (c.source == .none) 0 else @intCast(c.boot_epoch_ms);
@@ -190,11 +197,11 @@ fn syncFrom(client: u64, to: [2]u64, name: []const u8) bool {
     // certificate since expired or revoked was still good.
     const said_ms: i64 = @as(i64, @intCast(believed())) + best.offset_ms;
     if (said_ms < @as(i64, @intCast(build_info.source_epoch_s)) * 1000) {
-        logLine("clock: {s} says a date before this system was built; not believed", .{name});
+        warnLine("clock: {s} says a date before this system was built; not believed", .{name});
         return false;
     }
     if (usys.clockSet(clock_h, @intCast(@max(base + best.offset_ms, 0))) != .ok) {
-        logLine("clock: the kernel refused clock_set (no grant?)", .{});
+        warnLine("clock: the kernel refused clock_set (no grant?)", .{});
         return false;
     }
     var when: [24]u8 = undefined;
@@ -217,13 +224,13 @@ fn sync(client: u64) bool {
         const addrs = switch (net.addressesOf(name)) {
             .addresses => |r| r,
             .failed => |m| {
-                logLine("clock: {s}: {s}", .{ name, m });
+                warnLine("clock: {s}: {s}", .{ name, m });
                 continue;
             },
         };
         for (addrs.words[0..addrs.n]) |to| if (syncFrom(client, to, name)) return true;
     }
-    logLine("clock: no server answered", .{});
+    warnLine("clock: no server answered", .{});
     return false;
 }
 
@@ -245,7 +252,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         server_sock = switch (net.udpBindRaw(123)) {
             .sock => |s| s,
             .failed => |m| blk: {
-                logLine("clock: cannot serve sntp: {s}", .{m});
+                warnLine("clock: cannot serve sntp: {s}", .{m});
                 break :blk null;
             },
         };
@@ -253,7 +260,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const client = switch (net.udpBindRaw(0)) {
         .sock => |s| s,
         .failed => |m| {
-            logLine("clock: no client socket: {s}", .{m});
+            warnLine("clock: no client socket: {s}", .{m});
             usys.exit(1);
         },
     };

@@ -568,7 +568,7 @@ fn saveStanding(owner: []const u8) void {
     n = putStr(&text, n, "]\n");
     var path: [max_name + 4]u8 = undefined;
     const p = cat3(&path, owner, ".msh", "", "", "");
-    if (!writeFile(shares_view, shares_buf, p, text[0..n])) return logName("usersvc: could not write the standing shares of ", owner);
+    if (!writeFile(shares_view, shares_buf, p, text[0..n])) return warnName("usersvc: could not write the standing shares of ", owner);
     _ = fsc.fsSync(shares_view);
 }
 
@@ -584,7 +584,7 @@ fn restoreStanding(s: *Session) void {
     const n = readFile(shares_view, shares_buf, p, &text) orelse return;
     var fba = std.heap.FixedBufferAllocator.init(&text_heap);
     var interp = mshl.Interp.init(fba.allocator(), fba.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = noHost });
-    const v = interp.parseData(text[0..n]) catch return logName("usersvc: unreadable standing shares file for ", owner);
+    const v = interp.parseData(text[0..n]) catch return warnName("usersvc: unreadable standing shares file for ", owner);
     if (v != .list) return;
     const fbuf: [*]u8 = @ptrFromInt(s.fs_buf_va);
     var restored: u64 = 0;
@@ -767,7 +767,7 @@ fn authenticate(name_src: []const u8, phrase: []const u8, console: u64) shared.S
     // One server per home: a home leased to a session elsewhere, or
     // already open here, is not opened again.
     if (leaseHeld(name) or sessionOpen(name)) {
-        logName("usersvc: login refused: the home is in use for ", name);
+        warnName("usersvc: login refused: the home is in use for ", name);
         return .{ .sess_err = .{ .code = 6 } };
     }
 
@@ -918,7 +918,7 @@ fn fetchFrom(node: u64, name: []const u8) bool {
 
 fn refuse(msg: []const u8) shared.SessResp {
     usys.sleepMs(2000);
-    _ = usys.log(glog, msg);
+    _ = usys.warn(glog, msg);
     return .denied;
 }
 
@@ -936,7 +936,7 @@ fn readRecord(name: []const u8, budget: *Budget) ?usercred.Record {
     // looking in the wrong place (an interrupted rewrite once left one
     // empty, and every login was refused with nothing said).
     const v = interp.parseData(text[0..n]) catch {
-        logName("usersvc: record damaged (empty/unreadable); restore it, or remove it + home: ", name);
+        warnName("usersvc: record damaged (empty/unreadable); restore it, or remove it + home: ", name);
         return null;
     };
     if (v != .record) return null;
@@ -1080,7 +1080,7 @@ fn mountRemoteHome(s: *Session) ?u64 {
     const lres = usys.callTypedCap(shared.FabReq, shared.FabResp, fab_chan, .{ .lookup = .{ .node = s.home_node, .a = usersvc_name[0], .b = usersvc_name[1] } }, 0);
     const mgr: u64 = switch (lres) {
         .ok => |ok| if (ok.rep == .found and ok.cap != 0) ok.cap else {
-            _ = usys.log(glog, cat3(&line, "usersvc: the home of ", name, " lives on node ", decimal(&nb, s.home_node), ", which is not reachable"));
+            _ = usys.warn(glog, cat3(&line, "usersvc: the home of ", name, " lives on node ", decimal(&nb, s.home_node), ", which is not reachable"));
             return null;
         },
         .err => return null,
@@ -1099,7 +1099,7 @@ fn mountRemoteHome(s: *Session) ?u64 {
                 break :blk ok.cap;
             },
             .sess_err => |e| {
-                if (e.code == 6) _ = usys.log(glog, cat3(&line, "usersvc: the home of ", name, " is in use on node ", decimal(&nb, s.home_node), ""));
+                if (e.code == 6) _ = usys.warn(glog, cat3(&line, "usersvc: the home of ", name, " is in use on node ", decimal(&nb, s.home_node), ""));
                 if (ok.cap != 0) _ = usys.capDrop(ok.cap);
                 return null;
             },
@@ -1172,7 +1172,7 @@ fn doHomeChallenge(name_a: u64, name_b: u64) void {
     var budget: Budget = .{};
     if (readRecord(name, &budget) == null) return reply(.denied);
     if (leaseHeld(name) or sessionOpen(name)) {
-        logName("usersvc: lease refused, the home is in use: ", name);
+        warnName("usersvc: lease refused, the home is in use: ", name);
         return reply(.{ .sess_err = .{ .code = 6 } });
     }
     var slot: usize = 0;
@@ -1211,7 +1211,7 @@ fn doHomeLease(badge: u64, sig_off: u64) void {
     const rec = readRecord(name, &budget) orelse return reply(.denied);
     const sig = @as([*]const u8, @ptrFromInt(cb.va))[sig_off .. sig_off + 64];
     fabcert.verifyLabeled(rec.pk, shared.home_lease_label, &l.nonce, sig) catch {
-        logName("usersvc: lease refused, bad proof for ", name);
+        warnName("usersvc: lease refused, bad proof for ", name);
         return reply(.{ .sess_err = .{ .code = 7 } });
     };
     if (leaseHeld(name) or sessionOpen(name)) return reply(.{ .sess_err = .{ .code = 6 } });
@@ -1460,14 +1460,14 @@ fn apply(chan_h: u64) noreturn {
     var text_buf: [8192]u8 = undefined;
     const text = readInto(cv, cbuf, "system.msh", &text_buf) orelse
         (shared.marcFind(@as([*]const u8, @ptrFromInt(blob_va))[0..blob_len], "conf/system.msh") orelse {
-            _ = usys.log(glog, "apply: no desired state: neither conf/system.msh nor the archive's");
+            _ = usys.warn(glog, "apply: no desired state: neither conf/system.msh nor the archive's");
             usys.exit(198);
         });
     var fba = std.heap.FixedBufferAllocator.init(&apply_heap);
     const a = fba.allocator();
     var interp = mshl.Interp.init(a, a, .{ .ctx = @ptrCast(&host_ctx), .call = noHost });
     const desired = interp.parseData(text) catch {
-        _ = usys.log(glog, "apply: conf/system.msh does not parse");
+        _ = usys.warn(glog, "apply: conf/system.msh does not parse");
         usys.exit(196);
     };
     if (desired != .record) usys.exit(196);
@@ -1485,7 +1485,7 @@ fn apply(chan_h: u64) noreturn {
             if (u != .record) continue;
             const name = str(u.record.get("name")) orelse continue;
             if (!nameOk(name)) {
-                logName("apply: bad user name: ", name);
+                warnName("apply: bad user name: ", name);
                 continue;
             }
             var path: [max_name + 10]u8 = undefined;
@@ -1533,7 +1533,7 @@ fn apply(chan_h: u64) noreturn {
                 continue;
             }
             const pass = str(u.record.get("passphrase")) orelse {
-                logName("apply: no passphrase to create a record for ", name);
+                warnName("apply: no passphrase to create a record for ", name);
                 row(&res, &rows, "user", name, "no passphrase");
                 continue;
             };
@@ -1546,7 +1546,7 @@ fn apply(chan_h: u64) noreturn {
                 }
             }
             if (kdf.memoryBytes() + (64 << 10) > kdf_heap_len) {
-                logName("apply: kdf cost beyond this tool's memory for ", name);
+                warnName("apply: kdf cost beyond this tool's memory for ", name);
                 row(&res, &rows, "user", name, "kdf too costly");
                 continue;
             }
@@ -1664,7 +1664,7 @@ fn randomOrDie(out: []u8) void {
 fn refreshRecord(view: u64, vbuf: [*]u8, path: []const u8, name: []const u8, budget: Budget) bool {
     var cur: [1024]u8 = undefined;
     const existing = readInto(view, vbuf, path, &cur) orelse {
-        logName("apply: record unreadable; left alone: ", name);
+        warnName("apply: record unreadable; left alone: ", name);
         return false;
     };
     var pfba = std.heap.FixedBufferAllocator.init(&text_heap);
@@ -1673,7 +1673,7 @@ fn refreshRecord(view: u64, vbuf: [*]u8, path: []const u8, name: []const u8, bud
         // Not recreated: a fresh identity could not open the home the
         // old one encrypted. An operator restores the record, or removes
         // it and the home to start the user over.
-        logName("apply: record damaged; left alone (restore, or remove it + home): ", name);
+        warnName("apply: record damaged; left alone (restore, or remove it + home): ", name);
         return false;
     };
     if (pv != .record) return false;
@@ -1691,7 +1691,7 @@ fn refreshRecord(view: u64, vbuf: [*]u8, path: []const u8, name: []const u8, bud
     const rendered = renderRecord(&rtext, rec, budget);
     if (std.mem.eql(u8, rendered, existing)) return false; // already current
     if (!replaceFile(view, vbuf, path, rendered)) {
-        logName("apply: record rewrite failed; left as it was: ", name);
+        warnName("apply: record rewrite failed; left as it was: ", name);
         return false;
     }
     logName("apply: refreshed policy for ", name);
@@ -1905,7 +1905,7 @@ fn waitSession(sid: u64) u64 {
             .exited => |e| e.code,
             .sess_err => |e| blk: {
                 var buf: [96]u8 = undefined;
-                _ = usys.log(glog, std.fmt.bufPrint(&buf, "users-drill: wait for session {d} refused with code {d}", .{ sid, e.code }) catch "users-drill: wait refused");
+                _ = usys.warn(glog, std.fmt.bufPrint(&buf, "users-drill: wait for session {d} refused with code {d}", .{ sid, e.code }) catch "users-drill: wait refused");
                 break :blk 255;
             },
             else => 255,
@@ -1994,6 +1994,13 @@ fn cat3(out: []u8, a: []const u8, b: []const u8, c: []const u8, d: []const u8, e
 }
 
 fn logName(prefix: []const u8, name: []const u8) void {
+    if (usys.log_level == .warn) return;
     var line: [96]u8 = undefined;
     _ = usys.log(glog, cat3(&line, prefix, name, "", "", ""));
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warnName(prefix: []const u8, name: []const u8) void {
+    var line: [96]u8 = undefined;
+    _ = usys.warn(glog, cat3(&line, prefix, name, "", "", ""));
 }

@@ -91,8 +91,15 @@ fn reg(off: u64) *volatile u32 {
 }
 
 fn logf(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [200]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, fmt, args) catch "vcfw: (a line too long to log)");
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warnf(comptime fmt: []const u8, args: anytype) void {
+    var line: [200]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, fmt, args) catch "vcfw: (a line too long to log)");
 }
 
 /// Write the message out to memory and drop it from the cache: the
@@ -308,7 +315,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     // The register holds 28 bits of address above the channel's four:
     // the message must sit below 4 GB, sixteen-byte aligned.
     if (d.data[1] >= (1 << 32) or d.data[1] & 0xf != 0) {
-        logf("vcfw: the message page is at {x}, out of the mailbox's reach; not serving", .{d.data[1]});
+        warnf("vcfw: the message page is at {x}, out of the mailbox's reach; not serving", .{d.data[1]});
         usys.exit(163);
     }
     msg = @ptrFromInt(d.data[0]);
@@ -317,7 +324,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     var rev = [_]u32{0};
     const answers = ask(tag_firmware_revision, &rev);
     if (!answers) {
-        logf("vcfw: the firmware does not answer its mailbox; every question will fail", .{});
+        warnf("vcfw: the firmware does not answer its mailbox; every question will fail", .{});
     } else {
         sampleSensors();
         logf("vcfw: the power chip gives {d} readings", .{nreadings});

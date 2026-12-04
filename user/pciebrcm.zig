@@ -129,6 +129,7 @@ fn rp1Cfg(off: u64) *volatile u32 {
 }
 
 fn say(text: []const u8, v: u32) void {
+    if (usys.log_level == .warn) return;
     var line: [120]u8 = undefined;
     var n: usize = 0;
     for ("pciebrcm: ") |c| {
@@ -150,6 +151,31 @@ fn say(text: []const u8, v: u32) void {
         if (shift == 0) break;
     }
     _ = usys.log(glog, line[0..n]);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(text: []const u8, v: u32) void {
+    var line: [120]u8 = undefined;
+    var n: usize = 0;
+    for ("pciebrcm: ") |c| {
+        line[n] = c;
+        n += 1;
+    }
+    for (text) |c| {
+        line[n] = c;
+        n += 1;
+    }
+    for (" 0x") |c| {
+        line[n] = c;
+        n += 1;
+    }
+    var shift: u6 = 28;
+    while (true) : (shift -= 4) {
+        line[n] = "0123456789abcdef"[(v >> @intCast(shift)) & 0xf];
+        n += 1;
+        if (shift == 0) break;
+    }
+    _ = usys.warn(glog, line[0..n]);
 }
 
 /// The unit's arg: 0 the link RP1 is behind (left up by the
@@ -306,11 +332,11 @@ fn messagesSetUp() bool {
     if (messages_tried) return messages;
     messages_tried = true;
     if (mip_h == 0 or irqcfg_h == 0 or msix_h == 0) {
-        _ = usys.log(glog, "pciebrcm: not given the message block or RP1's interrupt registers; RP1's devices stay polled");
+        _ = usys.warn(glog, "pciebrcm: not given the message block or RP1's interrupt registers; RP1's devices stay polled");
         return false;
     }
     const cap = rp1Capability(cap_msix) orelse {
-        _ = usys.log(glog, "pciebrcm: RP1 has no MSI-X capability; its devices stay polled");
+        _ = usys.warn(glog, "pciebrcm: RP1 has no MSI-X capability; its devices stay polled");
         return false;
     };
     const control = rp1Cfg(cap).* >> 16;
@@ -320,14 +346,14 @@ fn messagesSetUp() bool {
     // The table is where dtsvc registered it only if it is in the
     // first BAR, and all of it within what was registered.
     if (where & 7 != 0 or (where & ~@as(u32, 7)) + 16 * rp1_sources > 0x4000 or (control & 0x7ff) + 1 < rp1_sources) {
-        _ = usys.log(glog, "pciebrcm: RP1's MSI-X table is not where this program looks; its devices stay polled");
+        _ = usys.warn(glog, "pciebrcm: RP1's MSI-X table is not where this program looks; its devices stay polled");
         return false;
     }
     const mm = usys.mmioMap(mip_h);
     const cm = usys.mmioMap(irqcfg_h);
     const tm = usys.mmioMap(msix_h);
     if (mm.err != .ok or cm.err != .ok or tm.err != .ok) {
-        _ = usys.log(glog, "pciebrcm: the message block or RP1's interrupt registers did not map; RP1's devices stay polled");
+        _ = usys.warn(glog, "pciebrcm: the message block or RP1's interrupt registers did not map; RP1's devices stay polled");
         return false;
     }
     const mip = mm.data[0];
@@ -422,8 +448,8 @@ fn pcieCap(p: Port) ?u64 {
 /// The upstream end is told first, as the specification orders.
 fn restWhenIdle() void {
     reg(priv1_link_capability).* = (reg(priv1_link_capability).* & ~priv1_aspm_mask) | (aspm_l1 << 10);
-    const root = pcieCap(.root) orelse return say("link rest: the root port has no PCI Express capability; left on. status", reg(cfg_status).*);
-    const rp1 = pcieCap(.rp1) orelse return say("link rest: RP1 has no PCI Express capability; left on. status", rp1Cfg(cfg_status).*);
+    const root = pcieCap(.root) orelse return warn("link rest: the root port has no PCI Express capability; left on. status", reg(cfg_status).*);
+    const rp1 = pcieCap(.rp1) orelse return warn("link rest: RP1 has no PCI Express capability; left on. status", rp1Cfg(cfg_status).*);
     const root_can = (portCfg(.root, root + pcie_link_cap).* >> 10) & 3;
     const rp1_can = (portCfg(.rp1, rp1 + pcie_link_cap).* >> 10) & 3;
     say("link rest: the root port's link capabilities", portCfg(.root, root + pcie_link_cap).*);
@@ -442,7 +468,7 @@ fn restWhenIdle() void {
 fn configure() bool {
     const status = reg(misc_pcie_status).*;
     if (status & status_link_up != status_link_up) {
-        say("the link to RP1 is down (is pciex4_reset=0 in config.txt?); status", status);
+        warn("the link to RP1 is down (is pciex4_reset=0 in config.txt?); status", status);
         return false;
     }
 
@@ -471,7 +497,7 @@ fn configure() bool {
 
     const id = rp1Cfg(cfg_id).*;
     if (id != rp1_id) {
-        say("the device behind the root port is not RP1; its id reads", id);
+        warn("the device behind the root port is not RP1; its id reads", id);
         return false;
     }
     // Decoding off while the BARs move.
@@ -563,7 +589,7 @@ fn mdioWrite(regad: u32, data: u32) bool {
 fn bringUpExternal(reset: u64) bool {
     hz = usys.cycleHz();
     if (reset == 0) {
-        _ = usys.log(glog, "pciebrcm: external link: not given the bridge's reset line");
+        _ = usys.warn(glog, "pciebrcm: external link: not given the bridge's reset line");
         return false;
     }
     // Out of reset before anything is read: the bridge's registers, and
@@ -608,7 +634,7 @@ fn bringUpExternal(reset: u64) bool {
     inbound(3, 0, 0, 0);
 
     if (reg(misc_pcie_status).* & 0x80 == 0) {
-        say("external link: the controller is not in root-complex mode; status", reg(misc_pcie_status).*);
+        warn("external link: the controller is not in root-complex mode; status", reg(misc_pcie_status).*);
         return false;
     }
     // What the root port says of itself: both idle states possible (none
@@ -634,7 +660,7 @@ fn bringUpExternal(reset: u64) bool {
     };
     for (phy) |w| {
         if (!mdioWrite(w[0], w[1])) {
-            say("external link: a write to the PHY was not taken; register", w[0]);
+            warn("external link: a write to the PHY was not taken; register", w[0]);
             return false;
         }
     }
@@ -666,8 +692,8 @@ fn bringUpExternal(reset: u64) bool {
     var waited: u32 = 0;
     while (waited < 100 and reg(misc_pcie_status).* & status_link_up != status_link_up) : (waited += 1) usys.sleepMs(10);
     if (reg(misc_pcie_status).* & status_link_up != status_link_up) {
-        say("external link: down (no drive, no power to the slot, or it did not train); status", reg(misc_pcie_status).*);
-        say("external link: the link's last states", reg(0x1cf8).*);
+        warn("external link: down (no drive, no power to the slot, or it did not train); status", reg(misc_pcie_status).*);
+        warn("external link: the link's last states", reg(0x1cf8).*);
         return false;
     }
     // The reference clock driven always and the clock-request line
@@ -691,7 +717,7 @@ fn bringUpExternal(reset: u64) bool {
     say("external link: the device behind it; id", id);
     if (id == 0xffff_ffff or id == 0) return false;
     if (class != class_nvme) {
-        say("external link: not an NVMe drive, and nothing here drives anything else; class", class);
+        warn("external link: not an NVMe drive, and nothing here drives anything else; class", class);
         return false;
     }
     // Its registers (BAR0, 64-bit) at the window's start; decoding on,
@@ -713,7 +739,7 @@ fn masterExternal() bool {
     if (ext_mastering) return true;
     const w = usys.dmaWindow(dev_h);
     if (w.err != .ok) {
-        _ = usys.log(glog, "pciebrcm: external link: the kernel has no block of memory for this link's DMA; the drive is not made a bus master");
+        _ = usys.warn(glog, "pciebrcm: external link: the kernel has no block of memory for this link's DMA; the drive is not made a bus master");
         return false;
     }
     const cpu = w.data[0];
@@ -722,7 +748,7 @@ fn masterExternal() bool {
     var log2: u32 = 0;
     while ((@as(u64, 1) << @intCast(log2)) < size) log2 += 1;
     if ((@as(u64, 1) << @intCast(log2)) != size or log2 < 16 or bus & (size - 1) != 0 or cpu & 0xfff != 0) {
-        _ = usys.log(glog, "pciebrcm: external link: the block for this link's DMA is not a shape the inbound window takes");
+        _ = usys.warn(glog, "pciebrcm: external link: the block for this link's DMA is not a shape the inbound window takes");
         return false;
     }
     inbound(1, bus, cpu, log2);

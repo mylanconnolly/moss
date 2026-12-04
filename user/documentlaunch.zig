@@ -18,12 +18,12 @@ pub fn setup(p: u64, init: u64, screen: u64) void {
 }
 fn refused(why: []const u8) []const u8 {
     var l: [128]u8 = undefined;
-    _ = usys.log(log_h, std.fmt.bufPrint(&l, "handoff: refused: {s}", .{why}) catch "handoff: refused");
+    _ = usys.warn(log_h, std.fmt.bufPrint(&l, "handoff: refused: {s}", .{why}) catch "handoff: refused");
     return why;
 }
 fn failed(e: anyerror) []const u8 {
     var l: [128]u8 = undefined;
-    _ = usys.log(log_h, std.fmt.bufPrint(&l, "handoff: refused ({s}): {s}", .{ @errorName(e), message(e) }) catch "handoff: refused");
+    _ = usys.warn(log_h, std.fmt.bufPrint(&l, "handoff: refused ({s}): {s}", .{ @errorName(e), message(e) }) catch "handoff: refused");
     return message(e);
 }
 fn message(err: anyerror) []const u8 {

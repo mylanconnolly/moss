@@ -22,7 +22,7 @@ fn ncall(chan: u64, req: shared.NetReq) shared.NetResp {
         .ok => |rep| return rep,
         .err => |e| {
             var l: [64]u8 = undefined;
-            _ = usys.log(client_log, std.fmt.bufPrint(&l, "net client: call failed: {t}", .{e}) catch "net client: call failed");
+            _ = usys.warn(client_log, std.fmt.bufPrint(&l, "net client: call failed: {t}", .{e}) catch "net client: call failed");
             usys.exit(223);
         },
     }

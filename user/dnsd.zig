@@ -29,7 +29,7 @@ fn uPanic(msg: []const u8, _: ?usize) noreturn {
     @memcpy(buf[0..pre.len], pre);
     const n = @min(msg.len, buf.len - pre.len);
     @memcpy(buf[pre.len .. pre.len + n], msg[0..n]);
-    _ = usys.log(glog, buf[0 .. pre.len + n]);
+    _ = usys.warn(glog, buf[0 .. pre.len + n]);
     usys.exit(255);
 }
 
@@ -55,7 +55,7 @@ fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, 
 }
 
 fn fail(msg: []const u8) noreturn {
-    _ = usys.log(glog, msg);
+    _ = usys.warn(glog, msg);
     usys.exit(1);
 }
 

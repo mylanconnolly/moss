@@ -1324,11 +1324,27 @@ download 42.6 MB, with a silent console. Two lessons:
   (`debug=all`: every one) that say everything, quiet or not. The
   kernel has no part in it: it appends what it is given. Its own
   uptime line is gone. What this is not yet: the level is fixed when a
-  program starts; some seven hundred lines written before it are all
-  "info", failures among them, so `quiet` hides those failures until
-  they are relabelled, and is not the default anywhere; programs a
-  session starts take the session's level, not one by name; the
-  kernel's own lines are not covered.
+  program starts; programs a session starts take the session's level,
+  not one by name; the kernel's own lines are not covered; and `quiet`
+  is not yet what any real boot says.
+- **Which lines are warnings (2026-12-04).** The lines written before
+  there were levels were all "info", failures among them, so `quiet`
+  would have hidden the very lines it exists to leave. Every one was
+  read and some 340 relabelled, by one rule: a warning is this system,
+  or something it was asked to do, failing, being refused, giving up
+  or running lessened (a device that is not what the driver expected,
+  a unit that would not start, a certificate refused, a link down, a
+  panic, a drill's FAIL). What stays info: a program coming up, what it
+  found, what it did; a choice a unit file made (`ramblk`'s disk that
+  survives nothing, a boot with no disk); and a far end's failure that
+  is ordinary traffic — a site that does not answer a page's fetch, a
+  stylesheet that does not load — which the page itself shows. A
+  program with its own formatting helper (`say`, `logf`, `logLine`)
+  has a second one for warnings (`warn`, `warnf`, `warnLine`), and the
+  info one now returns before it formats when the level is warn.
+  Nothing was moved down to debug: the Pi's drivers still print the
+  registers as they found them at info, because the board has no way
+  yet to be booted with `debug=`.
 - **A command that takes a while must say so while it runs.** A
   command's value is shown when its line is done, which is the wrong
   moment for the only sign of life. `note TEXT` writes a line now

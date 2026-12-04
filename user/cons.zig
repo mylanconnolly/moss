@@ -79,7 +79,7 @@ fn consdrv(log_h: u64, chan_h: u64) noreturn {
     irq_notif = n.data[0];
 
     dev = virtio.Dev.open(dev_h, .console) orelse {
-        _ = usys.log(log_h, "consdrv: the device handed to us is not a virtio-console");
+        _ = usys.warn(log_h, "consdrv: the device handed to us is not a virtio-console");
         usys.exit(172);
     };
     if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(163);

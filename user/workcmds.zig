@@ -857,7 +857,7 @@ fn logParse(line: []const u8) LogParts {
 fn logRows(it: *mshl.Interp, filter: []const u8, paused: bool) mshl.Error!Value {
     const a = it.arena;
     if (introspect == 0) {
-        if (!log_started and log_h != 0) _ = usys.log(log_h, "console: unavailable (no introspect grant)");
+        if (!log_started and log_h != 0) _ = usys.warn(log_h, "console: unavailable (no introspect grant)");
         log_started = true;
         return try mshl.toValue(a, .{ .rows = Value{ .list = &.{} }, .available = false, .total = @as(i64, 0), .shown = @as(i64, 0), .summary = "" }); // the table's placeholder says why
     }
@@ -960,7 +960,7 @@ fn domainRows(it: *mshl.Interp, sort_name: []const u8) mshl.Error!Value {
     if (introspect == 0) {
         if (!dom_announced and log_h != 0) {
             dom_announced = true;
-            _ = usys.log(log_h, "activity: system unavailable (no introspect grant)");
+            _ = usys.warn(log_h, "activity: system unavailable (no introspect grant)");
         }
         return unavailable;
     }

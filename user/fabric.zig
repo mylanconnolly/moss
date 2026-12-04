@@ -550,12 +550,12 @@ fn fabsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
                 const src: [*]volatile u8 = @ptrFromInt(fab_buf + sc.off);
                 for (0..fabcert.cert_len) |i| my_cert[i] = src[i];
                 const c = fabcert.verify(&my_cert, cluster_pk) catch {
-                    _ = usys.log(glog, "fabsvc: our certificate does not verify under the cluster key; refused");
+                    _ = usys.warn(glog, "fabsvc: our certificate does not verify under the cluster key; refused");
                     freply(ferr(.refused));
                     continue;
                 };
                 if (c.node != my_node or !std.mem.eql(u8, &c.node_pk, &identity.public_key.toBytes())) {
-                    _ = usys.log(glog, "fabsvc: certificate names another node or key; refused");
+                    _ = usys.warn(glog, "fabsvc: certificate names another node or key; refused");
                     freply(ferr(.refused));
                     continue;
                 }
@@ -563,13 +563,13 @@ fn fabsvc(log_h: u64, chan_h: u64, node: u64) noreturn {
                 _ = usys.log(glog, "fabsvc: identity certified by the trust root");
                 // Certified: the network may open — given a view and entropy.
                 if (net_chan == 0) {
-                    _ = usys.log(glog, "fabsvc: NO NETWORK VIEW — certified but isolated");
+                    _ = usys.warn(glog, "fabsvc: NO NETWORK VIEW — certified but isolated");
                     freply(ferr(.no_peer));
                     continue;
                 }
                 var probe: [16]u8 = undefined;
                 if (usys.getrandom(&probe) != .ok) {
-                    _ = usys.log(glog, "fabsvc: NO ENTROPY — kernel pool unseeded; refusing the network (fail closed)");
+                    _ = usys.warn(glog, "fabsvc: NO ENTROPY — kernel pool unseeded; refusing the network (fail closed)");
                     freply(ferr(.no_entropy));
                     continue;
                 }
@@ -748,7 +748,7 @@ fn memberDown(node: u64) void {
     if (memberByNode(node)) |m| {
         if (m.up) {
             m.up = false;
-            _ = usys.log(glog, "fabsvc: member down");
+            _ = usys.warn(glog, "fabsvc: member down");
         }
     }
 }
@@ -872,7 +872,7 @@ fn doMembers() shared.FabResp {
 fn mkNonce() [16]u8 {
     var n: [16]u8 = undefined;
     if (usys.getrandom(&n) != .ok) {
-        _ = usys.log(glog, "fabsvc: getrandom refused mid-life; no handshake without entropy");
+        _ = usys.warn(glog, "fabsvc: getrandom refused mid-life; no handshake without entropy");
         usys.exit(158);
     }
     return n;
@@ -882,7 +882,7 @@ fn mkNonce() [16]u8 {
 fn mkEphemeral(p: *Peer) void {
     var seed: [32]u8 = undefined;
     if (usys.getrandom(&seed) != .ok) {
-        _ = usys.log(glog, "fabsvc: getrandom refused mid-life; no handshake without entropy");
+        _ = usys.warn(glog, "fabsvc: getrandom refused mid-life; no handshake without entropy");
         usys.exit(158);
     }
     const kp = X25519.KeyPair.generateDeterministic(seed) catch usys.exit(159);
@@ -939,15 +939,15 @@ fn acceptCert(p: *Peer, node: u64, bytes: []const u8) bool {
     if (bytes.len < fabcert.cert_len) return false;
     @memcpy(&p.cert_theirs, bytes[0..fabcert.cert_len]);
     const c = fabcert.verify(&p.cert_theirs, cluster_pk) catch {
-        _ = usys.log(glog, "fabsvc: certificate not signed by our trust root; refused");
+        _ = usys.warn(glog, "fabsvc: certificate not signed by our trust root; refused");
         return false;
     };
     if (c.node != node) {
-        _ = usys.log(glog, "fabsvc: certificate names another node; refused");
+        _ = usys.warn(glog, "fabsvc: certificate names another node; refused");
         return false;
     }
     if (isRevoked(node, c.serial)) {
-        _ = usys.log(glog, "fabsvc: revoked identity refused");
+        _ = usys.warn(glog, "fabsvc: revoked identity refused");
         return false;
     }
     p.pk_theirs = c.node_pk;
@@ -993,7 +993,7 @@ fn isRevoked(node: u64, serial: u32) bool {
 /// already hold is not re-broadcast, which bounds the flood.
 fn applyRevocation(rec: *const [fabcert.rev_len]u8) bool {
     const r = fabcert.verifyRevocation(rec, cluster_pk) catch {
-        _ = usys.log(glog, "fabsvc: revocation not signed by our trust root; ignored");
+        _ = usys.warn(glog, "fabsvc: revocation not signed by our trust root; ignored");
         return false;
     };
     var slot: ?*Revoked = null;
@@ -1017,7 +1017,7 @@ fn applyRevocation(rec: *const [fabcert.rev_len]u8) bool {
     saveRevocations();
     for (&peers) |*p| {
         if (p.used and !p.dead and p.greeted and p.node == r.node and p.serial_theirs < r.min_serial) {
-            _ = usys.log(glog, "fabsvc: identity revoked by trust root; peer dropped");
+            _ = usys.warn(glog, "fabsvc: identity revoked by trust root; peer dropped");
             peerFailed(p, "revoked");
         }
     }
@@ -1154,7 +1154,7 @@ var bulk_buf: [4 + 10 + shared.fab_bulk_chunk]u8 = undefined;
 
 fn sendFrame(p: *Peer, frame: []const u8) bool {
     if (frame.len + 4 + 16 > frame_max) {
-        _ = usys.log(glog, "fabsvc: frame too large to send; dropped");
+        _ = usys.warn(glog, "fabsvc: frame too large to send; dropped");
         return false;
     }
     if (p.greeted) {
@@ -1215,7 +1215,7 @@ fn peerFailed(p: *Peer, why: []const u8) void {
     }
     if (p.greeted) {
         var line: [96]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "fabsvc: peer lost ({s}); membership updated", .{why}) catch "fabsvc: peer lost");
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "fabsvc: peer lost ({s}); membership updated", .{why}) catch "fabsvc: peer lost");
         memberDown(p.node);
         broadcastMember(shared.fw_member_down, p.node);
     }
@@ -1256,7 +1256,7 @@ fn pumpPeer(p: *Peer) void {
             break;
         };
         if (p.rxlen + n > rxbuf_cap) {
-            _ = usys.log(glog, "fabsvc: peer overran the frame buffer; dropped");
+            _ = usys.warn(glog, "fabsvc: peer overran the frame buffer; dropped");
             peerFailed(p, "frame buffer overrun");
             break;
         }
@@ -1267,13 +1267,13 @@ fn pumpPeer(p: *Peer) void {
     while (p.rxlen >= 4) {
         const flen = leu16(peerRx(p)[0..2]);
         if (flen < 4 or flen > rxbuf_cap) {
-            _ = usys.log(glog, "fabsvc: malformed frame length; peer dropped");
+            _ = usys.warn(glog, "fabsvc: malformed frame length; peer dropped");
             peerFailed(p, "malformed frame");
             return;
         }
         if (p.rxlen < flen) return;
         if (peerRx(p)[3] != shared.fabric_ver) {
-            _ = usys.log(glog, "fabsvc: wire version mismatch; peer dropped");
+            _ = usys.warn(glog, "fabsvc: wire version mismatch; peer dropped");
             peerFailed(p, "wire version mismatch");
             return;
         }
@@ -1288,7 +1288,7 @@ fn pumpPeer(p: *Peer) void {
             var tag: [16]u8 = undefined;
             @memcpy(&tag, peerRx(p)[4 + clen .. flen]);
             Aead.decrypt(inner[0..clen], peerRx(p)[4 .. 4 + clen], tag, "", ctrNonce(p.rx_ctr), p.rx_key) catch {
-                _ = usys.log(glog, "fabsvc: sealed frame failed authentication; dropping peer");
+                _ = usys.warn(glog, "fabsvc: sealed frame failed authentication; dropping peer");
                 peerFailed(p, "sealed frame failed authentication");
                 return;
             };
@@ -1364,7 +1364,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
             // send ours, go live.
             if (body.len < hello_len + 64 or !p.dialer) return;
             if (leu16(body[0..2]) != p.node) {
-                _ = usys.log(glog, "fabsvc: acceptor claims a different node id; dropped");
+                _ = usys.warn(glog, "fabsvc: acceptor claims a different node id; dropped");
                 peerFailed(p, "node id mismatch");
                 return;
             }
@@ -1373,7 +1373,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
             if (!acceptCert(p, p.node, body[50..hello_len]) or
                 !verifyTranscript(hs_ack, p, body[hello_len .. hello_len + 64]))
             {
-                _ = usys.log(glog, "fabsvc: peer failed authentication; dropped");
+                _ = usys.warn(glog, "fabsvc: peer failed authentication; dropped");
                 peerFailed(p, "sealed frame failed authentication");
                 return;
             }
@@ -1395,7 +1395,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
             // Acceptor side: the dialer's proof completes the join.
             if (body.len < 64 or p.dialer) return;
             if (!verifyTranscript(hs_auth, p, body[0..64])) {
-                _ = usys.log(glog, "fabsvc: peer failed authentication; dropped");
+                _ = usys.warn(glog, "fabsvc: peer failed authentication; dropped");
                 peerFailed(p, "sealed frame failed authentication");
                 return;
             }
@@ -1464,7 +1464,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
             // the image bit, both signed by the root of trust.
             const allowed = p.flags_theirs & fabcert.flag_spawn != 0 and
                 image < 64 and (p.mask_theirs >> @intCast(image)) & 1 != 0;
-            if (!allowed) _ = usys.log(glog, "fabsvc: refused spawn: peer's certificate does not authorize that image");
+            if (!allowed) _ = usys.warn(glog, "fabsvc: refused spawn: peer's certificate does not authorize that image");
             var sid: u32 = 0;
             var ok = false;
             for (&exports, 0..) |*rs, i| {
@@ -1474,7 +1474,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
                 const st = &(stage orelse break);
                 const id = std.enums.fromInt(shared.ImageId, image) orelse break;
                 if (!st.load(boot_va, boot_len, id)) {
-                    _ = usys.log(glog, "fabsvc: requested image missing from the boot archive");
+                    _ = usys.warn(glog, "fabsvc: requested image missing from the boot archive");
                     break;
                 }
                 const ch = usys.chanCreate();
@@ -1489,7 +1489,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
                 );
                 if (sp.err != .ok) {
                     var l: [64]u8 = undefined;
-                    _ = usys.log(glog, std.fmt.bufPrint(&l, "fabsvc: remote spawn failed: {t}", .{sp.err}) catch "fabsvc: remote spawn failed");
+                    _ = usys.warn(glog, std.fmt.bufPrint(&l, "fabsvc: remote spawn failed: {t}", .{sp.err}) catch "fabsvc: remote spawn failed");
                     _ = usys.capDrop(ch.data[0]);
                     _ = usys.capDrop(ch.data[1]);
                     break;
@@ -1528,7 +1528,7 @@ fn handleFrame(p: *Peer, ftype: u8, body: []const u8) void {
             const nb = leu64(body[8..16]);
             const req_id = leu32(body[16..20]);
             const allowed = p.flags_theirs & fabcert.flag_spawn != 0;
-            if (!allowed) _ = usys.log(glog, "fabsvc: refused connect: peer's certificate does not authorize starting services");
+            if (!allowed) _ = usys.warn(glog, "fabsvc: refused connect: peer's certificate does not authorize starting services");
             var sid: u32 = 0;
             var ok = false;
             if (allowed and init_chan != 0) {

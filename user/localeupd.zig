@@ -36,20 +36,27 @@ fn uPanic(msg: []const u8, _: ?usize) noreturn {
     @memcpy(buf[0..pre.len], pre);
     const n = @min(msg.len, buf.len - pre.len);
     @memcpy(buf[pre.len .. pre.len + n], msg[0..n]);
-    _ = usys.log(glog, buf[0 .. pre.len + n]);
+    _ = usys.warn(glog, buf[0 .. pre.len + n]);
     usys.exit(255);
 }
 
 var glog: u64 = 0;
 
 fn fail(msg: []const u8) noreturn {
-    _ = usys.log(glog, msg);
+    _ = usys.warn(glog, msg);
     usys.exit(1);
 }
 
 fn logf(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var b: [160]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&b, fmt, args) catch "localeupd: (log too long)");
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warnf(comptime fmt: []const u8, args: anytype) void {
+    var b: [160]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&b, fmt, args) catch "localeupd: (log too long)");
 }
 
 // -------------------------------------------------------------- settings
@@ -253,11 +260,11 @@ fn install(blob: []const u8) bool {
 /// needless reload downstream).
 fn update(net: *netcmds.Net) void {
     switch (fetch(net)) {
-        .failed => |m| logf("localeupd: fetch failed: {s}", .{m}),
+        .failed => |m| warnf("localeupd: fetch failed: {s}", .{m}),
         .body => |blob| {
             var rel: []const u8 = "";
             if (!validate(blob, &rel)) {
-                _ = usys.log(glog, "localeupd: fetched blob is not a valid locale database; keeping the current one");
+                _ = usys.warn(glog, "localeupd: fetched blob is not a valid locale database; keeping the current one");
                 return;
             }
             if (std.mem.eql(u8, blob, currentBlob())) {
@@ -267,7 +274,7 @@ fn update(net: *netcmds.Net) void {
             if (install(blob)) {
                 logf("localeupd: installed CLDR {s} ({d} bytes)", .{ rel, blob.len });
             } else {
-                _ = usys.log(glog, "localeupd: install failed");
+                _ = usys.warn(glog, "localeupd: install failed");
             }
         },
     }

@@ -52,7 +52,7 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
             if (f.nic.setMac(@import("../nic.zig").randomMac())) {
                 f.mac = f.nic.mac();
                 util.logf("netsvc: {s} private address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2} on the wire, new each boot", .{ f.name(&nb), f.mac[0], f.mac[1], f.mac[2], f.mac[3], f.mac[4], f.mac[5] });
-            } else util.logf("netsvc: {s} a private address was asked for and this card cannot change its own; using the card's", .{f.name(&nb)});
+            } else util.warnf("netsvc: {s} a private address was asked for and this card cannot change its own; using the card's", .{f.name(&nb)});
         }
         conf.configureAtBoot(f);
     }
@@ -162,7 +162,7 @@ fn settleCheck() void {
     const late = @as(i64, @bitCast(settle_until -% usys.cycles())) <= 0;
     if (settlePending() and !late) return;
     settling = false;
-    if (late) util.logf("netsvc: a lease or a gateway did not come; serving anyway", .{});
+    if (late) util.warnf("netsvc: a lease or a gateway did not come; serving anyway", .{});
     util.logf("netsvc: up, serving", .{});
     // The held requests, as they came. Each is answered to its own
     // caller; one whose caller died in the meantime answers nobody.

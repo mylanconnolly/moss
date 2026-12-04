@@ -28,12 +28,12 @@ pub const panic = std.debug.FullPanic(uPanic);
 
 fn uPanic(msg: []const u8, ret_addr: ?usize) noreturn {
     var line: [240]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "jsrun: panic: {s} (at 0x{x})", .{ msg, ret_addr orelse 0 }) catch "jsrun: panic");
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, "jsrun: panic: {s} (at 0x{x})", .{ msg, ret_addr orelse 0 }) catch "jsrun: panic");
     var fp: usize = @frameAddress();
     var depth: usize = 0;
     while (fp != 0 and depth < 12) : (depth += 1) {
         const frame: *const [2]usize = @ptrFromInt(fp);
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "  frame {d}: 0x{x}", .{ depth, frame[1] }) catch "?");
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "  frame {d}: 0x{x}", .{ depth, frame[1] }) catch "?");
         if (frame[0] <= fp) break;
         fp = frame[0];
     }
@@ -68,7 +68,7 @@ fn attach() []const u8 {
         .err => usys.exit(0),
     };
     if (d.rep != .data_buf or d.cap == 0) {
-        _ = usys.log(glog, "jsrun: no data buffer from the host");
+        _ = usys.warn(glog, "jsrun: no data buffer from the host");
         usys.exit(3);
     }
     const dm = usys.shmMap(d.cap);
@@ -414,7 +414,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     glog = log_h;
     host = chan_h;
     if (arg != wire.run_arg) {
-        _ = usys.log(glog, "jsrun: spawned without a host to serve");
+        _ = usys.warn(glog, "jsrun: spawned without a host to serve");
         usys.exit(2);
     }
     meta_heap = mosslib.heapalloc.Allocator.init(&meta_buf);
@@ -425,7 +425,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     const in_buf = attach();
     const src = meta.dupe(u8, in_buf) catch usys.exit(5);
     vm.init(&region, meta) catch {
-        _ = usys.log(glog, "jsrun: the engine did not fit its heap");
+        _ = usys.warn(glog, "jsrun: the engine did not fit its heap");
         usys.exit(5);
     };
     installHostObjects() catch usys.exit(5);
@@ -436,7 +436,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
         // uncaught exception rejects it.
         const p = js.module.runEntry(&vm, "main", src) catch |e| switch (e) {
             error.OutOfMemory => {
-                _ = usys.log(glog, "jsrun: out of memory running");
+                _ = usys.warn(glog, "jsrun: out of memory running");
                 usys.exit(5);
             },
             error.Exception => {
@@ -456,7 +456,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     }
     const code = js.compiler.compile(meta, &vm.heap, &vm.strings, src, .{ .name = "script" }) catch |e| switch (e) {
         error.OutOfMemory => {
-            _ = usys.log(glog, "jsrun: out of memory compiling");
+            _ = usys.warn(glog, "jsrun: out of memory compiling");
             usys.exit(5);
         },
         error.SyntaxError => {
@@ -467,7 +467,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     };
     const result = js.interp.runScript(&vm, code, vm.global.asValue(), null, null, Value.undefined_) catch |e| switch (e) {
         error.OutOfMemory => {
-            _ = usys.log(glog, "jsrun: out of memory running");
+            _ = usys.warn(glog, "jsrun: out of memory running");
             usys.exit(5);
         },
         error.Exception => {

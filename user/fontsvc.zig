@@ -515,7 +515,7 @@ fn loadFonts(blob: []const u8, fs_only: bool, view: u64) void {
         if (view != 0) scanView(view);
     }
     if (nfamilies == 0) {
-        _ = usys.log(glog, "fontsvc: no fonts loaded");
+        _ = usys.warn(glog, "fontsvc: no fonts loaded");
         usys.exit(161);
     }
     ui_fam.set("IBM Plex Sans");
@@ -600,7 +600,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     // answered or it deems the unit unwired). Then serve FontReq on it.
     const setup = boot.take(chan_h);
     if (blob_va == 0) {
-        _ = usys.log(glog, "fontsvc: no boot archive");
+        _ = usys.warn(glog, "fontsvc: no boot archive");
         usys.exit(162);
     }
     // arg 1 = read fonts from the filesystem view only (installable fonts).

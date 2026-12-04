@@ -62,7 +62,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     disp = setup.cap(.display);
     if (disp == 0) {
-        _ = usys.log(log_h, "focuscli: no display channel");
+        _ = usys.warn(log_h, "focuscli: no display channel");
         usys.exit(169);
     }
     const a = window(40, 40, 300, 200, red); // red, left
@@ -86,7 +86,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         _ = usys.log(log_h, "focus: ok");
     } else {
         var l: [96]u8 = undefined;
-        _ = usys.log(log_h, std.fmt.bufPrint(&l, "focus: bad in1=(s{d},{c}) in2=(s{d},{c}) a={d} b={d}", .{ in1.surface, in1.ch, in2.surface, in2.ch, a, b }) catch "focus: bad");
+        _ = usys.warn(log_h, std.fmt.bufPrint(&l, "focus: bad in1=(s{d},{c}) in2=(s{d},{c}) a={d} b={d}", .{ in1.surface, in1.ch, in2.surface, in2.ch, a, b }) catch "focus: bad");
     }
     usys.sleepMs(2000);
     usys.exit(0);

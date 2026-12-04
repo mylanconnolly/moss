@@ -137,7 +137,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     disp = setup.cap(.display);
     if (disp == 0) {
-        _ = usys.log(log_h, "readercli: no display channel");
+        _ = usys.warn(log_h, "readercli: no display channel");
         usys.exit(169);
     }
     if (arg == 0) reader(log_h) else mover(log_h);

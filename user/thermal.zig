@@ -139,7 +139,7 @@ fn setCpu(fast: bool, why: []const u8) void {
             },
             else => if (changes == 0) {
                 changes = 1;
-                logf("thermal: the firmware refused to set the processor clock; it stays as found", .{});
+                warnf("thermal: the firmware refused to set the processor clock; it stays as found", .{});
             },
         },
         .err => {},
@@ -199,8 +199,15 @@ var ticker: u64 = 0;
 var governing = false;
 
 fn logf(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [160]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, fmt, args) catch "thermal: (a line too long to log)");
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warnf(comptime fmt: []const u8, args: anytype) void {
+    var line: [160]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&line, fmt, args) catch "thermal: (a line too long to log)");
 }
 
 fn sreg(off: u64) *volatile u32 {
@@ -294,7 +301,7 @@ fn tick(uptime_s: u64) void {
     }
     if (t >= critical and (warned_critical_s == 0 or uptime_s - warned_critical_s >= 60)) {
         warned_critical_s = @max(uptime_s, 1);
-        logf("thermal: CRITICAL: {d} C, at or above the board's limit of {d} C; the processor is held at its least clock where this service sets it; nothing here can power off", .{ @divTrunc(t, 1000), @divTrunc(critical, 1000) });
+        warnf("thermal: CRITICAL: {d} C, at or above the board's limit of {d} C; the processor is held at its least clock where this service sets it; nothing here can power off", .{ @divTrunc(t, 1000), @divTrunc(critical, 1000) });
     }
 }
 

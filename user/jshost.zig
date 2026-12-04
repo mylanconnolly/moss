@@ -227,7 +227,7 @@ pub const Host = struct {
         }
         _ = usys.capDrop(minted.data[1]);
         if (sp.err != .ok) {
-            logf(h.log, "jshost: spawn refused: {s}", .{@tagName(sp.err)});
+            warnf(h.log, "jshost: spawn refused: {s}", .{@tagName(sp.err)});
             return .{ .outcome = .refused, .text = "the script domain could not be spawned", .output = "" };
         }
         const ctl = sp.data[0];
@@ -240,11 +240,11 @@ pub const Host = struct {
             const r = usys.recvMsg(h.chan);
             if (r.err == .client_dead) {
                 if (r.badge != badge) continue;
-                logf(h.log, "jshost: the script died (badge {d})", .{badge});
+                warnf(h.log, "jshost: the script died (badge {d})", .{badge});
                 return .{ .outcome = .dead, .text = "the script died", .output = h.output[0..h.output_len] };
             }
             if (r.err != .ok) {
-                logf(h.log, "jshost: recv failed: {s}", .{@tagName(r.err)});
+                warnf(h.log, "jshost: recv failed: {s}", .{@tagName(r.err)});
                 return .{ .outcome = .refused, .text = "the host's channel failed", .output = h.output[0..h.output_len] };
             }
             if (r.cap != 0) _ = usys.capDrop(r.cap); // a script sends no caps
@@ -284,6 +284,13 @@ pub const Host = struct {
 };
 
 pub fn logf(log: u64, comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [256]u8 = undefined;
     _ = usys.log(log, std.fmt.bufPrint(&line, fmt, args) catch fmt);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+pub fn warnf(log: u64, comptime fmt: []const u8, args: anytype) void {
+    var line: [256]u8 = undefined;
+    _ = usys.warn(log, std.fmt.bufPrint(&line, fmt, args) catch fmt);
 }

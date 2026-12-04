@@ -267,7 +267,7 @@ fn parseBoot(blob_va: u64, blob_len: u64) void {
         boot_count += 1;
         off += plen + dlen;
     }
-    if (off + 8 <= blob.len) _ = usys.log(glog, "fssvc: BOOT TABLE FULL — the rest of the archive is invisible through views; raise max_boot");
+    if (off + 8 <= blob.len) _ = usys.warn(glog, "fssvc: BOOT TABLE FULL — the rest of the archive is invisible through views; raise max_boot");
 }
 
 var cycle_hz: u64 = 0;
@@ -491,7 +491,7 @@ fn attachVolume(dev: mossfs.BlockDev, sectors: u64) shared.FsResp {
     mfs.mount(dev) catch |err| switch (err) {
         error.NoFilesystem => {
             if (!sbRegionZero(dev)) {
-                _ = usys.log(glog, "fssvc: DISK IS NOT MOSSFS AND NOT BLANK — refusing to format; bootfs only");
+                _ = usys.warn(glog, "fssvc: DISK IS NOT MOSSFS AND NOT BLANK — refusing to format; bootfs only");
                 return ferr(.io);
             }
             // Groups: 128MB (262144 sectors) when the volume is big
@@ -508,11 +508,11 @@ fn attachVolume(dev: mossfs.BlockDev, sectors: u64) shared.FsResp {
     // Key gating: nothing touches object trees until the key checks out.
     if (mfs.keyRequired()) {
         const kp = pending_key orelse {
-            _ = usys.log(glog, "fssvc: ENCRYPTED VOLUME, NO KEY — serving bootfs only");
+            _ = usys.warn(glog, "fssvc: ENCRYPTED VOLUME, NO KEY — serving bootfs only");
             return ferr(.bad_key);
         };
         mfs.setKey(&kp) catch {
-            _ = usys.log(glog, "fssvc: WRONG KEY for encrypted volume — serving bootfs only");
+            _ = usys.warn(glog, "fssvc: WRONG KEY for encrypted volume — serving bootfs only");
             return ferr(.bad_key);
         };
     }
@@ -1199,7 +1199,7 @@ fn doDerive(v: *View, caller: u64, path_off: u64, path_len: u64, want_ro: bool) 
     if (slot == max_views) {
         // Say so: a derive that fails here surfaces far away (a document
         // handoff that never happens) with nothing in the log otherwise.
-        _ = usys.log(glog, "fssvc: view table full; derive refused");
+        _ = usys.warn(glog, "fssvc: view table full; derive refused");
         return fail(.no_space);
     }
     var nv = &views[slot];
@@ -1520,7 +1520,7 @@ fn bob(log_h: u64, fs_chan: u64) noreturn {
     // The whole world is note.txt and alice's two symlinks.
     const n = fsc.fsList(fs_chan, buf, "") orelse usys.exit(120);
     if (!eq(buf[0..n], "note.txt\nln\nesc\n")) {
-        _ = usys.log(log_h, cat(&line, "bob: unexpected view: ", buf[0..n]));
+        _ = usys.warn(log_h, cat(&line, "bob: unexpected view: ", buf[0..n]));
         usys.exit(121);
     }
     _ = usys.log(log_h, "bob: my entire world is data/pub — as granted");

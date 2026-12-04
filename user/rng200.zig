@@ -74,7 +74,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (dev_h == 0) {
         // The unit runs on every serial-console machine; only some have
         // the part.
-        _ = usys.log(log_h, "rng200: no RNG200 on this machine; the kernel pool is not seeded from here");
+        _ = usys.warn(log_h, "rng200: no RNG200 on this machine; the kernel pool is not seeded from here");
         usys.exit(0);
     }
     const m = usys.mmioMap(dev_h);
@@ -91,14 +91,14 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     var warm: [64]u8 = undefined;
     for (0..rnghealth.startup_bytes / warm.len) |_| {
         if (!harvest(&warm)) {
-            _ = usys.log(log_h, "rng200: the generator failed its startup health test (silent, stuck or biased); the pool stays unseeded");
+            _ = usys.warn(log_h, "rng200: the generator failed its startup health test (silent, stuck or biased); the pool stays unseeded");
             usys.exit(171);
         }
     }
     @memset(&warm, 0);
     var seed: [boot_seed_len]u8 = undefined;
     if (!harvest(&seed)) {
-        _ = usys.log(log_h, "rng200: the generator gave nothing usable (failed, silent or stuck); the pool stays unseeded");
+        _ = usys.warn(log_h, "rng200: the generator gave nothing usable (failed, silent or stuck); the pool stays unseeded");
         usys.exit(171);
     }
     if (usys.rngSeed(entropy_h, &seed) != .ok) usys.exit(175);
@@ -196,7 +196,7 @@ fn dump(log_h: u64) noreturn {
     for (0..8192) |_| {
         for (0..8) |w| {
             const word = nextWord() orelse {
-                _ = usys.log(log_h, "rng200-raw: the generator stopped delivering");
+                _ = usys.warn(log_h, "rng200-raw: the generator stopped delivering");
                 usys.exit(171);
             };
             for (0..4) |i| {

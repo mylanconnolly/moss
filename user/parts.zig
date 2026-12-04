@@ -187,7 +187,9 @@ fn describe(sectors: u64) void {
     for (t) |p| {
         if (p != null) n += 1;
     }
-    say("parts: a disk of {d} sectors, {d} partition(s){s}", .{ sectors, n, if (from_backup) "; the table at the front is damaged, read from the copy at the end" else "" });
+    if (from_backup) {
+        warn("parts: a disk of {d} sectors, {d} partition(s); the table at the front is damaged, read from the copy at the end", .{ sectors, n });
+    } else say("parts: a disk of {d} sectors, {d} partition(s)", .{ sectors, n });
     for (t, 0..) |p, i| {
         const q = p orelse continue;
         say("parts: {d}: {s} '{s}', {d} sectors from {d} ({d} MB)", .{ i, @tagName(q.kind()), std.mem.sliceTo(&q.name, 0), q.sectors, q.first, q.sectors / 2048 });
@@ -195,8 +197,15 @@ fn describe(sectors: u64) void {
 }
 
 fn say(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
     var line: [160]u8 = undefined;
     _ = usys.log(log, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// The same line, said whatever the level: something failed or was refused.
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var line: [160]u8 = undefined;
+    _ = usys.warn(log, std.fmt.bufPrint(&line, fmt, args) catch return);
 }
 
 fn reply(chan_h: u64, resp: shared.PartResp) void {

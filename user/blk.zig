@@ -148,7 +148,7 @@ fn blkdrv(log_h: u64, chan_h: u64) noreturn {
     irq_notif = n.data[0];
 
     dev = virtio.Dev.open(dev_h, .blk) orelse {
-        _ = usys.log(log_h, "blkdrv: the device handed to us is not a virtio-blk");
+        _ = usys.warn(log_h, "blkdrv: the device handed to us is not a virtio-blk");
         usys.exit(172);
     };
     if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);
@@ -416,7 +416,7 @@ fn blkuser(log_h: u64, chan_h: u64) noreturn {
     _ = usys.log(log_h, numLine(&line, "blkuser: sync  128 reads: us=", sync_us));
     _ = usys.log(log_h, numLine(&line, "blkuser: ring  128 reads: us=", ring_us));
     if (ring_us >= sync_us) {
-        _ = usys.log(log_h, "blkuser: RING DID NOT WIN");
+        _ = usys.warn(log_h, "blkuser: RING DID NOT WIN");
         usys.exit(99);
     }
     _ = usys.log(log_h, numLine(&line, "blkuser: ring speedup, percent faster: ", (sync_us - ring_us) * 100 / sync_us));

@@ -664,7 +664,7 @@ export fn umain(log_h: u64, chan_h: u64, role: u64) callconv(.c) noreturn {
     const setup = boot.take(chan_h);
     disp = setup.cap(.display);
     if (disp == 0) {
-        _ = usys.log(log_h, "term: no display channel");
+        _ = usys.warn(log_h, "term: no display channel");
         usys.exit(169);
     }
     if (setup.has(.font)) font_chan = setup.cap(.font);
@@ -808,7 +808,7 @@ fn pumpWindow(log_h: u64) void {
             // discarded by the compositor, so a gesture in flight is over.
             resetGestures();
             if (!wf.outputChanged(ev, "Terminal", !wf.surface_visible)) {
-                _ = usys.log(log_h, "term: output resize failed; keeping the window");
+                _ = usys.warn(log_h, "term: output resize failed; keeping the window");
                 repaintWin();
             } else onResized(log_h);
         },
@@ -842,7 +842,7 @@ fn noteDropped(log_h: u64, n: usize) void {
     if (dropping) return;
     dropping = true;
     var l: [64]u8 = undefined;
-    _ = usys.log(log_h, std.fmt.bufPrint(&l, "term: input dropped ({d} bytes so far); the ring is full", .{dropped_keys}) catch "term: input dropped");
+    _ = usys.warn(log_h, std.fmt.bufPrint(&l, "term: input dropped ({d} bytes so far); the ring is full", .{dropped_keys}) catch "term: input dropped");
 }
 
 /// A shell's console over a surface. `windowed_mode` selects how input is
@@ -1146,7 +1146,7 @@ fn routePointer(ev: wf.Event, log_h: u64) void {
                 usys.exit(0);
             },
             .resize_failed => {
-                _ = usys.log(log_h, "term: resize failed; keeping the window");
+                _ = usys.warn(log_h, "term: resize failed; keeping the window");
                 repaintWin();
             },
             .resized => onResized(log_h),

@@ -137,7 +137,7 @@ fn offerDocument(chan: u64, sender: *Client, parent_view: u64, name_len: u64) p.
     // all one of this broker's own endpoints (a self-call would hang the
     // whole session's document workflow; the kernel refuses it too).
     if (!usys.chanSame(parent_view, view)) {
-        _ = usys.log(glog, "filepicker: offer refused: not a filesystem view");
+        _ = usys.warn(glog, "filepicker: offer refused: not a filesystem view");
         return failure(error.Unavailable);
     }
     var name: [56]u8 = undefined;
@@ -150,7 +150,7 @@ fn offerDocument(chan: u64, sender: *Client, parent_view: u64, name_len: u64) p.
     const badge = next_badge;
     next_badge += 1;
     const offered_client = allocate(badge) orelse {
-        _ = usys.log(glog, "filepicker: offer refused: no client slot");
+        _ = usys.warn(glog, "filepicker: offer refused: no client slot");
         return failure(error.TemporaryFileBusy);
     };
     var accepted = false;
@@ -164,13 +164,13 @@ fn offerDocument(chan: u64, sender: *Client, parent_view: u64, name_len: u64) p.
     const sh = usys.shmCreate(shared.fs_buf_pages);
     if (sh.err != .ok) {
         var l: [96]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&l, "filepicker: offer refused: no document buffer ({t})", .{sh.err}) catch "filepicker: offer refused: no document buffer");
+        _ = usys.warn(glog, std.fmt.bufPrint(&l, "filepicker: offer refused: no document buffer ({t})", .{sh.err}) catch "filepicker: offer refused: no document buffer");
         return failure(error.Unavailable);
     }
     defer _ = usys.capDrop(sh.data[0]);
     const mapped = usys.shmMap(sh.data[0]);
     if (mapped.err != .ok) {
-        _ = usys.log(glog, "filepicker: offer refused: cannot map the document buffer");
+        _ = usys.warn(glog, "filepicker: offer refused: cannot map the document buffer");
         return failure(error.Unavailable);
     }
     offered_client.view_va = mapped.data[0];
@@ -179,17 +179,17 @@ fn offerDocument(chan: u64, sender: *Client, parent_view: u64, name_len: u64) p.
         .err => false,
     };
     if (!attached) {
-        _ = usys.log(glog, "filepicker: offer refused: the view would not take the buffer");
+        _ = usys.warn(glog, "filepicker: offer refused: the view would not take the buffer");
         return failure(error.Unavailable);
     }
     _ = file.load(parent_view, documentBuffer(offered_client), basename, &scratch) catch |err| {
         var l: [96]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&l, "filepicker: offer refused: load failed ({s})", .{@errorName(err)}) catch "filepicker: offer refused: load failed");
+        _ = usys.warn(glog, std.fmt.bufPrint(&l, "filepicker: offer refused: load failed ({s})", .{@errorName(err)}) catch "filepicker: offer refused: load failed");
         return failure(err);
     };
     const minted = usys.chanMint(chan, badge);
     if (minted.err != .ok) {
-        _ = usys.log(glog, "filepicker: offer refused: cannot mint the document endpoint");
+        _ = usys.warn(glog, "filepicker: offer refused: cannot mint the document endpoint");
         return failure(error.Unavailable);
     }
     offered_client.held_cap = minted.data[1];
@@ -263,7 +263,7 @@ fn ensureChooser(chan_h: u64) bool {
         .err => 0,
     };
     if (chan == 0) {
-        _ = usys.log(glog, "filepicker: chooser could not start");
+        _ = usys.warn(glog, "filepicker: chooser could not start");
         return false;
     }
     defer _ = usys.capDrop(chan);
@@ -288,7 +288,7 @@ fn ensureChooser(chan_h: u64) bool {
     };
     if (!ok) {
         release(badge);
-        _ = usys.log(glog, "filepicker: chooser refused the handshake");
+        _ = usys.warn(glog, "filepicker: chooser refused the handshake");
         return false;
     }
     chooser_badge = badge;
@@ -414,7 +414,7 @@ fn expireQueued() void {
             }
         }
         if (expired == 0) return;
-        _ = usys.log(glog, "filepicker: queued document expired");
+        _ = usys.warn(glog, "filepicker: queued document expired");
         release(expired); // may unmap a slab: rescan from the top
     }
 }
@@ -431,13 +431,13 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     view = setup.cap(.view);
     const attached = fs.attachBuf(view);
     if (attached.va == 0) {
-        _ = usys.log(glog, "filepicker: filesystem buffer unavailable");
+        _ = usys.warn(glog, "filepicker: filesystem buffer unavailable");
         usys.exit(1);
     }
     buffer = @ptrFromInt(attached.va);
     _ = usys.capDrop(attached.cap); // the two service mappings retain the buffer
     init_cap = setup.cap(.init);
-    if (init_cap == 0) _ = usys.log(glog, "filepicker: no init channel; dialogs unavailable");
+    if (init_cap == 0) _ = usys.warn(glog, "filepicker: no init channel; dialogs unavailable");
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .peer_dead) usys.exit(0);
