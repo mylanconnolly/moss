@@ -1308,7 +1308,23 @@ pub const BootReq = union(enum(u64)) {
     /// `flags` bit 0: the arguments also say `unattended` (the system
     /// volume's passphrase is to come from the boot archive).
     root_part: struct { lo: u64, hi: u64, flags: u64 },
+    /// How much the program is to say in the log (LogLevel). Not sent
+    /// for `info`, which is what a program assumes.
+    log_level: struct { level: u64 },
+    /// To init, from the boot's arguments: a unit or image named in
+    /// `debug=a,b` (up to 24 bytes of its name; "all" for every one),
+    /// once per name.
+    debug_unit: struct { a: u64, b: u64, c: u64 },
 };
+
+/// How much a program says in the log. It is told when it starts (the
+/// boot's arguments, through init) and decides before it formats a
+/// line: one below its level costs a comparison.
+///   warn:  what went wrong or may be about to.
+///   info:  that, and what it did. The default.
+///   debug: that, and the measurements kept for whoever is working on
+///          it — which it does not even gather otherwise.
+pub const LogLevel = enum(u8) { warn = 0, info = 1, debug = 2 };
 
 pub const BootResp = union(enum(u64)) {
     ok: void,

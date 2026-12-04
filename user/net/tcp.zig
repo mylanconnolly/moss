@@ -427,7 +427,7 @@ pub fn retransmitScan() void {
         }
         s.rexmits += 1;
         s.st_rexmit += 1;
-        if (s.st_rexmit <= 2) util.logf("netsvc: sock {d} retransmit {d} in {s} after {d} ms", .{ sockIdx(s), s.st_rexmit, @tagName(s.state), s.rto * 1000 / usys.cycleHz() });
+        if (s.st_rexmit <= 2 and usys.debugOn()) util.logf("netsvc: sock {d} retransmit {d} in {s} after {d} ms", .{ sockIdx(s), s.st_rexmit, @tagName(s.state), s.rto * 1000 / usys.cycleHz() });
         s.rto = @min(s.rto * 2, rtoInitial() * 16);
         s.sent_at = now;
         switch (s.state) {
@@ -625,7 +625,7 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
             s.rcv_nxt +%= @intCast(payload.len);
             advance = true;
         } else if (payload.len <= room) {
-            const now_ms = usys.nowMs();
+            const now_ms = if (usys.debugOn()) usys.nowMs() else 0;
             if (s.st_last_ms != 0 and now_ms - s.st_last_ms >= 50) {
                 const waited = now_ms - s.st_last_ms;
                 s.st_waits += 1;

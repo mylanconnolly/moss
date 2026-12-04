@@ -517,8 +517,10 @@ pub const Gem = struct {
         const status = c.reg(r_isr).*;
         c.reg(r_isr).* = status;
         c.irqs += 1;
-        if (c.irqs == 1) c.say("first interrupt: status {x}", .{status});
-        if (c.irqs == 1000) c.say("1000 interrupts taken", .{});
+        if (usys.debugOn()) {
+            if (c.irqs == 1) c.say("first interrupt: status {x}", .{status});
+            if (c.irqs == 1000) c.say("1000 interrupts taken", .{});
+        }
 
         const now = usys.nowMs();
         if (now - c.irq_second_ms >= 1000) {

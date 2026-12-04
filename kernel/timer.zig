@@ -23,9 +23,6 @@ pub fn handleIrq() void {
     const cpu = sched.thisCpu().id;
     if (cpu == 0) {
         uptime_ticks += 1;
-        if (uptime_ticks % (60 * ticks_per_second) == 0) {
-            log.info("timer: {d}min uptime", .{uptime_ticks / ticks_per_second / 60});
-        }
     }
     if (cpu == 0) if (log.wakeLine()) |intid| irq.poke(intid);
     if (cpu == 0 and uptime_ticks % ticks_per_second == 0 and @hasDecl(arch.platform, "platformDmaPoll")) arch.platform.platformDmaPoll();

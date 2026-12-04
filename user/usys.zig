@@ -57,9 +57,29 @@ pub inline fn barrier() void {
 /// log line hid the very reload loop it was meant to show (2026-10-09).
 pub const log_line_max: usize = 256;
 
+/// How much this program says (shared.LogLevel): set once, by
+/// boot.take, from what its starter told it. `log` is a line at
+/// `info`; `warn` is said whatever the level; `debugOn` guards what is
+/// only worth gathering or saying for whoever is debugging it.
+pub var log_level: shared.LogLevel = .info;
+
+pub inline fn debugOn() bool {
+    return log_level == .debug;
+}
+
 pub fn log(handle: u64, msg: []const u8) shared.Errno {
+    if (log_level == .warn) return .ok;
+    return warn(handle, msg);
+}
+
+pub fn warn(handle: u64, msg: []const u8) shared.Errno {
     const n = @min(msg.len, log_line_max);
     return @enumFromInt(syscall3(.log, handle, @intFromPtr(msg.ptr), n));
+}
+
+pub fn debug(handle: u64, msg: []const u8) shared.Errno {
+    if (log_level != .debug) return .ok;
+    return warn(handle, msg);
 }
 
 /// The kernel's tick, the unit of `sleep` and `timerArm`: a tenth of

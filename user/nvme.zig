@@ -237,8 +237,11 @@ fn flush(va: u64, len: u64) void {
 }
 
 fn run(q: *Queue, cmd: Sqe, ms: u64) bool {
-    const began = usys.cycles();
-    defer waited = usys.cycles() -% began;
+    const timed = usys.debugOn();
+    const began = if (timed) usys.cycles() else 0;
+    defer if (timed) {
+        waited = usys.cycles() -% began;
+    };
     var c = cmd;
     c.cid = next_cid;
     next_cid +%= 1;
@@ -354,6 +357,7 @@ fn bringUp() bool {
     if (run(&admin, .{ .opcode = 0x0a, .cdw10 = 0x06 }, 2000)) {
         say("nvme: the drive's write cache is {s}", .{if (last_result & 1 != 0) "on" else "off"});
     } else say("nvme: the drive does not say whether it has a write cache (status {x:0>4})", .{last_status});
+    if (usys.debugOn()) say("nvme: debug: where each {d} commands' time went will be said", .{tally_every});
     return true;
 }
 
@@ -364,6 +368,9 @@ fn failed(what: []const u8) bool {
 
 /// One checked request from a client, carried out and counted.
 fn transfer(req: blkserve.Io) shared.BlkResp {
+    // The tally is for whoever is working on the drive's speed
+    // (`debug=nvme` at boot); otherwise not even the clock is read.
+    if (!usys.debugOn()) return carryOut(req);
     const began = usys.cycles();
     defer tallied(req, began);
     return carryOut(req);

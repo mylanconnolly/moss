@@ -2750,6 +2750,27 @@ not fix, each verified by reading:
   syscall and IPC paths, per-block XTS/MAC call overheads in fssvc's one
   thread, read pipelining beyond one readahead window.
 
+**The log**
+
+- How much a program says (2026-12-04; DESIGN, "How much a program
+  says"): warn / info / debug per program, told at start from the
+  boot's arguments (`quiet`, `debug=a,b`, `debug=all`); the blk drill
+  boots `quiet debug=blk,partdrill,sdhci,nvme` and requires nvme's
+  debug-only line and the absence of init's. NOT YET RUN ON THE BOARD.
+  Open, in the order meant:
+  - Failures among the ~700 lines written as plain `usys.log` are
+    relabelled `usys.warn`; until then `quiet` hides them. Then
+    `quiet` becomes what a real boot's arguments say (the Pi's
+    cmdline.txt, the x86_64 image's limine.conf); the drills read
+    info lines and stay as they are.
+  - A command that sets the boot's arguments on an installed system
+    (the Pi's cmdline.txt is on the boot partition, which only the
+    update service writes): without it, debugging a unit on the board
+    means the SD card.
+  - A program's level cannot change while it runs.
+  - A session's programs take the session's level; none can be named.
+  - The kernel's own lines (`[info ]`, `[warn ]`) are not covered.
+
 **Networking**
 
 - A minimal stack by design: no congestion control; TCP options are

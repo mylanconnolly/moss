@@ -232,6 +232,22 @@ var devices: [boot.max_device_kinds][boot.max_index]u64 = @splat(@splat(0)); // 
 var entropy_cap: u64 = 0;
 /// The partition the boot's arguments name as the system's (`root=`).
 var root_part: ?[16]u8 = null;
+/// How much the units say (shared.LogLevel): `quiet` makes it warnings
+/// only, and a unit the boot named in `debug=` (by its own name or its
+/// image's, or "all") is told to say everything. A session's init is a
+/// unit like any other and passes its own level down the same way.
+var quiet: bool = false;
+var debug_units: [boot.max_debug_units][24]u8 = @splat(@splat(0));
+var n_debug_units: usize = 0;
+
+fn levelOf(u: *const Unit) shared.LogLevel {
+    if (usys.debugOn()) return .debug;
+    for (debug_units[0..n_debug_units]) |*d| {
+        const name = std.mem.sliceTo(d, 0);
+        if (std.mem.eql(u8, name, "all") or std.mem.eql(u8, name, u.name) or std.mem.eql(u8, name, @tagName(u.image))) return .debug;
+    }
+    return if (quiet) .warn else .info;
+}
 /// ... and say `unattended`.
 var unattended = false;
 // Session mode: the home view (views derive from it), the session's own
@@ -775,6 +791,9 @@ fn activate(u: *Unit) bool {
     if (ok and u.script.len > 0) {
         const w = shared.strToWords(u.script);
         ok = boot.give(u.chan_b, .{ .arg = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
+    }
+    if (ok and levelOf(u) != .info) {
+        ok = boot.give(u.chan_b, .{ .log_level = .{ .level = @intFromEnum(levelOf(u)) } }, 0);
     }
     if (ok) {
         if (u.control_cap != 0) _ = usys.capDrop(u.control_cap);
@@ -1355,6 +1374,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     entropy_cap = setup.cap(.entropy);
     root_part = setup.root_part;
     unattended = setup.unattended;
+    quiet = setup.quiet;
+    debug_units = setup.debug_units;
+    n_debug_units = setup.n_debug_units;
     _ = usys.capDrop(chan_h);
 
     const notif = usys.notifyCreate();

@@ -492,11 +492,12 @@ fn opClose(badge: u64, idx: u64) shared.NetResp {
     const s = sockOf(badge, idx) orelse return nerr(.bad);
     if (s.bell != 0) _ = usys.capDrop(s.bell);
     s.bell = 0;
+    // For whoever is debugging the stack (`debug=net` at boot):
     // The connection's story when it was not a clean one: what came in,
     // what was dropped and why, what had to be sent twice, and whether
     // the NIC's ring ran full under it. (acid3's 180 KB body took 4.7 s
     // for one dropped segment before out-of-order bytes were kept.)
-    if (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0 or s.st_waits > 0 or s.st_held > 0) {
+    if (usys.debugOn() and (s.st_noroom > 0 or s.st_ooo > 0 or s.st_rexmit > 0 or s.st_waits > 0 or s.st_held > 0)) {
         var ring_full: u64 = 0;
         var no_buffer: u64 = 0;
         var card: nic.Counters = .{};

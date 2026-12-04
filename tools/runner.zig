@@ -33,6 +33,10 @@ const Spec = struct {
     extra2: ?[]const u8 = null,
     /// A fourth line the log must carry.
     extra3: ?[]const u8 = null,
+    /// A fifth.
+    extra4: ?[]const u8 = null,
+    /// A line the log must NOT carry (a program told to keep quiet).
+    absent: ?[]const u8 = null,
     /// For panic-path tests, "KERNEL PANIC" is the point, not a failure.
     panic_is_failure: bool = true,
     /// Second run on the same disk (persistence); this marker must appear.
@@ -75,7 +79,15 @@ const specs = [_]Spec{
     .{ .name = "init", .pass = "init-test: PASS" },
     .{ .name = "sandbox", .pass = "sandbox-test: PASS" },
     .{ .name = "flap", .pass = "flap-test: PASS" },
-    .{ .name = "blk", .kind = .blk, .pass = "blk-test: PASS", .extra = "blkuser: ring speedup", .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID", .extra2 = "sdhci: a card of 4096 MB", .extra3 = "partdrill: PASS (nvme)", .append = "profile=blk root=05050505-0505-0505-0505-050505050505" },
+    .{ .name = "blk", .kind = .blk, .pass = "blk-test: PASS", .extra = "blkuser: ring speedup", .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID", .extra2 = "sdhci: a card of 4096 MB", .extra3 = "partdrill: PASS (nvme)",
+        // How much is said (shared.LogLevel): the boot says `quiet`, so
+        // init and every unit keep to warnings — but for the four it
+        // names in `debug=`, whose lines are this drill's markers, and
+        // of which nvme says the one thing it only says when debugged.
+        .extra4 = "nvme: debug: where each 1024 commands' time went will be said",
+        .absent = "init: started unit",
+        .append = "profile=blk root=05050505-0505-0505-0505-050505050505 quiet debug=blk,partdrill,sdhci,nvme",
+    },
     .{ .name = "gpu", .kind = .gpu, .pass = "gpu-test: PASS", .extra = "gpu: surface committed", .append = "profile=gpu" },
     .{ .name = "term", .kind = .term, .pass = "term-test: PASS", .extra = "term: rendered", .always_extra = "fontsvc: hinting 'IBM Plex Mono'", .append = "profile=term" },
     .{ .name = "input", .kind = .input, .pass = "input-test: PASS", .extra = "input: key", .append = "profile=input" },
@@ -6446,6 +6458,9 @@ fn watch(log_path: []const u8, spec: Spec, extra: ?[]const u8, polls: *u64) Verd
         if (std.mem.indexOf(u8, content, ": FAIL") != null) {
             return .{ .ok = false, .why = "test reported FAIL" };
         }
+        if (spec.absent) |line| if (std.mem.indexOf(u8, content, line) != null) {
+            return .{ .ok = false, .why = "a line that must not appear" };
+        };
         const have_pass = std.mem.indexOf(u8, content, spec.pass) != null;
         const have_extra = extra == null or std.mem.indexOf(u8, content, extra.?) != null;
         const have_always = spec.always_extra == null or
@@ -6454,7 +6469,9 @@ fn watch(log_path: []const u8, spec: Spec, extra: ?[]const u8, polls: *u64) Verd
             std.mem.indexOf(u8, content, spec.extra2.?) != null;
         const have_extra3 = spec.extra3 == null or
             std.mem.indexOf(u8, content, spec.extra3.?) != null;
-        if (have_pass and have_extra and have_always and have_extra2 and have_extra3) return .{ .ok = true };
+        const have_extra4 = spec.extra4 == null or
+            std.mem.indexOf(u8, content, spec.extra4.?) != null;
+        if (have_pass and have_extra and have_always and have_extra2 and have_extra3 and have_extra4) return .{ .ok = true };
 
         if (n * poll_ms / 1000 > spec.timeout_s) {
             return .{ .ok = false, .why = "timeout" };

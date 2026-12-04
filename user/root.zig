@@ -44,7 +44,29 @@ var stage: loader.Stage = undefined;
 var blob_va: u64 = 0;
 var blob_len: u64 = 0;
 
+/// The boot's arguments, read once: root holds the platform.
+var args_buf: [512]u8 = undefined;
+var args: []const u8 = "";
+
+/// How much a program root starts is to say (shared.LogLevel): `quiet`
+/// in the boot's arguments keeps everything to warnings, and
+/// `debug=a,b` (or `debug=all`) has the ones it names say everything.
+fn levelFor(name: []const u8) shared.LogLevel {
+    const std = @import("std");
+    var words = std.mem.tokenizeAny(u8, args, " \t\r\n");
+    while (words.next()) |word| {
+        if (!std.mem.startsWith(u8, word, "debug=")) continue;
+        var names = std.mem.tokenizeScalar(u8, word[6..], ',');
+        while (names.next()) |n| {
+            if (std.mem.eql(u8, n, "all") or std.mem.eql(u8, n, name)) return .debug;
+        }
+    }
+    return if (parttable.hasWord(args, "quiet")) .warn else .info;
+}
+
 export fn umain(log_h: u64, _: u64, arg: u64, bva: u64, blen: u64) callconv(.c) noreturn {
+    args = usys.bootArgs(platform_h, &args_buf);
+    usys.log_level = levelFor("root");
     _ = usys.log(log_h, "root: up; starting init");
     blob_va = bva;
     blob_len = blen;
@@ -76,11 +98,11 @@ export fn umain(log_h: u64, _: u64, arg: u64, bva: u64, blen: u64) callconv(.c) 
             usys.exit(st.data[1]);
         }
         if (restarts == max_init_restarts) {
-            _ = usys.log(log_h, "root: init keeps dying; giving up");
+            _ = usys.warn(log_h, "root: init keeps dying; giving up");
             usys.exit(st.data[1]);
         }
         restarts += 1;
-        _ = usys.log(log_h, "root: init died; restarting it");
+        _ = usys.warn(log_h, "root: init died; restarting it");
         _ = usys.capDrop(init_ctl);
         init_ctl = spawnInit(log_h, arg);
     }
@@ -88,7 +110,7 @@ export fn umain(log_h: u64, _: u64, arg: u64, bva: u64, blen: u64) callconv(.c) 
 
 fn spawnInit(log_h: u64, arg: u64) u64 {
     if (!stage.load(blob_va, blob_len, .init)) {
-        _ = usys.log(log_h, "root: init image missing from the boot archive");
+        _ = usys.warn(log_h, "root: init image missing from the boot archive");
         usys.exit(105);
     }
     const ch = usys.chanCreate();
@@ -110,7 +132,7 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
     );
     _ = usys.capDrop(ch.data[0]);
     if (r.err != .ok) {
-        _ = usys.log(log_h, "root: failed to spawn init");
+        _ = usys.warn(log_h, "root: failed to spawn init");
         usys.exit(103);
     }
     // The devices go to init, which hands them to drivers per unit file.
@@ -122,8 +144,6 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
     }
     // Which partition the system is on, if the boot's arguments say:
     // root reads them (it holds the platform) and passes that one fact.
-    var args_buf: [512]u8 = undefined;
-    const args = usys.bootArgs(platform_h, &args_buf);
     if (parttable.rootArg(args)) |id| {
         const std = @import("std");
         ok = ok and boot.give(b, .{ .root_part = .{
@@ -132,9 +152,26 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
             .flags = @intFromBool(parttable.hasWord(args, "unattended")),
         } }, 0);
     }
+    // How much the system says: `quiet` (warnings only) and
+    // `debug=a,b` (those units also say what they measure). Root passes
+    // the words on; what they mean for each unit is init's.
+    if (parttable.hasWord(args, "quiet")) ok = ok and boot.give(b, .{ .log_level = .{ .level = @intFromEnum(shared.LogLevel.warn) } }, 0);
+    {
+        const std = @import("std");
+        var words = std.mem.tokenizeAny(u8, args, " \t\r\n");
+        while (words.next()) |word| {
+            if (!std.mem.startsWith(u8, word, "debug=")) continue;
+            var names = std.mem.tokenizeScalar(u8, word[6..], ',');
+            while (names.next()) |name| {
+                if (name.len > 24) continue;
+                const w = shared.strToWords(name);
+                ok = ok and boot.give(b, .{ .debug_unit = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
+            }
+        }
+    }
     ok = ok and boot.give(b, .go, 0);
     if (!ok) {
-        _ = usys.log(log_h, "root: init did not take its boot setup");
+        _ = usys.warn(log_h, "root: init did not take its boot setup");
         usys.exit(107);
     }
     _ = usys.capDrop(b);
@@ -171,7 +208,7 @@ const Enumerator = struct { chan: u64, ctl: u64 };
 /// enumerate arrives over that channel.
 fn startEnumerator(log_h: u64, image: shared.ImageId, comptime name: []const u8) ?Enumerator {
     if (!stage.load(blob_va, blob_len, image)) {
-        _ = usys.log(log_h, "root: " ++ name ++ " image missing from the boot archive");
+        _ = usys.warn(log_h, "root: " ++ name ++ " image missing from the boot archive");
         return null;
     }
     const ch = usys.chanCreate();
@@ -179,6 +216,8 @@ fn startEnumerator(log_h: u64, image: shared.ImageId, comptime name: []const u8)
     const r = usys.spawn(spawner, stage.handle, 0, ch.data[0], shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a, usys.kbLimits(1 << 10, 2 << 10));
     _ = usys.capDrop(ch.data[0]);
     if (r.err != .ok) usys.exit(110);
+    const level = levelFor(name);
+    if (level != .info and !boot.give(ch.data[1], .{ .log_level = .{ .level = @intFromEnum(level) } }, 0)) usys.exit(110);
     return .{ .chan = ch.data[1], .ctl = r.data[0] };
 }
 

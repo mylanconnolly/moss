@@ -1306,6 +1306,29 @@ download 42.6 MB, with a silent console. Two lessons:
   three of the ranges held past a hole, the one the last segment
   joined first. Only the receiving half: what a peer says it holds
   of ours is not read, and our own retransmission is the timer's.
+- **How much a program says (2026-12-04).** A week of measuring the
+  Pi's download left the log full of what was only wanted while
+  measuring: a tally from the nvme driver every thousand commands, a
+  connection's close lines, the kernel announcing each minute of
+  uptime. A program now has a level (`shared.LogLevel`: warn, info,
+  debug; `usys.log_level`, info unless told), and decides before it
+  formats: `usys.log` is a line at info, `usys.warn` is said whatever
+  the level, and `usys.debugOn()` guards both a debug line and the
+  gathering behind it — the nvme driver does not read the clock per
+  command unless it is being debugged. Who decides is whoever starts
+  the program, on the channel its capabilities come by
+  (`BootReq.log_level`, not sent for info): root reads the boot's
+  arguments, as it does for `root=`, applies them to itself and its
+  enumerators and passes init the words; init gives each unit its
+  level. `quiet` is warnings only; `debug=a,b` names units or images
+  (`debug=all`: every one) that say everything, quiet or not. The
+  kernel has no part in it: it appends what it is given. Its own
+  uptime line is gone. What this is not yet: the level is fixed when a
+  program starts; some seven hundred lines written before it are all
+  "info", failures among them, so `quiet` hides those failures until
+  they are relabelled, and is not the default anywhere; programs a
+  session starts take the session's level, not one by name; the
+  kernel's own lines are not covered.
 - **A command that takes a while must say so while it runs.** A
   command's value is shown when its line is done, which is the wrong
   moment for the only sign of life. `note TEXT` writes a line now

@@ -16,6 +16,7 @@ pub const max_device_kinds = shared.device_kind_count;
 /// handed: the cap message's `kind` word is the index for ordinary
 /// tags; devices are filed by kind and take the next free index.
 pub const max_index = 6;
+pub const max_debug_units = 8;
 
 pub const Setup = struct {
     caps: [shared.cap_tag_count][max_index]u64 = @splat(@splat(0)),
@@ -32,6 +33,10 @@ pub const Setup = struct {
     root_part: ?[16]u8 = null,
     /// ... and that the boot is unattended.
     unattended: bool = false,
+    /// To init: the boot said `quiet`, and the names it gave `debug=`.
+    quiet: bool = false,
+    debug_units: [max_debug_units][24]u8 = @splat(@splat(0)),
+    n_debug_units: usize = 0,
     arg_len: usize = 0,
 
     pub fn cap(s: *const Setup, tag: shared.CapTag) u64 {
@@ -163,6 +168,18 @@ pub fn takeExport(chan_h: u64, exported: u64) Setup {
                 @import("std").mem.writeInt(u64, id[8..16], p.hi, .little);
                 s.root_part = id;
                 s.unattended = p.flags & 1 != 0;
+            },
+            .log_level => |l| {
+                // Ours from here on, and for init what its units get
+                // unless the boot named them.
+                usys.log_level = @import("std").enums.fromInt(shared.LogLevel, l.level) orelse .info;
+                s.quiet = usys.log_level == .warn;
+            },
+            .debug_unit => |u| {
+                if (s.n_debug_units < max_debug_units) {
+                    _ = shared.wordsToStr(&s.debug_units[s.n_debug_units], .{ u.a, u.b, u.c });
+                    s.n_debug_units += 1;
+                } else ok = false;
             },
         }
         _ = usys.replyTyped(shared.BootResp, chan_h, if (ok) .ok else .refused, 0);
