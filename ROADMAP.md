@@ -2765,8 +2765,9 @@ not fix, each verified by reading:
   the history afterwards). FIXED the same day under QEMU on both ports
   (DESIGN, "Durability is batched"): init asks the filesystem to sync,
   and has its answer, before it destroys anything. The shell drill's
-  second boot now requires the `exit` that ended the first. NOT YET
-  RUN ON THE BOARD. Open: a filesystem that never answers holds the
+  second boot now requires the `exit` that ended the first. On the
+  board (the user, 2026-12-04): `power restart` is in the history
+  after the restart. Open: a filesystem that never answers holds the
   shutdown for ever (no call has a time limit); writers run until
   they are destroyed, so a write taken after the answer is not
   covered.
