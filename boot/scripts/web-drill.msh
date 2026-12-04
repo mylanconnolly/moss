@@ -67,6 +67,9 @@ match (fetch http://www.moss.test:8080/big) {
 }
 let tbig = (fetch https://www.moss.test:8443/big { to: state/webdrill/big-tls.bin })?
 if $tbig.bytes != $want { (err "stream over tls: $tbig.bytes")? }
+# The same body to nowhere: counted, and no file is made.
+let nbig = (fetch http://www.moss.test:8080/big { discard: true })?
+if $nbig.status != 200 or $nbig.bytes != $want { (err "discard: $nbig.bytes of $want")? }
 echo "script: stream ok $want"
 # The module: the wget in three lines.
 let web = (use web)

@@ -3460,7 +3460,10 @@ Order (each step ends gate-green):
         Linux's range on this link, by an amount these numbers
         cannot size; the storage halves are not comparable (a card
         against the drive). A moss download to nowhere, to compare
-        like with like, does not exist yet. A longer stride is faster and stores more (650
+        like with like: `fetch URL { discard: true }` (2026-12-04;
+        the body streamed as for `to`, counted and dropped; the web
+        drill takes its 4 MB body that way). NOT YET RUN ON THE
+        BOARD. A longer stride is faster and stores more (650
         MB/s and 4% more; 1 100 and 10%): not taken; the user will
         see this setting on the board first. ASKED FOR (the user,
         2026-12-04): how hard a volume compresses is chosen when the

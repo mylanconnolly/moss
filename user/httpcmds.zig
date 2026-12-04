@@ -564,9 +564,11 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
 /// `host` (the certificate's name), `follow` (redirects: a count, or
 /// false), `decode` (gzip/deflate bodies decoded, the default), `to`
 /// (stream the body into a file at this path — no size cap unless
-/// `max` says; identity encoding is asked for), `max` (the body cap in
-/// bytes; 256 KB in memory by default) and `timeout` (ms to wait on the
-/// peer, 10 s by default).
+/// `max` says; identity encoding is asked for), `discard` (the body
+/// streamed the same way and dropped, only counted: what the network
+/// alone delivers, to hold beside a download to a file), `max` (the
+/// body cap in bytes; 256 KB in memory by default) and `timeout` (ms to
+/// wait on the peer, 10 s by default).
 const FetchOpts = struct {
     method: []const u8 = "GET",
     headers: std.ArrayList(http.Header) = .empty,
@@ -576,6 +578,7 @@ const FetchOpts = struct {
     follow: u32 = 10,
     decode: bool = true,
     to: ?[]const u8 = null,
+    discard: bool = false,
     max: usize = http.max_body,
     timeout_ms: u64 = stall_ms,
 };
@@ -598,6 +601,12 @@ fn fetchOpts(it: *mshl.Interp, args: []const Value) mshl.Error!FetchOpts {
         if (t != .str) return it.fail("fetch: `to` must be a path", .{});
         o.to = t.str;
         o.max = std.math.maxInt(usize);
+    }
+    if (r.get("discard")) |k| {
+        if (k != .bool) return it.fail("fetch: discard must be true or false", .{});
+        if (k.bool and o.to != null) return it.fail("fetch: `to` and `discard` are one or the other", .{});
+        o.discard = k.bool;
+        if (o.discard) o.max = std.math.maxInt(usize);
     }
     if (r.get("max")) |m| {
         if (m != .int or m.int < 0) return it.fail("fetch: max must be a byte count", .{});
@@ -689,7 +698,7 @@ fn fetch(n: *Net, it: *mshl.Interp, args: []const Value) mshl.Error!Value {
         try headers.appendSlice(it.arena, opts.headers.items);
         // Compressed bodies are asked for when they will be decoded in
         // memory; a streamed download takes the bytes as they are.
-        if (opts.decode and opts.to == null and !hasHeader(headers.items, "accept-encoding")) try headers.append(it.arena, .{ .name = "Accept-Encoding", .value = "gzip, deflate" });
+        if (opts.decode and opts.to == null and !opts.discard and !hasHeader(headers.items, "accept-encoding")) try headers.append(it.arena, .{ .name = "Accept-Encoding", .value = "gzip, deflate" });
         var host_hdr: [64]u8 = undefined;
         const host = std.fmt.bufPrint(&host_hdr, "{s}:{d}", .{ target.host, target.port }) catch target.host;
         var req: std.ArrayList(u8) = .empty;
@@ -719,7 +728,7 @@ fn fetch(n: *Net, it: *mshl.Interp, args: []const Value) mshl.Error!Value {
             continue;
         };
         const final = try current.href(it.arena);
-        if (opts.to != null) {
+        if (opts.to != null or opts.discard) {
             return try okResult(it, try record(it, &.{ "status", "headers", "body", "url", "redirects", "bytes" }, &.{
                 .{ .int = out.status },
                 try http.headersRecord(it.arena, out.headers),
@@ -766,6 +775,8 @@ fn fetchOnce(n: *Net, it: *mshl.Interp, target: http.Url, cert_name: []const u8,
     while (true) {
         const out = if (opts.to) |path|
             try streamExchange(n, it, c, req, opts, path, head_only)
+        else if (opts.discard)
+            try streamExchange(n, it, c, req, opts, "", head_only)
         else
             try exchange(n, it, c, req, opts, head_only);
         if (out.failed == null) {
@@ -856,6 +867,8 @@ const FileSink = struct {
     /// Bytes written to the file so far; `off` counts those taken.
     written: u64 = 0,
     failed: bool = false,
+    /// No file: what is given is counted and dropped (`discard`).
+    nowhere: bool = false,
 
     /// The file opened and emptied: what it held before is not wanted,
     /// and writing over it a block at a time made the filesystem read
@@ -877,6 +890,10 @@ const FileSink = struct {
     }
 
     fn write(s: *FileSink, data: []const u8) bool {
+        if (s.nowhere) {
+            s.off += data.len;
+            return true;
+        }
         var done: usize = 0;
         while (done < data.len) {
             const len = @min(s.held.len - s.held_len, data.len - done);
@@ -907,6 +924,7 @@ const FileSink = struct {
     }
 
     fn close(s: *FileSink) void {
+        if (s.nowhere) return;
         _ = s.flush();
         fsc.fsClose(s.chan, s.fd);
     }
@@ -1002,6 +1020,8 @@ const Progress = struct {
     /// Of the whole time, what went on writing the file (the last
     /// line says it).
     writing_ms: u64 = 0,
+    /// The body went nowhere: the last line says that instead.
+    discarded: bool = false,
 
     fn tenths(bytes: u64) struct { u64, u64 } {
         const t = bytes * 10 / (1 << 20);
@@ -1020,7 +1040,9 @@ const Progress = struct {
         const g = tenths(got);
         const r = tenths(got * 1000 / ms);
         var line: [160]u8 = undefined;
-        const text = if (last)
+        const text = if (last and p.discarded)
+            std.fmt.bufPrint(&line, "  {d}.{d} MB in {d}.{d} s ({d}.{d} MB/s); discarded", .{ g[0], g[1], ms / 1000, ms % 1000 / 100, r[0], r[1] })
+        else if (last)
             std.fmt.bufPrint(&line, "  {s}: {d}.{d} MB in {d}.{d} s ({d}.{d} MB/s); {d}.{d} s of it writing the file", .{ p.name, g[0], g[1], ms / 1000, ms % 1000 / 100, r[0], r[1], p.writing_ms / 1000, p.writing_ms % 1000 / 100 })
         else if (p.total) |total| blk: {
             const t = tenths(total);
@@ -1055,7 +1077,7 @@ fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *co
     const redirect = opts.follow > 0 and isRedirect(head.status) and http.headerValue(head.headers, "location") != null;
     const bodiless = head_only or head.bodiless;
     var sink: ?FileSink = null;
-    if (!redirect and !bodiless) sink = switch (try FileSink.open(it, path)) {
+    if (!redirect and !bodiless) sink = if (opts.discard) .{ .chan = 0, .buf = undefined, .fd = 0, .nowhere = true } else switch (try FileSink.open(it, path)) {
         .sink => |s| s,
         .failed => |m| return .{ .failed = m },
     };
@@ -1067,7 +1089,8 @@ fn streamExchange(n: *Net, it: *mshl.Interp, c: Conn, req: []const u8, opts: *co
     var done = bodiless;
     var clean = true; // the message ended where the framing said
     var watch: Progress = .{
-        .name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path,
+        .name = if (opts.discard) "discarding" else if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path,
+        .discarded = opts.discard,
         .total = if (head.framing == .length) head.framing.length else null,
         .started_ms = usys.nowMs(),
     };
