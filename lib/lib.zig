@@ -26,6 +26,7 @@ pub const parttable = @import("parttable.zig");
 pub const volkey = @import("volkey.zig");
 pub const fat = @import("fat.zig");
 pub const update = @import("update.zig");
+pub const bootflags = @import("bootflags.zig");
 pub const updatesig = @import("updatesig.zig");
 pub const web = @import("web.zig");
 pub const js = @import("js.zig");
@@ -60,6 +61,7 @@ test {
     _ = volkey;
     _ = fat;
     _ = update;
+    _ = bootflags;
     _ = updatesig;
     _ = web;
     _ = js;

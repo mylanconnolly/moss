@@ -33,6 +33,8 @@ pub const Setup = struct {
     root_part: ?[16]u8 = null,
     /// ... and that the boot is unattended.
     unattended: bool = false,
+    /// ... and that its arguments are for this boot only.
+    once: bool = false,
     /// To init: the boot said `quiet`, and the names it gave `debug=`.
     quiet: bool = false,
     debug_units: [max_debug_units][24]u8 = @splat(@splat(0)),
@@ -168,6 +170,7 @@ pub fn takeExport(chan_h: u64, exported: u64) Setup {
                 @import("std").mem.writeInt(u64, id[8..16], p.hi, .little);
                 s.root_part = id;
                 s.unattended = p.flags & 1 != 0;
+                s.once = p.flags & 2 != 0;
             },
             .log_level => |l| {
                 // Ours from here on, and for init what its units get

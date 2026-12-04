@@ -1345,6 +1345,29 @@ download 42.6 MB, with a silent console. Two lessons:
   Nothing was moved down to debug: the Pi's drivers still print the
   registers as they found them at info, because the board has no way
   yet to be booted with `debug=`.
+- **Setting the boot's flags from the running system (2026-12-04).**
+  The flags live in the boot's arguments, and on an installed Pi those
+  are cmdline.txt on the boot partition, which has one writer: the
+  update service. So the flags are its to keep, beside the kernel
+  image, and nobody else gained a way to write that partition. Three
+  requests (`flags`, `flags-set`, `flags-next`; the shell's
+  `boot-flags`, `boot-flags-set FLAGS`, and `restart-with FLAGS` in
+  conf/msh/update.msh). `lib/bootflags.zig` decides what a flag is
+  (`quiet`, `debug=NAMES`) and carries every other word of the line
+  through untouched: the service will not write `root=` or `profile=`
+  for anyone, and an update's manifest still cannot name the file.
+  Flags for one boot are held in the line itself, so one sector's
+  write (`fat.replace`) changes everything at once: `... debug=nvme
+  once later:quiet` boots with `debug=nvme`, and root, which matches
+  whole words, sees no `quiet` in `later:quiet`. Putting the standing
+  flags back needs something to run at that boot: root tells init the
+  arguments said `once` (a bit beside `unattended`), and init starts
+  the units that say `once: true`, the update service, whose first act
+  is to rewrite the line. If that boot never gets as far as init, the
+  one boot's flags stay for the next: the line is only ever one whole
+  state or the other. Not there: the x86_64 image keeps its arguments
+  in limine.conf, which this does not write (the service says so);
+  nothing cancels waiting flags short of setting them again.
 - **A command that takes a while must say so while it runs.** A
   command's value is shown when its line is done, which is the wrong
   moment for the only sign of life. `note TEXT` writes a line now

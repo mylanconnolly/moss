@@ -7,6 +7,24 @@ def fail [why] {
 
 let mine = ((open boot/conf/build.msh)? | from-data)
 
+# The boot's flags. This boot's were for it alone (`once`), with
+# `quiet` set aside: the update service was started to put that back.
+let f = (boot-flags)?
+if $f.standing != "quiet" or $f.next != "" or (str $f.pending) != "false" { (fail ("the one boot's flags were not put back: standing " + $f.standing + ", next " + $f.next))? }
+echo "update: flags: the standing ones were put back after a boot with its own"
+match (boot-flags-set "quiet root=00000000-0000-0000-0000-000000000000") {
+  ok _ => { (fail "a flag that names the system's partition was taken")? }
+  err $why => { echo ("update: flags: refused: " + $why) }
+}
+match (boot-flags-next "profile=serial") {
+  ok _ => { (fail "a flag that names the profile was taken")? }
+  err $why => { echo ("update: flags: refused: " + $why) }
+}
+(boot-flags-set "debug=net")?
+let g = (boot-flags-next "debug=all")?
+if (str $g.pending) != "true" { (fail "flags for the next boot are not waiting")? }
+echo ("update: flags: standing " + $g.standing + ", next " + $g.next)
+
 def manifest [board, build, name, size, sha] {
   "{ format: 1, board: \"" + $board + "\", version: \"drill-2\", build: " + (str $build) + ", changes: [\"a new kernel\"], files: [{ name: \"" + $name + "\", size: " + (str $size) + ", sha256: \"" + $sha + "\" }] }"
 }

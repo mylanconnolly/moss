@@ -8,11 +8,15 @@
 # build takes unsigned ones; build.zig writes it from -Dupdate-key).
 # Under the signed-update drill's profile it is given the drill's key
 # instead.
-# Lazy: started when `update-apply` first asks for it. On a system not
-# started from such a disk the give fails and there is no update
-# service.
+# It also keeps the flags in the boot's arguments (the partition's
+# cmdline.txt): the standing ones, and ones for the next boot only.
+# Lazy: started when `update-apply` or `boot-flags` first asks for it;
+# and at a boot whose arguments were for that boot only (`once`), to
+# put the standing ones back. On a system not started from such a disk
+# the give fails and there is no update service.
 {
   image:  sysupdate
+  once:   true
   budget: { user: 8mb }
   give: [
     { tag: disk, boot: blk }

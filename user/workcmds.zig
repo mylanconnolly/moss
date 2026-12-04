@@ -1288,6 +1288,32 @@ fn sysUpdate(it: *mshl.Interp, dir: []const u8, ask_for: UpdateAsk) mshl.Error!V
     return try replyToValue(it, sv.buf, sv.buf_len, rep);
 }
 
+/// `boot-flags`: the flags in the boot's arguments, as the update
+/// service reads them from the boot partition: `{ standing, next,
+/// pending }`. `boot-flags-set FLAGS`: the flags of every boot from the
+/// next. `boot-flags-next FLAGS`: the flags of the next boot only, the
+/// standing ones back after it. A flag is `quiet` or `debug=NAMES`;
+/// which words are flags, and that the rest of the line is not
+/// touched, is the service's to decide (lib/bootflags.zig): this
+/// command carries the words and the answer.
+fn bootFlags(it: *mshl.Interp, verb: []const u8, flags: []const u8) mshl.Error!Value {
+    const w = shared.strToWords("sysupdate");
+    const chan = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, init_chan, .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
+        .ok => |ok| if (ok.rep == .connected and ok.cap != 0) ok.cap else return try errResult(it, "no update service here: init has no sysupdate unit, or the system was not started from a disk with a boot partition"),
+        .err => return try errResult(it, "init did not answer"),
+    };
+    var sv: Service = .{ .used = true, .chan = chan };
+    defer {
+        if (sv.attached) _ = usys.shmUnmap(@intFromPtr(sv.buf));
+        if (sv.shm != 0) _ = usys.capDrop(sv.shm);
+        _ = usys.capDrop(chan);
+    }
+    var text: [120]u8 = undefined;
+    const req = std.fmt.bufPrint(&text, "{s} {s}", .{ verb, flags }) catch return try errResult(it, "the flags are too long");
+    const rep = installerCall(&sv, req) orelse return try errResult(it, "the update service vanished; the boot's arguments are the old ones or the new, whole");
+    return try replyToValue(it, sv.buf, sv.buf_len, rep);
+}
+
 fn installerCall(sv: *Service, req: []const u8) ?shared.WorkResp {
     if (!ensureServiceBuf(sv)) return null;
     @memcpy(sv.buf[0..req.len], req);
@@ -1604,6 +1630,8 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
     if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
     if (std.mem.eql(u8, name, "update-verify")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
+    if (std.mem.eql(u8, name, "boot-flags")) return .{ .ret = install_result };
+    if (std.mem.eql(u8, name, "boot-flags-set") or std.mem.eql(u8, name, "boot-flags-next")) return .{ .params = &.{.{ .name = "flags", .shape = .string }}, .ret = install_result };
     if (std.mem.eql(u8, name, "sysinstall")) return .{ .params = &.{.{ .name = "confirm", .shape = .int, .optional = true }}, .ret = install_result };
     if (std.mem.eql(u8, name, "unit-up")) return .{ .params = &.{.{ .name = "unit", .shape = .string }}, .ret = .bool };
     // The machine's units, through the machine's init (see machine_init):
@@ -1803,6 +1831,9 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     if (is(u8, name, "update-digest")) return try sysUpdate(it, args[0].str, .{ .digest = args[1].str });
     if (is(u8, name, "update-apply")) return try sysUpdate(it, args[0].str, .apply);
     if (is(u8, name, "update-verify")) return try sysUpdate(it, args[0].str, .check);
+    if (is(u8, name, "boot-flags")) return try bootFlags(it, "flags", "");
+    if (is(u8, name, "boot-flags-set")) return try bootFlags(it, "flags-set", args[0].str);
+    if (is(u8, name, "boot-flags-next")) return try bootFlags(it, "flags-next", args[0].str);
     if (is(u8, name, "sysinstall")) return try sysInstall(it, if (args.len > 0 and args[0] == .int) args[0].int else null);
     if (is(u8, name, "unit-up")) {
         if (init_chan == 0) return it.fail("unit-up: this program cannot reach init", .{});
@@ -2169,4 +2200,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "confirm", "note" };
+pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };

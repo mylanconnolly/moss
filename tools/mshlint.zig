@@ -50,7 +50,7 @@ pub const Diag = struct {
 const implicit_names = [_][]const u8{ "it", "in", "acc", "req" };
 
 /// The keys the unit loader (user/init.zig, `parseUnit`) reads.
-const unit_keys = [_][]const u8{ "image", "arg", "node", "cores", "budget", "grant", "give", "restart", "profiles", "after", "essential", "oneshot", "script", "certify", "run", "install", "partitions", "early", "app" };
+const unit_keys = [_][]const u8{ "image", "arg", "node", "cores", "budget", "grant", "give", "restart", "profiles", "after", "essential", "oneshot", "script", "certify", "run", "install", "partitions", "early", "once", "app" };
 
 pub const Binding = struct {
     name: []const u8,

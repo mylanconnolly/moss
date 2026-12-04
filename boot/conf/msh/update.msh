@@ -104,3 +104,17 @@ def update-now {
   let o = (update-offer)?
   update-install $o
 }
+
+# The flags in the boot's arguments (`quiet`; `debug=nvme,net` or
+# `debug=all`). They are kept by the update service, which holds the
+# boot partition; these commands carry words to it.
+#
+#   boot-flags                  what is set: { standing, next, pending }
+#   boot-flags-set "quiet"      every boot from the next ("" for none)
+#   restart-with "debug=nvme"   this restart only; the standing ones
+#                               are back for the boot after
+def restart-with [flags] {
+  let set = (boot-flags-next $flags)?
+  note ("restarting with: " + $set.next)
+  ok (power restart)
+}

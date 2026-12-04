@@ -180,7 +180,13 @@ const specs = [_]Spec{
         .always_extra = "update: refused: the update is older than the system that is running",
         .extra2 = "update: no update server is set; set one with: update-server http://HOST:PORT",
         .extra3 = "update: check: moss dev is running; drill-5 is available",
-        .append = "profile=update unattended root=" ++ sysvol_root,
+        // The boot's flags: this boot says `once`, and the partition's
+        // cmdline.txt holds a one-boot line (update_cmdline_once), so
+        // init starts the update service to put the standing flags
+        // back; the script then sets others, and the runner reads the
+        // file.
+        .extra4 = "update: flags: standing debug=net, next debug=all",
+        .append = "profile=update unattended once root=" ++ sysvol_root,
         .timeout_s = 180,
     },
     // A signed update: the same system with an update service that
@@ -6682,6 +6688,10 @@ fn installBootImage() ![]u8 {
 }
 
 const update_cmdline = "profile=update unattended root=" ++ sysvol_root ++ "\n";
+/// The update row's: flags for one boot, the standing `quiet` set
+/// aside; and what the drill leaves.
+const update_cmdline_once = "profile=update unattended root=" ++ sysvol_root ++ " debug=nvme once later:quiet\n";
+const update_cmdline_after = "profile=update unattended root=" ++ sysvol_root ++ " debug=all once later:debug=net\n";
 
 /// The update drill: see its Spec.
 fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
@@ -6695,7 +6705,7 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const old_kernel = try gpa.alloc(u8, 40_000);
     @memset(old_kernel, 0x6f);
     fat.buildTestWith(before, &.{
-        .{ .name = fat.shortName("cmdline.txt"), .bytes = update_cmdline },
+        .{ .name = fat.shortName("cmdline.txt"), .bytes = if (std.mem.eql(u8, spec.name, "updkey")) update_cmdline else update_cmdline_once },
         .{ .name = fat.shortName("kernel8.img"), .bytes = old_kernel },
     }, 3, 8, 2);
     {
@@ -6804,7 +6814,9 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const cmd = fat.locate(mem.dev(), &vol, &fat.shortName("cmdline.txt")) catch return sfail(spec, log1, "the command line is gone");
     const cmd_bytes = try gpa.alloc(u8, cmd.file.size);
     fat.readAll(mem.dev(), &vol, cmd.file, cmd_bytes) catch return sfail(spec, log1, "the command line does not read");
-    if (!std.mem.eql(u8, cmd_bytes, update_cmdline)) return sfail(spec, log1, "the command line changed");
+    // No update changes it; the update row's script set flags in it,
+    // and every word that is the system's is as it was.
+    if (!std.mem.eql(u8, cmd_bytes, if (keyed) update_cmdline else update_cmdline_after)) return sfail(spec, log1, "the command line is not the one expected");
     const table = vol.fat_sectors * 512;
     if (!std.mem.eql(u8, part[vol.reserved * 512 ..][0..table], part[(vol.reserved + vol.fat_sectors) * 512 ..][0..table])) return sfail(spec, log1, "the two tables differ");
     var used: u64 = 0;

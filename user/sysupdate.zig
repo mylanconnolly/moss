@@ -40,6 +40,18 @@
 //!                  nothing written: { signed, board, version, build }
 //!   "apply"        the manifest in the view, applied:
 //!                  { state: "done", version, build, signed }
+//!
+//! The boot's arguments are a file of that partition too (the Pi's
+//! cmdline.txt), so the flags a person sets in them are this program's
+//! to write, and no update's: `lib/bootflags.zig` says which words are
+//! flags (`quiet`, `debug=`), and carries every other word through
+//! untouched, so nothing asked here can change `root=`.
+//!   "flags"             { standing, next, pending }
+//!   "flags-set FLAGS"   the flags of every boot from the next
+//!   "flags-next FLAGS"  the flags of the next boot only
+//! A boot whose flags were for it alone is one init starts this
+//! program at (`once: true`), and the first thing done is to put the
+//! standing flags back.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -302,6 +314,115 @@ fn digestOnPartition(name: *const [11]u8, size: u64) ?[32]u8 {
     return sum;
 }
 
+// ------------------------------------------------- the boot's flags
+
+const bootflags = mosslib.bootflags;
+const args_file = "cmdline.txt";
+const max_args = 1024;
+
+/// The boot's arguments as the partition holds them.
+fn readArgs(out: *[max_args]u8) union(enum) { line: []const u8, no: Refusal } {
+    var s0: [512]u8 = undefined;
+    if (!Part.read(&part, 0, &s0)) return .{ .no = "the boot partition could not be read" };
+    const v = fat.parse(&s0) orelse return .{ .no = "the boot partition is not FAT32" };
+    const w = fat.locate(part.dev(), &v, &shortName(args_file)) catch return .{ .no = "this board's boot arguments are not in a file this service writes (the boot partition has no cmdline.txt)" };
+    if (w.file.size > max_args) return .{ .no = "cmdline.txt is longer than this service reads" };
+    fat.readAll(part.dev(), &v, w.file, out) catch return .{ .no = "cmdline.txt could not be read" };
+    return .{ .line = out[0..w.file.size] };
+}
+
+const Mem = struct {
+    bytes: []const u8,
+
+    fn fill(ctx: *anyopaque, offset: u64, buf: *[512]u8) bool {
+        const m: *Mem = @ptrCast(@alignCast(ctx));
+        @memset(buf, 0);
+        if (offset >= m.bytes.len) return true;
+        const n = @min(512, m.bytes.len - offset);
+        @memcpy(buf[0..n], m.bytes[offset..][0..n]);
+        return true;
+    }
+};
+
+/// Replace the boot's arguments, and read them back.
+fn writeArgs(line: []const u8) ?Refusal {
+    var mem: Mem = .{ .bytes = line };
+    var chain: [16]u32 = undefined;
+    fat.replace(part.dev(), &shortName(args_file), @intCast(line.len), .{ .ctx = &mem, .fillFn = Mem.fill }, &chain) catch |e| {
+        warn("sysupdate: writing cmdline.txt stopped: {s}; the boot partition has the old one or the new, whole", .{@errorName(e)});
+        return "writing the boot partition failed; the boot's arguments are the old ones or the new, whole";
+    };
+    var back: [max_args]u8 = undefined;
+    switch (readArgs(&back)) {
+        .line => |now| if (!std.mem.eql(u8, now, line)) {
+            warn("sysupdate: cmdline.txt reads back as something other than what was written", .{});
+            return "the boot's arguments read back as something other than what was written";
+        },
+        .no => |why| return why,
+    }
+    return null;
+}
+
+/// At a boot whose flags were for it alone: the standing ones back.
+fn settleFlags() void {
+    var buf: [max_args]u8 = undefined;
+    const line = switch (readArgs(&buf)) {
+        .line => |l| l,
+        .no => return,
+    };
+    var out: [max_args]u8 = undefined;
+    const settled = (bootflags.settle(line, &out) catch {
+        warn("sysupdate: cmdline.txt holds flags for one boot and does not fit to be rewritten; they stay", .{});
+        return;
+    }) orelse return;
+    if (writeArgs(settled)) |why| {
+        warn("sysupdate: the flags in cmdline.txt were for one boot and could not be put back ({s}); they stay", .{why});
+        return;
+    }
+    say("sysupdate: the last boot's flags were for it alone; cmdline.txt has the standing ones again: {s}", .{std.mem.trim(u8, settled, "\n")});
+}
+
+const FlagsAsk = enum { show, standing, next };
+
+fn flags(ask: FlagsAsk, given: []const u8, out: []u8) struct { ok: bool, len: usize } {
+    var buf: [max_args]u8 = undefined;
+    var new: [max_args]u8 = undefined;
+    var refusal: Refusal = "";
+    done: {
+        var line = switch (readArgs(&buf)) {
+            .line => |l| l,
+            .no => |why| {
+                refusal = why;
+                break :done;
+            },
+        };
+        if (ask != .show) {
+            const made = (if (ask == .standing) bootflags.setStanding(line, given, &new) else bootflags.setNext(line, given, &new)) catch |e| {
+                refusal = switch (e) {
+                    error.NotAFlag => "a flag is quiet or debug=NAMES; the system's own words (root=, profile=) are not set here",
+                    error.TooLong => "the boot's arguments would be longer than this service writes",
+                };
+                break :done;
+            };
+            if (writeArgs(made)) |why| {
+                refusal = why;
+                break :done;
+            }
+            say("sysupdate: cmdline.txt is now: {s}", .{std.mem.trim(u8, made, "\n")});
+            line = made;
+        }
+        var sb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const st = bootflags.standing(line, &sb) catch "";
+        const nx = bootflags.next(line, &nb) catch "";
+        const text = std.fmt.bufPrint(out, "{{ standing: \"{s}\", next: \"{s}\", pending: {} }}", .{ st, nx, bootflags.pending(line) }) catch return .{ .ok = false, .len = 0 };
+        return .{ .ok = true, .len = text.len };
+    }
+    const n = @min(refusal.len, out.len);
+    @memcpy(out[0..n], refusal[0..n]);
+    return .{ .ok = false, .len = n };
+}
+
 var manifest_text: [update.max_manifest]u8 = undefined;
 var manifest_scratch: [update.max_manifest * 4]u8 = undefined;
 var chain_scratch: [1 << 17]u32 = undefined; // 512 MB of 4 KB clusters
@@ -472,7 +593,13 @@ fn answer(req: []const u8, out: []u8) struct { ok: bool, len: usize } {
             const text = std.fmt.bufPrint(out, "{{ state: \"done\", version: \"{s}\", build: {d}, signed: {} }}", .{ applied_version[0..applied_version_len], applied_build, applied_signed }) catch return .{ .ok = false, .len = 0 };
             return .{ .ok = true, .len = text.len };
         }
-    } else refusal = "sysupdate takes \"digest NAME\", \"check\" or \"apply\"";
+    } else if (std.mem.eql(u8, verb, "flags")) {
+        const r = flags(.show, "", out);
+        return .{ .ok = r.ok, .len = r.len };
+    } else if (std.mem.eql(u8, verb, "flags-set") or std.mem.eql(u8, verb, "flags-next")) {
+        const r = flags(if (verb.len == 9) .standing else .next, words.rest(), out);
+        return .{ .ok = r.ok, .len = r.len };
+    } else refusal = "sysupdate takes \"digest NAME\", \"check\", \"apply\", \"flags\", \"flags-set FLAGS\" or \"flags-next FLAGS\"";
 
     const why = refusal.?;
     const n = @min(why.len, out.len);
@@ -487,6 +614,7 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         _ = usys.warn(log_h, "sysupdate: the boot partition was not given or does not answer");
         usys.exit(1);
     };
+    settleFlags();
     if (!readIdentity(setup.data())) {
         _ = usys.warn(log_h, "sysupdate: this system does not say what it is (conf/build.msh); no update can be compared with it");
         usys.exit(1);

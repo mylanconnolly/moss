@@ -2768,10 +2768,14 @@ not fix, each verified by reading:
     Pi's `pciebrcm`, `rp1clocks`, `thermal`, `sdhci`, `nvme` printing
     registers as found) move to debug, once the board can be booted
     with `debug=`.
-  - A command that sets the boot's arguments on an installed system
-    (the Pi's cmdline.txt is on the boot partition, which only the
-    update service writes): without it, debugging a unit on the board
-    means the SD card.
+  - Setting the boot's flags on an installed system (2026-12-04;
+    DESIGN, "Setting the boot's flags from the running system"):
+    `boot-flags`, `boot-flags-set FLAGS`, `restart-with FLAGS`, kept by
+    the update service in cmdline.txt. The update drill boots from a
+    one-boot line, sees the standing flags put back, sets others, is
+    refused `root=` and `profile=`, and the runner reads the file. NOT
+    YET RUN ON THE BOARD. Open: the x86_64 image's limine.conf; a way
+    to cancel waiting flags.
   - A program's level cannot change while it runs.
   - A session's programs take the session's level; none can be named.
   - The kernel's own lines (`[info ]`, `[warn ]`) are not covered.

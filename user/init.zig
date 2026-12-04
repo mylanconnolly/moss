@@ -192,6 +192,10 @@ const Unit = struct {
     /// the rest — for what must not wait on the others (the fan's
     /// control must not wait for a passphrase to be typed).
     early: bool = false,
+    /// `once: true`: started at a boot whose arguments were for that
+    /// boot only, whatever the profile: the unit that puts the
+    /// standing arguments back.
+    once: bool = false,
     /// One-shot (a drill step): exit 0 starts the units that wait on it
     /// (`after: name`); a non-zero exit takes the system down.
     oneshot: bool = false,
@@ -232,6 +236,9 @@ var devices: [boot.max_device_kinds][boot.max_index]u64 = @splat(@splat(0)); // 
 var entropy_cap: u64 = 0;
 /// The partition the boot's arguments name as the system's (`root=`).
 var root_part: ?[16]u8 = null;
+/// The boot's arguments were for this boot only (`once`): the units
+/// that say `once: true` are started, to put the standing ones back.
+var once_boot = false;
 /// How much the units say (shared.LogLevel): `quiet` makes it warnings
 /// only, and a unit the boot named in `debug=` (by its own name or its
 /// image's, or "all") is told to say everything. A session's init is a
@@ -531,6 +538,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (r.get("install")) |e| u.install = e.asBool();
     if (r.get("partitions")) |e| u.partitions = e.asBool();
     if (r.get("early")) |e| u.early = e.asBool();
+    if (r.get("once")) |e| u.once = e.asBool();
     if (r.get("certify")) |c| {
         if (c == .record) {
             var flags: u64 = 0;
@@ -1374,6 +1382,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     entropy_cap = setup.cap(.entropy);
     root_part = setup.root_part;
     unattended = setup.unattended;
+    once_boot = setup.once;
     quiet = setup.quiet;
     debug_units = setup.debug_units;
     n_debug_units = setup.n_debug_units;
@@ -1427,6 +1436,10 @@ fn system(notif: u64, profile: u64) noreturn {
             continue;
         }
         if (!ensureUp(u)) warnLine("init: eager unit failed to start: ", u.name);
+    };
+    if (once_boot) for (units[0..nunits]) |*u| {
+        if (!u.once) continue;
+        if (!applicable(u, 0) or !ensureUp(u)) warnLine("init: this boot's arguments were for one boot, and the unit that puts the standing ones back did not start; they stay until it does: ", u.name);
     };
     _ = usys.log(glog, "init: system up");
     while (true) {
