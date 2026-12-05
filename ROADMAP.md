@@ -3349,8 +3349,19 @@ Order (each step ends gate-green):
         retransmits covered it). Once was beside the driver's own
         "1000 interrupts taken" line. A ring of 512, from four more
         `dmaAlloc`s ✅ built (2026-12-05; DESIGN, "A receive ring
-        longer than the service's absences"). NOT YET RUN ON THE
-        BOARD, and no gate runs this driver.
+        longer than the service's absences"). On the board
+        (2026-12-05, 9ccbd20): no frame without room in nine
+        downloads, the ring never found full. Rates 69 to 82 MB/s, the
+        spread being the server's wireless: sampled at the sender
+        (`ss -ti`) through five of them, it waited for moss's window 2
+        to 6% of the time (60% before the megabyte), re-sent 7 to 17
+        segments of 27 000, and saw the window near 830 KB. moss is no
+        longer what bounds this download; a wired sender is needed to
+        find what it can take. Unexplained, and not pursued: with the
+        larger window a third of a download's segments arrive past a
+        hole and 465 to 727 are dropped as out of order, which the
+        counter does not split into duplicates and ranges it had no
+        slot for (8 a socket).
         Residuals: the buffer is one size for every socket, charged at
         start, 16 MB of every host's memory for sockets mostly unused
         (give them out as sockets ask); the window does not grow with
