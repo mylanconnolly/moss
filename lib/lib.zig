@@ -33,6 +33,7 @@ pub const js = @import("js.zig");
 pub const image = @import("image.zig");
 pub const svg = @import("svg.zig");
 pub const woff2 = @import("woff2.zig");
+pub const wpa = @import("wpa.zig");
 pub const xts = @import("xts.zig");
 pub const rnghealth = @import("rnghealth.zig");
 
@@ -57,6 +58,7 @@ test {
     _ = tls;
     _ = tthint;
     _ = usercred;
+    _ = wpa;
     _ = parttable;
     _ = volkey;
     _ = fat;
