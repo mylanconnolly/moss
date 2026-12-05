@@ -3631,8 +3631,10 @@ Order (each step ends gate-green):
     and `start wifi-probe`, which runs every step once and says what
     it found. NOT YET RUN ON THE BOARD: none of it. The probe's log
     is the next thing needed.
-  Not started, in order: scanning (the firmware's `escan` and its
-  events); joining an open network and frames to the network service
+  - ✅ scanning in the library (the firmware's `escan`, its event
+    frames, a network's name, channel, strength and elements), and as
+    the probe's last step. NOT YET RUN ON THE BOARD.
+  Not started, in order: joining an open network and frames to the network service
   (a `Nic` beside `gem` and `virtio`); WPA2 (the handshake library
   driven by the EAPOL frames, keys installed with `wsec_key`); the
   commands and saved networks (`wifi scan`, `wifi join`; where a

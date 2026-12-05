@@ -787,6 +787,138 @@ pub fn Chip(comptime Host: type) type {
     };
 }
 
+// --------------------------------------------------------------- events
+//
+// The firmware tells the host what happens (a network found, the link
+// up or down) in frames of its own on the event channel: an Ethernet
+// header of type 0x886c, Broadcom's header, then the event
+// (fweh.h, struct brcmf_event; everything big-endian).
+
+pub const ev_set_ssid: u32 = 0;
+pub const ev_deauth: u32 = 5;
+pub const ev_deauth_ind: u32 = 6;
+pub const ev_disassoc: u32 = 11;
+pub const ev_disassoc_ind: u32 = 12;
+pub const ev_link: u32 = 16;
+pub const ev_escan_result: u32 = 69;
+/// An event's status: done, or one of several results.
+pub const status_success: u32 = 0;
+pub const status_partial: u32 = 8;
+/// The mask of events is this many bytes (Linux has sent 18 to these
+/// firmwares for years).
+const event_mask_len = 18;
+
+pub const Event = struct {
+    kind: u32,
+    status: u32,
+    reason: u32,
+    flags: u16,
+    /// Whose event: the access point's address, for most.
+    addr: [6]u8,
+    data: []const u8,
+};
+
+/// An event frame as `poll` hands it to a sink; null when it is not
+/// one of the firmware's (the type, Broadcom's mark, the subtype).
+pub fn parseEvent(frame: []const u8) ?Event {
+    if (frame.len < 72) return null;
+    if (std.mem.readInt(u16, frame[12..14], .big) != 0x886c) return null;
+    if (!std.mem.eql(u8, frame[19..22], &.{ 0x00, 0x10, 0x18 })) return null;
+    if (std.mem.readInt(u16, frame[22..24], .big) != 1) return null;
+    const m = frame[24..72];
+    const datalen: usize = std.mem.readInt(u32, m[20..24], .big);
+    if (72 + datalen > frame.len) return null;
+    return .{
+        .flags = std.mem.readInt(u16, m[2..4], .big),
+        .kind = std.mem.readInt(u32, m[4..8], .big),
+        .status = std.mem.readInt(u32, m[8..12], .big),
+        .reason = std.mem.readInt(u32, m[12..16], .big),
+        .addr = m[24..30].*,
+        .data = frame[72 .. 72 + datalen],
+    };
+}
+
+/// One network a scan found.
+pub const Bss = struct {
+    bssid: [6]u8,
+    ssid: []const u8,
+    channel: u8,
+    /// Signal strength, dBm.
+    rssi: i16,
+    /// The capability field of its beacon: bit 4 is "privacy" (it
+    /// seals its frames, by whatever means its elements say).
+    capability: u16,
+    /// Its beacon's information elements.
+    ies: []const u8,
+
+    /// The element with this id, whole (from its id byte).
+    pub fn element(b: Bss, id: u8) ?[]const u8 {
+        var at: usize = 0;
+        while (at + 2 <= b.ies.len) {
+            const len: usize = b.ies[at + 1];
+            if (at + 2 + len > b.ies.len) return null;
+            if (b.ies[at] == id) return b.ies[at .. at + 2 + len];
+            at += 2 + len;
+        }
+        return null;
+    }
+};
+
+/// The network in a scan-result event's data (struct
+/// brcmf_escan_result_le holding one struct brcmf_bss_info_le; the
+/// firmware sends one an event). Null when it holds none or is cut.
+pub fn parseScanResult(data: []const u8) ?Bss {
+    if (data.len < 12 + 128) return null;
+    if (std.mem.readInt(u16, data[10..12], .little) == 0) return null;
+    const b = data[12..];
+    const length: usize = std.mem.readInt(u32, b[4..8], .little);
+    if (length < 128 or length > b.len) return null;
+    const ssid_len: usize = b[18];
+    if (ssid_len > 32) return null;
+    const ie_off: usize = std.mem.readInt(u16, b[116..118], .little);
+    const ie_len: usize = std.mem.readInt(u32, b[120..124], .little);
+    if (ie_off + ie_len > length) return null;
+    const chanspec = std.mem.readInt(u16, b[72..74], .little);
+    return .{
+        .bssid = b[8..14].*,
+        .capability = std.mem.readInt(u16, b[16..18], .little),
+        .ssid = b[19 .. 19 + ssid_len],
+        // An 802.11n network says its control channel; the channel
+        // word's low byte is the centre of a wide one.
+        .channel = if (b[81] != 0 and b[88] != 0) b[88] else @truncate(chanspec),
+        .rssi = @bitCast(std.mem.readInt(u16, b[78..80], .little)),
+        .ies = b[ie_off .. ie_off + ie_len],
+    };
+}
+
+/// The request for a scan of every channel for every network
+/// (cfg80211.c, brcmf_run_escan with nothing asked for in particular):
+/// the value of the `escan` variable.
+pub fn scanRequest() [72]u8 {
+    var p: [72]u8 = @splat(0);
+    std.mem.writeInt(u32, p[0..4], 1, .little); // the request's version
+    std.mem.writeInt(u16, p[4..6], 1, .little); // start
+    std.mem.writeInt(u16, p[6..8], 0x1234, .little); // echoed in each result
+    const q = p[8..];
+    // No one network (36 bytes of zero), any access point, any kind.
+    @memset(q[36..42], 0xff);
+    q[42] = 2;
+    q[43] = 0; // active scanning
+    // Probes a channel and the three dwell times: the firmware's own.
+    @memset(q[44..60], 0xff);
+    return p;
+}
+
+/// The value of the `event_msgs` variable that turns on exactly
+/// `kinds`.
+pub fn eventMask(kinds: []const u32) [event_mask_len]u8 {
+    var m: [event_mask_len]u8 = @splat(0);
+    for (kinds) |k| {
+        if (k / 8 < m.len) m[k / 8] |= @as(u8, 1) << @intCast(k % 8);
+    }
+    return m;
+}
+
 /// The board's settings as the firmware wants them: each `key=value`
 /// line of the text followed by a zero byte, comments and blank lines
 /// gone; then zeros to a multiple of four, and a last word that is

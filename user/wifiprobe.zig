@@ -18,7 +18,9 @@
 //!   4. the card's start-up and the chip's identity, cores and memory;
 //!   5. the firmware and settings written, the processor released;
 //!   6. the firmware's version and the card's address read from it,
-//!      the regulatory table loaded, the interface brought up.
+//!      the regulatory table loaded, the interface brought up;
+//!   7. a scan: every network in range, with what it would take to
+//!      join it.
 //! A failure says which step, what was last read, and the last SD
 //! command that went wrong.
 
@@ -58,8 +60,34 @@ fn pin(chan: u64, req: shared.PinReq) bool {
 const Sink = struct {
     events: u32 = 0,
     frames: u32 = 0,
-    pub fn event(s: *Sink, _: []const u8) void {
+    networks: u32 = 0,
+    scan_done: bool = false,
+    seen: [32][6]u8 = undefined,
+
+    /// A scan's results, one network an event; each is said once.
+    pub fn event(s: *Sink, frame: []const u8) void {
         s.events += 1;
+        const ev = bcm43.parseEvent(frame) orelse return;
+        if (ev.kind != bcm43.ev_escan_result) return;
+        if (ev.status != bcm43.status_partial) {
+            s.scan_done = true;
+            return;
+        }
+        const b = bcm43.parseScanResult(ev.data) orelse return;
+        for (s.seen[0..@min(s.networks, s.seen.len)]) |known| {
+            if (std.mem.eql(u8, &known, &b.bssid)) return;
+        }
+        if (s.networks < s.seen.len) s.seen[s.networks] = b.bssid;
+        s.networks += 1;
+        // What it would take to join: its RSN element, or none.
+        const kind: []const u8 = if (b.element(0x30)) |ie|
+            (if (mosslib.wpa.Network.parse(ie)) |n| (if (n.usable()) "WPA2 passphrase" else "protected another way") else "protected, unreadable")
+        else if (b.capability & (1 << 4) != 0) "protected the old way (WPA or WEP)" else "open";
+        var name: [32]u8 = undefined;
+        for (b.ssid, 0..) |ch, i| name[i] = if (ch >= 0x20 and ch < 0x7f) ch else '?';
+        say("  \"{s}\" channel {d}, {d} dBm, {s} ({x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2})", .{
+            name[0..b.ssid.len], b.channel, b.rssi, kind, b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5],
+        });
     }
     pub fn data(s: *Sink, _: []const u8) void {
         s.frames += 1;
@@ -160,8 +188,20 @@ export fn umain(log: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) ca
     const text = std.mem.sliceTo(ver[0..n], 0);
     say("step 6: firmware says: {s}", .{std.mem.trimEnd(u8, text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len], " \r")});
     chip.setInt(bcm43.c_up, 1, &sink) catch |e| return failed(6, e);
-    say("step 6: interface up; {d} frames in, {d} out, {d} events, {d} SD commands; done, powering the chip off", .{
-        chip.frames_in, chip.frames_out, sink.events, host.commands,
+    say("step 6: interface up", .{});
+
+    // 7. What networks are in range.
+    chip.setVar("event_msgs", &bcm43.eventMask(&.{bcm43.ev_escan_result}), &sink) catch |e| return failed(7, e);
+    chip.setVar("escan", &bcm43.scanRequest(), &sink) catch |e| return failed(7, e);
+    say("step 7: scanning", .{});
+    const began = usys.nowMs();
+    while (!sink.scan_done and usys.nowMs() - began < 15_000) {
+        _ = chip.poll(&sink) catch |e| return failed(7, e);
+        usys.sleepMs(5);
+    }
+    say("step 7: {d} networks in {d} ms{s}", .{ sink.networks, usys.nowMs() - began, if (sink.scan_done) "" else "; the scan did not say it was done" });
+    say("done: {d} frames in, {d} out, {d} events, {d} out of sequence, {d} SD commands; powering the chip off", .{
+        chip.frames_in, chip.frames_out, sink.events, chip.rx_gaps, host.commands,
     });
     host.close();
     usys.exit(0);

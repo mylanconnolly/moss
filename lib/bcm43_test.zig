@@ -104,6 +104,8 @@ const Model = struct {
     clm_begun: bool = false,
     clm_ended: bool = false,
     sent: Frame = .{},
+    event_mask: [18]u8 = @splat(0),
+    scan_asked: bool = false,
     w_buf: [bcm43.frame_max]u8 = undefined,
     w_len: usize = 0,
     sent_n: u32 = 0,
@@ -320,6 +322,10 @@ const Model = struct {
             const value = body[@min(name.len + 1, body.len)..];
             if (std.mem.eql(u8, name, "clmload")) {
                 status = m.clmIn(value);
+            } else if (std.mem.eql(u8, name, "event_msgs")) {
+                @memcpy(m.event_mask[0..@min(value.len, 18)], value[0..@min(value.len, 18)]);
+            } else if (std.mem.eql(u8, name, "escan")) {
+                if (value.len == 72 and std.mem.readInt(u32, value[0..4], .little) == 1 and value[50] == 2) m.scan_asked = true else status = -2;
             } else status = -23;
         } else if (cmd == bcm43.c_up and set) {
             m.up = true;
@@ -334,6 +340,16 @@ const Model = struct {
         std.mem.writeInt(u32, out[8..12], flags | @as(u32, if (status != 0) 1 else 0), .little);
         std.mem.writeInt(u32, out[12..16], @bitCast(status), .little);
         m.push(0, out[0..p.len]);
+        // A scan's results follow its acknowledgement, if the host
+        // asked to be told of them.
+        if (m.scan_asked) {
+            m.scan_asked = false;
+            if (m.event_mask[69 / 8] & (1 << (69 % 8)) != 0) {
+                m.pushScanResult(.{ 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 }, "moss-test-ap", 36, -48, true);
+                m.pushScanResult(.{ 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02 }, "open cafe", 6, -71, false);
+                m.pushEvent(69, 0, &.{});
+            }
+        }
     }
 
     fn clmIn(m: *Model, v: []const u8) i32 {
@@ -351,6 +367,52 @@ const Model = struct {
         m.clm_len += n;
         if (flag & 4 != 0) m.clm_ended = true;
         return 0;
+    }
+
+    /// An event frame: the data header, an Ethernet header of the
+    /// firmware's type, Broadcom's header, the event, its data.
+    pub fn pushEvent(m: *Model, kind: u32, status: u32, data: []const u8) void {
+        var f: [1200]u8 = @splat(0);
+        f[0] = 0x20;
+        const e = f[4..];
+        @memcpy(e[6..12], &m.mac);
+        std.mem.writeInt(u16, e[12..14], 0x886c, .big);
+        e[19..22].* = .{ 0x00, 0x10, 0x18 };
+        std.mem.writeInt(u16, e[22..24], 1, .big);
+        std.mem.writeInt(u16, e[24..26], 2, .big);
+        std.mem.writeInt(u32, e[28..32], kind, .big);
+        std.mem.writeInt(u32, e[32..36], status, .big);
+        std.mem.writeInt(u32, e[44..48], @intCast(data.len), .big);
+        @memcpy(e[72..][0..data.len], data);
+        m.push(1, f[0 .. 4 + 72 + data.len]);
+    }
+
+    fn pushScanResult(m: *Model, bssid: [6]u8, ssid: []const u8, channel: u8, rssi: i16, wpa2: bool) void {
+        var d: [400]u8 = @splat(0);
+        const rsn = [_]u8{ 0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0x0c, 0 };
+        const ies_len: usize = 2 + ssid.len + if (wpa2) rsn.len else 0;
+        std.mem.writeInt(u32, d[0..4], @intCast(12 + 128 + ies_len), .little);
+        std.mem.writeInt(u32, d[4..8], 109, .little);
+        std.mem.writeInt(u16, d[8..10], 0x1234, .little);
+        std.mem.writeInt(u16, d[10..12], 1, .little);
+        const b = d[12..];
+        std.mem.writeInt(u32, b[0..4], 109, .little);
+        std.mem.writeInt(u32, b[4..8], @intCast(128 + ies_len), .little);
+        @memcpy(b[8..14], &bssid);
+        std.mem.writeInt(u16, b[16..18], if (wpa2) 0x0411 else 0x0401, .little);
+        b[18] = @intCast(ssid.len);
+        @memcpy(b[19..][0..ssid.len], ssid);
+        std.mem.writeInt(u16, b[72..74], 0xd000 | @as(u16, channel + 2), .little); // a wide channel's centre
+        std.mem.writeInt(u16, b[78..80], @bitCast(rssi), .little);
+        b[81] = 1;
+        b[88] = channel;
+        std.mem.writeInt(u16, b[116..118], 128, .little);
+        std.mem.writeInt(u32, b[120..124], @intCast(ies_len), .little);
+        b[128] = 0;
+        b[129] = @intCast(ssid.len);
+        @memcpy(b[130..][0..ssid.len], ssid);
+        if (wpa2) @memcpy(b[130 + ssid.len ..][0..rsn.len], &rsn);
+        m.pushEvent(69, 8, d[0 .. 12 + 128 + ies_len]);
     }
 
     /// A frame for the host: `payload` on `channel`, the header's
@@ -648,4 +710,57 @@ test "an image that is not the firmware does not start, and that is said" {
     defer testing.allocator.free(huge);
     try testing.expectError(bcm43.Error.NoRoom, r.chip.download(huge, Rig.settings, &scratch));
     try testing.expectError(bcm43.Error.BadSettings, r.chip.download(r.fw, "# empty\n", &scratch));
+}
+
+const ScanSink = struct {
+    found: [4]struct { ssid: [32]u8 = undefined, ssid_len: usize = 0, channel: u8 = 0, rssi: i16 = 0, wpa2: bool = false } = @splat(.{}),
+    n: usize = 0,
+    done: bool = false,
+
+    pub fn event(s: *ScanSink, frame: []const u8) void {
+        const ev = bcm43.parseEvent(frame) orelse return;
+        if (ev.kind != bcm43.ev_escan_result) return;
+        if (ev.status == bcm43.status_success) {
+            s.done = true;
+            return;
+        }
+        const b = bcm43.parseScanResult(ev.data) orelse return;
+        const f = &s.found[s.n];
+        @memcpy(f.ssid[0..b.ssid.len], b.ssid);
+        f.ssid_len = b.ssid.len;
+        f.channel = b.channel;
+        f.rssi = b.rssi;
+        f.wpa2 = if (b.element(0x30)) |ie| (@import("wpa.zig").Network.parse(ie) orelse return).usable() else false;
+        s.n += 1;
+    }
+    pub fn data(_: *ScanSink, _: []const u8) void {}
+};
+
+test "a scan: asked for, and the networks come back as events" {
+    const r = try Rig.make(4096);
+    defer r.free();
+    try r.up();
+    const c = &r.chip;
+    var sink: ScanSink = .{};
+    try c.setVar("event_msgs", &bcm43.eventMask(&.{ bcm43.ev_escan_result, bcm43.ev_link }), &sink);
+    try testing.expectEqual(@as(u8, 1 << 5), r.model.event_mask[8]);
+    try testing.expectEqual(@as(u8, 1), r.model.event_mask[2]);
+    try c.setVar("escan", &bcm43.scanRequest(), &sink);
+    var polls: u32 = 0;
+    while (!sink.done and polls < 10) : (polls += 1) _ = try c.poll(&sink);
+    try testing.expect(sink.done);
+    try testing.expectEqual(@as(usize, 2), sink.n);
+    try testing.expectEqualStrings("moss-test-ap", sink.found[0].ssid[0..sink.found[0].ssid_len]);
+    try testing.expectEqual(@as(u8, 36), sink.found[0].channel);
+    try testing.expectEqual(@as(i16, -48), sink.found[0].rssi);
+    try testing.expect(sink.found[0].wpa2);
+    try testing.expectEqualStrings("open cafe", sink.found[1].ssid[0..sink.found[1].ssid_len]);
+    try testing.expect(!sink.found[1].wpa2);
+    try testing.expectEqual(@as(u32, 0), r.model.bad_frames);
+
+    // Not the firmware's: another type, another mark, cut short.
+    var junk: [80]u8 = @splat(0);
+    try testing.expect(bcm43.parseEvent(&junk) == null);
+    try testing.expect(bcm43.parseEvent(junk[0..40]) == null);
+    try testing.expect(bcm43.parseScanResult(junk[0..60]) == null);
 }

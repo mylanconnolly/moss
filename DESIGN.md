@@ -1088,7 +1088,8 @@ stepping arrives as the device's kind (`soc_pinctrl` or
 
 **The probe.** `start wifi-probe` connects the lines, powers the chip,
 resets the controller, and runs the driver's stages (card, identity,
-cores, memory, firmware, first messages), logging each and, on a
+cores, memory, firmware, first messages, a scan that lists every
+network in range and what it would take to join it), logging each and, on a
 failure, the stage, the last value read, the last SD command that
 failed and the controller's error bits. It exits with the chip off.
 It is how the questions only the board can answer get answered in one
