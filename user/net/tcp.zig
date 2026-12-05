@@ -15,7 +15,7 @@ const F_RST: u8 = 4;
 const F_PSH: u8 = 8;
 pub const F_ACK: u8 = 16;
 
-/// 16 sockets of 288 KB (receive 256, send 32): a fabric node holds a handful of links and a
+/// 16 sockets of 1056 KB (receive 1024, send 32): a fabric node holds a handful of links and a
 /// few sessions; a script, a few sockets.
 pub const max_socks = 16;
 const backlog_len = 8;
@@ -23,14 +23,21 @@ const backlog_len = 8;
 /// A sender never has more than this in flight, so a connection's
 /// rate is at most this much a round trip: at 64 KB, 11.7 MB/s from a
 /// server 5.4 ms away, measured on the Pi on 2026-12-03 against a
-/// gigabit link. Every socket's buffer is charged to the service
-/// when it starts (the units' budgets), so this is not made huge.
-pub const rx_cap = 262144;
+/// gigabit link; at 256 KB, 63 MB/s from one 2 ms away, which spent
+/// six tenths of the download waiting for room (2026-12-04; its
+/// kernel's `rwnd_limited`), where Linux on the same board, growing
+/// its window as it goes, took 82 to 110. Every socket's buffer is
+/// charged to the service when it starts (the units' budgets): that
+/// charge is what a megabyte costs, sixteen times over.
+///
+/// The buffer is a ring (`rx_head` is its first byte): a read takes
+/// from the front and moves nothing.
+pub const rx_cap = 1048576;
 /// The window field is 16 bits; a buffer larger than it can say is
 /// advertised in units of 2^rx_shift bytes (RFC 7323's window scale),
 /// when the peer's SYN offered the same. Otherwise the field says at
 /// most 65535 and the rest of the buffer is only slack.
-pub const rx_shift: u4 = 3;
+pub const rx_shift: u4 = 5;
 comptime {
     if ((rx_cap >> rx_shift) > 65535) @compileError("rx_shift too small for rx_cap");
 }
@@ -133,6 +140,8 @@ pub const Sock = struct {
     /// so one lost segment costs one retransmission, not the burst.
     rcv_nxt: u32 = 0,
     rx_len: usize = 0,
+    /// Where in the buffer the unread bytes start; it is a ring.
+    rx_head: usize = 0,
     ooo: [max_ooo]OooRange = @splat(.{}),
     n_ooo: u8 = 0,
     /// Listener backlog: accepted-but-not-yet-taken connections, FIFO.
@@ -168,10 +177,32 @@ pub fn ring(s: *Sock) void {
 
 pub var socks: [max_socks]Sock = @splat(.{});
 /// The buffers live beside the table, not in it: a Sock stays a few
-/// hundred bytes, so resetting one is not a 288 KB copy through the
+/// hundred bytes, so resetting one is not a megabyte's copy through the
 /// stack (which is exactly what a struct literal of a big record is).
 var snd_bufs: [max_socks][snd_cap]u8 = undefined;
-var rx_bufs: [max_socks][rx_cap]u8 = undefined;
+/// The receive buffers are the service's alone, made when it starts
+/// (`rxInit`): the image's other roles (the echo pair, the boxed
+/// client) have no sockets, and as statics these sixteen megabytes
+/// were charged to each of them at spawn.
+var rx_bufs: [max_socks]*[rx_cap]u8 = undefined;
+
+/// Memory for every socket's receive buffer, charged to this domain.
+/// False if the kernel refuses it (the unit's budget is too small).
+pub fn rxInit() bool {
+    // An object holds at most 2250 pages: eight buffers each.
+    const per = 8;
+    var i: usize = 0;
+    while (i < max_socks) : (i += per) {
+        const made = usys.shmCreate(per * rx_cap / 4096);
+        if (made.err != .ok) return false;
+        const at = usys.shmMap(made.data[0]);
+        if (at.err != .ok) return false;
+        for (0..per) |k| {
+            if (i + k < max_socks) rx_bufs[i + k] = @ptrFromInt(at.data[0] + k * rx_cap);
+        }
+    }
+    return true;
+}
 
 pub fn sockIdx(s: *const Sock) usize {
     return (@intFromPtr(s) - @intFromPtr(&socks[0])) / @sizeOf(Sock);
@@ -181,8 +212,28 @@ pub fn sndBuf(s: *const Sock) *[snd_cap]u8 {
     return &snd_bufs[sockIdx(s)];
 }
 
-pub fn rxBuf(s: *const Sock) *[rx_cap]u8 {
-    return &rx_bufs[sockIdx(s)];
+fn rxBuf(s: *const Sock) *[rx_cap]u8 {
+    return rx_bufs[sockIdx(s)];
+}
+
+/// Put `data` in the receive buffer `off` bytes past its first unread
+/// byte. The caller has checked that it fits.
+pub fn rxPut(s: *const Sock, off: usize, data: []const u8) void {
+    const buf = rxBuf(s);
+    const at = (s.rx_head + off) % rx_cap;
+    const first = @min(data.len, rx_cap - at);
+    @memcpy(buf[at .. at + first], data[0..first]);
+    @memcpy(buf[0 .. data.len - first], data[first..]);
+}
+
+/// Take the buffer's first `dst.len` bytes; what follows them is now
+/// its front. The caller keeps `rx_len` and the kept ranges in step.
+pub fn rxTake(s: *Sock, dst: []u8) void {
+    const buf = rxBuf(s);
+    const first = @min(dst.len, rx_cap - s.rx_head);
+    @memcpy(dst[0..first], buf[s.rx_head .. s.rx_head + first]);
+    @memcpy(dst[first..], buf[0 .. dst.len - first]);
+    s.rx_head = (s.rx_head + dst.len) % rx_cap;
 }
 pub var next_eph: u16 = 40000;
 
@@ -637,7 +688,7 @@ fn sockInput(s: *Sock, seq: u32, ack: u32, flags: u8, wnd: u16, opts: []const u8
                 }
             }
             s.st_last_ms = now_ms;
-            @memcpy(rxBuf(s)[s.rx_len .. s.rx_len + payload.len], payload);
+            rxPut(s, s.rx_len, payload);
             s.rx_len += payload.len;
             s.rcv_nxt +%= @intCast(payload.len);
             s.st_in += 1;

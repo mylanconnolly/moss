@@ -3334,9 +3334,18 @@ Order (each step ends gate-green):
         a socket, offered in every SYN, used when the peer offers too.
         NOT YET RUN ON THE BOARD, and no gate row has a peer that
         scales other than moss itself (QEMU's user network does not).
-        Residuals: the receive buffer is a line, not a ring, so a read
-        moves what is left (up to 256 KB a read under a slow reader);
-        the buffer is one size for every socket, charged at start.
+        On the board the window was the bound again at 63 MB/s (the
+        sender waited for room six tenths of a download; taking the
+        card's frames in runs, published as 2d2f56b, worked as built
+        there, 5 900 wakes to 270 for 8 200 frames, and did not change
+        the rate): 1 MB a socket and a ring ✅ under QEMU (2026-12-04;
+        DESIGN, "A megabyte, and a ring"). NOT YET RUN ON THE BOARD.
+        Residuals: the buffer is one size for every socket, charged at
+        start, 16 MB of every host's memory for sockets mostly unused
+        (give them out as sockets ask); the window does not grow with
+        the connection as Linux's does; since the runs, the service's
+        "ms in wakes for the card" includes its short waits for the
+        next frame and is not a cost.
       - The 9.6 s after the download (two hashes of the file, the
         write, the read back, over a drive driven one command at a
         time) is not broken down.

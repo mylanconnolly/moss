@@ -1318,6 +1318,29 @@ download 42.6 MB, with a silent console. Two lessons:
   sockets of 288 KB took the three network units' budgets from 8 to
   12 MB: that charge, not the hardware, is why the window is 256 KB
   and not a megabyte.
+- **A megabyte, and a ring (2026-12-04).** A download to nowhere ran
+  at 63 MB/s on the board where Linux took 82 to 110, the same every
+  run. Taking the card's frames in runs cut the service's wakes
+  twentyfold and changed the rate not at all, so it was not the
+  service's time. The sender said what it was: its kernel's
+  `rwnd_limited` (`ss -ti`, sampled through three downloads) had it
+  waiting for room six tenths of the time, 2 ms away, with the window
+  it last heard of mostly near 130 KB. The reader takes 32 KB a request
+  and is not always there; a quarter megabyte is too little slack for
+  that at this rate. The buffer is now 1 MB, advertised in units of
+  32 bytes, and the three network units' budgets are 24 MB: the
+  charge is paid on every host, which is the argument for buffers
+  given out as sockets need them (ROADMAP). As statics the buffers
+  were also charged to every role of the image: the first cut refused
+  the echo pair of the net drill at spawn (17 MB of .bss against the
+  default 12) and the kernel-spawned stacks of the fabric rows. They
+  are memory the service makes when it starts (`rxInit`, two shared
+  objects it maps and shares with nobody), and it exits saying so if
+  its budget does not cover them. It is also a ring now
+  (`rxPut`, `rxTake`; a kept range's place is still its distance from
+  the first unread byte): the line moved everything left after every
+  read, up to the whole buffer, which a megabyte would have made four
+  times worse.
 - **Saying what is held (2026-12-04).** With the larger window and a
   faster filesystem the same download began to stall: twice in 42 MB,
   about 210 ms each, nothing arriving. The close line (which now says

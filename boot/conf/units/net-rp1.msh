@@ -6,7 +6,7 @@
 {
   image:  net
   arg:    1
-  budget: { user: 12mb }
+  budget: { user: 24mb }
   give: [
     { tag: bus, unit: pcie-rp1 }
     { tag: device, device: gem }

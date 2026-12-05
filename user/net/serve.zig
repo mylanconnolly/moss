@@ -38,6 +38,10 @@ var serve_a: u64 = 0;
 pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
     iface.cluster_node = node;
     serve_a = chan_h;
+    if (!tcp.rxInit()) {
+        util.warnf("netsvc: no memory for the sockets' receive buffers ({d} MB); the unit's budget is too small", .{tcp.max_socks * tcp.rx_cap >> 20});
+        usys.exit(171);
+    }
     resolver.resolverInit();
     const n = usys.notifyCreate();
     if (n.err != .ok) usys.exit(170);
@@ -442,7 +446,7 @@ pub fn oooStore(s: *tcp.Sock, off64: u64, payload: []const u8) bool {
     if (off64 + payload.len > tcp.rx_cap) return false;
     const off: u32 = @intCast(off64);
     const end: u32 = off + @as(u32, @intCast(payload.len));
-    @memcpy(tcp.rxBuf(s)[off..end], payload);
+    tcp.rxPut(s, off, payload);
     // Merge into a touching range, else take a free one.
     var i: usize = 0;
     while (i < s.n_ooo) : (i += 1) {
@@ -490,13 +494,6 @@ pub fn oooAbsorb(s: *tcp.Sock) void {
     }
 }
 
-/// The buffer's last used byte: the in-order run, or the farthest kept range.
-fn oooEnd(s: *tcp.Sock) usize {
-    var end: usize = s.rx_len;
-    for (s.ooo[0..s.n_ooo]) |r| end = @max(end, r.off + r.len);
-    return end;
-}
-
 fn opRecv(v: *NetView, badge: u64, idx: u64, len: u64) shared.NetResp {
     const s = sockOf(badge, idx) orelse return nerr(.bad);
     if (v.buf == 0 or len == 0 or len > shared.net_max_recv) return nerr(.bad);
@@ -506,11 +503,9 @@ fn opRecv(v: *NetView, badge: u64, idx: u64, len: u64) shared.NetResp {
     }
     const n = @min(len, s.rx_len);
     const dst = @as([*]u8, @ptrFromInt(v.buf))[0..n];
-    @memcpy(dst, tcp.rxBuf(s)[0..n]);
-    // The run and every kept range slide down with it: the buffer is
+    tcp.rxTake(s, dst);
+    // Every kept range is that much nearer the front: the buffer is
     // the window's bytes from rcv_nxt - rx_len on.
-    const tail = oooEnd(s);
-    if (n < tail) std.mem.copyForwards(u8, tcp.rxBuf(s)[0 .. tail - n], tcp.rxBuf(s)[n..tail]);
     for (s.ooo[0..s.n_ooo]) |*r| r.off -= @intCast(n);
     const was_free = tcp.rx_cap - s.rx_len;
     s.rx_len -= n;
