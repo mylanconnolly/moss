@@ -1341,6 +1341,17 @@ download 42.6 MB, with a silent console. Two lessons:
   the first unread byte): the line moved everything left after every
   read, up to the whole buffer, which a megabyte would have made four
   times worse.
+- **A receive ring longer than the service's absences (2026-12-05).**
+  At 80 MB/s the Pi's card began to count frames it had no room for:
+  4 955 in three downloads, the ring found full twice. Its ring was 64
+  buffers, all that one `dmaAlloc` holds beside the transmit side, and
+  64 frames is a millisecond at that rate: the service need only be
+  away that long, answering a request or writing a log line (one
+  overflow fell beside the driver's own "1000 interrupts taken", now
+  gone). The ring is 512 buffers, the receive buffers in four
+  allocations of 64 pages, each with its own address on the device's
+  side; the descriptors are three pages, the receive ring's two and
+  the transmit ring's one. Nothing in QEMU runs this driver.
 - **Saying what is held (2026-12-04).** With the larger window and a
   faster filesystem the same download began to stall: twice in 42 MB,
   about 210 ms each, nothing arriving. The close line (which now says

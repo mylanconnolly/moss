@@ -30,8 +30,10 @@ const Aux = nic.Aux;
 /// the board that was 2.8 MB/s; the first cut, a tenth of a second
 /// into 32 frames, was 266 KB/s (2026-12-03).
 ///
-/// Memory the controller reads and writes: one page of descriptors
-/// (receive ring, then transmit ring) and the buffers after it, all
+/// Memory the controller reads and writes: the descriptors (two pages
+/// of receive ring, then a page of transmit ring) with the transmit
+/// buffers after them, and the receive buffers in four allocations of
+/// their own (one gives at most 64 pages), all
 /// from `dmaAlloc` AFTER the device was handed over — the kernel grants
 /// RP1 exactly these pages through its IOMMU and nothing else.
 ///
@@ -63,8 +65,9 @@ pub const Gem = struct {
     log: u64,
     ring_va: u64,
     ring_dev: u64,
-    rx_va: u64,
-    rx_dev: u64,
+    /// The receive buffers, `per_chunk` to an allocation.
+    rx_va: [rx_chunks]u64,
+    rx_dev: [rx_chunks]u64,
     tx_va: u64,
     tx_dev: u64,
     rx_head: u32 = 0,
@@ -86,15 +89,21 @@ pub const Gem = struct {
     mac: [6]u8 = @splat(0),
     counters: Counters = .{},
 
-    const n_rx = 64; // with the transmit side, the 64 pages one dmaAlloc gives
+    /// Half a megabyte of frames, six milliseconds of a gigabit. At
+    /// 64 (all that fits in one `dmaAlloc` beside the transmit side)
+    /// the ring was one millisecond, and at 80 MB/s it filled twice in
+    /// three downloads: the service was away that long answering a
+    /// request or writing a log line (2026-12-05).
+    const n_rx = 512;
+    const per_chunk = 64 * 4096 / buf_size; // buffers in the 64 pages one dmaAlloc gives
+    const rx_chunks = n_rx / per_chunk;
     const n_tx = 32; // the last is the stop, so 31 frames a run
     const buf_size = 2048;
     const frame_max = 1514;
     const rx_descs = 0;
     const per_line = 4; // 16-byte descriptors in a 64-byte cache line; rx_descs is line-aligned
-    const tx_descs = 2048;
-    const ring_pages = 1;
-    const rx_pages = n_rx * buf_size / 4096;
+    const tx_descs = n_rx * 16; // 8192: its own page, after the receive ring's two
+    const ring_pages = 3;
     const tx_pages = n_tx * buf_size / 4096;
 
     // Registers (the vendor kernel's macb.h).
@@ -226,19 +235,31 @@ pub const Gem = struct {
         if (!busAsk(aux.bus, .ready)) usys.exit(181);
         const m = usys.mmioMap(dev_h);
         if (m.err != .ok) usys.exit(182);
-        const dma = usys.dmaAlloc(ring_pages + rx_pages + tx_pages);
+        const dma = usys.dmaAlloc(ring_pages + tx_pages);
         if (dma.err != .ok) usys.exit(183);
+        var rx_va: [rx_chunks]u64 = undefined;
+        var rx_dev: [rx_chunks]u64 = undefined;
+        for (0..rx_chunks) |k| {
+            const chunk = usys.dmaAlloc(per_chunk * buf_size / 4096);
+            if (chunk.err != .ok) usys.exit(183);
+            rx_va[k] = chunk.data[0];
+            rx_dev[k] = chunk.data[1];
+        }
         var c: Gem = .{
             .base = m.data[0],
             .log = aux.log,
             .ring_va = dma.data[0],
             .ring_dev = dma.data[1],
-            .rx_va = dma.data[0] + ring_pages * 4096,
-            .rx_dev = dma.data[1] + ring_pages * 4096,
-            .tx_va = dma.data[0] + (ring_pages + rx_pages) * 4096,
-            .tx_dev = dma.data[1] + (ring_pages + rx_pages) * 4096,
+            .rx_va = rx_va,
+            .rx_dev = rx_dev,
+            .tx_va = dma.data[0] + ring_pages * 4096,
+            .tx_dev = dma.data[1] + ring_pages * 4096,
         };
-        if (c.reg(r_dcfg6).* & dcfg6_daw64 == 0 and c.ring_dev >> 32 != 0) {
+        var high = c.ring_dev >> 32 != 0;
+        for (rx_dev) |a| {
+            if ((a + per_chunk * buf_size) >> 32 != 0) high = true;
+        }
+        if (c.reg(r_dcfg6).* & dcfg6_daw64 == 0 and high) {
             c.warn("no 64-bit addressing, and memory is above 4 GiB on this link", .{});
             usys.exit(184);
         }
@@ -361,7 +382,7 @@ pub const Gem = struct {
     /// Receive buffer `i` back to the controller.
     /// Descriptor `i` free again, in the cache only.
     fn rxGive(c: *Gem, i: u32) void {
-        const addr = c.rx_dev + @as(u64, i) * buf_size;
+        const addr = c.rx_dev[i / per_chunk] + @as(u64, i % per_chunk) * buf_size;
         const d = c.desc(rx_descs, i);
         d[1] = 0;
         d[2] = @truncate(addr >> 32);
@@ -455,7 +476,7 @@ pub const Gem = struct {
             const status = d[1];
             const len = status & 0x1fff;
             if (status & (rx_sof | rx_eof) == (rx_sof | rx_eof) and len >= 14 and len <= buf_size) {
-                const buf: [*]const u8 = @ptrFromInt(c.rx_va + @as(u64, i) * buf_size);
+                const buf: [*]const u8 = @ptrFromInt(c.rx_va[i / per_chunk] + @as(u64, i % per_chunk) * buf_size);
                 flush(@intFromPtr(buf), len);
                 c.counters.rx_frames += 1;
                 onFrame(ctx, buf[0..len]);
@@ -537,10 +558,7 @@ pub const Gem = struct {
         const status = c.reg(r_isr).*;
         c.reg(r_isr).* = status;
         c.irqs += 1;
-        if (usys.debugOn()) {
-            if (c.irqs == 1) c.say("first interrupt: status {x}", .{status});
-            if (c.irqs == 1000) c.say("1000 interrupts taken", .{});
-        }
+        if (usys.debugOn() and c.irqs == 1) c.say("first interrupt: status {x}", .{status});
 
         const now = usys.nowMs();
         if (now - c.irq_second_ms >= 1000) {

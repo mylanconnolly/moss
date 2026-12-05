@@ -3347,8 +3347,10 @@ Order (each step ends gate-green):
         and it overflowed twice in three downloads (the card counted
         4 955 frames it had no room for; the sender's selective
         retransmits covered it). Once was beside the driver's own
-        "1000 interrupts taken" line. A ring of several hundred, from
-        more than one `dmaAlloc`, is the next thing here.
+        "1000 interrupts taken" line. A ring of 512, from four more
+        `dmaAlloc`s ✅ built (2026-12-05; DESIGN, "A receive ring
+        longer than the service's absences"). NOT YET RUN ON THE
+        BOARD, and no gate runs this driver.
         Residuals: the buffer is one size for every socket, charged at
         start, 16 MB of every host's memory for sockets mostly unused
         (give them out as sockets ask); the window does not grow with
