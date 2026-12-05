@@ -7,6 +7,10 @@
 # here, whole, with the test key below: the virtio disk of the drills,
 # or under the serial profile the memory disk (formatted every boot;
 # what an installer's own system will run on).
+# `arg` is 1 for the service. To have a volume this unit makes start
+# with another compression than the default, add 256 for `fast` or 512
+# for `off` (257, 513): that is for a NEW volume only; one that exists
+# keeps its own, and `fs-compression` changes it on a running system.
 {
   image:  fs
   arg:    1

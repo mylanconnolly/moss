@@ -3547,7 +3547,18 @@ Order (each step ends gate-green):
         differently only once it is rewritten. Saying so where the
         setting is changed, and a way to rewrite a file or a tree
         under the new setting, belong to the same piece of work.
-        Not started. Open after it:
+        ✅ under QEMU on both ports (2026-12-05; DESIGN, "A volume's
+        compression is its own"): `normal`, `fast`, `off` in the
+        superblock; `fs-compression` through a read-write view of the
+        whole volume; `recompress PATH`; `df` says it; a new volume's
+        from the fs unit's arg. NOT YET RUN ON THE BOARD. Residuals:
+        the choice for a new volume is a number in a unit file, not a
+        question where the passphrase is first asked; `recompress`
+        stores a hole as zeros and moves a file's modification time;
+        a session's shell (a view of a home) cannot ask at all, and
+        nothing lets it ask through its init; a volume set to other
+        than `normal` is closed to builds from before this one,
+        including an installer card made earlier. Open after it:
         the barriers (two flushes a commit, a commit every 576 KB);
         compression is one core's work in a service with one thread.
         What the rest of the service's time is, on

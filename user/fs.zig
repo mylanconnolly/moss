@@ -49,14 +49,19 @@ comptime {
     asm (usys.imageHeader("fs"));
 }
 
-pub const panic = @import("std").debug.FullPanic(uPanic);
+const std = @import("std");
+pub const panic = std.debug.FullPanic(uPanic);
 
 fn uPanic(_: []const u8, _: ?usize) noreturn {
     usys.exit(255);
 }
 
 export fn umain(log_h: u64, chan_h: u64, role: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {
-    switch (role) {
+    // The unit's arg: the role in its low byte; above it, for the
+    // service, the compression a volume it has to make starts with
+    // (FsCompression). A volume that exists keeps its own.
+    new_volume_compression = std.enums.fromInt(mossfs.Compression, (role >> 8) & 0xff) orelse usys.exit(251);
+    switch (role & 0xff) {
         1 => fssvc(log_h, chan_h, blob_va, blob_len),
         2 => alice(log_h, boot.take(chan_h).cap(.view)),
         3 => bob(log_h, boot.take(chan_h).cap(.view)),
@@ -200,6 +205,8 @@ fn serve() noreturn {
             .sync => reply(doSync()),
             .statfs => reply(doStatfs(v)),
             .close => |c| reply(doClose(v, c.fd)),
+            .compression => |c| reply(doCompression(v, c.to)),
+            .rewrite => |w| reply(doRewrite(v, w.fd, w.off, w.len)),
         }
         // Batched durability: commit between ops when enough is dirty.
         if (disk_ok) mfs.maybeCommit(nowSec()) catch {};
@@ -377,6 +384,7 @@ var sq_bell: u64 = 0;
 var cq_bell: u64 = 0;
 var dev_ctx_dummy: u8 = 0;
 var pending_key: ?[32]u8 = null;
+var new_volume_compression: mossfs.Compression = .normal;
 var slot_busy: [blk_slots]bool = @splat(false); // [0] unused (read slot)
 var wr_error = false; // sticky until the next barrier reports it
 
@@ -567,7 +575,7 @@ fn attachVolume(dev: mossfs.BlockDev, sectors: u64) shared.FsResp {
             // enough for several, else 16MB toy groups.
             const gs: u64 = if (sectors >= 4 * 262144) 262144 else 32768;
             const keyp: ?*const [32]u8 = if (pending_key) |*k| k else null;
-            mossfs.Fs.format(dev, gs, keyp) catch usys.exit(209);
+            mossfs.Fs.formatWith(dev, gs, keyp, new_volume_compression) catch usys.exit(209);
             mfs.mount(dev) catch usys.exit(210);
             fresh = true;
         },
@@ -1193,8 +1201,44 @@ fn doStatfs(v: *View) shared.FsResp {
     return .{ .statfs = .{
         .free_blocks = free,
         .total_blocks = mfs.nsecs / mossfs.spb,
-        .flags = @as(u64, @intFromBool(mfs.enc)) | (@as(u64, @intFromBool(v.ro)) << 1),
+        .flags = @as(u64, @intFromBool(mfs.enc)) | (@as(u64, @intFromBool(v.ro)) << 1) | (@as(u64, @intFromEnum(mfs.compression)) << 2),
     } };
+}
+
+/// The volume's compression, for what is written from now on. It is
+/// the volume's, not a subtree's: asked through a read-write view of
+/// the whole volume or not at all. On the medium before the answer.
+fn doCompression(v: *View, to: u64) shared.FsResp {
+    if (!disk_ok) return ferr(.io);
+    if (v.kind != .uroot or v.ro) return ferr(.denied);
+    const want = std.enums.fromInt(mossfs.Compression, to) orelse return ferr(.bad_path);
+    if (want == mfs.compression) return .ok;
+    mfs.setCompression(want);
+    const done = doSync();
+    if (done == .ok) {
+        var line: [96]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "fssvc: compression is now {s}, for what is written from here on", .{@tagName(want)}) catch "fssvc: compression changed");
+    }
+    return done;
+}
+
+/// Store a stretch of a file again as it is: read and written in the
+/// one request, so no other writer comes between. A hole in the
+/// stretch is stored as the zeros it reads as.
+fn doRewrite(v: *View, fdn: u64, off: u64, len: u64) shared.FsResp {
+    if (v.ro) return ferr(.denied);
+    if (fdn >= max_fds or !v.fds[fdn].used) return ferr(.bad_fd);
+    if (v.fds[fdn].boot) return ferr(.denied);
+    const fd = &v.fds[fdn];
+    const dn = mfs.dnodeOf(fd.obj) catch |err| return mapErr(err);
+    if (dn.typ != .file) return ferr(.bad_fd);
+    const S = struct {
+        var chunk: [shared.fs_max_io]u8 = undefined;
+    };
+    const n = mfs.readObj(fd.obj, off, S.chunk[0..@min(len, S.chunk.len)]) catch |err| return mapErr(err);
+    if (n == 0) return .{ .num = .{ .n = 0 } };
+    _ = mfs.writeObj(fd.obj, off, S.chunk[0..n], nowSec()) catch |err| return mapErr(err);
+    return .{ .num = .{ .n = n } };
 }
 
 fn doSync() shared.FsResp {

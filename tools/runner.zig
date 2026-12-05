@@ -4755,7 +4755,7 @@ const shell_script = [_]Step{
     .{ .send = "clear", .expect = "\x1b[2J" },
     .{ .send = "ps", .expect = "shell" },
     .{ .send = "mem", .expect = "free_mb" },
-    .{ .send = "df", .expect = "encrypted: true" },
+    .{ .send = "df", .expect = "encrypted:   true" },
     .{ .send = "mkdir data/smoke", .expect = "" },
     .{ .send = "write data/smoke/hi.txt \"typed ipc all the way down\"", .expect = "" },
     .{ .send = "cat data/smoke/hi.txt", .expect = "typed ipc all the way down" },
@@ -4769,6 +4769,16 @@ const shell_script = [_]Step{
     .{ .send = "rspawn 9 9", .expect = "err no_peer" },
     .{ .send = "rm data/smoke/l", .expect = "" },
     .{ .send = "sync", .expect = "" },
+    // The volume's compression: its own, changed through this view of
+    // the whole volume, and a file stored again under the new one.
+    .{ .send = "df | get compression", .expect = "normal" },
+    .{ .send = "fs-compression fast", .expect = "stays as it is" },
+    .{ .send = "df | get compression", .expect = "fast" },
+    .{ .send = "recompress data/smoke", .expect = "files: 1" },
+    .{ .send = "cat data/smoke/hi.txt", .expect = "typed ipc all the way down" },
+    .{ .send = "fs-compression off? ", .expect = "off" },
+    .{ .send = "fs-compression loud", .expect = "" },
+    .{ .send = "fs-compression normal?", .expect = "normal" },
     .{ .send = "rand | len", .expect = "32" },
     // What the world decides is a result: `?` unwraps it, `match` takes
     // it apart, and an err is a word from the protocol.
@@ -4923,7 +4933,7 @@ const serial_script = [_]Step{
     .{ .send = "help", .expect = "commands" },
     .{ .send = "ps", .expect = "uart" },
     .{ .send = "ps", .expect = "ramblk" },
-    .{ .send = "df", .expect = "encrypted: true" },
+    .{ .send = "df", .expect = "encrypted:   true" },
     .{ .send = "mkdir data/serial", .expect = "" },
     .{ .send = "write data/serial/hi.txt \"typed on a serial line\"", .expect = "" },
     .{ .send = "cat data/serial/hi.txt", .expect = "typed on a serial line" },
@@ -5170,7 +5180,7 @@ const login_script = [_]LoginStep{
     .{ .con = 0, .send = "ls? | where name == notes | len", .expect = "1" },
     .{ .con = 1, .send = "ls? | where name == b.txt | len", .expect = "1" },
     .{ .con = 0, .send = "ls? | where name == b.txt | len", .expect = "0" },
-    .{ .con = 0, .send = "df", .expect = "encrypted: true" },
+    .{ .con = 0, .send = "df", .expect = "encrypted:   true" },
     .{ .con = 0, .send = "cat ../b.txt", .expect = "err bad_path" },
     .{ .con = 1, .send = "cat notes/a.txt", .expect = "err not_found" },
     // Both shells alive at once, seen from either.
@@ -5311,7 +5321,7 @@ const FloginStep = struct { send: []const u8, expect: []const u8, prompt: []cons
 const flogin_script = [_]FloginStep{
     .{ .send = "alice", .expect = "passphrase: ", .prompt = "" },
     .{ .send = "alice-pass", .expect = "moss shell" },
-    .{ .send = "df", .expect = "encrypted: true" },
+    .{ .send = "df", .expect = "encrypted:   true" },
     .{ .send = "ls? | len", .expect = "5" },
     .{ .send = "write hello.txt \"born on node 2\"", .expect = "" },
     .{ .send = "cat hello.txt", .expect = "born on node 2" },

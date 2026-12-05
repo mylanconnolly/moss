@@ -30,7 +30,12 @@ const min_match = 4;
 /// the last 5 bytes are always literals.
 const mf_limit = 12;
 const last_literals = 5;
-const skip_shift = 6;
+/// The stride's default: one more byte a step for every 64 without a
+/// match.
+pub const stride_default: u6 = 6;
+/// A longer stride: one more for every 16. About twice as fast over
+/// mixed data and a tenth more stored (DESIGN).
+pub const stride_fast: u6 = 4;
 
 fn hash4(v: u32) u12 {
     return @truncate((v *% 2654435761) >> 20);
@@ -47,6 +52,13 @@ fn read32(src: []const u8, i: usize) u32 {
 /// Compress src into dst. Returns the compressed length, or null when the
 /// result would not fit in dst (treat as incompressible and store raw).
 pub fn compress(src: []const u8, dst: []u8, tbl: *EncTable) ?usize {
+    return compressStride(src, dst, tbl, stride_default);
+}
+
+/// The same, saying how soon the search gives up on bytes that are
+/// not matching (`stride_default`, `stride_fast`). Whatever the
+/// stride, the form stored is the same and `decompress` reads it.
+pub fn compressStride(src: []const u8, dst: []u8, tbl: *EncTable, skip_shift: u6) ?usize {
     if (src.len > max_input) return null;
     @memset(&tbl.pos, empty_slot);
 
@@ -332,6 +344,10 @@ test "roundtrip: noise and repeats mixed at every length, the stride and the lon
         const clen = compress(src[0..len], &enc, &tbl) orelse return error.TestUnexpectedResult;
         if (clen < len) compressed += 1;
         try std.testing.expectEqual(len, try decompress(enc[0..clen], dec[0..len]));
+        try std.testing.expectEqualSlices(u8, src[0..len], dec[0..len]);
+        // The longer stride stores the same form: the one decoder reads it.
+        const flen = compressStride(src[0..len], &enc, &tbl, stride_fast) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(len, try decompress(enc[0..flen], dec[0..len]));
         try std.testing.expectEqualSlices(u8, src[0..len], dec[0..len]);
     }
     try std.testing.expect(compressed > 1000);

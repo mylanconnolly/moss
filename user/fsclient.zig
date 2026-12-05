@@ -248,7 +248,26 @@ pub fn fsSync(chan: u64) bool {
     }
 }
 
-pub const Statfs = struct { free_blocks: u64, total_blocks: u64, encrypted: bool, read_only: bool = false };
+pub const Statfs = struct { free_blocks: u64, total_blocks: u64, encrypted: bool, read_only: bool = false, compression: shared.FsCompression = .normal };
+
+/// Set the volume's compression (a read-write view of the whole volume).
+pub fn fsCompressionR(chan: u64, to: shared.FsCompression) Outcome(void) {
+    switch (usys.callTyped(shared.FsReq, shared.FsResp, chan, .{ .compression = .{ .to = @intFromEnum(to) } }, 0)) {
+        .ok => |rep| return if (rep == .ok) .{ .ok = {} } else .{ .err = errOf(rep) },
+        .err => return .{ .err = .io },
+    }
+}
+
+/// Store `fd`'s bytes from `off` again; how many were, 0 at the end.
+pub fn fsRewriteR(chan: u64, fd: u64, off: u64) Outcome(u64) {
+    switch (usys.callTyped(shared.FsReq, shared.FsResp, chan, .{ .rewrite = .{ .fd = fd, .off = off, .len = shared.fs_max_io } }, 0)) {
+        .ok => |rep| return switch (rep) {
+            .num => |x| .{ .ok = x.n },
+            else => .{ .err = errOf(rep) },
+        },
+        .err => return .{ .err = .io },
+    }
+}
 
 pub fn fsStatfs(chan: u64) ?Statfs {
     switch (usys.callTyped(shared.FsReq, shared.FsResp, chan, .statfs, 0)) {
@@ -258,6 +277,7 @@ pub fn fsStatfs(chan: u64) ?Statfs {
                 .total_blocks = st.total_blocks,
                 .encrypted = st.flags & 1 != 0,
                 .read_only = st.flags & 2 != 0,
+                .compression = std.enums.fromInt(shared.FsCompression, (st.flags >> 2) & 3) orelse .normal,
             },
             else => return null,
         },

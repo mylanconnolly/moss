@@ -75,7 +75,12 @@ const sb_magic = "MOS3";
 /// both mount and are written as v5 from then on; a system older than
 /// v5 would trip over such a run when freeing it, and the version keeps
 /// it from mounting one.
-const fs_version: u32 = 5;
+const fs_version: u32 = 6;
+/// What a volume says while its compression is the default: a build
+/// from before the setting existed reads such a volume and would
+/// write it back without the setting, so only a volume that has one
+/// is closed to it.
+const fs_version_plain: u32 = 5;
 const fs_version_min: u32 = 3;
 
 pub const DevError = error{IoError};
@@ -134,6 +139,18 @@ pub const Spent = struct {
     encrypt: u64 = 0,
     dev_write: u64 = 0, // handing runs to the device
     flush: u64 = 0, // the two barriers
+};
+
+/// How hard a volume compresses what is written to it. Kept in the
+/// superblock (byte 97); `normal` is zero, what every volume from
+/// before the setting holds there.
+pub const Compression = enum(u8) {
+    /// LZ4 at the default stride.
+    normal = 0,
+    /// LZ4 at a longer stride: faster, and about a tenth more stored.
+    fast = 1,
+    /// Stored as written.
+    off = 2,
 };
 
 pub const flag_comp: u8 = 1; // stored form is LZ4-compressed
@@ -380,6 +397,10 @@ pub const Fs = struct {
 
     // Encryption state (volume key; per-subtree keys are a reserved hook).
     enc: bool = false,
+    /// How hard data blocks are compressed from now on (superblock).
+    compression: Compression = .normal,
+    /// The setting changed and no commit has written it yet.
+    super_dirty: bool = false,
     key_ok: bool = false,
     xts_ctx: xts.Xts256 = undefined,
     mac_key: [16]u8 = undefined,
@@ -1595,7 +1616,7 @@ pub const Fs = struct {
     }
 
     pub fn hasWork(fs: *Fs) bool {
-        if (fs.dd_count > 0) return true;
+        if (fs.dd_count > 0 or fs.super_dirty) return true;
         for (&fs.ddn) |*e| {
             if (e.used) return true;
         }
@@ -1641,6 +1662,16 @@ pub const Fs = struct {
 
     /// Durability point: everything acknowledged so far is on disk after
     /// this returns (deleting-set work fully paid off too).
+    /// How hard data blocks written from now on are compressed. Nothing
+    /// already stored changes: every setting stores the same form, and
+    /// a block is compressed differently only when it is next written.
+    /// On the medium at the next commit.
+    pub fn setCompression(fs: *Fs, to: Compression) void {
+        if (fs.compression == to) return;
+        fs.compression = to;
+        fs.super_dirty = true;
+    }
+
     pub fn sync(fs: *Fs, now: u64) Error!void {
         while (fs.deletingPending()) try fs.drainSlice(now);
         if (fs.hasWork()) try fs.commit();
@@ -1662,7 +1693,13 @@ pub const Fs = struct {
         const t0 = fs.tick();
         if (class == .data) {
             // Worth it only if at least one sector is saved.
-            if (lz4.compress(data, stored[0 .. (spb - 1) * sector_size], &fs.lz_tbl)) |clen| {
+            const stride: ?u6 = switch (fs.compression) {
+                .normal => lz4.stride_default,
+                .fast => lz4.stride_fast,
+                .off => null,
+            };
+            const packed_len = if (stride) |by| lz4.compressStride(data, stored[0 .. (spb - 1) * sector_size], &fs.lz_tbl, by) else null;
+            if (packed_len) |clen| {
                 ps = (clen + sector_size - 1) / sector_size;
                 @memset(stored[clen .. ps * sector_size], 0);
                 fl |= flag_comp;
@@ -2061,6 +2098,7 @@ pub const Fs = struct {
         const barrier = fs.tick();
         fs.dev.flush() catch return Error.IoError;
         try fs.writeSuper(new_obj_root, new_obj_level, new_gt_root);
+        fs.super_dirty = false;
         fs.dev.flush() catch return Error.IoError;
         fs.spent.flush +%= fs.tick() -% barrier;
 
@@ -2107,10 +2145,10 @@ pub const Fs = struct {
     // -------------------------------------------------- superblock, mount
 
     /// Fill a superblock slot image (sans slot-local fields set by caller).
-    fn fillSuper(blk: *[block_size]u8, txg: u64, slot: u32, nsecs: u64, group_secs: u64, bbpg: u32, gcount: u32, obj_root: BlockPtr, obj_level: u8, gt_root: BlockPtr, gt_level: u8, free_hint: u32, enc: bool) void {
+    fn fillSuper(blk: *[block_size]u8, txg: u64, slot: u32, nsecs: u64, group_secs: u64, bbpg: u32, gcount: u32, obj_root: BlockPtr, obj_level: u8, gt_root: BlockPtr, gt_level: u8, free_hint: u32, enc: bool, compression: Compression) void {
         @memset(blk, 0);
         @memcpy(blk[0..4], sb_magic);
-        puU(u32, blk[4..8], fs_version);
+        puU(u32, blk[4..8], if (compression == .normal) fs_version_plain else fs_version);
         puU(u64, blk[8..16], txg);
         puU(u32, blk[16..20], slot);
         puU(u64, blk[24..32], nsecs);
@@ -2123,6 +2161,7 @@ pub const Fs = struct {
         blk[88] = gt_level;
         puU(u32, blk[92..96], free_hint);
         blk[96] = @intFromBool(enc);
+        blk[97] = @intFromEnum(compression);
     }
 
     /// Seal a slot: keyed MAC (encrypted volumes) at [-16..-8], then the
@@ -2139,7 +2178,7 @@ pub const Fs = struct {
 
     fn writeSuper(fs: *Fs, obj_root: BlockPtr, obj_level: u8, gt_root: BlockPtr) Error!void {
         var blk: [block_size]u8 = undefined;
-        fillSuper(&blk, fs.txg + 1, fs.slot_next, fs.nsecs, fs.group_secs, fs.bblocks_per_group, fs.gcount, obj_root, obj_level, gt_root, fs.gt_level, fs.free_hint, fs.enc);
+        fillSuper(&blk, fs.txg + 1, fs.slot_next, fs.nsecs, fs.group_secs, fs.bblocks_per_group, fs.gcount, obj_root, obj_level, gt_root, fs.gt_level, fs.free_hint, fs.enc, fs.compression);
         sealSuper(&blk, fs.enc, &fs.sb_mac_key);
         fs.dev.write((fs.slot_next % sb_slots) * spb, spb, &blk) catch return Error.IoError;
     }
@@ -2178,6 +2217,8 @@ pub const Fs = struct {
         fs.gt_level = blk[88];
         fs.free_hint = leU(u32, blk[92..96]);
         fs.enc = blk[96] != 0;
+        // A setting this build does not know is a volume it does not read.
+        fs.compression = std.enums.fromInt(Compression, blk[97]) orelse return Error.NoFilesystem;
         if (fs.gcount > max_groups) return Error.TooLarge;
         // Free-byte counts, from the group table (lazy bitmaps; small).
         for (0..fs.gcount) |g| {
@@ -2229,6 +2270,11 @@ pub const Fs = struct {
     /// an encrypted volume (object data, indirect blocks, and the objmap
     /// are ciphertext; superblocks, group table, and bitmaps are not).
     pub fn format(dev: BlockDev, group_secs: u64, key: ?*const [32]u8) Error!void {
+        return formatWith(dev, group_secs, key, .normal);
+    }
+
+    /// The same, with the compression the volume starts with.
+    pub fn formatWith(dev: BlockDev, group_secs: u64, key: ?*const [32]u8, compression: Compression) Error!void {
         const nsecs = dev.nsecs;
         if (nsecs < 512 or group_secs % 8 != 0) return Error.TooLarge;
         const gsecs = group_secs;
@@ -2343,7 +2389,7 @@ pub const Fs = struct {
         for (1..sb_slots) |slot| dev.write(slot * spb, spb, &blk) catch return Error.IoError;
         dev.flush() catch return Error.IoError;
 
-        fillSuper(&blk, 1, 0, nsecs, gsecs, bbpg, gcount, objmap_ptr, 0, gt_root, gt_level, first_user_obj, ks != null);
+        fillSuper(&blk, 1, 0, nsecs, gsecs, bbpg, gcount, objmap_ptr, 0, gt_root, gt_level, first_user_obj, ks != null, compression);
         var zero_key: [16]u8 = @splat(0);
         sealSuper(&blk, ks != null, if (ks) |*k| &k.sb_mac_key else &zero_key);
         dev.write(0, spb, &blk) catch return Error.IoError;
@@ -3334,6 +3380,70 @@ test "runs across bitmap bytes are freed, reused and counted: rewrites and delet
         try Audit.run(&t_fs2);
         try testing.expectEqual(start_free, try t_fs2.freeBlocksTotal());
     }
+}
+
+test "a volume's compression is its own: kept across a mount, and for what is written after" {
+    var rd: RamDev = undefined;
+    const dev = freshDev(&rd);
+    try fmtDev(dev);
+    try t_fs.mount(dev);
+    try testing.expectEqual(Compression.normal, t_fs.compression);
+    var text: [block_size]u8 = undefined;
+    for (0..block_size / 64) |i| @memcpy(text[i * 64 ..][0..64], "all work and no play makes moss a dull filesystem ~~~~~~~~~~~~~\n");
+
+    // The default: 24 blocks of text cost far less than 24 blocks.
+    const a = try t_fs.allocObject(.file, 1);
+    const free0 = try t_fs.freeBlocksTotal();
+    for (0..24) |i| _ = try t_fs.writeObj(a, i * block_size, &text, 1);
+    try t_fs.sync(1);
+    const free1 = try t_fs.freeBlocksTotal();
+    try testing.expect(free0 - free1 < 16);
+    // A volume nobody has set says what it said before the setting.
+    var sb: [block_size]u8 = undefined;
+    try dev.read(((t_fs.slot_next + sb_slots - 1) % sb_slots) * spb, spb, &sb);
+    try testing.expectEqual(fs_version_plain, leU(u32, sb[4..8]));
+
+    // Off, with nothing else to write: the commit is the setting's own.
+    t_fs.setCompression(.off);
+    try testing.expect(t_fs.hasWork());
+    try t_fs.sync(2);
+    try testing.expect(!t_fs.hasWork());
+    try dev.read(((t_fs.slot_next + sb_slots - 1) % sb_slots) * spb, spb, &sb);
+    try testing.expectEqual(fs_version, leU(u32, sb[4..8]));
+    try t_fs2.mount(dev);
+    try testing.expectEqual(Compression.off, t_fs2.compression);
+
+    // The same text now costs a block a block; what was stored before
+    // is as it was, and reads back.
+    const b = try t_fs2.allocObject(.file, 3);
+    const free2 = try t_fs2.freeBlocksTotal();
+    for (0..24) |i| _ = try t_fs2.writeObj(b, i * block_size, &text, 3);
+    try t_fs2.sync(3);
+    const free3 = try t_fs2.freeBlocksTotal();
+    try testing.expect(free2 - free3 >= 24);
+    var back: [block_size]u8 = undefined;
+    for ([_]u32{ a, b }) |obj| {
+        try testing.expectEqual(@as(usize, block_size), try t_fs2.readObj(obj, 5 * block_size, &back));
+        try testing.expectEqualSlices(u8, &text, &back);
+    }
+
+    // Written again under `fast`, the second file gives its space back.
+    t_fs2.setCompression(.fast);
+    for (0..24) |i| _ = try t_fs2.writeObj(b, i * block_size, &text, 4);
+    try t_fs2.sync(4);
+    try testing.expect(try t_fs2.freeBlocksTotal() > free3 + 8);
+    try t_fs.mount(dev);
+    try testing.expectEqual(Compression.fast, t_fs.compression);
+    try testing.expectEqual(@as(usize, block_size), try t_fs.readObj(b, 23 * block_size, &back));
+    try testing.expectEqualSlices(u8, &text, &back);
+    try Audit.run(&t_fs);
+
+    // A setting from a later build is a volume this one does not read.
+    try dev.read(((t_fs.slot_next + sb_slots - 1) % sb_slots) * spb, spb, &sb);
+    sb[97] = 9;
+    puU(u64, sb[block_size - 8 ..], std.hash.XxHash64.hash(0x5342, sb[0 .. block_size - 8]));
+    try dev.write(((t_fs.slot_next + sb_slots - 1) % sb_slots) * spb, spb, &sb);
+    try testing.expectError(Error.NoFilesystem, t_fs2.mount(dev));
 }
 
 test "compression saves space; incompressible data stays raw" {

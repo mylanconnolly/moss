@@ -1940,7 +1940,20 @@ pub const FsReq = union(enum(u64)) {
     /// Volume stats (the `df` shape): free/total 4K blocks + encryption.
     statfs: void,
     close: struct { fd: u64 },
+    /// How hard the volume compresses what is written from now on
+    /// (`to`: FsCompression). Only through a read-write view of the
+    /// whole volume. Nothing already stored changes.
+    compression: struct { to: u64 },
+    /// Store again, as they are, the bytes of `fd` from `off` for up
+    /// to `len` (any length; the service does as much as one request
+    /// should and says how far it got: 0 at the file's end). No bytes
+    /// cross: what was stored under one compression setting is stored
+    /// under the volume's present one.
+    rewrite: struct { fd: u64, off: u64, len: u64 },
 };
+
+/// A volume's compression (mirrors mossfs.Compression).
+pub const FsCompression = enum(u64) { normal = 0, fast = 1, off = 2 };
 
 pub const FsResp = union(enum(u64)) {
     ok: void,
@@ -1950,7 +1963,7 @@ pub const FsResp = union(enum(u64)) {
     num: struct { n: u64 },
     stat: struct { typ: u64, size: u64, mtime: u64 }, // typ: FsType
     // `flags`: bit 0 = the volume is encrypted, bit 1 = this view is
-    // read-only. Packed into one word because a typed message carries only
+    // read-only, bits 2-3 = the volume's FsCompression. Packed into one word because a typed message carries only
     // its tag plus three payload words.
     statfs: struct { free_blocks: u64, total_blocks: u64, flags: u64 },
     fs_err: struct { code: u64 },

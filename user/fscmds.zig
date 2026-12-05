@@ -58,7 +58,12 @@ pub const Fs = struct {
 /// One entry, as `stat` answers and `ls` lists.
 pub const Stat = struct { name: []const u8, type: shared.FsType, size: i64, mtime: i64 };
 /// `df`.
-pub const Df = struct { free_kb: i64, total_kb: i64, encrypted: bool, read_only: bool };
+pub const Df = struct { free_kb: i64, total_kb: i64, encrypted: bool, read_only: bool, compression: shared.FsCompression };
+/// `recompress`.
+pub const Recompressed = struct { files: i64, kb: i64 };
+const recompress_result = mshl.resultShape(mshl.shapeOf(Recompressed), fs_err);
+const compression_shape = mshl.shapeOf(shared.FsCompression);
+const compression_result = mshl.resultShape(compression_shape, fs_err);
 
 const fs_err = mshl.shapeOf(shared.FsErr);
 const stat_result = mshl.resultShape(mshl.shapeOf(Stat), fs_err);
@@ -73,7 +78,7 @@ const module_result = mshl.resultShape(.string, module_err);
 const df_shape = mshl.shapeOf(Df);
 const path_param = Param{ .name = "path", .shape = .string };
 
-pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "write", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file" };
+pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "write", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file" };
 
 // `fs-rows` returns rows ready for the GUI `list` widget: `{ id, cells, icon }`
 // where cells are display strings (name, friendly kind, human size), directories first then alphabetical. Built with
@@ -97,6 +102,12 @@ pub fn signature(name: []const u8) ?Signature {
     if (is(name, "readlink")) return .{ .params = &.{path_param}, .ret = text_result };
     if (is(name, "sync")) return .{ .ret = done_result };
     if (is(name, "df")) return .{ .ret = df_shape };
+    // `fs-compression` says the volume's setting; `fs-compression fast`
+    // (normal, fast, off) sets it, for what is written from then on.
+    if (is(name, "fs-compression")) return .{ .params = &.{.{ .name = "to", .shape = compression_shape, .optional = true }}, .ret = compression_result };
+    // `recompress PATH`: store a file, or every file under a
+    // directory, again under the volume's present setting.
+    if (is(name, "recompress")) return .{ .params = &.{path_param}, .ret = recompress_result };
     if (is(name, "fs-rows")) return .{ .params = &.{.{ .name = "path", .shape = .string, .optional = true }}, .ret = rows_result };
     // `fs-parent PATH` → the parent view-path ("" at the root); a pure
     // string op the explorer uses for its "Up" button.
@@ -230,7 +241,27 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
     if (is(name, "sync")) return try doneResult(it, fsc.fsSyncR(fs.root));
     if (is(name, "df")) {
         const st = fsc.fsStatfs(fs.root) orelse return it.fail("df: the filesystem did not answer", .{});
-        return try mshl.toValue(a, Df{ .free_kb = @intCast(st.free_blocks * 4), .total_kb = @intCast(st.total_blocks * 4), .encrypted = st.encrypted, .read_only = st.read_only });
+        return try mshl.toValue(a, Df{ .free_kb = @intCast(st.free_blocks * 4), .total_kb = @intCast(st.total_blocks * 4), .encrypted = st.encrypted, .read_only = st.read_only, .compression = st.compression });
+    }
+    if (is(name, "fs-compression")) {
+        if (args.len > 0) {
+            const to = std.meta.stringToEnum(shared.FsCompression, args[0].str) orelse return it.fail("fs-compression: normal, fast or off", .{});
+            switch (fsc.fsCompressionR(fs.root, to)) {
+                .ok => {},
+                .err => |e| return try errWord(it, e),
+            }
+            // Said where it is changed: the setting is for new writes.
+            try it.out.appendSlice(a, "what is already stored stays as it is; `recompress PATH` stores a file or a tree again\n");
+        }
+        const st = fsc.fsStatfs(fs.root) orelse return it.fail("fs-compression: the filesystem did not answer", .{});
+        return try okv(it, try mshl.toValue(a, st.compression));
+    }
+    if (is(name, "recompress")) {
+        var done: Recompressed = .{ .files = 0, .kb = 0 };
+        var bytes: u64 = 0;
+        if (recompressInto(fs, it, args[0].str, &done, &bytes, 16)) |e| return try errWord(it, e);
+        done.kb = @intCast(bytes / 1024);
+        return try okv(it, try mshl.toValue(a, done));
     }
     if (is(name, "source")) {
         const text = switch (try readFileR(fs, it, args[0].str)) {
@@ -241,6 +272,51 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
         return try okv(it, .nothing);
     }
     if (is(name, "module")) return try moduleText(fs, it, args[0].str);
+    return null;
+}
+
+/// Store again every file at or under `path_arg`; the first refusal
+/// stops it. Links are left: what they name is reached by its own path.
+fn recompressInto(fs: *const Fs, it: *mshl.Interp, path_arg: []const u8, done: *Recompressed, bytes: *u64, depth: usize) ?shared.FsErr {
+    const t = fs.resolve(it, path_arg) catch return .bad_path;
+    const st = switch (fsc.fsStatR(t.chan, t.buf, t.path)) {
+        .ok => |s| s,
+        .err => |e| return e,
+    };
+    if (st.typ == @intFromEnum(shared.FsType.symlink)) return null;
+    if (st.typ == @intFromEnum(shared.FsType.dir)) {
+        if (depth == 0) return .bad_path;
+        const count = switch (fsc.fsListR(t.chan, t.buf, t.path)) {
+            .ok => |n| n,
+            .err => |e| return e,
+        };
+        const names = it.arena.dupe(u8, t.buf[0..count]) catch return .no_space;
+        var split = std.mem.splitScalar(u8, names, '\n');
+        while (split.next()) |name| {
+            if (name.len == 0) continue;
+            var full: [256]u8 = undefined;
+            const fl = joinPath(&full, path_arg, name);
+            const sub = it.arena.dupe(u8, full[0..fl]) catch return .no_space;
+            if (recompressInto(fs, it, sub, done, bytes, depth - 1)) |e| return e;
+        }
+        return null;
+    }
+    const fd = switch (fsc.fsOpen(t.chan, t.buf, t.path, 0)) {
+        .fd => |f| f,
+        .err => |e| return e,
+    };
+    defer fsc.fsClose(t.chan, fd);
+    var off: u64 = 0;
+    while (true) {
+        const n = switch (fsc.fsRewriteR(t.chan, fd, off)) {
+            .ok => |n| n,
+            .err => |e| return e,
+        };
+        if (n == 0) break;
+        off += n;
+    }
+    done.files += 1;
+    bytes.* += off;
     return null;
 }
 

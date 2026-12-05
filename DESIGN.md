@@ -1866,6 +1866,39 @@ MB/s for 4% more stored, and again 1 100 for 10%: the first is what a
 test round-trips 2 000 blocks of noise and repeats mixed at every
 length.
 
+**A volume's compression is its own (2026-12-05).** How hard to
+compress was one constant in every system. It is a byte in the
+superblock now (`Compression`: `normal`, LZ4 at the default stride;
+`fast`, the stride of one more byte for every 16, about twice as fast
+over mixed data for a tenth more stored; `off`). Every setting stores
+the same form and one decoder reads them all, so a change touches
+nothing stored: it is for blocks written from then on, and the
+commands say so where it is changed. `normal` is zero, what every
+earlier volume holds in that byte, and a volume left at `normal`
+still says version 5: a build from before the setting reads it, and
+would write the superblock back without the byte. A volume set to
+anything else says 6 and is closed to such a build, which refuses it
+rather than quietly compressing the old way. A value this build does
+not know is a volume it does not mount.
+
+Who may change it: the setting is the volume's, not a subtree's, so
+the service takes `compression` only through a read-write view of the
+whole volume (`kind == .uroot`, not read-only); a view of a home or of
+`data/` is refused. The change is committed before the answer.
+`fs-compression` asks and sets; `df` says it. For a new volume the
+fs unit's arg carries it above the role byte, the way the key
+service's arg carries the cost of a new key record.
+
+Storing again: `rewrite { fd, off, len }` has the service read a
+stretch of a file and write it back in the one request, so no bytes
+cross to the client and no other writer comes between the read and
+the write; `recompress PATH` walks a file or a tree with it. A hole
+is stored as the zeros it reads as, and the file's modification time
+moves. Found on the way: a setting changed with nothing else to write
+was never committed, since a commit asked only whether objects were
+dirty (`super_dirty`); and one more row in `df` widened its key
+column, which four drills matched by its spacing.
+
 The read cache is keyed by masked sector address and holds the logical 4K
 plaintext, inserted only after MAC verification — cache hits may skip
 verification precisely because inserts never bypass it (the v2
