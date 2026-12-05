@@ -3339,7 +3339,16 @@ Order (each step ends gate-green):
         card's frames in runs, published as 2d2f56b, worked as built
         there, 5 900 wakes to 270 for 8 200 frames, and did not change
         the rate): 1 MB a socket and a ring ✅ under QEMU (2026-12-04;
-        DESIGN, "A megabyte, and a ring"). NOT YET RUN ON THE BOARD.
+        DESIGN, "A megabyte, and a ring"). On the board (2026-12-05,
+        02be84b): 82.5, 78.6, 80.6 MB/s to nowhere, from 63, and the
+        requests' share of the service's time went from 18 ms to 2 for
+        8 200 frames (the ring). Open from those runs: the card's
+        receive ring is 64 buffers, about a millisecond at this rate,
+        and it overflowed twice in three downloads (the card counted
+        4 955 frames it had no room for; the sender's selective
+        retransmits covered it). Once was beside the driver's own
+        "1000 interrupts taken" line. A ring of several hundred, from
+        more than one `dmaAlloc`, is the next thing here.
         Residuals: the buffer is one size for every socket, charged at
         start, 16 MB of every host's memory for sockets mostly unused
         (give them out as sockets ask); the window does not grow with
