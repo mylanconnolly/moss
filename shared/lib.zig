@@ -342,6 +342,9 @@ pub const PinReq = union(enum(u64)) {
     /// Hand the pin to one of RP1's peripherals: `alt` is the pin's
     /// alternate function number (pin 45's 0 is PWM1's fourth channel).
     function: struct { alt: u64 },
+    /// The pin's pull resistor: 0 none, 1 down, 2 up. A pin block
+    /// that cannot say refuses.
+    pull: struct { mode: u64 },
 };
 
 pub const PinResp = union(enum(u64)) {
@@ -772,6 +775,8 @@ pub const ImageId = enum(u64) {
     brcmreset = 60,
     sysinstall = 61,
     sysupdate = 62,
+    socpins = 63,
+    wifiprobe = 64,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1280,6 +1285,18 @@ pub const DeviceKind = enum(u64) {
     /// RP1's MSI-X table (its first BAR): where each message is sent
     /// and what it says. Held by the driver of the link RP1 is behind.
     rp1_msix = 47,
+    /// The Raspberry Pi 5 SoC's own pins' levels and directions
+    /// (`brcm,brcmstb-gpio`): the Wi-Fi chip's power, among them.
+    soc_gpio = 48,
+    /// What each of those pins is connected to and how it is pulled
+    /// (`brcm,bcm2712-pinctrl`), as laid out on the SoC's C0 stepping.
+    soc_pinctrl = 49,
+    /// The same block as the D0 stepping lays it out (another table).
+    soc_pinctrl_d0 = 50,
+    /// A standard SD host controller with a device soldered to it
+    /// rather than a card slot: the Pi 5's second, which the Wi-Fi
+    /// chip is on.
+    sdio = 51,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1287,7 +1304,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 48;
+pub const device_kind_count = 52;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

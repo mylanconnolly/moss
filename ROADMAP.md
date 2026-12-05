@@ -3612,6 +3612,44 @@ Order (each step ends gate-green):
   protocol offers `serve` — so a file's variables are its own. Same for
   the card drivers once a third arrives.
 
+- **Wi-Fi on the Raspberry Pi 5 (asked for 2026-12-05).** The board's
+  radio is a CYW43455, a FullMAC chip (its own firmware does the
+  802.11 work) on the SoC's second SD controller, powered by one of
+  the SoC's own pins. Decided with the user: the driver lives in the
+  network service, as the Ethernet card's does; the firmware is
+  fetched, never vendored; the WPA2 handshake is ours and written
+  once for every card, a chip's own being at most a shortcut later.
+  Built, and proved only against models (DESIGN, "Wi-Fi: what is
+  built before the board has said anything"):
+  - ✅ the WPA2-Personal handshake (`lib/wpa.zig`), against an
+    independent reference;
+  - ✅ SDIO (`lib/sdio.zig`) and the chip (`lib/bcm43.zig`): found,
+    its firmware loaded, control messages and frames both ways,
+    against a model of the chip written from the same reading of
+    Linux's driver;
+  - ✅ the SoC's pins (`socpins`), the controller (`user/sdiohost.zig`)
+    and `start wifi-probe`, which runs every step once and says what
+    it found. NOT YET RUN ON THE BOARD: none of it. The probe's log
+    is the next thing needed.
+  Not started, in order: scanning (the firmware's `escan` and its
+  events); joining an open network and frames to the network service
+  (a `Nic` beside `gem` and `virtio`); WPA2 (the handshake library
+  driven by the EAPOL frames, keys installed with `wsec_key`); the
+  commands and saved networks (`wifi scan`, `wifi join`; where a
+  passphrase is kept); then speed (the card's interrupt, the
+  controller's DMA and what confines it, the faster bus modes).
+  Known unknowns the board must settle: what clock the controller
+  really divides (the probe assumes the devicetree's 200 MHz and logs
+  the controller's own claim; too high a guess only runs slow);
+  whether the bootloader leaves the six lines connected; whether the
+  first frame's sequence number is as read; the D0 stepping's pin
+  table (this board's tree says C0). Residuals already: the
+  controller code is in `sdhci.zig` and `sdiohost.zig` twice; the
+  pages the two pin blocks are registered as hold other blocks of the
+  SoC too; the controller can be told to write memory (DMA) and
+  nothing confines it, as for the card slot's, which matters once a
+  network-facing service holds it; Bluetooth is the same chip's and
+  not thought about.
 - **The Pi's thermal and power management (asked for 2026-12-01).**
   First piece written the same day: the
   thermal service (`user/thermal.zig`, unit `thermal`) owns the SoC's

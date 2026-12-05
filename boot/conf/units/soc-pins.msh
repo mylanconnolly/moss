@@ -1,0 +1,12 @@
+# The Raspberry Pi 5 SoC's own pins: the one holder of both of their
+# blocks, which hands out single pins. Started by whatever is given one
+# (`{ tag: pin, unit: soc-pins, pin: 28 }`). The board has one of the
+# two layouts of the second block; the other device is not there.
+{
+  image: socpins
+  give: [
+    { tag: device, device: soc_gpio }
+    { tag: device, device: soc_pinctrl, optional: true }
+    { tag: device, device: soc_pinctrl_d0, optional: true }
+  ]
+}

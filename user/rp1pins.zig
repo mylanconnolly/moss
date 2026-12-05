@@ -196,6 +196,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 function(pin, @intCast(q.alt));
                 reply(chan_h, .ok);
             },
+            // The pads' pulls are left as the bootloader set them.
+            .pull => reply(chan_h, .refused),
             .derive => reply(chan_h, .refused),
         }
     }

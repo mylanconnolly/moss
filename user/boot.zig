@@ -15,7 +15,7 @@ pub const max_device_kinds = shared.device_kind_count;
 /// How many caps of one tag (or devices of one kind) a program can be
 /// handed: the cap message's `kind` word is the index for ordinary
 /// tags; devices are filed by kind and take the next free index.
-pub const max_index = 6;
+pub const max_index = 8;
 pub const max_debug_units = 8;
 
 pub const Setup = struct {

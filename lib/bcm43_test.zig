@@ -1,0 +1,651 @@
+//! Tests for bcm43.zig against a model of the chip: the SDIO card's
+//! function 1 as a window onto a backplane with a table of cores, core
+//! wrappers, memory that takes a firmware, and, once the "processor"
+//! is released over a correct image, a firmware that answers control
+//! messages on function 2.
+//!
+//! The model is written from the same reading of the Linux driver as
+//! the code it tests, so what it proves is that the driver is
+//! consistent with that reading (the sequences complete, the frames
+//! parse, nothing is sent the specification forbids). Whether the
+//! reading is right is the board's to say.
+
+const std = @import("std");
+const sdio = @import("sdio.zig");
+const bcm43 = @import("bcm43.zig");
+const testing = std.testing;
+
+const cc_base: u32 = 0x1800_0000;
+const d11_base: u32 = 0x1800_1000;
+const arm_base: u32 = 0x1800_2000;
+const sd_base: u32 = 0x1800_5000;
+const wrap_off: u32 = 0x0010_0000;
+const erom_base: u32 = 0x1810_9000;
+const ram_base: u32 = 0x198000;
+const ram_size: u32 = 0xc8000;
+
+fn comp(id: u16, rev: u8, nmw: u32, nsw: u32) [2]u32 {
+    return .{ (0x4bf << 20) | (@as(u32, id) << 8) | 1, (@as(u32, rev) << 24) | (nsw << 19) | (nmw << 14) | 1 };
+}
+
+/// The table of cores: two with a slave wrapper (the address
+/// descriptors follow at once), two with a master port first; one
+/// region described by a size word, one too large to count, and a
+/// core with no ports that is passed over.
+const erom = blk: {
+    var t: [40]u32 = @splat(0xf);
+    var n: usize = 0;
+    const add = struct {
+        fn f(tt: *[40]u32, nn: *usize, words: []const u32) void {
+            for (words) |w| {
+                tt[nn.*] = w;
+                nn.* += 1;
+            }
+        }
+    }.f;
+    add(&t, &n, &comp(0x800, 49, 0, 1));
+    add(&t, &n, &.{ cc_base | 0x05, (cc_base + wrap_off) | 0x85 });
+    add(&t, &n, &comp(0x812, 54, 1, 0));
+    add(&t, &n, &.{ 0x0000_0003, d11_base | 0x05, (d11_base + wrap_off) | 0xc5 });
+    add(&t, &n, &comp(0x135, 0, 0, 0)); // no ports: not a core to keep
+    add(&t, &n, &comp(0x83e, 2, 1, 0));
+    // A 16 KiB region first (not counted), then one whose size is a
+    // descriptor of its own, then the registers and the wrapper.
+    add(&t, &n, &.{ 0x0000_0103, 0x0020_0025, 0x0030_0035, 0x0001_0000, arm_base | 0x05, (arm_base + wrap_off) | 0xc5 });
+    add(&t, &n, &comp(0x829, 21, 0, 1));
+    add(&t, &n, &.{ sd_base | 0x05, (sd_base + wrap_off) | 0x85 });
+    add(&t, &n, &.{0xf});
+    break :blk t;
+};
+
+const Frame = struct { len: usize = 0, bytes: [bcm43.frame_max]u8 = undefined };
+
+const Model = struct {
+    f0: [256]u8 = @splat(0),
+    f1: [32]u8 = @splat(0),
+    wr_word: u32 = 0,
+    ram: []u8,
+    vector: [4]u8 = @splat(0),
+    present: bool = true,
+    alp_after: u32 = 2,
+    clk_reads: u32 = 0,
+    sr_capable: bool = true,
+    arm_ioctl: u32 = 0x01,
+    cpu_free: bool = true,
+    told_max: ?u8 = null,
+    blank_id: bool = false,
+    arm_reset: u32 = 0,
+    d11_ioctl: u32 = 0,
+    d11_reset: u32 = 1,
+    bank: u32 = 0,
+    pmu_control: u32 = 0,
+    chipctl_addr: u32 = 0,
+    intstatus: u32 = 0,
+    hostintmask: u32 = 0,
+    mailbox_data: u32 = 0,
+    version_told: u32 = 0,
+    acks: u32 = 0,
+    naks: u32 = 0,
+    // The firmware.
+    want_fw: []const u8 = &.{},
+    want_nv: []const u8 = &.{},
+    running: bool = false,
+    start_tried: u32 = 0,
+    host_seq: u8 = 255,
+    my_seq: u8 = 0,
+    credit: u8 = 8,
+    queue: [8]Frame = @splat(.{}),
+    q_head: usize = 0,
+    q_len: usize = 0,
+    rd_at: usize = 0,
+    up: bool = false,
+    clm: [8192]u8 = undefined,
+    clm_len: usize = 0,
+    clm_begun: bool = false,
+    clm_ended: bool = false,
+    sent: Frame = .{},
+    w_buf: [bcm43.frame_max]u8 = undefined,
+    w_len: usize = 0,
+    sent_n: u32 = 0,
+    bad_frames: u32 = 0,
+    mac: [6]u8 = .{ 0x2c, 0xcf, 0x67, 0x10, 0x20, 0x30 },
+    /// Corrupt the next frame's length check.
+    corrupt_next: bool = false,
+    /// Answer the next control message with the wrong request id first.
+    stale_first: bool = false,
+
+    pub fn ready(m: *Model) u8 {
+        return if (m.running) 0x06 else 0x02;
+    }
+    pub fn tick(_: *Model, _: u32) void {}
+
+    fn window(m: *Model) u32 {
+        return (@as(u32, m.f1[0x0a] & 0x80) << 8) | (@as(u32, m.f1[0x0b]) << 16) | (@as(u32, m.f1[0x0c]) << 24);
+    }
+
+    pub fn regRead(m: *Model, func: u3, addr: u32) u8 {
+        if (func == 0) return m.f0[addr & 0xff];
+        if (func != 1) return 0;
+        if (addr >= 0x10000) {
+            const r = addr - 0x10000;
+            if (r == 0x0e) {
+                var v = m.f1[0x0e];
+                m.clk_reads += 1;
+                if (!m.present) return v;
+                if (v & 0x1b != 0 and m.clk_reads > m.alp_after) v |= 0x40;
+                if (v & 0x12 != 0 and m.running) v |= 0xc0;
+                return v;
+            }
+            return m.f1[r & 31];
+        }
+        const a = m.window() | (addr & 0x7fff);
+        return @truncate(m.bpRead(a & ~@as(u32, 3)) >> @intCast(8 * (a & 3)));
+    }
+
+    pub fn regWrite(m: *Model, func: u3, addr: u32, value: u8) void {
+        if (func == 0) {
+            m.f0[addr & 0xff] = value;
+            return;
+        }
+        if (func != 1) return;
+        if (addr >= 0x10000) {
+            m.f1[(addr - 0x10000) & 31] = value;
+            if (addr == 0x1000e) m.clk_reads = 0;
+            return;
+        }
+        const a = m.window() | (addr & 0x7fff);
+        if (a < 4) {
+            m.vector[a] = value;
+            return;
+        }
+        if (a >= ram_base and a < ram_base + ram_size) {
+            m.ram[a - ram_base] = value;
+            return;
+        }
+        const shift: u5 = @intCast(8 * (a & 3));
+        m.wr_word = (m.wr_word & ~(@as(u32, 0xff) << shift)) | (@as(u32, value) << shift);
+        if (a & 3 == 3) m.bpWrite(a & ~@as(u32, 3), m.wr_word);
+    }
+
+    fn bpRead(m: *Model, a: u32) u32 {
+        if (!m.present) return 0xffff_ffff;
+        if (a < 4) return std.mem.readInt(u32, &m.vector, .little);
+        if (a >= ram_base and a < ram_base + ram_size) return std.mem.readInt(u32, m.ram[a - ram_base ..][0..4], .little);
+        if (a >= erom_base and a < erom_base + erom.len * 4) return erom[(a - erom_base) / 4];
+        return switch (a) {
+            cc_base + 0x00 => if (m.blank_id) 0xffff_ffff else 0x1406_4345, // 4345 rev 6, four cores, AXI
+            cc_base + 0xac => 0,
+            cc_base + 0xfc => erom_base,
+            cc_base + 0x600 => m.pmu_control,
+            cc_base + 0x604 => 24,
+            cc_base + 0x650 => m.chipctl_addr,
+            cc_base + 0x654 => if (m.chipctl_addr == 3 and m.sr_capable) 0x4 else 0,
+            arm_base + 0x04 => 0x01,
+            arm_base + 0x40 => m.bank,
+            arm_base + 0x44 => 99, // one bank of 100 x 8 KiB
+            arm_base + wrap_off + 0x408 => m.arm_ioctl,
+            arm_base + wrap_off + 0x800 => m.arm_reset,
+            d11_base + wrap_off + 0x408 => m.d11_ioctl,
+            d11_base + wrap_off + 0x800 => m.d11_reset,
+            sd_base + 0x20 => m.intstatus,
+            sd_base + 0x24 => m.hostintmask,
+            sd_base + 0x4c => m.mailbox_data,
+            else => 0,
+        };
+    }
+
+    fn bpWrite(m: *Model, a: u32, v: u32) void {
+        switch (a) {
+            cc_base + 0x600 => m.pmu_control = v,
+            cc_base + 0x650 => m.chipctl_addr = v,
+            arm_base + 0x40 => m.bank = v,
+            arm_base + wrap_off + 0x408 => {
+                m.arm_ioctl = v;
+                m.cpuMaybe();
+            },
+            arm_base + wrap_off + 0x800 => {
+                m.arm_reset = v & 1;
+                m.cpuMaybe();
+            },
+            d11_base + wrap_off + 0x408 => m.d11_ioctl = v,
+            d11_base + wrap_off + 0x800 => m.d11_reset = v & 1,
+            sd_base + 0x20 => m.intstatus &= ~v,
+            sd_base + 0x24 => m.hostintmask = v,
+            sd_base + 0x40 => {
+                if (v == 2) m.acks += 1;
+                if (v == 1) m.naks += 1;
+            },
+            sd_base + 0x48 => m.version_told = v,
+            else => {},
+        }
+    }
+
+    /// The processor runs from the moment it is out of reset, clocked
+    /// and not held.
+    fn cpuMaybe(m: *Model) void {
+        const free = m.arm_reset == 0 and m.arm_ioctl & 0x20 == 0 and m.arm_ioctl & 1 != 0;
+        if (free and !m.cpu_free) m.cpuStart();
+        m.cpu_free = free;
+    }
+
+    /// The processor let go: the firmware runs if it is the firmware,
+    /// where it should be, with its settings above it.
+    fn cpuStart(m: *Model) void {
+        m.start_tried += 1;
+        if (m.want_fw.len == 0) return;
+        if (!std.mem.eql(u8, m.ram[0..m.want_fw.len], m.want_fw)) return;
+        if (!std.mem.eql(u8, &m.vector, m.want_fw[0..4])) return;
+        if (!std.mem.eql(u8, m.ram[ram_size - m.want_nv.len ..], m.want_nv)) return;
+        m.running = true;
+        m.mailbox_data = (4 << 16) | 0x2 | 0x8;
+        m.intstatus |= 0x80;
+    }
+
+    // Function 2: frames.
+
+    /// Function 2 is a pipe: a frame may come in more than one
+    /// command (whole blocks, then the rest).
+    pub fn runWrite(m: *Model, func: u3, addr: u32, part: []const u8, incr: bool) bool {
+        if (func != 2) {
+            for (part, 0..) |b, i| m.regWrite(func, if (incr) addr + @as(u32, @intCast(i)) else addr, b);
+            return true;
+        }
+        if (m.w_len + part.len > m.w_buf.len) {
+            m.bad_frames += 1;
+            m.w_len = 0;
+            return true;
+        }
+        @memcpy(m.w_buf[m.w_len..][0..part.len], part);
+        m.w_len += part.len;
+        const whole: usize = std.mem.readInt(u16, m.w_buf[0..2], .little);
+        if (m.w_len < ((whole + 3) & ~@as(usize, 3))) return true;
+        const buf = m.w_buf[0..m.w_len];
+        m.w_len = 0;
+        if (!m.running or addr < 0x8000 or m.window() != cc_base or buf.len < 12 or buf.len % 4 != 0) {
+            m.bad_frames += 1;
+            return true;
+        }
+        const len: usize = std.mem.readInt(u16, buf[0..2], .little);
+        const chk = std.mem.readInt(u16, buf[2..4], .little);
+        const room: u8 = if (m.told_max) |t| t -% buf[4] else 1;
+        if (@as(u16, @intCast(len)) ^ chk != 0xffff or len > buf.len or buf.len - len > 3 or buf[4] != m.host_seq or
+            buf[7] != 12 or room == 0 or room & 0x80 != 0)
+        {
+            m.bad_frames += 1;
+            return true;
+        }
+        m.host_seq +%= 1;
+        const payload = buf[12..len];
+        switch (buf[5] & 0xf) {
+            0 => m.controlIn(payload),
+            2 => {
+                @memcpy(m.sent.bytes[0..payload.len], payload);
+                m.sent.len = payload.len;
+                m.sent_n += 1;
+            },
+            else => m.bad_frames += 1,
+        }
+        return true;
+    }
+
+    fn controlIn(m: *Model, p: []const u8) void {
+        if (p.len < 16) {
+            m.bad_frames += 1;
+            return;
+        }
+        const cmd = std.mem.readInt(u32, p[0..4], .little);
+        const len: usize = std.mem.readInt(u32, p[4..8], .little);
+        const flags = std.mem.readInt(u32, p[8..12], .little);
+        if (16 + len != p.len) {
+            m.bad_frames += 1;
+            return;
+        }
+        const body = p[16..];
+        var out: [1600]u8 = undefined;
+        @memcpy(out[0..p.len], p);
+        var status: i32 = 0;
+        const set = flags & 2 != 0;
+        if (cmd == bcm43.c_get_var and !set) {
+            const name = std.mem.sliceTo(body, 0);
+            const answer = out[16..][0..len];
+            @memset(answer, 0);
+            if (std.mem.eql(u8, name, "ver")) {
+                const v = "wl0: Jan  1 2026 00:00:00 version 7.45.999 (model) FWID 01-0\n";
+                @memcpy(answer[0..@min(v.len, len)], v[0..@min(v.len, len)]);
+            } else if (std.mem.eql(u8, name, "cur_etheraddr")) {
+                if (len >= 6) @memcpy(answer[0..6], &m.mac) else status = -14;
+            } else status = -23;
+        } else if (cmd == bcm43.c_set_var and set) {
+            const name = std.mem.sliceTo(body, 0);
+            const value = body[@min(name.len + 1, body.len)..];
+            if (std.mem.eql(u8, name, "clmload")) {
+                status = m.clmIn(value);
+            } else status = -23;
+        } else if (cmd == bcm43.c_up and set) {
+            m.up = true;
+        } else status = -23;
+
+        if (m.stale_first) {
+            m.stale_first = false;
+            var stale = out;
+            std.mem.writeInt(u32, stale[8..12], (flags & 0xffff) | (@as(u32, 0x7777) << 16), .little);
+            m.push(0, stale[0..p.len]);
+        }
+        std.mem.writeInt(u32, out[8..12], flags | @as(u32, if (status != 0) 1 else 0), .little);
+        std.mem.writeInt(u32, out[12..16], @bitCast(status), .little);
+        m.push(0, out[0..p.len]);
+    }
+
+    fn clmIn(m: *Model, v: []const u8) i32 {
+        if (v.len < 12) return -14;
+        const flag = std.mem.readInt(u16, v[0..2], .little);
+        const kind = std.mem.readInt(u16, v[2..4], .little);
+        const n: usize = std.mem.readInt(u32, v[4..8], .little);
+        if (flag >> 12 != 1 or kind != 2 or n > 1400 or 12 + n > v.len) return -2;
+        if (flag & 2 != 0) {
+            if (m.clm_begun) return -2;
+            m.clm_begun = true;
+        } else if (!m.clm_begun) return -2;
+        if (m.clm_ended) return -2;
+        @memcpy(m.clm[m.clm_len..][0..n], v[12..][0..n]);
+        m.clm_len += n;
+        if (flag & 4 != 0) m.clm_ended = true;
+        return 0;
+    }
+
+    /// A frame for the host: `payload` on `channel`, the header's
+    /// payload offset two past the header to prove it is read.
+    pub fn push(m: *Model, channel: u8, payload: []const u8) void {
+        const f = &m.queue[(m.q_head + m.q_len) % m.queue.len];
+        const doff = 14;
+        const len = doff + payload.len;
+        std.mem.writeInt(u16, f.bytes[0..2], @intCast(len), .little);
+        std.mem.writeInt(u16, f.bytes[2..4], ~@as(u16, @intCast(len)) ^ @as(u16, if (m.corrupt_next) 0x10 else 0), .little);
+        m.corrupt_next = false;
+        f.bytes[4] = m.my_seq;
+        m.my_seq +%= 1;
+        f.bytes[5] = channel;
+        f.bytes[6] = 0;
+        f.bytes[7] = doff;
+        f.bytes[8] = 0;
+        f.bytes[9] = m.host_seq +% m.credit;
+        m.told_max = f.bytes[9];
+        @memset(f.bytes[10..14], 0);
+        @memcpy(f.bytes[doff..][0..payload.len], payload);
+        f.len = len;
+        m.q_len += 1;
+        m.intstatus |= 0x40;
+    }
+
+    pub fn fifoRead(m: *Model, func: u3, addr: u32, buf: []u8) bool {
+        @memset(buf, 0);
+        if (func != 2 or addr != 0x8000 or m.window() != cc_base) return false;
+        if (m.q_len == 0) return true;
+        const f = &m.queue[m.q_head];
+        const n = @min(buf.len, f.len - @min(m.rd_at, f.len));
+        @memcpy(buf[0..n], f.bytes[m.rd_at..][0..n]);
+        m.rd_at += buf.len;
+        if (m.rd_at >= f.len) {
+            m.rd_at = 0;
+            m.q_head = (m.q_head + 1) % m.queue.len;
+            m.q_len -= 1;
+        }
+        return true;
+    }
+};
+
+const Host = sdio.TestCard(Model);
+const Chip = bcm43.Chip(Host);
+
+const Sink = struct {
+    events: u32 = 0,
+    datas: u32 = 0,
+    last: [256]u8 = undefined,
+    last_len: usize = 0,
+
+    pub fn event(s: *Sink, p: []const u8) void {
+        s.events += 1;
+        s.keep(p);
+    }
+    pub fn data(s: *Sink, p: []const u8) void {
+        s.datas += 1;
+        s.keep(p);
+    }
+    fn keep(s: *Sink, p: []const u8) void {
+        s.last_len = @min(p.len, s.last.len);
+        @memcpy(s.last[0..s.last_len], p[0..s.last_len]);
+    }
+};
+
+const Rig = struct {
+    model: Model,
+    host: Host,
+    chip: Chip,
+    fw: []u8,
+    nv: [512]u8,
+    nv_len: usize,
+
+    const settings =
+        \\# a board's settings
+        \\manfid=0x2d0
+        \\boardtype=0x06e4
+        \\
+        \\  ccode=GB   # not a comment: part of the value, as Linux keeps it
+        \\boardflags3=0x44200100
+        \\not a setting
+        \\RAW1=dropped
+        \\
+    ;
+
+    fn make(fw_len: usize) !*Rig {
+        const r = try testing.allocator.create(Rig);
+        const ram = try testing.allocator.alloc(u8, ram_size);
+        @memset(ram, 0);
+        r.fw = try testing.allocator.alloc(u8, fw_len);
+        var prng = std.Random.DefaultPrng.init(fw_len);
+        prng.random().bytes(r.fw);
+        r.model = .{ .ram = ram };
+        r.host = .{ .dev = &r.model };
+        const nv = bcm43.nvram(settings, &r.nv).?;
+        r.nv_len = nv.len;
+        r.model.want_fw = r.fw;
+        r.model.want_nv = r.nv[0..r.nv_len];
+        return r;
+    }
+
+    fn free(r: *Rig) void {
+        testing.allocator.free(r.model.ram);
+        testing.allocator.free(r.fw);
+        testing.allocator.destroy(r);
+    }
+
+    fn up(r: *Rig) !void {
+        try r.chip.attach(&r.host);
+        var scratch: [600]u8 = undefined;
+        try r.chip.download(r.fw, settings, &scratch);
+        try r.chip.start();
+    }
+};
+
+test "the settings text becomes what the firmware reads" {
+    var out: [512]u8 = undefined;
+    const nv = bcm43.nvram(Rig.settings, &out).?;
+    const want = "manfid=0x2d0\x00boardtype=0x06e4\x00ccode=GB   # not a comment: part of the value, as Linux keeps it\x00boardflags3=0x44200100\x00boardrev=0xff\x00";
+    try testing.expectEqualSlices(u8, want, nv[0..want.len]);
+    try testing.expect(nv.len % 4 == 0);
+    // Zeros to a word boundary (one at least), then the length in
+    // words with its complement above it.
+    const padded = nv.len - 4;
+    try testing.expect(padded > want.len and padded - want.len <= 4);
+    for (nv[want.len..padded]) |b| try testing.expectEqual(@as(u8, 0), b);
+    const token = std.mem.readInt(u32, nv[padded..][0..4], .little);
+    try testing.expectEqual(@as(u32, @intCast(padded / 4)), token & 0xffff);
+    try testing.expectEqual(~(token & 0xffff) & 0xffff, token >> 16);
+
+    try testing.expect(bcm43.nvram("# nothing\n\n", &out) == null);
+    var small: [16]u8 = undefined;
+    try testing.expect(bcm43.nvram(Rig.settings, &small) == null);
+    // A board's own revision is kept, not added to.
+    const own = bcm43.nvram("boardrev=0x1101\n", &out).?;
+    try testing.expectEqualSlices(u8, "boardrev=0x1101\x00", own[0..16]);
+    try testing.expect(std.mem.indexOf(u8, own, "0xff") == null);
+}
+
+test "a chip is found: its identity, its cores, its memory, its processor held" {
+    const r = try Rig.make(64);
+    defer r.free();
+    try r.chip.attach(&r.host);
+    const c = &r.chip;
+    try testing.expectEqual(@as(u16, 0x4345), c.id);
+    try testing.expectEqual(@as(u8, 6), c.rev);
+    try testing.expectEqual(cc_base, c.cc.base);
+    try testing.expectEqual(@as(u8, 49), c.cc.rev);
+    try testing.expectEqual(arm_base, c.arm.base);
+    try testing.expectEqual(arm_base + wrap_off, c.arm.wrap);
+    try testing.expectEqual(sd_base, c.sdiod.base);
+    try testing.expectEqual(d11_base + wrap_off, c.d11.wrap);
+    try testing.expectEqual(cc_base, c.pmu.base);
+    try testing.expectEqual(ram_size, c.ram_size);
+    // Clocked, out of reset, halted; the radio's core still in reset.
+    try testing.expectEqual(@as(u32, 0x21), r.model.arm_ioctl);
+    try testing.expectEqual(@as(u32, 0), r.model.arm_reset);
+    try testing.expectEqual(@as(u32, 1), r.model.d11_reset);
+    try testing.expectEqual(@as(u32, 0), r.model.start_tried);
+    try testing.expectEqual(@as(u8, 1), r.model.f1[0x1f] & 1);
+    try testing.expectEqual(@as(u8, 2), r.model.f0[0xf1] & 2);
+    try testing.expectEqual(@as(u32, 2 << 13), r.model.pmu_control);
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
+}
+
+test "nothing there, a clock that never comes, a chip this driver does not know" {
+    const r = try Rig.make(64);
+    defer r.free();
+    r.model.present = false;
+    try testing.expectError(bcm43.Error.NoClock, r.chip.attach(&r.host));
+    try testing.expectEqual(bcm43.Stage.clock, r.chip.stage);
+
+    // The clock comes but the identity reads as all ones.
+    r.model = .{ .ram = r.model.ram, .blank_id = true };
+    r.host = .{ .dev = &r.model };
+    try testing.expectError(bcm43.Error.NoChip, r.chip.attach(&r.host));
+    try testing.expectEqual(bcm43.Stage.identity, r.chip.stage);
+    try testing.expectEqual(@as(u32, 0xffff_ffff), r.chip.seen);
+}
+
+test "firmware is written, started, and answers" {
+    const r = try Rig.make(100_003); // not a whole number of words
+    defer r.free();
+    try r.up();
+    const c = &r.chip;
+    try testing.expect(r.model.running and c.running);
+    try testing.expectEqual(bcm43.Stage.ready, c.stage);
+    try testing.expectEqual(@as(u32, 1), r.model.start_tried);
+    try testing.expectEqual(@as(u32, 4 << 16), r.model.version_told);
+    try testing.expectEqual(@as(u32, 0x2000_00f0), r.model.hostintmask);
+    try testing.expectEqual(@as(u8, 0x60), r.model.f1[0x08]);
+    try testing.expectEqual(@as(u8, 0xd0), r.model.f1[0x1d]);
+    // Able to sleep and wake by itself: the clock forced the other way.
+    try testing.expectEqual(@as(u8, 0x02), r.model.f1[0x0e]);
+    try testing.expectEqual(@as(u8, 0x06), r.model.f0[0xf0]);
+
+    var sink: Sink = .{};
+    var ver: [128]u8 = undefined;
+    const n = try c.getVar("ver", &ver, &sink);
+    try testing.expect(std.mem.startsWith(u8, ver[0..n], "wl0: Jan  1 2026"));
+    try testing.expectEqual(@as(u32, 1), r.model.acks); // the firmware's "ready" taken
+    var mac: [6]u8 = undefined;
+    try testing.expectEqual(@as(usize, 6), try c.getVar("cur_etheraddr", &mac, &sink));
+    try testing.expectEqualSlices(u8, &r.model.mac, &mac);
+
+    // The regulatory table, in four pieces.
+    var clm: [4733]u8 = undefined;
+    for (&clm, 0..) |*b, i| b.* = @truncate(i * 7);
+    try c.loadClm(&clm, &sink);
+    try testing.expect(r.model.clm_ended);
+    try testing.expectEqualSlices(u8, &clm, r.model.clm[0..r.model.clm_len]);
+
+    try c.setInt(bcm43.c_up, 1, &sink);
+    try testing.expect(r.model.up);
+
+    // What the firmware does not have, it says.
+    try testing.expectError(bcm43.Error.Refused, c.getVar("nonesuch", &ver, &sink));
+    try testing.expectEqual(@as(i32, -23), c.fw_status);
+    // An answer to an older question is passed over for the right one.
+    r.model.stale_first = true;
+    try testing.expectEqual(@as(usize, 6), try c.getVar("cur_etheraddr", &mac, &sink));
+
+    try testing.expectEqual(@as(u32, 0), r.model.bad_frames);
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
+    try testing.expectEqual(@as(u32, 0), c.rx_gaps);
+}
+
+test "frames to and from the network, events, and a frame that cannot be trusted" {
+    const r = try Rig.make(4096);
+    defer r.free();
+    try r.up();
+    const c = &r.chip;
+    var sink: Sink = .{};
+    var mac: [6]u8 = undefined;
+    _ = try c.getVar("cur_etheraddr", &mac, &sink);
+
+    var frame: [60]u8 = undefined;
+    for (&frame, 0..) |*b, i| b.* = @truncate(i);
+    try c.sendData(&frame);
+    try testing.expectEqual(@as(u32, 1), r.model.sent_n);
+    try testing.expectEqualSlices(u8, &.{ 0x20, 0, 0, 0 }, r.model.sent.bytes[0..4]);
+    try testing.expectEqualSlices(u8, &frame, r.model.sent.bytes[4..r.model.sent.len]);
+
+    // One of each coming in; the data frame with a word of padding
+    // after its header, which the header says to pass over.
+    var in: [200]u8 = undefined;
+    in[0..4].* = .{ 0x20, 0, 0, 1 };
+    in[4..8].* = .{ 9, 9, 9, 9 };
+    for (in[8..], 0..) |*b, i| b.* = @truncate(i + 100);
+    r.model.push(2, &in);
+    in[3] = 0;
+    r.model.push(1, in[0..40]);
+    try testing.expectEqual(@as(u32, 2), try c.poll(&sink));
+    try testing.expectEqual(@as(u32, 1), sink.datas);
+    try testing.expectEqual(@as(u32, 1), sink.events);
+    try testing.expectEqual(@as(usize, 36), sink.last_len);
+    try testing.expectEqual(@as(u32, 0), try c.poll(&sink));
+
+    // The window: the firmware grants eight; the ninth frame waits.
+    var sent: u32 = 0;
+    while (c.sendData(&frame)) |_| sent += 1 else |e| try testing.expectEqual(bcm43.Error.NoCredit, e);
+    try testing.expect(sent >= 1 and sent <= 8);
+    r.model.push(2, in[0..40]);
+    _ = try c.poll(&sink);
+    try c.sendData(&frame);
+
+    // A length that does not match its check: refused, the chip told
+    // to drop it, and the next frame read normally.
+    r.model.corrupt_next = true;
+    r.model.push(2, in[0..40]);
+    try testing.expectError(bcm43.Error.BadFrame, c.poll(&sink));
+    try testing.expectEqual(@as(u32, 1), r.model.naks);
+    r.model.push(2, in[0..40]);
+    try testing.expectEqual(@as(u32, 1), try c.poll(&sink));
+    try testing.expectEqual(@as(u32, 0), r.model.bad_frames);
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
+}
+
+test "an image that is not the firmware does not start, and that is said" {
+    const r = try Rig.make(4096);
+    defer r.free();
+    try r.chip.attach(&r.host);
+    var scratch: [600]u8 = undefined;
+    const other = try testing.allocator.dupe(u8, r.fw);
+    defer testing.allocator.free(other);
+    other[1000] ^= 1;
+    try r.chip.download(other, Rig.settings, &scratch);
+    try testing.expectEqual(@as(u32, 1), r.model.start_tried);
+    try testing.expectError(bcm43.Error.FirmwareDead, r.chip.start());
+    try testing.expectEqual(bcm43.Stage.full_clock, r.chip.stage);
+
+    // One too large for the memory is refused before anything is written.
+    const huge = try testing.allocator.alloc(u8, ram_size);
+    defer testing.allocator.free(huge);
+    try testing.expectError(bcm43.Error.NoRoom, r.chip.download(huge, Rig.settings, &scratch));
+    try testing.expectError(bcm43.Error.BadSettings, r.chip.download(r.fw, "# empty\n", &scratch));
+}

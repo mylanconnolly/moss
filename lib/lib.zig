@@ -34,6 +34,8 @@ pub const image = @import("image.zig");
 pub const svg = @import("svg.zig");
 pub const woff2 = @import("woff2.zig");
 pub const wpa = @import("wpa.zig");
+pub const sdio = @import("sdio.zig");
+pub const bcm43 = @import("bcm43.zig");
 pub const xts = @import("xts.zig");
 pub const rnghealth = @import("rnghealth.zig");
 
@@ -59,6 +61,8 @@ test {
     _ = tthint;
     _ = usercred;
     _ = wpa;
+    _ = sdio;
+    _ = bcm43;
     _ = parttable;
     _ = volkey;
     _ = fat;

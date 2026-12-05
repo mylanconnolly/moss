@@ -1040,6 +1040,69 @@ no frame come or gone since the last. Neither change can run under
 QEMU (the driver is the Pi's), and neither has a test.
 
 
+### Wi-Fi: what is built before the board has said anything (2026-12-05)
+
+The Pi 5's radio is a CYW43455 on SDIO. A night's work on it had no
+board to run on, so everything that could be made to stand on
+something else was, and what could not is one program that says what
+it finds.
+
+**The layers, and which are a chip's.** The handshake that proves a
+passphrase (`lib/wpa.zig`) knows no chip: it takes the EAPOL frames a
+driver received and returns the frame to send and the keys to
+install. SDIO (`lib/sdio.zig`) knows no chip and no controller: it is
+handed a type that issues commands and moves data. The chip
+(`lib/bcm43.zig`) knows the Broadcom family and nothing of the board.
+The board is three small things: the SoC's pins (`socpins`, the
+protocol `rp1pins` already speaks, with a `pull` request added), the
+controller (`user/sdiohost.zig`), and a unit file that names which
+pins and which controller. A different chip replaces one layer.
+
+**What each is proved against.** The handshake runs against the access
+point's side made by `tools/wpa-vectors.py`, which shares no code with
+it (Python's `hashlib` and `hmac`, `openssl` for AES), and its
+passphrase key against the standard's example and `wpa_passphrase`.
+SDIO and the chip run against models: `sdio.TestCard` decodes CMD52
+and CMD53 and refuses what the specification refuses (a block command
+with the wrong block size, a function used before it is enabled); the
+chip's model (`lib/bcm43_test.zig`) is a backplane behind function 1
+with a table of cores, wrappers, memory, and a firmware that starts
+only if the image, its settings and its first word are where they
+belong, then answers control messages. That model is written from the
+same reading of Linux's `brcmfmac` as the driver, so it proves the
+driver consistent with the reading and nothing more. It still found:
+a processor "released" twice (the model started it on any write that
+left it free; a core runs from the moment it leaves reset, not at the
+write after); a frame of more than one block arriving as two commands
+(function 2 is a pipe, and the model had taken each command for a
+frame).
+
+**What the pin driver does not let its holder know.** The number that
+connects a pin to the SD controller differs between two steppings of
+the SoC and, on one of them, between pins (4 for four of the lines, 3
+for two). The holder of a pin is a network driver and should not carry
+a table of SoC steppings, so `function { alt: 1 }` to `socpins` means
+"the peripheral this pin is for", and the tables are the driver's. The
+stepping arrives as the device's kind (`soc_pinctrl` or
+`soc_pinctrl_d0`), from the devicetree's name for the block.
+
+**The probe.** `start wifi-probe` connects the lines, powers the chip,
+resets the controller, and runs the driver's stages (card, identity,
+cores, memory, firmware, first messages), logging each and, on a
+failure, the stage, the last value read, the last SD command that
+failed and the controller's error bits. It exits with the chip off.
+It is how the questions only the board can answer get answered in one
+run: what the controller's capabilities register says its clock is
+(the tree masks two bits of it for Linux, which would make 200 MHz
+read as 8; the probe divides the tree's 200 and so can only be slow,
+not fast), and whether the chip is where the reading says.
+
+**The firmware** is Cypress's and not ours to vendor: fetched at a
+pinned tag with digests checked (`tools/fetch-wifi-firmware.sh`), put
+in the boot archive only when the build is the Pi's and the files are
+there, read by the driver from the archive it is granted. A build
+without it says so at the step that needs it.
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the

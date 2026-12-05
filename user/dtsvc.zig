@@ -44,6 +44,8 @@ const Known = struct {
     /// The device's extent when it is more than the node's first `reg`
     /// entry (several entries, one block): 0 takes the first entry's.
     span: u64 = 0,
+    /// Another name the same device goes by.
+    also: []const u8 = "",
 };
 const known = [_]Known{
     // The Raspberry Pi 5's hardware random number generator (rng200).
@@ -66,6 +68,12 @@ const known = [_]Known{
     // The SoC's reset lines, one of which holds the external PCIe
     // link's bridge.
     .{ .compatible = "brcm,brcmstb-reset", .kind = .soc_reset, .interrupt = false },
+    // What the SoC's own pins are connected to. Two steppings of the
+    // SoC lay the block out differently, and the tree says which this
+    // is by the name; each is a kind of its own, so the pin driver is
+    // handed the layout with the block.
+    .{ .compatible = "brcm,bcm2712c0-pinctrl", .also = "brcm,bcm2712-pinctrl", .kind = .soc_pinctrl, .interrupt = false },
+    .{ .compatible = "brcm,bcm2712d0-pinctrl", .kind = .soc_pinctrl_d0, .interrupt = false },
 };
 
 /// Devices found by where they are, when what they are does not single
@@ -84,6 +92,13 @@ const known_paths = [_]KnownPath{
     // The message-interrupt block of the link RP1 is behind (that
     // link's `msi-parent`; the external link has one of its own).
     .{ .path = "/axi/msi-controller@1000130000", .kind = .mip },
+    // The SoC's own pins (two blocks share the compatible; this is the
+    // one with the Wi-Fi chip's power and SDIO lines).
+    .{ .path = "/soc@107c000000/gpio@7d508500", .kind = .soc_gpio },
+    // The second SD host controller, with the Wi-Fi chip soldered to
+    // it. Its two `reg` entries (the controller, and Broadcom's own
+    // configuration 0x400 above it) are in the one page. Polled.
+    .{ .path = "/axi/mmc@1100000", .kind = .sdio },
 };
 
 /// RP1's interrupts. RP1 sends its source n as message n (its driver
@@ -105,7 +120,7 @@ const rp1_eth_at: u64 = 0x10_0000;
 const rp1_irqcfg_at: u64 = 0x10_8000;
 const rp1_msix_at: u64 = 0x41_0000;
 
-const max_found = 24;
+const max_found = 32;
 const Found = struct { cap: u64, kind: u64 };
 var found: [max_found]Found = undefined;
 var nfound: usize = 0;
@@ -161,7 +176,7 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
         }
     }
     for (known) |k| {
-        var d = fdt.deviceByCompatible(&.{k.compatible}) orelse continue;
+        var d = (if (k.also.len != 0) fdt.deviceByCompatible(&.{ k.compatible, k.also }) else fdt.deviceByCompatible(&.{k.compatible})) orelse continue;
         if (k.span != 0) d.size = k.span;
         if (k.kind == .gem) {
             register(log_h, .gem, d, rp1Line(rp1_source_eth) | @as(u32, @intCast(shared.platform_intid_edge)));

@@ -685,6 +685,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "brcmreset", .src = "user/brcmreset.zig" },
         .{ .name = "sysinstall", .src = "user/sysinstall.zig" },
         .{ .name = "sysupdate", .src = "user/sysupdate.zig" },
+        .{ .name = "socpins", .src = "user/socpins.zig" },
+        .{ .name = "wifiprobe", .src = "user/wifiprobe.zig" },
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
@@ -989,9 +991,22 @@ pub fn build(b: *std.Build) void {
         "conf/units/sysupdate.msh",       "conf/units/update-script.msh",
         "scripts/update-drill.msh",       "conf/msh/update.msh",
         "conf/units/updkey-script.msh",   "scripts/updkey-drill.msh",
+        "conf/units/soc-pins.msh",        "conf/units/wifi-probe.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
+    }
+    // The Raspberry Pi 5's Wi-Fi firmware, when fetched
+    // (tools/fetch-wifi-firmware.sh into firmware/cypress, ignored by
+    // git) and the build is that board's: the chip is loaded from the
+    // boot archive at every start. A build without it says so when the
+    // chip is asked for.
+    if (board == .rpi5) {
+        if (std.Io.Dir.cwd().access(b.graph.io, "firmware/cypress/43455.bin", .{})) |_| {
+            for ([_][]const u8{ "43455.bin", "43455.clm", "43455.txt" }) |f| {
+                pack.addPrefixedFileArg(b.fmt("firmware/cypress/{s}=", .{f}), b.path(b.fmt("firmware/cypress/{s}", .{f})));
+            }
+        } else |_| {}
     }
     // The Acid3 test, when fetched (tools/fetch-acid3.sh into
     // tools/testdata/acid3, ignored by git): served by the web fixture
