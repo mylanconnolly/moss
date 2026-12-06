@@ -369,7 +369,7 @@ pub const Wifi = struct {
             \\frames:     {d} in ({d} of them several as one), {d} out
             \\looks:      {d}, {d} found nothing, {d} cut short
             \\lost:       {d} bus errors (last {s}; SD command {d}, controller error bits {x:0>4}), {d} bad headers, {d} superframes given up, {d} out of sequence, {d} dropped while a command was answered, {d} not sent for want of room
-            \\joins:      {d}
+            \\joins:      {d} begun; the firmware said no to {d} asks (the last: status {d}, reason {d})
         , .{
             if (card.ddr50) "DDR50, both edges of 50 MHz" else if (card.high_speed) "high speed, 50 MHz" else "25 MHz",
             if (card.low_voltage) ", 1.8 V signalling changed to" else "",
@@ -393,6 +393,9 @@ pub const Wifi = struct {
             sta.dropped,
             sta.no_room,
             sta.joins,
+            sta.join_noes,
+            sta.last_no_status,
+            sta.last_no_reason,
         }) catch "";
     }
 

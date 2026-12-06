@@ -75,6 +75,10 @@ const handshake_ms = 10_000;
 const scan_ms = 10_000;
 const retry_ms = 5_000;
 const bus_errors_max = 8;
+/// How many more times an access point that was heard is asked when
+/// the firmware says the join failed, and how long between.
+const asks_more = 2;
+const ask_again_ms = 300;
 /// How long what a scan heard is taken as what is there.
 const fresh_ms = 30_000;
 
@@ -112,6 +116,17 @@ pub fn Station(comptime Host: type) type {
         scanned_ms: ?u64 = null,
         /// Joining, and still looking for which access point.
         seeking: bool = false,
+        /// Joining, the firmware said no, and it is to be asked again
+        /// at this time (0: not waiting to).
+        ask_again_at_ms: u64 = 0,
+        asks_left: u8 = 0,
+        /// Joins the firmware said had failed, and what it said of
+        /// the last: the event's status and reason.
+        join_noes: u32 = 0,
+        last_no_status: u32 = 0,
+        last_no_reason: u32 = 0,
+        pend_no_status: u32 = 0,
+        pend_no_reason: u32 = 0,
 
         // Left by the chip's callbacks for `settle`.
         pend_joined: ?[6]u8 = null,
@@ -196,6 +211,7 @@ pub fn Station(comptime Host: type) type {
             s.want = false;
             if (s.state != .idle and !s.seeking) s.drop();
             s.seeking = false;
+            s.ask_again_at_ms = 0;
             s.wipe();
             s.state = .idle;
             s.why = .left;
@@ -243,6 +259,8 @@ pub fn Station(comptime Host: type) type {
             s.state = .joining;
             s.why = .none;
             s.seeking = false;
+            s.ask_again_at_ms = 0;
+            s.asks_left = asks_more;
             if (s.scanned_ms) |at| if (!s.scanning and now_ms -| at < fresh_ms) {
                 if (s.target()) |n| return s.ask(n.*, now_ms);
             };
@@ -274,6 +292,7 @@ pub fn Station(comptime Host: type) type {
             if (s.state == .handshake or s.state == .joined) s.sup.wipe();
             s.state = .idle;
             s.seeking = false;
+            s.ask_again_at_ms = 0;
             s.why = why;
             s.retry_at_ms = now_ms + retry_ms;
             // A network that turned the passphrase down will turn it
@@ -289,6 +308,7 @@ pub fn Station(comptime Host: type) type {
             s.last_error = e;
             s.state = .idle;
             s.seeking = false;
+            s.ask_again_at_ms = 0;
             s.why = .chip;
             s.want = false;
         }
@@ -367,7 +387,11 @@ pub fn Station(comptime Host: type) type {
                 },
                 bcm43.ev_set_ssid => {
                     if (s.state != .joining or s.seeking) return;
-                    if (ev.status == bcm43.status_success) s.pend_joined = ev.addr else s.pend_no_join = true;
+                    if (ev.status == bcm43.status_success) s.pend_joined = ev.addr else {
+                        s.pend_no_join = true;
+                        s.pend_no_status = ev.status;
+                        s.pend_no_reason = ev.reason;
+                    }
                 },
                 bcm43.ev_link => if (ev.flags & bcm43.event_flag_link == 0) {
                     s.pend_down = true;
@@ -434,7 +458,20 @@ pub fn Station(comptime Host: type) type {
             }
             if (s.pend_no_join) {
                 s.pend_no_join = false;
-                if (s.state == .joining) s.fail(.not_found, now_ms);
+                if (s.state == .joining and !s.seeking and s.ask_again_at_ms == 0) {
+                    s.join_noes += 1;
+                    s.last_no_status = s.pend_no_status;
+                    s.last_no_reason = s.pend_no_reason;
+                    // An access point a scan has just heard is there.
+                    // The firmware's first try at one does fail (the
+                    // Pi 5's did at every start, a second after the
+                    // card came up, and joined when asked again), so
+                    // it is asked again before anyone is told.
+                    if (s.asks_left > 0) {
+                        s.asks_left -= 1;
+                        s.ask_again_at_ms = now_ms + ask_again_ms;
+                    } else s.fail(.not_found, now_ms);
+                }
             }
             if (s.pend_joined) |ap| {
                 s.pend_joined = null;
@@ -445,8 +482,12 @@ pub fn Station(comptime Host: type) type {
                 s.pend_eapol_len = 0;
                 if (s.state == .handshake or s.state == .joined) s.eapol(s.pend_eapol[0..n], now_ms);
             }
+            if (s.state == .joining and s.ask_again_at_ms != 0 and now_ms >= s.ask_again_at_ms) {
+                s.ask_again_at_ms = 0;
+                if (s.target()) |n| s.ask(n.*, now_ms) else s.fail(.not_found, now_ms);
+            }
             switch (s.state) {
-                .joining => if (!s.seeking and now_ms >= s.deadline_ms) {
+                .joining => if (!s.seeking and s.ask_again_at_ms == 0 and now_ms >= s.deadline_ms) {
                     s.drop();
                     s.fail(.not_found, now_ms);
                 },

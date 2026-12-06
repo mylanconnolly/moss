@@ -198,6 +198,7 @@ var settle_until: u64 = 0;
 /// it came 7 s after the link and 11.9 s after the start, a second
 /// past a wait counted from the start alone.
 var link_seen = false;
+var wifi_link_seen = false;
 const Parked = struct { r: usys.IpcResult };
 /// A channel holds eight callers unanswered; six may be held here, so
 /// the supervisor and one more are always let through.
@@ -207,8 +208,11 @@ var n_parked: usize = 0;
 var reply_token: u64 = 0;
 
 fn settlePending() bool {
+    // A machine whose cable is out and whose wireless card has its
+    // lease is on the network: the first interface is not waited for.
+    const wifi_serves = if (iface.wireless()) |w| w.up and w.ip4 != 0 and w.nic.link() else false;
     for (iface.ifaces[0..iface.n_ifaces]) |*f| {
-        if (f.mode == .dhcp and f.dhcp.state != .bound and f.index == 0) return true;
+        if (f.mode == .dhcp and f.dhcp.state != .bound and f.index == 0 and !(wifi_serves and !f.nic.link())) return true;
         if (!f.up or f.bcast_delivery) continue;
         if (f.gw4 != 0 and iface.nextHopMac(f, addr.v4Addr(f.gw4)) == null) return true;
         if (f.hasGw6() and iface.nextHopMac(f, f.gw6) == null) return true;
@@ -227,6 +231,16 @@ fn settleCheck() void {
         if (f.mode != .dhcp or f.index != 0 or !f.nic.link()) continue;
         link_seen = true;
         settle_until = usys.cycles() +% settle_seconds * usys.cycleHz();
+    };
+    // And once from the wireless card's: it joins some seconds after
+    // the start, and its lease is asked for only then. With the cable
+    // out, the wait counted from the start ended before it had one
+    // (Pi 5, 2026-12-06).
+    if (!wifi_link_seen) if (iface.wireless()) |f| {
+        if (f.mode == .dhcp and f.nic.link()) {
+            wifi_link_seen = true;
+            if (!link_seen) settle_until = usys.cycles() +% settle_seconds * usys.cycleHz();
+        }
     };
     const late = @as(i64, @bitCast(settle_until -% usys.cycles())) <= 0;
     if (settlePending() and !late) return;

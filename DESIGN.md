@@ -1338,6 +1338,19 @@ bcm2712 part of sdhci-brcmstb.c adds nothing to it for SD timings):
   silent: the log's `bus:` line says which mode the card is in and
   what the card said of itself.
 
+**The first join at each start (2026-12-06).** At every start the
+log had "no network called … answered" a second after the card came
+up, and the network was joined on a later try. That first ask is by
+address, of an access point the scan had heard a moment before, and
+the firmware's event says it failed. Why is not known (the event's
+status and reason were being thrown away; they are kept now and
+`wifi-tally` shows the last). What is done about it: an access point
+that was heard is asked twice more, 300 ms apart, before the station
+says anything; one that says no three times is "not found" as before.
+The service's wait for a network, which was counted from the cable's
+link, is counted from the wireless link too, and a cable that is out
+is not waited for once the wireless interface has its lease.
+
 `wifi-tally` (any view) answers how the card is being driven (bus
 mode, interrupt or clock) and its counts as text. The Pi boots
 `quiet`, so the log's informational lines, the `bus:` line and the

@@ -3761,6 +3761,14 @@ Order (each step ends gate-green):
     up, and the network was joined on a later try; and with the cable
     out the service gave up waiting for a lease ("a lease or a gateway
     did not come; serving anyway") before Wi-Fi had one.
+  - Both of that boot's quirks (2026-12-06): an access point a scan
+    heard is asked again (twice more, 300 ms apart) when the firmware
+    says the join failed, before anyone is told; what the firmware
+    said is kept and `wifi-tally` shows it, since why the first ask
+    fails at every start is NOT KNOWN. And the wait for a network
+    counts again from the wireless link coming up, and does not wait
+    for a first interface whose cable is out once the wireless one
+    has its lease. NOT YET RUN ON THE BOARD.
   Asked for by the user (2026-12-06): say what the link is (the
   standard, the channel's width, the rate the chip is sending at), so
   a speed can be judged against it. Not started.

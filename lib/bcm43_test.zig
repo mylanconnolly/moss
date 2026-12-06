@@ -117,6 +117,8 @@ const Model = struct {
     /// Joins asked for by name alone, and by address.
     joins_by_name: u32 = 0,
     joins_by_address: u32 = 0,
+    /// The next this many joins by address are said to have failed.
+    refuse_joins: u32 = 0,
     // The station side: what was set for a join, and an access point
     // that does the reference handshake of wpa.zig's tests.
     wsec: u32 = 0,
@@ -407,6 +409,10 @@ const Model = struct {
                 // The loudest of that name is the decoy, and it will
                 // not have a station that asks for WPA2.
                 if (m.decoy and which == 1) which = 0;
+            }
+            if (len == 52 and m.refuse_joins > 0) {
+                m.refuse_joins -= 1;
+                which = 0;
             }
             m.join_asked = which;
         } else if (cmd == bcm43.c_disassoc and set) {
@@ -1200,5 +1206,42 @@ test "a station: more frames than one look takes are taken by the next, with no 
     try testing.expectEqual(@as(u32, 10), s.poll(t, &up, Up.frame));
     try testing.expectEqual(@as(u32, 0), s.poll(t, &up, Up.frame));
     try testing.expectEqual(@as(u32, 60), up.frames);
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
+}
+
+test "a station: an access point that was heard is asked again when the firmware says no, before anyone is told" {
+    var rig = try stationRig();
+    const r = rig.r;
+    defer r.free();
+    const s = &rig.s;
+    s.chip = &r.chip;
+    var up: Up = .{};
+    var t: u64 = 0;
+
+    // No once, then yes: joined, and it never showed as a failure.
+    r.model.refuse_joins = 1;
+    s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
+    var failed = false;
+    while (s.state != .joined and t < 2000) : (t += 10) {
+        _ = s.poll(t, &up, Up.frame);
+        if (s.state == .idle) failed = true;
+    }
+    try testing.expectEqual(wifista.State.joined, s.state);
+    try testing.expect(!failed);
+    try testing.expectEqual(@as(u32, 1), s.join_noes);
+    try testing.expectEqual(@as(u32, 3), s.last_no_status);
+    try testing.expectEqual(@as(u32, 1), s.joins);
+    try testing.expectEqual(@as(u32, 2), r.model.joins_by_address);
+
+    // No every time: three asks, then said, and tried again later as
+    // any network that did not answer is.
+    s.leave();
+    r.model.refuse_joins = 100;
+    const asked = r.model.joins_by_address;
+    s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
+    while (s.state != .idle and t < 6000) : (t += 10) _ = s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.Why.not_found, s.why);
+    try testing.expectEqual(asked + 3, r.model.joins_by_address);
+    try testing.expect(s.want);
     try testing.expectEqual(@as(u32, 0), r.host.violations);
 }
