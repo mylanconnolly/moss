@@ -3685,6 +3685,13 @@ Order (each step ends gate-green):
     loudest saved network in range by itself. The service is handed
     keys and never a passphrase. DESIGN, "Saved networks". NOT YET
     RUN ON THE BOARD: saving, the prompt, joining at boot.
+  - Sixth run (2026-12-06): "no network called Nexus-5G answered",
+    with the name in the scan twice (2.4 GHz louder and WPA3 only,
+    5 GHz WPA2). The firmware, given a name, tried the loudest. The
+    station now chooses the access point and joins it by address,
+    scanning first when it has heard nothing lately. Proved against
+    the model with a louder decoy of the same name. NOT YET RUN ON
+    THE BOARD: that.
   Not started: speed (the card's interrupt, where today the service's
   clock runs every 10 ms to poll it; the controller's DMA and what
   confines it; the faster bus modes).

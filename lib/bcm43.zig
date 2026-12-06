@@ -868,7 +868,7 @@ pub fn Chip(comptime Host: type) type {
         /// is told to stay out); empty for an open one. The outcome
         /// comes as an event, `ev_set_ssid`, its address the access
         /// point's.
-        pub fn join(c: *Self, ssid: []const u8, rsn: []const u8, sink: anytype) Error!void {
+        pub fn join(c: *Self, ssid: []const u8, rsn: []const u8, at: ?JoinAt, sink: anytype) Error!void {
             if (ssid.len == 0 or ssid.len > 32) return Error.TooLong;
             try c.setInt(c_set_infra, 1, sink);
             try c.setInt(c_set_auth, 0, sink); // open-system authentication, as WPA2 uses
@@ -878,10 +878,20 @@ pub fn Chip(comptime Host: type) type {
             // variable, and that is as good as off.
             c.setVarInt("sup_wpa", 0, sink) catch |e| if (e != Error.Refused) return e;
             try c.setVar("wpaie", rsn, sink);
-            var p: [36]u8 = @splat(0);
+            // The name, and then, for one access point of that name,
+            // its address and the one channel it is on (cfg80211.c,
+            // brcmf_cfg80211_connect: brcmf_join_params). The name
+            // alone leaves the choice to the firmware, which takes
+            // the loudest and gives up if that one will not have it.
+            var p: [52]u8 = @splat(0);
             std.mem.writeInt(u32, p[0..4], @intCast(ssid.len), .little);
             @memcpy(p[4..][0..ssid.len], ssid);
-            _ = try c.control(c_set_ssid, true, &p, &.{}, sink);
+            if (at) |t| {
+                @memcpy(p[36..42], &t.bssid);
+                std.mem.writeInt(u32, p[44..48], 1, .little);
+                std.mem.writeInt(u16, p[48..50], t.chanspec, .little);
+            }
+            _ = try c.control(c_set_ssid, true, if (at != null) &p else p[0..36], &.{}, sink);
         }
 
         /// Leave the network.
@@ -1003,8 +1013,13 @@ pub fn parseEvent(frame: []const u8) ?Event {
 }
 
 /// One network a scan found.
+/// One access point to join, of those with a network's name.
+pub const JoinAt = struct { bssid: [6]u8, chanspec: u16 };
+
 pub const Bss = struct {
     bssid: [6]u8,
+    /// The firmware's word for its channel and width, as it gave it.
+    chanspec: u16 = 0,
     ssid: []const u8,
     channel: u8,
     /// Signal strength, dBm.
@@ -1050,6 +1065,7 @@ pub fn parseBss(b: []const u8) ?Bss {
     const chanspec = std.mem.readInt(u16, b[72..74], .little);
     return .{
         .bssid = b[8..14].*,
+        .chanspec = chanspec,
         .capability = std.mem.readInt(u16, b[16..18], .little),
         .ssid = b[19 .. 19 + ssid_len],
         // An 802.11n network says its control channel; the channel

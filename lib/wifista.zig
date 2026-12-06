@@ -51,6 +51,8 @@ pub const Net = struct {
     ssid: [32]u8 = @splat(0),
     ssid_len: u8 = 0,
     channel: u8 = 0,
+    /// The firmware's word for the channel, handed back to join it.
+    chanspec: u16 = 0,
     rssi: i16 = 0,
     security: Security = .open,
 
@@ -72,6 +74,8 @@ const join_ms = 15_000;
 const handshake_ms = 10_000;
 const scan_ms = 10_000;
 const retry_ms = 5_000;
+/// How long what a scan heard is taken as what is there.
+const fresh_ms = 30_000;
 
 pub fn Station(comptime Host: type) type {
     return struct {
@@ -101,6 +105,12 @@ pub fn Station(comptime Host: type) type {
         n_nets: usize = 0,
         scanning: bool = false,
         scan_until_ms: u64 = 0,
+        /// A scan is out whose end has not been noted yet.
+        scan_open: bool = false,
+        /// When the last scan ended; null: none has.
+        scanned_ms: ?u64 = null,
+        /// Joining, and still looking for which access point.
+        seeking: bool = false,
 
         // Left by the chip's callbacks for `settle`.
         pend_joined: ?[6]u8 = null,
@@ -152,9 +162,11 @@ pub fn Station(comptime Host: type) type {
             // Said first: the results can begin, and end, before the
             // request's own answer has been read.
             s.scanning = true;
+            s.scan_open = true;
             s.scan_until_ms = now_ms + scan_ms;
             s.chip.setVar("escan", &bcm43.scanRequest(), &q) catch |e| {
                 s.scanning = false;
+                s.scan_open = false;
                 return e;
             };
         }
@@ -164,7 +176,7 @@ pub fn Station(comptime Host: type) type {
         /// open network. The outcome is in `state` and `why`, later.
         pub fn join(s: *Self, ssid: []const u8, pmk: ?[wpa.pmk_len]u8, now_ms: u64) void {
             if (ssid.len == 0 or ssid.len > 32) return;
-            if (s.state != .idle) s.drop();
+            if (s.state != .idle and !s.seeking) s.drop();
             s.wipe();
             @memcpy(s.ssid[0..ssid.len], ssid);
             s.ssid_len = @intCast(ssid.len);
@@ -176,7 +188,8 @@ pub fn Station(comptime Host: type) type {
         /// Leave, and stay left.
         pub fn leave(s: *Self) void {
             s.want = false;
-            if (s.state != .idle) s.drop();
+            if (s.state != .idle and !s.seeking) s.drop();
+            s.seeking = false;
             s.wipe();
             s.state = .idle;
             s.why = .left;
@@ -191,8 +204,29 @@ pub fn Station(comptime Host: type) type {
             s.wipe();
         }
 
+        /// The access point to join: the loudest heard with the
+        /// network's name that is protected as the caller said (a key
+        /// given: WPA2 with a passphrase; none: open). The choice is
+        /// made here because the firmware, given a name alone, takes
+        /// the loudest whatever it is: where one name is on two radios
+        /// and the louder is WPA3 only, it tried that one and said
+        /// the network was not there (Pi 5, 2026-12-06).
+        fn target(s: *const Self) ?*const Net {
+            var best: ?*const Net = null;
+            for (s.nets[0..s.n_nets]) |*n| {
+                if (!std.mem.eql(u8, n.name(), s.network())) continue;
+                if (n.security != (if (s.pmk != null) Security.wpa2 else Security.open)) continue;
+                if (best == null or n.rssi > best.?.rssi) best = n;
+            }
+            return best;
+        }
+
+        fn heard(s: *const Self) bool {
+            for (s.nets[0..s.n_nets]) |*n| if (std.mem.eql(u8, n.name(), s.network())) return true;
+            return false;
+        }
+
         fn begin(s: *Self, now_ms: u64) void {
-            var q: Quiet = .{ .s = s };
             s.pend_joined = null;
             s.pend_no_join = false;
             s.pend_down = false;
@@ -202,8 +236,19 @@ pub fn Station(comptime Host: type) type {
             // with the request's own answer.
             s.state = .joining;
             s.why = .none;
+            s.seeking = false;
+            if (s.scanned_ms) |at| if (!s.scanning and now_ms -| at < fresh_ms) {
+                if (s.target()) |n| return s.ask(n.*, now_ms);
+            };
+            // Not heard lately: look first, then choose (`settle`).
+            s.seeking = true;
+            if (!s.scanning) s.scan(now_ms) catch |e| return s.chipFailed(e);
+        }
+
+        fn ask(s: *Self, n: Net, now_ms: u64) void {
+            var q: Quiet = .{ .s = s };
             s.deadline_ms = now_ms + join_ms;
-            s.chip.join(s.network(), if (s.pmk != null) &wpa.rsn_ie else &.{}, &q) catch |e| return s.chipFailed(e);
+            s.chip.join(s.network(), if (s.pmk != null) &wpa.rsn_ie else &.{}, .{ .bssid = n.bssid, .chanspec = n.chanspec }, &q) catch |e| return s.chipFailed(e);
         }
 
         fn drop(s: *Self) void {
@@ -222,6 +267,7 @@ pub fn Station(comptime Host: type) type {
         fn fail(s: *Self, why: Why, now_ms: u64) void {
             if (s.state == .handshake or s.state == .joined) s.sup.wipe();
             s.state = .idle;
+            s.seeking = false;
             s.why = why;
             s.retry_at_ms = now_ms + retry_ms;
             // A network that turned the passphrase down will turn it
@@ -236,6 +282,7 @@ pub fn Station(comptime Host: type) type {
         fn chipFailed(s: *Self, e: anyerror) void {
             s.last_error = e;
             s.state = .idle;
+            s.seeking = false;
             s.why = .chip;
             s.want = false;
         }
@@ -291,7 +338,7 @@ pub fn Station(comptime Host: type) type {
                     s.note(b);
                 },
                 bcm43.ev_set_ssid => {
-                    if (s.state != .joining) return;
+                    if (s.state != .joining or s.seeking) return;
                     if (ev.status == bcm43.status_success) s.pend_joined = ev.addr else s.pend_no_join = true;
                 },
                 bcm43.ev_link => if (ev.flags & bcm43.event_flag_link == 0) {
@@ -310,7 +357,7 @@ pub fn Station(comptime Host: type) type {
                 s.n_nets += 1;
                 break :blk &s.nets[s.n_nets - 1];
             };
-            slot.* = .{ .bssid = b.bssid, .ssid_len = @intCast(b.ssid.len), .channel = b.channel, .rssi = b.rssi, .security = securityOf(b) };
+            slot.* = .{ .bssid = b.bssid, .ssid_len = @intCast(b.ssid.len), .channel = b.channel, .chanspec = b.chanspec, .rssi = b.rssi, .security = securityOf(b) };
             @memcpy(slot.ssid[0..b.ssid.len], b.ssid);
         }
 
@@ -334,6 +381,20 @@ pub fn Station(comptime Host: type) type {
         /// Act on what the callbacks left, and on the time.
         fn settle(s: *Self, now_ms: u64) void {
             if (s.scanning and now_ms >= s.scan_until_ms) s.scanning = false;
+            if (s.scan_open and !s.scanning) {
+                s.scan_open = false;
+                s.scanned_ms = now_ms;
+            }
+            if (s.state == .joining and s.seeking and !s.scanning) {
+                s.seeking = false;
+                if (s.target()) |n| {
+                    s.ask(n.*, now_ms);
+                } else {
+                    // Of that name and protected another way is not
+                    // the same as not there, and is not asked again.
+                    s.fail(if (s.heard()) .unsupported else .not_found, now_ms);
+                }
+            }
 
             if (s.pend_down) {
                 s.pend_down = false;
@@ -357,7 +418,7 @@ pub fn Station(comptime Host: type) type {
                 if (s.state == .handshake or s.state == .joined) s.eapol(s.pend_eapol[0..n], now_ms);
             }
             switch (s.state) {
-                .joining => if (now_ms >= s.deadline_ms) {
+                .joining => if (!s.seeking and now_ms >= s.deadline_ms) {
                     s.drop();
                     s.fail(.not_found, now_ms);
                 },

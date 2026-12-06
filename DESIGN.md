@@ -1222,6 +1222,20 @@ they go: the system's settings on the encrypted volume.
   service's optional view of its settings was skipped on a new
   volume, and it would have read nothing.
 
+**Which access point (2026-12-06, the board's second try).** With the
+list saved, the board said "no network called Nexus-5G answered" while
+its own scan listed the name twice: 2.4 GHz at -26 dBm, WPA3 only, and
+5 GHz at -41, WPA2. Given a name alone the firmware takes the loudest
+and gives up when that one will not have it; the first join had worked
+because the 5 GHz radio happened to be the louder that day. The
+station chooses now, and the firmware is told the address: the loudest
+access point of that name protected as the caller said, joined by
+address and channel (`SET_SSID` with the association parameters, as
+Linux sends them). A join with nothing heard in the last 30 s scans
+first. A name heard only protected another way is "not protected the
+way that was asked for", and is not asked for again; before, that
+could only be found out after associating.
+
 Not done here: `wifi-forget` of the network joined now does not leave
 it; the saved list is one for the machine, not per user; a prompt
 with no echo exists only in the serial shell.

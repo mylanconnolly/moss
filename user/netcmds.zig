@@ -837,17 +837,20 @@ fn storeSaved(n: *Net, list: *wifinets.List) ?[]const u8 {
 }
 
 /// How the last scan says a network is protected (shared.WifiNet's
-/// `security`); null when the scan did not hear it.
+/// `security`); null when the scan did not hear it. One name may be
+/// on several access points protected differently: the answer is the
+/// way this system can join it, if any of them offers one.
 fn heardAs(n: *Net, buf: [*]u8, name: []const u8) ?u8 {
     const rep = wcall(n, .wifi_networks) orelse return null;
     if (rep != .num) return null;
-    var best: ?shared.WifiNet = null;
+    var best: ?u8 = null;
     for (0..@min(rep.num.n & 0xffff, 32)) |i| {
         const w = shared.WifiNet.decode(buf[i * shared.WifiNet.size ..][0..shared.WifiNet.size]);
         if (!std.mem.eql(u8, w.ssid[0..w.ssid_len], name)) continue;
-        if (best == null or w.rssi > best.?.rssi) best = w;
+        const rank = [_]u8{ 1, 2, 0 };
+        if (best == null or rank[@min(w.security, 2)] > rank[@min(best.?, 2)]) best = w.security;
     }
-    return if (best) |w| w.security else null;
+    return best;
 }
 
 /// `pass`: null when none was given (the saved key is used, or the

@@ -111,6 +111,12 @@ const Model = struct {
     sent: Frame = .{},
     event_mask: [18]u8 = @splat(0),
     scan_asked: bool = false,
+    /// A second access point with the WPA2 one's name, louder and
+    /// open: what a firmware given the name alone would try, and fail.
+    decoy: bool = false,
+    /// Joins asked for by name alone, and by address.
+    joins_by_name: u32 = 0,
+    joins_by_address: u32 = 0,
     // The station side: what was set for a join, and an access point
     // that does the reference handshake of wpa.zig's tests.
     wsec: u32 = 0,
@@ -383,11 +389,26 @@ const Model = struct {
             // Nothing to keep: infrastructure, open authentication.
         } else if (cmd == bcm43.c_set_pm and set and len == 4) {
             m.pm = std.mem.readInt(u32, body[0..4], .little);
-        } else if (cmd == bcm43.c_set_ssid and set and len == 36) {
+        } else if (cmd == bcm43.c_set_ssid and set and (len == 36 or len == 52)) {
             const n: usize = std.mem.readInt(u32, body[0..4], .little);
             const name = body[4..][0..@min(n, 32)];
             const rsn_ok = m.wsec == 4 and m.wpa_auth == 0x80 and std.mem.eql(u8, m.wpaie[0..m.wpaie_len], &wpa.rsn_ie);
-            m.join_asked = if (std.mem.eql(u8, name, "moss-test-ap") and rsn_ok) 1 else if (std.mem.eql(u8, name, "open cafe") and m.wsec == 0 and m.wpa_auth == 0 and m.wpaie_len == 0) 2 else 0;
+            var which: u8 = if (std.mem.eql(u8, name, "moss-test-ap") and rsn_ok) 1 else if (std.mem.eql(u8, name, "open cafe") and m.wsec == 0 and m.wpa_auth == 0 and m.wpaie_len == 0) 2 else 0;
+            if (len == 52) {
+                // One access point: its address, and one channel word,
+                // the one its scan result carried.
+                m.joins_by_address += 1;
+                const ap = if (which == 2) ap_open else ap_wpa2;
+                const channel: u16 = if (which == 2) 6 else 36;
+                if (!std.mem.eql(u8, body[36..42], &ap) or std.mem.readInt(u32, body[44..48], .little) != 1 or
+                    std.mem.readInt(u16, body[48..50], .little) != (0xd000 | (channel + 2))) which = 0;
+            } else {
+                m.joins_by_name += 1;
+                // The loudest of that name is the decoy, and it will
+                // not have a station that asks for WPA2.
+                if (m.decoy and which == 1) which = 0;
+            }
+            m.join_asked = which;
         } else if (cmd == bcm43.c_disassoc and set) {
             m.joined_to = 0;
             m.disassocs += 1;
@@ -430,6 +451,7 @@ const Model = struct {
         if (m.scan_asked) {
             m.scan_asked = false;
             if (m.event_mask[69 / 8] & (1 << (69 % 8)) != 0) {
+                if (m.decoy) m.pushScanResult(.{ 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x09 }, "moss-test-ap", 11, -20, false);
                 m.pushScanResult(.{ 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 }, "moss-test-ap", 36, -48, true);
                 m.pushScanResult(.{ 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02 }, "open cafe", 6, -71, false);
                 m.pushEvent(69, 0, &.{});
@@ -1104,5 +1126,55 @@ test "a station: the first handshake frame before the join is said, the wrong pa
     while (s.state != .idle and n < 50) : (n += 1) s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.idle, s.state);
     try testing.expect(s.why == .not_found or s.why == .unsupported);
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
+}
+
+test "a station: of two access points with one name it joins the one it can, by address" {
+    var rig = try stationRig();
+    const r = rig.r;
+    defer r.free();
+    const s = &rig.s;
+    s.chip = &r.chip;
+    var up: Up = .{};
+    var t: u64 = 0;
+
+    // The louder of the two is not WPA2 with a passphrase. No scan
+    // has been made: the join makes one, then chooses.
+    r.model.decoy = true;
+    s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
+    try testing.expect(s.seeking);
+    while (s.state != .joined and t < 200) : (t += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.joined, s.state);
+    try testing.expectEqualSlices(u8, &ap_wpa2, &s.bssid);
+    try testing.expectEqual(@as(usize, 3), s.n_nets);
+    try testing.expectEqual(@as(u32, 0), r.model.joins_by_name);
+    try testing.expectEqual(@as(u32, 1), r.model.joins_by_address);
+
+    // Asked for as an open network, the name is there and is not
+    // that: the decoy is open, but it is the model's WPA2 one that
+    // answers to the name; a name heard only protected another way
+    // is said to be so, and not asked for again.
+    s.leave();
+    t += 40_000;
+    r.model.decoy = false;
+    s.join("moss-test-ap", null, t);
+    var n: u32 = 0;
+    while (s.state != .idle and n < 100) : (n += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.Why.unsupported, s.why);
+    try testing.expect(!s.want);
+    try testing.expectEqual(@as(u32, 0), r.model.joins_by_name);
+    try testing.expectEqual(@as(u32, 1), r.model.joins_by_address);
+
+    // What a scan heard is used while it is fresh, and looked for
+    // again when it is not.
+    s.join("open cafe", null, t + 1000);
+    try testing.expect(!s.seeking);
+    n = 0;
+    while (s.state != .joined and n < 100) : (n += 1) s.poll(t + 1000, &up, Up.frame);
+    try testing.expectEqual(wifista.State.joined, s.state);
+    s.leave();
+    s.join("open cafe", null, t + 100_000);
+    try testing.expect(s.seeking);
+    s.leave();
     try testing.expectEqual(@as(u32, 0), r.host.violations);
 }
