@@ -3713,13 +3713,16 @@ Order (each step ends gate-green):
     look). The card says in the log every five seconds what it moved
     and what went wrong. NOT YET RUN ON THE BOARD: that. Whether any
     of the three was the stall is for the next log to say.
+  - ✅ The chip's interrupt (2026-12-06): the controller's line is
+    handed to the network service and the chip's card interrupt wakes
+    it, where the clock polled every 10 ms (DESIGN, "The chip's
+    interrupt"). The Ethernet's gain from the same step was large.
+    NOT YET RUN ON THE BOARD. Left for speed after it: the
+    controller's DMA and what confines it; the faster bus modes.
   Asked for by the user (2026-12-06), not started: more elaborate use
   of several interfaces (sharing load, round-robin). Short of that and
   also not done: ranking by measurement, not expectation; noticing a
   link that is up and leads nowhere.
-  Not started: speed (the card's interrupt, where today the service's
-  clock runs every 10 ms to poll it; the controller's DMA and what
-  confines it; the faster bus modes).
   Residuals of saved networks: `wifi-forget` does not leave the
   network joined now; one list for the machine, not per user; the
   prompt without echo is the serial shell's only, and a passphrase

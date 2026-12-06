@@ -79,7 +79,12 @@ const known = [_]Known{
 /// Devices found by where they are, when what they are does not single
 /// one out: the Pi 5 has three PCIe controllers with one compatible, and
 /// the one RP1 sits behind is the node at this path.
-const KnownPath = struct { path: []const u8, kind: shared.DeviceKind };
+const KnownPath = struct {
+    path: []const u8,
+    kind: shared.DeviceKind,
+    /// Whether its driver takes the node's interrupt, as for `Known`.
+    interrupt: bool = false,
+};
 const known_paths = [_]KnownPath{
     .{ .path = "/axi/pcie@1000120000", .kind = .pcie_brcm },
     // The external link (the M.2 HAT's). The tree marks it disabled,
@@ -97,8 +102,10 @@ const known_paths = [_]KnownPath{
     .{ .path = "/soc@107c000000/gpio@7d508500", .kind = .soc_gpio },
     // The second SD host controller, with the Wi-Fi chip soldered to
     // it. Its two `reg` entries (the controller, and Broadcom's own
-    // configuration 0x400 above it) are in the one page. Polled.
-    .{ .path = "/axi/mmc@1100000", .kind = .sdio },
+    // configuration 0x400 above it) are in the one page. Its
+    // interrupt is handed over: the chip says through it that it has
+    // frames (the SDIO card interrupt).
+    .{ .path = "/axi/mmc@1100000", .kind = .sdio, .interrupt = true },
 };
 
 /// RP1's interrupts. RP1 sends its source n as message n (its driver
@@ -189,7 +196,7 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
     }
     for (known_paths) |k| {
         const d = fdt.deviceByPath(k.path) orelse continue;
-        register(log_h, k.kind, d, 0);
+        register(log_h, k.kind, d, if (k.interrupt) d.intid orelse 0 else 0);
         // What can sit on the external link is an NVMe drive, and the
         // tree does not describe it: its registers are where that
         // link's driver puts the first device it finds, the start of

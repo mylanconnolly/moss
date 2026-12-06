@@ -132,6 +132,9 @@ pub const Nic = union(enum) {
     pub fn polled(n: *const Nic) bool {
         return switch (n.*) {
             .gem => |*c| !c.irq,
+            // With its interrupt too: the clock is what finds a frame
+            // the interrupt did not say, until that is known not to
+            // happen (the card's tally counts it).
             .wifi => |*c| c.up,
             else => false,
         };
@@ -181,6 +184,7 @@ pub const Nic = union(enum) {
     pub fn rearms(n: *const Nic) bool {
         return switch (n.*) {
             .gem => |*c| c.irq,
+            .wifi => |*c| c.irq,
             else => false,
         };
     }

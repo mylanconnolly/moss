@@ -20,11 +20,14 @@
 //! machine is updated over it. The interface is then there and dead,
 //! and the log says at which step.
 //!
-//! Polled: the chip's interrupt line is not used yet, so frames are
-//! taken when the stack's clock ticks (every 10 ms) and whenever the
-//! service is awake for something else. Data moves through the
-//! controller's data register a word at a time. Both are what there
-//! is to do for speed.
+//! The chip's interrupt wakes the service: the chip asks on the bus
+//! (the SDIO card interrupt), its controller raises its line for that
+//! alone, and the service looks at the chip then. The service's clock
+//! still looks every 10 ms, and the tally in the log counts what only
+//! the clock found, until that is known to be nothing. Without the
+//! interrupt (the kernel has no line for the device, or it stormed)
+//! the card is polled. Data moves through the controller's data
+//! register a word at a time, which is what is left to do for speed.
 //!
 //! There is one such card, so its state is this file's, not the
 //! value's: the chip's buffers are large and hold pointers to each
@@ -62,6 +65,7 @@ var chose = false;
 const look_every_ms = 20_000;
 /// How long one look at the card may go on while frames keep coming.
 const linger_ms = 3;
+const storm_per_second = 5000;
 
 /// A network is about to be joined because someone named it.
 pub fn byHand() void {
@@ -99,6 +103,18 @@ pub const Wifi = struct {
     /// The chip is running and a station is on it.
     up: bool = false,
     last_poll: u64 = 0,
+    dev_h: u64 = 0,
+    notif: u64 = 0,
+    /// The chip's interrupt wakes the service; the clock still looks
+    /// every 10 ms, and `by_clock` counts what only it found.
+    irq: bool = false,
+    irqs: u64 = 0,
+    /// An interrupt came and the card has not been looked at since.
+    due: bool = false,
+    by_clock: u64 = 0,
+    irq_second_ms: u64 = 0,
+    idle_this_second: u32 = 0,
+    moved_at_irq: u64 = 0,
     said: wifista.State = .idle,
     said_why: wifista.Why = .none,
     polls: u64 = 0,
@@ -108,9 +124,9 @@ pub const Wifi = struct {
     tallied_wrong: u64 = 0,
     tallied_moved: u64 = 0,
 
-    pub fn open(dev_h: u64, _: u64, aux: nic.Aux) Wifi {
+    pub fn open(dev_h: u64, notif: u64, aux: nic.Aux) Wifi {
         log_h = aux.log;
-        var w: Wifi = .{};
+        var w: Wifi = .{ .dev_h = dev_h, .notif = notif };
         w.bring(dev_h, aux) catch |e| {
             switch (e) {
                 Missing.NoPins => warn("the card did not come up: its power pin or one of its six lines was not handed over, or would not be set", .{}),
@@ -158,9 +174,29 @@ pub const Wifi = struct {
         sta = try Sta.start(&chip, random);
         w.mac = sta.mac;
         w.up = true;
-        say("chip {x} revision {d} up, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}; not joined to anything (`wifi-join NAME`)", .{
-            chip.id, chip.rev, w.mac[0], w.mac[1], w.mac[2], w.mac[3], w.mac[4], w.mac[5],
+        w.irq = w.interruptOn();
+        say("chip {x} revision {d} up, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}; {s}; not joined to anything (`wifi-join NAME`)", .{
+            chip.id, chip.rev, w.mac[0], w.mac[1], w.mac[2], w.mac[3], w.mac[4], w.mac[5], if (w.irq) "interrupts" else "polled",
         });
+    }
+
+    /// The chip's interrupt: it asks on the bus (the card interrupt,
+    /// enabled in the card's common registers for the card and both
+    /// of the chip's functions), the controller raises its line for
+    /// that and nothing else, and the kernel turns the line into the
+    /// service's notification. False, and why in the log, when the
+    /// card is to be polled.
+    fn interruptOn(w: *Wifi) bool {
+        if (usys.irqBind(w.dev_h, w.notif, 0) != .ok) {
+            warn("the kernel did not bind the interrupt (no line with this device); polled", .{});
+            return false;
+        }
+        chip.card.writeByte(0, mosslib.sdio.cccr_int_enable, 0x07) catch {
+            warn("the card would not have its interrupt enabled; polled", .{});
+            return false;
+        };
+        host.cardInterrupt(true);
+        return true;
     }
 
     /// Before there is a station: nothing to hand anything to.
@@ -189,7 +225,13 @@ pub const Wifi = struct {
         // look at this one is a command on a bus, so no more often
         // than every millisecond.
         const now = usys.cycles();
-        if (now -% w.last_poll < usys.cycleHz() / 1000) return;
+        if (w.irq) {
+            // Looked at when it asked, when the last look left frames
+            // behind, and by the clock in case it did not ask.
+            if (!w.due and !chip.more and now -% w.last_poll < usys.cycleHz() / 100) return;
+        } else if (now -% w.last_poll < usys.cycleHz() / 1000) return;
+        const asked = w.due or chip.more or !w.irq;
+        w.due = false;
         w.last_poll = now;
         const Up = struct {
             w: *Wifi,
@@ -214,6 +256,7 @@ pub const Wifi = struct {
             w.polls += 1;
             const got = sta.poll(now_ms, &up, Up.frame);
             if (got != 0) {
+                if (!any and !asked) w.by_clock += 1;
                 any = true;
                 empty = 0;
             } else {
@@ -280,7 +323,7 @@ pub const Wifi = struct {
         w.tallied_ms = now_ms;
         w.tallied_wrong = wrong;
         w.tallied_moved = moved;
-        say("{d} frames in ({d} of them several as one), {d} out; {d} looks, {d} found nothing, {d} cut short", .{ chip.frames_in, chip.glommed, chip.frames_out, w.polls, w.polls_empty, w.polls_cut });
+        say("{d} frames in ({d} of them several as one), {d} out; {d} looks, {d} found nothing, {d} cut short; {d} interrupts, {d} times only the clock found frames", .{ chip.frames_in, chip.glommed, chip.frames_out, w.polls, w.polls_empty, w.polls_cut, w.irqs, w.by_clock });
         if (wrong != 0) warn("so far: {d} bus errors (last {s}; SD command {d}, controller error bits {x:0>4}), {d} bad headers, {d} superframes given up, {d} out of sequence, {d} frames dropped while a command was answered, {d} not sent for want of room", .{
             sta.bus_errors, if (sta.last_error) |e| @errorName(e) else "none", chip.card.failed_cmd, host.last_error, chip.bad_frames, chip.glom_lost, chip.rx_gaps, sta.dropped, sta.no_room,
         });
@@ -314,9 +357,40 @@ pub const Wifi = struct {
         }
     }
 
-    pub fn ack(_: *Wifi) void {}
+    /// The service woke for an interrupt, this card's or another's.
+    /// The line stays masked at the kernel until `rearm`, after the
+    /// chip has been looked at: it is a level, and falls when the
+    /// chip's reasons have been read and cleared.
+    pub fn ack(w: *Wifi) void {
+        if (!w.irq) return;
+        if (!host.cardAsking()) return;
+        w.due = true;
+        w.irqs += 1;
+        // An interrupt that keeps coming and brings nothing would
+        // take the service's whole time; as for the Ethernet's.
+        const now = usys.nowMs();
+        if (now -% w.irq_second_ms >= 1000) {
+            w.irq_second_ms = now;
+            w.idle_this_second = 0;
+        }
+        const moved = chip.frames_in + chip.frames_out;
+        if (moved == w.moved_at_irq) w.idle_this_second += 1;
+        w.moved_at_irq = moved;
+        if (w.idle_this_second > storm_per_second) {
+            host.cardInterrupt(false);
+            w.irq = false;
+            warn("{d} interrupts in a second that brought nothing: turned off; polled from here", .{w.idle_this_second});
+        }
+    }
     pub fn quietAgain(_: *Wifi) void {}
-    pub fn rearm(_: *Wifi) void {}
+    pub fn rearm(w: *Wifi) void {
+        if (!w.irq) return;
+        _ = usys.irqAck(w.dev_h, 0);
+        // Frames the last look left behind are not something the chip
+        // asks about again: the service wakes itself for them (bit 1
+        // is the cards' interrupt bit of its notification).
+        if (chip.more) _ = usys.notifySignal(w.notif, 1);
+    }
     pub fn waiting(_: *Wifi) bool {
         return false;
     }

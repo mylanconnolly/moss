@@ -1283,8 +1283,28 @@ the code, before any log of a stall:
 - Every five seconds in which the card moved 2 000 frames or a fault
   counter changed, the log has the tally: frames each way, looks and
   empty looks, and each kind of loss.
-The interrupt is still the thing to do: `dtsvc` registers no
-interrupt for a platform device, so it starts there.
+**The chip's interrupt (2026-12-06).** The card was built polled, and
+the claim made on the way that the chip "has no interrupt" was wrong
+(the user asked): the chip asks in-band, on the second data line
+between transfers, the controller has a line of its own in the
+devicetree, and `dtsvc` could always hand a platform device's line
+over (the UART's). What it took, all outside the kernel:
+- `dtsvc` registers `/axi/mmc@1100000` with its interrupt.
+- The card's common register 4 enables the interrupt for the card and
+  the chip's two functions; the controller signals the card interrupt
+  and no other status (commands and data are still waited for by
+  reading the status register).
+- The arm binds the line to the service's one notification. The line
+  is a level and the kernel masks it on delivery: the arm notes that
+  the chip asked, the stack's pass looks at the chip (which reads and
+  clears the chip's reasons, and the level falls), and only then is
+  the kernel told to deliver again. Frames one look left behind are
+  not asked about again by the chip, so the arm signals the
+  notification itself for them.
+- Requests no longer look at the card; the clock still does, every
+  10 ms, and the tally says how often only the clock found frames. An
+  interrupt that comes 5 000 times in a second with nothing to show
+  is turned off, as the Ethernet's is.
 
 Not done: sharing load among interfaces; noticing a link that is up
 and leads nowhere (a gateway that stopped answering); telling a

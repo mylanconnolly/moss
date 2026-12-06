@@ -48,6 +48,7 @@ const st_cmd_done: u32 = 1 << 0;
 const st_xfer_done: u32 = 1 << 1;
 const st_write_ready: u32 = 1 << 4;
 const st_read_ready: u32 = 1 << 5;
+const st_card: u32 = 1 << 8;
 const st_error: u32 = 1 << 15;
 const reset_all: u8 = 1;
 const reset_cmd: u8 = 2;
@@ -277,6 +278,27 @@ pub const Host = struct {
 
     pub fn sleepMs(_: *Host, ms: u32) void {
         usys.sleepMs(ms);
+    }
+
+    /// Have the controller raise its interrupt while the device asks
+    /// for attention (the SDIO card interrupt, on the second data line
+    /// between transfers), and for nothing else: commands and data are
+    /// still waited for by reading the status. The status bit is the
+    /// line's level, not a latch: it falls when the device has been
+    /// seen to (sdhci.c, sdhci_enable_sdio_irq).
+    pub fn cardInterrupt(h: *Host, on: bool) void {
+        if (on) {
+            h.r32(r_status_en).* |= st_card;
+            h.r32(r_signal_en).* = st_card;
+        } else {
+            h.r32(r_signal_en).* = 0;
+            h.r32(r_status_en).* &= ~st_card;
+        }
+    }
+
+    /// Whether the device is asking now (when the interrupt is on).
+    pub fn cardAsking(h: *Host) bool {
+        return h.r32(r_status).* & st_card != 0;
     }
 
     /// Power off: the device's supply and clock gone.
