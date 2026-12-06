@@ -358,6 +358,44 @@ pub const Wifi = struct {
         });
     }
 
+    /// The card as it is being driven, and its counts, as lines of
+    /// text: for whoever asks (`wifi-tally`), whatever the log's level.
+    pub fn tallyText(w: *const Wifi, out: []u8) []const u8 {
+        if (!w.up) return std.fmt.bufPrint(out, "the card did not come up", .{}) catch "";
+        const card = &chip.card;
+        return std.fmt.bufPrint(out,
+            \\bus:        {s}{s}; the card's UHS register {x:0>2}
+            \\woken by:   {s} ({d} interrupts; {d} times only the clock found frames)
+            \\frames:     {d} in ({d} of them several as one), {d} out
+            \\looks:      {d}, {d} found nothing, {d} cut short
+            \\lost:       {d} bus errors (last {s}; SD command {d}, controller error bits {x:0>4}), {d} bad headers, {d} superframes given up, {d} out of sequence, {d} dropped while a command was answered, {d} not sent for want of room
+            \\joins:      {d}
+        , .{
+            if (card.ddr50) "DDR50, both edges of 50 MHz" else if (card.high_speed) "high speed, 50 MHz" else "25 MHz",
+            if (card.low_voltage) ", 1.8 V signalling changed to" else "",
+            card.uhs_caps,
+            if (w.irq) "the chip's interrupt" else "the clock, every 10 ms (polled)",
+            w.irqs,
+            w.by_clock,
+            chip.frames_in,
+            chip.glommed,
+            chip.frames_out,
+            w.polls,
+            w.polls_empty,
+            w.polls_cut,
+            sta.bus_errors,
+            if (sta.last_error) |e| @errorName(e) else "none",
+            chip.card.failed_cmd,
+            host.last_error,
+            chip.bad_frames,
+            chip.glom_lost,
+            chip.rx_gaps,
+            sta.dropped,
+            sta.no_room,
+            sta.joins,
+        }) catch "";
+    }
+
     /// Say in the log what changed.
     fn tell(w: *Wifi) void {
         if (sta.state == w.said and sta.why == w.said_why) return;
@@ -387,12 +425,14 @@ pub const Wifi = struct {
     }
 
     /// The service woke for an interrupt, this card's or another's.
-    /// The line stays masked at the kernel until `rearm`, after the
-    /// chip has been looked at: it is a level, and falls when the
-    /// chip's reasons have been read and cleared.
+    /// The controller holds what it heard until it is told to let go
+    /// (sdiohost.zig, `cardInterrupt`), which is done here; the chip
+    /// is looked at next, by the stack's pass; and `rearm` has the
+    /// controller listen again and the kernel deliver again.
     pub fn ack(w: *Wifi) void {
         if (!w.irq) return;
         if (!host.cardAsking()) return;
+        host.cardHeard();
         w.due = true;
         w.irqs += 1;
         // An interrupt that keeps coming and brings nothing would
@@ -414,6 +454,7 @@ pub const Wifi = struct {
     pub fn quietAgain(_: *Wifi) void {}
     pub fn rearm(w: *Wifi) void {
         if (!w.irq) return;
+        host.cardListen();
         _ = usys.irqAck(w.dev_h, 0);
         // Frames the last look left behind are not something the chip
         // asks about again: the service wakes itself for them (bit 1

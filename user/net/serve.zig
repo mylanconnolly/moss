@@ -319,6 +319,7 @@ fn answer(r: usys.IpcResult) void {
             .wifi_join => |q| nreply(opWifiJoin(v, q.ssid_len, q.key_len)),
             .wifi_leave => nreply(opWifiLeave(v)),
             .wifi_reload => nreply(opWifiReload(v)),
+            .wifi_tally => nreply(opWifiTally(v)),
         }
     }
 }
@@ -392,6 +393,13 @@ fn opWifiLeave(v: *NetView) shared.NetResp {
     nic.wifi.held = true;
     nic.wifi.sta.leave();
     return .ok;
+}
+
+fn opWifiTally(v: *NetView) shared.NetResp {
+    const f = iface.wireless() orelse return nerr(.bad);
+    if (v.buf == 0) return nerr(.bad);
+    const out: [*]u8 = @ptrFromInt(v.buf);
+    return .{ .num = .{ .n = f.nic.wifi.tallyText(out[0..2048]).len } };
 }
 
 fn opWifiReload(v: *NetView) shared.NetResp {

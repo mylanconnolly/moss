@@ -568,6 +568,9 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "wifi-join")) return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "passphrase", .shape = .string, .optional = true } }, .ret = .result };
     if (is(u8, name, "wifi-leave")) return .{ .ret = .result };
     if (is(u8, name, "wifi-saved")) return .{ .ret = .result };
+    // How the card is being driven (its bus, what wakes the service)
+    // and what it has counted, as text.
+    if (is(u8, name, "wifi-tally")) return .{ .ret = .result };
     if (is(u8, name, "wifi-forget")) return .{ .params = &.{.{ .name = "name", .shape = .string }}, .ret = .result };
     return null;
 }
@@ -1008,6 +1011,12 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         return try wifiJoin(n, it, args[0].str, if (args.len > 1) args[1].str else null);
     }
     if (is(u8, name, "wifi-saved")) return try wifiSaved(n, it);
+    if (is(u8, name, "wifi-tally")) {
+        const buf = wbuf(n) orelse return it.fail("wifi-tally: cannot attach a buffer to the network service", .{});
+        const rep = wcall(n, .wifi_tally) orelse return try errResult(it, "the network service is unreachable");
+        if (rep != .num) return try errResult(it, "this machine's network service drives no Wi-Fi card");
+        return try okResult(it, .{ .str = try it.arena.dupe(u8, buf[0..@min(rep.num.n, 2048)]) });
+    }
     if (is(u8, name, "wifi-forget")) {
         if (args.len < 1 or args[0] != .str) return it.fail("wifi-forget: NAME expected", .{});
         return try wifiForget(n, it, args[0].str);
@@ -1174,4 +1183,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };

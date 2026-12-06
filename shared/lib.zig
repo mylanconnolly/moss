@@ -2108,6 +2108,9 @@ pub const NetReq = union(enum(u64)) {
     wifi_join: struct { ssid_len: u64, key_len: u64 },
     wifi_leave: void,
     wifi_reload: void,
+    /// How the card is being driven and what it has counted, as text
+    /// in the view's buffer -> num(its length). Any view's.
+    wifi_tally: void,
 };
 
 /// The wireless card's state, as `wifi_status` writes it. `state` and

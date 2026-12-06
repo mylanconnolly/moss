@@ -3743,6 +3743,14 @@ Order (each step ends gate-green):
     says so, if it does not come up that way. NOT YET RUN ON THE
     BOARD. Left for speed after it: the controller's DMA and what
     confines it.
+  - Eleventh run (2026-12-06): 9.4 to 11.8 MB/s, and in the log
+    "5001 interrupts in a second that brought nothing: turned off;
+    polled from here". The controller latches the card interrupt and
+    the arm never let the latch go; fixed (DESIGN, "The chip's
+    interrupt"). So no run yet has been by interrupt, the 15 MB/s
+    one included, and whether DDR50 took is not known either: the
+    board boots `quiet` and the lines that say were not shown.
+    `wifi-tally` says both now. NOT YET RUN ON THE BOARD: that.
   Asked for by the user (2026-12-06): say what the link is (the
   standard, the channel's width, the rate the chip is sending at), so
   a speed can be judged against it. Not started.

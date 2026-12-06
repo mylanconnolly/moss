@@ -323,12 +323,21 @@ pub const Host = struct {
         usys.sleepMs(ms);
     }
 
-    /// Have the controller raise its interrupt while the device asks
+    /// Have the controller raise its interrupt when the device asks
     /// for attention (the SDIO card interrupt, on the second data line
     /// between transfers), and for nothing else: commands and data are
-    /// still waited for by reading the status. The status bit is the
-    /// line's level, not a latch: it falls when the device has been
-    /// seen to (sdhci.c, sdhci_enable_sdio_irq).
+    /// still waited for by reading the status.
+    ///
+    /// On four lines the controller samples the line in the gaps and
+    /// LATCHES what it saw: the status stays set, and the interrupt
+    /// raised, after the device has stopped asking. It is let go only
+    /// by taking the status's enable away, and looked for again when
+    /// the enable is put back (the controller specification's note on
+    /// "Card Interrupt"; sdhci.c, sdhci_enable_sdio_irq, which Linux
+    /// calls around every service). `cardHeard` and `cardListen` are
+    /// those two halves. The first cut took the status for the line's
+    /// level, never took the enable away, and the interrupt came 5 000
+    /// times a second for nothing (Pi 5, 2026-12-06).
     pub fn cardInterrupt(h: *Host, on: bool) void {
         if (on) {
             h.r32(r_status_en).* |= st_card;
@@ -337,6 +346,18 @@ pub const Host = struct {
             h.r32(r_signal_en).* = 0;
             h.r32(r_status_en).* &= ~st_card;
         }
+    }
+
+    /// The device's asking has been noted: let the latch go. Nothing
+    /// is looked for until `cardListen`.
+    pub fn cardHeard(h: *Host) void {
+        h.r32(r_status_en).* &= ~st_card;
+    }
+
+    /// Look for the device asking again, after it has been seen to.
+    /// One that is still asking, or asked meanwhile, raises at once.
+    pub fn cardListen(h: *Host) void {
+        h.r32(r_status_en).* |= st_card;
     }
 
     /// Whether the device is asking now (when the interrupt is on).

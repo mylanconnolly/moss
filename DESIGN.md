@@ -1294,11 +1294,18 @@ over (the UART's). What it took, all outside the kernel:
   the chip's two functions; the controller signals the card interrupt
   and no other status (commands and data are still waited for by
   reading the status register).
-- The arm binds the line to the service's one notification. The line
-  is a level and the kernel masks it on delivery: the arm notes that
-  the chip asked, the stack's pass looks at the chip (which reads and
-  clears the chip's reasons, and the level falls), and only then is
-  the kernel told to deliver again. Frames one look left behind are
+- The arm binds the line to the service's one notification, and the
+  kernel masks it on delivery. The first cut took the controller's
+  card-interrupt status for the line's level, falling when the chip
+  had been seen to. It is not: on four lines the controller latches
+  what it sampled, and holds its interrupt up until the status's
+  enable is taken away. The board said so at once ("5001 interrupts
+  in a second that brought nothing: turned off; polled from here"),
+  and every run until then that was thought to be by interrupt was
+  polled. Now the arm takes the enable away when it notes that the
+  chip asked, the stack's pass looks at the chip, and then the enable
+  is put back and the kernel told to deliver again, which is what
+  Linux does around every service. Frames one look left behind are
   not asked about again by the chip, so the arm signals the
   notification itself for them.
 - Requests no longer look at the card; the clock still does, every
@@ -1330,6 +1337,12 @@ bcm2712 part of sdhci-brcmstb.c adds nothing to it for SD timings):
   card's power is cut, and it is brought up at high speed. Stated, not
   silent: the log's `bus:` line says which mode the card is in and
   what the card said of itself.
+
+`wifi-tally` (any view) answers how the card is being driven (bus
+mode, interrupt or clock) and its counts as text. The Pi boots
+`quiet`, so the log's informational lines, the `bus:` line and the
+five-second tally among them, are not shown there; two rounds were
+read without them before that was noticed.
 
 Not done: sharing load among interfaces; noticing a link that is up
 and leads nowhere (a gateway that stopped answering); telling a
