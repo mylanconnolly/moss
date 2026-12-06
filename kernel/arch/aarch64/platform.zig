@@ -12,6 +12,7 @@ const cpuinfo = @import("cpu.zig");
 const dt = @import("shared").dt;
 const fbcon = @import("../../fbcon.zig");
 const gic = @import("gic.zig");
+const gic_lines = @import("arch.zig").intc;
 const its = @import("its.zig");
 const log = @import("../../log.zig");
 const mem = @import("../../mem.zig");
@@ -128,7 +129,7 @@ pub fn platformDeviceAllowed(pa: u64, len: u64, intid: u32) bool {
     }
     if (bcmiommu.refusesLink(pa, len)) return false;
     if (intid != 0) {
-        if (intid < 32 or intid >= 32 + 256) return false;
+        if (intid < gic_lines.line_base or intid >= gic_lines.line_base + gic_lines.line_count) return false;
         if (known.smmu) |i| for (i.irqs) |q| if (q == intid) return false;
     }
     return true;

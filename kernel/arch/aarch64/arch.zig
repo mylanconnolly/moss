@@ -32,7 +32,10 @@ pub const console = @import("pl011.zig");
 pub const intc = struct {
     /// Shared peripheral interrupts: the lines devices and the IOMMU raise.
     pub const line_base: u32 = 32;
-    pub const line_count: u32 = 256;
+    /// Every shared line a GIC can have (ids 32 to 1019). It was 256,
+    /// and the Pi 5's Wi-Fi controller is on line 306: its driver was
+    /// refused the device (2026-12-06).
+    pub const line_count: u32 = 988;
     pub const spurious = gic.spurious_intid;
     pub const initCore = gic.initCore;
     pub const enableLine = gic.enableSpi;

@@ -3719,6 +3719,11 @@ Order (each step ends gate-green):
     interrupt"). The Ethernet's gain from the same step was large.
     NOT YET RUN ON THE BOARD. Left for speed after it: the
     controller's DMA and what confines it; the faster bus modes.
+  - Ninth run (2026-12-06): no Wi-Fi at all. The kernel refused the
+    controller's registration: its line is 306 and the kernel's table
+    of shared lines ended at 287. The table covers every line a GIC
+    can have now (ids 32 to 1019). NOT YET RUN ON THE BOARD: that,
+    and so still the interrupt.
   Asked for by the user (2026-12-06), not started: more elaborate use
   of several interfaces (sharing load, round-robin). Short of that and
   also not done: ranking by measurement, not expectation; noticing a
