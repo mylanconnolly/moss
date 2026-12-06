@@ -17,7 +17,7 @@ pub fn send4(src: ?u32, dst: u32, proto: u8, payload: []const u8) void {
 }
 
 pub fn tryIpSend4(src: ?u32, dst: u32, proto: u8, payload: []const u8) bool {
-    const r = dhcp.route(addr.v4Addr(dst)) orelse return false;
+    const r = dhcp.routeFrom(if (src) |a| addr.v4Addr(a) else null, addr.v4Addr(dst)) orelse return false;
     const dmac = iface.nextHopMac(r.f, r.hop) orelse return false;
     var pkt: [20 + tcp.seg_max + 4]u8 = undefined;
     const total = 20 + payload.len;
@@ -50,7 +50,7 @@ pub fn send6(src: ?addr.Addr, dst: addr.Addr, proto: u8, hop_limit: u8, payload:
 }
 
 pub fn tryIpSend6(src: ?addr.Addr, dst: addr.Addr, proto: u8, hop_limit: u8, payload: []const u8, checksum_icmp: bool) bool {
-    const r = dhcp.route(dst) orelse return false;
+    const r = dhcp.routeFrom(src, dst) orelse return false;
     const dmac = iface.nextHopMac(r.f, r.hop) orelse return false;
     var pkt: [40 + tcp.seg_max + 4]u8 = undefined;
     const total = 40 + payload.len;

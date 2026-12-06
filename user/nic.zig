@@ -111,6 +111,20 @@ pub const Nic = union(enum) {
         };
     }
 
+    /// How much the card is expected to move, in megabits a second:
+    /// what the stack ranks interfaces by when more than one reaches a
+    /// destination. A cable's is what its link negotiated. The
+    /// wireless card's is what it moves as it is driven today (polled,
+    /// a word at a time), not what its radio could do. A virtual card
+    /// has no speed of its own and stands as a fast cable.
+    pub fn mbps(n: *const Nic) u32 {
+        return switch (n.*) {
+            .gem => |*c| c.speed_mbps,
+            .wifi => 20,
+            .virtio => 10_000,
+        };
+    }
+
     /// Whether nothing wakes the stack when a frame arrives: the card
     /// raises no interrupt here (the Pi's, when its bus cannot arm
     /// one), and receives when `poll` is called.

@@ -41,6 +41,10 @@ pub const Dhcp = struct {
     backoff_ms: i64 = 1000,
     /// Questions asked since the link came up with no lease yet.
     asked: u32 = 0,
+    /// The link came back with a lease held: the lease is being asked
+    /// about, and is given up if nobody has confirmed it by then. 0:
+    /// no such question is out.
+    confirm_by_ms: i64 = 0,
 };
 
 pub const dhcp_client_port: u16 = 68;
@@ -221,6 +225,7 @@ pub fn input(f: *iface.Iface, m: []const u8) void {
             f.dhcp.t2_ms = now + @as(i64, lease) * 875;
             f.dhcp.expiry_ms = now + @as(i64, lease) * 1000;
             f.dhcp.state = .bound;
+            f.dhcp.confirm_by_ms = 0;
             f.dhcp.backoff_ms = 1000;
             if (server != 0) f.dhcp.server = server;
             conf.rebuildResolvers();
@@ -276,6 +281,33 @@ pub fn linkGone(f: *iface.Iface) void {
     start(f);
 }
 
+/// How long a lease held across a link's absence may go unconfirmed
+/// once the link is back. A switch holds a port back for some seconds
+/// after its link comes up (seven, on the Pi's), and the questions go
+/// at 0, 1, 3, 7 and 15 s.
+const confirm_ms = 20_000;
+
+/// The link came back, on a card with a cable: the network at the other
+/// end is most likely the one the lease is from, so the address is
+/// kept and in use, and the server is asked now whether it still
+/// stands. No answer in `confirm_ms`, or a refusal, and it is another
+/// network: the lease is dropped and asked for afresh.
+pub fn linkBack(f: *iface.Iface) void {
+    if (f.mode != .dhcp) return;
+    switch (f.dhcp.state) {
+        .bound, .renew, .rebind => {
+            const now = resolver.nowMs();
+            f.dhcp.state = .renew;
+            f.dhcp.backoff_ms = 1000;
+            f.dhcp.next_ms = now;
+            f.dhcp.confirm_by_ms = now + confirm_ms;
+            var nb: [8]u8 = undefined;
+            util.logf("netsvc: {s} link is back; asking whether its lease still stands", .{f.name(&nb)});
+        },
+        else => {},
+    }
+}
+
 /// The clock's part: (re)transmissions with backoff, renewal, rebinding,
 /// expiry. Called every tick.
 pub fn dhcpScan() void {
@@ -327,11 +359,13 @@ pub fn dhcpScan() void {
                 f.dhcp.next_ms = now;
             },
             .renew, .rebind => {
-                if (now >= f.dhcp.expiry_ms) {
+                if (now >= f.dhcp.expiry_ms or (f.dhcp.confirm_by_ms != 0 and now >= f.dhcp.confirm_by_ms and f.nic.link())) {
                     lost(f);
                     start(f);
                     continue;
                 }
+                // Nothing to ask while the cable is out.
+                if (!f.nic.link()) continue;
                 if (f.dhcp.state == .renew and now >= f.dhcp.t2_ms) f.dhcp.state = .rebind;
                 if (now >= f.dhcp.next_ms) {
                     dhcpSend(f, 3, f.dhcp.state == .renew);
@@ -375,14 +409,16 @@ pub fn isLocalAddr(a: addr.Addr) bool {
 }
 
 /// The address the stack speaks with when a socket has none of its own
-/// yet (a datagram to nowhere in particular): the first interface up.
+/// yet (a datagram to nowhere in particular): the fastest interface up.
 fn defaultSrc(v4: bool) ?addr.Addr {
+    var best: ?*const iface.Iface = null;
     for (iface.ifaces[0..iface.n_ifaces]) |*f| {
-        if (!f.up) continue;
-        if (v4 and f.ip4 != 0) return addr.v4Addr(f.ip4);
-        if (!v4 and f.hasIp6()) return f.ip6;
+        if (!f.up or !f.nic.link()) continue;
+        if (if (v4) f.ip4 == 0 else !f.hasIp6()) continue;
+        if (best == null or f.nic.mbps() > best.?.nic.mbps()) best = f;
     }
-    return null;
+    const f = best orelse return null;
+    return if (v4) addr.v4Addr(f.ip4) else f.ip6;
 }
 
 pub fn onLink(f: *const iface.Iface, dst: addr.Addr) bool {
@@ -403,19 +439,59 @@ pub fn onLink(f: *const iface.Iface, dst: addr.Addr) bool {
 
 const Route = struct { f: *iface.Iface, hop: addr.Addr };
 
+/// Where a packet with this source address goes. A source that is one
+/// interface's own address leaves by that interface or not at all: sent
+/// by another, the answer would go to the first, and with its link down
+/// nowhere. So a connection made over the cable does not carry on
+/// half-alive over the radio when the cable is pulled; it waits, goes on
+/// if the cable comes back, and gives up as any connection does whose
+/// far end went quiet. Any other source (none yet, as DHCP's) is routed
+/// by the destination alone.
+pub fn routeFrom(src: ?addr.Addr, dst: addr.Addr) ?Route {
+    const from = src orelse return route(dst);
+    const f = ifaceByAddr(from) orelse return route(dst);
+    if (!f.nic.link()) return null;
+    if (onLink(f, dst)) return .{ .f = f, .hop = dst };
+    if (addr.isV4Mapped(dst)) {
+        if (f.gw4 != 0) return .{ .f = f, .hop = addr.v4Addr(f.gw4) };
+    } else if (f.hasGw6()) return .{ .f = f, .hop = f.gw6 };
+    return null;
+}
+
 /// Where a destination goes: an interface it is on-link for (the hop is
 /// the destination itself), else the first interface with a gateway of
 /// the right family (the hop is the gateway). Null: no way out.
+///
+/// Where more than one interface would do, the one expected to be
+/// fastest is taken (asked for by the user, 2026-12-06): a cable
+/// before a radio. When its link goes, the next takes over for
+/// everything new; when it comes back, it is first again. (Sharing
+/// the load among several is not done.)
+///
+/// An interface whose link is down carries nothing, whatever address it
+/// still holds: a machine with its cable pulled and a wireless network
+/// joined kept sending by the cable, and every connection timed out
+/// (Pi 5, 2026-12-06). Its lease stays, for when the cable is back.
 pub fn route(dst: addr.Addr) ?Route {
     const v4 = addr.isV4Mapped(dst);
+    var best: ?Route = null;
     for (iface.ifaces[0..iface.n_ifaces]) |*f| {
-        if (!f.up) continue;
-        if (onLink(f, dst)) return .{ .f = f, .hop = dst };
+        if (!f.up or !f.nic.link()) continue;
+        if (onLink(f, dst) and faster(f, best)) best = .{ .f = f, .hop = dst };
     }
+    if (best != null) return best;
     for (iface.ifaces[0..iface.n_ifaces]) |*f| {
-        if (!f.up) continue;
-        if (v4 and f.ip4 != 0 and f.gw4 != 0) return .{ .f = f, .hop = addr.v4Addr(f.gw4) };
-        if (!v4 and f.hasIp6() and f.hasGw6()) return .{ .f = f, .hop = f.gw6 };
+        if (!f.up or !f.nic.link()) continue;
+        const reaches = if (v4) f.ip4 != 0 and f.gw4 != 0 else f.hasIp6() and f.hasGw6();
+        if (reaches and faster(f, best)) best = .{ .f = f, .hop = if (v4) addr.v4Addr(f.gw4) else f.gw6 };
     }
-    return null;
+    return best;
+}
+
+/// Whether `f` is the better of two interfaces that both reach a
+/// destination: the one whose card moves more (`Nic.mbps`), and of two
+/// alike the first.
+fn faster(f: *const iface.Iface, than: ?Route) bool {
+    const t = than orelse return true;
+    return f.nic.mbps() > t.f.nic.mbps();
 }

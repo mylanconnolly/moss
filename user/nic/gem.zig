@@ -75,6 +75,8 @@ pub const Gem = struct {
     /// When the PHY was last asked about the link (ms).
     link_asked_ms: u64 = 0,
     link_up: bool = false,
+    /// What the link negotiated, once it has been up.
+    speed_mbps: u32 = 0,
     dev_h: u64 = 0,
     bus: u64 = 0,
     /// Whether the controller's interrupt is armed and bound.
@@ -537,6 +539,7 @@ pub const Gem = struct {
             full = true;
         }
         c.reg(r_ncfgr).* = cfg;
+        c.speed_mbps = speed;
         c.say("link up, {d} Mb/s {s} duplex", .{ speed, if (full) "full" else "half" });
     }
 

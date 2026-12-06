@@ -3692,6 +3692,19 @@ Order (each step ends gate-green):
     scanning first when it has heard nothing lately. Proved against
     the model with a louder decoy of the same name. NOT YET RUN ON
     THE BOARD: that.
+  - Seventh run (2026-12-06): joined by address. Then, with the cable
+    pulled to send by Wi-Fi, `fetch` said "refused": the Ethernet
+    still held its lease and the route was still its. Now (DESIGN,
+    "More than one interface"): an interface with no link carries
+    nothing; of several that reach a destination the fastest is taken
+    (asked for by the user: best expected performance by default, with
+    failover); a connection stays on the interface it was made on; a
+    cable that comes back keeps its lease and asks whether it stands.
+    NOT YET RUN ON THE BOARD: any of that.
+  Asked for by the user (2026-12-06), not started: more elaborate use
+  of several interfaces (sharing load, round-robin). Short of that and
+  also not done: ranking by measurement, not expectation; noticing a
+  link that is up and leads nowhere.
   Not started: speed (the card's interrupt, where today the service's
   clock runs every 10 ms to poll it; the controller's DMA and what
   confines it; the faster bus modes).
@@ -3704,7 +3717,7 @@ Order (each step ends gate-green):
   a frame that arrives while the chip is answering a command is
   dropped; WPA3 and mixed networks that offer only it are "not one
   this system does"; both interfaces leased on one network send by
-  the first (the Ethernet).
+  the first with a link (the Ethernet while its cable is in).
   Known unknowns the board must settle: what clock the controller
   really divides (the probe assumes the devicetree's 200 MHz and logs
   the controller's own claim; too high a guess only runs slow);

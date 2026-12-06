@@ -160,6 +160,9 @@ fn scan() void {
         // A wireless link that went may come back as another network:
         // the lease was the old one's.
         if (f.kind == .sdio and f.told & 1 != 0 and now & 1 == 0) dhcp.linkGone(f);
+        // A cable that is back is most likely back in the same
+        // network: the lease is kept and asked about.
+        if (f.kind != .sdio and f.told & 1 == 0 and now & 1 != 0 and f.up) dhcp.linkBack(f);
         f.told = now;
     }
     if (!changed) return;

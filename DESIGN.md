@@ -1236,6 +1236,41 @@ first. A name heard only protected another way is "not protected the
 way that was asked for", and is not asked for again; before, that
 could only be found out after associating.
 
+**More than one interface (2026-12-06).** The route took the first
+interface that was up and on-link, and "up" is "holds an address".
+With the cable pulled the Ethernet still held its lease, so everything
+went to a dead link and timed out while Wi-Fi sat joined beside it.
+What the stack does now, in `net/dhcp.zig`:
+- **An interface with no link carries nothing**, whatever address it
+  holds. The route and the default source address pass over it.
+- **Of several that reach a destination, the fastest** (the user,
+  2026-12-06: default to the one most likely to perform best, with
+  failover). `Nic.mbps` is the rank: a cable's negotiated speed; for
+  the wireless card 20, which is what it moves as driven today, not
+  what its radio could do; a virtual card stands as a fast cable. Of
+  two alike, the first. So the cable is used while it is in, the radio
+  takes everything new when it is pulled, and the cable is first
+  again when it is back. The rank is an expectation, not a
+  measurement; nothing is measured yet.
+- **A connection stays on the interface it was made on.** A packet
+  whose source is one interface's address leaves by that interface or
+  not at all (`routeFrom`): sent by another, its answer goes to the
+  first one's address. A connection made over the cable waits when the
+  cable is pulled, goes on if it comes back, and gives up by
+  retransmission like any whose far end went quiet. It is not moved to
+  the radio: its address is the cable's.
+- **A cable that comes back keeps its lease and asks about it**
+  (`linkBack`): the same network is the likely one, so the address
+  stays in use and the server is asked at once. No confirmation in
+  20 s (a switch holds a new link's port back for several), or a
+  refusal, and the lease is dropped and asked for afresh. The radio's
+  lease is dropped when its link goes, as before: its next link may be
+  any network.
+
+Not done: sharing load among interfaces; noticing a link that is up
+and leads nowhere (a gateway that stopped answering); telling a
+waiting connection at once that its interface is gone.
+
 Not done here: `wifi-forget` of the network joined now does not leave
 it; the saved list is one for the machine, not per user; a prompt
 with no echo exists only in the serial shell.
