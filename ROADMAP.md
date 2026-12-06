@@ -3751,6 +3751,16 @@ Order (each step ends gate-green):
     one included, and whether DDR50 took is not known either: the
     board boots `quiet` and the lines that say were not shown.
     `wifi-tally` says both now. NOT YET RUN ON THE BOARD: that.
+  - Twelfth run (2026-12-06): no storm, and three fetches at 22.2,
+    19.8 and 20.9 MB/s, where Raspberry Pi OS did 21.4, 21.4, 29.5
+    and 23.1. The first with the interrupt really in use. `wifi-tally`
+    was not sent, so that DDR50 took is inferred from the speed (20 is
+    80% of what high speed carries) and not read.
+    Open from that boot's log: the first join by itself said "no
+    network called Nexus-5G answered" a second after the card came
+    up, and the network was joined on a later try; and with the cable
+    out the service gave up waiting for a lease ("a lease or a gateway
+    did not come; serving anyway") before Wi-Fi had one.
   Asked for by the user (2026-12-06): say what the link is (the
   standard, the channel's width, the rate the chip is sending at), so
   a speed can be judged against it. Not started.
