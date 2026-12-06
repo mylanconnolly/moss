@@ -3730,6 +3730,14 @@ Order (each step ends gate-green):
     were not sent, so whether the clock still finds frames the
     interrupt did not say is not known. The bus as driven (50 MHz,
     four lines) carries 25 MB/s at most.
+  - Raspberry Pi OS on the same board, network and access point
+    (2026-12-06, the user): four fetches of the same file at 21.4,
+    21.4, 29.5 and 23.1 MB/s, against 15 here. More than the 25 MB/s
+    the bus carries as this system drives it, and the devicetree
+    says why: the controller's node has `sd-uhs-ddr50` and
+    `mmc-ddr-3_3v`, so Linux clocks data on both edges of 50 MHz
+    (50 MB/s). The target for speed is that mode, then the
+    controller's DMA.
   Asked for by the user (2026-12-06): say what the link is (the
   standard, the channel's width, the rate the chip is sending at), so
   a speed can be judged against it. Not started.
