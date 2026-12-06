@@ -230,6 +230,9 @@ pub fn Chip(comptime Host: type) type {
         glom_n: usize = 0,
         glommed: u64 = 0,
         glom_lost: u32 = 0,
+        /// The last `poll` stopped with frames still waiting: the
+        /// next one reads on without being told there are any.
+        more: bool = false,
         rx: [glom_max]u8 = undefined,
         tx: [frame_max]u8 = undefined,
         ctl: [frame_max]u8 = undefined,
@@ -614,6 +617,11 @@ pub fn Chip(comptime Host: type) type {
         /// frames were taken.
         pub fn poll(c: *Self, sink: anytype) Error!u32 {
             var status = try c.read32(c.sdiod.base + sd_intstatus) & host_int_mask;
+            // Frames left waiting by the last call are still there,
+            // and the firmware says "a frame" once, when the first
+            // came: without this they waited for the next to arrive.
+            if (c.more) status |= int_frame;
+            c.more = false;
             if (status == 0) return 0;
             try c.write32(c.sdiod.base + sd_intstatus, status);
             if (status & int_host != 0) {
@@ -627,8 +635,20 @@ pub fn Chip(comptime Host: type) type {
             }
             if (status & int_frame == 0) return 0;
             var taken: u32 = 0;
-            while (taken < 50) : (taken += 1) {
-                if (!try c.readFrame(sink)) break;
+            while (true) {
+                const got = c.readFrame(sink) catch |e| {
+                    // The bus failed partway through a frame: the
+                    // chip is told to drop it and send it again, as
+                    // for one whose header was bad.
+                    c.rxFail() catch {};
+                    return e;
+                };
+                if (!got) break;
+                taken += 1;
+                if (taken == 50) {
+                    c.more = true;
+                    break;
+                }
             }
             return taken;
         }

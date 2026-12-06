@@ -60,6 +60,8 @@ var looking = false;
 /// The network last joined was one the list chose.
 var chose = false;
 const look_every_ms = 20_000;
+/// How long one look at the card may go on while frames keep coming.
+const linger_ms = 3;
 
 /// A network is about to be joined because someone named it.
 pub fn byHand() void {
@@ -99,6 +101,12 @@ pub const Wifi = struct {
     last_poll: u64 = 0,
     said: wifista.State = .idle,
     said_why: wifista.Why = .none,
+    polls: u64 = 0,
+    polls_empty: u64 = 0,
+    polls_cut: u64 = 0,
+    tallied_ms: u64 = 0,
+    tallied_wrong: u64 = 0,
+    tallied_moved: u64 = 0,
 
     pub fn open(dev_h: u64, _: u64, aux: nic.Aux) Wifi {
         log_h = aux.log;
@@ -193,8 +201,34 @@ pub const Wifi = struct {
         };
         var up: Up = .{ .w = w, .ctx = ctx };
         const now_ms = usys.nowMs();
-        sta.poll(now_ms, &up, Up.frame);
+        // While frames keep coming, keep taking them: the card raises
+        // no interrupt here, so a burst that outruns one look would
+        // wait for the clock (10 ms) or the next request. Until two
+        // looks in a row find nothing, or `linger_ms` is up so that
+        // the service's clients are not kept waiting.
+        const began = usys.cycles();
+        const budget = usys.cycleHz() / 1000 * linger_ms;
+        var empty: u32 = 0;
+        var any = false;
+        while (true) {
+            w.polls += 1;
+            const got = sta.poll(now_ms, &up, Up.frame);
+            if (got != 0) {
+                any = true;
+                empty = 0;
+            } else {
+                w.polls_empty += 1;
+                empty += 1;
+            }
+            if (!any or empty == 2 or sta.state != .joined) break;
+            if (usys.cycles() -% began > budget) {
+                w.polls_cut += 1;
+                break;
+            }
+        }
+        w.last_poll = usys.cycles();
         w.tell();
+        w.tally(now_ms);
         w.auto(now_ms);
         w.tell();
     }
@@ -233,6 +267,23 @@ pub const Wifi = struct {
         look_at_ms = now_ms + look_every_ms;
         sta.scan(now_ms) catch return;
         looking = true;
+    }
+
+    /// Say in the log what the card has moved and what went wrong on
+    /// the way, when something has and not more often than every five
+    /// seconds: the numbers that tell a slow link from a lossy one.
+    fn tally(w: *Wifi, now_ms: u64) void {
+        if (now_ms -% w.tallied_ms < 5000) return;
+        const wrong: u64 = @as(u64, sta.bus_errors) + chip.bad_frames + chip.glom_lost + chip.rx_gaps + sta.dropped + sta.no_room;
+        const moved = chip.frames_in + chip.frames_out;
+        if (wrong == w.tallied_wrong and (moved -% w.tallied_moved < 2000)) return;
+        w.tallied_ms = now_ms;
+        w.tallied_wrong = wrong;
+        w.tallied_moved = moved;
+        say("{d} frames in ({d} of them several as one), {d} out; {d} looks, {d} found nothing, {d} cut short", .{ chip.frames_in, chip.glommed, chip.frames_out, w.polls, w.polls_empty, w.polls_cut });
+        if (wrong != 0) warn("so far: {d} bus errors (last {s}; SD command {d}, controller error bits {x:0>4}), {d} bad headers, {d} superframes given up, {d} out of sequence, {d} frames dropped while a command was answered, {d} not sent for want of room", .{
+            sta.bus_errors, if (sta.last_error) |e| @errorName(e) else "none", chip.card.failed_cmd, host.last_error, chip.bad_frames, chip.glom_lost, chip.rx_gaps, sta.dropped, sta.no_room,
+        });
     }
 
     /// Say in the log what changed.

@@ -3701,6 +3701,18 @@ Order (each step ends gate-green):
     failover); a connection stays on the interface it was made on; a
     cable that comes back keeps its lease and asks whether it stands.
     NOT YET RUN ON THE BOARD: any of that.
+  - Eighth run (2026-12-06): failover works; Wi-Fi moves 1 to
+    2.8 MB/s and three fetches of 43 MB each ended "timed out
+    mid-body" (at 41.9, 42.0 and 11.0 MB). No log of those runs yet,
+    so the cause is not known. Three flaws found by reading and
+    fixed: a look at the card took at most 50 frames and left the
+    rest until the firmware next said "a frame" (it says so once);
+    one bus error on any look ended the network (now eight in a row
+    do, and a frame the bus failed on is asked for again); and
+    nothing kept looking while frames were coming (now up to 3 ms a
+    look). The card says in the log every five seconds what it moved
+    and what went wrong. NOT YET RUN ON THE BOARD: that. Whether any
+    of the three was the stall is for the next log to say.
   Asked for by the user (2026-12-06), not started: more elaborate use
   of several interfaces (sharing load, round-robin). Short of that and
   also not done: ranking by measurement, not expectation; noticing a

@@ -1267,6 +1267,25 @@ What the stack does now, in `net/dhcp.zig`:
   lease is dropped when its link goes, as before: its next link may be
   any network.
 
+**Polling the card, second cut (2026-12-06).** First numbers from
+the board: 1 to 2.8 MB/s, and long fetches stalling. Fixed by reading
+the code, before any log of a stall:
+- `Chip.poll` stopped at 50 frames and forgot there were more. The
+  firmware raises "a frame" when the first arrives, not for each, so
+  the rest sat until new traffic. It remembers (`more`) and the next
+  call reads on.
+- An error from one look (`Station.poll`) tore the network down, and
+  the lease with it. A look that fails is counted; the frame the bus
+  failed on is refused back to the chip to be sent again; eight
+  failed looks in a row, or a halted firmware, is the end.
+- The arm keeps looking while frames come, to 3 ms a call: without
+  an interrupt a burst otherwise waited for the 10 ms clock.
+- Every five seconds in which the card moved 2 000 frames or a fault
+  counter changed, the log has the tally: frames each way, looks and
+  empty looks, and each kind of loss.
+The interrupt is still the thing to do: `dtsvc` registers no
+interrupt for a platform device, so it starts there.
+
 Not done: sharing load among interfaces; noticing a link that is up
 and leads nowhere (a gateway that stopped answering); telling a
 waiting connection at once that its interface is gone.

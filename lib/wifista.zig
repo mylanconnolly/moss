@@ -74,6 +74,7 @@ const join_ms = 15_000;
 const handshake_ms = 10_000;
 const scan_ms = 10_000;
 const retry_ms = 5_000;
+const bus_errors_max = 8;
 /// How long what a scan heard is taken as what is there.
 const fresh_ms = 30_000;
 
@@ -124,6 +125,11 @@ pub fn Station(comptime Host: type) type {
         /// Frames that were not the handshake's before it was done.
         early: u64 = 0,
         joins: u32 = 0,
+        /// Looks at the chip that failed on the bus, in all and in a
+        /// row; frames for the network that the chip had no room for.
+        bus_errors: u32 = 0,
+        bus_errors_running: u32 = 0,
+        no_room: u64 = 0,
         last_error: ?anyerror = null,
         /// The handshake library's last refusal, for whoever reports.
         last_wpa: ?wpa.Error = null,
@@ -290,13 +296,24 @@ pub fn Station(comptime Host: type) type {
         /// One whole Ethernet frame out; false when it cannot go now.
         pub fn send(s: *Self, frame: []const u8) bool {
             if (s.state != .joined) return false;
-            s.chip.sendData(frame) catch return false;
+            s.chip.sendData(frame) catch |e| {
+                if (e == bcm43.Error.NoCredit) s.no_room += 1 else {
+                    s.last_error = e;
+                    s.bus_errors += 1;
+                }
+                return false;
+            };
             return true;
         }
 
         /// Take what the chip has: frames for the stack go to
         /// `onFrame`, everything else is acted on here.
-        pub fn poll(s: *Self, now_ms: u64, ctx: anytype, comptime onFrame: fn (@TypeOf(ctx), []const u8) void) void {
+        ///
+        /// Returns how many frames the chip handed over. One look
+        /// that fails on the bus is not the end of the network: the
+        /// card is asked again at the next, and what was lost is sent
+        /// again by whoever sent it. `bus_errors_max` in a row is.
+        pub fn poll(s: *Self, now_ms: u64, ctx: anytype, comptime onFrame: fn (@TypeOf(ctx), []const u8) void) u32 {
             const Up = struct {
                 s: *Self,
                 ctx: @TypeOf(ctx),
@@ -308,8 +325,19 @@ pub fn Station(comptime Host: type) type {
                 }
             };
             var up: Up = .{ .s = s, .ctx = ctx };
-            _ = s.chip.poll(&up) catch |e| return s.chipFailed(e);
+            const taken = s.chip.poll(&up) catch |e| blk: {
+                s.last_error = e;
+                s.bus_errors += 1;
+                s.bus_errors_running += 1;
+                if (e == bcm43.Error.FirmwareHalted or s.bus_errors_running >= bus_errors_max) {
+                    s.chipFailed(e);
+                    return 0;
+                }
+                break :blk 0;
+            };
+            if (taken != 0) s.bus_errors_running = 0;
             s.settle(now_ms);
+            return taken;
         }
 
         /// The sink while a command is being answered.

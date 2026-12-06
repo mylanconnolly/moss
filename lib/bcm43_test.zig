@@ -989,7 +989,7 @@ test "a station joins a WPA2 network: the handshake, both keys, then frames" {
     // A scan fills the table.
     try s.scan(0);
     var t: u64 = 0;
-    while (s.scanning and t < 100) : (t += 1) s.poll(t, &up, Up.frame);
+    while (s.scanning and t < 100) : (t += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expect(!s.scanning);
     try testing.expectEqual(@as(usize, 2), s.n_nets);
     try testing.expectEqualStrings("moss-test-ap", s.nets[0].name());
@@ -1002,7 +1002,7 @@ test "a station joins a WPA2 network: the handshake, both keys, then frames" {
 
     s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
     try testing.expectEqual(wifista.State.joining, s.state);
-    while (s.state != .joined and t < 200) : (t += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .joined and t < 200) : (t += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.joined, s.state);
     try testing.expect(r.model.handshook);
     try testing.expectEqualSlices(u8, &ap_wpa2, &s.bssid);
@@ -1029,12 +1029,12 @@ test "a station joins a WPA2 network: the handshake, both keys, then frames" {
     in[0] = 0x20;
     in[16] = 0x08;
     r.model.push(2, &in);
-    s.poll(t, &up, Up.frame);
+    _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(@as(u32, 1), up.frames);
 
     // A new group key while joined.
     r.model.pushEapol(&wpa.unhex(wpa.ref_g1));
-    s.poll(t, &up, Up.frame);
+    _ = s.poll(t, &up, Up.frame);
     try testing.expect(r.model.keys[2].set);
     try testing.expectEqual(@as(u8, 0x70), r.model.keys[2].key[0]);
     try testing.expectEqual(wifista.State.joined, s.state);
@@ -1042,16 +1042,16 @@ test "a station joins a WPA2 network: the handshake, both keys, then frames" {
     // The network goes: said, and joined again after a while, with
     // the same key, the handshake from the start.
     r.model.pushEventFrom(16, 0, 0, ap_wpa2);
-    s.poll(t, &up, Up.frame);
+    _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.idle, s.state);
     try testing.expectEqual(wifista.Why.lost, s.why);
     try testing.expect(!s.send(&frame));
-    s.poll(t + 1000, &up, Up.frame);
+    _ = s.poll(t + 1000, &up, Up.frame);
     try testing.expectEqual(wifista.State.idle, s.state);
     t += 6000;
     r.model.handshook = false;
     var n: u32 = 0;
-    while (s.state != .joined and n < 100) : (n += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .joined and n < 100) : (n += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.joined, s.state);
     try testing.expect(r.model.handshook);
 
@@ -1059,7 +1059,7 @@ test "a station joins a WPA2 network: the handshake, both keys, then frames" {
     s.leave();
     try testing.expectEqual(wifista.Why.left, s.why);
     try testing.expect(r.model.disassocs >= 1);
-    s.poll(t + 60_000, &up, Up.frame);
+    _ = s.poll(t + 60_000, &up, Up.frame);
     try testing.expectEqual(wifista.State.idle, s.state);
     try testing.expect(s.pmk == null);
     try testing.expectEqual(@as(u32, 0), r.model.bad_frames);
@@ -1079,7 +1079,7 @@ test "a station: the first handshake frame before the join is said, the wrong pa
     // that the join worked: it is kept until then.
     r.model.eapol_first = true;
     s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
-    while (s.state != .joined and t < 100) : (t += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .joined and t < 100) : (t += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.joined, s.state);
     r.model.eapol_first = false;
 
@@ -1090,32 +1090,32 @@ test "a station: the first handshake frame before the join is said, the wrong pa
     wrong[0] ^= 1;
     s.join("moss-test-ap", wrong, t);
     var n: u32 = 0;
-    while (n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    while (n < 50) : (n += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.handshake, s.state);
     try testing.expect(!r.model.handshook);
     t += 11_000;
-    s.poll(t, &up, Up.frame);
+    _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.idle, s.state);
     try testing.expectEqual(wifista.Why.refused, s.why);
     try testing.expect(!s.want and s.pmk == null);
-    s.poll(t + 60_000, &up, Up.frame);
+    _ = s.poll(t + 60_000, &up, Up.frame);
     try testing.expectEqual(wifista.State.idle, s.state);
 
     // No network of that name: said, and looked for again later.
     s.join("nowhere", null, t);
     n = 0;
-    while (s.state != .idle and n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .idle and n < 50) : (n += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.Why.not_found, s.why);
     try testing.expect(s.want);
     const joins = s.joins;
-    s.poll(t + 6000, &up, Up.frame);
+    _ = s.poll(t + 6000, &up, Up.frame);
     try testing.expectEqual(joins + 1, s.joins);
 
     // An open network: joined when the firmware says so.
     t += 10_000;
     s.join("open cafe", null, t);
     n = 0;
-    while (s.state != .joined and n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .joined and n < 50) : (n += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.joined, s.state);
     try testing.expectEqualSlices(u8, &ap_open, &s.bssid);
 
@@ -1123,7 +1123,7 @@ test "a station: the first handshake frame before the join is said, the wrong pa
     // here, not joined in the clear.
     s.join("open cafe", wpa.unhex(wpa.ref_pmk), t);
     n = 0;
-    while (s.state != .idle and n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .idle and n < 50) : (n += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.idle, s.state);
     try testing.expect(s.why == .not_found or s.why == .unsupported);
     try testing.expectEqual(@as(u32, 0), r.host.violations);
@@ -1143,7 +1143,7 @@ test "a station: of two access points with one name it joins the one it can, by 
     r.model.decoy = true;
     s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
     try testing.expect(s.seeking);
-    while (s.state != .joined and t < 200) : (t += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .joined and t < 200) : (t += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.State.joined, s.state);
     try testing.expectEqualSlices(u8, &ap_wpa2, &s.bssid);
     try testing.expectEqual(@as(usize, 3), s.n_nets);
@@ -1159,7 +1159,7 @@ test "a station: of two access points with one name it joins the one it can, by 
     r.model.decoy = false;
     s.join("moss-test-ap", null, t);
     var n: u32 = 0;
-    while (s.state != .idle and n < 100) : (n += 1) s.poll(t, &up, Up.frame);
+    while (s.state != .idle and n < 100) : (n += 1) _ = s.poll(t, &up, Up.frame);
     try testing.expectEqual(wifista.Why.unsupported, s.why);
     try testing.expect(!s.want);
     try testing.expectEqual(@as(u32, 0), r.model.joins_by_name);
@@ -1170,11 +1170,35 @@ test "a station: of two access points with one name it joins the one it can, by 
     s.join("open cafe", null, t + 1000);
     try testing.expect(!s.seeking);
     n = 0;
-    while (s.state != .joined and n < 100) : (n += 1) s.poll(t + 1000, &up, Up.frame);
+    while (s.state != .joined and n < 100) : (n += 1) _ = s.poll(t + 1000, &up, Up.frame);
     try testing.expectEqual(wifista.State.joined, s.state);
     s.leave();
     s.join("open cafe", null, t + 100_000);
     try testing.expect(s.seeking);
     s.leave();
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
+}
+
+test "a station: more frames than one look takes are taken by the next, with no new word from the chip" {
+    var rig = try stationRig();
+    const r = rig.r;
+    defer r.free();
+    const s = &rig.s;
+    s.chip = &r.chip;
+    var up: Up = .{};
+    var t: u64 = 0;
+    s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
+    while (s.state != .joined and t < 200) : (t += 1) _ = s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.joined, s.state);
+
+    var in: [80]u8 = @splat(0);
+    in[0] = 0x20;
+    in[16] = 0x08;
+    for (0..60) |_| r.model.push(2, &in);
+    try testing.expectEqual(@as(u32, 50), s.poll(t, &up, Up.frame));
+    try testing.expect(r.chip.more);
+    try testing.expectEqual(@as(u32, 10), s.poll(t, &up, Up.frame));
+    try testing.expectEqual(@as(u32, 0), s.poll(t, &up, Up.frame));
+    try testing.expectEqual(@as(u32, 60), up.frames);
     try testing.expectEqual(@as(u32, 0), r.host.violations);
 }
