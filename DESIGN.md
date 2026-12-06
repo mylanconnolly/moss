@@ -1126,6 +1126,17 @@ error as the end. A bus that can garble a frame is not broken; the
 driver now counts the frame, keeps the first bad header for the log,
 asks the chip to send again and goes on.
 
+Its third (2026-12-06): a scan, ten networks in under a second. And
+the bad header was not garbled at all. It was a superframe, several
+frames sent as one read, announced by a descriptor frame the library
+passed over; Linux's driver asks for these (`bus:rxglom`) only on
+some hosts, which read here as "off unless asked". This firmware
+sends them unasked. Lesson: what the reference driver switches on is
+not thereby off by default; the device decides, and a driver has to
+take what the device may send. `readFrame` keeps the descriptor's
+list of the room each frame takes and walks the superframe by it,
+checking each frame's own header.
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the

@@ -3653,6 +3653,13 @@ Order (each step ends gate-green):
     that ended everything; it is now counted, the first one kept for
     the log, the chip told to send again, and the link carries on, as
     Linux's does. What that header was is the next thing to learn.
+  - Third run (2026-12-06): all seven steps; ten networks listed in
+    860 ms. The refused header was a superframe: this firmware sends
+    several frames as one without being asked (a descriptor on the
+    glom channel, then the frames in one read), which the library had
+    left out as something only asked for. Four were refused and their
+    frames lost. The library takes them apart now, proved against the
+    model. NOT YET RUN ON THE BOARD: that.
   Not started, in order: joining an open network and frames to the network service
   (a `Nic` beside `gem` and `virtio`); WPA2 (the handshake library
   driven by the EAPOL frames, keys installed with `wsec_key`); the
@@ -3662,9 +3669,8 @@ Order (each step ends gate-green):
   Known unknowns the board must settle: what clock the controller
   really divides (the probe assumes the devicetree's 200 MHz and logs
   the controller's own claim; too high a guess only runs slow);
-  whether the bootloader leaves the six lines connected; whether the
-  first frame's sequence number is as read; the D0 stepping's pin
-  table (this board's tree says C0). Residuals already: the
+  the D0 stepping's pin table (this board is C0, and that table is
+  right). Residuals already: the
   controller code is in `sdhci.zig` and `sdiohost.zig` twice; the
   pages the two pin blocks are registered as hold other blocks of the
   SoC too; the controller can be told to write memory (DMA) and

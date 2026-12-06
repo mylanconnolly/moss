@@ -200,8 +200,8 @@ export fn umain(log: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) ca
         usys.sleepMs(5);
     }
     say("step 7: {d} networks in {d} ms{s}", .{ sink.networks, usys.nowMs() - began, if (sink.scan_done) "" else "; the scan did not say it was done" });
-    say("done: {d} frames in, {d} out, {d} events, {d} out of sequence, {d} SD commands; powering the chip off", .{
-        chip.frames_in, chip.frames_out, sink.events, chip.rx_gaps, host.commands,
+    say("done: {d} frames in ({d} of them sent several as one, {d} such lost), {d} out, {d} events, {d} out of sequence, {d} SD commands; powering the chip off", .{
+        chip.frames_in, chip.glommed, chip.glom_lost, chip.frames_out, sink.events, chip.rx_gaps, host.commands,
     });
     badFrames();
     host.close();

@@ -439,6 +439,40 @@ const Model = struct {
         m.intstatus |= 0x40;
     }
 
+    /// Frames sent as one, as the firmware does unasked: a descriptor
+    /// of the room each takes (padded to 16), then the superframe.
+    pub fn pushGlom(m: *Model, channels: []const u8, payloads: []const []const u8) void {
+        var desc: [64]u8 = undefined;
+        var sup: [1900]u8 = @splat(0);
+        var at: usize = 0;
+        for (channels, payloads, 0..) |ch, p, i| {
+            const lead: usize = if (i == 0) 12 else 0;
+            const sub = sup[at + lead ..];
+            const len = 12 + p.len;
+            std.mem.writeInt(u16, sub[0..2], @intCast(len), .little);
+            std.mem.writeInt(u16, sub[2..4], ~@as(u16, @intCast(len)), .little);
+            sub[4] = m.my_seq +% @as(u8, @intCast(i));
+            sub[5] = ch;
+            sub[7] = 12;
+            sub[9] = m.host_seq +% m.credit;
+            @memcpy(sub[12..][0..p.len], p);
+            const room = (lead + len + 15) & ~@as(usize, 15);
+            std.mem.writeInt(u16, desc[2 * i ..][0..2], @intCast(room), .little);
+            at += room;
+        }
+        m.push(0x83, desc[0 .. 2 * channels.len]);
+        // push() leaves two bytes between header and payload; the
+        // superframe's own header is the 12 its first room allows for.
+        m.push(3, sup[14..at]);
+        const f = &m.queue[(m.q_head + m.q_len - 1) % m.queue.len];
+        @memcpy(f.bytes[12..at], sup[12..at]);
+        f.bytes[7] = 12;
+        std.mem.writeInt(u16, f.bytes[0..2], @intCast(at), .little);
+        std.mem.writeInt(u16, f.bytes[2..4], ~@as(u16, @intCast(at)), .little);
+        f.len = at;
+        m.my_seq +%= @intCast(channels.len - 1);
+    }
+
     pub fn fifoRead(m: *Model, func: u3, addr: u32, buf: []u8) bool {
         @memset(buf, 0);
         if (func != 2 or addr != 0x8000 or m.window() != cc_base) return false;
@@ -671,6 +705,16 @@ test "frames to and from the network, events, and a frame that cannot be trusted
     try testing.expectEqual(@as(u32, 1), sink.events);
     try testing.expectEqual(@as(usize, 36), sink.last_len);
     try testing.expectEqual(@as(u32, 0), try c.poll(&sink));
+
+    // Three frames sent as one, as the firmware does unasked: each
+    // comes out as itself.
+    r.model.pushGlom(&.{ 1, 2, 1 }, &.{ in[0..40], in[0..120], in[0..60] });
+    try testing.expectEqual(@as(u32, 2), try c.poll(&sink));
+    try testing.expectEqual(@as(u32, 2), sink.datas);
+    try testing.expectEqual(@as(u32, 3), sink.events);
+    try testing.expectEqual(@as(usize, 56), sink.last_len);
+    try testing.expectEqual(@as(u64, 3), c.glommed);
+    try testing.expectEqual(@as(u32, 0), c.glom_lost);
 
     // The window: the firmware grants eight; the ninth frame waits.
     var sent: u32 = 0;

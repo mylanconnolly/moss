@@ -133,6 +133,8 @@ const first_read = 64;
 /// The largest frame either way: a control message of 1518 bytes or an
 /// Ethernet frame, with the headers.
 pub const frame_max = 2048;
+/// The largest superframe taken: several frames sent as one.
+pub const glom_max = 32768;
 
 // Commands (fwil.h).
 pub const c_up: u32 = 2;
@@ -213,7 +215,14 @@ pub fn Chip(comptime Host: type) type {
         /// Frames refused for their header, and the first such header.
         bad_frames: u32 = 0,
         bad_header: [16]u8 = @splat(0),
-        rx: [frame_max]u8 = undefined,
+        /// The room each frame of the next superframe takes, from its
+        /// descriptor; frames taken out of superframes; superframes
+        /// (or the rest of one) given up on.
+        glom_room: [32]u16 = undefined,
+        glom_n: usize = 0,
+        glommed: u64 = 0,
+        glom_lost: u32 = 0,
+        rx: [glom_max]u8 = undefined,
         tx: [frame_max]u8 = undefined,
         ctl: [frame_max]u8 = undefined,
 
@@ -617,34 +626,95 @@ pub fn Chip(comptime Host: type) type {
         }
 
         /// One frame from function 2; false when there is none.
+        ///
+        /// The firmware may send several frames as one (a "glom"): a
+        /// descriptor frame on the glom channel listing the room each
+        /// takes, then a superframe, a header of its own followed by
+        /// the frames, each with its own header, in that room
+        /// (brcmf_sdio_rxglom). This firmware does it unasked.
         fn readFrame(c: *Self, sink: anytype) Error!bool {
             try c.setWindow(c.cc.base);
             try c.card.read(2, 0x8000, c.rx[0..first_read], false);
             const len: usize = std.mem.readInt(u16, c.rx[0..2], .little);
             const chk = std.mem.readInt(u16, c.rx[2..4], .little);
             if (len == 0 and chk == 0) return false;
-            if (@as(u16, @intCast(len)) ^ chk != 0xffff or len < hdr_len or len > frame_max) {
+            const glom = c.rx[5] & 0xf == @intFromEnum(Channel.glom);
+            const most: usize = if (glom) glom_max else frame_max;
+            if (@as(u16, @intCast(len)) ^ chk != 0xffff or len < hdr_len or len > most) {
                 return c.badFrame();
             }
             if (len > first_read) {
                 const rest = (len - first_read + 3) & ~@as(usize, 3);
-                if (first_read + rest > frame_max) return c.badFrame();
+                if (first_read + rest > most) return c.badFrame();
                 try c.card.read(2, 0x8000, c.rx[first_read .. first_read + rest], false);
             }
             const seq = c.rx[4];
             if (c.rx_any and seq != c.rx_seq +% 1) c.rx_gaps += 1;
             c.rx_seq = seq;
             c.rx_any = true;
-            c.tx_max = c.rx[9];
+            c.noteWindow(c.rx[9]);
+            const doff: usize = c.rx[7];
+            if (doff < hdr_len or doff > len) return true;
+            if (!glom) {
+                c.deliver(c.rx[0..len], sink);
+                return true;
+            }
+            if (c.rx[5] & 0x80 != 0) {
+                // The descriptor: the room each frame of the
+                // superframe to come takes, two bytes each.
+                const d = c.rx[doff..len];
+                c.glom_n = 0;
+                if (d.len == 0 or d.len % 2 != 0 or d.len / 2 > c.glom_room.len) return true;
+                for (0..d.len / 2) |i| c.glom_room[i] = std.mem.readInt(u16, d[2 * i ..][0..2], .little);
+                c.glom_n = d.len / 2;
+                return true;
+            }
+            // The superframe. Without the descriptor there is no
+            // telling where its frames start.
+            const n = c.glom_n;
+            c.glom_n = 0;
+            if (n == 0) {
+                c.glom_lost += 1;
+                return true;
+            }
+            var at: usize = 0;
+            for (c.glom_room[0..n], 0..) |room, i| {
+                // The first frame's room holds the superframe's
+                // header too.
+                const from = if (i == 0) doff else at;
+                at += room;
+                if (from + hdr_len > len) break;
+                const sub = c.rx[from..];
+                const sublen: usize = std.mem.readInt(u16, sub[0..2], .little);
+                const subchk = std.mem.readInt(u16, sub[2..4], .little);
+                if (@as(u16, @intCast(sublen)) ^ subchk != 0xffff or sublen < hdr_len or from + sublen > len) {
+                    c.glom_lost += 1;
+                    break;
+                }
+                c.rx_seq = sub[4];
+                c.noteWindow(sub[9]);
+                const sdoff: usize = sub[7];
+                if (sdoff < hdr_len or sdoff > sublen) continue;
+                c.glommed += 1;
+                c.deliver(sub[0..sublen], sink);
+            }
+            return true;
+        }
+
+        fn noteWindow(c: *Self, max: u8) void {
+            c.tx_max = max;
             // A window that makes no sense is cut to two (sdio.c does
             // the same, and says so).
             if (c.tx_max -% c.tx_seq > 0x40) c.tx_max = c.tx_seq +% 2;
-            const doff: usize = c.rx[7];
-            if (doff < hdr_len or doff > len) return true;
-            const payload = c.rx[doff..len];
+        }
+
+        /// One whole frame, header checked, to whoever it is for.
+        fn deliver(c: *Self, f: []const u8, sink: anytype) void {
+            const payload = f[f[7]..];
             c.frames_in += 1;
-            switch (@as(Channel, @enumFromInt(c.rx[5] & 0xf))) {
+            switch (@as(Channel, @enumFromInt(f[5] & 0xf))) {
                 .control => {
+                    if (payload.len > c.ctl.len) return;
                     @memcpy(c.ctl[0..payload.len], payload);
                     c.ctl_len = payload.len;
                     c.ctl_ready = true;
@@ -652,14 +722,13 @@ pub fn Chip(comptime Host: type) type {
                 .event, .data => {
                     // The data header: its fourth byte is how many
                     // more words come before the frame.
-                    if (payload.len < 4) return true;
+                    if (payload.len < 4) return;
                     const skip = 4 + @as(usize, payload[3]) * 4;
-                    if (skip > payload.len) return true;
-                    if (c.rx[5] & 0xf == @intFromEnum(Channel.event)) sink.event(payload[skip..]) else sink.data(payload[skip..]);
+                    if (skip > payload.len) return;
+                    if (f[5] & 0xf == @intFromEnum(Channel.event)) sink.event(payload[skip..]) else sink.data(payload[skip..]);
                 },
                 else => {},
             }
-            return true;
         }
 
         /// A frame whose header cannot be believed: remembered (the
