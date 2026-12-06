@@ -3634,6 +3634,13 @@ Order (each step ends gate-green):
   - ✅ scanning in the library (the firmware's `escan`, its event
     frames, a network's name, channel, strength and elements), and as
     the probe's last step. NOT YET RUN ON THE BOARD.
+  - First run on the board (2026-12-05): refused before it started.
+    Root held 16 devices, the Pi already registered exactly 16, and
+    the three more went past the end unsaid: the RP1 link's message
+    block, the SoC's pins and the Wi-Fi controller were handed to
+    nothing (so that build also ran the Ethernet card polled). Root
+    holds 32 now, the kernel's table's size, and says when an
+    enumerator has more.
   Not started, in order: joining an open network and frames to the network service
   (a `Nic` beside `gem` and `virtio`); WPA2 (the handshake library
   driven by the EAPOL frames, keys installed with `wsec_key`); the

@@ -35,7 +35,9 @@ const entropy_h: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 const platform_h: u64 = @bitCast(shared.Handle{ .slot = 3, .generation = 1 });
 const ecam_h: u64 = @bitCast(shared.Handle{ .slot = 4, .generation = 1 });
 const mmio_h: u64 = @bitCast(shared.Handle{ .slot = 5, .generation = 1 });
-const max_devices = 16;
+// As many as the kernel's table holds (kernel/pci.zig): the Pi 5
+// registers 19.
+const max_devices = 32;
 var devices: [max_devices]struct { cap: u64, kind: u64 } = undefined;
 var ndevices: usize = 0;
 const max_init_restarts = 1;
@@ -191,7 +193,7 @@ fn enumerate(log_h: u64) void {
     // (x86_64: ACPI) has no tree, and no such enumerator yet.
     if (builtin.cpu.arch == .aarch64) {
         if (startEnumerator(log_h, .dtsvc, "dtsvc")) |e| {
-            if (boot.giveCap(e.chan, .platform, platform_h) and boot.give(e.chan, .go, 0)) collect(e.chan);
+            if (boot.giveCap(e.chan, .platform, platform_h) and boot.give(e.chan, .go, 0)) collect(log_h, e.chan);
             _ = usys.capDrop(e.chan);
             _ = usys.capDrop(e.ctl);
         }
@@ -200,7 +202,7 @@ fn enumerate(log_h: u64) void {
     if (usys.windowMap(ecam_h, 0, 0).err != .ok) return;
     const e = startEnumerator(log_h, .pcisvc, "pcisvc") orelse usys.exit(108);
     if (!(boot.giveCap(e.chan, .ecam, ecam_h) and boot.giveCap(e.chan, .mmio, mmio_h) and boot.give(e.chan, .go, 0))) usys.exit(111);
-    collect(e.chan);
+    collect(log_h, e.chan);
     _ = usys.capDrop(e.chan);
     _ = usys.capDrop(e.ctl);
 }
@@ -225,8 +227,18 @@ fn startEnumerator(log_h: u64, image: shared.ImageId, comptime name: []const u8)
 }
 
 /// Take every device an enumerator registered: its capability and kind.
-fn collect(b: u64) void {
-    while (ndevices < max_devices) {
+fn collect(log_h: u64, b: u64) void {
+    while (true) {
+        if (ndevices == max_devices) {
+            // Ask once more: a device left behind is said, not dropped.
+            switch (usys.callTypedCap(shared.PciReq, shared.PciResp, b, .next, 0)) {
+                .ok => |ok| if (ok.rep == .device) {
+                    _ = usys.warn(log_h, "root: more devices than root can hold; the rest are not handed to anything");
+                },
+                .err => {},
+            }
+            break;
+        }
         switch (usys.callTypedCap(shared.PciReq, shared.PciResp, b, .next, 0)) {
             .ok => |ok| switch (ok.rep) {
                 .device => |dv| {

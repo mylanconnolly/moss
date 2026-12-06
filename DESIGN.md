@@ -1104,6 +1104,18 @@ in the boot archive only when the build is the Pi's and the files are
 there, read by the driver from the archive it is granted. A build
 without it says so at the step that needs it.
 
+The board's first word (2026-12-05) was about none of it: `start
+wifi-probe` was refused, "give failed: device". Root collects what
+the enumerators register into a table of 16, the Pi had registered
+exactly 16, and the loop that fills the table stopped at full without
+a word. Three more devices (a pin block, the SoC's pins, the Wi-Fi
+controller) pushed the last three out, and one of those was not new:
+the message block of the link RP1 is behind, an optional give, so
+that build quietly ran the Ethernet card polled. Lesson: a table that
+was exactly full is a limit nobody was told about. Root holds what the
+kernel's table holds (32), and when an enumerator has a device root
+has no room for, root says so.
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the
