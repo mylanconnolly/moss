@@ -3738,6 +3738,11 @@ Order (each step ends gate-green):
     `mmc-ddr-3_3v`, so Linux clocks data on both edges of 50 MHz
     (50 MB/s). The target for speed is that mode, then the
     controller's DMA.
+  - ✅ The bus at DDR50 (2026-12-06), as Linux runs it (DESIGN, "The
+    bus at DDR50"); the card is brought up at high speed, and the log
+    says so, if it does not come up that way. NOT YET RUN ON THE
+    BOARD. Left for speed after it: the controller's DMA and what
+    confines it.
   Asked for by the user (2026-12-06): say what the link is (the
   standard, the channel's width, the rate the chip is sending at), so
   a speed can be judged against it. Not started.

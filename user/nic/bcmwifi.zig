@@ -50,6 +50,8 @@ pub var sta: Sta = undefined;
 var scratch: [8192]u8 = undefined;
 var log_h: u64 = 0;
 var host_open = false;
+/// The controller's registers, mapped once.
+var mapped: u64 = 0;
 
 /// The networks this machine joins by itself (lib/wifinets.zig): read
 /// from the system's settings by the service (net/conf.zig), which
@@ -127,24 +129,41 @@ pub const Wifi = struct {
     pub fn open(dev_h: u64, notif: u64, aux: nic.Aux) Wifi {
         log_h = aux.log;
         var w: Wifi = .{ .dev_h = dev_h, .notif = notif };
-        w.bring(dev_h, aux) catch |e| {
-            switch (e) {
-                Missing.NoPins => warn("the card did not come up: its power pin or one of its six lines was not handed over, or would not be set", .{}),
-                Missing.NoController => warn("the card did not come up: its SD controller did not map or did not reset", .{}),
-                Missing.NoFirmware => warn("the card did not come up: this build holds no firmware for it (tools/fetch-wifi-firmware.sh, then build again)", .{}),
-                else => warn("the card did not come up: {s} at {s}; last read {x:0>8}, firmware status {d}; controller error bits {x:0>4}", .{
-                    @errorName(e), @tagName(chip.stage), chip.seen, chip.fw_status, host.last_error,
-                }),
+        // The bus at DDR50 first, which the board's devicetree says
+        // it does (`sd-uhs-ddr50`) and Linux runs it at: twice what
+        // high speed carries. If the card does not come up that way it
+        // is said, the card's power is cut (a card told to change its
+        // signalling answers nothing else until then), and it is
+        // brought up at high speed, as it ran before.
+        w.bring(dev_h, aux, true) catch |first| {
+            const missing = first == Missing.NoPins or first == Missing.NoController or first == Missing.NoFirmware;
+            if (!missing) {
+                warn("the card did not come up with its bus at DDR50: {s} at {s}; SD command {d}, controller error bits {x:0>4}. Its power is cut and it is brought up at high speed", .{
+                    @errorName(first), @tagName(chip.stage), chip.card.failed_cmd, host.last_error,
+                });
+                if (host_open) host.close();
+                host_open = false;
             }
-            if (host_open) host.close();
-            return w;
+            const again: anyerror!void = if (missing) first else w.bring(dev_h, aux, false);
+            again catch |e| {
+                switch (e) {
+                    Missing.NoPins => warn("the card did not come up: its power pin or one of its six lines was not handed over, or would not be set", .{}),
+                    Missing.NoController => warn("the card did not come up: its SD controller did not map or did not reset", .{}),
+                    Missing.NoFirmware => warn("the card did not come up: this build holds no firmware for it (tools/fetch-wifi-firmware.sh, then build again)", .{}),
+                    else => warn("the card did not come up: {s} at {s}; last read {x:0>8}, firmware status {d}; controller error bits {x:0>4}", .{
+                        @errorName(e), @tagName(chip.stage), chip.seen, chip.fw_status, host.last_error,
+                    }),
+                }
+                if (host_open) host.close();
+                return w;
+            };
         };
         return w;
     }
 
     const Missing = error{ NoPins, NoController, NoFirmware };
 
-    fn bring(w: *Wifi, dev_h: u64, aux: nic.Aux) (bcm43.Error || Missing)!void {
+    fn bring(w: *Wifi, dev_h: u64, aux: nic.Aux, ddr50: bool) (bcm43.Error || Missing)!void {
         // The lines: the clock not pulled, command and data pulled up.
         const power = aux.wifi_pins[0];
         if (power == 0) return Missing.NoPins;
@@ -158,9 +177,13 @@ pub const Wifi = struct {
         if (!pin(power, .{ .drive = .{ .high = 1 } })) return Missing.NoPins;
         usys.sleepMs(150);
 
-        const m = usys.mmioMap(dev_h);
-        if (m.err != .ok) return Missing.NoController;
-        host = sdiohost.Host.open(m.data[0], true, base_mhz) orelse return Missing.NoController;
+        if (mapped == 0) {
+            const m = usys.mmioMap(dev_h);
+            if (m.err != .ok) return Missing.NoController;
+            mapped = m.data[0];
+        }
+        host = sdiohost.Host.open(mapped, true, base_mhz) orelse return Missing.NoController;
+        host.try_ddr50 = ddr50;
         host_open = true;
         try chip.attach(&host);
 
@@ -178,6 +201,12 @@ pub const Wifi = struct {
         say("chip {x} revision {d} up, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}; {s}; not joined to anything (`wifi-join NAME`)", .{
             chip.id, chip.rev, w.mac[0], w.mac[1], w.mac[2], w.mac[3], w.mac[4], w.mac[5], if (w.irq) "interrupts" else "polled",
         });
+        const card = &chip.card;
+        if (card.ddr50) {
+            say("bus: DDR50, data on both edges of 50 MHz ({s}; the card's UHS register {x:0>2})", .{ if (card.low_voltage) "the card changed to 1.8 V signalling" else "the card did not offer to change its signalling, as one already at 1.8 V does not", card.uhs_caps });
+        } else {
+            say("bus: {s}{s} (the card's UHS register {x:0>2})", .{ if (card.high_speed) "high speed, 50 MHz" else "25 MHz", if (ddr50) "; DDR50 was asked for and the card does not offer it" else "", card.uhs_caps });
+        }
     }
 
     /// The chip's interrupt: it asks on the bus (the card interrupt,

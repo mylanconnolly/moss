@@ -16,8 +16,18 @@
 //! `read` and `write` move `buf.len` bytes as blocks of `block` bytes
 //! (one block when `buf.len == block`).
 //!
-//! Not done: 1.8 V signalling and the speeds that need it, the card's
-//! interrupt (a driver polls), cards that are storage as well.
+//! A host that can run the bus at DDR50 (data on both edges of 50 MHz,
+//! twice high speed) says so with three more declarations, and a card
+//! that offers it is put in that mode:
+//!     wantsDdr50() bool
+//!     lowVoltage() bool              its part of the change to 1.8 V
+//!                                    signalling, after the card has
+//!                                    been told; false when the lines
+//!                                    did not do what they should
+//!     setDdr50() void                the controller's timing for it
+//!
+//! Not done: the speeds that need tuning (SDR50, SDR104), cards that
+//! are storage as well.
 
 const std = @import("std");
 
@@ -43,6 +53,9 @@ pub const Error = error{
     Io,
     /// A function did not come ready in time.
     NotReady,
+    /// The card agreed to 1.8 V signalling and the change did not
+    /// take. Only cutting its power brings it back.
+    VoltageSwitch,
 };
 
 // The card's common registers (function 0).
@@ -55,6 +68,13 @@ pub const cccr_abort = 0x06;
 pub const cccr_bus = 0x07;
 pub const cccr_caps = 0x08;
 pub const cccr_speed = 0x13;
+pub const cccr_uhs = 0x14;
+/// CMD5: the host can signal at 1.8 V / the card will change to it.
+const ocr_s18: u32 = 1 << 24;
+const uhs_ddr50: u8 = 0x04;
+/// The speed register's bus speed select (bits 3 to 1) for DDR50.
+const speed_select_mask: u8 = 0x0e;
+const speed_select_ddr50: u8 = 4 << 1;
 const caps_multi_block: u8 = 0x02;
 const speed_supported: u8 = 0x01;
 const speed_enable: u8 = 0x02;
@@ -73,6 +93,12 @@ pub fn Card(comptime Host: type) type {
         functions: u3 = 0,
         multi_block: bool = false,
         high_speed: bool = false,
+        /// Data on both clock edges (DDR50), and what led there: the
+        /// card agreed to change to 1.8 V signalling (or said nothing,
+        /// as one already at 1.8 V does), and its UHS register.
+        ddr50: bool = false,
+        low_voltage: bool = false,
+        uhs_caps: u8 = 0,
         /// Each function's block size as last set (0: never).
         block: [8]u16 = @splat(0),
         /// The last command that failed, for whoever reports it.
@@ -92,17 +118,32 @@ pub fn Card(comptime Host: type) type {
 
             // What voltages it takes; then ask for 3.2 to 3.4 V until
             // its start-up is done (bit 31).
+            const can_ddr = comptime @hasDecl(Host, "wantsDdr50");
+            const want_ddr = can_ddr and c.host.wantsDdr50();
             const first = c.cmd(5, 0, .short_unchecked) catch return Error.NoCard;
             const window: u32 = first & 0x0030_0000;
             if (window == 0) return Error.Voltage;
             var ocr: u32 = 0;
             var tries: u32 = 0;
             while (tries < 100) : (tries += 1) {
-                ocr = try c.cmd(5, window, .short_unchecked);
+                ocr = try c.cmd(5, window | (if (want_ddr) ocr_s18 else 0), .short_unchecked);
                 if (ocr & (1 << 31) != 0) break;
                 c.host.sleepMs(10);
             } else return Error.Busy;
             c.functions = @truncate(ocr >> 28);
+
+            // A card that will change to 1.8 V signalling is told to
+            // (CMD11), holds its lines low, and lets them go when the
+            // host has changed too (core.c, mmc_set_uhs_voltage). One
+            // that is at 1.8 V already does not offer, and the faster
+            // modes are still asked of it below (sdio.c says so of
+            // the specification's 3.1.2).
+            if (can_ddr and want_ddr and ocr & ocr_s18 != 0) {
+                _ = try c.cmd(11, 0, .short);
+                c.host.sleepMs(1);
+                if (!c.host.lowVoltage()) return Error.VoltageSwitch;
+                c.low_voltage = true;
+            }
 
             const r6 = try c.cmd(3, 0, .short);
             c.rca = r6 >> 16;
@@ -111,6 +152,23 @@ pub fn Card(comptime Host: type) type {
             const caps = try c.readByte(0, cccr_caps);
             c.multi_block = caps & caps_multi_block != 0;
             const speed = try c.readByte(0, cccr_speed);
+            if (want_ddr and (try c.readByte(0, cccr_rev)) & 0x0f >= 3) {
+                c.uhs_caps = try c.readByte(0, cccr_uhs);
+            }
+            if (can_ddr and c.uhs_caps & uhs_ddr50 != 0) {
+                // Four lines first, then the mode on the card, then
+                // on the controller, then the clock (sdio.c,
+                // mmc_sdio_init_uhs_card). No tuning: that is for the
+                // single-edge modes above 50 MHz.
+                const bus = try c.readByte(0, cccr_bus);
+                try c.writeByte(0, cccr_bus, (bus & ~@as(u8, 0x03)) | 0x02);
+                c.host.setWide();
+                try c.writeByte(0, cccr_speed, (speed & ~speed_select_mask) | speed_select_ddr50);
+                c.host.setDdr50();
+                c.host.setClock(50_000_000);
+                c.ddr50 = true;
+                return c;
+            }
             if (speed & speed_supported != 0) {
                 try c.writeByte(0, cccr_speed, speed | speed_enable);
                 c.host.setHighSpeed();
@@ -263,6 +321,15 @@ pub fn TestCard(comptime Device: type) type {
         clock: u32 = 400_000,
         wide: bool = false,
         fast: bool = false,
+        /// A card and host that do DDR50: the card offers the change
+        /// to 1.8 V and says so in its UHS register.
+        uhs: bool = false,
+        /// The lines after CMD11 do not come back.
+        stuck_low: bool = false,
+        switching: bool = false,
+        offered: bool = false,
+        low_voltage: bool = false,
+        ddr: bool = false,
         violations: u32 = 0,
         commands: u32 = 0,
         slept_ms: u64 = 0,
@@ -282,7 +349,13 @@ pub fn TestCard(comptime Device: type) type {
                         t.busy_for -= 1;
                         return 0x20ff_8000;
                     }
-                    return 0xa0ff_8000;
+                    t.offered = t.uhs and arg & ocr_s18 != 0;
+                    return 0xa0ff_8000 | (if (t.offered) ocr_s18 else 0);
+                },
+                11 => {
+                    if (!t.offered or t.addressed) return null;
+                    t.switching = true;
+                    return 0;
                 },
                 3 => {
                     t.addressed = true;
@@ -321,6 +394,7 @@ pub fn TestCard(comptime Device: type) type {
                 cccr_bus => t.bus,
                 cccr_caps => caps_multi_block,
                 cccr_speed => t.speed,
+                cccr_uhs => if (t.uhs) uhs_ddr50 | 0x01 else 0,
                 0x10, 0x110, 0x210 => @truncate(t.block[addr >> 8]),
                 0x11, 0x111, 0x211 => @truncate(t.block[addr >> 8] >> 8),
                 else => t.dev.regRead(0, addr),
@@ -335,7 +409,7 @@ pub fn TestCard(comptime Device: type) type {
             switch (addr) {
                 cccr_io_enable => t.io_enable = value,
                 cccr_bus => t.bus = value,
-                cccr_speed => t.speed = (t.speed & 1) | (value & 2),
+                cccr_speed => t.speed = (t.speed & 1) | (value & 0x0e),
                 cccr_abort => {},
                 0x10, 0x110, 0x210 => t.block[addr >> 8] = (t.block[addr >> 8] & 0xff00) | value,
                 0x11, 0x111, 0x211 => t.block[addr >> 8] = (t.block[addr >> 8] & 0x00ff) | (@as(u16, value) << 8),
@@ -382,6 +456,21 @@ pub fn TestCard(comptime Device: type) type {
         }
         pub fn setWide(t: *Self) void {
             t.wide = true;
+        }
+        pub fn wantsDdr50(t: *Self) bool {
+            return t.uhs;
+        }
+        pub fn lowVoltage(t: *Self) bool {
+            if (!t.switching) t.violations += 1;
+            t.switching = false;
+            if (t.stuck_low) return false;
+            t.low_voltage = true;
+            return true;
+        }
+        pub fn setDdr50(t: *Self) void {
+            // The card is told first, on four lines.
+            if (!t.wide or t.speed & 0x0e != speed_select_ddr50) t.violations += 1;
+            t.ddr = true;
         }
         pub fn setHighSpeed(t: *Self) void {
             t.fast = true;
@@ -431,6 +520,24 @@ test "a card is started, selected, and put on four lines at high speed" {
     try std.testing.expectEqual(@as(u8, 0x02), host.bus & 3);
     try std.testing.expectEqual(@as(u8, 0x03), host.speed);
     try std.testing.expectEqual(@as(u64, 20), host.slept_ms);
+}
+
+test "a card that offers it is put in DDR50: told to change voltage, four lines, the mode, the clock" {
+    var dev: Ram = .{};
+    var host: TestCard(Ram) = .{ .dev = &dev, .uhs = true };
+    const card = try Card(TestCard(Ram)).init(&host);
+    try std.testing.expect(card.ddr50 and card.low_voltage and !card.high_speed);
+    try std.testing.expect(host.low_voltage and host.ddr and host.wide and !host.fast);
+    try std.testing.expectEqual(@as(u32, 50_000_000), host.clock);
+    try std.testing.expectEqual(@as(u8, 0x09), host.speed);
+    try std.testing.expectEqual(@as(u32, 0), host.violations);
+
+    // The lines do not come back after the card was told: an error,
+    // and nothing is tried on a card in that state.
+    var dev2: Ram = .{};
+    var stuck: TestCard(Ram) = .{ .dev = &dev2, .uhs = true, .stuck_low = true };
+    try std.testing.expectError(Error.VoltageSwitch, Card(TestCard(Ram)).init(&stuck));
+    try std.testing.expect(!stuck.selected);
 }
 
 test "a function is enabled when it says so, and its registers move in blocks and bytes" {

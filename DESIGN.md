@@ -1306,6 +1306,31 @@ over (the UART's). What it took, all outside the kernel:
   interrupt that comes 5 000 times in a second with nothing to show
   is turned off, as the Ethernet's is.
 
+**The bus at DDR50 (2026-12-06).** With the interrupt the board moved
+15 MB/s; Raspberry Pi OS on the same board and access point moved 21
+to 30. The bus as driven here (high speed: 50 MHz, one edge) carries
+25, so Linux was past it, and the devicetree says how: the
+controller's node has `sd-uhs-ddr50`, data on both edges, 50 MB/s.
+The sequence is Linux's (mmc/core/sdio.c, core.c, host/sdhci.c; the
+bcm2712 part of sdhci-brcmstb.c adds nothing to it for SD timings):
+- CMD5 says the host can signal at 1.8 V. A card that answers that it
+  will change is told to (CMD11) and holds its first data line low;
+  the controller stops the clock, sets its 1.8 V bit, waits 10 ms,
+  starts the clock, and the line must come back. A card already at
+  1.8 V does not offer, and the mode is asked of it all the same.
+- If the card's common registers are revision 3 and its UHS register
+  offers DDR50: four lines, the speed register's select set to DDR50,
+  the controller's mode with the clock stopped, 50 MHz. No tuning;
+  that is for the single-edge modes above 50 MHz.
+- `lib/sdio.zig` does this for a host that declares it can
+  (`wantsDdr50`, `lowVoltage`, `setDdr50`); the model card has both
+  outcomes of the voltage change.
+- When the card does not come up that way (anything from the card's
+  start to the firmware running), the log says at which step, the
+  card's power is cut, and it is brought up at high speed. Stated, not
+  silent: the log's `bus:` line says which mode the card is in and
+  what the card said of itself.
+
 Not done: sharing load among interfaces; noticing a link that is up
 and leads nowhere (a gateway that stopped answering); telling a
 waiting connection at once that its interface is gone.

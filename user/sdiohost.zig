@@ -38,12 +38,18 @@ const r_reset = 0x2f; // u8
 const r_status = 0x30;
 const r_status_en = 0x34;
 const r_signal_en = 0x38;
+const r_hostctl2 = 0x3e; // u16
 const r_caps = 0x40;
 const r_version = 0xfe; // u16
 
 const present_cmd_busy: u32 = 1 << 0;
 const present_dat_busy: u32 = 1 << 1;
 const present_card: u32 = 1 << 16;
+const present_dat0: u32 = 1 << 20;
+const ctl2_low_voltage: u16 = 1 << 3;
+const ctl2_mode_mask: u16 = 7;
+const ctl2_ddr50: u16 = 4;
+const clock_to_card: u16 = 4;
 const st_cmd_done: u32 = 1 << 0;
 const st_xfer_done: u32 = 1 << 1;
 const st_write_ready: u32 = 1 << 4;
@@ -72,6 +78,8 @@ pub const Host = struct {
     /// The clock the controller divides, in Hz.
     base_clock: u64 = 0,
     version3: bool = false,
+    /// Ask the device for DDR50 (see `wantsDdr50`).
+    try_ddr50: bool = false,
     /// The last failure's error bits (the status register's upper
     /// half), 0xffff for no answer and 0xfffe for lines never free.
     last_error: u32 = 0,
@@ -274,6 +282,41 @@ pub const Host = struct {
 
     pub fn setHighSpeed(h: *Host) void {
         h.r8(r_hostctl).* = h.r8(r_hostctl).* | 0x04;
+    }
+
+    /// Whether DDR50 is to be asked of the device: the board says
+    /// (its devicetree's `sd-uhs-ddr50`), through whoever opened this.
+    pub fn wantsDdr50(h: *Host) bool {
+        return h.try_ddr50;
+    }
+
+    /// The controller's part of the change to 1.8 V signalling, after
+    /// the device has been told (CMD11): the device is holding its
+    /// first data line low; the clock stops, the controller changes,
+    /// and with the clock back the device lets the line go
+    /// (core.c, mmc_host_set_uhs_voltage; sdhci.c,
+    /// sdhci_start_signal_voltage_switch). False when the line was
+    /// not low, the controller did not keep the setting, or the line
+    /// stayed low.
+    pub fn lowVoltage(h: *Host) bool {
+        if (h.r32(r_present).* & present_dat0 != 0) return false;
+        const clock = h.r16(r_clock).*;
+        h.r16(r_clock).* = clock & ~clock_to_card;
+        h.r16(r_hostctl2).* = h.r16(r_hostctl2).* | ctl2_low_voltage;
+        usys.sleepMs(10);
+        if (h.r16(r_hostctl2).* & ctl2_low_voltage == 0) return false;
+        h.r16(r_clock).* = clock;
+        usys.sleepMs(1);
+        return h.r32(r_present).* & present_dat0 != 0;
+    }
+
+    /// The controller's timing for DDR50, with the clock to the device
+    /// stopped while it changes; `setClock` follows
+    /// (sdhci.c, sdhci_set_ios and sdhci_set_uhs_signaling).
+    pub fn setDdr50(h: *Host) void {
+        h.r16(r_clock).* = h.r16(r_clock).* & ~clock_to_card;
+        h.r8(r_hostctl).* = h.r8(r_hostctl).* | 0x04;
+        h.r16(r_hostctl2).* = (h.r16(r_hostctl2).* & ~ctl2_mode_mask) | ctl2_ddr50;
     }
 
     pub fn sleepMs(_: *Host, ms: u32) void {
