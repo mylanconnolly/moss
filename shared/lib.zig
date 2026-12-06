@@ -2094,14 +2094,20 @@ pub const NetReq = union(enum(u64)) {
     /// 16): still looking while bit 16 is set. The rest are the
     /// control view's alone (`denied` otherwise): `wifi_scan` starts a
     /// scan -> ok; `wifi_join` joins the network whose name is at
-    /// buf[0..ssid_len], with the passphrase at buf[64..64+pass_len]
-    /// (none: an open network), which the service wipes -> ok once the
-    /// attempt has begun, its outcome in `wifi_status`; `wifi_leave`.
+    /// buf[0..ssid_len], with its key at buf[64..64+key_len] (32
+    /// bytes, what the passphrase and the name make: the service is
+    /// never shown a passphrase; 0: an open network), which the
+    /// service wipes -> ok once the attempt has begun, its outcome in
+    /// `wifi_status`; `wifi_leave` leaves and joins nothing by itself
+    /// until the next `wifi_join`; `wifi_reload` has the service read
+    /// the saved networks again (`conf/app/wifi.msh`, lib/wifinets.zig)
+    /// -> num(how many), `bad` when it was given no view of them.
     wifi_status: void,
     wifi_networks: void,
     wifi_scan: void,
-    wifi_join: struct { ssid_len: u64, pass_len: u64 },
+    wifi_join: struct { ssid_len: u64, key_len: u64 },
     wifi_leave: void,
+    wifi_reload: void,
 };
 
 /// The wireless card's state, as `wifi_status` writes it. `state` and

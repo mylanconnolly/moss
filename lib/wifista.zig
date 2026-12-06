@@ -182,6 +182,15 @@ pub fn Station(comptime Host: type) type {
             s.why = .left;
         }
 
+        /// Stop asking for a network that is not answering; what was
+        /// last said of it stays said. For whoever chooses among
+        /// several networks, and would look for another.
+        pub fn giveUp(s: *Self) void {
+            if (s.state != .idle) return;
+            s.want = false;
+            s.wipe();
+        }
+
         fn begin(s: *Self, now_ms: u64) void {
             var q: Quiet = .{ .s = s };
             s.pend_joined = null;

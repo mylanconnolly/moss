@@ -916,7 +916,11 @@ fn giveOne(u: *Unit, g: Give) bool {
                 buf = @ptrFromInt(fs.buf_va);
             }
             const path = g.name;
-            if (g.mkdir and !fsc.fsMkdir(chan, buf, path)) return false;
+            if (g.mkdir) {
+                // Whatever of the path is above it, too.
+                mkdirp(chan, buf, path);
+                if (!fsc.fsMkdir(chan, buf, path)) return false;
+            }
             const view = fsc.fsDerive(chan, buf, path, g.ro) orelse {
                 warnLine("init: view derive failed: ", path);
                 return false;

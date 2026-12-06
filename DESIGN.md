@@ -1181,6 +1181,51 @@ The card is polled: the service's clock runs every 10 ms while the
 card is up, and a look at it is rate-limited to one a millisecond
 because the service polls its cards on every request it answers.
 
+**Saved networks (2026-12-06).** Joined on the board first: the 5 GHz
+WPA2 network, channel 36, a lease on `net1`, on the first attempt.
+Then the networks the machine joins by itself, where the user said
+they go: the system's settings on the encrypted volume.
+
+- **The file** is `conf/app/wifi.msh` (`lib/wifinets.zig`): a name and
+  the key its passphrase makes with it, not the passphrase. The key
+  opens that network and says nothing of where else the passphrase is
+  used. An entry with no key is an open network; a name the file's
+  strings would not carry as written is in hexadecimal.
+- **Who writes it:** the owner's shell, which is given `conf/app`
+  writable beside the service's control endpoint. `wifi-join NAME`
+  uses the saved key, or asks for the passphrase at the console
+  without showing it, makes the key itself and hands the service the
+  key. So the service is never shown a passphrase, and `wifi_join`
+  carries a key where it carried one. A network that was joined is
+  saved; `wifi-saved` lists, `wifi-forget NAME` takes one away. A
+  line that begins `wifi-join` is not kept in the shell's history
+  (it may still hold a passphrase as its second word).
+- **Who reads it:** the network service, through the read-only view
+  of `conf/app` it already had for `net.msh`, at its start and when
+  the control endpoint says `wifi_reload`. Its unit takes a view of
+  the system volume, so it starts after the volume is opened and
+  there is no moment at which it could join before.
+- **Joining by itself** is the card arm's (`bcmwifi.zig`), not the
+  station's: the station knows one network and asks for it again when
+  it goes quiet, which with a list is the wrong thing, since another
+  of them may be the one in range. With a saved network wanted and
+  quiet, the arm tells the station to give up, scans, and joins the
+  loudest saved network the scan heard (every 20 s while there is
+  none). A network of a saved name is only joined if it is protected
+  the way its entry says: a saved protected network that now stands
+  open is not it, and anyone can stand one up under the name. A saved
+  key the network turns down is passed over until the list is read
+  again, and the log says so once. `wifi-leave` holds all of this
+  off until the next `wifi-join`: left by someone who meant it.
+- `mkdir: true` on a view now makes the directories above it too
+  (`conf/app` on a volume that had no `conf`): without it the
+  service's optional view of its settings was skipped on a new
+  volume, and it would have read nothing.
+
+Not done here: `wifi-forget` of the network joined now does not leave
+it; the saved list is one for the machine, not per user; a prompt
+with no echo exists only in the serial shell.
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the

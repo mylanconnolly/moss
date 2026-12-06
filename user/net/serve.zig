@@ -316,8 +316,9 @@ fn answer(r: usys.IpcResult) void {
             .wifi_status => nreply(opWifiStatus(v)),
             .wifi_networks => nreply(opWifiNetworks(v)),
             .wifi_scan => nreply(opWifiScan(v)),
-            .wifi_join => |q| nreply(opWifiJoin(v, q.ssid_len, q.pass_len)),
+            .wifi_join => |q| nreply(opWifiJoin(v, q.ssid_len, q.key_len)),
             .wifi_leave => nreply(opWifiLeave(v)),
+            .wifi_reload => nreply(opWifiReload(v)),
         }
     }
 }
@@ -370,17 +371,16 @@ fn opWifiScan(v: *NetView) shared.NetResp {
     return .ok;
 }
 
-fn opWifiJoin(v: *NetView, ssid_len: u64, pass_len: u64) shared.NetResp {
+fn opWifiJoin(v: *NetView, ssid_len: u64, key_len: u64) shared.NetResp {
     if (!v.control) return nerr(.denied);
     _ = wifiUp() orelse return nerr(.bad);
-    if (v.buf == 0 or ssid_len == 0 or ssid_len > 32 or pass_len > 63) return nerr(.bad);
+    if (v.buf == 0 or ssid_len == 0 or ssid_len > 32 or (key_len != 0 and key_len != wpa.pmk_len)) return nerr(.bad);
     const buf: [*]u8 = @ptrFromInt(v.buf);
-    // The passphrase is here only until the key is made of it.
+    // The key is here only until the station has it.
     defer std.crypto.secureZero(u8, buf[64..128]);
-    const ssid = buf[0..ssid_len];
-    var pmk: ?[wpa.pmk_len]u8 = null;
-    if (pass_len != 0) pmk = wpa.pmkFromPassphrase(buf[64 .. 64 + pass_len], ssid) orelse return nerr(.bad);
-    nic.wifi.sta.join(ssid, pmk, usys.nowMs());
+    var pmk: ?[wpa.pmk_len]u8 = if (key_len != 0) buf[64..][0..wpa.pmk_len].* else null;
+    nic.wifi.byHand();
+    nic.wifi.sta.join(buf[0..ssid_len], pmk, usys.nowMs());
     if (pmk) |*k| std.crypto.secureZero(u8, k);
     return .ok;
 }
@@ -388,8 +388,17 @@ fn opWifiJoin(v: *NetView, ssid_len: u64, pass_len: u64) shared.NetResp {
 fn opWifiLeave(v: *NetView) shared.NetResp {
     if (!v.control) return nerr(.denied);
     _ = wifiUp() orelse return nerr(.bad);
+    // Left by someone who meant it: nothing is joined behind them.
+    nic.wifi.held = true;
     nic.wifi.sta.leave();
     return .ok;
+}
+
+fn opWifiReload(v: *NetView) shared.NetResp {
+    if (!v.control) return nerr(.denied);
+    _ = iface.wireless() orelse return nerr(.bad);
+    const n = @import("conf.zig").readWifi() orelse return nerr(.bad);
+    return .{ .num = .{ .n = n } };
 }
 
 fn nreplyCap(resp: shared.NetResp, cap: u64) void {

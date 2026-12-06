@@ -7,6 +7,10 @@
 # Ethernet alone): the SD controller, the chip's power pin (28) and
 # the six lines between chip and controller (30 to 35: clock, command,
 # four data), and the boot archive, which holds the chip's firmware.
+# The system's settings, read-only: its interfaces' (`net.msh`) and the
+# wireless networks it joins by itself (`wifi.msh`). They are on the
+# system volume, so the service starts after the volume is opened and
+# joins nothing before.
 {
   image:  net
   arg:    1
@@ -26,6 +30,6 @@
     { tag: pin, unit: soc-pins, pin: 35, index: 7, optional: true }
     { tag: buf, shm: 1 }
     { file: conf/net-rp1.msh }
-    { tag: conf, fs: conf/app, ro: true, optional: true }
+    { tag: conf, fs: conf/app, ro: true, mkdir: true, optional: true }
   ]
 }

@@ -155,6 +155,14 @@ export fn umain(log_h: u64, boot_chan: u64, _: u64) callconv(.c) noreturn {
     // given it: interfaces configured, a wireless network joined.
     if (setup.has(.net_control)) if (net) |*n| {
         n.control = setup.cap(.net_control);
+        n.ask_hidden = askHidden;
+        // With the system's settings writable too, the networks it
+        // joins are saved there.
+        if (setup.has(.conf)) {
+            conf_chan = setup.cap(.conf);
+            conf_buf = @ptrFromInt(fsc.attachBuf(conf_chan).va);
+            n.wifi_store = .{ .read = wifiFileRead, .write = wifiFileWrite };
+        }
     };
     tlscmds.setIdentity(setup.file(.cert) orelse "", setup.secret());
     // The fabric is optional: a user session has none.
@@ -263,8 +271,9 @@ const history_path = "state/msh.history";
 var editor: lineedit.Editor = .{
     .io = .{ .ctx = @ptrCast(&host_ctx), .read = edRead, .write = edWrite, .complete = edComplete },
     .prompt = "msh> ",
-    // A line that changes a passphrase holds two of them.
-    .unkept = &.{"passwd"},
+    // A line that changes a passphrase holds two of them, and one that
+    // joins a wireless network may hold one.
+    .unkept = &.{ "passwd", "wifi-join" },
 };
 var history_kept = true;
 
@@ -372,6 +381,59 @@ fn askConsole(question: []const u8) bool {
     }
     tty.out("\r\n");
     return typed > 0 and (first == 'y' or first == 'Y');
+}
+
+/// A line from the console that is not shown as it is typed (a
+/// passphrase): its length. Nothing of it is kept anywhere here.
+fn askHidden(prompt: []const u8, out: []u8) usize {
+    printText(prompt);
+    var n: usize = 0;
+    while (true) {
+        const got = consRead(1);
+        if (got == 0) continue;
+        const c = @as(*const volatile u8, @ptrFromInt(cons_buf)).*;
+        if (c == '\r' or c == '\n') break;
+        if (c == 0x7f or c == 8) {
+            n -|= 1;
+            continue;
+        }
+        // Ctrl-C and Ctrl-U: start over with nothing.
+        if (c == 3 or c == 0x15) n = 0;
+        if (c < 0x20) continue;
+        if (n < out.len) {
+            out[n] = c;
+            n += 1;
+        }
+    }
+    @as(*volatile u8, @ptrFromInt(cons_buf)).* = 0;
+    tty.out("\r\n");
+    return n;
+}
+
+/// The saved wireless networks' file, in the system's settings (the
+/// `conf` view: conf/app on the system volume).
+var conf_chan: u64 = 0;
+var conf_buf: [*]u8 = undefined;
+const wifi_file = "wifi.msh";
+
+fn wifiFileRead(out: []u8) ?[]const u8 {
+    switch (fsc.fsOpen(conf_chan, conf_buf, wifi_file, 0)) {
+        .fd => |fd| fsc.fsClose(conf_chan, fd),
+        .err => |e| return if (e == .not_found) "" else null,
+    }
+    defer std.crypto.secureZero(u8, conf_buf[0..out.len]);
+    return fsc.readWhole(conf_chan, conf_buf, wifi_file, out);
+}
+
+fn wifiFileWrite(text: []const u8) bool {
+    const fd = switch (fsc.fsOpen(conf_chan, conf_buf, wifi_file, 1)) {
+        .fd => |fd| fd,
+        .err => return false,
+    };
+    defer fsc.fsClose(conf_chan, fd);
+    defer std.crypto.secureZero(u8, conf_buf[0..text.len]);
+    if (!fsc.fsTruncate(conf_chan, fd, 0) or !fsc.fsWriteAt(conf_chan, conf_buf, fd, 0, text)) return false;
+    return fsc.fsSync(conf_chan);
 }
 
 /// `note`: a line on the console, now.

@@ -146,23 +146,44 @@ pub fn readSettings(text: []const u8) void {
     }
 }
 
-/// `conf/app/net.msh` through the `conf` view, when the unit has one.
+/// The view of the system settings (`conf/app`), when the unit has one.
+var conf_view: u64 = 0;
+var conf_buf: [*]u8 = undefined;
+
+/// `conf/app/net.msh` through the `conf` view, when the unit has one,
+/// and the saved wireless networks beside it.
 pub fn readPersisted(setup: *const boot.Setup) void {
     const view = setup.cap(.conf);
     if (view == 0) return;
     const ab = fsc.attachBuf(view);
     if (ab.va == 0) return;
-    const buf: [*]u8 = @ptrFromInt(ab.va);
-    const fd = switch (fsc.fsOpen(view, buf, "net.msh", 0)) {
-        .fd => |fd| fd,
-        .err => return,
-    };
-    defer fsc.fsClose(view, fd);
-    const n = fsc.fsRead(view, fd, 4096) orelse return;
+    conf_view = view;
+    conf_buf = @ptrFromInt(ab.va);
     var text: [4096]u8 = undefined;
-    @memcpy(text[0..n], buf[0..n]);
-    readSettings(text[0..n]);
-    util.logf("netsvc: settings read from conf/app/net.msh", .{});
+    if (fsc.readWhole(view, conf_buf, "net.msh", &text)) |t| {
+        readSettings(t);
+        util.logf("netsvc: settings read from conf/app/net.msh", .{});
+    }
+    if (iface.wireless() != null) _ = readWifi();
+}
+
+/// The saved wireless networks (`conf/app/wifi.msh`), into the card's
+/// list: how many, or null when this service has no view of them. No
+/// file is no networks.
+pub fn readWifi() ?usize {
+    const wifi = @import("../nic.zig").wifi;
+    if (conf_view == 0) return null;
+    var text: [mosslib.wifinets.max_text]u8 = undefined;
+    defer std.crypto.secureZero(u8, &text);
+    defer std.crypto.secureZero(u8, conf_buf[0..4096]);
+    const t = fsc.readWhole(conf_view, conf_buf, "wifi.msh", &text) orelse "";
+    if (mosslib.wifinets.parse(t, &wifi.saved) == null) {
+        util.logf("netsvc: conf/app/wifi.msh is not a list of networks; none is joined from it", .{});
+        return 0;
+    }
+    wifi.look_at_ms = 0;
+    if (wifi.saved.n != 0) util.logf("netsvc: {d} saved wireless network(s) read from conf/app/wifi.msh", .{wifi.saved.n});
+    return wifi.saved.n;
 }
 
 pub fn confFor(mac: [6]u8) ?*const IfaceConf {

@@ -3672,17 +3672,26 @@ Order (each step ends gate-green):
     control endpoint, which the Pi's shell now holds. Proved against
     the model chip and a model access point doing the reference
     handshake. `wifi-probe` is gone: its steps are the card's
-    bring-up now, and the controller has one holder. NOT YET RUN ON
-    THE BOARD: any of it past the scan.
-  Decided with the user (2026-12-06): saved networks and their
-  passphrases live in the encrypted volume's settings, so nothing is
-  joined before the volume is unlocked.
-  Not started, in order: saved networks (the key made from the
-  passphrase kept in the volume's settings, joined when the volume
-  opens; a passphrase asked for without echo, where today it is an
-  argument on the line); then speed (the card's interrupt, where today
-  the service's clock runs every 10 ms to poll it; the controller's
-  DMA and what confines it; the faster bus modes).
+    bring-up now, and the controller has one holder.
+  - Fifth run (2026-12-06): joined. `Nexus-5G`, WPA2, channel 36, a
+    lease on `net1` (192.168.0.30), on the first attempt on the board.
+  - ✅ Saved networks (2026-12-06), where the user decided (the
+    encrypted volume's settings, so nothing is joined before the
+    volume is unlocked): `conf/app/wifi.msh` holds each network's
+    name and the key its passphrase makes (`lib/wifinets.zig`). The
+    shell writes it (`wifi-join` saves what it joined and asks for a
+    passphrase without showing it; `wifi-saved`, `wifi-forget`); the
+    service reads it at its start and on `wifi_reload`, and joins the
+    loudest saved network in range by itself. The service is handed
+    keys and never a passphrase. DESIGN, "Saved networks". NOT YET
+    RUN ON THE BOARD: saving, the prompt, joining at boot.
+  Not started: speed (the card's interrupt, where today the service's
+  clock runs every 10 ms to poll it; the controller's DMA and what
+  confines it; the faster bus modes).
+  Residuals of saved networks: `wifi-forget` does not leave the
+  network joined now; one list for the machine, not per user; the
+  prompt without echo is the serial shell's only, and a passphrase
+  given as the command's second word is still shown as typed.
   Residuals of the joining: one access point at a time (the firmware
   is told not to roam; a lost one is joined afresh); no power saving;
   a frame that arrives while the chip is answering a command is

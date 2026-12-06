@@ -22,6 +22,8 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const syscmds = @import("syscmds.zig");
 const mshl = @import("mosslib").mshl;
+const wifinets = @import("mosslib").wifinets;
+const wpa = @import("mosslib").wpa;
 const Value = mshl.Value;
 
 pub const Net = struct {
@@ -35,6 +37,20 @@ pub const Net = struct {
     control: u64 = 0,
     control_buf: [*]u8 = undefined,
     control_attached: bool = false,
+    /// The saved wireless networks' file, for a host that holds the
+    /// system's settings writable: `wifi-join` then saves what it
+    /// joined, and `wifi-saved` and `wifi-forget` work.
+    wifi_store: ?WifiStore = null,
+    /// A line typed at the host's console and not shown, into `out`:
+    /// its length. For a passphrase; a host with no console has none.
+    ask_hidden: ?*const fn (prompt: []const u8, out: []u8) usize = null,
+
+    pub const WifiStore = struct {
+        /// The file's text into `out` (none yet: ""); null when it
+        /// cannot be read.
+        read: *const fn (out: []u8) ?[]const u8,
+        write: *const fn (text: []const u8) bool,
+    };
 
     pub fn init(chan: u64) Net {
         return .{ .chan = chan };
@@ -541,12 +557,18 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // interface, address, why }`; `wifi-scan` looks (a second or so)
     // and lists `{ name, signal, channel, security, id }`, the
     // strongest first, one row a name; `wifi-join NAME [PASSPHRASE]`
-    // joins and waits for the outcome; `wifi-leave`. The last three
-    // need the control cap, as `net-configure` does.
+    // joins and waits for the outcome (no passphrase: the saved key,
+    // or it is asked for and not shown; "" says the network is open),
+    // and saves the network where this program holds the system's
+    // settings; `wifi-leave`. Those three need the control cap, as
+    // `net-configure` does. `wifi-saved` lists `{ name, protected }`,
+    // `wifi-forget NAME` takes one away.
     if (is(u8, name, "wifi")) return .{ .ret = .result };
     if (is(u8, name, "wifi-scan")) return .{ .ret = .result };
     if (is(u8, name, "wifi-join")) return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "passphrase", .shape = .string, .optional = true } }, .ret = .result };
     if (is(u8, name, "wifi-leave")) return .{ .ret = .result };
+    if (is(u8, name, "wifi-saved")) return .{ .ret = .result };
+    if (is(u8, name, "wifi-forget")) return .{ .params = &.{.{ .name = "name", .shape = .string }}, .ret = .result };
     return null;
 }
 
@@ -791,14 +813,78 @@ fn wifiScan(n: *Net, it: *mshl.Interp) mshl.Error!Value {
     return try okResult(it, .{ .list = rows });
 }
 
-fn wifiJoin(n: *Net, it: *mshl.Interp, name: []const u8, pass: []const u8) mshl.Error!Value {
+/// The saved networks, from the host's file; false when this host
+/// holds none or cannot read it.
+fn loadSaved(n: *Net, list: *wifinets.List) bool {
+    const store = n.wifi_store orelse return false;
+    var text: [wifinets.max_text]u8 = undefined;
+    defer std.crypto.secureZero(u8, &text);
+    const t = store.read(&text) orelse return false;
+    return wifinets.parse(t, list) != null;
+}
+
+/// Write the list and have the service read it; why not, when not.
+fn storeSaved(n: *Net, list: *wifinets.List) ?[]const u8 {
+    const store = n.wifi_store orelse return "this program does not hold the system's settings";
+    var text: [wifinets.max_text]u8 = undefined;
+    defer std.crypto.secureZero(u8, &text);
+    const t = wifinets.format(list, &text) orelse return "the list does not fit its file";
+    if (!store.write(t)) return "the settings file could not be written";
+    // The service keeps its own copy; a service given no view of the
+    // settings reads it at its next start, if it has one then.
+    _ = wcall(n, .wifi_reload);
+    return null;
+}
+
+/// How the last scan says a network is protected (shared.WifiNet's
+/// `security`); null when the scan did not hear it.
+fn heardAs(n: *Net, buf: [*]u8, name: []const u8) ?u8 {
+    const rep = wcall(n, .wifi_networks) orelse return null;
+    if (rep != .num) return null;
+    var best: ?shared.WifiNet = null;
+    for (0..@min(rep.num.n & 0xffff, 32)) |i| {
+        const w = shared.WifiNet.decode(buf[i * shared.WifiNet.size ..][0..shared.WifiNet.size]);
+        if (!std.mem.eql(u8, w.ssid[0..w.ssid_len], name)) continue;
+        if (best == null or w.rssi > best.?.rssi) best = w;
+    }
+    return if (best) |w| w.security else null;
+}
+
+/// `pass`: null when none was given (the saved key is used, or the
+/// passphrase asked for); "" says the network is open.
+fn wifiJoin(n: *Net, it: *mshl.Interp, name: []const u8, pass: ?[]const u8) mshl.Error!Value {
     if (n.control == 0) return try errResult(it, "not allowed");
     if (name.len == 0 or name.len > 32) return try errResult(it, "a network's name is 1 to 32 bytes");
-    if (pass.len != 0 and (pass.len < 8 or pass.len > 63)) return try errResult(it, "a passphrase is 8 to 63 characters");
     const buf = wbuf(n) orelse return it.fail("wifi-join: cannot attach a buffer to the control endpoint", .{});
+
+    var list: wifinets.List = .{};
+    defer list.wipe();
+    const have_list = loadSaved(n, &list);
+    var key: ?[wifinets.key_len]u8 = null;
+    defer if (key) |*k| std.crypto.secureZero(u8, k);
+    var from_saved = false;
+    const bad_pass = "a passphrase is 8 to 63 characters";
+    if (pass) |p| {
+        if (p.len != 0) key = wpa.pmkFromPassphrase(p, name) orelse return try errResult(it, bad_pass);
+    } else if (list.find(name)) |s| {
+        key = s.key;
+        from_saved = true;
+    } else {
+        const security = heardAs(n, buf, name);
+        if (security != null and security.? > 1) return try errResult(it, "that network is protected in a way this system does not do (it does WPA2 with a passphrase)");
+        if (security == null or security.? == 1) {
+            const ask = n.ask_hidden orelse return try errResult(it, "the network's passphrase is needed: wifi-join NAME PASSPHRASE");
+            var typed: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &typed);
+            const len = ask(if (security == null) "passphrase (nothing, for an open network): " else "passphrase: ", &typed);
+            if (len == 0 and security != null) return try errResult(it, "no passphrase given");
+            if (len != 0) key = wpa.pmkFromPassphrase(typed[0..len], name) orelse return try errResult(it, bad_pass);
+        }
+    }
+
     @memcpy(buf[0..name.len], name);
-    @memcpy(buf[64..][0..pass.len], pass);
-    const rep = wcall(n, .{ .wifi_join = .{ .ssid_len = name.len, .pass_len = pass.len } });
+    if (key) |*k| @memcpy(buf[64..][0..k.len], k);
+    const rep = wcall(n, .{ .wifi_join = .{ .ssid_len = name.len, .key_len = if (key != null) wifinets.key_len else 0 } });
     @memset(buf[64..128], 0);
     switch (rep orelse return try errResult(it, "the network service is unreachable")) {
         .ok => {},
@@ -809,14 +895,52 @@ fn wifiJoin(n: *Net, it: *mshl.Interp, name: []const u8, pass: []const u8) mshl.
     // there yet is looked for again by the service; that is not
     // waited for here.
     var waited: u32 = 0;
-    while (waited < 300) : (waited += 1) {
+    const why: []const u8 = while (waited < 300) : (waited += 1) {
         usys.sleepMs(100);
         const st = wifiRead(n) orelse return try errResult(it, "the network service is unreachable");
-        if (st.state == 3) return try wifiStatus(n, it);
-        if (st.state == 0 and st.why != 0) return try errResult(it, if (st.why < wifi_whys.len) wifi_whys[st.why] else "?");
-        if (st.state == 1 and st.why != 0 and waited > 20) return try errResult(it, if (st.why < wifi_whys.len) wifi_whys[st.why] else "?");
+        if (st.state == 3) break "";
+        const said = if (st.why < wifi_whys.len) wifi_whys[st.why] else "?";
+        if (st.state == 0 and st.why != 0) break said;
+        if (st.state == 1 and st.why != 0 and waited > 20) break said;
+    } else "no outcome in 30 seconds";
+    if (why.len != 0) {
+        if (from_saved and std.mem.eql(u8, why, wifi_whys[2])) return try errResult(it, "the network did not take the saved key; `wifi-forget` it, then join again to be asked for its passphrase");
+        return try errResult(it, why);
     }
-    return try errResult(it, "no outcome in 30 seconds");
+    // Joined: from now on it is joined without asking.
+    if (!from_saved and n.wifi_store != null) {
+        if (!have_list) return try errResult(it, "joined, and not saved: the saved networks' file could not be read, and is left as it is");
+        if (!list.put(name, key)) return try errResult(it, "joined, and not saved: as many networks are saved as the list holds (`wifi-forget` one)");
+        if (storeSaved(n, &list)) |e| return try errResult(it, try std.fmt.allocPrint(it.arena, "joined, and not saved: {s}", .{e}));
+    }
+    return try wifiStatus(n, it);
+}
+
+fn wifiSaved(n: *Net, it: *mshl.Interp) mshl.Error!Value {
+    if (n.wifi_store == null) return try errResult(it, "this program does not hold the system's settings");
+    var list: wifinets.List = .{};
+    defer list.wipe();
+    if (!loadSaved(n, &list)) return try errResult(it, "the saved networks' file could not be read");
+    const rows = try it.arena.alloc(Value, list.n);
+    for (rows, list.slice()) |*row, *s| {
+        var name: [32]u8 = undefined;
+        for (s.name(), 0..) |ch, k| name[k] = if (ch >= 0x20 and ch < 0x7f) ch else '?';
+        row.* = try mshl.toValue(it.arena, .{
+            .name = try it.arena.dupe(u8, name[0..s.ssid_len]),
+            .protected = s.key != null,
+        });
+    }
+    return try okResult(it, .{ .list = rows });
+}
+
+fn wifiForget(n: *Net, it: *mshl.Interp, name: []const u8) mshl.Error!Value {
+    if (n.wifi_store == null) return try errResult(it, "this program does not hold the system's settings");
+    var list: wifinets.List = .{};
+    defer list.wipe();
+    if (!loadSaved(n, &list)) return try errResult(it, "the saved networks' file could not be read");
+    if (!list.remove(name)) return try errResult(it, "no saved network has that name");
+    if (storeSaved(n, &list)) |e| return try errResult(it, e);
+    return try okResult(it, .{ .str = "forgotten; a network joined now stays joined until it is left" });
 }
 
 fn configureIface(n: *Net, it: *mshl.Interp, index: u64, rec: mshl.Record) mshl.Error!Value {
@@ -878,7 +1002,12 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     if (is(u8, name, "wifi-scan")) return try wifiScan(n, it);
     if (is(u8, name, "wifi-join")) {
         if (args.len < 1 or args[0] != .str or (args.len > 1 and args[1] != .str)) return it.fail("wifi-join: NAME and, for a protected network, its PASSPHRASE expected", .{});
-        return try wifiJoin(n, it, args[0].str, if (args.len > 1) args[1].str else "");
+        return try wifiJoin(n, it, args[0].str, if (args.len > 1) args[1].str else null);
+    }
+    if (is(u8, name, "wifi-saved")) return try wifiSaved(n, it);
+    if (is(u8, name, "wifi-forget")) {
+        if (args.len < 1 or args[0] != .str) return it.fail("wifi-forget: NAME expected", .{});
+        return try wifiForget(n, it, args[0].str);
     }
     if (is(u8, name, "wifi-leave")) {
         if (n.control == 0) return try errResult(it, "not allowed");
@@ -1042,4 +1171,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-join", "wifi-leave" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget" };

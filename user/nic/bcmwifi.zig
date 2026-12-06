@@ -35,6 +35,7 @@ const shared = @import("shared");
 const mosslib = @import("mosslib");
 const bcm43 = mosslib.bcm43;
 const wifista = mosslib.wifista;
+const wifinets = mosslib.wifinets;
 const usys = @import("../usys.zig");
 const sdiohost = @import("../sdiohost.zig");
 const nic = @import("../nic.zig");
@@ -46,6 +47,25 @@ pub var sta: Sta = undefined;
 var scratch: [8192]u8 = undefined;
 var log_h: u64 = 0;
 var host_open = false;
+
+/// The networks this machine joins by itself (lib/wifinets.zig): read
+/// from the system's settings by the service (net/conf.zig), which
+/// are on the system volume, so there are none before it is opened.
+pub var saved: wifinets.List = .{};
+/// Someone said to leave: nothing is joined until they say to join.
+pub var held = false;
+/// When next to look for a saved network; 0: now.
+pub var look_at_ms: u64 = 0;
+var looking = false;
+/// The network last joined was one the list chose.
+var chose = false;
+const look_every_ms = 20_000;
+
+/// A network is about to be joined because someone named it.
+pub fn byHand() void {
+    held = false;
+    chose = false;
+}
 
 fn say(comptime fmt: []const u8, args: anytype) void {
     var line: [200]u8 = undefined;
@@ -130,7 +150,7 @@ pub const Wifi = struct {
         sta = try Sta.start(&chip, random);
         w.mac = sta.mac;
         w.up = true;
-        say("chip {x} revision {d} up, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}; not joined to anything (`wifi join NAME`)", .{
+        say("chip {x} revision {d} up, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}; not joined to anything (`wifi-join NAME`)", .{
             chip.id, chip.rev, w.mac[0], w.mac[1], w.mac[2], w.mac[3], w.mac[4], w.mac[5],
         });
     }
@@ -172,8 +192,47 @@ pub const Wifi = struct {
             }
         };
         var up: Up = .{ .w = w, .ctx = ctx };
-        sta.poll(usys.nowMs(), &up, Up.frame);
+        const now_ms = usys.nowMs();
+        sta.poll(now_ms, &up, Up.frame);
         w.tell();
+        w.auto(now_ms);
+        w.tell();
+    }
+
+    /// Join a saved network when joined to none. The station asks
+    /// again for a network that went quiet, and that is all there is
+    /// to do with one network; with a list, another of them may be the
+    /// one in range, so the looking is done here instead: a scan, and
+    /// the loudest saved network it found.
+    fn auto(_: *Wifi, now_ms: u64) void {
+        if (held or saved.n == 0 or sta.state != .idle) return;
+        if (sta.want) {
+            // A network named by hand and not in the list is the
+            // station's to ask for again.
+            if (saved.find(sta.network()) == null) return;
+            sta.giveUp();
+            look_at_ms = 0;
+        } else if (chose and sta.why == .refused) {
+            // The key in the list is no longer the network's: not
+            // tried again until the list is read again.
+            if (saved.find(sta.network())) |s| {
+                if (!s.refused) warn("the saved key for \"{s}\" was not taken; that network is passed over until it is joined by hand again (`wifi-join`)", .{printable(s.name()).slice()});
+                s.refused = true;
+            }
+        }
+        chose = false;
+        if (looking) {
+            if (sta.scanning) return;
+            looking = false;
+            const s = saved.pick(sta.nets[0..sta.n_nets]) orelse return;
+            chose = true;
+            sta.join(s.name(), s.key, now_ms);
+            return;
+        }
+        if (now_ms < look_at_ms) return;
+        look_at_ms = now_ms + look_every_ms;
+        sta.scan(now_ms) catch return;
+        looking = true;
     }
 
     /// Say in the log what changed.
@@ -187,7 +246,7 @@ pub const Wifi = struct {
             .joining => if (was != .joining) say("joining \"{s}\"", .{name.slice()}),
             .handshake => say("\"{s}\" answered on channel {d}; proving the passphrase", .{ name.slice(), sta.channel }),
             .joined => say("joined \"{s}\" on channel {d} ({x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}){s}", .{
-                name.slice(), sta.channel, sta.bssid[0], sta.bssid[1], sta.bssid[2], sta.bssid[3], sta.bssid[4], sta.bssid[5],
+                name.slice(),                                                                      sta.channel, sta.bssid[0], sta.bssid[1], sta.bssid[2], sta.bssid[3], sta.bssid[4], sta.bssid[5],
                 if (sta.pmk == null) "; an open network: nothing sent over it is private" else "",
             }),
             .idle => switch (sta.why) {
