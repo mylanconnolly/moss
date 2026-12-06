@@ -3724,6 +3724,15 @@ Order (each step ends gate-green):
     of shared lines ended at 287. The table covers every line a GIC
     can have now (ids 32 to 1019). NOT YET RUN ON THE BOARD: that,
     and so still the interrupt.
+  - Tenth run (2026-12-06): the interrupt works. Three fetches of
+    42.8 MB at 15.1, 15.0 and 13.9 MB/s, none timed out (1 to
+    2.8 MB/s and three timeouts polled). The tally lines of that run
+    were not sent, so whether the clock still finds frames the
+    interrupt did not say is not known. The bus as driven (50 MHz,
+    four lines) carries 25 MB/s at most.
+  Asked for by the user (2026-12-06): say what the link is (the
+  standard, the channel's width, the rate the chip is sending at), so
+  a speed can be judged against it. Not started.
   Asked for by the user (2026-12-06), not started: more elaborate use
   of several interfaces (sharing load, round-robin). Short of that and
   also not done: ranking by measurement, not expectation; noticing a
