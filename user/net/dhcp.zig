@@ -268,6 +268,14 @@ fn lost(f: *iface.Iface) void {
     conf.rebuildResolvers();
 }
 
+/// The link went, on a card whose next link may be to another
+/// network: the lease is dropped and asked for afresh.
+pub fn linkGone(f: *iface.Iface) void {
+    if (f.mode != .dhcp or f.dhcp.state == .off) return;
+    lost(f);
+    start(f);
+}
+
 /// The clock's part: (re)transmissions with backoff, renewal, rebinding,
 /// expiry. Called every tick.
 pub fn dhcpScan() void {

@@ -1,16 +1,29 @@
 # The network service on a Raspberry Pi 5: the same stack as `net`,
-# over the board's own Ethernet (the Cadence controller inside RP1).
-# Started by hand for now (`start net-rp1`). It is given the
-# controller, the driver of the PCIe link RP1 sits behind, and one pin:
-# pin 32, the Ethernet PHY's reset.
+# over the board's own Ethernet (the Cadence controller inside RP1)
+# and its Wi-Fi (a chip on the SoC's second SD controller).
+# For the Ethernet it is given the controller, the driver of the PCIe
+# link RP1 sits behind, and one pin: pin 32, the PHY's reset.
+# For the Wi-Fi, each optional (without them the service runs on the
+# Ethernet alone): the SD controller, the chip's power pin (28) and
+# the six lines between chip and controller (30 to 35: clock, command,
+# four data), and the boot archive, which holds the chip's firmware.
 {
   image:  net
   arg:    1
+  grant:  [log, bootfs]
   budget: { user: 24mb }
   give: [
     { tag: bus, unit: pcie-rp1 }
     { tag: device, device: gem }
     { tag: pin, unit: rp1-pins, pin: 32 }
+    { tag: device, device: sdio, optional: true }
+    { tag: pin, unit: soc-pins, pin: 28, index: 1, optional: true }
+    { tag: pin, unit: soc-pins, pin: 30, index: 2, optional: true }
+    { tag: pin, unit: soc-pins, pin: 31, index: 3, optional: true }
+    { tag: pin, unit: soc-pins, pin: 32, index: 4, optional: true }
+    { tag: pin, unit: soc-pins, pin: 33, index: 5, optional: true }
+    { tag: pin, unit: soc-pins, pin: 34, index: 6, optional: true }
+    { tag: pin, unit: soc-pins, pin: 35, index: 7, optional: true }
     { tag: buf, shm: 1 }
     { file: conf/net-rp1.msh }
     { tag: conf, fs: conf/app, ro: true, optional: true }

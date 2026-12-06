@@ -776,7 +776,6 @@ pub const ImageId = enum(u64) {
     sysinstall = 61,
     sysupdate = 62,
     socpins = 63,
-    wifiprobe = 64,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -2088,6 +2087,99 @@ pub const NetReq = union(enum(u64)) {
     /// lost, the link up or down. How a client learns the network is
     /// ready without asking again. One per view; dropped with it.
     iface_watch: void,
+    /// Wi-Fi (2026-12-06), for the one wireless card the service
+    /// drives; `bad` when it drives none. `wifi_status` writes a
+    /// WifiStatus into the view's buffer -> ok. `wifi_networks` writes
+    /// what the last scan found, a WifiNet each -> num(n | scanning <<
+    /// 16): still looking while bit 16 is set. The rest are the
+    /// control view's alone (`denied` otherwise): `wifi_scan` starts a
+    /// scan -> ok; `wifi_join` joins the network whose name is at
+    /// buf[0..ssid_len], with the passphrase at buf[64..64+pass_len]
+    /// (none: an open network), which the service wipes -> ok once the
+    /// attempt has begun, its outcome in `wifi_status`; `wifi_leave`.
+    wifi_status: void,
+    wifi_networks: void,
+    wifi_scan: void,
+    wifi_join: struct { ssid_len: u64, pass_len: u64 },
+    wifi_leave: void,
+};
+
+/// The wireless card's state, as `wifi_status` writes it. `state` and
+/// `why` are lib/wifista.zig's State and Why.
+pub const WifiStatus = struct {
+    state: u8 = 0,
+    why: u8 = 0,
+    /// Whether the card came up at all; `stage` says how far, when not.
+    present: bool = false,
+    secured: bool = false,
+    channel: u8 = 0,
+    ssid_len: u8 = 0,
+    ssid: [32]u8 = @splat(0),
+    bssid: [6]u8 = @splat(0),
+    mac: [6]u8 = @splat(0),
+    /// The interface it is (`net1`).
+    iface: u8 = 0,
+
+    pub const size = 56;
+    pub fn encode(r: *const WifiStatus, out: *[size]u8) void {
+        @memset(out, 0);
+        out[0] = r.state;
+        out[1] = r.why;
+        out[2] = @intFromBool(r.present);
+        out[3] = @intFromBool(r.secured);
+        out[4] = r.channel;
+        out[5] = r.ssid_len;
+        out[6] = r.iface;
+        @memcpy(out[8..40], &r.ssid);
+        @memcpy(out[40..46], &r.bssid);
+        @memcpy(out[46..52], &r.mac);
+    }
+    pub fn decode(b: *const [size]u8) WifiStatus {
+        return .{
+            .state = b[0],
+            .why = b[1],
+            .present = b[2] != 0,
+            .secured = b[3] != 0,
+            .channel = b[4],
+            .ssid_len = @min(b[5], 32),
+            .iface = b[6],
+            .ssid = b[8..40].*,
+            .bssid = b[40..46].*,
+            .mac = b[46..52].*,
+        };
+    }
+};
+
+/// One network a scan found, as `wifi_networks` writes it. `security`:
+/// 0 open, 1 WPA2 with a passphrase, 2 something this system does not do.
+pub const WifiNet = struct {
+    bssid: [6]u8 = @splat(0),
+    ssid_len: u8 = 0,
+    security: u8 = 0,
+    channel: u8 = 0,
+    rssi: i16 = 0,
+    ssid: [32]u8 = @splat(0),
+
+    pub const size = 44;
+    pub fn encode(r: *const WifiNet, out: *[size]u8) void {
+        @memset(out, 0);
+        @memcpy(out[0..6], &r.bssid);
+        out[6] = r.ssid_len;
+        out[7] = r.security;
+        out[8] = r.channel;
+        std.mem.writeInt(i16, out[10..12], r.rssi, .little);
+        @memcpy(out[12..44], &r.ssid);
+    }
+    pub fn decode(b: *const [size]u8) WifiNet {
+        return .{
+            .bssid = b[0..6].*,
+            .ssid_len = @min(b[6], 32),
+            .security = b[7],
+            .channel = b[8],
+            .rssi = std.mem.readInt(i16, b[10..12], .little),
+            .ssid = b[12..44].*,
+        };
+    }
 };
 
 /// How an interface is addressed.

@@ -139,6 +139,14 @@ pub const glom_max = 32768;
 // Commands (fwil.h).
 pub const c_up: u32 = 2;
 pub const c_down: u32 = 3;
+pub const c_set_infra: u32 = 20;
+pub const c_set_auth: u32 = 22;
+pub const c_get_bssid: u32 = 23;
+pub const c_set_ssid: u32 = 26;
+pub const c_disassoc: u32 = 52;
+pub const c_set_pm: u32 = 86;
+pub const c_get_rssi: u32 = 127;
+pub const c_get_bss_info: u32 = 136;
 pub const c_get_var: u32 = 262;
 pub const c_set_var: u32 = 263;
 const bcdc_len = 16;
@@ -843,6 +851,78 @@ pub fn Chip(comptime Host: type) type {
             _ = try c.control(cmd, true, &v, &.{}, sink);
         }
 
+        // ------------------------------------------------------- joining
+
+        /// The events a station needs: its join's outcome, the link
+        /// coming and going, a scan's results.
+        pub fn stationEvents(c: *Self, sink: anytype) Error!void {
+            try c.setVar("event_msgs", &eventMask(&.{
+                ev_set_ssid, ev_deauth, ev_deauth_ind, ev_disassoc, ev_disassoc_ind, ev_link, ev_escan_result,
+            }), sink);
+        }
+
+        /// Ask the firmware to join the network named `ssid`
+        /// (cfg80211.c, brcmf_cfg80211_connect, the SET_SSID way).
+        /// `rsn`: this station's RSN element for a WPA2 network, whose
+        /// handshake the host then does (the firmware's own supplicant
+        /// is told to stay out); empty for an open one. The outcome
+        /// comes as an event, `ev_set_ssid`, its address the access
+        /// point's.
+        pub fn join(c: *Self, ssid: []const u8, rsn: []const u8, sink: anytype) Error!void {
+            if (ssid.len == 0 or ssid.len > 32) return Error.TooLong;
+            try c.setInt(c_set_infra, 1, sink);
+            try c.setInt(c_set_auth, 0, sink); // open-system authentication, as WPA2 uses
+            try c.setVarInt("wsec", if (rsn.len != 0) wsec_aes else 0, sink);
+            try c.setVarInt("wpa_auth", if (rsn.len != 0) wpa2_auth_psk else 0, sink);
+            // A firmware built without a supplicant has no such
+            // variable, and that is as good as off.
+            c.setVarInt("sup_wpa", 0, sink) catch |e| if (e != Error.Refused) return e;
+            try c.setVar("wpaie", rsn, sink);
+            var p: [36]u8 = @splat(0);
+            std.mem.writeInt(u32, p[0..4], @intCast(ssid.len), .little);
+            @memcpy(p[4..][0..ssid.len], ssid);
+            _ = try c.control(c_set_ssid, true, &p, &.{}, sink);
+        }
+
+        /// Leave the network.
+        pub fn leave(c: *Self, sink: anytype) Error!void {
+            var p: [12]u8 = @splat(0);
+            _ = try c.control(c_disassoc, true, &p, &.{}, sink);
+        }
+
+        /// The network this station is joined to, as the firmware
+        /// holds it; the slices point into `buf`.
+        pub fn currentBss(c: *Self, buf: []u8, sink: anytype) Error!?Bss {
+            if (buf.len < 256) return Error.TooLong;
+            var q: [4]u8 = undefined;
+            std.mem.writeInt(u32, &q, @intCast(@min(buf.len, payload_max)), .little);
+            const n = try c.control(c_get_bss_info, false, &q, buf, sink);
+            if (n < 4) return null;
+            return parseBss(buf[4..n]);
+        }
+
+        /// Install a CCMP key (cfg80211.c, brcmf_cfg80211_add_key and
+        /// struct brcmf_wsec_key_le). `peer`: the access point, for
+        /// the key between it and this station (index 0); null for a
+        /// group key, with the packet number the network has reached.
+        pub fn installKey(c: *Self, index: u8, key: *const [16]u8, peer: ?[6]u8, rsc: ?[6]u8, sink: anytype) Error!void {
+            var k: [164]u8 = @splat(0);
+            defer std.crypto.secureZero(u8, &k);
+            std.mem.writeInt(u32, k[0..4], index, .little);
+            std.mem.writeInt(u32, k[4..8], 16, .little);
+            @memcpy(k[8..24], key);
+            std.mem.writeInt(u32, k[112..116], algo_aes_ccm, .little);
+            if (rsc) |r| {
+                std.mem.writeInt(u32, k[132..136], 1, .little);
+                k[140..144].* = .{ r[2], r[3], r[4], r[5] };
+                k[144..146].* = .{ r[0], r[1] };
+            }
+            if (peer) |a| @memcpy(k[156..162], &a);
+            try c.setVar("wsec_key", &k, sink);
+            // The copy in the transmit buffer too.
+            std.crypto.secureZero(u8, &c.tx);
+        }
+
         /// The regulatory table, in pieces (brcmf_c_download_blob).
         pub fn loadClm(c: *Self, blob: []const u8, sink: anytype) Error!void {
             const chunk = 1400;
@@ -873,6 +953,11 @@ pub fn Chip(comptime Host: type) type {
 // header of type 0x886c, Broadcom's header, then the event
 // (fweh.h, struct brcmf_event; everything big-endian).
 
+const wsec_aes: u32 = 4;
+const wpa2_auth_psk: u32 = 0x80;
+const algo_aes_ccm: u32 = 4;
+/// An event's flag: the link is up (`ev_link`).
+pub const event_flag_link: u16 = 1;
 pub const ev_set_ssid: u32 = 0;
 pub const ev_deauth: u32 = 5;
 pub const ev_deauth_ind: u32 = 6;
@@ -949,7 +1034,12 @@ pub const Bss = struct {
 pub fn parseScanResult(data: []const u8) ?Bss {
     if (data.len < 12 + 128) return null;
     if (std.mem.readInt(u16, data[10..12], .little) == 0) return null;
-    const b = data[12..];
+    return parseBss(data[12..]);
+}
+
+/// One network's record (struct brcmf_bss_info_le).
+pub fn parseBss(b: []const u8) ?Bss {
+    if (b.len < 128) return null;
     const length: usize = std.mem.readInt(u32, b[4..8], .little);
     if (length < 128 or length > b.len) return null;
     const ssid_len: usize = b[18];

@@ -3660,12 +3660,35 @@ Order (each step ends gate-green):
     left out as something only asked for. Four were refused and their
     frames lost. The library takes them apart now, proved against the
     model. NOT YET RUN ON THE BOARD: that.
-  Not started, in order: joining an open network and frames to the network service
-  (a `Nic` beside `gem` and `virtio`); WPA2 (the handshake library
-  driven by the EAPOL frames, keys installed with `wsec_key`); the
-  commands and saved networks (`wifi scan`, `wifi join`; where a
-  passphrase is kept); then speed (the card's interrupt, the
-  controller's DMA and what confines it, the faster bus modes).
+  - Fourth run (2026-12-06): clean. Twelve networks in 850 ms, 15
+    frames taken out of superframes, none lost or out of sequence.
+  - ✅ Joining (2026-12-06), in the network service as decided: the
+    card is a second interface of `net-rp1` (`net1`, beside the
+    Ethernet), driven by `user/nic/bcmwifi.zig`; the station
+    (`lib/wifista.zig`) scans, joins by name, does the WPA2 handshake
+    with `lib/wpa.zig` and installs both keys, and joins again when
+    the network goes. Shell: `wifi`, `wifi-scan`, `wifi-join NAME
+    [PASSPHRASE]`, `wifi-leave`, the last three over the service's
+    control endpoint, which the Pi's shell now holds. Proved against
+    the model chip and a model access point doing the reference
+    handshake. `wifi-probe` is gone: its steps are the card's
+    bring-up now, and the controller has one holder. NOT YET RUN ON
+    THE BOARD: any of it past the scan.
+  Decided with the user (2026-12-06): saved networks and their
+  passphrases live in the encrypted volume's settings, so nothing is
+  joined before the volume is unlocked.
+  Not started, in order: saved networks (the key made from the
+  passphrase kept in the volume's settings, joined when the volume
+  opens; a passphrase asked for without echo, where today it is an
+  argument on the line); then speed (the card's interrupt, where today
+  the service's clock runs every 10 ms to poll it; the controller's
+  DMA and what confines it; the faster bus modes).
+  Residuals of the joining: one access point at a time (the firmware
+  is told not to roam; a lost one is joined afresh); no power saving;
+  a frame that arrives while the chip is answering a command is
+  dropped; WPA3 and mixed networks that offer only it are "not one
+  this system does"; both interfaces leased on one network send by
+  the first (the Ethernet).
   Known unknowns the board must settle: what clock the controller
   really divides (the probe assumes the devicetree's 200 MHz and logs
   the controller's own claim; too high a guess only runs slow);

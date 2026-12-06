@@ -5,7 +5,9 @@
 # Essential: when it exits, the system shuts down.
 # Where the board has the Pi's Ethernet it is also given the network
 # (optional: on a machine without that card the give is skipped), which
-# starts `net-rp1` at boot and holds the prompt until it serves.
+# starts `net-rp1` at boot and holds the prompt until it serves, and
+# that service's control endpoint: this shell is the machine's owner's,
+# and joining a wireless network (`wifi-join`) is theirs to do.
 {
   image:     shell
   budget:    { user: 56mb }
@@ -17,6 +19,7 @@
     { tag: view, fs: "", ro: false }
     { tag: init, self: true }
     { tag: net, netview: net-rp1, optional: true }
+    { tag: net_control, unit: net-rp1, control: true, optional: true }
     { tag: sensors, unit: thermal, index: 0, optional: true }
     { tag: sensors, unit: firmware, index: 1, optional: true }
     { tag: firmware, unit: firmware, optional: true }

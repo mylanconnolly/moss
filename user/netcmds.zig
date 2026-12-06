@@ -536,6 +536,17 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // the control cap) — a settings page shows its fields only then.
     if (is(u8, name, "net-admin")) return .{ .ret = .bool };
     if (is(u8, name, "net-configure")) return .{ .params = &.{ .{ .name = "index", .shape = .int }, .{ .name = "config", .shape = .record } }, .ret = .result };
+    // Wi-Fi, on a machine whose network service drives a wireless
+    // card. `wifi` answers `{ state, network, channel, access_point,
+    // interface, address, why }`; `wifi-scan` looks (a second or so)
+    // and lists `{ name, signal, channel, security, id }`, the
+    // strongest first, one row a name; `wifi-join NAME [PASSPHRASE]`
+    // joins and waits for the outcome; `wifi-leave`. The last three
+    // need the control cap, as `net-configure` does.
+    if (is(u8, name, "wifi")) return .{ .ret = .result };
+    if (is(u8, name, "wifi-scan")) return .{ .ret = .result };
+    if (is(u8, name, "wifi-join")) return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "passphrase", .shape = .string, .optional = true } }, .ret = .result };
+    if (is(u8, name, "wifi-leave")) return .{ .ret = .result };
     return null;
 }
 
@@ -664,6 +675,150 @@ fn ifaceRows(n: *Net, it: *mshl.Interp) mshl.Error!Value {
     return .{ .list = rows };
 }
 
+// Wi-Fi. Over the control endpoint when this program holds it (it
+// may then change what the machine is joined to), over its own view
+// to read.
+
+fn wcall(n: *Net, req: shared.NetReq) ?shared.NetResp {
+    return switch (usys.callTyped(shared.NetReq, shared.NetResp, if (n.control != 0) n.control else n.chan, req, 0)) {
+        .ok => |rep| rep,
+        .err => null,
+    };
+}
+
+fn wbuf(n: *Net) ?[*]u8 {
+    if (n.control != 0) return if (n.attachControl()) n.control_buf else null;
+    return if (n.attach()) n.buf else null;
+}
+
+const wifi_states = [_][]const u8{ "idle", "joining", "proving the passphrase", "joined" };
+const wifi_whys = [_][]const u8{
+    "",
+    "no network of that name answered",
+    "the network did not take the passphrase",
+    "the network is gone",
+    "left",
+    "the network is not protected the way that was asked for",
+    "the card failed",
+    "the network's handshake did not match what it announced",
+};
+
+fn wifiRead(n: *Net) ?shared.WifiStatus {
+    const buf = wbuf(n) orelse return null;
+    const rep = wcall(n, .wifi_status) orelse return null;
+    if (rep != .ok) return null;
+    return shared.WifiStatus.decode(buf[0..shared.WifiStatus.size]);
+}
+
+fn wifiStatus(n: *Net, it: *mshl.Interp) mshl.Error!Value {
+    const a = it.arena;
+    const st = wifiRead(n) orelse return try errResult(it, "this machine's network service drives no Wi-Fi card");
+    if (!st.present) return try errResult(it, "the Wi-Fi card did not come up (the log says at which step)");
+    var mb: [18]u8 = undefined;
+    const ap = std.fmt.bufPrint(&mb, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{ st.bssid[0], st.bssid[1], st.bssid[2], st.bssid[3], st.bssid[4], st.bssid[5] }) catch "";
+    const joined = st.state == 3;
+    var address: []const u8 = "";
+    if (n.ifaceStatus(st.iface)) |ifs| {
+        if (ifs.flags & shared.IfaceStatus.flag_up != 0 and ifs.ip4 != 0) address = try addrText(a, v4Bytes(ifs.ip4));
+    }
+    return try okResult(it, try mshl.toValue(a, .{
+        .state = if (st.state < wifi_states.len) wifi_states[st.state] else "?",
+        .network = try a.dupe(u8, st.ssid[0..st.ssid_len]),
+        .protected = st.secured,
+        .channel = @as(i64, if (joined) st.channel else 0),
+        .access_point = if (joined) try a.dupe(u8, ap) else @as([]const u8, ""),
+        .interface = try std.fmt.allocPrint(a, "net{d}", .{st.iface}),
+        .address = address,
+        .why = if (st.why < wifi_whys.len) wifi_whys[st.why] else "?",
+    }));
+}
+
+fn wifiScan(n: *Net, it: *mshl.Interp) mshl.Error!Value {
+    const a = it.arena;
+    if (n.control == 0) return try errResult(it, "not allowed");
+    const buf = wbuf(n) orelse return it.fail("wifi-scan: cannot attach a buffer to the control endpoint", .{});
+    switch (wcall(n, .wifi_scan) orelse return try errResult(it, "the network service is unreachable")) {
+        .ok => {},
+        else => return try errResult(it, "this machine has no Wi-Fi card that came up"),
+    }
+    var count: usize = 0;
+    var waited: u32 = 0;
+    while (waited < 120) : (waited += 1) {
+        usys.sleepMs(100);
+        const rep = wcall(n, .wifi_networks) orelse return try errResult(it, "the network service is unreachable");
+        if (rep != .num) return try errResult(it, "the scan failed");
+        count = @intCast(rep.num.n & 0xffff);
+        if (rep.num.n >> 16 == 0) break;
+    }
+    // One row a name, the strongest of its access points; a network
+    // that hides its name is not one to join by name.
+    var nets: [32]shared.WifiNet = undefined;
+    var kept: usize = 0;
+    for (0..@min(count, nets.len)) |i| {
+        const w = shared.WifiNet.decode(buf[i * shared.WifiNet.size ..][0..shared.WifiNet.size]);
+        if (w.ssid_len == 0) continue;
+        const same = for (nets[0..kept]) |*k| {
+            if (k.security == w.security and std.mem.eql(u8, k.ssid[0..k.ssid_len], w.ssid[0..w.ssid_len])) break k;
+        } else null;
+        if (same) |k| {
+            if (w.rssi > k.rssi) k.* = w;
+        } else {
+            nets[kept] = w;
+            kept += 1;
+        }
+    }
+    std.mem.sort(shared.WifiNet, nets[0..kept], {}, struct {
+        fn stronger(_: void, x: shared.WifiNet, y: shared.WifiNet) bool {
+            return x.rssi > y.rssi;
+        }
+    }.stronger);
+    const rows = try a.alloc(Value, kept);
+    for (rows, nets[0..kept], 0..) |*row, w, i| {
+        var name: [32]u8 = undefined;
+        for (w.ssid[0..w.ssid_len], 0..) |ch, k| name[k] = if (ch >= 0x20 and ch < 0x7f) ch else '?';
+        row.* = try mshl.toValue(a, .{
+            .id = try std.fmt.allocPrint(a, "{d}", .{i}),
+            .name = try a.dupe(u8, name[0..w.ssid_len]),
+            .signal = @as(i64, w.rssi),
+            .channel = @as(i64, w.channel),
+            .security = @as([]const u8, switch (w.security) {
+                0 => "open",
+                1 => "WPA2 passphrase",
+                else => "not one this system does",
+            }),
+        });
+    }
+    return try okResult(it, .{ .list = rows });
+}
+
+fn wifiJoin(n: *Net, it: *mshl.Interp, name: []const u8, pass: []const u8) mshl.Error!Value {
+    if (n.control == 0) return try errResult(it, "not allowed");
+    if (name.len == 0 or name.len > 32) return try errResult(it, "a network's name is 1 to 32 bytes");
+    if (pass.len != 0 and (pass.len < 8 or pass.len > 63)) return try errResult(it, "a passphrase is 8 to 63 characters");
+    const buf = wbuf(n) orelse return it.fail("wifi-join: cannot attach a buffer to the control endpoint", .{});
+    @memcpy(buf[0..name.len], name);
+    @memcpy(buf[64..][0..pass.len], pass);
+    const rep = wcall(n, .{ .wifi_join = .{ .ssid_len = name.len, .pass_len = pass.len } });
+    @memset(buf[64..128], 0);
+    switch (rep orelse return try errResult(it, "the network service is unreachable")) {
+        .ok => {},
+        .net_err => |e| return try errResult(it, if (e.code == @intFromEnum(shared.NetErr.denied)) "not allowed" else "this machine has no Wi-Fi card that came up"),
+        else => return try errResult(it, "bad reply"),
+    }
+    // The outcome: joined, or said why not. A network that is not
+    // there yet is looked for again by the service; that is not
+    // waited for here.
+    var waited: u32 = 0;
+    while (waited < 300) : (waited += 1) {
+        usys.sleepMs(100);
+        const st = wifiRead(n) orelse return try errResult(it, "the network service is unreachable");
+        if (st.state == 3) return try wifiStatus(n, it);
+        if (st.state == 0 and st.why != 0) return try errResult(it, if (st.why < wifi_whys.len) wifi_whys[st.why] else "?");
+        if (st.state == 1 and st.why != 0 and waited > 20) return try errResult(it, if (st.why < wifi_whys.len) wifi_whys[st.why] else "?");
+    }
+    return try errResult(it, "no outcome in 30 seconds");
+}
+
 fn configureIface(n: *Net, it: *mshl.Interp, index: u64, rec: mshl.Record) mshl.Error!Value {
     if (n.control == 0) return try errResult(it, "not allowed");
     if (!n.attachControl()) return it.fail("net-configure: cannot attach a buffer to the control endpoint", .{});
@@ -719,6 +874,19 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     const is = std.mem.eql;
     if (is(u8, name, "net-ifaces")) return try ifaceRows(n, it);
     if (is(u8, name, "net-admin")) return Value{ .bool = n.control != 0 };
+    if (is(u8, name, "wifi")) return try wifiStatus(n, it);
+    if (is(u8, name, "wifi-scan")) return try wifiScan(n, it);
+    if (is(u8, name, "wifi-join")) {
+        if (args.len < 1 or args[0] != .str or (args.len > 1 and args[1] != .str)) return it.fail("wifi-join: NAME and, for a protected network, its PASSPHRASE expected", .{});
+        return try wifiJoin(n, it, args[0].str, if (args.len > 1) args[1].str else "");
+    }
+    if (is(u8, name, "wifi-leave")) {
+        if (n.control == 0) return try errResult(it, "not allowed");
+        return switch (wcall(n, .wifi_leave) orelse return try errResult(it, "the network service is unreachable")) {
+            .ok => try okResult(it, .{ .str = "left" }),
+            else => try errResult(it, "this machine has no Wi-Fi card that came up"),
+        };
+    }
     if (is(u8, name, "net-configure")) {
         if (args.len < 2 or args[0] != .int or args[0].int < 0 or args[1] != .record) return it.fail("net-configure: INDEX and a configuration record expected", .{});
         return try configureIface(n, it, @intCast(args[0].int), args[1].record);
@@ -874,4 +1042,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-join", "wifi-leave" };

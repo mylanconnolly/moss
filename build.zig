@@ -686,7 +686,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "sysinstall", .src = "user/sysinstall.zig" },
         .{ .name = "sysupdate", .src = "user/sysupdate.zig" },
         .{ .name = "socpins", .src = "user/socpins.zig" },
-        .{ .name = "wifiprobe", .src = "user/wifiprobe.zig" },
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
@@ -991,7 +990,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/sysupdate.msh",       "conf/units/update-script.msh",
         "scripts/update-drill.msh",       "conf/msh/update.msh",
         "conf/units/updkey-script.msh",   "scripts/updkey-drill.msh",
-        "conf/units/soc-pins.msh",        "conf/units/wifi-probe.msh",
+        "conf/units/soc-pins.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

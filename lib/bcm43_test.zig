@@ -60,6 +60,11 @@ const erom = blk: {
 
 const Frame = struct { len: usize = 0, bytes: [bcm43.frame_max]u8 = undefined };
 
+const Key = struct { set: bool = false, key: [16]u8 = @splat(0), ea: [6]u8 = @splat(0), rsc_set: bool = false, rsc_hi: u32 = 0, rsc_lo: u16 = 0, algo: u32 = 0 };
+const wpa = @import("wpa.zig");
+const ap_wpa2 = [6]u8{ 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+const ap_open = [6]u8{ 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02 };
+
 const Model = struct {
     f0: [256]u8 = @splat(0),
     f1: [32]u8 = @splat(0),
@@ -106,6 +111,23 @@ const Model = struct {
     sent: Frame = .{},
     event_mask: [18]u8 = @splat(0),
     scan_asked: bool = false,
+    // The station side: what was set for a join, and an access point
+    // that does the reference handshake of wpa.zig's tests.
+    wsec: u32 = 0,
+    wpa_auth: u32 = 0xffff,
+    wpaie: [40]u8 = undefined,
+    wpaie_len: usize = 0,
+    pm: u32 = 99,
+    roam_off: u32 = 0,
+    join_asked: ?u8 = null,
+    ev_flags: u16 = 0,
+    ev_addr: [6]u8 = @splat(0),
+    joined_to: u8 = 0,
+    disassocs: u32 = 0,
+    handshook: bool = false,
+    keys: [4]Key = @splat(.{}),
+    /// Send the first handshake message before the join's event.
+    eapol_first: bool = false,
     w_buf: [bcm43.frame_max]u8 = undefined,
     w_len: usize = 0,
     sent_n: u32 = 0,
@@ -284,6 +306,12 @@ const Model = struct {
                 @memcpy(m.sent.bytes[0..payload.len], payload);
                 m.sent.len = payload.len;
                 m.sent_n += 1;
+                // The access point's side of the handshake.
+                if (payload.len > 18 and std.mem.readInt(u16, payload[16..18], .big) == 0x888e and std.mem.eql(u8, payload[4..10], &ap_wpa2)) {
+                    const body = payload[18..];
+                    if (std.mem.eql(u8, body, &wpa.unhex(wpa.ref_m2))) m.pushEapol(&wpa.unhex(wpa.ref_m3));
+                    if (std.mem.eql(u8, body, &wpa.unhex(wpa.ref_m4))) m.handshook = true;
+                }
             },
             else => m.bad_frames += 1,
         }
@@ -324,11 +352,52 @@ const Model = struct {
                 status = m.clmIn(value);
             } else if (std.mem.eql(u8, name, "event_msgs")) {
                 @memcpy(m.event_mask[0..@min(value.len, 18)], value[0..@min(value.len, 18)]);
+            } else if (std.mem.eql(u8, name, "wsec") and value.len == 4) {
+                m.wsec = std.mem.readInt(u32, value[0..4], .little);
+            } else if (std.mem.eql(u8, name, "wpa_auth") and value.len == 4) {
+                m.wpa_auth = std.mem.readInt(u32, value[0..4], .little);
+            } else if (std.mem.eql(u8, name, "roam_off") and value.len == 4) {
+                m.roam_off = std.mem.readInt(u32, value[0..4], .little);
+            } else if (std.mem.eql(u8, name, "wpaie") and value.len <= 40) {
+                @memcpy(m.wpaie[0..value.len], value);
+                m.wpaie_len = value.len;
+            } else if (std.mem.eql(u8, name, "wsec_key")) {
+                const idx = if (value.len == 164) std.mem.readInt(u32, value[0..4], .little) else 99;
+                if (idx > 3 or std.mem.readInt(u32, value[4..8], .little) != 16) status = -2 else {
+                    m.keys[idx] = .{
+                        .set = true,
+                        .key = value[8..24].*,
+                        .ea = value[156..162].*,
+                        .algo = std.mem.readInt(u32, value[112..116], .little),
+                        .rsc_set = std.mem.readInt(u32, value[132..136], .little) != 0,
+                        .rsc_hi = std.mem.readInt(u32, value[140..144], .little),
+                        .rsc_lo = std.mem.readInt(u16, value[144..146], .little),
+                    };
+                }
             } else if (std.mem.eql(u8, name, "escan")) {
                 if (value.len == 72 and std.mem.readInt(u32, value[0..4], .little) == 1 and value[50] == 2) m.scan_asked = true else status = -2;
             } else status = -23;
         } else if (cmd == bcm43.c_up and set) {
             m.up = true;
+        } else if ((cmd == bcm43.c_set_infra or cmd == bcm43.c_set_auth) and set and len == 4) {
+            // Nothing to keep: infrastructure, open authentication.
+        } else if (cmd == bcm43.c_set_pm and set and len == 4) {
+            m.pm = std.mem.readInt(u32, body[0..4], .little);
+        } else if (cmd == bcm43.c_set_ssid and set and len == 36) {
+            const n: usize = std.mem.readInt(u32, body[0..4], .little);
+            const name = body[4..][0..@min(n, 32)];
+            const rsn_ok = m.wsec == 4 and m.wpa_auth == 0x80 and std.mem.eql(u8, m.wpaie[0..m.wpaie_len], &wpa.rsn_ie);
+            m.join_asked = if (std.mem.eql(u8, name, "moss-test-ap") and rsn_ok) 1 else if (std.mem.eql(u8, name, "open cafe") and m.wsec == 0 and m.wpa_auth == 0 and m.wpaie_len == 0) 2 else 0;
+        } else if (cmd == bcm43.c_disassoc and set) {
+            m.joined_to = 0;
+            m.disassocs += 1;
+        } else if (cmd == bcm43.c_get_bss_info and !set and len >= 300) {
+            const answer = out[16..][0..len];
+            @memset(answer, 0);
+            if (m.joined_to == 0) status = -1 else {
+                const n = bssInfo(answer[4..], if (m.joined_to == 1) ap_wpa2 else ap_open, if (m.joined_to == 1) "moss-test-ap" else "open cafe", 36, -48, m.joined_to == 1);
+                std.mem.writeInt(u32, answer[0..4], @intCast(n), .little);
+            }
         } else status = -23;
 
         if (m.stale_first) {
@@ -340,6 +409,22 @@ const Model = struct {
         std.mem.writeInt(u32, out[8..12], flags | @as(u32, if (status != 0) 1 else 0), .little);
         std.mem.writeInt(u32, out[12..16], @bitCast(status), .little);
         m.push(0, out[0..p.len]);
+        // A join's outcome follows its acknowledgement: the event,
+        // the link, and for a WPA2 network the handshake's first frame.
+        if (m.join_asked) |which| {
+            m.join_asked = null;
+            m.joined_to = which;
+            m.handshook = false;
+            if (which == 0) {
+                m.pushEventFrom(0, 3, 0, @splat(0));
+            } else {
+                const ap = if (which == 1) ap_wpa2 else ap_open;
+                if (which == 1 and m.eapol_first) m.pushEapol(&wpa.unhex(wpa.ref_m1));
+                m.pushEventFrom(16, 0, 1, ap);
+                m.pushEventFrom(0, 0, 0, ap);
+                if (which == 1 and !m.eapol_first) m.pushEapol(&wpa.unhex(wpa.ref_m1));
+            }
+        }
         // A scan's results follow its acknowledgement, if the host
         // asked to be told of them.
         if (m.scan_asked) {
@@ -371,10 +456,32 @@ const Model = struct {
 
     /// An event frame: the data header, an Ethernet header of the
     /// firmware's type, Broadcom's header, the event, its data.
+    /// A frame from the access point: one of the handshake's.
+    pub fn pushEapol(m: *Model, body: []const u8) void {
+        var f: [400]u8 = @splat(0);
+        f[0] = 0x20;
+        @memcpy(f[4..10], &m.mac);
+        @memcpy(f[10..16], &ap_wpa2);
+        std.mem.writeInt(u16, f[16..18], 0x888e, .big);
+        @memcpy(f[18..][0..body.len], body);
+        m.push(2, f[0 .. 18 + body.len]);
+    }
+
+    /// An event with no data, its flags and whose it is given.
+    pub fn pushEventFrom(m: *Model, kind: u32, status: u32, flags: u16, from: [6]u8) void {
+        m.ev_flags = flags;
+        m.ev_addr = from;
+        m.pushEvent(kind, status, &.{});
+        m.ev_flags = 0;
+        m.ev_addr = @splat(0);
+    }
+
     pub fn pushEvent(m: *Model, kind: u32, status: u32, data: []const u8) void {
         var f: [1200]u8 = @splat(0);
         f[0] = 0x20;
         const e = f[4..];
+        std.mem.writeInt(u16, e[26..28], m.ev_flags, .big);
+        @memcpy(e[48..54], &m.ev_addr);
         @memcpy(e[6..12], &m.mac);
         std.mem.writeInt(u16, e[12..14], 0x886c, .big);
         e[19..22].* = .{ 0x00, 0x10, 0x18 };
@@ -389,30 +496,12 @@ const Model = struct {
 
     fn pushScanResult(m: *Model, bssid: [6]u8, ssid: []const u8, channel: u8, rssi: i16, wpa2: bool) void {
         var d: [400]u8 = @splat(0);
-        const rsn = [_]u8{ 0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0x0c, 0 };
-        const ies_len: usize = 2 + ssid.len + if (wpa2) rsn.len else 0;
-        std.mem.writeInt(u32, d[0..4], @intCast(12 + 128 + ies_len), .little);
+        const n = bssInfo(d[12..], bssid, ssid, channel, rssi, wpa2);
+        std.mem.writeInt(u32, d[0..4], @intCast(12 + n), .little);
         std.mem.writeInt(u32, d[4..8], 109, .little);
         std.mem.writeInt(u16, d[8..10], 0x1234, .little);
         std.mem.writeInt(u16, d[10..12], 1, .little);
-        const b = d[12..];
-        std.mem.writeInt(u32, b[0..4], 109, .little);
-        std.mem.writeInt(u32, b[4..8], @intCast(128 + ies_len), .little);
-        @memcpy(b[8..14], &bssid);
-        std.mem.writeInt(u16, b[16..18], if (wpa2) 0x0411 else 0x0401, .little);
-        b[18] = @intCast(ssid.len);
-        @memcpy(b[19..][0..ssid.len], ssid);
-        std.mem.writeInt(u16, b[72..74], 0xd000 | @as(u16, channel + 2), .little); // a wide channel's centre
-        std.mem.writeInt(u16, b[78..80], @bitCast(rssi), .little);
-        b[81] = 1;
-        b[88] = channel;
-        std.mem.writeInt(u16, b[116..118], 128, .little);
-        std.mem.writeInt(u32, b[120..124], @intCast(ies_len), .little);
-        b[128] = 0;
-        b[129] = @intCast(ssid.len);
-        @memcpy(b[130..][0..ssid.len], ssid);
-        if (wpa2) @memcpy(b[130 + ssid.len ..][0..rsn.len], &rsn);
-        m.pushEvent(69, 8, d[0 .. 12 + 128 + ies_len]);
+        m.pushEvent(69, 8, d[0 .. 12 + n]);
     }
 
     /// A frame for the host: `payload` on `channel`, the header's
@@ -489,6 +578,29 @@ const Model = struct {
         return true;
     }
 };
+
+/// One network's record as the firmware gives it; its length.
+fn bssInfo(b: []u8, bssid: [6]u8, ssid: []const u8, channel: u8, rssi: i16, wpa2: bool) usize {
+    const rsn = [_]u8{ 0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0x0c, 0 };
+    const ies_len: usize = 2 + ssid.len + if (wpa2) rsn.len else 0;
+    std.mem.writeInt(u32, b[0..4], 109, .little);
+    std.mem.writeInt(u32, b[4..8], @intCast(128 + ies_len), .little);
+    @memcpy(b[8..14], &bssid);
+    std.mem.writeInt(u16, b[16..18], if (wpa2) 0x0411 else 0x0401, .little);
+    b[18] = @intCast(ssid.len);
+    @memcpy(b[19..][0..ssid.len], ssid);
+    std.mem.writeInt(u16, b[72..74], 0xd000 | @as(u16, channel + 2), .little); // a wide channel's centre
+    std.mem.writeInt(u16, b[78..80], @bitCast(rssi), .little);
+    b[81] = 1;
+    b[88] = channel;
+    std.mem.writeInt(u16, b[116..118], 128, .little);
+    std.mem.writeInt(u32, b[120..124], @intCast(ies_len), .little);
+    b[128] = 0;
+    b[129] = @intCast(ssid.len);
+    @memcpy(b[130..][0..ssid.len], ssid);
+    if (wpa2) @memcpy(b[130 + ssid.len ..][0..rsn.len], &rsn);
+    return 128 + ies_len;
+}
 
 const Host = sdio.TestCard(Model);
 const Chip = bcm43.Chip(Host);
@@ -808,4 +920,189 @@ test "a scan: asked for, and the networks come back as events" {
     try testing.expect(bcm43.parseEvent(&junk) == null);
     try testing.expect(bcm43.parseEvent(junk[0..40]) == null);
     try testing.expect(bcm43.parseScanResult(junk[0..60]) == null);
+}
+
+// ------------------------------------------------------- the station
+
+const wifista = @import("wifista.zig");
+const Station = wifista.Station(Host);
+
+fn fixedNonce(out: *[32]u8) bool {
+    out.* = wpa.t_snonce;
+    return true;
+}
+
+const Up = struct {
+    frames: u32 = 0,
+    last: [64]u8 = undefined,
+    fn frame(u: *Up, f: []const u8) void {
+        u.frames += 1;
+        @memcpy(u.last[0..@min(f.len, 64)], f[0..@min(f.len, 64)]);
+    }
+};
+
+fn stationRig() !struct { r: *Rig, s: Station } {
+    const r = try Rig.make(4096);
+    errdefer r.free();
+    // The address the reference handshake was made for.
+    r.model.mac = wpa.t_spa;
+    try r.up();
+    var q: Sink = .{};
+    try r.chip.setInt(bcm43.c_up, 1, &q);
+    const s = try Station.start(&r.chip, fixedNonce);
+    return .{ .r = r, .s = s };
+}
+
+test "a station joins a WPA2 network: the handshake, both keys, then frames" {
+    var rig = try stationRig();
+    const r = rig.r;
+    defer r.free();
+    const s = &rig.s;
+    s.chip = &r.chip;
+    var up: Up = .{};
+    try testing.expectEqualSlices(u8, &wpa.t_spa, &s.mac);
+    try testing.expectEqual(@as(u32, 0), r.model.pm);
+    try testing.expectEqual(@as(u32, 1), r.model.roam_off);
+
+    // A scan fills the table.
+    try s.scan(0);
+    var t: u64 = 0;
+    while (s.scanning and t < 100) : (t += 1) s.poll(t, &up, Up.frame);
+    try testing.expect(!s.scanning);
+    try testing.expectEqual(@as(usize, 2), s.n_nets);
+    try testing.expectEqualStrings("moss-test-ap", s.nets[0].name());
+    try testing.expectEqual(wifista.Security.wpa2, s.nets[0].security);
+    try testing.expectEqual(wifista.Security.open, s.nets[1].security);
+
+    // Nothing goes out before the network has taken the station.
+    var frame: [60]u8 = @splat(0x55);
+    try testing.expect(!s.send(&frame));
+
+    s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
+    try testing.expectEqual(wifista.State.joining, s.state);
+    while (s.state != .joined and t < 200) : (t += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.joined, s.state);
+    try testing.expect(r.model.handshook);
+    try testing.expectEqualSlices(u8, &ap_wpa2, &s.bssid);
+    try testing.expectEqual(@as(u8, 36), s.channel);
+
+    // The key between the two, to the access point's address; the
+    // group key at its own index with the count it had reached.
+    const pk = r.model.keys[0];
+    try testing.expect(pk.set and pk.algo == 4 and !pk.rsc_set);
+    try testing.expectEqualSlices(u8, &wpa.unhex(wpa.ref_tk), &pk.key);
+    try testing.expectEqualSlices(u8, &ap_wpa2, &pk.ea);
+    const gk = r.model.keys[1];
+    try testing.expect(gk.set and gk.rsc_set);
+    try testing.expectEqual(@as(u8, 0x10), gk.key[0]);
+    try testing.expectEqualSlices(u8, &@as([6]u8, @splat(0)), &gk.ea);
+    // The count 09 07 05 03 01 00, lowest byte first.
+    try testing.expectEqual(@as(u16, 0x0709), gk.rsc_lo);
+    try testing.expectEqual(@as(u32, 0x00010305), gk.rsc_hi);
+
+    // Frames both ways now; the handshake's never reached the stack.
+    try testing.expectEqual(@as(u32, 0), up.frames);
+    try testing.expect(s.send(&frame));
+    var in: [80]u8 = @splat(0);
+    in[0] = 0x20;
+    in[16] = 0x08;
+    r.model.push(2, &in);
+    s.poll(t, &up, Up.frame);
+    try testing.expectEqual(@as(u32, 1), up.frames);
+
+    // A new group key while joined.
+    r.model.pushEapol(&wpa.unhex(wpa.ref_g1));
+    s.poll(t, &up, Up.frame);
+    try testing.expect(r.model.keys[2].set);
+    try testing.expectEqual(@as(u8, 0x70), r.model.keys[2].key[0]);
+    try testing.expectEqual(wifista.State.joined, s.state);
+
+    // The network goes: said, and joined again after a while, with
+    // the same key, the handshake from the start.
+    r.model.pushEventFrom(16, 0, 0, ap_wpa2);
+    s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.idle, s.state);
+    try testing.expectEqual(wifista.Why.lost, s.why);
+    try testing.expect(!s.send(&frame));
+    s.poll(t + 1000, &up, Up.frame);
+    try testing.expectEqual(wifista.State.idle, s.state);
+    t += 6000;
+    r.model.handshook = false;
+    var n: u32 = 0;
+    while (s.state != .joined and n < 100) : (n += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.joined, s.state);
+    try testing.expect(r.model.handshook);
+
+    // Leaving stays left.
+    s.leave();
+    try testing.expectEqual(wifista.Why.left, s.why);
+    try testing.expect(r.model.disassocs >= 1);
+    s.poll(t + 60_000, &up, Up.frame);
+    try testing.expectEqual(wifista.State.idle, s.state);
+    try testing.expect(s.pmk == null);
+    try testing.expectEqual(@as(u32, 0), r.model.bad_frames);
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
+}
+
+test "a station: the first handshake frame before the join is said, the wrong passphrase, no such network, an open one" {
+    var rig = try stationRig();
+    const r = rig.r;
+    defer r.free();
+    const s = &rig.s;
+    s.chip = &r.chip;
+    var up: Up = .{};
+    var t: u64 = 0;
+
+    // The access point's first frame can beat the firmware's word
+    // that the join worked: it is kept until then.
+    r.model.eapol_first = true;
+    s.join("moss-test-ap", wpa.unhex(wpa.ref_pmk), t);
+    while (s.state != .joined and t < 100) : (t += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.joined, s.state);
+    r.model.eapol_first = false;
+
+    // The wrong passphrase: the access point never sends its third
+    // message; after a while that is the answer, and it is not tried
+    // again on its own.
+    var wrong = wpa.unhex(wpa.ref_pmk);
+    wrong[0] ^= 1;
+    s.join("moss-test-ap", wrong, t);
+    var n: u32 = 0;
+    while (n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.handshake, s.state);
+    try testing.expect(!r.model.handshook);
+    t += 11_000;
+    s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.idle, s.state);
+    try testing.expectEqual(wifista.Why.refused, s.why);
+    try testing.expect(!s.want and s.pmk == null);
+    s.poll(t + 60_000, &up, Up.frame);
+    try testing.expectEqual(wifista.State.idle, s.state);
+
+    // No network of that name: said, and looked for again later.
+    s.join("nowhere", null, t);
+    n = 0;
+    while (s.state != .idle and n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.Why.not_found, s.why);
+    try testing.expect(s.want);
+    const joins = s.joins;
+    s.poll(t + 6000, &up, Up.frame);
+    try testing.expectEqual(joins + 1, s.joins);
+
+    // An open network: joined when the firmware says so.
+    t += 10_000;
+    s.join("open cafe", null, t);
+    n = 0;
+    while (s.state != .joined and n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.joined, s.state);
+    try testing.expectEqualSlices(u8, &ap_open, &s.bssid);
+
+    // A passphrase for a network that turns out to be open: refused
+    // here, not joined in the clear.
+    s.join("open cafe", wpa.unhex(wpa.ref_pmk), t);
+    n = 0;
+    while (s.state != .idle and n < 50) : (n += 1) s.poll(t, &up, Up.frame);
+    try testing.expectEqual(wifista.State.idle, s.state);
+    try testing.expect(s.why == .not_found or s.why == .unsupported);
+    try testing.expectEqual(@as(u32, 0), r.host.violations);
 }

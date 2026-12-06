@@ -1137,6 +1137,50 @@ take what the device may send. `readFrame` keeps the descriptor's
 list of the room each frame takes and walks the superframe by it,
 checking each frame's own header.
 
+**Joining (2026-12-06).** The card is the network service's, as the
+Ethernet is: `Nic` has a third arm (`user/nic/bcmwifi.zig`) and
+`net-rp1` a second interface. Who owns what: the service holds the
+SD controller (device `sdio`), seven pins from `soc-pins`, and the
+boot archive for the firmware; a shell holding the service's control
+endpoint may say which network (`wifi_scan`, `wifi_join`,
+`wifi_leave`); any view may read (`wifi_status`, `wifi_networks`).
+The passphrase crosses once, in the caller's buffer, and is wiped
+there when the key has been made of it; the service keeps the key
+while it wants the network and wipes it when it leaves or is refused.
+
+Between chip and stack sits `lib/wifista.zig`, which has no bus and
+no clock of its own: the caller says the time and supplies the
+handshake's random bytes, so the whole of it runs in a host test
+against the model chip and a model access point that plays the
+reference handshake. What it decides:
+- A join is the firmware's (`SET_SSID`); the handshake is ours. The
+  firmware's supplicant is told to stay out, the station's RSN
+  element is given to the firmware for its association request, and
+  the access point's is read back from the firmware (`bss_info`)
+  after association, so the third message is held to what the
+  network announced. A passphrase given for a network that turns
+  out to be open is refused, not joined in the clear.
+- The chip's callbacks only leave notes. They run inside the chip's
+  `poll`, with its receive buffer in use, so nothing in them may
+  issue a command; what they noted is acted on after.
+- State is set before the command that causes it. A join's outcome
+  and a scan's results can arrive with the command's own answer,
+  and the first cut, which set "joining" after, missed both (the
+  model found it).
+- Wrong passphrase is a silence, not a message: the access point
+  never sends its third frame. Ten seconds of that is the answer,
+  and it is not tried again unasked; a network that was not found or
+  was lost is.
+- A card that does not come up does not end the service. Every other
+  arm exits when its card fails; this one shares the service with the
+  Ethernet the machine is updated over.
+
+The wireless interface asks for a lease when its link comes up and
+drops the lease when the link goes (the next network may be another).
+The card is polled: the service's clock runs every 10 ms while the
+card is up, and a look at it is rate-limited to one a millisecond
+because the service polls its cards on every request it answers.
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the

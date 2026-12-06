@@ -157,6 +157,9 @@ fn scan() void {
     for (ifaces[0..n_ifaces]) |*f| {
         const now: u64 = (@as(u64, f.ip4) << 8) | (@as(u64, @intFromBool(f.up)) << 1) | @intFromBool(f.nic.link());
         if (now != f.told) changed = true;
+        // A wireless link that went may come back as another network:
+        // the lease was the old one's.
+        if (f.kind == .sdio and f.told & 1 != 0 and now & 1 == 0) dhcp.linkGone(f);
         f.told = now;
     }
     if (!changed) return;
@@ -253,7 +256,21 @@ pub fn takeDevices(setup: *const boot.Setup) void {
         n_ifaces += 1;
     }
     nic_aux = .{ .log = util.glog, .bus = setup.cap(.bus), .pin = setup.cap(.pin) };
+    // A board's Wi-Fi (the Raspberry Pi 5's): the SD controller its
+    // chip is on, with the chip's pins after the Ethernet's one.
+    const sdio = setup.device(.sdio);
+    if (sdio != 0 and n_ifaces < max_ifaces) {
+        ifaces[n_ifaces] = .{ .used = true, .index = @intCast(n_ifaces), .dev_h = sdio, .kind = .sdio };
+        n_ifaces += 1;
+        for (&nic_aux.wifi_pins, 1..) |*p, i| p.* = setup.capAt(.pin, i);
+    }
     if (n_ifaces == 0) usys.exit(169);
 }
 
 pub var nic_aux: @import("../nic.zig").Aux = .{};
+
+/// The wireless interface, when the service drives one.
+pub fn wireless() ?*Iface {
+    for (ifaces[0..n_ifaces]) |*f| if (f.kind == .sdio) return f;
+    return null;
+}

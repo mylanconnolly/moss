@@ -30,6 +30,8 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 pub const VirtioNet = @import("nic/virtio.zig").VirtioNet;
 pub const Gem = @import("nic/gem.zig").Gem;
+pub const Wifi = @import("nic/bcmwifi.zig").Wifi;
+pub const wifi = @import("nic/bcmwifi.zig");
 
 pub const Counters = struct {
     rx_frames: u64 = 0,
@@ -64,17 +66,24 @@ pub const Aux = struct {
     bus: u64 = 0,
     /// The PHY's reset pin (`PinReq`).
     pin: u64 = 0,
+    /// A Wi-Fi card's pins (`PinReq`): its power, then the clock,
+    /// command and four data lines to its controller.
+    wifi_pins: [7]u64 = @splat(0),
+    /// The boot archive, where a card's firmware is.
+    archive: []const u8 = &.{},
 };
 
 pub const Nic = union(enum) {
     virtio: VirtioNet,
     gem: Gem,
+    wifi: Wifi,
 
     /// Bring up the card behind `dev_h`, a device capability of `kind`.
     pub fn open(kind: shared.DeviceKind, dev_h: u64, notif: u64, aux: Aux) Nic {
         return switch (kind) {
             .net => .{ .virtio = VirtioNet.open(dev_h, notif) },
             .gem => .{ .gem = Gem.open(dev_h, notif, aux) },
+            .sdio => .{ .wifi = Wifi.open(dev_h, notif, aux) },
             else => usys.exit(171),
         };
     }
@@ -97,6 +106,7 @@ pub const Nic = union(enum) {
     pub fn link(n: *const Nic) bool {
         return switch (n.*) {
             .gem => |*c| c.link_up,
+            .wifi => |*c| c.link(),
             else => true,
         };
     }
@@ -108,6 +118,7 @@ pub const Nic = union(enum) {
     pub fn polled(n: *const Nic) bool {
         return switch (n.*) {
             .gem => |*c| !c.irq,
+            .wifi => |*c| c.up,
             else => false,
         };
     }

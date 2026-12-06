@@ -53,7 +53,7 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 }
 
 // The device arrives over the boot channel (BootReq cap{device}).
-export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
+export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {
     // arg: low byte = role; byte 1 = cluster node id (0 = slirp mode).
     switch (arg & 0xff) {
         1 => {
@@ -66,6 +66,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             const setup = boot.takeExport(chan_h, control.data[1]);
             _ = usys.capDrop(control.data[1]);
             iface.takeDevices(&setup);
+            // The boot archive, when this unit is granted it: where a
+            // card's firmware is.
+            if (blob_va != 0) iface.nic_aux.archive = @as([*]const u8, @ptrFromInt(blob_va))[0..blob_len];
             conf.readSettings(setup.data());
             conf.readPersisted(&setup);
             serve.netsvc(log_h, chan_h, (arg >> 8) & 0xff);
