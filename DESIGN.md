@@ -1116,6 +1116,16 @@ was exactly full is a limit nobody was told about. Root holds what the
 kernel's table holds (32), and when an enumerator has a device root
 has no room for, root says so.
 
+Its second word (2026-12-06): everything up to a running firmware
+works as written from the reading, on the first run that got that
+far. The model did what a model can: the code was self-consistent, and
+the reading was right where the board has tested it. What stopped the
+run was a decision, not a bug in the reading: a frame header that
+fails its check was returned as an error, and the probe treats an
+error as the end. A bus that can garble a frame is not broken; the
+driver now counts the frame, keeps the first bad header for the log,
+asks the chip to send again and goes on.
+
 ### The Pi 5's external PCIe link, and what confines it (2026-12-02)
 
 The link the M.2 HAT is on (`pcie@1000110000`) has no IOMMU, and the

@@ -203,14 +203,21 @@ export fn umain(log: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) ca
     say("done: {d} frames in, {d} out, {d} events, {d} out of sequence, {d} SD commands; powering the chip off", .{
         chip.frames_in, chip.frames_out, sink.events, chip.rx_gaps, host.commands,
     });
+    badFrames();
     host.close();
     usys.exit(0);
+}
+
+fn badFrames() void {
+    if (chip.bad_frames == 0) return;
+    say("{d} frames refused for their header; the first began {x}", .{ chip.bad_frames, chip.bad_header });
 }
 
 fn failed(step: u32, e: anyerror) noreturn {
     say("step {d} FAILED at {s}: {s}; last read {x:0>8}, firmware status {d}; SD command {d} argument {x:0>8}, controller error bits {x:0>4}", .{
         step, @tagName(chip.stage), @errorName(e), chip.seen, chip.fw_status, chip.card.failed_cmd, chip.card.failed_arg, host.last_error,
     });
+    badFrames();
     host.close();
     usys.exit(175);
 }

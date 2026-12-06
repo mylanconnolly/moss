@@ -684,7 +684,8 @@ test "frames to and from the network, events, and a frame that cannot be trusted
     // to drop it, and the next frame read normally.
     r.model.corrupt_next = true;
     r.model.push(2, in[0..40]);
-    try testing.expectError(bcm43.Error.BadFrame, c.poll(&sink));
+    try testing.expectEqual(@as(u32, 0), try c.poll(&sink));
+    try testing.expectEqual(@as(u32, 1), c.bad_frames);
     try testing.expectEqual(@as(u32, 1), r.model.naks);
     r.model.push(2, in[0..40]);
     try testing.expectEqual(@as(u32, 1), try c.poll(&sink));

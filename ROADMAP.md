@@ -3641,6 +3641,18 @@ Order (each step ends gate-green):
     nothing (so that build also ran the Ethernet card polled). Root
     holds 32 now, the kernel's table's size, and says when an
     enumerator has more.
+  - Second run (2026-12-06): steps 1 to 6 work on the board as
+    written. Chip 4345 revision 6, three functions, 50 MHz; 628 KB of
+    firmware written in about 40 ms and running (7.45.234); its
+    address read, the regulatory table loaded, the interface up.
+    Settled by it: the controller says 200 MHz itself (capabilities
+    55eec832), the C0 pin table is right for this board, the first
+    frame's sequence is as read. Step 7 stopped before the scan was
+    asked for, on a frame whose header the driver refused, once
+    frames arrive unasked (after `up`). A refused header was an error
+    that ended everything; it is now counted, the first one kept for
+    the log, the chip told to send again, and the link carries on, as
+    Linux's does. What that header was is the next thing to learn.
   Not started, in order: joining an open network and frames to the network service
   (a `Nic` beside `gem` and `virtio`); WPA2 (the handshake library
   driven by the EAPOL frames, keys installed with `wsec_key`); the

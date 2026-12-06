@@ -210,6 +210,9 @@ pub fn Chip(comptime Host: type) type {
         frames_out: u64 = 0,
         ctl_len: usize = 0,
         ctl_ready: bool = false,
+        /// Frames refused for their header, and the first such header.
+        bad_frames: u32 = 0,
+        bad_header: [16]u8 = @splat(0),
         rx: [frame_max]u8 = undefined,
         tx: [frame_max]u8 = undefined,
         ctl: [frame_max]u8 = undefined,
@@ -621,15 +624,11 @@ pub fn Chip(comptime Host: type) type {
             const chk = std.mem.readInt(u16, c.rx[2..4], .little);
             if (len == 0 and chk == 0) return false;
             if (@as(u16, @intCast(len)) ^ chk != 0xffff or len < hdr_len or len > frame_max) {
-                try c.rxFail();
-                return Error.BadFrame;
+                return c.badFrame();
             }
             if (len > first_read) {
                 const rest = (len - first_read + 3) & ~@as(usize, 3);
-                if (first_read + rest > frame_max) {
-                    try c.rxFail();
-                    return Error.BadFrame;
-                }
+                if (first_read + rest > frame_max) return c.badFrame();
                 try c.card.read(2, 0x8000, c.rx[first_read .. first_read + rest], false);
             }
             const seq = c.rx[4];
@@ -661,6 +660,17 @@ pub fn Chip(comptime Host: type) type {
                 else => {},
             }
             return true;
+        }
+
+        /// A frame whose header cannot be believed: remembered (the
+        /// first one's header whole, for whoever reports it), the chip
+        /// told to drop it and send it again, and no more read this
+        /// round. Not an error of the link: Linux carries on too.
+        fn badFrame(c: *Self) Error!bool {
+            if (c.bad_frames == 0) @memcpy(&c.bad_header, c.rx[0..16]);
+            c.bad_frames += 1;
+            try c.rxFail();
+            return false;
         }
 
         /// After a frame that cannot be trusted: have the chip drop
