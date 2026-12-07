@@ -96,6 +96,28 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     if (std.mem.eql(u8, name, "usb")) return try usbRows(it);
     if (std.mem.eql(u8, name, "usb-ports")) return try usbPortRows(it);
     if (std.mem.eql(u8, name, "usb-tally")) return try usbTallyRows(it);
+    if (std.mem.eql(u8, name, "screen")) {
+        if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
+        const s = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .screen, 0)) {
+            .ok => |rep| switch (rep) {
+                .screen => |x| x,
+                else => return try it.mkResult(false, .{ .str = "no_firmware" }),
+            },
+            .err => return try it.mkResult(false, .{ .str = "no_firmware" }),
+        };
+        if (s.where >> 32 == 0) return try it.mkResult(false, .{ .str = "no_screen" });
+        const w: i64 = @intCast(s.size & 0xffff_ffff);
+        const row: i64 = @intCast(s.format & 0xffff_ffff);
+        return try it.mkResult(true, try mshl.toValue(it.arena, Screen{
+            .width = w,
+            .height = @intCast(s.size >> 32),
+            .row_bytes = row,
+            .pixel_bits = if (w != 0) @divTrunc(row * 8, w) else 0,
+            .said_bits = @intCast(s.format >> 32),
+            .address = try std.fmt.allocPrint(it.arena, "{x:0>8}", .{s.where & 0xffff_ffff}),
+            .bytes = @intCast(s.where >> 32),
+        }));
+    }
     if (std.mem.eql(u8, name, "cpu")) {
         if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
         const c = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
@@ -126,7 +148,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "cpu", "sensors", "usb", "usb-ports", "usb-tally", "burn" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "cpu", "sensors", "usb", "usb-ports", "usb-tally", "screen", "burn" };
 
 // `burn SECONDS CORES`: keep that many cores busy for that long, this
 // thread and CORES - 1 more, and answer how many ran. For watching what
@@ -425,6 +447,13 @@ pub const Cpu = struct {
 };
 const cpu_result = mshl.resultShape(mshl.shapeOf(Cpu), .{ .word = "no_firmware" });
 
+/// What `screen` says: the firmware's frame buffer. `pixel_bits` is
+/// worked out from the bytes in a row, which is what the firmware
+/// really gives; `said_bits` is what it says, and on the Pi 5 the two
+/// can differ.
+pub const Screen = struct { width: i64, height: i64, row_bytes: i64, pixel_bits: i64, said_bits: i64, address: []const u8, bytes: i64 };
+const screen_result = mshl.resultShape(mshl.shapeOf(Screen), .{ .word = "no_firmware" });
+
 /// The host's log for `log TEXT`: a line a script writes as it runs —
 /// what an app says from inside a GUI's `update`, where `echo` would
 /// wait for the window to close.
@@ -439,6 +468,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "burn")) return .{ .params = &.{ .{ .name = "seconds", .shape = .int }, .{ .name = "cores", .shape = .int } }, .ret = .int };
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
     if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };
+    if (std.mem.eql(u8, name, "screen")) return .{ .ret = screen_result };
     if (std.mem.eql(u8, name, "usb")) return .{ .ret = usb_result };
     if (std.mem.eql(u8, name, "usb-ports")) return .{ .ret = usb_ports_result };
     if (std.mem.eql(u8, name, "usb-tally")) return .{ .ret = usb_tally_result };

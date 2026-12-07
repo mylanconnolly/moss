@@ -2980,6 +2980,24 @@ Order (each step ends gate-green):
 5. HDMI: the firmware framebuffer (the mailbox property interface;
    the tree carries no `simple-framebuffer`) under `fbcon`, then a
    dumb-framebuffer backend for the display service.
+   Started 2026-12-07. What was read first (the firmware's
+   engineers in raspberrypi/firmware#1904 and #1976, Circle's
+   bcmframebuffer.cpp and its notes on this board): on the Pi 5 the
+   firmware's picture is a fixed one, kept "for test purposes". Its
+   size is 640x480, 720p or 1080p and cannot be changed after boot;
+   its pixels are 16 bits unless config.txt says `framebuffer_depth=32`
+   (with `framebuffer_ignore_alpha=1`); the mailbox's "set" tags are
+   answered and not obeyed, and the depth it answers is not the depth
+   it gives (the bytes in a row are). Linux's logs put the buffer
+   just under 1 GB. So this step gives one fixed mode, and a mode
+   that can be chosen is a driver for the board's own display
+   hardware, a later and much larger step.
+   Stage 0, NOT YET RUN ON THE BOARD: `vcfw` answers `FwReq.screen`
+   (the firmware's frame buffer: size, bytes in a row, address and
+   length, numbers only) and the shell's `screen` shows it. Owed
+   before anything draws: where that address lies against the
+   memory the kernel was told of, since the buffer is to be a device
+   of its own, handed to the display's domain and to no other.
 6. NVMe, written under QEMU (`-device nvme`) on both ports; then the
    `brcm,bcm2712-pcie` controller and its MSI (`brcm,bcm2712-mip`).
 7. RP1 and its Ethernet (`cdns,macb`): headless is complete. SSH in

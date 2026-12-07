@@ -11,7 +11,9 @@
 //! this program has it (ROADMAP, "DMA trust": the Pi 5's firmware
 //! driver, by name). It is handed to this program and no other, and
 //! what it offers everyone else is `FwReq`: questions with numbers for
-//! answers. No message, no address and no tag crosses that channel.
+//! answers. No message and no tag crosses that channel, and no address
+//! is taken from a caller (one is given out, as a number: where the
+//! firmware's frame buffer is).
 //!
 //! It is also one of this board's sensors: the power chip's readings
 //! (its rails and its own temperature) come through the firmware as
@@ -287,6 +289,66 @@ fn clock(tag: u32) u64 {
     return if (ask(tag, &v)) v[1] else 0;
 }
 
+// The frame buffer's tags (the firmware's property interface; the
+// order and the grouping are Circle's lib/bcmframebuffer.cpp, which
+// runs on this board).
+const tag_fb_allocate = 0x0004_0001;
+const tag_fb_get_physical = 0x0004_0003;
+const tag_fb_get_pitch = 0x0004_0008;
+const tag_fb_set_physical = 0x0004_8003;
+const tag_fb_set_virtual = 0x0004_8004;
+const tag_fb_set_depth = 0x0004_8005;
+const tag_fb_set_offset = 0x0004_8009;
+
+const Screen = struct { w: u32 = 0, h: u32 = 0, pitch: u32 = 0, depth: u32 = 0, addr: u32 = 0, bytes: u32 = 0 };
+
+/// Ask the firmware for its frame buffer at the size it shows now.
+/// On this board the firmware's picture is a fixed one (its size and
+/// its pixels are set before the kernel starts, by config.txt): the
+/// "set" tags are sent because the firmware wants them before it will
+/// allocate, and what it answers is what there is.
+fn screen() ?Screen {
+    var size = [_]u32{ 0, 0 };
+    if (!ask(tag_fb_get_physical, &size) or size[0] == 0 or size[1] == 0) return null;
+    // One message, six tags: each is tag, room, code, values.
+    const Tag = struct { tag: u32, values: []const u32 };
+    const tags = [_]Tag{
+        .{ .tag = tag_fb_set_physical, .values = &.{ size[0], size[1] } },
+        .{ .tag = tag_fb_set_virtual, .values = &.{ size[0], size[1] } },
+        .{ .tag = tag_fb_set_depth, .values = &.{32} },
+        .{ .tag = tag_fb_set_offset, .values = &.{ 0, 0 } },
+        .{ .tag = tag_fb_allocate, .values = &.{ 4096, 0 } },
+        .{ .tag = tag_fb_get_pitch, .values = &.{0} },
+    };
+    var at: usize = 2;
+    var value_at: [tags.len]usize = undefined;
+    for (tags, 0..) |t, i| {
+        msg[at] = t.tag;
+        msg[at + 1] = @intCast(t.values.len * 4);
+        msg[at + 2] = 0;
+        value_at[i] = at + 3;
+        for (t.values, 0..) |v, j| msg[at + 3 + j] = v;
+        at += 3 + t.values.len;
+    }
+    msg[at] = 0;
+    msg[0] = @intCast((at + 1) * 4);
+    msg[1] = code_request;
+    if (!exchange() or msg[1] != code_done) return null;
+    const s: Screen = .{
+        .w = msg[value_at[0]],
+        .h = msg[value_at[0] + 1],
+        .depth = msg[value_at[2]],
+        // The firmware's addresses carry its own view of memory in
+        // their top two bits on the older boards; the rest is where
+        // the processor finds it.
+        .addr = msg[value_at[4]] & 0x3fff_ffff,
+        .bytes = msg[value_at[4] + 1],
+        .pitch = msg[value_at[5]],
+    };
+    if (s.addr == 0 or s.bytes == 0 or s.pitch == 0) return null;
+    return s;
+}
+
 fn coreMicrovolts() u64 {
     var v = [_]u32{ voltage_core, 0 };
     return if (ask(tag_voltage, &v)) v[1] else 0;
@@ -356,6 +418,10 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 const uv = coreMicrovolts();
                 if (uv == 0) break :blk .failed;
                 break :blk .{ .power = .{ .core_uv = uv, .measured_hz = clock(tag_clock_measured), .throttled = throttled() } };
+            },
+            .screen => blk: {
+                const s = screen() orelse break :blk .{ .screen = .{ .size = 0, .format = 0, .where = 0 } };
+                break :blk .{ .screen = .{ .size = s.w | @as(u64, s.h) << 32, .format = s.pitch | @as(u64, s.depth) << 32, .where = s.addr | @as(u64, s.bytes) << 32 } };
             },
             .set_cpu => |q| blk: {
                 if (r.badge != control_badge) break :blk .failed;

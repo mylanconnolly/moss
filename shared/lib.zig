@@ -593,6 +593,10 @@ pub const FwReq = union(enum(u64)) {
     /// Only on the driver's control endpoint (a unit file's `control:
     /// true`); refused (`failed`) on any other. -> cpu
     set_cpu: struct { hz: u64 },
+    /// The picture the firmware puts on the monitor: asks the firmware
+    /// for its frame buffer, at the size the firmware itself chose.
+    /// -> screen
+    screen: void,
 };
 
 pub const FwResp = union(enum(u64)) {
@@ -603,6 +607,13 @@ pub const FwResp = union(enum(u64)) {
     /// firmware measures it, and its under-voltage and throttling
     /// record (bits 0..3 now, 16..19 since boot).
     power: struct { core_uv: u64, measured_hz: u64, throttled: u64 },
+    /// The firmware's frame buffer. `size` is its width, and its
+    /// height above bit 32; `format` the bytes in a row, and the bits
+    /// in a pixel as the firmware says them above bit 32 (the bytes
+    /// in a row are the ones to believe); `where` its physical
+    /// address, and its length above bit 32. A number only: no memory
+    /// comes with it. All zero when the firmware has no picture.
+    screen: struct { size: u64, format: u64, where: u64 },
     /// The firmware did not answer.
     failed: void,
 };
