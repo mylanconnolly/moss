@@ -84,6 +84,11 @@ const KnownPath = struct {
     kind: shared.DeviceKind,
     /// Whether its driver takes the node's interrupt, as for `Known`.
     interrupt: bool = false,
+    /// For a device inside RP1: which of RP1's interrupt sources it
+    /// is (the node's `interrupts`, which counts in RP1's numbers and
+    /// not the machine's). Its driver is told the number with the
+    /// device, to ask the link's driver to arm it.
+    rp1_source: ?u32 = null,
 };
 const known_paths = [_]KnownPath{
     .{ .path = "/axi/pcie@1000120000", .kind = .pcie_brcm },
@@ -106,6 +111,12 @@ const known_paths = [_]KnownPath{
     // interrupt is handed over: the chip says through it that it has
     // frames (the SDIO card interrupt).
     .{ .path = "/axi/mmc@1100000", .kind = .sdio, .interrupt = true },
+    // RP1's two USB host controllers (xHCI inside Synopsys's wrapper;
+    // the tree says `dr_mode = "host"` for both). The board's four
+    // sockets are shared between them; which socket is on which is
+    // read on the board, not here.
+    .{ .path = "/axi/pcie@1000120000/rp1/usb@200000", .kind = .xhci, .rp1_source = 31 },
+    .{ .path = "/axi/pcie@1000120000/rp1/usb@300000", .kind = .xhci, .rp1_source = 36 },
 };
 
 /// RP1's interrupts. RP1 sends its source n as message n (its driver
@@ -196,6 +207,10 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
     }
     for (known_paths) |k| {
         const d = fdt.deviceByPath(k.path) orelse continue;
+        if (k.rp1_source) |source| {
+            registerWith(log_h, k.kind, d, rp1Line(source) | @as(u32, @intCast(shared.platform_intid_edge)), source);
+            continue;
+        }
         register(log_h, k.kind, d, if (k.interrupt) d.intid orelse 0 else 0);
         // What can sit on the external link is an NVMe drive, and the
         // tree does not describe it: its registers are where that
@@ -223,12 +238,17 @@ fn registerAt(log_h: u64, kind: shared.DeviceKind, base: u64, len: u64) void {
 
 /// Register one device: the pages its registers lie in, and its line.
 fn register(log_h: u64, kind: shared.DeviceKind, d: dt.Fdt.Device, intid: u32) void {
+    // A network card's address goes with the device: the firmware
+    // wrote it into the tree, and the card itself may not hold it.
+    registerWith(log_h, kind, d, intid, if (d.mac) |m| shared.macIdent(m) else 0);
+}
+
+/// The same, with the one word that goes with the device (what
+/// `device_info` hands its driver) given.
+fn registerWith(log_h: u64, kind: shared.DeviceKind, d: dt.Fdt.Device, intid: u32, ident: u64) void {
     if (nfound == max_found) return;
     const first = d.base & ~@as(u64, 4095);
     const len = ((d.base + @max(d.size, 1) + 4095) & ~@as(u64, 4095)) - first;
-    // A network card's address goes with the device: the firmware
-    // wrote it into the tree, and the card itself may not hold it.
-    const ident: u64 = if (d.mac) |m| shared.macIdent(m) else 0;
     const r = usys.platformRegister(platform_h, @intFromEnum(kind), first, len, intid, ident);
     if (r.err != .ok) {
         _ = usys.warn(log_h, if (r.err == .denied) "dtsvc: the kernel refused a device the devicetree describes (its range or interrupt is not a device's to have)" else "dtsvc: a device could not be registered");

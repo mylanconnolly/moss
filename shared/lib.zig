@@ -489,6 +489,34 @@ pub const SensorResp = union(enum(u64)) {
     none: void,
 };
 
+/// A USB host controller's driver, asked what is plugged into it.
+/// Reading only: nothing here moves a byte to or from a device.
+pub const UsbReqTag = enum(u64) { count = 0x5553_0000, device, name };
+
+pub const UsbReq = union(UsbReqTag) {
+    /// -> count
+    count: void,
+    /// The `index`-th device (from 0, in port order). -> device
+    device: struct { index: u64 },
+    /// One of its names: `which` 0 the product's, 1 the maker's.
+    /// -> name
+    name: struct { index: u64, which: u64 },
+};
+
+pub const UsbResp = union(enum(u64)) {
+    /// How many devices; how many ports the controller has; whether
+    /// the controller came up (0: this machine has none, or it failed
+    /// and the log says how).
+    count: struct { n: u64, ports: u64, up: u64 },
+    /// `ids`: vendor << 16 | product. `class`: class << 16 | subclass
+    /// << 8 | protocol, the device's own or its first interface's.
+    /// `where`: the port | lib/usb.zig's `Speed` << 8.
+    device: struct { where: u64, ids: u64, class: u64 },
+    /// Up to 24 bytes (`wordsToStr`).
+    name: struct { a: u64, b: u64, c: u64 },
+    none: void,
+};
+
 /// The board's firmware, asked through its one driver: numbers, never
 /// a firmware message.
 pub const FwReq = union(enum(u64)) {
@@ -1208,9 +1236,13 @@ pub const CapTag = enum(u64) {
     /// there is none) from the image, handed as a file under a tag.
     /// The update service's, for an update's manifest.
     trust = 42,
+    /// A USB host controller's driver (`UsbReq`): what is plugged
+    /// into its ports, to read. A program may be given several, each
+    /// at an `index`.
+    usb = 43,
 };
 
-pub const cap_tag_count = 43;
+pub const cap_tag_count = 44;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver

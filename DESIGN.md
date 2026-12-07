@@ -1079,11 +1079,42 @@ domain of its own, holding a channel to this one that is held to the
 interfaces of that class, as a pin's or a partition's channel is held
 to one pin or one run of sectors.
 
+**Asking what is plugged in (2026-12-07).** The driver serves
+`UsbReq`: how many devices, and each one's port, speed, numbers, class
+and names, a reply at a time (three words: no buffer is shared for a
+list this short). Reading only. The serial shell is given both
+controllers' drivers (tag `usb`) and `usb` lists a row a device;
+`no_usb` where no controller came up. Every give of the unit is
+optional, so the profile runs on a machine with no controller and the
+service answers that nothing is there. The `serial` row has a
+controller and a keyboard and types `usb`.
+
+**RP1's controllers on the Raspberry Pi 5 (2026-12-07). NOT YET RUN ON
+THE BOARD.** The two are devicetree nodes (`usb@200000`, `usb@300000`
+under RP1), not PCI functions: `dtsvc` registers them by path as kind
+`xhci`, each with the machine's line for its RP1 interrupt source (31
+and 36) and that source number as the word that goes with the device,
+which the driver hands to the link's driver to arm and acknowledge it
+(as the Ethernet driver does with source 6). Units `usb` and `usb1`.
+Their DMA is through RP1's IOMMU as the Ethernet's is: the kernel
+grants the driver's pages because the device's registers are in RP1's
+window, and the addresses the controller is given are above 4 GB,
+which the driver checks the controller takes.
+
+Around the xHCI registers are Synopsys's own (Linux's dwc3), and the
+driver sets them before anything else: host mode, and what the board's
+devicetree asks of Linux's driver, as constants (no receiver detection
+in P3, the enhanced NAK and the two park-mode bits, the AXI pipe limit
+of 8, the transmit threshold of 2 packets and burst of 8). It also
+hands pins 42 and 43 (the sockets' power switch and its over-current
+line) to the controller, function "vbus1". Not done of what Linux
+does: letting the transceivers sleep again after setup (the SUSPHY
+bits are left clear, which costs power), the frame-length and
+reference-clock adjustments (the tree names none).
+
 Not done: handing interfaces out (so nothing can be typed yet); hubs
 (a device behind one is not seen); devices that need a split
-transaction; more than 16 devices; RP1's two controllers on the
-Raspberry Pi 5, which are not PCI functions and have a wrapper of
-registers around the xHCI ones (Linux's dwc3).
+transaction; more than 16 devices a controller.
 
 ### Wi-Fi: what is built before the board has said anything (2026-12-05)
 

@@ -9,11 +9,22 @@
 //! pulled out later is seen through the controller's interrupt and
 //! handled the same way.
 //!
+//! Anyone given this service may ask what is plugged in (`UsbReq`);
+//! nothing can be asked of a device through it yet.
+//!
+//! On the Raspberry Pi 5 the controllers are the two inside RP1: the
+//! same xHCI registers inside Synopsys's wrapper (Linux's dwc3), whose
+//! own registers are set for host mode first; reached through the
+//! PCIe link's driver, which also arms the interrupt; and, for the
+//! first of the two, with the two pins that switch the sockets' power.
+//!
 //! Not done, in the order planned: handing a device's interfaces to
 //! the programs that drive them (a keyboard, a drive: each a domain
 //! of its own, given a channel held to the interfaces of one class);
-//! hubs, so only devices plugged straight into the machine are found;
-//! RP1's controllers.
+//! hubs, so only devices plugged straight into the machine are found.
+//!
+//! On a machine with no such controller it stays up and answers that
+//! nothing is there.
 //!
 //! How the controller is talked to. It reads and writes memory itself
 //! (DMA), all of it this program's own DMA memory: a table of device
@@ -187,6 +198,9 @@ const Device = struct {
     /// The first interface's class, subclass and protocol.
     class: [3]u8 = .{ 0, 0, 0 },
     interfaces: u8 = 0,
+    /// Its names as it gave them, cut to what a reply carries.
+    product: [24]u8 = @splat(0),
+    maker: [24]u8 = @splat(0),
 
     fn input(d: *const Device) u64 {
         return d.mem_va;
@@ -206,6 +220,14 @@ var db: u64 = 0;
 var log_h: u64 = 0;
 var dev_h: u64 = 0;
 var irq_notif: u64 = 0;
+/// The driver of the link the controller is behind (RP1's), 0 on a
+/// PCI bus the firmware set up; and which of RP1's interrupt sources
+/// the controller is.
+var bus: u64 = 0;
+var rp1_source: u64 = 0;
+/// Whether the controller came up, and whether its interrupt is armed.
+var up: bool = false;
+var irq_on: bool = false;
 var hz: u64 = 0;
 var n_ports: u32 = 0;
 /// Bytes in one context: 32, or 64 where the controller says so.
@@ -628,6 +650,8 @@ fn attach(port: u32) void {
     var product_buf: [64]u8 = undefined;
     const maker = name(slot, desc.i_maker, &maker_buf);
     const product = name(slot, desc.i_product, &product_buf);
+    @memcpy(d.maker[0..@min(maker.len, 24)], maker[0..@min(maker.len, 24)]);
+    @memcpy(d.product[0..@min(product.len, 24)], product[0..@min(product.len, 24)]);
     say("xhci: port {d}: {x:0>4}:{x:0>4} \"{s}\" by \"{s}\", {s}; class {x:0>2}/{x:0>2}/{x:0>2}: {s}", .{
         port, desc.vendor, desc.product, product, maker, speed.text(), d.class[0], d.class[1], d.class[2], usb.className(d.class[0]),
     });
@@ -686,10 +710,19 @@ fn count(class: u8) u32 {
     return n;
 }
 
+/// Let the next interrupt come: RP1's side first where there is one,
+/// then the kernel's.
+fn rearm() void {
+    if (!irq_on) return;
+    if (bus != 0) _ = busAsk(.{ .interrupt_ack = .{ .line = rp1_source } });
+    _ = usys.irqAck(dev_h, 0);
+}
+
 /// The drill (profile `usb`): a keyboard is there at the start; the
 /// host then plugs a second device in and pulls it out again, which
 /// only the interrupt tells this of.
 fn drill() noreturn {
+    if (!up or !irq_on) usys.exit(171);
     if (count(3) != 1) {
         warn("usb-test: FAIL: {d} keyboards or mice found at the start, 1 expected", .{count(3)});
         usys.exit(1);
@@ -699,7 +732,7 @@ fn drill() noreturn {
         while (count(3) != want) {
             _ = usys.notifyWait(irq_notif);
             service();
-            _ = usys.irqAck(dev_h, 0);
+            rearm();
         }
         _ = usys.log(log_h, if (want == 2) "usb: a second device was plugged in and read" else "usb: it was pulled out and forgotten");
     }
@@ -707,26 +740,137 @@ fn drill() noreturn {
     usys.exit(0);
 }
 
+fn busAsk(what: shared.BusReq) bool {
+    return switch (usys.callTyped(shared.BusReq, shared.BusResp, bus, what, 0)) {
+        .ok => |r| r == .up,
+        .err => false,
+    };
+}
+
+// Synopsys's own registers around the xHCI ones (Linux's dwc3:
+// drivers/usb/dwc3/core.h), from the start of the device's memory.
+const g_sbuscfg1 = 0xc104;
+const g_txthrcfg = 0xc108;
+const g_ctl = 0xc110;
+const g_uctl1 = 0xc11c;
+const g_snpsid = 0xc120;
+const g_usb2phycfg = 0xc200;
+const g_usb3pipectl = 0xc2c0;
+
+/// RP1's controller, before it is treated as any xHCI: set to be a
+/// host, with what the board's devicetree asks of Linux's driver for
+/// it (the `snps,` properties of the two `usb@` nodes, written here
+/// as constants: a driver is handed a device, not the tree).
+fn wrapperSetup() bool {
+    const id = r32(base + g_snpsid).*;
+    say("xhci: Synopsys's controller {x:0>8}; as found: control {x:0>8}, USB 2 PHY {x:0>8}, USB 3 PHY {x:0>8}, user control {x:0>8}", .{
+        id, r32(base + g_ctl).*, r32(base + g_usb2phycfg).*, r32(base + g_usb3pipectl).*, r32(base + g_uctl1).*,
+    });
+    if (id >> 16 != 0x5533 and id >> 16 != 0x3331 and id >> 16 != 0x3332) {
+        warn("xhci: the controller behind the link is not Synopsys's (it says {x:0>8}); not started", .{id});
+        return false;
+    }
+    // The transceivers awake while the controller is set up; Linux
+    // lets them sleep again afterwards and this does not yet.
+    r32(base + g_usb2phycfg).* = r32(base + g_usb2phycfg).* & ~@as(u32, 1 << 6);
+    // `snps,dis_rxdet_inp3_quirk`: no receiver detection in the P3 state.
+    r32(base + g_usb3pipectl).* = (r32(base + g_usb3pipectl).* & ~@as(u32, 1 << 17)) | (1 << 28);
+    // A host (bits 12-13: 1).
+    r32(base + g_ctl).* = (r32(base + g_ctl).* & ~@as(u32, 3 << 12)) | (1 << 12);
+    // `snps,enhanced-nak-fs-quirk`, `snps,parkmode-disable-ss-quirk`
+    // and `-fsls-quirk`.
+    r32(base + g_uctl1).* = r32(base + g_uctl1).* | (1 << 19) | (1 << 17) | (1 << 15);
+    // `snps,axi-pipe-limit = 8` (the field holds one less).
+    r32(base + g_sbuscfg1).* = (r32(base + g_sbuscfg1).* & ~@as(u32, 0xf << 8)) | (7 << 8);
+    // `snps,tx-thr-num-pkt = 2`, `snps,tx-max-burst = 8`.
+    r32(base + g_txthrcfg).* = (r32(base + g_txthrcfg).* & ~@as(u32, (0xf << 24) | (0xff << 16))) | (1 << 29) | (2 << 24) | (8 << 16);
+    return true;
+}
+
+/// Everything from the device being handed over to its ports read.
+fn start(setup: *const boot.Setup) void {
+    const m = usys.mmioMap(dev_h);
+    if (m.err != .ok) return warn("xhci: the controller's registers could not be mapped", .{});
+    base = m.data[0];
+    hz = usys.cycleHz();
+
+    bus = setup.cap(.bus);
+    if (bus != 0) {
+        if (!busAsk(.ready) or !busAsk(.master)) return warn("xhci: the link the controller is behind is not up, or it may not do DMA; not started", .{});
+        rp1_source = usys.deviceInfo(dev_h).data[3];
+        // The sockets' power switch and its over-current line: handed
+        // to the controller (the pins' alternate function 2, "vbus1").
+        for (0..2) |i| {
+            const pin = setup.capAt(.pin, i);
+            if (pin == 0) continue;
+            switch (usys.callTyped(shared.PinReq, shared.PinResp, pin, .{ .function = .{ .alt = 2 } }, 0)) {
+                .ok => |r| if (r != .ok) warn("xhci: a power pin was refused its function", .{}),
+                .err => warn("xhci: the pin driver did not answer", .{}),
+            }
+        }
+        if (!wrapperSetup()) return;
+    }
+
+    if (!bringUp()) return;
+    up = true;
+
+    const n = usys.notifyCreate();
+    if (n.err == .ok) {
+        irq_notif = n.data[0];
+        irq_on = (bus == 0 or busAsk(.{ .interrupt = .{ .line = rp1_source } })) and
+            usys.irqBind(dev_h, irq_notif, 0) == .ok and usys.notifyBind(irq_notif) == .ok;
+    }
+    if (!irq_on) warn("xhci: no interrupt (the link's driver or the kernel refused it): what is plugged in now is read, what is plugged in later is not seen", .{});
+
+    scanPorts();
+    service();
+    rearm();
+    var n_devices: u32 = 0;
+    for (devices[1..]) |d| n_devices += @intFromBool(d.live and d.desc != null);
+    say("xhci: up: {d} ports, {d} devices plugged in", .{ n_ports, n_devices });
+}
+
+fn nth(index: u64) ?*const Device {
+    var i: u64 = 0;
+    for (devices[1..]) |*d| {
+        if (!d.live or d.desc == null) continue;
+        if (i == index) return d;
+        i += 1;
+    }
+    return null;
+}
+
+fn answer(req: shared.UsbReq) shared.UsbResp {
+    switch (req) {
+        .count => {
+            var n: u64 = 0;
+            while (nth(n) != null) n += 1;
+            return .{ .count = .{ .n = n, .ports = n_ports, .up = @intFromBool(up) } };
+        },
+        .device => |q| {
+            const d = nth(q.index) orelse return .none;
+            const desc = d.desc.?;
+            return .{ .device = .{
+                .where = @as(u64, d.port) | @as(u64, @intFromEnum(d.speed)) << 8,
+                .ids = @as(u64, desc.vendor) << 16 | desc.product,
+                .class = @as(u64, d.class[0]) << 16 | @as(u64, d.class[1]) << 8 | d.class[2],
+            } };
+        },
+        .name => |q| {
+            const d = nth(q.index) orelse return .none;
+            const text = std.mem.sliceTo(if (q.which == 0) &d.product else &d.maker, 0);
+            const w = shared.strToWords(text);
+            return .{ .name = .{ .a = w[0], .b = w[1], .c = w[2] } };
+        },
+    }
+}
+
 export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     log_h = log;
     const setup = boot.take(chan_h);
     dev_h = setup.device(.xhci);
-    if (dev_h == 0) usys.exit(169);
-    const m = usys.mmioMap(dev_h);
-    if (m.err != .ok) usys.exit(161);
-    base = m.data[0];
-    hz = usys.cycleHz();
-
-    const n = usys.notifyCreate();
-    if (n.err != .ok) usys.exit(170);
-    irq_notif = n.data[0];
-    if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);
-    if (usys.notifyBind(irq_notif) != .ok) usys.exit(168);
-
-    if (!bringUp()) usys.exit(171);
-    scanPorts();
-    service();
-    _ = usys.irqAck(dev_h, 0);
+    if (dev_h == 0) dev_h = setup.deviceAt(.xhci, 1);
+    if (dev_h != 0) start(&setup);
     if (arg & 0xff == 1) drill();
 
     while (true) {
@@ -734,9 +878,15 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         if (r.err == .interrupted) {
             _ = usys.notifyWait(irq_notif);
             service();
-            _ = usys.irqAck(dev_h, 0);
+            rearm();
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);
+        if (r.err != .ok) continue;
+        const req = shared.decodeMsg(shared.UsbReq, r.data) orelse {
+            _ = usys.replyTyped(shared.UsbResp, chan_h, .none, 0);
+            continue;
+        };
+        _ = usys.replyTyped(shared.UsbResp, chan_h, answer(req), 0);
     }
 }

@@ -3150,10 +3150,16 @@ Order (each step ends gate-green):
      straight into it an address and reads what it says it is, and
      sees plugging and unplugging through the interrupt. Drilled on
      QEMU on both ports (`usb` row). Nothing can be typed yet.
-   - Next, in order: (2) RP1's controllers on the Pi, so the board
-     lists what is plugged into it; (3) a device's interfaces handed
+   - Stage 2 (2026-12-07), written and NOT YET RUN ON THE BOARD:
+     RP1's two controllers (units `usb`, `usb1`), set up as Linux's
+     dwc3 does for a host, and `usb` in the serial shell, which lists
+     what is plugged in (drilled on QEMU in the `serial` row). To be
+     learned on the board: whether the controllers start at all,
+     which sockets are on which, whether the interrupt arrives.
+   - Next, in order: (3) a device's interfaces handed
      to class drivers over a channel held to one class, and the
-     keyboard and mouse driver; (4) hubs; (5) storage.
+     keyboard and mouse driver; (4) hubs; (5) storage. Also open:
+     letting RP1's transceivers sleep when nothing is plugged in.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.

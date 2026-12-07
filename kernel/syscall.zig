@@ -242,7 +242,7 @@ fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const kind = std.enums.fromInt(shared.DeviceKind, frame.arg(1)) orelse return errno(.bad_arg);
     // The platform's kinds only: a virtio kind is a PCI function's.
     switch (kind) {
-        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci, .soc_reset, .pcie_ext, .nvme, .mip, .rp1_irqcfg, .rp1_msix, .soc_gpio, .soc_pinctrl, .soc_pinctrl_d0, .sdio => {},
+        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci, .soc_reset, .pcie_ext, .nvme, .mip, .rp1_irqcfg, .rp1_msix, .soc_gpio, .soc_pinctrl, .soc_pinctrl_d0, .sdio, .xhci => {},
         else => return errno(.bad_arg),
     }
     const pa = frame.arg(2);

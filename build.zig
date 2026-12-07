@@ -998,7 +998,7 @@ pub fn build(b: *std.Build) void {
         "scripts/update-drill.msh",       "conf/msh/update.msh",
         "conf/units/updkey-script.msh",   "scripts/updkey-drill.msh",
         "conf/units/soc-pins.msh",        "conf/units/usb.msh",
-        "conf/units/usb-drill.msh",
+        "conf/units/usb-drill.msh",       "conf/units/usb1.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

@@ -4976,6 +4976,10 @@ const serial_script = [_]Step{
     .{ .send = "mkdir data/serial", .expect = "" },
     .{ .send = "write data/serial/hi.txt \"typed on a serial line\"", .expect = "" },
     .{ .send = "cat data/serial/hi.txt", .expect = "typed on a serial line" },
+    // The USB host controller's driver, asked by the shell: the
+    // keyboard QEMU has on it, and nothing on the second controller
+    // this machine does not have.
+    .{ .send = "usb", .expect = "QEMU USB Keyboard" },
 };
 
 /// The serial-console drill: QEMU's serial port is a TCP chardev that
@@ -5013,6 +5017,7 @@ fn runSerialOnce(spec: Spec, bin: []const u8, polls: *u64, run_no: u32, append: 
         "-chardev", try std.fmt.allocPrint(gpa, "socket,id=s0,host=127.0.0.1,port={d},server=on,wait=off,logfile={s}", .{ shellPort(), log_path }),
     });
     if (disk) |d| try appendDisk(&args, d);
+    try args.appendSlice(gpa, &.{ "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0" });
 
     var child = try spawnQemu(args.items);
     defer child.kill(io);

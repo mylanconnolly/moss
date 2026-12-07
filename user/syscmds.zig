@@ -93,6 +93,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
         }));
     }
     if (std.mem.eql(u8, name, "sensors")) return try sensorRows(it, if (args.len > 0) args[0].str else "all");
+    if (std.mem.eql(u8, name, "usb")) return try usbRows(it);
     if (std.mem.eql(u8, name, "cpu")) {
         if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
         const c = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
@@ -123,7 +124,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "cpu", "sensors", "burn" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "cpu", "sensors", "usb", "burn" };
 
 // `burn SECONDS CORES`: keep that many cores busy for that long, this
 // thread and CORES - 1 more, and answer how many ran. For watching what
@@ -191,6 +192,66 @@ fn sensorAsk(cap: u64, req: shared.SensorReq) ?shared.SensorResp {
         .ok => |rep| rep,
         .err => null,
     };
+}
+
+/// The USB host controllers' drivers this host was given (`usb`); 0
+/// where there is none.
+pub var usb_caps: [2]u64 = @splat(0);
+
+/// One row of `usb`: a device plugged into the machine. `controller`
+/// and `port` say where; `id` is its maker's and product's numbers.
+const UsbDevice = struct { controller: i64, port: i64, product: []const u8, maker: []const u8, id: []const u8, kind: []const u8, speed: []const u8 };
+const usb_result = mshl.resultShape(mshl.shapeOf([]const UsbDevice), .{ .word = "no_usb" });
+
+fn usbAsk(cap: u64, req: shared.UsbReq) ?shared.UsbResp {
+    return switch (usys.callTyped(shared.UsbReq, shared.UsbResp, cap, req, 0)) {
+        .ok => |rep| rep,
+        .err => null,
+    };
+}
+
+/// `usb`: what is plugged into the machine's USB sockets, a row a
+/// device. `no_usb` where no controller came up (none on this machine,
+/// or the log says what failed).
+fn usbRows(it: *mshl.Interp) mshl.Error!Value {
+    const usb = @import("mosslib").usb;
+    var rows: std.ArrayList(UsbDevice) = .empty;
+    var up: usize = 0;
+    for (usb_caps, 0..) |cap, controller| {
+        if (cap == 0) continue;
+        const n = switch (usbAsk(cap, .count) orelse continue) {
+            .count => |c| if (c.up != 0) c.n else continue,
+            else => continue,
+        };
+        up += 1;
+        for (0..n) |i| {
+            const d = switch (usbAsk(cap, .{ .device = .{ .index = i } }) orelse continue) {
+                .device => |x| x,
+                else => continue,
+            };
+            var names: [2][]const u8 = .{ "", "" };
+            for (&names, 0..) |*name, which| {
+                var buf: [24]u8 = undefined;
+                name.* = switch (usbAsk(cap, .{ .name = .{ .index = i, .which = which } }) orelse continue) {
+                    .name => |w| try it.arena.dupe(u8, shared.wordsToStr(&buf, .{ w.a, w.b, w.c })),
+                    else => "",
+                };
+            }
+            const speed: usb.Speed = std.enums.fromInt(usb.Speed, d.where >> 8 & 0xff) orelse .unknown;
+            try rows.append(it.arena, .{
+                .controller = @intCast(controller),
+                .port = @intCast(d.where & 0xff),
+                .product = names[0],
+                .maker = names[1],
+                .id = try std.fmt.allocPrint(it.arena, "{x:0>4}:{x:0>4}", .{ d.ids >> 16 & 0xffff, d.ids & 0xffff }),
+                .kind = usb.className(@truncate(d.class >> 16)),
+                .speed = speed.text(),
+            });
+        }
+    }
+    if (up == 0) return try it.mkResult(false, .{ .str = "no_usb" });
+    if (rows.items.len == 0) return try it.mkResult(true, .{ .table = .{ .cols = &.{ "controller", "port", "product", "maker", "id", "kind", "speed" }, .rows = &.{} } });
+    return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const UsbDevice, rows.items)));
 }
 
 /// `sensors [KIND]`: every reading of every driver this host was given,
@@ -282,6 +343,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "burn")) return .{ .params = &.{ .{ .name = "seconds", .shape = .int }, .{ .name = "cores", .shape = .int } }, .ret = .int };
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
     if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };
+    if (std.mem.eql(u8, name, "usb")) return .{ .ret = usb_result };
     if (std.mem.eql(u8, name, "sensors")) return .{ .params = &.{.{ .name = "kind", .shape = .string, .optional = true }}, .ret = sensors_result };
     return null;
 }

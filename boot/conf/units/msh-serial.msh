@@ -11,6 +11,8 @@
 # that it is given the system's settings writable (conf/app), where the
 # networks it joins are saved (`wifi.msh`) for the service to join by
 # itself at the next start.
+# It is given the USB host controllers' drivers to ask what is plugged
+# in (`usb`).
 {
   image:     shell
   budget:    { user: 56mb }
@@ -27,5 +29,7 @@
     { tag: sensors, unit: thermal, index: 0, optional: true }
     { tag: sensors, unit: firmware, index: 1, optional: true }
     { tag: firmware, unit: firmware, optional: true }
+    { tag: usb, unit: usb, index: 0, optional: true }
+    { tag: usb, unit: usb1, index: 1, optional: true }
   ]
 }

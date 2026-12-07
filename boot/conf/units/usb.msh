@@ -1,9 +1,18 @@
-# The USB host controller: the one driver of the controller and of
-# every port on it. It finds what is plugged in and reads what each
-# device says it is.
+# A USB host controller: the one driver of the controller and of every
+# port on it. It finds what is plugged in and reads what each device
+# says it is; `usb` in the shell asks it.
+# On the Raspberry Pi 5 the controller is the first of the two inside
+# RP1, and it is also given the driver of the PCIe link RP1 sits
+# behind and two pins: 42 and 43, the switch for the sockets' power
+# and its over-current line, which it hands to the controller.
+# Every give is optional, so the same profile runs where there is no
+# controller: the service then answers that nothing is there.
 {
   image: xhci
   give: [
-    { tag: device, device: xhci }
+    { tag: device, device: xhci, optional: true }
+    { tag: bus, unit: pcie-rp1, optional: true }
+    { tag: pin, unit: rp1-pins, pin: 42, optional: true }
+    { tag: pin, unit: rp1-pins, pin: 43, index: 1, optional: true }
   ]
 }
