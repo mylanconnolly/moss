@@ -954,6 +954,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/gui-login.msh",       "scripts/gui-login.msh",
         "conf/units/gui-tlogin.msh",      "scripts/gui-tlogin.msh",
         "conf/units/gui-session.msh",     "scripts/gui-session.msh",
+        "scripts/screen-login.msh",
         "conf/units/usersvc-gui.msh",     "conf/units/login-console.msh",
         "scripts/lconsole.msh",           "conf/units/gui-isession.msh",
         "conf/units/gui-boom.msh",        "scripts/gui-boom.msh",
@@ -1011,7 +1012,10 @@ pub fn build(b: *std.Build) void {
         "conf/units/usersvc-screen.msh",  "conf/units/gui-screen.msh",
         "conf/units/usbhid-drill.msh",    "conf/units/usbhid-drill-mouse.msh",
     }) |f| {
-        pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
+        // A board's build ships no users: its first is made at the
+        // login screen (conf/system-machine.msh says why).
+        const from = if (board == .rpi5 and std.mem.eql(u8, f, "conf/system.msh")) "conf/system-machine.msh" else f;
+        pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{from})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
     }
     // The Raspberry Pi 5's Wi-Fi firmware, when fetched

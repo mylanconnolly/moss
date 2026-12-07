@@ -3109,7 +3109,26 @@ Order (each step ends gate-green):
    into. A guess: the board's own boot code had a USB or network
    controller running with its own memory, until the driver here
    reset it.
-   Owed, and known when this was written:
+   **The first user is made at the login screen (2026-12-07, asked
+   for by the user in place of seeded accounts).** A board's build
+   ships conf/system-machine.msh as its conf/system.msh: no users.
+   The login screen on the monitor (scripts/screen-login.msh, which
+   also goes round, where the drills' gui-session.msh is one sign-in
+   and one session) asks the session manager whether anyone is
+   enrolled (`SessReq.enrolled`) and, where nobody is, shows "create
+   the first account": a name and a passphrase typed twice, on the
+   trusted path. `SessReq.enroll` makes that user an administrator,
+   only while no record exists and only from the unbadged holder;
+   the passphrase seals a fresh identity and is kept nowhere. Users
+   after the first are an administrator's to make.
+   NOT YET RUN ON THE BOARD, and NO GATE ROW MAKES A FIRST USER:
+   every drill's volume has the drills' users before a session
+   manager starts. Owed: that row (a volume with none, the form
+   driven over QMP); the same step on a machine with only a serial
+   console; a passphrase's strength said to the person choosing it.
+   Owed, and known when the desktop was first wired (the first of
+   these is what the paragraph above replaces on a board; the drills
+   keep their seeded accounts):
    - **The first accounts are the boot archive's** (alice, an
      administrator, and bob, with the passphrases the drills use),
      made on a real machine's volume by `apply`. A machine's first

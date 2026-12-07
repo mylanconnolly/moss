@@ -384,6 +384,18 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
                 unlock();
                 reply(res);
             },
+            .enrolled => {
+                lock();
+                const any = anyUser();
+                unlock();
+                reply(if (any) .ok else .denied);
+            },
+            .enroll => |e| {
+                lock();
+                const res: shared.SessResp = if (r.badge != 0) .denied else enroll(e.name, e.pass);
+                unlock();
+                reply(res);
+            },
             .login => |l| {
                 lock();
                 const res = login(l.name, l.pass, r.cap);
@@ -726,6 +738,47 @@ fn forgetShares(s: *Session) void {
 }
 
 /// The protocol's login: name and passphrase from the client's buffer.
+/// Whether any user's record is on the volume.
+fn anyUser() bool {
+    const n = fsc.fsList(users_view, users_buf, "") orelse return false;
+    return std.mem.indexOf(u8, users_buf[0..@min(n, 1024)], ".msh") != null;
+}
+
+/// The machine's first user: an administrator, made by whoever is at
+/// the login screen while nobody is enrolled. The passphrase seals a
+/// fresh identity and is wiped; nothing of it is written. Caller
+/// holds the lock.
+fn enroll(name_w: u64, pass_w: u64) shared.SessResp {
+    const name_src = clientSlice(0, name_w) orelse return .denied;
+    const pass_src = clientSlice(0, pass_w) orelse return .denied;
+    var pass: [256]u8 = undefined;
+    defer @memset(&pass, 0);
+    @memcpy(pass[0..pass_src.len], pass_src);
+    @memset(pass_src, 0);
+    if (!nameOk(name_src) or pass_src.len == 0) return .{ .sess_err = .{ .code = 6 } };
+    var name_buf: [max_name]u8 = undefined;
+    @memcpy(name_buf[0..name_src.len], name_src);
+    const name = name_buf[0..name_src.len];
+    if (anyUser()) return refuse("usersvc: a first user refused (this machine has users)");
+    // What conf/system.msh gives an administrator in the drills: room
+    // for a graphical session and half the machine's processor time.
+    const budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 328 << 10, .cpu_permille = 500, .admin = true };
+    const kdf: usercred.Kdf = .{ .ln = 11 };
+    var seed: [usercred.seed_len]u8 = undefined;
+    defer @memset(&seed, 0);
+    var salt: [usercred.salt_len]u8 = undefined;
+    if (usys.getrandom(&seed) != .ok or usys.getrandom(&salt) != .ok) return .{ .sess_err = .{ .code = 4 } };
+    var kfba = std.heap.FixedBufferAllocator.init(&kdf_heap);
+    const rec = usercred.create(kfba.allocator(), &seed, &salt, pass[0..pass_src.len], kdf) catch return .{ .sess_err = .{ .code = 4 } };
+    var path: [max_name + 4]u8 = undefined;
+    const p = cat3(&path, name, ".msh", "", "", "");
+    var rtext: [1024]u8 = undefined;
+    if (!writeFile(users_view, users_buf, p, renderRecord(&rtext, rec, budget))) return .{ .sess_err = .{ .code = 4 } };
+    _ = fsc.fsSync(users_view);
+    logName("usersvc: the first user, an administrator: ", name);
+    return .ok;
+}
+
 fn login(name_w: u64, pass_w: u64, console: u64) shared.SessResp {
     const name_src = clientSlice(0, name_w) orelse return .denied;
     const pass_src = clientSlice(0, pass_w) orelse return .denied;

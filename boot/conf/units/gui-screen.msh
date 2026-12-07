@@ -1,9 +1,11 @@
 # The login screen on the firmware's screen (the Raspberry Pi 5's
-# monitor): `gui-guishell` on that screen's display server. Not
+# monitor): on that screen's display server, for as long as the
+# machine runs, and the first user's making where there is none
+# (scripts/screen-login.msh). Not
 # essential: the serial console is what the boot stands on.
 {
   image:    mshrun
-  script:   scripts/gui-session.msh
+  script:   scripts/screen-login.msh
   grant:    [log, bootfs]
   budget:   { user: 24mb }
   profiles: [serial]

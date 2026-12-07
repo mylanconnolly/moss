@@ -32,6 +32,10 @@ pub fn on() bool {
 }
 
 pub fn signature(name: []const u8) ?mshl.Signature {
+    if (std.mem.eql(u8, name, "enrolled")) return .{ .ret = .bool };
+    if (std.mem.eql(u8, name, "enroll")) {
+        return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "pass", .shape = .string } }, .ret = .any };
+    }
     if (std.mem.eql(u8, name, "login")) {
         return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "pass", .shape = .string } }, .ret = .any };
     }
@@ -68,6 +72,37 @@ fn errResult(it: *mshl.Interp, msg: []const u8) mshl.Error!Value {
 }
 
 pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!?Value {
+    // `enrolled`: does this machine have a user at all?
+    if (std.mem.eql(u8, name, "enrolled")) {
+        return switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .enrolled, 0)) {
+            .ok => |r| .{ .bool = r == .ok },
+            .err => it.fail("enrolled: the session manager did not answer", .{}),
+        };
+    }
+    // `enroll NAME PASS`: make the machine's first user (an
+    // administrator). Refused once anyone is enrolled.
+    if (std.mem.eql(u8, name, "enroll")) {
+        if (args.len != 2 or args[0] != .str or args[1] != .str) return it.fail("enroll: NAME and PASS (strings) expected", .{});
+        const user = args[0].str;
+        const pass = args[1].str;
+        if (user.len == 0 or user.len > 16 or pass.len == 0 or pass.len > 256) return try errResult(it, "a name is 1 to 16 letters and a passphrase 1 to 256");
+        if (!ensureBuf()) return it.fail("enroll: cannot attach a buffer to the session manager", .{});
+        const nw = sessWord(0, user);
+        const pw = sessWord(512, pass);
+        defer @memset(sess_buf[0..1024], 0);
+        const rep = switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .enroll = .{ .name = nw, .pass = pw } }, 0)) {
+            .ok => |r| r,
+            .err => return it.fail("enroll: the session manager did not answer", .{}),
+        };
+        if (rep != .ok) return try errResult(it, switch (rep) {
+            .denied => "this machine already has users",
+            .sess_err => |e| if (e.code == 6) "that name cannot be used (lowercase letters, digits, - and _)" else "the account could not be written",
+            else => "refused",
+        });
+        const r = try it.arena.create(mshl.Result);
+        r.* = .{ .ok = true, .val = .{ .str = try it.arena.dupe(u8, user) } };
+        return .{ .result = r };
+    }
     if (!std.mem.eql(u8, name, "login")) return null;
     if (args.len != 2 or args[0] != .str or args[1] != .str) return it.fail("login: NAME and PASS (strings) expected", .{});
     const user = args[0].str;

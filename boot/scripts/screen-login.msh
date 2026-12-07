@@ -1,0 +1,103 @@
+# The front door of a machine with a monitor (unit gui-screen): the
+# login screen, for as long as the machine runs. gui-session.msh is one
+# sign-in and one session, which is what a drill wants; this goes round.
+#
+# A machine nobody is enrolled on shows a different form first: the
+# person at it makes its first user, an administrator, with a name and
+# a passphrase typed twice. The session manager honours that only while
+# it has no user at all (`enroll`), so the form is not a way in later.
+# Both forms are trusted surfaces: nothing else can draw one like them.
+
+def clock-now [] {
+  match (fmt-time "en-US") {
+    ok $t => $t
+    err _ => "--:--:--"
+  }
+}
+
+def date-now [] {
+  match (fmt-date "en-US" "medium") {
+    ok $d => $d
+    err _ => ""
+  }
+}
+
+# The first user. The form checks what it can see (a name, two
+# passphrases alike); the session manager checks the rest.
+def setup [] {
+  let made = (gui {
+      init:    { user: "", pass: "", note: "No one has an account on this machine yet.", done: false }
+      title:   "moss"
+      trusted: true
+      view: (fn [state] {
+          {
+            kind: "column"
+            children: [
+              { kind: "label", role: "title", text: "Welcome to moss" }
+              { kind: "label", text: "Create the first account. It will be an administrator." }
+              { kind: "label", muted: true, text: $state.note }
+              { kind: "field", id: "user", label: "name" }
+              { kind: "field", id: "pass", label: "passphrase", secret: true }
+              { kind: "field", id: "again", label: "again", secret: true }
+              { kind: "button", id: "create", label: "create account", variant: "primary" }
+            ]
+          }
+        })
+      update: (fn [state, ev] {
+          match $ev.id {
+            "create" => {
+              if ($ev.fields.user == "") or ($ev.fields.pass == "") {
+                { user: "", pass: "", note: "A name and a passphrase are both needed.", done: false }
+              } else {
+                if ($ev.fields.pass == $ev.fields.again) {
+                  { user: $ev.fields.user, pass: $ev.fields.pass, note: "", done: true }
+                } else {
+                  { user: "", pass: "", note: "Those two passphrases were not the same.", done: false }
+                }
+              }
+            }
+            _ => $state
+          }
+        })
+    })
+  match (enroll $made.user $made.pass) {
+    ok $who => { log ("gui: first user " + $who) }
+    err $e => { log ("gui: first user refused: " + $e) }
+  }
+}
+
+def sign-in [] {
+  let creds = (gui {
+      init:    { user: "", pass: "", done: false }
+      title:   "moss"
+      trusted: true
+      tick:    1000
+      view: (fn [state] {
+          {
+            kind: "column"
+            children: [
+              { kind: "label", role: "title", text: (clock-now) }
+              { kind: "label", muted: true, text: (date-now) }
+              { kind: "label", text: "sign in to moss" }
+              { kind: "field", id: "user", label: "user" }
+              { kind: "field", id: "pass", label: "pass", secret: true }
+              { kind: "button", id: "login", label: "sign in", variant: "primary" }
+            ]
+          }
+        })
+      update: (fn [state, ev] {
+          match $ev.id {
+            "login" => { { user: $ev.fields.user, pass: $ev.fields.pass, done: true } }
+            _ => $state
+          }
+        })
+    })
+  match (login $creds.user $creds.pass) {
+    ok $s => { log ("gui: session ended who=" + $s.who) }
+    err $e => { log ("gui: sign-in failed: " + $e) }
+  }
+}
+
+while true {
+  if (enrolled) { sign-in } else { setup }
+}

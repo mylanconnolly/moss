@@ -1154,6 +1154,17 @@ pub const SessReq = union(enum(u64)) {
     /// busy, 7 = bad proof); the lease ends when its cap dies.
     home_challenge: struct { name_a: u64, name_b: u64 },
     home_lease: struct { sig_off: u64 },
+    /// Is there a user on this machine at all? `ok` when a record
+    /// exists, `denied` when none does: the login screen asks, and
+    /// where there is none offers to make the first.
+    enrolled: void,
+    /// Make the machine's first user, an administrator, from a name
+    /// and a passphrase (words into the unbadged holder's buffer, as
+    /// `login`'s). Only while no record exists, and only from the
+    /// unbadged holder (the login screen): `denied` once anyone is
+    /// enrolled, after which users are an administrator's to make.
+    /// The passphrase seals the new identity and is kept nowhere.
+    enroll: struct { name: u64, pass: u64 },
 };
 
 pub const SessResp = union(enum(u64)) {
