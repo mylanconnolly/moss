@@ -1,0 +1,19 @@
+# USB keyboards: the driver of the keyboard interfaces on the first
+# USB host controller's devices (and the second's, on a machine with
+# two). It owns no hardware: it is given channels held to class 3
+# (human interface), protocol 1 (keyboards), and can start and read
+# those interfaces and no others. It serves what is typed as the
+# virtio keyboard's driver does (a `keys` give).
+# Started with the serial console's profile although nothing reads
+# it there yet (no display): so that the devices are started and
+# `usb-tally` counts their reports.
+{
+  image:    usbhid
+  arg:      0
+  budget:   { user: 8mb }
+  profiles: [serial]
+  give: [
+    { tag: usb, unit: usb, class: 3, protocol: 1, index: 0, optional: true }
+    { tag: usb, unit: usb1, class: 3, protocol: 1, index: 1, optional: true }
+  ]
+}

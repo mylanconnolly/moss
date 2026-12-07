@@ -300,12 +300,13 @@ fn usbPortRows(it: *mshl.Interp) mshl.Error!Value {
 /// One row of `usb-tally`: how a controller's driver has been woken.
 /// `finds` counts the times a question found a port changed that no
 /// interrupt had told of: more than a few says the interrupt is not
-/// arriving. `status` and `command` are the controller's registers;
+/// arriving. `reports` counts what started keyboards and mice have
+/// sent (a key down, a key up, a movement: one each). `status` and `command` are the controller's registers;
 /// `wrapper` is what the registers around it say they are, where
 /// there are any, and `control`, `usb2`, `usb3` and `user` are four
 /// of them (Synopsys's control, its two PHY registers, its user
 /// control 1).
-const UsbTally = struct { controller: i64, interrupt: bool, interrupts: i64, port_events: i64, finds: i64, status: []const u8, command: []const u8, wrapper: []const u8, control: []const u8, usb2: []const u8, usb3: []const u8, user: []const u8 };
+const UsbTally = struct { controller: i64, interrupt: bool, interrupts: i64, port_events: i64, finds: i64, reports: i64, status: []const u8, command: []const u8, wrapper: []const u8, control: []const u8, usb2: []const u8, usb3: []const u8, user: []const u8 };
 const usb_tally_result = mshl.resultShape(mshl.shapeOf([]const UsbTally), .{ .word = "no_usb" });
 
 fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
@@ -325,7 +326,8 @@ fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
         }
         try rows.append(it.arena, .{
             .controller = @intCast(controller),
-            .interrupt = t.events >> 32 != 0,
+            .interrupt = t.events >> 32 & 1 != 0,
+            .reports = @intCast(t.events >> 33),
             .interrupts = @intCast(t.woken & 0xffff_ffff),
             .port_events = @intCast(t.events & 0xffff_ffff),
             .finds = @intCast(t.woken >> 32),

@@ -3195,9 +3195,20 @@ Order (each step ends gate-green):
      power states). NOT YET RUN ON THE BOARD: that.
    - Next, in order: (3) a device's interfaces handed
      to class drivers over a channel held to one class, and the
-     keyboard and mouse driver; (4) hubs; (5) storage. Also open:
+     keyboard and mouse driver: see stage 3 below; (4) hubs; (5)
+     storage. Also open:
      a USB 3 device at USB 3 speed on the Pi 5; which controller and
      port each black socket is.
+   - Stage 3 (2026-12-07), drilled on QEMU on both ports (`usbhid`
+     row) and NOT YET RUN ON THE BOARD: the controller's driver hands
+     out channels held to a class (and a protocol of it) of interface;
+     `user/usbhid.zig`, run once for keyboards and once for mice, puts
+     each device in its boot protocol and serves keys and the pointer
+     as the virtio drivers do. On the board there is nothing to read
+     them yet: `usb-tally`'s `reports` column counts what a keyboard
+     or mouse sends. Open after it: the compositor taking a USB
+     keyboard and mouse (it takes one source of each, the virtio
+     ones); a held key repeating; devices with no boot protocol.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.

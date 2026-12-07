@@ -317,6 +317,151 @@ const kbd_config = [_]u8{
     7, 5,    0x81, 3,    8, 0, 10,
 };
 
+/// The human-interface class (keyboards and mice): its "boot"
+/// protocol, the fixed reports every such device can be asked to give
+/// so a program need not read the device's own description of its
+/// reports (HID 1.11, appendix B).
+pub const hid = struct {
+    pub const class = 3;
+    /// An interface that can speak the boot protocol; its protocol
+    /// then says which kind it is.
+    pub const subclass_boot = 1;
+    pub const protocol_keyboard = 1;
+    pub const protocol_mouse = 2;
+
+    /// Class requests, to the interface. `setProtocol(.., 0)` chooses
+    /// the boot protocol; `setIdle(.., 0)` asks for a report only
+    /// when something changed.
+    pub fn setProtocol(interface: u8, protocol: u8) Setup {
+        return .{ .request_type = 0x21, .request = 0x0b, .value = protocol, .index = interface, .length = 0 };
+    }
+    pub fn setIdle(interface: u8, rate: u8) Setup {
+        return .{ .request_type = 0x21, .request = 0x0a, .value = @as(u16, rate) << 8, .index = interface, .length = 0 };
+    }
+
+    /// The key codes (Linux's, which the rest of the system uses) of
+    /// the eight modifier bits of a keyboard report's first byte:
+    /// left control, shift, alt, meta, then the right four.
+    pub const modifiers = [8]u16{ 29, 42, 56, 125, 97, 54, 100, 126 };
+
+    const keys = [_]u8{
+        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44, // a-z
+        2,  3,  4,  5,  6,  7,  8,  9,  10, 11, // 1-9, 0
+        28, 1,   14,  15,  57,  12,  13,  26,  27,  43,  43,  39,  40,  41,  51, 52, 53, 58, // enter .. caps lock
+        59, 60,  61,  62,  63,  64,  65,  66,  67,  68,  87,  88, // F1-F12
+        99, 70,  119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103, // print screen .. up
+        69, 98,  55,  74,  78,  96,  79,  80,  81,  75,  76,  77,  71,  72,  73, 82, 83, // the number pad
+        86, 127,
+    };
+
+    /// The key code of a keyboard report's key (a usage of the
+    /// keyboard page); 0 for none this knows, and for the "too many
+    /// keys" markers (1 to 3).
+    pub fn keyCode(usage: u8) u16 {
+        if (usage < 4 or usage - 4 >= keys.len) return 0;
+        return keys[usage - 4];
+    }
+
+    /// A boot keyboard's report: the modifier bits, a byte unused,
+    /// and up to six keys held. `Keyboard` remembers the last and
+    /// says what changed.
+    pub const Keyboard = struct {
+        last: [8]u8 = @splat(0),
+
+        pub const Change = struct { code: u16, down: bool };
+
+        /// What changed between the last report and this one, into
+        /// `out` (at most 20: eight modifiers, six keys let go, six
+        /// pressed). A report that says too many keys are held
+        /// changes nothing.
+        pub fn feed(k: *Keyboard, report: []const u8, out: *[20]Change) []Change {
+            if (report.len < 8) return out[0..0];
+            for (report[2..8]) |u| if (u >= 1 and u <= 3) return out[0..0];
+            var n: usize = 0;
+            for (modifiers, 0..) |code, bit| {
+                const was = k.last[0] >> @intCast(bit) & 1;
+                const is = report[0] >> @intCast(bit) & 1;
+                if (was != is) {
+                    out[n] = .{ .code = code, .down = is != 0 };
+                    n += 1;
+                }
+            }
+            for (k.last[2..8]) |u| {
+                if (u == 0 or std.mem.indexOfScalar(u8, report[2..8], u) != null) continue;
+                const code = keyCode(u);
+                if (code == 0) continue;
+                out[n] = .{ .code = code, .down = false };
+                n += 1;
+            }
+            for (report[2..8]) |u| {
+                if (u == 0 or std.mem.indexOfScalar(u8, k.last[2..8], u) != null) continue;
+                const code = keyCode(u);
+                if (code == 0) continue;
+                out[n] = .{ .code = code, .down = true };
+                n += 1;
+            }
+            @memcpy(&k.last, report[0..8]);
+            return out[0..n];
+        }
+    };
+
+    /// A boot mouse's report: buttons (bit 0 left, 1 right, 2
+    /// middle), how far it moved each way since the last, and for
+    /// most a fourth byte, the wheel.
+    pub const Mouse = struct {
+        buttons: u8,
+        dx: i8,
+        dy: i8,
+        wheel: i8,
+
+        pub fn parse(report: []const u8) ?Mouse {
+            if (report.len < 3) return null;
+            return .{
+                .buttons = report[0] & 7,
+                .dx = @bitCast(report[1]),
+                .dy = @bitCast(report[2]),
+                .wheel = if (report.len >= 4) @bitCast(report[3]) else 0,
+            };
+        }
+    };
+};
+
+test "a boot keyboard's reports say which keys went down and came up" {
+    var k: hid.Keyboard = .{};
+    var out: [20]hid.Keyboard.Change = undefined;
+    // Left shift and 'a' pressed.
+    var c = k.feed(&.{ 0x02, 0, 0x04, 0, 0, 0, 0, 0 }, &out);
+    try std.testing.expectEqual(@as(usize, 2), c.len);
+    try std.testing.expectEqual(hid.Keyboard.Change{ .code = 42, .down = true }, c[0]);
+    try std.testing.expectEqual(hid.Keyboard.Change{ .code = 30, .down = true }, c[1]);
+    // 'a' held, 'b' joins it: only 'b' is new.
+    c = k.feed(&.{ 0x02, 0, 0x04, 0x05, 0, 0, 0, 0 }, &out);
+    try std.testing.expectEqual(@as(usize, 1), c.len);
+    try std.testing.expectEqual(hid.Keyboard.Change{ .code = 48, .down = true }, c[0]);
+    // Too many keys: nothing changes, and nothing is forgotten.
+    c = k.feed(&.{ 0x02, 0, 1, 1, 1, 1, 1, 1 }, &out);
+    try std.testing.expectEqual(@as(usize, 0), c.len);
+    // Everything let go.
+    c = k.feed(&.{ 0, 0, 0, 0, 0, 0, 0, 0 }, &out);
+    try std.testing.expectEqual(@as(usize, 3), c.len);
+    try std.testing.expect(!c[0].down and c[0].code == 42);
+    // A short report is not one.
+    try std.testing.expectEqual(@as(usize, 0), k.feed(&.{ 0, 0, 4 }, &out).len);
+    try std.testing.expectEqual(@as(u16, 28), hid.keyCode(0x28));
+    try std.testing.expectEqual(@as(u16, 103), hid.keyCode(0x52));
+    try std.testing.expectEqual(@as(u16, 0), hid.keyCode(0xff));
+}
+
+test "a boot mouse's report" {
+    const m = hid.Mouse.parse(&.{ 0x05, 0xff, 0x02, 0x01 }).?;
+    try std.testing.expectEqual(@as(u8, 5), m.buttons);
+    try std.testing.expectEqual(@as(i8, -1), m.dx);
+    try std.testing.expectEqual(@as(i8, 2), m.dy);
+    try std.testing.expectEqual(@as(i8, 1), m.wheel);
+    try std.testing.expectEqual(@as(i8, 0), hid.Mouse.parse(&.{ 0, 1, 1 }).?.wheel);
+    try std.testing.expect(hid.Mouse.parse(&.{ 0, 1 }) == null);
+}
+
 test "a device says what it is" {
     const d = Device.parse(&kbd_device).?;
     try testing.expectEqual(@as(u16, 0x0200), d.usb);

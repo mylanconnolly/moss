@@ -9,8 +9,14 @@
 //! pulled out later is seen through the controller's interrupt and
 //! handled the same way.
 //!
-//! Anyone given this service may ask what is plugged in (`UsbReq`);
-//! nothing can be asked of a device through it yet.
+//! Anyone given this service may ask what is plugged in (`UsbReq`).
+//! A device itself is driven by another program: the supervisor asks
+//! for a channel held to one class of interface (keyboards and mice,
+//! say) and gives it to that class's driver, which may then start the
+//! interfaces of that class and no other, send them their class's own
+//! requests, and wait for their reports. This program stays the one
+//! owner of the controller and of every ring; a class driver never
+//! touches either.
 //!
 //! On the Raspberry Pi 5 the controllers are the two inside RP1: the
 //! same xHCI registers inside Synopsys's wrapper (Linux's dwc3), whose
@@ -18,10 +24,9 @@
 //! PCIe link's driver, which also arms the interrupt; and, for the
 //! first of the two, with the two pins that switch the sockets' power.
 //!
-//! Not done, in the order planned: handing a device's interfaces to
-//! the programs that drive them (a keyboard, a drive: each a domain
-//! of its own, given a channel held to the interfaces of one class);
-//! hubs, so only devices plugged straight into the machine are found.
+//! Not done, in the order planned: hubs, so only devices plugged
+//! straight into the machine are found; bulk endpoints, so a drive
+//! is listed and cannot be read.
 //!
 //! On a machine with no such controller it stays up and answers that
 //! nothing is there.
@@ -110,6 +115,7 @@ const t_link = 6;
 const t_enable_slot = 9;
 const t_disable_slot = 10;
 const t_address_device = 11;
+const t_configure_endpoint = 12;
 const t_evaluate_context = 13;
 const t_reset_endpoint = 14;
 const t_set_dequeue = 16;
@@ -184,7 +190,45 @@ const Event = struct {
 /// The most devices this driver holds at once.
 const max_slots = 16;
 
+/// An interface of a device, as its configuration says, and the one
+/// endpoint this drives for it: its first interrupt endpoint towards
+/// the host.
+const Iface = struct {
+    number: u8 = 0,
+    class: u8 = 0,
+    subclass: u8 = 0,
+    protocol: u8 = 0,
+    /// The endpoint's address (0: it has none), largest packet and
+    /// how often it says to be asked.
+    ep: u8 = 0,
+    max_packet: u16 = 0,
+    interval: u8 = 0,
+    open: bool = false,
+    ring: Ring = .{},
+
+    /// Where the controller keeps the endpoint: twice its number,
+    /// plus one for towards the host.
+    fn dci(i: *const Iface) u8 {
+        return (i.ep & 0xf) * 2 + 1;
+    }
+};
+
+const max_ifaces = 4;
+
 const Device = struct {
+    /// Two pages for each interface that has been started, kept as
+    /// the four below are: its endpoint's ring, and what is read.
+    ep_va: [max_ifaces]u64 = @splat(0),
+    ep_dev: [max_ifaces]u64 = @splat(0),
+    ifaces: [max_ifaces]Iface = @splat(.{}),
+    n_ifaces: u8 = 0,
+    /// Its configuration's number for itself, and whether it has
+    /// been put in it.
+    config: u8 = 0,
+    configured: bool = false,
+    /// Which plugging-in this is, of all this driver has seen: part
+    /// of an interface's id, so an id does not outlive its device.
+    serial: u32 = 0,
     /// Four pages, kept once a slot number has been used: the context
     /// the controller is told of a device with, the one it keeps, the
     /// control endpoint's ring, and the page descriptors are read into.
@@ -255,6 +299,47 @@ var port_tried: [256]bool = @splat(false);
 var n_interrupts: u32 = 0;
 var n_port_events: u32 = 0;
 var n_finds: u32 = 0;
+var n_plugs: u32 = 0;
+/// Reports read from started interfaces (a key, a mouse's movement).
+var n_reports: u32 = 0;
+
+/// A report from an interface, for its class's holder.
+const Report = struct { id: u64 = 0, len: u8 = 0, bytes: [16]u8 = @splat(0) };
+
+/// The holder of a class: the one program given the channel held to
+/// it. Its `next` is kept open (by its token) until there is
+/// something to say.
+const Holder = struct {
+    class: u8 = 0,
+    /// Only interfaces of this protocol of the class (a keyboard's,
+    /// a mouse's); `any_protocol` for all of the class.
+    protocol: u16 = any_protocol,
+    held: bool = false,
+    parked: bool = false,
+    token: u64 = 0,
+    /// The interfaces of its class are not what it was last told.
+    changed: bool = true,
+    reports: [16]Report = @splat(.{}),
+    head: u8 = 0,
+    tail: u8 = 0,
+};
+const any_protocol = 0x100;
+
+/// Whether an interface is one of a holder's.
+fn holds(h: *const Holder, i: *const Iface) bool {
+    return h.held and i.class == h.class and (h.protocol == any_protocol or h.protocol == i.protocol);
+}
+
+var holders: [4]Holder = @splat(.{});
+/// A badge of 0 is the supervisor, 1 a channel that may only ask what
+/// is plugged in, and from 2 a class's holder.
+const badge_list = 1;
+const badge_holder = 2;
+/// Events of endpoints other than a control one, read and not yet
+/// acted on.
+var ep_events: [16]Event = @splat(.{});
+var n_ep_events: usize = 0;
+var chan: u64 = 0;
 
 fn r32(at: u64) *volatile u32 {
     return @ptrFromInt(at);
@@ -332,7 +417,12 @@ fn pump() void {
         };
         switch (ev.kind) {
             t_ev_command => command_done = ev,
-            t_ev_transfer => if (n_transfers < transfers.len) {
+            t_ev_transfer => if (ev.endpoint > 1) {
+                if (n_ep_events < ep_events.len) {
+                    ep_events[n_ep_events] = ev;
+                    n_ep_events += 1;
+                }
+            } else if (n_transfers < transfers.len) {
                 transfers[n_transfers] = ev;
                 n_transfers += 1;
             },
@@ -625,7 +715,8 @@ fn attach(port: u32) void {
         d.mem_dev = m.data[1];
     }
     @memset(@as([*]u8, @ptrFromInt(d.mem_va))[0 .. 4 * 4096], 0);
-    d.* = .{ .mem_va = d.mem_va, .mem_dev = d.mem_dev, .port = @intCast(port), .speed = speed };
+    n_plugs += 1;
+    d.* = .{ .mem_va = d.mem_va, .mem_dev = d.mem_dev, .ep_va = d.ep_va, .ep_dev = d.ep_dev, .port = @intCast(port), .speed = speed, .serial = n_plugs };
     d.ep0.init(d.mem_va + 2 * 4096, d.mem_dev + 2 * 4096);
 
     // What the controller is told of the device: the slot (context 1
@@ -671,11 +762,27 @@ fn attach(port: u32) void {
             if (request(slot, usb.getDescriptor(usb.desc_configuration, 0, 0, total), false)) |m| {
                 if (usb.Configuration.parse(d.data()[0..m])) |conf| {
                     d.interfaces = conf.interfaces;
+                    d.config = conf.value;
                     var it = conf.items();
+                    // Each interface (its first setting) and, of the
+                    // endpoints listed after it, its first interrupt
+                    // one towards the host.
+                    var cur: ?*Iface = null;
                     while (it.next()) |item| switch (item) {
                         .interface => |i| {
-                            if (desc.class == 0) d.class = .{ i.class, i.subclass, i.protocol };
-                            break;
+                            cur = null;
+                            if (i.alternate != 0 or d.n_ifaces == max_ifaces) continue;
+                            if (desc.class == 0 and d.n_ifaces == 0) d.class = .{ i.class, i.subclass, i.protocol };
+                            cur = &d.ifaces[d.n_ifaces];
+                            cur.?.* = .{ .number = i.number, .class = i.class, .subclass = i.subclass, .protocol = i.protocol };
+                            d.n_ifaces += 1;
+                        },
+                        .endpoint => |e| if (cur) |c| {
+                            if (c.ep == 0 and e.transfer == .interrupt and e.in() and e.number() != 0 and e.max_packet != 0) {
+                                c.ep = e.address;
+                                c.max_packet = e.max_packet;
+                                c.interval = e.interval;
+                            }
                         },
                         else => {},
                     };
@@ -694,6 +801,209 @@ fn attach(port: u32) void {
     say("xhci: port {d}: {x:0>4}:{x:0>4} \"{s}\" by \"{s}\", {s}; class {x:0>2}/{x:0>2}/{x:0>2}: {s}", .{
         port, desc.vendor, desc.product, product, maker, speed.text(), d.class[0], d.class[1], d.class[2], usb.className(d.class[0]),
     });
+    for (&holders) |*h| h.changed = true;
+}
+
+// ------------------------------------------------- a class's holder
+
+fn ifaceId(slot: usize, d: *const Device, i: *const Iface) u64 {
+    return @as(u64, d.serial) << 16 | @as(u64, slot) << 8 | i.number;
+}
+
+const Found = struct { slot: u8, d: *Device, i: *Iface, n: usize };
+
+/// The interface an id names, if it is still there and the holder's.
+fn byId(id: u64, h: *const Holder) ?Found {
+    const slot: usize = @intCast(id >> 8 & 0xff);
+    if (slot == 0 or slot > max_slots) return null;
+    const d = &devices[slot];
+    if (!d.live or d.desc == null or d.serial != id >> 16) return null;
+    for (d.ifaces[0..d.n_ifaces], 0..) |*i, n| {
+        if (i.number == id & 0xff and holds(h, i)) return .{ .slot = @intCast(slot), .d = d, .i = i, .n = n };
+    }
+    return null;
+}
+
+/// The `index`-th of a holder's interfaces on any device.
+fn nthIface(h: *const Holder, index: u64) ?Found {
+    var seen: u64 = 0;
+    for (devices[1..], 1..) |*d, slot| {
+        if (!d.live or d.desc == null) continue;
+        for (d.ifaces[0..d.n_ifaces], 0..) |*i, n| {
+            if (!holds(h, i)) continue;
+            if (seen == index) return .{ .slot = @intCast(slot), .d = d, .i = i, .n = n };
+            seen += 1;
+        }
+    }
+    return null;
+}
+
+/// How often the controller is to ask an interrupt endpoint: its
+/// field is a power of two of 125 microseconds. A low- or full-speed
+/// device gives milliseconds; a faster one gives the power, plus one.
+fn intervalField(speed: usb.Speed, interval: u8) u32 {
+    return switch (speed) {
+        .low, .full => blk: {
+            const ms: u32 = @max(interval, 1);
+            break :blk @min(@max(@as(u32, 31 - @clz(ms)) + 3, 3), 10);
+        },
+        else => @min(@as(u32, @max(interval, 1)) - 1, 15),
+    };
+}
+
+/// Ask the endpoint once more: one entry, reported when it ends
+/// (bit 5) or ends short (bit 2). The buffer is flushed first (the
+/// lesson of the Pi's first descriptor).
+fn askAgain(f: Found) void {
+    const buf = f.d.ep_va[f.n] + 4096;
+    flush(buf, f.i.max_packet);
+    _ = f.i.ring.put(f.d.ep_dev[f.n] + 4096, f.i.max_packet, (t_normal << 10) | (1 << 5) | (1 << 2));
+    r32(db + 4 * @as(u64, f.slot)).* = f.i.dci();
+}
+
+/// Start an interface: its device configured, its endpoint made known
+/// to the controller, and the first report asked for.
+fn openIface(f: Found) bool {
+    const d = f.d;
+    const i = f.i;
+    if (i.open) return true;
+    if (i.ep == 0 or i.max_packet > 4096) return false;
+    if (!d.configured) {
+        if (request(f.slot, usb.setConfiguration(d.config), false) == null) return false;
+        d.configured = true;
+    }
+    if (d.ep_va[f.n] == 0) {
+        const m = usys.dmaAlloc(2);
+        if (m.err != .ok) {
+            warn("xhci: port {d}: no DMA memory for an endpoint", .{d.port});
+            return false;
+        }
+        d.ep_va[f.n] = m.data[0];
+        d.ep_dev[f.n] = m.data[1];
+    }
+    @memset(@as([*]u8, @ptrFromInt(d.ep_va[f.n]))[0 .. 2 * 4096], 0);
+    flush(d.ep_va[f.n], 2 * 4096);
+    i.ring.init(d.ep_va[f.n], d.ep_dev[f.n]);
+
+    // The controller is told of the endpoint: the slot again (its
+    // count of contexts now reaches this one) and the endpoint's own.
+    var top: u8 = 1;
+    for (d.ifaces[0..d.n_ifaces]) |*o| {
+        if (o.open or o == i) top = @max(top, o.dci());
+    }
+    const input = d.input();
+    const dci = i.dci();
+    ctx(input, 0)[0] = 0;
+    ctx(input, 0)[1] = 1 | (@as(u32, 1) << @intCast(dci));
+    const s = ctx(input, 1);
+    s[0] = (@as(u32, @intFromEnum(d.speed)) << 20) | (@as(u32, top) << 27);
+    s[1] = @as(u32, d.port) << 16;
+    const e = ctx(input, @as(u64, dci) + 1);
+    e[0] = intervalField(d.speed, i.interval) << 16;
+    // Three tries at a failed packet; an interrupt endpoint towards
+    // the host (7); its packet size.
+    e[1] = (3 << 1) | (7 << 3) | (@as(u32, i.max_packet) << 16);
+    const ring = i.ring.dev | 1;
+    e[2] = @truncate(ring);
+    e[3] = @truncate(ring >> 32);
+    e[4] = @as(u32, i.max_packet) | (@as(u32, i.max_packet) << 16);
+    flush(d.mem_va, 4096);
+    if (command("Configure Endpoint", d.mem_dev, (t_configure_endpoint << 10) | (@as(u32, f.slot) << 24), 1000) == null) return false;
+    i.open = true;
+    askAgain(f);
+    return true;
+}
+
+/// Act on the events of started endpoints: each a report, handed to
+/// its class's holder, and the endpoint asked again.
+fn takeReports() void {
+    while (n_ep_events != 0) {
+        const ev = ep_events[0];
+        std.mem.copyForwards(Event, ep_events[0 .. n_ep_events - 1], ep_events[1..n_ep_events]);
+        n_ep_events -= 1;
+        if (ev.slot == 0 or ev.slot > max_slots) continue;
+        const d = &devices[ev.slot];
+        if (!d.live) continue;
+        for (d.ifaces[0..d.n_ifaces], 0..) |*i, n| {
+            if (!i.open or i.dci() != ev.endpoint) continue;
+            const f: Found = .{ .slot = ev.slot, .d = d, .i = i, .n = n };
+            if (ev.code != cc_success and ev.code != cc_short) {
+                warn("xhci: port {d}: an endpoint stopped (the controller's code {d}); its interface is not asked again", .{ d.port, ev.code });
+                i.open = false;
+                break;
+            }
+            n_reports +%= 1;
+            const len: usize = i.max_packet - @min(@as(u32, i.max_packet), ev.low);
+            const buf = d.ep_va[n] + 4096;
+            flush(buf, i.max_packet);
+            for (&holders) |*h| {
+                if (!holds(h, i)) continue;
+                const next = (h.tail + 1) % @as(u8, h.reports.len);
+                if (next == h.head) break; // full: this one is lost
+                var r: Report = .{ .id = ifaceId(ev.slot, d, i), .len = @intCast(@min(len, 16)) };
+                @memcpy(r.bytes[0..r.len], @as([*]const u8, @ptrFromInt(buf))[0..r.len]);
+                h.reports[h.tail] = r;
+                h.tail = next;
+            }
+            askAgain(f);
+            break;
+        }
+    }
+}
+
+/// Answer every holder whose `next` is open and now has an answer.
+fn deliver() void {
+    takeReports();
+    for (&holders) |*h| {
+        if (!h.held or !h.parked) continue;
+        if (h.changed) {
+            h.changed = false;
+            h.parked = false;
+            _ = usys.replyTypedTo(shared.UsbResp, chan, .changed, 0, h.token);
+        } else if (h.head != h.tail) {
+            const r = h.reports[h.head];
+            h.head = (h.head + 1) % @as(u8, h.reports.len);
+            h.parked = false;
+            _ = usys.replyTypedTo(shared.UsbResp, chan, .{ .report = .{
+                .from = r.id | @as(u64, r.len) << 48,
+                .a = std.mem.readInt(u64, r.bytes[0..8], .little),
+                .b = std.mem.readInt(u64, r.bytes[8..16], .little),
+            } }, 0, h.token);
+        }
+    }
+}
+
+/// What a class's holder asked, but `next`.
+fn holderAnswer(h: *Holder, req: shared.UsbReq) shared.UsbResp {
+    switch (req) {
+        .iface => |q| {
+            const f = nthIface(h, q.index) orelse return .none;
+            return .{ .iface = .{
+                .id = ifaceId(f.slot, f.d, f.i),
+                .kind = @as(u64, f.i.subclass) << 8 | f.i.protocol,
+                .endpoint = if (f.i.ep == 0) 0 else f.i.max_packet,
+            } };
+        },
+        .open => |q| {
+            const f = byId(q.id, h) orelse return .none;
+            return if (openIface(f)) .ok else .none;
+        },
+        .control => |q| {
+            const f = byId(q.id, h) orelse return .none;
+            const b: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, q.setup));
+            const setup: usb.Setup = .{
+                .request_type = b[0],
+                .request = b[1],
+                .value = std.mem.readInt(u16, b[2..4], .little),
+                .index = std.mem.readInt(u16, b[4..6], .little),
+                .length = std.mem.readInt(u16, b[6..8], .little),
+            };
+            // The class's own request, to this interface, with no data.
+            if (setup.request_type != 0x21 or setup.index != f.i.number or setup.length != 0) return .none;
+            return if (request(f.slot, setup, true) != null) .ok else .none;
+        },
+        else => return .none,
+    }
 }
 
 fn writeEp0(d: *Device, max_packet: u16) void {
@@ -727,6 +1037,7 @@ fn forget(port: u32) void {
     if (slot == 0) return;
     port_slot[port] = 0;
     devices[slot].live = false;
+    for (&holders) |*h| h.changed = true;
     _ = command("Disable Slot", 0, (t_disable_slot << 10) | (@as(u32, slot) << 24), 1000);
     dcbaa[slot] = 0;
     flush(@intFromPtr(&dcbaa[slot]), 8);
@@ -903,7 +1214,7 @@ fn answer(req: shared.UsbReq) shared.UsbResp {
             return .{ .tally = .{
                 .woken = @as(u64, n_interrupts) | @as(u64, n_finds) << 32,
                 .state = @as(u64, r32(op + o_usbsts).*) | @as(u64, r32(op + o_usbcmd).*) << 32,
-                .events = @as(u64, n_port_events) | @as(u64, @intFromBool(irq_on)) << 32,
+                .events = @as(u64, n_port_events) | @as(u64, @intFromBool(irq_on)) << 32 | @as(u64, n_reports & 0x7fff_ffff) << 33,
             } };
         },
         .wrapper => {
@@ -935,6 +1246,8 @@ fn answer(req: shared.UsbReq) shared.UsbResp {
             const w = shared.strToWords(text);
             return .{ .name = .{ .a = w[0], .b = w[1], .c = w[2] } };
         },
+        // The supervisor's and a holder's: not asked this way.
+        else => return .none,
     }
 }
 
@@ -946,6 +1259,7 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (dev_h != 0) start(&setup);
     if (arg & 0xff == 1) drill();
 
+    chan = chan_h;
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .interrupted) {
@@ -953,14 +1267,73 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             n_interrupts += 1;
             service();
             rearm();
+            deliver();
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);
+        if (r.err == .client_dead) {
+            // A class's holder is gone: the class may be held again.
+            // Its interfaces stay as they are; the next holder's
+            // first `next` says to look.
+            if (r.badge >= badge_holder and r.badge - badge_holder < holders.len) holders[r.badge - badge_holder] = .{};
+            continue;
+        }
         if (r.err != .ok) continue;
+        if (r.cap != 0) _ = usys.capDrop(r.cap);
+        // Every reply names its caller: a holder's `next` may be open.
         const req = shared.decodeMsg(shared.UsbReq, r.data) orelse {
-            _ = usys.replyTyped(shared.UsbResp, chan_h, .none, 0);
+            _ = usys.replyTypedTo(shared.UsbResp, chan_h, .none, 0, r.token);
             continue;
         };
-        _ = usys.replyTyped(shared.UsbResp, chan_h, answer(req), 0);
+        if (r.badge >= badge_holder) {
+            const at = r.badge - badge_holder;
+            if (at >= holders.len or !holders[at].held) {
+                _ = usys.replyTypedTo(shared.UsbResp, chan_h, .none, 0, r.token);
+                continue;
+            }
+            const h = &holders[at];
+            if (req == .next) {
+                // One open `next` a holder; a second answers the first.
+                if (h.parked) _ = usys.replyTypedTo(shared.UsbResp, chan_h, .none, 0, h.token);
+                h.parked = true;
+                h.token = r.token;
+            } else {
+                _ = usys.replyTypedTo(shared.UsbResp, chan_h, holderAnswer(h, req), 0, r.token);
+            }
+            deliver();
+            continue;
+        }
+        if (req == .derive) {
+            // The supervisor only: a channel that may only ask what
+            // is plugged in (class 0), or one held to a class no one
+            // else holds.
+            const class = req.derive.class & 0xff;
+            const protocol: u16 = if (req.derive.class & (1 << 16) != 0) @intCast(req.derive.class >> 8 & 0xff) else any_protocol;
+            var badge: u64 = 0;
+            if (r.badge == 0 and class == 0) badge = badge_list;
+            if (r.badge == 0 and class != 0) {
+                var free: ?usize = null;
+                var taken = false;
+                for (&holders, 0..) |*h, i| {
+                    // No interface may have two holders.
+                    if (h.held and h.class == class and (h.protocol == protocol or h.protocol == any_protocol or protocol == any_protocol)) taken = true;
+                    if (!h.held and free == null) free = i;
+                }
+                if (!taken) if (free) |i| {
+                    badge = badge_holder + i;
+                };
+            }
+            const minted = if (badge != 0) usys.chanMint(chan_h, badge) else usys.IpcResult{ .err = .bad_arg, .data = @splat(0), .cap = 0 };
+            if (minted.err != .ok) {
+                _ = usys.replyTypedTo(shared.UsbResp, chan_h, .none, 0, r.token);
+                continue;
+            }
+            if (badge >= badge_holder) holders[badge - badge_holder] = .{ .class = @intCast(class), .protocol = protocol, .held = true };
+            _ = usys.replyTypedTo(shared.UsbResp, chan_h, .ok, minted.data[1], r.token);
+            _ = usys.capDrop(minted.data[1]);
+            continue;
+        }
+        _ = usys.replyTypedTo(shared.UsbResp, chan_h, answer(req), 0, r.token);
+        deliver();
     }
 }

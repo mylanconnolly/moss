@@ -1,0 +1,13 @@
+# The USB keyboard and mouse drill (profile usbhid), the keyboards'
+# half: QEMU's USB keyboard is started in its boot protocol, and a key
+# the host types ends the boot. The mice's half is
+# usbhid-drill-mouse.
+{
+  image:     usbhid
+  arg:       1
+  profiles:  [usbhid]
+  essential: true
+  give: [
+    { tag: usb, unit: usb, class: 3, protocol: 1 }
+  ]
+}

@@ -491,7 +491,7 @@ pub const SensorResp = union(enum(u64)) {
 
 /// A USB host controller's driver, asked what is plugged into it.
 /// Reading only: nothing here moves a byte to or from a device.
-pub const UsbReqTag = enum(u64) { count = 0x5553_0000, device, name, port, tally, wrapper };
+pub const UsbReqTag = enum(u64) { count = 0x5553_0000, device, name, port, tally, wrapper, derive, iface, open, control, next };
 
 pub const UsbReq = union(UsbReqTag) {
     /// -> count
@@ -509,6 +509,32 @@ pub const UsbReq = union(UsbReqTag) {
     /// The registers around the controller where it sits in a
     /// vendor's wrapper (RP1's). -> wrapper, or none
     wrapper: void,
+    /// The supervisor only. A channel held to one class of interface
+    /// (3: keyboards and mice; 8: storage), which is all its holder
+    /// may ask about or touch. `class`: the class | a protocol of it
+    /// << 8 | 1 << 16 where the channel is held to that protocol
+    /// alone (class 3's 1: keyboards, 2: mice). No interface has two
+    /// holders. Class 0: a channel that may only ask what is plugged
+    /// in. -> ok + the channel
+    derive: struct { class: u64 },
+    /// A class's holder only, as are the three after it. The
+    /// `index`-th interface of the holder's class on any device
+    /// (from 0). -> iface, or none past the last
+    iface: struct { index: u64 },
+    /// Start an interface: its device is configured and its interrupt
+    /// endpoint towards the host asked from then on, each answer a
+    /// report `next` hands over. -> ok
+    open: struct { id: u64 },
+    /// A request of the class's own to the interface, with no data:
+    /// `setup` is the eight bytes of a control transfer's setup, the
+    /// first the low byte. Refused unless it is a class request to
+    /// this interface. -> ok
+    control: struct { id: u64, setup: u64 },
+    /// Wait for what comes next for the holder: a report from an
+    /// open interface, or word that the interfaces of its class are
+    /// no longer what they were (one came, one went: ask again with
+    /// `iface`). The first `next` answers `changed`. -> report, changed
+    next: void,
 };
 
 pub const UsbResp = union(enum(u64)) {
@@ -529,11 +555,23 @@ pub const UsbResp = union(enum(u64)) {
     /// `woken`: interrupts taken | times a question found a change no
     /// interrupt had told of << 32. `state`: the controller's status
     /// register | its command register << 32. `events`: port-change
-    /// events read | 1 << 32 where the interrupt is armed.
+    /// events read | 1 << 32 where the interrupt is armed | reports
+    /// read from started interfaces (keys, a mouse's movements) << 33.
     tally: struct { woken: u64, state: u64, events: u64 },
     /// Synopsys's registers: `a` control | USB 2 PHY << 32, `b` USB 3
     /// PHY | user control 1 << 32, `id` what the controller says it is.
     wrapper: struct { a: u64, b: u64, id: u64 },
+    ok: void,
+    /// `id` names the interface in `open`, `control` and a report
+    /// (it is not reused when the device is pulled out and another
+    /// put in). `kind`: its subclass << 8 | its protocol. `endpoint`:
+    /// its interrupt endpoint towards the host: the largest report in
+    /// bytes, or 0 where it has none.
+    iface: struct { id: u64, kind: u64, endpoint: u64 },
+    /// `from`: the interface's id | the report's length << 48. `a`,
+    /// `b`: its first sixteen bytes, the first the low byte of `a`.
+    report: struct { from: u64, a: u64, b: u64 },
+    changed: void,
     none: void,
 };
 
@@ -825,6 +863,7 @@ pub const ImageId = enum(u64) {
     sysupdate = 62,
     socpins = 63,
     xhci = 64,
+    usbhid = 65,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -3106,7 +3145,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

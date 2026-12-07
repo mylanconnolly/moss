@@ -412,6 +412,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.usbhid_test) {
+        _ = sched.spawn("boot-watch", usbhidTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.usb_test) {
         _ = sched.spawn("boot-watch", usbTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1197,6 +1203,12 @@ fn updateTestWorker(_: u64) void {
 /// the keyboard on it, and the host plugs a second device in and out.
 fn usbTestWorker(_: u64) void {
     systemDrill("usb");
+}
+
+/// The USB keyboard and mouse drill (profile `usbhid`): the class's
+/// two drivers read a mouse moved and a key typed from the host.
+fn usbhidTestWorker(_: u64) void {
+    systemDrill("usbhid");
 }
 
 /// The signed-update drill (profile `updkey`): the same system, whose

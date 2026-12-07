@@ -1,0 +1,11 @@
+# The USB keyboard and mouse drill (profile usbhid), the mice's half:
+# QEMU's USB mouse is started in its boot protocol, and the driver
+# says when the host has moved it and pressed its button.
+{
+  image:    usbhid
+  arg:      3
+  profiles: [usbhid]
+  give: [
+    { tag: usb, unit: usb, class: 3, protocol: 2 }
+  ]
+}

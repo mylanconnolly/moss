@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
+const Kind = enum { usb, usbhid, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -92,6 +92,7 @@ const specs = [_]Spec{
     .{ .name = "term", .kind = .term, .pass = "term-test: PASS", .extra = "term: rendered", .always_extra = "fontsvc: hinting 'IBM Plex Mono'", .append = "profile=term" },
     // The USB drill: the host controller's driver reads the keyboard
     // that is there, then a tablet the runner plugs in and pulls out.
+    .{ .name = "usbhid", .kind = .usbhid, .pass = "usbhid-test: PASS", .extra = "usbhid: the pointer moved", .always_extra = "usbhid: the key a was typed", .extra2 = "usbhid: the left button was pressed", .append = "profile=usbhid" },
     .{ .name = "usb", .kind = .usb, .pass = "usb-test: PASS", .extra = "usb: a second device was plugged in and read", .always_extra = "\"QEMU USB Keyboard\" by \"QEMU\"", .extra2 = "usb: it was pulled out and forgotten", .append = "profile=usb" },
     .{ .name = "input", .kind = .input, .pass = "input-test: PASS", .extra = "input: key", .append = "profile=input" },
     .{ .name = "ptr", .kind = .ptr, .pass = "ptr-test: PASS", .extra = "ptr: click", .append = "profile=ptr", .timeout_s = 120 },
@@ -722,6 +723,18 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         }),
         // The USB drill: a host controller with a keyboard on it, and a
         // QMP port to plug a second device in and out through.
+        // The USB keyboard and mouse drill: both on a host controller,
+        // and no other keyboard or pointer for QMP's events to go to.
+        .usbhid => try args.appendSlice(gpa, &.{
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-kbd,bus=xhci.0",
+            "-device",
+            "usb-mouse,bus=xhci.0",
+            "-qmp",
+            try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
+        }),
         .usb => try args.appendSlice(gpa, &.{
             "-device",
             "qemu-xhci,id=xhci",
@@ -864,6 +877,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .usb) {
         if (!try usbPlug(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .usbhid) {
+        if (!try usbhidInject(spec, log_path, polls)) return false;
     }
     if (spec.kind == .ptr) {
         if (!try ptrInject(spec, log_path, polls)) return false;
@@ -2670,6 +2686,37 @@ fn dockDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 
 /// The USB drill's host side: once the driver has read the keyboard,
 /// plug a tablet in, and once the driver has read that, pull it out.
+/// The USB keyboard and mouse drill's host side: once each driver has
+/// its device, the mouse is moved and its left button pressed, and
+/// when the mice's driver has said both, `a` is typed, which the
+/// keyboards' driver ends the boot on.
+fn usbhidInject(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (!try waitLogN(log_path, "usbhid: a keyboard, in its boot protocol", 1, "the keyboards' driver never started a keyboard", spec, polls)) return false;
+    if (!try waitLogN(log_path, "usbhid: a mouse, in its boot protocol", 1, "the mice's driver never started a mouse", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"rel\",\"data\":{\"axis\":\"x\",\"value\":20}},{\"type\":\"rel\",\"data\":{\"axis\":\"y\",\"value\":10}}]}}")) {
+        reportFailure(spec.name, "QMP could not move the mouse", log_path);
+        return false;
+    }
+    if (!try waitLogN(log_path, "usbhid: the pointer moved", 1, "the mouse's movement was not read", spec, polls)) return false;
+    if (!q.sendButton("left", true) or !q.sendButton("left", false)) {
+        reportFailure(spec.name, "QMP could not press the mouse's button", log_path);
+        return false;
+    }
+    if (!try waitLogN(log_path, "usbhid: the left button was pressed", 1, "the mouse's button was not read", spec, polls)) return false;
+    if (!q.sendKey("a")) {
+        reportFailure(spec.name, "QMP could not type a key", log_path);
+        return false;
+    }
+    return true;
+}
+
 fn usbPlug(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "usb: ready", 1, "the USB driver never read the keyboard", spec, polls)) return false;
     var q = qmpConnect(qmpPort()) catch {

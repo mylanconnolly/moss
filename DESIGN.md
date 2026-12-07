@@ -1073,11 +1073,54 @@ it; the driver reads the keyboard at start, the runner plugs a tablet
 in over QMP and pulls it out, and the driver, told only by the
 interrupt, reads it and then forgets it (Disable Slot).
 
-Decided for what follows, not built: a device's interfaces are not
-driven here. A class's driver (keyboards and mice, storage) is a
-domain of its own, holding a channel to this one that is held to the
-interfaces of that class, as a pin's or a partition's channel is held
-to one pin or one run of sectors.
+**A device's interfaces are driven by another domain (2026-12-07).**
+The controller's driver stays the one owner of the controller and of
+every ring. What a class's driver gets is a channel held to that class
+of interface, as a pin's or a partition's channel is held to one pin
+or one run of sectors: a unit file's `{ tag: usb, unit: usb, class: 3,
+protocol: 1 }` has init ask the controller's driver to `derive` it,
+and the badge the minted channel carries is the holder, never a word
+in a message. A holder may list the interfaces of its class (and
+protocol, where the channel is held to one), `open` one (the device is
+configured, its first interrupt endpoint towards the host made known
+to the controller with Configure Endpoint and asked from then on),
+send it a `control` request (checked to be the class's own, to that
+interface, with no data), and wait in `next`, which is kept open by
+its reply token until a report comes or the class's interfaces change.
+A report rides in the reply (sixteen bytes at most; a boot keyboard's
+is eight). No interface has two holders. `class: 0` is a channel that
+may only ask what is plugged in, which is what the shell is now given:
+the unit's plain channel is the supervisor's, and it is the one that
+may derive.
+
+An interface's id carries which plugging-in it belongs to, so an id
+kept past its device's unplugging names nothing.
+
+**Keyboards and mice: `user/usbhid.zig`.** One program run twice, as
+the virtio keyboard and tablet each have a driver: the keyboards'
+(unit `usb-keys`, held to protocol 1) and the mice's (`usb-mouse`,
+protocol 2). So the mice's driver cannot read what is typed, and each
+serves one protocol to one reader: `ConsReq` bytes through the same
+`shared.keyboard.Decoder` the virtio keyboard's driver uses, and
+`PtrReq` frames. (The two protocols' first tags are the same number,
+which is what ruled out one domain serving both on one channel.) Every
+device is put in the class's boot protocol, whose reports have a fixed
+shape (`lib/usb.zig`'s `hid`, host-tested): the device's own
+description of its reports is not read. A mouse says how far it moved
+and the pointer protocol is a position, so the position is kept in the
+mice's driver. A thread for each controller waits in `next`; the first
+thread serves, holding its reader's `read` open by token.
+
+The `usbhid` drill (both ports): QEMU's USB keyboard and mouse and no
+other input device; the runner moves the mouse, presses its button and
+types `a` over QMP, and each driver says what it read.
+
+Not done: nothing reads these on a machine whose keyboard is USB (the
+compositor takes one source of keys and one pointer, and they are the
+virtio ones; the Pi has no display yet). The two units are started
+with the `serial` profile only so that `usb-tally`'s `reports` column
+shows a device's reports arriving. Also not done: a held key
+repeating, the keyboard's lights, devices with no boot protocol.
 
 **The cache and a transfer's buffer (2026-12-07, paid for on the Pi
 5).** DMA memory is cached memory on aarch64, and `dc civac` writes a
@@ -1144,7 +1187,7 @@ at high speed on the USB 2 wires with the transceivers left awake;
 whether letting them sleep brings the USB 3 port up is NOT YET RUN ON
 THE BOARD.
 
-Not done: handing interfaces out (so nothing can be typed yet); hubs
+Not done: bulk endpoints (a drive is listed and cannot be read); hubs
 (a device behind one is not seen); devices that need a split
 transaction; more than 16 devices a controller.
 

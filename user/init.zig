@@ -58,7 +58,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 const max_units = 160;
 const max_gives = 16;
 
-const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, root, bootpart, self_init, session_cap };
+const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, usb_class, root, bootpart, self_init, session_cap };
 
 const Give = struct {
     tag: shared.CapTag,
@@ -474,6 +474,16 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                     give.kind = .reset;
                     give.port = @intCast(@max(int(rn) orelse continue, 0));
                 }
+                // `class: N` beside a unit: the interfaces of one USB
+                // class on that host controller's driver (3: keyboards
+                // and mice), or with 0 only what is plugged in, to read.
+                // `protocol: N` with it: only that protocol of the
+                // class (class 3's 1: keyboards, 2: mice).
+                if (gr.get("class")) |cn| {
+                    give.kind = .usb_class;
+                    give.port = @intCast(@max(int(cn) orelse continue, 0) & 0xff);
+                    if (gr.get("protocol")) |pn| give.port |= (@as(u64, @intCast(@max(int(pn) orelse continue, 0) & 0xff)) << 8) | (1 << 16);
+                }
                 // `clock: N` beside a unit: one clock of that clock driver.
                 if (gr.get("clock")) |cn| {
                     give.kind = .clock;
@@ -746,7 +756,7 @@ fn applicable(u: *const Unit, depth: u32) bool {
                 const kind = std.meta.stringToEnum(shared.DeviceKind, g.name) orelse return false;
                 if (g.index >= boot.max_index or devices[@intFromEnum(kind)][g.index] == 0) return false;
             },
-            .unit, .pin, .clock, .reset, .part => {
+            .unit, .pin, .clock, .reset, .part, .usb_class => {
                 const dep = unitByName(g.name) orelse continue;
                 if (!applicable(dep, depth + 1)) return false;
             },
@@ -995,6 +1005,19 @@ fn giveOne(u: *Unit, g: Give) bool {
             const given = boot.giveCapAt(u.chan_b, g.tag, g.index, cap);
             _ = usys.capDrop(cap);
             return given;
+        },
+        .usb_class => {
+            const host = unitByName(g.name) orelse return false;
+            if (!applicable(host, 0) or !ensureUp(host)) return false;
+            switch (usys.callTypedCap(shared.UsbReq, shared.UsbResp, host.chan_b, .{ .derive = .{ .class = g.port } }, 0)) {
+                .ok => |ok| {
+                    if (ok.cap == 0) return false;
+                    const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
+                    _ = usys.capDrop(ok.cap);
+                    return given;
+                },
+                .err => return false,
+            }
         },
         .reset => {
             const resets = unitByName(g.name) orelse return false;

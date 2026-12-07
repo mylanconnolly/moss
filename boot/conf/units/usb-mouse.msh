@@ -1,0 +1,18 @@
+# USB mice: the driver of the mouse interfaces on the USB host
+# controllers' devices, as `usb-keys` is of the keyboards': channels
+# held to class 3, protocol 2. It serves the pointer as the virtio
+# tablet's driver does (a `ptr` give), keeping the position a mouse's
+# movements add up to.
+# Started with the serial console's profile although nothing reads
+# it there yet (no display): so that the devices are started and
+# `usb-tally` counts their reports.
+{
+  image:    usbhid
+  arg:      2
+  budget:   { user: 8mb }
+  profiles: [serial]
+  give: [
+    { tag: usb, unit: usb, class: 3, protocol: 2, index: 0, optional: true }
+    { tag: usb, unit: usb1, class: 3, protocol: 2, index: 1, optional: true }
+  ]
+}
