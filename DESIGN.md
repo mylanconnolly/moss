@@ -1130,10 +1130,19 @@ devicetree asks of Linux's driver, as constants (no receiver detection
 in P3, the enhanced NAK and the two park-mode bits, the AXI pipe limit
 of 8, the transmit threshold of 2 packets and burst of 8). It also
 hands pins 42 and 43 (the sockets' power switch and its over-current
-line) to the controller, function "vbus1". Not done of what Linux
-does: letting the transceivers sleep again after setup (the SUSPHY
-bits are left clear, which costs power), the frame-length and
-reference-clock adjustments (the tree names none).
+line) to the controller, function "vbus1". The transceivers are kept
+awake while this is done and let sleep again after it (the SUSPHY
+bits, as Linux does). Not done of what Linux does: the frame-length
+and reference-clock adjustments (the tree names none).
+
+Run on the board (2026-12-07): both controllers start, the sockets
+have power, the interrupt arrives, a mouse and a drive are read. Each
+controller has three ports. Controller 1's port 1 is the top blue
+socket's USB 2 wires and controller 0's port 1 the bottom blue
+socket's; the black sockets are not yet mapped. A USB 3 drive came up
+at high speed on the USB 2 wires with the transceivers left awake;
+whether letting them sleep brings the USB 3 port up is NOT YET RUN ON
+THE BOARD.
 
 Not done: handing interfaces out (so nothing can be typed yet); hubs
 (a device behind one is not seen); devices that need a split

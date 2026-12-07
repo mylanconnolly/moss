@@ -738,7 +738,10 @@ fn service() void {
     r32(op + o_usbsts).* = sts_event;
     r32(rt + i_iman).* = 3;
     pump();
-    if (ports_changed) scanPorts();
+    // Again while a port changed during the scan itself (reading a
+    // device takes a while, and its events are read on the way): no
+    // interrupt comes for an event already read.
+    while (ports_changed) scanPorts();
 }
 
 fn count(class: u8) u32 {
@@ -809,9 +812,9 @@ fn wrapperSetup() bool {
         warn("xhci: the controller behind the link is not Synopsys's (it says {x:0>8}); not started", .{id});
         return false;
     }
-    // The transceivers awake while the controller is set up; Linux
-    // lets them sleep again afterwards and this does not yet.
+    // The transceivers awake while the controller is set up.
     r32(base + g_usb2phycfg).* = r32(base + g_usb2phycfg).* & ~@as(u32, 1 << 6);
+    r32(base + g_usb2phycfg + 4).* = r32(base + g_usb2phycfg + 4).* & ~@as(u32, 1 << 6);
     // `snps,dis_rxdet_inp3_quirk`: no receiver detection in the P3 state.
     r32(base + g_usb3pipectl).* = (r32(base + g_usb3pipectl).* & ~@as(u32, 1 << 17)) | (1 << 28);
     // A host (bits 12-13: 1).
@@ -823,6 +826,15 @@ fn wrapperSetup() bool {
     r32(base + g_sbuscfg1).* = (r32(base + g_sbuscfg1).* & ~@as(u32, 0xf << 8)) | (7 << 8);
     // `snps,tx-thr-num-pkt = 2`, `snps,tx-max-burst = 8`.
     r32(base + g_txthrcfg).* = (r32(base + g_txthrcfg).* & ~@as(u32, (0xf << 24) | (0xff << 16))) | (1 << 29) | (2 << 24) | (8 << 16);
+    // Set up, the transceivers may sleep again, as Linux lets them
+    // "soon after initialization": its note is that some of what a
+    // transceiver does happens only in its lower power states, and
+    // with these left awake a USB 3 drive came up on its USB 2 wires
+    // (the USB 3 port never left looking for a receiver). Both USB 2
+    // ports' registers, and the one USB 3 port's.
+    r32(base + g_usb3pipectl).* = r32(base + g_usb3pipectl).* | (1 << 17);
+    r32(base + g_usb2phycfg).* = r32(base + g_usb2phycfg).* | (1 << 6);
+    r32(base + g_usb2phycfg + 4).* = r32(base + g_usb2phycfg + 4).* | (1 << 6);
     return true;
 }
 

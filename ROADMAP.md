@@ -3183,11 +3183,21 @@ Order (each step ends gate-green):
      cache to show it. The buffer is flushed before every transfer
      now. Whether it was the pin's input that brought the sockets up
      is not known (nothing was plugged in on the runs before).
-     NOT YET RUN ON THE BOARD: the descriptor read.
+     Fourth run: the mouse is read (1bcf:08a0, HID, low speed, no
+     names) and a Seagate USB 3 drive in the bottom blue socket is
+     read on controller 0, port 1, at HIGH speed: on its USB 2 wires,
+     the USB 3 port still looking for a receiver. One find on
+     controller 1 (three port events, two interrupts): a port that
+     changed while a device was being read was not looked at again,
+     which the interrupt's handler now does. Tried for the USB 3
+     port: the transceivers let sleep after setup, as Linux does (its
+     note: some of what a transceiver does happens only in its lower
+     power states). NOT YET RUN ON THE BOARD: that.
    - Next, in order: (3) a device's interfaces handed
      to class drivers over a channel held to one class, and the
      keyboard and mouse driver; (4) hubs; (5) storage. Also open:
-     letting RP1's transceivers sleep when nothing is plugged in.
+     a USB 3 device at USB 3 speed on the Pi 5; which controller and
+     port each black socket is.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
