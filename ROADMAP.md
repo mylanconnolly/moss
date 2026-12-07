@@ -3237,7 +3237,9 @@ Order (each step ends gate-green):
      was asked: the driver heard late. Changed for it: the
      event-handler mark is cleared on every pass, and a connected
      port whose connection changed is taken as a new device.
-     NOT YET RUN ON THE BOARD: those two.
+     Run on the board with those two (2026-12-07): a mouse pulled
+     out and put back is started every time with no find counted,
+     and its reports arrive as it moves.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.
