@@ -201,7 +201,7 @@ pub fn attach(idx: u64, ttbr0_pa: u64, asid: u16, who: *anyopaque) void {
         (@as(u64, asid) << 48);
     cd[1] = ttbr0_pa & 0x000f_ffff_ffff_fff0;
     cd[2] = 0;
-    cd[3] = 0xff00; // MAIR: idx0 Device-nGnRnE, idx1 Normal WB — as the CPU's
+    cd[3] = 0x44ff00; // MAIR: idx0 Device-nGnRnE, idx1 Normal WB — as the CPU's
     cd[4] = 0;
     cd[5] = 0;
     cd[6] = 0;

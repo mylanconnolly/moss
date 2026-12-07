@@ -116,7 +116,7 @@ fn sysMmioMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const dev = &pci.devices[idx];
     if (dev.bar_len == 0) return errno(.bad_state);
     const pages = (dev.bar_len + 4095) / 4096;
-    const va = domain.mapMmio(d, dev.bar_pa, pages) catch return errno(.no_space);
+    const va = (if (dev.kind == .framebuffer) domain.mapFramebuffer(d, dev.bar_pa, pages) else domain.mapMmio(d, dev.bar_pa, pages)) catch return errno(.no_space);
     // A platform device has no configuration space.
     const cfg = if (dev.cfg_pa == 0) 0 else domain.mapMmio(d, dev.cfg_pa, 1) catch return errno(.no_space);
     frame.set(1, va);

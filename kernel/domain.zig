@@ -1166,6 +1166,12 @@ pub fn mapMmio(d: *Domain, base_pa: u64, pages: u64) !u64 {
     return mapFrames(d, base_pa, pages, .device);
 }
 
+/// Map a frame buffer device's memory: unowned as MMIO is, and mapped
+/// as memory that is not cached rather than as registers.
+pub fn mapFramebuffer(d: *Domain, base_pa: u64, pages: u64) !u64 {
+    return mapFrames(d, base_pa, pages, .framebuffer);
+}
+
 /// Map [pa, pa + len) of memory the kernel keeps (firmware's devicetree)
 /// into the domain read-only, unowned. Returns the address of `pa`
 /// itself, which need not be page-aligned.

@@ -171,6 +171,10 @@ pub const UserPerms = enum {
     data, // RW, NX
     rodata, // R, NX
     device, // MMIO for userspace drivers: RW, NX, uncached
+    /// A frame buffer. Mapped as a device's registers are for now:
+    /// write-combining needs a PAT entry this port does not set up,
+    /// and no x86 machine is given such a device yet.
+    framebuffer,
     /// The MSI doorbell: reachable by devices, not by the domain's code.
     msi_doorbell,
 
@@ -179,7 +183,7 @@ pub const UserPerms = enum {
             .code => present | user,
             .data => present | writable | user | nx,
             .rodata => present | user | nx,
-            .device => present | writable | user | nx | pcd | pwt,
+            .device, .framebuffer => present | writable | user | nx | pcd | pwt,
             .msi_doorbell => present | writable | nx | pcd | pwt,
         };
     }

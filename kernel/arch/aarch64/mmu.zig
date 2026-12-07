@@ -19,6 +19,7 @@ const valid = 1 << 0;
 const table_or_page = 1 << 1; // in L1/L2: table; in L3: page (0 = 2MB/1GB block in L1/L2)
 const attr_device = 0 << 2; // MAIR idx0 (Device-nGnRnE, set up in boot.zig)
 const attr_normal = 1 << 2; // MAIR idx1 (Normal WB WA)
+const attr_uncached = 2 << 2; // MAIR idx2 (Normal, not cached: writes may be gathered)
 const ap_el0 = 1 << 6;
 const ap_ro = 1 << 7;
 const sh_inner = 3 << 8;
@@ -176,6 +177,11 @@ pub const UserPerms = enum {
     data, // RW (EL0+EL1), XN everywhere
     rodata, // R (EL0), no execute anywhere (blob grants)
     device, // MMIO for userspace drivers: Device-nGnRnE, RW, XN
+    /// A frame buffer: memory something else reads behind the caches.
+    /// Not cached, but memory and not registers, so the processor may
+    /// gather neighbouring writes into one (what makes filling a
+    /// screen fast; as registers every pixel is a bus write alone).
+    framebuffer,
     /// The ITS doorbell in a driver domain's tables: reachable by the
     /// domain's devices (privileged transactions, see smmu.attach), not
     /// by its code (AP = privileged only).
@@ -187,6 +193,7 @@ pub const UserPerms = enum {
             .data => attr_normal | sh_inner | af | ng | ap_el0 | pxn | uxn,
             .rodata => attr_normal | sh_inner | af | ng | ap_el0 | ap_ro | pxn | uxn,
             .device => attr_device | af | ng | ap_el0 | pxn | uxn,
+            .framebuffer => attr_uncached | sh_inner | af | ng | ap_el0 | pxn | uxn,
             .msi_doorbell => attr_device | af | ng | pxn | uxn,
         };
     }

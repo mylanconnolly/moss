@@ -28,7 +28,7 @@
 //! cleaned to memory. Not yet proven on real hardware.
 //!
 //! TCR 0x2b5193519: T0SZ=T1SZ=25 (39-bit), 4K granules both halves, WB WA
-//! inner-shareable walks, 40-bit IPS. MAIR: idx0 Device-nGnRnE, idx1 Normal
+//! inner-shareable walks, 40-bit IPS. MAIR: idx0 Device-nGnRnE, idx2 Normal uncached (for a frame buffer), idx1 Normal
 //! WB WA.
 
 comptime {
@@ -115,7 +115,7 @@ comptime {
         \\        ic      iallu
         \\        dsb     nsh
         \\        isb
-        \\        ldr     x2, =0xff00
+        \\        ldr     x2, =0x44ff00
         \\        msr     mair_el1, x2
         \\        ldr     x2, =0x2b5193519
         \\        msr     tcr_el1, x2
@@ -163,7 +163,7 @@ comptime {
         \\        ic      iallu
         \\        dsb     nsh
         \\        isb
-        \\        ldr     x2, =0xff00
+        \\        ldr     x2, =0x44ff00
         \\        msr     mair_el1, x2
         \\        ldr     x2, =0x2b5193519
         \\        msr     tcr_el1, x2

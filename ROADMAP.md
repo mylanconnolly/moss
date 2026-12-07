@@ -3039,9 +3039,20 @@ Order (each step ends gate-green):
    is one, the first right passphrase opening it; through the
    trusted path the login screen uses, so nothing else can draw a
    prompt that looks like it.
-   Open: the buffer is mapped as a device's registers are (uncached),
-   so a full-screen copy is slow, and a mapping that gathers writes
-   is owed; 32 bits needs two lines in config.txt, which `update`
+   Run on the board (2026-12-07): the window is there, a USB
+   keyboard types into it and the mouse moves the cursor; drawing is
+   very slow, and the mouse's wheel does nothing.
+   For the slowness, NOT YET RUN ON THE BOARD: a `framebuffer`
+   device is mapped as memory that is not cached (MAIR index 2,
+   Normal uncached, what Linux calls write-combining) and no longer
+   as registers, where every pixel was a bus write alone. On x86_64
+   it is still mapped as registers (no PAT entry is set up, and no
+   x86 machine has such a device).
+   For the wheel, not started: the driver puts a mouse in its boot
+   protocol, which is three bytes and has no wheel. The wheel needs
+   the mouse's own report format read (its report descriptor) and
+   the controller's driver to hand a control transfer's data back.
+   Open: 32 bits needs two lines in config.txt, which `update`
    does not write; nothing reads the monitor's EDID; a terminal or
    the desktop on it, and USB keys and pointer into the compositor.
 6. NVMe, written under QEMU (`-device nvme`) on both ports; then the
