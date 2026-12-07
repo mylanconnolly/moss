@@ -3225,7 +3225,14 @@ Order (each step ends gate-green):
      known from that run, so `usb` says each device's first
      interface and how many of its interfaces a driver has started,
      and `usb-tally` how many class channels are held.
-     NOT YET RUN ON THE BOARD: all of that.
+     Second run: the mouse is a boot-protocol one (03/01/02), the
+     driver started it, both class channels are held, and still
+     `reports` 0, and a replug still missed some of the time. The
+     cause found: the controller's line stays up while its pending
+     bit is set, events read by polling set it too, and a line left
+     up never pulses. The driver now clears the bit and reads the
+     ring after every turn of its loop until nothing more is there.
+     NOT YET RUN ON THE BOARD: that last change.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.

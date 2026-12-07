@@ -399,6 +399,8 @@ fn waitFor(reg: *volatile u32, mask: u32, want: u32, ms: u64) bool {
 
 /// Read every event the controller has written and file each: a
 /// command's answer, a transfer's, or a port that changed.
+var pumped = false;
+
 fn pump() void {
     var took = false;
     while (true) {
@@ -439,7 +441,10 @@ fn pump() void {
         }
     }
     // Where this has read to; bit 3 says the interrupt was handled.
-    if (took) r64(rt + i_erdp).* = (events_dev + @as(u64, events_at) * 16) | (1 << 3);
+    if (took) {
+        r64(rt + i_erdp).* = (events_dev + @as(u64, events_at) * 16) | (1 << 3);
+        pumped = true;
+    }
 }
 
 /// Run one command and wait for its answer. Null: none came, or the
@@ -1051,15 +1056,27 @@ fn forget(port: u32) void {
     n_transfers = 0;
 }
 
-/// The interrupt: let go of it, read the events, act on the ports.
+/// Leave the controller able to interrupt again. Its line stays up
+/// while its pending bit is set, and that bit is set by every event,
+/// those read by polling in the middle of a command or a transfer
+/// too; where the line is heard as a pulse (RP1), a line left up is
+/// never heard again. So after anything that may have read events:
+/// let go of the bit, read what is there, act on it, and go round
+/// until a pass that let go of the bit read nothing after. An event
+/// after that raises the line from low.
 fn service() void {
-    r32(op + o_usbsts).* = sts_event;
-    r32(rt + i_iman).* = 3;
-    pump();
-    // Again while a port changed during the scan itself (reading a
-    // device takes a while, and its events are read on the way): no
-    // interrupt comes for an event already read.
-    while (ports_changed) scanPorts();
+    if (!up) return;
+    while (true) {
+        pumped = false;
+        r32(op + o_usbsts).* = sts_event;
+        r32(rt + i_iman).* = 3;
+        pump();
+        // Again while a port changed during the scan itself (reading
+        // a device takes a while, and its events are read on the way).
+        while (ports_changed) scanPorts();
+        deliver();
+        if (!pumped) break;
+    }
 }
 
 fn count(class: u8) u32 {
@@ -1092,8 +1109,8 @@ fn drill() noreturn {
     for ([_]u32{ 2, 1 }) |want| {
         while (count(3) != want) {
             _ = usys.notifyWait(irq_notif);
-            service();
             rearm();
+            service();
         }
         _ = usys.log(log_h, if (want == 2) "usb: a second device was plugged in and read" else "usb: it was pulled out and forgotten");
     }
@@ -1276,14 +1293,14 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (arg & 0xff == 1) drill();
 
     chan = chan_h;
-    while (true) {
+    while (true) : (service()) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .interrupted) {
             _ = usys.notifyWait(irq_notif);
             n_interrupts += 1;
-            service();
+            // The kernel's side first, so a pulse during the reading
+            // below is not one that falls while no one listens.
             rearm();
-            deliver();
             continue;
         }
         if (r.err == .peer_dead) usys.exit(0);

@@ -1187,6 +1187,19 @@ of the one before was dropped, and since the controller does not pulse
 again while its interrupt is still pending, nothing more came until
 something else read the event ring.
 
+A pulse needs the line to fall first, and the controller's line is up
+for as long as its pending bit (IMAN's IP) is set. Every event sets
+it, those the driver reads by polling in the middle of a command or a
+transfer too, and reading an event does not clear it. So a class
+driver's first requests, answered by polling, left the bit set and
+the line up, and no report or plug-in after that was heard (the board
+showed `reports` 0 with the mouse started, and a mouse that lit only
+some of the times it was plugged in). `service()` runs after every
+turn of the driver's loop, not only after an interrupt: it clears the
+bit, reads the ring, acts, and goes round until a pass that cleared
+the bit read nothing after. QEMU cannot show this: its line is a
+level there, or a message an event.
+
 Run on the board (2026-12-07): both controllers start, the sockets
 have power, the interrupt arrives, a mouse and a drive are read. Each
 controller has three ports. Controller 1's port 1 is the top blue
