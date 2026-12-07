@@ -3192,13 +3192,16 @@ Order (each step ends gate-green):
      which the interrupt's handler now does. Tried for the USB 3
      port: the transceivers let sleep after setup, as Linux does (its
      note: some of what a transceiver does happens only in its lower
-     power states). NOT YET RUN ON THE BOARD: that.
+     power states). Fifth run: that was it. The same drive in the
+     same socket is on controller 0, port 3, at SuperSpeed (5 Gb/s),
+     and the mouse still reads on controller 1, port 1.
    - Next, in order: (3) a device's interfaces handed
      to class drivers over a channel held to one class, and the
      keyboard and mouse driver: see stage 3 below; (4) hubs; (5)
      storage. Also open:
-     a USB 3 device at USB 3 speed on the Pi 5; which controller and
-     port each black socket is.
+     which controller and port each black socket is (set aside: the
+     user's board's black sockets look damaged, a plug does not seat
+     and a mouse in one does not light).
    - Stage 3 (2026-12-07), drilled on QEMU on both ports (`usbhid`
      row) and NOT YET RUN ON THE BOARD: the controller's driver hands
      out channels held to a class (and a protocol of it) of interface;

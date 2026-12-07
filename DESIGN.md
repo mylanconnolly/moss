@@ -1182,10 +1182,13 @@ Run on the board (2026-12-07): both controllers start, the sockets
 have power, the interrupt arrives, a mouse and a drive are read. Each
 controller has three ports. Controller 1's port 1 is the top blue
 socket's USB 2 wires and controller 0's port 1 the bottom blue
-socket's; the black sockets are not yet mapped. A USB 3 drive came up
-at high speed on the USB 2 wires with the transceivers left awake;
-whether letting them sleep brings the USB 3 port up is NOT YET RUN ON
-THE BOARD.
+socket's, and port 3 of each is its blue socket's USB 3 wires; the
+black sockets are not mapped (the test board's look damaged). A USB 3
+drive came up at high speed on the USB 2 wires while the transceivers
+were left awake after setup, and at SuperSpeed on port 3 once they
+were let sleep: with "no receiver detection in P3" set, the
+transceiver has to be allowed into its low power states for a USB 3
+device to be found at all.
 
 Not done: bulk endpoints (a drive is listed and cannot be read); hubs
 (a device behind one is not seen); devices that need a split
