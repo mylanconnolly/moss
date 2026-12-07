@@ -5027,6 +5027,9 @@ const serial_script = [_]Step{
     // keyboard QEMU has on it, and nothing on the second controller
     // this machine does not have.
     .{ .send = "usb", .expect = "QEMU USB Keyboard" },
+    // Its interface is a boot keyboard's, and the keyboards' driver,
+    // started with this profile, has started it.
+    .{ .send = "usb", .expect = "03/01/01" },
     // Every port as its register reads, and how the driver was woken.
     .{ .send = "usb-ports", .expect = "over_current" },
     .{ .send = "usb-tally", .expect = "port_events" },

@@ -861,6 +861,15 @@ fn askAgain(f: Found) void {
     r32(db + 4 * @as(u64, f.slot)).* = f.i.dci();
 }
 
+/// Put a device in its configuration, once: its interfaces answer
+/// nothing of their class before that.
+fn configure(f: Found) bool {
+    if (f.d.configured) return true;
+    if (request(f.slot, usb.setConfiguration(f.d.config), false) == null) return false;
+    f.d.configured = true;
+    return true;
+}
+
 /// Start an interface: its device configured, its endpoint made known
 /// to the controller, and the first report asked for.
 fn openIface(f: Found) bool {
@@ -868,10 +877,7 @@ fn openIface(f: Found) bool {
     const i = f.i;
     if (i.open) return true;
     if (i.ep == 0 or i.max_packet > 4096) return false;
-    if (!d.configured) {
-        if (request(f.slot, usb.setConfiguration(d.config), false) == null) return false;
-        d.configured = true;
-    }
+    if (!configure(f)) return false;
     if (d.ep_va[f.n] == 0) {
         const m = usys.dmaAlloc(2);
         if (m.err != .ok) {
@@ -1000,6 +1006,7 @@ fn holderAnswer(h: *Holder, req: shared.UsbReq) shared.UsbResp {
             };
             // The class's own request, to this interface, with no data.
             if (setup.request_type != 0x21 or setup.index != f.i.number or setup.length != 0) return .none;
+            if (!configure(f)) return .none;
             return if (request(f.slot, setup, true) != null) .ok else .none;
         },
         else => return .none,
@@ -1067,7 +1074,8 @@ fn count(class: u8) u32 {
 /// then the kernel's.
 fn rearm() void {
     if (!irq_on) return;
-    if (bus != 0) _ = busAsk(.{ .interrupt_ack = .{ .line = rp1_source } });
+    // RP1's side needs no word: the controller's source pulses, and
+    // is armed so that every pulse is sent.
     _ = usys.irqAck(dev_h, 0);
 }
 
@@ -1179,7 +1187,7 @@ fn start(setup: *const boot.Setup) void {
     const n = usys.notifyCreate();
     if (n.err == .ok) {
         irq_notif = n.data[0];
-        irq_on = (bus == 0 or busAsk(.{ .interrupt = .{ .line = rp1_source } })) and
+        irq_on = (bus == 0 or busAsk(.{ .interrupt = .{ .line = rp1_source, .edge = 1 } })) and
             usys.irqBind(dev_h, irq_notif, 0) == .ok and usys.notifyBind(irq_notif) == .ok;
     }
     if (!irq_on) warn("xhci: no interrupt (the link's driver or the kernel refused it): what is plugged in now is read, what is plugged in later is not seen", .{});
@@ -1214,7 +1222,11 @@ fn answer(req: shared.UsbReq) shared.UsbResp {
             return .{ .tally = .{
                 .woken = @as(u64, n_interrupts) | @as(u64, n_finds) << 32,
                 .state = @as(u64, r32(op + o_usbsts).*) | @as(u64, r32(op + o_usbcmd).*) << 32,
-                .events = @as(u64, n_port_events) | @as(u64, @intFromBool(irq_on)) << 32 | @as(u64, n_reports & 0x7fff_ffff) << 33,
+                .events = blk: {
+                    var held: u64 = 0;
+                    for (&holders) |*h| held += @intFromBool(h.held);
+                    break :blk @as(u64, n_port_events) | @as(u64, @intFromBool(irq_on)) << 32 | @as(u64, n_reports & 0x7f_ffff) << 33 | held << 56;
+                },
             } };
         },
         .wrapper => {
@@ -1237,7 +1249,11 @@ fn answer(req: shared.UsbReq) shared.UsbResp {
             return .{ .device = .{
                 .where = @as(u64, d.port) | @as(u64, @intFromEnum(d.speed)) << 8,
                 .ids = @as(u64, desc.vendor) << 16 | desc.product,
-                .class = @as(u64, d.class[0]) << 16 | @as(u64, d.class[1]) << 8 | d.class[2],
+                .class = blk: {
+                    var started: u64 = 0;
+                    for (d.ifaces[0..d.n_ifaces]) |*i| started += @intFromBool(i.open);
+                    break :blk @as(u64, d.class[0]) << 16 | @as(u64, d.class[1]) << 8 | d.class[2] | @as(u64, d.n_ifaces) << 24 | started << 32;
+                },
             } };
         },
         .name => |q| {

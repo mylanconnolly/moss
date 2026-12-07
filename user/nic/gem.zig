@@ -345,7 +345,7 @@ pub const Gem = struct {
     /// Arm and bind the interrupt; false (and why, in the log) when
     /// this card is to be polled.
     fn interruptOn(c: *Gem, notif: u64) bool {
-        if (!busAsk(c.bus, .{ .interrupt = .{ .line = rp1_source } })) {
+        if (!busAsk(c.bus, .{ .interrupt = .{ .line = rp1_source, .edge = 0 } })) {
             c.warn("the bus did not arm the interrupt; polled", .{});
             return false;
         }

@@ -290,12 +290,16 @@ pub const BusReq = union(enum(u64)) {
     master: void,
     /// Have the device behind the bus deliver its interrupt `line` (the
     /// bus's own numbering of its devices' sources) to the machine's
-    /// interrupt controller, as a level: one delivery, then nothing
-    /// until `interrupt_ack`. `up` when it is armed; `down` when this
-    /// bus cannot (the caller then has no interrupt, and says so).
+    /// interrupt controller. `edge` 0: as a level, one delivery, then
+    /// nothing until `interrupt_ack`. `edge` 1: the source pulses
+    /// (the board's devicetree says which a source is), and every
+    /// pulse is delivered; `interrupt_ack` then does nothing. A
+    /// pulsing source armed as a level loses the pulses that come
+    /// before the acknowledgement. `up` when it is armed; `down` when
+    /// this bus cannot (the caller then has no interrupt, and says so).
     /// Which line of the machine's controller it arrives on is the
     /// device capability's, bound through the kernel as any other.
-    interrupt: struct { line: u64 },
+    interrupt: struct { line: u64, edge: u64 },
     /// The device's interrupt was serviced: deliver again if the
     /// source is still asserted, and on its next assertion.
     interrupt_ack: struct { line: u64 },
@@ -544,7 +548,9 @@ pub const UsbResp = union(enum(u64)) {
     count: struct { n: u64, ports: u64, up: u64 },
     /// `ids`: vendor << 16 | product. `class`: class << 16 | subclass
     /// << 8 | protocol, the device's own or its first interface's.
-    /// `where`: the port | lib/usb.zig's `Speed` << 8.
+    /// `where`: the port | lib/usb.zig's `Speed` << 8. Above the
+    /// class's 24 bits: how many interfaces it has << 24 | how many
+    /// of them a class's driver has started << 32.
     device: struct { where: u64, ids: u64, class: u64 },
     /// Up to 24 bytes (`wordsToStr`).
     name: struct { a: u64, b: u64, c: u64 },
@@ -556,7 +562,8 @@ pub const UsbResp = union(enum(u64)) {
     /// interrupt had told of << 32. `state`: the controller's status
     /// register | its command register << 32. `events`: port-change
     /// events read | 1 << 32 where the interrupt is armed | reports
-    /// read from started interfaces (keys, a mouse's movements) << 33.
+    /// read from started interfaces (keys, a mouse's movements) << 33
+    /// (23 bits) | how many class channels are held << 56.
     tally: struct { woken: u64, state: u64, events: u64 },
     /// Synopsys's registers: `a` control | USB 2 PHY << 32, `b` USB 3
     /// PHY | user control 1 << 32, `id` what the controller says it is.

@@ -1178,6 +1178,15 @@ awake while this is done and let sleep again after it (the SUSPHY
 bits, as Linux does). Not done of what Linux does: the frame-length
 and reference-clock adjustments (the tree names none).
 
+The interrupt is armed as a pulse (`BusReq.interrupt`'s `edge`): the
+devicetree gives both sources as "edge rising", and Linux's mfd/rp1.c
+arms such a source with no acknowledgement so that RP1 sends a message
+at every pulse. Armed as a level with acknowledgement, which was all
+the link's driver knew, a pulse that came before the acknowledgement
+of the one before was dropped, and since the controller does not pulse
+again while its interrupt is still pending, nothing more came until
+something else read the event ring.
+
 Run on the board (2026-12-07): both controllers start, the sockets
 have power, the interrupt arrives, a mouse and a drive are read. Each
 controller has three ports. Controller 1's port 1 is the top blue

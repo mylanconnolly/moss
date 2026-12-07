@@ -3212,6 +3212,20 @@ Order (each step ends gate-green):
      or mouse sends. Open after it: the compositor taking a USB
      keyboard and mouse (it takes one source of each, the virtio
      ones); a held key repeating; devices with no boot protocol.
+     First run on the board: `reports` 0 with a mouse listed, a find
+     on each controller, and the mouse's light on only about half the
+     times it is plugged in (an unlit mouse is one the port never
+     started). Two things changed for it. RP1's two USB sources are
+     "edge rising" in the devicetree and were armed as levels with
+     acknowledgement, the only way the link's driver had: a pulse
+     before the acknowledgement of the one before was not sent. They
+     are armed as pulses now, as Linux's mfd/rp1.c arms them. And the
+     class's requests were sent before the device was configured,
+     which a real device need not answer. Why `reports` was 0 is not
+     known from that run, so `usb` says each device's first
+     interface and how many of its interfaces a driver has started,
+     and `usb-tally` how many class channels are held.
+     NOT YET RUN ON THE BOARD: all of that.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.

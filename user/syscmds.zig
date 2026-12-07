@@ -201,8 +201,10 @@ fn sensorAsk(cap: u64, req: shared.SensorReq) ?shared.SensorResp {
 pub var usb_caps: [2]u64 = @splat(0);
 
 /// One row of `usb`: a device plugged into the machine. `controller`
-/// and `port` say where; `id` is its maker's and product's numbers.
-const UsbDevice = struct { controller: i64, port: i64, product: []const u8, maker: []const u8, id: []const u8, kind: []const u8, speed: []const u8 };
+/// and `port` say where; `id` is its maker's and product's numbers;
+/// `interface` is its first interface's class, subclass and protocol;
+/// `driven` is how many of its interfaces a class's driver has started.
+const UsbDevice = struct { controller: i64, port: i64, product: []const u8, maker: []const u8, id: []const u8, kind: []const u8, interface: []const u8, driven: i64, speed: []const u8 };
 const usb_result = mshl.resultShape(mshl.shapeOf([]const UsbDevice), .{ .word = "no_usb" });
 
 fn usbAsk(cap: u64, req: shared.UsbReq) ?shared.UsbResp {
@@ -247,12 +249,14 @@ fn usbRows(it: *mshl.Interp) mshl.Error!Value {
                 .maker = names[1],
                 .id = try std.fmt.allocPrint(it.arena, "{x:0>4}:{x:0>4}", .{ d.ids >> 16 & 0xffff, d.ids & 0xffff }),
                 .kind = usb.className(@truncate(d.class >> 16)),
+                .interface = try std.fmt.allocPrint(it.arena, "{x:0>2}/{x:0>2}/{x:0>2}", .{ d.class >> 16 & 0xff, d.class >> 8 & 0xff, d.class & 0xff }),
+                .driven = @intCast(d.class >> 32 & 0xff),
                 .speed = speed.text(),
             });
         }
     }
     if (up == 0) return try it.mkResult(false, .{ .str = "no_usb" });
-    if (rows.items.len == 0) return try it.mkResult(true, .{ .table = .{ .cols = &.{ "controller", "port", "product", "maker", "id", "kind", "speed" }, .rows = &.{} } });
+    if (rows.items.len == 0) return try it.mkResult(true, .{ .table = .{ .cols = &.{ "controller", "port", "product", "maker", "id", "kind", "interface", "driven", "speed" }, .rows = &.{} } });
     return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const UsbDevice, rows.items)));
 }
 
@@ -301,12 +305,13 @@ fn usbPortRows(it: *mshl.Interp) mshl.Error!Value {
 /// `finds` counts the times a question found a port changed that no
 /// interrupt had told of: more than a few says the interrupt is not
 /// arriving. `reports` counts what started keyboards and mice have
-/// sent (a key down, a key up, a movement: one each). `status` and `command` are the controller's registers;
+/// sent (a key down, a key up, a movement: one each), and `holders`
+/// how many class drivers hold a channel to the controller. `status` and `command` are the controller's registers;
 /// `wrapper` is what the registers around it say they are, where
 /// there are any, and `control`, `usb2`, `usb3` and `user` are four
 /// of them (Synopsys's control, its two PHY registers, its user
 /// control 1).
-const UsbTally = struct { controller: i64, interrupt: bool, interrupts: i64, port_events: i64, finds: i64, reports: i64, status: []const u8, command: []const u8, wrapper: []const u8, control: []const u8, usb2: []const u8, usb3: []const u8, user: []const u8 };
+const UsbTally = struct { controller: i64, interrupt: bool, interrupts: i64, port_events: i64, finds: i64, reports: i64, holders: i64, status: []const u8, command: []const u8, wrapper: []const u8, control: []const u8, usb2: []const u8, usb3: []const u8, user: []const u8 };
 const usb_tally_result = mshl.resultShape(mshl.shapeOf([]const UsbTally), .{ .word = "no_usb" });
 
 fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
@@ -327,7 +332,8 @@ fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
         try rows.append(it.arena, .{
             .controller = @intCast(controller),
             .interrupt = t.events >> 32 & 1 != 0,
-            .reports = @intCast(t.events >> 33),
+            .reports = @intCast(t.events >> 33 & 0x7f_ffff),
+            .holders = @intCast(t.events >> 56),
             .interrupts = @intCast(t.woken & 0xffff_ffff),
             .port_events = @intCast(t.events & 0xffff_ffff),
             .finds = @intCast(t.woken >> 32),

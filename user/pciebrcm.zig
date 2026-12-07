@@ -212,7 +212,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             },
             // The external link's drive is polled; its message block
             // is another, not set up here.
-            .interrupt => |q| ok = up and !external and interruptArm(q.line),
+            .interrupt => |q| ok = up and !external and interruptArm(q.line, q.edge != 0),
             .interrupt_ack => |q| ok = up and !external and interruptAck(q.line),
         }
         _ = usys.replyTyped(shared.BusResp, chan_h, if (ok) .up else .down, 0);
@@ -297,6 +297,9 @@ const mip_maskh_vpu = 0x70;
 // RP1's interrupt registers: one word a source from 0x008, and the
 // same words where a write sets bits (0x800 on) or clears them.
 const irqcfg_set = 0x800;
+const irqcfg_clr = 0xc00;
+/// Sources armed as pulses: an acknowledgement is not theirs.
+var pulsed: [rp1_sources]bool = @splat(false);
 const irqcfg_first = 0x008;
 const irqcfg_stat_lo = 0x108;
 const irqcfg_stat_hi = 0x10c;
@@ -396,14 +399,27 @@ fn messagesSetUp() bool {
 
 /// Arm one source: its message goes to the page above saying the
 /// source's number, and RP1 sends it once per acknowledgement.
-fn interruptArm(line: u64) bool {
+///
+/// `edge`: the source pulses. Then no acknowledgement is asked for
+/// and RP1 sends a message at every pulse (Linux's mfd/rp1.c does the
+/// same by the interrupt's type in the devicetree: the two USB
+/// controllers' are "edge rising"). Armed the other way, a pulse that
+/// came before the acknowledgement of the one before was not sent:
+/// a mouse plugged in went unseen about one time in two.
+fn interruptArm(line: u64, edge: bool) bool {
     if (line >= rp1_sources or !messagesSetUp()) return false;
     tableEntry(line, 0).* = @truncate(msg_pci);
     tableEntry(line, 1).* = @truncate(msg_pci >> 32);
     tableEntry(line, 2).* = @intCast(line);
     tableEntry(line, 3).* = 0;
-    sourceReg(line, irqcfg_set).* = source_enable | source_ack_wanted;
-    sourceReg(line, irqcfg_set).* = source_ack;
+    pulsed[line] = edge;
+    if (edge) {
+        sourceReg(line, irqcfg_clr).* = source_ack_wanted;
+        sourceReg(line, irqcfg_set).* = source_enable;
+    } else {
+        sourceReg(line, irqcfg_set).* = source_enable | source_ack_wanted;
+        sourceReg(line, irqcfg_set).* = source_ack;
+    }
     say("RP1 messages: a source armed; its register reads", sourceReg(line, 0).*);
     say("RP1 messages: its table entry's address (low) reads", tableEntry(line, 0).*);
     return true;
@@ -411,6 +427,7 @@ fn interruptArm(line: u64) bool {
 
 fn interruptAck(line: u64) bool {
     if (line >= rp1_sources or !messages) return false;
+    if (pulsed[line]) return true;
     sourceReg(line, irqcfg_set).* = source_ack;
     return true;
 }
