@@ -1,0 +1,30 @@
+# The session manager for sessions on the firmware's screen (the
+# Raspberry Pi 5's monitor): `usersvc-guishell` with that screen's
+# display server as its display and the board's network. Every session
+# it opens is a graphical one. A machine with no such screen does not
+# start it.
+{
+  image:    users
+  arg:      1
+  budget:   { kobj: 8mb, user: 360mb }
+  grant:    [log, spawner, bootfs]
+  profiles: [serial]
+  after:    apply
+  give: [
+    { tag: view, fs: conf/users, ro: false, mkdir: true }
+    { tag: home, fs: home, ro: false }
+    { tag: shares, fs: conf/shares, ro: false, mkdir: true }
+    { tag: conf, fs: conf/app, ro: false, mkdir: true }
+    { tag: store, fs: img, ro: true }
+    { tag: display, unit: screen }
+    { tag: display_control, unit: screen, control: true }
+    { tag: font, unit: fontsvc }
+    { tag: locale, unit: localesvc }
+    { tag: net, netview: net-rp1, optional: true }
+    # The assets tier, read-only, forwarded to every GUI session: trust
+    # roots for an app that fetches over TLS, fonts for one hosting pages.
+    { tag: assets, fs: assets, ro: true }
+    { tag: net_control, unit: net-rp1, control: true, optional: true }
+    { tag: init, self: true }
+  ]
+}

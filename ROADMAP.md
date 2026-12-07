@@ -3024,7 +3024,7 @@ Order (each step ends gate-green):
    Stage 2, NOT YET RUN ON THE BOARD: `screen` is given the USB
    keyboards' and mice's drivers as its keys and pointer, and is
    started on demand; `screen-term` is a terminal window on it and
-   `screen-shell` (serial profile, not essential) an msh in that
+   `screen-shell` (serial profile, not essential; since removed) an msh in that
    window, given what the serial shell is given. A machine without
    the buffer starts none of the three (init's `applicable`). NO
    GATE ROW has a USB keyboard feeding the compositor; QEMU could
@@ -3048,6 +3048,31 @@ Order (each step ends gate-green):
    path the login screen uses, so nothing else can draw one that
    looks like it (today the terminal is the only thing on the screen
    at that point, and that is the whole defence).
+   Run on the board (2026-12-07): the passphrase typed at the
+   monitor opens the volume, the window goes on to a shell, and a
+   maximized window keeps its colours.
+   Stage 3, the desktop, NOT YET RUN ON THE BOARD: the login screen
+   and the session manager on the firmware's screen (`gui-screen`,
+   `usersvc-screen`: the `guishell` profile's two units, with
+   `screen` as their display and the board's network), in the serial
+   profile and started only where the buffer is. `screen` is given
+   the trusted path's token. `apply` runs in the serial profile too,
+   so the accounts in conf/system.msh exist. The shell that needed
+   no login (`screen-shell`) is gone: on the monitor a shell is a
+   terminal inside a session.
+   Owed, and known when this was written:
+   - **The first accounts are the boot archive's** (alice, an
+     administrator, and bob, with the passphrases the drills use),
+     made on a real machine's volume by `apply`. A machine's first
+     administrator should be made by the person at it, at first
+     boot; until then anyone at the monitor who knows this source
+     can sign in. Sign-in is only at the monitor: nothing listens
+     on the network for one.
+   - The serial console's shell still asks for nothing.
+   - The window the passphrase was typed in stays after the unlock,
+     with nothing behind it, until it is closed; it goes when the
+     prompt becomes a trusted surface of its own.
+   - No gate row runs any of this: QEMU has no such screen.
    Two things the user found in the window (2026-12-07). Maximized,
    its traffic lights went grey and stayed grey: a resized window is
    a new surface made before the old one is let go, the old one's
