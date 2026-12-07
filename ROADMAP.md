@@ -3778,8 +3778,9 @@ Order (each step ends gate-green):
     for. What the firmware said for the first: status 1, reason 0,
     which is its "failed" with no reason given, and so why is STILL
     NOT KNOWN. A guess, not tried: the ask goes out in the same pass
-    the scan's last event arrives in. Not read from that boot: whether
-    the service's "serving anyway" line is gone with the cable out.
+    the scan's last event arrives in. A start with the cable out,
+    its log read: neither "no network called ... answered" nor the
+    service's "serving anyway" is in it, so both quirks are gone.
   Asked for by the user (2026-12-06): say what the link is (the
   standard, the channel's width, the rate the chip is sending at), so
   a speed can be judged against it. Not started.
