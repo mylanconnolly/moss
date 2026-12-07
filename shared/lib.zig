@@ -1980,6 +1980,13 @@ pub const ConsReq = union(enum(u64)) {
     setup: void, // + shm cap: the byte buffer
     read: struct { max: u64 }, // -> bytes at buf[0..n]
     write: struct { len: u64 }, // <- bytes from buf[0..len]
+    /// What has been typed, without waiting: -> n bytes at buf[0..n],
+    /// and n may be 0. For a client that asks on more than one
+    /// console at once (the system volume's passphrase): a `read`
+    /// left waiting on one console cannot be taken back when the
+    /// answer comes on another. A console that cannot answer so
+    /// refuses.
+    take: struct { max: u64 },
 };
 
 pub const ConsResp = union(enum(u64)) {

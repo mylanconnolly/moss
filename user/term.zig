@@ -812,7 +812,7 @@ fn pumpWindow(log_h: u64) void {
                 repaintWin();
             } else onResized(log_h);
         },
-        4 => {
+        4 => if (wf.focusIsOurs(ev.surface)) {
             wf.win_focused = ev.ch != 0;
             if (!wf.win_focused) resetGestures();
             repaintWin();
@@ -907,6 +907,22 @@ fn serveConsole(log_h: u64, chan_h: u64, windowed_mode: bool) noreturn {
                 render();
                 push();
                 _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = w.len } }, 0, r.token);
+            },
+            .take => |q| {
+                // What is typed, without waiting: a window's keys only
+                // (the full-screen console's come from a read that waits).
+                if (!windowed_mode or out_va == 0 or out_len == 0 or q.max == 0) {
+                    _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 3 } }, 0, r.token);
+                    continue;
+                }
+                var n: u64 = 0;
+                if (pending_read == 0 and key_head != key_tail) {
+                    const dst: [*]volatile u8 = @ptrFromInt(out_va);
+                    dst[0] = key_queue[key_head % key_queue.len];
+                    key_head +%= 1;
+                    n = 1;
+                }
+                _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = n } }, 0, r.token);
             },
             .read => |q| {
                 // One keystroke, handed to the client's buffer. A shell

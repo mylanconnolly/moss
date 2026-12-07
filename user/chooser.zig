@@ -273,7 +273,9 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
                 .minimized => wf.setSurfaceVisible(true),
                 else => {},
             },
-            4 => wf.win_focused = ev.ch != 0,
+            4 => if (wf.focusIsOurs(ev.surface)) {
+                wf.win_focused = ev.ch != 0;
+            },
             3 => wf.setSurfaceVisible(true),
             7 => {
                 if (!wf.outputChanged(ev, "Choose document", false)) _ = usys.warn(glog, "chooser: output resize failed; keeping the dialog");

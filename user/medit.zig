@@ -971,6 +971,8 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         if (ev.kind == 7) {
             if (!wf.outputChanged(ev, "Editor", hidden)) status("Display resize failed. Your document is still open.");
             for (tabs.items) |tab| tab.needs_reveal = true;
+        } else if (ev.kind == 4 and !wf.focusIsOurs(ev.surface)) {
+            repaint = false;
         } else if (ev.kind == 4) {
             wf.win_focused = ev.ch != 0;
             if (!wf.win_focused) {

@@ -110,6 +110,15 @@ pub var dots_cy: usize = 0;
 // event). An unfocused window dims its chrome — grey traffic lights, a
 // muted title — the desktop's focus cue. A fresh window opens focused.
 pub var win_focused = true;
+
+/// Whether a focus event is about the window as it is now. A window
+/// that is resized is a new surface made before the old one is let
+/// go, and the old one's "you lost the keyboard" can arrive after:
+/// taken as the window's, it left the chrome grey for good (seen on
+/// the Raspberry Pi 5, maximizing a terminal).
+pub fn focusIsOurs(surface: u64) bool {
+    return surface == 0 or surf == 0 or surface == surf;
+}
 // A trusted (login greeter) window: its traffic lights are drawn but
 // disabled — a login must not be closed, minimized or maximized, because
 // nothing could bring it back (there is no dock or task switcher at the

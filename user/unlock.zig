@@ -57,8 +57,12 @@ var kdf_heap: [(128 << max_ln) * 8 + (256 << 10)]u8 = undefined;
 var log_h: u64 = 0;
 var part: u64 = 0;
 var buf: [*]u8 = undefined;
-var cons: u64 = 0;
-var cons_buf: [*]u8 = undefined;
+/// The consoles the passphrase may be typed at (the serial one, a
+/// terminal on the screen): asked on all, and the first line finished
+/// on any is the answer.
+const Console = struct { cap: u64 = 0, buf: [*]u8 = undefined, line: [128]u8 = undefined, n: usize = 0 };
+var consoles: [2]Console = .{ .{}, .{} };
+var ncons: usize = 0;
 
 fn say(comptime fmt: []const u8, args: anytype) void {
     if (usys.log_level == .warn) return;
@@ -92,35 +96,67 @@ fn writeSector(sector: u64, from: *const [512]u8) bool {
 
 // ------------------------------------------------------------ the console
 
-fn consWrite(text: []const u8) void {
-    if (cons == 0) return;
-    @memcpy(cons_buf[0..text.len], text);
-    _ = usys.callTyped(shared.ConsReq, shared.ConsResp, cons, .{ .write = .{ .len = text.len } }, 0);
+fn writeTo(c: *Console, text: []const u8) void {
+    @memcpy(c.buf[0..text.len], text);
+    _ = usys.callTyped(shared.ConsReq, shared.ConsResp, c.cap, .{ .write = .{ .len = text.len } }, 0);
 }
 
-/// A line typed at the console, not echoed. Its length.
+fn consWrite(text: []const u8) void {
+    for (consoles[0..ncons]) |*c| writeTo(c, text);
+}
+
+/// What a console has for us: with one console a read that waits;
+/// with more, a look that does not, since a read left waiting on one
+/// could not be taken back when the line is finished on another.
+/// Null: that console is gone.
+fn typed(c: *Console) ?usize {
+    const req: shared.ConsReq = if (ncons == 1) .{ .read = .{ .max = 64 } } else .{ .take = .{ .max = 64 } };
+    return switch (usys.callTyped(shared.ConsReq, shared.ConsResp, c.cap, req, 0)) {
+        .ok => |rep| switch (rep) {
+            .n => |r| @min(r.n, 64),
+            else => null,
+        },
+        .err => null,
+    };
+}
+
+/// A line typed at a console, not echoed. Its length.
 fn consLine(prompt: []const u8, out: []u8) usize {
     consWrite(prompt);
-    var n: usize = 0;
+    for (consoles[0..ncons]) |*c| c.n = 0;
     while (true) {
-        const got = switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cons, .{ .read = .{ .max = 64 } }, 0)) {
-            .ok => |rep| switch (rep) {
-                .n => |r| r.n,
-                else => 0,
-            },
-            .err => usys.exit(176), // the console is gone: nobody can type
-        };
-        for (cons_buf[0..@min(got, 64)]) |c| switch (c) {
-            '\r', '\n' => {
-                consWrite("\r\n");
-                return n;
-            },
-            0x7f, 0x08 => n -|= 1,
-            else => if (c >= 0x20 and n < out.len) {
-                out[n] = c;
-                n += 1;
-            },
-        };
+        var any = false;
+        var i: usize = 0;
+        while (i < ncons) {
+            const c = &consoles[i];
+            const got = typed(c) orelse {
+                // This console is gone; the others may still be typed at.
+                consoles[i] = consoles[ncons - 1];
+                ncons -= 1;
+                if (ncons == 0) usys.exit(176); // nobody can type
+                continue;
+            };
+            i += 1;
+            if (got != 0) any = true;
+            for (c.buf[0..got]) |ch| switch (ch) {
+                '\r', '\n' => {
+                    const n = @min(c.n, out.len);
+                    @memcpy(out[0..n], c.line[0..n]);
+                    for (consoles[0..ncons]) |*o| {
+                        @memset(&o.line, 0);
+                        o.n = 0;
+                    }
+                    consWrite("\r\n");
+                    return n;
+                },
+                0x7f, 0x08 => c.n -|= 1,
+                else => if (ch >= 0x20 and c.n < c.line.len) {
+                    c.line[c.n] = ch;
+                    c.n += 1;
+                },
+            };
+        }
+        if (ncons > 1 and !any) usys.sleepMs(20);
     }
 }
 
@@ -170,7 +206,7 @@ fn open(given: []const u8, new_ln: u6) bool {
     const unattended = given.len != 0;
     if (unattended) {
         warn("sysvol: UNATTENDED: the passphrase comes from the boot archive; whoever has this disk can open the volume", .{});
-    } else if (cons == 0) {
+    } else if (ncons == 0) {
         warn("sysvol: no console to ask for the passphrase on, and the boot is not unattended", .{});
         return false;
     }
@@ -265,15 +301,16 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         .ok => {},
         .err => usys.exit(173),
     }
-    cons = setup.cap(.console);
-    if (cons != 0) {
+    for (0..consoles.len) |i| {
+        const cap = setup.capAt(.console, i);
+        if (cap == 0) continue;
         const cs = usys.shmCreate(1);
         const cm = if (cs.err == .ok) usys.shmMap(cs.data[0]) else cs;
         if (cm.err != .ok) usys.exit(174);
-        cons_buf = @ptrFromInt(cm.data[0]);
-        switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cons, .setup, cs.data[0])) {
-            .ok => {},
-            .err => cons = 0,
+        consoles[ncons] = .{ .cap = cap, .buf = @ptrFromInt(cm.data[0]) };
+        switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cap, .setup, cs.data[0])) {
+            .ok => ncons += 1,
+            .err => {},
         }
     }
 

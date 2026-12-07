@@ -126,6 +126,10 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 }
                 replyRead(chan_h, q.max);
             },
+            .take => |q| {
+                drainRx();
+                replyRead(chan_h, q.max);
+            },
             .write => |w| {
                 if (shm_va == 0 or w.len == 0 or w.len > shm_len) {
                     _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 2 } }, 0);

@@ -3030,19 +3030,43 @@ Order (each step ends gate-green):
    GATE ROW has a USB keyboard feeding the compositor; QEMU could
    (virtio-gpu with the USB drivers as keys and pointer) and that
    row is owed.
-   Asked for by the user (2026-12-07), not started: unlocking the
-   system volume with no serial console attached, the passphrase
-   typed at the monitor. `sysvol` is given one console today, the
-   UART. Wanted: the prompt in a terminal on the screen (the
-   terminal and the fonts come from the boot archive, so nothing
-   waits for the volume), on the serial console as well where there
-   is one, the first right passphrase opening it; through the
-   trusted path the login screen uses, so nothing else can draw a
-   prompt that looks like it.
+   Asked for by the user (2026-12-07): unlocking the system volume
+   with no serial console attached, the passphrase typed at the
+   monitor. Built, NOT YET RUN ON THE BOARD: `sysvol` is given a
+   second console where there is one (`screen-term`, optional) and
+   asks on every console it has; the first line finished on any is
+   the answer. A read left waiting on one console cannot be taken
+   back when the answer comes on another, and the UART's driver
+   serves nothing else while one waits, so the console protocol
+   gained `ConsReq.take` (what has been typed, without waiting) and
+   `sysvol` looks at each console fifty times a second while there
+   is more than one; with one it reads and waits as before. The
+   UART's driver and a windowed terminal answer `take`; the others
+   refuse. The window is the one the screen's shell then takes over
+   (a console's new client replaces the last one's buffer). No gate
+   row asks on two consoles. Owed: the prompt through the trusted
+   path the login screen uses, so nothing else can draw one that
+   looks like it (today the terminal is the only thing on the screen
+   at that point, and that is the whole defence).
+   Two things the user found in the window (2026-12-07). Maximized,
+   its traffic lights went grey and stayed grey: a resized window is
+   a new surface made before the old one is let go, the old one's
+   loss of focus could arrive after, and the clients took any focus
+   event as the window's. They now ask whether it names the surface
+   they have (`windowframe.focusIsOurs`; term, medit, the shell's
+   windows, the chooser). NOT YET RUN ON THE BOARD, and no gate row
+   catches it (it is a race the Pi loses and QEMU wins). And ctrl-r
+   shows one match on the prompt's line and no list: the line editor
+   lists matches only on a terminal that answers where its cursor is
+   (`CSI 6n`), and the graphical terminal neither answers nor can
+   draw below the line being typed (it keeps one editable line; no
+   cursor up or down). Open: that, which is the terminal learning a
+   screen of cells rather than a line.
    Run on the board (2026-12-07): the window is there, a USB
    keyboard types into it and the mouse moves the cursor; drawing is
    very slow, and the mouse's wheel does nothing.
-   For the slowness, NOT YET RUN ON THE BOARD: a `framebuffer`
+   For the slowness (run on the board the same day: "much more
+   manageable"): a `framebuffer`
    device is mapped as memory that is not cached (MAIR index 2,
    Normal uncached, what Linux calls write-combining) and no longer
    as registers, where every pixel was a bus write alone. On x86_64

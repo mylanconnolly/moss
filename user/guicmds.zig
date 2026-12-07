@@ -2647,6 +2647,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             // A focus change: the compositor tells us we gained or lost the
             // keyboard (arg 1/0). Re-render so the chrome dims or brightens.
             if (ev.kind == 4) {
+                if (!wf.focusIsOurs(ev.surface)) continue :input;
                 const now = ev.ch != 0;
                 if (now == wf.win_focused) continue :input;
                 wf.win_focused = now;
