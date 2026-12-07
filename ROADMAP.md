@@ -3781,9 +3781,14 @@ Order (each step ends gate-green):
     the scan's last event arrives in. A start with the cable out,
     its log read: neither "no network called ... answered" nor the
     service's "serving anyway" is in it, so both quirks are gone.
-  Asked for by the user (2026-12-06): say what the link is (the
-  standard, the channel's width, the rate the chip is sending at), so
-  a speed can be judged against it. Not started.
+  - ✅ What the link is (2026-12-06, asked for by the user so a speed
+    can be judged against it): `wifi` says `standard`, `width_mhz` and
+    `rate_mbps`. The standard is the newest the access point's record
+    offers of what the chip does (so "802.11ac" at most) and the width
+    is its channel word's, both as of the join; the rate is asked of
+    the firmware each time and moves with the signal. Not said: the
+    number of streams, the coding in use, the receive rate.
+    NOT YET RUN ON THE BOARD.
   Asked for by the user (2026-12-06), not started: more elaborate use
   of several interfaces (sharing load, round-robin). Short of that and
   also not done: ranking by measurement, not expectation; noticing a

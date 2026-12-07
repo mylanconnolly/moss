@@ -553,8 +553,10 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "net-admin")) return .{ .ret = .bool };
     if (is(u8, name, "net-configure")) return .{ .params = &.{ .{ .name = "index", .shape = .int }, .{ .name = "config", .shape = .record } }, .ret = .result };
     // Wi-Fi, on a machine whose network service drives a wireless
-    // card. `wifi` answers `{ state, network, channel, access_point,
-    // interface, address, why }`; `wifi-scan` looks (a second or so)
+    // card. `wifi` answers `{ state, network, channel, standard,
+    // width_mhz, rate_mbps, access_point, interface, address, why }`
+    // (the standard and width as of the join, the rate the card is
+    // sending at this moment: it moves with the signal); `wifi-scan` looks (a second or so)
     // and lists `{ name, signal, channel, security, id }`, the
     // strongest first, one row a name; `wifi-join NAME [PASSPHRASE]`
     // joins and waits for the outcome (no passphrase: the saved key,
@@ -728,6 +730,8 @@ const wifi_whys = [_][]const u8{
     "the network's handshake did not match what it announced",
 };
 
+const wifi_standards = [_][]const u8{ "", "802.11a", "802.11g", "802.11n", "802.11ac" };
+
 fn wifiRead(n: *Net) ?shared.WifiStatus {
     const buf = wbuf(n) orelse return null;
     const rep = wcall(n, .wifi_status) orelse return null;
@@ -751,6 +755,9 @@ fn wifiStatus(n: *Net, it: *mshl.Interp) mshl.Error!Value {
         .network = try a.dupe(u8, st.ssid[0..st.ssid_len]),
         .protected = st.secured,
         .channel = @as(i64, if (joined) st.channel else 0),
+        .standard = if (joined and st.standard < wifi_standards.len) wifi_standards[st.standard] else @as([]const u8, ""),
+        .width_mhz = @as(i64, if (joined) st.width_mhz else 0),
+        .rate_mbps = @as(f64, if (joined) @as(f64, @floatFromInt(st.rate_half_mbps)) / 2 else 0),
         .access_point = if (joined) try a.dupe(u8, ap) else @as([]const u8, ""),
         .interface = try std.fmt.allocPrint(a, "net{d}", .{st.iface}),
         .address = address,

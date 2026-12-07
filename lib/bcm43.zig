@@ -147,6 +147,7 @@ pub const c_disassoc: u32 = 52;
 pub const c_set_pm: u32 = 86;
 pub const c_get_rssi: u32 = 127;
 pub const c_get_bss_info: u32 = 136;
+pub const c_get_rate: u32 = 12;
 pub const c_get_var: u32 = 262;
 pub const c_set_var: u32 = 263;
 const bcdc_len = 16;
@@ -931,6 +932,19 @@ pub fn Chip(comptime Host: type) type {
             return parseBss(buf[4..n]);
         }
 
+        /// The rate the firmware is sending at now, in half megabits a
+        /// second (cfg80211.c, brcmf_cfg80211_get_station: its
+        /// BRCMF_C_GET_RATE). It moves with the signal; 0 while not
+        /// joined.
+        pub fn rate(c: *Self, sink: anytype) Error!u32 {
+            const q: [4]u8 = @splat(0);
+            var out: [4]u8 = @splat(0);
+            if (try c.control(c_get_rate, false, &q, &out, sink) < 4) return 0;
+            const r = std.mem.readInt(u32, &out, .little);
+            // The firmware's "none" is all ones.
+            return if (r > 20_000) 0 else r;
+        }
+
         /// Install a CCMP key (cfg80211.c, brcmf_cfg80211_add_key and
         /// struct brcmf_wsec_key_le). `peer`: the access point, for
         /// the key between it and this station (index 0); null for a
@@ -1036,6 +1050,46 @@ pub fn parseEvent(frame: []const u8) ?Event {
 /// One access point to join, of those with a network's name.
 pub const JoinAt = struct { bssid: [6]u8, chanspec: u16 };
 
+/// Which 802.11 a link is, by what the access point offers of what
+/// these chips do (they stop at 802.11ac).
+pub const Standard = enum(u8) {
+    unknown = 0,
+    /// 5 GHz with neither of the later two.
+    a = 1,
+    /// 2.4 GHz with neither (802.11b's rates are a part of it).
+    g = 2,
+    n = 3,
+    ac = 4,
+
+    pub fn text(s: Standard) []const u8 {
+        return switch (s) {
+            .unknown => "",
+            .a => "802.11a",
+            .g => "802.11g",
+            .n => "802.11n",
+            .ac => "802.11ac",
+        };
+    }
+};
+
+/// How wide a channel the firmware's channel word says, in MHz
+/// (brcmu_d11.h, the BRCMU_CHSPEC_D11AC_BW values); 0 for one this
+/// does not know.
+pub fn widthMhz(chanspec: u16) u8 {
+    return switch (chanspec & 0x3800) {
+        0x1000 => 20,
+        0x1800 => 40,
+        0x2000 => 80,
+        0x2800 => 160,
+        else => 0,
+    };
+}
+
+/// Whether the channel word is of the 5 GHz band.
+pub fn is5Ghz(chanspec: u16) bool {
+    return chanspec & 0xc000 == 0xc000;
+}
+
 pub const Bss = struct {
     bssid: [6]u8,
     /// The firmware's word for its channel and width, as it gave it.
@@ -1049,6 +1103,16 @@ pub const Bss = struct {
     capability: u16,
     /// Its beacon's information elements.
     ies: []const u8,
+
+    /// The newest standard it offers that these chips do: its "VHT
+    /// capabilities" element (191) on 5 GHz is 802.11ac, its "HT
+    /// capabilities" (45) 802.11n.
+    pub fn standard(b: Bss) Standard {
+        const five = is5Ghz(b.chanspec);
+        if (five and b.element(191) != null) return .ac;
+        if (b.element(45) != null) return .n;
+        return if (five) .a else .g;
+    }
 
     /// The element with this id, whole (from its id byte).
     pub fn element(b: Bss, id: u8) ?[]const u8 {

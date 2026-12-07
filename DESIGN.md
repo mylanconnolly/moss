@@ -1351,6 +1351,20 @@ The service's wait for a network, which was counted from the cable's
 link, is counted from the wireless link too, and a cable that is out
 is not waited for once the wireless interface has its lease.
 
+**What the link is (2026-12-06).** `wifi` says `standard`, `width_mhz`
+and `rate_mbps`, so a measured speed has something to be judged
+against. Three sources, and they differ in how current they are. The
+standard is read from the joined access point's record at the join:
+its "VHT capabilities" element on 5 GHz is 802.11ac, its "HT
+capabilities" 802.11n, neither is 802.11a or g by band; it is what
+the access point offers of what the chip does, not something the
+firmware reports as agreed. The width is in the same record's channel
+word (bits 11 to 13: 20, 40, 80, 160 MHz). The rate is the firmware's
+own (`BRCMF_C_GET_RATE`, in half megabits a second), asked each time
+`wifi` is, since the firmware moves it with the signal; it is the
+rate frames are sent at on the air, which a transfer sees about half
+of at best.
+
 `wifi-tally` (any view) answers how the card is being driven (bus
 mode, interrupt or clock) and its counts as text. The Pi boots
 `quiet`, so the log's informational lines, the `bus:` line and the

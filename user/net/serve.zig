@@ -363,6 +363,11 @@ fn opWifiStatus(v: *NetView) shared.NetResp {
         st.ssid_len = sta.ssid_len;
         st.ssid = sta.ssid;
         st.bssid = sta.bssid;
+        if (sta.state == .joined) {
+            st.width_mhz = @import("mosslib").bcm43.widthMhz(sta.chanspec);
+            st.standard = @intFromEnum(sta.standard);
+            st.rate_half_mbps = @intCast(@min(sta.rate(), 0xffff));
+        }
     }
     st.encode(@ptrFromInt(v.buf));
     return .ok;

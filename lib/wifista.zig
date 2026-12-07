@@ -102,6 +102,10 @@ pub fn Station(comptime Host: type) type {
         pmk: ?[wpa.pmk_len]u8 = null,
         bssid: [6]u8 = @splat(0),
         channel: u8 = 0,
+        /// The joined network's channel word (its width is in it) and
+        /// which 802.11 it is; as of the join.
+        chanspec: u16 = 0,
+        standard: bcm43.Standard = .unknown,
         sup: wpa.Supplicant = undefined,
         deadline_ms: u64 = 0,
         retry_at_ms: u64 = 0,
@@ -505,6 +509,15 @@ pub fn Station(comptime Host: type) type {
             }
         }
 
+        /// The rate the chip is sending at now, in half megabits a
+        /// second; 0 when not joined or the chip would not say. Asks
+        /// the chip, so not from inside its `poll`.
+        pub fn rate(s: *Self) u32 {
+            if (s.state != .joined) return 0;
+            var q: Quiet = .{ .s = s };
+            return s.chip.rate(&q) catch 0;
+        }
+
         /// The firmware has associated with the access point `ap`.
         fn associated(s: *Self, ap: [6]u8, now_ms: u64) void {
             var q: Quiet = .{ .s = s };
@@ -515,6 +528,8 @@ pub fn Station(comptime Host: type) type {
                 return s.fail(.chip, now_ms);
             };
             s.channel = bss.channel;
+            s.chanspec = bss.chanspec;
+            s.standard = bss.standard();
             const sec = securityOf(bss);
             if (s.pmk) |pmk| {
                 // Held to what the network announces: its element is

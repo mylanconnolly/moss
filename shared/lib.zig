@@ -2128,6 +2128,13 @@ pub const WifiStatus = struct {
     mac: [6]u8 = @splat(0),
     /// The interface it is (`net1`).
     iface: u8 = 0,
+    /// The joined network's channel width in MHz, and which 802.11 it
+    /// is (1 a, 2 g, 3 n, 4 ac; 0 not known): as of the join.
+    width_mhz: u8 = 0,
+    standard: u8 = 0,
+    /// The rate the card is sending at as this was asked, in half
+    /// megabits a second; 0 when it does not say.
+    rate_half_mbps: u16 = 0,
 
     pub const size = 56;
     pub fn encode(r: *const WifiStatus, out: *[size]u8) void {
@@ -2139,6 +2146,9 @@ pub const WifiStatus = struct {
         out[4] = r.channel;
         out[5] = r.ssid_len;
         out[6] = r.iface;
+        out[7] = r.width_mhz;
+        out[52] = r.standard;
+        std.mem.writeInt(u16, out[54..56], r.rate_half_mbps, .little);
         @memcpy(out[8..40], &r.ssid);
         @memcpy(out[40..46], &r.bssid);
         @memcpy(out[46..52], &r.mac);
@@ -2152,6 +2162,9 @@ pub const WifiStatus = struct {
             .channel = b[4],
             .ssid_len = @min(b[5], 32),
             .iface = b[6],
+            .width_mhz = b[7],
+            .standard = b[52],
+            .rate_half_mbps = std.mem.readInt(u16, b[54..56], .little),
             .ssid = b[8..40].*,
             .bssid = b[40..46].*,
             .mac = b[46..52].*,

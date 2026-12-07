@@ -403,7 +403,7 @@ const Model = struct {
                 const ap = if (which == 2) ap_open else ap_wpa2;
                 const channel: u16 = if (which == 2) 6 else 36;
                 if (!std.mem.eql(u8, body[36..42], &ap) or std.mem.readInt(u32, body[44..48], .little) != 1 or
-                    std.mem.readInt(u16, body[48..50], .little) != (0xd000 | (channel + 2))) which = 0;
+                    std.mem.readInt(u16, body[48..50], .little) != (0xe000 | (channel + 6))) which = 0;
             } else {
                 m.joins_by_name += 1;
                 // The loudest of that name is the decoy, and it will
@@ -425,6 +425,9 @@ const Model = struct {
                 const n = bssInfo(answer[4..], if (m.joined_to == 1) ap_wpa2 else ap_open, if (m.joined_to == 1) "moss-test-ap" else "open cafe", 36, -48, m.joined_to == 1);
                 std.mem.writeInt(u32, answer[0..4], @intCast(n), .little);
             }
+        } else if (cmd == bcm43.c_get_rate and !set and len >= 4) {
+            // 433.5 Mb/s: one stream of 802.11ac, 80 MHz, a short guard.
+            std.mem.writeInt(u32, out[16..20], if (m.joined_to == 0) 0 else 867, .little);
         } else status = -23;
 
         if (m.stale_first) {
@@ -610,14 +613,17 @@ const Model = struct {
 /// One network's record as the firmware gives it; its length.
 fn bssInfo(b: []u8, bssid: [6]u8, ssid: []const u8, channel: u8, rssi: i16, wpa2: bool) usize {
     const rsn = [_]u8{ 0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0x0c, 0 };
-    const ies_len: usize = 2 + ssid.len + if (wpa2) rsn.len else 0;
+    // Its "HT capabilities" and "VHT capabilities", their contents
+    // unread: an 802.11ac access point.
+    const caps = [_]u8{45} ++ [_]u8{26} ++ [_]u8{0} ** 26 ++ [_]u8{191} ++ [_]u8{12} ++ [_]u8{0} ** 12;
+    const ies_len: usize = 2 + ssid.len + (if (wpa2) rsn.len else 0) + caps.len;
     std.mem.writeInt(u32, b[0..4], 109, .little);
     std.mem.writeInt(u32, b[4..8], @intCast(128 + ies_len), .little);
     @memcpy(b[8..14], &bssid);
     std.mem.writeInt(u16, b[16..18], if (wpa2) 0x0411 else 0x0401, .little);
     b[18] = @intCast(ssid.len);
     @memcpy(b[19..][0..ssid.len], ssid);
-    std.mem.writeInt(u16, b[72..74], 0xd000 | @as(u16, channel + 2), .little); // a wide channel's centre
+    std.mem.writeInt(u16, b[72..74], 0xe000 | @as(u16, channel + 6), .little); // 5 GHz, 80 MHz wide, by its centre
     std.mem.writeInt(u16, b[78..80], @bitCast(rssi), .little);
     b[81] = 1;
     b[88] = channel;
@@ -627,6 +633,7 @@ fn bssInfo(b: []u8, bssid: [6]u8, ssid: []const u8, channel: u8, rssi: i16, wpa2
     b[129] = @intCast(ssid.len);
     @memcpy(b[130..][0..ssid.len], ssid);
     if (wpa2) @memcpy(b[130 + ssid.len ..][0..rsn.len], &rsn);
+    @memcpy(b[128 + ies_len - caps.len ..][0..caps.len], &caps);
     return 128 + ies_len;
 }
 
@@ -1044,6 +1051,12 @@ test "a station joins a WPA2 network: the handshake, both keys, then frames" {
     try testing.expect(r.model.keys[2].set);
     try testing.expectEqual(@as(u8, 0x70), r.model.keys[2].key[0]);
     try testing.expectEqual(wifista.State.joined, s.state);
+
+    // What the link is: the standard and the width as the access
+    // point's record gave them, the rate as the chip says it now.
+    try testing.expectEqual(bcm43.Standard.ac, s.standard);
+    try testing.expectEqual(@as(u8, 80), bcm43.widthMhz(s.chanspec));
+    try testing.expectEqual(@as(u32, 867), s.rate());
 
     // The network goes: said, and joined again after a while, with
     // the same key, the handshake from the start.
