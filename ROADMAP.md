@@ -3232,7 +3232,12 @@ Order (each step ends gate-green):
      bit is set, events read by polling set it too, and a line left
      up never pulses. The driver now clears the bit and reads the
      ring after every turn of its loop until nothing more is there.
-     NOT YET RUN ON THE BOARD: that last change.
+     Third run: reports arrive (169 counted, an interrupt each). A
+     replugged mouse still stayed dark some of the time, until `usb`
+     was asked: the driver heard late. Changed for it: the
+     event-handler mark is cleared on every pass, and a connected
+     port whose connection changed is taken as a new device.
+     NOT YET RUN ON THE BOARD: those two.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.

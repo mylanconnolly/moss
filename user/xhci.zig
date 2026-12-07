@@ -94,6 +94,7 @@ const p_connected: u32 = 1 << 0;
 const p_enabled: u32 = 1 << 1;
 const p_reset: u32 = 1 << 4;
 const p_power: u32 = 1 << 9;
+const p_connect_changed: u32 = 1 << 17;
 const p_reset_changed: u32 = 1 << 21;
 /// Every "this changed" bit (connect, enable, warm reset, over-current,
 /// reset, link state, configuration error).
@@ -651,6 +652,17 @@ fn scanPorts() void {
         const sc = portsc(port).*;
         if (sc & p_changes != 0) portsc(port).* = p_power | (sc & p_changes);
         const there = sc & p_connected != 0;
+        // A device that is there and was there may still not be the
+        // same one: the port says its connection changed (one pulled
+        // out and one put in between two looks), or it is no longer
+        // enabled under a device this started. The old one is
+        // forgotten and the one there now is started.
+        const replaced = there and port_tried[port] and
+            (sc & p_connect_changed != 0 or (port_slot[port] != 0 and sc & p_enabled == 0));
+        if (replaced) {
+            if (port_slot[port] != 0) detach(port);
+            port_tried[port] = false;
+        }
         if (there and !port_tried[port]) {
             port_tried[port] = true;
             attach(port);
@@ -672,6 +684,8 @@ fn catchUp() void {
     while (port <= n_ports) : (port += 1) {
         const sc = portsc(port).*;
         if ((sc & p_connected != 0) != port_tried[port]) differs = true;
+        if (sc & p_connect_changed != 0) differs = true;
+        if (port_slot[port] != 0 and sc & p_enabled == 0) differs = true;
     }
     if (!differs) return;
     n_finds += 1;
@@ -1071,6 +1085,13 @@ fn service() void {
         r32(op + o_usbsts).* = sts_event;
         r32(rt + i_iman).* = 3;
         pump();
+        // The controller's "being handled" mark is let go of whether
+        // or not this pass read anything: an event read by polling
+        // just before the controller set the mark leaves it set with
+        // nothing to read, and while it is set no event raises the
+        // pending bit, so no interrupt comes until something else
+        // reads the ring.
+        r64(rt + i_erdp).* = (events_dev + @as(u64, events_at) * 16) | (1 << 3);
         // Again while a port changed during the scan itself (reading
         // a device takes a while, and its events are read on the way).
         while (ports_changed) scanPorts();

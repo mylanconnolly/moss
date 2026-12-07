@@ -1200,6 +1200,16 @@ bit, reads the ring, acts, and goes round until a pass that cleared
 the bit read nothing after. QEMU cannot show this: its line is a
 level there, or a message an event.
 
+Two more of the same family, from the run after (reports arrived; a
+replugged mouse stayed dark until `usb` was asked). The event-handler
+mark (ERDP's EHB) is cleared on every pass of `service()`, read
+anything or not: while it is set no event raises the pending bit, and
+an event read by polling just before the controller set the mark left
+it set with nothing to read. And a port that is connected and was
+connected is not taken to hold the same device: if it says its
+connection changed, or is no longer enabled under a device this
+started, the old device is forgotten and the one there is started.
+
 Run on the board (2026-12-07): both controllers start, the sockets
 have power, the interrupt arrives, a mouse and a drive are read. Each
 controller has three ports. Controller 1's port 1 is the top blue
