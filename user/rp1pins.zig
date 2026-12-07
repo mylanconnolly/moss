@@ -52,6 +52,7 @@ const funcsel_gpio: u32 = 5;
 const ctrl_claimed: u32 = 0xf01f;
 const funcsel_none: u32 = 0x1f;
 const pad_out_disable: u32 = 1 << 7;
+const pad_in_enable: u32 = 1 << 6;
 
 var base: u64 = 0;
 var held: [n_pins]bool = @splat(false);
@@ -93,10 +94,12 @@ fn drive(pin: u64, high: bool) void {
 }
 
 /// The pin handed to peripheral function `alt`: the peripheral decides
-/// its level and whether it drives.
+/// its level and whether it drives, and it reads the pin: the pad's
+/// input is turned on too (as Linux's driver does at every function
+/// change), without which a peripheral's input reads a constant low.
 fn function(pin: u64, alt: u32) void {
     const w = where(pin);
-    pad(w).* = pad(w).* & ~pad_out_disable;
+    pad(w).* = (pad(w).* & ~pad_out_disable) | pad_in_enable;
     ctrl(w).* = (ctrl(w).* & ~ctrl_claimed) | alt;
 }
 

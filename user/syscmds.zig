@@ -301,8 +301,11 @@ fn usbPortRows(it: *mshl.Interp) mshl.Error!Value {
 /// `finds` counts the times a question found a port changed that no
 /// interrupt had told of: more than a few says the interrupt is not
 /// arriving. `status` and `command` are the controller's registers;
-/// `wrapper` is the registers around it where there are any.
-const UsbTally = struct { controller: i64, interrupt: bool, interrupts: i64, port_events: i64, finds: i64, status: []const u8, command: []const u8, wrapper: []const u8 };
+/// `wrapper` is what the registers around it say they are, where
+/// there are any, and `control`, `usb2`, `usb3` and `user` are four
+/// of them (Synopsys's control, its two PHY registers, its user
+/// control 1).
+const UsbTally = struct { controller: i64, interrupt: bool, interrupts: i64, port_events: i64, finds: i64, status: []const u8, command: []const u8, wrapper: []const u8, control: []const u8, usb2: []const u8, usb3: []const u8, user: []const u8 };
 const usb_tally_result = mshl.resultShape(mshl.shapeOf([]const UsbTally), .{ .word = "no_usb" });
 
 fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
@@ -313,10 +316,13 @@ fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
             .tally => |x| x,
             else => continue,
         };
-        const wrapper: []const u8 = switch (usbAsk(cap, .wrapper) orelse .none) {
-            .wrapper => |w| try std.fmt.allocPrint(it.arena, "id {x:0>8} control {x:0>8} usb2 {x:0>8} usb3 {x:0>8} user {x:0>8}", .{ w.id, w.a & 0xffff_ffff, w.a >> 32, w.b & 0xffff_ffff, w.b >> 32 }),
-            else => "",
-        };
+        var w: [5][]const u8 = @splat("");
+        switch (usbAsk(cap, .wrapper) orelse .none) {
+            .wrapper => |x| for (&w, [_]u64{ x.id, x.a & 0xffff_ffff, x.a >> 32, x.b & 0xffff_ffff, x.b >> 32 }) |*text, word| {
+                text.* = try std.fmt.allocPrint(it.arena, "{x:0>8}", .{word});
+            },
+            else => {},
+        }
         try rows.append(it.arena, .{
             .controller = @intCast(controller),
             .interrupt = t.events >> 32 != 0,
@@ -325,7 +331,11 @@ fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
             .finds = @intCast(t.woken >> 32),
             .status = try std.fmt.allocPrint(it.arena, "{x:0>8}", .{t.state & 0xffff_ffff}),
             .command = try std.fmt.allocPrint(it.arena, "{x:0>8}", .{t.state >> 32}),
-            .wrapper = wrapper,
+            .wrapper = w[0],
+            .control = w[1],
+            .usb2 = w[2],
+            .usb3 = w[3],
+            .user = w[4],
         });
     }
     if (rows.items.len == 0) return try it.mkResult(false, .{ .str = "no_usb" });

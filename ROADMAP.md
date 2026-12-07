@@ -3163,7 +3163,15 @@ Order (each step ends gate-green):
      port as its register reads) and `usb-tally` (interrupts, port
      events, the registers) are added, and a question now reads the
      ports itself where no interrupt told of a change, counting each
-     such find. NOT YET RUN ON THE BOARD: those.
+     such find. Second run: both controllers running, the interrupt
+     armed, all six ports powered with nothing connected and no
+     over-current, no interrupt and no port event. Whether anything
+     was plugged in is not yet known. One difference from Linux found
+     meanwhile: RP1's pin driver turned a function pin's output on
+     and never its input, so the over-current line (pin 43) read a
+     constant low to the controller; it turns the input on now.
+     `usb-tally` shows Synopsys's registers a column each (one long
+     column was cut short). NOT YET RUN ON THE BOARD: that.
    - Next, in order: (3) a device's interfaces handed
      to class drivers over a channel held to one class, and the
      keyboard and mouse driver; (4) hubs; (5) storage. Also open:
