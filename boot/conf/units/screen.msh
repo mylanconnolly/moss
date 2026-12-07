@@ -4,7 +4,8 @@
 # what it is. One mode, the firmware's. It draws nothing unless the
 # firmware's answer and the device agree.
 # Its keys and pointer are the USB keyboards' and mice's drivers. The
-# token is the trusted path's: the login screen presents it.
+# token is the trusted path's: the login screen presents it (and the
+# buffer before it is what init hands a secret through).
 # Started by whatever is given it; a machine with no such buffer has
 # no use for it or for what is built on it.
 {
@@ -16,6 +17,7 @@
     { tag: firmware, unit: firmware }
     { tag: keys, unit: usb-keys }
     { tag: ptr, unit: usb-mouse }
+    { tag: buf, shm: 1 }
     { secret: conf/trust.token }
   ]
 }

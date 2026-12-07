@@ -3060,6 +3060,20 @@ Order (each step ends gate-green):
    so the accounts in conf/system.msh exist. The shell that needed
    no login (`screen-shell`) is gone: on the monitor a shell is a
    terminal inside a session.
+   First run on the board: no screen at all. `screen` was given the
+   token and no buffer to take it through (`{ tag: buf, shm: 1 }`,
+   which every other unit with a secret has), so init could not wire
+   it, nor anything given it; the passphrase was asked for on serial
+   only. Init said so ("give failed: secret"). Fixed in the unit
+   file. A unit file that asks for a secret with no buffer is a
+   mistake init could refuse when it reads the file, on every
+   machine, rather than when it wires the unit on the one machine
+   that has the device: owed.
+   Also in that log, once, a second after start: RP1's IOMMU refused
+   a write near 3ba35080 that nothing had been granted. Not looked
+   into. A guess: the board's own boot code had a USB or network
+   controller running with its own memory, until the driver here
+   reset it.
    Owed, and known when this was written:
    - **The first accounts are the boot archive's** (alice, an
      administrator, and bob, with the passphrases the drills use),
