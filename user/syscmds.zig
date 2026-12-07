@@ -94,6 +94,8 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     }
     if (std.mem.eql(u8, name, "sensors")) return try sensorRows(it, if (args.len > 0) args[0].str else "all");
     if (std.mem.eql(u8, name, "usb")) return try usbRows(it);
+    if (std.mem.eql(u8, name, "usb-ports")) return try usbPortRows(it);
+    if (std.mem.eql(u8, name, "usb-tally")) return try usbTallyRows(it);
     if (std.mem.eql(u8, name, "cpu")) {
         if (firmware == 0) return try it.mkResult(false, .{ .str = "no_firmware" });
         const c = switch (usys.callTyped(shared.FwReq, shared.FwResp, firmware, .cpu, 0)) {
@@ -124,7 +126,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     return null;
 }
 
-pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "cpu", "sensors", "usb", "burn" };
+pub const command_names = [_][]const u8{ "sleep", "now", "date", "log", "cpu", "sensors", "usb", "usb-ports", "usb-tally", "burn" };
 
 // `burn SECONDS CORES`: keep that many cores busy for that long, this
 // thread and CORES - 1 more, and answer how many ran. For watching what
@@ -254,6 +256,82 @@ fn usbRows(it: *mshl.Interp) mshl.Error!Value {
     return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const UsbDevice, rows.items)));
 }
 
+/// One row of `usb-ports`: a port of a controller as its register
+/// reads. `status` is the register itself; `link` is the state of the
+/// wire (xHCI's: 0 working, 4 off, 5 nothing there, 7 training);
+/// `speed` is the controller's number for it (0: nothing).
+const UsbPort = struct { controller: i64, port: i64, status: []const u8, power: bool, connected: bool, enabled: bool, over_current: bool, link: i64, speed: i64, slot: i64 };
+const usb_ports_result = mshl.resultShape(mshl.shapeOf([]const UsbPort), .{ .word = "no_usb" });
+
+/// `usb-ports`: every port of every controller that came up, whether
+/// or not anything is in it: what to read when `usb` shows less than
+/// is plugged in.
+fn usbPortRows(it: *mshl.Interp) mshl.Error!Value {
+    var rows: std.ArrayList(UsbPort) = .empty;
+    for (usb_caps, 0..) |cap, controller| {
+        if (cap == 0) continue;
+        const ports = switch (usbAsk(cap, .count) orelse continue) {
+            .count => |c| if (c.up != 0) c.ports else continue,
+            else => continue,
+        };
+        for (1..ports + 1) |port| {
+            const p = switch (usbAsk(cap, .{ .port = .{ .port = port } }) orelse continue) {
+                .port => |x| x,
+                else => continue,
+            };
+            try rows.append(it.arena, .{
+                .controller = @intCast(controller),
+                .port = @intCast(port),
+                .status = try std.fmt.allocPrint(it.arena, "{x:0>8}", .{p.status & 0xffff_ffff}),
+                .power = p.status & (1 << 9) != 0,
+                .connected = p.status & 1 != 0,
+                .enabled = p.status & 2 != 0,
+                .over_current = p.status & (1 << 3) != 0,
+                .link = @intCast(p.status >> 5 & 0xf),
+                .speed = @intCast(p.status >> 10 & 0xf),
+                .slot = @intCast(p.slot),
+            });
+        }
+    }
+    if (rows.items.len == 0) return try it.mkResult(false, .{ .str = "no_usb" });
+    return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const UsbPort, rows.items)));
+}
+
+/// One row of `usb-tally`: how a controller's driver has been woken.
+/// `finds` counts the times a question found a port changed that no
+/// interrupt had told of: more than a few says the interrupt is not
+/// arriving. `status` and `command` are the controller's registers;
+/// `wrapper` is the registers around it where there are any.
+const UsbTally = struct { controller: i64, interrupt: bool, interrupts: i64, port_events: i64, finds: i64, status: []const u8, command: []const u8, wrapper: []const u8 };
+const usb_tally_result = mshl.resultShape(mshl.shapeOf([]const UsbTally), .{ .word = "no_usb" });
+
+fn usbTallyRows(it: *mshl.Interp) mshl.Error!Value {
+    var rows: std.ArrayList(UsbTally) = .empty;
+    for (usb_caps, 0..) |cap, controller| {
+        if (cap == 0) continue;
+        const t = switch (usbAsk(cap, .tally) orelse continue) {
+            .tally => |x| x,
+            else => continue,
+        };
+        const wrapper: []const u8 = switch (usbAsk(cap, .wrapper) orelse .none) {
+            .wrapper => |w| try std.fmt.allocPrint(it.arena, "id {x:0>8} control {x:0>8} usb2 {x:0>8} usb3 {x:0>8} user {x:0>8}", .{ w.id, w.a & 0xffff_ffff, w.a >> 32, w.b & 0xffff_ffff, w.b >> 32 }),
+            else => "",
+        };
+        try rows.append(it.arena, .{
+            .controller = @intCast(controller),
+            .interrupt = t.events >> 32 != 0,
+            .interrupts = @intCast(t.woken & 0xffff_ffff),
+            .port_events = @intCast(t.events & 0xffff_ffff),
+            .finds = @intCast(t.woken >> 32),
+            .status = try std.fmt.allocPrint(it.arena, "{x:0>8}", .{t.state & 0xffff_ffff}),
+            .command = try std.fmt.allocPrint(it.arena, "{x:0>8}", .{t.state >> 32}),
+            .wrapper = wrapper,
+        });
+    }
+    if (rows.items.len == 0) return try it.mkResult(false, .{ .str = "no_usb" });
+    return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const UsbTally, rows.items)));
+}
+
 /// `sensors [KIND]`: every reading of every driver this host was given,
 /// or those of one kind (`temp`, `fan`, `duty`, `voltage`, `current`,
 /// `power`; `all` is the same as none).
@@ -344,6 +422,8 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "date")) return .{ .ret = date_result };
     if (std.mem.eql(u8, name, "cpu")) return .{ .ret = cpu_result };
     if (std.mem.eql(u8, name, "usb")) return .{ .ret = usb_result };
+    if (std.mem.eql(u8, name, "usb-ports")) return .{ .ret = usb_ports_result };
+    if (std.mem.eql(u8, name, "usb-tally")) return .{ .ret = usb_tally_result };
     if (std.mem.eql(u8, name, "sensors")) return .{ .params = &.{.{ .name = "kind", .shape = .string, .optional = true }}, .ret = sensors_result };
     return null;
 }

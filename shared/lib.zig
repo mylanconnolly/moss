@@ -491,7 +491,7 @@ pub const SensorResp = union(enum(u64)) {
 
 /// A USB host controller's driver, asked what is plugged into it.
 /// Reading only: nothing here moves a byte to or from a device.
-pub const UsbReqTag = enum(u64) { count = 0x5553_0000, device, name };
+pub const UsbReqTag = enum(u64) { count = 0x5553_0000, device, name, port, tally, wrapper };
 
 pub const UsbReq = union(UsbReqTag) {
     /// -> count
@@ -501,6 +501,14 @@ pub const UsbReq = union(UsbReqTag) {
     /// One of its names: `which` 0 the product's, 1 the maker's.
     /// -> name
     name: struct { index: u64, which: u64 },
+    /// One of the controller's ports (from 1), as its register reads.
+    /// -> port
+    port: struct { port: u64 },
+    /// How the driver has been woken. -> tally
+    tally: void,
+    /// The registers around the controller where it sits in a
+    /// vendor's wrapper (RP1's). -> wrapper, or none
+    wrapper: void,
 };
 
 pub const UsbResp = union(enum(u64)) {
@@ -514,6 +522,18 @@ pub const UsbResp = union(enum(u64)) {
     device: struct { where: u64, ids: u64, class: u64 },
     /// Up to 24 bytes (`wordsToStr`).
     name: struct { a: u64, b: u64, c: u64 },
+    /// `status`: the port's status and control register (xHCI's
+    /// PORTSC). `slot`: the device slot of what is on it, 0 for none.
+    /// `tried`: 1 where something is plugged in and was looked at.
+    port: struct { status: u64, slot: u64, tried: u64 },
+    /// `woken`: interrupts taken | times a question found a change no
+    /// interrupt had told of << 32. `state`: the controller's status
+    /// register | its command register << 32. `events`: port-change
+    /// events read | 1 << 32 where the interrupt is armed.
+    tally: struct { woken: u64, state: u64, events: u64 },
+    /// Synopsys's registers: `a` control | USB 2 PHY << 32, `b` USB 3
+    /// PHY | user control 1 << 32, `id` what the controller says it is.
+    wrapper: struct { a: u64, b: u64, id: u64 },
     none: void,
 };
 

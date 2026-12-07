@@ -3156,6 +3156,14 @@ Order (each step ends gate-green):
      what is plugged in (drilled on QEMU in the `serial` row). To be
      learned on the board: whether the controllers start at all,
      which sockets are on which, whether the interrupt arrives.
+     First run (2026-12-07): both controllers are found and neither
+     logs a failure, and `usb` lists nothing. Not known from that:
+     whether the sockets have power, whether a port connected, whether
+     the interrupt that tells of a plug came. So `usb-ports` (every
+     port as its register reads) and `usb-tally` (interrupts, port
+     events, the registers) are added, and a question now reads the
+     ports itself where no interrupt told of a change, counting each
+     such find. NOT YET RUN ON THE BOARD: those.
    - Next, in order: (3) a device's interfaces handed
      to class drivers over a channel held to one class, and the
      keyboard and mouse driver; (4) hubs; (5) storage. Also open:

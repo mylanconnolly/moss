@@ -246,6 +246,15 @@ var command_done: ?Event = null;
 var transfers: [8]Event = @splat(.{});
 var n_transfers: usize = 0;
 var ports_changed: bool = false;
+/// Ports with something plugged in that has been looked at (read, or
+/// tried and left alone): not looked at again until it is pulled out.
+var port_tried: [256]bool = @splat(false);
+/// For whoever asks (`usb-tally`): interrupts taken, port-change
+/// events read, and the times a question found a port changed that no
+/// interrupt had told of.
+var n_interrupts: u32 = 0;
+var n_port_events: u32 = 0;
+var n_finds: u32 = 0;
 
 fn r32(at: u64) *volatile u32 {
     return @ptrFromInt(at);
@@ -327,7 +336,10 @@ fn pump() void {
                 transfers[n_transfers] = ev;
                 n_transfers += 1;
             },
-            t_ev_port => ports_changed = true,
+            t_ev_port => {
+                ports_changed = true;
+                n_port_events += 1;
+            },
             else => {},
         }
         events_at += 1;
@@ -539,9 +551,31 @@ fn scanPorts() void {
         const sc = portsc(port).*;
         if (sc & p_changes != 0) portsc(port).* = p_power | (sc & p_changes);
         const there = sc & p_connected != 0;
-        const slot = port_slot[port];
-        if (there and slot == 0) attach(port) else if (!there and slot != 0) detach(port);
+        if (there and !port_tried[port]) {
+            port_tried[port] = true;
+            attach(port);
+        } else if (!there) {
+            port_tried[port] = false;
+            if (port_slot[port] != 0) detach(port);
+        }
     }
+}
+
+/// Before a question is answered: has a port changed that no
+/// interrupt told of? Then it is read now, and counted, so a machine
+/// whose interrupt does not arrive still answers truly and says so.
+fn catchUp() void {
+    if (!up) return;
+    pump();
+    var differs = ports_changed;
+    var port: u32 = 1;
+    while (port <= n_ports) : (port += 1) {
+        const sc = portsc(port).*;
+        if ((sc & p_connected != 0) != port_tried[port]) differs = true;
+    }
+    if (!differs) return;
+    n_finds += 1;
+    scanPorts();
 }
 
 fn ctx(at: u64, index: u64) [*]volatile u32 {
@@ -842,7 +876,29 @@ fn nth(index: u64) ?*const Device {
 
 fn answer(req: shared.UsbReq) shared.UsbResp {
     switch (req) {
+        .port => |q| {
+            if (!up or q.port == 0 or q.port > n_ports) return .none;
+            const port: u32 = @intCast(q.port);
+            return .{ .port = .{ .status = portsc(port).*, .slot = port_slot[port], .tried = @intFromBool(port_tried[port]) } };
+        },
+        .tally => {
+            if (!up) return .none;
+            return .{ .tally = .{
+                .woken = @as(u64, n_interrupts) | @as(u64, n_finds) << 32,
+                .state = @as(u64, r32(op + o_usbsts).*) | @as(u64, r32(op + o_usbcmd).*) << 32,
+                .events = @as(u64, n_port_events) | @as(u64, @intFromBool(irq_on)) << 32,
+            } };
+        },
+        .wrapper => {
+            if (!up or bus == 0) return .none;
+            return .{ .wrapper = .{
+                .a = @as(u64, r32(base + g_ctl).*) | @as(u64, r32(base + g_usb2phycfg).*) << 32,
+                .b = @as(u64, r32(base + g_usb3pipectl).*) | @as(u64, r32(base + g_uctl1).*) << 32,
+                .id = r32(base + g_snpsid).*,
+            } };
+        },
         .count => {
+            catchUp();
             var n: u64 = 0;
             while (nth(n) != null) n += 1;
             return .{ .count = .{ .n = n, .ports = n_ports, .up = @intFromBool(up) } };
@@ -877,6 +933,7 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         const r = usys.recvMsg(chan_h);
         if (r.err == .interrupted) {
             _ = usys.notifyWait(irq_notif);
+            n_interrupts += 1;
             service();
             rearm();
             continue;

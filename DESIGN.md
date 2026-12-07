@@ -1089,6 +1089,20 @@ optional, so the profile runs on a machine with no controller and the
 service answers that nothing is there. The `serial` row has a
 controller and a keyboard and types `usb`.
 
+Two more commands say how the driver stands, whatever the log's level.
+`usb-ports` is a row a port, plugged into or not: its status register
+and what that says (power, connected, enabled, over-current, the
+wire's state, the speed). `usb-tally` is a row a controller: whether
+its interrupt is armed, interrupts taken, port-change events read, the
+controller's status and command registers and, on RP1, Synopsys's
+registers around it. Before the driver answers how many devices there
+are it looks at the ports itself: a port whose state is not the one it
+last acted on is read then and counted as a find. A machine whose
+interrupt does not arrive so still answers truly, and the count says
+that it does not (the Wi-Fi driver's "clock finds" are the same idea).
+A port with something in it is looked at once, until it is pulled out:
+a device that could not be read is not tried again at every question.
+
 **RP1's controllers on the Raspberry Pi 5 (2026-12-07). NOT YET RUN ON
 THE BOARD.** The two are devicetree nodes (`usb@200000`, `usb@300000`
 under RP1), not PCI functions: `dtsvc` registers them by path as kind

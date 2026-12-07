@@ -4980,6 +4980,9 @@ const serial_script = [_]Step{
     // keyboard QEMU has on it, and nothing on the second controller
     // this machine does not have.
     .{ .send = "usb", .expect = "QEMU USB Keyboard" },
+    // Every port as its register reads, and how the driver was woken.
+    .{ .send = "usb-ports", .expect = "over_current" },
+    .{ .send = "usb-tally", .expect = "port_events" },
 };
 
 /// The serial-console drill: QEMU's serial port is a TCP chardev that
