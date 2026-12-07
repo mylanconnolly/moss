@@ -371,6 +371,11 @@ pub fn build(b: *std.Build) void {
         "updkey-test",
         "Run the signed-update drill: an update service that holds a key takes its holder's manifest and refuses the rest (profile=updkey)",
     ) orelse false;
+    const usb_test = b.option(
+        bool,
+        "usb-test",
+        "Run the USB drill: a host controller's driver reads a keyboard's descriptors, then a device plugged in and pulled out over QMP (profile=usb)",
+    ) orelse false;
     const install_test = b.option(
         bool,
         "install-test",
@@ -597,6 +602,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "install_test", install_test);
     build_opts.addOption(bool, "update_test", update_test);
     build_opts.addOption(bool, "updkey_test", updkey_test);
+    build_opts.addOption(bool, "usb_test", usb_test);
     build_opts.addOption(bool, "rng_test", rng_test);
     build_opts.addOption(bool, "users_test", users_test);
     build_opts.addOption(bool, "login_test", login_test);
@@ -687,6 +693,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "sysupdate", .src = "user/sysupdate.zig" },
         .{ .name = "socpins", .src = "user/socpins.zig" },
         .{ .name = "vcfw", .src = "user/vcfw.zig" },
+        .{ .name = "xhci", .src = "user/xhci.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -990,7 +997,8 @@ pub fn build(b: *std.Build) void {
         "conf/units/sysupdate.msh",       "conf/units/update-script.msh",
         "scripts/update-drill.msh",       "conf/msh/update.msh",
         "conf/units/updkey-script.msh",   "scripts/updkey-drill.msh",
-        "conf/units/soc-pins.msh",
+        "conf/units/soc-pins.msh",        "conf/units/usb.msh",
+        "conf/units/usb-drill.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
@@ -1162,7 +1170,7 @@ pub fn build(b: *std.Build) void {
             "console_test",  "nodes_test",      "nodevm_test",    "web_test",
             "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
             "webfab_test",   "webexit_test",    "sysvol_test",
-        "install_test",  "update_test",    "updkey_test",
+            "install_test",  "update_test",     "updkey_test",    "usb_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1762,6 +1770,7 @@ pub fn build(b: *std.Build) void {
         "webpage_test",  "browser_test",    "jsrun_test",     "acid3_test",
         "webfab_test",   "webexit_test",    "sysvol_test",
         "install_test",  "update_test",    "updkey_test",
+        "usb_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1777,7 +1786,7 @@ pub fn build(b: *std.Build) void {
         "browse",    "netbrowse", "cascade",   "terminal", "editor",     "activity",
         "netconf",   "console",   "nodes",     "nodevm",   "web",        "webpage",
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
-        "install",   "update",    "updkey",
+        "install",   "update",    "updkey",    "usb",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

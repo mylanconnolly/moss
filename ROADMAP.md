@@ -3144,6 +3144,16 @@ Order (each step ends gate-green):
    block reserved for the driver.
 8. xHCI (RP1's are `snps,dwc3`; QEMU's `qemu-xhci` for the gate), hubs,
    HID keyboard and mouse: the desktop is usable.
+   - ✅ Stage 1 (2026-12-07): the host controller's driver
+     (`user/xhci.zig`, unit `usb`; DESIGN, "USB: the host controller's
+     driver"). It starts the controller, gives each device plugged
+     straight into it an address and reads what it says it is, and
+     sees plugging and unplugging through the interrupt. Drilled on
+     QEMU on both ports (`usb` row). Nothing can be typed yet.
+   - Next, in order: (2) RP1's controllers on the Pi, so the board
+     lists what is plugged into it; (3) a device's interfaces handed
+     to class drivers over a channel held to one class, and the
+     keyboard and mouse driver; (4) hubs; (5) storage.
 9. The installer: partitioning and each platform's boot partition (the
    Pi's FAT with `config.txt`, x86_64's ESP with Limine), network boot
    as the first install source.

@@ -412,6 +412,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.usb_test) {
+        _ = sched.spawn("boot-watch", usbTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.updkey_test) {
         _ = sched.spawn("boot-watch", updkeyTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1185,6 +1191,12 @@ fn installTestWorker(_: u64) void {
 /// the boot partition.
 fn updateTestWorker(_: u64) void {
     systemDrill("update");
+}
+
+/// The USB drill (profile `usb`): the host controller's driver reads
+/// the keyboard on it, and the host plugs a second device in and out.
+fn usbTestWorker(_: u64) void {
+    systemDrill("usb");
 }
 
 /// The signed-update drill (profile `updkey`): the same system, whose

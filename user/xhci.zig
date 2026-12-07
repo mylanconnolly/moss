@@ -1,0 +1,742 @@
+//! A USB host controller (xHCI): the one owner of the controller and
+//! of every port on it. For a PC's controller, QEMU's `qemu-xhci`,
+//! and (not yet) the two inside the Raspberry Pi 5's RP1.
+//!
+//! What it does today: takes the controller from the firmware, resets
+//! and starts it, and for every device on one of its own ports gives
+//! it an address and reads what it says it is (its device and
+//! configuration descriptors, its names). A device plugged in or
+//! pulled out later is seen through the controller's interrupt and
+//! handled the same way.
+//!
+//! Not done, in the order planned: handing a device's interfaces to
+//! the programs that drive them (a keyboard, a drive: each a domain
+//! of its own, given a channel held to the interfaces of one class);
+//! hubs, so only devices plugged straight into the machine are found;
+//! RP1's controllers.
+//!
+//! How the controller is talked to. It reads and writes memory itself
+//! (DMA), all of it this program's own DMA memory: a table of device
+//! contexts, a ring of commands, a ring of events it writes, and for
+//! each device a context, a ring for its control endpoint and one
+//! page its descriptors are read into. Work is put on a ring as
+//! 16-byte entries and a doorbell register is written; the answer
+//! comes back as an entry on the event ring. A command or a control
+//! transfer here is waited for by reading the event ring until its
+//! answer is there; what is not asked for (a port changing) raises
+//! the interrupt.
+//!
+//! From the eXtensible Host Controller Interface specification 1.2:
+//! the registers (5), the rings and their entries (4.9, 6.4), the
+//! device contexts (6.2), starting the controller (4.2), and
+//! attaching a device (4.3).
+
+const std = @import("std");
+const shared = @import("shared");
+const usys = @import("usys.zig");
+const boot = @import("boot.zig");
+const usb = @import("mosslib").usb;
+
+comptime {
+    asm (usys.imageHeader("xhci"));
+}
+
+pub const panic = std.debug.FullPanic(uPanic);
+
+fn uPanic(_: []const u8, _: ?usize) noreturn {
+    usys.exit(255);
+}
+
+// Capability registers, from the start of the device's memory.
+const c_caplength = 0x00; // u8; the version in the u16 at 2
+const c_hcsparams1 = 0x04;
+const c_hcsparams2 = 0x08;
+const c_hccparams1 = 0x10;
+const c_dboff = 0x14;
+const c_rtsoff = 0x18;
+
+// Operational registers, `caplength` further on.
+const o_usbcmd = 0x00;
+const o_usbsts = 0x04;
+const o_pagesize = 0x08;
+const o_crcr = 0x18; // u64
+const o_dcbaap = 0x30; // u64
+const o_config = 0x38;
+const o_ports = 0x400; // 16 bytes a port, the first PORTSC
+
+const cmd_run: u32 = 1 << 0;
+const cmd_reset: u32 = 1 << 1;
+const cmd_interrupts: u32 = 1 << 2;
+const sts_halted: u32 = 1 << 0;
+const sts_event: u32 = 1 << 3;
+const sts_not_ready: u32 = 1 << 11;
+
+// A port's status and control register. Writing it is delicate: the
+// "enabled" bit is cleared by writing 1, and so is every "changed"
+// bit, so a write names exactly what it means and nothing read back.
+const p_connected: u32 = 1 << 0;
+const p_enabled: u32 = 1 << 1;
+const p_reset: u32 = 1 << 4;
+const p_power: u32 = 1 << 9;
+const p_reset_changed: u32 = 1 << 21;
+/// Every "this changed" bit (connect, enable, warm reset, over-current,
+/// reset, link state, configuration error).
+const p_changes: u32 = 0x00fe_0000;
+
+// The first interrupter, from the runtime registers' start.
+const i_iman = 0x20;
+const i_imod = 0x24;
+const i_erstsz = 0x28;
+const i_erstba = 0x30; // u64
+const i_erdp = 0x38; // u64
+
+// Ring entries (TRBs): their kind is bits 10-15 of the last word.
+const t_normal = 1;
+const t_setup = 2;
+const t_data = 3;
+const t_status = 4;
+const t_link = 6;
+const t_enable_slot = 9;
+const t_disable_slot = 10;
+const t_address_device = 11;
+const t_evaluate_context = 13;
+const t_reset_endpoint = 14;
+const t_set_dequeue = 16;
+const t_ev_transfer = 32;
+const t_ev_command = 33;
+const t_ev_port = 34;
+
+const cc_success = 1;
+const cc_short = 13;
+
+const Trb = extern struct { param: u64, status: u32, control: u32 };
+
+comptime {
+    std.debug.assert(@sizeOf(Trb) == 16);
+}
+
+/// Entries in a ring's one page; the last links back to the first.
+const ring_len = 4096 / 16;
+
+/// A ring this program fills and the controller empties.
+const Ring = struct {
+    va: u64 = 0,
+    dev: u64 = 0,
+    at: u32 = 0,
+    cycle: u32 = 1,
+
+    fn init(r: *Ring, va: u64, dev: u64) void {
+        @memset(@as([*]u8, @ptrFromInt(va))[0..4096], 0);
+        flush(va, 4096);
+        r.* = .{ .va = va, .dev = dev };
+    }
+
+    fn entry(r: *const Ring, i: u32) *volatile Trb {
+        return @ptrFromInt(r.va + @as(u64, i) * 16);
+    }
+
+    /// Put one entry on; where the controller will see it, which is
+    /// how its answer names it.
+    fn put(r: *Ring, param: u64, status: u32, control: u32) u64 {
+        const e = r.entry(r.at);
+        const where = r.dev + @as(u64, r.at) * 16;
+        e.param = param;
+        e.status = status;
+        e.control = (control & ~@as(u32, 1)) | r.cycle;
+        flush(@intFromPtr(e), 16);
+        r.at += 1;
+        if (r.at == ring_len - 1) {
+            // The link back, handed over with the cycle it is in; the
+            // controller flips its own as it passes (the toggle bit).
+            const l = r.entry(r.at);
+            l.param = r.dev;
+            l.status = 0;
+            l.control = (t_link << 10) | (1 << 1) | r.cycle;
+            flush(@intFromPtr(l), 16);
+            r.at = 0;
+            r.cycle ^= 1;
+        }
+        return where;
+    }
+};
+
+const Event = struct {
+    kind: u8 = 0,
+    code: u8 = 0,
+    slot: u8 = 0,
+    endpoint: u8 = 0,
+    param: u64 = 0,
+    /// A transfer's bytes not moved; a command's own answer.
+    low: u32 = 0,
+};
+
+/// The most devices this driver holds at once.
+const max_slots = 16;
+
+const Device = struct {
+    /// Four pages, kept once a slot number has been used: the context
+    /// the controller is told of a device with, the one it keeps, the
+    /// control endpoint's ring, and the page descriptors are read into.
+    mem_va: u64 = 0,
+    mem_dev: u64 = 0,
+    live: bool = false,
+    port: u8 = 0,
+    speed: usb.Speed = .unknown,
+    ep0: Ring = .{},
+    desc: ?usb.Device = null,
+    /// The first interface's class, subclass and protocol.
+    class: [3]u8 = .{ 0, 0, 0 },
+    interfaces: u8 = 0,
+
+    fn input(d: *const Device) u64 {
+        return d.mem_va;
+    }
+    fn data(d: *const Device) [*]u8 {
+        return @ptrFromInt(d.mem_va + 3 * 4096);
+    }
+    fn dataDev(d: *const Device) u64 {
+        return d.mem_dev + 3 * 4096;
+    }
+};
+
+var base: u64 = 0;
+var op: u64 = 0;
+var rt: u64 = 0;
+var db: u64 = 0;
+var log_h: u64 = 0;
+var dev_h: u64 = 0;
+var irq_notif: u64 = 0;
+var hz: u64 = 0;
+var n_ports: u32 = 0;
+/// Bytes in one context: 32, or 64 where the controller says so.
+var ctx_size: u64 = 32;
+var dcbaa: [*]volatile u64 = undefined;
+var commands: Ring = .{};
+var events_va: u64 = 0;
+var events_dev: u64 = 0;
+var events_at: u32 = 0;
+var events_cycle: u32 = 1;
+/// Which slot the device on each port has (0: none); ports count from 1.
+var port_slot: [256]u8 = @splat(0);
+var devices: [max_slots + 1]Device = @splat(.{});
+/// The answers `pump` has read and no one has taken.
+var command_done: ?Event = null;
+var transfers: [8]Event = @splat(.{});
+var n_transfers: usize = 0;
+var ports_changed: bool = false;
+
+fn r32(at: u64) *volatile u32 {
+    return @ptrFromInt(at);
+}
+fn r64(at: u64) *align(4) volatile u64 {
+    return @ptrFromInt(at);
+}
+fn portsc(port: u32) *volatile u32 {
+    return r32(op + o_ports + 16 * @as(u64, port - 1));
+}
+
+fn say(comptime fmt: []const u8, args: anytype) void {
+    if (usys.log_level == .warn) return;
+    var line: [240]u8 = undefined;
+    _ = usys.log(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    var line: [240]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, fmt, args) catch return);
+}
+
+/// Write these bytes out to memory and drop them from the CPU's cache:
+/// after writing what the controller will read, before reading what it
+/// wrote. As in user/nvme.zig, for boards whose devices are not
+/// cache-coherent.
+fn flush(va: u64, len: u64) void {
+    if (@import("builtin").cpu.arch != .aarch64) return;
+    var a = va & ~@as(u64, 63);
+    while (a < va + len) : (a += 64) {
+        asm volatile ("dc civac, %[a]"
+            :
+            : [a] "r" (a),
+        );
+    }
+    asm volatile ("dsb ish");
+}
+
+fn deadline(ms: u64) u64 {
+    return usys.cycles() +% ms * hz / 1000;
+}
+fn past(end: u64) bool {
+    return @as(i64, @bitCast(end -% usys.cycles())) <= 0;
+}
+
+/// Wait until `reg & mask == want`.
+fn waitFor(reg: *volatile u32, mask: u32, want: u32, ms: u64) bool {
+    const end = deadline(ms);
+    while (true) {
+        if (reg.* & mask == want) return true;
+        if (past(end)) return false;
+        usys.sleepMs(1);
+    }
+}
+
+// ------------------------------------------------------------ events
+
+/// Read every event the controller has written and file each: a
+/// command's answer, a transfer's, or a port that changed.
+fn pump() void {
+    var took = false;
+    while (true) {
+        const e: *volatile Trb = @ptrFromInt(events_va + @as(u64, events_at) * 16);
+        flush(@intFromPtr(e), 16);
+        const control = e.control;
+        if (control & 1 != events_cycle) break;
+        took = true;
+        const ev: Event = .{
+            .kind = @truncate(control >> 10 & 0x3f),
+            .code = @truncate(e.status >> 24),
+            .slot = @truncate(control >> 24),
+            .endpoint = @truncate(control >> 16 & 0x1f),
+            .param = e.param,
+            .low = e.status & 0xff_ffff,
+        };
+        switch (ev.kind) {
+            t_ev_command => command_done = ev,
+            t_ev_transfer => if (n_transfers < transfers.len) {
+                transfers[n_transfers] = ev;
+                n_transfers += 1;
+            },
+            t_ev_port => ports_changed = true,
+            else => {},
+        }
+        events_at += 1;
+        if (events_at == ring_len) {
+            events_at = 0;
+            events_cycle ^= 1;
+        }
+    }
+    // Where this has read to; bit 3 says the interrupt was handled.
+    if (took) r64(rt + i_erdp).* = (events_dev + @as(u64, events_at) * 16) | (1 << 3);
+}
+
+/// Run one command and wait for its answer. Null: none came, or the
+/// controller said no (logged).
+fn command(what: []const u8, param: u64, control: u32, ms: u64) ?Event {
+    command_done = null;
+    const where = commands.put(param, 0, control);
+    r32(db).* = 0;
+    const end = deadline(ms);
+    while (true) {
+        pump();
+        if (command_done) |ev| {
+            command_done = null;
+            if (ev.param != where) continue;
+            if (ev.code == cc_success) return ev;
+            warn("xhci: {s}: the controller answered {d}", .{ what, ev.code });
+            return null;
+        }
+        if (past(end)) {
+            warn("xhci: {s}: the controller did not answer in {d} ms (status {x:0>8})", .{ what, ms, r32(op + o_usbsts).* });
+            return null;
+        }
+        usys.sleepMs(1);
+    }
+}
+
+fn takeTransfer(slot: u8) ?Event {
+    for (transfers[0..n_transfers], 0..) |ev, i| {
+        if (ev.slot != slot) continue;
+        std.mem.copyForwards(Event, transfers[i .. n_transfers - 1], transfers[i + 1 .. n_transfers]);
+        n_transfers -= 1;
+        return ev;
+    }
+    return null;
+}
+
+/// One control transfer on a device's control endpoint: the request,
+/// its data (into or out of the device's page), the status. How many
+/// bytes of data moved; null if the device refused or did not answer,
+/// with the endpoint put back in working order.
+fn request(slot: u8, setup: usb.Setup, quiet: bool) ?usize {
+    const d = &devices[slot];
+    const len: u32 = setup.length;
+    const in = setup.in();
+    // Setup: the eight bytes ride in the entry itself (bit 6); bits
+    // 16-17 say whether data follows and which way.
+    const kind: u32 = if (len == 0) 0 else if (in) 3 else 2;
+    _ = d.ep0.put(@bitCast(setup.bytes()), 8, (t_setup << 10) | (1 << 6) | (kind << 16));
+    var data_at: u64 = 0;
+    if (len != 0) {
+        if (!in) flush(@intFromPtr(d.data()), len);
+        // Reported when it ends (bit 5) so a short answer's length is known.
+        data_at = d.ep0.put(d.dataDev(), len, (t_data << 10) | (1 << 5) | (@as(u32, @intFromBool(in)) << 16));
+    }
+    // The status goes the other way from the data, towards the host
+    // when there was none.
+    const status_at = d.ep0.put(0, 0, (t_status << 10) | (1 << 5) | (@as(u32, @intFromBool(len == 0 or !in)) << 16));
+    r32(db + 4 * @as(u64, slot)).* = 1;
+
+    var moved: usize = len;
+    const end = deadline(2000);
+    while (true) {
+        pump();
+        while (takeTransfer(slot)) |ev| {
+            if (ev.code != cc_success and ev.code != cc_short) {
+                if (!quiet) warn("xhci: port {d}: request {x:0>2} {x:0>2} was refused (the controller's code {d})", .{ d.port, setup.request_type, setup.request, ev.code });
+                recover(slot);
+                return null;
+            }
+            if (ev.param == data_at) moved = len - @min(len, ev.low);
+            if (ev.param == status_at) {
+                if (in and moved != 0) flush(@intFromPtr(d.data()), moved);
+                return moved;
+            }
+        }
+        if (past(end)) {
+            if (!quiet) warn("xhci: port {d}: request {x:0>2} {x:0>2} was not answered", .{ d.port, setup.request_type, setup.request });
+            recover(slot);
+            return null;
+        }
+        usys.sleepMs(1);
+    }
+}
+
+/// A control endpoint that stopped at a failed transfer: started
+/// again, at the ring's next free entry.
+fn recover(slot: u8) void {
+    const d = &devices[slot];
+    _ = command("Reset Endpoint", 0, (t_reset_endpoint << 10) | (1 << 16) | (@as(u32, slot) << 24), 1000);
+    _ = command("Set TR Dequeue Pointer", (d.ep0.dev + @as(u64, d.ep0.at) * 16) | d.ep0.cycle, (t_set_dequeue << 10) | (1 << 16) | (@as(u32, slot) << 24), 1000);
+    n_transfers = 0;
+}
+
+// ---------------------------------------------------------- bring-up
+
+/// The firmware may be driving the controller (a PC's, for its own
+/// keyboard): ask for it, and stop it interrupting the firmware.
+fn takeFromFirmware() void {
+    var at: u64 = (r32(base + c_hccparams1).* >> 16) * 4;
+    var guard: u32 = 0;
+    while (at != 0 and guard < 64) : (guard += 1) {
+        const cap = r32(base + at).*;
+        if (cap & 0xff == 1) {
+            if (cap & (1 << 16) != 0) {
+                r32(base + at).* = cap | (1 << 24);
+                if (!waitFor(r32(base + at), 1 << 16, 0, 1000)) warn("xhci: the firmware did not give the controller up; taken anyway", .{});
+            }
+            const ctl = r32(base + at + 4);
+            ctl.* = (ctl.* & 0x000e_1fee) | 0xe000_0000;
+            return;
+        }
+        const next = (cap >> 8) & 0xff;
+        if (next == 0) return;
+        at += next * 4;
+    }
+}
+
+fn bringUp() bool {
+    const caplength = r32(base + c_caplength).* & 0xff;
+    const version = r32(base + c_caplength).* >> 16;
+    const p1 = r32(base + c_hcsparams1).*;
+    const p2 = r32(base + c_hcsparams2).*;
+    const cc = r32(base + c_hccparams1).*;
+    op = base + caplength;
+    rt = base + (r32(base + c_rtsoff).* & ~@as(u32, 0x1f));
+    db = base + (r32(base + c_dboff).* & ~@as(u32, 3));
+    n_ports = p1 >> 24;
+    ctx_size = if (cc & (1 << 2) != 0) 64 else 32;
+    const scratch: u32 = ((p2 >> 21 & 0x1f) << 5) | (p2 >> 27);
+    if (r32(op + o_pagesize).* & 1 == 0) return failed("the controller does not use 4096-byte pages");
+    if (scratch > 256) return failed("the controller wants more scratch memory than this driver gives");
+
+    takeFromFirmware();
+
+    // Stopped, reset, and waited for.
+    r32(op + o_usbcmd).* = r32(op + o_usbcmd).* & ~cmd_run;
+    if (!waitFor(r32(op + o_usbsts), sts_halted, sts_halted, 1000)) return failed("the controller did not stop");
+    r32(op + o_usbcmd).* = cmd_reset;
+    if (!waitFor(r32(op + o_usbcmd), cmd_reset, 0, 2000)) return failed("the controller did not finish its reset");
+    if (!waitFor(r32(op + o_usbsts), sts_not_ready, 0, 2000)) return failed("the controller did not become ready");
+
+    // The table of device contexts, the command ring, the event ring,
+    // and a page for the event ring's one-row table and the list of
+    // scratch pages.
+    const sys = usys.dmaAlloc(4);
+    if (sys.err != .ok) return failed("no DMA memory");
+    const va = sys.data[0];
+    const dev = sys.data[1];
+    if (cc & 1 == 0 and (dev + 4 * 4096) >> 32 != 0) return failed("the controller takes 32-bit addresses and this driver's memory is above them");
+    @memset(@as([*]u8, @ptrFromInt(va))[0 .. 4 * 4096], 0);
+    dcbaa = @ptrFromInt(va);
+    commands.init(va + 4096, dev + 4096);
+    events_va = va + 2 * 4096;
+    events_dev = dev + 2 * 4096;
+    const table: [*]volatile u64 = @ptrFromInt(va + 3 * 4096);
+    table[0] = events_dev;
+    table[1] = ring_len;
+    if (scratch != 0) {
+        // Memory the controller keeps for itself; its list is what
+        // the context table's first row points at.
+        const s = usys.dmaAlloc(scratch);
+        if (s.err != .ok) return failed("no DMA memory for the controller's scratch pages");
+        @memset(@as([*]u8, @ptrFromInt(s.data[0]))[0 .. @as(usize, scratch) * 4096], 0);
+        flush(s.data[0], @as(u64, scratch) * 4096);
+        for (0..scratch) |i| table[256 + i] = s.data[1] + i * 4096;
+        dcbaa[0] = dev + 3 * 4096 + 256 * 8;
+    }
+    flush(va, 4 * 4096);
+
+    const slots = @min(p1 & 0xff, max_slots);
+    r32(op + o_config).* = slots;
+    r64(op + o_dcbaap).* = dev;
+    r64(op + o_crcr).* = commands.dev | 1;
+    r32(rt + i_erstsz).* = 1;
+    r64(rt + i_erdp).* = events_dev;
+    r64(rt + i_erstba).* = dev + 3 * 4096;
+    r32(rt + i_imod).* = 4000; // an interrupt a millisecond at most
+    r32(rt + i_iman).* = 3; // enabled, and any old one let go
+    r32(op + o_usbcmd).* = cmd_run | cmd_interrupts;
+    if (!waitFor(r32(op + o_usbsts), sts_halted, 0, 1000)) return failed("the controller did not start");
+
+    say("xhci: version {x}, {d} ports, {d} device slots of {d}, {d}-byte contexts, {d} scratch pages", .{ version, n_ports, slots, p1 & 0xff, ctx_size, scratch });
+    return true;
+}
+
+fn failed(what: []const u8) bool {
+    warn("xhci: {s} (command {x:0>8}, status {x:0>8})", .{ what, r32(op + o_usbcmd).*, r32(op + o_usbsts).* });
+    return false;
+}
+
+// ------------------------------------------------------------- ports
+
+/// Look at every port: let go of what it says changed, attach what is
+/// newly there, forget what has gone.
+fn scanPorts() void {
+    ports_changed = false;
+    var port: u32 = 1;
+    while (port <= n_ports) : (port += 1) {
+        const sc = portsc(port).*;
+        if (sc & p_changes != 0) portsc(port).* = p_power | (sc & p_changes);
+        const there = sc & p_connected != 0;
+        const slot = port_slot[port];
+        if (there and slot == 0) attach(port) else if (!there and slot != 0) detach(port);
+    }
+}
+
+fn ctx(at: u64, index: u64) [*]volatile u32 {
+    return @ptrFromInt(at + index * ctx_size);
+}
+
+fn attach(port: u32) void {
+    // A USB 2 port waits to be reset before it is enabled; a USB 3
+    // port trains by itself and is enabled already.
+    if (portsc(port).* & p_enabled == 0) {
+        usys.sleepMs(100); // the plug settling
+        portsc(port).* = p_power | p_reset;
+        if (!waitFor(portsc(port), p_reset_changed, p_reset_changed, 1000)) {
+            warn("xhci: port {d}: something is plugged in and the port's reset did not finish", .{port});
+            return;
+        }
+        portsc(port).* = p_power | p_reset_changed;
+        usys.sleepMs(10); // what a device is given after a reset
+    }
+    const sc = portsc(port).*;
+    if (sc & p_enabled == 0) {
+        warn("xhci: port {d}: something is plugged in and the port did not come up (its status {x:0>8})", .{ port, sc });
+        return;
+    }
+    const speed: usb.Speed = std.enums.fromInt(usb.Speed, sc >> 10 & 0xf) orelse .unknown;
+
+    const got = command("Enable Slot", 0, t_enable_slot << 10, 1000) orelse return;
+    const slot = got.slot;
+    if (slot == 0 or slot > max_slots) {
+        warn("xhci: port {d}: the controller gave a device slot this driver has no room for ({d})", .{ port, slot });
+        return;
+    }
+    const d = &devices[slot];
+    if (d.mem_va == 0) {
+        const m = usys.dmaAlloc(4);
+        if (m.err != .ok) {
+            warn("xhci: port {d}: no DMA memory for a device", .{port});
+            _ = command("Disable Slot", 0, (t_disable_slot << 10) | (@as(u32, slot) << 24), 1000);
+            return;
+        }
+        d.mem_va = m.data[0];
+        d.mem_dev = m.data[1];
+    }
+    @memset(@as([*]u8, @ptrFromInt(d.mem_va))[0 .. 4 * 4096], 0);
+    d.* = .{ .mem_va = d.mem_va, .mem_dev = d.mem_dev, .port = @intCast(port), .speed = speed };
+    d.ep0.init(d.mem_va + 2 * 4096, d.mem_dev + 2 * 4096);
+
+    // What the controller is told of the device: the slot (context 1
+    // of the input: its speed, that it has one endpoint context, the
+    // port it is on) and the control endpoint (context 2).
+    const input = d.input();
+    ctx(input, 0)[1] = 0b11;
+    const s = ctx(input, 1);
+    s[0] = (@as(u32, @intFromEnum(speed)) << 20) | (1 << 27);
+    s[1] = port << 16;
+    writeEp0(d, speed.firstPacket());
+    flush(d.mem_va, 2 * 4096);
+    dcbaa[slot] = d.mem_dev + 4096;
+    flush(@intFromPtr(&dcbaa[slot]), 8);
+
+    port_slot[port] = slot;
+    d.live = true;
+    if (command("Address Device", d.mem_dev, (t_address_device << 10) | (@as(u32, slot) << 24), 2000) == null) return drop(port, "it took no address");
+    usys.sleepMs(2);
+
+    // A full-speed device's control packets may be larger than the 8
+    // bytes assumed: its descriptor's first eight say, and the
+    // controller is told before more is asked.
+    if (speed == .full) {
+        if (request(slot, usb.getDescriptor(usb.desc_device, 0, 0, 8), false) orelse 0 < 8) return drop(port, "it did not say what it is");
+        const mps = usb.packet0(d.data()[0..8], speed) orelse return drop(port, "its descriptor is not one");
+        if (mps != 8) {
+            ctx(input, 0)[1] = 0b10;
+            writeEp0(d, mps);
+            flush(d.mem_va, 4096);
+            if (command("Evaluate Context", d.mem_dev, (t_evaluate_context << 10) | (@as(u32, slot) << 24), 1000) == null) return drop(port, "the controller did not take its packet size");
+        }
+    }
+    if (request(slot, usb.getDescriptor(usb.desc_device, 0, 0, usb.Device.size), false) orelse 0 < usb.Device.size) return drop(port, "it did not say what it is");
+    const desc = usb.Device.parse(d.data()[0..usb.Device.size]) orelse return drop(port, "its descriptor is not one");
+    d.desc = desc;
+
+    // Its first configuration: the header for the length, then all.
+    d.class = .{ desc.class, desc.subclass, desc.protocol };
+    if (request(slot, usb.getDescriptor(usb.desc_configuration, 0, 0, 9), false)) |n| if (n >= 9) {
+        if (usb.Configuration.parse(d.data()[0..9])) |head| {
+            const total = @min(head.total, 4096);
+            if (request(slot, usb.getDescriptor(usb.desc_configuration, 0, 0, total), false)) |m| {
+                if (usb.Configuration.parse(d.data()[0..m])) |conf| {
+                    d.interfaces = conf.interfaces;
+                    var it = conf.items();
+                    while (it.next()) |item| switch (item) {
+                        .interface => |i| {
+                            if (desc.class == 0) d.class = .{ i.class, i.subclass, i.protocol };
+                            break;
+                        },
+                        else => {},
+                    };
+                }
+            }
+        }
+    };
+
+    // Its names, where it has them. A device may refuse a string.
+    var maker_buf: [48]u8 = undefined;
+    var product_buf: [64]u8 = undefined;
+    const maker = name(slot, desc.i_maker, &maker_buf);
+    const product = name(slot, desc.i_product, &product_buf);
+    say("xhci: port {d}: {x:0>4}:{x:0>4} \"{s}\" by \"{s}\", {s}; class {x:0>2}/{x:0>2}/{x:0>2}: {s}", .{
+        port, desc.vendor, desc.product, product, maker, speed.text(), d.class[0], d.class[1], d.class[2], usb.className(d.class[0]),
+    });
+}
+
+fn writeEp0(d: *Device, max_packet: u16) void {
+    const e = ctx(d.input(), 2);
+    // Three tries at a failed packet; a control endpoint; its packet size.
+    e[1] = (3 << 1) | (4 << 3) | (@as(u32, max_packet) << 16);
+    const ring = d.ep0.dev | 1;
+    e[2] = @truncate(ring);
+    e[3] = @truncate(ring >> 32);
+    e[4] = 8;
+}
+
+fn name(slot: u8, index: u8, out: []u8) []const u8 {
+    if (index == 0) return out[0..0];
+    const n = request(slot, usb.getDescriptor(usb.desc_string, index, 0x0409, 255), true) orelse return out[0..0];
+    return usb.string(devices[slot].data()[0..n], out);
+}
+
+fn drop(port: u32, why: []const u8) void {
+    warn("xhci: port {d}: a device is plugged in and {s}; left alone", .{ port, why });
+    forget(port);
+}
+
+fn detach(port: u32) void {
+    say("xhci: port {d}: unplugged", .{port});
+    forget(port);
+}
+
+fn forget(port: u32) void {
+    const slot = port_slot[port];
+    if (slot == 0) return;
+    port_slot[port] = 0;
+    devices[slot].live = false;
+    _ = command("Disable Slot", 0, (t_disable_slot << 10) | (@as(u32, slot) << 24), 1000);
+    dcbaa[slot] = 0;
+    flush(@intFromPtr(&dcbaa[slot]), 8);
+    n_transfers = 0;
+}
+
+/// The interrupt: let go of it, read the events, act on the ports.
+fn service() void {
+    r32(op + o_usbsts).* = sts_event;
+    r32(rt + i_iman).* = 3;
+    pump();
+    if (ports_changed) scanPorts();
+}
+
+fn count(class: u8) u32 {
+    var n: u32 = 0;
+    for (devices[1..]) |d| {
+        if (d.live and d.desc != null and d.class[0] == class) n += 1;
+    }
+    return n;
+}
+
+/// The drill (profile `usb`): a keyboard is there at the start; the
+/// host then plugs a second device in and pulls it out again, which
+/// only the interrupt tells this of.
+fn drill() noreturn {
+    if (count(3) != 1) {
+        warn("usb-test: FAIL: {d} keyboards or mice found at the start, 1 expected", .{count(3)});
+        usys.exit(1);
+    }
+    _ = usys.log(log_h, "usb: ready");
+    for ([_]u32{ 2, 1 }) |want| {
+        while (count(3) != want) {
+            _ = usys.notifyWait(irq_notif);
+            service();
+            _ = usys.irqAck(dev_h, 0);
+        }
+        _ = usys.log(log_h, if (want == 2) "usb: a second device was plugged in and read" else "usb: it was pulled out and forgotten");
+    }
+    _ = usys.log(log_h, "usb-test: PASS");
+    usys.exit(0);
+}
+
+export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
+    log_h = log;
+    const setup = boot.take(chan_h);
+    dev_h = setup.device(.xhci);
+    if (dev_h == 0) usys.exit(169);
+    const m = usys.mmioMap(dev_h);
+    if (m.err != .ok) usys.exit(161);
+    base = m.data[0];
+    hz = usys.cycleHz();
+
+    const n = usys.notifyCreate();
+    if (n.err != .ok) usys.exit(170);
+    irq_notif = n.data[0];
+    if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);
+    if (usys.notifyBind(irq_notif) != .ok) usys.exit(168);
+
+    if (!bringUp()) usys.exit(171);
+    scanPorts();
+    service();
+    _ = usys.irqAck(dev_h, 0);
+    if (arg & 0xff == 1) drill();
+
+    while (true) {
+        const r = usys.recvMsg(chan_h);
+        if (r.err == .interrupted) {
+            _ = usys.notifyWait(irq_notif);
+            service();
+            _ = usys.irqAck(dev_h, 0);
+            continue;
+        }
+        if (r.err == .peer_dead) usys.exit(0);
+    }
+}

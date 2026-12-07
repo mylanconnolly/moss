@@ -776,6 +776,7 @@ pub const ImageId = enum(u64) {
     sysinstall = 61,
     sysupdate = 62,
     socpins = 63,
+    xhci = 64,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1296,6 +1297,9 @@ pub const DeviceKind = enum(u64) {
     /// rather than a card slot: the Pi 5's second, which the Wi-Fi
     /// chip is on.
     sdio = 51,
+    /// A USB host controller (xHCI): a PCI function of class 0x0c03,
+    /// programming interface 0x30. Its one owner drives every port.
+    xhci = 52,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1303,7 +1307,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 52;
+pub const device_kind_count = 53;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a
@@ -3050,7 +3054,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

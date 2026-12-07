@@ -1,0 +1,14 @@
+# The USB drill (profile usb): the host controller's driver reads the
+# keyboard that is there at the start; the host then plugs a second
+# device in over QMP and pulls it out again, and the driver, told only
+# by the controller's interrupt, reads it and forgets it. Its exit
+# ends the boot.
+{
+  image:     xhci
+  arg:       1
+  profiles:  [usb]
+  essential: true
+  give: [
+    { tag: device, device: xhci }
+  ]
+}

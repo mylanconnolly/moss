@@ -1040,6 +1040,51 @@ no frame come or gone since the last. Neither change can run under
 QEMU (the driver is the Pi's), and neither has a test.
 
 
+### USB: the host controller's driver (2026-12-07)
+
+Stage 1 of USB: one program, `user/xhci.zig` (unit `usb`), owns an
+xHCI host controller and every port on it, as a disk driver owns its
+controller. The PCI service names the function by its class (0x0c03,
+programming interface 0x30) as device kind `xhci`; nothing in the
+kernel knows what it is.
+
+What it does: takes the controller from the firmware (the "legacy
+support" capability, for a PC whose firmware drove the keyboard),
+resets and starts it, and for each device on one of its ports resets
+the port, has the controller give the device a slot and an address,
+and reads the device's own account of itself with control transfers:
+the device descriptor, the first configuration, the maker's and
+product's names. `lib/usb.zig` is the reading of those (host-tested,
+no hardware in it); a run of descriptors that lies about its lengths
+is walked no further.
+
+All the memory the controller touches is the driver's own DMA memory:
+the context table, the command and event rings, and four pages a
+device (its two contexts, its control endpoint's ring, a page its
+descriptors land in). A command or a control transfer is waited for
+by reading the event ring; what was not asked for raises the
+interrupt, which is how a device plugged in or pulled out later is
+found. The cache is flushed around everything the controller reads or
+writes, as the NVMe driver does, for boards that are not
+cache-coherent.
+
+The `usb` drill (both ports): QEMU's `qemu-xhci` with a keyboard on
+it; the driver reads the keyboard at start, the runner plugs a tablet
+in over QMP and pulls it out, and the driver, told only by the
+interrupt, reads it and then forgets it (Disable Slot).
+
+Decided for what follows, not built: a device's interfaces are not
+driven here. A class's driver (keyboards and mice, storage) is a
+domain of its own, holding a channel to this one that is held to the
+interfaces of that class, as a pin's or a partition's channel is held
+to one pin or one run of sectors.
+
+Not done: handing interfaces out (so nothing can be typed yet); hubs
+(a device behind one is not seen); devices that need a split
+transaction; more than 16 devices; RP1's two controllers on the
+Raspberry Pi 5, which are not PCI functions and have a wrapper of
+registers around the xHCI ones (Linux's dwc3).
+
 ### Wi-Fi: what is built before the board has said anything (2026-12-05)
 
 The Pi 5's radio is a CYW43455 on SDIO. A night's work on it had no

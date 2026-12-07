@@ -38,6 +38,7 @@ pub const sdio = @import("sdio.zig");
 pub const bcm43 = @import("bcm43.zig");
 pub const wifista = @import("wifista.zig");
 pub const wifinets = @import("wifinets.zig");
+pub const usb = @import("usb.zig");
 pub const xts = @import("xts.zig");
 pub const rnghealth = @import("rnghealth.zig");
 
@@ -67,6 +68,7 @@ test {
     _ = bcm43;
     _ = wifista;
     _ = wifinets;
+    _ = usb;
     _ = parttable;
     _ = volkey;
     _ = fat;

@@ -1,0 +1,9 @@
+# The USB host controller: the one driver of the controller and of
+# every port on it. It finds what is plugged in and reads what each
+# device says it is.
+{
+  image: xhci
+  give: [
+    { tag: device, device: xhci }
+  ]
+}

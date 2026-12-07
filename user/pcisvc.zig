@@ -239,6 +239,8 @@ fn probe(log_h: u64, slot: u8) void {
         @intFromEnum(shared.DeviceKind.sdhci)
     else if (class == 0x0108) // an NVMe controller
         @intFromEnum(shared.DeviceKind.nvme)
+    else if (class == 0x0c03 and cfg(u8, slot, 9).* == 0x30) // a USB host controller, the xHCI kind
+        @intFromEnum(shared.DeviceKind.xhci)
     else
         0;
     const bar = if (bar_index < 6) bars[bar_index] else bars[0];
