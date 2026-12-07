@@ -5,6 +5,7 @@ const build_options = @import("build_options");
 const shared = @import("shared");
 const arch = @import("arch.zig");
 const cap = @import("cap.zig");
+const tables = @import("tables.zig");
 const domain = @import("domain.zig");
 const clock = @import("clock.zig");
 const fbcon = @import("fbcon.zig");
@@ -62,6 +63,15 @@ export fn kmain(boot_arg: u64) noreturn {
     arch.mmu.activate();
     pmem.useAllMemory();
     log.info("mmu: W^X kernel map active, boot identity map dropped", .{});
+    // The object tables, for a machine of this size. Before anything
+    // has taken a slot in one.
+    {
+        const k = tables.scale(s.total_bytes);
+        const nd = domain.sizeTables(k);
+        const nt = sched.sizeTables(k);
+        const ni = ipc.sizeTables(k);
+        log.info("tables: {d} domains, {d} threads, {d} channels, {d} notifications, {d} shared-memory objects, {d} timers", .{ nd, nt, ni.channels, ni.notifications, ni.shms, ni.timers });
+    }
     // A screen, if firmware left one: from here on the log is drawn too.
     if (plat.framebuffer) |f| {
         if (fbcon.attach(f)) {

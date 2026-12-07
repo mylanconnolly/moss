@@ -4255,6 +4255,38 @@ and literal clipboard bytes overlapping private key codes. The terminal drill
 paces navigation actions: injecting the next chord before the device queue
 replenishes can drop a key, even though QMP acknowledged the injection.
 
+## The kernel's object tables
+
+Domains, threads, channels, notifications, shared-memory objects and
+timers each live in one flat table (`kernel/tables.zig`). A table is
+never grown and never moved: an object's address is its identity and
+a free slot is found by a scan, under that table's lock. What changed
+on 2026-12-07 is where the sizes come from. They were constants
+chosen for the drills, and the first real board filled the domain
+table before anyone had signed in. Now each table has a static floor
+(the old constant), and at boot, once memory is known and before
+anything has taken a slot, a machine is given one floor for every
+2 GB it has, up to sixteen, from the frame allocator. A machine too
+small for more, or one where the frames are not to be had, runs on
+the floors.
+
+Two things had been sized by a table and could not follow it up. The
+tick took every due sleeper, and every evicted thread, into an array
+on its stack as long as the thread table; it now takes a hand's worth
+(128) at a time. And the reaper told a domain's watcher of a death by
+setting the bit of the dead domain's slot in a 64-bit word, which held
+the table to 64; no watcher read the bit (init and root look at their
+units when woken), so it now says only that one is gone.
+
+The ceiling that remains is the address-space tag: slot plus one, in
+eight bits on aarch64 as the kernel programs it, so 248 domains.
+
+Lesson: a limit that exists for the test harness's convenience is
+found by the first machine that is not the harness, and found late,
+by whatever happened to start last. The per-domain budgets are the
+limits that mean something; these tables are a backstop and should
+never be what a person runs into.
+
 ## Graphics: the display server
 
 **Configurable outputs (2026-09-12).** Settings → Displays enumerates modes

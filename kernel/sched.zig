@@ -42,9 +42,15 @@ const lock = @import("lock.zig");
 const log = @import("log.zig");
 const mem = @import("mem.zig");
 const pmem = @import("pmem.zig");
+const tables = @import("tables.zig");
 
 pub const max_cpus = 8;
-const max_threads = 256;
+/// The thread table's floor (see tables.zig): what a small machine has.
+const floor_threads = 256;
+/// How many threads one pass of the tick takes off a list into its
+/// hand. The table may be thousands long on a large machine; the
+/// tick's stack is not.
+const tick_batch = 128;
 /// Kernel stacks (kernel threads and every user thread's syscall stack):
 /// 32K. Debug builds spend freely — a formatted log line is over a
 /// kilobyte of frames — and an overflow lands in a neighbour's stack.
@@ -213,7 +219,14 @@ pub fn coreCurrentName(c: u32) []const u8 {
     if (c >= max_cpus or !cpus[c].online) return "-";
     return cpus[c].current.name;
 }
-var threads: [max_threads]Thread = @splat(.{});
+var threads_floor: [floor_threads]Thread = @splat(.{});
+var threads: []Thread = &threads_floor;
+
+/// Size the thread table for this machine. Before any thread exists.
+pub fn sizeTables(scale: usize) usize {
+    threads = tables.sized(Thread, &threads_floor, floor_threads * scale);
+    return threads.len;
+}
 var threads_lock: lock.SpinLock = .{};
 var sleepers: std.DoublyLinkedList = .{};
 var sleepers_lock: lock.SpinLock = .{};
@@ -359,7 +372,7 @@ pub fn destroyThreadsOf(ctx: *anyopaque) u32 {
     const irqs = maskIrqs();
     defer restoreIrqs(irqs);
     var freed: u32 = 0;
-    for (&threads) |*t| {
+    for (threads) |*t| {
         if (@atomicLoad(State, &t.state, .acquire) == .unused or t.user_ctx != ctx) continue;
         if (destroyOne(t, ctx)) freed += 1;
     }
@@ -626,44 +639,51 @@ pub fn onTick(is_timekeeper: bool) void {
         if (global_ticks % cpu_period_ticks == 0) periodReset();
         // Take the due sleepers off the list first (sleepers lock alone),
         // then wake each under its own lock — never both at once.
-        var due: [max_threads]*Thread = undefined;
-        var n: usize = 0;
-        sleepers_lock.lock();
-        var it = sleepers.first;
-        while (it) |node| {
-            const next = node.next;
-            const t: *Thread = @alignCast(@fieldParentPtr("node", node));
-            if (t.wake_tick <= global_ticks) {
-                sleepers.remove(node);
-                t.in_sleepers = false;
-                due[n] = t;
-                n += 1;
+        // A hand's worth at a time, until a pass does not fill the hand.
+        while (true) {
+            var due: [tick_batch]*Thread = undefined;
+            var n: usize = 0;
+            sleepers_lock.lock();
+            var it = sleepers.first;
+            while (it) |node| {
+                if (n == tick_batch) break;
+                const next = node.next;
+                const t: *Thread = @alignCast(@fieldParentPtr("node", node));
+                if (t.wake_tick <= global_ticks) {
+                    sleepers.remove(node);
+                    t.in_sleepers = false;
+                    due[n] = t;
+                    n += 1;
+                }
+                it = next;
             }
-            it = next;
-        }
-        sleepers_lock.unlock();
-        for (due[0..n]) |t| {
-            t.lock.lock();
-            if (t.state == .sleeping) {
-                enqueueLocked(t);
-                t.lock.unlock();
-            } else {
-                // Torn down while in our hand (destroyOne saw it off the
-                // sleepers list and left it to us, uncounted): reap, not
-                // merely free — its domain is waiting for the count.
-                t.lock.unlock();
-                waitSwitched(t);
-                reap(t);
+            sleepers_lock.unlock();
+            for (due[0..n]) |t| {
+                t.lock.lock();
+                if (t.state == .sleeping) {
+                    enqueueLocked(t);
+                    t.lock.unlock();
+                } else {
+                    // Torn down while in our hand (destroyOne saw it off the
+                    // sleepers list and left it to us, uncounted): reap, not
+                    // merely free — its domain is waiting for the count.
+                    t.lock.unlock();
+                    waitSwitched(t);
+                    reap(t);
+                }
             }
+            if (n < tick_batch) break;
         }
     }
 
     // Evicted threads: off this core's lock first, then re-placed under
     // their own (thread → run queue, in order).
-    var evicted: [max_threads]*Thread = undefined;
+    // (A hand's worth: more than that stay on the list for the next tick.)
+    var evicted: [tick_batch]*Thread = undefined;
     var ne: usize = 0;
     cpu.lock.lock();
-    while (cpu.evict.popFirst()) |node| {
+    while (ne < tick_batch) {
+        const node = cpu.evict.popFirst() orelse break;
         evicted[ne] = @alignCast(@fieldParentPtr("node", node));
         ne += 1;
     }
@@ -745,7 +765,7 @@ pub fn currentName() []const u8 {
 
 /// Debug: log every live thread and where it is.
 pub fn debugDump() void {
-    for (&threads) |*t| {
+    for (threads) |*t| {
         if (t.state == .unused) continue;
         var nb: [16]u8 = undefined;
         const on: []const u8 = if (t.block_lock) |l| ipc.describeLock(l, &nb) else "-";
@@ -782,7 +802,7 @@ pub fn ticksOfCurrent() u64 {
 }
 
 fn allocThreadSlotLocked() Error!*Thread {
-    for (&threads) |*t| {
+    for (threads) |*t| {
         if (t.state == .unused) {
             resetThread(t);
             t.id = next_thread_id;

@@ -22,6 +22,7 @@ const sched = @import("sched.zig");
 const shared = @import("shared");
 const lock = @import("lock.zig");
 const trace = @import("trace.zig");
+const tables = @import("tables.zig");
 
 /// A port whose IOMMU takes DMA grants page by page (aarch64, for the
 /// Raspberry Pi 5's) provides the platformDma* functions.
@@ -32,7 +33,11 @@ const has_dma_pool = @hasDecl(arch.platform, "platformPoolAlloc");
 // workers (up to four each, itself a child of the shell) — nested
 // spawning that 16 could not host. Each slot is a Domain (~3K, mostly its
 // mappings table), so the headroom costs ~48K of static kernel memory.
-const max_domains = 64; // a death is signalled as the bit of its slot in a 64-bit word (the reaper)
+/// The domain table's floor (see tables.zig), and its ceiling: a
+/// domain's address-space tag is its slot plus one, and this port's
+/// tags are eight bits (aarch64 with TCR.AS clear), 0 the kernel's.
+const floor_domains = 64;
+const ceiling_domains = 248;
 /// The default user stack, 256K: a TLS 1.3 handshake (hybrid key share,
 /// certificate chain) needs >120K; before it, mossfs's CoW rebuild set
 /// the bar at 96K. An image that needs more says so in its header
@@ -281,7 +286,14 @@ fn extraThreadEntry(arg: u64) void {
     arch.thread.enterUser(entry, sp, .{ x0, x1, 0, 0, 0 });
 }
 
-var domains: [max_domains]Domain = @splat(.{});
+var domains_floor: [floor_domains]Domain = @splat(.{});
+var domains: []Domain = &domains_floor;
+
+/// Size the domain table for this machine. Before any domain exists.
+pub fn sizeTables(scale: usize) usize {
+    domains = tables.sized(Domain, &domains_floor, @min(floor_domains * scale, ceiling_domains));
+    return domains.len;
+}
 var next_domain_id: u32 = 1;
 /// Slot allocation and release (spawners run on every core).
 var slots_lock: lock.SpinLock = .{};
@@ -394,7 +406,7 @@ fn cpuOverBudget(ctx: *anyopaque) bool {
 }
 
 fn cpuPeriodReset() void {
-    for (&domains) |*d| {
+    for (domains) |*d| {
         if (d.state == .unused or d.state == .constructing) continue;
         // A domain that overran (enforcement is tick-grained: a thread
         // per core can run a whole tick past its limit) starts the next
@@ -421,7 +433,7 @@ pub fn cpuPermilleUsed(d: *const Domain) u64 {
 
 pub fn fillRecs(buf: []u8) usize {
     var n: usize = 0;
-    for (&domains) |*d| {
+    for (domains) |*d| {
         if (d.state == .unused or d.state == .constructing) continue;
         if ((n + 1) * shared.DomainRec.size > buf.len) break;
         var name: [16]u8 = @splat(0);
@@ -469,8 +481,8 @@ fn releaseSlotIfUnreferenced(d: *Domain) void {
     if (d.state == .dead and d.ctl_refs.load(.acquire) == 0) d.state = .unused;
 }
 
-pub fn slotIndex(d: *const Domain) u6 {
-    return @intCast((@intFromPtr(d) - @intFromPtr(&domains[0])) / @sizeOf(Domain));
+pub fn slotIndex(d: *const Domain) usize {
+    return (@intFromPtr(d) - @intFromPtr(domains.ptr)) / @sizeOf(Domain);
 }
 
 /// The reaper: finishes teardown of drained auto-reap domains outside any
@@ -482,7 +494,7 @@ pub fn startReaper() void {
 fn reaperLoop(_: u64) void {
     while (true) {
         sched.sleep(1);
-        for (&domains) |*d| {
+        for (domains) |*d| {
             // Children must finish first: their credits cascade into the
             // parent's accounts, which the parent's teardown verifies.
             if (d.state == .dying and d.auto_reap and drained(d) and !hasUnfinishedChildren(d)) {
@@ -494,7 +506,10 @@ fn reaperLoop(_: u64) void {
                 // had just been spawned into the same slot.
                 const watcher = d.watcher;
                 const id = d.id;
-                const bit = @as(u64, 1) << slotIndex(d);
+                // The watcher is told that one of its domains is gone, not
+                // which: it looks. (The bit was once the slot's, which
+                // held the table to 64; no watcher ever read it.)
+                const bit = @as(u64, 1) << @as(u6, @truncate(slotIndex(d)));
                 d.watcher = null;
                 finishTeardown(d);
                 if (watcher) |n| {
@@ -508,7 +523,7 @@ fn reaperLoop(_: u64) void {
 }
 
 fn hasUnfinishedChildren(d: *const Domain) bool {
-    for (&domains) |*c| {
+    for (domains) |*c| {
         if (c.parent == d and (c.state == .constructing or c.state == .alive or c.state == .dying)) return true;
     }
     return false;
@@ -763,7 +778,7 @@ pub fn destroy(d: *Domain) void {
     trace.record(.destroy, d.id, 0);
     defer d.destroying.store(false, .release);
     // The subtree dies with the parent: one revocation, transitively.
-    for (&domains) |*c| {
+    for (domains) |*c| {
         if (c.parent == d and c.state == .alive) destroy(c);
     }
     const freed = sched.destroyThreadsOf(d);
@@ -794,7 +809,7 @@ pub fn destroy(d: *Domain) void {
 /// Debug: every domain slot in use — for the hang watchdog, beside the
 /// thread dump: a dying domain that never drains names its leak.
 pub fn debugDump() void {
-    for (&domains) |*d| {
+    for (domains) |*d| {
         // A slot still constructing is exactly the state a stuck spawn
         // leaves behind; it belongs in the hang dump.
         if (d.state == .unused) continue;
@@ -860,7 +875,7 @@ fn allocSlot(parent: ?*Domain) Error!*Domain {
     const irqs = slots_lock.lockIrqSave();
     defer slots_lock.unlockRestore(irqs);
     if (parent) |p| if (p.state != .alive) return Error.ParentDying;
-    for (&domains, 0..) |*d, i| {
+    for (domains, 0..) |*d, i| {
         if (d.state == .unused) {
             d.* = .{ .id = next_domain_id, .asid = @intCast(i + 1), .state = .constructing, .parent = parent };
             next_domain_id += 1;

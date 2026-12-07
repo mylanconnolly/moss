@@ -3088,11 +3088,22 @@ Order (each step ends gate-green):
    out of restarts (`sd`, `sd-parts` with no card) and a unit
    stopped by request each held a slot for good. Init now lets go of
    those (`letGo`). NOT YET RUN ON THE BOARD.
-   Open, from the same evening: the kernel's tables are fixed sizes
-   chosen for the drills, and a table that fills says so only in
-   the log. Wanted: sizes taken from the machine's memory at boot,
-   or tables that grow; and the 64-domain ceiling of the reaper's
-   signal lifted.
+   The kernel's tables (2026-12-07, the user's choice of the ways
+   put to them): sized once at boot from the machine's memory
+   (`kernel/tables.zig`). Each keeps a static floor, what the
+   constants were (64 domains, 256 threads, 256 channels, 256
+   notifications, 384 shared-memory objects, 64 timers); a machine
+   gets one floor for every 2 GB, to sixteen, allocated before
+   anything has taken a slot and never moved or grown. The 8 GB Pi
+   gets four (the log's `tables:` line says what a boot got). The
+   reaper's signal no longer names a slot (no watcher read the bit;
+   init and root look when woken), which is what held domains to 64.
+   Domains now stop at 248 whatever the memory: a domain's
+   address-space tag is its slot plus one and aarch64's tags are
+   eight bits as the kernel sets the processor up. Open: sixteen-bit
+   tags where the processor has them; a full table saying so where a
+   person looks and not only in the log, with who holds the most.
+   NOT YET RUN ON THE BOARD.
    Also in that log, once, a second after start: RP1's IOMMU refused
    a write near 3ba35080 that nothing had been granted. Not looked
    into. A guess: the board's own boot code had a USB or network

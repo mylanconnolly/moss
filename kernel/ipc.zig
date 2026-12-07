@@ -32,9 +32,10 @@ const sched = @import("sched.zig");
 const shared = @import("shared");
 const log = @import("log.zig");
 const trace = @import("trace.zig");
+const tables = @import("tables.zig");
 
-const max_channels = 256;
-const max_notifications = 256;
+const floor_channels = 256; // the tables' floors (see tables.zig)
+const floor_notifications = 256;
 /// Shared-memory objects, machine-wide. A desktop is a hungry one: the
 /// scanout, a surface per window, a font and locale buffer per GUI
 /// client, a filesystem-view buffer per attach, a document buffer per
@@ -43,7 +44,7 @@ const max_notifications = 256;
 /// and the object refused was a document handoff's; 128 now, and the
 /// refusal is logged with the holders. (Each entry carries a page table
 /// sized for the largest buffer; a leaner shape is noted debt.)
-const max_shms = 384;
+const floor_shms = 384;
 /// The largest shared buffer, in pages: 2250 (about 8.8 MB) — a full
 /// scanout surface at 1920x1200x4 (the compositor's framebuffer, and a
 /// maximized window there); before that a program stage — msh, with every
@@ -140,9 +141,21 @@ pub const Shm = struct {
     creator: [16]u8 = @splat(0),
 };
 
-var channels: [max_channels]Channel = @splat(.{});
-var notifications: [max_notifications]Notification = @splat(.{});
-var shms: [max_shms]Shm = @splat(.{});
+var channels_floor: [floor_channels]Channel = @splat(.{});
+var notifications_floor: [floor_notifications]Notification = @splat(.{});
+var shms_floor: [floor_shms]Shm = @splat(.{});
+var channels: []Channel = &channels_floor;
+var notifications: []Notification = &notifications_floor;
+var shms: []Shm = &shms_floor;
+
+/// Size these tables for this machine. Before any of them is used.
+pub fn sizeTables(scale: usize) struct { channels: usize, notifications: usize, shms: usize, timers: usize } {
+    channels = tables.sized(Channel, &channels_floor, floor_channels * scale);
+    notifications = tables.sized(Notification, &notifications_floor, floor_notifications * scale);
+    shms = tables.sized(Shm, &shms_floor, floor_shms * scale);
+    timers = tables.sized(Timer, &timers_floor, floor_timers * scale);
+    return .{ .channels = channels.len, .notifications = notifications.len, .shms = shms.len, .timers = timers.len };
+}
 var shm_full_dumped = false;
 var badges: [max_badges]Badge = @splat(.{});
 var objs_lock: lock.SpinLock = .{};
@@ -171,7 +184,7 @@ pub const Error = error{NoObjects};
 pub fn createChannel(refs_a: u32, refs_b: u32) Error!*Channel {
     const irqs = objs_lock.lockIrqSave();
     defer objs_lock.unlockRestore(irqs);
-    for (&channels) |*ch| {
+    for (channels) |*ch| {
         if (@atomicLoad(bool, &ch.active, .acquire)) continue;
         // A freeing side may still hold the lock for an instant.
         ch.lock.lock();
@@ -556,7 +569,7 @@ pub fn badgeCount() usize {
 pub fn createNotification() Error!*Notification {
     const irqs = objs_lock.lockIrqSave();
     defer objs_lock.unlockRestore(irqs);
-    for (&notifications) |*n| {
+    for (notifications) |*n| {
         if (@atomicLoad(bool, &n.active, .acquire)) continue;
         n.lock.lock();
         defer n.lock.unlock();
@@ -594,7 +607,7 @@ pub fn signal(n: *Notification, bits: u64) void {
 }
 
 pub fn notifIndex(n: *const Notification) u64 {
-    return (@intFromPtr(n) - @intFromPtr(&notifications[0])) / @sizeOf(Notification);
+    return (@intFromPtr(n) - @intFromPtr(notifications.ptr)) / @sizeOf(Notification);
 }
 
 pub fn refNotification(n: *Notification) void {
@@ -649,8 +662,9 @@ const Timer = struct {
     bits: u64 = 0,
 };
 
-const max_timers = 64;
-var timers: [max_timers]Timer = @splat(.{});
+const floor_timers = 64;
+var timers_floor: [floor_timers]Timer = @splat(.{});
+var timers: []Timer = &timers_floor;
 
 /// Arm (or, with period 0, disarm) the timer on `n`: every `period`
 /// ticks the notification is signaled with `bits`. One timer per
@@ -660,7 +674,7 @@ pub fn armTimer(n: *Notification, period: u64, bits: u64, now: u64) bool {
     const irqs = timers_lock.lockIrqSave();
     defer timers_lock.unlockRestore(irqs);
     var free: ?*Timer = null;
-    for (&timers) |*t| {
+    for (timers) |*t| {
         if (t.n == n) {
             if (period == 0) {
                 t.* = .{};
@@ -683,24 +697,29 @@ pub fn armTimer(n: *Notification, period: u64, bits: u64, now: u64) bool {
 /// the timers lock and signaled after it is released: a notification's
 /// lock is never taken inside it (teardown takes them the other way).
 pub fn timerTick(now: u64) void {
-    var due: [max_timers]struct { n: *Notification, bits: u64 } = undefined;
-    var count: usize = 0;
-    timers_lock.lock();
-    for (&timers) |*t| {
-        const n = t.n orelse continue;
-        if (now < t.next) continue;
-        t.next = now + t.period;
-        due[count] = .{ .n = n, .bits = t.bits };
-        count += 1;
+    // A stretch of the table at a time: the table may be long on a
+    // large machine, and what is due is held on this stack.
+    var at: usize = 0;
+    while (at < timers.len) : (at += floor_timers) {
+        var due: [floor_timers]struct { n: *Notification, bits: u64 } = undefined;
+        var count: usize = 0;
+        timers_lock.lock();
+        for (timers[at..@min(at + floor_timers, timers.len)]) |*t| {
+            const n = t.n orelse continue;
+            if (now < t.next) continue;
+            t.next = now + t.period;
+            due[count] = .{ .n = n, .bits = t.bits };
+            count += 1;
+        }
+        timers_lock.unlock();
+        for (due[0..count]) |d| signal(d.n, d.bits);
     }
-    timers_lock.unlock();
-    for (due[0..count]) |d| signal(d.n, d.bits);
 }
 
 fn timerNotifFreed(n: *Notification) void {
     timers_lock.lock();
     defer timers_lock.unlock();
-    for (&timers) |*t| {
+    for (timers) |*t| {
         if (t.n == n) t.* = .{};
     }
 }
@@ -724,16 +743,16 @@ pub fn unrefNotification(n: *Notification) void {
 }
 
 pub fn channelIndex(ch: *const Channel) u64 {
-    return (@intFromPtr(ch) - @intFromPtr(&channels[0])) / @sizeOf(Channel);
+    return (@intFromPtr(ch) - @intFromPtr(channels.ptr)) / @sizeOf(Channel);
 }
 
 /// Debug: name the object a blocked thread's block_lock belongs to
 /// ("chan#3", "notif#7"), for the scheduler dump.
 pub fn describeLock(l: *const lock.SpinLock, buf: []u8) []const u8 {
-    for (&channels, 0..) |*ch, i| {
+    for (channels, 0..) |*ch, i| {
         if (&ch.lock == l) return std.fmt.bufPrint(buf, "chan#{d}", .{i}) catch "chan";
     }
-    for (&notifications, 0..) |*n, i| {
+    for (notifications, 0..) |*n, i| {
         if (&n.lock == l) return std.fmt.bufPrint(buf, "notif#{d}", .{i}) catch "notif";
     }
     return "?";
@@ -743,7 +762,7 @@ pub fn describeLock(l: *const lock.SpinLock, buf: []u8) []const u8 {
 /// and who is bound to it (a death signal that never woke anyone shows
 /// as bits latched under a bound thread parked elsewhere).
 pub fn debugDumpNotifications() void {
-    for (&notifications, 0..) |*n, i| {
+    for (notifications, 0..) |*n, i| {
         if (!n.active) continue;
         log.info("notif#{d}: bits=0x{x} refs={d} waiter={s} bound={s}", .{
             i,                                n.bits,
@@ -751,7 +770,7 @@ pub fn debugDumpNotifications() void {
             if (n.bound) |t| t.name else "-",
         });
     }
-    for (&channels, 0..) |*ch, i| {
+    for (channels, 0..) |*ch, i| {
         if (!ch.active) continue;
         var pending: u32 = 0;
         for (ch.pending) |p| {
@@ -774,7 +793,7 @@ pub fn createShm(npages: u32) ?*Shm {
 
 /// Every still-active shared buffer: what the leak bar reports.
 pub fn dumpShms() void {
-    for (&shms, 0..) |*s, i| {
+    for (shms, 0..) |*s, i| {
         if (!s.active) continue;
         const n = std.mem.indexOfScalar(u8, &s.creator, 0) orelse 16;
         log.warn("shm[{d}]: {d} pages, {d} refs, created by {s}", .{ i, s.npages, s.refs, s.creator[0..n] });
@@ -785,12 +804,12 @@ pub fn createShmBy(npages: u32, creator: []const u8) ?*Shm {
     if (npages == 0 or npages > shm_max_pages) return null;
     // The refusals below log — after the lock is let go, never under it.
     const irqs = shm_lock.lockIrqSave();
-    for (&shms) |*s| {
+    for (shms) |*s| {
         if (!s.active) {
             s.* = .{ .active = true, .refs = 1, .npages = npages };
             const k = @min(creator.len, 16);
             @memcpy(s.creator[0..k], creator[0..k]);
-            trace.record(.shm_create, (@intFromPtr(s) - @intFromPtr(&shms[0])) / @sizeOf(Shm), npages);
+            trace.record(.shm_create, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), npages);
             for (0..npages) |i| {
                 const page = kalloc.allocPage(&shm_account) catch {
                     for (0..i) |j| kalloc.freePage(&shm_account, mem.physToPtr([*]u8, s.pages[j]));
@@ -814,7 +833,7 @@ pub fn createShmBy(npages: u32, creator: []const u8) ?*Shm {
     const dump = !shm_full_dumped;
     shm_full_dumped = true;
     shm_lock.unlockRestore(irqs);
-    log.info("shm: refused {d} pages for {s}: all {d} objects in use", .{ npages, creator, max_shms });
+    log.info("shm: refused {d} pages for {s}: all {d} objects in use", .{ npages, creator, shms.len });
     if (dump) dumpShms();
     return null;
 }
@@ -823,7 +842,7 @@ pub fn refShm(s: *Shm) void {
     const irqs = shm_lock.lockIrqSave();
     defer shm_lock.unlockRestore(irqs);
     s.refs += 1;
-    trace.record(.shm_ref, (@intFromPtr(s) - @intFromPtr(&shms[0])) / @sizeOf(Shm), s.refs);
+    trace.record(.shm_ref, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), s.refs);
 }
 
 pub fn unrefShm(s: *Shm) void {
@@ -831,9 +850,9 @@ pub fn unrefShm(s: *Shm) void {
     defer shm_lock.unlockRestore(irqs);
     if (s.refs == 0) std.debug.panic("unrefShm: no ref to drop ({d} pages, created by {s})", .{ s.npages, s.creator });
     s.refs -= 1;
-    trace.record(.shm_unref, (@intFromPtr(s) - @intFromPtr(&shms[0])) / @sizeOf(Shm), s.refs);
+    trace.record(.shm_unref, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), s.refs);
     if (s.refs == 0) {
-        trace.record(.shm_free, (@intFromPtr(s) - @intFromPtr(&shms[0])) / @sizeOf(Shm), 0);
+        trace.record(.shm_free, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), 0);
         for (0..s.npages) |i| {
             kalloc.freePage(&shm_account, mem.physToPtr([*]u8, s.pages[i]));
         }
