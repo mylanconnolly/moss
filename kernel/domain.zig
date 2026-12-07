@@ -32,7 +32,7 @@ const has_dma_pool = @hasDecl(arch.platform, "platformPoolAlloc");
 // workers (up to four each, itself a child of the shell) — nested
 // spawning that 16 could not host. Each slot is a Domain (~3K, mostly its
 // mappings table), so the headroom costs ~48K of static kernel memory.
-const max_domains = 32;
+const max_domains = 64; // a death is signalled as the bit of its slot in a 64-bit word (the reaper)
 /// The default user stack, 256K: a TLS 1.3 handshake (hybrid key share,
 /// certificate chain) needs >120K; before it, mossfs's CoW rebuild set
 /// the bar at 96K. An image that needs more says so in its header

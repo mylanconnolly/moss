@@ -33,8 +33,8 @@ const shared = @import("shared");
 const log = @import("log.zig");
 const trace = @import("trace.zig");
 
-const max_channels = 64;
-const max_notifications = 64;
+const max_channels = 256;
+const max_notifications = 256;
 /// Shared-memory objects, machine-wide. A desktop is a hungry one: the
 /// scanout, a surface per window, a font and locale buffer per GUI
 /// client, a filesystem-view buffer per attach, a document buffer per
@@ -43,7 +43,7 @@ const max_notifications = 64;
 /// and the object refused was a document handoff's; 128 now, and the
 /// refusal is logged with the holders. (Each entry carries a page table
 /// sized for the largest buffer; a leaner shape is noted debt.)
-const max_shms = 128;
+const max_shms = 384;
 /// The largest shared buffer, in pages: 2250 (about 8.8 MB) — a full
 /// scanout surface at 1920x1200x4 (the compositor's framebuffer, and a
 /// maximized window there); before that a program stage — msh, with every
@@ -649,7 +649,7 @@ const Timer = struct {
     bits: u64 = 0,
 };
 
-const max_timers = 16;
+const max_timers = 64;
 var timers: [max_timers]Timer = @splat(.{});
 
 /// Arm (or, with period 0, disarm) the timer on `n`: every `period`

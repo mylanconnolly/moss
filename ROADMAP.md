@@ -3069,6 +3069,16 @@ Order (each step ends gate-green):
    mistake init could refuse when it reads the file, on every
    machine, rather than when it wires the unit on the one machine
    that has the device: owed.
+   Second run: the screen and the passphrase's window came up, and
+   the login screen's spawn was refused: the kernel had 32 domain
+   slots, and this board's drivers and services take about thirty
+   before a session opens. The kernel's tables are static and were
+   sized for the drills: now 64 domains (the most the reaper's
+   signal allows: a death is the bit of its slot in a 64-bit word),
+   256 threads, 256 channels, 256 notifications, 384 shared-memory
+   objects, 64 timers. A desktop with many windows on this board
+   will want more than 64 domains, which needs that signal changed:
+   open.
    Also in that log, once, a second after start: RP1's IOMMU refused
    a write near 3ba35080 that nothing had been granted. Not looked
    into. A guess: the board's own boot code had a USB or network
