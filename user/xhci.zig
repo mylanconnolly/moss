@@ -400,7 +400,12 @@ fn request(slot: u8, setup: usb.Setup, quiet: bool) ?usize {
     _ = d.ep0.put(@bitCast(setup.bytes()), 8, (t_setup << 10) | (1 << 6) | (kind << 16));
     var data_at: u64 = 0;
     if (len != 0) {
-        if (!in) flush(@intFromPtr(d.data()), len);
+        // Written back and dropped from the cache before the transfer,
+        // whichever way it goes. Out: the controller reads memory, not
+        // the cache. In: a line of the buffer still waiting to be
+        // written back would be written over what the device sent by
+        // the flush after it (which cleans as it drops).
+        flush(@intFromPtr(d.data()), len);
         // Reported when it ends (bit 5) so a short answer's length is known.
         data_at = d.ep0.put(d.dataDev(), len, (t_data << 10) | (1 << 5) | (@as(u32, @intFromBool(in)) << 16));
     }
@@ -632,7 +637,7 @@ fn attach(port: u32) void {
     s[0] = (@as(u32, @intFromEnum(speed)) << 20) | (1 << 27);
     s[1] = port << 16;
     writeEp0(d, speed.firstPacket());
-    flush(d.mem_va, 2 * 4096);
+    flush(d.mem_va, 4 * 4096);
     dcbaa[slot] = d.mem_dev + 4096;
     flush(@intFromPtr(&dcbaa[slot]), 8);
 

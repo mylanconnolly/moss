@@ -1079,6 +1079,15 @@ domain of its own, holding a channel to this one that is held to the
 interfaces of that class, as a pin's or a partition's channel is held
 to one pin or one run of sectors.
 
+**The cache and a transfer's buffer (2026-12-07, paid for on the Pi
+5).** DMA memory is cached memory on aarch64, and `dc civac` writes a
+dirty line back as it drops it. So a buffer the device is about to
+write must be flushed BEFORE the transfer as well as after: zeroed and
+left dirty, its zeros were written over the device's answer by the
+flush that was meant to let the answer be read, and a mouse's
+descriptor came back as eighteen zeros with the controller reporting
+success. QEMU models no cache and cannot show this.
+
 **Asking what is plugged in (2026-12-07).** The driver serves
 `UsbReq`: how many devices, and each one's port, speed, numbers, class
 and names, a reply at a time (three words: no buffer is shared for a

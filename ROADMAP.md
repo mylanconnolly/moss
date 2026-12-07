@@ -3171,7 +3171,19 @@ Order (each step ends gate-green):
      and never its input, so the over-current line (pin 43) read a
      constant low to the controller; it turns the input on now.
      `usb-tally` shows Synopsys's registers a column each (one long
-     column was cut short). NOT YET RUN ON THE BOARD: that.
+     column was cut short). Third run, a mouse plugged in after the
+     start: the port connects (controller 1, port 1, low speed: the
+     top blue socket's USB 2 wires), two
+     interrupts and two port events arrive and nothing had to be
+     found by asking, the device takes an address, and its descriptor
+     read back as not one. The cause is the driver's: the data page
+     was zeroed and never flushed, and the flush after a transfer
+     towards the host cleans as it drops, so the zeros still in the
+     cache were written over what the device had sent. QEMU has no
+     cache to show it. The buffer is flushed before every transfer
+     now. Whether it was the pin's input that brought the sockets up
+     is not known (nothing was plugged in on the runs before).
+     NOT YET RUN ON THE BOARD: the descriptor read.
    - Next, in order: (3) a device's interfaces handed
      to class drivers over a channel held to one class, and the
      keyboard and mouse driver; (4) hubs; (5) storage. Also open:
