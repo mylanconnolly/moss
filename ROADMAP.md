@@ -3012,6 +3012,13 @@ Order (each step ends gate-green):
    out single pins: a unit asks `{ tag: pin, unit: rp1-pins, pin: 32 }`
    and gets a channel badged for that pin (`PinReq`); one holder per
    pin; a pin is let go when its holder dies.
+   Asked for by the user (2026-12-07), not started, and nothing on
+   hand to test it against: the header's buses. Today a pin can be
+   driven, read, pulled, or handed to an RP1 peripheral, and no
+   header pin has been tried on the board. Missing: drivers for RP1's
+   I2C, SPI and header UARTs (each also a row in `rp1clocks`); a
+   holder waiting for its pin to change (RP1's pin interrupts); a
+   shell command to drive and read one pin by hand.
    Confinement, written and NOT YET RUN ON THE BOARD (2026-11-30):
    the kernel switches RP1's IOMMU on with no bypass and an empty
    table (`bcmiommu.zig`, which says how this differs from the SMMU:
