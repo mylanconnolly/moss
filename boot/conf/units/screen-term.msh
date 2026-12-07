@@ -1,0 +1,13 @@
+# A terminal window on the firmware's screen (`screen`): term in its
+# windowed serve mode, as `gui-term` is on the virtio-gpu compositor.
+# Pulled up as a shell's console.
+{
+  image:  term
+  arg:    2
+  budget: { user: 24mb }
+  give: [
+    { tag: display, unit: screen }
+    { tag: font, unit: fontsvc }
+    { tag: clip, unit: clipsvc }
+  ]
+}

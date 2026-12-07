@@ -3020,6 +3020,25 @@ Order (each step ends gate-green):
    checked: the display service refuses to draw when the two
    disagree, and says both. The kernel refuses the registration if
    the range lies in memory it was given.
+   Run on the board (2026-12-07): the screen is the service's blue.
+   Stage 2, NOT YET RUN ON THE BOARD: `screen` is given the USB
+   keyboards' and mice's drivers as its keys and pointer, and is
+   started on demand; `screen-term` is a terminal window on it and
+   `screen-shell` (serial profile, not essential) an msh in that
+   window, given what the serial shell is given. A machine without
+   the buffer starts none of the three (init's `applicable`). NO
+   GATE ROW has a USB keyboard feeding the compositor; QEMU could
+   (virtio-gpu with the USB drivers as keys and pointer) and that
+   row is owed.
+   Asked for by the user (2026-12-07), not started: unlocking the
+   system volume with no serial console attached, the passphrase
+   typed at the monitor. `sysvol` is given one console today, the
+   UART. Wanted: the prompt in a terminal on the screen (the
+   terminal and the fonts come from the boot archive, so nothing
+   waits for the volume), on the serial console as well where there
+   is one, the first right passphrase opening it; through the
+   trusted path the login screen uses, so nothing else can draw a
+   prompt that looks like it.
    Open: the buffer is mapped as a device's registers are (uncached),
    so a full-screen copy is slow, and a mapping that gathers writes
    is owed; 32 bits needs two lines in config.txt, which `update`

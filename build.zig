@@ -1007,7 +1007,8 @@ pub fn build(b: *std.Build) void {
         "conf/units/soc-pins.msh",           "conf/units/usb.msh",
         "conf/units/usb-drill.msh",          "conf/units/usb1.msh",
         "conf/units/usb-keys.msh",           "conf/units/usb-mouse.msh",
-        "conf/units/screen.msh",             "conf/units/usbhid-drill.msh",
+        "conf/units/screen.msh",             "conf/units/screen-term.msh",
+        "conf/units/screen-shell.msh",       "conf/units/usbhid-drill.msh",
         "conf/units/usbhid-drill-mouse.msh",
     }) |f| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));

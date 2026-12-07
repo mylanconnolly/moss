@@ -39,7 +39,7 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 // The device arrives over the boot channel (BootReq cap{device}).
 var dev_h: u64 = 0;
 
-export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
+export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     const control = usys.chanMint(chan_h, control_badge);
     if (control.err != .ok) usys.exit(168);
     const setup = boot.takeExport(chan_h, control.data[1]);
@@ -51,10 +51,6 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         // unit file gave, not found by trying.
         plain_dev = setup.device(.framebuffer);
         plain_fw = setup.cap(.firmware);
-        // Neither, where the unit file says either may be missing (a
-        // machine with no screen): nothing is shown, and whoever asks
-        // is told so.
-        if (plain_dev == 0 and arg == 1) noScreen(log_h, chan_h);
         if (plain_dev == 0 or plain_fw == 0) usys.exit(169);
         plain = true;
     }
@@ -438,17 +434,6 @@ var plain_fw: u64 = 0;
 var plain_va: u64 = 0;
 var plain_pitch: usize = 0;
 var plain_bytes: usize = 4;
-
-fn noScreen(log_h: u64, chan_h: u64) noreturn {
-    _ = usys.log(log_h, "gpu: this machine has no screen this draws to; serving nothing");
-    while (true) {
-        const r = usys.recvMsg(chan_h);
-        if (r.err == .peer_dead) usys.exit(0);
-        if (r.err != .ok) continue;
-        if (r.cap != 0) _ = usys.capDrop(r.cap);
-        _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = 19 } }, 0, r.token);
-    }
-}
 
 fn plainFail(log_h: u64, comptime fmt: []const u8, args: anytype) noreturn {
     var line: [200]u8 = undefined;

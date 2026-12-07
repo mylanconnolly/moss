@@ -55,7 +55,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 // ------------------------------------------------------------------ units
 
 // Includes lazy GUI services as well as the drill profiles in the archive.
-const max_units = 160;
+const max_units = 192;
 const max_gives = 16;
 
 const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, usb_class, root, bootpart, self_init, session_cap };

@@ -1,0 +1,24 @@
+# A second msh, on the monitor: its console is a terminal window on
+# the firmware's screen, typed into from a USB keyboard. Given what
+# the serial shell is given. Not essential: the serial shell is the
+# one the boot stands on. A machine with no such screen does not
+# start it (its console's display names the device).
+{
+  image:    shell
+  budget:   { user: 56mb }
+  grant:    [log, spawner]
+  profiles: [serial]
+  give: [
+    { tag: console, unit: screen-term }
+    { tag: view, fs: "", ro: false }
+    { tag: init, self: true }
+    { tag: net, netview: net-rp1, optional: true }
+    { tag: net_control, unit: net-rp1, control: true, optional: true }
+    { tag: conf, fs: conf/app, ro: false, mkdir: true, optional: true }
+    { tag: sensors, unit: thermal, index: 0, optional: true }
+    { tag: sensors, unit: firmware, index: 1, optional: true }
+    { tag: firmware, unit: firmware, optional: true }
+    { tag: usb, unit: usb, class: 0, index: 0, optional: true }
+    { tag: usb, unit: usb1, class: 0, index: 1, optional: true }
+  ]
+}

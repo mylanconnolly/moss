@@ -3,15 +3,17 @@
 # one, given the buffer as a device and the firmware's driver to ask
 # what it is. One mode, the firmware's. It draws nothing unless the
 # firmware's answer and the device agree.
-# Both gives are optional and `arg: 1` says so to the program: on a
-# machine with neither it shows nothing and tells whoever asks.
+# Its keys and pointer are the USB keyboards' and mice's drivers.
+# Started by whatever is given it; a machine with no such buffer has
+# no use for it or for what is built on it.
 {
-  image:    gpusvc
-  arg:      1
-  budget:   { user: 32mb }
-  profiles: [serial]
+  image:  gpusvc
+  arg:    0
+  budget: { user: 32mb }
   give: [
-    { tag: device, device: framebuffer, optional: true }
-    { tag: firmware, unit: firmware, optional: true }
+    { tag: device, device: framebuffer }
+    { tag: firmware, unit: firmware }
+    { tag: keys, unit: usb-keys }
+    { tag: ptr, unit: usb-mouse }
   ]
 }
