@@ -3768,7 +3768,18 @@ Order (each step ends gate-green):
     fails at every start is NOT KNOWN. And the wait for a network
     counts again from the wireless link coming up, and does not wait
     for a first interface whose cable is out once the wireless one
-    has its lease. NOT YET RUN ON THE BOARD.
+    has its lease.
+  - Thirteenth run (2026-12-06), `wifi-tally` read at last: the bus IS
+    in DDR50 (1.8 V changed to, the card's UHS register 07); the card
+    is driven by its interrupt (78 interrupts, and the clock found
+    frames 0 times); nothing lost (0 bus errors, bad headers, frames
+    out of sequence). The join: 1 begun, the firmware said no to 1
+    ask, and the second took, so the asking again does what it was
+    for. What the firmware said for the first: status 1, reason 0,
+    which is its "failed" with no reason given, and so why is STILL
+    NOT KNOWN. A guess, not tried: the ask goes out in the same pass
+    the scan's last event arrives in. Not read from that boot: whether
+    the service's "serving anyway" line is gone with the cable out.
   Asked for by the user (2026-12-06): say what the link is (the
   standard, the channel's width, the rate the chip is sending at), so
   a speed can be judged against it. Not started.
