@@ -3079,6 +3079,20 @@ Order (each step ends gate-green):
    objects, 64 timers. A desktop with many windows on this board
    will want more than 64 domains, which needs that signal changed:
    open.
+   And the board could not then be updated: with every slot taken
+   `update` could not start its service, and neither stopping a unit
+   nor closing a window made room. Init kept the handle of every
+   domain it had started, and the kernel keeps a dead domain's slot
+   until its last handle is dropped; init dropped one only when it
+   started the unit again. A step that finished (`apply`), a unit
+   out of restarts (`sd`, `sd-parts` with no card) and a unit
+   stopped by request each held a slot for good. Init now lets go of
+   those (`letGo`). NOT YET RUN ON THE BOARD.
+   Open, from the same evening: the kernel's tables are fixed sizes
+   chosen for the drills, and a table that fills says so only in
+   the log. Wanted: sizes taken from the machine's memory at boot,
+   or tables that grow; and the 64-domain ceiling of the reaper's
+   signal lifted.
    Also in that log, once, a second after start: RP1's IOMMU refused
    a write near 3ba35080 that nothing had been granted. Not looked
    into. A guess: the board's own boot code had a USB or network

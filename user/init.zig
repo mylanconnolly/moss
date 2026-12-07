@@ -210,6 +210,8 @@ const Unit = struct {
     control_cap: u64 = 0,
     up: bool = false,
     stopped: bool = false,
+    /// A step that ran and finished: not run again by what it follows.
+    done: bool = false,
     activating: bool = false,
     restarts: u64 = 0,
     /// The last death's exit code, for the unit list (a crash loop shows
@@ -1340,6 +1342,18 @@ fn mkdirp(view: u64, buf: [*]u8, path: []const u8) void {
 
 // ------------------------------------------------------------ supervision
 
+/// Let go of a unit's domain for good. The kernel keeps a dead
+/// domain's slot until the last handle to it is dropped, and a unit
+/// that is down to stay (a step that finished, one out of restarts,
+/// one stopped by request) kept its handle until it was next started,
+/// which for those is never: on the Raspberry Pi 5 the slots ran out
+/// with three of them held by the dead, and stopping a unit to make
+/// room made none (2026-12-07).
+fn letGo(u: *Unit) void {
+    if (u.ctl != 0) _ = usys.capDrop(u.ctl);
+    u.ctl = 0;
+}
+
 /// One-for-one supervision with budget + backoff; an essential unit's
 /// exit takes the system down with its code.
 fn superviseDeaths() void {
@@ -1365,8 +1379,11 @@ fn superviseDeaths() void {
                 shutdown(st.data[1]);
             }
             logLine("init: step done: ", u.name);
+            // Before what follows it is started: its slot is the room.
+            letGo(u);
+            u.done = true;
             for (units[0..nunits]) |*next| {
-                if (!next.up and next.ctl == 0 and std.mem.eql(u8, next.after, u.name) and next.profiles & profile_bit != 0) {
+                if (!next.up and next.ctl == 0 and !next.done and std.mem.eql(u8, next.after, u.name) and next.profiles & profile_bit != 0) {
                     if (!ensureUp(next)) warnLine("init: step failed to start: ", next.name);
                 }
             }
@@ -1374,6 +1391,7 @@ fn superviseDeaths() void {
         }
         if (u.restarts >= u.max_restarts) {
             warnLine("init: unit exceeded its restart budget; leaving it down: ", u.name);
+            letGo(u);
             continue;
         }
         u.restarts += 1;
@@ -1585,6 +1603,7 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
             const u = unitByName(name) orelse return failReply(chan, .bad_arg);
             if (u.up and u.ctl != 0) _ = usys.domainDestroy(u.ctl);
             u.up = false;
+            letGo(u);
             if (u.control_cap != 0) {
                 _ = usys.capDrop(u.control_cap);
                 u.control_cap = 0;
