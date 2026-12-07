@@ -2998,6 +2998,33 @@ Order (each step ends gate-green):
    before anything draws: where that address lies against the
    memory the kernel was told of, since the buffer is to be a device
    of its own, handed to the display's domain and to no other.
+   The board's answer (2026-12-07, a 4K monitor): 1920x1080, 3840
+   bytes a row (16 bits a pixel, though it says 32), at 3f800000 for
+   4147200 bytes; the monitor shows black, with a signal.
+   Stage 1, NOT YET RUN ON THE BOARD: the buffer is a device kind of
+   its own (`framebuffer`), and the display service has a second way
+   out beside virtio-gpu: it asks the firmware's driver what the
+   screen is, holds the answer against the device it was given
+   (address and length), and copies each finished rectangle of its
+   backing to the buffer, as 32 bits or as 5-6-5. One mode. Unit
+   `screen`, in the serial profile; with no such device it serves
+   nothing. All it shows yet is the service's start colour.
+   **Decided (2026-12-07): the buffer's address is a fact of the
+   board in `dtsvc`** (the last 8 MB below 1 GB on a Pi 5 with a
+   firmware mailbox), not what the firmware answered. Devices are
+   registered once, at boot, by the enumerator, which holds the
+   platform capability and cannot speak to the firmware; the
+   firmware's driver is started later and holds no such capability.
+   Giving it one, or registering devices after boot, is a larger
+   change than this is worth while the firmware's answer can be
+   checked: the display service refuses to draw when the two
+   disagree, and says both. The kernel refuses the registration if
+   the range lies in memory it was given.
+   Open: the buffer is mapped as a device's registers are (uncached),
+   so a full-screen copy is slow, and a mapping that gathers writes
+   is owed; 32 bits needs two lines in config.txt, which `update`
+   does not write; nothing reads the monitor's EDID; a terminal or
+   the desktop on it, and USB keys and pointer into the compositor.
 6. NVMe, written under QEMU (`-device nvme`) on both ports; then the
    `brcm,bcm2712-pcie` controller and its MSI (`brcm,bcm2712-mip`).
 7. RP1 and its Ethernet (`cdns,macb`): headless is complete. SSH in

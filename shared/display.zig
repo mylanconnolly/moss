@@ -9,6 +9,21 @@ pub const modes = [_]Mode{ .{ .w = 1024, .h = 768 }, .{ .w = 1280, .h = 720 }, .
 pub fn valid(w: u32, h: u32) bool {
     return w >= 1024 and h >= 720 and w <= max_w and h <= max_h;
 }
+/// A pixel as the display service keeps it (blue in the low byte,
+/// then green, then red) as the sixteen bits of a 5-6-5 frame buffer.
+pub fn rgb565(word: u32) u16 {
+    const r: u16 = @truncate(word >> 19 & 0x1f);
+    const g: u16 = @truncate(word >> 10 & 0x3f);
+    const b: u16 = @truncate(word >> 3 & 0x1f);
+    return r << 11 | g << 5 | b;
+}
+test "a pixel in sixteen bits" {
+    try std.testing.expectEqual(@as(u16, 0xffff), rgb565(0x00ff_ffff));
+    try std.testing.expectEqual(@as(u16, 0xf800), rgb565(0x00ff_0000));
+    try std.testing.expectEqual(@as(u16, 0x07e0), rgb565(0x0000_ff00));
+    try std.testing.expectEqual(@as(u16, 0x001f), rgb565(0xff00_00ff));
+    try std.testing.expectEqual(@as(u16, 0x34d9), rgb565(0x0033_99cc));
+}
 pub fn offered(w: u32, h: u32, preferred: Mode) bool {
     if (!valid(w, h)) return false;
     if (w == preferred.w and h == preferred.h) return true;

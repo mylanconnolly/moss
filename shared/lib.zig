@@ -1409,6 +1409,11 @@ pub const DeviceKind = enum(u64) {
     /// A USB host controller (xHCI): a PCI function of class 0x0c03,
     /// programming interface 0x30. Its one owner drives every port.
     xhci = 52,
+    /// A frame buffer the machine's firmware shows on a monitor (the
+    /// Raspberry Pi 5's): memory, not registers, and no interrupt.
+    /// The word that goes with it is the address it was registered
+    /// at, for its driver to hold against what the firmware says.
+    framebuffer = 53,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1416,7 +1421,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 53;
+pub const device_kind_count = 54;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

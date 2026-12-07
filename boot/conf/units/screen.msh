@@ -1,0 +1,17 @@
+# The display server on a frame buffer the firmware shows (the
+# Raspberry Pi 5's HDMI output): the same program as the virtio-gpu
+# one, given the buffer as a device and the firmware's driver to ask
+# what it is. One mode, the firmware's. It draws nothing unless the
+# firmware's answer and the device agree.
+# Both gives are optional and `arg: 1` says so to the program: on a
+# machine with neither it shows nothing and tells whoever asks.
+{
+  image:    gpusvc
+  arg:      1
+  budget:   { user: 32mb }
+  profiles: [serial]
+  give: [
+    { tag: device, device: framebuffer, optional: true }
+    { tag: firmware, unit: firmware, optional: true }
+  ]
+}

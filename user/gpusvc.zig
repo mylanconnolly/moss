@@ -39,13 +39,25 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 // The device arrives over the boot channel (BootReq cap{device}).
 var dev_h: u64 = 0;
 
-export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
+export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     const control = usys.chanMint(chan_h, control_badge);
     if (control.err != .ok) usys.exit(168);
     const setup = boot.takeExport(chan_h, control.data[1]);
     _ = usys.capDrop(control.data[1]);
     dev_h = setup.device(.gpu);
-    if (dev_h == 0) usys.exit(169);
+    if (dev_h == 0) {
+        // No virtio-gpu: a frame buffer the firmware shows, then, and
+        // the firmware's driver to ask what it is. Chosen by what the
+        // unit file gave, not found by trying.
+        plain_dev = setup.device(.framebuffer);
+        plain_fw = setup.cap(.firmware);
+        // Neither, where the unit file says either may be missing (a
+        // machine with no screen): nothing is shown, and whoever asks
+        // is told so.
+        if (plain_dev == 0 and arg == 1) noScreen(log_h, chan_h);
+        if (plain_dev == 0 or plain_fw == 0) usys.exit(169);
+        plain = true;
+    }
     keys_chan = setup.cap(.keys);
     ptr_chan = setup.cap(.ptr);
     // The trusted-path token: the seat gives it to the compositor and to
@@ -401,6 +413,10 @@ fn fbWrite(off: usize, src: [*]const u8, len: usize) void {
 /// the scanout — the per-rect path a commit takes, so only the damaged
 /// region crosses the virtio boundary instead of the whole scanout.
 fn transferFlushRect(r: Rect) bool {
+    if (plain) {
+        copyOut(r);
+        return true;
+    }
     const x: u32 = @intCast(r.x);
     const y: u32 = @intCast(r.y);
     const w: u32 = @intCast(r.w);
@@ -408,6 +424,100 @@ fn transferFlushRect(r: Rect) bool {
     if (submitCmd(cmdTransfer(x, y, w, h), 64) != resp_ok_nodata) return false;
     if (submitCmd(cmdFlush(x, y, w, h), 64) != resp_ok_nodata) return false;
     return true;
+}
+
+// ------------------------------------------------ a plain frame buffer
+
+// The other way out to a monitor: memory the machine's firmware shows
+// (the Raspberry Pi 5's). There is no device to tell: what is drawn in
+// the backing is copied to it, a rectangle at a time. One mode, the
+// firmware's; its pixels are 32 bits laid out as the backing's, or 16.
+var plain = false;
+var plain_dev: u64 = 0;
+var plain_fw: u64 = 0;
+var plain_va: u64 = 0;
+var plain_pitch: usize = 0;
+var plain_bytes: usize = 4;
+
+fn noScreen(log_h: u64, chan_h: u64) noreturn {
+    _ = usys.log(log_h, "gpu: this machine has no screen this draws to; serving nothing");
+    while (true) {
+        const r = usys.recvMsg(chan_h);
+        if (r.err == .peer_dead) usys.exit(0);
+        if (r.err != .ok) continue;
+        if (r.cap != 0) _ = usys.capDrop(r.cap);
+        _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = 19 } }, 0, r.token);
+    }
+}
+
+fn plainFail(log_h: u64, comptime fmt: []const u8, args: anytype) noreturn {
+    var line: [200]u8 = undefined;
+    _ = usys.warn(log_h, std.fmt.bufPrint(&line, fmt, args) catch "gpusvc: the firmware's frame buffer cannot be used");
+    usys.exit(178);
+}
+
+/// Ask the firmware what it shows, hold that against the device this
+/// was given, and map it. Nothing is drawn unless every number agrees.
+fn plainStart(log_h: u64) void {
+    const s = switch (usys.callTyped(shared.FwReq, shared.FwResp, plain_fw, .screen, 0)) {
+        .ok => |rep| switch (rep) {
+            .screen => |x| x,
+            else => plainFail(log_h, "gpusvc: the firmware's driver did not say what the screen is", .{}),
+        },
+        .err => plainFail(log_h, "gpusvc: the firmware's driver did not answer", .{}),
+    };
+    const w: u32 = @truncate(s.size);
+    const h: u32 = @truncate(s.size >> 32);
+    const pitch: u32 = @truncate(s.format);
+    const at = s.where & 0xffff_ffff;
+    const len = s.where >> 32;
+    if (len == 0) plainFail(log_h, "gpusvc: the firmware shows no picture (no monitor was found when the board started?)", .{});
+    const info = usys.deviceInfo(plain_dev);
+    if (info.err != .ok) usys.exit(179);
+    if (at != info.data[3] or len > info.data[2]) plainFail(log_h, "gpusvc: the firmware's frame buffer is at {x} for {d} bytes, and the device given is at {x} for {d}; not drawn to", .{ at, len, info.data[3], info.data[2] });
+    if (!shared.display.valid(w, h)) plainFail(log_h, "gpusvc: the firmware's picture is {d}x{d}, which this does not draw (1024x720 to {d}x{d})", .{ w, h, shared.display.max_w, shared.display.max_h });
+    if (pitch != w * 4 and pitch != w * 2) plainFail(log_h, "gpusvc: the firmware's picture has {d} bytes in a row of {d} pixels; 16 or 32 bits a pixel are drawn", .{ pitch, w });
+    if (@as(u64, pitch) * h > len) plainFail(log_h, "gpusvc: the firmware's frame buffer is {d} bytes, too few for {d} rows of {d}", .{ len, h, pitch });
+    const m = usys.mmioMap(plain_dev);
+    if (m.err != .ok) plainFail(log_h, "gpusvc: the frame buffer could not be mapped", .{});
+    plain_va = m.data[0];
+    plain_pitch = pitch;
+    plain_bytes = pitch / w;
+    fb_w = w;
+    fb_h = h;
+    fb_stride = @as(usize, w) * 4;
+    preferred_mode = .{ .w = w, .h = h };
+    var idbuf: [24]u8 = undefined;
+    monitor_id = shared.strToWords(std.fmt.bufPrint(&idbuf, "screen-{d}x{d}", .{ w, h }) catch "screen");
+    var l: [96]u8 = undefined;
+    _ = usys.log(log_h, std.fmt.bufPrint(&l, "gpu: the firmware's screen, {d}x{d}, {d} bits a pixel", .{ w, h, plain_bytes * 8 }) catch "gpu: the firmware's screen");
+}
+
+/// Copy one rectangle of the backing to the screen.
+fn copyOut(r: Rect) void {
+    const chunk_bytes = chunk_pages * 4096;
+    var y = r.y;
+    while (y < r.y + r.h) : (y += 1) {
+        var off = y * fb_stride + r.x * 4;
+        var d = plain_va + y * plain_pitch + r.x * plain_bytes;
+        var left = r.w;
+        while (left > 0) {
+            const c = off / chunk_bytes;
+            const within = off - c * chunk_bytes;
+            const n = @min(left, (chunk_bytes - within) / 4);
+            const src: [*]const u32 = @ptrFromInt(fb_va[c] + within);
+            if (plain_bytes == 4) {
+                const dst: [*]volatile u32 = @ptrFromInt(d);
+                for (0..n) |i| dst[i] = src[i];
+            } else {
+                const dst: [*]volatile u16 = @ptrFromInt(d);
+                for (0..n) |i| dst[i] = shared.display.rgb565(src[i]);
+            }
+            off += n * 4;
+            d += n * plain_bytes;
+            left -= n;
+        }
+    }
 }
 
 // -------------------------------------------------------- surfaces
@@ -1721,7 +1831,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, if (ok) .ok else .{ .gpu_err = .{ .code = 22 } }, 0, token);
             },
             .output_mode => |q| {
-                const mode: ?shared.display.Mode = if (q.index < shared.display.modes.len) shared.display.modes[@intCast(q.index)] else if (q.index == shared.display.modes.len and preferredIsExtra()) preferred_mode else null;
+                const mode: ?shared.display.Mode = if (plain) (if (q.index == 0) preferred_mode else null) else if (q.index < shared.display.modes.len) shared.display.modes[@intCast(q.index)] else if (q.index == shared.display.modes.len and preferredIsExtra()) preferred_mode else null;
                 if (mode) |m| {
                     _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .mode = .{ .wh = shared.packPair(m.w, m.h) } }, 0, token);
                 } else {
@@ -2035,11 +2145,13 @@ fn gpudrv(log_h: u64, chan_h: u64) noreturn {
     if (n.err != .ok) usys.exit(170);
     irq_notif = n.data[0];
 
-    dev = virtio.Dev.open(dev_h, .gpu) orelse {
-        _ = usys.warn(log_h, "gpusvc: the device handed to us is not a virtio-gpu");
-        usys.exit(172);
-    };
-    if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);
+    if (!plain) {
+        dev = virtio.Dev.open(dev_h, .gpu) orelse {
+            _ = usys.warn(log_h, "gpusvc: the device handed to us is not a virtio-gpu");
+            usys.exit(172);
+        };
+        if (usys.irqBind(dev_h, irq_notif, 0) != .ok) usys.exit(173);
+    }
     // NB: do NOT notifyBind the device IRQ to this thread's recv. gpusvc
     // waits on the IRQ directly (notifyWait in submitCmd); it never serves
     // the device from recv. Binding it would let a virtio-gpu interrupt
@@ -2074,6 +2186,23 @@ fn gpudrv(log_h: u64, chan_h: u64) noreturn {
         remaining -= pages;
     }
 
+    if (plain) {
+        plainStart(log_h);
+        cursor_x = fb_w / 2;
+        cursor_y = fb_h / 2;
+        fillFb();
+        copyOut(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
+    } else virtioStart(log_h);
+
+    if (!readbackOk()) {
+        _ = usys.warn(log_h, "gpusvc: framebuffer readback mismatch");
+        usys.exit(186);
+    }
+    _ = usys.log(log_h, "gpu: scanout up");
+    afterScanout(chan_h);
+}
+
+fn virtioStart(log_h: u64) void {
     const features = dev.negotiate(f_edid, 0) orelse usys.exit(176);
     if (!dev.queueSetup(q_ctl, q_num, vq_dev, vq_dev + 512, vq_dev + 1024)) usys.exit(177);
     dev.driverOk();
@@ -2127,12 +2256,9 @@ fn gpudrv(log_h: u64, chan_h: u64) noreturn {
     if (submitCmd(cmdSetScanout(), 64) != resp_ok_nodata) usys.exit(183);
     if (submitCmd(cmdTransfer(0, 0, fb_w, fb_h), 64) != resp_ok_nodata) usys.exit(184);
     if (submitCmd(cmdFlush(0, 0, fb_w, fb_h), 64) != resp_ok_nodata) usys.exit(185);
+}
 
-    if (!readbackOk()) {
-        _ = usys.warn(log_h, "gpusvc: framebuffer readback mismatch");
-        usys.exit(186);
-    }
-    _ = usys.log(log_h, "gpu: scanout up");
+fn afterScanout(chan_h: u64) noreturn {
 
     // If the seat gave us a keyboard and/or a pointer, take them — input
     // routes to the surface with focus / under the cursor (the compositor
@@ -2172,6 +2298,8 @@ fn unrefResource(id: u32) void {
 /// bounded and reused; a refused mode leaves the old scanout usable.
 fn switchMode(w: u32, h: u32) bool {
     if (w == fb_w and h == fb_h) return true;
+    // The firmware's screen has the one mode.
+    if (plain) return false;
     const old_w = fb_w;
     const old_h = fb_h;
     const old_id = res_id;

@@ -220,6 +220,30 @@ fn enumerate(log_h: u64, fdt: dt.Fdt) void {
         // is, its driver learns from the link's.
         if (k.kind == .pcie_ext) registerAt(log_h, .nvme, ext_link_window, 0x4000);
     }
+    registerScreen(log_h, fdt);
+}
+
+/// The Pi 5's firmware keeps its frame buffer in the last 8 MB below
+/// 1 GB and leaves that out of the memory it describes; the tree has
+/// no node for it (the firmware writes one only when the tree's own
+/// `fb` node is off). Registered there on the strength of the board
+/// (the link RP1 is behind) and of a firmware to ask (its mailbox).
+/// The address goes with the device, and its driver holds it against
+/// what the firmware answers before it writes a pixel.
+const pi5_screen_at: u64 = 0x3f80_0000;
+const pi5_screen_len: u64 = 0x80_0000;
+
+fn registerScreen(log_h: u64, fdt: dt.Fdt) void {
+    if (fdt.deviceByPath("/axi/pcie@1000120000") == null) return;
+    if (fdt.deviceByCompatible(&.{"brcm,bcm2835-mbox"}) == null) return;
+    if (nfound == max_found) return;
+    const r = usys.platformRegister(platform_h, @intFromEnum(shared.DeviceKind.framebuffer), pi5_screen_at, pi5_screen_len, 0, pi5_screen_at);
+    if (r.err != .ok) {
+        _ = usys.warn(log_h, if (r.err == .denied) "dtsvc: the kernel refused the firmware's frame buffer as a device (it lies in memory the kernel was given, or over a device); no screen" else "dtsvc: the firmware's frame buffer could not be registered; no screen");
+        return;
+    }
+    found[nfound] = .{ .cap = r.data[0], .kind = @intFromEnum(shared.DeviceKind.framebuffer) };
+    nfound += 1;
 }
 
 /// The CPU address of the external PCIe link's memory window.

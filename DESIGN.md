@@ -4326,6 +4326,27 @@ process stopped during preview, timed rollback, and reading the confirmed
 preference before reopening Settings. QMP screenshots cover both 1920×1080
 and 1024×768 and the return to the default geometry.
 
+**A second way out: a frame buffer the firmware shows (2026-12-07,
+the Raspberry Pi 5; drawn on no machine yet).** The display server
+keeps its backing and everything above it; only the last step differs.
+Where virtio-gpu is told "transfer this rectangle, flush it", here the
+rectangle is copied from the backing into the buffer, 32 bits as they
+are or packed to 5-6-5. Which way is chosen by what the unit file gave
+(a `gpu` device, or a `framebuffer` device and the firmware's driver),
+never by trying one and falling to the other.
+
+The buffer is a device kind of its own, `framebuffer`: memory rather
+than registers, no interrupt, one holder. On the Pi 5 the firmware's
+picture is fixed before the kernel starts (ROADMAP has what was read
+about it), so there is one mode and the output protocol's mode list
+has one entry. The firmware's driver (`vcfw`) answers `FwReq.screen`
+with the size, the bytes in a row, the address and the length, as
+numbers; the bytes in a row are believed over the depth the firmware
+claims. The display server holds that address and length against the
+device it was given and draws only when they agree: the device was
+registered from a fact of the board, not from the firmware's answer
+(ROADMAP, decided 2026-12-07, and why).
+
 **Stage 1: virtio-gpu and a scanout (as built, 2026-09-07).** The M3's
 aarch64 QEMU virt boot brings no framebuffer — only x86's Limine boot
 does, which `kernel/fbcon.zig` rides — so on the development machine
