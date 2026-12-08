@@ -196,8 +196,9 @@ const Unit = struct {
     /// boot only, whatever the profile: the unit that puts the
     /// standing arguments back.
     once: bool = false,
-    /// One-shot (a drill step): exit 0 starts the units that wait on it
-    /// (`after: name`); a non-zero exit takes the system down.
+    /// One-shot (a step): exit 0 starts the units that wait on it
+    /// (`after: name`); a non-zero exit takes the system down, unless
+    /// the unit has a restart budget, and then it is run again.
     oneshot: bool = false,
     after: []const u8 = "",
     /// `script: path`: handed over as the argument text (mshrun reads
@@ -1375,8 +1376,23 @@ fn superviseDeaths() void {
         }
         if (u.oneshot) {
             if (st.data[1] != 0) {
-                warnLine("init: drill step failed: ", u.name);
-                shutdown(st.data[1]);
+                // A drill's step ends the boot when it fails. A
+                // machine's step (one with a restart budget: the first
+                // boot's setup) is run again, and out of budget is
+                // left down with what waits on it not started.
+                if (u.max_restarts == 0) {
+                    warnLine("init: drill step failed: ", u.name);
+                    shutdown(st.data[1]);
+                }
+                if (u.restarts >= u.max_restarts) {
+                    warnLine("init: step failed and is out of tries; what waits on it is not started: ", u.name);
+                    letGo(u);
+                    continue;
+                }
+                u.restarts += 1;
+                usys.sleepMs(100 * u.restarts);
+                if (activate(u)) warnLine("init: step failed; running it again: ", u.name);
+                continue;
             }
             logLine("init: step done: ", u.name);
             // Before what follows it is started: its slot is the room.
@@ -1384,6 +1400,7 @@ fn superviseDeaths() void {
             u.done = true;
             for (units[0..nunits]) |*next| {
                 if (!next.up and next.ctl == 0 and !next.done and std.mem.eql(u8, next.after, u.name) and next.profiles & profile_bit != 0) {
+                    if (!applicable(next, 0)) continue;
                     if (!ensureUp(next)) warnLine("init: step failed to start: ", next.name);
                 }
             }

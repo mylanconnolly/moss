@@ -75,7 +75,13 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     // `enrolled`: does this machine have a user at all?
     if (std.mem.eql(u8, name, "enrolled")) {
         return switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .enrolled, 0)) {
-            .ok => |r| .{ .bool = r == .ok },
+            .ok => |r| switch (r) {
+                .ok => .{ .bool = true },
+                .denied => .{ .bool = false },
+                // A refusal is not "nobody": read as that, it had a
+                // machine ask for its first user at every boot.
+                else => it.fail("enrolled: the session manager refused to say", .{}),
+            },
             .err => it.fail("enrolled: the session manager did not answer", .{}),
         };
     }

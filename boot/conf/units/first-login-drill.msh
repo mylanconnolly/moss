@@ -1,0 +1,20 @@
+# What follows the first boot's setup in its drill (profile firstboot):
+# the front door's login form (scripts/gui-session.msh), started when
+# the setup has ended. The drill signs in as the user the setup made.
+{
+  image:     mshrun
+  script:    scripts/gui-session.msh
+  grant:     [log, bootfs]
+  budget:    { user: 24mb }
+  profiles:  [firstboot]
+  essential: true
+  after:     first-boot-drill
+  give: [
+    { tag: display, unit: compositor }
+    { tag: font, unit: fontsvc }
+    { tag: sess, unit: usersvc-first }
+    { tag: buf, shm: 1 }
+    { tag: locale, unit: localesvc }
+    { secret: conf/trust.token }
+  ]
+}

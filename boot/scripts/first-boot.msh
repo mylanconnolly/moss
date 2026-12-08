@@ -1,0 +1,66 @@
+# The first boot's setup: what a new machine needs settled before
+# anyone can sign in, asked in one order by one program (units
+# first-boot and, under its drill, first-boot-drill). The login screen
+# starts when this has ended.
+#
+# Each step asks the system whether it is owed and is run until it is
+# not. Nothing records that "setup was done": a machine that lost power
+# half way through picks up at the step it had reached, and one already
+# set up passes through without drawing anything. A new step is a
+# question the system can answer, a form, and a line in the list at the
+# bottom, in the place its order calls for.
+#
+# The volume's passphrase is not a step here. It is asked before there
+# is a volume to hold a program's state or a user's record, by the key
+# service that owns the partition (unit sysvol).
+
+# Step 1: the first account, an administrator, with a name and a
+# passphrase typed twice. The form checks what it can see; the session
+# manager checks the rest and honours the request only while the
+# machine has no user at all, so this is not a way in later. What it
+# refuses is said in the form, which stays up. A trusted surface:
+# nothing else can draw one like it.
+def account [] {
+  gui {
+    init:    { note: "No one has an account on this machine yet.", done: false }
+    title:   "moss"
+    trusted: true
+    view: (fn [state] {
+        {
+          kind: "column"
+          children: [
+            { kind: "label", role: "title", text: "Welcome to moss" }
+            { kind: "label", text: "Create the first account. It will be an administrator." }
+            { kind: "label", muted: true, text: $state.note }
+            { kind: "field", id: "user", label: "name" }
+            { kind: "field", id: "pass", label: "passphrase", secret: true }
+            { kind: "field", id: "again", label: "again", secret: true }
+            { kind: "button", id: "create", label: "create account", variant: "primary" }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "create" => {
+            if ($ev.fields.user == "") or ($ev.fields.pass == "") {
+              { note: "A name and a passphrase are both needed.", done: false }
+            } else {
+              if ($ev.fields.pass == $ev.fields.again) {
+                match (enroll $ev.fields.user $ev.fields.pass) {
+                  ok $who => { { note: "", done: true } }
+                  err $e => { { note: ("That did not work: " + $e + "."), done: false } }
+                }
+              } else {
+                { note: "Those two passphrases were not the same.", done: false }
+              }
+            }
+          }
+          _ => $state
+        }
+      })
+  }
+}
+
+# The steps, in their order.
+while (not (enrolled)) { account }
+log "first-boot: this machine is set up"

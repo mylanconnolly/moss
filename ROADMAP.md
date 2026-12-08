@@ -3121,11 +3121,43 @@ Order (each step ends gate-green):
    only while no record exists and only from the unbadged holder;
    the passphrase seals a fresh identity and is kept nowhere. Users
    after the first are an administrator's to make.
-   NOT YET RUN ON THE BOARD, and NO GATE ROW MAKES A FIRST USER:
-   every drill's volume has the drills' users before a session
-   manager starts. Owed: that row (a volume with none, the form
-   driven over QMP); the same step on a machine with only a serial
-   console; a passphrase's strength said to the person choosing it.
+   Run on the board the same evening, it asked for the first account
+   for ever, and again after a restart: the session manager's gate
+   on who may ask what was written before these two requests and
+   refused both to every caller, before their handlers ran. The
+   shell command read the refusal as "nobody is enrolled", so the
+   form came up; the account was refused; the form came up. No gate
+   row made a first user, which is the whole of why it shipped. Now
+   the gate admits the front door's two questions, a refusal of
+   `enrolled` is an error and not an answer, and the row exists.
+   **The first boot's setup is a program of its own (2026-12-07,
+   asked for by the user after that run: one application that has
+   the first boot's steps happen in one order).** scripts/first-boot.msh,
+   unit first-boot: a step (`oneshot`) after the volume's desired
+   state is applied, and the login screen is `after` it, so there is
+   no login before there is someone to sign in as, and the login
+   script is the login and nothing else. Each step asks the system
+   whether it is owed and runs until it is not; nothing records
+   "setup was done", so a machine that lost power half way resumes
+   at the step it had reached and a machine set up passes through.
+   One step today, the first account, whose form stays up and says
+   what the session manager refused. The unit holds what its steps
+   need (the session manager's channel) and no more; a step added
+   later brings its own give. The volume's passphrase stays with
+   the key service that owns the partition: it is asked before
+   there is a volume for any program's state.
+   A machine's step must not end the boot the way a drill's does:
+   a `oneshot` with a restart budget is run again when it fails, and
+   out of tries is left down with what waits on it not started (the
+   screen has no login; the serial console says why).
+   Gate row `firstboot` (both ports): a volume with no user, the
+   setup form typed over QMP, the program ending, the login form
+   following it, and that user signing in with the passphrase just
+   chosen. Not drilled: the retry of a failed step. Owed: the same
+   setup on a machine with only a serial console; more steps where
+   a machine needs them (its name, its time zone, its network), each
+   with its own give; a passphrase's strength said to the person
+   choosing it.
    Owed, and known when the desktop was first wired (the first of
    these is what the paragraph above replaces on a board; the drills
    keep their seeded accounts):

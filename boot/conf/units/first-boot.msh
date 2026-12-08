@@ -1,0 +1,28 @@
+# The first boot's setup (scripts/first-boot.msh), on the firmware's
+# screen: what a new machine needs settled before anyone can sign in,
+# asked in one order by one program. A step, so the login screen
+# (gui-screen, `after` this) comes up when it has ended and not before;
+# on a machine already set up it ends at once.
+#
+# It holds what its steps need and no more: the session manager, for
+# the first user's making. A failure does not end the boot (the restart
+# budget): it is run again, and out of tries the screen has no login
+# and the serial console says why.
+{
+  image:    mshrun
+  script:   scripts/first-boot.msh
+  grant:    [log, bootfs]
+  budget:   { user: 24mb }
+  profiles: [serial]
+  oneshot:  true
+  restart:  { max: 3 }
+  after:    apply
+  give: [
+    { tag: display, unit: screen }
+    { tag: font, unit: fontsvc }
+    { tag: sess, unit: usersvc-screen }
+    { tag: buf, shm: 1 }
+    { tag: locale, unit: localesvc }
+    { secret: conf/trust.token }
+  ]
+}

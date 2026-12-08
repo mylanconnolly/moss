@@ -440,6 +440,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.firstboot_test) {
+        _ = sched.spawn("boot-watch", firstbootTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.update_test) {
         _ = sched.spawn("boot-watch", updateTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1159,6 +1165,13 @@ fn gtrustTestWorker(_: u64) void {
 /// stack, in one boot.
 fn gsessionTestWorker(_: u64) void {
     systemDrill("gsession");
+}
+
+/// The first-boot drill (profile `firstboot`): a volume with no user on
+/// it. The setup program makes the first one at its form, and the login
+/// that follows it signs that user in.
+fn firstbootTestWorker(_: u64) void {
+    systemDrill("firstboot");
 }
 
 fn lconsoleTestWorker(_: u64) void {

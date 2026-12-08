@@ -324,9 +324,12 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
         // Badge 0 (the unbadged channel: the drill, an admin) may open
         // and end sessions; a session (its own badge) may only share; a
         // caller through the fabric (the published channel's badge) may
-        // only ask for a record.
+        // only ask for a record. Whether the machine has a user, and the
+        // making of its first, are the front door's to ask: the gate
+        // refused both to everyone until 2026-12-07, so a machine with
+        // no user asked for its first one for ever.
         const admin_only = switch (req) {
-            .login, .wait, .logout => true,
+            .login, .wait, .logout, .enrolled, .enroll => true,
             else => false,
         };
         const remote_ok = req == .record or req == .home_challenge;
@@ -392,7 +395,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
             },
             .enroll => |e| {
                 lock();
-                const res: shared.SessResp = if (r.badge != 0) .denied else enroll(e.name, e.pass);
+                const res = enroll(e.name, e.pass);
                 unlock();
                 reply(res);
             },

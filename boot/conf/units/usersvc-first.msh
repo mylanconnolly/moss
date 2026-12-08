@@ -1,0 +1,18 @@
+# The session manager of the first-boot drill (profile firstboot):
+# usersvc-gui without the step that writes the drills' users before it,
+# so its volume has nobody on it until the setup program makes someone.
+{
+  image:    users
+  arg:      1
+  budget:   { kobj: 8mb, user: 360mb }
+  grant:    [log, spawner, bootfs]
+  profiles: [firstboot]
+  give: [
+    { tag: view, fs: conf/users, ro: false, mkdir: true }
+    { tag: home, fs: home, ro: false }
+    { tag: shares, fs: conf/shares, ro: false, mkdir: true }
+    { tag: conf, fs: conf/app, ro: true, mkdir: true }
+    { tag: store, fs: img, ro: true }
+    { tag: init, self: true }
+  ]
+}

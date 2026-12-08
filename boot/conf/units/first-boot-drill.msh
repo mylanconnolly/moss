@@ -1,0 +1,20 @@
+# The first boot's setup under a drill (profile firstboot): the program
+# a machine runs (scripts/first-boot.msh), on the drill's compositor and
+# a session manager whose volume has no user. No restart budget: a
+# drill's step that fails ends the boot.
+{
+  image:    mshrun
+  script:   scripts/first-boot.msh
+  grant:    [log, bootfs]
+  budget:   { user: 24mb }
+  profiles: [firstboot]
+  oneshot:  true
+  give: [
+    { tag: display, unit: compositor }
+    { tag: font, unit: fontsvc }
+    { tag: sess, unit: usersvc-first }
+    { tag: buf, shm: 1 }
+    { tag: locale, unit: localesvc }
+    { secret: conf/trust.token }
+  ]
+}

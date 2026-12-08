@@ -1,15 +1,15 @@
 # The login screen on the firmware's screen (the Raspberry Pi 5's
 # monitor): on that screen's display server, for as long as the
-# machine runs, and the first user's making where there is none
-# (scripts/screen-login.msh). Not
-# essential: the serial console is what the boot stands on.
+# machine runs (scripts/screen-login.msh), started when the first
+# boot's setup has ended (first-boot), so there is someone to sign in
+# as. Not essential: the serial console is what the boot stands on.
 {
   image:    mshrun
   script:   scripts/screen-login.msh
   grant:    [log, bootfs]
   budget:   { user: 24mb }
   profiles: [serial]
-  after:    apply
+  after:    first-boot
   give: [
     { tag: display, unit: screen }
     { tag: font, unit: fontsvc }

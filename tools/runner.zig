@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
+const Kind = enum { usb, usbhid, firstboot, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -79,7 +79,14 @@ const specs = [_]Spec{
     .{ .name = "init", .pass = "init-test: PASS" },
     .{ .name = "sandbox", .pass = "sandbox-test: PASS" },
     .{ .name = "flap", .pass = "flap-test: PASS" },
-    .{ .name = "blk", .kind = .blk, .pass = "blk-test: PASS", .extra = "blkuser: ring speedup", .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID", .extra2 = "sdhci: a card of 4096 MB", .extra3 = "partdrill: PASS (nvme)",
+    .{
+        .name = "blk",
+        .kind = .blk,
+        .pass = "blk-test: PASS",
+        .extra = "blkuser: ring speedup",
+        .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID",
+        .extra2 = "sdhci: a card of 4096 MB",
+        .extra3 = "partdrill: PASS (nvme)",
         // How much is said (shared.LogLevel): the boot says `quiet`, so
         // init and every unit keep to warnings — but for the four it
         // names in `debug=`, whose lines are this drill's markers, and
@@ -118,6 +125,7 @@ const specs = [_]Spec{
     .{ .name = "gui", .kind = .gui, .pass = "gui-test: PASS", .extra = "gui: done count=1", .append = "profile=gui" },
     .{ .name = "guilogin", .kind = .guilogin, .pass = "guilogin-test: PASS", .extra = "gui: login who=alice", .append = "profile=guilogin" },
     .{ .name = "gtrust", .kind = .gtrust, .pass = "gtrust-test: PASS", .extra = "gui: tlogin who=alice", .append = "profile=gtrust" },
+    .{ .name = "firstboot", .kind = .firstboot, .pass = "firstboot-test: PASS", .extra = "gui: session ok who=ada", .always_extra = "usersvc: the first user, an administrator: ada", .append = "profile=firstboot", .timeout_s = 120 },
     .{ .name = "gsession", .kind = .gsession, .pass = "gsession-test: PASS", .extra = "gui: session ok who=alice", .append = "profile=gsession", .timeout_s = 120 },
     .{ .name = "lconsole", .kind = .lconsole, .pass = "lconsole-test: PASS", .extra = "login: session ok who=alice", .append = "profile=lconsole", .timeout_s = 120 },
     .{ .name = "gisession", .kind = .gisession, .pass = "gisession-test: PASS", .extra = "gui: session ok who=alice", .append = "profile=gisession", .timeout_s = 120 },
@@ -572,7 +580,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .browse) return runBrowse(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser) try makeDisk(disk);
 
     if (spec.kind == .sysvol) try makeSysvolDisk(disk);
 
@@ -793,7 +801,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // (the shell's filesystem view).
         // The GUI front door: the graphical devices, a disk for the users
         // volume, and QMP to type and screendump.
-        .gseat, .gsession, .lconsole, .gisession, .gboom => {
+        .gseat, .gsession, .firstboot, .lconsole, .gisession, .gboom => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -940,6 +948,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .gsession) {
         if (!try gsessionDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .firstboot) {
+        if (!try firstbootDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .lconsole) {
         if (!try lconsoleDrive(spec, log_path, polls)) return false;
@@ -3426,6 +3437,41 @@ fn gsessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             return false;
         }
     }
+    return true;
+}
+
+/// The first-boot drill (`firstboot`): a volume nobody has an account
+/// on. The setup program's form is first: we make "ada" there, with her
+/// passphrase typed twice. The program ends, the login form that waits
+/// on it comes up, and ada signs in with what she just chose: the
+/// record the setup wrote is one a login unseals.
+fn firstbootDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (!try waitLogN(log_path, "gui: ready", 1, "the setup form never rendered", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    for ([_][]const u8{ "ada", "ada-pass", "ada-pass" }) |text| {
+        if (!q.typeText(text)) return sfail(spec, log_path, "type into the setup form");
+        sleepMs(100);
+        _ = q.sendKey("tab");
+        sleepMs(100);
+    }
+    _ = q.sendKey("ret");
+    if (!try waitLogN(log_path, "usersvc: the first user, an administrator: ada", 1, "the setup form made no user", spec, polls)) return false;
+    if (!try waitLogN(log_path, "init: step done: first-boot-drill", 1, "the setup program did not end once the user was made", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: ready", 2, "the login form never followed the setup", spec, polls)) return false;
+    for ([_][]const u8{ "ada", "ada-pass" }) |text| {
+        if (!q.typeText(text)) return sfail(spec, log_path, "type into the login form");
+        sleepMs(100);
+        _ = q.sendKey("tab");
+        sleepMs(100);
+    }
+    _ = q.sendKey("ret");
+    if (!try waitLogN(log_path, "usersvc: session opened for ada", 1, "the user the setup made could not sign in", spec, polls)) return false;
     return true;
 }
 
