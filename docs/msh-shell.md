@@ -69,8 +69,9 @@ flowchart LR
 ```
 
 A line is one or more statements separated by `;`. Each is run in
-order, and the value of each is shown. A statement that makes nothing
-(`let`, `def`, a `for`) shows nothing.
+order, and the value of the last is shown. A statement that makes
+nothing (`let`, `def`, a `for`) shows nothing. A script is different:
+there, each top-level statement's value is shown as it is made.
 
 How a value looks depends on what it is:
 
@@ -79,7 +80,7 @@ How a value looks depends on what it is:
 | nothing (`null`) | no line at all |
 | a string | its text |
 | a number, a bool | itself; a float always with its fraction (`3.0`) |
-| a list | one item to a line |
+| a list | one item to a line; a list or a record inside it is written on its line as `[2, 3]` or `{a: 1}` |
 | a record | `name: value`, one field to a line, the values lined up |
 | a table, or a list of like records | a header, a rule, and one row to a line in aligned columns |
 | `ok VALUE` | the value, as above; so `ok` with nothing shows nothing |
@@ -138,8 +139,8 @@ A line that cannot run stops, and the reason is printed after
 `error: `. That covers a line that does not parse, a type mismatch, an
 argument of the wrong shape, an unknown command, an unhandled `err`.
 The statements before the failing one on the same line have already
-run, so what they defined or wrote stays, but nothing of the line is
-shown except the error. The session is unharmed: variables and
+run, so what they defined or wrote stays; only the error is shown, as
+only the last statement's value would have been. The session is unharmed: variables and
 functions defined before are still there.
 
 One error is about size: every line is evaluated in 2 MB of memory,

@@ -508,6 +508,8 @@ c: 4
 
 A field's name is a bare word, and any word will do, the language's
 own included. It cannot be quoted, so a name cannot have a space in it.
+A record has one field of a name: writing the same name twice is
+refused.
 
 ```msh
 > { if: 1, let: 2 } | keys
@@ -625,7 +627,7 @@ messages.
 |---|---|
 | int, float, string, bool | Itself. A float keeps its fraction. |
 | nothing | Nothing at all. |
-| list | One item to a line. |
+| list | One item to a line. A list or a record inside it is written on its line: `[2, 3]`, `{a: 1}`. |
 | record | One `name: value` to a line, the values lined up. |
 | table, or a list of like records | Columns under a header. |
 | `ok v` | What `v` is shown as. |

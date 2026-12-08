@@ -5022,7 +5022,8 @@ const shell_script = [_]Step{
     .{ .send = "ls data/smoke? | where size > 0 | get name", .expect = "hi.txt" },
     .{ .send = "ls data/smoke? | select name size", .expect = "hi.txt  26" },
     .{ .send = "let n = (ls data/smoke? | len); if $n == 1 { echo \"one file\" } else { echo many }", .expect = "one file" },
-    .{ .send = "for f in (ls data/smoke? | get name) { echo \"file: ${f}\" }", .expect = "file: hi.txt" },
+    // A loop has no value of its own: what it gathered is shown.
+    .{ .send = "let seen = \"\"; for f in (ls data/smoke? | get name) { let seen = $seen + \"file: ${f} \" }; $seen", .expect = "file: hi.txt" },
     .{ .send = "let i = 0; while $i < 3 { let i = $i + 1 }; $i", .expect = "3" },
     .{ .send = "tree data", .expect = "hi.txt" },
     .{ .send = "ls data/smoke? | select name > data/listing.txt", .expect = "" },

@@ -372,10 +372,9 @@ network, so they exist and fail there where the shell's are absent; a
 script whose last value is not data (a result, say) returns nothing
 through `run mshrun`, silently; the desktop Terminal's shell is given
 neither the program store nor the session manager, so `use NAME`,
-`install`, `share` and `passwd` do not work there; a line whose later
-statement fails shows nothing of the earlier ones' values; two shells
+`install`, `share` and `passwd` do not work there; two shells
 of one user each write the whole history file, and the last wins; a
-nested list is shown flattened; a record field read from JSON with a
+record field read from JSON with a
 space in its name is written by `to-data` as text `from-data` refuses;
 no verb sorts a plain list.
 **Names, operators and strings say one thing each** (2026-12-08,
@@ -435,6 +434,25 @@ drive. Found on the way: `\|` inside code in a table cell showed its
 backslash, on the site and in `help`; the backslash is the table's,
 and is dropped. Open: search inside moss (`help` has none); the
 signature blocks (`sig`) are not coloured.
+**msh: what was quietly wrong says so** (2026-12-08; a list drawn up by
+probing the interpreter after the pages, and the user's "fix the
+quietly wrong items first"). A record literal with a name twice, and a
+parameter list with one twice, are refused when read (both were kept,
+and the first found); in a data file too. `def` of a word the language
+reads for itself at the head of a statement (`if`, `let`, `match`, …)
+is refused: the function could never be called. `first` and `last`
+refuse a negative count (it was taken for none). A verb whose one
+value comes down the pipe or as an argument refuses both (`"x" | len
+3` measured "x"). `sort-by` refuses a column whose values have no
+order between them, a number and a word (the rows came back as they
+went in). A list is shown one item to a line whatever the item is: a
+list inside it as `[2, 3]`, a record as `{a: 1}` — `[1, [2, 3]]` read
+as three items, and two unlike records as one. And a loop has no
+value: `for` and `while` had their last turn's, which a prompt then
+showed. One item on the list was not a fault: a line shows its last
+statement's value only, by design, so a failing line shows only its
+error; the prompt's page said each statement's value was shown, and is
+corrected.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

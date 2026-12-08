@@ -1200,13 +1200,14 @@ pub const Interp = struct {
                     },
                     else => return self.fail("for: cannot iterate a {s}", .{iter.typeName()}),
                 };
-                var last: Value = .nothing;
+                // A loop is for what it does and has no value: it had its
+                // last turn's, which a prompt then showed.
                 if (self.frame) |fr| {
                     for (items) |item| {
                         try fr.set(self.arena, f.name, item);
-                        last = try self.evalNode(f.body);
+                        _ = try self.evalNode(f.body);
                     }
-                    return last;
+                    return .nothing;
                 }
                 // Top level: the loop variable is bound unboxed while the
                 // loop runs (no copy per row), and boxed once at the end —
@@ -1217,19 +1218,18 @@ pub const Interp = struct {
                 for (items) |item| {
                     current = item;
                     try self.bindSlot(f.name, item, null);
-                    last = try self.evalNode(f.body);
+                    _ = try self.evalNode(f.body);
                 }
                 try self.bind(f.name, current);
-                return last;
+                return .nothing;
             },
             .while_ => |w| {
-                var last: Value = .nothing;
                 var guard: usize = 0;
                 while (try self.condition(try self.evalNode(w.cond), "while")) : (guard += 1) {
                     if (guard == 100_000) return self.fail("while: iteration limit", .{});
-                    last = try self.evalNode(w.body);
+                    _ = try self.evalNode(w.body);
                 }
-                return last;
+                return .nothing;
             },
             else => return self.evalNode(n),
         }
@@ -1953,6 +1953,16 @@ pub const Interp = struct {
     /// The pure builtins. null = not one of ours.
     fn builtin(self: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
         const eql = std.mem.eql;
+        // A verb that takes its one value from the pipe or as an
+        // argument was given both: `"x" | len 3` measured "x" and said
+        // nothing of the 3.
+        if (input != null and args.len > 0) {
+            if (builtinSignature(name)) |sig| {
+                if (sig.params.len == 1 and sig.params[0].optional and (eql(u8, sig.params[0].name, "value") or eql(u8, sig.params[0].name, "text"))) {
+                    return self.fail("{s}: its value comes down the pipe or as an argument, not both", .{name});
+                }
+            }
+        }
         if (eql(u8, name, "echo")) {
             var buf: std.ArrayList(u8) = .empty;
             for (args, 0..) |a, i| {
@@ -1974,7 +1984,8 @@ pub const Interp = struct {
         }
         if (eql(u8, name, "first") or eql(u8, name, "last")) {
             const v = input.?;
-            const n: usize = if (args.len > 0) @intCast(@max(args[0].int, 0)) else 1;
+            if (args.len > 0 and args[0].int < 0) return self.fail("{s}: count is {d}; it is how many to take, 0 or more", .{ name, args[0].int });
+            const n: usize = if (args.len > 0) @intCast(args[0].int) else 1;
             const total = switch (v) {
                 .list => |l| l.len,
                 .table => |t| t.rows.len,
@@ -2029,6 +2040,13 @@ pub const Interp = struct {
             const desc = args.len > 1;
             const ci = v.table.col(key) orelse return self.fail("sort-by: no column '{s}'", .{key});
             const rows = try self.arena.dupe([]const Value, v.table.rows);
+            // Values with no order between them (a number and a word)
+            // cannot be sorted; they were left as they came, in silence.
+            for (rows) |row| {
+                if (compareValues(rows[0][ci], row[ci]) == null) {
+                    return self.fail("sort-by: column '{s}' holds a {s} and a {s}, which have no order", .{ key, rows[0][ci].typeName(), row[ci].typeName() });
+                }
+            }
             const Ctx = struct { ci: usize, desc: bool };
             std.mem.sort([]const Value, rows, Ctx{ .ci = ci, .desc = desc }, struct {
                 fn lessThan(ctx: Ctx, a: []const Value, b: []const Value) bool {
@@ -3001,13 +3019,13 @@ pub fn render(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!voi
                 const t = try tableize(a, v);
                 if (t == .table) return render(t, a, out);
             }
+            // One item to a line, whatever it is: a list inside is
+            // `[2, 3]` and a record `{a: 1}`. Each was shown in full,
+            // so `[1, [2, 3]]` read as three items and two unlike
+            // records as one.
             for (l) |item| {
-                if (item == .record or item == .list or item == .table) {
-                    try render(item, a, out);
-                } else {
-                    try renderInline(item, a, out);
-                    try out.append(a, '\n');
-                }
+                try renderInline(item, a, out);
+                try out.append(a, '\n');
             }
         },
         .record => |r| {
@@ -3583,13 +3601,13 @@ const Parser = struct {
                     .rbracket => break,
                     .comma => continue,
                     .word => |w| {
-                        if (w.len > 1 and w[w.len - 1] == ':') {
-                            try names.append(p.a(), w[0 .. w.len - 1]);
-                            try shapes.append(p.a(), try p.shapeUnion());
-                        } else {
-                            try names.append(p.a(), w);
-                            try shapes.append(p.a(), null);
+                        const typed = w.len > 1 and w[w.len - 1] == ':';
+                        const pname = if (typed) w[0 .. w.len - 1] else w;
+                        for (names.items) |have| {
+                            if (std.mem.eql(u8, have, pname)) return p.syntax("{s}: parameter `{s}` given twice", .{ what, pname });
                         }
+                        try names.append(p.a(), pname);
+                        try shapes.append(p.a(), if (typed) try p.shapeUnion() else null);
                     },
                     else => return p.syntax("{s}: parameter name expected", .{what}),
                 }
@@ -3628,6 +3646,12 @@ const Parser = struct {
             _ = p.take();
             const name = p.take();
             if (name != .word) return p.syntax("def: name expected", .{});
+            // A word the language reads for itself at the head of a
+            // statement would never reach a function of that name.
+            for ([_][]const u8{ "let", "def", "if", "for", "while" }) |kw| {
+                if (std.mem.eql(u8, name.word, kw)) return p.syntax("def: `{s}` is the language's own word and cannot name a function", .{kw});
+            }
+            if (isKeywordStart(name.word)) return p.syntax("def: `{s}` is the language's own word and cannot name a function", .{name.word});
             const ps = try p.params("def");
             const body = try p.block();
             return p.mk(.{ .def = .{ .name = name.word, .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .src = p.last_block_src } });
@@ -4204,6 +4228,11 @@ const Parser = struct {
                     _ = p.take();
                     if (w.len < 2 or w[w.len - 1] != ':') return p.syntax("record: 'key:' expected, got '{s}'", .{w});
                     const key = w[0 .. w.len - 1];
+                    // A record has one field of a name. Two were kept,
+                    // and which one a `.name` found was the first.
+                    for (fields.items) |f| {
+                        if (std.mem.eql(u8, f.key, key)) return p.syntax("record: `{s}:` given twice", .{key});
+                    }
                     const value = try p.expr();
                     try fields.append(p.a(), .{ .key = key, .value = value });
                 },
@@ -4543,7 +4572,7 @@ test "let, if, for, while, interpolation" {
     try expectOut(it, "if $x == 3 { echo yes } else { echo no }", "yes\n");
     try expectOut(it, "if $x == 4 { echo yes } else if $x == 3 { echo three } else { echo no }", "three\n");
     try expectOut(it, "let n = 0; while $n < 3 { let n = $n + 1 }; $n", "3\n");
-    try expectOut(it, "for i in [1, 2, 3] { echo \"i=${i}\" }", "i=3\n");
+    try expectOut(it, "let seen = \"\"; for i in [1, 2, 3] { let seen = $seen + \"i=${i} \" }; $seen", "i=1 i=2 i=3 \n");
     try expectOut(it, "let name = \"moss\"; echo \"hello ${name}!\"", "hello moss!\n");
     // The loop variable outlives the loop, boxed once at the end.
     try expectOut(it, "for r in [{ a: 1 }, { a: 2 }] { $r.a }; $r.a", "2\n");
@@ -5405,7 +5434,46 @@ test "a list of like records written out is sorted, selected from and read by co
     try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | sort-by a", "sort-by: input is a list whose items are not records of one shape");
     try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | select a", "select: input is a list whose items are not records of one shape");
     try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | keys", "keys: input is a list whose items are not records of one shape");
-    try expectOut(it, "[{ a: 1 }, { b: 2 }]", "a: 1\nb: 2\n");
+    try expectOut(it, "[{ a: 1 }, { b: 2 }]", "{a: 1}\n{b: 2}\n");
+}
+
+test "what was quietly wrong says so" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    // One field of a name, one parameter of a name.
+    try expectSyntax(it, "{ a: 1, b: 2, a: 3 }", "record: `a:` given twice");
+    try expectRuntime(it, "\"{ a: 1, a: 2 }\" | from-data", "from-data: record: `a:` given twice");
+    try expectSyntax(it, "def f [a, b, a] { $a }", "def: parameter `a` given twice");
+    try expectSyntax(it, "fn [x: int, x] { $x }", "fn: parameter `x` given twice");
+    // A function the language would never call.
+    for ([_][]const u8{ "let", "def", "if", "for", "while", "match", "try", "fn", "not", "true", "null", "shape" }) |kw| {
+        var buf: [64]u8 = undefined;
+        var msg: [96]u8 = undefined;
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "def {s} [x] {{ $x }}", .{kw}), try std.fmt.bufPrint(&msg, "def: `{s}` is the language's own word and cannot name a function", .{kw}));
+    }
+    try expectOut(it, "def else-wise [x] { $x }; else-wise 1", "1\n");
+    // A count is how many.
+    try expectRuntime(it, "[1, 2] | first -1", "first: count is -1; it is how many to take, 0 or more");
+    try expectRuntime(it, "[1, 2] | last -3", "last: count is -3; it is how many to take, 0 or more");
+    try expectOut(it, "[1, 2] | first 0 | len", "0\n");
+    // The pipe or an argument, not both.
+    try expectRuntime(it, "\"x\" | len 3", "len: its value comes down the pipe or as an argument, not both");
+    try expectRuntime(it, "5 | str 6", "str: its value comes down the pipe or as an argument, not both");
+    try expectOut(it, "len [1, 2, 3]", "3\n");
+    try expectOut(it, "def size-of [v] { len $v }; [9] | size-of [1, 2]", "2\n");
+    try expectOut(it, "[[1, 2], [3]] | map { len $it }", "2\n1\n");
+    // No order, no sort.
+    try expectRuntime(it, "[{ n: 2 }, { n: a }] | sort-by n", "sort-by: column 'n' holds a int and a string, which have no order");
+    try expectOut(it, "[{ n: 2 }, { n: 1.5 }] | sort-by n | get n", "1.5\n2\n");
+    // One item to a line, whatever it is.
+    try expectOut(it, "[1, [2, 3], { a: 1 }]", "1\n[2, 3]\n{a: 1}\n");
+    try expectOut(it, "[[1, 2], [3, 4]]", "[1, 2]\n[3, 4]\n");
+    // A loop has no value.
+    try expectOut(it, "for x in [1, 2] { $x }", "");
+    try expectOut(it, "let n = 0; while $n < 2 { let n = $n + 1 }", "");
+    try expectOut(it, "def last-of [xs] { for x in $xs { $x } }; (last-of [1, 2]) == null", "true\n");
 }
 
 /// The host the documentation's examples run on: the language alone,
