@@ -39,9 +39,9 @@ The other words are the network protocol's and are not expected from
 let www = (resolve www.moss.test)?
 (resolve node1.moss.test)? | len
 match (resolve nope.moss.test) {
-  ok $a => (echo "found: $a")
+  ok $a => (echo "found: ${a}")
   err nxdomain => (echo "no such name")
-  err $e => (echo "lookup failed: $e")
+  err $e => (echo "lookup failed: ${e}")
 }
 ```
 

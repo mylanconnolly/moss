@@ -439,7 +439,7 @@ The tree-sitter grammar, the formatter (`mshfmt`), the linter
   delete move one byte at a time, so editing inside a multi-byte
   character can split it — the line is then refused as invalid UTF-8,
   not run.
-- Strings take a variable and its fields (`$r.name`), not a
+- Strings take a variable and its fields (`${r.name}`), not a
   calculation; no globbing; no job control or background commands; the console has one
   client, so a `run` program owns it until it exits.
 - The startup script in a session comes only from the home; there is no

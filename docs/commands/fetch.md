@@ -83,10 +83,10 @@ that is corrupt or decodes to more than the cap.
 
 ```msh
 let r = (fetch http://www.moss.test:8080/)?
-if $r.status != 200 { (err "GET failed: $r.status")? }
+if $r.status != 200 { (err "GET failed: ${r.status}")? }
 (fetch http://www.moss.test:8080/big { to: state/webdrill/big.bin })?
 let h = (fetch http://www.moss.test:8080/about.html { method: "HEAD" })?
-match (fetch https://10.0.2.2:31910/) { ok $t => $t.status; err $e => (echo "refused: $e") }
+match (fetch https://10.0.2.2:31910/) { ok $t => $t.status; err $e => (echo "refused: ${e}") }
 ```
 
 ## Needs

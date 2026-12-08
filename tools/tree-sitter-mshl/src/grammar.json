@@ -717,6 +717,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "negated_argument"
+        },
+        {
+          "type": "SYMBOL",
           "name": "list"
         },
         {
@@ -751,6 +755,63 @@
         {
           "type": "SYMBOL",
           "name": "unwrap"
+        }
+      ]
+    },
+    "negated_argument": {
+      "type": "CHOICE",
+      "members": [
+        {
+          "type": "SEQ",
+          "members": [
+            {
+              "type": "TOKEN",
+              "content": {
+                "type": "PREC",
+                "value": 5,
+                "content": {
+                  "type": "STRING",
+                  "value": "-$"
+                }
+              }
+            },
+            {
+              "type": "ALIAS",
+              "content": {
+                "type": "IMMEDIATE_TOKEN",
+                "content": {
+                  "type": "PATTERN",
+                  "value": "[A-Za-z0-9_]+(-[A-Za-z0-9][A-Za-z0-9_]*)*(\\.[A-Za-z0-9_-]+)*\\??"
+                }
+              },
+              "named": true,
+              "value": "identifier"
+            }
+          ]
+        },
+        {
+          "type": "SEQ",
+          "members": [
+            {
+              "type": "TOKEN",
+              "content": {
+                "type": "PREC",
+                "value": 5,
+                "content": {
+                  "type": "STRING",
+                  "value": "-("
+                }
+              }
+            },
+            {
+              "type": "SYMBOL",
+              "name": "pipeline"
+            },
+            {
+              "type": "STRING",
+              "value": ")"
+            }
+          ]
         }
       ]
     },
@@ -1961,7 +2022,7 @@
             "type": "IMMEDIATE_TOKEN",
             "content": {
               "type": "PATTERN",
-              "value": "[A-Za-z0-9_]+"
+              "value": "[A-Za-z0-9_]+(-[A-Za-z0-9][A-Za-z0-9_]*)*"
             }
           },
           "named": true,
@@ -1992,6 +2053,15 @@
               {
                 "type": "SYMBOL",
                 "name": "interpolation"
+              },
+              {
+                "type": "ALIAS",
+                "content": {
+                  "type": "SYMBOL",
+                  "name": "_dollar"
+                },
+                "named": true,
+                "value": "string_text"
               }
             ]
           }
@@ -2027,7 +2097,7 @@
           "type": "IMMEDIATE_TOKEN",
           "content": {
             "type": "STRING",
-            "value": "$"
+            "value": "${"
           }
         },
         {
@@ -2036,13 +2106,27 @@
             "type": "IMMEDIATE_TOKEN",
             "content": {
               "type": "PATTERN",
-              "value": "[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*"
+              "value": "[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z0-9_-]+)*"
             }
           },
           "named": true,
           "value": "identifier"
+        },
+        {
+          "type": "IMMEDIATE_TOKEN",
+          "content": {
+            "type": "STRING",
+            "value": "}"
+          }
         }
       ]
+    },
+    "_dollar": {
+      "type": "IMMEDIATE_TOKEN",
+      "content": {
+        "type": "STRING",
+        "value": "$"
+      }
     },
     "number": {
       "type": "TOKEN",

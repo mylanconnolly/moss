@@ -45,7 +45,7 @@ let s = (connect 10.0.2.100 9000)?
 send $s "moss script tcp"
 let got = (from-bytes (recv $s)?)?
 close $s
-match (connect www.moss.test 8084) { ok $c => (close $c); err $e => (echo "no: $e") }
+match (connect www.moss.test 8084) { ok $c => (close $c); err $e => (echo "no: ${e}") }
 ```
 
 ## Needs

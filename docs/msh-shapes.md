@@ -92,7 +92,7 @@ list of the allowed ones.
 > let kind: dir | file = dir
 > let kind: dir | file = link
 error: let: kind is link, not dir | file
-> def chmod [mode: read | write] { "set to $mode" }
+> def chmod [mode: read | write] { "set to ${mode}" }
 > chmod write
 set to write
 > chmod execute

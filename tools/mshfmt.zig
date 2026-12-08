@@ -57,7 +57,9 @@ const Formatter = struct {
             std.mem.eql(u8, kind, "wildcard_pattern") or std.mem.eql(u8, kind, "boolean") or
             std.mem.eql(u8, kind, "null") or std.mem.eql(u8, kind, "rest_pattern");
         const n = c.ts_node_child_count(node);
-        if (n == 0 or atomic) {
+        // `-$n` as an argument is one piece; `-(` opens like a bracket.
+        const neg_var = std.mem.eql(u8, kind, "negated_argument") and f.src[c.ts_node_start_byte(node) + 1] == '$';
+        if (n == 0 or atomic or neg_var) {
             const s = c.ts_node_start_byte(node);
             const e = c.ts_node_end_byte(node);
             if (e <= s) return;
@@ -72,6 +74,16 @@ const Formatter = struct {
         }
         if (std.mem.eql(u8, kind, "record")) try f.alignFields(node);
         var i: u32 = 0;
+        // A `-` that negates stays hard against what it negates.
+        if (std.mem.eql(u8, kind, "unary_expression")) {
+            const op = c.ts_node_child(node, 0);
+            const s = c.ts_node_start_byte(op);
+            const e = c.ts_node_end_byte(op);
+            if (e == s + 1 and f.src[s] == '-') {
+                try f.leaves.append(f.a, .{ .text = f.src[s..e], .kind = .dollar_immediate, .newlines = f.newlinesBefore(s), .pad = 0 });
+                i = 1;
+            }
+        }
         while (i < n) : (i += 1) try f.collect(c.ts_node_child(node, i));
     }
 
@@ -183,6 +195,7 @@ const Formatter = struct {
             '\n' => return .semi,
             else => {},
         };
+        if (std.mem.eql(u8, text, "-(")) return .open;
         if (std.mem.eql(u8, text, "=>")) return .arrow;
         if (std.mem.eql(u8, text, "->")) return .op;
         if (std.mem.eql(u8, text, "==") or std.mem.eql(u8, text, "!=") or std.mem.eql(u8, text, "<") or std.mem.eql(u8, text, "<=") or
@@ -424,7 +437,7 @@ test "records: one-line fields on consecutive lines align their values" {
 
 test "strings are copied whole" {
     try expectFormat("send $c \"GET /raw?x=1 HTTP/1.1\\r\\nHost:   moss\"\n", "send $c \"GET /raw?x=1 HTTP/1.1\\r\\nHost:   moss\"\n");
-    try expectFormat("echo \"hello $name!\"\n", "echo \"hello $name!\"\n");
+    try expectFormat("echo \"hello ${name}!\"\n", "echo \"hello ${name}!\"\n");
 }
 
 test "what does not parse is left alone" {

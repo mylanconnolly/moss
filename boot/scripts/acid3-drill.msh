@@ -7,7 +7,7 @@ def try-fetch [url, n] {
     ok $r => (ok $r)
     err $e => (match ($n > 0) {
         true => { sleep 500; try-fetch $url ($n - 1) }
-        _ => (err "fetch $url: $e")
+        _ => (err "fetch ${url}: ${e}")
       })
   }
 }

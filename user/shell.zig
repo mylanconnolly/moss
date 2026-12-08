@@ -806,7 +806,7 @@ const help_text =
     \\  x | where size > 4kb | sort-by name --desc | select name size
     \\  x | get col | first n | last n | reverse | len | keys | lines
     \\  x | map { $it * 2 } | filter { .. } | reduce 0 { $acc + $it } | any | all | find
-    \\  let v = expr; $v; "text $v"; if c { } else { }; for x in list { }
+    \\  let v = expr; $v; "text ${v}"; if c { } else { }; for x in list { }
     \\  while c { }; (sub | pipeline); [a, b]; { k: v }; x > path  (save rendered)
     \\  ok v | err e; r?; try { cmd }; match v { ok $x => ..; err $e => ..; [$h, ..$t] => ..; _ => .. }
     \\  what the world decides is a result: cat p? | lines; match (cat p) { ok $t => ..; err not_found => .. }

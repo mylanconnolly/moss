@@ -6,23 +6,23 @@
 # without end (the engine's own stack limit, not the domain's death).
 let prog = "let a = [3, 1, 2].sort(); print('sorted', a.join(',')); class P { #x = 2; get x() { return this.#x; } } const m = new Map([[1, 'one']]); print('map ' + m.get(1)); a.length * 10 + new P().x"
 let r = (js-run $prog)?
-if $r.value != "32" { (err "js-run: value $r.value")? }
-if $r.lines != ["sorted 1,2,3", "map one"] { (err "js-run: lines $r.lines")? }
+if $r.value != "32" { (err "js-run: value ${r.value}")? }
+if $r.lines != ["sorted 1,2,3", "map one"] { (err "js-run: lines ${r.lines}")? }
 echo "script: js-run value ok"
 match (js-run "throw new TypeError('boom')") {
   ok $v => (err "js-run: a throw came back ok")?
-  err $e => { if ($e | split "boom" | len) < 2 { (err "js-run throw: $e")? } }
+  err $e => { if ($e | split "boom" | len) < 2 { (err "js-run throw: ${e}")? } }
 }
 match (js-run "let let = 1") {
   ok $v => (err "js-run: a syntax error came back ok")?
-  err $e => { if ($e | split "SyntaxError" | len) < 2 { (err "js-run syntax: $e")? } }
+  err $e => { if ($e | split "SyntaxError" | len) < 2 { (err "js-run syntax: ${e}")? } }
 }
 match (js-run "function f() { return f() + 1; } f()") {
   ok $v => (err "js-run: a runaway came back ok")?
-  err $e => { if ($e | split "RangeError" | len) < 2 { (err "js-run runaway: $e")? } }
+  err $e => { if ($e | split "RangeError" | len) < 2 { (err "js-run runaway: ${e}")? } }
 }
 let again = (js-run "[1, 2, 3].map(x => x * x).reduce((a, b) => a + b)")?
-if $again.value != "14" { (err "js-run again: $again.value")? }
+if $again.value != "14" { (err "js-run again: ${again.value}")? }
 # Modules over the domain's one capability: a directory of this
 # script's view, lent to the program as `moss:fs` and as the place its
 # relative imports come from; a program lent nothing finds no module.
@@ -30,16 +30,16 @@ if $again.value != "14" { (err "js-run again: $again.value")? }
 (write state/jsdrill/lib.js "export const twice = x => x * 2;")?
 let mod = "import { twice } from './lib.js'; import { read, write, list, exists } from 'moss:fs'; console.log('lib', twice(21)); write('note.txt', 'hello from js'); console.log(read('note.txt')); console.log(list('.').map(e => e.name).sort().join(',')); console.log(exists('nope.txt'), await Promise.resolve('awaited'));"
 let m = (js-run $mod { fs: state/jsdrill, module: true })?
-if $m.lines != ["lib 42", "hello from js", "lib.js,note.txt", "false awaited"] { (err "js-run module: lines $m.lines")? }
+if $m.lines != ["lib 42", "hello from js", "lib.js,note.txt", "false awaited"] { (err "js-run module: lines ${m.lines}")? }
 if (cat state/jsdrill/note.txt)? != "hello from js" { (err "js-run module: the file was not written")? }
 echo "script: js-run modules ok"
 match (js-run "import { read } from 'moss:fs'; read('note.txt')" { module: true }) {
   ok $v => (err "js-run: a program lent nothing reached a view")?
-  err $e => { if ($e | split "moss:fs" | len) < 2 { (err "js-run no view: $e")? } }
+  err $e => { if ($e | split "moss:fs" | len) < 2 { (err "js-run no view: ${e}")? } }
 }
 match (js-run "import { read } from 'moss:fs'; read('../fs.key')" { fs: state/jsdrill, module: true }) {
   ok $v => (err "js-run: a program read outside its view")?
-  err $e => { if ($e | split "not_found" | len) < 2 { (err "js-run escape: $e")? } }
+  err $e => { if ($e | split "not_found" | len) < 2 { (err "js-run escape: ${e}")? } }
 }
 # The network as a module: a program lent `net: true` fetches the web
 # drill's fixture through the page host's broker; one lent nothing
@@ -52,17 +52,17 @@ def try-fetch [url, n] {
     ok $r => (ok $r)
     err $e => (match ($n > 0) {
         true => { sleep 500; try-fetch $url ($n - 1) }
-        _ => (err "fetch $url: $e")
+        _ => (err "fetch ${url}: ${e}")
       })
   }
 }
 let warm = (try-fetch http://www.moss.test:8080/ 60)?
 let netprog = "import { fetch } from 'moss:net'; const r = await fetch('http://www.moss.test:8080/'); console.log(r.ok, r.status, r.url, r.type.startsWith('text/html'), r.text.includes('A moss fixture')); const m = await fetch('http://www.moss.test:8080/missing.html'); console.log(m.ok, m.status);"
 let n = (js-run $netprog { net: true, module: true })?
-if $n.lines != ["true 200 http://www.moss.test:8080/ true true", "false 404"] { (err "js-run net: lines $n.lines")? }
+if $n.lines != ["true 200 http://www.moss.test:8080/ true true", "false 404"] { (err "js-run net: lines ${n.lines}")? }
 match (js-run "import { fetch } from 'moss:net'; await fetch('http://www.moss.test:8080/')" { module: true }) {
   ok $v => (err "js-run: a program lent no network fetched")?
-  err $e => { if ($e | split "moss:net" | len) < 2 { (err "js-run no net: $e")? } }
+  err $e => { if ($e | split "moss:net" | len) < 2 { (err "js-run no net: ${e}")? } }
 }
 echo "script: js-run net ok"
 # The bench row's target half: tools/bench-small.js, the same text, timed
@@ -70,6 +70,6 @@ echo "script: js-run net ok"
 let bench = "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } class P { constructor(x, y) { this.x = x; this.y = y; } add(o) { return new P(this.x + o.x, this.y + o.y); } } const t0 = Date.now(); const f = fib(24); let p = new P(0, 0); for (let i = 0; i < 200000; i++) p = p.add(new P(i, -i)); const m = new Map(); for (let i = 0; i < 50000; i++) m.set('k' + (i % 1000), i); let s = ''; for (let i = 0; i < 20000; i++) s += i % 10; const a = []; for (let i = 0; i < 100000; i++) a.push(i * 2); const sum = a.filter(x => x % 3 === 0).map(x => x / 2).reduce((x, y) => x + y, 0); print('bench-small', Date.now() - t0, 'ms', f, p.x, m.size, s.length, sum);"
 let b = (js-run $bench)?
 let bl = ($b.lines | first 1 | join "")
-if ($bl | split " ms 46368 19999900000 1000 20000 1666683333" | len) < 2 { (err "js-run bench: $bl")? }
-echo "script: $bl"
+if ($bl | split " ms 46368 19999900000 1000 20000 1666683333" | len) < 2 { (err "js-run bench: ${bl}")? }
+echo "script: ${bl}"
 echo "script: jsrun ok"

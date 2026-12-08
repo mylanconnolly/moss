@@ -80,7 +80,7 @@ a line, and `#` starts a comment. ([Values and types](msh-values.md))
 ```msh
 > let x = 6; $x * 7
 42
-> let who = moss; "hello, $who" # a variable inside a string
+> let who = moss; "hello, ${who}" # a variable inside a string
 hello, moss
 ```
 
@@ -125,7 +125,7 @@ there are 3 files
 > let n = ($files | len)
 > if $n > 2 { "many" } else { "few" }
 many
-> match $files.2 { { kind: dir, name: $name } => "$name is a folder"; _ => "a file" }
+> match $files.2 { { kind: dir, name: $name } => "${name} is a folder"; _ => "a file" }
 sub is a folder
 ```
 
@@ -245,7 +245,8 @@ answers as a value.
 | `to-data`, `from-data`, `to-json`, `from-json`, `to-bytes`, `from-bytes` | verb | Text and bytes. |
 | `use` | verb | A module. |
 
-The other operators are `+ - * / %` and `== != < <= > >=`. `*`, `/`
+The other operators are `+ - * / %` and `== != < <= > >=`, each with
+a space on each side; a `-` hard against a value is its negative. `*`, `/`
 and `%` bind tighter than `+` and `-`, which bind tighter than the
 comparisons, then `not`, `and`, `or`. A comparison cannot be chained:
 `1 < 2 < 3` is refused.
@@ -259,11 +260,10 @@ met:
   the language. A function or a loop yields one value, its last; a
   script shows the value of each top-level statement. A shell supplies
   `note` for a line on the console now.
-- **Only a variable and its fields are replaced inside a string.**
+- **Only a variable and its fields go inside `${...}` in a string.**
   There is no way to put a calculation in one; join the parts with `+`.
 - **No `break`, `continue` or `return`**, and a function takes a fixed
   number of arguments.
-- **A variable's name cannot have a hyphen**, though a function's can.
 - **No verb sorts a plain list** or removes repeats.
 - **`{}` is an empty block**, not an empty record.
 - Strings are compared byte by byte: `"a" == "A"` is false, and order

@@ -2577,7 +2577,7 @@ the human. The language, mshl, is a pure `lib/` module tested on the
 host like the filesystem core: values (nothing, bool, int, string,
 list, record, table), a small regular grammar (commands with arguments;
 `|` pipelines; `> path` as sugar for `| save path`; `let`, `if/else`,
-`for`, `while`; `$vars`; `"interpolated $text"`; `(sub | pipelines)`;
+`for`, `while`; `$vars`; `"interpolated ${text}"`; `(sub | pipelines)`;
 `[lists]`; `.field`/`.index` access; comparison, boolean, and
 arithmetic operators; size units), and the table verbs — `where` (bare
 words name columns of the current row, elsewhere they are strings),

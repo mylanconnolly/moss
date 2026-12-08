@@ -3,7 +3,7 @@
 let s = (connect 10.0.2.100 9000)?
 send $s "moss script tcp"
 let got = (from-bytes (recv $s)?)?
-if $got != "moss script tcp" { (err "wire echo mismatch: $got")? }
+if $got != "moss script tcp" { (err "wire echo mismatch: ${got}")? }
 close $s
 echo "script: wire echo ok"
 # Loopback, all in one script: listen, connect, accept-connection, send, receive.
@@ -13,8 +13,8 @@ let a = (accept-connection $l)?
 send $c "over loopback"
 match (from-bytes (recv $a)?) {
   ok "over loopback" => echo "script: loopback ok"
-  ok $other => (err "loopback mismatch: $other")?
-  err $e => (err "loopback: $e")?
+  ok $other => (err "loopback mismatch: ${other}")?
+  err $e => (err "loopback: ${e}")?
 }
 
 # A socket handed to a worker: the worker serves the connection on its
@@ -25,7 +25,7 @@ let wa = (accept-connection $wl)?
 send $wc "over a worker"
 let echoer = (spawn { let m = (from-bytes (recv $in)?)?; (send $in $m)?; "served" })?
 let served = ($wa | call $echoer)?
-if $served != "served" { (err "socket to worker: $served")? }
+if $served != "served" { (err "socket to worker: ${served}")? }
 if (from-bytes (recv $wc)?)? != "over a worker" { (err "socket to worker echo failed")? }
 close $wc
 close $echoer
@@ -73,7 +73,7 @@ send $s3 "three"
 send $s4 "four"
 send $s5 "five"
 let n = (serve $sl { let m = (from-bytes (recv $in)?)?; (send $in $m)?; "ok" } 5)?
-if $n != 5 { (err "pool serve: served $n, wanted 5")? }
+if $n != 5 { (err "pool serve: served ${n}, wanted 5")? }
 if (from-bytes (recv $s1)?)? != "one" { (err "pool serve 1 wrong")? }
 if (from-bytes (recv $s2)?)? != "two" { (err "pool serve 2 wrong")? }
 if (from-bytes (recv $s3)?)? != "three" { (err "pool serve 3 wrong")? }
@@ -108,13 +108,13 @@ if $back2 != $big { (err "bulk loopback mismatch")? }
 echo "script: bulk loopback ok"
 # HTTP. The client: a canned server on the host (guestfwd at :9001).
 let r = (fetch http://10.0.2.100:9001/hello)?
-if $r.status != 200 or $r.body != "hello moss!" { (err "fetch: $r.status $r.body")? }
+if $r.status != 200 or $r.body != "hello moss!" { (err "fetch: ${r.status} ${r.body}")? }
 echo "script: fetch ok"
 # Again: the first answer said nothing about closing, so the connection
 # was kept — and the canned server closed it anyway. fetch notices and
 # retries once on a fresh one.
 let r2 = (fetch http://10.0.2.100:9001/hello)?
-if $r2.body != "hello moss!" { (err "fetch again: $r2.body")? }
+if $r2.body != "hello moss!" { (err "fetch again: ${r2.body}")? }
 echo "script: fetch again ok"
 # The primitives over loopback: a raw request in, a parsed record out.
 let hl = (listen 8081)?
@@ -142,7 +142,7 @@ def handler [req] {
 let srv = (listen 8080)?
 echo "script: serving http"
 let n = (http-serve $srv $handler 7)?
-echo "script: served $n"
+echo "script: served ${n}"
 # Datagrams over loopback, both families: a bound port hears what an
 # ephemeral socket sends it, with the sender's address and port.
 let d = (udp-bind 5353)?
@@ -153,27 +153,27 @@ match (udp-recv $d) {
     if (from-bytes $b)? != "ping" { (err "udp: wrong data")? }
     (udp-send $d ::1 $p "pong")?
   }
-  ok $other => (err "udp: unexpected datagram $other")?
-  err $x => (err "udp: $x")?
+  ok $other => (err "udp: unexpected datagram ${other}")?
+  err $x => (err "udp: ${x}")?
 }
 let back = (udp-recv $e)?
 if (from-bytes $back.data)? != "pong" or $back.port != 5353 { (err "udp: no pong")? }
 (udp-send $e 10.0.2.15 5353 (to-bytes "four"))?
 let v4 = (udp-recv $d)?
-if $v4.from != "10.0.2.15" or ($v4.data | len) != 4 { (err "udp v4: $v4")? }
+if $v4.from != "10.0.2.15" or ($v4.data | len) != 4 { (err "udp v4: ${v4}")? }
 close $d
 close $e
 echo "script: udp loopback ok"
 # Names: dnsd on this node serves moss.test, and the resolver asks it
 # first; a name that is not there is an err by its word.
 let www = (resolve www.moss.test)?
-if $www != ["::1"] { (err "resolve www: $www")? }
+if $www != ["::1"] { (err "resolve www: ${www}")? }
 let node1 = (resolve node1.moss.test)?
-if ($node1 | len) != 2 { (err "resolve node1: $node1")? }
+if ($node1 | len) != 2 { (err "resolve node1: ${node1}")? }
 match (resolve nope.moss.test) {
-  ok $a => (err "nope resolved: $a")?
+  ok $a => (err "nope resolved: ${a}")?
   err nxdomain => echo "script: nxdomain ok"
-  err $e => (err "resolve nope: $e")?
+  err $e => (err "resolve nope: ${e}")?
 }
 let nl = (listen 8084)?
 let nc = (connect www.moss.test 8084)?
@@ -186,25 +186,25 @@ echo "script: resolve ok"
 # The wall clock: the kernel read the RTC at boot, the time service
 # refined it; date is a record with the calendar in it.
 let d = (date)?
-if $d.unix < 1700000000 or ($d.iso | len) != 20 { (err "date: $d")? }
+if $d.unix < 1700000000 or ($d.iso | len) != 20 { (err "date: ${d}")? }
 let iso = $d.iso
-echo "script: date $iso"
+echo "script: date ${iso}"
 # TLS: the runner's openssl serves tls.moss.test (10.0.2.2 by our zone)
 # with a certificate the drill's own root vouches for; fetch speaks https.
 let t = (fetch https://tls.moss.test:31910/)?
-if $t.status != 200 or ($t.body | split "TLSv1.3" | len) < 2 { (err "fetch https: $t.status")? }
+if $t.status != 200 or ($t.body | split "TLSv1.3" | len) < 2 { (err "fetch https: ${t.status}")? }
 echo "script: https ok"
 # The address is not the name: the certificate is for tls.moss.test.
 match (fetch https://10.0.2.2:31910/) {
   ok _ => (err "https by address was trusted")?
   err host_mismatch => echo "script: https mismatch refused"
-  err $e => (err "https by address: $e")?
+  err $e => (err "https by address: ${e}")?
 }
 # The primitives: a connection as a value, bytes both ways.
 let tc = (tls-connect tls.moss.test 31910)?
 send $tc "GET / HTTP/1.0\r\n\r\n"
 let page = (from-bytes (recv $tc)?)?
-if ($page | split "\r\n" | first 1) != ["HTTP/1.0 200 ok"] { (err "tls recv: $page")? }
+if ($page | split "\r\n" | first 1) != ["HTTP/1.0 200 ok"] { (err "tls recv: ${page}")? }
 close $tc
 echo "script: tls primitives ok"
 # TLS the other way: this node serves https, and the runner (openssl
@@ -215,12 +215,12 @@ echo "script: serving https"
 # One connection by hand: accept-connection, read the request over TLS, answer.
 let tc = (accept-connection $ts)?
 let treq = (http-read $tc)?
-if $treq.path != "/" { (err "tls http-read: $treq.path")? }
+if $treq.path != "/" { (err "tls http-read: ${treq.path}")? }
 (http-write $tc { status: 200, body: "secure hello from moss" })?
 close $tc
 close $ts
 echo "script: served https ok"
 # A closed peer is an err, not a hang; a refused view is an err too.
 close $c
-match (recv $a) { ok _ => (err "data after close")?; err $e => echo "script: after close: $e" }
-match (connect 10.0.2.2 9) { ok _ => (err "gateway port 9 answered")?; err $e => echo "script: gateway: $e" }
+match (recv $a) { ok _ => (err "data after close")?; err $e => echo "script: after close: ${e}" }
+match (connect 10.0.2.2 9) { ok _ => (err "gateway port 9 answered")?; err $e => echo "script: gateway: ${e}" }

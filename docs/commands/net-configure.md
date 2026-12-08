@@ -46,7 +46,7 @@ address`.
 (net-configure 0 { mode: dhcp })?
 match (net-configure 1 { mode: static, address: "10.0.3.15/24", resolvers: ["10.0.3.3"] }) {
   ok $i => (echo "applied")
-  err $e => (echo "not applied: $e")
+  err $e => (echo "not applied: ${e}")
 }
 ```
 

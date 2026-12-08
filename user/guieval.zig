@@ -185,7 +185,7 @@ test "10000 resident views fit the original 2MiB line arena and retain escaped v
     const result = it.run(
         \\let view = fn [state] {
         \\  let n = ($state.n + 1)
-        \\  { n: $n, callback: (fn [x] { $n + $x }), handle: (fresh), label: "Application $n", items: ["Files", "Editor", "Terminal"] }
+        \\  { n: $n, callback: (fn [x] { $n + $x }), handle: (fresh), label: "Application ${n}", items: ["Files", "Editor", "Terminal"] }
         \\}
         \\let outer = fn [view] {
         \\  let saved = fn [x] { $x + 73 }

@@ -133,6 +133,7 @@ module.exports = grammar({
         $.boolean,
         $.null,
         $._postfix_argument,
+        $.negated_argument,
         $.list,
         $.record,
         $.lambda_block,
@@ -142,6 +143,20 @@ module.exports = grammar({
     // In argument position a variable or a parenthesized pipeline may
     // carry field access and a `?`, but no operators.
     _postfix_argument: ($) => choice($.variable, $.field_access, $.paren, $.unwrap),
+
+    // `-$n`, `-(a + b)`: the negative of a value, as an argument too.
+    // The sign and what it is glued to are one token (`-$`, `-(`), so a
+    // `-` standing alone among arguments is still a word.
+    negated_argument: ($) =>
+      choice(
+        seq(
+          token(prec(5, '-$')),
+          // The name with its fields and a `?`, in one token: a word
+          // may begin with a dot, and would take `.field` otherwise.
+          alias(token.immediate(/[A-Za-z0-9_]+(-[A-Za-z0-9][A-Za-z0-9_]*)*(\.[A-Za-z0-9_-]+)*\??/), $.identifier),
+        ),
+        seq(token(prec(5, '-(')), $.pipeline, ')'),
+      ),
 
     bare_word: ($) => $.identifier,
 
@@ -270,14 +285,19 @@ module.exports = grammar({
 
     // ---------------------------------------------------------------- tokens
 
-    variable: ($) => seq('$', alias(token.immediate(/[A-Za-z0-9_]+/), $.identifier)),
+    // A name may have a `-` inside it (`$first-arg`, `$a-2`): one with a
+    // letter or a digit after it. Subtraction has a space on each side.
+    variable: ($) => seq('$', alias(token.immediate(/[A-Za-z0-9_]+(-[A-Za-z0-9][A-Za-z0-9_]*)*/), $.identifier)),
 
-    string: ($) => seq('"', repeat(choice($.string_text, $.escape_sequence, $.interpolation)), '"'),
+    string: ($) => seq('"', repeat(choice($.string_text, $.escape_sequence, $.interpolation, alias($._dollar, $.string_text))), '"'),
     string_text: ($) => token.immediate(prec(1, /[^"\\$]+/)),
     escape_sequence: ($) => token.immediate(/\\./),
-    // `$name`, or `$name.field.0`: a dot with a name or a number hard
-    // against it goes with the variable.
-    interpolation: ($) => seq(token.immediate('$'), alias(token.immediate(/[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*/), $.identifier)),
+    // `${name}`, or `${name.field.0}`: braces, always. A `$` without
+    // them is the string's own text (the interpreter refuses one that
+    // begins a name, and so does the lint).
+    interpolation: ($) =>
+      seq(token.immediate('${'), alias(token.immediate(/[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*/), $.identifier), token.immediate('}')),
+    _dollar: ($) => token.immediate('$'),
 
     number: ($) => token(/[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?([kKmMgG][bB]|[bB])?/),
 

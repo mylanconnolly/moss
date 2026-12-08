@@ -114,7 +114,7 @@ match $kind {
   file => "a file"
   dir => {
     let n = (ls $path)? | len
-    "a folder of $n"
+    "a folder of ${n}"
   }
   _ => "something else"
 }
@@ -145,14 +145,14 @@ five
 empty
 > match [1, 2] { [$a, $b] => $a + $b; _ => 0 }
 3
-> match [1, 2, 3] { [$h, ..$t] => "starts with $h"; _ => "no" }
+> match [1, 2, 3] { [$h, ..$t] => "starts with ${h}"; _ => "no" }
 starts with 1
 > match [1, 2, 3] { [$h, ..$t] => $t; _ => [] }
 2
 3
 > match [1, 2, 3] { [1, ..] => "starts with one"; _ => "no" }
 starts with one
-> match { name: sub, size: 0 } { { name: $n, size: 0 } => "$n is empty"; _ => "has data" }
+> match { name: sub, size: 0 } { { name: $n, size: 0 } => "${n} is empty"; _ => "has data" }
 sub is empty
 > match { name: sub, size: 0 } { { name } => $name; _ => "?" }
 sub
@@ -217,7 +217,7 @@ ends with a `_` arm. An arm with a condition never counts either.
 5
 > match true { true => "yes"; false => "no" }
 yes
-> match [1] { [] => "empty"; [$h, ..] => "has $h" }
+> match [1] { [] => "empty"; [$h, ..] => "has ${h}" }
 error: match: not exhaustive — add a `_ =>` arm
 ```
 

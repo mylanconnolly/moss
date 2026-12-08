@@ -4,9 +4,9 @@ match with every pattern kind
 match (int x) { ok $n => $n * 2; err $e => "bad" }
 match $v {
   [] => "empty"
-  [$h, ..$t] => { echo "$h then $t" }
+  [$h, ..$t] => { echo "${h} then ${t}" }
   [1, ..] => "starts with 1"
-  { name: $n, size: 0 } => echo "empty $n"
+  { name: $n, size: 0 } => echo "empty ${n}"
   { type } => $type
   $n if $n > 5 => "big"
   dir => "d"

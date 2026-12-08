@@ -5022,7 +5022,7 @@ const shell_script = [_]Step{
     .{ .send = "ls data/smoke? | where size > 0 | get name", .expect = "hi.txt" },
     .{ .send = "ls data/smoke? | select name size", .expect = "hi.txt  26" },
     .{ .send = "let n = (ls data/smoke? | len); if $n == 1 { echo \"one file\" } else { echo many }", .expect = "one file" },
-    .{ .send = "for f in (ls data/smoke? | get name) { echo \"file: $f\" }", .expect = "file: hi.txt" },
+    .{ .send = "for f in (ls data/smoke? | get name) { echo \"file: ${f}\" }", .expect = "file: hi.txt" },
     .{ .send = "let i = 0; while $i < 3 { let i = $i + 1 }; $i", .expect = "3" },
     .{ .send = "tree data", .expect = "hi.txt" },
     .{ .send = "ls data/smoke? | select name > data/listing.txt", .expect = "" },
@@ -5036,8 +5036,8 @@ const shell_script = [_]Step{
     .{ .send = "[1, 2, 3, 4] | map { $it * 2 } | reduce 0 { $acc + $it }", .expect = "20" },
     .{ .send = "ls data/smoke? | filter { $it.size > 0 } | map { $it.name }", .expect = "hi.txt" },
     .{ .send = "def adder [n] { fn [x] { $x + $n } }; let add5 = (adder 5); $add5 10", .expect = "15" },
-    .{ .send = "match (int nope) { ok $n => $n; err $e => echo \"bad: $e\" }", .expect = "bad: not a number: nope" },
-    .{ .send = "match (try { frobnicate }) { ok _ => \"ran\"; err $e => \"caught: $e\" }", .expect = "caught: unknown command 'frobnicate'" },
+    .{ .send = "match (int nope) { ok $n => $n; err $e => echo \"bad: ${e}\" }", .expect = "bad: not a number: nope" },
+    .{ .send = "match (try { frobnicate }) { ok _ => \"ran\"; err $e => \"caught: ${e}\" }", .expect = "caught: unknown command 'frobnicate'" },
     .{ .send = "def first-line [p] { (cat $p)? | lines | first 1 }; first-line data/smoke/hi.txt", .expect = "typed ipc all the way down" },
     .{ .send = "first-line data/none", .expect = "err not_found" },
     .{ .send = "write data/m.msh \"def double [x] { \\$x * 2 }; def quad [x] { double (double \\$x) }\"", .expect = "" },
@@ -5057,7 +5057,7 @@ const shell_script = [_]Step{
     .{ .send = "size-of 3", .expect = "error: size-of: p is 3, not string" },
     // Workers: a block runs in its own domain, called many times, then dropped.
     .{ .send = "let w = (spawn { $in + 1 })?; (5 | call $w)?", .expect = "6" },
-    .{ .send = "let w = (spawn { $in * 10 })?; let a = (2 | call $w)?; let b = (3 | call $w)?; \"$a $b\"", .expect = "20 30" },
+    .{ .send = "let w = (spawn { $in * 10 })?; let a = (2 | call $w)?; let b = (3 | call $w)?; \"${a} ${b}\"", .expect = "20 30" },
     .{ .send = "let w = (spawn { (err \"boom\")? })?; 0 | call $w", .expect = "err boom" },
     .{ .send = "let w = (spawn { $in.x + $in.y })?; ({ x: 3, y: 4 } | call $w)?", .expect = "7" },
     .{ .send = "let w = (spawn { (int $in)? * 2 })?; (\"21\" | call $w)?", .expect = "42" },
@@ -5068,14 +5068,14 @@ const shell_script = [_]Step{
     // Async: start dispatches without blocking, await joins for the result.
     .{ .send = "let w = (spawn { (int $in)? * 2 })?; (21 | dispatch $w)?; (await $w)?", .expect = "42" },
     // Two workers started before either is awaited run in parallel.
-    .{ .send = "let a = (spawn { (int $in)? + 1 })?; let b = (spawn { (int $in)? + 1 })?; (10 | dispatch $a)?; (20 | dispatch $b)?; let x = (await $a)?; let y = (await $b)?; \"$x $y\"", .expect = "11 21" },
+    .{ .send = "let a = (spawn { (int $in)? + 1 })?; let b = (spawn { (int $in)? + 1 })?; (10 | dispatch $a)?; (20 | dispatch $b)?; let x = (await $a)?; let y = (await $b)?; \"${x} ${y}\"", .expect = "11 21" },
     // A handler error surfaces at await, as the collected result's err.
     .{ .send = "let w = (spawn { (err \"boom\")? })?; (0 | dispatch $w)?; await $w", .expect = "err boom" },
     // await with nothing started is an err, not a hang.
     .{ .send = "let w = (spawn { $in })?; await $w", .expect = "err nothing to await" },
     // race returns the first dispatched worker to finish: b (no sleep)
     // beats a (sleeps), so it comes back first, then a.
-    .{ .send = "let a = (spawn { sleep 300; 1 })?; let b = (spawn { 2 })?; (0 | dispatch $a)?; (0 | dispatch $b)?; let f = (race [$a, $b])?; let v1 = (await $f)?; let s = (race [$a, $b])?; let v2 = (await $s)?; \"$v1 $v2\"", .expect = "2 1" },
+    .{ .send = "let a = (spawn { sleep 300; 1 })?; let b = (spawn { 2 })?; (0 | dispatch $a)?; (0 | dispatch $b)?; let f = (race [$a, $b])?; let v1 = (await $f)?; let s = (race [$a, $b])?; let v2 = (await $s)?; \"${v1} ${v2}\"", .expect = "2 1" },
     // race over workers none of which is dispatched is an err, not a hang.
     .{ .send = "let w = (spawn { $in })?; race [$w]", .expect = "err race: none of these workers is running" },
     // publish a worker to the pool under a service id, then reach it back
@@ -5578,15 +5578,15 @@ const flogin_script = [_]FloginStep{
     .{ .send = "cat hello.txt", .expect = "born on node 2" },
     // The remote home's speed, measured: 64 KB written, then read back.
     .{ .send = "let big = (range 0 6400 | map { \"0123456789\" } | join \"\")", .expect = "" },
-    .{ .send = "let t = (now); write big.txt $big; let d = ((now) - $t); echo \"remote home: 64 KB written in $d ms\"", .expect = "remote home: 64 KB written in" },
-    .{ .send = "let t = (now); let n = (cat big.txt? | len); let d = ((now) - $t); echo \"remote home: 64 KB read in $d ms ($n bytes)\"", .expect = "remote home: 64 KB read in" },
+    .{ .send = "let t = (now); write big.txt $big; let d = ((now) - $t); echo \"remote home: 64 KB written in ${d} ms\"", .expect = "remote home: 64 KB written in" },
+    .{ .send = "let t = (now); let n = (cat big.txt? | len); let d = ((now) - $t); echo \"remote home: 64 KB read in ${d} ms (${n} bytes)\"", .expect = "remote home: 64 KB read in" },
     .{ .send = "exit", .expect = "bye", .prompt = "" },
 };
 const flogin_script2 = [_]FloginStep{
     .{ .send = "alice", .expect = "passphrase: ", .prompt = "" },
     .{ .send = "alice-pass", .expect = "moss shell" },
     .{ .send = "cat hello.txt", .expect = "born on node 2" },
-    .{ .send = "let t = (now); let n = (cat big.txt? | len); let d = ((now) - $t); echo \"remote home: 64 KB read cold in $d ms ($n bytes)\"", .expect = "remote home: 64 KB read cold in" },
+    .{ .send = "let t = (now); let n = (cat big.txt? | len); let d = ((now) - $t); echo \"remote home: 64 KB read cold in ${d} ms (${n} bytes)\"", .expect = "remote home: 64 KB read cold in" },
     .{ .send = "exit", .expect = "bye", .prompt = "" },
 };
 

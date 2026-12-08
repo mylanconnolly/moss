@@ -3,7 +3,7 @@
 # assets tier. The responder answers any name with 2001:db8::53 (AAAA)
 # and 192.0.2.53 (A); resolve returns both, AAAA first.
 let a = (resolve first.example)?
-if $a != ["2001:db8::53", "192.0.2.53"] { (err "resolve over tls: $a")? }
+if $a != ["2001:db8::53", "192.0.2.53"] { (err "resolve over tls: ${a}")? }
 echo "script: dot resolve ok"
 # Hot update: overwrite the trust roots with a root that does not vouch
 # for the upstream, then resolve a fresh name (an uncached one). dotd
@@ -13,6 +13,6 @@ echo "script: dot resolve ok"
 let other = (cat tls/other-ca.pem)?
 (write tls/roots.pem $other)?
 match (resolve second.example) {
-  ok $b => (err "still trusted after the roots were swapped: $b")?
-  err $e => echo "script: roots swap took effect (resolve: $e)"
+  ok $b => (err "still trusted after the roots were swapped: ${b}")?
+  err $e => echo "script: roots swap took effect (resolve: ${e})"
 }

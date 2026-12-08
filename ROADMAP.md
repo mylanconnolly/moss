@@ -365,9 +365,7 @@ a scope's names hold and not the ones its functions' captures hold;
 and text that is not data ended the line under a `try` around
 `from-data`, being a syntax error and not the command's failure.
 Pages that said `ls | where` now say `ls? | where`, which is what
-runs. Found and NOT fixed: `let a-b = 1` is accepted and `$a-b` is
-`$a` then `-b`, so a variable (or a parameter) with a hyphen cannot be
-read; a worker's handler may be 32 KB by `spawn`'s check and 8 KB by
+runs. Found and NOT fixed: a worker's handler may be 32 KB by `spawn`'s check and 8 KB by
 the worker's buffer, and a service script over 8 KB is cut in silence;
 `mshrun` wires the network commands whether or not it was given a
 network, so they exist and fail there where the shell's are absent; a
@@ -380,6 +378,44 @@ of one user each write the whole history file, and the last wins; a
 nested list is shown flattened; a record field read from JSON with a
 space in its name is written by `to-data` as text `from-data` refuses;
 no verb sorts a plain list.
+**Names, operators and strings say one thing each** (2026-12-08,
+decided by the user on reading the above: "allow variables with dashes
+in them, and … have the operator `-` (and other math operators, for
+consistency) have a space to remove ambiguity"; then "spaces for
+comparisons makes sense for consistency"; and of strings, "just use
+the curly braces for all interpolation … cut it off before it goes
+into the wild"). A variable's name may have a `-` inside it where a
+letter or a digit follows, as a command's and a field's already
+could: `$first-arg`, `$a-2`. So an operator stands free, a space on
+each side, the six comparisons with the five of arithmetic, and one
+that does not is refused by name ("`*` needs a space on each side to
+be an operator: a * b"), where it was a word, an argument, or a second
+statement. A `-` hard against a `$` or a `(` is the negative of what
+follows, in an expression and as an argument (`-$a`, `round -$r.n`,
+`-(1 + 2)`); `- $a` is not. In a string a variable is `${name}` and
+`${name.field.0}`, and a bare `$name` there is a syntax error that
+says what to write: the rule that a dot was a field "while the value
+has fields" is gone with it, since the braces say where the name ends
+(`"${name}.txt"`, `"${name}-old"`). A word is still a word, so
+`2026-12-08`, `10-20` and `a/b` need no quotes. What the old reading
+had been hiding: `let b = $a-1` bound `b` to `$a` and then ran `-1` as
+a statement of its own, showing -1 — nothing required a `;` or a new
+line between statements, so any expression followed by another was
+two; a statement now ends at `;`, a new line or `}`, and one test of
+the interpreter's own had passed that way (`(fn [a: bool] { $a })
+true` showed `true` because `true` was the second statement). `$a*2`
+and `$a+1` were "cannot call a int"; `$a>2` was a comparison though
+`$a-2` was not. An unknown `$a-1` where `$a` is known says how to
+subtract. Every script, drill line, test and page was converted by a
+script and the dotted ones read by eye (all were fields); nothing in
+`boot/` or `lib/msh/` had an unspaced operator. The grammar reads the
+new names, `${…}` and a negated argument (`-$` and `-(` are tokens, so
+`-x` stays a flag); the lint refuses what the interpreter refuses and
+the grammar alone would let through (an unspaced operator, `- $a`, a
+bare `$name` in a string); the formatter keeps a negation hard against
+its operand. Open: only a name and its fields go in the braces, not a
+calculation; the grammar does not read a lone `-` as an argument
+(`echo a - b`), which the interpreter does.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

@@ -526,7 +526,7 @@ test "hover, definition, symbols and completion from the scopes" {
     const uri = "file:///s.msh";
     _ = try h.open(uri,
         \\let greeting = "hi"
-        \\def shout [what] { echo "$what!" }
+        \\def shout [what] { echo "${what}!" }
         \\shout $greeting
         \\ls | map { $it.name }
         \\

@@ -265,7 +265,7 @@ close $s                               # explicit; dropping $s does the same
 let l = (listen 7778)?                 # ok <listener 3>
 let c = (connect ::1 7778)?            # loopback: the handshake completes inside the call
 let a = (accept-connection $l)?                   # ok <socket 5>
-match (recv $a) { ok $b => …; err $e => echo "peer: $e" }
+match (recv $a) { ok $b => …; err $e => echo "peer: ${e}" }
 status $a                              # established, peer_closed, closed, listening …
 ```
 

@@ -68,7 +68,7 @@ different about failure.
 42
 > match (int "x") { ok $n => $n * 2; err $e => 0 }
 0
-> match (int "x") { ok $n => "a number"; err $e => "failed because: $e" }
+> match (int "x") { ok $n => "a number"; err $e => "failed because: ${e}" }
 failed because: not a number: x
 ```
 
@@ -89,7 +89,7 @@ with a word from a fixed list (`not_found`, `denied`, `exists`,
 match (cat $path) {
   ok $text => $text | lines | len
   err not_found => 0
-  err $e => err "cannot read $path: $e"
+  err $e => err "cannot read ${path}: ${e}"
 }
 ```
 
@@ -97,7 +97,7 @@ The same thing with a function of your own that fails in two ways:
 
 ```msh
 > def lookup [key] { match $key { a => ok 1; b => err locked; _ => err not_found } }
-> def show [key] { match (lookup $key) { ok $v => "found $v"; err not_found => "no such key"; err $e => "failed: $e" } }
+> def show [key] { match (lookup $key) { ok $v => "found ${v}"; err not_found => "no such key"; err $e => "failed: ${e}" } }
 > [a, b, c] | map { show $it }
 found 1
 failed: locked
@@ -124,7 +124,7 @@ there. A chain of steps that can each fail reads straight down, with
 no nesting:
 
 ```msh
-> def half [n] { if $n % 2 != 0 { err "$n is odd" } else { ok ($n / 2) } }
+> def half [n] { if $n % 2 != 0 { err "${n} is odd" } else { ok ($n / 2) } }
 > def eighth [n] { let a = (half $n)?; let b = (half $a)?; let c = (half $b)?; ok $c }
 > echo (eighth 40) (eighth 12)
 ok 5 err 3 is odd
@@ -192,7 +192,7 @@ error: division by zero
 err division by zero
 > echo (try { 2 + 2 })
 ok 4
-> match (try { 1 / 0 }) { ok $v => $v; err $e => "caught: $e" }
+> match (try { 1 / 0 }) { ok $v => $v; err $e => "caught: ${e}" }
 caught: division by zero
 > try { no-such-command }
 err unknown command 'no-such-command'
@@ -222,7 +222,7 @@ A function that can fail should answer a result on every path: `ok`
 with the value when it worked, `err` when it did not.
 
 ```msh
-> def divide [a, b] { if $b == 0 { err "cannot divide $a by zero" } else { ok ($a / $b) } }
+> def divide [a, b] { if $b == 0 { err "cannot divide ${a} by zero" } else { ok ($a / $b) } }
 > echo (divide 10 2) (divide 1 0)
 ok 5 err cannot divide 1 by zero
 ```
@@ -232,7 +232,7 @@ carries details.
 
 ```msh
 > def open-door [code] { if $code == 1234 { ok "open" } else { err { why: wrong_code, tries_left: 2 } } }
-> match (open-door 1) { ok $d => $d; err { why: wrong_code, tries_left: $n } => "wrong; $n tries left"; err _ => "failed" }
+> match (open-door 1) { ok $d => $d; err { why: wrong_code, tries_left: $n } => "wrong; ${n} tries left"; err _ => "failed" }
 wrong; 2 tries left
 ```
 

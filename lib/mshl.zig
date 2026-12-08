@@ -16,7 +16,8 @@
 //!             | record | block                        (a block argument is a
 //!                                                      function of `$it`)
 //!   expr     := or; or := and ('or' and)*; and := not ('and' not)*
-//!   not      := 'not' not | cmp; cmp := add (op add)?; add/mul as usual
+//!   not      := 'not' not | cmp; cmp := add (op add)?; add/mul as usual;
+//!   unary    := '-'postfix | postfix               (the '-' glued on)
 //!   primary  := number[unit] | string | '$'var | word | '(' pipeline ')'
 //!             | '[' expr,* ']' | record | block | 'true' | 'false' | 'null'
 //!             | 'fn' ['[' params ']'] block | 'match' expr '{' arm* '}'
@@ -31,9 +32,20 @@
 //!             | '[' pattern,* ['..' ['$'name]] ']'
 //!             | '{' (word ':' pattern | word),* '}'
 //! Inside `where`, a bare word naming a column of the current row is that
-//! column; elsewhere a bare word is a string. Strings interpolate "$var"
-//! and "$var.field.0": each dotted part is a field while the value in
-//! hand has fields, and from the first that is not, the string's text.
+//! column; elsewhere a bare word is a string. Strings interpolate
+//! "${var}" and "${var.field.0}", in braces always: a bare `$name` in a
+//! string is refused, so no string reads one way with them and another
+//! without.
+//!
+//! A NAME (a variable's, a parameter's) is letters, digits and `_`, and
+//! may have a `-` inside it where a letter or digit follows: `$a-2` is
+//! one name. So an OPERATOR stands free, a space on each side, the
+//! comparisons as well as the arithmetic: `$a - 2`. One glued to a
+//! value (`$a*2`, `$a >2`, `(1)-(2)`) is refused by name, never read as
+//! a word or an argument. A `-` hard against a `$` or a `(` with
+//! nothing glued before it is the negative of what follows (`-$a`,
+//! `-(1 + 2)`), as one hard against digits is a negative number. And a
+//! statement ends at `;`, a new line or `}`: `let b = $a -1` was two.
 //!
 //! TYPES are strong and dynamic: nothing, bool, int, string (UTF-8, `len`
 //! in code points), bytes, list, record, table, function, result. Nothing
@@ -1236,36 +1248,20 @@ pub const Interp = struct {
                 }
                 return .{ .str = w };
             },
-            .var_ => |name| return self.lookup(name) orelse self.fail("unknown variable ${s}", .{name}),
+            .var_ => |name| return self.lookup(name) orelse self.unknownVar(name),
             .interp => |parts| {
                 var buf: std.ArrayList(u8) = .empty;
                 for (parts) |part| switch (part) {
                     .text => |t| try buf.appendSlice(self.arena, t),
                     .var_ => |path| {
-                        // `$name`, or `$name.field.0`. Each dotted part
-                        // is a field while what is in hand has fields (a
-                        // record, a table, a list and a number); from
-                        // the first that is not, the rest is the
-                        // string's own text, so "$name.txt" of a name
-                        // that is a string is still that name and ".txt".
+                        // `${name}`, or `${name.field.0}`: every part
+                        // after the name is a field, as it is outside a
+                        // string.
                         var segs = std.mem.splitScalar(u8, path, '.');
                         const name = segs.first();
-                        var v = self.lookup(name) orelse return self.fail("unknown variable ${s}", .{name});
-                        var tail: []const u8 = "";
-                        while (segs.next()) |seg| {
-                            const has_fields = switch (v) {
-                                .record, .table => true,
-                                .list => std.ascii.isDigit(seg[0]),
-                                else => false,
-                            };
-                            if (!has_fields) {
-                                tail = path[@intFromPtr(seg.ptr) - @intFromPtr(path.ptr) - 1 ..];
-                                break;
-                            }
-                            v = try self.fieldOf(v, seg);
-                        }
+                        var v = self.lookup(name) orelse return self.unknownVar(name);
+                        while (segs.next()) |seg| v = try self.fieldOf(v, seg);
                         try renderInline(v, self.arena, &buf);
-                        try buf.appendSlice(self.arena, tail);
                     },
                 };
                 return .{ .str = buf.items };
@@ -1582,6 +1578,17 @@ pub const Interp = struct {
         self.free_frames.append(self.arena, fr) catch {}; // lost to the arena, not leaked
     }
 
+    /// An unknown name, and when it is a known one with `-something`
+    /// after it, what was probably meant.
+    fn unknownVar(self: *Interp, name: []const u8) Error {
+        if (std.mem.indexOfScalar(u8, name, '-')) |dash| {
+            if (self.lookup(name[0..dash]) != null) {
+                return self.fail("unknown variable ${s} (to subtract from ${s}, put a space on each side of the `-`)", .{ name, name[0..dash] });
+            }
+        }
+        return self.fail("unknown variable ${s}", .{name});
+    }
+
     fn evalCallv(self: *Interp, c: Callv, input: ?Value) Error!Value {
         const f = try self.evalNode(c.callee);
         // `x | $f`: a function is called with the input; `$f` alone, or a
@@ -1590,6 +1597,9 @@ pub const Interp = struct {
             if (f == .func and input != null) return self.callValue(f, &.{}, input, null);
             return f;
         }
+        // `$a -1` is a call of `$a` with one argument. When `$a` is
+        // no function, that is rarely what was meant.
+        if (f == .int or f == .float) return self.fail("cannot call a {s}: a value followed by more is a call of it with arguments (for arithmetic, put a space on each side of the operator)", .{f.typeName()});
         const args = try self.arena.alloc(Value, c.args.len);
         for (c.args, 0..) |a, i| args[i] = try self.evalNode(a);
         return self.callValue(f, args, input, null);
@@ -3151,6 +3161,13 @@ const Tok = union(enum) {
     question,
     arrow,
     op: Op,
+    /// `-` hard against a `$` or a `(`, with nothing glued before it:
+    /// the negative of what follows (`-$a`, `-(1 + 2)`).
+    neg,
+    /// An operator without the space it needs on each side (`$a*2`,
+    /// `$a>2`, `1 +$b`): never an operator and never a word, so the
+    /// parser can say what is wrong with it.
+    tight: []const u8,
     eof,
 };
 
@@ -3174,6 +3191,32 @@ const Lexer = struct {
         return if (l.pos < l.src.len) l.src[l.pos] else null;
     }
 
+    fn isSpace(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+    }
+
+    /// Is the byte at `at` free of what comes before it: at the start,
+    /// after a space, or after something that opens (a bracket, a
+    /// comma, a pipe)? A token that is not is glued to a value.
+    fn freeBefore(l: *const Lexer, at: usize) bool {
+        if (at == 0) return true;
+        return switch (l.src[at - 1]) {
+            ' ', '\t', '\r', '\n', '(', '[', '{', ',', '|', ';', '=', ':' => true,
+            else => false,
+        };
+    }
+
+    fn spaceAfter(l: *const Lexer) bool {
+        return l.pos >= l.src.len or isSpace(l.src[l.pos]);
+    }
+
+    /// A comparison is an operator with a space on each side, like the
+    /// arithmetic ones; `$a>2` is neither that nor a redirect.
+    fn cmp(l: *const Lexer, at: usize, op: Op) Tok {
+        if ((at > 0 and !isSpace(l.src[at - 1])) or !l.spaceAfter()) return .{ .tight = l.src[at..l.pos] };
+        return .{ .op = op };
+    }
+
     fn next(l: *Lexer) Tok {
         while (l.pos < l.src.len and (l.src[l.pos] == ' ' or l.src[l.pos] == '\t' or l.src[l.pos] == '\r')) l.pos += 1;
         if (l.pos < l.src.len and l.src[l.pos] == '#') {
@@ -3181,6 +3224,7 @@ const Lexer = struct {
         }
         if (l.pos >= l.src.len) return .eof;
         const c = l.src[l.pos];
+        const at = l.pos;
         l.pos += 1;
         switch (c) {
             '\n' => return .newline,
@@ -3197,21 +3241,21 @@ const Lexer = struct {
             '>' => {
                 if (l.peekByte() == '=') {
                     l.pos += 1;
-                    return .{ .op = .ge };
+                    return l.cmp(at, .ge);
                 }
-                return if (l.expr) .{ .op = .gt } else .redirect;
+                return if (l.expr) l.cmp(at, .gt) else .redirect;
             },
             '<' => {
                 if (l.peekByte() == '=') {
                     l.pos += 1;
-                    return .{ .op = .le };
+                    return l.cmp(at, .le);
                 }
-                return .{ .op = .lt };
+                return l.cmp(at, .lt);
             },
             '=' => {
                 if (l.peekByte() == '=') {
                     l.pos += 1;
-                    return .{ .op = .eq };
+                    return l.cmp(at, .eq);
                 }
                 if (l.peekByte() == '>') {
                     l.pos += 1;
@@ -3222,7 +3266,7 @@ const Lexer = struct {
             '!' => {
                 if (l.peekByte() == '=') {
                     l.pos += 1;
-                    return .{ .op = .ne };
+                    return l.cmp(at, .ne);
                 }
                 return .{ .word = "!" };
             },
@@ -3236,8 +3280,13 @@ const Lexer = struct {
                 return .{ .string = s };
             },
             '$' => {
+                // A name is letters, digits and `_`, and may have a
+                // `-` inside it, as a command's and a field's may:
+                // `$first-arg`, `$a-2`. A `-` belongs to the name only
+                // with a letter or a digit after it, so `$a-$b` and
+                // `$a-` end the name at `a`. Subtraction is `$a - 2`.
                 const start = l.pos;
-                while (l.pos < l.src.len and (std.ascii.isAlphanumeric(l.src[l.pos]) or l.src[l.pos] == '_')) l.pos += 1;
+                l.pos = nameEnd(l.src, l.pos);
                 return .{ .var_ = l.src[start..l.pos] };
             },
             else => {},
@@ -3252,6 +3301,28 @@ const Lexer = struct {
             l.pos += 1;
             return .ret_arrow;
         }
+        const is_op = switch (w[0]) {
+            '+', '-', '*', '/', '%' => true,
+            else => false,
+        };
+        // An operator's sign glued to the value before it (`$a*2`,
+        // `$a-$b`, `(1)-2`, `$dir/file`) is not arithmetic and not an
+        // argument: it was read as a word, and the line did something
+        // other than what it looks like.
+        if (is_op and !l.freeBefore(start)) {
+            l.pos = start + 1;
+            return .{ .tight = w[0..1] };
+        }
+        if (w.len == 1 and w[0] == '-' and (l.peekByte() == '$' or l.peekByte() == '(')) return .neg;
+        // Where operators live, one glued to the number after it
+        // (`$a *2`, `$a +2`) is the same mistake from the other side. A
+        // `-2` there is a negative number, and a `/` may begin a path.
+        if (l.expr and w.len > 1 and (w[0] == '+' or w[0] == '*' or w[0] == '%' or (w[0] == '/' and std.ascii.isDigit(w[1])))) {
+            if (parseNumber(w[1..]) != null) {
+                l.pos = start + 1;
+                return .{ .tight = w[0..1] };
+            }
+        }
         if (parseNumber(w)) |n| return .{ .number = n };
         // A minus sign hard against a number is a negative number, as
         // an argument too: `round -2.5`. It was a word there, since a
@@ -3263,6 +3334,7 @@ const Lexer = struct {
                 else => unreachable,
             } };
         }
+        if (w.len == 1 and l.expr and is_op and !l.spaceAfter()) return .{ .tight = w };
         if (w.len == 1 and l.expr) switch (w[0]) {
             '+' => return .{ .op = .add },
             '-' => return .{ .op = .sub },
@@ -3272,6 +3344,18 @@ const Lexer = struct {
             else => {},
         };
         return .{ .word = w };
+    }
+
+    /// Where a variable's name that starts at `from` ends.
+    fn nameEnd(src: []const u8, from: usize) usize {
+        var i = from;
+        while (i < src.len) : (i += 1) {
+            const ch = src[i];
+            if (std.ascii.isAlphanumeric(ch) or ch == '_') continue;
+            if (ch == '-' and i > from and i + 1 < src.len and std.ascii.isAlphanumeric(src[i + 1])) continue;
+            break;
+        }
+        return i;
     }
 
     /// `42`, `4kb`; `1.5`, `2e3`, `1.5kb` (a fraction or an exponent
@@ -3423,6 +3507,22 @@ const Parser = struct {
         return out;
     }
 
+    /// An operator that is not standing free. Said the same wherever it
+    /// is met, since every such line read as something else before.
+    fn tightErr(p: *Parser, op: []const u8) Error {
+        return p.syntax("`{s}` needs a space on each side to be an operator: a {s} b", .{ op, op });
+    }
+
+    /// After an operand: an operator glued to it, or a `-$x` where a
+    /// second operand cannot be, is a mistake to name.
+    fn afterOperand(p: *Parser) Error!void {
+        switch (p.peekAt()) {
+            .tight => |op| return p.tightErr(op),
+            .neg => return p.syntax("`-` needs a space on each side to subtract: a - b (`-$x` is the negative of $x)", .{}),
+            else => {},
+        }
+    }
+
     fn isWord(t: Tok, s: []const u8) bool {
         return t == .word and std.mem.eql(u8, t.word, s);
     }
@@ -3438,7 +3538,18 @@ const Parser = struct {
                     continue;
                 },
                 .rbrace => break,
-                else => try stmts.append(p.a(), try p.stmt()),
+                else => {
+                    try stmts.append(p.a(), try p.stmt());
+                    // A statement ends at a `;`, a new line or the
+                    // block's end. `let b = $a -1` was two statements,
+                    // the second one `-1`, and said nothing.
+                    p.setExpr(false);
+                    switch (p.peekAt()) {
+                        .eof, .semi, .newline, .rbrace => {},
+                        .tight => |op| return p.tightErr(op),
+                        else => return p.syntax("the statement has ended and something follows it; put a `;` or an operator between them", .{}),
+                    }
+                },
             }
         }
         return stmts.items;
@@ -3667,7 +3778,7 @@ const Parser = struct {
         return switch (t) {
             .word => |w| !(w.len == 1 and (w[0] == '+' or w[0] == '-' or w[0] == '*' or w[0] == '/' or w[0] == '%')) and
                 !std.mem.eql(u8, w, "and") and !std.mem.eql(u8, w, "or"),
-            .string, .number, .var_, .lparen, .lbracket, .lbrace => true,
+            .string, .number, .var_, .lparen, .lbracket, .lbrace, .neg => true,
             else => false,
         };
     }
@@ -3710,6 +3821,11 @@ const Parser = struct {
                 p.setExpr(true);
                 return p.postfix();
             },
+            .neg => {
+                p.setExpr(true);
+                return p.unary();
+            },
+            .tight => |op| return p.tightErr(op),
             .lparen => {
                 p.setExpr(true);
                 return p.postfix();
@@ -3846,25 +3962,36 @@ const Parser = struct {
                 });
                 continue;
             }
-            if (c == '$' and i + 1 < raw.len and (std.ascii.isAlphabetic(raw[i + 1]) or raw[i + 1] == '_')) {
+            // `${name}` is a variable's value, and `${name.field.0}`
+            // reaches into it. The braces are the only way: there is
+            // no bare `$name` in a string to mean one thing here and
+            // another beside a dot or a hyphen.
+            if (c == '$' and i + 1 < raw.len and raw[i + 1] == '{') {
                 plain = false;
                 if (text.items.len > 0) {
                     if (!std.unicode.utf8ValidateSlice(text.items)) return p.syntax("string is not valid UTF-8", .{});
                     try parts.append(p.a(), .{ .text = try p.a().dupe(u8, text.items) });
                     text.clearRetainingCapacity();
                 }
-                var j = i + 1;
-                while (j < raw.len and (std.ascii.isAlphanumeric(raw[j]) or raw[j] == '_')) j += 1;
-                // `$name.field.0`: a dot with a name or a number hard
-                // against it goes with the variable. Whether it is a
-                // field is the value's to say, when the string is made.
-                while (j + 1 < raw.len and raw[j] == '.' and (std.ascii.isAlphanumeric(raw[j + 1]) or raw[j + 1] == '_')) {
-                    j += 1;
-                    while (j < raw.len and (std.ascii.isAlphanumeric(raw[j]) or raw[j] == '_')) j += 1;
+                const from = i + 2;
+                var j = from;
+                while (j < raw.len and raw[j] != '}') j += 1;
+                if (j == raw.len) return p.syntax("in a string, `${{` needs its `}}`", .{});
+                const path = raw[from..j];
+                var segs = std.mem.splitScalar(u8, path, '.');
+                var first = true;
+                while (segs.next()) |seg| : (first = false) {
+                    const ok = seg.len > 0 and Lexer.nameEnd(seg, 0) == seg.len and
+                        (!first or std.ascii.isAlphabetic(seg[0]) or seg[0] == '_');
+                    if (!ok) return p.syntax("in a string, `${{...}}` holds a variable's name and its fields (${{name}}, ${{name.field}}), not '{s}'", .{path});
                 }
-                try parts.append(p.a(), .{ .var_ = raw[i + 1 .. j] });
-                i = j - 1;
+                try parts.append(p.a(), .{ .var_ = path });
+                i = j;
                 continue;
+            }
+            if (c == '$' and i + 1 < raw.len and (std.ascii.isAlphabetic(raw[i + 1]) or raw[i + 1] == '_')) {
+                const end = Lexer.nameEnd(raw, i + 1);
+                return p.syntax("in a string a variable is written ${{{s}}}; for a dollar sign, \\$", .{raw[i + 1 .. end]});
             }
             try text.append(p.a(), c);
         }
@@ -3940,6 +4067,7 @@ const Parser = struct {
     fn mulExpr(p: *Parser) Error!*Node {
         var lhs = try p.unary();
         while (true) {
+            try p.afterOperand();
             const t = p.peekAt();
             if (t == .op and (t.op == .mul or t.op == .div or t.op == .mod)) {
                 _ = p.take();
@@ -3952,8 +4080,9 @@ const Parser = struct {
 
     fn unary(p: *Parser) Error!*Node {
         const t = p.peekAt();
-        if (t == .op and t.op == .sub) {
+        if (t == .neg) {
             _ = p.take();
+            p.setExpr(true);
             const operand = try p.unary();
             return p.mk(.{ .unop = .{ .op = .neg, .operand = operand } });
         }
@@ -4041,6 +4170,7 @@ const Parser = struct {
                 p.rewind();
                 return p.block();
             },
+            .tight => |op| return p.tightErr(op),
             else => return p.syntax("expression expected", .{}),
         }
     }
@@ -4382,6 +4512,11 @@ fn expectRuntime(it: *Interp, src: []const u8, msg: []const u8) !void {
     try std.testing.expectEqualStrings(msg, it.err_msg);
 }
 
+fn expectSyntax(it: *Interp, src: []const u8, msg: []const u8) !void {
+    try std.testing.expectError(Error.Syntax, it.run(src));
+    try std.testing.expectEqualStrings(msg, it.err_msg);
+}
+
 test "arithmetic, comparison, logic, units" {
     var t: TestState = undefined;
     t.start();
@@ -4408,8 +4543,8 @@ test "let, if, for, while, interpolation" {
     try expectOut(it, "if $x == 3 { echo yes } else { echo no }", "yes\n");
     try expectOut(it, "if $x == 4 { echo yes } else if $x == 3 { echo three } else { echo no }", "three\n");
     try expectOut(it, "let n = 0; while $n < 3 { let n = $n + 1 }; $n", "3\n");
-    try expectOut(it, "for i in [1, 2, 3] { echo \"i=$i\" }", "i=3\n");
-    try expectOut(it, "let name = \"moss\"; echo \"hello $name!\"", "hello moss!\n");
+    try expectOut(it, "for i in [1, 2, 3] { echo \"i=${i}\" }", "i=3\n");
+    try expectOut(it, "let name = \"moss\"; echo \"hello ${name}!\"", "hello moss!\n");
     // The loop variable outlives the loop, boxed once at the end.
     try expectOut(it, "for r in [{ a: 1 }, { a: 2 }] { $r.a }; $r.a", "2\n");
     // Rebinding the list a loop walks is safe: the old box waits for the
@@ -4552,7 +4687,7 @@ test "def: functions with parameters, $in, and persistence across lines" {
     try expectOut(it, "twice 21", "42\n");
     try expectOut(it, "def big { $in | where size > 1kb | get name }", "");
     try expectOut(it, "ls | big", "big.bin\n");
-    try expectOut(it, "def greet [who] { echo \"hi $who\" }; greet moss", "hi moss\n");
+    try expectOut(it, "def greet [who] { echo \"hi ${who}\" }; greet moss", "hi moss\n");
     try expectRuntime(it, "twice 1 2", "twice: 1 argument(s) expected, got 2");
     // Recursion by name: the body finds `fact` in its scope when it runs.
     try expectOut(it, "def fact [n] { if $n < 2 { 1 } else { $n * (fact ($n - 1)) } }; fact 10", "3628800\n");
@@ -4608,12 +4743,12 @@ test "match: patterns, destructuring, guards, exhaustiveness" {
     defer t.stop();
     const it = &t.it;
     try expectOut(it, "match 2 { 1 => \"one\"; 2 => \"two\"; _ => \"many\" }", "two\n");
-    try expectOut(it, "match [1, 2, 3] { [] => \"empty\"; [$h, ..$t] => { echo \"$h then $t\" }; _ => \"not a list\" }", "1 then [2, 3]\n");
+    try expectOut(it, "match [1, 2, 3] { [] => \"empty\"; [$h, ..$t] => { echo \"${h} then ${t}\" }; _ => \"not a list\" }", "1 then [2, 3]\n");
     // Lists and records are open shapes: only `_` (or a binder) covers them.
     try std.testing.expectError(Error.Syntax, it.run("match [1] { [] => \"e\"; [$h, ..] => $h }"));
     try expectOut(it, "match [1, 2, 3] { [$a, $b] => \"two\"; [$a, $b, $c] => \"three\"; _ => \"other\" }", "three\n");
     try expectOut(it, "match [1, 2, 3] { [1, ..] => \"starts with 1\"; _ => \"no\" }", "starts with 1\n");
-    try expectOut(it, "match { name: sub, size: 0 } { { name: $n, size: 0 } => echo \"empty $n\"; _ => \"full\" }", "empty sub\n");
+    try expectOut(it, "match { name: sub, size: 0 } { { name: $n, size: 0 } => echo \"empty ${n}\"; _ => \"full\" }", "empty sub\n");
     try expectOut(it, "match (stat x) { { type } => $type; _ => \"untyped\" }", "dir\n");
     try expectOut(it, "match 7 { $n if $n > 5 => \"big\"; $n => \"small\" }", "big\n");
     try expectOut(it, "match 3 { $n if $n > 5 => \"big\"; $n => \"small\" }", "small\n");
@@ -4629,7 +4764,7 @@ test "match: patterns, destructuring, guards, exhaustiveness" {
     try expectOut(it,
         \\match { who: { name: moss } } {
         \\  { who: { name: $n } } => {
-        \\    let greeting = "hi $n"
+        \\    let greeting = "hi ${n}"
         \\    $greeting
         \\  }
         \\  _ => nobody
@@ -4657,7 +4792,7 @@ test "results: ok, err, ?, try, and match on them" {
     try expectOut(it, "(ok 5)? + 1", "6\n");
     try expectOut(it, "match (int \"7\") { ok $n => $n * 2; err $e => -1 }", "14\n");
     try expectOut(it, "match (int x) { ok $n => $n * 2; err $e => -1 }", "-1\n");
-    try expectOut(it, "match (int x) { ok $n => $n; err { code: $c } => $c; err $e => \"failed: $e\" }", "failed: not a number: x\n");
+    try expectOut(it, "match (int x) { ok $n => $n; err { code: $c } => $c; err $e => \"failed: ${e}\" }", "failed: not a number: x\n");
     // ? inside a function returns the err from that function.
     try expectOut(it, "def parse2 [a, b] { ok ((int $a)? + (int $b)?) }; echo (parse2 1 2)", "ok 3\n");
     try expectOut(it, "parse2 1 x", "err not a number: x\n");
@@ -4675,7 +4810,7 @@ test "results: ok, err, ?, try, and match on them" {
     try expectOut(it, "echo (try { int x })", "err not a number: x\n");
     try expectOut(it, "echo (try (ok 4))", "ok 4\n");
     try expectOut(it, "try (fails)", "err fails: as asked\n");
-    try expectOut(it, "match (try { fails }) { ok _ => \"fine\"; err $e => \"caught: $e\" }", "caught: fails: as asked\n");
+    try expectOut(it, "match (try { fails }) { ok _ => \"fine\"; err $e => \"caught: ${e}\" }", "caught: fails: as asked\n");
     try expectOut(it, "try { (int x)? }", "err not a number: x\n");
     try expectRuntime(it, "ok 1 2", "ok: 1 argument(s) at most, got 2");
     try expectRuntime(it, "ok 1 | to-data", "to-data: a result is not data (functions, results, handles and bytes never are)");
@@ -4803,7 +4938,7 @@ test "shapes: annotations checked where they run, check at a boundary" {
     try expectRuntime(it, "def bad [x: int] -> string { $x }; bad 1", "bad: return is 1, not string");
     try expectOut(it, "def safe [t: string] -> ok int | err string { int $t }; safe \"4\"", "4\n");
     try expectOut(it, "echo (safe q)", "err not a number: q\n");
-    try expectOut(it, "(fn [a: bool] { $a }) true", "true\n");
+    try expectOut(it, "let truth = (fn [a: bool] { $a }); $truth true", "true\n");
     try expectOut(it, "def first-name [r: { name: string }] { $r.name }; first-name { name: bo, age: 3 }", "bo\n");
     // Shapes are values; `check` answers a result.
     try expectOut(it, "let S = shape { name: string, size: int }; type $S", "shape\n");
@@ -5101,27 +5236,107 @@ test "if is a value wherever a value can be written" {
     try expectOut(it, "def mk [n] { let f = if $n > 0 { fn [x] { $x + $n } } else { fn [x] { $x } }; $f }; let g = (mk 5); $g 1", "6\n");
 }
 
-test "a string takes a variable's fields: $name.field and $list.0" {
+test "a string takes a variable in braces, and only in braces" {
     var t: TestState = undefined;
     t.start();
     defer t.stop();
     const it = &t.it;
-    try expectOut(it, "let f = { name: notes, size: 27, at: { dir: home } }; \"$f.name is $f.size bytes in $f.at.dir\"", "notes is 27 bytes in home\n");
-    try expectOut(it, "let l = [a, b]; \"first $l.0, then $l.1.\"", "first a, then b.\n");
-    try expectOut(it, "let rows = [{ n: 1 }, { n: 2 }]; \"$rows.1.n\"", "2\n");
-    // A dot after something with no fields is the string's own.
-    try expectOut(it, "let name = notes; \"$name.txt\"", "notes.txt\n");
-    try expectOut(it, "let n = 3; \"v$n.5\"", "v3.5\n");
-    try expectOut(it, "\"$l.txt\"", "[a, b].txt\n");
-    try expectOut(it, "\"see $f.name.\"", "see notes.\n");
-    try expectOut(it, "\"$f.name.txt\"", "notes.txt\n");
-    // A record without the field is an error, not a guess.
-    try expectRuntime(it, "\"$f.nope\"", "no field 'nope'");
-    try expectRuntime(it, "\"$l.9\"", "index 9 out of range");
-    try expectRuntime(it, "\"$gone.x\"", "unknown variable $gone");
+    try expectOut(it, "let who = moss; \"hi ${who}!\"", "hi moss!\n");
+    try expectOut(it, "let f = { name: notes, size: 27, at: { dir: home } }; \"${f.name} is ${f.size} bytes in ${f.at.dir}\"", "notes is 27 bytes in home\n");
+    try expectOut(it, "let l = [a, b]; \"first ${l.0}, then ${l.1}.\"", "first a, then b.\n");
+    try expectOut(it, "let rows = [{ n: 1 }, { n: 2 }]; \"${rows.1.n}\"", "2\n");
+    // The braces end the name: what follows is the string's own, with
+    // no rule about dots or hyphens to remember.
+    try expectOut(it, "let name = notes; \"${name}.txt ${name}-old ${name}_2\"", "notes.txt notes-old notes_2\n");
+    try expectOut(it, "let n = 3; \"v${n}.5\"", "v3.5\n");
+    try expectOut(it, "let max-size = 9; let r = { max-of: 3 }; \"${max-size} ${r.max-of}\"", "9 3\n");
+    // Inside them every part after the name is a field, as outside.
+    try expectRuntime(it, "\"${name.txt}\"", "cannot take .txt of a string");
+    try expectRuntime(it, "\"${f.nope}\"", "no field 'nope'");
+    try expectRuntime(it, "\"${l.9}\"", "index 9 out of range");
+    try expectRuntime(it, "\"${gone.x}\"", "unknown variable $gone");
+    // A bare `$name` in a string is refused, saying what to write; a
+    // `$` that begins no name is a dollar sign.
+    try expectSyntax(it, "\"hi $who\"", "in a string a variable is written ${who}; for a dollar sign, \\$");
+    try expectSyntax(it, "\"hi $f.name\"", "in a string a variable is written ${f}; for a dollar sign, \\$");
+    try expectOut(it, "\"costs $5, or \\$who, or \\${who}\"", "costs $5, or $who, or ${who}\n");
+    try expectSyntax(it, "\"${who\"", "in a string, `${` needs its `}`");
+    try expectSyntax(it, "\"${1 + 1}\"", "in a string, `${...}` holds a variable's name and its fields (${name}, ${name.field}), not '1 + 1'");
+    try expectSyntax(it, "\"${}\"", "in a string, `${...}` holds a variable's name and its fields (${name}, ${name.field}), not ''");
     // In a closure the variable is captured by its name, not its path.
-    try expectOut(it, "def mk [r] { fn { \"$r.name!\" } }; let g = (mk { name: moss }); $g", "<fn fn []>\n");
-    try expectOut(it, "def show [r] { let f = fn [x] { \"$r.name $x\" }; $f 1 }; show { name: moss }", "moss 1\n");
+    try expectOut(it, "def mk [r] { fn { \"${r.name}!\" } }; let g = (mk { name: moss }); 0 | $g", "moss!\n");
+    try expectOut(it, "def show [r] { let f = fn [x] { \"${r.name} ${x}\" }; $f 1 }; show { name: moss }", "moss 1\n");
+}
+
+test "a name may have a hyphen, and an operator stands free" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    // A variable is named as a command or a field is.
+    try expectOut(it, "let a = 5; let a-2 = 70; let first-arg = 1; $a-2 + $first-arg", "71\n");
+    try expectOut(it, "def area [box-w, box-h] { $box-w * $box-h }; area 3 4", "12\n");
+    try expectOut(it, "for each-one in [1, 2] { let last-seen = $each-one }; $last-seen", "2\n");
+    try expectOut(it, "match { max-of: 3 } { { max-of } => $max-of; _ => 0 }", "3\n");
+    try expectOut(it, "match [1, 2] { [$the-head, ..$the-rest] => $the-rest; _ => [] }", "2\n");
+    // Subtraction has a space on each side.
+    try expectOut(it, "$a - 2", "3\n");
+    try expectRuntime(it, "$a-1", "unknown variable $a-1 (to subtract from $a, put a space on each side of the `-`)");
+    try expectRuntime(it, "let b = $a-1", "unknown variable $a-1 (to subtract from $a, put a space on each side of the `-`)");
+    try expectRuntime(it, "$zz-1", "unknown variable $zz-1");
+    // And so has every other operator: none of these is a guess.
+    for ([_][]const u8{ "+", "*", "/", "%" }) |op| {
+        var buf: [96]u8 = undefined;
+        var msg: [96]u8 = undefined;
+        const want = try std.fmt.bufPrint(&msg, "`{s}` needs a space on each side to be an operator: a {s} b", .{ op, op });
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "$a{s}2", .{op}), want);
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "let b = $a {s}2", .{op}), want);
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "let b = $a{s} 2", .{op}), want);
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "let b = (1){s}(2)", .{op}), want);
+    }
+    try expectSyntax(it, "$a-$a", "`-` needs a space on each side to be an operator: a - b");
+    try expectSyntax(it, "let b = (1)-2", "`-` needs a space on each side to be an operator: a - b");
+    try expectSyntax(it, "let b = $a- 2", "`-` needs a space on each side to be an operator: a - b");
+    for ([_][]const u8{ "==", "!=", "<", "<=", ">", ">=" }) |op| {
+        var buf: [96]u8 = undefined;
+        var msg: [96]u8 = undefined;
+        const want = try std.fmt.bufPrint(&msg, "`{s}` needs a space on each side to be an operator: a {s} b", .{ op, op });
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "$a{s}2", .{op}), want);
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "if $a {s}2 {{ 1 }}", .{op}), want);
+        try expectSyntax(it, try std.fmt.bufPrint(&buf, "[1, 2] | where $it{s} 1", .{op}), want);
+    }
+    try expectOut(it, "$a > 2", "true\n");
+    try expectOut(it, "[1, 2, 3] | where $it >= 2 | len", "2\n");
+    // A value followed by another is not a sum of them. It was two
+    // statements, and showed the second.
+    try expectSyntax(it, "let b = $a -1", "the statement has ended and something follows it; put a `;` or an operator between them");
+    try expectSyntax(it, "let b = 1 2", "the statement has ended and something follows it; put a `;` or an operator between them");
+    try expectRuntime(it, "$a -1", "cannot call a int: a value followed by more is a call of it with arguments (for arithmetic, put a space on each side of the operator)");
+    // A word is still a word: dates and ranges need no quotes.
+    try expectOut(it, "echo 2026-12-08 10-20 a/b 2*3", "2026-12-08 10-20 a/b 2*3\n");
+}
+
+test "a minus sign hard against a value is its negative" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "let a = 5; -$a", "-5\n");
+    try expectOut(it, "-(1 + 2)", "-3\n");
+    try expectOut(it, "let b = -$a * 2; $b", "-10\n");
+    try expectOut(it, "$a - -$a", "10\n");
+    try expectOut(it, "$a - -2", "7\n");
+    try expectOut(it, "let r = { n: 2.5 }; -$r.n", "-2.5\n");
+    try expectOut(it, "[1, -$a, -(2)]", "1\n-5\n-2\n");
+    try expectOut(it, "if -$a < 0 { \"below\" }", "below\n");
+    // As an argument too, like a negative number.
+    try expectOut(it, "round -$r.n", "-3.0\n");
+    try expectOut(it, "echo -$a -(1) -x --flag", "-5 -1 -x --flag\n");
+    try expectOut(it, "[-$a, 3] | first", "-5\n");
+    // It is not subtraction, and a lone `-` is not negation.
+    try expectSyntax(it, "let c = $a -$a", "`-` needs a space on each side to subtract: a - b (`-$x` is the negative of $x)");
+    try expectSyntax(it, "let c = - $a", "expression expected");
+    try expectRuntime(it, "-\"text\"", "unknown command '-'");
 }
 
 test "first and last: the item or nothing with no count, a list with one" {

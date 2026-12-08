@@ -232,8 +232,12 @@ const Linter = struct {
         if (std.mem.eql(u8, k, "lambda_block")) return l.functionScope(null, ts.child(node, 0), &implicit_names, s);
         if (std.mem.eql(u8, k, "bind_pattern") or std.mem.eql(u8, k, "rest_pattern")) return;
         if (std.mem.eql(u8, k, "variable")) return l.use(node, varName(ts.text(l.src, node)), s);
-        // `$name.field` in a string uses `name`; what follows the dot is the value's.
+        // `${name.field}` in a string uses `name`; what follows the dot is the value's.
         if (std.mem.eql(u8, k, "interpolation")) return l.use(node, std.mem.sliceTo(ts.text(l.src, ts.child(node, 1)), '.'), s);
+        // `-$name` as an argument: the sign and the `$` are one token.
+        if (std.mem.eql(u8, k, "negated_argument") and l.src[ts.startByte(node) + 1] == '$') return l.use(node, std.mem.sliceTo(std.mem.trimEnd(u8, ts.text(l.src, ts.child(node, 1)), "?"), '.'), s);
+        if (std.mem.eql(u8, k, "string")) try l.bareDollar(node);
+        if (std.mem.eql(u8, k, "binary_expression") or std.mem.eql(u8, k, "unary_expression")) try l.spacing(node);
         if (std.mem.eql(u8, k, "command")) {
             // A command naming a `def` in scope refers to it (any other
             // name is the host's, which the lint cannot know).
@@ -247,6 +251,43 @@ const Linter = struct {
         if (std.mem.eql(u8, k, "record")) try l.recordKeys(node);
         var i: u32 = 0;
         while (i < ts.childCount(node)) : (i += 1) try l.check(ts.child(node, i), s);
+    }
+
+    /// In a string a variable is `${name}`, braces always. The grammar
+    /// reads a `$` without them as text; the interpreter refuses one
+    /// that begins a name, and this says so before it runs.
+    fn bareDollar(l: *Linter, node: c.TSNode) Error!void {
+        var i: u32 = 0;
+        while (i < ts.childCount(node)) : (i += 1) {
+            const part = ts.child(node, i);
+            if (!std.mem.eql(u8, ts.text(l.src, part), "$")) continue;
+            const after = ts.endByte(part);
+            if (after >= l.src.len) continue;
+            const ch = l.src[after];
+            if (!std.ascii.isAlphabetic(ch) and ch != '_') continue;
+            var end: usize = after;
+            while (end < l.src.len and (std.ascii.isAlphanumeric(l.src[end]) or l.src[end] == '_')) end += 1;
+            try l.report(part, "in a string a variable is written ${{{s}}}; for a dollar sign, \\$", .{l.src[after..end]});
+        }
+    }
+
+    /// An operator stands free: a space on each side. The grammar reads
+    /// `$a -1` as a subtraction and `- $a` as a negation; the
+    /// interpreter reads neither so, and refuses both.
+    fn spacing(l: *Linter, node: c.TSNode) Error!void {
+        const unary = std.mem.eql(u8, ts.kind(node), "unary_expression");
+        const op = ts.child(node, if (unary) 0 else 1);
+        const text = ts.text(l.src, op);
+        if (std.ascii.isAlphabetic(text[0])) return; // not, and, or
+        const a = ts.startByte(op);
+        const b = ts.endByte(op);
+        const space_after = b >= l.src.len or std.ascii.isWhitespace(l.src[b]);
+        if (unary) {
+            if (space_after) try l.report(op, "`-` goes hard against what it negates: -$x, -(a + b)", .{});
+            return;
+        }
+        const space_before = a == 0 or std.ascii.isWhitespace(l.src[a - 1]);
+        if (!space_before or !space_after) try l.report(op, "`{s}` needs a space on each side to be an operator: a {s} b", .{ text, text });
     }
 
     /// A typed `let name: SHAPE = LITERAL` whose value is a literal and
@@ -629,7 +670,7 @@ test "clean code says nothing" {
         \\[1] | check $S
         \\which dir
         \\for f in (ls data) { echo $f.name }
-        \\ls | where size > 1kb | map { $it.name } | each { echo "$it" }
+        \\ls | where size > 1kb | map { $it.name } | each { echo "${it}" }
         \\match (stat data) {
         \\  ok $s => echo $s.type
         \\  err $e => echo $e
@@ -673,7 +714,7 @@ test "unbound and used-before-let" {
         \\let x = 1
         \\def f { echo $later }
         \\let later = 2
-        \\echo "hi $who"
+        \\echo "hi ${who}"
         \\
     , &.{
         "1:6: $nope is not bound anywhere in scope",
@@ -710,6 +751,29 @@ test "match: the interpreter's exhaustiveness, and dead arms" {
         "4:1: match: not exhaustive — add a `_ =>` arm",
         "6:1: match: not exhaustive — add a `_ =>` arm",
         "7:27: unreachable arm: a catch-all arm comes before it",
+    });
+}
+
+test "names with hyphens; operators stand free; a variable in a string wears braces" {
+    try expectDiags(
+        \\let max-size = 4
+        \\def area [box-w, box-h] { $box-w * $box-h }
+        \\echo $max-size (area 1 2) "${max-size} of ${max-size}.txt, \\$5, $5"
+        \\let neg = -$max-size
+        \\let also = -(1 + 2)
+        \\let a = $max-size -1
+        \\let b = $max-size >2
+        \\let d = - $max-size
+        \\echo "hi $max-size and $neg"
+        \\echo $a $b $d $also -$neg -(1 + 2) $max-size-1
+        \\
+    , &.{
+        "6:19: `-` needs a space on each side to be an operator: a - b",
+        "7:19: `>` needs a space on each side to be an operator: a > b",
+        "8:9: `-` goes hard against what it negates: -$x, -(a + b)",
+        "9:10: in a string a variable is written ${max}; for a dollar sign, \\$",
+        "9:24: in a string a variable is written ${neg}; for a dollar sign, \\$",
+        "10:36: $max-size-1 is not bound anywhere in scope",
     });
 }
 

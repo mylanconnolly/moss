@@ -98,7 +98,7 @@ and the script it runs, `boot/scripts/hello.msh`:
 ```msh
 # The unit drill's script: a value per line, rendered to the log.
 let units = ((ls conf/units)? | len)
-echo "hello from a script: $units units in the archive"
+echo "hello from a script: ${units} units in the archive"
 ```
 
 At boot the log gains one line, `mshrun: hello from a script: … units

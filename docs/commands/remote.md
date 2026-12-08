@@ -49,7 +49,7 @@ started: `no_peer`, `timeout`,
 ```msh
 [1, 2, 3, 4] | remote 1 { $in | map { $it * $it } | reduce 0 { $acc + $it } }
 let t = ([{ n: 1, s: a }, { n: 2, s: b }] | remote 1 { $in | where n > 1 | select s })?
-match (remote 2 { 6 * 7 }) { ok $v => $v; err $e => (echo "node 2: $e") }
+match (remote 2 { 6 * 7 }) { ok $v => $v; err $e => (echo "node 2: ${e}") }
 ```
 
 ## Needs

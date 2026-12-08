@@ -50,8 +50,11 @@ what a line means. The grammar is written to make the same decisions:
   parses;
 - a `.` hard against a value is a field (`$m.double`) even though a
   word may begin with one (`cat .hidden`);
-- inside a string, `$name` and its dotted fields (`"$r.status"`) are
-  one interpolation;
+- inside a string, `${name}` with its dotted fields
+  (`"${r.status}"`) is one interpolation, and a `$` without braces is
+  text;
+- a variable's name may have a `-` inside it (`$first-arg`), so
+  `$a-1` is one name and subtraction has its spaces;
 - a record's key carries its colon (`name:`), and so does a name
   before a shape (`let x: int`).
 
@@ -134,7 +137,14 @@ it, as it does when it runs. Order matters only within one scope:
 so a name bound anywhere in an enclosing scope counts.
 
 **Strings.** A variable inside a string is a use of it. For a dotted
-one, `"$r.status"`, the variable is `r`; the fields are not checked.
+one, `"${r.status}"`, the variable is `r`; the fields are not checked.
+A `$` and a name without braces (`"hi $who"`) is an error, as it is to
+the interpreter.
+
+**Operators.** An operator without a space on each side (`$a -1`,
+`$a >2`) and a `-` with a space after it where it negates (`- $a`) are
+errors: the interpreter refuses each, and the grammar alone would read
+them as arithmetic.
 
 **Unused, but not at the top.** A file's top-level `let`s are what a
 module exports (see [Modules](msh-modules.md)), so they are never
@@ -234,7 +244,9 @@ the grammar and its highlight queries go.
 - **Shapes are checked when they run.** Apart from a literal against
   a plain type in a `let`, a wrong shape is found by the interpreter,
   when the function is called.
-- **A field inside a string is not checked.** `"$r.statsu"` is the
+- **A lone `-` as an argument is not read by the grammar.** `echo a
+  - b` runs, and the tools report a syntax error on it. Quote it.
+- **A field inside a string is not checked.** `"${r.statsu}"` is the
   interpreter's to refuse.
 - **A bare word or number as a `match` subject with a shape** keeps
   its colon in one token, so `match dir: dir | file { ... }` is read

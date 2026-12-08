@@ -43,7 +43,7 @@ A handle that was closed here fails the line.
 let s = (connect 10.0.2.100 9000)?
 send $s "moss script tcp"
 let got = (from-bytes (recv $s)?)?
-match (recv $s) { ok $b => ($b | len); err $e => (echo "ended: $e") }
+match (recv $s) { ok $b => ($b | len); err $e => (echo "ended: ${e}") }
 ```
 
 ## Needs

@@ -25,7 +25,8 @@
 (string) @string
 (escape_sequence) @string.escape
 (interpolation (identifier) @variable)
-(interpolation "$" @punctuation.special)
+(interpolation "${" @punctuation.special)
+(interpolation "}" @punctuation.special)
 
 (variable (identifier) @variable)
 (variable "$" @punctuation.special)

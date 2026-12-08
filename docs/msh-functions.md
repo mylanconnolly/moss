@@ -24,10 +24,10 @@ command: its name, then its arguments.
 > def twice [x] { $x * 2 }
 > twice 21
 42
-> def greet [who, greeting] { "$greeting, $who!" }
+> def greet [who, greeting] { "${greeting}, ${who}!" }
 > greet moss hello
 hello, moss!
-> def area [w, h] { let a = $w * $h; "$a square units" }
+> def area [w, h] { let a = $w * $h; "${a} square units" }
 > area 3 4
 12 square units
 ```
@@ -56,7 +56,7 @@ error: twice: 1 argument(s) expected, got 2
 > def total [xs] { $xs | reduce 0 { $acc + $it } }
 > total [1, 2, 3]
 6
-> def connect-to [opts] { "$opts.host on port $opts.port" }
+> def connect-to [opts] { "${opts.host} on port ${opts.port}" }
 > connect-to { host: example.org, port: 443 }
 example.org on port 443
 ```
@@ -74,8 +74,13 @@ error: twice: 1 argument(s) expected, got 2
 Defining a name again replaces the function.
 
 A function's name may have hyphens in it, as the built-in verbs' do
-(`sort-by`). A parameter's name, like any variable's, is letters,
-digits and `_` only: see [the limits](#known-limits).
+(`sort-by`), and so may a parameter's or any variable's.
+
+```msh
+> def box-area [box-w, box-h] { $box-w * $box-h }
+> box-area 3 4
+12
+```
 
 ### The input: $in
 
@@ -357,9 +362,6 @@ ok 3 err not a number: two
 - **Calls nest at most 200 deep.**
 - **A function you write has no `signature` to ask for**, though its
   shapes are checked on every call.
-- **A variable's or parameter's name cannot have a hyphen.** `let` and
-  a parameter list accept one, but `$first-arg` is read as `$first`
-  followed by `-arg`, so the value cannot be read back. Use `_`.
 - A `def` may take the name of a built-in verb, which [the
   linter](msh-tools.md) reports.
 

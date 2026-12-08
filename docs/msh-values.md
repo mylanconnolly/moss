@@ -84,9 +84,10 @@ of 1024, in either case.
 int
 ```
 
-A minus sign with a space after it is subtraction. With no space
-before a number it is the number's sign, which is what lets a negative
-number be an argument:
+A minus sign hard against a number is the number's sign, which is
+what lets a negative number be an argument. Hard against a variable or
+a parenthesis it is the negative of that value. Subtraction is a minus
+sign with a space on each side.
 
 ```msh
 > 5 - 2
@@ -96,6 +97,13 @@ number be an argument:
 > [1, -1]
 1
 -1
+> let n = 4
+> -$n
+-4
+> -(1 + 2)
+-3
+> $n - -$n
+8
 ```
 
 There are no hexadecimal literals and no digit separators. `0x10` and
@@ -154,6 +162,29 @@ side). A float on either side makes the answer a float.
 10
 > 2 * (3 + 4)
 14
+```
+
+**An operator has a space on each side.** This goes for the
+comparisons (`== != < <= > >=`) as well as the arithmetic. Without the
+spaces the same characters are part of something else: `$n-1` is a
+variable whose name is `n-1`, `2026-12-08` and `a/b` are words. So a
+line that looks like arithmetic and is not spaced is refused, with a
+message that says what to write, and is never quietly read as
+something else.
+
+```msh
+> $n - 1
+3
+> $n-1
+error: unknown variable $n-1 (to subtract from $n, put a space on each side of the `-`)
+> $n*2
+error: `*` needs a space on each side to be an operator: a * b
+> $n >2
+error: `>` needs a space on each side to be an operator: a > b
+> $n > 2
+true
+> echo 2026-12-08 a/b 10-20
+2026-12-08 a/b 10-20
 ```
 
 Nothing wraps round and nothing becomes infinity. An int too large to
@@ -242,7 +273,8 @@ Single quotes do not make strings.
 
 Inside double quotes, a backslash gives the next character a special
 meaning: `\n` is a new line, `\t` a tab, `\"` a quote, `\\` a
-backslash and `\$` a dollar sign.
+backslash and `\$` a dollar sign (needed only before a `{` or a
+letter, where a variable would begin).
 
 ```msh
 > "one\ntwo"
@@ -258,34 +290,43 @@ a\b
 
 ### Putting a variable in a string
 
-Inside double quotes, `$name` is replaced by that variable's value. A
-dot and a name (or a number) hard against the variable reach into it:
-a record's field, a list's item, as deep as the dots go.
+Inside double quotes, `${name}` is replaced by that variable's value.
+Dots inside the braces reach into it: a record's field, a list's item,
+as deep as they go.
 
 ```msh
-> let who = moss; "hi $who!"
+> let who = moss; "hi ${who}!"
 hi moss!
 > let host = { name: moss, tags: [fast, small], disk: { free: 12 } }
-> "$host.name has $host.disk.free GB free; first tag: $host.tags.0."
+> "${host.name} has ${host.disk.free} GB free; first tag: ${host.tags.0}."
 moss has 12 GB free; first tag: fast.
-> let n = 3; "there are $n of them"
+> let n = 3; "there are ${n} of them"
 there are 3 of them
-> let on = true; "on: $on"
+> let on = true; "on: ${on}"
 on: true
 ```
 
-Whether a dot is a field is decided by the value, when the string is
-made. After something that has no fields, a dot is just a dot, so a
-file's name can be built the obvious way. A record that lacks the
-field is an error, not a guess.
+The braces say exactly where the name ends, so what comes after it is
+simply the string's own text, whatever it is:
 
 ```msh
-> let name = notes; "$name.txt"
-notes.txt
-> "$host.nope"
+> let name = notes; "${name}.txt and ${name}-old and ${name}s"
+notes.txt and notes-old and notess
+> "${host.nope}"
 error: no field 'nope'
-> "$nope"
+> "${nope}"
 error: unknown variable $nope
+```
+
+The braces are the only way. A `$` and a name without them is refused,
+so that no string means one thing with braces and another without. A
+`$` that begins no name is a dollar sign, and `\$` is one anywhere.
+
+```msh
+> "hi $who"
+error: in a string a variable is written ${who}; for a dollar sign, \$
+> "it costs $5, or \$who"
+it costs $5, or $who
 ```
 
 Only a variable and its fields are replaced. For a calculation, make
@@ -395,11 +436,12 @@ error: cannot order a int against a string
 error: cannot compare a bool with a int
 ```
 
-A comparison cannot be chained:
+A comparison has a space on each side, like every operator, and
+cannot be chained:
 
 ```msh
 > 1 < 2 < 3
-error: expression expected
+error: the statement has ended and something follows it; put a `;` or an operator between them
 ```
 
 ## Lists
@@ -544,7 +586,8 @@ error: cannot add a string and a bytes
 ## Variables
 
 `let` gives a value a name, and `$name` reads it. A name is letters,
-digits and `_` (not a hyphen: `$a-b` is read as `$a` and then `-b`). `let` on a name that
+digits and `_`, and may have hyphens inside it, as a command's name
+may: `$max-size`, `$item-2`. `let` on a name that
 exists gives the name a new value. The old value is not altered:
 anything else that held it still has it.
 
