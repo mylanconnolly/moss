@@ -6731,6 +6731,15 @@ for a file the interpreter cuts them from pieces it can ask for again.
 The first sketch read pieces as a file's are read, and `recv-lines |
 first` would have thrown away every line that arrived with the first.
 
+A connection's bytes are the same source with a smaller item
+(`recv-bytes`: an int a byte). The segment a byte came in is kept
+whole and handed out by moving a position, not the bytes. The item
+is an int and not a block of bytes because the point is to take a
+message apart: `chunk N` makes lists of N ints from any source, and a
+list of ints is what `match` already destructures, literals and
+`..$rest` included. No new pattern syntax was needed for byte streams,
+only hex literals to write the patterns in.
+
 Lessons: (1) `try list.append(self.arena, try w.out(item))` takes the
 allocator before `out` has left the item's region: the list's buffer
 went onto the item's stack and the answer came out as 0xaa. Zig

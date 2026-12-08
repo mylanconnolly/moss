@@ -27,6 +27,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`any`](any.md) | Whether a function is true of at least one item. |
 | [`ceil`](ceil.md) | Round a number up. |
 | [`check`](check.md) | Test a value against a shape. |
+| [`chunk`](chunk.md) | The items of a list, so many at a time. |
 | [`collect`](collect.md) | A list of results as one result. |
 | [`each`](each.md) | Does something for every item, and answers nothing. |
 | [`eager`](eager.md) | Has a list made now, all of it, and passes it on. |
@@ -63,8 +64,9 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`split`](split.md) | Cut a string at each separator. |
 | [`str`](str.md) | Write any value as a string. |
 | [`take-while`](take-while.md) | The items up to the first that fails a test. |
-| [`to-bytes`](to-bytes.md) | Turn a string into the bytes it is stored as. |
+| [`to-bytes`](to-bytes.md) | Turn a string, or a list of ints, into bytes. |
 | [`to-data`](to-data.md) | Write a value as text in the language's own notation. |
+| [`to-ints`](to-ints.md) | Bytes as a list of ints. |
 | [`to-json`](to-json.md) | Write a value as JSON. |
 | [`type`](type.md) | Name the type of a value. |
 | [`uniq`](uniq.md) | Each item once. |
@@ -204,6 +206,7 @@ Sockets, names, interfaces and Wi-Fi, through the network view the program was g
 | [`net-configure`](net-configure.md) | Set how one network interface gets its addresses. |
 | [`net-ifaces`](net-ifaces.md) | List the network interfaces and their addresses. |
 | [`recv`](recv.md) | Wait for bytes from a connection. |
+| [`recv-bytes`](recv-bytes.md) | A connection's bytes, one at a time, as they are asked for. |
 | [`recv-lines`](recv-lines.md) | A connection's lines, as they arrive and as they are asked for. |
 | [`resolve`](resolve.md) | Look up the addresses of a name. |
 | [`send`](send.md) | Send text or bytes on a connection. |

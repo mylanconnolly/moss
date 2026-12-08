@@ -212,6 +212,8 @@ pub const Seq = union(enum) {
     skip_while: Stage,
     /// `first N`.
     take: struct { src: Value, n: usize },
+    /// `chunk N`: the items N at a time, each lot a list.
+    chunk: struct { src: Value, n: usize },
     /// The lines of a text the host reads a piece at a time (a file):
     /// no more of it is in memory than the piece being read.
     lines: Supplied,
@@ -228,6 +230,7 @@ pub const Seq = union(enum) {
             .range => .{ .nothing, .nothing },
             .map, .filter, .where, .take_while, .skip_while => |st| .{ st.src, st.f },
             .take => |t| .{ t.src, .nothing },
+            .chunk => |t| .{ t.src, .nothing },
             .lines, .items => |l| .{ l.arg, .nothing },
         };
     }
@@ -242,6 +245,7 @@ pub const Seq = union(enum) {
             .take_while => .{ .take_while = .{ .src = src, .f = f } },
             .skip_while => .{ .skip_while = .{ .src = src, .f = f } },
             .take => |t| .{ .take = .{ .src = src, .n = t.n } },
+            .chunk => |t| .{ .chunk = .{ .src = src, .n = t.n } },
             .lines => |l| .{ .lines = .{ .from = l.from, .arg = src } },
             .items => |l| .{ .items = .{ .from = l.from, .arg = src } },
         };
@@ -733,6 +737,7 @@ pub const builtin_names = [_][]const u8{
     "filter", "reduce",    "any",     "all",       "find",     "range",      "join",    "split",
     "str",    "int",       "float",   "round",     "floor",    "ceil",       "type",    "shape",
     "check",  "signature", "to-data", "from-data", "to-bytes", "from-bytes", "to-json", "from-json",
+    "each",   "eager",     "chunk",   "to-ints",
 };
 
 /// The builtins' signatures: what each takes and answers, checked at
@@ -742,6 +747,7 @@ pub const builtin_names = [_][]const u8{
 /// itself.
 const S = struct {
     const str_or_bytes: Shape = .{ .one_of = &.{ .string, .bytes } };
+    const bytes_from: Shape = .{ .one_of = &.{ .string, .bytes, ints } };
     const number_or_text: Shape = .{ .one_of = &.{ .string, .int, .float } };
     const int_or_float: Shape = .{ .one_of = &.{ .int, .float } };
     const table_or_record: Shape = .{ .one_of = &.{ .table, .record } };
@@ -804,7 +810,9 @@ const builtin_sigs = [_]BuiltinSig{
     .{ .name = "type", .sig = .{ .params = &.{S.value_param}, .input = S.in_any, .ret = .string } },
     .{ .name = "check", .sig = .{ .params = &.{ .{ .name = "value" }, .{ .name = "shape", .shape = .shape, .optional = true } }, .input = S.in_any, .ret = .result } },
     .{ .name = "signature", .sig = .{ .params = &.{.{ .name = "command", .shape = .string }}, .ret = S.record_or_nothing } },
-    .{ .name = "to-bytes", .sig = .{ .params = &.{.{ .name = "value", .shape = S.str_or_bytes, .optional = true }}, .input = .{ .optional = S.str_or_bytes }, .ret = .bytes } },
+    .{ .name = "to-bytes", .sig = .{ .params = &.{.{ .name = "value", .shape = S.bytes_from, .optional = true }}, .input = .{ .optional = S.bytes_from }, .ret = .bytes } },
+    .{ .name = "to-ints", .sig = .{ .params = &.{.{ .name = "bytes", .shape = .bytes, .optional = true }}, .input = .{ .optional = .bytes }, .ret = S.ints } },
+    .{ .name = "chunk", .sig = .{ .params = &.{.{ .name = "size", .shape = .int }}, .input = S.in_list, .ret = .list } },
     .{ .name = "from-bytes", .sig = .{ .params = &.{.{ .name = "bytes", .shape = .bytes, .optional = true }}, .input = .{ .optional = .bytes }, .ret = S.text_result } },
     .{ .name = "use", .sig = .{ .params = &.{.{ .name = "module", .shape = .string }}, .ret = .record } },
 };
@@ -2978,6 +2986,7 @@ pub const Interp = struct {
         take_while: struct { src: *Iter, f: Value, done: bool = false },
         skip_while: struct { src: *Iter, f: Value, skipping: bool = true },
         take: struct { src: *Iter, left: usize },
+        chunk: struct { src: *Iter, n: usize },
         lines: struct { from: *const Source, arg: Value, off: u64 = 0, data: []u8, pos: usize = 0, len: usize = 0, ended: bool = false },
         items: struct { from: *const Source, arg: Value },
     };
@@ -2997,6 +3006,7 @@ pub const Interp = struct {
                 .take_while => |st| .{ .take_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
                 .skip_while => |st| .{ .skip_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
                 .take => |t| .{ .take = .{ .src = try self.iterOf(t.src, cmd), .left = t.n } },
+                .chunk => |t| .{ .chunk = .{ .src = try self.iterOf(t.src, cmd), .n = t.n } },
                 .lines => |l| .{ .lines = .{ .from = l.from, .arg = l.arg, .data = try self.arena.alloc(u8, piece_len) } },
                 .items => |l| .{ .items = .{ .from = l.from, .arg = l.arg } },
             },
@@ -3051,6 +3061,14 @@ pub const Interp = struct {
                 if (t.left == 0) return null;
                 t.left -= 1;
                 return self.pull(t.src);
+            },
+            .chunk => |c| {
+                // The last lot is what was left, when that is not N.
+                const lot = try self.arena.alloc(Value, c.n);
+                var got: usize = 0;
+                while (got < c.n) : (got += 1) lot[got] = (try self.pull(c.src)) orelse break;
+                if (got == 0) return null;
+                return try tableize(self.arena, .{ .list = lot[0..got] });
             },
             .items => |l| {
                 try self.poll();
@@ -3212,7 +3230,7 @@ pub const Interp = struct {
     /// The verbs that take what is piped to them an item at a time,
     /// and so are handed a recipe as it is.
     fn takesItems(name: []const u8) bool {
-        const names = [_][]const u8{ "map", "filter", "take-while", "skip-while", "first", "each", "reduce", "any", "all", "find", "len", "eager", "join" };
+        const names = [_][]const u8{ "map", "filter", "take-while", "skip-while", "first", "each", "reduce", "any", "all", "find", "len", "eager", "join", "chunk" };
         for (names) |n| if (std.mem.eql(u8, n, name)) return true;
         return false;
     }
@@ -3254,6 +3272,16 @@ pub const Interp = struct {
             return .{ .str = buf.items };
         }
         if (eql(u8, name, "eager")) return try self.settle(input.?);
+        if (eql(u8, name, "chunk")) {
+            if (args[0].int < 1) return self.fail("chunk: size is {d}; it is how many items go in each, 1 or more", .{args[0].int});
+            return try self.mkSeq(.{ .chunk = .{ .src = input.?, .n = @intCast(args[0].int) } });
+        }
+        if (eql(u8, name, "to-ints")) {
+            const v = input orelse (if (args.len > 0) args[0] else return self.fail("to-ints: needs input", .{}));
+            const out = try self.arena.alloc(Value, v.bytes.len);
+            for (v.bytes, out) |b, *o| o.* = .{ .int = b };
+            return .{ .list = out };
+        }
         if (eql(u8, name, "each")) {
             // For what the function does: every item, in order, and
             // no answer. Nothing is kept, so a source of any size is
@@ -3732,6 +3760,15 @@ pub const Interp = struct {
             return switch (v) {
                 .str => |s| .{ .bytes = s },
                 .bytes => v,
+                // A list of ints is the bytes with those values.
+                .list => |l| blk: {
+                    const out = try self.arena.alloc(u8, l.len);
+                    for (l, out, 0..) |x, *o, i| {
+                        if (x.int < 0 or x.int > 255) return self.fail("to-bytes: item {d} is {d}; a byte is 0 to 255", .{ i, x.int });
+                        o.* = @intCast(x.int);
+                    }
+                    break :blk .{ .bytes = out };
+                },
                 else => unreachable,
             };
         }
@@ -4805,10 +4842,14 @@ const Lexer = struct {
         return i;
     }
 
-    /// `42`, `4kb`; `1.5`, `2e3`, `1.5kb` (a fraction or an exponent
-    /// makes a float). Anything else — `1.2.3`, `10.77.0.1` — is a word.
+    /// `42`, `4kb`, `0x2a`; `1.5`, `2e3`, `1.5kb` (a fraction or an
+    /// exponent makes a float). Anything else — `1.2.3`, `10.77.0.1` — is a word.
     fn parseNumber(w: []const u8) ?Value {
         if (w.len == 0 or !std.ascii.isDigit(w[0])) return null;
+        // `0x7e`: an int written in sixteens, as a device's bytes are.
+        if (w.len > 2 and w[0] == '0' and (w[1] == 'x' or w[1] == 'X')) {
+            return .{ .int = std.fmt.parseInt(i64, w[2..], 16) catch return null };
+        }
         var i: usize = 0;
         while (i < w.len and std.ascii.isDigit(w[i])) i += 1;
         var is_float = false;
@@ -6524,7 +6565,7 @@ test "signatures: a host command is checked at the boundary, both ways" {
     try expectRuntime(it, "range", "range: from expected");
     try expectRuntime(it, "[1] | reduce 0", "reduce: f expected");
     try expectRuntime(it, "[\"a\", 1] | join", "join: input[1] is 1, not string");
-    try expectRuntime(it, "5 | to-bytes", "to-bytes: input is 5, not string | bytes");
+    try expectRuntime(it, "5 | to-bytes", "to-bytes: input is 5, not string | bytes | [int]");
     try expectOut(it, "(stat x | check (signature stat).returns)? | get size", "0\n");
     try expectOut(it, "let sh: shape = (signature ls).returns; (ls | check $sh)? | len", "3\n");
 }
@@ -7452,4 +7493,38 @@ test "what a host hands over an item at a time: a connection's lines" {
     try std.testing.expectEqual(@as(usize, 1), t.host.dropped);
     // A failure while it is walked ends the line, and `try` has it.
     try expectOut(it, "close-sock $s; match (try { stream-lines $s | first }) { err $e => $e; ok _ => \"no\" }", "stream-lines: the socket is closed\n");
+}
+
+test "bytes as numbers: hex, frames, and matching on them" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    try expectOut(it, "[0x7e, 0xFF, 0x0, (0x10 + 1), (type 0x7e)]", "126\n255\n0\n17\nint\n");
+    try expectOut(it, "[(type 0x), (type 0xzz), (type 7e)]", "string\nstring\nstring\n");
+    // Bytes to ints and back.
+    try expectOut(it, "\"az\" | to-bytes | to-ints", "97\n122\n");
+    try expectOut(it, "[0x68, 0x69] | to-bytes | from-bytes", "hi\n");
+    try expectOut(it, "range 97 100 | to-bytes | from-bytes", "abc\n");
+    try expectRuntime(it, "[1, 256] | to-bytes", "to-bytes: item 1 is 256; a byte is 0 to 255");
+    try expectRuntime(it, "[1, \"a\"] | to-bytes", "to-bytes: input is a list, not string | bytes | [int]");
+    // `chunk` cuts a list into lots, as it is asked for.
+    try expectOut(it, "range 0 7 | chunk 3 | map { $it | len }", "3\n3\n1\n");
+    try expectOut(it, "range 0 | chunk 4 | first 2", "[0, 1, 2, 3]\n[4, 5, 6, 7]\n");
+    try expectOut(it, "[] | chunk 2 | len", "0\n");
+    try expectRuntime(it, "[1] | chunk 0", "chunk: size is 0; it is how many items go in each, 1 or more");
+    // A frame is a list, and `match` takes it apart.
+    try expectOut(it,
+        \\def read-frame [f] {
+        \\  match $f {
+        \\    [0x7e, 0x01, $hi, $lo] => { kind: "reading", value: $hi * 256 + $lo }
+        \\    [0x7e, 0x02, ..$rest] => { kind: "status", value: ($rest | len) }
+        \\    [0x7e, ..$rest] => { kind: "unknown", value: 0 }
+        \\    _ => { kind: "noise", value: 0 }
+        \\  }
+        \\}
+        \\[0x7e, 0x01, 0x01, 0x2c, 0x7e, 0x02, 0, 0, 0x10, 0x01, 0, 0, 0x7e, 0x09, 1, 1] | chunk 4 | map { read-frame $it } | get kind
+    , "reading\nstatus\nnoise\nunknown\n");
+    try expectOut(it, "[0x7e, 0x01, 0x01, 0x2c] | chunk 4 | map { match $it { [0x7e, 0x01, $hi, $lo] => ($hi * 256 + $lo); _ => 0 } }", "300\n");
 }

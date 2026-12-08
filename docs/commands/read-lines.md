@@ -23,7 +23,10 @@ A line's end (`\n`) is not part of the line. The last line is a line
 whether or not the file ends with one. A file that is not text is
 read the same way, cut at every byte 10.
 
-Use [`cat`](cat.md) for a small file wanted as one string.
+Use [`cat`](cat.md) for a small file wanted as one string: it is one
+call, where this is a step for every line. A few hundred lines either
+way is nothing; the point of `read-lines` is the file that does not
+fit, or the answer that is in its first lines.
 
 ## Arguments
 

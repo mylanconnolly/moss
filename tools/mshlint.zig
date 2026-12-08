@@ -475,6 +475,8 @@ fn literalKind(src: []const u8, node: c.TSNode) ?Lit {
     const k = ts.kind(node);
     if (std.mem.eql(u8, k, "number")) {
         const t = ts.text(src, node);
+        // `0x7e` is an int: its `e` is a digit.
+        if (t.len > 2 and t[0] == '0' and (t[1] == 'x' or t[1] == 'X')) return .int;
         // A fraction or an exponent makes a float (size units like `kb`
         // do not); everything else is an integer.
         for (t) |ch| if (ch == '.' or ch == 'e' or ch == 'E') return .float;

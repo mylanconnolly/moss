@@ -106,13 +106,21 @@ sign with a space on each side.
 8
 ```
 
-There are no hexadecimal literals and no digit separators. `0x10` and
-`1_000` are words, which is to say strings.
+An int can be written in sixteens, `0x` and then the digits, which is
+how a device's bytes are written down. It is the same int either way.
+There are no digit separators: `1_000` is a word, which is to say a
+string, and so is a `0x` that hex digits do not follow.
 
 ```msh
+> 0x7e
+126
+> 0xff + 1
+256
 > type 0x10
-string
+int
 > type 1_000
+string
+> type 0xzz
 string
 ```
 
@@ -571,6 +579,8 @@ Bytes are for data that is not text: a file that is not UTF-8, a
 network message. `to-bytes` makes bytes of a string, and `from-bytes`
 makes a string of bytes when they are valid UTF-8, which is why it
 answers a result. `+` joins bytes with bytes, and `len` counts them.
+`to-ints` gives the bytes as a list of ints, 0 to 255, which is the
+form to take them apart in, and `to-bytes` makes bytes of such a list.
 
 ```msh
 > "hi" | to-bytes
@@ -585,7 +595,30 @@ result
 2
 > "a" + ("b" | to-bytes)
 error: cannot add a string and a bytes
+> "hi" | to-bytes | to-ints
+104
+105
+> [0x68, 0x69] | to-bytes | from-bytes
+hi
 ```
+
+A message from a device is bytes with a layout, and a list of ints is
+what [`match`](msh-control.md#match) takes apart. Here a frame is a
+mark (`0x7e`), a kind, and two bytes of reading:
+
+```msh
+> def reading [f] { match $f { [0x7e, 0x01, $hi, $lo] => ($hi * 256 + $lo); [0x7e, ..$rest] => 0; _ => -1 } }
+> reading [0x7e, 0x01, 0x01, 0x2c]
+300
+> [0x7e, 0x01, 0x01, 0x2c, 0x7e, 0x02, 0, 9, 1, 2, 3, 4] | chunk 4 | map { reading $it }
+300
+0
+-1
+```
+
+[`chunk`](commands/chunk.md) cuts a list into lots of a size, and
+[`recv-bytes`](commands/recv-bytes.md) is a connection's bytes as such
+a list, taken as they arrive.
 
 ## Variables
 
@@ -662,7 +695,8 @@ be read back as a value, use [`to-data`](msh-data.md).
   integers, no exact decimals. An int and a float compared past 2^53
   lose precision, as doubles do.
 - `nan` and infinity cannot be written and no operation makes them.
-- No hexadecimal literals and no digit separators.
+- No digit separators, and an int is shown in tens however it was
+  written.
 - Strings compare byte by byte; there is no alphabetical order for a
   particular language.
 - `{}` is an empty block. There is no way to write an empty record.

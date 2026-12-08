@@ -58,6 +58,7 @@ the session's.
 
 - [`send`](send.md) for the other direction.
 - [`recv-lines`](recv-lines.md) for what arrives as lines.
+- [`recv-bytes`](recv-bytes.md) for a byte at a time, to match on.
 - [`from-bytes`](from-bytes.md) to make text of what arrives.
 - [`http-read`](http-read.md) to read a whole HTTP request.
 - [`udp-recv`](udp-recv.md) for datagrams.

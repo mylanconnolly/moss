@@ -564,7 +564,23 @@ onward only, so a host source of this kind hands items over one at a
 time (`Source.next`, `Interp.itemsFrom`) and what it read past the
 last line taken is kept by connection for the next reader, `recv`
 included; asking again goes on, it does not start over. Drilled over
-loopback and over TLS. Open: the
+loopback and over TLS. And its bytes (2026-12-08, the user: "pattern
+matching on a raw stream of bytes should make working with future
+GPIO devices relatively clean and easy"): `recv-bytes SOCKET` is a
+connection's bytes as ints, one at a time, sharing what is kept with
+`recv` and `recv-lines`. What makes matching on them clean came with
+it: `chunk N` cuts any list into lots as they are asked for, so a
+stream becomes frames; an int may be written in sixteens (`0x7e`),
+which the values page had listed as a limit; `to-ints` gives bytes
+already in hand as a list, and `to-bytes` takes a list of ints, for
+the message going out. A frame is then a list that `match` takes
+apart by position: `[0x7e, 0x01, $hi, $lo] => …`. Nothing here is the
+network's: a device read onward (a UART, an SPI or I2C transfer) is
+the same kind of source (`Source.next`) when its driver has a command
+for it. Open with it: a pipeline step for each byte is the cost of
+taking them one at a time, right for a message with a layout and wrong
+for bulk, which stays `recv`'s; there is no pattern for bits within a
+byte, and no bit operators to take one apart with. Open: the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a
 stage that stops early.

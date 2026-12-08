@@ -371,6 +371,12 @@ fn dropConn(_: *anyopaque, _: []const u8, id: u64) void {
 }
 
 var line_source: mshl.Source = undefined;
+var byte_source: mshl.Source = undefined;
+
+fn nextConnByte(ctx: *anyopaque, it: *mshl.Interp, arg: Value) mshl.Error!?Value {
+    if (arg != .handle or arg.handle.closed) return it.fail("recv-bytes: the tls connection is closed", .{});
+    return netcmds.nextByte(it, netcmds.carryKey(true, arg.handle.id), ctx, arg.handle.id, moreFromConn);
+}
 
 fn moreFromConn(_: *anyopaque, id: u64) netcmds.More {
     return switch (recvSomeFor(id, wire_wait_ms)) {
@@ -483,6 +489,11 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         if (hv.handle.closed) return it.fail("recv-lines: the tls connection is closed", .{});
         line_source = .{ .ctx = n, .next = nextConnLine };
         return try it.itemsFrom(&line_source, hv);
+    }
+    if (is(u8, name, "recv-bytes")) {
+        if (hv.handle.closed) return it.fail("recv-bytes: the tls connection is closed", .{});
+        byte_source = .{ .ctx = n, .next = nextConnByte };
+        return try it.itemsFrom(&byte_source, hv);
     }
     if (is(u8, name, "recv")) {
         if (hv.handle.closed) return it.fail("recv: the tls connection is closed", .{});

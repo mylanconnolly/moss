@@ -2131,8 +2131,17 @@
     "number": {
       "type": "TOKEN",
       "content": {
-        "type": "PATTERN",
-        "value": "[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?([kKmMgG][bB]|[bB])?"
+        "type": "CHOICE",
+        "members": [
+          {
+            "type": "PATTERN",
+            "value": "0[xX][0-9a-fA-F]+"
+          },
+          {
+            "type": "PATTERN",
+            "value": "[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?([kKmMgG][bB]|[bB])?"
+          }
+        ]
       }
     },
     "boolean": {

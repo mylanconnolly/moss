@@ -45,6 +45,10 @@ timeout) ends the line; `try` turns it into an `err`.
 A program can have eight connections with something kept for the next
 reader at once.
 
+A line is one item in the pipeline, so text is cheap to go through
+this way. For data that is not lines, see
+[which to use](recv-bytes.md#which-to-use).
+
 ## Examples
 
 ```msh
@@ -66,6 +70,7 @@ command does not exist.
 ## See also
 
 - [`recv`](recv.md) for the bytes as they come.
+- [`recv-bytes`](recv-bytes.md) for them one at a time, to match on.
 - [`read-lines`](read-lines.md) for a file's lines.
 - [`send`](send.md) for the other direction.
 - [When the work is done](../msh-pipelines.md#when-the-work-is-done)

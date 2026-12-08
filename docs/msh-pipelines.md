@@ -523,7 +523,8 @@ next begins.
 ## When the work is done
 
 A pipeline is pulled from its end. `range`, `map`, `filter`, `where`,
-`take-while`, `skip-while` and `first N` do no work when they run:
+`take-while`, `skip-while`, `chunk` and `first N` do no work when they
+run:
 each hands on a list still to be made, and the stage that wants items
 asks for them one at a time. So only what is asked for is made:
 
@@ -546,6 +547,28 @@ pipeline over something large (every line of a long file from
 run in the memory one item takes, as long as it
 ends in something that does not keep them all: `reduce`, `each`,
 `len`, `find`, `any`, `all`, `join`, a `for`.
+
+### What it costs
+
+Memory, almost nothing: one item at a time, whatever the length.
+
+Time, a little for every item at every step. Asking for the next item
+is cheap. A step that calls a function (`map`, `filter`, `where`,
+`reduce`, `each`) calls it once an item, and that call is most of the
+cost. On the machine moss is built on a million items through one such
+step take about a fifth of a second, and a million only counted take
+a thirtieth; a Raspberry Pi is slower.
+
+So it matters what an item is. A file's lines
+([`read-lines`](commands/read-lines.md)) and a connection's
+([`recv-lines`](commands/recv-lines.md)) are one item a line. A
+connection's bytes ([`recv-bytes`](commands/recv-bytes.md)) are one
+item a byte, which is right for a message with a layout and wrong for
+a megabyte that is only being passed along:
+[that page](commands/recv-bytes.md#which-to-use) says which to use
+when. And where one verb can do what a function would (`len` for a
+`reduce` that counts, `join` for one that glues), the verb does it
+without the calls.
 
 The list is made, all of it and once, when it stops being piped: when
 `let` binds it to a name, when it is put in a list or a record,
@@ -702,6 +725,7 @@ which [`from-data`](msh-data.md) reads back.
 | `map` | list or table | a function | What it made of each item. |
 | `each` | list or table | a function | Nothing: it is for what the function does. |
 | `eager` | list or table | | The same list, made now. |
+| `chunk` | list or table | a size | The items that many at a time, each lot a list. |
 | `reduce` | list or table | a start value, a function | One value. |
 | `range` | | from, and to or no end | A list of ints. |
 | `len` | string, list, table, bytes | | A count. |
@@ -736,7 +760,8 @@ and `help where` at a prompt shows it.
 - **`cat` and `open` read a file whole**, as one string. For a file
   too large for that, [`read-lines`](commands/read-lines.md) answers
   its lines as they are asked for, and
-  [`recv-lines`](commands/recv-lines.md) a connection's.
+  [`recv-lines`](commands/recv-lines.md) and
+  [`recv-bytes`](commands/recv-bytes.md) what a connection sends.
 
 ## Dig deeper
 

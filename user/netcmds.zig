@@ -537,6 +537,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "send")) return .{ .params = &.{ .{ .name = "socket", .shape = stream }, .{ .name = "data", .shape = data_shape } }, .ret = sent_result };
     if (is(u8, name, "recv")) return .{ .params = &.{ .{ .name = "socket", .shape = stream, .optional = true }, .{ .name = "max", .shape = .int, .optional = true } }, .input = .{ .optional = stream }, .ret = recv_result };
     if (is(u8, name, "recv-lines")) return .{ .params = &.{.{ .name = "socket", .shape = stream, .optional = true }}, .input = .{ .optional = stream }, .ret = .{ .list_of = &.string } };
+    if (is(u8, name, "recv-bytes")) return .{ .params = &.{.{ .name = "socket", .shape = stream, .optional = true }}, .input = .{ .optional = stream }, .ret = .{ .list_of = &.int } };
     if (is(u8, name, "close")) return .{ .params = &.{.{ .name = "handle", .shape = .handle, .optional = true }}, .input = .{ .optional = .handle }, .ret = .nothing };
     if (is(u8, name, "status")) return .{ .params = &.{.{ .name = "handle", .shape = .handle, .optional = true }}, .input = .{ .optional = .handle }, .ret = any_handle_state };
     if (is(u8, name, "udp-bind")) return .{ .params = &.{.{ .name = "port", .shape = .int }}, .ret = udp_result };
@@ -595,7 +596,19 @@ pub fn dropSock(ctx: *anyopaque, _: []const u8, id: u64) void {
 
 const carry_max = 4096;
 const max_carries = 8;
-const Carry = struct { used: bool = false, key: u64 = 0, len: usize = 0, buf: [carry_max]u8 = undefined };
+const Carry = struct {
+    used: bool = false,
+    key: u64 = 0,
+    /// What is kept is `buf[pos..len]`: a reader that takes a byte at
+    /// a time moves `pos`, and does not move the bytes.
+    pos: usize = 0,
+    len: usize = 0,
+    buf: [carry_max]u8 = undefined,
+
+    fn bytes(c: *const Carry) []const u8 {
+        return c.buf[c.pos..c.len];
+    }
+};
 var carries: [max_carries]Carry = @splat(.{});
 
 pub fn carryKey(tls: bool, id: u64) u64 {
@@ -626,7 +639,7 @@ fn carryKeep(key: u64, bytes: []const u8) bool {
 pub fn carried(it: *mshl.Interp, key: u64) mshl.Error!?Value {
     const c = carryOf(key) orelse return null;
     c.used = false;
-    return try okResult(it, .{ .bytes = try it.arena.dupe(u8, c.buf[0..c.len]) });
+    return try okResult(it, .{ .bytes = try it.arena.dupe(u8, c.bytes()) });
 }
 
 pub const More = union(enum) { data: []const u8, closed, failed: []const u8 };
@@ -640,8 +653,9 @@ pub fn nextLine(it: *mshl.Interp, key: u64, ctx: *anyopaque, id: u64, more: *con
     while (true) {
         var chunk: []const u8 = undefined;
         if (carryOf(key)) |c| {
-            @memcpy(held[0..c.len], c.buf[0..c.len]);
-            chunk = held[0..c.len];
+            const kept = c.bytes();
+            @memcpy(held[0..kept.len], kept);
+            chunk = held[0..kept.len];
             c.used = false;
         } else switch (more(ctx, id)) {
             .data => |d| chunk = d,
@@ -660,7 +674,33 @@ pub fn nextLine(it: *mshl.Interp, key: u64, ctx: *anyopaque, id: u64, more: *con
     }
 }
 
+/// The connection's next byte, as an int; null when the peer has
+/// closed and nothing is left. A segment is taken in whole and handed
+/// out a byte at a time from what is kept.
+pub fn nextByte(it: *mshl.Interp, key: u64, ctx: *anyopaque, id: u64, more: *const fn (ctx: *anyopaque, id: u64) More) mshl.Error!?Value {
+    if (carryOf(key)) |c| {
+        const b = c.buf[c.pos];
+        c.pos += 1;
+        if (c.pos == c.len) c.used = false;
+        return .{ .int = b };
+    }
+    switch (more(ctx, id)) {
+        .data => |d| {
+            if (d.len > 1 and !carryKeep(key, d[1..])) return it.fail("recv-bytes: more connections are being read at once than this program can hold ({d})", .{max_carries});
+            return .{ .int = d[0] };
+        },
+        .closed => return null,
+        .failed => |m| return it.fail("recv-bytes: {s}", .{m}),
+    }
+}
+
 var line_source: mshl.Source = undefined;
+var byte_source: mshl.Source = undefined;
+
+fn nextSocketByte(ctx: *anyopaque, it: *mshl.Interp, arg: Value) mshl.Error!?Value {
+    const s = try sockArg(it, arg, "recv-bytes", "socket");
+    return nextByte(it, carryKey(false, s), ctx, s, moreFromSocket);
+}
 
 fn moreFromSocket(ctx: *anyopaque, id: u64) More {
     const n: *Net = @ptrCast(@alignCast(ctx));
@@ -1278,6 +1318,12 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         line_source = .{ .ctx = n, .next = nextSocketLine };
         return try it.itemsFrom(&line_source, sv);
     }
+    if (is(u8, name, "recv-bytes")) {
+        const sv = input orelse (if (args.len > 0) args[0] else return it.fail("recv-bytes: a socket expected", .{}));
+        _ = try sockArg(it, sv, "recv-bytes", "socket");
+        byte_source = .{ .ctx = n, .next = nextSocketByte };
+        return try it.itemsFrom(&byte_source, sv);
+    }
     if (is(u8, name, "udp-bind")) {
         const port = args[0].int;
         if (port < 0 or port > 65535) return it.fail("udp-bind: a port (0-65535) expected", .{});
@@ -1339,4 +1385,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept-connection", "send", "recv", "recv-lines", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept-connection", "send", "recv", "recv-lines", "recv-bytes", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };

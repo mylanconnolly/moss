@@ -38,6 +38,26 @@ close $lc
 if ($la | recv-lines | eager) != ["the end"] { (err "recv-lines: the last line, with no end, is wrong")? }
 close $la
 echo "script: connection by line ok"
+# A connection byte by byte: a device's frames (a mark, a kind, two
+# bytes of reading) sent as bytes and taken four at a time, matched as
+# lists; then one byte asked for on its own, and what is left by `recv`.
+let bc = (connect ::1 7778)?
+let ba = (accept-connection $l)?
+send $bc ([0x7e, 0x01, 0x01, 0x2c, 0x7e, 0x02, 0, 9, 0x7e, 0x01, 0, 7, 0xff, 0x41, 0x42] | to-bytes)
+def reading [f] {
+  match $f {
+    [0x7e, 0x01, $hi, $lo] => ($hi * 256 + $lo)
+    [0x7e, $kind, ..$rest] => (0 - $kind)
+    _ => -999
+  }
+}
+if ($ba | recv-bytes | chunk 4 | first 3 | map { reading $it }) != [300, -2, 7] { (err "recv-bytes: the frames read wrong")? }
+if ($ba | recv-bytes | first) != 0xff { (err "recv-bytes: the byte after the frames was lost")? }
+if (from-bytes (recv $ba)?)? != "AB" { (err "recv after recv-bytes lost what was read ahead")? }
+close $bc
+if ($ba | recv-bytes | len) != 0 { (err "recv-bytes: a closed connection has bytes")? }
+close $ba
+echo "script: connection by byte ok"
 
 # A socket handed to a worker: the worker serves the connection on its
 # own net view (the socket crossed to it via a fabric-less handoff).

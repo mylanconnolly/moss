@@ -246,7 +246,8 @@ answers as a value.
 | `str`, `int`, `float`, `round`, `floor`, `ceil` | verb | Conversions. |
 | `type` | verb | A value's type, as a string. |
 | `check`, `signature` | verb | Shapes. |
-| `to-data`, `from-data`, `to-json`, `from-json`, `to-bytes`, `from-bytes` | verb | Text and bytes. |
+| `to-data`, `from-data`, `to-json`, `from-json`, `to-bytes`, `from-bytes`, `to-ints` | verb | Text and bytes. |
+| `chunk` | verb | A list so many items at a time. |
 | `use` | verb | A module. |
 
 The other operators are `+ - * / %` and `== != < <= > >=`, each with

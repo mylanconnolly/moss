@@ -299,7 +299,7 @@ module.exports = grammar({
       seq(token.immediate('${'), alias(token.immediate(/[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*/), $.identifier), token.immediate('}')),
     _dollar: ($) => token.immediate('$'),
 
-    number: ($) => token(/[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?([kKmMgG][bB]|[bB])?/),
+    number: ($) => token(choice(/0[xX][0-9a-fA-F]+/, /[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?([kKmMgG][bB]|[bB])?/)),
 
     boolean: ($) => choice('true', 'false'),
     null: ($) => 'null',

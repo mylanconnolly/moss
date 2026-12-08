@@ -1,9 +1,9 @@
 # to-bytes
 
-Turn a string into the bytes it is stored as.
+Turn a string, or a list of ints, into bytes.
 
 ```sig
-to-bytes [value?: string | bytes] (input?: string | bytes)
+to-bytes [value?: string | bytes | [int]] (input?: string | bytes | [int])
     -> bytes
 ```
 
@@ -11,11 +11,15 @@ The bytes of a string in UTF-8. Bytes are their own type: they are
 not text, cannot be joined to a string, and are shown only as a count.
 Bytes given are answered unchanged.
 
+A list of ints is the bytes with those values, each 0 to 255: how a
+message for a device is put together. [`to-ints`](to-ints.md) is the
+other way.
+
 ## Arguments
 
 | Argument | |
 |---|---|
-| `value` | A string or bytes, when it is not taken from the pipe. Give one or the other. |
+| `value` | A string, bytes, or a list of ints, when it is not taken from the pipe. Give one or the other. |
 | input | The same, from the pipe. |
 
 ## Answers
@@ -35,6 +39,10 @@ Bytes.
 ab
 > "a" + ("b" | to-bytes)
 error: cannot add a string and a bytes
+> [0x68, 0x69] | to-bytes | from-bytes
+hi
+> [0x7e, 300] | to-bytes
+error: to-bytes: item 1 is 300; a byte is 0 to 255
 ```
 
 ## Needs
