@@ -130,6 +130,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 drainRx();
                 replyRead(chan_h, q.max);
             },
+            // Nothing was put up for the caller: the line is the line.
+            .done => _ = usys.replyTyped(shared.ConsResp, chan_h, .ok, 0),
             .write => |w| {
                 if (shm_va == 0 or w.len == 0 or w.len > shm_len) {
                     _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 2 } }, 0);

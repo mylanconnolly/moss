@@ -1,0 +1,5 @@
+# What the passphrase form's drill stands on (profile passform): a
+# program that needs the filesystem, so the volume must be opened, and
+# whose end is the boot's. The filesystem's own first drill step.
+{ image: fs, arg: 2, budget: { user: 4mb }, profiles: [passform], oneshot: true, essential: true,
+  give: [{ tag: view, fs: "", ro: false }] }

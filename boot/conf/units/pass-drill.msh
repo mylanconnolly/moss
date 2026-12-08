@@ -1,0 +1,13 @@
+# The passphrase form under its drill (profile passform): screen-pass
+# on the drill's compositor.
+{
+  image:   passform
+  budget:  { user: 24mb }
+  oneshot: true
+  give: [
+    { tag: display, unit: compositor }
+    { tag: font, unit: fontsvc }
+    { tag: buf, shm: 1 }
+    { secret: conf/trust.token }
+  ]
+}

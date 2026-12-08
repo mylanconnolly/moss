@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -125,6 +125,10 @@ const specs = [_]Spec{
     .{ .name = "gui", .kind = .gui, .pass = "gui-test: PASS", .extra = "gui: done count=1", .append = "profile=gui" },
     .{ .name = "guilogin", .kind = .guilogin, .pass = "guilogin-test: PASS", .extra = "gui: login who=alice", .append = "profile=guilogin" },
     .{ .name = "gtrust", .kind = .gtrust, .pass = "gtrust-test: PASS", .extra = "gui: tlogin who=alice", .append = "profile=gtrust" },
+    // The passphrase form, two boots of one disk: a new volume's
+    // passphrase chosen at the form (typed twice); then a wrong one
+    // refused there and the right one taken.
+    .{ .name = "passform", .kind = .passform, .pass = "passform-test: PASS", .extra = "sysvol: a new key record written", .always_extra = "passform: done; the form is down", .second_run_extra = "sysvol: the key record opened", .append = "profile=passform root=" ++ sysvol_root, .timeout_s = 180 },
     .{ .name = "firstboot", .kind = .firstboot, .pass = "firstboot-test: PASS", .extra = "gui: session ok who=ada", .always_extra = "usersvc: the first user, an administrator: ada", .append = "profile=firstboot", .timeout_s = 120 },
     .{ .name = "gsession", .kind = .gsession, .pass = "gsession-test: PASS", .extra = "gui: session ok who=alice", .append = "profile=gsession", .timeout_s = 120 },
     .{ .name = "lconsole", .kind = .lconsole, .pass = "lconsole-test: PASS", .extra = "login: session ok who=alice", .append = "profile=lconsole", .timeout_s = 120 },
@@ -582,7 +586,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
     if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser) try makeDisk(disk);
 
-    if (spec.kind == .sysvol) try makeSysvolDisk(disk);
+    if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
     if (!try runOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
     if (spec.second_run_extra) |extra2| {
@@ -801,7 +805,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // (the shell's filesystem view).
         // The GUI front door: the graphical devices, a disk for the users
         // volume, and QMP to type and screendump.
-        .gseat, .gsession, .firstboot, .lconsole, .gisession, .gboom => {
+        .gseat, .gsession, .firstboot, .passform, .lconsole, .gisession, .gboom => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -951,6 +955,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .firstboot) {
         if (!try firstbootDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .passform) {
+        if (!try passformDrive(spec, log_path, polls, run_no)) return false;
     }
     if (spec.kind == .lconsole) {
         if (!try lconsoleDrive(spec, log_path, polls)) return false;
@@ -3500,6 +3507,31 @@ fn firstbootDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     _ = q.sendKey("ret");
     if (!try waitLogN(log_path, "usersvc: session opened for ada", 1, "the user the setup made could not sign in", spec, polls)) return false;
+    return true;
+}
+
+/// The passphrase form's drill (`passform`). Boot 1, a blank
+/// partition: the form asks for a new passphrase and for it again.
+/// Boot 2, the volume that made: a wrong passphrase is refused at the
+/// form, which asks again, and the right one opens it. Each time the
+/// form says which question is up before anything is typed.
+fn passformDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool {
+    if (!try waitLogN(log_path, "passform: asking 1", 1, "the passphrase form never asked", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    sleepMs(200);
+    _ = q.screendump(if (run_no == 1) check_dir ++ "/passform-new.ppm" else check_dir ++ "/passform-open.ppm");
+    const first = if (run_no == 1) "form-pass" else "not-it";
+    if (!q.typeText(first) or !q.sendKey("ret")) return sfail(spec, log_path, "type into the passphrase form");
+    if (!try waitLogN(log_path, "passform: asking 2", 1, "the passphrase form did not ask a second time", spec, polls)) return false;
+    sleepMs(200);
+    if (run_no == 2) _ = q.screendump(check_dir ++ "/passform-refused.ppm");
+    if (!q.typeText("form-pass") or !q.sendKey("ret")) return sfail(spec, log_path, "type into the passphrase form again");
     return true;
 }
 

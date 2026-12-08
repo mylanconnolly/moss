@@ -440,6 +440,12 @@ export fn kmain(boot_arg: u64) noreturn {
         };
     }
 
+    if (build_options.passform_test) {
+        _ = sched.spawn("boot-watch", passformTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+
     if (build_options.firstboot_test) {
         _ = sched.spawn("boot-watch", firstbootTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1172,6 +1178,14 @@ fn gsessionTestWorker(_: u64) void {
 /// that follows it signs that user in.
 fn firstbootTestWorker(_: u64) void {
     systemDrill("firstboot");
+}
+
+/// The passphrase form's drill (profile `passform`): a boot that names
+/// a system partition and is not unattended, with a screen. The key
+/// service asks on a trusted form, and the filesystem comes up on what
+/// is typed there.
+fn passformTestWorker(_: u64) void {
+    systemDrill("passform");
 }
 
 fn lconsoleTestWorker(_: u64) void {

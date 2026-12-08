@@ -148,14 +148,16 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
     // root reads them (it holds the platform) and passes that one fact.
     if (parttable.rootArg(args)) |id| {
         const std = @import("std");
-        ok = ok and boot.give(b, .{ .root_part = .{
-            .lo = std.mem.readInt(u64, id[0..8], .little),
-            .hi = std.mem.readInt(u64, id[8..16], .little),
-            // Bit 1: these arguments are for this boot only (`once`,
-            // lib/bootflags.zig); who puts the standing ones back is
-            // init's to start.
-            .flags = @intFromBool(parttable.hasWord(args, "unattended")) | (@as(u64, @intFromBool(parttable.hasWord(args, "once"))) << 1),
-        } }, 0);
+        ok = ok and boot.give(b, .{
+            .root_part = .{
+                .lo = std.mem.readInt(u64, id[0..8], .little),
+                .hi = std.mem.readInt(u64, id[8..16], .little),
+                // Bit 1: these arguments are for this boot only (`once`,
+                // lib/bootflags.zig); who puts the standing ones back is
+                // init's to start.
+                .flags = @intFromBool(parttable.hasWord(args, "unattended")) | (@as(u64, @intFromBool(parttable.hasWord(args, "once"))) << 1),
+            },
+        }, 0);
     }
     // How much the system says: `quiet` (warnings only) and
     // `debug=a,b` (those units also say what they measure). Root passes

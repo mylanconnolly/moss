@@ -349,9 +349,9 @@ fn answer(req: []const u8, out: []u8) struct { ok: bool, len: usize } {
         switch (makePlan()) {
             .ok => |p| {
                 const text = std.fmt.bufPrint(out, "{{ target_mb: {d}, target_table: {s}, boot_mb: {d}, copy_kb: {d}, system_mb: {d}, confirm: {d} }}", .{
-                    targetMb(),                        if (p.target_has_table) "\"gpt\"" else "\"none\"",
-                    (src.sectors + 2047) / 2048,       p.copy / 2,
-                    p.system_sectors / 2048,           targetMb(),
+                    targetMb(),                  if (p.target_has_table) "\"gpt\"" else "\"none\"",
+                    (src.sectors + 2047) / 2048, p.copy / 2,
+                    p.system_sectors / 2048,     targetMb(),
                 }) catch return .{ .ok = false, .len = 0 };
                 return .{ .ok = true, .len = text.len };
             },

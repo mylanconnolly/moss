@@ -317,6 +317,14 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     const ln: u6 = if (arg & 0xff == 0 or arg & 0xff > max_ln) max_ln else @intCast(arg & 0xff);
     _ = open(given, ln);
     @memset(&given_buf, 0);
+    // Nothing more is asked: a console that put a form up for the
+    // asking takes it down, and none is held from here on.
+    for (consoles[0..ncons]) |*c| {
+        _ = usys.callTyped(shared.ConsReq, shared.ConsResp, c.cap, .done, 0);
+        _ = usys.capDrop(c.cap);
+        @memset(&c.line, 0);
+    }
+    ncons = 0;
 
     // The supervisor's questions: the key in two halves, then the
     // filesystem's part of the partition. Refused when there is no key.

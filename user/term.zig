@@ -1019,6 +1019,8 @@ fn serveConsole(log_h: u64, chan_h: u64, windowed_mode: bool) noreturn {
                 push();
                 _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = w.len } }, 0, r.token);
             },
+            // The window is the shell's as much as this caller's: it stays.
+            .done => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .ok, 0, r.token),
             .take => |q| {
                 // What is typed, without waiting: a window's keys only
                 // (the full-screen console's come from a read that waits).

@@ -1,6 +1,7 @@
 # The system volume's key (the partition the boot's `root=` names): the
 # one holder of that partition. It asks for the passphrase on the
-# console, unseals the volume's key, and gives the filesystem service
+# serial console, and on a machine with a screen on a form there too
+# (screen-pass, a trusted surface), unseals the volume's key, and gives the filesystem service
 # the key and the sectors after the key record. Started by the
 # filesystem unit's `unlock: sysvol`, and only when the boot names a
 # partition.
@@ -17,8 +18,9 @@
   give: [
     { tag: buf, shm: 1 }
     { tag: disk, root: ramblk }
-    { tag: console, unit: uart, unattended: false }
-    { tag: console, unit: screen-term, index: 1, optional: true, unattended: false }
+    { tag: console, unit: uart, unattended: false, except: [passform] }
+    { tag: console, unit: screen-pass, index: 1, optional: true, unattended: false, except: [passform] }
+    { tag: console, unit: pass-drill, index: 1, unattended: false, profiles: [passform] }
     { secret: conf/sysvol.pass, unattended: true }
   ]
 }

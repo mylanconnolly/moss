@@ -1,0 +1,17 @@
+# The passphrase form on the firmware's screen (the Raspberry Pi 5's
+# monitor): the key service's console there (unit sysvol, its second).
+# A trusted surface, so it holds the boot's token; of the volume it
+# holds nothing. A step: it ends when the key service is done asking,
+# and its window with it.
+{
+  image:   passform
+  budget:  { user: 24mb }
+  oneshot: true
+  restart: { max: 1 }
+  give: [
+    { tag: display, unit: screen }
+    { tag: font, unit: fontsvc }
+    { tag: buf, shm: 1 }
+    { secret: conf/trust.token }
+  ]
+}

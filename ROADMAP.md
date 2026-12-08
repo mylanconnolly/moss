@@ -3048,6 +3048,26 @@ Order (each step ends gate-green):
    path the login screen uses, so nothing else can draw one that
    looks like it (today the terminal is the only thing on the screen
    at that point, and that is the whole defence).
+   Done (2026-12-08): the screen's console is a form on the trusted
+   path. `passform` (unit screen-pass) is a console as the protocol
+   has it, text written and a line read, and what it puts up is the
+   question beside a field that paints dots, with the last two
+   things the key service said above it. It holds a display, a font
+   and the boot's token; of the volume, nothing. The key service is
+   unchanged but for one thing: when it has its key it tells each
+   console it is done (`ConsReq.done`) and lets it go, and the form
+   comes down and its program ends (a step, so its slot is given
+   back). So there is no window left over, and the terminal that
+   stayed open after the unlock is no longer started at all.
+   The compositor refusing a trusted surface ends the form with a
+   warning and the serial console is still asked; the form does not
+   fall back to an ordinary window. A field holds 64 bytes, so a
+   longer passphrase must be typed on the serial line (the key
+   service takes 128): open. Gate row `passform`, both ports, two
+   boots of one disk: a new volume's passphrase chosen at the form,
+   then a wrong one refused there and the right one taken; it asks
+   on the form alone, so the two-console poll (the Pi's case, with
+   the serial line beside it) still has no row.
    Run on the board (2026-12-07): the passphrase typed at the
    monitor opens the volume, the window goes on to a shell, and a
    maximized window keeps its colours.
