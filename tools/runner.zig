@@ -4999,6 +4999,12 @@ const shell_script = [_]Step{
     .{ .send = "run apply? | where action == created | get name", .expect = "alice" },
     // Functions, data files, scripts (the startup script defined `alive`).
     .{ .send = "def twice [x] { $x * 2 }; twice 21", .expect = "42" },
+    // The documentation: `help` names the pages, `help PAGE` is that
+    // page (docs/ipc.md from the archive) as text, and a page that is
+    // not there is said not to be.
+    .{ .send = "help", .expect = "a page at a time (help TOPIC)" },
+    .{ .send = "help ipc", .expect = "the survivor is told, every time" },
+    .{ .send = "help no-such-page", .expect = "no page called no-such-page" },
     .{ .send = "alive | where name == fs | len", .expect = "1" },
     .{ .send = "ls data/smoke? | to-data | save data/l.msh", .expect = "" },
     .{ .send = "open data/l.msh? | from-data | get name", .expect = "hi.txt" },
@@ -5381,6 +5387,9 @@ const login_script = [_]LoginStep{
     .{ .con = 0, .send = "mkdir notes; write notes/a.txt \"alice was here\"", .expect = "" },
     .{ .con = 1, .send = "write b.txt \"bob was here\"", .expect = "" },
     .{ .con = 0, .send = "ls? | get name", .expect = "notes" },
+    // A session's shell has the documentation too, through the view
+    // its session manager forwards: nothing else of the archive.
+    .{ .con = 0, .send = "help ipc", .expect = "the survivor is told, every time" },
     .{ .con = 1, .send = "ls? | get name", .expect = "b.txt" },
     .{ .con = 0, .send = "ls? | where name == notes | len", .expect = "1" },
     .{ .con = 1, .send = "ls? | where name == b.txt | len", .expect = "1" },

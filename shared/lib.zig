@@ -1329,9 +1329,13 @@ pub const CapTag = enum(u64) {
     /// into its ports, to read. A program may be given several, each
     /// at an `index`.
     usb = 43,
+    /// A read-only view of the system's documentation (the archive's
+    /// `docs/`, the pages the site is built from): what `help` reads.
+    /// A session manager forwards it to its sessions.
+    docs = 44,
 };
 
-pub const cap_tag_count = 44;
+pub const cap_tag_count = 45;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver

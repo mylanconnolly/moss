@@ -198,6 +198,38 @@ text scales, and resolutions. The following follow-ons are recorded for later;
 they are not prerequisites for this GUI work or a commitment to build them all
 at once.
 
+**Documentation: one source, read in three places (2026-12-08, asked for
+by the user: "a GitHub page with the documentation, but also the same
+underlying docs as help within the OS itself").** `docs/*.md` is the
+source and stays the only copy. `lib/markdown.zig` reads the part of
+Markdown those pages use into HTML and into plain text, host-tested,
+with a test that renders every page both ways. From it: the site
+(`zig build docs`, `tools/docsite.zig`, into `zig-out/site`; the
+Documentation workflow publishes it to GitHub Pages), and `help` at a
+shell, which lists the pages and shows one as text (`help ipc`). The
+pages ship in the boot archive and are reached through a view of their
+own (`boot/docs`, read-only, the `docs` give; a session manager forwards
+it to its sessions), so a system's help is its own build's and a shell
+holds no more of the archive than the pages. Written here and not taken
+from a generator so that the site and the system cannot render a page
+differently, and so the build takes on no toolchain.
+Found by the `login` row the day it was written: a filesystem view has
+one holder's buffer, and the documentation's view was handed to every
+session as it stood, so the second user to sign in took the first's
+`help` away. A session manager now derives a view for each session and
+a session's init one for each unit, for the documentation and for the
+assets tier, which had been forwarded the same way since the browser
+and would have failed the same way with two browsers open.
+Open: the site is not published until the repository's Pages source is
+set to GitHub Actions and the work is pushed; a Help window on the
+desktop (the web engine can show the HTML; today help is text in a
+terminal); search; a pager (a page scrolls past); diagrams inside the
+system are their source; and the pages themselves are for someone
+changing moss, so help for someone using it (setting up, the desktop,
+Settings, Wi-Fi, updating) is still to be written. The `shell` row
+asks the system shell for help and the `login` row a user's session;
+the desktop's Terminal is given the same view and no row asks there.
+
 **The next application (2026-09-18): a web browser.** Written up under
 Arcs below ("A web browser"). It is the largest arc in this file — about
 the size of everything built so far — and it is staged so that each

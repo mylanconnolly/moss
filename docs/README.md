@@ -50,9 +50,36 @@ detail below it.
 | [The shell](shell.md) | msh and the mshl language: pipelines of values, verbs, functions, data files, the line editor, `run` and `install`. |
 | [Testing and debugging](testing.md) | The gate, its drills, the ReleaseSafe rows, soak and filter, the hang watchdog and trace ring, the debugging recipes that have paid off. |
 
+## Where these pages are read
+
+One source, three places, and one reader between them
+(`lib/markdown.zig`), so none can say what the others do not:
+
+- **The site.** `zig build docs` writes every page as HTML into
+  `zig-out/site` (`tools/docsite.zig`); the repository's Documentation
+  workflow publishes that to GitHub Pages on every push that touches a
+  page.
+- **Inside moss.** Every page is packed into the boot archive, which
+  the filesystem serves read-only as `boot/docs`. At a shell, `help`
+  lists the pages and `help ipc` shows one as text; `help docs` is
+  this page. A system's help is therefore its own build's.
+- **The repository.** GitHub renders the same files where they sit.
+
+A page is plain Markdown, and the reader takes the part of it these
+pages use: headings, paragraphs, lists, tables, fenced code, links,
+`code`, **strong** and *emphasis*. Raw HTML, images and footnotes are
+not read. A new page is a new file here and a row in the table above;
+nothing else lists them. A link to another page is to its file
+(`ipc.md#channels`), which each place rewrites for itself.
+
+Not there yet: a Help window on the desktop (the pages are text in a
+terminal only), search across pages, and pages for someone using moss
+rather than changing it: these explain how the system is built.
+
 ## Diagrams
 
-Diagrams are [Mermaid](https://mermaid.js.org/), which GitHub renders
-inline. They show the real mechanism — a real tree, a real sequence of
+Diagrams are [Mermaid](https://mermaid.js.org/), which GitHub and the
+site draw; inside moss `help` shows a diagram's source, which is
+written to be read. They show the real mechanism — a real tree, a real sequence of
 messages — not decoration; when a diagram and the prose disagree, that
 is a bug in the page.

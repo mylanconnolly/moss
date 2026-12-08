@@ -16,6 +16,7 @@
     { tag: shares, fs: conf/shares, ro: false, mkdir: true }
     { tag: conf, fs: conf/app, ro: false, mkdir: true }
     { tag: store, fs: img, ro: true }
+    { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: display, unit: screen }
     { tag: display_control, unit: screen, control: true }
     { tag: font, unit: fontsvc }

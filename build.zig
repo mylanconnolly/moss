@@ -790,6 +790,27 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // The documentation's site: docs/*.md through the reader the
+    // system's own `help` uses, into zig-out/site (tools/docsite.zig).
+    // `-Ddocs-repo=URL` is where "the source of this page" points.
+    {
+        const docs_repo = b.option([]const u8, "docs-repo", "the repository's address, for the site's links to sources") orelse "https://github.com/mylanconnolly/moss";
+        const docsite = b.addExecutable(.{
+            .name = "docsite",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/docsite.zig"),
+                .target = host_target,
+                .optimize = .Debug,
+                .imports = &.{.{ .name = "markdown", .module = b.createModule(.{ .root_source_file = b.path("lib/markdown.zig"), .target = host_target, .optimize = .Debug }) }},
+            }),
+        });
+        const site = b.addRunArtifact(docsite);
+        site.has_side_effects = true;
+        site.addArgs(&.{ b.pathFromRoot("zig-out/site"), docs_repo });
+        for (docPages(b)) |f| site.addFileArg(b.path(b.fmt("docs/{s}", .{f})));
+        b.step("docs", "Build the documentation's site from docs/*.md into zig-out/site").dependOn(&site.step);
+    }
+
     const mkmarc = b.addExecutable(.{
         .name = "mkmarc",
         .root_module = b.createModule(.{
@@ -1034,6 +1055,12 @@ pub fn build(b: *std.Build) void {
         const from = if (board == .rpi5 and std.mem.eql(u8, f, "conf/system.msh")) "conf/system-machine.msh" else f;
         pack.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{from})));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{f}), b.path(b.fmt("boot/{s}", .{f})));
+    }
+    // The documentation: every page under docs/, as the archive's
+    // docs/, which the filesystem serves read-only as boot/docs. `help`
+    // reads them there, so a system's help is its own build's.
+    for (docPages(b)) |f| {
+        pack.addPrefixedFileArg(b.fmt("docs/{s}=", .{f}), b.path(b.fmt("docs/{s}", .{f})));
     }
     // The Raspberry Pi 5's Wi-Fi firmware, when fetched
     // (tools/fetch-wifi-firmware.sh into firmware/cypress, ignored by
@@ -1982,6 +2009,25 @@ fn boardScript(b: *std.Build, id: BoardId) std.Build.LazyPath {
     };
     const wf = b.addWriteFiles();
     return wf.add(b.fmt("linker-{s}.ld", .{@tagName(id)}), b.fmt("{s}{s}", .{ defs, @embedFile("kernel/arch/aarch64/linker.ld") }));
+}
+
+/// The documentation's pages: the names of docs/*.md, sorted.
+fn docPages(b: *std.Build) []const []const u8 {
+    const io = b.graph.io;
+    var found: std.ArrayList([]const u8) = .empty;
+    var dir = b.build_root.handle.openDir(io, "docs", .{ .iterate = true }) catch @panic("docs/ missing");
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch @panic("listing docs/")) |e| {
+        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".md")) continue;
+        found.append(b.allocator, b.dupe(e.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return found.items;
 }
 
 fn mshFiles(b: *std.Build) []const []const u8 {

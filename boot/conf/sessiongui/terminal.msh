@@ -11,6 +11,7 @@
   give: [
     { tag: console, unit: sterm }
     { tag: view, fs: "", ro: false }
+    { tag: docs, session: true, optional: true }
     { tag: init, self: true }
   ]
 }

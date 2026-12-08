@@ -14,6 +14,7 @@
   give: [
     { tag: console, unit: termsvc }
     { tag: view, fs: "", ro: false }
+    { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: init, self: true }
   ]
 }

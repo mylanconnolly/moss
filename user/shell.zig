@@ -152,6 +152,10 @@ export fn umain(log_h: u64, boot_chan: u64, _: u64) callconv(.c) noreturn {
     fab_chan = setup.cap(.fabric);
     fab_ctx.chan = fab_chan;
     if (setup.has(.net)) net = netcmds.Net.init(setup.cap(.net));
+    if (setup.has(.docs)) {
+        docs_chan = setup.cap(.docs);
+        docs_buf = @ptrFromInt(fsc.attachBuf(docs_chan).va);
+    }
     // The network service's control endpoint, where this shell is
     // given it: interfaces configured, a wireless network joined.
     if (setup.has(.net_control)) if (net) |*n| {
@@ -544,7 +548,7 @@ const svc_shape = mshl.shapeOf([]const Svc);
 const nodes_shape = mshl.shapeOf([]const Node);
 
 fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
-    if (is(name, "help")) return .{ .ret = .string };
+    if (is(name, "help")) return .{ .params = &.{.{ .name = "topic", .shape = .string, .optional = true }}, .ret = .string };
     if (is(name, "exit") or is(name, "clear")) return .{ .ret = .nothing };
     if (workcmds.signature(name)) |sig| return sig;
     if (fscmds.signature(name)) |sig| return sig;
@@ -584,7 +588,7 @@ fn errWord(it: *mshl.Interp, word: []const u8) mshl.Error!Value {
 
 fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
     const a = it.arena;
-    if (is(name, "help")) return .{ .str = help_text };
+    if (is(name, "help")) return try help(it, if (args.len > 0 and args[0] == .str) args[0].str else "");
     if (is(name, "exit")) return error.Exit;
     if (is(name, "clear")) {
         tty.out("\x1b[2J\x1b[H"); // clear the screen, cursor home (ctrl-l does the same)
@@ -643,6 +647,53 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (is(name, "accept")) return try cmdAccept(it, args[0].str);
     return null;
 }
+
+/// `help`: the commands, and the documentation's pages by name.
+/// `help TOPIC`: that page (docs/TOPIC.md, the source the site is built
+/// from), as text for this terminal. The pages come through a view of
+/// their own, read-only: a shell without it has the commands' list and
+/// says the rest is not here.
+fn help(it: *mshl.Interp, topic: []const u8) mshl.Error!Value {
+    const a = it.arena;
+    var out: std.ArrayList(u8) = .empty;
+    if (topic.len == 0) {
+        try out.appendSlice(a, help_text);
+        if (docs_chan == 0) return .{ .str = out.items };
+        try out.appendSlice(a, "\n\nthe documentation, a page at a time (help TOPIC):\n ");
+        const n = fsc.fsList(docs_chan, docs_buf, "") orelse 0;
+        var names: std.ArrayList([]const u8) = .empty;
+        var list = std.mem.tokenizeScalar(u8, try a.dupe(u8, docs_buf[0..@intCast(n)]), '\n');
+        while (list.next()) |name| {
+            if (std.mem.endsWith(u8, name, ".md") and !std.mem.eql(u8, name, "README.md")) try names.append(a, name[0 .. name.len - 3]);
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn before(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.before);
+        for (names.items) |name| {
+            try out.append(a, ' ');
+            try out.appendSlice(a, name);
+        }
+        try out.appendSlice(a, "\n  help docs              how the pages are laid out and which to read first");
+        return .{ .str = out.items };
+    }
+    if (docs_chan == 0) return it.fail("help: this shell was not given the documentation", .{});
+    for (topic) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return it.fail("help: a topic is a page's name; `help` lists them", .{});
+    }
+    const page = if (is(topic, "docs")) "README" else topic;
+    const path = try std.fmt.allocPrint(a, "{s}.md", .{page});
+    const src = switch (try fscmds.readFileViaR(it, docs_chan, docs_buf, path)) {
+        .text => |t| t,
+        .err => return it.fail("help: no page called {s}; `help` lists them", .{topic}),
+    };
+    try @import("mosslib").markdown.toText(a, &out, src, .{ .page_ext = "", .width = 78 });
+    return .{ .str = std.mem.trimEnd(u8, out.items, "\n") };
+}
+
+var docs_chan: u64 = 0;
+var docs_buf: [*]u8 = undefined;
 
 const help_text =
     \\commands (every one yields a value; pipe them):

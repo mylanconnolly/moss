@@ -16,6 +16,7 @@
     { tag: shares, fs: conf/shares, ro: false, mkdir: true }
     { tag: conf, fs: conf/app, ro: true, mkdir: true }
     { tag: store, fs: img, ro: true }
+    { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: console, unit: cons }
     { tag: console, unit: cons1, index: 1 }
   ]

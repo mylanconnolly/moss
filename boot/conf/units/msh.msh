@@ -9,6 +9,7 @@
   give: [
     { tag: console, unit: cons }
     { tag: view, fs: "", ro: false }
+    { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: init, self: true }
     { tag: fabric, unit: fabsvc }
   ]

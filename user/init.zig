@@ -269,6 +269,10 @@ var session_gui = false; // the session runs a GUI shell (a display cap was forw
 var session_admin = false; // an administrator's session: `introspect` grants are honoured
 var session_home_buf: [*]u8 = undefined;
 var session_caps: [shared.cap_tag_count]u64 = @splat(0);
+/// This init's own buffer on a session's filesystem views (`docs`,
+/// `assets`), attached when the first unit is given one: deriving a
+/// view names its path through the deriver's buffer.
+var session_view_bufs: [shared.cap_tag_count]?[*]u8 = @splat(null);
 var session_text: [32 << 10]u8 = undefined;
 var session_text_len: usize = 0;
 /// The boot profile's bit: `after` steps start only under a profile they list.
@@ -1052,6 +1056,18 @@ fn giveOne(u: *Unit, g: Give) bool {
         .session_cap => {
             const cap = session_caps[@intFromEnum(g.tag)];
             if (cap == 0) return false;
+            // A filesystem view has one holder's buffer: every unit
+            // gets a view of its own derived from the session's, or
+            // two of them (two terminals asking for help, two
+            // browsers reading the trust roots) read each other's
+            // requests.
+            if (g.tag == .docs or g.tag == .assets) {
+                const i = @intFromEnum(g.tag);
+                if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
+                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", true) orelse return false;
+                defer _ = usys.capDrop(own);
+                return boot.giveCap(u.chan_b, g.tag, own);
+            }
             return boot.giveCap(u.chan_b, g.tag, cap);
         },
     }

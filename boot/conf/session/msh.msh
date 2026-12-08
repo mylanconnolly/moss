@@ -12,6 +12,7 @@
   give: [
     { tag: console, session: true }
     { tag: view, fs: "", ro: false }
+    { tag: docs, session: true, optional: true }
     { tag: store, session: true }
     { tag: sess, session: true }
     { tag: init, self: true }

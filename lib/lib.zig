@@ -13,6 +13,7 @@ pub const font = @import("font.zig");
 pub const http = @import("http.zig");
 pub const json = @import("json.zig");
 pub const locale = @import("locale.zig");
+pub const markdown = @import("markdown.zig");
 pub const lz4 = @import("lz4.zig");
 pub const mshl = @import("mshl.zig");
 pub const pool = @import("pool.zig");
@@ -54,6 +55,7 @@ test {
     _ = http;
     _ = json;
     _ = locale;
+    _ = markdown;
     _ = lz4;
     _ = mshl;
     _ = heapalloc;

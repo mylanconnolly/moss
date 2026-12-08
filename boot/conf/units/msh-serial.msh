@@ -22,6 +22,7 @@
   give: [
     { tag: console, unit: uart }
     { tag: view, fs: "", ro: false }
+    { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: init, self: true }
     { tag: net, netview: net-rp1, optional: true }
     { tag: net_control, unit: net-rp1, control: true, optional: true }
