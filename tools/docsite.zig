@@ -159,7 +159,8 @@ const style =
     \\nav h2 { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); border: 0; margin: 1.5rem .5rem .4rem; padding: 0; }
     \\nav a[data-page] { display: block; padding: .2rem .5rem; border-radius: 6px; color: var(--muted); text-decoration: none; }
     \\nav a[data-page]:hover, nav a.here { color: var(--fg); background: var(--code); }
-    \\main { flex: 1 1 auto; min-width: 0; max-width: 52rem; padding: 2rem 2.5rem 4rem; }
+    \\main { flex: 1 1 auto; min-width: 0; max-width: 78rem; padding: 2rem 2.5rem 4rem; }
+    \\main > p, main > ul, main > ol, main > blockquote, main > h1, main > h2, main > h3, main > footer { max-width: 50rem; }
     \\h1, h2, h3 { line-height: 1.25; margin: 2rem 0 .75rem; }
     \\h1 { font-size: 2rem; margin-top: 0; }
     \\h2 { font-size: 1.4rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); }

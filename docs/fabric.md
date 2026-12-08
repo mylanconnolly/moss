@@ -181,7 +181,7 @@ sequenceDiagram
   participant R as fabsvc node 1
   participant S as the service (node 1)
   C->>L: call with a shm cap attached (attach_buf)
-  L->>L: map it: the session's buffer; a shadow of its size
+  L->>L: map it: the session's buffer, a shadow of its size
   L->>R: call_req … buf_pages = 8
   R->>R: create the twin (8 pages) and a shadow
   R->>S: attach_buf with the twin's cap

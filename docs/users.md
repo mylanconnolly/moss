@@ -282,14 +282,14 @@ sequenceDiagram
   M1-->>M2: a 24-byte nonce, and a lease cap
   M2->>M2: sign "moss-home-lease" ‖ nonce with the identity key
   M2->>M1: on the lease cap: attach a buffer, home_lease (the signature in it)
-  M1->>M1: verify under the record's key; no session or lease holds the home
+  M1->>M1: verify under the record's key, no session or lease holds the home
   M1-->>M2: ok, with a rw view of home/alice (ciphertext)
   M2->>H: spawn: the key, that view as backing
   H->>M1: mossfs blocks read and written through the view (bulk transport)
   M2-->>C: moss shell — alice's files, wherever she is
   C->>M2: exit
   M2->>M2: drop the lease cap
-  M1->>M1: the lease dies with it; the home is free again
+  M1->>M1: the lease dies with it, the home is free again
 ```
 
 One server per home at a time: while a lease is held, a login on the

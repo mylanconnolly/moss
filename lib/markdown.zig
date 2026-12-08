@@ -822,6 +822,18 @@ test "every page of the documentation renders, both ways, and balances its tags"
         const t = try asText(src, .{});
         defer a.free(t);
         try std.testing.expect(title(src).len != 0);
+        // In a sequence diagram a semicolon ends a statement, so one in
+        // a message's words is a syntax error where the diagram is
+        // drawn and nowhere else (three pages had one, 2026-12-08).
+        var blocks = std.mem.splitSequence(u8, src, "```mermaid\n");
+        _ = blocks.next();
+        while (blocks.next()) |rest| {
+            const block = rest[0 .. std.mem.indexOf(u8, rest, "```") orelse rest.len];
+            if (std.mem.indexOf(u8, block, "sequenceDiagram") != null and std.mem.indexOfScalar(u8, block, ';') != null) {
+                std.debug.print("{s}: a semicolon in a sequence diagram\n", .{e.name});
+                return error.TestUnexpectedResult;
+            }
+        }
         for ([_][]const u8{ "ul", "ol", "li", "p", "pre", "table", "strong", "em", "code", "a" }) |tag| {
             var open_buf: [16]u8 = undefined;
             var close_buf: [16]u8 = undefined;

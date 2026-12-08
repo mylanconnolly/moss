@@ -32,7 +32,7 @@ sequenceDiagram
   Sh->>Srv: fetch the files the manifest names
   Sh->>Up: install what is in this directory
   Note over Up: reads the manifest, signature and files itself,<br/>checks each, writes, reads back and checks again
-  Up-->>You: installed; restart to run it
+  Up-->>You: installed, restart to run it
 ```
 
 The commands at the shell only fetch and carry answers. The **update
