@@ -6597,6 +6597,83 @@ the keyboard at every depth. *Lesson:* a popup's "lost focus means
 dismiss" rule holds only if nothing of your own can take the focus;
 say so to the compositor instead of guessing from event order.
 
+### msh's memory inside a statement (as built, 2026-12-08)
+
+Until this, a statement's memory was one arena, given back when the
+statement ended: `fib 24` took 8 MB, a 5,000-item list built in a loop
+650 MB, and a script's `while true` grew until its megabyte was gone.
+Now a call, and a turn of a loop, has memory of its own (`Interp.enter`
+and `leave`, `lib/mshl.zig`).
+
+The rule it rests on: a value is never changed once made, so nothing
+old points at anything new. A region is a mark on a bump stack
+(`Stack`); leaving it copies out the one thing that outlives it and
+moves the mark back. For a call that is its answer; for a turn it is
+the frame's locals; for an error it is the message and the `err` a `?`
+carries. The copy (`lift`) takes only what lies between the mark and
+the top, found by address, and does not look inside anything older:
+an answer that is an argument handed back is not copied at all. There
+are two stacks and a region takes the one its parent is not on, so the
+answer is copied straight onto the top of the parent's before the
+region's own is released. The stacks take their pieces from the line's
+allocator and keep them, since a fixed-buffer allocator gives nothing
+back; a piece that must grow tries to grow in place first. A string
+or a list large enough to begin a piece of its own (4 KB and up) is
+not copied at all: the piece changes hands, to the parent's stack or
+to the line, and whatever else was in it is looked into where it lies.
+
+A loop that binds a name again each turn leaves the old value on the
+parent's stack every time. When what has piled up since the loop began
+is more than twice what was live at the last squeeze (plus 32 KB), the
+frame's locals are copied to the other stack and back (`compact`): the
+cost is amortised against the allocation that made the garbage.
+`reduce` does the same for what it carries from item to item. At the
+top level there is no frame: a `let` there is a box, as before.
+
+Boxes used to wait for the statement's end, which meant every block
+written as an argument inside a loop (each is a closure in a box), and
+every handle nobody kept, stayed until then. Each box now carries the
+count at which it was made (`born`), and the end of a call or a turn
+frees the boxes made during it that nothing holds (`pickDead`,
+`freePicked`), having first held what the survivors name: the
+functions in the answer, or in the frame's locals (remembered per
+local as none or some, so a large list of numbers is walked once).
+All of the answer is walked for that, old parts too. And a value can
+point *into* a box: `map { { kind: "page", id: $t.id } }` answers
+records whose `kind` is the text in the block's own tree and whose
+`id` is in what the block captured. So the boxes about to go are part
+of what the copy treats as new, and a box's memory is the
+interpreter's own small arena (`BoxArena`) because it has to say
+whether an address is inside it. An older box still waits for the
+statement's end: something older may be reading it, as `for v in $l {
+let l = … }` is.
+
+Lessons: (1) a region must not be left with anything pointing into it,
+and the things that did were not values: the error message, the value
+a `?` is unwinding with, and a frame's own lists, which now live in
+the line's memory. (2) Rounding a stack piece up to a power of two is
+what makes a list that grows a little each turn reuse its piece, and
+past a megabyte it is what doubles a statement's cost, so it stops
+there. (3) In a test build released memory is overwritten with 0xaa at
+once: a stale value then fails the test that made it, not one run in a
+thousand on a Pi. The same for a freed function's box, which the
+testing allocator would otherwise let a stale value go on using.
+(4) Three faults the host tests did not show and the drills did, all
+in the browser and the fixture web server. The stacks refused an
+allocation aligned past 16 bytes (a page-aligned buffer), which read
+as out of memory with the heap a third full. Moving a piece whole and
+then not looking into the rest of it left its neighbours' pointers
+behind. And freeing a block's box at the end of the call that wrote
+it left the answer pointing at the block's own text: the browser's
+view lost its `kind: "page"` and so its page. Each has a host test
+now; the last was found by logging every box freed early and seeing
+that all of them were blocks written as arguments. (5) "Nothing old
+points at anything new" is true of values and not of a host: a
+window's widgets come back in a list the host keeps in a static
+buffer, holding functions made a moment before. (6) What is not fixed by this is a pipeline: each
+stage's whole answer lives until the statement ends, and that is the
+next step's (one iterable, pulled from the end).
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

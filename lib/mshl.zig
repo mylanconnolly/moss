@@ -56,8 +56,11 @@
 //! returns the `err` from the enclosing function) or taken apart by an
 //! exhaustive `match`; `try { … }` turns a failing command into an `err`.
 //!
-//! MEMORY: values are immutable. A line's temporaries live in an arena
-//! the host resets; what a `let` or `def` binds at the prompt (or in a
+//! MEMORY: values are immutable, so nothing old points at anything
+//! new. A line's memory is the host's to reset; inside it a call, and
+//! a turn of a loop, takes its temporaries from a stack and gives them
+//! back when it ends, its answer (or the names the turn bound) copied
+//! out first. What a `let` or `def` binds at the prompt (or in a
 //! module) escapes into a counted BOX, dropped when the name is rebound
 //! or its scope dies — exact reference counts, no tracing. A function is
 //! a closure: its tree and a snapshot of the enclosing function's locals
@@ -74,6 +77,7 @@
 //! point reads it.
 
 const std = @import("std");
+const debug_build = @import("builtin").mode == .Debug;
 const json = @import("json.zig");
 
 pub const Value = union(enum) {
@@ -439,10 +443,102 @@ pub const Handle = struct {
 /// that statement can still be looking at it then.
 pub const Box = struct {
     rc: usize,
-    arena: std.heap.ArenaAllocator,
+    arena: BoxArena,
     value: Value,
     next_dead: ?*Box = null,
     dead: bool = false,
+    /// When it was made, by the interpreter's count: a call or a turn
+    /// of a loop that ends frees the boxes made during it that nothing
+    /// holds (see `Interp.drain`).
+    born: u64 = 0,
+};
+
+/// A box's own memory: blocks from the heap, filled from the front and
+/// freed together. It is the interpreter's own and not the standard
+/// arena because it has to answer one question that one cannot: is this
+/// address inside it? A value can point into a function's box (at a
+/// string written in its body, at something it captured), and before
+/// such a box is freed early those values are copied out of it.
+pub const BoxArena = struct {
+    heap: std.mem.Allocator,
+    first: ?*Block = null,
+    /// Bytes of the first block in use, its header included.
+    used: usize = 0,
+
+    const Block = struct { next: ?*Block, len: usize };
+    const block_align = 16;
+    const header = std.mem.alignForward(usize, @sizeOf(Block), block_align);
+
+    pub fn init(heap: std.mem.Allocator) BoxArena {
+        return .{ .heap = heap };
+    }
+
+    pub fn deinit(a: BoxArena) void {
+        var it = a.first;
+        while (it) |b| {
+            it = b.next;
+            const bytes: [*]align(block_align) u8 = @ptrCast(@alignCast(b));
+            a.heap.free(bytes[0..b.len]);
+        }
+    }
+
+    fn has(a: *const BoxArena, addr: usize) bool {
+        var it = a.first;
+        while (it) |b| : (it = b.next) {
+            if (addr >= @intFromPtr(b) and addr < @intFromPtr(b) + b.len) return true;
+        }
+        return false;
+    }
+
+    pub fn allocator(a: *BoxArena) std.mem.Allocator {
+        return .{ .ptr = a, .vtable = &vtable };
+    }
+
+    const vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const a: *BoxArena = @ptrCast(@alignCast(ctx));
+        if (a.first) |b| {
+            const at = alignment.forward(@intFromPtr(b) + a.used) - @intFromPtr(b);
+            if (at + len <= b.len) {
+                a.used = at + len;
+                return @as([*]u8, @ptrCast(b)) + at;
+            }
+        }
+        // A new block: the first fits one chunk of the hosts' pool, and
+        // each is twice the last until a page.
+        const pad = if (alignment.toByteUnits() > block_align) alignment.toByteUnits() else 0;
+        const grown = if (a.first) |b| @min(b.len * 2, 4096) else 256;
+        const size = @max(grown, header + pad + len);
+        const bytes = a.heap.alignedAlloc(u8, .fromByteUnits(block_align), size) catch return null;
+        const b: *Block = @ptrCast(bytes.ptr);
+        b.* = .{ .next = a.first, .len = size };
+        a.first = b;
+        const at = alignment.forward(@intFromPtr(b) + header) - @intFromPtr(b);
+        a.used = at + len;
+        return bytes.ptr + at;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+        const a: *BoxArena = @ptrCast(@alignCast(ctx));
+        const b = a.first orelse return false;
+        const start = @intFromPtr(memory.ptr) -% @intFromPtr(b);
+        if (start >= b.len or start + memory.len != a.used) return new_len <= memory.len;
+        if (start + new_len > b.len) return false;
+        a.used = start + new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, memory, alignment, new_len, ra)) memory.ptr else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const a: *BoxArena = @ptrCast(@alignCast(ctx));
+        const b = a.first orelse return;
+        const start = @intFromPtr(memory.ptr) -% @intFromPtr(b);
+        if (start < b.len and start + memory.len == a.used) a.used = start;
+    }
 };
 
 /// Names bound at a top level: the session's, or a module's. Every
@@ -473,11 +569,18 @@ pub const Scope = struct {
 };
 
 /// A function call's locals: captures, parameters, `$in`, and every
-/// `let` in the body. Arena memory; gone with the line.
+/// `let` in the body. The lists are the line's memory and are used
+/// again by the next call; the values are wherever they were made.
 const Frame = struct {
     names: std.ArrayList([]const u8) = .empty,
     vals: std.ArrayList(Value) = .empty,
+    /// Per local: does its value hold a function or a handle? Worked
+    /// out when a loop's turn first needs to know, and kept until the
+    /// name is bound again.
+    refs: std.ArrayList(Refs) = .empty,
     input: ?Value,
+
+    const Refs = enum { unknown, none, some };
 
     fn get(f: *Frame, name: []const u8) ?Value {
         var i = f.names.items.len;
@@ -492,11 +595,16 @@ const Frame = struct {
         while (i > 0) : (i -= 1) {
             if (std.mem.eql(u8, f.names.items[i - 1], name)) {
                 f.vals.items[i - 1] = v;
+                f.refs.items[i - 1] = .unknown;
                 return;
             }
         }
-        try f.names.append(a, name);
-        try f.vals.append(a, v);
+        try f.names.ensureUnusedCapacity(a, 1);
+        try f.vals.ensureUnusedCapacity(a, 1);
+        try f.refs.ensureUnusedCapacity(a, 1);
+        f.names.appendAssumeCapacity(name);
+        f.vals.appendAssumeCapacity(v);
+        f.refs.appendAssumeCapacity(.unknown);
     }
 };
 
@@ -662,6 +770,186 @@ pub fn signatureText(a: std.mem.Allocator, name: []const u8, sig: Signature) Err
     return out.items;
 }
 
+/// One of the interpreter's two STACKS: memory handed out by moving a
+/// mark forward, and given back by moving it back. A call or a turn of
+/// a loop takes its temporaries from one and returns all of them at
+/// once when it ends (see `Interp.enter`). The pieces come from the
+/// line's allocator and are kept for the next use; nothing is handed
+/// back to it, so what a line costs is its deepest moment, not its sum.
+const Stack = struct {
+    /// In use: `chunks[0..n]`, the last one filled to `off`. The rest
+    /// are spare.
+    chunks: std.ArrayList([]align(chunk_align) u8) = .empty,
+    n: usize = 0,
+    off: usize = 0,
+    from: std.mem.Allocator = undefined,
+
+    const chunk_align = 16;
+    const chunk_min = 16 << 10;
+
+    const Mark = struct { n: usize, off: usize };
+
+    fn mark(s: *const Stack) Mark {
+        return .{ .n = s.n, .off = s.off };
+    }
+
+    /// Everything handed out since `m` is given back.
+    fn release(s: *Stack, m: Mark) void {
+        if (debug_build) {
+            // What was released reads as garbage at once: a value still
+            // pointing here fails a test, not a user.
+            var i = s.n;
+            while (i > 0 and i >= m.n) : (i -= 1) {
+                const c = s.chunks.items[i - 1];
+                @memset(c[if (i == m.n) m.off else 0..if (i == s.n) s.off else c.len], 0xaa);
+            }
+        }
+        s.n = m.n;
+        s.off = m.off;
+    }
+
+    /// Bytes handed out since `m`.
+    fn since(s: *const Stack, m: Mark) usize {
+        if (s.n == m.n) return s.off - m.off;
+        var total: usize = s.off;
+        var i = m.n;
+        while (i + 1 < s.n) : (i += 1) total += s.chunks.items[i].len;
+        if (m.n > 0) total += s.chunks.items[m.n - 1].len - m.off;
+        return total;
+    }
+
+    /// Was this address handed out since `m`?
+    fn young(s: *const Stack, m: Mark, addr: usize) bool {
+        var i = s.n;
+        while (i > 0 and i >= m.n) : (i -= 1) {
+            const c = s.chunks.items[i - 1];
+            const lo = @intFromPtr(c.ptr) + (if (i == m.n) m.off else 0);
+            const hi = @intFromPtr(c.ptr) + (if (i == s.n) s.off else c.len);
+            if (addr >= lo and addr < hi) return true;
+        }
+        return false;
+    }
+
+    fn allocator(s: *Stack) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &vtable };
+    }
+
+    /// The piece that begins at `addr`, if one handed out whole since
+    /// `m` does: taken off this stack and returned, for whoever wants
+    /// what is in it without copying it.
+    fn give(s: *Stack, m: Mark, addr: usize) ?[]align(chunk_align) u8 {
+        var i = m.n;
+        while (i < s.n) : (i += 1) {
+            if (@intFromPtr(s.chunks.items[i].ptr) == addr) break;
+        } else return null;
+        const piece = s.chunks.orderedRemove(i);
+        s.n -= 1;
+        // Which piece is on top may have changed, and how full it was
+        // is not kept: it counts as full.
+        if (s.n > 0 and i == s.n) s.off = s.chunks.items[s.n - 1].len;
+        if (s.n == 0) s.off = 0;
+        return piece;
+    }
+
+    /// Put a piece back as it was before `give` (it is the top one).
+    fn ungive(s: *Stack, piece: []align(chunk_align) u8) void {
+        s.chunks.insertAssumeCapacity(s.n, piece);
+        s.n += 1;
+        s.off = piece.len;
+    }
+
+    /// Take a full piece as this stack's own, on top.
+    fn take(s: *Stack, piece: []align(chunk_align) u8) error{OutOfMemory}!void {
+        try s.chunks.insert(s.from, s.n, piece);
+        s.n += 1;
+        s.off = piece.len;
+    }
+
+    const vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const s: *Stack = @ptrCast(@alignCast(ctx));
+        if (s.n > 0) {
+            const c = s.chunks.items[s.n - 1];
+            const at = alignment.forward(@intFromPtr(c.ptr) + s.off) - @intFromPtr(c.ptr);
+            if (at + len <= c.len) {
+                s.off = at + len;
+                return c.ptr + at;
+            }
+        }
+        // A piece is aligned to 16; something that wants more (a page,
+        // a vector) gets room to be put where it needs to be.
+        const pad = if (alignment.toByteUnits() > chunk_align) alignment.toByteUnits() else 0;
+        const need = len + pad;
+        // The smallest spare piece that fits, else a new one.
+        var best: ?usize = null;
+        for (s.chunks.items[s.n..], s.n..) |c, i| {
+            if (c.len >= need and (best == null or c.len < s.chunks.items[best.?].len)) best = i;
+        }
+        if (best == null) {
+            // A spare piece that can grow where it is (the last thing
+            // the line's allocator gave out can) is better than a new
+            // one beside it: a list growing turn by turn would
+            // otherwise leave every size it has been behind.
+            const want = roomFor(need);
+            for (s.chunks.items[s.n..], s.n..) |*c, i| {
+                const grown = if (s.from.resize(c.*, want)) want else if (s.from.resize(c.*, need)) need else continue;
+                c.* = @alignCast(c.ptr[0..grown]);
+                best = i;
+                break;
+            }
+        }
+        if (best == null) {
+            const want = roomFor(need);
+            const piece = s.from.alignedAlloc(u8, .fromByteUnits(chunk_align), want) catch
+                s.from.alignedAlloc(u8, .fromByteUnits(chunk_align), need) catch return null;
+            s.chunks.append(s.from, piece) catch {
+                s.from.free(piece);
+                return null;
+            };
+            best = s.chunks.items.len - 1;
+        }
+        std.mem.swap([]align(chunk_align) u8, &s.chunks.items[s.n], &s.chunks.items[best.?]);
+        s.n += 1;
+        const top = s.chunks.items[s.n - 1];
+        const at = alignment.forward(@intFromPtr(top.ptr)) - @intFromPtr(top.ptr);
+        s.off = at + len;
+        return top.ptr + at;
+    }
+
+    /// How big a piece to ask for: more than was asked, so that what
+    /// grows a little next time still fits it.
+    fn roomFor(len: usize) usize {
+        if (len <= chunk_min) return chunk_min;
+        if (len <= 1 << 20) return std.math.ceilPowerOfTwo(usize, len) catch len;
+        return std.mem.alignForward(usize, len, 1 << 20);
+    }
+
+    /// The last thing handed out can grow or shrink where it is.
+    fn resize(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+        const s: *Stack = @ptrCast(@alignCast(ctx));
+        if (s.n == 0) return false;
+        const c = s.chunks.items[s.n - 1];
+        const start = @intFromPtr(memory.ptr) -% @intFromPtr(c.ptr);
+        if (start >= c.len or start + memory.len != s.off) return new_len <= memory.len;
+        if (start + new_len > c.len) return false;
+        s.off = start + new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, memory, alignment, new_len, ra)) memory.ptr else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const s: *Stack = @ptrCast(@alignCast(ctx));
+        if (s.n == 0) return;
+        const c = s.chunks.items[s.n - 1];
+        const start = @intFromPtr(memory.ptr) -% @intFromPtr(c.ptr);
+        if (start < c.len and start + memory.len == s.off) s.off = start;
+    }
+};
+
 /// Bindings per scope.
 pub const max_vars = 128;
 const max_use_depth = 8;
@@ -672,8 +960,28 @@ const max_use_depth = 8;
 pub const max_call_depth = 200;
 
 pub const Interp = struct {
-    /// Per-evaluation temporaries (reset by the host between lines).
+    /// Where a value being made right now goes: the line's allocator
+    /// at the top, and inside a call or a turn of a loop one of the two
+    /// stacks, given back when that ends (see `enter`). A host command
+    /// allocates its answer here.
     arena: std.mem.Allocator,
+    /// The line's allocator (reset by the host between lines): what
+    /// lasts for the whole evaluation, and where the stacks get their
+    /// memory.
+    line: std.mem.Allocator,
+    stacks: [2]Stack = .{ .{}, .{} },
+    /// Which stack `arena` is, when it is one.
+    which: ?u1 = null,
+    /// Calls and turns in progress.
+    depth: usize = 0,
+    /// Boxes ever made (a box's `born`).
+    box_seq: u64 = 0,
+    /// Boxes held while a call or a turn ends, and the ones being freed
+    /// then.
+    kept: std.ArrayList(*Box) = .empty,
+    going: std.ArrayList(*Box) = .empty,
+    /// Pieces of a stack that changed hands in the copy under way.
+    moved_pieces: std.ArrayList([]u8) = .empty,
     /// Boxes and scopes: must support free (a pool, a GPA, the testing
     /// allocator). An arena works too; it just never gives memory back.
     heap: std.mem.Allocator,
@@ -717,7 +1025,7 @@ pub const Interp = struct {
     call_depth: usize = 0,
 
     pub fn init(arena: std.mem.Allocator, heap: std.mem.Allocator, host: Host) Interp {
-        return .{ .arena = arena, .heap = heap, .host = host };
+        return .{ .arena = arena, .line = arena, .heap = heap, .host = host };
     }
 
     /// A host-owned snapshot, independent of the evaluation arena. The host
@@ -725,7 +1033,7 @@ pub const Interp = struct {
     pub fn holdHostValue(self: *Interp, value: Value) Error!*Box {
         const b = try self.heap.create(Box);
         errdefer self.heap.destroy(b);
-        b.* = .{ .rc = 1, .arena = std.heap.ArenaAllocator.init(self.heap), .value = .nothing };
+        b.* = .{ .rc = 1, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
         errdefer b.arena.deinit();
         b.value = try dupValue(b.arena.allocator(), value);
         retainValue(b.value);
@@ -822,7 +1130,7 @@ pub const Interp = struct {
     pub fn run(self: *Interp, src: []const u8) Error!Value {
         self.out = .empty;
         self.stopped = false;
-        self.free_frames = .empty; // the host reset the arena: the pool went with it
+        self.lineReset();
         self.reclaim();
         var p = Parser{ .it = self, .lex = Lexer{ .src = src } };
         const prog = try p.program();
@@ -857,7 +1165,7 @@ pub const Interp = struct {
     /// rendered (a host that shows output as it happens — a script
     /// that serves forever still says it started).
     pub fn evalScriptEach(self: *Interp, src: []const u8, out: *std.ArrayList(u8), sink: ?*const fn (text: []const u8) void) Error!Value {
-        if (self.frame == null) self.free_frames = .empty;
+        if (self.frame == null) self.lineReset();
         var p = Parser{ .it = self, .lex = Lexer{ .src = src } };
         const prog = try p.program();
         var last: Value = .nothing;
@@ -876,7 +1184,9 @@ pub const Interp = struct {
 
     /// A top-level statement: an unhandled `?` is an error here.
     fn evalTop(self: *Interp, stmt: *Node) Error!Value {
-        return self.evalStmt(stmt) catch |e| {
+        const reg = self.enter();
+        const v = self.evalStmt(stmt) catch |e| {
+            self.leaveFailed(reg);
             if (e == Error.Runtime and self.propagating) {
                 self.propagating = false;
                 var buf: std.ArrayList(u8) = .empty;
@@ -885,6 +1195,7 @@ pub const Interp = struct {
             }
             return e;
         };
+        return self.leaveWith(reg, v);
     }
 
     /// Parse `src` as DATA: one literal value (usually a record), nothing
@@ -944,6 +1255,378 @@ pub const Interp = struct {
     }
 
     // ------------------------------------------------------- memory model
+    //
+    // A value is never changed once made, so a newer value can point at
+    // an older one and never the other way round. That is what lets a
+    // call, and a turn of a loop, have memory of its own: everything
+    // it makes goes on a stack, and when it ends the one thing that can
+    // still be wanted — its answer, or for a turn the names it bound —
+    // is copied out to whoever is waiting and the rest is given back at
+    // once. Only what was made inside is copied: an answer that is an
+    // old value, or holds one, still points at it.
+    //
+    // Two stacks, taken in turn: a call's memory is on the one its
+    // caller is not using, so the answer can be copied onto the top of
+    // the caller's before the call's own is let go.
+
+    /// A call's or a turn's own memory, while it runs.
+    const Region = struct { parent: std.mem.Allocator, parent_which: ?u1, stack: u1, mark: Stack.Mark };
+
+    /// The host reset the line's allocator: the stacks' memory and the
+    /// frames went with it. Nothing to do inside an evaluation.
+    fn lineReset(self: *Interp) void {
+        if (self.depth != 0) return;
+        self.free_frames = .empty;
+        self.kept = .empty;
+        self.going = .empty;
+        self.moved_pieces = .empty;
+        self.stacks = .{ .{}, .{} };
+        self.which = null;
+        self.arena = self.line;
+    }
+
+    fn stamp(self: *Interp) u64 {
+        self.box_seq += 1;
+        return self.box_seq;
+    }
+
+    fn enter(self: *Interp) Region {
+        const w: u1 = if (self.which) |x| x ^ 1 else 0;
+        self.stacks[w].from = self.line;
+        const reg = Region{ .parent = self.arena, .parent_which = self.which, .stack = w, .mark = self.stacks[w].mark() };
+        self.arena = self.stacks[w].allocator();
+        self.which = w;
+        self.depth += 1;
+        return reg;
+    }
+
+    fn leave(self: *Interp, reg: Region) void {
+        self.stacks[reg.stack].release(reg.mark);
+        self.arena = reg.parent;
+        self.which = reg.parent_which;
+        self.depth -= 1;
+    }
+
+    /// Leave with an answer: it is copied out first.
+    fn leaveWith(self: *Interp, reg: Region, v: Value) Error!Value {
+        self.moved_pieces.clearRetainingCapacity();
+        const out = self.lift(reg.parent, self.youngOf(reg), v) catch |e| {
+            self.leaveFailed(reg);
+            return e;
+        };
+        self.leave(reg);
+        return out;
+    }
+
+    /// What `reg` made, and where it goes when it is copied out.
+    fn youngOf(self: *Interp, reg: Region) Young {
+        var y = Young{ .stack = &self.stacks[reg.stack], .mark = reg.mark };
+        const other = &self.stacks[reg.stack ^ 1];
+        if (reg.parent.ptr == @as(*anyopaque, other)) {
+            y.to = .{ .stack = other };
+        } else if (reg.parent.ptr == self.line.ptr and reg.parent.vtable == self.line.vtable) {
+            y.to = .line;
+        }
+        return y;
+    }
+
+    /// Leave on the way out of an error: what the error carries (its
+    /// message, the `err` a `?` is returning) is what is copied out.
+    fn leaveFailed(self: *Interp, reg: Region) void {
+        self.moved_pieces.clearRetainingCapacity();
+        const y = Young{ .stack = &self.stacks[reg.stack], .mark = reg.mark };
+        if (y.has(@intFromPtr(self.err_msg.ptr), self.err_msg.len)) {
+            self.err_msg = reg.parent.dupe(u8, self.err_msg) catch "out of memory";
+        }
+        if (self.propagating) {
+            self.ret = self.lift(reg.parent, y, self.ret) catch blk: {
+                self.propagating = false;
+                self.err_msg = "out of memory";
+                break :blk .nothing;
+            };
+        } else self.ret = .nothing;
+        self.leave(reg);
+    }
+
+    /// What a region made: the addresses `lift` copies.
+    const Young = struct {
+        stack: *Stack,
+        mark: Stack.Mark,
+        /// Where a large part may be moved whole and not copied: the
+        /// stack the copy is going to, or the line's own memory.
+        to: To = .copy,
+        /// Boxes about to be freed: what points into them is copied
+        /// out as what points into the region is.
+        going: []const *Box = &.{},
+
+        const To = union(enum) { copy, line, stack: *Stack };
+
+
+        fn has(y: Young, addr: usize, len: usize) bool {
+            if (len == 0) return false;
+            if (y.stack.young(y.mark, addr)) return true;
+            for (y.going) |b| if (b.arena.has(addr)) return true;
+            return false;
+        }
+    };
+
+    /// A string or a list big enough to begin a piece of a stack
+    /// changes hands with the piece and is not copied: a page read
+    /// into memory and returned through three calls was copied three
+    /// times, and needed twice its size each time. The piece is
+    /// remembered: whatever else is in it has moved too, and is still
+    /// to be looked into (see `inMoved`).
+    fn moved(self: *Interp, y: Young, addr: usize, bytes: usize) bool {
+        if (y.to == .copy or bytes < move_min) return false;
+        self.moved_pieces.ensureUnusedCapacity(self.line, 1) catch return false;
+        const piece = y.stack.give(y.mark, addr) orelse return false;
+        switch (y.to) {
+            .copy => unreachable,
+            .line => {},
+            .stack => |dst| dst.take(piece) catch {
+                y.stack.ungive(piece);
+                return false;
+            },
+        }
+        self.moved_pieces.appendAssumeCapacity(piece);
+        return true;
+    }
+    const move_min = 4 << 10;
+
+    /// Is this in a piece that changed hands during this copy? Such a
+    /// part stays where it is, and what it points at is brought out
+    /// and written into it.
+    fn inMoved(self: *Interp, addr: usize, len: usize) bool {
+        if (len == 0) return false;
+        for (self.moved_pieces.items) |p| {
+            if (addr >= @intFromPtr(p.ptr) and addr < @intFromPtr(p.ptr) + p.len) return true;
+        }
+        return false;
+    }
+
+    /// `v` with every part of it that is in `y` copied into `a`; the
+    /// parts made before are shared, not copied, and not looked into
+    /// (nothing old points at anything new).
+    fn lift(self: *Interp, a: std.mem.Allocator, y: Young, v: Value) Error!Value {
+        switch (v) {
+            .nothing, .bool, .int, .float => return v,
+            .func, .handle => return v,
+            .str => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .str = try a.dupe(u8, t) } else v,
+            .bytes => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .bytes = try a.dupe(u8, t) } else v,
+            .list => |l| return .{ .list = try self.liftVals(a, y, l) },
+            .record => |r| return .{ .record = .{ .keys = try self.liftStrs(a, y, r.keys), .vals = try self.liftVals(a, y, r.vals) } },
+            .table => |t| {
+                const cols = try self.liftStrs(a, y, t.cols);
+                if (!y.has(@intFromPtr(t.rows.ptr), t.rows.len)) {
+                    if (self.inMoved(@intFromPtr(t.rows.ptr), t.rows.len)) {
+                        for (@constCast(t.rows)) |*r| r.* = try self.liftVals(a, y, r.*);
+                    }
+                    return .{ .table = .{ .cols = cols, .rows = t.rows } };
+                }
+                const rows = try a.alloc([]const Value, t.rows.len);
+                for (t.rows, 0..) |r, i| rows[i] = try self.liftVals(a, y, r);
+                return .{ .table = .{ .cols = cols, .rows = rows } };
+            },
+            .result => |r| {
+                if (!y.has(@intFromPtr(r), 1)) {
+                    if (self.inMoved(@intFromPtr(r), 1)) @constCast(r).val = try self.lift(a, y, r.val);
+                    return v;
+                }
+                const out = try a.create(Result);
+                out.* = .{ .ok = r.ok, .val = try self.lift(a, y, r.val) };
+                return .{ .result = out };
+            },
+            .shape => |sh| return if (y.has(@intFromPtr(sh), 1) or self.inMoved(@intFromPtr(sh), 1)) .{ .shape = try dupShapePtr(a, sh) } else v,
+        }
+    }
+
+    fn liftVals(self: *Interp, a: std.mem.Allocator, y: Young, vs: []const Value) Error![]const Value {
+        if (!y.has(@intFromPtr(vs.ptr), vs.len)) {
+            if (self.inMoved(@intFromPtr(vs.ptr), vs.len)) {
+                for (@constCast(vs)) |*x| x.* = try self.lift(a, y, x.*);
+            }
+            return vs;
+        }
+        if (self.moved(y, @intFromPtr(vs.ptr), vs.len * @sizeOf(Value))) {
+            // The list went whole; what its items point at is still to
+            // be brought out, and is written where the items are.
+            for (@constCast(vs)) |*x| x.* = try self.lift(a, y, x.*);
+            return vs;
+        }
+        const out = try a.alloc(Value, vs.len);
+        for (vs, 0..) |x, i| out[i] = try self.lift(a, y, x);
+        return out;
+    }
+
+    fn liftStrs(self: *Interp, a: std.mem.Allocator, y: Young, ss: []const []const u8) Error![]const []const u8 {
+        if (!y.has(@intFromPtr(ss.ptr), ss.len)) {
+            if (self.inMoved(@intFromPtr(ss.ptr), ss.len)) {
+                for (@constCast(ss)) |*t| {
+                    if (y.has(@intFromPtr(t.ptr), t.len)) t.* = try a.dupe(u8, t.*);
+                }
+            }
+            return ss;
+        }
+        const out = try a.alloc([]const u8, ss.len);
+        for (ss, 0..) |t, i| out[i] = if (y.has(@intFromPtr(t.ptr), t.len)) try a.dupe(u8, t) else t;
+        return out;
+    }
+
+    /// What a stack holds since `mark` is squeezed down to what `roots`
+    /// still reach. A loop that binds a name again every turn leaves
+    /// the old value behind each time; this is what takes them away,
+    /// and it is called when they have come to outweigh what is kept,
+    /// so its cost is a share of the work that made them.
+    fn compact(self: *Interp, w: u1, mark: Stack.Mark, roots: []Value) Error!void {
+        self.moved_pieces.clearRetainingCapacity();
+        const home = &self.stacks[w];
+        const other = &self.stacks[w ^ 1];
+        const om = other.mark();
+        other.from = self.line;
+        const saved = other.allocator().dupe(Value, roots) catch return;
+        const y = Young{ .stack = home, .mark = mark };
+        for (roots) |*r| {
+            r.* = self.lift(other.allocator(), y, r.*) catch {
+                // No room to do it: nothing has moved yet.
+                @memcpy(roots, saved);
+                other.release(om);
+                return;
+            };
+        }
+        home.release(mark);
+        const back = Young{ .stack = other, .mark = om };
+        for (roots) |*r| r.* = try self.lift(home.allocator(), back, r.*);
+        other.release(om);
+    }
+
+    fn holdBox(self: *Interp, b: *Box) Error!void {
+        try self.kept.append(self.line, b);
+        b.rc += 1;
+    }
+
+    fn unkeep(self: *Interp, from: usize) void {
+        while (self.kept.items.len > from) self.dropBox(self.kept.pop().?);
+    }
+
+    /// Take off the dead list the boxes made since `born` that nothing
+    /// holds: the ones that will be freed once what outlives them has
+    /// been copied out of them. An older box stays, for the
+    /// statement's end: something older may be reading it. Answers
+    /// where in `going` they start.
+    fn pickDead(self: *Interp, born: u64) usize {
+        const from = self.going.items.len;
+        var link = &self.dead;
+        while (link.*) |b| {
+            if (b.rc == 0 and b.born > born) {
+                self.going.append(self.line, b) catch break;
+                link.* = b.next_dead;
+                b.next_dead = null;
+            } else link = &b.next_dead;
+        }
+        return from;
+    }
+
+    /// Free what `pickDead` took. What these held and now nothing does
+    /// (a function one of them had captured) joins the dead list, for
+    /// whoever ends next.
+    fn freePicked(self: *Interp, from: usize) void {
+        while (self.going.items.len > from) {
+            const b = self.going.pop().?;
+            b.dead = false;
+            self.freeBox(b);
+        }
+    }
+
+    /// Put them back: there was no room to copy out of them.
+    fn unpick(self: *Interp, from: usize) void {
+        while (self.going.items.len > from) {
+            const b = self.going.pop().?;
+            b.next_dead = self.dead;
+            self.dead = b;
+        }
+    }
+
+    /// Is there a box made since `born` that nothing holds?
+    fn anyDead(self: *Interp, born: u64) bool {
+        var walk = self.dead;
+        while (walk) |b| : (walk = b.next_dead) {
+            if (b.rc == 0 and b.born > born) return true;
+        }
+        return false;
+    }
+
+    /// The functions and handles a value holds, each held once more.
+    fn keepRefs(self: *Interp, v: Value) Error!void {
+        switch (v) {
+            .func => |cl| try self.holdBox(cl.box),
+            .handle => |h| try self.holdBox(h.box),
+            .list => |l| for (l) |x| try self.keepRefs(x),
+            .record => |r| for (r.vals) |x| try self.keepRefs(x),
+            .table => |t| for (t.rows) |row| {
+                for (row) |x| try self.keepRefs(x);
+            },
+            .result => |r| try self.keepRefs(r.val),
+            else => {},
+        }
+    }
+
+    /// A loop in progress: what it needs to clean up after each turn.
+    const Loop = struct { born: u64, home: ?u1, mark: Stack.Mark = .{ .n = 0, .off = 0 }, limit: usize = compact_slack };
+    const compact_slack = 32 << 10;
+
+    fn loopBegin(self: *Interp) Loop {
+        var lp = Loop{ .born = self.box_seq, .home = self.which };
+        if (lp.home) |w| lp.mark = self.stacks[w].mark();
+        return lp;
+    }
+
+    /// A turn ended. The locals it bound are copied out to where the
+    /// loop began, its memory is given back, the boxes it made and
+    /// left are freed, and when the values it has replaced have piled
+    /// up they are squeezed out.
+    fn turnEnd(self: *Interp, lp: *Loop, reg: Region) Error!void {
+        // The boxes the turn made and left go with it, once the locals
+        // have been held and what they point at inside those boxes
+        // copied out.
+        const from = self.kept.items.len;
+        defer self.unkeep(from);
+        var picked = self.going.items.len;
+        if (self.anyDead(lp.born)) {
+            const held = if (self.frame) |f| self.keepLocals(f) else true;
+            if (held) picked = self.pickDead(lp.born);
+        }
+        if (self.frame) |f| {
+            self.moved_pieces.clearRetainingCapacity();
+            var y = self.youngOf(reg);
+            y.going = self.going.items[picked..];
+            for (f.vals.items) |*v| {
+                v.* = self.lift(reg.parent, y, v.*) catch |e| {
+                    self.unpick(picked);
+                    self.leaveFailed(reg);
+                    return e;
+                };
+            }
+        }
+        self.leave(reg);
+        self.freePicked(picked);
+        const f = self.frame orelse return;
+        const w = lp.home orelse return;
+        if (self.stacks[w].since(lp.mark) <= lp.limit) return;
+        try self.compact(w, lp.mark, f.vals.items);
+        lp.limit = 2 * self.stacks[w].since(lp.mark) + compact_slack;
+    }
+
+    /// Hold every function and handle the frame's locals name. False
+    /// when there was no room to: the caller then frees nothing.
+    fn keepLocals(self: *Interp, f: *Frame) bool {
+        for (f.vals.items, f.refs.items) |v, *state| {
+            if (state.* == .none) continue;
+            const before = self.kept.items.len;
+            self.keepRefs(v) catch return false;
+            state.* = if (self.kept.items.len > before) .some else .none;
+        }
+        return true;
+    }
 
     fn cur(self: *Interp) Error!*Scope {
         if (self.scope) |s| return s;
@@ -1050,7 +1733,7 @@ pub const Interp = struct {
             return v.handle.box;
         }
         const b = try self.heap.create(Box);
-        b.* = .{ .rc = 1, .arena = std.heap.ArenaAllocator.init(self.heap), .value = .nothing };
+        b.* = .{ .rc = 1, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
         b.value = try self.dupRetained(b.arena.allocator(), v);
         return b;
     }
@@ -1097,17 +1780,28 @@ pub const Interp = struct {
             b.dead = false;
             b.next_dead = null;
             if (b.rc > 0) continue;
-            if (b.value == .func) {
-                const cl = b.value.func;
-                for (cl.captures) |c| self.releaseValue(c.value);
-                self.dropScope(cl.scope);
-            } else if (b.value == .handle) {
-                const h = b.value.handle;
-                if (!h.closed) h.drop(h.ctx, h.kind, h.id);
-            } else self.releaseValue(b.value);
-            b.arena.deinit();
-            self.heap.destroy(b);
+            self.freeBox(b);
         }
+    }
+
+    fn freeBox(self: *Interp, b: *Box) void {
+        if (b.value == .func) {
+            const cl = b.value.func;
+            for (cl.captures) |c| self.releaseValue(c.value);
+            self.dropScope(cl.scope);
+        } else if (b.value == .handle) {
+            const h = b.value.handle;
+            if (!h.closed) h.drop(h.ctx, h.kind, h.id);
+        } else self.releaseValue(b.value);
+        // In a test build a freed function or handle reads as garbage
+        // at once (the testing allocator would let a stale one work).
+        if (debug_build) switch (b.value) {
+            .func => |cl| @constCast(cl).* = undefined,
+            .handle => |h| @constCast(h).* = undefined,
+            else => {},
+        };
+        b.arena.deinit();
+        self.heap.destroy(b);
     }
 
     /// Drop the references a value holds (the functions inside it).
@@ -1142,7 +1836,7 @@ pub const Interp = struct {
 
     /// Bind in the running function's frame, or at the top level.
     fn bind(self: *Interp, name: []const u8, v: Value) Error!void {
-        if (self.frame) |f| return f.set(self.arena, name, v);
+        if (self.frame) |f| return f.set(self.line, name, v);
         const box: ?*Box = if (v.isScalar()) null else try self.boxValue(v);
         try self.bindSlot(name, if (box) |b| b.value else v, box);
     }
@@ -1236,11 +1930,17 @@ pub const Interp = struct {
                 };
                 // A loop is for what it does and has no value: it had its
                 // last turn's, which a prompt then showed.
+                var lp = self.loopBegin();
                 if (self.frame) |fr| {
                     for (items, 0..) |item, turns| {
                         try self.turn("for", turns);
-                        try fr.set(self.arena, f.name, item);
-                        _ = try self.evalNode(f.body);
+                        try fr.set(self.line, f.name, item);
+                        const reg = self.enter();
+                        _ = self.evalNode(f.body) catch |e| {
+                            self.leaveFailed(reg);
+                            return e;
+                        };
+                        try self.turnEnd(&lp, reg);
                     }
                     return .nothing;
                 }
@@ -1254,21 +1954,43 @@ pub const Interp = struct {
                     try self.turn("for", turns);
                     current = item;
                     try self.bindSlot(f.name, item, null);
-                    _ = try self.evalNode(f.body);
+                    const reg = self.enter();
+                    _ = self.evalNode(f.body) catch |e| {
+                        self.leaveFailed(reg);
+                        return e;
+                    };
+                    try self.turnEnd(&lp, reg);
                 }
                 try self.bind(f.name, current);
                 return .nothing;
             },
             .while_ => |w| {
+                // The condition is part of the turn: what it makes is
+                // given back with the rest.
+                var lp = self.loopBegin();
                 var guard: usize = 0;
-                while (try self.condition(try self.evalNode(w.cond), "while")) : (guard += 1) {
-                    try self.turn("while", guard);
-                    _ = try self.evalNode(w.body);
+                while (true) : (guard += 1) {
+                    const reg = self.enter();
+                    const go = self.whileTurn(w.cond, w.body, guard) catch |e| {
+                        self.leaveFailed(reg);
+                        return e;
+                    };
+                    if (!go) {
+                        self.leave(reg);
+                        return .nothing;
+                    }
+                    try self.turnEnd(&lp, reg);
                 }
-                return .nothing;
             },
             else => return self.evalNode(n),
         }
+    }
+
+    fn whileTurn(self: *Interp, cond: *Node, body: *Node, n: usize) Error!bool {
+        if (!try self.condition(try self.evalNode(cond), "while")) return false;
+        try self.turn("while", n);
+        _ = try self.evalNode(body);
+        return true;
     }
 
     pub fn evalNode(self: *Interp, n: *Node) Error!Value {
@@ -1383,7 +2105,7 @@ pub const Interp = struct {
     fn makeClosure(self: *Interp, name: []const u8, params: []const []const u8, param_shapes: []const ?Shape, ret: ?Shape, body: *Node, implicit: bool, src: []const u8) Error!Value {
         const scope = try self.cur();
         const b = try self.heap.create(Box);
-        b.* = .{ .rc = 0, .arena = std.heap.ArenaAllocator.init(self.heap), .value = .nothing };
+        b.* = .{ .rc = 0, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
         const a = b.arena.allocator();
         const cl = try a.create(Closure);
         const ps = try a.alloc([]const u8, params.len);
@@ -1420,7 +2142,7 @@ pub const Interp = struct {
     /// `drop` runs at reclaim, so a socket nobody kept is closed.
     pub fn newHandle(self: *Interp, kind: []const u8, id: u64, ctx: *anyopaque, drop: *const fn (ctx: *anyopaque, kind: []const u8, id: u64) void) Error!Value {
         const b = try self.heap.create(Box);
-        b.* = .{ .rc = 0, .arena = std.heap.ArenaAllocator.init(self.heap), .value = .nothing };
+        b.* = .{ .rc = 0, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
         const a = b.arena.allocator();
         const h = try a.create(Handle);
         h.* = .{ .box = b, .kind = try a.dupe(u8, kind), .id = id, .ctx = ctx, .drop = drop };
@@ -1558,16 +2280,16 @@ pub const Interp = struct {
         defer self.stage_in = outer_in;
         const fr = try self.allocFrame(input);
         errdefer self.releaseFrame(fr);
-        for (cl.captures) |c| try fr.set(self.arena, c.name, c.value);
-        try fr.set(self.arena, "in", input orelse .nothing);
+        for (cl.captures) |c| try fr.set(self.line, c.name, c.value);
+        try fr.set(self.line, "in", input orelse .nothing);
         if (cl.implicit) {
             const nms = names orelse &[_][]const u8{"it"};
             for (args, 0..) |a, i| {
-                if (i < nms.len) try fr.set(self.arena, nms[i], a);
+                if (i < nms.len) try fr.set(self.line, nms[i], a);
             }
         } else {
             if (args.len != cl.params.len) return self.fail("{s}: {d} argument(s) expected, got {d}", .{ cl.name, cl.params.len, args.len });
-            for (cl.params, args) |p, a| try fr.set(self.arena, p, a);
+            for (cl.params, args) |p, a| try fr.set(self.line, p, a);
         }
         const saved_frame = self.frame;
         const saved_scope = self.scope;
@@ -1581,6 +2303,41 @@ pub const Interp = struct {
             self.row = saved_row;
             self.releaseFrame(fr);
         }
+        // The call's own memory: given back when it returns, its answer
+        // copied out to the caller first.
+        const born = self.box_seq;
+        const reg = self.enter();
+        const out = self.callBody(cl, args) catch |e| {
+            self.leaveFailed(reg);
+            return e;
+        };
+        if (!self.anyDead(born)) return self.leaveWith(reg, out);
+        // It made functions or handles that nothing holds: those the
+        // answer does not name go now, not at the statement's end. All
+        // of the answer is looked through, old parts as well as new: a
+        // host command may answer with a list of its own that holds a
+        // function made a moment ago (a window's widgets do).
+        // And an answer can point into one that is going (at a string
+        // written in a block's body, at what the block captured): those
+        // parts are copied out with the rest.
+        const from = self.kept.items.len;
+        defer self.unkeep(from);
+        self.keepRefs(out) catch return self.leaveWith(reg, out);
+        const picked = self.pickDead(born);
+        var y = self.youngOf(reg);
+        y.going = self.going.items[picked..];
+        self.moved_pieces.clearRetainingCapacity();
+        const answer = self.lift(reg.parent, y, out) catch |e| {
+            self.unpick(picked);
+            self.leaveFailed(reg);
+            return e;
+        };
+        self.leave(reg);
+        self.freePicked(picked);
+        return answer;
+    }
+
+    fn callBody(self: *Interp, cl: *const Closure, args: []const Value) Error!Value {
         // Annotated parameters are checked in the function's own scope
         // (a `$Shape` in them is the function's, not the caller's).
         if (!cl.implicit) {
@@ -1607,7 +2364,7 @@ pub const Interp = struct {
             fr.input = input;
             return fr;
         }
-        const fr = try self.arena.create(Frame);
+        const fr = try self.line.create(Frame);
         fr.* = .{ .input = input };
         self.frames_made += 1;
         return fr;
@@ -1616,8 +2373,9 @@ pub const Interp = struct {
     fn releaseFrame(self: *Interp, fr: *Frame) void {
         fr.names.clearRetainingCapacity();
         fr.vals.clearRetainingCapacity();
+        fr.refs.clearRetainingCapacity();
         fr.input = null;
-        self.free_frames.append(self.arena, fr) catch {}; // lost to the arena, not leaked
+        self.free_frames.append(self.line, fr) catch {}; // lost to the line, not leaked
     }
 
     /// Now and then, ask the host whether to stop. Called where a
@@ -1986,8 +2744,8 @@ pub const Interp = struct {
                 var rows: std.ArrayList([]const Value) = .empty;
                 for (t.rows, 0..) |r, i| {
                     self.row = t.row(i);
-                    try self.frame.?.set(self.arena, "it", .{ .record = self.row.? });
-                    if (try self.condition(try self.evalNode(cond), "where")) try rows.append(self.arena, r);
+                    try self.frame.?.set(self.line, "it", .{ .record = self.row.? });
+                    if (try self.test_(cond, "where")) try rows.append(self.arena, r);
                 }
                 return .{ .table = .{ .cols = t.cols, .rows = rows.items } };
             },
@@ -1995,13 +2753,29 @@ pub const Interp = struct {
                 var keep: std.ArrayList(Value) = .empty;
                 for (l) |item| {
                     self.row = if (item == .record) item.record else null;
-                    try self.frame.?.set(self.arena, "it", item);
-                    if (try self.condition(try self.evalNode(cond), "where")) try keep.append(self.arena, item);
+                    try self.frame.?.set(self.line, "it", item);
+                    if (try self.test_(cond, "where")) try keep.append(self.arena, item);
                 }
                 return .{ .list = keep.items };
             },
             else => return self.fail("where: needs a table or list, got {s}", .{in.typeName()}),
         }
+    }
+
+    /// A condition worked out in memory of its own: a yes or no is all
+    /// that comes back.
+    fn test_(self: *Interp, cond: *Node, what: []const u8) Error!bool {
+        const reg = self.enter();
+        const v = self.evalNode(cond) catch |e| {
+            self.leaveFailed(reg);
+            return e;
+        };
+        const yes = self.condition(v, what) catch |e| {
+            self.leaveFailed(reg);
+            return e;
+        };
+        self.leave(reg);
+        return yes;
     }
 
     // ----------------------------------------------------------- builtins
@@ -2382,9 +3156,18 @@ pub const Interp = struct {
         }
         if (eql(u8, name, "reduce")) {
             const items = try self.itemsOf(input.?, "reduce");
-            var acc = args[0];
-            for (items) |item| acc = try self.callValue(args[1], &.{ acc, item }, null, &.{ "acc", "it" });
-            return acc;
+            // What is carried from item to item is replaced each time:
+            // the ones left behind are squeezed out as a loop's are.
+            var acc = [1]Value{args[0]};
+            var lp = self.loopBegin();
+            for (items) |item| {
+                acc[0] = try self.callValue(args[1], &.{ acc[0], item }, null, &.{ "acc", "it" });
+                const w = lp.home orelse continue;
+                if (self.stacks[w].since(lp.mark) <= lp.limit) continue;
+                try self.compact(w, lp.mark, &acc);
+                lp.limit = 2 * self.stacks[w].since(lp.mark) + compact_slack;
+            }
+            return acc[0];
         }
         if (eql(u8, name, "any") or eql(u8, name, "all")) {
             const items = try self.itemsOf(input.?, name);
@@ -4646,6 +5429,14 @@ const TestHost = struct {
             if (std.mem.eql(u8, mname, "std-math")) return try it.mkResult(true, .{ .str = @embedFile("msh/math.msh") });
             return try it.mkResult(false, .{ .str = "not_found" });
         }
+        // `call-with F ARG N`: a host that calls a function itself, as
+        // a server does for each request, and answers with the last.
+        if (std.mem.eql(u8, name, "call-with")) {
+            var last: Value = .nothing;
+            var n = args[2].int;
+            while (n > 0) : (n -= 1) last = try it.callValue(args[0], &.{args[1]}, null, &.{"req"});
+            return last;
+        }
         if (std.mem.eql(u8, name, "fails")) return it.fail("fails: as asked", .{});
         if (std.mem.eql(u8, name, "lies")) return .{ .int = 1 };
         // Handles: `open-sock N` makes one; `close-sock $h` closes it;
@@ -5862,4 +6653,160 @@ test "the documentation's examples say what the language does" {
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
     try std.testing.expect(ran > 100);
+}
+
+test "a call and a turn give their memory back, and what they answer survives it" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    // An answer made inside a call, of every kind, is the caller's.
+    try expectOut(it, "def mk [n] { let a = (range 0 $n | map { $it * 2 }); { n: $n, xs: $a, name: \"item ${n}\", inner: { ok: (ok [$n, \"s${n}\"]) } } }; let r = (mk 3); [(mk 2 | get name), $r.xs, $r.inner.ok]", "item 2\n[0, 2, 4]\nok [3, s3]\n");
+    // What was passed in comes back as it was, shared, with new parts beside it.
+    try expectOut(it, "def wrap [x] { [$x, (str $x), [$x]] }; let big = [\"a\", \"b\"]; wrap $big | to-data", "[[a, b], \"[a, b]\", [[a, b]]]\n");
+    try expectOut(it, "def tab [n] { range 0 $n | map { { id: $it, label: \"row ${it}\" } } }; tab 3 | where id > 0 | get label", "row 1\nrow 2\n");
+    // A string built across calls.
+    try expectOut(it, "def rep [s, n] { if $n == 0 { \"\" } else { $s + (rep $s ($n - 1)) } }; rep \"ab\" 40 | len", "80\n");
+    // Names bound in a loop inside a function outlive the turn that bound them.
+    try expectOut(it,
+        \\def build [n] {
+        \\  let xs = []
+        \\  let text = ""
+        \\  let rec = { count: 0, last: "" }
+        \\  for i in (range 0 $n) {
+        \\    let label = "n${i}"
+        \\    let xs = $xs + [$label]
+        \\    let text = $text + $label
+        \\    let rec = { count: $rec.count + 1, last: $label }
+        \\    let same = $xs
+        \\  }
+        \\  { xs: ($xs | len), tail: ($xs | last), text: ($text | len), rec: $rec, same: ($same | first) }
+        \\}
+        \\build 400 | to-data
+    , "{xs: 400, tail: n399, text: 1490, rec: {count: 400, last: n399}, same: n0}\n");
+    // Loops inside loops, and a while whose condition makes values.
+    try expectOut(it,
+        \\def grid [n] {
+        \\  let out = []
+        \\  let i = 0
+        \\  while ($out | len) < $n * $n {
+        \\    let row = []
+        \\    for j in (range 0 $n) { let row = $row + ["${i}:${j}"] }
+        \\    let out = $out + $row
+        \\    let i = $i + 1
+        \\  }
+        \\  $out | join " "
+        \\}
+        \\grid 3
+    , "0:0 0:1 0:2 1:0 1:1 1:2 2:0 2:1 2:2\n");
+    // Enough turns that what was replaced is squeezed out, more than once.
+    try expectOut(it,
+        \\def pile [n] {
+        \\  let xs = []
+        \\  let keep = "kept before the loop"
+        \\  for i in (range 0 $n) {
+        \\    let xs = $xs + ["entry number ${i}"]
+        \\    let alias = $xs
+        \\  }
+        \\  [($xs | len), ($xs | first), ($alias | last), $keep]
+        \\}
+        \\pile 3000 | to-data
+    , "[3000, \"entry number 0\", \"entry number 2999\", \"kept before the loop\"]\n");
+    try expectOut(it, "range 0 3000 | reduce [] { $acc + [\"v${it}\"] } | last", "v2999\n");
+    try expectOut(it, "def sum-strs [n] { range 0 $n | reduce { n: 0, names: [] } { { n: $acc.n + 1, names: $acc.names + [(str $it)] } } }; let r = (sum-strs 2000); [$r.n, ($r.names | last)] | to-data", "[2000, \"1999\"]\n");
+    // A function made in a turn and kept is still there after the loop;
+    // the ones made and left are gone when their turn ends.
+    try expectOut(it,
+        \\def makers [n] {
+        \\  let fs = []
+        \\  for i in (range 0 $n) {
+        \\    let k = $i * 10
+        \\    let fs = $fs + [(fn [x] { $x + $k })]
+        \\    let unused = ([1, 2] | map { $it + $k })
+        \\  }
+        \\  $fs
+        \\}
+        \\makers 5 | map { $it 1 } | to-data
+    , "[1, 11, 21, 31, 41]\n");
+    try expectOut(it, "def last-fn [n] { let f = fn { 0 }; for i in (range 0 $n) { let f = fn { $i } }; $f }; let g = (last-fn 50); g", "49\n");
+    // An error raised deep inside carries its words out through every
+    // call and turn it leaves, and so does the err a `?` returns.
+    try expectRuntime(it, "def deep [n] { if $n == 0 { for x in [1] { fails } } else { deep ($n - 1) } }; deep 20", "fails: as asked");
+    try expectOut(it, "def bad [n] { err { code: $n, why: \"no ${n}\" } }; def mid [n] { let v = (bad $n)?; $v }; def top [n] { for i in [1] { let x = (mid $n)? }; 1 }; match (top 7) { err $e => $e.why; ok $v => \"fine\" }", "no 7\n");
+    try expectOut(it, "def boom [n] { let label = \"it ${n}\"; [1] | map { $label + 1 } }; match (try { boom 3 }) { err $e => $e; ok _ => \"no\" }", "cannot add a string and a int\n");
+    // At the top level a name bound each turn is boxed each turn, and
+    // the old box goes with the turn.
+    try expectOut(it, "let xs = []; for i in (range 0 300) { let xs = $xs + [\"t${i}\"] }; [($xs | len), ($xs | last)] | to-data", "[300, t299]\n");
+    try expectOut(it, "let n = 0; let seen = \"\"; while $n < 50 { let seen = $seen + (str $n); let n = $n + 1 }; $seen | len", "90\n");
+    // Rows tested by `where` with a calculation in the test.
+    try expectOut(it, "def names [] { ls | where ($it.name | len) > 6 | get name }; names", "big.bin\n");
+    // A module read inside a function.
+    try expectOut(it, "def via [] { let m = (use lib/math.msh); [($m.double 4), ($m.fact 5)] }; via | to-data", "[8, 120]\n");
+    // Match bindings inside a loop.
+    try expectOut(it, "def firsts [rows] { let out = []; for r in $rows { match $r { 2 => { }; $x => { let out = $out + [\"<${x}>\"] } } }; $out }; firsts [1, 2, 3] | join \"\"", "<1><3>\n");
+}
+
+test "a loop that runs long costs what it holds, not what it has done" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    // Half a million turns making strings, lists and functions, at the
+    // top level and in a function: the line's memory stays small.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "let n = 0; let s = \"\"; while $n < 200000 { let s = \"turn ${n}\"; let xs = ([$n, $n] | map { $it + 1 }); let n = $n + 1 }; $s", "turn 199999\n");
+    try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def spin [n] { let i = 0; let s = \"\"; let xs = []; while $i < $n { let s = \"turn ${i}\"; let xs = ([$i, $i] | map { $it + 1 }); let i = $i + 1 }; [$s, $xs] }; spin 200000 | to-data", "[\"turn 199999\", [200000, 200000]]\n");
+    try std.testing.expect(t.arena_state.queryCapacity() < 512 << 10);
+    // A function called for each of many items, making lists as it goes.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def work [n] { range 0 20 | map { \"x${it}\" } | filter { ($it | len) > 2 } | len }; range 0 2000 | map { work $it } | reduce 0 { $acc + $it }", "20000\n");
+    try std.testing.expect(t.arena_state.queryCapacity() < 1 << 20);
+    // Handles opened and left in a loop are closed turn by turn.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def serve [n] { for i in (range 0 $n) { let c = (open-sock $i); let d = $c }; 0 }; serve 100", "0\n");
+    try std.testing.expectEqual(@as(usize, 100), t.host.dropped);
+    t.host.dropped = 0;
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "for i in (range 0 100) { open-sock $i }", "");
+    try std.testing.expectEqual(@as(usize, 100), t.host.dropped);
+    // An answer big enough to change hands whole, not copied, is still
+    // looked into: the strings it points at come out with it, and the
+    // functions and handles it holds are held.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def rows [n] { range 0 $n | map { { id: $it, name: \"name ${it}\", add: (fn [x] { $x + $it }), tags: [\"t${it}\"] } } }; def twice [n] { rows $n }; let r = (twice 600); let last = ($r | last); [($r | len), $last.name, ($last.add 1), $last.tags]", "600\nname 599\n600\n[t599]\n");
+    t.host.dropped = 0;
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def socks [n] { range 0 $n | map { open-sock $it } }; def held [n] { let s = (socks $n); for i in [1, 2] { let again = $s }; $s }; let s = (held 400); $s | len", "400\n");
+    try std.testing.expectEqual(@as(usize, 0), t.host.dropped);
+    try expectOut(it, "let s = 0", "");
+    it.reclaim();
+    try std.testing.expectEqual(@as(usize, 400), t.host.dropped);
+    // An answer can point into the block that made it: at a string
+    // written in the block's body, at what the block captured. The
+    // block goes when the call that wrote it ends, and those parts
+    // are copied out of it first.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def leaf [t] { [1, 2] | map { { kind: \"page\", id: $t.id, tags: $t.tags, n: $it } } }; def tree [t] { let kids = (leaf $t); for i in [1, 2] { let again = ([$i] | map { { kind: \"row\", of: $kids } }) }; { kids: $kids, again: $again } }; let v = (tree { id: \"t1\", tags: [\"a\", \"b\"] }); [($v.kids | get kind), ($v.kids | get id), ($v.kids | last).tags, ($v.again | first).kind, (($v.again | first).of | first).id]", "[page, page]\n[t1, t1]\n[a, b]\nrow\nt1\n");
+    // A host that calls a function for each request it serves.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it,
+        \\let pages = [{ path: "/", file: "index.html" }, { path: "/about.html", file: "about.html" }]
+        \\def page [req] {
+        \\  match $req.path {
+        \\    "/big" => { status: 200, body: { file: "index.html", repeat: 8192 } }
+        \\    _ => (match ($pages | find (fn [p] { $p.path == $req.path })) {
+        \\        nothing => { status: 404, body: "no such page" }
+        \\        $hit => { status: 200, body: { file: $hit.file } }
+        \\      })
+        \\  }
+        \\}
+        \\[(call-with $page { path: "/about.html" } 50), (call-with $page { path: "/none" } 50)]
+    , "status  body\n------  ------------------\n200     {file: about.html}\n404     no such page\n");
+    // Deep recursion gives each level's memory back on the way out.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def fib [n] { if $n < 2 { $n } else { (fib ($n - 1)) + (fib ($n - 2)) } }; fib 18", "2584\n");
+    try std.testing.expect(t.arena_state.queryCapacity() < 1 << 20);
 }

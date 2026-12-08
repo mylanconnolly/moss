@@ -514,6 +514,24 @@ meanwhile wait for the next prompt. The virtio console refused to say
 what was typed without waiting, and answers now. Open: a line waiting
 inside one command (a `sleep`, a `fetch`) is stopped when the command
 returns; `range` is still built whole, so its bound stays.
+Step 2, done here: a call and a turn of a loop have memory of their
+own, given back when they end with the answer (or the names the turn
+bound) copied out, and the boxes made in them that nothing holds are
+freed then and not at the statement's end (DESIGN: msh's memory inside
+a statement). Measured again: `fib 24` 90 KB (was 8 MB), the 5,000-item
+list 1.5 MB (was 650 MB), the 5,000-character string 0.5 MB (was
+15 MB), and a `while` of 200,000 turns making strings, lists and
+functions stays under half a megabyte at the top level and in a
+function, which a host test holds it to. Time is unchanged. Not changed, and step 3's:
+the pipelines (a million-item `range | map | filter | reduce` is still
+205 MB), since each stage's whole answer lives until the statement
+ends. Found on the way: a value is 40 bytes, so a million ints is
+40 MB whatever is done about laziness (for step 6); and the HTTP
+server's own per-request allocations (the request record, what it
+reads) still pile up in the line that called `serve`, which a region
+per request in `user/httpcmds.zig` would end. Open with it: a name
+that holds a large value and is bound to two names is copied twice
+when a loop's leftovers are squeezed out.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

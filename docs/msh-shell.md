@@ -144,7 +144,9 @@ only the last statement's value would have been. The session is unharmed: variab
 functions defined before are still there.
 
 One error is about size: every line is evaluated in 2 MB of memory,
-released before the next line. A line whose values do not fit (a very
+released before the next line. A call and a turn of a loop give back
+what they used when they end, so it is what a line holds at once that
+counts, not how long it runs. A line whose values do not fit (a very
 large file read whole, say) ends with `error: out of memory: the
 line's values did not fit in what one line may use (2 MB)`.
 
@@ -391,7 +393,9 @@ what the shell was:
   `user/shell.zig`: `ls tree cat open write save stat mkdir rm mv ln
   readlink sync df ps mem svc start stop nodes rspawn rand run help
   exit clear source install share unshare shares accept-share passwd`.
-- **Memory.** The per-line arena is 2 MB, reset before each line; what
+- **Memory.** A line has 2 MB, reset before each line; a call's and
+  a loop turn's temporaries are given back inside it as they end
+  ([how](shell.md#the-interpreters-memory)). What
   `let` and `def` bind lives in a 1 MB pool of 256-byte chunks for the
   length of the session. Both are inside the shell's budget.
 - **Sign-in.** A shell started with `arg: 1` in its unit asks. The

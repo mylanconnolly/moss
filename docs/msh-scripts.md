@@ -356,8 +356,10 @@ See [testing](testing.md).
   a window or a server has already said what came before. A line is
   cut at 248 bytes in the log. With a console (`{ tag: console, … }`)
   the text goes there instead.
-- **Memory.** The interpreter has a 1 MB arena for evaluation and a
-  1 MB pool for what the script binds, both inside `mshrun`. Running
+- **Memory.** The interpreter has 1 MB for evaluation and a
+  1 MB pool for what the script binds, both inside `mshrun`. A call
+  and a turn of a loop give back what they used when they end, so a
+  script that loops for as long as it runs stays the size of one turn. Running
   out exits 1 with a message that says which one and how full it was.
   A long-running `gui` holds its whole program in the arena for as
   long as its window is open.

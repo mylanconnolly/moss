@@ -20,7 +20,6 @@ pub const Epoch = struct {
     it: *mshl.Interp = undefined,
     scratch: std.heap.ArenaAllocator = undefined,
     outer: std.mem.Allocator = undefined,
-    frames: @TypeOf(@as(mshl.Interp, undefined).free_frames) = .empty,
     out: std.ArrayList(u8) = .empty,
     ret: Value = .nothing,
     returned: Value = .nothing,
@@ -67,9 +66,8 @@ pub const Epoch = struct {
         const pending = it.detachDead(roots);
         scratch_busy = true;
         scratch_fba = std.heap.FixedBufferAllocator.init(&scratch_storage);
-        self.* = .{ .it = it, .scratch = std.heap.ArenaAllocator.init(.{ .ptr = &scratch_fba, .vtable = &Counted.vtable }), .outer = it.arena, .frames = it.free_frames, .out = it.out, .ret = it.ret, .err_msg = it.err_msg, .roots = held, .pending = pending, .active = true };
+        self.* = .{ .it = it, .scratch = std.heap.ArenaAllocator.init(.{ .ptr = &scratch_fba, .vtable = &Counted.vtable }), .outer = it.arena, .out = it.out, .ret = it.ret, .err_msg = it.err_msg, .roots = held, .pending = pending, .active = true };
         it.arena = self.scratch.allocator();
-        it.free_frames = .empty;
         it.out = .empty;
         it.err_msg = "";
     }
@@ -83,7 +81,6 @@ pub const Epoch = struct {
         self.snapshot = next;
         state.* = next.value.list[0];
         tree.* = next.value.list[1];
-        self.it.free_frames = .empty;
         self.it.out = .empty;
         self.it.ret = .nothing;
         self.it.err_msg = "";
@@ -108,7 +105,6 @@ pub const Epoch = struct {
         const message = self.it.err_msg;
         self.it.err_msg = if (message.len == 0) self.err_msg else self.outer.dupe(u8, message) catch "GUI evaluation failed (out of memory)";
         self.it.arena = self.outer;
-        self.it.free_frames = self.frames;
         self.it.out = self.out;
         self.it.ret = self.ret;
         // The snapshot and the roots go, and what they alone kept alive is
@@ -149,7 +145,7 @@ test "10000 resident views fit the original 2MiB line arena and retain escaped v
                 return args[0];
             }
             if (std.mem.eql(u8, name, "cycle")) {
-                const baseline = self.line.end_index;
+                var baseline = self.line.end_index;
                 var state = try mshl.toValue(it.arena, .{ .n = @as(i64, 0) });
                 var tree: Value = .nothing;
                 var epoch: Epoch = .{};
@@ -163,6 +159,10 @@ test "10000 resident views fit the original 2MiB line arena and retain escaped v
                     if (got != .int or got.int != @as(i64, @intCast(i)) + 8) return error.Runtime;
                     // View strings, records, frames and handles must never
                     // consume the script's fixed, non-reclaiming arena.
+                    // The first render takes what every later one uses
+                    // again: the calls' frames, and the pieces of the
+                    // interpreter's two stacks.
+                    if (i == 0) baseline = self.line.end_index;
                     if (self.line.end_index > baseline + 512) return error.OutOfMemory;
                     if (self.created - self.dropped > 2) return error.Runtime;
                 }

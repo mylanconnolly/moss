@@ -113,7 +113,7 @@ name ("the host's slip, not yours").
 ```mermaid
 flowchart TB
   subgraph msh["msh's own memory (static, inside its 8 MB budget)"]
-    L["per-line arena — 2 MB\nreset before every line:\nparse tree, temporaries, locals of every call,\nthis line's values, rendered output"]
+    L["the line's memory — 2 MB\nreset before every line:\nparse tree, this line's values, rendered output,\nand two stacks: a call's or a loop turn's temporaries,\ngiven back when it ends"]
     P["box pool — 1 MB, 256-byte chunks, freed and reused\none BOX per binding at the prompt or in a module:\nits own arena holding a deep copy of the value\n(or a closure: tree, captured locals, its scope)"]
   end
   LINE["a line from the editor"] --> L
@@ -121,7 +121,7 @@ flowchart TB
   L -- "let y = $x  shares x's box (count 2)" --> P
   L -- "def f … a closure box" --> P
   P -- "$x, f … read in place" --> L
-  P -- "rebinding drops the old box:\ncount 0 → freed when the statement ends" --> L
+  P -- "rebinding drops the old box:\ncount 0 → freed when the turn, the call\nor the statement that made it ends" --> L
 ```
 
 Calls allocate nothing lasting, and not much that is temporary: a
@@ -129,22 +129,48 @@ call's frame (its parameters, captures and locals) comes from a pool
 the line keeps, returned when the call returns, so ten thousand `map`
 calls reuse one frame and a recursion fifty deep costs fifty — the
 first version made a frame per call and ran a 64 KB `join` out of its
-arena. Values are immutable, so memory is a matter of counting who
-holds what. Everything a line makes lives in its arena and is gone when the
-next line starts. What must outlive the line — a variable bound at the
+arena.
+
+A value is never changed once it is made. So a newer value can point
+at an older one and never the other way round, and that is what lets a
+call, and a turn of a loop, have memory of its own. Everything a call
+makes goes on a stack; when it returns, the one thing that can still be
+wanted is its answer, which is copied out to the caller, and the rest
+is given back at once. Only what the call made is copied: an answer
+that is, or holds, a value from outside still points at it. A turn of
+a `for` or `while` is the same, and what outlives it is the names it
+bound: those are copied out to where the loop began. A name bound
+again every turn leaves its old value behind each time, and when the
+values left behind have come to outweigh the ones kept they are
+squeezed out, which costs a share of the work that made them. There
+are two stacks, taken in turn, so that an answer can be copied onto
+the top of the caller's before the call's own is let go.
+
+The effect is that a line costs what it holds at its deepest moment,
+not the sum of what it has done: a loop that runs all day in a script
+stays the size of one turn, `fib 24` (150,000 calls) uses 90 KB where
+it used 8 MB, and a list of 5,000 built one item a turn uses 1.5 MB
+where it used 650 MB. What is not given back early is a pipeline's
+stages: each one's whole answer is there until the statement ends.
+
+What must outlive the line — a variable bound at the
 prompt, a function, a module's bindings — is a *box*: a small arena of
 its own with a reference count. `let` deep-copies the value into a
 fresh box (a scalar — nothing, a bool, an int — needs no box and lives
 in the binding itself), `let y = $x` shares x's box instead of copying,
 a record holding a function keeps the function's box alive, and
 rebinding or unbinding a name drops a reference. A box at zero is
-freed when the top-level statement ends — not the instant it hits
+freed when the turn or the call it was made in ends, and one older
+than that when the top-level statement ends — not the instant it hits
 zero, because `for v in $l { let l = … }` is still walking the old
-list — and a box freed drops everything it held. The count is exact:
+list — and a box freed drops everything it held. That is also when a
+function written as an argument goes, and when a handle nobody kept
+is closed: a loop that accepts a connection each turn closes each one
+as its turn ends. The count is exact:
 the host tests run every test under Zig's leak-detecting allocator and
-the interpreter's `deinit` must give every byte back. Calls allocate
-nothing lasting: a function's parameters, captures and locals are a
-frame in the line arena.
+the interpreter's `deinit` must give every byte back, and in a test
+build memory that has been given back is overwritten at once, so a
+value still pointing at it fails a test.
 
 Scopes — the session's, and one per `use` — are where names live, and
 they hold the one cycle in the whole graph: a function points at the

@@ -338,7 +338,8 @@ error: forever: calls nested more than 200 deep
 ```
 
 For walking a long list, `map`, `filter` and `reduce` have no such
-limit and cost one function call's memory however long the list is.
+limit. A call's memory is given back when it returns, so each item
+costs only what its answer holds.
 
 ## Leaving early: ?
 
