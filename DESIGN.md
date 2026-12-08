@@ -6674,6 +6674,54 @@ buffer, holding functions made a moment before. (6) What is not fixed by this is
 stage's whole answer lives until the statement ends, and that is the
 next step's (one iterable, pulled from the end).
 
+### msh: a pipeline pulled from its end (as built, 2026-12-08)
+
+`range | map | filter | reduce` over a million items held three
+million-item lists at once. Now the stages that can wait do: `range`,
+`map`, `filter`, `where`, `take-while`, `skip-while` and `first N`
+answer a `Seq`, a recipe (a source and the steps over it), and nothing
+is worked out until something walks it.
+
+A recipe is a value and is never changed by being walked: where a walk
+has got to is the walker's (`Iter`), made where the walk starts. That
+is Elixir's `Stream`, and it is what keeps the rest of the interpreter
+true: a recipe is copied out of a region, held, compared for identity
+and boxed like any other value, and walking it twice does the work
+twice. A cursor that advanced would have been a value that changes.
+
+Who walks: the consumers (`reduce`, `each`, `len`, `find`, `any`,
+`all`, `join`, `first` with no count, `for`) and `settle`, which makes
+the list whole. `settle` is called wherever a value stops being piped:
+`let`, a literal's items, an argument, an operand, a field read, a
+`match` subject, a statement run only for what it does, a top-level
+statement's value, and what a host is handed (`callValue` settles; the
+interpreter's own calls use `callLazy`, which is how a function whose
+last statement is a pipeline hands it on unmade). So a host, `render`
+and the data writers never see one.
+
+Each item a walk asks for has a region of its own (`Walk`), left when
+the next is asked for; what is kept of it (`out`) is copied to the
+walker's. A filtering step gives back each item it turns away before
+asking for the next, or a filter that passes one in ten thousand would
+hold ten thousand. With step 2's regions under it, this is what makes
+a pipeline's cost one item and not its length.
+
+`where` takes an expression, not a function, and reads an item's
+fields by bare name. Over a recipe its condition is made into a
+closure and the row is handed to the call (`call_row`).
+
+Lessons: (1) `try list.append(self.arena, try w.out(item))` takes the
+allocator before `out` has left the item's region: the list's buffer
+went onto the item's stack and the answer came out as 0xaa. Zig
+evaluates arguments left to right; the allocator is a value read at
+that moment. (2) A walker's state must be made before the loop's
+mark, or squeezing out a loop's leftovers takes the walker with them.
+(3) A statement in the middle of a function is there for what it
+does: unmade and unread, a `map` there would never have run, so a
+block makes what it drops. (4) Laziness moves an error to where the
+list is made, and `try { xs | map { … } }` still catches it because
+`try` makes what it is given.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

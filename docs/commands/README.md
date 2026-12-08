@@ -28,6 +28,8 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`ceil`](ceil.md) | Round a number up. |
 | [`check`](check.md) | Test a value against a shape. |
 | [`collect`](collect.md) | A list of results as one result. |
+| [`each`](each.md) | Does something for every item, and answers nothing. |
+| [`eager`](eager.md) | Has a list made now, all of it, and passes it on. |
 | [`echo`](echo.md) | Join its arguments into one string, with spaces between. |
 | [`err`](err.md) | Make a result that says something failed, and why. |
 | [`filter`](filter.md) | Keep the items for which a function is true. |
@@ -49,7 +51,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`map`](map.md) | Make a new list by doing something to every item. |
 | [`merge`](merge.md) | Lay one record's fields over another's. |
 | [`ok`](ok.md) | Make a result that says something worked. |
-| [`range`](range.md) | The whole numbers from one up to, not including, another. |
+| [`range`](range.md) | The whole numbers from one up to, not including, another, or from one on without end. |
 | [`reduce`](reduce.md) | Work a list down to one value. |
 | [`reverse`](reverse.md) | The same items, last first. |
 | [`round`](round.md) | Round a number to the nearest whole number. |

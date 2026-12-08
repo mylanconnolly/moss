@@ -42,7 +42,7 @@ pub fn encode(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!voi
             }
             try out.append(a, ']');
         },
-        .bytes, .func, .result, .handle, .shape => return Error.Runtime,
+        .bytes, .func, .result, .handle, .shape, .seq => return Error.Runtime,
     }
 }
 

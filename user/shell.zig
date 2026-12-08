@@ -730,16 +730,16 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
                 if (v == .int and v.int < 1) return it.fail("limits: {s} is {d}; a limit is 1 or more, or null for none", .{ k, v.int });
                 if (is(k, "loop_turns")) {
                     it.limits.loop_turns = if (v == .int) @intCast(v.int) else null;
-                } else if (is(k, "range_items")) {
-                    if (v != .int) return it.fail("limits: range_items cannot be none: a range is built whole, in this line's memory", .{});
-                    it.limits.range_items = @intCast(v.int);
-                } else return it.fail("limits: no limit called {s} (loop_turns, range_items)", .{k});
+                } else if (is(k, "list_items")) {
+                    if (v != .int) return it.fail("limits: list_items cannot be none: a list made whole is made in this line's memory", .{});
+                    it.limits.list_items = @intCast(v.int);
+                } else return it.fail("limits: no limit called {s} (loop_turns, list_items)", .{k});
             }
         }
-        const keys = try a.dupe([]const u8, &.{ "loop_turns", "range_items" });
+        const keys = try a.dupe([]const u8, &.{ "loop_turns", "list_items" });
         const vals = try a.dupe(Value, &.{
             if (it.limits.loop_turns) |n| Value{ .int = @intCast(n) } else Value.nothing,
-            .{ .int = @intCast(it.limits.range_items) },
+            .{ .int = @intCast(it.limits.list_items) },
         });
         return .{ .record = .{ .keys = keys, .vals = vals } };
     }

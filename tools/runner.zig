@@ -5118,11 +5118,11 @@ const shell_script = [_]Step{
     // A line that would never end is stopped from the keyboard: with
     // this shell's bound on a loop lifted, a Ctrl-C is what ends it, the
     // session goes on, and the bound, put back, ends the next one.
-    .{ .send = "limits { loop_turns: null }", .expect = "range_items: 1000000" },
+    .{ .send = "limits { loop_turns: null }", .expect = "list_items: 1000000" },
     .{ .send = "let spin = 0; while true { let spin = $spin + 1 }", .expect = "$spin + 1 }\r\n", .running = true },
     .{ .send = "\x03", .expect = "error: interrupted", .raw = true },
     .{ .send = "$spin > 1000", .expect = "true" },
-    .{ .send = "limits { loop_turns: 100000 }", .expect = "loop_turns:  100000" },
+    .{ .send = "limits { loop_turns: 100000 }", .expect = "loop_turns: 100000" },
     .{ .send = "while true { }", .expect = "while: more than 100000 turns" },
     .{ .send = "mkd\t", .expect = "mkdir", .raw = true },
     .{ .send = "\x03", .expect = "^C", .raw = true },

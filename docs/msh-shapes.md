@@ -263,8 +263,8 @@ error: first: count is two, not int
 error: reverse: input is x, not list
 > int [1]
 error: int: value is a list, not string | int | float
-> range 1
-error: range: to expected
+> range
+error: range: from expected
 ```
 
 It also checks the command's answer against what the signature

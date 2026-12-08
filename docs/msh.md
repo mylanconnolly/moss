@@ -236,11 +236,12 @@ answers as a value.
 | `first`, `last`, `reverse` | verb | Ends and order of a list. |
 | `where`, `filter`, `find`, `any`, `all` | verb | Choosing items. |
 | `map`, `reduce` | verb | Every item to a new list, or to one value. |
+| `each`, `eager` | verb | Every item for what is done to it; a list [made now](msh-pipelines.md#when-the-work-is-done). |
 | `sort-by`, `select`, `get`, `keys`, `merge` | verb | Tables and records. |
 | `sort`, `uniq`, `group-by` | verb | A list in order; each item once; rows gathered by a column. |
 | `take-while`, `skip-while` | verb | The items before, or from, the first that fails a test. |
 | `collect` | verb | A list of results as one result. |
-| `range` | verb | A run of ints. |
+| `range` | verb | A run of ints, with an end or without. |
 | `lines`, `split`, `join` | verb | Text and lists of text. |
 | `str`, `int`, `float`, `round`, `floor`, `ceil` | verb | Conversions. |
 | `type` | verb | A value's type, as a string. |

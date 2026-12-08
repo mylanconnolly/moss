@@ -295,6 +295,17 @@ big.bin
 012
 ```
 
+A loop asks for one item a turn. Over a pipeline that is
+[still to be made](msh-pipelines.md#when-the-work-is-done) it makes
+each item as its turn comes and gives it back when the turn ends, so
+the list is never there whole, and a list without end is stopped by
+what it is piped through:
+
+```msh
+> let sum = 0; for i in (range 1 | take-while { $it < 5 }) { let sum = $sum + $i }; $sum
+10
+```
+
 ## while
 
 `while CONDITION { ... }` runs the block as long as the condition,

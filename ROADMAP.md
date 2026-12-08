@@ -532,6 +532,31 @@ reads) still pile up in the line that called `serve`, which a region
 per request in `user/httpcmds.zig` would end. Open with it: a name
 that holds a large value and is bound to two names is copied twice
 when a loop's leftovers are squeezed out.
+Step 3, the language's half, done here: a pipeline is pulled from its
+end. `range` (now with or without an end), `map`, `filter`, `where`,
+`take-while`, `skip-while` and `first N` answer a list still to be
+made, a recipe that is a value like any other, and whoever wants items
+walks it one at a time, each item in memory of its own. It is made
+whole, once, when it stops being piped: by `let`, a literal, an
+argument, a calculation, the prompt. A function whose last statement
+is a pipeline hands it on unmade, so functions are stages. Two verbs
+with it, as the user asked: `each` (every item, for what is done, no
+answer) and `eager` (made now, and passed on). `for` asks for an item
+a turn. The bound a shell keeps is now on a list made whole
+(`list_items`, was `range_items`), not on a range. Measured: the
+million-item `range | map | filter | reduce` 42 KB (was 205 MB), and a
+host test walks 300,000 generated lines through `map`, `filter`,
+`where`, a function, `reduce`, `each`, `len` and `for` under 256 KB.
+Changed with it, and documented: what a function does to an item
+happens when the item is asked for (`map { rm … } | first 5` removes
+five), and two stages take turns item by item. Open, and next: a file
+is still read whole, so the user's case (a huge input walked without
+being held) holds for what a program generates and not yet for a file
+or a connection; that needs a source the host supplies, and the drill
+on a file larger than a script's memory goes with it. Also open: the
+verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
+every item; lint does not yet warn of a `map` with an effect feeding a
+stage that stops early.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

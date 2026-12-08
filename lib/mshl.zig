@@ -52,6 +52,13 @@
 //! coerces: conditions take bools, `==` and `<` take matching types, and
 //! a mismatch is a typed error, never a silent false.
 //!
+//! A PIPELINE is pulled from its end. `range`, `map`, `filter`, `where`,
+//! `take-while`, `skip-while` and `first N` answer a list still to be
+//! made (a recipe: `Seq`), and what wants items walks it one at a
+//! time; it is made whole, once, when it stops being piped (a `let`, a
+//! literal, an argument, the prompt). `each` walks all of it for what
+//! is done; `eager` makes it there and then.
+//!
 //! FAILURE is a value: `ok v` / `err e` results, unwrapped with `?` (which
 //! returns the `err` from the enclosing function) or taken apart by an
 //! exhaustive `match`; `try { … }` turns a failing command into an `err`.
@@ -100,9 +107,14 @@ pub const Value = union(enum) {
     /// as a value — bound to a name, passed to `check`, kept in a
     /// signature.
     shape: *const Shape,
+    /// A list not yet made: where its items come from and what is done
+    /// to each, worked out one at a time when something asks (see
+    /// `Seq`). To a program it is a list, and `type` says so.
+    seq: *const Seq,
 
     pub fn typeName(v: Value) []const u8 {
         return switch (v) {
+            .seq => "list",
             .nothing => "nothing",
             .bool => "bool",
             .int => "int",
@@ -138,7 +150,7 @@ pub const Value = union(enum) {
         return switch (v) {
             .nothing, .bool, .int, .str => true,
             .float => |f| std.math.isFinite(f),
-            .bytes, .func, .result, .handle, .shape => false,
+            .bytes, .func, .result, .handle, .shape, .seq => false,
             .list => |l| for (l) |x| {
                 if (!x.isData()) break false;
             } else true,
@@ -161,6 +173,49 @@ pub const Record = struct {
             if (std.mem.eql(u8, k, key)) return v;
         }
         return null;
+    }
+};
+
+/// A list as a recipe: a source and the steps laid over it. Nothing in
+/// it changes when it is walked (where a walk has got to is the
+/// walker's, an `Interp.Iter`), so it is a value like any other and
+/// walking it twice does the work twice.
+pub const Seq = union(enum) {
+    /// `range FROM [TO]`: the ints from one up to, not including, the
+    /// other; without the other, without end.
+    range: struct { lo: i64, hi: ?i64 },
+    map: Stage,
+    filter: Stage,
+    /// `where` over a list still to be made: its condition as a
+    /// function, with the item's fields readable by their bare names.
+    where: Stage,
+    take_while: Stage,
+    skip_while: Stage,
+    /// `first N`.
+    take: struct { src: Value, n: usize },
+
+    pub const Stage = struct { src: Value, f: Value };
+
+    /// The values it holds: what it draws from, and its function.
+    fn parts(s: *const Seq) [2]Value {
+        return switch (s.*) {
+            .range => .{ .nothing, .nothing },
+            .map, .filter, .where, .take_while, .skip_while => |st| .{ st.src, st.f },
+            .take => |t| .{ t.src, .nothing },
+        };
+    }
+
+    /// The same recipe over other values.
+    fn with(s: *const Seq, src: Value, f: Value) Seq {
+        return switch (s.*) {
+            .range => s.*,
+            .map => .{ .map = .{ .src = src, .f = f } },
+            .filter => .{ .filter = .{ .src = src, .f = f } },
+            .where => .{ .where = .{ .src = src, .f = f } },
+            .take_while => .{ .take_while = .{ .src = src, .f = f } },
+            .skip_while => .{ .skip_while = .{ .src = src, .f = f } },
+            .take => |t| .{ .take = .{ .src = src, .n = t.n } },
+        };
     }
 };
 
@@ -636,7 +691,7 @@ pub const Limits = struct {
     /// Turns of one `for` or `while`; null for no bound.
     loop_turns: ?usize = 100_000,
     /// Items one `range` may make (it builds them all, for now).
-    range_items: usize = 1_000_000,
+    list_items: usize = 1_000_000,
 };
 
 /// Commands and keywords defined by the language itself.
@@ -706,7 +761,9 @@ const builtin_sigs = [_]BuiltinSig{
     .{ .name = "take-while", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .list } },
     .{ .name = "skip-while", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .list } },
     .{ .name = "collect", .sig = .{ .input = S.in_list, .ret = .result } },
-    .{ .name = "range", .sig = .{ .params = &.{ .{ .name = "from", .shape = .int }, .{ .name = "to", .shape = .int } }, .ret = S.ints } },
+    .{ .name = "range", .sig = .{ .params = &.{ .{ .name = "from", .shape = .int }, .{ .name = "to", .shape = .int, .optional = true } }, .ret = S.ints } },
+    .{ .name = "each", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .nothing } },
+    .{ .name = "eager", .sig = .{ .input = S.in_list, .ret = .list } },
     .{ .name = "join", .sig = .{ .params = &.{.{ .name = "separator", .shape = .string, .optional = true }}, .input = .{ .required = S.strings }, .ret = .string } },
     .{ .name = "split", .sig = .{ .params = &.{.{ .name = "separator", .shape = .string, .optional = true }}, .input = .{ .required = .string }, .ret = S.strings } },
     .{ .name = "str", .sig = .{ .params = &.{S.value_param}, .input = S.in_any, .ret = .string } },
@@ -1008,6 +1065,9 @@ pub const Interp = struct {
     err_msg: []const u8 = "",
     /// Set by `where`: the row bare words resolve against.
     row: ?Record = null,
+    /// The row for the call about to be made (a `where` run later, as
+    /// a step of a list still to be made).
+    call_row: ?Record = null,
     /// Boxes at zero, freed when the top-level statement ends.
     dead: ?*Box = null,
     /// `?` on an err: the result unwinding to the enclosing function.
@@ -1090,6 +1150,7 @@ pub const Interp = struct {
                 n.* += 1;
             },
             .list => |l| for (l) |x| collectBoxes(x, out, n),
+            .seq => |q| for (q.parts()) |x| collectBoxes(x, out, n),
             .record => |r| for (r.vals) |x| collectBoxes(x, out, n),
             else => {},
         }
@@ -1151,7 +1212,11 @@ pub const Interp = struct {
     pub fn evalSource(self: *Interp, src: []const u8) Error!Value {
         var p = Parser{ .it = self, .lex = Lexer{ .src = src } };
         const prog = try p.program();
-        return self.evalBlock(prog);
+        return self.settle(try self.evalBlock(prog));
+    }
+
+    fn settleStmt(self: *Interp, stmt: *Node) Error!Value {
+        return self.settle(try self.evalStmt(stmt));
     }
 
     /// Run a script the way the prompt runs lines: every top-level
@@ -1185,7 +1250,7 @@ pub const Interp = struct {
     /// A top-level statement: an unhandled `?` is an error here.
     fn evalTop(self: *Interp, stmt: *Node) Error!Value {
         const reg = self.enter();
-        const v = self.evalStmt(stmt) catch |e| {
+        const v = self.settleStmt(stmt) catch |e| {
             self.leaveFailed(reg);
             if (e == Error.Runtime and self.propagating) {
                 self.propagating = false;
@@ -1437,6 +1502,13 @@ pub const Interp = struct {
                 return .{ .result = out };
             },
             .shape => |sh| return if (y.has(@intFromPtr(sh), 1) or self.inMoved(@intFromPtr(sh), 1)) .{ .shape = try dupShapePtr(a, sh) } else v,
+            .seq => |q| {
+                if (!y.has(@intFromPtr(q), 1) and !self.inMoved(@intFromPtr(q), 1)) return v;
+                const out = try a.create(Seq);
+                const ps = q.parts();
+                out.* = q.with(try self.lift(a, y, ps[0]), try self.lift(a, y, ps[1]));
+                return .{ .seq = out };
+            },
         }
     }
 
@@ -1566,6 +1638,7 @@ pub const Interp = struct {
                 for (row) |x| try self.keepRefs(x);
             },
             .result => |r| try self.keepRefs(r.val),
+            .seq => |q| for (q.parts()) |x| try self.keepRefs(x),
             else => {},
         }
     }
@@ -1695,6 +1768,7 @@ pub const Interp = struct {
                 for (row) |x| try countClosures(s, x, seen, heap);
             },
             .result => |r| try countClosures(s, r.val, seen, heap),
+            .seq => |q| for (q.parts()) |x| try countClosures(s, x, seen, heap),
             else => {},
         }
     }
@@ -1815,6 +1889,7 @@ pub const Interp = struct {
                 for (row) |x| self.releaseValue(x);
             },
             .result => |r| self.releaseValue(r.val),
+            .seq => |q| for (q.parts()) |x| self.releaseValue(x),
             else => {},
         }
     }
@@ -1872,8 +1947,13 @@ pub const Interp = struct {
     // --------------------------------------------------------- evaluation
 
     fn evalBlock(self: *Interp, stmts: []const *Node) Error!Value {
+        // A statement that is not the last is there for what it does:
+        // a list it leaves still to be made is made, and dropped.
         var last: Value = .nothing;
-        for (stmts) |s| last = try self.evalStmt(s);
+        for (stmts, 0..) |s, i| {
+            last = try self.evalStmt(s);
+            if (i + 1 < stmts.len) _ = try self.settle(last);
+        }
         return last;
     }
 
@@ -1895,7 +1975,9 @@ pub const Interp = struct {
                         return .nothing;
                     };
                 }
-                const v = try self.evalNode(l.expr);
+                // A name holds a list that has been made: its work is
+                // done once, here, however often the name is read.
+                const v = try self.settle(try self.evalNode(l.expr));
                 if (l.shape) |s| {
                     if (try self.mismatch(v, s, l.name)) |why| return self.fail("let: {s}", .{why});
                 }
@@ -1913,6 +1995,7 @@ pub const Interp = struct {
             },
             .for_ => |f| {
                 const iter = try self.evalNode(f.iter);
+                if (iter == .seq) return self.forEach(f.name, f.body, iter);
                 const items: []const Value = switch (iter) {
                     .list => |l| l,
                     .table => |t| blk: {
@@ -1936,7 +2019,7 @@ pub const Interp = struct {
                         try self.turn("for", turns);
                         try fr.set(self.line, f.name, item);
                         const reg = self.enter();
-                        _ = self.evalNode(f.body) catch |e| {
+                        _ = self.made(f.body) catch |e| {
                             self.leaveFailed(reg);
                             return e;
                         };
@@ -1955,7 +2038,7 @@ pub const Interp = struct {
                     current = item;
                     try self.bindSlot(f.name, item, null);
                     const reg = self.enter();
-                    _ = self.evalNode(f.body) catch |e| {
+                    _ = self.made(f.body) catch |e| {
                         self.leaveFailed(reg);
                         return e;
                     };
@@ -1986,10 +2069,43 @@ pub const Interp = struct {
         }
     }
 
+    /// `for` over a list still to be made: an item is asked for at the
+    /// top of each turn and is the turn's own, so a source of any size
+    /// is walked in the memory one turn takes.
+    fn forEach(self: *Interp, name: []const u8, body: *Node, source: Value) Error!Value {
+        // Where the walk has got to is made before the loop's mark: what
+        // is squeezed out after a turn is only what came after it.
+        const iter = try self.iterOf(source, "for");
+        var lp = self.loopBegin();
+        var turns: usize = 0;
+        while (true) : (turns += 1) {
+            const reg = self.enter();
+            const go = self.forTurn(name, body, iter, turns) catch |e| {
+                self.leaveFailed(reg);
+                return e;
+            };
+            if (!go) {
+                self.leave(reg);
+                return .nothing;
+            }
+            try self.turnEnd(&lp, reg);
+        }
+    }
+
+    fn forTurn(self: *Interp, name: []const u8, body: *Node, iter: *Iter, n: usize) Error!bool {
+        const item = (try self.pull(iter)) orelse return false;
+        try self.turn("for", n);
+        // At the top level the name is bound as a `let` binds it: the
+        // item is the turn's, and a name outlives the turn.
+        try self.bind(name, item);
+        _ = try self.made(body);
+        return true;
+    }
+
     fn whileTurn(self: *Interp, cond: *Node, body: *Node, n: usize) Error!bool {
         if (!try self.condition(try self.evalNode(cond), "while")) return false;
         try self.turn("while", n);
-        _ = try self.evalNode(body);
+        _ = try self.made(body);
         return true;
     }
 
@@ -2018,6 +2134,7 @@ pub const Interp = struct {
                         var segs = std.mem.splitScalar(u8, path, '.');
                         const name = segs.first();
                         var v = self.lookup(name) orelse return self.unknownVar(name);
+                        v = try self.settle(v);
                         while (segs.next()) |seg| v = try self.fieldOf(v, seg);
                         try renderInline(v, self.arena, &buf);
                     },
@@ -2025,12 +2142,12 @@ pub const Interp = struct {
                 return .{ .str = buf.items };
             },
             .field => |f| {
-                const base = try self.evalNode(f.base);
+                const base = try self.made(f.base);
                 return self.fieldOf(base, f.name);
             },
             .list => |items| {
                 const vals = try self.arena.alloc(Value, items.len);
-                for (items, 0..) |item, i| vals[i] = try self.evalNode(item);
+                for (items, 0..) |item, i| vals[i] = try self.made(item);
                 return .{ .list = vals };
             },
             .record => |fields| {
@@ -2038,13 +2155,13 @@ pub const Interp = struct {
                 const vals = try self.arena.alloc(Value, fields.len);
                 for (fields, 0..) |f, i| {
                     keys[i] = f.key;
-                    vals[i] = try self.evalNode(f.value);
+                    vals[i] = try self.made(f.value);
                 }
                 return .{ .record = .{ .keys = keys, .vals = vals } };
             },
             .binop => |b| return self.evalBinop(b),
             .unop => |u| {
-                const v = try self.evalNode(u.operand);
+                const v = try self.made(u.operand);
                 return switch (u.op) {
                     .not => .{ .bool = !(try self.condition(v, "not")) },
                     .neg => switch (v) {
@@ -2064,7 +2181,7 @@ pub const Interp = struct {
             .try_ => |inner| {
                 // A failing evaluation becomes an err, a value an ok — and
                 // a result is already in that vocabulary: it passes through.
-                const v = self.evalNode(inner) catch |e| switch (e) {
+                const v = self.made(inner) catch |e| switch (e) {
                     Error.Runtime => {
                         // Being told to stop is not a failure to handle.
                         if (self.stopped) return e;
@@ -2080,7 +2197,7 @@ pub const Interp = struct {
                 return self.mkResult(true, v);
             },
             .unwrap => |inner| {
-                const v = try self.evalNode(inner);
+                const v = try self.made(inner);
                 if (v != .result) return self.fail("?: needs a result, got a {s}", .{v.typeName()});
                 if (v.result.ok) return v.result.val;
                 self.ret = v;
@@ -2269,6 +2386,13 @@ pub const Interp = struct {
     /// block argument) and `$in`; names resolve in the closure's scope.
     /// A `?` inside on an err returns that err from here.
     pub fn callValue(self: *Interp, fv: Value, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
+        return self.settle(try self.callLazy(fv, args, input, names));
+    }
+
+    /// `callValue`, with an answer that may be a list still to be made:
+    /// a function whose last statement is a pipeline hands it on as it
+    /// is, to be walked by whoever it was piped to.
+    fn callLazy(self: *Interp, fv: Value, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
         if (fv != .func) return self.fail("cannot call a {s}", .{fv.typeName()});
         const cl = fv.func;
         if (self.call_depth == max_call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ cl.name, max_call_depth });
@@ -2296,7 +2420,8 @@ pub const Interp = struct {
         const saved_row = self.row;
         self.frame = fr;
         self.scope = cl.scope;
-        self.row = null;
+        self.row = self.call_row;
+        self.call_row = null;
         defer {
             self.frame = saved_frame;
             self.scope = saved_scope;
@@ -2311,15 +2436,20 @@ pub const Interp = struct {
             self.leaveFailed(reg);
             return e;
         };
+        return self.leaveKeeping(reg, out, born);
+    }
+
+    /// Leave with an answer, and free the boxes made since `born` that
+    /// the answer does not hold: the functions written as arguments,
+    /// the handles nobody kept. They go now, not at the statement's
+    /// end. All of the answer is looked through, old parts as well as
+    /// new: a host command may answer with a list of its own that
+    /// holds a function made a moment ago (a window's widgets do). And
+    /// an answer can point into a box that is going (at a string
+    /// written in a block's body, at what the block captured): those
+    /// parts are copied out with the rest.
+    fn leaveKeeping(self: *Interp, reg: Region, out: Value, born: u64) Error!Value {
         if (!self.anyDead(born)) return self.leaveWith(reg, out);
-        // It made functions or handles that nothing holds: those the
-        // answer does not name go now, not at the statement's end. All
-        // of the answer is looked through, old parts as well as new: a
-        // host command may answer with a list of its own that holds a
-        // function made a moment ago (a window's widgets do).
-        // And an answer can point into one that is going (at a string
-        // written in a block's body, at what the block captured): those
-        // parts are copied out with the rest.
         const from = self.kept.items.len;
         defer self.unkeep(from);
         self.keepRefs(out) catch return self.leaveWith(reg, out);
@@ -2413,15 +2543,15 @@ pub const Interp = struct {
         // `x | $f`: a function is called with the input; `$f` alone, or a
         // value that is not a function, is itself.
         if (c.args.len == 0) {
-            if (f == .func and input != null) return self.callValue(f, &.{}, input, null);
+            if (f == .func and input != null) return self.callLazy(f, &.{}, input, null);
             return f;
         }
         // `$a -1` is a call of `$a` with one argument. When `$a` is
         // no function, that is rarely what was meant.
         if (f == .int or f == .float) return self.fail("cannot call a {s}: a value followed by more is a call of it with arguments (for arithmetic, put a space on each side of the operator)", .{f.typeName()});
         const args = try self.arena.alloc(Value, c.args.len);
-        for (c.args, 0..) |a, i| args[i] = try self.evalNode(a);
-        return self.callValue(f, args, input, null);
+        for (c.args, 0..) |a, i| args[i] = try self.settle(try self.evalNode(a));
+        return self.callLazy(f, args, input, null);
     }
 
     // -------------------------------------------------------------- match
@@ -2429,7 +2559,7 @@ pub const Interp = struct {
     const Bind = struct { name: []const u8, value: Value };
 
     fn evalMatch(self: *Interp, m: Match) Error!Value {
-        const subject = try self.evalNode(m.subject);
+        const subject = try self.made(m.subject);
         // `match v: shape { … }`: the subject must have the shape, and the
         // arms must cover it — checked here, where the shape is known,
         // before any arm is tried, so a missing case is reported whether
@@ -2542,8 +2672,8 @@ pub const Interp = struct {
             },
             else => {},
         }
-        const l = try self.evalNode(b.lhs);
-        const r = try self.evalNode(b.rhs);
+        const l = try self.made(b.lhs);
+        const r = try self.made(b.rhs);
         switch (b.op) {
             .eq, .ne => {
                 const same = if (isNumber(l) and isNumber(r)) blk: {
@@ -2661,15 +2791,23 @@ pub const Interp = struct {
         // Language-level commands that need unevaluated arguments.
         if (std.mem.eql(u8, c.name, "where")) return self.cmdWhere(c, input);
 
+        // An argument is a list that has been made; what comes down the
+        // pipe may still be on its way, for a function of the program's
+        // and for the verbs that take it an item at a time.
         const args = try self.arena.alloc(Value, c.args.len);
-        for (c.args, 0..) |a, i| args[i] = try self.evalNode(a);
+        for (c.args, 0..) |a, i| args[i] = try self.settle(try self.evalNode(a));
         if (self.lookup(c.name)) |v| {
-            if (v == .func) return self.callValue(v, args, input, null);
+            if (v == .func) return self.callLazy(v, args, input, null);
         }
+        const in: ?Value = if (input == null or takesItems(c.name)) input else try self.settle(input.?);
         // A builtin is checked against its signature like any command
         // (its answer is its own business).
-        if (builtinSignature(c.name)) |sig| try self.checkCall(c.name, sig, args, input);
-        if (try self.builtin(c.name, args, input)) |v| return v;
+        if (builtinSignature(c.name)) |sig| try self.checkCall(c.name, sig, args, in);
+        if (try self.builtin(c.name, args, in)) |v| return v;
+        return self.hostCall(c, args, in);
+    }
+
+    fn hostCall(self: *Interp, c: Call, args: []const Value, input: ?Value) Error!Value {
         // A host command with a signature is checked at the boundary,
         // both ways.
         const sig: ?Signature = if (self.host.signature) |f| f(self.host.ctx, c.name) else null;
@@ -2740,6 +2878,14 @@ pub const Interp = struct {
             self.frame = temp;
         }
         switch (in) {
+            // Over a list still to be made it is one more step of the
+            // recipe: the condition becomes a function, run on each
+            // item as the item is asked for.
+            .seq => {
+                self.frame = saved_frame;
+                const f = try self.makeClosure("where", &.{}, &.{}, null, cond, true, "");
+                return try self.mkSeq(.{ .where = .{ .src = in, .f = f } });
+            },
             .table => |t| {
                 var rows: std.ArrayList([]const Value) = .empty;
                 for (t.rows, 0..) |r, i| {
@@ -2778,6 +2924,219 @@ pub const Interp = struct {
         return yes;
     }
 
+    // ---------------------------------------------------------- sequences
+    //
+    // A pipeline is pulled from its end. `range`, `map`, `filter`,
+    // `take-while`, `skip-while` and `first N` make nothing when they
+    // run: each answers a recipe (`Seq`), and whoever wants items
+    // (a `reduce`, an `each`, a `for`, a `let`, the prompt showing the
+    // answer) walks it, an item at a time, each item in memory of its
+    // own that is given back before the next is asked for. So `first 5`
+    // after a `map` runs the map five times, and a source of any size
+    // is walked in the memory one item takes.
+
+    /// Where a walk has got to: one per recipe in the chain, made where
+    /// the walk starts and living as long as it does.
+    const Iter = union(enum) {
+        list: struct { items: []const Value, i: usize = 0 },
+        table: struct { t: Table, i: usize = 0 },
+        range: struct { next: i64, hi: ?i64 },
+        map: struct { src: *Iter, f: Value },
+        filter: struct { src: *Iter, f: Value },
+        where: struct { src: *Iter, f: Value },
+        take_while: struct { src: *Iter, f: Value, done: bool = false },
+        skip_while: struct { src: *Iter, f: Value, skipping: bool = true },
+        take: struct { src: *Iter, left: usize },
+    };
+
+    fn iterOf(self: *Interp, v: Value, cmd: []const u8) Error!*Iter {
+        const it = try self.arena.create(Iter);
+        it.* = switch (v) {
+            .list => |l| .{ .list = .{ .items = l } },
+            .table => |t| .{ .table = .{ .t = t } },
+            .seq => |q| switch (q.*) {
+                .range => |r| .{ .range = .{ .next = r.lo, .hi = r.hi } },
+                .map => |st| .{ .map = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
+                .filter => |st| .{ .filter = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
+                .where => |st| .{ .where = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
+                .take_while => |st| .{ .take_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
+                .skip_while => |st| .{ .skip_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
+                .take => |t| .{ .take = .{ .src = try self.iterOf(t.src, cmd), .left = t.n } },
+            },
+            else => return self.fail("{s}: needs a list or table, got a {s}", .{ cmd, v.typeName() }),
+        };
+        return it;
+    }
+
+    /// The next item, or null at the end. What it makes is made in
+    /// whatever memory is current: the caller's, for this one item.
+    fn pull(self: *Interp, it: *Iter) Error!?Value {
+        switch (it.*) {
+            .list => |*l| {
+                if (l.i == l.items.len) return null;
+                l.i += 1;
+                return l.items[l.i - 1];
+            },
+            .table => |*t| {
+                if (t.i == t.t.rows.len) return null;
+                t.i += 1;
+                return .{ .record = t.t.row(t.i - 1) };
+            },
+            .range => |*r| {
+                if (r.hi) |hi| {
+                    if (r.next >= hi) return null;
+                }
+                // A range without end is stopped from outside.
+                try self.poll();
+                const n = r.next;
+                r.next = std.math.add(i64, n, 1) catch return self.fail(int_too_big, .{});
+                return .{ .int = n };
+            },
+            .map => |m| {
+                const item = (try self.pull(m.src)) orelse return null;
+                return try self.callValue(m.f, &.{item}, null, null);
+            },
+            .filter => |f| return self.pullPassing(f.src, f.f, "filter"),
+            .where => |f| return self.pullPassing(f.src, f.f, "where"),
+            .take_while => |*t| {
+                if (t.done) return null;
+                const item = (try self.pull(t.src)) orelse return null;
+                if (try self.condition(try self.callValue(t.f, &.{item}, null, null), "take-while")) return item;
+                t.done = true;
+                return null;
+            },
+            .skip_while => |*k| {
+                if (!k.skipping) return self.pull(k.src);
+                k.skipping = false;
+                return self.pullPassing(k.src, k.f, "skip-while");
+            },
+            .take => |*t| {
+                if (t.left == 0) return null;
+                t.left -= 1;
+                return self.pull(t.src);
+            },
+        }
+    }
+
+    /// The next item of `src` that the function passes (for
+    /// `skip-while`, the first it does not). An item that does not
+    /// pass is given back before the next is asked for: a filter that
+    /// turns away ten thousand in a row holds one.
+    fn pullPassing(self: *Interp, src: *Iter, f: Value, what: []const u8) Error!?Value {
+        const skipping = std.mem.eql(u8, what, "skip-while");
+        while (true) {
+            const born = self.box_seq;
+            const reg = self.enter();
+            const item = (self.pull(src) catch |e| {
+                self.leaveFailed(reg);
+                return e;
+            }) orelse {
+                self.leave(reg);
+                return null;
+            };
+            if (std.mem.eql(u8, what, "where")) self.call_row = if (item == .record) item.record else null;
+            const yes = self.passes(f, item, what) catch |e| {
+                self.leaveFailed(reg);
+                return e;
+            };
+            if (yes != skipping) return try self.leaveKeeping(reg, item, born);
+            _ = try self.leaveKeeping(reg, .nothing, born);
+        }
+    }
+
+    fn passes(self: *Interp, f: Value, item: Value, what: []const u8) Error!bool {
+        return self.condition(try self.callValue(f, &.{item}, null, null), what);
+    }
+
+    /// A walk over a list, a table's rows or a recipe, an item at a
+    /// time. For a recipe each item has memory of its own, given back
+    /// when the next is asked for (`next`), unless the item, or
+    /// something made from it, is kept (`out`).
+    const Walk = struct {
+        it: *Interp,
+        iter: *Iter,
+        lazy: bool,
+        reg: ?Region = null,
+        /// The boxes made for this item (a block written inside the
+        /// one that made it, a handle it opened) go with it.
+        born: u64 = 0,
+
+        fn next(w: *Walk) Error!?Value {
+            w.end();
+            w.born = w.it.box_seq;
+            if (w.lazy) w.reg = w.it.enter();
+            const item = w.it.pull(w.iter) catch |e| {
+                w.failed();
+                return e;
+            };
+            if (item == null) w.end();
+            return item;
+        }
+
+        /// Nothing of this item is wanted.
+        fn end(w: *Walk) void {
+            const r = w.reg orelse return;
+            w.reg = null;
+            _ = w.it.leaveKeeping(r, .nothing, w.born) catch {};
+        }
+
+        /// An error is on its way out through this item's memory.
+        fn failed(w: *Walk) void {
+            if (w.reg) |r| w.it.leaveFailed(r);
+            w.reg = null;
+        }
+
+        /// `v` is wanted after this item's memory is gone.
+        fn out(w: *Walk, v: Value) Error!Value {
+            const r = w.reg orelse return v;
+            w.reg = null;
+            return w.it.leaveKeeping(r, v, w.born);
+        }
+    };
+
+    fn walkOf(self: *Interp, v: Value, cmd: []const u8) Error!Walk {
+        return .{ .it = self, .iter = try self.iterOf(v, cmd), .lazy = v == .seq };
+    }
+
+    /// A list that is still a recipe is made: every item worked out,
+    /// in order. Anything else is itself. This is what `let`, a
+    /// literal, an argument, a calculation and the prompt do to what
+    /// they are given, and what `eager` is for in a pipeline.
+    pub fn settle(self: *Interp, v: Value) Error!Value {
+        if (v != .seq) return v;
+        var items: std.ArrayList(Value) = .empty;
+        var w = try self.walkOf(v, "list");
+        errdefer w.failed();
+        while (try w.next()) |item| {
+            if (items.items.len == self.limits.list_items) {
+                return self.fail("a list of more than {d} items was asked for whole (this host's limit; `limits` shows and changes it)", .{self.limits.list_items});
+            }
+            // Out of the item's memory first: `self.arena` is that
+            // memory until it is.
+            const kept = try w.out(item);
+            try items.append(self.arena, kept);
+        }
+        return tableize(self.arena, .{ .list = items.items });
+    }
+
+    fn made(self: *Interp, n: *Node) Error!Value {
+        return self.settle(try self.evalNode(n));
+    }
+
+    fn mkSeq(self: *Interp, q: Seq) Error!Value {
+        const out = try self.arena.create(Seq);
+        out.* = q;
+        return .{ .seq = out };
+    }
+
+    /// The verbs that take what is piped to them an item at a time,
+    /// and so are handed a recipe as it is.
+    fn takesItems(name: []const u8) bool {
+        const names = [_][]const u8{ "map", "filter", "take-while", "skip-while", "first", "each", "reduce", "any", "all", "find", "len", "eager", "join" };
+        for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+
     // ----------------------------------------------------------- builtins
 
     /// Items of a list, or the rows of a table as records.
@@ -2813,6 +3172,33 @@ pub const Interp = struct {
                 try renderInline(a, self.arena, &buf);
             }
             return .{ .str = buf.items };
+        }
+        if (eql(u8, name, "eager")) return try self.settle(input.?);
+        if (eql(u8, name, "each")) {
+            // For what the function does: every item, in order, and
+            // no answer. Nothing is kept, so a source of any size is
+            // walked in the memory one item takes.
+            var w = try self.walkOf(input.?, "each");
+            errdefer w.failed();
+            while (try w.next()) |item| _ = try self.callValue(args[0], &.{item}, null, null);
+            return .nothing;
+        }
+        if (input != null and input.? == .seq and eql(u8, name, "len")) {
+            var n: i64 = 0;
+            var w = try self.walkOf(input.?, "len");
+            errdefer w.failed();
+            while (try w.next()) |_| n += 1;
+            return .{ .int = n };
+        }
+        if (input != null and input.? == .seq and eql(u8, name, "first")) {
+            if (args.len > 0) {
+                if (args[0].int < 0) return self.fail("first: count is {d}; it is how many to take, 0 or more", .{args[0].int});
+                return try self.mkSeq(.{ .take = .{ .src = input.?, .n = @intCast(args[0].int) } });
+            }
+            var w = try self.walkOf(input.?, "first");
+            errdefer w.failed();
+            const item = (try w.next()) orelse return .nothing;
+            return try w.out(item);
         }
         if (eql(u8, name, "len")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("len: needs input", .{}));
@@ -3109,38 +3495,13 @@ pub const Interp = struct {
         }
         // Higher-order verbs: the function is called with each item (a
         // block argument sees it as `$it`).
-        if (eql(u8, name, "map")) {
-            const items = try self.itemsOf(input.?, "map");
-            const f = args[0];
-            const out = try self.arena.alloc(Value, items.len);
-            for (items, 0..) |item, i| out[i] = try self.callValue(f, &.{item}, null, null);
-            return try tableize(self.arena, .{ .list = out });
-        }
-        if (eql(u8, name, "filter")) {
-            const v = input.?;
-            const items = try self.itemsOf(v, "filter");
-            const f = args[0];
-            var keep: std.ArrayList(Value) = .empty;
-            for (items) |item| {
-                if (try self.condition(try self.callValue(f, &.{item}, null, null), "filter")) try keep.append(self.arena, item);
-            }
-            if (v == .table) return try tableize(self.arena, .{ .list = keep.items });
-            return .{ .list = keep.items };
-        }
-        if (eql(u8, name, "take-while") or eql(u8, name, "skip-while")) {
-            // The items before the first for which the function is not
-            // true, or the ones from it on. This is how a pipeline
-            // stops early: the language has no `break`.
-            const v = input.?;
-            const items = try self.itemsOf(v, name);
-            var n: usize = 0;
-            while (n < items.len) : (n += 1) {
-                if (!try self.condition(try self.callValue(args[0], &.{items[n]}, null, null), name)) break;
-            }
-            const part = if (eql(u8, name, "take-while")) items[0..n] else items[n..];
-            if (v == .table) return try tableize(self.arena, .{ .list = part });
-            return .{ .list = part };
-        }
+        if (eql(u8, name, "map")) return try self.mkSeq(.{ .map = .{ .src = input.?, .f = args[0] } });
+        if (eql(u8, name, "filter")) return try self.mkSeq(.{ .filter = .{ .src = input.?, .f = args[0] } });
+        // The items before the first for which the function is not
+        // true, or the ones from it on. This is how a pipeline stops
+        // early: the language has no `break`.
+        if (eql(u8, name, "take-while")) return try self.mkSeq(.{ .take_while = .{ .src = input.?, .f = args[0] } });
+        if (eql(u8, name, "skip-while")) return try self.mkSeq(.{ .skip_while = .{ .src = input.?, .f = args[0] } });
         if (eql(u8, name, "collect")) {
             // A list of results as one result: `ok` with every value, or
             // the first `err`. It is how many things that can each fail
@@ -3155,56 +3516,64 @@ pub const Interp = struct {
             return try self.mkResult(true, try tableize(self.arena, .{ .list = vals }));
         }
         if (eql(u8, name, "reduce")) {
-            const items = try self.itemsOf(input.?, "reduce");
             // What is carried from item to item is replaced each time:
             // the ones left behind are squeezed out as a loop's are.
             var acc = [1]Value{args[0]};
+            var w = try self.walkOf(input.?, "reduce");
             var lp = self.loopBegin();
-            for (items) |item| {
-                acc[0] = try self.callValue(args[1], &.{ acc[0], item }, null, &.{ "acc", "it" });
-                const w = lp.home orelse continue;
-                if (self.stacks[w].since(lp.mark) <= lp.limit) continue;
-                try self.compact(w, lp.mark, &acc);
-                lp.limit = 2 * self.stacks[w].since(lp.mark) + compact_slack;
+            errdefer w.failed();
+            while (try w.next()) |item| {
+                acc[0] = try w.out(try self.callValue(args[1], &.{ acc[0], item }, null, &.{ "acc", "it" }));
+                const home = lp.home orelse continue;
+                if (self.stacks[home].since(lp.mark) <= lp.limit) continue;
+                try self.compact(home, lp.mark, &acc);
+                lp.limit = 2 * self.stacks[home].since(lp.mark) + compact_slack;
             }
             return acc[0];
         }
         if (eql(u8, name, "any") or eql(u8, name, "all")) {
-            const items = try self.itemsOf(input.?, name);
-            const f = args[0];
             const want_any = eql(u8, name, "any");
-            for (items) |item| {
-                const hit = try self.condition(try self.callValue(f, &.{item}, null, null), name);
-                if (want_any and hit) return .{ .bool = true };
-                if (!want_any and !hit) return .{ .bool = false };
+            var w = try self.walkOf(input.?, name);
+            errdefer w.failed();
+            while (try w.next()) |item| {
+                const hit = try self.condition(try self.callValue(args[0], &.{item}, null, null), name);
+                if (want_any == hit) {
+                    w.end();
+                    return .{ .bool = want_any };
+                }
             }
             return .{ .bool = !want_any };
         }
         if (eql(u8, name, "find")) {
-            const items = try self.itemsOf(input.?, "find");
-            const f = args[0];
-            for (items) |item| {
-                if (try self.condition(try self.callValue(f, &.{item}, null, null), "find")) return item;
+            var w = try self.walkOf(input.?, "find");
+            errdefer w.failed();
+            while (try w.next()) |item| {
+                if (try self.condition(try self.callValue(args[0], &.{item}, null, null), "find")) return try w.out(item);
             }
             return .nothing;
         }
         if (eql(u8, name, "range")) {
             const lo = args[0].int;
+            if (args.len == 1) return try self.mkSeq(.{ .range = .{ .lo = lo, .hi = null } });
             const hi = args[1].int;
             if (hi < lo) return self.fail("range: from {d} to {d} is backwards", .{ lo, hi });
-            if (hi - lo > self.limits.range_items) return self.fail("range: {d} items is more than this host's limit of {d} (`limits` shows and changes it)", .{ hi - lo, self.limits.range_items });
-            const out = try self.arena.alloc(Value, @intCast(hi - lo));
-            for (out, 0..) |*o, i| o.* = .{ .int = lo + @as(i64, @intCast(i)) };
-            return .{ .list = out };
+            return try self.mkSeq(.{ .range = .{ .lo = lo, .hi = hi } });
         }
         // Strings and bytes.
         if (eql(u8, name, "join")) {
-            const items = try self.itemsOf(input.?, "join");
+            // The text is all that is kept: the items come and go.
             const sep = if (args.len > 0) args[0].str else "";
             var buf: std.ArrayList(u8) = .empty;
-            for (items, 0..) |item, i| {
-                if (i > 0) try buf.appendSlice(self.arena, sep);
-                try buf.appendSlice(self.arena, item.str);
+            var w = try self.walkOf(input.?, "join");
+            errdefer w.failed();
+            var i: usize = 0;
+            while (try w.next()) |item| : (i += 1) {
+                if (item != .str) return self.fail("join: item {d} is a {s}, not a string", .{ i, item.typeName() });
+                // The item's memory is current: the text grows in the
+                // caller's, which is what was current before the walk.
+                const home = if (w.reg) |r| r.parent else self.arena;
+                if (i > 0) try buf.appendSlice(home, sep);
+                try buf.appendSlice(home, item.str);
             }
             return .{ .str = buf.items };
         }
@@ -3383,7 +3752,7 @@ pub const Interp = struct {
             .float => v == .float,
             .string => v == .str,
             .bytes => v == .bytes,
-            .list => v == .list or v == .table,
+            .list => v == .list or v == .table or v == .seq,
             .record => v == .record,
             .table => v == .table or (v == .list and for (v.list) |x| {
                 if (x != .record) break false;
@@ -3406,6 +3775,9 @@ pub const Interp = struct {
                         for (rs, 0..) |*r, i| r.* = .{ .record = t.row(i) };
                         break :blk rs;
                     },
+                    // Its items are not made yet, and are not made to
+                    // be looked at: they are checked where they are used.
+                    .seq => return null,
                     else => return try self.explain(v, s, path),
                 };
                 for (items, 0..) |item, i| {
@@ -3700,7 +4072,7 @@ pub fn writeData(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!
             }
             try out.append(a, ']');
         },
-        .bytes, .func, .result, .handle, .shape => return Error.Runtime,
+        .bytes, .func, .result, .handle, .shape, .seq => return Error.Runtime,
     }
 }
 
@@ -3865,6 +4237,7 @@ pub fn valueEql(a: Value, b: Value) bool {
         .handle => a.handle == b.handle,
         .result => a.result.ok == b.result.ok and valueEql(a.result.val, b.result.val),
         .shape => shapeEql(a.shape.*, b.shape.*),
+        .seq => a.seq == b.seq, // compared after it is made (`settle`)
     };
 }
 
@@ -3931,6 +4304,12 @@ pub fn dupValue(a: std.mem.Allocator, v: Value) Error!Value {
             out.* = .{ .ok = r.ok, .val = try dupValue(a, r.val) };
             break :blk .{ .result = out };
         },
+        .seq => |q| blk: {
+            const out = try a.create(Seq);
+            const ps = q.parts();
+            out.* = q.with(try dupValue(a, ps[0]), try dupValue(a, ps[1]));
+            break :blk .{ .seq = out };
+        },
     };
 }
 
@@ -3945,6 +4324,7 @@ fn retainValue(v: Value) void {
             for (row) |x| retainValue(x);
         },
         .result => |r| retainValue(r.val),
+        .seq => |q| for (q.parts()) |x| retainValue(x),
         else => {},
     }
 }
@@ -3976,7 +4356,7 @@ pub fn render(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!voi
             try renderInline(v, a, out);
             try out.append(a, '\n');
         },
-        .bool, .int, .float, .str, .bytes, .func, .handle, .shape => {
+        .bool, .int, .float, .str, .bytes, .func, .handle, .shape, .seq => {
             try renderInline(v, a, out);
             try out.append(a, '\n');
         },
@@ -4073,6 +4453,7 @@ pub fn renderInline(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Err
             try out.appendSlice(a, std.fmt.bufPrint(&buf, "<bytes: {d}>", .{b.len}) catch "<bytes>");
         },
         .shape => |s| try s.write(a, out),
+        .seq => try out.appendSlice(a, "<list>"), // shown after it is made (`settle`)
         .list => |l| {
             try out.append(a, '[');
             for (l, 0..) |item, i| {
@@ -6018,7 +6399,7 @@ test "signatures: a host command is checked at the boundary, both ways" {
     try expectOut(it, "(signature int).returns", "ok int | err string\n");
     try expectRuntime(it, "first 1", "first: needs input (list)");
     try expectRuntime(it, "\"x\" | reverse", "reverse: input is x, not list");
-    try expectRuntime(it, "range 1", "range: to expected");
+    try expectRuntime(it, "range", "range: from expected");
     try expectRuntime(it, "[1] | reduce 0", "reduce: f expected");
     try expectRuntime(it, "[\"a\", 1] | join", "join: input[1] is 1, not string");
     try expectRuntime(it, "5 | to-bytes", "to-bytes: input is 5, not string | bytes");
@@ -6496,15 +6877,16 @@ test "limits are the host's, and a host can say stop" {
     t.start();
     defer t.stop();
     const it = &t.it;
-    it.limits = .{ .loop_turns = 50, .range_items = 100 };
+    it.limits = .{ .loop_turns = 50, .list_items = 100 };
     try expectRuntime(it, "let n = 0; while true { let n = $n + 1 }", "while: more than 50 turns (this host's limit on one loop; `limits` shows and changes it)");
     try expectOut(it, "$n", "50\n");
     try expectRuntime(it, "for x in (range 0 60) { $x }", "for: more than 50 turns (this host's limit on one loop; `limits` shows and changes it)");
-    try expectRuntime(it, "range 0 101", "range: 101 items is more than this host's limit of 100 (`limits` shows and changes it)");
+    try expectRuntime(it, "range 0 101", "a list of more than 100 items was asked for whole (this host's limit; `limits` shows and changes it)");
+    try expectOut(it, "range 0 100000 | filter { $it > 99997 }", "99998\n99999\n");
     try expectRuntime(it, "range 3 0", "range: from 3 to 0 is backwards");
     // No bound: a program's loop runs as long as it runs.
     it.limits.loop_turns = null;
-    it.limits.range_items = 1_000_000;
+    it.limits.list_items = 1_000_000;
     try expectOut(it, "let n = 0; while $n < 250000 { let n = $n + 1 }; $n", "250000\n");
     // A host that says stop ends the line, whatever is around it.
     const Stop = struct {
@@ -6809,4 +7191,87 @@ test "a loop that runs long costs what it holds, not what it has done" {
     _ = t.arena_state.reset(.free_all);
     try expectOut(it, "def fib [n] { if $n < 2 { $n } else { (fib ($n - 1)) + (fib ($n - 2)) } }; fib 18", "2584\n");
     try std.testing.expect(t.arena_state.queryCapacity() < 1 << 20);
+}
+
+test "a pipeline is pulled from its end: only what is asked for is made" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    // A range without end, and the verbs over it, make what is taken.
+    try expectOut(it, "range 0 | map { $it * 2 } | first 3", "0\n2\n4\n");
+    try expectOut(it, "range 0 | filter { $it % 7 == 3 } | first", "3\n");
+    try expectOut(it, "range 10 | take-while { $it < 13 }", "10\n11\n12\n");
+    try expectOut(it, "range 0 | skip-while { $it < 4 } | first 2", "4\n5\n");
+    try expectOut(it, "[(range 0 | any { $it > 5 }), (range 0 | find { $it * $it > 50 }), (range 0 4 | all { $it < 4 })]", "true\n8\ntrue\n");
+    // To a program it is a list like any other.
+    try expectOut(it, "[(type (range 0 3)), ((range 0 3) == [0, 1, 2]), (range 0 3 | len), ((range 0 3 | map { $it + 1 }) + [9])]", "list\ntrue\n3\n[1, 2, 3, 9]\n");
+    try expectOut(it, "let xs = (range 0 3 | map { $it + 1 }); [(type $xs), $xs.1, ($xs | last)]", "list\n2\n3\n");
+    try expectOut(it, "range 0 5 | map { { n: $it, sq: $it * $it } } | where sq > 3 | get n", "2\n3\n4\n");
+    try expectOut(it, "range 0 4 | map { str $it } | join \"-\"", "0-1-2-3\n");
+    // What a function does to each item is done when the item is asked
+    // for: two here, where there are ten to map.
+    try expectOut(it, "range 0 10 | map { open-sock $it } | first 2 | len", "2\n");
+    it.reclaim();
+    try std.testing.expectEqual(@as(usize, 2), t.host.dropped);
+    // `eager` has all of it done, and passes it on.
+    t.host.dropped = 0;
+    try expectOut(it, "range 0 10 | map { open-sock $it } | eager | first 2 | len", "2\n");
+    it.reclaim();
+    try std.testing.expectEqual(@as(usize, 10), t.host.dropped);
+    // A statement in the middle of a function, or the body of a loop,
+    // is there for what it does: its list is made though nobody reads it.
+    t.host.dropped = 0;
+    try expectOut(it, "def side [] { range 0 4 | map { open-sock $it }; for i in [1, 2] { range 0 3 | map { open-sock $it } }; 1 }; side", "1\n");
+    it.reclaim();
+    try std.testing.expectEqual(@as(usize, 10), t.host.dropped);
+    // `each` is for what the function does: all of them, and no answer.
+    t.host.dropped = 0;
+    try expectOut(it, "range 0 7 | each { open-sock $it }", "");
+    try std.testing.expectEqual(@as(usize, 7), t.host.dropped); // each as its item is done with
+    try expectOut(it, "type ([1, 2] | each { $it })", "nothing\n");
+    // A name holds a list that has been made: its work was done once.
+    t.host.dropped = 0;
+    try expectOut(it, "let socks = (range 0 3 | map { open-sock $it }); [($socks | len), ($socks | len)]", "3\n3\n");
+    try expectOut(it, "let socks = 0", "");
+    it.reclaim();
+    try std.testing.expectEqual(@as(usize, 3), t.host.dropped);
+    // A function whose last statement is a pipeline hands it on as it is.
+    try expectOut(it, "def evens [] { range 0 | filter { $it % 2 == 0 } }; def doubled [] { $in | map { $it * 2 } }; evens | doubled | first 3", "0\n4\n8\n");
+    // `for` asks for an item a turn.
+    try expectOut(it, "let s = 0; for i in (range 0 | take-while { $it < 5 }) { let s = $s + $i }; [$s, $i]", "10\n4\n");
+    try expectOut(it, "def total [n] { let s = 0; let seen = \"\"; for x in (range 0 | map { \"v${it}\" } | first $n) { let s = $s + ($x | len); let seen = $x }; [$s, $seen] }; total 12", "26\nv11\n");
+    // An error in a step is an error where the list is made.
+    try expectRuntime(it, "[1, 2] | map { $it + \"a\" }", "cannot add a int and a string");
+    try expectOut(it, "match (try { [1, 2] | map { $it + \"a\" } }) { err $e => \"caught\"; ok _ => \"no\" }", "caught\n");
+    // A list asked for whole has the host's bound.
+    it.limits.list_items = 1000;
+    try expectRuntime(it, "range 0", "a list of more than 1000 items was asked for whole (this host's limit; `limits` shows and changes it)");
+    it.limits.list_items = 1_000_000;
+}
+
+test "a source of any size is walked in the memory one item takes" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    // 300,000 lines made, measured, filtered and counted: far more
+    // text than the bound below, none of it held.
+    const lines = "range 0 300000 | map { \"line number ${it} of a long file\" }";
+    const cases = [_][2][]const u8{
+        .{ lines ++ " | filter { ($it | len) > 30 } | len", "299000\n" },
+        .{ lines ++ " | reduce 0 { $acc + ($it | len) }", "9788890\n" },
+        .{ "let n = 0; " ++ lines ++ " | each { $it | len }; $n", "0\n" },
+        .{ "let n = 0; for l in (" ++ lines ++ ") { let n = $n + ($l | len) }; $n", "9788890\n" },
+        .{ "def count [] { let n = 0; for l in $in { let n = $n + 1 }; $n }; " ++ lines ++ " | count", "300000\n" },
+        .{ "def long [] { $in | filter { ($it | len) > 31 } }; " ++ lines ++ " | long | where ($it | len) > 31 | first 2 | join \"; \"", "line number 10000 of a long file; line number 10001 of a long file\n" },
+    };
+    for (cases) |c| {
+        _ = t.arena_state.reset(.free_all);
+        try expectOut(it, c[0], c[1]);
+        if (t.arena_state.queryCapacity() >= 256 << 10) std.debug.print("{d} KB for: {s}\n", .{ t.arena_state.queryCapacity() >> 10, c[0] });
+        try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
+    }
 }

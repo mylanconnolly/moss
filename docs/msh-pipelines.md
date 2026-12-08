@@ -474,7 +474,8 @@ abc
 ### range
 
 `range FROM TO` answers the ints from `FROM` up to, but not including,
-`TO`. It takes no input, so it starts a pipeline.
+`TO`. It takes no input, so it starts a pipeline. Without `TO` it has
+no end, and the pipeline takes what it wants of it.
 
 ```msh
 > range 0 3
@@ -485,9 +486,102 @@ abc
 1
 4
 9
+> range 1 | map { $it * $it } | take-while { $it < 30 }
+1
+4
+9
+16
+25
 > range 3 0
 error: range: from 3 to 0 is backwards
 ```
+
+### each
+
+`each F` calls `F` for every item, for what `F` does, and answers
+nothing. It is `map` when the answers are not wanted: a file written
+for each row, a message sent for each line.
+
+```msh
+> [1, 2, 3] | each { $it * 2 }
+> type ([1, 2, 3] | each { $it * 2 })
+nothing
+```
+
+### eager
+
+`eager` has the whole list made, there and then, and passes it on. It
+is for the rare pipeline that must finish one stage's work before the
+next begins.
+
+```msh
+> range 0 5 | map { $it * $it } | eager | first 2
+0
+1
+```
+
+## When the work is done
+
+A pipeline is pulled from its end. `range`, `map`, `filter`, `where`,
+`take-while`, `skip-while` and `first N` do no work when they run:
+each hands on a list still to be made, and the stage that wants items
+asks for them one at a time. So only what is asked for is made:
+
+```msh
+> range 0 | map { $it * $it } | first 3
+0
+1
+4
+> range 0 | filter { $it % 7 == 3 } | first
+3
+> range 0 | find { $it * $it > 50 }
+8
+```
+
+The first of those squares three numbers, though the range has no end.
+Each item goes the whole way down the pipeline before the next one
+starts, and is given back when it is done with. That is what lets a
+pipeline over something large (every line of a long file, a range of
+a hundred million) run in the memory one item takes, as long as it
+ends in something that does not keep them all: `reduce`, `each`,
+`len`, `find`, `any`, `all`, `join`, a `for`.
+
+The list is made, all of it and once, when it stops being piped: when
+`let` binds it to a name, when it is put in a list or a record,
+passed as an argument, compared or added to, or shown at the prompt.
+From then on it is a list like any other. `type` says `list` before
+and after.
+
+```msh
+> let squares = (range 0 4 | map { $it * $it })
+> $squares.2
+4
+> type (range 0 4 | map { $it * $it })
+list
+```
+
+Three things follow.
+
+- **What a function does to an item happens when the item is asked
+  for.** `$files | map { rm $it.name } | first 5` removes five files.
+  When every one must be done, say so: `each` when the answers are
+  not wanted, `eager` when they are.
+- **Two stages take turns.** In `xs | map { A } | map { B }` the first
+  item goes through `A` and `B` before the second goes through `A`.
+- **A function whose last statement is a pipeline hands it on still
+  to be made**, so functions can be stages:
+
+```msh
+> def evens [] { range 0 | filter { $it % 2 == 0 } }
+> def doubled [] { $in | map { $it * 2 } }
+> evens | doubled | first 3
+0
+4
+8
+```
+
+Inside such a function `$in` is the list still to be made. Reading it
+twice walks it twice, and does its work twice.
 
 ## Text
 
@@ -603,8 +697,10 @@ which [`from-data`](msh-data.md) reads back.
 | `keys` | table or record | | The names. |
 | `merge` | record | a record | Both records' fields. |
 | `map` | list or table | a function | What it made of each item. |
+| `each` | list or table | a function | Nothing: it is for what the function does. |
+| `eager` | list or table | | The same list, made now. |
 | `reduce` | list or table | a start value, a function | One value. |
-| `range` | | from, to | A list of ints. |
+| `range` | | from, and to or no end | A list of ints. |
 | `len` | string, list, table, bytes | | A count. |
 | `lines`, `split` | string | `split`: a separator | A list of strings. |
 | `join` | list of strings | a separator | A string. |
@@ -627,9 +723,16 @@ and `help where` at a prompt shows it.
 - **A bare word is a column only inside `where`.** `sort-by`, `select`
   and `get` take a column's name as a word, which looks the same but
   is a string; a column name anywhere else is just that string.
-- There is no way to run two stages at the same time. A pipeline runs
-  each stage to its end before the next begins, and a stage's whole
-  value is in memory at once.
+- There is no way to run two stages at the same time. An item goes
+  through the stages one after another.
+- **The verbs that need every item have every item in memory**:
+  `sort`, `sort-by`, `uniq`, `group-by`, `reverse`, `last`, `select`,
+  `get`, `collect`, and anything a host supplies. A shell also bounds
+  how long a list may be made whole
+  ([`limits`](commands/limits.md), a million items at a prompt).
+- **A file is still read whole.** `cat` and `open` answer all of a
+  file as one string, so a file is not yet a source that is walked a
+  line at a time.
 
 ## Dig deeper
 

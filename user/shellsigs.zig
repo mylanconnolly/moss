@@ -26,7 +26,7 @@ pub const Proc = struct { id: i64, name: []const u8, state: enum { alive, dying,
 pub const Mem = struct { free_mb: i64, total_mb: i64, cores: i64, uptime_s: i64 };
 pub const Svc = struct { name: []const u8, state: enum { up, down }, restarts: i64, max: i64 };
 pub const Node = struct { id: i64, state: enum { up, down }, free_mb: i64 };
-const limits_shape: Shape = .{ .record_of = &.{ .{ .key = "loop_turns", .shape = .{ .one_of = &.{ .int, .nothing } } }, .{ .key = "range_items", .shape = .int } } };
+const limits_shape: Shape = .{ .record_of = &.{ .{ .key = "loop_turns", .shape = .{ .one_of = &.{ .int, .nothing } } }, .{ .key = "list_items", .shape = .int } } };
 const ps_shape = mshl.shapeOf([]const Proc);
 const mem_shape = mshl.shapeOf(Mem);
 const svc_shape = mshl.shapeOf([]const Svc);
