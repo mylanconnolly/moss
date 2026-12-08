@@ -73,5 +73,5 @@ or from `dial`, which needs init's channel.
 
 - [`spawn`](spawn.md), [`lookup`](lookup.md) and [`dial`](dial.md) for the handles.
 - [`dispatch`](dispatch.md) and [`await`](await.md) to send without waiting.
-- [Workers](../shell.md#scripts-as-programs) in the shell guide.
-- [When things fail](../msh.md#when-things-fail) for results and `?`.
+- [Workers](../msh-scripts.md#workers-more-than-one-domain) in the scripts guide.
+- [When things fail](../msh-errors.md) for results and `?`.

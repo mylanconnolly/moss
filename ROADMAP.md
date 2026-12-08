@@ -342,6 +342,44 @@ middle of a function or loop; only a variable and its fields are
 replaced inside a string; `{}` is a block; a user's function has
 no `signature`. And the commands (`ls`, `fetch`, `wifi-join`, ...)
 have no reference page: `help` and `signature NAME` are what there is.
+**msh has a section of its own** (2026-12-08, asked for by the user:
+"its own section and then pages went into more detail about how the
+language worked, including in the shell, programs"). The one language
+page is twelve: `msh.md` (what it is, a first look at all of it, every
+built-in) and a page each for values, pipelines and verbs, decisions
+and loops, functions, results, shapes, data, modules, the prompt,
+scripts as programs, and the tools. They are flat files (`msh-*.md`),
+so `help msh-values` shows one and the site lists them as a group of
+their own; the shell's page keeps what is the program's (its
+capabilities, the run handshake, the interpreter's memory) and points
+at the rest. 603 lines of examples are run by the tests, a session to
+a page. Writing them against the interpreter found, and this fixed:
+a function that calls itself without end overflowed the host's stack,
+which on moss is the shell's own fault and, at the system's console,
+the machine's shutdown — calls now nest 200 deep and the next is an
+error at the prompt (a call costs about a kilobyte of the hosts'
+512 KB at its worst, measured); a function that remembers another
+function (`let add2 = (twice $inc)`) was never released, nor anything
+its session held, because the scope collector counted the references
+a scope's names hold and not the ones its functions' captures hold;
+and text that is not data ended the line under a `try` around
+`from-data`, being a syntax error and not the command's failure.
+Pages that said `ls | where` now say `ls? | where`, which is what
+runs. Found and NOT fixed: `let a-b = 1` is accepted and `$a-b` is
+`$a` then `-b`, so a variable (or a parameter) with a hyphen cannot be
+read; a worker's handler may be 32 KB by `spawn`'s check and 8 KB by
+the worker's buffer, and a service script over 8 KB is cut in silence;
+`mshrun` wires the network commands whether or not it was given a
+network, so they exist and fail there where the shell's are absent; a
+script whose last value is not data (a result, say) returns nothing
+through `run mshrun`, silently; the desktop Terminal's shell is given
+neither the program store nor the session manager, so `use NAME`,
+`install`, `share` and `passwd` do not work there; a line whose later
+statement fails shows nothing of the earlier ones' values; two shells
+of one user each write the whole history file, and the last wins; a
+nested list is shown flattened; a record field read from JSON with a
+space in its name is written by `to-data` as text `from-data` refuses;
+no verb sorts a plain list.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

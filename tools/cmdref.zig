@@ -238,7 +238,7 @@ pub fn main(init: std.process.Init) !u8 {
         \\its page as the interpreter checks it: arguments in brackets (a
         \\`?` marks one that may be left out), what it takes from a pipe
         \\as `(input: ...)`, and what it answers after `->`. The shapes
-        \\are explained in [the msh language](../msh.md#shapes).
+        \\are explained in [Shapes](../msh-shapes.md).
         \\
         \\This page is made from the others by `zig build cmdref`.
         \\

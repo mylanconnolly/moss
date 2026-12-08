@@ -54,4 +54,4 @@ a spawner.
 
 - [`dispatch`](dispatch.md) and [`await`](await.md).
 - [`spawn`](spawn.md) makes the workers.
-- [Workers](../shell.md#scripts-as-programs) in the shell guide.
+- [Workers](../msh-scripts.md#workers-more-than-one-domain) in the scripts guide.

@@ -1,0 +1,264 @@
+# Tools for writing msh
+
+## In one breath
+
+Four tools help with writing [msh](msh.md) on the computer you build
+moss on. A **grammar** lets an editor colour a `.msh` file and see
+its structure. **mshfmt** lays a file out the one agreed way.
+**mshlint** reads a file and says what the interpreter would only
+have said when the line ran: a variable that was never set, a `match`
+that misses a case, a misspelt key in a unit file. **mshls** is a
+language server: it puts all of that inside an editor as you type.
+
+They are built from one description of the syntax, so they agree with
+each other, and they treat scripts, unit files and settings files
+alike, because those are all the same notation (see
+[Data](msh-data.md)).
+
+None of them runs inside moss. They are host programs, built with the
+rest of the tree, and the repository's own tests hold every `.msh`
+file in it to them.
+
+## How it works
+
+### One grammar, three tools
+
+```mermaid
+flowchart TD
+  G["tools/tree-sitter-mshl/grammar.js\nthe syntax, written once"] -- "tree-sitter generate" --> P["src/parser.c\ngenerated, and committed"]
+  P --> E["an editor:\nhighlighting and structure"]
+  P --> T["tools/mshtree.zig\nthe parser, for the tools"]
+  T --> F["mshfmt\nlayout"]
+  T --> L["mshlint\nscopes, bindings, checks"]
+  L --> S["mshls\ndiagnostics, hover, definition,\nsymbols, completion"]
+  F --> S
+```
+
+The grammar is a [tree-sitter](https://tree-sitter.github.io/)
+grammar. It is a second description of the language: the first is the
+interpreter's own parser in `lib/mshl.zig`, which is what decides
+what a line means. The grammar is written to make the same decisions:
+
+- a stage that begins with a bare word is a command and its
+  arguments; one that begins with a variable followed by arguments
+  calls the function in that variable; anything else is an
+  expression;
+- `where` takes an expression;
+- statements are separated by a newline or `;`, never by standing
+  next to each other;
+- an `if` is a statement and also an expression, so `let x = if ...`
+  parses;
+- a `.` hard against a value is a field (`$m.double`) even though a
+  word may begin with one (`cat .hidden`);
+- inside a string, `$name` and its dotted fields (`"$r.status"`) are
+  one interpolation;
+- a record's key carries its colon (`name:`), and so does a name
+  before a shape (`let x: int`).
+
+What keeps the two descriptions from drifting is the tree: the
+grammar's corpus tests are parses recorded from the language's
+examples, and the formatter and the linter are run over every `.msh`
+file under `boot/` and `lib/msh/` by the tests, so a file the
+interpreter runs and the grammar cannot read fails the build.
+
+### mshfmt: the formatter
+
+`mshfmt` rewrites a file's spacing and leaves its decisions alone.
+
+It **keeps** where you broke lines, your blank lines (at most one in a
+row), your comments where they stood, and the inside of every string.
+
+It **sets** one space between tokens; none just inside `( )` and
+`[ ]`; a space just inside `{ }`; `key: value`; spaces round operators
+and `|`; two spaces of indentation for each level of nesting; and no
+spaces at the end of a line.
+
+In a record written one field to a line, the values of neighbouring
+one-line fields are lined up:
+
+```msh
+{
+  image:     shell
+  essential: true
+  give: [
+    { tag: console, unit: uart }
+  ]
+}
+```
+
+A field that spans lines, a blank line or a comment ends the run, and
+fields that share a line are never aligned.
+
+```
+mshfmt FILE...          rewrite each file in place
+mshfmt --check FILE...  change nothing; exit 1 and name any file that would change
+mshfmt --stdin          read standard input, write the result to standard output
+```
+
+A file that does not parse is left exactly as it was and reported.
+Formatting is checked, over the whole tree, to be stable (formatting
+a formatted file changes nothing) and harmless (the result parses to
+the same tree as the original).
+
+### mshlint: the linter
+
+```
+mshlint FILE...
+mshlint --stdin [NAME]
+```
+
+Each finding is one line, `path:line:col: message`, and the exit
+status is 1 if there was any. `NAME` gives standard input a path, for
+the messages and for the checks that depend on where a file lives.
+
+A finding is an **error** when the line would fail if it ran, and a
+**warning** when it would run but probably not as meant.
+
+| Check | Kind | What it finds |
+|---|---|---|
+| syntax | error | A file that does not parse, and where: `syntax error at ...`, `syntax error: missing ...`. |
+| unbound | error | `$x` that nothing binds: no `let x`, parameter, `for x`, pattern, or implicit name (`$it`, `$in`, `$acc`, `$req`) in any enclosing scope. Also `$x` used before its `let` in the same scope. |
+| typed let | error | A literal that cannot be what its `let` says: `let x: int = "hi"`. Only a literal against a single plain type; anything less certain is left to the interpreter. |
+| match | error | A `match` that is not exhaustive by the interpreter's rule, and an arm after a catch-all, which can never be reached. |
+| unused | warning | A `let` inside a function that nothing reads. |
+| record | warning | The same key twice in one record. |
+| def | warning | A `def` whose name is a built-in's. |
+| unit | warning | In a unit file, a key the unit loader does not read. |
+
+Some of these need saying more exactly.
+
+**Scopes.** A function's body is a scope. A block under `if`, `for`,
+`while`, `try` or a `match` arm is not: it binds in the scope round
+it, as it does when it runs. Order matters only within one scope:
+`def f { $x }` may be written above `let x`, because `f` runs later,
+so a name bound anywhere in an enclosing scope counts.
+
+**Strings.** A variable inside a string is a use of it. For a dotted
+one, `"$r.status"`, the variable is `r`; the fields are not checked.
+
+**Unused, but not at the top.** A file's top-level `let`s are what a
+module exports (see [Modules](msh-modules.md)), so they are never
+reported as unused.
+
+**Match.** The rule is the interpreter's: a `match` is exhaustive when
+it has an unguarded catch-all arm (`_` or `$name`), or both `ok _` and
+`err _`, or both `true` and `false`. An arm with an `if` never counts.
+A `match` whose subject carries a shape (`match $t: dir | file { ...
+}`) is not judged here: the interpreter checks its arms against the
+shape where the `match` runs.
+
+**Unit files.** A file under `conf/units/`, `conf/session/` or
+`conf/sessiongui/` must be one record, and each top-level key must be
+one the loader reads. The loader ignores a key it does not know, so
+without this check `imgae: shell` is a unit that quietly never starts.
+An `app:` record in a unit is checked the same way, against the
+application metadata keys, and for the ones that are required.
+
+### mshls: the language server
+
+`mshls` speaks the Language Server Protocol over standard input and
+output. An editor that starts it for `.msh` files gets:
+
+- **diagnostics** as you type: the linter's findings, errors as
+  errors and warnings as warnings;
+- **hover** on a `$name` or a command's name: the `let` line that
+  bound it, a `def`'s header, what an implicit name such as `$it` is,
+  or a built-in's signature;
+- **go to definition**: from a use to its binding;
+- **document symbols**: the file's `def`s and `let`s;
+- **completion**: the names in scope and the built-ins; typing `$`
+  asks for it;
+- **formatting**: the whole document through `mshfmt`.
+
+It keeps each open file whole and analyses it again on every change.
+A script is small, and that is cheap.
+
+### Building and setting up
+
+The three tools need the tree-sitter runtime library on the host:
+`brew install tree-sitter` on macOS, the distribution's `tree-sitter`
+package on Linux, or `-Dtree-sitter=PREFIX` to say where it is (a
+prefix with `include/` and `lib/`).
+
+| Command | Does |
+|---|---|
+| `zig build fmt` | Builds `zig-out/bin/mshfmt`. |
+| `zig build lint` | Builds `zig-out/bin/mshlint`. |
+| `zig build ls` | Builds `zig-out/bin/mshls`. |
+| `zig build fmt-test` | The formatter's tests, then `mshfmt --check` over every `.msh` under `boot/` and `lib/msh/`. |
+| `zig build lint-test` | The linter's tests, then the linter over the same files, which must be clean. |
+| `zig build ls-test` | The server's tests: it is driven one message at a time, with no editor. |
+
+Run `zig build fmt-test lint-test ls-test` after changing any `.msh`
+file, the grammar, or the keys a unit file may have.
+
+The grammar's generated parser is committed, so building the tools
+and loading the grammar into an editor need no tree-sitter command
+line. Changing the grammar does: `tree-sitter generate` and
+`tree-sitter test` in `tools/tree-sitter-mshl/`, as its README says.
+
+Editor configuration for Helix and Neovim is in `tools/README.md`:
+the server's command, `mshfmt --stdin` as the formatter, and where
+the grammar and its highlight queries go.
+
+## In detail
+
+- **Files.** `tools/tree-sitter-mshl/grammar.js` is the grammar;
+  `src/` beside it is generated from it and committed;
+  `queries/highlights.scm` is the highlighting; `test/corpus/` holds
+  the recorded parses (`data.txt`, `match.txt`, `pipelines.txt`,
+  `statements.txt`). `tools/mshtree.zig` wraps the generated parser
+  for the three tools.
+- **The linter's analysis is the server's.** `mshlint.analyze`
+  resolves every reference to its binding; hover, definition and
+  completion in `mshls` are read from that, and its diagnostics are
+  the linter's own, under the source name `mshlint`.
+- **The unit keys the linter knows** are a list in `tools/mshlint.zig`
+  (`unit_keys`) that mirrors what `parseUnit` in `user/init.zig`
+  reads. A new unit key is added in both.
+- **The built-ins the linter and the server know** come from the
+  interpreter itself (`mshl.builtin_names`), so a new built-in needs
+  nothing here. The commands a shell or a script is given are not
+  known to the tools: they depend on what runs the script.
+- **Positions.** The server counts columns in UTF-16 units, as the
+  protocol asks; the linter's `line:col` counts from 1.
+- **Sync.** Whole-document: every change sends the full text.
+
+## Known limits and bugs
+
+- **The tools do not know commands.** A misspelt command name
+  (`sotr-by`) is not reported: whether a word is a command depends on
+  the program running the script, and the tools check only the
+  language. The interpreter says `unknown command` when the line
+  runs.
+- **Shapes are checked when they run.** Apart from a literal against
+  a plain type in a `let`, a wrong shape is found by the interpreter,
+  when the function is called.
+- **A field inside a string is not checked.** `"$r.statsu"` is the
+  interpreter's to refuse.
+- **A bare word or number as a `match` subject with a shape** keeps
+  its colon in one token, so `match dir: dir | file { ... }` is read
+  by the interpreter and not by the grammar. Put the subject in a
+  variable or in parentheses.
+- **Unused is only reported inside functions**, and only for `let`.
+  An unused parameter or a function that is never called is not
+  reported.
+- **Nothing runs inside moss.** The system's own editor does not
+  colour msh, and there is no `fmt` or `lint` command at a moss
+  prompt.
+- **Two descriptions of one syntax** can disagree on a line nobody
+  has written yet. The tests catch every case that is in the tree; a
+  new construct needs the grammar changed with the interpreter.
+
+## Dig deeper
+
+- [The msh language](msh.md), which these tools read, and
+  [msh at the prompt](msh-shell.md) and [Scripts and
+  programs](msh-scripts.md), where it runs.
+- `tools/README.md`: editor setup. `tools/tree-sitter-mshl/README.md`:
+  regenerating and testing the grammar.
+- Source: `tools/mshtree.zig`, `tools/mshfmt.zig`,
+  `tools/mshlint.zig`, `tools/mshls.zig`; the build steps are in
+  `build.zig` under "The mshl tools".
+- `lib/mshl.zig`: the interpreter, whose grammar comment at the top
+  is the authority the tree-sitter grammar follows.

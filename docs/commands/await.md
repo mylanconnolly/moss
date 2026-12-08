@@ -53,4 +53,4 @@ holds a spawner.
 
 - [`dispatch`](dispatch.md) starts what `await` collects.
 - [`race`](race.md) to learn which worker to await first.
-- [Workers](../shell.md#scripts-as-programs) in the shell guide.
+- [Workers](../msh-scripts.md#workers-more-than-one-domain) in the scripts guide.

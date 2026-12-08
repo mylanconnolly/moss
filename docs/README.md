@@ -42,11 +42,30 @@ For someone sitting at a machine that runs it.
 | [Updating](updating.md) | `update` and what it checks before it installs anything; serving updates from the build computer. |
 | [Wi-Fi](wireless.md) | Joining a wireless network, the commands, what is saved and what is not done. |
 
+## msh
+
+The language of the prompt and of every script, a page for each part.
+Every example that begins with `>` is run by the tests.
+
+| Page | What it covers |
+|---|---|
+| [msh](msh.md) | What the language is, a first look at all of it, and every built-in in one table. Start here. |
+| [Values and types](msh-values.md) | Numbers, strings and what goes inside them, bools, nothing, lists, records, tables, bytes; the operators; variables. |
+| [Pipelines and verbs](msh-pipelines.md) | How a pipeline is read, and every verb: `where`, `sort-by`, `select`, `get`, `map`, `filter`, `reduce` and the rest. |
+| [Decisions and loops](msh-control.md) | `if` and `match` as values, every pattern, how a `match` is checked for missed cases, `for` and `while`. |
+| [Functions](msh-functions.md) | `def` and `fn`, the input, blocks, functions that make functions, what a function can see. |
+| [When things fail](msh-errors.md) | Results, and `match`, `?` and `try`. |
+| [Shapes](msh-shapes.md) | Saying what a value must look like; `check`; signatures. |
+| [Data](msh-data.md) | Values as text: the notation of every settings file, JSON, bytes. |
+| [Modules](msh-modules.md) | `use`, the modules that come with the system, writing one. |
+| [At the prompt](msh-shell.md) | Where a prompt comes from and what it can reach, the keys, history, completion, the startup script, `help`. |
+| [Scripts and programs](msh-scripts.md) | A script as a program: what it is given and so which commands it has, running at boot, windows, workers. |
+| [Tools](msh-tools.md) | The formatter, the linter, the language server, the grammar. |
+
 ## Reference
 
 | Page | What it covers |
 |---|---|
-| [The msh language](msh.md) | The language itself, for someone writing it: values, pipelines, `if` and `match`, functions, results and `?`, shapes, data, modules. Every example is run by the tests. |
 | [Commands](commands/README.md) | Every command msh can run, a page each: what it takes and answers as the interpreter checks it, what it does, examples, and what it needs. `help NAME` shows the same page. |
 
 ## How moss is built
@@ -67,7 +86,7 @@ For someone reading or changing the system.
 | [Users and sessions](users.md) | Identities as keys, user records, login as unsealing, the session manager, sessions as domains, console login, logout, layered settings. |
 | [The fabric](fabric.md) | Pooling machines: node identities and the root of trust, the join handshake and sealed transport, membership and placement, proxied channels and cap transfer. |
 | [The hypervisor](hypervisor.md) | moss as an EL2 host: the VM syscalls, the userspace VMM, guest timers and vCPUs, device passthrough, a moss guest as a fabric node. |
-| [The shell](shell.md) | msh and the mshl language: pipelines of values, verbs, functions, data files, the line editor, `run` and `install`. |
+| [The shell](shell.md) | The program behind the prompt: the capabilities it holds, how a reply becomes a value, how `run` starts a program, the interpreter's memory. |
 | [Testing and debugging](testing.md) | The gate, its drills, the ReleaseSafe rows, soak and filter, the hang watchdog and trace ring, the debugging recipes that have paid off. |
 
 ## Where these pages are read

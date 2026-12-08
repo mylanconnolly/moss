@@ -45,10 +45,10 @@ The other words are the filesystem's and are not expected from `save`.
 ## Examples
 
 ```msh
-ls | where size > 1mb | get name | save big-files.txt
-ls | sort-by size > listing.txt
+ls? | where size > 1mb | get name | save big-files.txt
+ls? | sort-by size > listing.txt
 (cat draft.txt)? | save draft.bak
-match (ls | save listing.txt) { ok _ => "saved"; err $e => $e }
+match ("a line of text" | save note.txt) { ok _ => "saved"; err $e => $e }
 ```
 
 ## Needs
@@ -60,4 +60,4 @@ every `save` answers `err denied`.
 
 - [`write`](write.md) for text given as an argument.
 - [`cat`](cat.md) to read the file back.
-- [Saving a value](../msh.md#saving-a-value) in the language guide.
+- [Saving a value](../msh-pipelines.md#saving-what-a-pipeline-made) in the language guide.

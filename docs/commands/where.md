@@ -61,4 +61,4 @@ Nothing. It is part of the language.
 
 - [`filter`](filter.md) does the same with a function, for a condition that is kept in a variable or built elsewhere.
 - [`find`](find.md) for the first match only; [`any`](any.md) and [`all`](all.md) for a yes or no.
-- [The msh language](../msh.md#pipelines).
+- [Pipelines and verbs](../msh-pipelines.md#where).

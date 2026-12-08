@@ -631,6 +631,11 @@ pub fn signatureText(a: std.mem.Allocator, name: []const u8, sig: Signature) Err
 /// Bindings per scope.
 pub const max_vars = 128;
 const max_use_depth = 8;
+/// How deep calls may nest. A call costs the host's own stack (about a
+/// kilobyte at its worst, measured), and the hosts on moss have 512 KB
+/// of it: without a bound, a function that calls itself without end
+/// is a fault in the shell, not an error at its prompt.
+pub const max_call_depth = 200;
 
 pub const Interp = struct {
     /// Per-evaluation temporaries (reset by the host between lines).
@@ -667,6 +672,7 @@ pub const Interp = struct {
     propagating: bool = false,
     ret: Value = .nothing,
     use_depth: usize = 0,
+    call_depth: usize = 0,
 
     pub fn init(arena: std.mem.Allocator, heap: std.mem.Allocator, host: Host) Interp {
         return .{ .arena = arena, .heap = heap, .host = host };
@@ -920,6 +926,13 @@ pub const Interp = struct {
     /// Is an unheld scope unreachable from outside itself? True when
     /// every closure that points at it is referenced exactly as many
     /// times as its own slots reference it — nothing else can name it.
+    /// A closure's captures are references too, and they are counted
+    /// with the slots': `let b = (adder $inc)` leaves `inc` held twice,
+    /// once by its name and once by what `b` remembers, and a function
+    /// made only to be remembered (`adder (fn [x] { … })`) is held by
+    /// nothing else. Counting slots alone, a session that had ever
+    /// composed two functions was never garbage (2026-12-08: found by
+    /// the leak check, on the documentation's own example).
     fn scopeGarbage(self: *Interp, s: *Scope) bool {
         const Seen = struct { box: *Box, k: usize };
         var seen: std.ArrayList(Seen) = .empty;
@@ -945,6 +958,10 @@ pub const Interp = struct {
                     }
                 }
                 try seen.append(heap, .{ .box = cl.box, .k = 1 });
+                // Once per closure, however many name it: its captures
+                // live exactly as long as its box does. They are
+                // snapshots, so this walk ends.
+                for (cl.captures) |c| try countClosures(s, c.value, seen, heap);
             },
             .list => |l| for (l) |x| try countClosures(s, x, seen, heap),
             .record => |r| for (r.vals) |x| try countClosures(s, x, seen, heap),
@@ -1498,6 +1515,9 @@ pub const Interp = struct {
     pub fn callValue(self: *Interp, fv: Value, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
         if (fv != .func) return self.fail("cannot call a {s}", .{fv.typeName()});
         const cl = fv.func;
+        if (self.call_depth == max_call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ cl.name, max_call_depth });
+        self.call_depth += 1;
+        defer self.call_depth -= 1;
         const fr = try self.allocFrame(input);
         errdefer self.releaseFrame(fr);
         for (cl.captures) |c| try fr.set(self.arena, c.name, c.value);
@@ -2113,7 +2133,14 @@ pub const Interp = struct {
         if (eql(u8, name, "from-data")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("from-data: needs input", .{}));
             if (v != .str) return self.fail("from-data: needs text", .{});
-            return try tableize(self.arena, try self.parseData(v.str));
+            // Text that is not data is this command's failure, which a
+            // `try` around it catches: not a syntax error in the line
+            // that asked.
+            const parsed = self.parseData(v.str) catch |e| switch (e) {
+                Error.Syntax => return self.fail("from-data: {s}", .{self.err_msg}),
+                else => return e,
+            };
+            return try tableize(self.arena, parsed);
         }
         if (eql(u8, name, "lines")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("lines: needs input", .{}));
@@ -4887,6 +4914,31 @@ test "memory: boxes are counted exactly and released when unbound" {
     // Rebinding inside a loop over the old value: the box outlives the
     // statement, not the line (the leak check at deinit is the proof).
     try expectOut(it, "let big = (range 0 100); for x in $big { let big = [$x] }; $big", "99\n");
+}
+
+test "a function that calls itself without end is an error, not a fault" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "def depth [n] { if $n == 0 { 0 } else { 1 + (depth ($n - 1)) } }; depth 150", "150\n");
+    // A function that never stops calling itself is an error at the
+    // prompt, and the session goes on: it was a stack overflow, which
+    // on moss is the shell's own fault and its end.
+    try expectRuntime(it, "def forever [n] { forever ($n + 1) }; forever 0", "forever: calls nested more than 200 deep");
+    try expectOut(it, "depth 150", "150\n");
+    try expectOut(it, "match (try { forever 0 }) { err $e => \"caught\"; ok _ => \"no\" }", "caught\n");
+}
+
+test "a function that remembers a function is released with the session" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop(); // the leak check is the assertion
+    const it = &t.it;
+    try expectOut(it, "let inc = fn [x] { $x + 1 }; def twice [f] { fn [x] { $f ($f $x) } }; let add2 = (twice $inc); $add2 5", "7\n");
+    // One made only to be remembered, and one remembered twice over.
+    try expectOut(it, "let add4 = (twice (twice (fn [x] { $x + 1 }))); $add4 5", "9\n");
+    try expectOut(it, "let pair = { a: (twice $inc), b: [(twice $add2)] }; $pair.b.0 0", "4\n");
 }
 
 test "calls reuse frames: ten thousand block calls cost one frame's worth" {

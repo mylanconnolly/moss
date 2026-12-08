@@ -74,4 +74,4 @@ The worker program must be in a program store the caller can read.
 - [`serve`](serve.md) for a worker per network connection.
 - [`publish`](publish.md) to offer the worker to other nodes.
 - [`close`](close.md) and [`status`](status.md) for the handle.
-- [Workers](../shell.md#scripts-as-programs) in the shell guide.
+- [Workers](../msh-scripts.md#workers-more-than-one-domain) in the scripts guide.

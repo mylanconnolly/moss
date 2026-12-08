@@ -1,4 +1,4 @@
-# The shell and its language
+# The shell
 
 ## In one breath
 
@@ -8,7 +8,7 @@ init, and the right to spawn, and nothing else. Its language, mshl, is
 a small pipeline language with one unusual rule: what flows between
 commands is **values** — records and tables that came straight out of
 typed messages — never text to be split and re-parsed. `ps` is a table,
-`stat` is a record, `ls | where size > 4kb | get name` works on columns
+`stat` is a record, `ls? | where size > 4kb | get name` works on columns
 and rows, and text appears only at the very end, when a value is drawn
 for the person at the keyboard. The same syntax that scripts are
 written in is also what unit files, settings, and program manifests are
@@ -91,179 +91,22 @@ else — no commands, no variables.
 
 ### The language
 
-```
-let n = (ls data? | len)
-if $n == 1 { echo "one file" } else { echo many }
-for f in (ls data? | get name) { echo "file: $f" }
-def twice [x] { $x * 2 }; twice 21
-ls data? | where size > 4kb | sort-by name --desc | select name size
-ls data? | filter { $it.size > 0 } | map { $it.name }
-[1, 2, 3, 4] | reduce 0 { $acc + $it }
-let inc = fn [x] { $x + 1 }; $inc 41
-match (int $text) { ok $n => $n * 2; err $e => echo "not a number: $e" }
-def total { $in | map { (int $it)? } | reduce 0 { $acc + $it } }
-let math = (use math); [1, 2, 3] | $math.sum
-let e: { name: string, size: int } = (stat data/x)?
-def size-of [p: string] -> int { (stat $p)?.size }
-match (stat $p)?.type: dir | file | symlink { dir => "d"; file => "f"; symlink => "l" }
-```
+The language has a section of its own, beginning at [msh](msh.md):
+[values](msh-values.md), [pipelines and verbs](msh-pipelines.md),
+[decisions and loops](msh-control.md), [functions](msh-functions.md),
+[results](msh-errors.md), [shapes](msh-shapes.md), [data](msh-data.md)
+and [modules](msh-modules.md). This page is the program that runs it.
 
-Statements are separated by `;` or newlines. A pipeline is stages
-joined by `|`; a stage is a command name with arguments, a function
-value with arguments (`$inc 41`, `$math.double 21`), a function value
-alone with the pipeline's input (`[1, 2] | $math.sum` calls it; `$f` by
-itself is the value), or an expression.
-Arguments and expressions may be words, `"strings"` (which interpolate
-`$var`), `$vars`, `(sub | pipelines)`, `[lists]`, records
-`{ key: value, … }` (a `{` followed by `word:` is a record, otherwise a
-block), and blocks. Numbers take size units — `4kb`, `8mb`, `1gb`,
-case-insensitive. Operators: `== != < <= > >=`, `+ - * / %`, `not`,
-`and`, `or`; `.field` and `.index` reach into records and lists.
-`source path` runs a script in the session, rendering every top-level
-statement's value as it goes, the way the prompt does.
-
-**Types are strong, not static.** Every value is one of nothing, bool,
-int, float, string, bytes, list, record, table, function, result,
-handle, shape, and nothing coerces: `if 1 { }` is the error "if:
-condition is a int, not a bool", `1 == "1"` is "cannot compare a int
-with a string", and `1 + "a"` is refused. Only `null` compares with
-anything (absence is a fair question). Conversions are commands with
-typed answers: `str v` renders a value, `int text` gives a *result*
-(`ok 42` or `err …`), and `type v` names the type. Strings are UTF-8
-by construction — a literal that is not valid UTF-8 is a syntax error
-— with `len` in code points; `to-bytes` makes bytes of one,
-`from-bytes` gives an `ok` string or an `err` when the bytes are not
-UTF-8, and `+` joins bytes with bytes. `+` also concatenates lists,
-and a table (what `map` over records or `where` yields) joins as its
-rows, so a view can put literal children beside mapped ones.
-
-**Two kinds of number, and a small tower.** An int is 64 bits and
-wraps; a float is written with a fraction or an exponent (`1.5`, `2e3`,
-`0.25kb`) and is a double. In arithmetic and comparison they form a
-two-level tower: two ints stay an int (division truncates, `7 / 2` is
-`3`), but a float on either side promotes the int and the result is a
-float (`1 + 1.5` is `2.5`, `7 / 2.0` is `3.5`), and `2 == 2.0` is true.
-A *shape* annotation stays strict, though — `let x: float = 5` is a
-mismatch (the lint catches it), because the value is still an int; use
-`2.5`, or `float v` (always `ok` for an int, a result for text) and
-`int v` (truncation toward zero, `err` when a float is out of range) to
-convert, and `round`, `floor` and `ceil` take a float to a float. A float always shows its
-fraction (`3.0`, never `3`) so it reads back as what it is, and the
-very large and small use exponent form; `nan` and `inf` cannot be
-written and are not data. Floats travel through data files and JSON as
-floats (`to-json` writes `2.0`, `from-json` reads `1e3` as a float).
-
-**Shapes.** A shape says what a value must look like, and is optional
-everywhere: written after a name in a `let` (`let e: { name: string,
-size: int } = …`), after a parameter (`def f [n: int, p]`), after `->`
-for what a function returns (`def f [p: string] -> ok int | err
-string`), or after a `match` subject. The forms are the type names
-(`any`, `nothing`, `bool`, `int`, `float`, `string`, `bytes`, `list`,
-`record`, `table`, `function`, `result`, `shape`, `handle`, `handle
-socket`), a bare or quoted word for exactly that string (`dir | file |
-symlink` is an enumeration), `[S]` for a list — or a table — of `S`,
-`{ key: S, … }` for a record with at least those fields (open: more
-are fine), `ok S` and `err S` for a result's sides, `S | S` for any of
-them, and `$Name` for a shape bound in scope. Shapes are structural:
-any record with a `name` and a `size` of the right types fits `{ name:
-string, size: int }`, whatever else it carries. A shape is checked
-where it runs, not before — there is no static checker — and a value
-that does not fit is a typed error saying what and where: "let: e.size
-is x, not int", "size-of: p is 3, not string", "f: return is 1, not
-string". `match v: S { … }` checks the subject against `S` and then
-checks the arms *cover* it before any arm is tried, so `match $t: dir
-| file | symlink { dir => …; file => … }` is "match: the arms do not
-cover symlink" whatever `$t` is — an enumeration written as words is
-matched exhaustively, `bool` needs both literals, `ok S | err T` needs
-both sides covered, a record shape is covered field by field
-(`{ a: dir, b: true }` and `{ a: file }` do not cover `{ a: dir |
-file, b: bool }`, because `{ a: dir, b: false }` is not matched). A
-shape is also a value: `shape { name: string }` makes one (one term;
-write `shape (a | b)` for a union), `let S = shape [int]` names it,
-`type $S` is `shape`, and `x | check $S` answers `ok x` or `err "it.size
-is x, not int"` — the check at a boundary, for a value read from a
-file or a message. Every host command declares its arguments, input
-and answer as shapes, derived in the host from the same protocol types
-its values are built from: `signature stat` is a record of them (`(signature
-stat).returns` is `ok { name: string, type: file | dir | symlink, size:
-int, mtime: int } | err (denied | not_found | …)`), the interpreter
+Two things about the language matter to the rest of this page. A
+**handle** is a capability the host holds for the program (a socket, a
+listener, a worker) as a value of its own kind: bind it, put it in a
+record, capture it in a function, and it lives; drop the last of those
+and the host is told to release it. And every host command declares
+its arguments, input and answer as shapes, derived in the host from
+the same protocol types its values are built from; the interpreter
 checks the arguments before the call and the answer after it, and a
 host that answers something other than what it declared is blamed by
-name ("the host's slip, not yours"). The builtins have signatures too
-(`signature first` is `first [count?: int] (input: list) -> list`),
-checked the same way, and an editor's hover shows them.
-
-**Functions are values.** `def name [params] { body }` binds one to a
-name; `fn [params] { body }` makes one anywhere. Inside, `$in` is the
-pipeline input and the parameters bind for the call; a `let` in the
-body is local to the call. A block written as a *command argument* is
-a function of `$it` (and `$acc`, for `reduce`), which is what the
-higher-order verbs take: `map`, `filter`, `reduce init`, `any`, `all`,
-`find` — on lists, or on tables row by row. A function is a closure: it
-carries a snapshot of the locals of the function that made it (an
-`adder [n]` returning `fn [x] { $x + $n }` remembers its `n`), and it
-reads the *scope* it was defined in — the session's, or a module's —
-by name when it runs, so functions call each other, and themselves, by
-name (`fact` calls `fact`), and see a scope's names as they are at call
-time.
-
-**Failure is a value.** `ok v` and `err e` make results. `?` after an
-expression or a stage unwraps an `ok` and returns the `err` from the
-enclosing function — at the prompt, where there is nothing to return
-to, it is the error "unhandled err …". `try { … }` (or `try (expr)`)
-turns a command that *fails* into an `err` carrying its message and a
-value into an `ok`; a result passes through it unchanged. `match`
-takes a result apart:
-
-```
-match (cat $path) {
-  ok $text if ($text | len) > 0 => $text | lines | first 1
-  ok _                          => "empty"
-  err not_found                 => "no such file"
-  err $e                        => echo "cannot read: $e"
-}
-```
-
-**Match.** `match value { pattern [if guard] => body … }` tries the
-arms in order; a body is a block or one statement on the same line. Patterns are
-`_` (anything), `$name` (anything, bound), literals (`1`, `"text"`, a
-bare word as a string — `dir`, `file` — `true`, `false`, `null` or
-`nothing` for the absent value),
-`ok p` and `err p`, lists `[p, p]`, `[$head, ..$tail]`, `[1, ..]`, and
-records `{ name: $n, size: 0 }` or `{ name }` (which binds `$name`);
-a record pattern matches a record that has at least those fields.
-Bindings are local inside a function and session variables at the
-prompt, like `for`'s. A `match` must be exhaustive, and that is checked
-when it is parsed, not when the missing case arrives: a catch-all arm
-(`_` or `$x`, unguarded), both `ok _` and `err _`, or both `true` and
-`false` — a list or record pattern never counts as covering, so
-`match $l { [] => …; [$h, ..$t] => … }` needs a `_ =>` too.
-
-**Handles.** A capability the host holds for the program — a socket, a
-listener — is a value of its own kind (`type $s` is `socket`), counted
-like a function: bind it, put it in a record, capture it in a closure,
-and it lives; drop the last of those and the host is told to release
-it (a socket is closed). A handle made and not bound is released when
-the statement ends. Handles are not data (`to-data` refuses them).
-
-**Modules.** `use path` reads a file through the view, evaluates it in
-a scope of its own, and returns its bindings as a record: `let m = (use
-data/m.msh)`, then `$m.double 21`, `$m.version`, `[1, 2] | map
-$m.double`. `use name` — a bare name, no `/` and no `.msh` — reads a
-module from the program store instead: the shell's own store first,
-then the system's, where the archive's library (`lib/msh/` in the
-tree, `lib/` in the archive; host-tested with the interpreter) is
-installed at boot as content-addressed sources with a manifest each
-(see [the store](filesystem.md#programs-are-files-in-a-store)), so
-`let math = (use math); [1, 2, 3] | $math.sum` works in any session and
-in a script `mshrun` runs (`use web` is the other module: `$web.save
-URL PATH`, the wget; `html-parse`, `html-select`, `html-text`,
-`html-style` and `css-parse` are the web engine's commands, on the
-networking page), and `install math` copies the module into a
-home's own store like a program. The module's functions find each
-other in the module's scope, never in the session's, and the scope
-lives as long as any of them does. There is no global namespace: a
-module reaches another only by `use`.
+name ("the host's slip, not yours").
 
 ### The interpreter's memory
 
@@ -363,76 +206,14 @@ manifest grants it a spawner. `run apply` makes the volume match `conf/system.ms
 
 ### Scripts as programs
 
-A script is a program when `mshrun` runs it. The image takes one view
-and an argument — the script's path in that view — evaluates the script
-with the shared file commands (`ls`, `tree`, `cat`, `open`, `write`,
-`save`, `stat`, `mkdir`, `rm`, `mv`, `ln`, `readlink`, `sync`, `df`,
-`source`, `module` — and so `use`) as its whole host, and has exactly
-the authority its manifest or unit file gives it: no console, no
-spawner, no fabric unless given. Three ways to run one:
+A script is a program when `mshrun` runs it: from the shell (`run
+mshrun data/s.msh`), as a unit at boot, or as a worker another script
+started. That, the capabilities a script is given and the commands
+each turns on, graphical applications, and workers (`spawn`, `call`,
+`dispatch`, `await`, `race`, `publish`) are on [Scripts and
+programs](msh-scripts.md).
 
-- **From the shell**: `run mshrun data/s.msh`. The archive's manifest
-  for `mshrun` gives it the shell's whole filesystem as a writable view
-  (`fs: ""`), the system store (`{ tag: store }`, for `use name`), the
-  console, and an `out` buffer; the script's *last*
-  statement's value comes back as the command's value (`run mshrun
-  data/report.msh | where size > 1kb`), and nothing is rendered on the
-  way — a program run by msh returns a value, like `ls` and `ps`. A
-  failing script exits 1 with its error on the console, which `run`
-  reports as an exit code.
-- **As a unit**: a unit file naming the image and the script —
-  `{ image: mshrun, script: scripts/hello.msh, give: [ { tag: view, fs:
-  boot, ro: true } ], oneshot: true, profiles: [system] }` — runs it at
-  boot with the view the unit gives; every statement's value is
-  rendered to the log, one `mshrun: …` line each, and an error is a
-  non-zero exit (which, for a `oneshot` step, takes the boot down: a
-  script can be a drill step). The archive's `script-hello` unit is
-  that example: it counts the unit files and logs the count.
-- **Anywhere a manifest goes**: the manifest decides the view and the
-  grants, so a copy in a user's store with a narrower `fs:` is a script
-  that sees one directory, and `install mshrun` puts the runner in a
-  home's store.
-
-**Workers.** Any mshl host that holds a spawner can offload work to
-another domain — the interactive shell, and a script too: `run mshrun`
-grants a spawner, so `spawn`/`call` are a script's to use, not the
-shell's alone. `spawn { $in + 1 }` starts a worker — an mshrun
-running that block as its handler — and answers a `worker` handle;
-`x | call $w` sends `x` and gets the handler's value back, the handler
-running there with `$in = x`, and the same worker answers as many calls
-as you make. Only data crosses (the `remote` rule); captures do not, so
-the block sees `$in` and nothing of the caller's scope, and the request
-and the value are mshl data. A worker is its caller's agent for the
-filesystem: it inherits a fresh view derived from the caller's own (its
-own badge, not a shared one), so a handler can read and write files —
-`"data/x.txt" | call (spawn { (stat $in)?.size })?` stats through the
-worker. The worker is a handle like a socket: it is
-destroyed — its domain torn down totally, crash-only — when its handle
-drops at the end of the statement or on `close $w`, so a script's exit
-kills its live workers and leaves no orphan. `status $w` is `alive` or
-`closed`. The handler runs as a function, so a `?` inside
-it returns the err — `spawn { (int $in)? * 2 }` fails a bad number as
-the call's `err`, and a good one comes back `ok`.
-
-`call` is synchronous: it blocks until the worker answers. For
-parallelism, split it — `x | dispatch $w` hands the worker its input and
-returns at once, the worker computing while you go on; `await $w` then
-joins it for the result. Two workers dispatched before either is awaited
-run at the same time, each in its own domain: `let a = (spawn { slow
-$in })?; let b = (spawn { slow $in })?; (1 | dispatch $a)?; (2 | dispatch
-$b)?; (await $a)? + (await $b)?` runs `a` and `b` together. `await` on a
-worker that was never dispatched is an err, not a hang. `race $workers`
-takes a list of dispatched workers and returns the first to finish, so
-you can collect results in completion order — `let r = (race [$a, $b,
-$c])?; await $r`, again for the rest. It waits on a doorbell every worker
-rings when its dispatch completes, so it costs nothing while they run.
-A worker can be offered to the pool: `publish SERVICE $w` hands it to
-the fabric under a service id (a small number, like `rspawn`'s catalog),
-and `lookup NODE SERVICE` on any member gets a `service` handle back that
-`call` drives like a worker — the fabric proxies the request buffer
-across the wire. A published worker is reached only through `lookup`
-(a direct `call` on it errs), and it is one client at a time for now.
-A concurrent `serve` over many sources builds on the same machinery.
+### Sharing in a session
 
 In a user session the shell also holds a badged channel to the session
 manager, and five commands use it: `share PATH NAME USER [rw]` derives
@@ -472,92 +253,19 @@ session, the home's own `conf/msh/startup.msh` is the only candidate
 (a home has no `boot/`), so a session starts silent unless the user
 writes one.
 
-The line editor owns the console between commands: a 512-character
-line, 16 lines of history (up/down), cursor keys, home/end/delete,
-ctrl-a and ctrl-e (start and end of line), ctrl-k (kill to end), ctrl-u
-(kill the line), ctrl-l (clear the screen, like the `clear` command),
-ctrl-c (abandon the line, echoed as `^C`), and tab completion: command
-and language names in command position, otherwise paths — the prefix's
-directory listed through the view, directories marked with `/`. Errors
+The line editor owns the console between commands: a 512-byte line,
+a history kept as 16 KB of text, cursor keys, a search of the history
+(Ctrl-R), and tab completion. Every key, and what is and is not
+remembered, is on [At the prompt](msh-shell.md#the-line-editor). Errors
 print as `error: <message>`; `exit` prints `bye` and ends the shell,
 which in the system boot ends the system (msh is the essential unit)
 and in a session ends the session.
 
 ### Tooling for the language
 
-`tools/tree-sitter-mshl/` is a [tree-sitter](https://tree-sitter.github.io/)
-grammar for mshl: highlighting and structure for `.msh` files in any
-editor that speaks tree-sitter, one grammar for scripts and data files
-alike (data is the literal subset). It makes the same decisions the
-interpreter makes — a bare word at the head of a stage is a command,
-a variable with arguments is a call, `where` takes an expression, a
-glued `.` is field access, a `name:` before a shape keeps its colon as
-one token like a key — and its corpus tests are parses recorded from
-this page's examples and the drills' scripts; every `.msh` file in the
-repository parses without an error node.
-
-`mshfmt` is the formatter, built on that grammar's generated parser and
-the tree-sitter runtime (`zig build fmt` installs it to
-`zig-out/bin/mshfmt`; it needs the runtime on the host, `brew install
-tree-sitter`, or `-Dtree-sitter=PREFIX`). It keeps what the author
-decided — line breaks, blank lines (at most one), comments where they
-were, the insides of strings — and normalizes the rest: one space
-between tokens, none inside `()` and `[]`, spaces inside `{ }`, `key:
-value`, spaced operators and pipes, indentation two spaces per level,
-no trailing whitespace. In a record written one field per line, the
-values of neighbouring one-line fields line up (`image:     shell`
-under `essential: true`); a field spanning lines, a blank line or a
-comment ends the run, and fields sharing a line never align. A file
-that does not parse is left alone and reported.
-
-```
-mshfmt FILE...          # rewrite in place
-mshfmt --check FILE...  # exit 1 naming any file that would change
-mshfmt --stdin          # standard input to standard output (editors)
-```
-
-`zig build fmt-test` runs its tests and `--check` over every `.msh`
-under `boot/`: the tree is always formatted, and formatting is checked
-to be idempotent and to parse to the same tree as the original.
-
-`mshlint` (`zig build lint`; `mshlint FILE...` or `mshlint --stdin
-[NAME]`) says before a line runs what the interpreter would only say
-then, as `path:line:col: message` with exit status 1 if there was
-anything:
-
-- **syntax** — a file that does not parse, and where.
-- **unbound** — `$x` with no `let x`, parameter, `for x`, pattern or
-  implicit name (`$it`, `$in`, `$acc`, `$req`) in any enclosing scope;
-  and `$x` used before its `let` in the same scope. A function body is
-  a scope; a block under `if`, `for`, `while`, `try` or an arm binds in
-  the scope around it, as it does when it runs. Order does not matter
-  across scopes (`def f { $x }` may run after `let x`), so a name bound
-  anywhere in an enclosing scope counts.
-- **unused** — a `let` inside a function that nothing reads. Not at a
-  file's top level: those are a module's exports.
-- **match** — not exhaustive, by the interpreter's rule (a catch-all
-  arm, or `ok _` and `err _`, or `true` and `false`; a guarded arm
-  never counts) — not when the subject carries a shape, which the
-  interpreter checks the arms against where the match runs — and an
-  arm after a catch-all, which cannot match.
-- **record** — the same key twice in one literal.
-- **def** — a `def` that shadows a builtin command.
-- **unit** — under `conf/units/` and `conf/session/`, a top-level key
-  the unit loader does not read (it ignores unknown keys, so `imgae:`
-  is a unit that never starts).
-
-`zig build lint-test` runs its tests and the lint over every `.msh`
-under `boot/`, which must be clean.
-
-`mshls` (`zig build ls`) is the language server, over stdio: the lint's
-diagnostics as you type (errors are what would fail when the line runs,
-warnings what runs but probably not as meant), hover on a `$name` or a
-command's name (the `let` line, a `def`'s header, what an implicit name
-like `$it` is, a builtin's signature), go-to-definition to the binding, the file's
-`def`s and `let`s as document symbols, completion of the names in scope
-and the builtins, and formatting by `mshfmt`. Whole-document sync — a
-script is small and re-analysis is cheap. `zig build ls-test` drives it
-message by message. Editor setup is in `tools/README.md`.
+The tree-sitter grammar, the formatter (`mshfmt`), the linter
+(`mshlint`) and the language server (`mshls`) are on
+[Tools](msh-tools.md).
 
 ### Running it
 
@@ -644,7 +352,7 @@ message by message. Editor setup is in `tools/README.md`.
   their marks; a box whose value outgrows the pool is "out of memory");
   both static in msh's image. A program's result-building arena
   (`user/result.zig`) is 128 KB.
-- **Editor.** Line 512 bytes, history 16, completion up to 32
+- **Editor.** Line 512 bytes, history 16 KB of text, completion up to 32
   candidates of 64 bytes.
 - **mshrun.** Reads the script through its view (`open`-style, whole
   file), runs it with a 1 MB arena and a 512 KB box pool, delivers a
@@ -677,7 +385,7 @@ message by message. Editor setup is in `tools/README.md`.
   share dies or is replaced (the cap is dropped, the page is not).
 - A session's shell has no fabric: `nodes` and `rspawn` are errors
   there. `rspawn`'s image argument is a catalog number, not a name.
-- 128 bindings per scope; a 512-character line; 16 lines of history;
+- 128 bindings per scope; a 512-byte line; 16 KB of history;
   one 2 MB arena per line (a very large `open` or `tree` is "out of
   memory", not a crash); a 1 MB pool for everything bound at the prompt.
 - Two numbers, int and float, with int→float promotion in mixed
@@ -731,8 +439,8 @@ message by message. Editor setup is in `tools/README.md`.
   delete move one byte at a time, so editing inside a multi-byte
   character can split it — the line is then refused as invalid UTF-8,
   not run.
-- Strings interpolate `$var` only — no expressions inside strings; no
-  globbing; no job control or background commands; the console has one
+- Strings take a variable and its fields (`$r.name`), not a
+  calculation; no globbing; no job control or background commands; the console has one
   client, so a `run` program owns it until it exits.
 - The startup script in a session comes only from the home; there is no
   system default there.

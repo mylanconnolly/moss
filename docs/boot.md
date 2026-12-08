@@ -152,7 +152,7 @@ against a root-of-trust unit), `install` (install the program store
 through this filesystem unit once it is up), and `script` (a path,
 handed over as the 24-byte argument text: the `mshrun` image reads the
 script there in the view the unit gives it — a script as a unit, see
-[the shell page](shell.md#scripts-as-programs)).
+[Scripts and programs](msh-scripts.md)).
 
 A unit that spawns children (the fabric service, for remote stages)
 needs a budget that covers them: memory accounts nest, and a child's

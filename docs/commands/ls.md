@@ -38,8 +38,8 @@ left out.
 
 ```msh
 ls
-ls notes | where type == file | sort-by size --desc
-ls | where size > 1mb | get name
+(ls notes)? | where type == file | sort-by size --desc
+ls? | where size > 1mb | get name
 (ls)? | len
 match (ls drafts) { ok $rows => ($rows | len); err _ => 0 }
 ```

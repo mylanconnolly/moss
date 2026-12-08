@@ -61,4 +61,4 @@ A shell that was given the network has both.
 
 - [`listen`](listen.md) makes the listener; [`recv`](recv.md) and [`send`](send.md) are what a handler does with the socket.
 - [`spawn`](spawn.md) and [`dispatch`](dispatch.md) to build the same thing by hand.
-- [Workers](../shell.md#scripts-as-programs) in the shell guide.
+- [Workers](../msh-scripts.md#workers-more-than-one-domain) in the scripts guide.

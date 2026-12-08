@@ -54,4 +54,4 @@ commands this program has and no others.
 - [`use`](use.md) to load a file's definitions as a record and keep
   them out of the session's names.
 - [`cat`](cat.md) to read a script without running it.
-- [Scripts](../msh.md#scripts) in the language guide.
+- [Scripts and programs](../msh-scripts.md).

@@ -66,4 +66,4 @@ holds a spawner.
 - [`await`](await.md) for the answer; [`race`](race.md) for the first of several.
 - [`call`](call.md) does both steps at once.
 - [`spawn`](spawn.md) makes the worker.
-- [Workers](../shell.md#scripts-as-programs) in the shell guide.
+- [Workers](../msh-scripts.md#workers-more-than-one-domain) in the scripts guide.
