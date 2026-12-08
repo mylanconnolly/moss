@@ -67,7 +67,7 @@ module.exports = grammar({
     // ------------------------------------------------------------ statements
 
     _statement: ($) =>
-      choice($.let_statement, $.def_statement, $.if_statement, $.for_statement, $.while_statement, $.pipeline),
+      choice($.let_statement, $.def_statement, prec(2, $.if_statement), $.for_statement, $.while_statement, $.pipeline),
 
     let_statement: ($) =>
       seq('let', choice(field('name', $.identifier), $.typed_name), '=', field('value', $._expression)),
@@ -158,6 +158,8 @@ module.exports = grammar({
         $.field_access,
         $.fn_expression,
         $.match_expression,
+        // `if` is a value wherever a value can be written.
+        $.if_statement,
         $.try_expression,
         $.shape_expression,
         $._primary,
@@ -273,7 +275,9 @@ module.exports = grammar({
     string: ($) => seq('"', repeat(choice($.string_text, $.escape_sequence, $.interpolation)), '"'),
     string_text: ($) => token.immediate(prec(1, /[^"\\$]+/)),
     escape_sequence: ($) => token.immediate(/\\./),
-    interpolation: ($) => seq(token.immediate('$'), alias(token.immediate(/[A-Za-z_][A-Za-z0-9_]*/), $.identifier)),
+    // `$name`, or `$name.field.0`: a dot with a name or a number hard
+    // against it goes with the variable.
+    interpolation: ($) => seq(token.immediate('$'), alias(token.immediate(/[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*/), $.identifier)),
 
     number: ($) => token(/[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?([kKmMgG][bB]|[bB])?/),
 

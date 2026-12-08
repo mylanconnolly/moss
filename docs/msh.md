@@ -129,17 +129,33 @@ error: unknown command 'hello'
 ```
 
 Inside double quotes, `$name` is replaced by that variable's value,
-and `\n`, `\t`, `\"`, `\\` and `\$` are the escapes. Only a plain
-variable is replaced: for a field or a calculation, make the string
-from parts.
+and `\n`, `\t`, `\"`, `\\` and `\$` are the escapes. A dot and a name
+(or a number) hard against the variable reach into it: a record's
+field, a list's item, as deep as the dots go.
 
 ```msh
 > let who = moss; "hi $who!"
 hi moss!
-> let r = { name: moss }; "hi " + $r.name
-hi moss
+> let host = { name: moss, tags: [fast, small], disk: { free: 12 } }
+> "$host.name has $host.disk.free GB free; first tag: $host.tags.0."
+moss has 12 GB free; first tag: fast.
 > "it costs \$5"
 it costs $5
+```
+
+Whether a dot is a field is decided by the value, when the string is
+made. After something that has no fields, a dot is just a dot, so a
+file's name can be built the obvious way. A record that lacks the
+field is an error, not a guess. For anything more than a field, such
+as a calculation, make the string from parts.
+
+```msh
+> let name = notes; "$name.txt"
+notes.txt
+> "$host.nope"
+error: no field 'nope'
+> "there are " + (str (2 + 3)) + " of them"
+there are 5 of them
 ```
 
 Single quotes do not make strings.
@@ -446,23 +462,36 @@ ls | where size > 1mb | get name > big-files.txt
 
 ### if
 
-The condition must be a `bool`. `else if` chains.
+The condition must be a `bool`. `else if` chains. An `if` is a value:
+that of the branch it took, or nothing when it took none. So it can
+stand alone, be the last thing in a function, or go wherever a value
+is wanted.
 
 ```msh
 > let size = 4kb
 > if $size > 1mb { "huge" } else if $size > 1kb { "big" } else { "small" }
 big
+> let label = if $size > 1kb { "big" } else { "small" }; $label
+big
+> "it is " + (if $size == 0 { "empty" } else { "not empty" })
+it is not empty
+> [1, 5, 9] | map { if $it > 4 { "high" } else { "low" } }
+low
+high
+high
+> let none = if false { 1 }; $none == null
+true
 ```
 
-`if` is a statement. Its value is that of the branch it took, which is
-what a function returns when an `if` is the last thing in it, but it
-cannot be written after `let x =` or inside parentheses. For a choice
-that is a value, use `match`.
+Remember that a bare word at the start of a statement is a command, so
+a branch that is one word needs its quotes: `{ "big" }`, not `{ big }`.
 
 ### match
 
 `match` compares a value against patterns, top to bottom, and is the
-value of the first arm that fits. It can go anywhere a value can.
+value of the first arm that fits. Like `if`, it can go anywhere a
+value can. Reach for it when there are more than two cases, or when
+the choice depends on what a value looks like inside.
 
 ```msh
 > let kind = dir
@@ -851,7 +880,7 @@ signature ls
 |---|---|---|
 | `let` | statement | Name a value. |
 | `def` | statement | Name a function. |
-| `if`, `else` | statement | Choose by a bool. |
+| `if`, `else` | statement and expression | Choose by a bool. |
 | `for`, `in` | statement | Once for each item. |
 | `while` | statement | As long as a bool holds. |
 | `match` | expression | Choose by pattern. |
@@ -886,9 +915,8 @@ comparisons, then `not`, `and`, `or`. A comparison cannot be chained:
   the language. A function or a loop yields one value, its last; a
   script shows the value of each top-level statement. A shell supplies
   `note` for a line on the console now.
-- **`if` is not an expression.** `let x = if …` is refused; write
-  `match`.
-- **Only `$name` is replaced inside a string**, not `$name.field`.
+- **Only a variable and its fields are replaced inside a string.**
+  There is no way to put a calculation in one; join the parts with `+`.
 - **A list of like records you write out is a list**, not a table,
   until a verb that works in columns is applied to it. It is shown,
   sorted and selected from as a table; `type` still says `list`.

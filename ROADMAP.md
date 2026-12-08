@@ -252,9 +252,23 @@ and int arithmetic wrapped round in silence, with the least int
 divided by -1 ending the program. All fixed, each with a test: a list
 of like records is a table to the verbs that work in columns and on
 the screen, and an int that does not fit is an error.
+Two of the page's limits were lifted the same day, asked for by the
+user. `if` is a value wherever a value can be written (`let x = if c
+{ a } else { b }`, in parentheses, as a block's answer), nothing when
+no branch is taken. And a string takes a variable's fields:
+`"$f.name"`, `"$l.0"`, as deep as the dots go. Whether a dot is a
+field is the value's to say when the string is made: after something
+with no fields the dot is the string's own, so `"$name.txt"` of a name
+that is a string is unchanged, and a record without the field is an
+error. Twenty-nine strings in the system's own drill scripts already
+wrote `"$r.status"` in their failure messages, which until now said
+the whole record and then ".status"; they now say what their authors
+meant. The editor grammar parses both (regenerated with tree-sitter
+0.26.3), and the lint reads the variable's name from a dotted
+interpolation.
 Open, from the page's own list of limits: nothing prints from the
-middle of a function or loop; `if` is not an expression; only `$name`
-is replaced inside a string; `{}` is a block; a user's function has
+middle of a function or loop; only a variable and its fields are
+replaced inside a string; `{}` is a block; a user's function has
 no `signature`. And the commands (`ls`, `fetch`, `wifi-join`, ...)
 have no reference page: `help` and `signature NAME` are what there is.
 

@@ -47,6 +47,10 @@
           "named": true
         },
         {
+          "type": "if_statement",
+          "named": true
+        },
+        {
           "type": "list",
           "named": true
         },
@@ -450,6 +454,10 @@
           "named": true
         },
         {
+          "type": "if_statement",
+          "named": true
+        },
+        {
           "type": "list",
           "named": true
         },
@@ -615,6 +623,10 @@
             "named": true
           },
           {
+            "type": "if_statement",
+            "named": true
+          },
+          {
             "type": "list",
             "named": true
           },
@@ -736,6 +748,10 @@
           },
           {
             "type": "fn_expression",
+            "named": true
+          },
+          {
+            "type": "if_statement",
             "named": true
           },
           {
@@ -873,6 +889,10 @@
             "named": true
           },
           {
+            "type": "if_statement",
+            "named": true
+          },
+          {
             "type": "list",
             "named": true
           },
@@ -964,6 +984,10 @@
         },
         {
           "type": "fn_expression",
+          "named": true
+        },
+        {
+          "type": "if_statement",
           "named": true
         },
         {
@@ -1190,6 +1214,10 @@
             "named": true
           },
           {
+            "type": "if_statement",
+            "named": true
+          },
+          {
             "type": "list",
             "named": true
           },
@@ -1363,6 +1391,10 @@
           },
           {
             "type": "fn_expression",
+            "named": true
+          },
+          {
+            "type": "if_statement",
             "named": true
           },
           {
@@ -1558,6 +1590,10 @@
           "named": true
         },
         {
+          "type": "if_statement",
+          "named": true
+        },
+        {
           "type": "list",
           "named": true
         },
@@ -1671,6 +1707,10 @@
           },
           {
             "type": "fn_expression",
+            "named": true
+          },
+          {
+            "type": "if_statement",
             "named": true
           },
           {
@@ -2316,6 +2356,10 @@
           "named": true
         },
         {
+          "type": "if_statement",
+          "named": true
+        },
+        {
           "type": "list",
           "named": true
         },
@@ -2396,6 +2440,10 @@
         },
         {
           "type": "fn_expression",
+          "named": true
+        },
+        {
+          "type": "if_statement",
           "named": true
         },
         {
@@ -2497,6 +2545,10 @@
             "named": true
           },
           {
+            "type": "if_statement",
+            "named": true
+          },
+          {
             "type": "list",
             "named": true
           },
@@ -2588,6 +2640,10 @@
           },
           {
             "type": "fn_expression",
+            "named": true
+          },
+          {
+            "type": "if_statement",
             "named": true
           },
           {

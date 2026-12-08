@@ -232,7 +232,8 @@ const Linter = struct {
         if (std.mem.eql(u8, k, "lambda_block")) return l.functionScope(null, ts.child(node, 0), &implicit_names, s);
         if (std.mem.eql(u8, k, "bind_pattern") or std.mem.eql(u8, k, "rest_pattern")) return;
         if (std.mem.eql(u8, k, "variable")) return l.use(node, varName(ts.text(l.src, node)), s);
-        if (std.mem.eql(u8, k, "interpolation")) return l.use(node, ts.text(l.src, ts.child(node, 1)), s);
+        // `$name.field` in a string uses `name`; what follows the dot is the value's.
+        if (std.mem.eql(u8, k, "interpolation")) return l.use(node, std.mem.sliceTo(ts.text(l.src, ts.child(node, 1)), '.'), s);
         if (std.mem.eql(u8, k, "command")) {
             // A command naming a `def` in scope refers to it (any other
             // name is the host's, which the lint cannot know).

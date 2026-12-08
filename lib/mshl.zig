@@ -21,6 +21,8 @@
 //!             | '[' expr,* ']' | record | block | 'true' | 'false' | 'null'
 //!             | 'fn' ['[' params ']'] block | 'match' expr '{' arm* '}'
 //!             | 'try' (block | primary)
+//!             | 'if' expr block ['else' (block|if)]   (a value: the
+//!                                                      branch taken's)
 //!   postfix  := primary ('.' name | '.' index)* ['?']
 //!   record   := '{' (word ':' expr (',' | newline)*)* '}'   (a '{' followed
 //!               by `word:` is a record; otherwise it is a block)
@@ -29,7 +31,9 @@
 //!             | '[' pattern,* ['..' ['$'name]] ']'
 //!             | '{' (word ':' pattern | word),* '}'
 //! Inside `where`, a bare word naming a column of the current row is that
-//! column; elsewhere a bare word is a string. Strings interpolate "$var".
+//! column; elsewhere a bare word is a string. Strings interpolate "$var"
+//! and "$var.field.0": each dotted part is a field while the value in
+//! hand has fields, and from the first that is not, the string's text.
 //!
 //! TYPES are strong and dynamic: nothing, bool, int, string (UTF-8, `len`
 //! in code points), bytes, list, record, table, function, result. Nothing
@@ -1220,9 +1224,31 @@ pub const Interp = struct {
                 var buf: std.ArrayList(u8) = .empty;
                 for (parts) |part| switch (part) {
                     .text => |t| try buf.appendSlice(self.arena, t),
-                    .var_ => |name| {
-                        const v = self.lookup(name) orelse return self.fail("unknown variable ${s}", .{name});
+                    .var_ => |path| {
+                        // `$name`, or `$name.field.0`. Each dotted part
+                        // is a field while what is in hand has fields (a
+                        // record, a table, a list and a number); from
+                        // the first that is not, the rest is the
+                        // string's own text, so "$name.txt" of a name
+                        // that is a string is still that name and ".txt".
+                        var segs = std.mem.splitScalar(u8, path, '.');
+                        const name = segs.first();
+                        var v = self.lookup(name) orelse return self.fail("unknown variable ${s}", .{name});
+                        var tail: []const u8 = "";
+                        while (segs.next()) |seg| {
+                            const has_fields = switch (v) {
+                                .record, .table => true,
+                                .list => std.ascii.isDigit(seg[0]),
+                                else => false,
+                            };
+                            if (!has_fields) {
+                                tail = path[@intFromPtr(seg.ptr) - @intFromPtr(path.ptr) - 1 ..];
+                                break;
+                            }
+                            v = try self.fieldOf(v, seg);
+                        }
                         try renderInline(v, self.arena, &buf);
+                        try buf.appendSlice(self.arena, tail);
                     },
                 };
                 return .{ .str = buf.items };
@@ -1436,7 +1462,7 @@ pub const Interp = struct {
                 .word => {},
                 .var_ => |v| try c.name(v),
                 .interp => |parts| for (parts) |p| switch (p) {
-                    .var_ => |v| try c.name(v),
+                    .var_ => |v| try c.name(std.mem.sliceTo(v, '.')),
                     .text => {},
                 },
                 .field => |f| try c.walk(f.base),
@@ -3451,7 +3477,10 @@ const Parser = struct {
             const body = try p.block();
             return p.mk(.{ .def = .{ .name = name.word, .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .src = p.last_block_src } });
         }
-        if (isWord(t, "if")) return p.ifStmt();
+        if (isWord(t, "if")) {
+            _ = p.take();
+            return p.ifRest();
+        }
         if (isWord(t, "for")) {
             _ = p.take();
             const name = p.take();
@@ -3473,8 +3502,11 @@ const Parser = struct {
         return p.pipeline();
     }
 
-    fn ifStmt(p: *Parser) Error!*Node {
-        _ = p.take(); // if
+    /// What follows an `if` already taken. A statement, and a value
+    /// wherever a value can be written (`let x = if c { a } else { b }`,
+    /// an argument in parentheses): the value of the branch taken, or
+    /// nothing when none is.
+    fn ifRest(p: *Parser) Error!*Node {
         p.setExpr(true);
         const cond = try p.expr();
         const then = try p.block();
@@ -3482,7 +3514,10 @@ const Parser = struct {
         p.setExpr(false);
         if (isWord(p.peekAt(), "else")) {
             _ = p.take();
-            else_ = if (isWord(p.peekAt(), "if")) try p.ifStmt() else try p.block();
+            if (isWord(p.peekAt(), "if")) {
+                _ = p.take();
+                else_ = try p.ifRest();
+            } else else_ = try p.block();
         }
         return p.mk(.{ .if_ = .{ .cond = cond, .then = then, .else_ = else_ } });
     }
@@ -3600,7 +3635,7 @@ const Parser = struct {
     }
 
     fn isKeywordStart(w: []const u8) bool {
-        for ([_][]const u8{ "true", "false", "null", "nothing", "not", "fn", "match", "try", "shape" }) |kw| {
+        for ([_][]const u8{ "true", "false", "null", "nothing", "not", "fn", "match", "try", "shape", "if" }) |kw| {
             if (std.mem.eql(u8, w, kw)) return true;
         }
         return false;
@@ -3776,6 +3811,13 @@ const Parser = struct {
                 }
                 var j = i + 1;
                 while (j < raw.len and (std.ascii.isAlphanumeric(raw[j]) or raw[j] == '_')) j += 1;
+                // `$name.field.0`: a dot with a name or a number hard
+                // against it goes with the variable. Whether it is a
+                // field is the value's to say, when the string is made.
+                while (j + 1 < raw.len and raw[j] == '.' and (std.ascii.isAlphanumeric(raw[j + 1]) or raw[j + 1] == '_')) {
+                    j += 1;
+                    while (j < raw.len and (std.ascii.isAlphanumeric(raw[j]) or raw[j] == '_')) j += 1;
+                }
                 try parts.append(p.a(), .{ .var_ = raw[i + 1 .. j] });
                 i = j - 1;
                 continue;
@@ -3913,6 +3955,7 @@ const Parser = struct {
                 }
                 if (std.mem.eql(u8, w, "shape")) return p.mk(.{ .shape_lit = try p.shapeTerm() });
                 if (std.mem.eql(u8, w, "match")) return p.matchExpr();
+                if (std.mem.eql(u8, w, "if")) return p.ifRest();
                 if (std.mem.eql(u8, w, "try")) {
                     p.setExpr(false);
                     const inner = if (p.peekAt() == .lbrace) try p.block() else blk: {
@@ -4966,6 +5009,50 @@ test "lists and tables add: a view puts literal children beside mapped ones" {
     try expectOut(it, "([{ a: 0 }] + $rows + [{ a: 3 }]) | map { $it.a }", "0\n1\n2\n3\n");
     try expectOut(it, "(type ($rows + $rows))", "list\n");
     try expectRuntime(it, "$rows + 1", "cannot add a table and a int");
+}
+
+test "if is a value wherever a value can be written" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "let x = if 3 > 2 { \"big\" } else { \"small\" }; $x", "big\n");
+    try expectOut(it, "let y = if 1 > 2 { 1 } else if 2 > 1 { 2 } else { 3 }; $y", "2\n");
+    try expectOut(it, "(if true { 1 } else { 2 }) + 10", "11\n");
+    try expectOut(it, "echo (if false { \"a\" } else { \"b\" })", "b\n");
+    try expectOut(it, "[1, 2, 3] | map { if $it > 1 { \"many\" } else { \"one\" } }", "one\nmany\nmany\n");
+    try expectOut(it, "{ size: (if 4kb > 1kb { \"big\" } else { \"small\" }) }.size", "big\n");
+    // No branch taken: nothing.
+    try expectOut(it, "let z = if false { 1 }; $z == null", "true\n");
+    // Still a statement, with the value it always had.
+    try expectOut(it, "if true { \"yes\" }", "yes\n");
+    try expectOut(it, "def sign [n] { if $n < 0 { \"neg\" } else { \"pos\" } }; sign 3", "pos\n");
+    try expectRuntime(it, "let w = if 1 { 2 } else { 3 }", "if: condition is a int, not a bool");
+    // A closure made in a branch sees the function's locals.
+    try expectOut(it, "def mk [n] { let f = if $n > 0 { fn [x] { $x + $n } } else { fn [x] { $x } }; $f }; let g = (mk 5); $g 1", "6\n");
+}
+
+test "a string takes a variable's fields: $name.field and $list.0" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "let f = { name: notes, size: 27, at: { dir: home } }; \"$f.name is $f.size bytes in $f.at.dir\"", "notes is 27 bytes in home\n");
+    try expectOut(it, "let l = [a, b]; \"first $l.0, then $l.1.\"", "first a, then b.\n");
+    try expectOut(it, "let rows = [{ n: 1 }, { n: 2 }]; \"$rows.1.n\"", "2\n");
+    // A dot after something with no fields is the string's own.
+    try expectOut(it, "let name = notes; \"$name.txt\"", "notes.txt\n");
+    try expectOut(it, "let n = 3; \"v$n.5\"", "v3.5\n");
+    try expectOut(it, "\"$l.txt\"", "[a, b].txt\n");
+    try expectOut(it, "\"see $f.name.\"", "see notes.\n");
+    try expectOut(it, "\"$f.name.txt\"", "notes.txt\n");
+    // A record without the field is an error, not a guess.
+    try expectRuntime(it, "\"$f.nope\"", "no field 'nope'");
+    try expectRuntime(it, "\"$l.9\"", "index 9 out of range");
+    try expectRuntime(it, "\"$gone.x\"", "unknown variable $gone");
+    // In a closure the variable is captured by its name, not its path.
+    try expectOut(it, "def mk [r] { fn { \"$r.name!\" } }; let g = (mk { name: moss }); $g", "<fn fn []>\n");
+    try expectOut(it, "def show [r] { let f = fn [x] { \"$r.name $x\" }; $f 1 }; show { name: moss }", "moss 1\n");
 }
 
 test "ints that do not fit are errors, never wrapped" {

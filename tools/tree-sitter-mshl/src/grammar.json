@@ -110,8 +110,12 @@
           "name": "def_statement"
         },
         {
-          "type": "SYMBOL",
-          "name": "if_statement"
+          "type": "PREC",
+          "value": 2,
+          "content": {
+            "type": "SYMBOL",
+            "name": "if_statement"
+          }
         },
         {
           "type": "SYMBOL",
@@ -784,6 +788,10 @@
         {
           "type": "SYMBOL",
           "name": "match_expression"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "if_statement"
         },
         {
           "type": "SYMBOL",
@@ -2028,7 +2036,7 @@
             "type": "IMMEDIATE_TOKEN",
             "content": {
               "type": "PATTERN",
-              "value": "[A-Za-z_][A-Za-z0-9_]*"
+              "value": "[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*"
             }
           },
           "named": true,
