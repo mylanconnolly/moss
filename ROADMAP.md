@@ -3197,10 +3197,22 @@ Order (each step ends gate-green):
    as registers, where every pixel was a bus write alone. On x86_64
    it is still mapped as registers (no PAT entry is set up, and no
    x86 machine has such a device).
-   For the wheel, not started: the driver puts a mouse in its boot
-   protocol, which is three bytes and has no wheel. The wheel needs
-   the mouse's own report format read (its report descriptor) and
-   the controller's driver to hand a control transfer's data back.
+   For the wheel, what was written here was wrong: "the boot
+   protocol is three bytes and has no wheel, so the wheel needs the
+   mouse's report descriptor read". The user's mouse sends a fourth
+   byte in its boot protocol and the driver had read it all along;
+   the wheel worked in every window but the terminal, which did
+   nothing with it (found by the user on the board, 2026-12-07).
+   The terminal now moves its view three rows a step. A mouse that
+   sends three bytes still has no wheel here; that is the report
+   descriptor's work, and not started.
+   A held key did not repeat (the user, same run): a USB keyboard
+   says down and up and nothing between, and repeating is its
+   host's to do. The keyboards' driver now files a held key again
+   after 400 ms and then every 33 ms, the way the virtio keyboard's
+   host does for its driver, so nothing past the driver knows which
+   keyboard it was. The `usbhid` row holds a key and counts it.
+   Open: the pause and rate as a setting.
    Open: 32 bits needs two lines in config.txt, which `update`
    does not write; nothing reads the monitor's EDID; a terminal or
    the desktop on it, and USB keys and pointer into the compositor.
@@ -3442,7 +3454,7 @@ Order (each step ends gate-green):
      them yet: `usb-tally`'s `reports` column counts what a keyboard
      or mouse sends. Open after it: the compositor taking a USB
      keyboard and mouse (it takes one source of each, the virtio
-     ones); a held key repeating; devices with no boot protocol.
+     ones); devices with no boot protocol.
      First run on the board: `reports` 0 with a mouse listed, a find
      on each controller, and the mouse's light on only about half the
      times it is plugged in (an unlit mouse is one the port never

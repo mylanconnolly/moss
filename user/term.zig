@@ -1143,6 +1143,16 @@ fn onContent(ev: wf.Event, log_h: u64, press: bool, left: bool) void {
 }
 
 fn routePointer(ev: wf.Event, log_h: u64) void {
+    // The wheel moves the view three rows a step, toward what was
+    // said earlier when it turns away from the user.
+    const wheel = shared.ptrWheel(ev.btn);
+    if (wheel != 0) {
+        const by: usize = @as(usize, @abs(wheel)) * 3;
+        if (wheel > 0) scroll_off += by else scroll_off -= @min(by, scroll_off);
+        render();
+        push();
+        return;
+    }
     const left = ev.btn & 1 != 0;
     const press = left and !ptr_left;
     const in_title = ev.y < wf.title_h;

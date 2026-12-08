@@ -1119,8 +1119,11 @@ Not done: nothing reads these on a machine whose keyboard is USB (the
 compositor takes one source of keys and one pointer, and they are the
 virtio ones; the Pi has no display yet). The two units are started
 with the `serial` profile only so that `usb-tally`'s `reports` column
-shows a device's reports arriving. Also not done: a held key
-repeating, the keyboard's lights, devices with no boot protocol.
+shows a device's reports arriving. A held key repeats in the keyboards' driver (2026-12-07): the
+device says down and up only, so a third thread files the key again
+after 400 ms and every 33 ms, and waits on a bell while nothing is
+held. Also not done: the keyboard's lights, devices with no boot
+protocol.
 
 **The cache and a transfer's buffer (2026-12-07, paid for on the Pi
 5).** DMA memory is cached memory on aarch64, and `dc civac` writes a

@@ -30,13 +30,19 @@
 //! its token) until there is something for it. A report filed rings a
 //! bell the first is bound to.
 //!
-//! Not done: a held key repeating; the lights (caps lock); a device
+//! A held key repeats here, because nothing else can: a USB keyboard
+//! says a key went down and says it came up, and what a key does
+//! while held is its host's to decide. A third thread files the key
+//! again, as the virtio keyboard's host does for its driver, after a
+//! pause and then at a rate; it waits on a bell while nothing is held.
+//!
+//! Not done: the pause and rate as a setting; the lights (caps lock); a device
 //! that speaks only its own report format (some gaming mice, every
 //! touchpad and tablet).
 //!
 //! `arg` 1 and 3 are the two as the drill runs them (profile
 //! `usbhid`): QEMU's keyboard and mouse on its controller, the mouse
-//! moved and clicked and then a key typed from the host.
+//! moved and clicked, a key typed from the host, and a key held.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -97,15 +103,68 @@ var before_buttons: ?u32 = null;
 var n_keyboards: u32 = 0;
 var n_mice: u32 = 0;
 
-fn fileKey(code: u16, down: bool) void {
-    lock();
-    defer unlock();
-    const c = decoder.feed(code, @intFromBool(down));
-    if (c == 0) return;
+/// The key that is repeating (0: none) and when it is next due. The
+/// last key to go down that typed something; a modifier going down or
+/// up beside it changes what it types and not that it repeats.
+var held_code: u16 = 0;
+var held_due: u64 = 0;
+var held_bell: u64 = 0;
+const repeat_after_ms = 400;
+const repeat_every_ms = 33;
+
+/// `value` as the keyboard decoder takes it: 0 up, 1 down, 2 again.
+/// Caller holds the lock.
+fn typed(code: u16, value: u32) bool {
+    const c = decoder.feed(code, value);
+    if (c == 0) return false;
     const next = (keys_tail + 1) % keys.len;
-    if (next == keys_head) return; // full: dropped
+    if (next == keys_head) return true; // full: dropped
     keys[keys_tail] = c;
     keys_tail = next;
+    return true;
+}
+
+fn fileKey(code: u16, down: bool) void {
+    lock();
+    const said = typed(code, @intFromBool(down));
+    var began = false;
+    if (down and said) {
+        held_code = code;
+        held_due = usys.nowMs() + repeat_after_ms;
+        began = true;
+    } else if (!down and code == held_code) {
+        held_code = 0;
+    }
+    unlock();
+    if (began) _ = usys.notifySignal(held_bell, 1);
+}
+
+var repeater_stack: [16 << 10]u8 align(16) = undefined;
+fn repeater(_: u64) callconv(.c) void {
+    while (true) {
+        lock();
+        const code = held_code;
+        const due = held_due;
+        unlock();
+        if (code == 0) {
+            _ = usys.notifyWait(held_bell);
+            continue;
+        }
+        const now = usys.nowMs();
+        if (now < due) {
+            usys.sleepMs(due - now);
+            continue;
+        }
+        lock();
+        // Still that key, and not let go and pressed again meanwhile.
+        const again = held_code == code and held_due == due;
+        if (again) {
+            _ = typed(code, 2);
+            held_due = now + repeat_every_ms;
+        }
+        unlock();
+        if (again) _ = usys.notifySignal(bell, 1);
+    }
 }
 
 fn fileMouse(m: hid.Mouse) void {
@@ -216,6 +275,8 @@ fn look(c: *Controller) void {
         if (!o.live or o.seen) continue;
         o.live = false;
         lock();
+        // A keyboard pulled out with a key down never says it came up.
+        if (o.kind == .keyboard) held_code = 0;
         if (o.kind == .keyboard) n_keyboards -= 1 else n_mice -= 1;
         unlock();
     }
@@ -346,10 +407,13 @@ fn serve(chan_h: u64) noreturn {
 
 /// The drill. The mice's driver: the host moves the mouse and presses
 /// its left button; it says so and stays. The keyboards': the host
-/// then types `a`, and its exit ends the boot.
+/// then types `a` and holds `b`, which repeats, and its exit ends the
+/// boot.
 fn drill() noreturn {
     var ready = false;
-    var typed = false;
+    var typed_a = false;
+    var said_a = false;
+    var held: u32 = 0;
     var moved = false;
     var pressed = false;
     while (true) {
@@ -362,7 +426,8 @@ fn drill() noreturn {
         while (keys_head != keys_tail) {
             const c = keys[keys_head];
             keys_head = (keys_head + 1) % keys.len;
-            if (c == 'a') typed = true;
+            if (c == 'a') typed_a = true;
+            if (c == 'b') held += 1;
         }
         while (frames_head != frames_tail) {
             const f = frames[frames_head];
@@ -377,8 +442,12 @@ fn drill() noreturn {
             }
         }
         unlock();
-        if (typed) {
+        if (typed_a and !said_a) {
+            said_a = true;
             _ = usys.log(log_h, "usbhid: the key a was typed");
+        }
+        if (typed_a and held >= 4) {
+            _ = usys.log(log_h, "usbhid: the held key b repeated");
             _ = usys.log(log_h, "usbhid-test: PASS");
             usys.exit(0);
         }
@@ -397,6 +466,12 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         c.cap = setup.capAt(.usb, i);
         if (c.cap == 0) continue;
         if (usys.threadCreate(reader, i, &c.stack) != .ok) usys.exit(178);
+    }
+    if (mine == .keyboard) {
+        const hb = usys.notifyCreate();
+        if (hb.err != .ok) usys.exit(179);
+        held_bell = hb.data[0];
+        if (usys.threadCreate(repeater, 0, &repeater_stack) != .ok) usys.exit(179);
     }
     if (arg & 0xff == 1 or arg & 0xff == 3) drill();
     serve(chan_h);

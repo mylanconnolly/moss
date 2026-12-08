@@ -99,7 +99,7 @@ const specs = [_]Spec{
     .{ .name = "term", .kind = .term, .pass = "term-test: PASS", .extra = "term: rendered", .always_extra = "fontsvc: hinting 'IBM Plex Mono'", .append = "profile=term" },
     // The USB drill: the host controller's driver reads the keyboard
     // that is there, then a tablet the runner plugs in and pulls out.
-    .{ .name = "usbhid", .kind = .usbhid, .pass = "usbhid-test: PASS", .extra = "usbhid: the pointer moved", .always_extra = "usbhid: the key a was typed", .extra2 = "usbhid: the left button was pressed", .append = "profile=usbhid" },
+    .{ .name = "usbhid", .kind = .usbhid, .pass = "usbhid-test: PASS", .extra = "usbhid: the pointer moved", .always_extra = "usbhid: the key a was typed", .extra2 = "usbhid: the left button was pressed", .extra3 = "usbhid: the held key b repeated", .append = "profile=usbhid" },
     .{ .name = "usb", .kind = .usb, .pass = "usb-test: PASS", .extra = "usb: a second device was plugged in and read", .always_extra = "\"QEMU USB Keyboard\" by \"QEMU\"", .extra2 = "usb: it was pulled out and forgotten", .append = "profile=usb" },
     .{ .name = "input", .kind = .input, .pass = "input-test: PASS", .extra = "input: key", .append = "profile=input" },
     .{ .name = "ptr", .kind = .ptr, .pass = "ptr-test: PASS", .extra = "ptr: click", .append = "profile=ptr", .timeout_s = 120 },
@@ -2725,6 +2725,14 @@ fn usbhidInject(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, "QMP could not type a key", log_path);
         return false;
     }
+    if (!try waitLogN(log_path, "usbhid: the key a was typed", 1, "the typed key was not read", spec, polls)) return false;
+    // A key held: the device says it once; its driver repeats it.
+    if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"b\"}}}]}}")) {
+        reportFailure(spec.name, "QMP could not hold a key", log_path);
+        return false;
+    }
+    if (!try waitLogN(log_path, "usbhid: the held key b repeated", 1, "a held key did not repeat", spec, polls)) return false;
+    _ = q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"b\"}}}]}}");
     return true;
 }
 
