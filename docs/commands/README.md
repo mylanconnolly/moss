@@ -27,6 +27,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`any`](any.md) | Whether a function is true of at least one item. |
 | [`ceil`](ceil.md) | Round a number up. |
 | [`check`](check.md) | Test a value against a shape. |
+| [`collect`](collect.md) | A list of results as one result. |
 | [`echo`](echo.md) | Join its arguments into one string, with spaces between. |
 | [`err`](err.md) | Make a result that says something failed, and why. |
 | [`filter`](filter.md) | Keep the items for which a function is true. |
@@ -54,10 +55,12 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`round`](round.md) | Round a number to the nearest whole number. |
 | [`select`](select.md) | Keep only the named columns of a table, or fields of a record. |
 | [`signature`](signature.md) | Show what a command takes and answers. |
+| [`skip-while`](skip-while.md) | The items from the first that fails a test. |
 | [`sort`](sort.md) | A list's items in order, smallest first. |
 | [`sort-by`](sort-by.md) | Put a table's rows in the order of one column. |
 | [`split`](split.md) | Cut a string at each separator. |
 | [`str`](str.md) | Write any value as a string. |
+| [`take-while`](take-while.md) | The items up to the first that fails a test. |
 | [`to-bytes`](to-bytes.md) | Turn a string into the bytes it is stored as. |
 | [`to-data`](to-data.md) | Write a value as text in the language's own notation. |
 | [`to-json`](to-json.md) | Write a value as JSON. |

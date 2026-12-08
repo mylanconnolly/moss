@@ -238,6 +238,8 @@ answers as a value.
 | `map`, `reduce` | verb | Every item to a new list, or to one value. |
 | `sort-by`, `select`, `get`, `keys`, `merge` | verb | Tables and records. |
 | `sort`, `uniq`, `group-by` | verb | A list in order; each item once; rows gathered by a column. |
+| `take-while`, `skip-while` | verb | The items before, or from, the first that fails a test. |
+| `collect` | verb | A list of results as one result. |
 | `range` | verb | A run of ints. |
 | `lines`, `split`, `join` | verb | Text and lists of text. |
 | `str`, `int`, `float`, `round`, `floor`, `ceil` | verb | Conversions. |
@@ -261,10 +263,13 @@ met:
   the language. A function or a loop yields one value, its last; a
   script shows the value of each top-level statement. A shell supplies
   `note` for a line on the console now.
-- **Only a variable and its fields go inside `${...}` in a string.**
-  There is no way to put a calculation in one; join the parts with `+`.
-- **No `break`, `continue` or `return`**, and a function takes a fixed
-  number of arguments.
+- **Only a variable and its fields go inside `${...}` in a string**,
+  by decision. For a calculation, name it first or join the parts
+  with `+`.
+- **No `break`, `continue` or `return`**, by decision: `if` and
+  `match` are values, `?` leaves with an `err`, and `find`,
+  `take-while` and `collect` stop a pipeline early.
+- **A function takes a fixed number of arguments.**
 - **`{}` is an empty block**, not an empty record.
 - Strings are compared byte by byte: `"a" == "A"` is false, and order
   is not a language's alphabetical order.

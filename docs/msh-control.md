@@ -312,6 +312,61 @@ error: while: condition is a int, not a bool
 The system's own scripts use it to wait for something: the first-start
 setup asks for an account `while (not (enrolled)) { ... }`.
 
+## No break, continue or return
+
+msh has none of the three, by decision. A function's answer is the
+value of its last statement, and `if` and `match` are values, so the
+paths through a function are the branches of an expression and not
+jumps out of it. This is how Elixir does it.
+
+What each would have been for is written another way.
+
+**Leaving a function early.** The checks go first, as an `if` or a
+`match` whose other branch is the rest of the function:
+
+```msh
+> def describe [f] { if $f.size == 0 { "empty" } else { let kb = $f.size / 1024; "${kb} KB" } }
+> describe { size: 0 }
+empty
+> describe { size: 4096 }
+4 KB
+```
+
+When the reason to leave is a failure, that is what
+[`?`](msh-errors.md) is.
+
+**Stopping a loop early.** The test goes in the `while` condition, or
+the loop is a verb: `find` for the first item that fits, `any` and
+`all` for a yes or no, `first` for a count, and `take-while` for
+everything up to the first item that does not fit.
+
+```msh
+> [3, 8, 12, 5, 20] | find { $it > 10 }
+12
+> [3, 8, 12, 5, 20] | take-while { $it < 10 }
+3
+8
+> [3, 8, 12, 5, 20] | any { $it > 10 }
+true
+> let n = 1; while $n < 100 and $n % 7 != 0 { let n = $n + 1 }; $n
+7
+```
+
+**Skipping one turn.** `filter` or `where` first, then the work on
+what is left:
+
+```msh
+> [1, 2, 3, 4] | filter { $it % 2 == 0 } | map { $it * 10 }
+20
+40
+```
+
+The reason for the decision: a block given to `map` is a function, so
+a `return` or a `break` inside one would have to mean either "this
+turn only", which surprises, or "the function around it", which makes
+`map` answer something other than a list and breaks blocks that are
+kept and called later, as a server's handler is.
+
 ## Blocks and where a `let` lands
 
 `if`, `for`, `while`, `try` and a `match` arm do not make a scope of
@@ -330,10 +385,8 @@ see](msh-functions.md#what-a-function-can-see).
 
 ## Known limits
 
-- **There is no `break`, `continue` or `return`.** A loop runs to its
-  end. To stop early, put the test in the `while` condition, or use
-  `find`, `any` or `first` on a list. A function answers its last
-  value; `?` is the one thing that leaves early.
+- **There is no `break`, `continue` or `return`**, by decision: see
+  [above](#no-break-continue-or-return).
 - **`for` and `while` are statements, not values.** They cannot go
   after `let` or in parentheses.
 - **A literal pattern is strict about type**: `2` does not fit `2.0`.

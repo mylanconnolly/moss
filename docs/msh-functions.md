@@ -342,8 +342,10 @@ limit and cost one function call's memory however long the list is.
 
 ## Leaving early: ?
 
-A function runs to its last statement. There is no `return`. The one
-thing that ends a function early is `?` after a
+A function runs to its last statement. There is no `return`, by
+decision: the checks go first, as an `if` or `match` whose other
+branch is the rest. The one thing that ends a function early is `?`
+after a
 [result](msh-errors.md): when the result is an `err`, the function
 stops there and that `err` is its answer.
 
@@ -358,8 +360,9 @@ ok 3 err not a number: two
 - **The number of arguments is fixed.** No optional parameters, no
   defaults, none that gather the rest, and no named arguments. A record
   does the work of named ones.
-- **No `return`.** `?` leaves early with an `err`; otherwise the last
-  statement is the answer.
+- **No `return`**, by decision. `?` leaves early with an `err`;
+  otherwise the last statement is the answer. See [Decisions and
+  loops](msh-control.md#no-break-continue-or-return).
 - **A function's bare name as an argument is a string.** `map twice`
   is refused; write `map $twice`.
 - **A block sees only `$it`** (and `$acc` in `reduce`).

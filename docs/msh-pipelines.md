@@ -227,6 +227,25 @@ true
 `find` answers the first item that fits, or nothing. `all` of an empty
 list is true: nothing in it fails.
 
+### take-while and skip-while
+
+`take-while F` keeps the items for as long as `F` is true and stops at
+the first for which it is not. `skip-while F` is the rest: everything
+from that item on. Neither asks about the items after the stop. This
+is how a pipeline stops early.
+
+```msh
+> [1, 2, 5, 1] | take-while { $it < 3 }
+1
+2
+> [1, 2, 5, 1] | skip-while { $it < 3 }
+5
+1
+> "one two stop three" | split | take-while { $it != stop }
+one
+two
+```
+
 ## Arranging
 
 ### sort-by
@@ -570,6 +589,8 @@ which [`from-data`](msh-data.md) reads back.
 | `where` | list or table | a condition | The items that fit. |
 | `filter` | list or table | a function | The items for which it is true. |
 | `find` | list or table | a function | The first such item, or nothing. |
+| `take-while`, `skip-while` | list or table | a function | The items before, or from, the first that fails. |
+| `collect` | list of results | | One result: [`ok` with all, or the first `err`](msh-errors.md#many-results-at-once-collect). |
 | `any`, `all` | list or table | a function | A bool. |
 | `first`, `last` | list or table | an optional count | One item or nothing; with a count, a list. |
 | `reverse` | list or table | | The items, last first. |

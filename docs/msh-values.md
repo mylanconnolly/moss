@@ -329,8 +329,10 @@ error: in a string a variable is written ${who}; for a dollar sign, \$
 it costs $5, or $who
 ```
 
-Only a variable and its fields are replaced. For a calculation, make
-the string from parts with `+` and `str`:
+Only a variable and its fields go in the braces, by decision: a
+string stays something that can be read at a glance. For a
+calculation, name the answer first, or make the string from parts with
+`+` and `str`:
 
 ```msh
 > "there are " + (str (2 + 3)) + " of them"

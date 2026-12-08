@@ -519,7 +519,7 @@ pub const Host = struct {
 /// Commands and keywords defined by the language itself.
 pub const builtin_names = [_][]const u8{
     "echo",   "len",       "first",   "last",      "reverse",  "where",      "sort-by", "select",
-    "sort",   "uniq",      "group-by",
+    "sort",   "uniq",      "group-by", "take-while", "skip-while", "collect",
     "get",    "merge",     "lines",   "keys",      "let",      "def",        "fn",      "if",
     "for",    "while",     "match",   "try",       "use",      "not",        "and",     "or",
     "true",   "false",     "null",    "else",      "in",       "ok",         "err",     "map",
@@ -580,6 +580,9 @@ const builtin_sigs = [_]BuiltinSig{
     .{ .name = "any", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .bool } },
     .{ .name = "all", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .bool } },
     .{ .name = "find", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .any } },
+    .{ .name = "take-while", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .list } },
+    .{ .name = "skip-while", .sig = .{ .params = &.{S.fn_param}, .input = S.in_list, .ret = .list } },
+    .{ .name = "collect", .sig = .{ .input = S.in_list, .ret = .result } },
     .{ .name = "range", .sig = .{ .params = &.{ .{ .name = "from", .shape = .int }, .{ .name = "to", .shape = .int } }, .ret = S.ints } },
     .{ .name = "join", .sig = .{ .params = &.{.{ .name = "separator", .shape = .string, .optional = true }}, .input = .{ .required = S.strings }, .ret = .string } },
     .{ .name = "split", .sig = .{ .params = &.{.{ .name = "separator", .shape = .string, .optional = true }}, .input = .{ .required = .string }, .ret = S.strings } },
@@ -2305,6 +2308,33 @@ pub const Interp = struct {
             }
             if (v == .table) return try tableize(self.arena, .{ .list = keep.items });
             return .{ .list = keep.items };
+        }
+        if (eql(u8, name, "take-while") or eql(u8, name, "skip-while")) {
+            // The items before the first for which the function is not
+            // true, or the ones from it on. This is how a pipeline
+            // stops early: the language has no `break`.
+            const v = input.?;
+            const items = try self.itemsOf(v, name);
+            var n: usize = 0;
+            while (n < items.len) : (n += 1) {
+                if (!try self.condition(try self.callValue(args[0], &.{items[n]}, null, null), name)) break;
+            }
+            const part = if (eql(u8, name, "take-while")) items[0..n] else items[n..];
+            if (v == .table) return try tableize(self.arena, .{ .list = part });
+            return .{ .list = part };
+        }
+        if (eql(u8, name, "collect")) {
+            // A list of results as one result: `ok` with every value, or
+            // the first `err`. It is how many things that can each fail
+            // are asked for as a whole: `($xs | map { int $it } | collect)?`.
+            const items = try self.itemsOf(input.?, "collect");
+            const vals = try self.arena.alloc(Value, items.len);
+            for (items, 0..) |item, i| {
+                if (item != .result) return self.fail("collect: item {d} is a {s}, not a result", .{ i, item.typeName() });
+                if (!item.result.ok) return item;
+                vals[i] = item.result.val;
+            }
+            return try self.mkResult(true, try tableize(self.arena, .{ .list = vals }));
         }
         if (eql(u8, name, "reduce")) {
             const items = try self.itemsOf(input.?, "reduce");
@@ -5600,6 +5630,29 @@ test "what comes down the pipe is $in for the stage it comes to" {
     try expectOut(it, "[3, 4] | $in.1", "4\n");
     // A block is a function: its `$in` is its own.
     try expectOut(it, "[1, 2] | map { ($in) == null }", "true\ntrue\n");
+}
+
+test "take-while, skip-while and collect: stopping early without a break" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "[1, 2, 5, 1] | take-while { $it < 3 }", "1\n2\n");
+    try expectOut(it, "[1, 2, 5, 1] | skip-while { $it < 3 }", "5\n1\n");
+    try expectOut(it, "[5, 1] | take-while { $it < 3 } | len", "0\n");
+    try expectOut(it, "[] | skip-while { $it < 3 } | len", "0\n");
+    try expectOut(it, "[{ n: 1 }, { n: 9 }, { n: 2 }] | take-while { $it.n < 5 } | get n", "1\n");
+    try expectRuntime(it, "[1] | take-while { $it }", "take-while: condition is a int, not a bool");
+    // The function is not asked about what comes after the stop.
+    try expectOut(it, "[1, 5, x] | take-while { $it < 3 }", "1\n");
+    try expectOut(it, "echo ([\"1\", \"2\"] | map { int $it } | collect)", "ok [1, 2]\n");
+    try expectOut(it, "echo ([\"1\", \"x\", \"y\"] | map { int $it } | collect)", "err not a number: x\n");
+    try expectOut(it, "echo ([] | collect)", "ok []\n");
+    try expectOut(it, "def all-ints [xs] { ok (($xs | map { int $it } | collect)? | reduce 0 { $acc + $it }) }; echo (all-ints [\"1\", \"2\"]) (all-ints [\"1\", \"x\"])", "ok 3 err not a number: x\n");
+    try expectRuntime(it, "[(ok 1), 2] | collect", "collect: item 1 is a int, not a result");
+    // The words another language would have are not this one's.
+    try expectRuntime(it, "for x in [1] { break }", "unknown command 'break'");
+    try expectRuntime(it, "def f { return 1 }; f", "unknown command 'return'");
 }
 
 test "what was quietly wrong says so" {

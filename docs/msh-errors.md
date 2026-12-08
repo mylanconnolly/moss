@@ -168,11 +168,19 @@ err not a number: x
 30
 ```
 
-To stop at the first failure, use a loop, whose body is not a
-function:
+### Many results at once: collect
+
+To fail as a whole when any one fails, let the block answer its
+result, and turn the list of results into one result with `collect`:
+`ok` with every value, or the first `err`. Then the `?` is outside the
+block, and leaves the function it is written in.
 
 ```msh
-> def all-ints [texts] { let out = []; for t in $texts { let out = $out + [(int $t)?] }; ok $out }
+> echo (["1", "2", "3"] | map { int $it } | collect)
+ok [1, 2, 3]
+> echo (["1", "x", "3"] | map { int $it } | collect)
+err not a number: x
+> def all-ints [texts] { let ns = ($texts | map { int $it } | collect)?; ok $ns }
 > echo (all-ints ["1", "2"])
 ok [1, 2]
 > echo (all-ints ["1", "x", "3"])
@@ -299,7 +307,11 @@ error: int: value is a list, not string | int | float
   an error that stops the line. Use `match`, or wrap the steps in a
   function.
 - **`?` in a block leaves the block**, not the function the block is
-  written in.
+  written in. `collect` and a `?` outside the block is the way to fail
+  as a whole.
+- **There is no `return`.** `?` is the only thing that leaves a
+  function early, and only with an `err`. That is by decision: see
+  [Decisions and loops](msh-control.md#no-break-continue-or-return).
 - **`try` gives the message only.** The kind of error cannot be
   matched on except as text.
 - **A result's two sides are reached only by `match`, `?` and `try`.**
