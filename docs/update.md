@@ -1,0 +1,91 @@
+# Updating
+
+## In one breath
+
+A moss machine is brought up to date with one command, `update`, typed
+at its serial shell. It asks a server you name whether there is a
+newer version, shows what changed and who vouches for it, and on a yes
+downloads it, checks every byte against a signed list, and writes it
+where the machine starts from. The version that is running keeps
+running until the next restart, and a download that is wrong in any
+way is refused before anything is written.
+
+## How it works
+
+The update server is an ordinary web server with one directory per
+board. In it: the new system image, a *manifest* listing the version,
+what changed, and each file's size and SHA-256, and the manifest's
+signature.
+
+```mermaid
+sequenceDiagram
+  participant You as you, at the shell
+  participant Sh as the shell's update commands
+  participant Up as the update service
+  participant Srv as the update server
+  You->>Sh: update
+  Sh->>Srv: fetch the manifest and its signature
+  Sh->>Up: is this one you would take?
+  Up-->>Sh: yes, signed by this system's key (or why not)
+  Sh-->>You: what is running, what is offered, what changed
+  You->>Sh: yes
+  Sh->>Srv: fetch the files the manifest names
+  Sh->>Up: install what is in this directory
+  Note over Up: reads the manifest, signature and files itself,<br/>checks each, writes, reads back and checks again
+  Up-->>You: installed; restart to run it
+```
+
+The commands at the shell only fetch and carry answers. The **update
+service** is a separate program that holds the boot partition and the
+key updates must be signed by. It trusts nothing it is told: it reads
+the manifest, the signature and the files itself. So a compromised
+shell, or a server that lies, can at worst fail to update the machine.
+
+A system built with an update key refuses a manifest that is unsigned,
+signed by another key, altered after signing, or older than what is
+running. That is why the server can be plain HTTP: nobody on the way
+can change an update and still have it accepted.
+
+## The commands
+
+| Command | What it does |
+|---|---|
+| `update-server URL` | Sets where updates come from. Remembered. |
+| `update-check` | Says whether the server has something newer, and changes nothing. |
+| `update` | The same, then asks, downloads, checks and installs. |
+| `update-now` | Installs what the server has without asking. |
+| `power restart` | Restarts into the new version. `power shutdown` turns the machine off. |
+
+## Serving updates
+
+On the computer the system is built on, in the repository:
+
+| Command | What it does |
+|---|---|
+| `tools/rpi5-update.sh keygen` | Makes the signing key, once. It is kept in `~/.config/moss/update.key`, never in the repository and never on the server. Back it up. |
+| `tools/rpi5-update.sh` | Builds the current version, signs its manifest, and serves it on port 8642. |
+| `tools/rpi5-update.sh publish` | Builds and signs without serving. |
+| `tools/rpi5-update.sh serve` | Serves what was last published. |
+
+The manifest's list of changes is the commit subjects since the last
+version published.
+
+## Known limits
+
+- `update` runs at the serial shell only; there is no update button on
+  the desktop.
+- A system built before its key existed takes unsigned updates, and
+  says so at every step. It starts taking signed ones only from the
+  first version built with the key, which it must take once unsigned.
+- The new version replaces the old on the boot partition: there is no
+  return to the previous one if the new one does not start. The SD card you
+  installed from is the way back.
+- If the signing key is lost, machines built with it cannot be updated
+  over the network again; they have to be reinstalled.
+
+## Dig deeper
+
+- [Getting started](start.md): where updating fits.
+- [Boot and init](boot.md): what the boot partition holds.
+- `tools/rpi5-update.sh` and `boot/conf/msh/update.msh`: both sides,
+  each with a header that says what it does.

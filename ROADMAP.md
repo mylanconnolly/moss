@@ -224,9 +224,13 @@ Open: the site is not published until the repository's Pages source is
 set to GitHub Actions and the work is pushed; a Help window on the
 desktop (the web engine can show the HTML; today help is text in a
 terminal); search; a pager (a page scrolls past); diagrams inside the
-system are their source; and the pages themselves are for someone
-changing moss, so help for someone using it (setting up, the desktop,
-Settings, Wi-Fi, updating) is still to be written. The `shell` row
+system are their source. The pages were all for someone changing
+moss; four for someone using it were written the same day (`start`,
+`desktop`, `update`, `wifi`), each claim checked against the code or
+the scripts it describes, and the index and the site's list are in
+two groups. Still unwritten for a user: Settings page by page, Files
+and the Editor, accounts after the first, and what to do when a start
+goes wrong. The `shell` row
 asks the system shell for help and the `login` row a user's session;
 the desktop's Terminal is given the same view and no row asks there.
 

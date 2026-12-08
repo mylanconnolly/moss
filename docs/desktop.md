@@ -1,0 +1,128 @@
+# The desktop
+
+## In one breath
+
+After you sign in, moss shows a desktop: a bar across the top with
+menus and a clock, a dock at the bottom with the applications, and
+windows you can move, resize, maximize and minimize. Every window is
+its own sandboxed program, given only what it needs: the editor can
+reach the files you open with it and nothing else, and a web page
+cannot reach your files at all. Signing out ends everything you
+started and returns to the login screen.
+
+## Signing in and out
+
+The login screen asks for a name and a passphrase. It is a *trusted*
+window: its three dots are grey and do nothing, what you type into it
+reaches no other program, and only the system can put one up, so a
+program cannot imitate it to collect your passphrase.
+
+To leave, open the **Moss** menu at the left end of the top bar:
+
+| Item | What it does |
+|---|---|
+| Applications… | Lists every application, including the ones not on the dock. |
+| About This System | What this system is. |
+| Settings… | Opens Settings. |
+| Log Out | Ends your session; the login screen returns. |
+| Restart, Shut Down | The whole machine. |
+
+## The applications
+
+On the dock:
+
+| Application | What it is for |
+|---|---|
+| Settings | Appearance (text size, light or dark, contrast), language, display resolution, and the network's interfaces. |
+| Files | Browse your files and open text documents. |
+| Terminal | The `msh` shell in a window. |
+| Editor | Text documents, in tabs. |
+| Web | A browser whose pages are each a sandboxed program. |
+| Demo | The controls the interface is built from, to look at. |
+
+From **Applications…** only: **Activity** (what is running, what it
+costs, and a way to stop an application), **Console** (the machine's
+log; an administrator's only) and **Nodes** (other moss machines
+pooled with this one).
+
+An application that is running has a lit pill on the dock; clicking
+the pill brings its window forward, or back from minimized.
+
+## Windows
+
+The three dots at a window's top left are close (red), minimize
+(yellow) and maximize (green). Drag a window by its title bar. Dragged
+to the left or right edge of the screen and let go, it takes that half;
+dragged to the top, it is maximized. The menus in the top bar belong
+to the window that has the keyboard, and change as you switch.
+
+## Keys
+
+`Cmd` below is the key with the Windows or Command symbol.
+
+| Keys | What they do |
+|---|---|
+| `Alt`+`Tab` | The next window; brings back a minimized one. |
+| `Cmd`+`Space` | The list of applications. |
+| `F10` | Move to the menu bar; arrows and `Enter` from there. |
+| `Cmd`+`W` | Close the window. |
+| `Cmd`+`C`, `X`, `V` | Copy, cut, paste. |
+| `Cmd`+`A` | Select all. |
+| `Cmd`+`Z`, `Shift`+`Cmd`+`Z` | Undo, redo. |
+| `Cmd`+`N`, `O`, `S` | New, open, save a document. `Shift`+`Cmd`+`S` saves under a new name. |
+| `Cmd`+`F` | Find. `Alt`+`Cmd`+`F` replaces. |
+| `Ctrl`+`Tab`, `Shift`+`Ctrl`+`Tab` | The next and previous tab. |
+| `Tab`, `Shift`+`Tab` | The next and previous control in a window. |
+
+A key held down repeats after a moment.
+
+## Saving and opening files
+
+Open and Save are one dialog, run as its own program. It shows your
+files; the application that asked gets back only the one document you
+chose. In the Save dialog, **New Folder** turns the name field into
+the folder's name: type it and press `Enter`, and the dialog is inside
+the new folder with your file's name back in the field.
+
+Your files are in your home, which is encrypted under a key your
+passphrase unlocks. Other users cannot read it, and neither can the
+system while you are signed out.
+
+## The terminal
+
+The Terminal runs `msh`. `help` there lists the commands and these
+pages; `help desktop` is this one.
+
+| Do this | To |
+|---|---|
+| Turn the mouse wheel, or `PageUp` / `PageDown` | Scroll back through what was printed. Typing returns to the bottom. |
+| Drag across text | Select it; it is copied when you let go. |
+| Middle-click | Paste. |
+| `Ctrl`+`R` | Search the commands you have typed before. Type to narrow, arrows to choose, `Enter` to take one, `Ctrl`+`G` to cancel. |
+| `Tab` | Complete a command or a file's name. |
+
+See [the shell](shell.md) for the language.
+
+## Known limits
+
+- The pause before a held key repeats, and its rate, are fixed.
+- `Escape` leaves the history search only when the next key is
+  pressed; `Ctrl`+`G` leaves at once.
+- A program that draws on the whole terminal by row and column (a
+  full-screen editor in the terminal) does not work; the Editor
+  application is the editor.
+- A window is not resized by dragging its edge: it is the size it
+  opens at, half the screen, or all of it.
+- There is no Help window yet: these pages are read in the Terminal
+  with `help`, or on the site.
+- A mouse that reports only movement and buttons in its simplest mode
+  has no wheel here.
+- On a Raspberry Pi the screen is 1920×1080 whatever the monitor.
+
+## Dig deeper
+
+- [Users and sessions](users.md): what signing in does.
+- [Filesystems and views](filesystem.md): what a program can and
+  cannot see of your files.
+- [The web](web.md): how a page is confined.
+- [The shell](shell.md): the language the Terminal speaks.

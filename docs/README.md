@@ -31,7 +31,20 @@ page says "not yet" where that is the truth. **Layered, not diluted:**
 the plain version at the top is simpler, never less true, than the
 detail below it.
 
-## Pages
+## Using moss
+
+For someone sitting at a machine that runs it.
+
+| Page | What it covers |
+|---|---|
+| [Getting started](start.md) | From nothing to a desktop on a Raspberry Pi 5: the SD card, installing to the drive, the first start's three questions, updating. |
+| [The desktop](desktop.md) | Signing in and out, the applications, windows, the keys, saving files, the terminal. |
+| [Updating](update.md) | `update` and what it checks before it installs anything; serving updates from the build computer. |
+| [Wi-Fi](wifi.md) | Joining a wireless network, the commands, what is saved and what is not done. |
+
+## How moss is built
+
+For someone reading or changing the system.
 
 | Page | What it covers |
 |---|---|
@@ -73,8 +86,7 @@ nothing else lists them. A link to another page is to its file
 (`ipc.md#channels`), which each place rewrites for itself.
 
 Not there yet: a Help window on the desktop (the pages are text in a
-terminal only), search across pages, and pages for someone using moss
-rather than changing it: these explain how the system is built.
+terminal only), and search across pages.
 
 ## Diagrams
 

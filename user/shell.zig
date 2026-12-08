@@ -675,7 +675,8 @@ fn help(it: *mshl.Interp, topic: []const u8) mshl.Error!Value {
             try out.append(a, ' ');
             try out.appendSlice(a, name);
         }
-        try out.appendSlice(a, "\n  help docs              how the pages are laid out and which to read first");
+        try out.appendSlice(a, "\n  help start             from nothing to a desktop; help desktop, help update, help wifi" ++
+            "\n  help docs              every page, and what each covers");
         return .{ .str = out.items };
     }
     if (docs_chan == 0) return it.fail("help: this shell was not given the documentation", .{});
