@@ -416,6 +416,25 @@ bare `$name` in a string); the formatter keeps a negation hard against
 its operand. Open: only a name and its fields go in the braces, not a
 calculation; the grammar does not read a lone `-` as an argument
 (`echo a - b`), which the interpreter does.
+**The site: light and dark, search, colour for msh** (2026-12-08, asked
+for by the user). The site follows the system's appearance and has a
+switch (auto, light, dark) kept in the browser and applied before the
+page is painted. Search is an index made at build time
+(`search.json`: a row for each section of each page, 1,593 of them,
+870 KB before the server compresses it, fetched when the box is first
+used) and a few lines of scoring in the browser: every word must be in
+the section, a page's or a command's own name counts most, then a
+heading, then the text; `/` goes to the box and `?q=` links to a
+search. msh examples are coloured by a small reader in the same script
+(`tools/docsite.js`, written out as `site.js`), which follows the
+language's lexer in spirit and decides nothing; in a transcript only
+the typed lines are coloured, and an error's line is marked. With
+scripts off the pages are as they were. Checked by headless
+screenshots in both appearances, since no browser was at hand to
+drive. Found on the way: `\|` inside code in a table cell showed its
+backslash, on the site and in `help`; the backslash is the table's,
+and is dropped. Open: search inside moss (`help` has none); the
+signature blocks (`sig`) are not coloured.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

@@ -196,6 +196,9 @@ const Renderer = struct {
     out: *std.ArrayList(u8),
     opts: Options,
     mode: Mode,
+    /// Inside a table, where a `|` in code is written `\|` so the row is
+    /// not cut there: the backslash is the table's, not the code's.
+    in_table: bool = false,
     /// Open lists, outermost first: each one's indentation and kind,
     /// and how many items it has had (a numbered list's numbers, in
     /// text).
@@ -438,6 +441,8 @@ const Renderer = struct {
     }
 
     fn table(r: *Renderer, head: []const u8, rows: []const []const u8) Error!void {
+        r.in_table = true;
+        defer r.in_table = false;
         if (r.mode == .html) {
             try r.put("<table>\n<thead><tr>");
             var hc = Cells.init(head);
@@ -563,11 +568,17 @@ const Renderer = struct {
                 while (i + n < s.len and s[i + n] == '`') n += 1;
                 if (std.mem.indexOfPos(u8, s, i + n, s[i .. i + n])) |end| {
                     const body = std.mem.trim(u8, s[i + n .. end], " ");
-                    if (r.mode == .html) {
-                        try r.put("<code>");
-                        try r.escaped(body);
-                        try r.put("</code>");
-                    } else try r.put(body);
+                    if (r.mode == .html) try r.put("<code>");
+                    // Piece by piece, so nothing is allocated: all of
+                    // it, or in a table what lies between each `\|`.
+                    var rest = body;
+                    while (r.in_table) {
+                        const bar = std.mem.indexOf(u8, rest, "\\|") orelse break;
+                        if (r.mode == .html) try r.escaped(rest[0..bar]) else try r.put(rest[0..bar]);
+                        rest = rest[bar + 1 ..];
+                    }
+                    if (r.mode == .html) try r.escaped(rest) else try r.put(rest);
+                    if (r.mode == .html) try r.put("</code>");
                     i = end + n;
                     continue;
                 }
@@ -757,6 +768,7 @@ test "links: a page by its source's name, the repository's files, an address" {
 
 test "fenced code keeps its text and says its language; a diagram is marked" {
     try expectHtml("<pre><code class=\"language-zig\">const a = 1 &lt; 2;\n\n# not a heading\n</code></pre>\n", "```zig\nconst a = 1 < 2;\n\n# not a heading\n```\n");
+    try expectHtml("<table>\n<thead><tr><th>a</th></tr></thead>\n<tbody>\n<tr><td><code>x | y</code></td></tr>\n</tbody>\n</table>\n", "| a |\n|---|\n| `x \\| y` |\n");
     try expectHtml("<pre><code>plain\n</code></pre>\n", "```\nplain\n```");
     try expectHtml("<pre class=\"mermaid\">flowchart TD\n  A --&gt; B\n</pre>\n", "```mermaid\nflowchart TD\n  A --> B\n```");
 }

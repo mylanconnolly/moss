@@ -97,7 +97,12 @@ One source, three places, and one reader between them
 - **The site.** `zig build docs` writes every page as HTML into
   `zig-out/site` (`tools/docsite.zig`); the repository's Documentation
   workflow publishes that to GitHub Pages on every push that touches a
-  page.
+  page. The site adds three things a browser can do: a light and a
+  dark appearance (the system's, or the reader's choice, kept in that
+  browser), search across every section of every page (press `/`; a
+  search can be linked to as `?q=words`), and colour for msh examples.
+  All three are one script; with scripts off the pages read the same
+  without them.
 - **Inside moss.** Every page is packed into the boot archive, which
   the filesystem serves read-only as `boot/docs`. At a shell, `help`
   lists the pages and `help ipc` shows one as text; `help docs` is
@@ -112,7 +117,8 @@ nothing else lists them. A link to another page is to its file
 (`ipc.md#channels`), which each place rewrites for itself.
 
 Not there yet: a Help window on the desktop (the pages are text in a
-terminal only), and search across pages.
+terminal only), and search across pages inside moss (the site has it;
+`help` does not).
 
 ## Diagrams
 
