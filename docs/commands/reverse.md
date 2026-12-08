@@ -39,6 +39,7 @@ Nothing. It is part of the language.
 
 ## See also
 
+- [`sort`](sort.md)
 - [`sort-by`](sort-by.md)
 - [`first`](first.md)
 - [`last`](last.md)

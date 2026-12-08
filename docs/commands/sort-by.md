@@ -58,6 +58,7 @@ Nothing. It is part of the language.
 
 ## See also
 
+- [`sort`](sort.md)
 - [`reverse`](reverse.md)
 - [`select`](select.md)
 - [`where`](where.md)

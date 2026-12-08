@@ -237,6 +237,7 @@ answers as a value.
 | `where`, `filter`, `find`, `any`, `all` | verb | Choosing items. |
 | `map`, `reduce` | verb | Every item to a new list, or to one value. |
 | `sort-by`, `select`, `get`, `keys`, `merge` | verb | Tables and records. |
+| `sort`, `uniq`, `group-by` | verb | A list in order; each item once; rows gathered by a column. |
 | `range` | verb | A run of ints. |
 | `lines`, `split`, `join` | verb | Text and lists of text. |
 | `str`, `int`, `float`, `round`, `floor`, `ceil` | verb | Conversions. |
@@ -264,7 +265,6 @@ met:
   There is no way to put a calculation in one; join the parts with `+`.
 - **No `break`, `continue` or `return`**, and a function takes a fixed
   number of arguments.
-- **No verb sorts a plain list** or removes repeats.
 - **`{}` is an empty block**, not an empty record.
 - Strings are compared byte by byte: `"a" == "A"` is false, and order
   is not a language's alphabetical order.

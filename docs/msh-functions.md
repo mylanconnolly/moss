@@ -101,6 +101,10 @@ big.bin
 error: len: cannot measure a nothing
 ```
 
+Outside a function, `$in` is what came down the pipe to the stage it
+is written in, so a one-off needs no `def`: `5 | $in + 1`. See [the
+piped value](msh-pipelines.md#the-piped-value-in).
+
 ### Saying what goes in and comes out
 
 A parameter may be followed by `: SHAPE`, and the parameter list by

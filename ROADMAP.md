@@ -375,8 +375,7 @@ neither the program store nor the session manager, so `use NAME`,
 `install`, `share` and `passwd` do not work there; two shells
 of one user each write the whole history file, and the last wins; a
 record field read from JSON with a
-space in its name is written by `to-data` as text `from-data` refuses;
-no verb sorts a plain list.
+space in its name is written by `to-data` as text `from-data` refuses.
 **Names, operators and strings say one thing each** (2026-12-08,
 decided by the user on reading the above: "allow variables with dashes
 in them, and … have the operator `-` (and other math operators, for
@@ -453,6 +452,25 @@ showed. One item on the list was not a fault: a line shows its last
 statement's value only, by design, so a failing line shows only its
 error; the prompt's page said each statement's value was shown, and is
 corrected.
+**msh: sort, uniq, group-by, and the piped value as `$in`** (2026-12-08;
+the two the user chose from what a one-liner first runs into). `sort
+[--desc]` puts a plain list in its values' order (there was only
+`sort-by`, which needs a column) and refuses a list with no order in
+it, by kind. `uniq` keeps the first of each item, in a list or a
+table, where it stood. `group-by COLUMN` answers a row for each value
+of the column, first met first: the value, `count`, and `rows`, the
+rows that had it as a table — so a count by a column is `group-by |
+select`, and a total by one is a `map` over `rows`. And what came down
+the pipe is `$in` for the length of the stage it came to: `5 | $in +
+1`, `x | match $in { … }`, `x | if … `, `x | "…${in}…"`, and in a
+command's arguments. Before, a stage that was not a command ignored
+its input and `$in` existed only inside a function, so using a piped
+value once meant writing a `def`. A function's own `$in` is untouched:
+the stage's is unset for the length of a call (a block is a function).
+The first cut gave it to stages that were not commands only; `x |
+$in.field` is read as a call of a value, and showed that one rule for
+the whole stage was the simpler thing to say and to build. Open:
+`sort-by` and `group-by` take one column.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

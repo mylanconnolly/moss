@@ -519,6 +519,7 @@ pub const Host = struct {
 /// Commands and keywords defined by the language itself.
 pub const builtin_names = [_][]const u8{
     "echo",   "len",       "first",   "last",      "reverse",  "where",      "sort-by", "select",
+    "sort",   "uniq",      "group-by",
     "get",    "merge",     "lines",   "keys",      "let",      "def",        "fn",      "if",
     "for",    "while",     "match",   "try",       "use",      "not",        "and",     "or",
     "true",   "false",     "null",    "else",      "in",       "ok",         "err",     "map",
@@ -559,6 +560,9 @@ const builtin_sigs = [_]BuiltinSig{
     .{ .name = "last", .sig = .{ .params = &.{.{ .name = "count", .shape = .int, .optional = true }}, .input = S.in_list, .ret = .any } },
     .{ .name = "reverse", .sig = .{ .input = S.in_list, .ret = .list } },
     .{ .name = "sort-by", .sig = .{ .params = &.{.{ .name = "column", .shape = .string }}, .rest = .{ .word = "--desc" }, .input = .{ .required = .table }, .ret = .table } },
+    .{ .name = "sort", .sig = .{ .rest = .{ .word = "--desc" }, .input = S.in_list, .ret = .list } },
+    .{ .name = "uniq", .sig = .{ .input = S.in_list, .ret = .list } },
+    .{ .name = "group-by", .sig = .{ .params = &.{.{ .name = "column", .shape = .string }}, .input = .{ .required = .table }, .ret = .table } },
     .{ .name = "select", .sig = .{ .params = &.{.{ .name = "column", .shape = .string }}, .rest = .string, .input = .{ .required = S.table_or_record }, .ret = S.table_or_record } },
     .{ .name = "get", .sig = .{ .params = &.{.{ .name = "field", .shape = .string }}, .input = .{ .required = .any }, .ret = .any } },
     .{ .name = "merge", .sig = .{ .params = &.{.{ .name = "changes", .shape = .record }}, .input = .{ .required = .record }, .ret = .record } },
@@ -684,6 +688,10 @@ pub const Interp = struct {
     propagating: bool = false,
     ret: Value = .nothing,
     use_depth: usize = 0,
+    /// What came down the pipe to the stage being evaluated: `$in`
+    /// there (`5 | $in + 1`, `x | match $in { … }`). A function's own
+    /// `$in` is its frame's; this is unset for the length of a call.
+    stage_in: ?Value = null,
     call_depth: usize = 0,
 
     pub fn init(arena: std.mem.Allocator, heap: std.mem.Allocator, host: Host) Interp {
@@ -1097,6 +1105,9 @@ pub const Interp = struct {
     // ---------------------------------------------------------- variables
 
     pub fn lookup(self: *Interp, name: []const u8) ?Value {
+        if (self.stage_in) |v| {
+            if (std.mem.eql(u8, name, "in")) return v;
+        }
         if (self.frame) |f| {
             if (f.get(name)) |v| return v;
         }
@@ -1514,6 +1525,9 @@ pub const Interp = struct {
         if (self.call_depth == max_call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ cl.name, max_call_depth });
         self.call_depth += 1;
         defer self.call_depth -= 1;
+        const outer_in = self.stage_in;
+        self.stage_in = null;
+        defer self.stage_in = outer_in;
         const fr = try self.allocFrame(input);
         errdefer self.releaseFrame(fr);
         for (cl.captures) |c| try fr.set(self.arena, c.name, c.value);
@@ -1799,7 +1813,15 @@ pub const Interp = struct {
 
     fn evalPipeline(self: *Interp, p: Pipeline) Error!Value {
         var input: ?Value = null;
+        // What came down the pipe is `$in` for the length of the stage
+        // it came to: in a calculation (`5 | $in + 1`), and in a
+        // command's arguments, which are worked out here before the
+        // command is called. The first stage has what was there already
+        // (a function's own input, inside one).
+        const outer_in = self.stage_in;
+        defer self.stage_in = outer_in;
         for (p.stages) |stage| {
+            if (input) |piped| self.stage_in = piped;
             input = switch (stage.*) {
                 .call => |c| try self.evalCall(c, input),
                 .callv => |c| try self.evalCallv(c, input),
@@ -2028,6 +2050,86 @@ pub const Interp = struct {
                 },
                 else => unreachable,
             }
+        }
+        if (eql(u8, name, "sort")) {
+            // A plain list in its values' own order. A table's rows
+            // have none of their own: that is `sort-by COLUMN`.
+            const v = input.?;
+            if (v == .table) return self.fail("sort: a table is sorted by a column: sort-by COLUMN", .{});
+            const items = try self.arena.dupe(Value, v.list);
+            for (items) |item| {
+                if (item == .record) return self.fail("sort: records have no order of their own; sort-by COLUMN sorts them by a field", .{});
+                if (compareValues(items[0], item) == null) {
+                    return self.fail("sort: the list holds a {s} and a {s}, which have no order", .{ items[0].typeName(), item.typeName() });
+                }
+            }
+            std.mem.sort(Value, items, args.len > 0, struct {
+                fn lessThan(desc: bool, a: Value, b: Value) bool {
+                    const c = compareValues(a, b) orelse .eq;
+                    return if (desc) c == .gt else c == .lt;
+                }
+            }.lessThan);
+            return .{ .list = items };
+        }
+        if (eql(u8, name, "uniq")) {
+            // Each item once, where it first stood. Items are few
+            // enough at a prompt that each is looked for among the kept.
+            const v = input.?;
+            switch (v) {
+                .list => |l| {
+                    var out: std.ArrayList(Value) = .empty;
+                    next: for (l) |item| {
+                        for (out.items) |have| if (sameItem(have, item)) continue :next;
+                        try out.append(self.arena, item);
+                    }
+                    return .{ .list = out.items };
+                },
+                .table => |t| {
+                    var out: std.ArrayList([]const Value) = .empty;
+                    next: for (t.rows) |row| {
+                        have: for (out.items) |kept| {
+                            for (kept, row) |a, b| if (!sameItem(a, b)) continue :have;
+                            continue :next;
+                        }
+                        try out.append(self.arena, row);
+                    }
+                    return .{ .table = .{ .cols = t.cols, .rows = out.items } };
+                },
+                else => unreachable,
+            }
+        }
+        if (eql(u8, name, "group-by")) {
+            // The rows that share a column's value, together: a row for
+            // each value in the order it was first met, with how many
+            // rows have it and the rows themselves.
+            const v = try tableize(self.arena, input.?);
+            if (v != .table) return self.fail("group-by: input is a list whose items are not records of one shape", .{});
+            const key = args[0].str;
+            if (eql(u8, key, "count") or eql(u8, key, "rows")) return self.fail("group-by: a column called '{s}' would be hidden by the answer's own `{s}`", .{ key, key });
+            const ci = v.table.col(key) orelse return self.fail("group-by: no column '{s}'", .{key});
+            const Group = struct { key: Value, rows: std.ArrayList([]const Value) };
+            var groups: std.ArrayList(Group) = .empty;
+            next: for (v.table.rows) |row| {
+                for (groups.items) |*g| {
+                    if (sameItem(g.key, row[ci])) {
+                        try g.rows.append(self.arena, row);
+                        continue :next;
+                    }
+                }
+                var g = Group{ .key = row[ci], .rows = .empty };
+                try g.rows.append(self.arena, row);
+                try groups.append(self.arena, g);
+            }
+            const cols = try self.arena.dupe([]const u8, &.{ key, "count", "rows" });
+            const rows = try self.arena.alloc([]const Value, groups.items.len);
+            for (groups.items, 0..) |g, i| {
+                rows[i] = try self.arena.dupe(Value, &.{
+                    g.key,
+                    .{ .int = @intCast(g.rows.items.len) },
+                    .{ .table = .{ .cols = v.table.cols, .rows = g.rows.items } },
+                });
+            }
+            return .{ .table = .{ .cols = cols, .rows = rows } };
         }
         if (eql(u8, name, "sort-by")) {
             // A list of like records written out (`[{ a: 1 }, { a: 2 }]`)
@@ -2857,6 +2959,14 @@ fn dupNodes(a: std.mem.Allocator, ns: []const *Node) Error![]const *Node {
 /// Structural equality. Values of different types are never equal
 /// (the `==` operator refuses to compare them at all); functions are
 /// equal only to themselves.
+/// The same item, to `uniq` and `group-by`: equal as `==` has it, so
+/// an int and a float of one value are one.
+fn sameItem(a: Value, b: Value) bool {
+    const numbers = (a == .int or a == .float) and (b == .int or b == .float);
+    if (numbers) return compareValues(a, b) == .eq;
+    return valueEql(a, b);
+}
+
 pub fn valueEql(a: Value, b: Value) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
@@ -5435,6 +5545,61 @@ test "a list of like records written out is sorted, selected from and read by co
     try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | select a", "select: input is a list whose items are not records of one shape");
     try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | keys", "keys: input is a list whose items are not records of one shape");
     try expectOut(it, "[{ a: 1 }, { b: 2 }]", "{a: 1}\n{b: 2}\n");
+}
+
+test "sort, uniq and group-by" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "[3, 1, 2] | sort", "1\n2\n3\n");
+    try expectOut(it, "[b, a, c] | sort --desc", "c\nb\na\n");
+    try expectOut(it, "[2, 1.5, 1] | sort", "1\n1.5\n2\n");
+    try expectOut(it, "[] | sort | len", "0\n");
+    try expectRuntime(it, "[1, a] | sort", "sort: the list holds a int and a string, which have no order");
+    try expectRuntime(it, "[{ a: 1 }] | sort", "sort: records have no order of their own; sort-by COLUMN sorts them by a field");
+    try expectRuntime(it, "[1, 2] | sort --asc", "sort: argument is \"--asc\", not \"--desc\"");
+    try expectOut(it, "[1, 2, 1, 3, 2] | uniq", "1\n2\n3\n");
+    try expectOut(it, "[1, 1.0, [1], [1]] | uniq | len", "2\n");
+    try expectOut(it, "[{ a: 1 }, { a: 1 }, { a: 2 }] | uniq | get a", "1\n2\n");
+    try expectOut(it, "let fs = [{ n: a, k: file, s: 1 }, { n: b, k: dir, s: 0 }, { n: c, k: file, s: 5 }]; $fs | group-by k | select k count", "k     count\n----  -----\nfile  2\ndir   1\n");
+    try expectOut(it, "($fs | group-by k).0.rows | get n", "a\nc\n");
+    try expectOut(it, "type ($fs | group-by k)", "table\n");
+    try expectRuntime(it, "$fs | group-by nope", "group-by: no column 'nope'");
+    try expectRuntime(it, "[{ count: 1 }] | group-by count", "group-by: a column called 'count' would be hidden by the answer's own `count`");
+}
+
+test "what comes down the pipe is $in for the stage it comes to" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "5 | $in + 1", "6\n");
+    try expectOut(it, "5 | match $in { 5 => \"five\"; _ => \"other\" }", "five\n");
+    try expectOut(it, "[1, 2, 3] | if ($in | len) > 2 { \"many\" } else { \"few\" }", "many\n");
+    try expectOut(it, "\"ab\" | \"${in}!\"", "ab!\n");
+    try expectOut(it, "5 | $in * 2 | $in + 1", "11\n");
+    try expectOut(it, "5 | { a: $in } | $in.a", "5\n");
+    try expectOut(it, "let k = (9 | $in - 1); $k", "8\n");
+    // A stage that does not ask is its own value, as before.
+    try expectOut(it, "5 | 7", "7\n");
+    // It is the stage's, and gone after it.
+    try expectRuntime(it, "$in", "unknown variable $in");
+    try expectRuntime(it, "5 | $in; $in", "unknown variable $in");
+    // A function's own input is its own: the caller's stage is not seen
+    // inside it, and inside it a later stage has the earlier one's.
+    try expectOut(it, "def mine { $in } ; 5 | [(mine)] | len", "1\n");
+    try expectOut(it, "def seen { ($in) == null }; 5 | [(seen)] | first", "true\n");
+    try expectOut(it, "def bump { $in | $in + 1 }; 10 | bump", "11\n");
+    try expectOut(it, "def twice { $in * 2 }; 5 | $in + 1 | twice", "12\n");
+    // A function made in such a stage remembers it.
+    try expectOut(it, "let add = (5 | fn [x] { $x + $in }); 0 | $add 1", "1\n");
+    // A command's arguments are worked out in the stage, and see it.
+    try expectOut(it, "5 | echo got $in", "got 5\n");
+    try expectOut(it, "def pair [a] { [$in, $a] }; 5 | pair $in", "5\n5\n");
+    try expectOut(it, "[3, 4] | $in.1", "4\n");
+    // A block is a function: its `$in` is its own.
+    try expectOut(it, "[1, 2] | map { ($in) == null }", "true\ntrue\n");
 }
 
 test "what was quietly wrong says so" {

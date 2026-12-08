@@ -29,9 +29,9 @@ Each stage is one of:
   word is the command's name, the rest are its arguments, separated by
   spaces. An argument is a word, a number, a string, a variable, a
   list, a record, a block in braces, or anything in parentheses.
-- **a value**: `$files`, `[1, 2, 3]`, `"a b c"`, `1 + 2`. A value as a
-  stage ignores its input and is simply itself, which is how most
-  pipelines start.
+- **a value or a calculation**: `$files`, `[1, 2, 3]`, `1 + 2`. That is
+  how most pipelines start. Later in a pipeline, such a stage has what
+  came down the pipe as `$in`: see [the piped value](#the-piped-value-in).
 - **a function you hold in a variable**: `$f`, or `$f 1 2` with
   arguments. See [Functions](msh-functions.md).
 
@@ -46,6 +46,48 @@ the value of the last stage.
 > 1 + 2 | str
 3
 ```
+
+### The piped value: $in
+
+A command gets what came down the pipe as its input, without being
+told. Anything else in a stage reaches it by name, as `$in`: a
+calculation, an `if`, a `match`, a string, a record, or a command's
+own arguments.
+
+```msh
+> 5 | $in + 1
+6
+> [1, 2, 3] | if ($in | len) > 2 { "many" } else { "few" }
+many
+> 404 | match $in { 200 => "ok"; 404 => "not found"; _ => "other" }
+not found
+> "moss" | "hello, ${in}!"
+hello, moss!
+> 5 | { value: $in, double: $in * 2 }
+value:  5
+double: 10
+> 5 | $in * 2 | $in + 1
+11
+```
+
+Each stage's `$in` is the value of the stage before it. A stage that
+does not mention `$in` is simply its own value, whatever came before:
+
+```msh
+> 5 | 7
+7
+```
+
+In a command's arguments it is the same value the command is getting
+as its input, which is occasionally what is wanted twice:
+
+```msh
+> [3, 1, 2] | echo the first of ($in | len) is $in.0
+the first of 3 is 3
+```
+
+Inside a function, `$in` is the function's own input, and a block
+given to `map` or `filter` is a function: there, the item is `$it`.
 
 ### Parentheses: a pipeline as a value
 
@@ -208,8 +250,73 @@ big.bin
 error: sort-by: no column 'nope'
 ```
 
-`sort-by` sorts rows by a column. A plain list of numbers or strings
-has no column to name, and there is not yet a verb that sorts one.
+### sort
+
+`sort` puts a plain list in order: numbers as numbers, strings byte by
+byte. `--desc` reverses it. A table has no order of its own and is
+sorted by a column, with `sort-by`.
+
+```msh
+> [3, 1, 2] | sort
+1
+2
+3
+> [pear, apple, fig] | sort --desc
+pear
+fig
+apple
+> $files | get name | sort
+big.bin
+notes.txt
+sub
+> [1, two] | sort
+error: sort: the list holds a int and a string, which have no order
+```
+
+### uniq
+
+`uniq` keeps the first of each item and drops the repeats, leaving the
+order as it was. On a table it drops rows that repeat an earlier row
+in every column.
+
+```msh
+> [1, 2, 1, 3, 2] | uniq
+1
+2
+3
+> $files | get kind | uniq
+file
+dir
+```
+
+### group-by
+
+`group-by COLUMN` gathers the rows that share that column's value. It
+answers a table with a row for each value: the value, `count` (how
+many rows had it), and `rows` (those rows, as a table).
+
+```msh
+> $files | group-by kind
+kind  count  rows
+----  -----  ---------------
+file  2      <table: 2 rows>
+dir   1      <table: 1 rows>
+> $files | group-by kind | select kind count
+kind  count
+----  -----
+file  2
+dir   1
+> ($files | group-by kind).0.rows
+name       kind  size
+---------  ----  ----
+notes.txt  file  27
+big.bin    file  8192
+> $files | group-by kind | map { { kind: $it.kind, bytes: ($it.rows | get size | reduce 0 { $acc + $it }) } }
+kind  bytes
+----  -----
+file  8219
+dir   0
+```
 
 ### reverse
 
@@ -467,6 +574,9 @@ which [`from-data`](msh-data.md) reads back.
 | `first`, `last` | list or table | an optional count | One item or nothing; with a count, a list. |
 | `reverse` | list or table | | The items, last first. |
 | `sort-by` | table | a column, `--desc` | The rows in order. |
+| `sort` | list | `--desc` | The items in order. |
+| `uniq` | list or table | | Each item once. |
+| `group-by` | table | a column | A row for each value: the value, `count`, `rows`. |
 | `select` | table or record | columns | Only those. |
 | `get` | table or record | a column or field | The column as a list, or the field. |
 | `keys` | table or record | | The names. |
@@ -486,10 +596,9 @@ and `help where` at a prompt shows it.
 
 ## Known limits
 
-- **No verb sorts a plain list.** `sort-by` needs a column. A list of
-  records can be sorted by a field.
-- **No verb removes repeats, groups rows, or counts by a column.**
-  `reduce` can be made to.
+- **`sort-by` and `group-by` take one column.** Sorting by two is two
+  sorts, the less important first: a sort keeps equal items in the
+  order they came.
 - **A block sees `$it`, and in `reduce` `$acc`, and nothing more is
   passed.** For a function of two things, write `fn [a, b] { … }`.
 - **`split` with no separator cuts at every single space**, so two

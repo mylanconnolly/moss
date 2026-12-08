@@ -38,6 +38,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`from-data`](from-data.md) | Read a value from text in the language's own notation. |
 | [`from-json`](from-json.md) | Read a value from JSON. |
 | [`get`](get.md) | Take one field of a record, or one column of a table. |
+| [`group-by`](group-by.md) | The rows that share a column's value, together. |
 | [`int`](int.md) | Make a whole number of a string or a float. |
 | [`join`](join.md) | Make one string of a list of strings. |
 | [`keys`](keys.md) | The field names of a record, or the column names of a table. |
@@ -53,6 +54,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`round`](round.md) | Round a number to the nearest whole number. |
 | [`select`](select.md) | Keep only the named columns of a table, or fields of a record. |
 | [`signature`](signature.md) | Show what a command takes and answers. |
+| [`sort`](sort.md) | A list's items in order, smallest first. |
 | [`sort-by`](sort-by.md) | Put a table's rows in the order of one column. |
 | [`split`](split.md) | Cut a string at each separator. |
 | [`str`](str.md) | Write any value as a string. |
@@ -60,6 +62,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`to-data`](to-data.md) | Write a value as text in the language's own notation. |
 | [`to-json`](to-json.md) | Write a value as JSON. |
 | [`type`](type.md) | Name the type of a value. |
+| [`uniq`](uniq.md) | Each item once. |
 | [`use`](use.md) | Read a module: a file of definitions, as a record. |
 | [`where`](where.md) | Keep the items for which a condition is true. |
 
