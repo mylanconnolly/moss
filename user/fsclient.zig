@@ -349,6 +349,18 @@ pub fn fsWriteAt(chan: u64, buf: [*]u8, fd: u64, off: u64, data: []const u8) boo
     }
 }
 
+/// `fsWriteAt`, with the service's word for a failure: a full volume
+/// is `no_space`, not "something went wrong".
+pub fn fsWriteAtR(chan: u64, buf: [*]u8, fd: u64, off: u64, data: []const u8) Outcome(void) {
+    @memcpy(buf[0..data.len], data);
+    switch (usys.callTyped(shared.FsReq, shared.FsResp, chan, .{
+        .write = .{ .fd = fd, .off = off, .len = data.len },
+    }, 0)) {
+        .ok => |rep| return if (rep == .num) .{ .ok = {} } else .{ .err = errOf(rep) },
+        .err => return .{ .err = .io },
+    }
+}
+
 /// Derive a narrower view (subtree, optionally read-only); the reply's
 /// attached cap is the new view — it needs its own attachBuf.
 pub fn fsDerive(chan: u64, buf: [*]u8, path: []const u8, ro: bool) ?u64 {

@@ -8,7 +8,7 @@ tls-listen [port: int]
 ```
 
 `tls-listen` opens the port and answers at once with a `tls-listener`
-handle. `accept` on it takes the next connection and makes the TLS
+handle. `accept-connection` on it takes the next connection and makes the TLS
 session as the server, answering a `tls` handle.
 [`http-serve`](http-serve.md) takes the listener too, for HTTPS.
 
@@ -35,7 +35,7 @@ network service has no free socket.
 
 ```msh
 let ts = (tls-listen 8443)?
-let tc = (accept $ts)?
+let tc = (accept-connection $ts)?
 let req = (http-read $tc)?
 (http-write $tc { status: 200, body: "secure hello from moss" })?
 close $tc

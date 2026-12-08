@@ -36,7 +36,10 @@ it goes in must exist.
 not_found` when the folder it would go in is not there. `err bad_path`
 for a path that is not one, or a name longer than 56 bytes. `err
 exists` when the name is a link that names nothing. `err no_space`
-when a new file cannot be made. `err io` when writing the bytes fails.
+when the volume has no room for the new contents beside the old; the
+old file is kept, as it is after any failure: the file is replaced
+whole or not at all, as [`write`](write.md) describes. `err io` when
+the disk fails.
 The other words are the filesystem's and are not expected from `save`.
 
 ## Examples

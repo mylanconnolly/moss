@@ -45,7 +45,7 @@ as `bad`, when the connection fails otherwise.
 
 ```msh
 let l = (listen 8081)?
-let a = (accept $l)?
+let a = (accept-connection $l)?
 let req = (http-read $a)?
 echo ($req.method + " " + $req.path)
 (http-write $a { status: 201, body: { made: true } })?

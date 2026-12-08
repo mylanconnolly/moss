@@ -69,7 +69,7 @@ Answered by the interactive shell itself: help, what is running, programs, and s
 
 | Command | What it does |
 |---|---|
-| [`accept`](accept.md) | Take a share another user offered and mount it as @NAME. |
+| [`accept-share`](accept-share.md) | Take a share another user offered and mount it as @NAME. |
 | [`clear`](clear.md) | Clear the terminal. |
 | [`exit`](exit.md) | Leave the shell. |
 | [`help`](help.md) | List the commands, or show a page of the documentation. |
@@ -185,6 +185,7 @@ Sockets, names, interfaces and Wi-Fi, through the network view the program was g
 
 | Command | What it does |
 |---|---|
+| [`accept-connection`](accept-connection.md) | Take the next connection that arrived at a listener. |
 | [`close`](close.md) | Close a socket, a listener or another handle. |
 | [`connect`](connect.md) | Open a TCP connection to a host and port. |
 | [`listen`](listen.md) | Listen for TCP connections on a port. |

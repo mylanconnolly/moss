@@ -47,5 +47,5 @@ The session manager's channel, which a user's session shell is given.
 
 - [`share`](share.md) makes an offer.
 - [`shares`](shares.md) lists them.
-- [`accept`](accept.md) is the other user's side.
+- [`accept-share`](accept-share.md) is the other user's side.
 - [Users and sessions](../users.md).

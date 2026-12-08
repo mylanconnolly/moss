@@ -1,13 +1,13 @@
-# accept
+# accept-share
 
 Take a share another user offered and mount it as @NAME.
 
 ```sig
-accept [name: string]
+accept-share [name: string]
     -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere)
 ```
 
-`accept` asks the session manager for the view another user offered
+`accept-share` asks the session manager for the view another user offered
 you under `name`. The view comes back to this shell, which mounts it:
 from then on a path beginning `@NAME/` is inside the share, for `ls`,
 `cat`, `write` and the other file commands. Whether you can write
@@ -40,19 +40,15 @@ shared with `share` and are not expected here.
 
 ```msh
 shares | where accepted == false | get name
-accept notes
-(accept notes)?; ls @notes
-match (accept notes) { ok _ => (cat @notes/todo.txt); err $e => $e }
+accept-share notes
+(accept-share notes)?; ls @notes
+match (accept-share notes) { ok _ => (cat @notes/todo.txt); err $e => $e }
 ```
 
 ## Needs
 
 The session manager's channel, which a user's session shell is given.
 The system's shell has none and answers `err no_session`.
-
-In a shell that was also given a network view, `accept` is the
-network's command (take a connection from a listener) and this one is
-not reached.
 
 ## See also
 

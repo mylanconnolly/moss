@@ -9,7 +9,7 @@ share [path: string, name: string, user: string, mode?: rw]
 
 `share` makes a view of `path`, hands it to the session manager, and
 has it offered to `user` under `name`. The other user sees the offer
-with `shares`, takes it with `accept`, and reaches it as `@NAME/`.
+with `shares`, takes it with `accept-share`, and reaches it as `@NAME/`.
 They get that path and what is under it, and nothing else of your
 home.
 
@@ -58,5 +58,5 @@ cannot share.
 
 - [`shares`](shares.md) lists your offers and the offers to you.
 - [`unshare`](unshare.md) withdraws one.
-- [`accept`](accept.md) is the other user's side.
+- [`accept-share`](accept-share.md) is the other user's side.
 - [Users and sessions](../users.md).

@@ -11,9 +11,15 @@ write [path: string, text: any]
 if it is. A string is written as it is, with no line end added. Any
 other value is written in its one-line form.
 
-The folder the file goes in must exist. The file is written in place
-and then cut to the new length, so a write that fails part way leaves
-a file that is part old and part new.
+The folder the file goes in must exist. The file is replaced whole or
+not at all: the text is written to a new file beside it, which is then
+renamed over the old one in one step. A write that fails on the way
+leaves the old file exactly as it was. While it is being written the
+new file is in the same folder under a name beginning `.~`; one left
+behind by a machine that lost power may be removed.
+
+A link is the exception: it is written through, in place, since
+renaming over it would replace the link and not the file it names.
 
 ## Arguments
 
@@ -30,8 +36,8 @@ a file that is part old and part new.
 not_found` when the folder it would go in is not there. `err bad_path`
 for a path that is not one, or a name longer than 56 bytes. `err
 exists` when the name is a link that names nothing. `err no_space`
-when a new file cannot be made. `err io` when writing the bytes fails,
-which is also what a volume that fills part way through answers. The
+when the volume has no room for the new contents beside the old; the
+old file is kept. `err io` when the disk fails. The
 other words are the filesystem's and are not expected from `write`.
 
 ## Examples

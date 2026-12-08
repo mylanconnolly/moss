@@ -307,12 +307,24 @@ the item itself or nothing (they answered a list of one, which is
 shown like the item and is not one, and an empty list for an empty
 one), and a minus sign hard against a number is a negative number as
 an argument too (`round -2.5` was an error).
+Three of what it found, decided by the user the same day and done:
+`accept` was two commands under one name (a share's and a socket's;
+in a shell with a network the socket's won, so a share could not be
+accepted at the serial console), and is now `accept-share` and
+`accept-connection`, each with its page. The machine's power is an
+administrator's: a session's init refuses `power` for anyone else and
+the session goes on (the `login` row asks as a user who is not one),
+and the session manager, whose check it is, does not pass up the
+request of a session that ended asking; the desktop's menu says why
+it did nothing. And `write` and `save` replace a file whole or not at
+all: the text goes to a new file beside the old (`.~` and eight hex
+digits) which is renamed over it, a failure removes the new one and
+leaves the old, and a full volume is `no_space`, not `io`. A link is
+still written through in place. Open from that: a machine that loses
+power between the write and the rename leaves the `.~` file; the
+volume must have room for both.
 Found and NOT fixed, each needing a decision or more than a line:
-`accept` is two commands, a share's and a socket's, and in a shell
-with a network (the serial console's) the socket's wins, so a share
-cannot be accepted there and the socket one has no page; `write` and
-`save` are not atomic and report a full volume as `io`; `save` adds a
-newline to piped input and not to an argument; `send`/`recv` on a TLS
+`save` adds a newline to piped input and not to an argument; `send`/`recv` on a TLS
 handle, and `status` on a worker, can answer words their signatures
 lack; a bad reply from an `http-serve` handler ends the server; the
 interactive shell never sets what `domain-rows`, `log-rows` and the

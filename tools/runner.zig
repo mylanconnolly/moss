@@ -4999,6 +4999,11 @@ const shell_script = [_]Step{
     .{ .send = "run apply? | where action == created | get name", .expect = "alice" },
     // Functions, data files, scripts (the startup script defined `alive`).
     .{ .send = "def twice [x] { $x * 2 }; twice 21", .expect = "42" },
+    // A file is replaced whole: the second write is all that is read,
+    // and the new file it was written as is not left beside it.
+    .{ .send = "write state/atom.txt \"one, and rather longer than the next\"; write state/atom.txt \"two\"; cat state/atom.txt", .expect = "two" },
+    .{ .send = "(ls state)? | get name | filter { ($it | split \".~\" | len) > 1 } | len", .expect = "0" },
+    .{ .send = "echo (write state \"not a file\")", .expect = "err denied" },
     // The documentation: `help` names the pages, `help PAGE` is that
     // page (docs/ipc.md from the archive) as text, and a page that is
     // not there is said not to be.
@@ -5418,6 +5423,10 @@ const login_script = [_]LoginStep{
     // A session's shell has the documentation too, through the view
     // its session manager forwards: nothing else of the archive.
     .{ .con = 0, .send = "help ipc", .expect = "the survivor is told, every time" },
+    // The machine's power is an administrator's: bob is not one, is
+    // told no, and his session goes on.
+    .{ .con = 1, .send = "power restart", .expect = "false" },
+    .{ .con = 1, .send = "echo still here", .expect = "still here" },
     .{ .con = 1, .send = "ls? | get name", .expect = "b.txt" },
     .{ .con = 0, .send = "ls? | where name == notes | len", .expect = "1" },
     .{ .con = 1, .send = "ls? | where name == b.txt | len", .expect = "1" },
@@ -5435,7 +5444,7 @@ const login_script = [_]LoginStep{
     .{ .con = 0, .send = "share notes shared bob", .expect = "err exists" },
     .{ .con = 1, .send = "shares | get name", .expect = "shared" },
     .{ .con = 1, .send = "cat @shared/a.txt", .expect = "error" },
-    .{ .con = 1, .send = "accept shared", .expect = "" },
+    .{ .con = 1, .send = "accept-share shared", .expect = "" },
     .{ .con = 1, .send = "cat @shared/a.txt", .expect = "alice was here" },
     .{ .con = 1, .send = "ls @shared? | get name", .expect = "a.txt" },
     .{ .con = 1, .send = "write @shared/x.txt \"no\"", .expect = "err denied" },
@@ -5460,7 +5469,7 @@ const login_script = [_]LoginStep{
     .{ .con = 0, .send = "alice-new", .expect = "moss shell" },
     .{ .con = 0, .send = "cat notes/a.txt", .expect = "alice was here" },
     .{ .con = 1, .send = "shares | get name", .expect = "shared" },
-    .{ .con = 1, .send = "accept shared", .expect = "" },
+    .{ .con = 1, .send = "accept-share shared", .expect = "" },
     .{ .con = 1, .send = "cat @shared/a.txt", .expect = "alice was here" },
     .{ .con = 0, .send = "unshare shared", .expect = "" },
     .{ .con = 1, .send = "shares | len", .expect = "0" },

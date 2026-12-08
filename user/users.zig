@@ -106,6 +106,9 @@ const max_sessions = 4;
 
 const Session = struct {
     used: bool = false,
+    /// The user is an administrator: whose session may ask for the
+    /// machine to restart or shut down.
+    admin: bool = false,
     ctl: u64 = 0,
     /// The session's home filesystem service (its volume's only key
     /// holder) and the buffer we share with it.
@@ -862,7 +865,7 @@ fn authenticate(name_src: []const u8, phrase: []const u8, console: u64) shared.S
     }
 
     const s = &sessions[slot];
-    s.* = .{ .used = true, .kp = kp, .name_len = name.len, .home_node = budget.home_node };
+    s.* = .{ .used = true, .kp = kp, .name_len = name.len, .home_node = budget.home_node, .admin = budget.admin };
     @memcpy(s.name[0..name.len], name);
     if (!spawnSession(s, budget, console)) {
         releaseHome(s);
@@ -1399,6 +1402,7 @@ fn waitThread(_: u64) callconv(.c) void {
         const token = wait_token;
         lock();
         const ctl = if (sessionOf(sid)) |s| s.ctl else 0;
+        const was_admin = if (sessionOf(sid)) |s| s.admin else false;
         unlock();
         var code: u64 = 0;
         if (ctl != 0) {
@@ -1415,7 +1419,13 @@ fn waitThread(_: u64) callconv(.c) void {
             if (sessionOf(sid)) |still| close(still);
             unlock();
         }
-        if ((code == shared.exit_power_off or code == shared.exit_power_restart) and init_chan != 0) {
+        const wants_power = code == shared.exit_power_off or code == shared.exit_power_restart;
+        // A session that ended asking for the machine's power is heard
+        // only if its user is an administrator. Its own init refuses
+        // the request first; this is the check that counts, since that
+        // init runs inside the session.
+        if (wants_power and !was_admin) _ = usys.warn(glog, "users: a session that was not an administrator's ended asking for the machine's power; refused");
+        if (wants_power and was_admin and init_chan != 0) {
             _ = usys.log(glog, if (code == shared.exit_power_restart) "users: session asked to restart" else "users: session asked to shut down");
             const action: shared.PowerAction = if (code == shared.exit_power_restart) .restart else .off;
             _ = usys.callTyped(shared.InitRequest, shared.InitReply, init_chan, .{ .power = .{ .action = @intFromEnum(action) } }, 0);

@@ -6,10 +6,10 @@ let got = (from-bytes (recv $s)?)?
 if $got != "moss script tcp" { (err "wire echo mismatch: $got")? }
 close $s
 echo "script: wire echo ok"
-# Loopback, all in one script: listen, connect, accept, send, receive.
+# Loopback, all in one script: listen, connect, accept-connection, send, receive.
 let l = (listen 7778)?
 let c = (connect ::1 7778)?
-let a = (accept $l)?
+let a = (accept-connection $l)?
 send $c "over loopback"
 match (from-bytes (recv $a)?) {
   ok "over loopback" => echo "script: loopback ok"
@@ -21,7 +21,7 @@ match (from-bytes (recv $a)?) {
 # own net view (the socket crossed to it via a fabric-less handoff).
 let wl = (listen 8090)?
 let wc = (connect ::1 8090)?
-let wa = (accept $wl)?
+let wa = (accept-connection $wl)?
 send $wc "over a worker"
 let echoer = (spawn { let m = (from-bytes (recv $in)?)?; (send $in $m)?; "served" })?
 let served = ($wa | call $echoer)?
@@ -36,9 +36,9 @@ echo "script: socket to worker ok"
 # connection is served on its own worker and both come back correct.)
 let cl = (listen 8092)?
 let cc1 = (connect ::1 8092)?
-let ca1 = (accept $cl)?
+let ca1 = (accept-connection $cl)?
 let cc2 = (connect ::1 8092)?
-let ca2 = (accept $cl)?
+let ca2 = (accept-connection $cl)?
 send $cc1 "alpha"
 send $cc2 "beta"
 let cw1 = (spawn { let m = (from-bytes (recv $in)?)?; (send $in $m)?; "ok" })?
@@ -120,7 +120,7 @@ echo "script: fetch again ok"
 let hl = (listen 8081)?
 let hc = (connect ::1 8081)?
 send $hc "GET /raw?x=1 HTTP/1.1\r\nHost: moss\r\nContent-Length: 2\r\n\r\nhi"
-let ha = (accept $hl)?
+let ha = (accept-connection $hl)?
 let req = (http-read $ha)?
 if $req.method != "GET" or $req.path != "/raw" or $req.query != "x=1" or $req.body != "hi" or $req.headers.host != "moss" { (err "http-read: bad parse")? }
 (http-write $ha { status: 201, body: { made: true } })?
@@ -177,7 +177,7 @@ match (resolve nope.moss.test) {
 }
 let nl = (listen 8084)?
 let nc = (connect www.moss.test 8084)?
-let na = (accept $nl)?
+let na = (accept-connection $nl)?
 send $nc "by name"
 if (from-bytes (recv $na)?)? != "by name" { (err "connect by name: wrong data")? }
 close $nc
@@ -212,8 +212,8 @@ echo "script: tls primitives ok"
 # certificate against the drill's root.
 let ts = (tls-listen 8443)?
 echo "script: serving https"
-# One connection by hand: accept, read the request over TLS, answer.
-let tc = (accept $ts)?
+# One connection by hand: accept-connection, read the request over TLS, answer.
+let tc = (accept-connection $ts)?
 let treq = (http-read $tc)?
 if $treq.path != "/" { (err "tls http-read: $treq.path")? }
 (http-write $tc { status: 200, body: "secure hello from moss" })?

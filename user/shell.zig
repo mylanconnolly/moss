@@ -94,7 +94,7 @@ var stores: [2]?Store = .{ null, null };
 var sess_chan: u64 = 0;
 var sess_buf: [*]u8 = undefined;
 /// Views other users shared and this shell accepted, addressed as
-/// `@name/path`. A revoked or dead share fails its calls; `accept`
+/// `@name/path`. A revoked or dead share fails its calls; `accept-share`
 /// again replaces a dead mount of the same name.
 const max_mounts = 8;
 const Mount = struct { used: bool = false, name: [16]u8 = @splat(0), len: usize = 0, chan: u64 = 0, buf: [*]u8 = undefined };
@@ -119,7 +119,7 @@ fn targetOf(path: []const u8) ?Target {
 }
 
 fn target(it: *mshl.Interp, path: []const u8) mshl.Error!Target {
-    return targetOf(path) orelse it.fail("no such share: {s} (`shares` lists offers; `accept NAME` mounts one)", .{path});
+    return targetOf(path) orelse it.fail("no such share: {s} (`shares` lists offers; `accept-share NAME` mounts one)", .{path});
 }
 const run_out_pages: u64 = 8;
 
@@ -571,11 +571,11 @@ fn consRead(max: u64) u64 {
 }
 
 const command_names = [_][]const u8{
-    "ls",    "tree",    "cat",    "open",   "write",    "save",   "stat",
-    "mkdir", "rm",      "mv",     "ln",     "readlink", "sync",   "df",
-    "ps",    "mem",     "svc",    "start",  "stop",     "nodes",  "rspawn",
-    "rand",  "run",     "help",   "exit",   "clear",    "source", "install",
-    "share", "unshare", "shares", "accept", "passwd",
+    "ls",    "tree",    "cat",    "open",         "write",    "save",   "stat",
+    "mkdir", "rm",      "mv",     "ln",           "readlink", "sync",   "df",
+    "ps",    "mem",     "svc",    "start",        "stop",     "nodes",  "rspawn",
+    "rand",  "run",     "help",   "exit",         "clear",    "source", "install",
+    "share", "unshare", "shares", "accept-share", "passwd",
 };
 
 /// Tab completion: command names in command position, paths elsewhere
@@ -720,7 +720,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (is(name, "unshare")) return try cmdUnshare(it, args[0].str);
     if (is(name, "passwd")) return try cmdPasswd(it, args[0].str, args[1].str);
     if (is(name, "shares")) return try cmdShares(it);
-    if (is(name, "accept")) return try cmdAccept(it, args[0].str);
+    if (is(name, "accept-share")) return try cmdAccept(it, args[0].str);
     return null;
 }
 
@@ -791,12 +791,12 @@ const help_text =
     \\  install NAME           copy a program (or a module) from the system store into your own (img/)
     \\  share PATH NAME USER [rw]  offer a view of PATH in your home to USER as NAME
     \\  unshare NAME | shares  withdraw an offer (holders lose it) | list offers to and by you
-    \\  accept NAME            mount an offer made to you: paths @NAME/...
+    \\  accept-share NAME      mount an offer made to you: paths @NAME/...
     \\  source p               run a script in this session (startup: conf/msh/startup.msh)
     \\  x | to-data | save p   write a value as data; open p | from-data reads it back
     \\  def name [a b] { .. }  a function ($in is the pipeline input); fn [a] { .. } is a value; $f args calls one
     \\  use p | use NAME       a file (or a module from the store) evaluated as a module: a record of its bindings
-    \\  connect ADDR PORT | listen PORT | accept $l | send $s DATA | recv $s | close $s | status $s
+    \\  connect ADDR PORT | listen PORT | accept-connection $l | send $s DATA | recv $s | close $s | status $s
     \\                         sockets as values (results: ok/err), when this shell holds a network view
     \\  http-read $s | http-write $s RESP | serve $l $handler [n] | fetch URL [{ method, headers, body }]
     \\                         HTTP on those sockets; a handler returns a record { status, headers, body }, text, or data (JSON)
@@ -1083,7 +1083,7 @@ fn cmdShares(it: *mshl.Interp) mshl.Error!Value {
 
 fn cmdAccept(it: *mshl.Interp, name: []const u8) mshl.Error!Value {
     if (sess_chan == 0) return try errWord(it, "no_session");
-    if (name.len == 0 or name.len > 16) return it.fail("accept: NAME is at most 16 characters", .{});
+    if (name.len == 0 or name.len > 16) return it.fail("accept-share: NAME is at most 16 characters", .{});
     // A mount by that name, dead or alive, goes first: its cap is dropped
     // (the owner's filesystem hears of it); its buffer stays mapped.
     var slot: ?*Mount = null;
@@ -1098,11 +1098,11 @@ fn cmdAccept(it: *mshl.Interp, name: []const u8) mshl.Error!Value {
     switch (usys.callTypedCap(shared.SessReq, shared.SessResp, sess_chan, .{ .accept = .{ .name = sessWord(0, name) } }, 0)) {
         .ok => |ok| {
             if (ok.rep != .ok) return try errWord(it, sessWordOf(ok.rep));
-            if (ok.cap == 0) return it.fail("accept: the manager sent no view", .{});
+            if (ok.cap == 0) return it.fail("accept-share: the manager sent no view", .{});
             m.* = .{ .used = true, .len = name.len, .chan = ok.cap, .buf = @ptrFromInt(fsc.attachBuf(ok.cap).va) };
             @memcpy(m.name[0..name.len], name);
         },
-        .err => |e| return it.fail("accept: {t}", .{e}),
+        .err => |e| return it.fail("accept-share: {t}", .{e}),
     }
     return try okv(it, .nothing);
 }

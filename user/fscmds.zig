@@ -539,7 +539,53 @@ pub fn writeFileR(fs: *const Fs, it: *mshl.Interp, path: []const u8, text: []con
     return writeFileViaR(t.chan, t.buf, t.path, text);
 }
 
+/// A file's whole new contents, or the file as it was: never part of
+/// each. The text is written to a new file beside the one named and
+/// that file is then renamed over it, which the filesystem does as one
+/// step. A failure on the way (the volume fills, the view is read-only)
+/// removes the new file and leaves the old one untouched, and says
+/// which it was. Before 2026-12-08 the old file was overwritten in
+/// place and cut to length afterwards, so a write that failed half way
+/// left a file part new and part old, and a full volume was "io".
+///
+/// A link is written through, in place, as before: renaming over it
+/// would replace the link and not what it names.
 pub fn writeFileViaR(chan: u64, buf: [*]u8, path: []const u8, text: []const u8) fsc.Outcome(void) {
+    if (fsc.fsStat(chan, buf, path)) |st| {
+        if (st.typ == @intFromEnum(shared.FsType.dir)) return .{ .err = .denied };
+        if (st.typ == @intFromEnum(shared.FsType.symlink)) return writeInPlace(chan, buf, path, text);
+    }
+    // The new file's name: in the same folder, so the rename stays
+    // inside it, and short, so a long name does not grow past what a
+    // name may be. The counter's low bits keep two writers apart.
+    var tmp_buf: [256 + 16]u8 = undefined;
+    const dir_len = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else 0;
+    if (dir_len + 12 > 256) return .{ .err = .bad_path };
+    const tmp = std.fmt.bufPrint(&tmp_buf, "{s}.~{x:0>8}", .{ path[0..dir_len], @as(u32, @truncate(usys.cycles())) }) catch return .{ .err = .bad_path };
+    const fd = switch (fsc.fsOpen(chan, buf, tmp, 1)) {
+        .fd => |f| f,
+        .err => |e| return .{ .err = e },
+    };
+    var failed: ?shared.FsErr = null;
+    var off: usize = 0;
+    while (off < text.len and failed == null) {
+        const n = @min(shared.fs_max_io, text.len - off);
+        switch (fsc.fsWriteAtR(chan, buf, fd, off, text[off .. off + n])) {
+            .ok => off += n,
+            .err => |e| failed = e,
+        }
+    }
+    if (failed == null and !fsc.fsTruncate(chan, fd, text.len)) failed = .io;
+    fsc.fsClose(chan, fd);
+    if (failed == null) switch (fsc.fsRenameR(chan, buf, tmp, path)) {
+        .ok => return .{ .ok = {} },
+        .err => |e| failed = e,
+    };
+    _ = fsc.fsDelete(chan, buf, tmp);
+    return .{ .err = failed.? };
+}
+
+fn writeInPlace(chan: u64, buf: [*]u8, path: []const u8, text: []const u8) fsc.Outcome(void) {
     const fd = switch (fsc.fsOpen(chan, buf, path, 1)) {
         .fd => |f| f,
         .err => |e| return .{ .err = e },
@@ -548,8 +594,10 @@ pub fn writeFileViaR(chan: u64, buf: [*]u8, path: []const u8, text: []const u8) 
     var off: usize = 0;
     while (off < text.len) {
         const n = @min(shared.fs_max_io, text.len - off);
-        if (!fsc.fsWriteAt(chan, buf, fd, off, text[off .. off + n])) return .{ .err = .io };
-        off += n;
+        switch (fsc.fsWriteAtR(chan, buf, fd, off, text[off .. off + n])) {
+            .ok => off += n,
+            .err => |e| return .{ .err = e },
+        }
     }
     if (!fsc.fsTruncate(chan, fd, text.len)) return .{ .err = .io };
     return .{ .ok = {} };

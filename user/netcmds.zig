@@ -533,7 +533,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "connect")) return .{ .params = &.{ .{ .name = "host", .shape = .string }, .{ .name = "port", .shape = .int } }, .ret = sock_result };
     if (is(u8, name, "resolve")) return .{ .params = &.{.{ .name = "name", .shape = .string }}, .ret = addresses_result };
     if (is(u8, name, "listen")) return .{ .params = &.{.{ .name = "port", .shape = .int }}, .ret = listener_result };
-    if (is(u8, name, "accept")) return .{ .params = &.{.{ .name = "listener", .shape = listener, .optional = true }}, .input = .{ .optional = listener }, .ret = sock_result };
+    if (is(u8, name, "accept-connection")) return .{ .params = &.{.{ .name = "listener", .shape = listener, .optional = true }}, .input = .{ .optional = listener }, .ret = sock_result };
     if (is(u8, name, "send")) return .{ .params = &.{ .{ .name = "socket", .shape = stream }, .{ .name = "data", .shape = data_shape } }, .ret = sent_result };
     if (is(u8, name, "recv")) return .{ .params = &.{ .{ .name = "socket", .shape = stream, .optional = true }, .{ .name = "max", .shape = .int, .optional = true } }, .input = .{ .optional = stream }, .ret = recv_result };
     if (is(u8, name, "close")) return .{ .params = &.{.{ .name = "handle", .shape = .handle, .optional = true }}, .input = .{ .optional = .handle }, .ret = .nothing };
@@ -1117,11 +1117,11 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
             .ok => it.fail("listen: unexpected reply", .{}),
         };
     }
-    if (is(u8, name, "accept")) {
-        const lv = input orelse (if (args.len > 0) args[0] else return it.fail("accept: a listener expected", .{}));
-        const l = try sockArg(it, lv, "accept", "listener");
+    if (is(u8, name, "accept-connection")) {
+        const lv = input orelse (if (args.len > 0) args[0] else return it.fail("accept-connection: a listener expected", .{}));
+        const l = try sockArg(it, lv, "accept-connection", "listener");
         while (true) {
-            const rep = ncall(n, .{ .tcp_accept = .{ .sock = l } }) orelse return it.fail("accept: the network service did not answer", .{});
+            const rep = ncall(n, .{ .tcp_accept = .{ .sock = l } }) orelse return it.fail("accept-connection: the network service did not answer", .{});
             switch (rep) {
                 .num => |x| {
                     n.watch(x.n);
@@ -1231,4 +1231,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept-connection", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };

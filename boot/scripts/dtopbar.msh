@@ -54,12 +54,10 @@ let final = (gui {
         match $ev.item {
           "Log Out" => { { note: "logging out", done: true } }
           "Restart" => {
-            power "restart"
-            { note: "restarting", done: true }
+            if (power "restart") { { note: "restarting", done: true } } else { { note: "Only an administrator can restart this machine." } }
           }
           "Shut Down" => {
-            power "shutdown"
-            { note: "shutting down", done: true }
+            if (power "shutdown") { { note: "shutting down", done: true } } else { { note: "Only an administrator can shut this machine down." } }
           }
           "Settings…" => {
             launch "settings"

@@ -18,7 +18,7 @@ None.
 
 A table, one row for each offer:
 
-- `name`: what the offer is called. It is the `NAME` of `accept` and
+- `name`: what the offer is called. It is the `NAME` of `accept-share` and
   `unshare`.
 - `path`: the path in the owner's home.
 - `from`: the user who offered it.
@@ -49,6 +49,6 @@ A user sees only the offers they made or were made.
 
 ## See also
 
-- [`share`](share.md), [`unshare`](unshare.md), [`accept`](accept.md).
+- [`share`](share.md), [`unshare`](unshare.md), [`accept-share`](accept-share.md).
 - [`where`](where.md), [`select`](select.md) for what to do with the table.
 - [Users and sessions](../users.md).

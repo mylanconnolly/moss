@@ -260,7 +260,7 @@ into the user's own, after which `run NAME` finds the user's copy first.
 - A home volume's 8 MB capacity is reported, not enforced.
 - Sharing between users is per session and in memory: a view of one
   home reaches another user's shell through the session manager
-  (`share`, `accept`, `@name/…`, `unshare` — see docs/users.md) and is
+  (`share`, `accept-share`, `@name/…`, `unshare` — see docs/users.md) and is
   revoked at the source; nothing about an offer survives the owner's
   logout.
 - A user's own store is filled only by `install` from the system store;

@@ -399,7 +399,7 @@ const accept_result = mshl.resultShape(accepted, .string);
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "tls-connect")) return .{ .params = &.{ .{ .name = "host", .shape = .string }, .{ .name = "port", .shape = .int }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = tls_result };
     if (std.mem.eql(u8, name, "tls-listen")) return .{ .params = &.{.{ .name = "port", .shape = .int }}, .ret = tls_listener_result };
-    if (std.mem.eql(u8, name, "accept")) return .{ .params = &.{.{ .name = "listener", .shape = any_listener, .optional = true }}, .input = .{ .optional = any_listener }, .ret = accept_result };
+    if (std.mem.eql(u8, name, "accept-connection")) return .{ .params = &.{.{ .name = "listener", .shape = any_listener, .optional = true }}, .input = .{ .optional = any_listener }, .ret = accept_result };
     return null;
 }
 
@@ -443,8 +443,8 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         };
     }
     const hv = input orelse (if (args.len > 0) args[0] else return null);
-    if (is(u8, name, "accept") and hv == .handle and is(u8, hv.handle.kind, "tls-listener")) {
-        if (hv.handle.closed) return it.fail("accept: the tls-listener is closed", .{});
+    if (is(u8, name, "accept-connection") and hv == .handle and is(u8, hv.handle.kind, "tls-listener")) {
+        if (hv.handle.closed) return it.fail("accept-connection: the tls-listener is closed", .{});
         return switch (accept(n, hv.handle.id)) {
             .conn => |c| try okResult(it, try it.newHandle("tls", c, n, dropConn)),
             .failed => |m| try errResult(it, m),

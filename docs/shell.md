@@ -67,7 +67,7 @@ to a service — a file that may not be there, a view that may be
 read-only, a program that may not be in the store, a peer that may
 close — answers `ok v` or `err word`, never a failed line: `ls`,
 `cat`, `stat`, `write`, `mkdir`, `rm`, `mv`, `ln`, `readlink`, `sync`,
-`source`, `run`, `install`, `start`, `stop`, `share`, `accept`,
+`source`, `run`, `install`, `start`, `stop`, `share`, `accept-share`,
 `unshare`, `rspawn`, `remote` and every network command. The err is a
 *word* from the protocol's own enumeration (`not_found`, `denied`,
 `exists`, `bad_path`, `refused`, `closed`, `no_peer` …), so a script
@@ -438,7 +438,7 @@ In a user session the shell also holds a badged channel to the session
 manager, and five commands use it: `share PATH NAME USER [rw]` derives
 a view of a path in the home and offers it; `shares` lists offers made
 to and by this user as a table (with each offer's `path` and `rw`);
-`accept NAME` takes an offer and mounts it as `@NAME`, so `ls @NAME`,
+`accept-share NAME` takes an offer and mounts it as `@NAME`, so `ls @NAME`,
 `cat @NAME/file` and the rest work on it; `unshare NAME` withdraws an
 offer at the source; `passwd OLD NEW` changes this user's passphrase.
 A path beginning with `@` names a mount; `mv` refuses to cross between a
@@ -601,13 +601,13 @@ message by message. Editor setup is in `tools/README.md`.
   together); modules nest 8 deep.
 - **Network commands** (when the unit gives a `net` view; the system
   shell's does not, `mshrun`'s may): `connect ADDR PORT`, `listen PORT`,
-  `accept $l`, `send $s DATA`, `recv $s [max]`, `close $s`, `status $s`
+  `accept-connection $l`, `send $s DATA`, `recv $s [max]`, `close $s`, `status $s`
   — sockets and listeners are handles, results carry the outcome; and
   HTTP on them: `http-read $s`, `http-write $s RESP`, `serve $l $handler
   [n]`, `fetch URL [opts]` (`http://` or `https://`); and TLS:
   `tls-connect HOST PORT [{ host: NAME }]` answers a handle the socket
   commands take, trusting the roots the unit gave (`{ tag: roots, file:
-  tls/roots.pem }`), and `tls-listen PORT` is the server side (`accept`
+  tls/roots.pem }`), and `tls-listen PORT` is the server side (`accept-connection`
   and `serve` shake hands over it, presenting the unit's `{ tag: cert }`
   and `{ secret }` identity); see [the networking
   page](networking.md#sockets-as-values-the-language-surface).

@@ -1627,6 +1627,15 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
         },
         .power => |p| {
             const action: shared.PowerAction = if (p.action == @intFromEnum(shared.PowerAction.restart)) .restart else if (p.action == @intFromEnum(shared.PowerAction.off)) .off else return failReply(chan, .bad_arg);
+            // The machine's power is an administrator's. A session's
+            // init says no for anyone else, and the session goes on;
+            // the session manager, whose word it is, would not pass
+            // the request up either. (Any program holding a session's
+            // init could restart the machine until 2026-12-08.)
+            if (session_mode and !session_admin) {
+                logLine("init: power request refused: ", "not an administrator's session");
+                return failReply(chan, .denied);
+            }
             _ = usys.replyTyped(shared.InitReply, chan, .powering, 0);
             logLine("init: power request: ", if (action == .restart) "restart" else "off");
             shutdown(shared.powerExit(action));

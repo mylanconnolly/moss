@@ -9,7 +9,7 @@ listen [port: int]
 
 `listen` opens the port and answers at once with a `listener` handle.
 It does not wait for anyone. Connections that arrive queue at the
-listener until they are taken: one at a time with `accept $l`, or by
+listener until they are taken: one at a time with `accept-connection $l`, or by
 [`serve`](serve.md) or [`http-serve`](http-serve.md), which loop.
 
 The listener takes connections of both families, IPv4 and IPv6. It
@@ -37,7 +37,7 @@ The other words are the network protocol's and are not expected from
 ```msh
 let l = (listen 7778)?
 let c = (connect ::1 7778)?
-let a = (accept $l)?
+let a = (accept-connection $l)?
 send $c "over loopback"
 close $l
 ```

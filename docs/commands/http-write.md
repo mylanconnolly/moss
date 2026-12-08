@@ -35,7 +35,7 @@ cannot be sent (a float, a function) fails the line.
 ## Examples
 
 ```msh
-let a = (accept $l)?
+let a = (accept-connection $l)?
 let req = (http-read $a)?
 (http-write $a { status: 201, body: { made: true } })?
 (http-write $a "plain text, status 200")?

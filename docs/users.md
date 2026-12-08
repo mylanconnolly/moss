@@ -180,7 +180,7 @@ sequenceDiagram
   M->>M: keep the cap under {from alice, to bob, name, badge}
   B->>M: shares
   M-->>B: [ { name: shared, from: alice, to: bob, accepted: false } ]
-  B->>M: accept shared
+  B->>M: accept-share shared
   M-->>B: the view cap (the manager drops its copy)
   B->>HA: cat @shared/a.txt  (calls through the view)
   A->>M: unshare shared
@@ -205,7 +205,7 @@ once per session of theirs).
 The shell mounts an accepted view as `@name`: `ls @shared`, `cat
 @shared/a.txt`, `write @shared/x.txt "…"` (refused when the share is
 read-only — and the owner may share read-write with a fourth word,
-`rw`). A revoked or dead share simply fails its calls; `accept` of the
+`rw`). A revoked or dead share simply fails its calls; `accept-share` of the
 same name again replaces the mount. The offer is persistent (the
 manager's `conf/shares/` directory); a mount is per session of the
 taker, held in the shell.

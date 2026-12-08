@@ -264,7 +264,7 @@ let reply = (from-bytes (recv $s)?)?   # recv gives bytes; from-bytes checks UTF
 close $s                               # explicit; dropping $s does the same
 let l = (listen 7778)?                 # ok <listener 3>
 let c = (connect ::1 7778)?            # loopback: the handshake completes inside the call
-let a = (accept $l)?                   # ok <socket 5>
+let a = (accept-connection $l)?                   # ok <socket 5>
 match (recv $a) { ok $b => …; err $e => echo "peer: $e" }
 status $a                              # established, peer_closed, closed, listening …
 ```
@@ -284,7 +284,7 @@ connection to accept — is a doorbell: the host hangs one notification
 on every socket it makes (`watch`) and sleeps on it whenever the
 service answers `would_block`, so a waiting script costs nothing and
 wakes the moment something happens. `connect` and `send` end when the
-stack gives up on the peer (an `err`); `accept` and `recv` wait as long
+stack gives up on the peer (an `err`); `accept-connection` and `recv` wait as long
 as it takes.
 
 The network drill's third step is such a script (`scripts/net-drill.msh`,
@@ -403,7 +403,7 @@ let l = (listen 8080)?
 serve $l $handler          # forever; `serve $l $handler 4` returns after four
 
 # the primitives underneath, for anything serve does not do
-let s = (accept $l)?
+let s = (accept-connection $l)?
 let req = (http-read $s)?  # ok { method, path, query, headers, body } / err
 http-write $s { status: 204 }
 close $s
@@ -554,7 +554,7 @@ match (fetch https://10.0.2.2:31910/) { err host_mismatch => …, … }
 ### TLS: the server
 
 The other side is `tls-listen PORT` — a plain TCP listener that
-`accept` and `serve` shake hands over. `accept` on a tls-listener does
+`accept-connection` and `serve` shake hands over. `accept-connection` on a tls-listener does
 the TCP accept and the TLS 1.3 handshake and answers a `tls` connection;
 `serve` over one runs the same accept/read/handle/write loop as plain
 HTTP, so a handler is an ordinary function of the request record and
@@ -568,7 +568,7 @@ here on the standard library's crypto, since it ships no TLS server.
 
 ```mshl
 let l = (tls-listen 8443)?
-let c = (accept $l)?                 # a tls connection, handshake done
+let c = (accept-connection $l)?                 # a tls connection, handshake done
 let req = (http-read $c)?
 (http-write $c { status: 200, body: "secure hello" })?
 close $c
@@ -722,8 +722,8 @@ NIC through to a moss guest that runs its own `netsvc` as node 2.
   host stack.
 - Blocking is `would_block` plus a doorbell; the async ring transport
   as a wakeup path for network I/O is planned, not built. The
-  language's `accept` and `recv` wait on the doorbell for as long as
-  it takes — a server's `accept` with no client never returns — and
+  language's `accept-connection` and `recv` wait on the doorbell for as long as
+  it takes — a server's `accept-connection` with no client never returns — and
   `connect` and `send` until the stack gives up (about 16 s of
   retransmission), then answer `err`.
 - The language has no `ping` and no `derive` (a script's view is what
@@ -773,7 +773,7 @@ NIC through to a moss guest that runs its own `netsvc` as node 2.
   `user/dotd.zig` (the DNS-over-TLS forwarder) and
   `tools/dot-responder.zig` (the gate's DoT server, moss's TLS server
   over stdio); `user/tlscmds.zig` (`tls-connect`, `tls-listen`,
-  `accept`, the sessions, the roots and the server identity) and
+  `accept-connection`, the sessions, the roots and the server identity) and
   `lib/tls.zig` (the
   client and the server over a transport, roots from PEM, host-tested
   with `lib/tls/`'s test root, certificate and key — including our
