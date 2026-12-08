@@ -543,8 +543,8 @@ const BuiltinSig = struct { name: []const u8, sig: Signature };
 const builtin_sigs = [_]BuiltinSig{
     .{ .name = "echo", .sig = .{ .rest = .any, .input = S.in_any, .ret = .string } },
     .{ .name = "len", .sig = .{ .params = &.{S.value_param}, .input = S.in_any, .ret = .int } },
-    .{ .name = "first", .sig = .{ .params = &.{.{ .name = "count", .shape = .int, .optional = true }}, .input = S.in_list, .ret = .list } },
-    .{ .name = "last", .sig = .{ .params = &.{.{ .name = "count", .shape = .int, .optional = true }}, .input = S.in_list, .ret = .list } },
+    .{ .name = "first", .sig = .{ .params = &.{.{ .name = "count", .shape = .int, .optional = true }}, .input = S.in_list, .ret = .any } },
+    .{ .name = "last", .sig = .{ .params = &.{.{ .name = "count", .shape = .int, .optional = true }}, .input = S.in_list, .ret = .any } },
     .{ .name = "reverse", .sig = .{ .input = S.in_list, .ret = .list } },
     .{ .name = "sort-by", .sig = .{ .params = &.{.{ .name = "column", .shape = .string }}, .rest = .{ .word = "--desc" }, .input = .{ .required = .table }, .ret = .table } },
     .{ .name = "select", .sig = .{ .params = &.{.{ .name = "column", .shape = .string }}, .rest = .string, .input = .{ .required = S.table_or_record }, .ret = S.table_or_record } },
@@ -1950,6 +1950,20 @@ pub const Interp = struct {
                 .table => |t| t.rows.len,
                 else => unreachable,
             };
+            // With no count the answer is the item itself, and nothing
+            // when there is none. It was a list of one, which looked
+            // like the item when shown and was not one when used, and
+            // an empty list for an empty one (the user, 2026-12-08:
+            // "definitely not great"). With a count it is a list.
+            if (args.len == 0) {
+                if (total == 0) return .nothing;
+                const at = if (eql(u8, name, "first")) 0 else total - 1;
+                return switch (v) {
+                    .list => |l| l[at],
+                    .table => |t| .{ .record = t.row(at) },
+                    else => unreachable,
+                };
+            }
             const k = @min(n, total);
             const lo = if (eql(u8, name, "first")) 0 else total - k;
             return switch (v) {
@@ -3212,7 +3226,10 @@ const Lexer = struct {
             return .ret_arrow;
         }
         if (parseNumber(w)) |n| return .{ .number = n };
-        if (l.expr and w.len > 1 and w[0] == '-') {
+        // A minus sign hard against a number is a negative number, as
+        // an argument too: `round -2.5`. It was a word there, since a
+        // command's arguments may be flags, and no flag is a number.
+        if (w.len > 1 and w[0] == '-') {
             if (parseNumber(w[1..])) |n| return .{ .number = switch (n) {
                 .int => |i| .{ .int = -%i },
                 .float => |f| .{ .float = -f },
@@ -5055,6 +5072,43 @@ test "a string takes a variable's fields: $name.field and $list.0" {
     try expectOut(it, "def show [r] { let f = fn [x] { \"$r.name $x\" }; $f 1 }; show { name: moss }", "moss 1\n");
 }
 
+test "first and last: the item or nothing with no count, a list with one" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "([10, 20, 30] | first) + 1", "11\n");
+    try expectOut(it, "([10, 20, 30] | last) + 1", "31\n");
+    try expectOut(it, "type ([10, 20] | first)", "int\n");
+    try expectOut(it, "([] | first) == null", "true\n");
+    try expectOut(it, "([] | last) == null", "true\n");
+    try expectOut(it, "match ([] | first) { nothing => \"none\"; $x => $x }", "none\n");
+    try expectOut(it, "type ([10, 20] | first 1)", "list\n");
+    try expectOut(it, "[] | first 2 | len", "0\n");
+    try expectOut(it, "(ls | first).name", "hi.txt\n");
+    try expectOut(it, "type (ls | first)", "record\n");
+    try expectOut(it, "type (ls | first 1)", "table\n");
+    try expectOut(it, "(ls | last).name", "sub\n");
+}
+
+test "a negative number is a number as an argument too" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "round -2.5", "-3.0\n");
+    try expectOut(it, "[(floor -2.5), (ceil -2.5)]", "-3.0\n-2.0\n");
+    try expectOut(it, "echo -5 -1.5", "-5 -1.5\n");
+    try expectOut(it, "type -5", "int\n");
+    try expectOut(it, "str -7", "-7\n");
+    try expectOut(it, "def neg [n] { $n * 2 }; neg -4", "-8\n");
+    // A flag is still a word, and so is a dash on its own.
+    try expectOut(it, "ls | sort-by size --desc | first 1 | get name", "big.bin\n");
+    try expectOut(it, "echo -x --long -", "-x --long -\n");
+    try expectOut(it, "3 - 5", "-2\n");
+    try expectOut(it, "let x = 3; $x - 1", "2\n");
+}
+
 test "ints that do not fit are errors, never wrapped" {
     var t: TestState = undefined;
     t.start();
@@ -5106,71 +5160,73 @@ test "the documentation's examples say what the language does" {
     // session a page, top to bottom, as a reader would type it.
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    var dir = std.Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true }) catch return error.SkipZigTest;
-    defer dir.close(io);
-    var walk = dir.iterate();
     var ran: usize = 0;
     var wrong: usize = 0;
-    while (try walk.next(io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
-        const src = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 << 20));
-        defer gpa.free(src);
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        var ctx: u8 = 0;
-        var it = Interp.init(arena_state.allocator(), gpa, .{ .ctx = @ptrCast(&ctx), .call = DocHost.call });
-        defer it.deinit();
+    for ([_][]const u8{ "docs", "docs/commands" }) |folder| {
+        var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return error.SkipZigTest;
+        defer dir.close(io);
+        var walk = dir.iterate();
+        while (try walk.next(io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+            const src = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 << 20));
+            defer gpa.free(src);
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            var ctx: u8 = 0;
+            var it = Interp.init(arena_state.allocator(), gpa, .{ .ctx = @ptrCast(&ctx), .call = DocHost.call });
+            defer it.deinit();
 
-        var lines = std.mem.splitScalar(u8, src, '\n');
-        var in_block = false;
-        var typed: ?[]const u8 = null;
-        var want: std.ArrayList(u8) = .empty;
-        defer want.deinit(gpa);
-        while (true) {
-            const next = lines.next();
-            const line = next orelse "```";
-            const fence = std.mem.startsWith(u8, line, "```");
-            const starts = in_block and std.mem.startsWith(u8, line, "> ");
-            // The one before is complete when another is typed or the block ends.
-            if (typed != null and (starts or fence)) {
-                var got: std.ArrayList(u8) = .empty;
-                defer got.deinit(gpa);
-                if (it.run(typed.?)) |_| {
-                    try got.appendSlice(gpa, it.out.items);
-                } else |e| switch (e) {
-                    error.OutOfMemory => return e,
-                    else => {
-                        try got.appendSlice(gpa, "error: ");
-                        try got.appendSlice(gpa, it.err_msg);
-                        try got.append(gpa, '\n');
-                    },
+            var lines = std.mem.splitScalar(u8, src, '\n');
+            var in_block = false;
+            var typed: ?[]const u8 = null;
+            var want: std.ArrayList(u8) = .empty;
+            defer want.deinit(gpa);
+            while (true) {
+                const next = lines.next();
+                const line = next orelse "```";
+                const fence = std.mem.startsWith(u8, line, "```");
+                const starts = in_block and std.mem.startsWith(u8, line, "> ");
+                // The one before is complete when another is typed or the block ends.
+                if (typed != null and (starts or fence)) {
+                    var got: std.ArrayList(u8) = .empty;
+                    defer got.deinit(gpa);
+                    if (it.run(typed.?)) |_| {
+                        try got.appendSlice(gpa, it.out.items);
+                    } else |e| switch (e) {
+                        error.OutOfMemory => return e,
+                        else => {
+                            try got.appendSlice(gpa, "error: ");
+                            try got.appendSlice(gpa, it.err_msg);
+                            try got.append(gpa, '\n');
+                        },
+                    }
+                    ran += 1;
+                    if (!std.mem.eql(u8, got.items, want.items)) {
+                        wrong += 1;
+                        std.debug.print("{s}/{s}: `{s}`\n  the page says:\n{s}  the language says:\n{s}", .{ folder, entry.name, typed.?, want.items, got.items });
+                    }
+                    typed = null;
                 }
-                ran += 1;
-                if (!std.mem.eql(u8, got.items, want.items)) {
-                    wrong += 1;
-                    std.debug.print("docs/{s}: `{s}`\n  the page says:\n{s}  the language says:\n{s}", .{ entry.name, typed.?, want.items, got.items });
+                if (fence) {
+                    in_block = !in_block and std.mem.eql(u8, std.mem.trim(u8, line, " "), "```msh") and next != null;
+                } else if (starts) {
+                    typed = line[2..];
+                    want.clearRetainingCapacity();
+                } else if (typed != null) {
+                    try want.appendSlice(gpa, line);
+                    try want.append(gpa, '\n');
                 }
-                typed = null;
+                if (next == null) break;
             }
-            if (fence) {
-                in_block = !in_block and std.mem.eql(u8, std.mem.trim(u8, line, " "), "```msh") and next != null;
-            } else if (starts) {
-                typed = line[2..];
-                want.clearRetainingCapacity();
-            } else if (typed != null) {
-                try want.appendSlice(gpa, line);
-                try want.append(gpa, '\n');
-            }
-            if (next == null) break;
-        }
-        // The language's own page names every word the language defines.
-        if (std.mem.eql(u8, entry.name, "msh.md")) {
-            for (builtin_names) |name| {
-                var quoted: [32]u8 = undefined;
-                const q = try std.fmt.bufPrint(&quoted, "`{s}`", .{name});
-                if (std.mem.indexOf(u8, src, q) == null) {
-                    wrong += 1;
-                    std.debug.print("docs/msh.md does not mention {s}\n", .{q});
+            // The language's own page names every word the language defines.
+            if (std.mem.eql(u8, entry.name, "msh.md") and std.mem.eql(u8, folder, "docs")) {
+                for (builtin_names) |name| {
+                    var quoted: [32]u8 = undefined;
+                    const q = try std.fmt.bufPrint(&quoted, "`{s}`", .{name});
+                    if (std.mem.indexOf(u8, src, q) == null) {
+                        wrong += 1;
+                        std.debug.print("docs/msh.md does not mention {s}\n", .{q});
+                    }
                 }
             }
         }

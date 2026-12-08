@@ -16,7 +16,10 @@
 const std = @import("std");
 const markdown = @import("markdown");
 
-const Page = struct { name: []const u8, title: []const u8, src: []const u8 };
+/// `dir` is "" for a page at the top and "commands/" for one in the
+/// command reference: where it is written, and how far its links to
+/// the other pages must climb.
+const Page = struct { name: []const u8, dir: []const u8, title: []const u8, src: []const u8 };
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -43,7 +46,8 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("docsite: {s} has no heading to be its title\n", .{path});
             return 1;
         }
-        try pages.append(a, .{ .name = name, .title = t, .src = src });
+        const in_commands = std.mem.indexOf(u8, path, "/commands/") != null;
+        try pages.append(a, .{ .name = name, .dir = if (in_commands) "commands/" else "", .title = t, .src = src });
     }
     // The list beside every page, from the index: a heading starts a
     // group, and a table row that begins with a link to a page puts
@@ -51,7 +55,7 @@ pub fn main(init: std.process.Init) !u8 {
     var nav: std.ArrayList(u8) = .empty;
     var listed: std.StringHashMapUnmanaged(void) = .empty;
     for (pages.items) |page| {
-        if (!std.mem.eql(u8, page.name, "README")) continue;
+        if (!std.mem.eql(u8, page.name, "README") or page.dir.len != 0) continue;
         var lines = std.mem.splitScalar(u8, page.src, '\n');
         var group: []const u8 = "";
         var group_said = false;
@@ -85,7 +89,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     var others = false;
     for (pages.items) |page| {
-        if (std.mem.eql(u8, page.name, "README") or listed.contains(page.name)) continue;
+        if (page.dir.len != 0 or std.mem.eql(u8, page.name, "README") or listed.contains(page.name)) continue;
         if (!others) try nav.appendSlice(a, "<h2>Other pages</h2>\n");
         others = true;
         try nav.appendSlice(a, "<a data-page=\"");
@@ -104,24 +108,37 @@ pub fn main(init: std.process.Init) !u8 {
         try escape(a, &html, page.title);
         if (!index) try html.appendSlice(a, " · moss");
         try html.appendSlice(a, "</title>\n<style>\n" ++ style ++ "</style>\n</head>\n<body>\n<nav>\n<a class=\"home\" href=\"index.html\">moss</a>\n");
-        // The page being read is marked in the list.
-        const mark = try std.fmt.allocPrint(a, "<a data-page=\"{s}\"", .{page.name});
-        const marked = try std.fmt.allocPrint(a, "<a class=\"here\" data-page=\"{s}\"", .{page.name});
+        const sub = page.dir.len != 0;
+        // The page being read is marked in the list; a command's page
+        // marks the reference it is part of.
+        const here = if (sub) "commands/README" else page.name;
+        const mark = try std.fmt.allocPrint(a, "<a data-page=\"{s}\"", .{here});
+        const marked = try std.fmt.allocPrint(a, "<a class=\"here\" data-page=\"{s}\"", .{here});
         try html.appendSlice(a, try std.mem.replaceOwned(u8, a, nav.items, mark, marked));
         try html.appendSlice(a, "</nav>\n<main>\n");
-        try markdown.toHtml(a, &html, page.src, .{ .page_ext = ".html", .up = try std.fmt.allocPrint(a, "{s}/blob/main/", .{repo}) });
+        if (sub and !index) try html.appendSlice(a, "<p class=\"crumb\"><a href=\"index.html\">Commands</a></p>\n");
+        try markdown.toHtml(a, &html, page.src, .{ .page_ext = ".html", .up = try std.fmt.allocPrint(a, "{s}/blob/main/", .{repo}), .depth = if (sub) 1 else 0 });
         try html.appendSlice(a, "<footer>The source of this page is <a href=\"");
-        try html.appendSlice(a, try std.fmt.allocPrint(a, "{s}/blob/main/docs/{s}.md", .{ repo, page.name }));
+        try html.appendSlice(a, try std.fmt.allocPrint(a, "{s}/blob/main/docs/{s}{s}.md", .{ repo, page.dir, page.name }));
         try html.appendSlice(a, "\">docs/");
+        try html.appendSlice(a, page.dir);
         try html.appendSlice(a, page.name);
         try html.appendSlice(a, ".md</a>; inside moss, <code>help ");
-        try html.appendSlice(a, if (index) "docs" else page.name);
+        try html.appendSlice(a, if (index and sub) "commands" else if (index) "docs" else page.name);
         try html.appendSlice(a, "</code> shows the same page.</footer>\n</main>\n");
         if (std.mem.indexOf(u8, html.items, "<pre class=\"mermaid\">") != null) try html.appendSlice(a, mermaid);
         try html.appendSlice(a, "</body>\n</html>\n");
-        // A link to the index by its source's name is a link to index.html.
-        const fixed = try std.mem.replaceOwned(u8, a, html.items, "href=\"README.html", "href=\"index.html");
-        const file = try std.fmt.allocPrint(a, "{s}/{s}.html", .{ out_dir, if (index) "index" else page.name });
+        // A link to an index by its source's name is a link to index.html.
+        var fixed = try std.mem.replaceOwned(u8, a, html.items, "README.html", "index.html");
+        // A page in a folder reaches the list's pages, and the way
+        // home, one folder up; its own crumb stays beside it.
+        if (sub) {
+            const nav_end = std.mem.indexOf(u8, fixed, "</nav>") orelse 0;
+            const up_nav = try std.mem.replaceOwned(u8, a, fixed[0..nav_end], "href=\"", "href=\"../");
+            fixed = try std.mem.concat(a, u8, &.{ up_nav, fixed[nav_end..] });
+            try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/commands", .{out_dir}));
+        }
+        const file = try std.fmt.allocPrint(a, "{s}/{s}{s}.html", .{ out_dir, page.dir, if (index) "index" else page.name });
         try cwd.writeFile(io, .{ .sub_path = file, .data = fixed });
     }
     // No Jekyll pass on the host: the files are the site as written.
@@ -161,6 +178,7 @@ const style =
     \\nav a[data-page]:hover, nav a.here { color: var(--fg); background: var(--code); }
     \\main { flex: 1 1 auto; min-width: 0; max-width: 78rem; padding: 2rem 2.5rem 4rem; }
     \\main > p, main > ul, main > ol, main > blockquote, main > h1, main > h2, main > h3, main > footer { max-width: 50rem; }
+    \\.crumb { margin: 0 0 .5rem; font-size: .9rem; }
     \\h1, h2, h3 { line-height: 1.25; margin: 2rem 0 .75rem; }
     \\h1 { font-size: 2rem; margin-top: 0; }
     \\h2 { font-size: 1.4rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); }

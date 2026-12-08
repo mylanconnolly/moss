@@ -35,6 +35,10 @@ pub const Options = struct {
     /// under: those files are not pages, and the site points at the
     /// repository for them. Empty leaves the link as written.
     up: []const u8 = "",
+    /// How many `../` a link may climb and still be among the pages:
+    /// 0 for a page at the top, 1 for one in a folder of them. A link
+    /// that climbs further is to the repository (`up`).
+    depth: usize = 0,
     /// Text only: the width lines are wrapped to.
     width: usize = 78,
 };
@@ -644,11 +648,14 @@ const Renderer = struct {
     fn href(r: *Renderer, url: []const u8) Error!void {
         const external = std.mem.indexOf(u8, url, "://") != null or std.mem.startsWith(u8, url, "#") or std.mem.startsWith(u8, url, "mailto:");
         if (external) return r.escaped(url);
-        if (std.mem.startsWith(u8, url, "../") and r.opts.up.len != 0) {
+        var climbs: usize = 0;
+        var rest = url;
+        while (std.mem.startsWith(u8, rest, "../")) : (rest = rest[3..]) climbs += 1;
+        if (climbs > r.opts.depth) {
+            if (r.opts.up.len == 0) return r.escaped(url);
             try r.escaped(r.opts.up);
-            return r.escaped(url[3..]);
+            return r.escaped(rest);
         }
-        if (std.mem.startsWith(u8, url, "../")) return r.escaped(url);
         const hash = std.mem.indexOfScalar(u8, url, '#') orelse url.len;
         if (std.mem.endsWith(u8, url[0..hash], ".md")) {
             try r.escaped(url[0 .. hash - 3]);
@@ -742,6 +749,10 @@ test "links: a page by its source's name, the repository's files, an address" {
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("<p><a href=\"https://repo/blob/main/DESIGN.md\">DESIGN.md</a></p>\n", got);
     try expectHtml("<p>a [b] c</p>\n", "a [b] c");
+    // From a page in a folder of pages, one `../` is still a page.
+    const sub = try asHtml("[msh](../msh.md#shapes) and [D](../../DESIGN.md)", .{ .up = "https://repo/blob/main/", .depth = 1 });
+    defer std.testing.allocator.free(sub);
+    try std.testing.expectEqualStrings("<p><a href=\"../msh.html#shapes\">msh</a> and <a href=\"https://repo/blob/main/DESIGN.md\">D</a></p>\n", sub);
 }
 
 test "fenced code keeps its text and says its language; a diagram is marked" {
@@ -809,42 +820,44 @@ test "text: a table too wide to line up is a row at a time" {
 test "every page of the documentation renders, both ways, and balances its tags" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var dir = std.Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true }) catch return error.SkipZigTest;
-    defer dir.close(io);
-    var it = dir.iterate();
     var pages: usize = 0;
-    while (try it.next(io)) |e| {
-        if (!std.mem.endsWith(u8, e.name, ".md")) continue;
-        const src = try dir.readFileAlloc(io, e.name, a, .limited(4 << 20));
-        defer a.free(src);
-        const h = try asHtml(src, .{});
-        defer a.free(h);
-        const t = try asText(src, .{});
-        defer a.free(t);
-        try std.testing.expect(title(src).len != 0);
-        // In a sequence diagram a semicolon ends a statement, so one in
-        // a message's words is a syntax error where the diagram is
-        // drawn and nowhere else (three pages had one, 2026-12-08).
-        var blocks = std.mem.splitSequence(u8, src, "```mermaid\n");
-        _ = blocks.next();
-        while (blocks.next()) |rest| {
-            const block = rest[0 .. std.mem.indexOf(u8, rest, "```") orelse rest.len];
-            if (std.mem.indexOf(u8, block, "sequenceDiagram") != null and std.mem.indexOfScalar(u8, block, ';') != null) {
-                std.debug.print("{s}: a semicolon in a sequence diagram\n", .{e.name});
-                return error.TestUnexpectedResult;
+    for ([_][]const u8{ "docs", "docs/commands" }) |folder| {
+        var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".md")) continue;
+            const src = try dir.readFileAlloc(io, e.name, a, .limited(4 << 20));
+            defer a.free(src);
+            const h = try asHtml(src, .{});
+            defer a.free(h);
+            const t = try asText(src, .{});
+            defer a.free(t);
+            try std.testing.expect(title(src).len != 0);
+            // In a sequence diagram a semicolon ends a statement, so one in
+            // a message's words is a syntax error where the diagram is
+            // drawn and nowhere else (three pages had one, 2026-12-08).
+            var blocks = std.mem.splitSequence(u8, src, "```mermaid\n");
+            _ = blocks.next();
+            while (blocks.next()) |rest| {
+                const block = rest[0 .. std.mem.indexOf(u8, rest, "```") orelse rest.len];
+                if (std.mem.indexOf(u8, block, "sequenceDiagram") != null and std.mem.indexOfScalar(u8, block, ';') != null) {
+                    std.debug.print("{s}: a semicolon in a sequence diagram\n", .{e.name});
+                    return error.TestUnexpectedResult;
+                }
             }
-        }
-        for ([_][]const u8{ "ul", "ol", "li", "p", "pre", "table", "strong", "em", "code", "a" }) |tag| {
-            var open_buf: [16]u8 = undefined;
-            var close_buf: [16]u8 = undefined;
-            const opens = std.mem.count(u8, h, try std.fmt.bufPrint(&open_buf, "<{s}>", .{tag})) + std.mem.count(u8, h, try std.fmt.bufPrint(&open_buf, "<{s} ", .{tag}));
-            const closes = std.mem.count(u8, h, try std.fmt.bufPrint(&close_buf, "</{s}>", .{tag}));
-            if (opens != closes) {
-                std.debug.print("{s}: <{s}> opened {d}, closed {d}\n", .{ e.name, tag, opens, closes });
-                return error.TestUnexpectedResult;
+            for ([_][]const u8{ "ul", "ol", "li", "p", "pre", "table", "strong", "em", "code", "a" }) |tag| {
+                var open_buf: [16]u8 = undefined;
+                var close_buf: [16]u8 = undefined;
+                const opens = std.mem.count(u8, h, try std.fmt.bufPrint(&open_buf, "<{s}>", .{tag})) + std.mem.count(u8, h, try std.fmt.bufPrint(&open_buf, "<{s} ", .{tag}));
+                const closes = std.mem.count(u8, h, try std.fmt.bufPrint(&close_buf, "</{s}>", .{tag}));
+                if (opens != closes) {
+                    std.debug.print("{s}: <{s}> opened {d}, closed {d}\n", .{ e.name, tag, opens, closes });
+                    return error.TestUnexpectedResult;
+                }
             }
+            pages += 1;
         }
-        pages += 1;
     }
     try std.testing.expect(pages > 5);
 }

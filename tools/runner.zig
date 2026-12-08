@@ -5004,7 +5004,10 @@ const shell_script = [_]Step{
     // not there is said not to be.
     .{ .send = "help", .expect = "a page at a time (help TOPIC)" },
     .{ .send = "help ipc", .expect = "the survivor is told, every time" },
-    .{ .send = "help no-such-page", .expect = "no page called no-such-page" },
+    .{ .send = "help no-such-page", .expect = "no command or page called no-such-page" },
+    // A command's own page, with the signature the interpreter checks.
+    .{ .send = "help ls", .expect = "ls [path?: string]" },
+    .{ .send = "help commands", .expect = "Every command msh can run" },
     .{ .send = "alive | where name == fs | len", .expect = "1" },
     .{ .send = "ls data/smoke? | to-data | save data/l.msh", .expect = "" },
     .{ .send = "open data/l.msh? | from-data | get name", .expect = "hi.txt" },

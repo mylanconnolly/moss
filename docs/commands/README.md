@@ -1,0 +1,332 @@
+# Commands
+
+Every command msh can run, each with a page of its own. Inside
+moss, `help NAME` shows the same page.
+
+A command is not part of the language. It is supplied by the
+program running the script, and stands on something that program
+was given: a view of the filesystem, a network view, a display. A
+script run without it does not have the command. Each page says
+what its command needs.
+
+What a command takes and answers is its **signature**, shown on
+its page as the interpreter checks it: arguments in brackets (a
+`?` marks one that may be left out), what it takes from a pipe
+as `(input: ...)`, and what it answers after `->`. The shapes
+are explained in [the msh language](../msh.md#shapes).
+
+This page is made from the others by `zig build cmdref`.
+
+## The language's own
+
+Part of msh itself: they work anywhere a script runs, and reach nothing outside it. [The msh language](../msh.md) is the guide to them.
+
+| Command | What it does |
+|---|---|
+| [`all`](all.md) | Whether a function is true of every item. |
+| [`any`](any.md) | Whether a function is true of at least one item. |
+| [`ceil`](ceil.md) | Round a number up. |
+| [`check`](check.md) | Test a value against a shape. |
+| [`echo`](echo.md) | Join its arguments into one string, with spaces between. |
+| [`err`](err.md) | Make a result that says something failed, and why. |
+| [`filter`](filter.md) | Keep the items for which a function is true. |
+| [`find`](find.md) | The first item for which a function is true. |
+| [`first`](first.md) | The first item of a list, or the first few. |
+| [`float`](float.md) | Make a number with a fraction of a string or an int. |
+| [`floor`](floor.md) | Round a number down. |
+| [`from-bytes`](from-bytes.md) | Read bytes as text. |
+| [`from-data`](from-data.md) | Read a value from text in the language's own notation. |
+| [`from-json`](from-json.md) | Read a value from JSON. |
+| [`get`](get.md) | Take one field of a record, or one column of a table. |
+| [`int`](int.md) | Make a whole number of a string or a float. |
+| [`join`](join.md) | Make one string of a list of strings. |
+| [`keys`](keys.md) | The field names of a record, or the column names of a table. |
+| [`last`](last.md) | The last item of a list, or the last few. |
+| [`len`](len.md) | Count the characters of a string or the items of a list. |
+| [`lines`](lines.md) | Cut a string into its lines. |
+| [`map`](map.md) | Make a new list by doing something to every item. |
+| [`merge`](merge.md) | Lay one record's fields over another's. |
+| [`ok`](ok.md) | Make a result that says something worked. |
+| [`range`](range.md) | The whole numbers from one up to, not including, another. |
+| [`reduce`](reduce.md) | Work a list down to one value. |
+| [`reverse`](reverse.md) | The same items, last first. |
+| [`round`](round.md) | Round a number to the nearest whole number. |
+| [`select`](select.md) | Keep only the named columns of a table, or fields of a record. |
+| [`signature`](signature.md) | Show what a command takes and answers. |
+| [`sort-by`](sort-by.md) | Put a table's rows in the order of one column. |
+| [`split`](split.md) | Cut a string at each separator. |
+| [`str`](str.md) | Write any value as a string. |
+| [`to-bytes`](to-bytes.md) | Turn a string into the bytes it is stored as. |
+| [`to-data`](to-data.md) | Write a value as text in the language's own notation. |
+| [`to-json`](to-json.md) | Write a value as JSON. |
+| [`type`](type.md) | Name the type of a value. |
+| [`use`](use.md) | Read a module: a file of definitions, as a record. |
+| [`where`](where.md) | Keep the items for which a condition is true. |
+
+## The shell
+
+Answered by the interactive shell itself: help, what is running, programs, and sharing between users.
+
+| Command | What it does |
+|---|---|
+| [`accept`](accept.md) | Take a share another user offered and mount it as @NAME. |
+| [`clear`](clear.md) | Clear the terminal. |
+| [`exit`](exit.md) | Leave the shell. |
+| [`help`](help.md) | List the commands, or show a page of the documentation. |
+| [`install`](install.md) | Copy a program or module from the system store into your own. |
+| [`mem`](mem.md) | Report free and total memory, cores and uptime. |
+| [`nodes`](nodes.md) | List the machines in the fabric. |
+| [`passwd`](passwd.md) | Change your own passphrase. |
+| [`ps`](ps.md) | List the running domains, as a table. |
+| [`rand`](rand.md) | Answer 16 random bytes as 32 hex digits. |
+| [`rspawn`](rspawn.md) | Start a program on another node of the fabric and call it once. |
+| [`run`](run.md) | Run a program from a store in its own domain and answer its value. |
+| [`share`](share.md) | Offer another user a view of a folder or file in your home. |
+| [`shares`](shares.md) | List the shares you offered and the ones offered to you. |
+| [`start`](start.md) | Start a service by its unit name. |
+| [`stop`](stop.md) | Stop a service and keep it from being restarted. |
+| [`svc`](svc.md) | List the units init knows, as a table. |
+| [`unshare`](unshare.md) | Withdraw a share you offered. |
+
+## Files
+
+The filesystem, through the view of it the program was given.
+
+| Command | What it does |
+|---|---|
+| [`cat`](cat.md) | Read a whole file as text. |
+| [`df`](df.md) | Say how full the volume is and how it is kept. |
+| [`edit-file`](edit-file.md) | Open a file in the Editor application. |
+| [`fs-compression`](fs-compression.md) | Show or set how the volume compresses new writes. |
+| [`fs-derive`](fs-derive.md) | Narrow this program's view to one folder. |
+| [`fs-derived`](fs-derived.md) | Count the narrowed views now stacked. |
+| [`fs-leave`](fs-leave.md) | Give up the newest narrowed view and go back one. |
+| [`fs-parent`](fs-parent.md) | Give the path of the folder that holds a path. |
+| [`fs-rows`](fs-rows.md) | List a folder as rows ready for a window's list. |
+| [`ln`](ln.md) | Make a symbolic link. |
+| [`ls`](ls.md) | List what a folder holds, as a table. |
+| [`mkdir`](mkdir.md) | Make a folder. |
+| [`module`](module.md) | Find the text of a module by path or by name. |
+| [`mv`](mv.md) | Rename or move a file, a link or a folder. |
+| [`open`](open.md) | Read a whole file as text. |
+| [`readlink`](readlink.md) | Say what a symbolic link names. |
+| [`recompress`](recompress.md) | Store a file or a tree again under the present compression. |
+| [`rm`](rm.md) | Remove a file, a link or an empty folder. |
+| [`save`](save.md) | Write a pipeline's value, or a given text, to a file. |
+| [`source`](source.md) | Run a script file in the present session. |
+| [`stat`](stat.md) | Describe one file, folder or link. |
+| [`sync`](sync.md) | Have everything written so far put on the disk. |
+| [`tree`](tree.md) | Draw a folder and everything under it as text. |
+| [`write`](write.md) | Put text in a file, replacing what it held. |
+
+## The system
+
+The machine: time, sensors, firmware, USB, power.
+
+| Command | What it does |
+|---|---|
+| [`burn`](burn.md) | Keep processor cores busy for a number of seconds. |
+| [`cpu`](cpu.md) | Report the processor's clock, voltage and throttling. |
+| [`date`](date.md) | Tell the date and time, as a record. |
+| [`log`](log.md) | Write a line to the system log. |
+| [`now`](now.md) | Tell the milliseconds since the machine started. |
+| [`screen`](screen.md) | Describe the firmware's frame buffer. |
+| [`sensors`](sensors.md) | Read the machine's sensors, as a table. |
+| [`sleep`](sleep.md) | Wait for a number of milliseconds. |
+| [`usb`](usb.md) | List the USB devices plugged in, as a table. |
+| [`usb-ports`](usb-ports.md) | List every port of the USB controllers, as a table. |
+| [`usb-tally`](usb-tally.md) | Show how each USB controller's driver has been woken. |
+
+## Programs, units and updates
+
+Starting and talking to other programs, the system's units, installing and updating.
+
+| Command | What it does |
+|---|---|
+| [`await`](await.md) | Wait for a dispatched worker and take its answer. |
+| [`boot-flags`](boot-flags.md) | Show the flags set in the boot's arguments. |
+| [`boot-flags-next`](boot-flags-next.md) | Set the boot flags for the next boot only. |
+| [`boot-flags-set`](boot-flags-set.md) | Set the boot flags for every boot from the next. |
+| [`browse-rows`](browse-rows.md) | List a folder on another node, as rows for a list widget. |
+| [`call`](call.md) | Send a value to a worker or service and wait for the answer. |
+| [`confirm`](confirm.md) | Ask the person at the console a yes or no question. |
+| [`dial`](dial.md) | Start a service unit through init and get a handle to call it. |
+| [`dispatch`](dispatch.md) | Start a worker on a value without waiting for it. |
+| [`domain-rows`](domain-rows.md) | Every domain on the machine, as rows for a list widget. |
+| [`launch`](launch.md) | Start a unit through init and let go of it. |
+| [`log-rows`](log-rows.md) | The machine's log, as rows for a list widget. |
+| [`lookup`](lookup.md) | Get a handle to a service a node has published. |
+| [`machine-launch`](machine-launch.md) | Start one of the machine's units through the machine's init. |
+| [`machine-unit-stop`](machine-unit-stop.md) | Stop one of the machine's units. |
+| [`machine-unit-up`](machine-unit-up.md) | Say whether one of the machine's units is up. |
+| [`net-rows`](net-rows.md) | The reachable peers on the fabric, as rows for a list widget. |
+| [`node-rows`](node-rows.md) | Every node of the fabric, as rows for a list widget. |
+| [`note`](note.md) | Show a line to the person watching, now. |
+| [`notify`](notify.md) | Ring a signal that a node has published. |
+| [`power`](power.md) | Shut the machine down or restart it. |
+| [`publish`](publish.md) | Offer a worker or a signal to the fabric under a name. |
+| [`race`](race.md) | Wait for the first of several dispatched workers to finish. |
+| [`serve`](serve.md) | Accept connections and give each to a fresh worker. |
+| [`signal`](signal.md) | Make a signal: something a script can wait on. |
+| [`spawn`](spawn.md) | Start a worker: a block running in a domain of its own. |
+| [`sys-stats`](sys-stats.md) | The machine's memory, cores, load and uptime, as a record. |
+| [`sysinstall`](sysinstall.md) | Install this system onto another disk, or show the plan. |
+| [`unit-rows`](unit-rows.md) | The units init supervises, as rows for a list widget. |
+| [`unit-stop`](unit-stop.md) | Ask init to stop a unit. |
+| [`unit-up`](unit-up.md) | Say whether init has a unit up. |
+| [`update-apply`](update-apply.md) | Have the update service apply the update in a folder. |
+| [`update-digest`](update-digest.md) | The size and SHA-256 of a file, as the update service reads it. |
+| [`update-verify`](update-verify.md) | Ask the update service whether it would take an update. |
+| [`wait`](wait.md) | Block until a signal is rung. |
+
+## The network
+
+Sockets, names, interfaces and Wi-Fi, through the network view the program was given.
+
+| Command | What it does |
+|---|---|
+| [`close`](close.md) | Close a socket, a listener or another handle. |
+| [`connect`](connect.md) | Open a TCP connection to a host and port. |
+| [`listen`](listen.md) | Listen for TCP connections on a port. |
+| [`net-admin`](net-admin.md) | Say whether this program may configure the network. |
+| [`net-configure`](net-configure.md) | Set how one network interface gets its addresses. |
+| [`net-ifaces`](net-ifaces.md) | List the network interfaces and their addresses. |
+| [`recv`](recv.md) | Wait for bytes from a connection. |
+| [`resolve`](resolve.md) | Look up the addresses of a name. |
+| [`send`](send.md) | Send text or bytes on a connection. |
+| [`status`](status.md) | Say what state a socket or listener is in. |
+| [`udp-bind`](udp-bind.md) | Open a UDP socket on a port. |
+| [`udp-recv`](udp-recv.md) | Wait for the next datagram on a UDP socket. |
+| [`udp-send`](udp-send.md) | Send one datagram from a UDP socket. |
+| [`wifi`](wifi.md) | Show the state of the wireless connection. |
+| [`wifi-forget`](wifi-forget.md) | Remove a network from the saved list. |
+| [`wifi-heard`](wifi-heard.md) | List what the last scan heard, without scanning again. |
+| [`wifi-join`](wifi-join.md) | Join a wireless network and wait for the outcome. |
+| [`wifi-leave`](wifi-leave.md) | Leave the wireless network joined now. |
+| [`wifi-saved`](wifi-saved.md) | List the wireless networks this machine joins by itself. |
+| [`wifi-scan`](wifi-scan.md) | Look for wireless networks in range. |
+| [`wifi-tally`](wifi-tally.md) | Show how the wireless card is driven and what it counted. |
+
+## TLS
+
+Encrypted connections.
+
+| Command | What it does |
+|---|---|
+| [`tls-connect`](tls-connect.md) | Open a TLS connection to a host and port. |
+| [`tls-listen`](tls-listen.md) | Listen for TLS connections on a port. |
+
+## HTTP
+
+Fetching from and serving the web.
+
+| Command | What it does |
+|---|---|
+| [`fetch`](fetch.md) | Make an HTTP or HTTPS request and answer the response. |
+| [`http-read`](http-read.md) | Read one HTTP request from a connection. |
+| [`http-serve`](http-serve.md) | Serve HTTP on a listener, answering with a function. |
+| [`http-write`](http-write.md) | Write an HTTP response to a connection. |
+
+## The fabric
+
+Other moss machines pooled with this one.
+
+| Command | What it does |
+|---|---|
+| [`remote`](remote.md) | Run a function on another node of the fabric. |
+
+## Web pages
+
+Reading HTML, and rendering a page in a sandbox.
+
+| Command | What it does |
+|---|---|
+| [`css-parse`](css-parse.md) | Parse a stylesheet into a list of rules. |
+| [`html-parse`](html-parse.md) | Parse HTML into a tree of records. |
+| [`html-select`](html-select.md) | Find the elements a CSS selector matches. |
+| [`html-style`](html-style.md) | Compute the CSS style of the elements a selector matches. |
+| [`html-text`](html-text.md) | Take the readable text out of HTML. |
+| [`web-render`](web-render.md) | Load a web page, run its scripts, and answer its document. |
+
+## JavaScript
+
+Running a script in a sandbox.
+
+| Command | What it does |
+|---|---|
+| [`js-run`](js-run.md) | Run a JavaScript program and answer what it made. |
+
+## Windows and the display
+
+For a script that has a display: a window from a description, and the screen.
+
+| Command | What it does |
+|---|---|
+| [`appearance`](appearance.md) | Report the theme, contrast and colours now in effect. |
+| [`apps`](apps.md) | List the session's applications. |
+| [`display-confirm`](display-confirm.md) | Keep the resolution being previewed. |
+| [`display-info`](display-info.md) | Describe the display and its current resolution. |
+| [`display-modes`](display-modes.md) | List the resolutions the display offers. |
+| [`display-preview`](display-preview.md) | Switch the display to a resolution for 15 seconds. |
+| [`display-revert`](display-revert.md) | Give up a previewed resolution and go back. |
+| [`gui`](gui.md) | Open a window described by a state, a view and an update. |
+| [`page-info`](page-info.md) | Report the memory and state of a page in a window. |
+| [`quit-window`](quit-window.md) | Ask a running window to close itself. |
+| [`restore-window`](restore-window.md) | Bring a running window forward by its title. |
+| [`sessionfont`](sessionfont.md) | Set or clear the session's font and appearance layer. |
+| [`toggle-window`](toggle-window.md) | Show, raise or hide a running window by its title. |
+
+## Documents
+
+The Open and Save dialogs.
+
+| Command | What it does |
+|---|---|
+| [`save-as`](save-as.md) | Ask the user where to save some data, and save it there. |
+
+## Accounts and sessions
+
+For the login screen and the first-boot setup: signing in and making the first account.
+
+| Command | What it does |
+|---|---|
+| [`enroll`](enroll.md) | Make the machine's first user, an administrator. |
+| [`enrolled`](enrolled.md) | Say whether this machine has any user yet. |
+| [`login`](login.md) | Sign a user in and run their session until it ends. |
+
+## System settings
+
+The system's layer of settings.
+
+| Command | What it does |
+|---|---|
+| [`sysconf-admin`](sysconf-admin.md) | Say whether this program may change the system's settings. |
+| [`sysconf-read`](sysconf-read.md) | Read one of the system's settings files as text. |
+| [`sysconf-write`](sysconf-write.md) | Replace one of the system's settings files. |
+
+## Language and region
+
+Numbers, dates and money written the way a locale writes them.
+
+| Command | What it does |
+|---|---|
+| [`fmt-date`](fmt-date.md) | Write today's date the way a locale writes it. |
+| [`fmt-int`](fmt-int.md) | Write a whole number the way a locale writes it. |
+| [`fmt-money`](fmt-money.md) | Write an amount of money the way a locale writes it. |
+| [`fmt-number`](fmt-number.md) | Write a number the way a locale writes it. |
+| [`fmt-time`](fmt-time.md) | Write the time now the way a locale writes it. |
+| [`locale-default`](locale-default.md) | Tell the session's current locale. |
+| [`locales`](locales.md) | List the locales the system has data for. |
+| [`sessionlocale`](sessionlocale.md) | Set the locale the whole session formats with. |
+
+## Updating and restarting
+
+Functions the system shell defines when it starts (boot/conf/msh/update.msh), built on the commands above.
+
+| Command | What it does |
+|---|---|
+| [`restart-with`](restart-with.md) | Restart once with different boot flags. |
+| [`update`](update.md) | Bring this system up to date from the update server, after asking. |
+| [`update-check`](update-check.md) | Say whether the update server has something newer. |
+| [`update-now`](update-now.md) | Install what the update server has without asking. |
+| [`update-server`](update-server.md) | Set the server updates are fetched from. |

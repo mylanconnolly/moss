@@ -1,0 +1,176 @@
+# gui
+
+Open a window described by a state, a view and an update.
+
+```sig
+gui [spec: record] (input?: record)
+    -> any
+```
+
+`gui` runs a window. The script gives it a starting state and two
+functions. `view` takes the state and answers a tree of records that
+says what the window shows. `update` takes the state and an event and
+answers the next state. The runtime draws the tree, handles the
+keyboard and the pointer, and calls `update` then `view` again each
+time something fires. The script never loops and never draws.
+
+The command waits for as long as the window is open. It ends when
+`update` answers a state whose `done` field is true, or when the
+window's close button is pressed.
+
+Tab moves the focus between widgets and Enter fires the focused one.
+A click focuses the widget under it and fires it. Text typed into a
+field stays with the runtime and reaches the script in the `fields`
+of the next button event. The runtime keeps fixed tables for widget
+state (fields, lists, scroll areas, tab strips); when a view needs
+more than a table holds, `gui` stops with an error and the log names
+the table.
+
+## The spec record
+
+Only `view` and `update` are required.
+
+| Key | |
+|---|---|
+| `view` | A function of one argument, the state. It answers the widget tree. Required. |
+| `update` | A function of two arguments, the state and an event. It answers the next state. Required. |
+| `init` | The starting state. Left out, the state starts as nothing. |
+| `title` | The window's title. It is also the name `restore-window`, `toggle-window` and `quit-window` find the window by. |
+| `width` | The window's width in pixels, 200 or more, and never wider than the display. Left out, a default width. The height follows the content. |
+| `at` | A record `{ x, y }`: where to put the window. Left out, it is centred. |
+| `tick` | Milliseconds between timed redraws, or `true` for 1000. On a tick `view` is called again with the same state; `update` is not called. Left out, no timer. |
+| `trusted` | `true` makes the window the login surface. The program must hold the token for it; if the compositor refuses, `gui` stops with an error. |
+| `isolate` | `true` runs `update` in a worker domain, so a fault in it does not end the window. It needs a spawner; without one `update` runs in this program as usual. |
+| `node` | A fabric node's number: run `view` and `update` there, with this program only drawing. It needs the fabric; if the node cannot be reached the app runs here. |
+| `menus` | The window's menus in the top bar: a record whose keys are menu titles and whose values are lists of items `{ text, id }`, with `"-"` for a rule and `items` for a nested menu. An item may carry `disabled` and `shortcut`. Choosing one fires `{ id }`. The string `"files"` asks for the file manager's menus instead. |
+| `bindings` | For the `"files"` menus: a record naming the event or widget id behind each item, from `up`, `lock`, `leave`, `refresh`, `home`, `open` and `location`. An item with no binding is disabled. |
+| `bar` | `true` runs the resident top bar instead of a window. Its view has its own shape. |
+| `dock` | `true` runs the resident dock instead of a window. Its view answers `{ items: [{ title, unit, running }] }` and a click fires `{ item, unit, title }`. |
+| `dismissible` | Read with `dock`. |
+| `trace_input` | `true` writes a line to the log each time handled input has been drawn. |
+
+## Widgets
+
+A widget is a record with a `kind`. Containers hold other widgets;
+the rest are leaves. A record with `children` and no known `kind` is
+a column. A record with an unknown `kind` and no children draws
+nothing.
+
+| Kind | Keys | |
+|---|---|---|
+| `column` | `children`, `gap` | Its children, one under another. |
+| `row` | `children`, `gap` | Its children, side by side. |
+| `grid` | `children`, `cols`, `gap` | Its children in columns. `cols` is a count, or a list of weights. |
+| `section` | `children`, `gap` | A column on a bordered panel. |
+| `scroll` | `id`, `h`, `child` | One child in a scrolling area `h` pixels tall (240 if left out). |
+| `split` | `left`, `right`, `left_w` | Two panes with a divider. `left_w` is the left pane's width (220 if left out). |
+| `label` | `text`, `muted`, `role`, `wrap` | A line of text. `role: "title"` is the heading style. `wrap: true` breaks it over lines. |
+| `icon` | `name`, `size` | A named icon. `size` is from 12 to 64. |
+| `button` | `id`, `label`, `icon`, `icon_only`, `variant`, `disabled` | Fires `{ id, fields }`. `variant` is `"primary"` or `"danger"`. |
+| `toggle`, `checkbox` | `id`, `label`, `on`, `disabled` | A switch or a box. Fires `{ id, fields }`; the script flips `on` in its state. |
+| `field` | `id`, `label`, `value`, `secret`, `submit` | A line of text to edit. `value` is its first content. `secret: true` shows dots. `submit` names a button that Enter presses. |
+| `list` | `id`, `key`, `rows`, `cols`, `h`, `auto`, `selected`, `sort`, `tail`, `fit`, `empty`, `active` | A scrolling table. Each row is `{ id, cells }`, with an optional `icon`. Each of `cols` is `{ title, w, right }`. Fires `{ id, row, activated, col }`. |
+| `tabs` | `id`, `items`, `selected`, `bar` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. |
+| `chart` | `title`, `caption`, `values`, `h` | A history graph. `values` is a list of numbers from 0 to 1000, the newest last. |
+| `meter` | `label`, `value`, or `labels`, `values` | One bar, or a bar for each of `values`, each from 0 to 1000. |
+| `breadcrumbs` | `id`, `path`, `root`, `can_lock`, `can_leave` | A path as a row of parts. A click on a part fires a list event with that part's path in `row`. |
+| `page` | `id`, `url`, `nav`, `visible`, `h`, `scripts`, `zoom`, `find`, `find_nav`, `node`, `exit` | A web page in its own domain. Fires `{ id, kind, text, code }`. |
+
+Any child may also carry `flex` (its share of a row's width), `grow`
+(its share of a column's spare height) and `align` (`"center"`,
+`"end"` or `"top"`).
+
+The root of the tree may carry two more keys. `dialog` is a record
+`{ id, title, cancel, w, children }` drawn as a sheet over the
+window; while it is there only its widgets take input, and Escape
+fires the id in `cancel`. `menus` is a record like the spec's, and
+replaces the spec's menus for that render.
+
+A list event has `row`, the id of the selected row, and `activated`,
+true when the row was opened by Enter or a second click. A click on a
+column's header has an empty `row` and the column's index in `col`;
+otherwise `col` is -1.
+
+## Arguments
+
+| Argument | |
+|---|---|
+| `spec` | The record described above. |
+| input | The spec, when it is piped in and not given as an argument. |
+
+## Answers
+
+The last state, whatever `update` made of it: the state with `done`
+set, or the state as it stood when the window was closed.
+
+Everything that goes wrong stops the line with an error and not an
+`err` value. `gui: a record { init, update, view } expected` when
+there is no spec. ``gui: `view` (a fn) is required``, the same for
+`update`, and ``gui: `view` and `update` must be functions``. `gui:
+the trusted path was refused (no token, or the wrong one)`. `gui:
+cannot open a surface` and `gui: commit failed` when the compositor
+refuses. `gui: a widget limit was hit; the log names it`. `gui: the
+display channel closed` when the compositor goes away. `gui: the
+remote app did not answer` for a `node` that took the app and then
+said nothing. An error inside `view` or `update` ends the window
+too, unless `isolate` caught it.
+
+## Examples
+
+```msh
+let final = (gui {
+    title: "Counter"
+    init:  { count: 0 }
+    view: (fn [state] {
+        { kind: "column", children: [
+            { kind: "label", text: ("Count: " + (str $state.count)) }
+            { kind: "button", id: "inc", label: "Increment", variant: "primary" }
+            { kind: "button", id: "quit", label: "Close" }
+          ] }
+      })
+    update: (fn [state, ev] { match $ev.id {
+        "inc" => { $state | merge { count: ($state.count + 1) } }
+        "quit" => { $state | merge { done: true } }
+        _ => $state
+      } })
+  })
+echo $final.count
+```
+
+```msh
+gui {
+    title: "moss login"
+    init:  { msg: "enter your credentials" }
+    view: (fn [state] {
+        { kind: "column", children: [
+            { kind: "label", text: $state.msg }
+            { kind: "field", id: "user", label: "user" }
+            { kind: "field", id: "pass", label: "pass", secret: true, submit: "login" }
+            { kind: "button", id: "login", label: "log in", variant: "primary" }
+          ] }
+      })
+    update: (fn [state, ev] { match $ev.id {
+        "login" => { { msg: ("hello, " + $ev.fields.user), done: true } }
+        _ => $state
+      } })
+  }
+```
+
+## Needs
+
+A display (`display` in a unit's `give`): without one the command
+does not exist. That is a script run by `mshrun` in a unit given the
+compositor, or a session's display. The serial system shell has
+none. The font service (`font`) gives the window its type.
+
+Some keys need more. `trusted` needs the login token given to the
+greeter's unit. `isolate` needs a spawner. `node` needs the fabric.
+A `page` widget needs a spawner and a network view.
+
+## See also
+
+- [`log`](log.md) to say something from inside `update` while the window is open.
+- [`restore-window`](restore-window.md), [`toggle-window`](toggle-window.md) and [`quit-window`](quit-window.md) to reach a window by its title.
+- [`display-modes`](display-modes.md), whose answer is rows for a `list`.
+- [`page-info`](page-info.md) for the domain behind a `page` widget.
+- [The desktop](../desktop.md) and [The web](../web.md).

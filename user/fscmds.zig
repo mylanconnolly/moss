@@ -71,7 +71,7 @@ const ls_result = mshl.resultShape(mshl.shapeOf([]const Stat), fs_err);
 const text_result = mshl.resultShape(.string, fs_err);
 const done_result = mshl.resultShape(.nothing, fs_err);
 const module_err = blk: {
-    const alts = [_]Shape{ .{ .word = "not_found" }, .{ .word = "not_a_module" }, .{ .word = "bad_digest" }, fs_err };
+    const alts = [_]Shape{ .{ .word = "not_a_module" }, .{ .word = "bad_digest" }, fs_err };
     break :blk Shape{ .one_of = &alts };
 };
 const module_result = mshl.resultShape(.string, module_err);
@@ -171,7 +171,9 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
         while (i < args.len) : (i += 1) {
             const s = try pathArg(it, args[i]);
             if (is(s, "--depth") and i + 1 < args.len) {
-                depth = @intCast(try intOf(it, args[i + 1]));
+                // A depth below nothing is nothing: it was cast as it
+                // came, and a negative one ended the program.
+                depth = @intCast(@max(0, try intOf(it, args[i + 1])));
                 i += 1;
             } else path = s;
         }

@@ -452,7 +452,7 @@ const cpu_result = mshl.resultShape(mshl.shapeOf(Cpu), .{ .word = "no_firmware" 
 /// really gives; `said_bits` is what it says, and on the Pi 5 the two
 /// can differ.
 pub const Screen = struct { width: i64, height: i64, row_bytes: i64, pixel_bits: i64, said_bits: i64, address: []const u8, bytes: i64 };
-const screen_result = mshl.resultShape(mshl.shapeOf(Screen), .{ .word = "no_firmware" });
+const screen_result = mshl.resultShape(mshl.shapeOf(Screen), .{ .one_of = &.{ .{ .word = "no_firmware" }, .{ .word = "no_screen" } } });
 
 /// The host's log for `log TEXT`: a line a script writes as it runs —
 /// what an app says from inside a GUI's `update`, where `echo` would

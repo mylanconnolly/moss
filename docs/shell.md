@@ -28,7 +28,7 @@ does (see [Filesystems and views](filesystem.md) for what a view is):
 | `init` | init's front channel: `svc`, `start`, `stop` | yes |
 | spawner (a kernel grant) | `ps`/`mem` introspection and `run` | yes |
 | `fabric` | `nodes`, `rspawn` | no — a session has none |
-| `store` | a read-only view of the system program store: programs to `run`, modules to `use` | no — the system shell finds it in its own view |
+| `store` | a read-only view of the system program store: programs to `run`, modules to `use` | no — the system shell finds programs to `run` in its own view; `install` needs this give, and answers `no_store` without it |
 
 Everything the shell does is typed IPC over those: file commands over
 the view protocol, service control over init's protocol, `ps` and `mem`
@@ -55,7 +55,7 @@ input and produces a value. `ls` yields a table with columns `name`,
 `total_kb`, `encrypted`); `mem` a record (`free_mb`, `total_mb`,
 `cores`, `uptime_s`); `ps` a table (`id`, `name`, `state`, `threads`,
 `kobj_kb`, `kobj_max`, `user_kb`, `user_max`) built from the kernel's
-own ledger records; `svc` a table (`id`, `name`, `state`, `restarts`,
+own ledger records; `svc` a table (`name`, `state`, `restarts`,
 `max`); `nodes` a table (`id`, `state`, `free_mb`); `cat` and `open` a
 string; `tree` a drawn string; `write`, `mkdir`, `rm`, `mv`, `ln`,
 `sync`, `install` and `source` nothing. Inside `where`, a bare word that
@@ -357,8 +357,8 @@ store, blob verified on the way. A manifest may carry `arg` (the
 program's role, as in a unit file), grant `bootfs` besides
 `introspect`, and ask for the system store with `{ tag: store }` in its
 `give` list (`mshrun`'s does, so a script's `use name` finds the
-library); a run tool gets 1 MB of kernel-object and 8 MB of user
-memory. `run apply` makes the volume match `conf/system.msh` (see
+library); a run tool gets 12 MB of user memory, or 24 MB when its
+manifest grants it a spawner. `run apply` makes the volume match `conf/system.msh` (see
 [Users and sessions](users.md)) and returns what it did as a table.
 
 ### Scripts as programs

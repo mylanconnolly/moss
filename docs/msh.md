@@ -61,7 +61,7 @@ Every value has exactly one type, and `type` names it.
 
 | Type | Written | Notes |
 |---|---|---|
-| `int` | `42`, `-5`, `4kb` | 64-bit. The suffixes `b`, `kb`, `mb`, `gb` multiply by powers of 1024. |
+| `int` | `42`, `-5`, `4kb` | 64-bit. A minus sign hard against a number is part of it, as an argument too: `round -2.5`. The suffixes `b`, `kb`, `mb`, `gb` multiply by powers of 1024. |
 | `float` | `1.5`, `2e3` | A digit is needed on both sides of the point: `.5` and `5.` are not numbers. |
 | `string` | `"hi there"`, or a bare word: `moss` | UTF-8. `len` counts characters, not bytes. |
 | `bool` | `true`, `false` | |
@@ -344,7 +344,7 @@ notes.txt
 | `select COLUMN...` | table or record | Only those columns or fields. |
 | `get FIELD` | record or table | That field, or that column as a list. |
 | `keys` | record or table | The field or column names. |
-| `first [N]`, `last [N]` | list or table | The first or last item; with a count, that many, as a list. |
+| `first [N]`, `last [N]` | list or table | The first or last item, or nothing when there is none; with a count, that many, as a list. |
 | `reverse` | list or table | The same items, last first. |
 | `len` | anything with a length | Characters of a string, items of a list, rows of a table. |
 
@@ -359,6 +359,8 @@ notes.txt
 20
 > [10, 20, 30] | last
 30
+> ([] | first) == null
+true
 > $files | select name | reverse
 name
 ---------

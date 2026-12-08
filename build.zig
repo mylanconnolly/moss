@@ -807,8 +807,41 @@ pub fn build(b: *std.Build) void {
         const site = b.addRunArtifact(docsite);
         site.has_side_effects = true;
         site.addArgs(&.{ b.pathFromRoot("zig-out/site"), docs_repo });
-        for (docPages(b)) |f| site.addFileArg(b.path(b.fmt("docs/{s}", .{f})));
+        for (docPages(b, "docs")) |f| site.addFileArg(b.path(b.fmt("docs/{s}", .{f})));
+        for (docPages(b, "docs/commands")) |f| site.addFileArg(b.path(b.fmt("docs/commands/{s}", .{f})));
         b.step("docs", "Build the documentation's site from docs/*.md into zig-out/site").dependOn(&site.step);
+    }
+
+    // The command reference's keeper (tools/cmdref.zig): every command
+    // msh can run has a page under docs/commands/, and its synopsis is
+    // the signature the programs are built with. The tool imports the
+    // command families' own sources for that, built for the host (only
+    // their signature tables are reached). `zig build cmdref` writes
+    // the synopses and the index; the check is part of `zig build test`.
+    {
+        const host_shared = b.createModule(.{ .root_source_file = b.path("shared/lib.zig"), .target = host_target, .optimize = .Debug });
+        const host_lib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .Debug });
+        const cmdref_mod = b.createModule(.{
+            .root_source_file = b.path("tools/cmdref.zig"),
+            .target = host_target,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "mosslib", .module = host_lib }},
+        });
+        cmdref_mod.addImport("cmds", b.createModule(.{
+            .root_source_file = b.path("user/cmdsigs.zig"),
+            .target = host_target,
+            .optimize = .Debug,
+            .imports = &.{ .{ .name = "shared", .module = host_shared }, .{ .name = "mosslib", .module = host_lib } },
+        }));
+        const cmdref = b.addExecutable(.{ .name = "cmdref", .root_module = cmdref_mod });
+        const cmdref_write = b.addRunArtifact(cmdref);
+        cmdref_write.has_side_effects = true;
+        cmdref_write.addArgs(&.{ "write", b.pathFromRoot(".") });
+        b.step("cmdref", "Write the command reference's synopses and index from the commands' signatures").dependOn(&cmdref_write.step);
+        const cmdref_check = b.addRunArtifact(cmdref);
+        cmdref_check.has_side_effects = true;
+        cmdref_check.addArgs(&.{ "check", b.pathFromRoot(".") });
+        b.step("cmdref-check", "Check the command reference against the commands' signatures").dependOn(&cmdref_check.step);
     }
 
     const mkmarc = b.addExecutable(.{
@@ -1059,8 +1092,11 @@ pub fn build(b: *std.Build) void {
     // The documentation: every page under docs/, as the archive's
     // docs/, which the filesystem serves read-only as boot/docs. `help`
     // reads them there, so a system's help is its own build's.
-    for (docPages(b)) |f| {
+    for (docPages(b, "docs")) |f| {
         pack.addPrefixedFileArg(b.fmt("docs/{s}=", .{f}), b.path(b.fmt("docs/{s}", .{f})));
+    }
+    for (docPages(b, "docs/commands")) |f| {
+        pack.addPrefixedFileArg(b.fmt("docs/commands/{s}=", .{f}), b.path(b.fmt("docs/commands/{s}", .{f})));
     }
     // The Raspberry Pi 5's Wi-Fi firmware, when fetched
     // (tools/fetch-wifi-firmware.sh into firmware/cypress, ignored by
@@ -1763,6 +1799,7 @@ pub fn build(b: *std.Build) void {
     guieval_test_mod.addImport("mosslib", lib_test_mod);
     const guieval_tests = b.addTest(.{ .root_module = guieval_test_mod });
     const test_step = b.step("test", "Run host-side unit tests");
+    if (b.top_level_steps.get("cmdref-check")) |check| test_step.dependOn(&check.step);
     const check_filter_test_mod = b.createModule(.{
         .root_source_file = b.path("tools/check_filter.zig"),
         .target = host_target,
@@ -2011,11 +2048,11 @@ fn boardScript(b: *std.Build, id: BoardId) std.Build.LazyPath {
     return wf.add(b.fmt("linker-{s}.ld", .{@tagName(id)}), b.fmt("{s}{s}", .{ defs, @embedFile("kernel/arch/aarch64/linker.ld") }));
 }
 
-/// The documentation's pages: the names of docs/*.md, sorted.
-fn docPages(b: *std.Build) []const []const u8 {
+/// The documentation's pages in one folder: the names of its *.md, sorted.
+fn docPages(b: *std.Build, folder: []const u8) []const []const u8 {
     const io = b.graph.io;
     var found: std.ArrayList([]const u8) = .empty;
-    var dir = b.build_root.handle.openDir(io, "docs", .{ .iterate = true }) catch @panic("docs/ missing");
+    var dir = b.build_root.handle.openDir(io, folder, .{ .iterate = true }) catch return &.{};
     defer dir.close(io);
     var it = dir.iterate();
     while (it.next(io) catch @panic("listing docs/")) |e| {

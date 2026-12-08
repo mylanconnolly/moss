@@ -11,7 +11,7 @@ passphrase is turned into a key on the spot and only the key is kept.
 ## Joining a network
 
 During the first start, the **Network** step lists what is in range;
-see [getting started](start.md).
+see [getting started](getting-started.md).
 
 At any time afterwards, at the serial shell:
 
@@ -31,7 +31,7 @@ it was given, and the link's speed.
 | Command | What it does |
 |---|---|
 | `wifi` | The state now: the network, the address, signal and rate. |
-| `wifi-scan` | Looks for networks (about ten seconds) and lists them, strongest first, with how each is protected. |
+| `wifi-scan` | Looks for networks (up to twelve seconds) and lists them, strongest first, with how each is protected. |
 | `wifi-join NAME` | Joins. Uses the saved key if this network was joined before; otherwise asks for the passphrase. |
 | `wifi-join NAME PASSPHRASE` | The same with the passphrase given. It is shown as you type it; the form above is not. |
 | `wifi-leave` | Leaves the network joined now. |

@@ -37,10 +37,17 @@ For someone sitting at a machine that runs it.
 
 | Page | What it covers |
 |---|---|
-| [Getting started](start.md) | From nothing to a desktop on a Raspberry Pi 5: the SD card, installing to the drive, the first start's three questions, updating. |
+| [Getting started](getting-started.md) | From nothing to a desktop on a Raspberry Pi 5: the SD card, installing to the drive, the first start's three questions, updating. |
 | [The desktop](desktop.md) | Signing in and out, the applications, windows, the keys, saving files, the terminal. |
-| [Updating](update.md) | `update` and what it checks before it installs anything; serving updates from the build computer. |
-| [Wi-Fi](wifi.md) | Joining a wireless network, the commands, what is saved and what is not done. |
+| [Updating](updating.md) | `update` and what it checks before it installs anything; serving updates from the build computer. |
+| [Wi-Fi](wireless.md) | Joining a wireless network, the commands, what is saved and what is not done. |
+
+## Reference
+
+| Page | What it covers |
+|---|---|
+| [The msh language](msh.md) | The language itself, for someone writing it: values, pipelines, `if` and `match`, functions, results and `?`, shapes, data, modules. Every example is run by the tests. |
+| [Commands](commands/README.md) | Every command msh can run, a page each: what it takes and answers as the interpreter checks it, what it does, examples, and what it needs. `help NAME` shows the same page. |
 
 ## How moss is built
 
@@ -60,7 +67,6 @@ For someone reading or changing the system.
 | [Users and sessions](users.md) | Identities as keys, user records, login as unsealing, the session manager, sessions as domains, console login, logout, layered settings. |
 | [The fabric](fabric.md) | Pooling machines: node identities and the root of trust, the join handshake and sealed transport, membership and placement, proxied channels and cap transfer. |
 | [The hypervisor](hypervisor.md) | moss as an EL2 host: the VM syscalls, the userspace VMM, guest timers and vCPUs, device passthrough, a moss guest as a fabric node. |
-| [The msh language](msh.md) | The language itself, for someone writing it: values, pipelines, `match`, functions, results and `?`, shapes, data, modules. Every example is run by the tests. |
 | [The shell](shell.md) | msh and the mshl language: pipelines of values, verbs, functions, data files, the line editor, `run` and `install`. |
 | [Testing and debugging](testing.md) | The gate, its drills, the ReleaseSafe rows, soak and filter, the hang watchdog and trace ring, the debugging recipes that have paid off. |
 

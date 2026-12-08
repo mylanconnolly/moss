@@ -632,27 +632,13 @@ fn addCandidate(out: *[lineedit.max_candidates][lineedit.candidate_len]u8, lens:
 // that is not there, a service that refuses — is a result whose err is
 // a word; the shell's own words are below.
 
-const Shape = mshl.Shape;
-const Param = mshl.Param;
-const svc_result = mshl.resultShape(.{ .one_of = &.{ .{ .word = "started" }, .{ .word = "stopped" } } }, .{ .one_of = &.{ .{ .word = "refused" }, .{ .word = "unreachable" } } });
-const run_err: Shape = .{ .one_of = &.{ .{ .word = "not_found" }, .{ .word = "unreadable" }, .{ .word = "bad_digest" }, .{ .word = "bad_manifest" }, .{ .word = "no_such_path" }, .{ .word = "refused" } } };
-const run_result = mshl.resultShape(.any, run_err);
-const install_result = mshl.resultShape(.nothing, .{ .one_of = &.{ .{ .word = "not_found" }, .{ .word = "unreadable" }, .{ .word = "bad_digest" }, .{ .word = "bad_manifest" }, .{ .word = "no_store" }, mshl.shapeOf(shared.FsErr) } });
-const sess_err: Shape = .{ .one_of = &.{ .{ .word = "not_found" }, .{ .word = "denied" }, .{ .word = "no_such_user" }, .{ .word = "exists" }, .{ .word = "no_session" }, .{ .word = "refused" }, .{ .word = "no_room" } } };
-const sess_result = mshl.resultShape(.nothing, sess_err);
-const rspawn_result = mshl.resultShape(mshl.shapeOf(struct { node: i64, rpc_40_plus_2: i64 }), .{ .one_of = &.{ mshl.shapeOf(shared.FabErr), .{ .word = "error" } } });
-const Proc = struct { id: i64, name: []const u8, state: enum { alive, dying, dead }, threads: i64, kobj_kb: i64, kobj_max: i64, user_kb: i64, user_max: i64 };
-const Mem = struct { free_mb: i64, total_mb: i64, cores: i64, uptime_s: i64 };
-const Svc = struct { name: []const u8, state: enum { up, down }, restarts: i64, max: i64 };
-const Node = struct { id: i64, state: enum { up, down }, free_mb: i64 };
-const ps_shape = mshl.shapeOf([]const Proc);
-const mem_shape = mshl.shapeOf(Mem);
-const svc_shape = mshl.shapeOf([]const Svc);
-const nodes_shape = mshl.shapeOf([]const Node);
+const shellsigs = @import("shellsigs.zig");
+const Proc = shellsigs.Proc;
+const Mem = shellsigs.Mem;
+const Svc = shellsigs.Svc;
+const Node = shellsigs.Node;
 
 fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
-    if (is(name, "help")) return .{ .params = &.{.{ .name = "topic", .shape = .string, .optional = true }}, .ret = .string };
-    if (is(name, "exit") or is(name, "clear")) return .{ .ret = .nothing };
     if (workcmds.signature(name)) |sig| return sig;
     if (fscmds.signature(name)) |sig| return sig;
     if (net != null) {
@@ -665,20 +651,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     }
     if (webcmds.signature(name)) |sig| return sig;
     if (syscmds.signature(name)) |sig| return sig;
-    if (is(name, "ps")) return .{ .ret = ps_shape };
-    if (is(name, "mem")) return .{ .ret = mem_shape };
-    if (is(name, "svc")) return .{ .ret = svc_shape };
-    if (is(name, "start") or is(name, "stop")) return .{ .params = &.{.{ .name = "service", .shape = .string }}, .ret = svc_result };
-    if (is(name, "nodes")) return .{ .ret = nodes_shape };
-    if (is(name, "rspawn")) return .{ .params = &.{ .{ .name = "node", .shape = .int }, .{ .name = "image", .shape = .int } }, .ret = rspawn_result };
-    if (is(name, "rand")) return .{ .ret = .string };
-    if (is(name, "run")) return .{ .params = &.{ .{ .name = "program", .shape = .string }, .{ .name = "path", .shape = .string, .optional = true } }, .ret = run_result };
-    if (is(name, "install")) return .{ .params = &.{.{ .name = "program", .shape = .string }}, .ret = install_result };
-    if (is(name, "share")) return .{ .params = &.{ .{ .name = "path", .shape = .string }, .{ .name = "name", .shape = .string }, .{ .name = "user", .shape = .string }, .{ .name = "mode", .shape = .{ .word = "rw" }, .optional = true } }, .ret = sess_result };
-    if (is(name, "unshare") or is(name, "accept")) return .{ .params = &.{.{ .name = "name", .shape = .string }}, .ret = sess_result };
-    if (is(name, "shares")) return .{ .ret = .table };
-    if (is(name, "passwd")) return .{ .params = &.{ .{ .name = "old", .shape = .string }, .{ .name = "new", .shape = .string } }, .ret = sess_result };
-    return null;
+    return shellsigs.signature(name);
 }
 
 fn okv(it: *mshl.Interp, v: Value) mshl.Error!Value {
@@ -778,7 +751,10 @@ fn help(it: *mshl.Interp, topic: []const u8) mshl.Error!Value {
             try out.append(a, ' ');
             try out.appendSlice(a, name);
         }
-        try out.appendSlice(a, "\n  help start             from nothing to a desktop; help desktop, help update, help wifi" ++
+        try out.appendSlice(a, "\n  help NAME              a command's own page: help ls, help where, help fetch" ++
+            "\n  help commands          every command, by what it is for" ++
+            "\n  help getting-started   from nothing to a desktop; help desktop, help updating, help wireless" ++
+            "\n  help msh               the language" ++
             "\n  help docs              every page, and what each covers");
         return .{ .str = out.items };
     }
@@ -786,12 +762,19 @@ fn help(it: *mshl.Interp, topic: []const u8) mshl.Error!Value {
     for (topic) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return it.fail("help: a topic is a page's name; `help` lists them", .{});
     }
-    const page = if (is(topic, "docs")) "README" else topic;
-    const path = try std.fmt.allocPrint(a, "{s}.md", .{page});
-    const src = switch (try fscmds.readFileViaR(it, docs_chan, docs_buf, path)) {
-        .text => |t| t,
-        .err => return it.fail("help: no page called {s}; `help` lists them", .{topic}),
+    // A command's page first (`help ls`), then a page of the guide
+    // (`help msh`): no two share a name. `help commands` is the list of
+    // every command; `help docs` the list of every page.
+    const candidates = [_][]const u8{
+        if (is(topic, "commands")) "commands/README.md" else try std.fmt.allocPrint(a, "commands/{s}.md", .{topic}),
+        if (is(topic, "docs")) "README.md" else try std.fmt.allocPrint(a, "{s}.md", .{topic}),
     };
+    const src = for (candidates) |path| {
+        switch (try fscmds.readFileViaR(it, docs_chan, docs_buf, path)) {
+            .text => |t| break t,
+            .err => {},
+        }
+    } else return it.fail("help: no command or page called {s}; `help commands` and `help docs` list them", .{topic});
     try @import("mosslib").markdown.toText(a, &out, src, .{ .page_ext = "", .width = 78 });
     return .{ .str = std.mem.trimEnd(u8, out.items, "\n") };
 }

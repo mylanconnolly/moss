@@ -90,7 +90,7 @@ The Pi now starts from the NVMe drive. Three questions, in this order.
    time; an answer on either one is taken. It is not stored anywhere:
    there is no way to recover a forgotten one.
 2. **A wireless network.** Shown only if the Wi-Fi card started.
-   "look for networks" takes about ten seconds; choose one, type its
+   "look for networks" takes up to twelve seconds; choose one, type its
    passphrase, and "join". A network joined here is joined again by
    itself at every start. "continue" skips the step, which is the
    right answer with a cable plugged in.
@@ -132,7 +132,7 @@ msh> update
 msh> power restart
 ```
 
-See [updating](update.md) for what `update` checks before it installs
+See [updating](updating.md) for what `update` checks before it installs
 anything.
 
 ## Known limits
@@ -157,7 +157,7 @@ anything.
 ## Dig deeper
 
 - [The desktop](desktop.md): what you are looking at after signing in.
-- [Updating](update.md) and [Wi-Fi](wifi.md).
+- [Updating](updating.md) and [Wi-Fi](wireless.md).
 - [Users and sessions](users.md): what an account is, and how more are
   made.
 - [Boot and init](boot.md) and [storage](storage.md): what happens

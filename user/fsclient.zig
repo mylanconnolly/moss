@@ -13,7 +13,8 @@ pub fn fsOpen(chan: u64, buf: [*]u8, path: []const u8, create: u64) union(enum) 
     }, 0)) {
         .ok => |rep| switch (rep) {
             .num => |x| return .{ .fd = x.n },
-            .fs_err => |e| return .{ .err = @enumFromInt(e.code) },
+            // A code this build does not know is an error, not a crash.
+            .fs_err => |e| return .{ .err = std.enums.fromInt(shared.FsErr, e.code) orelse .io },
             else => return .{ .err = .io },
         },
         .err => return .{ .err = .io },
@@ -73,7 +74,18 @@ pub fn fsMkdirR(chan: u64, buf: [*]u8, path: []const u8) Outcome(void) {
     switch (usys.callTyped(shared.FsReq, shared.FsResp, chan, .{
         .open = .{ .path_off = 1024, .path_len = path.len, .create = 2 },
     }, 0)) {
-        .ok => |rep| return if (rep == .ok) .{ .ok = {} } else .{ .err = errOf(rep) },
+        .ok => |rep| switch (rep) {
+            .ok => return .{ .ok = {} },
+            // The name is a file's: the service opened it and answered
+            // a descriptor. That was read as "io" and the descriptor
+            // never closed, one lost to the view at every try (found
+            // writing `mkdir`'s reference page, 2026-12-08).
+            .num => |x| {
+                fsClose(chan, x.n);
+                return .{ .err = .exists };
+            },
+            else => return .{ .err = errOf(rep) },
+        },
         .err => return .{ .err = .io },
     }
 }
@@ -175,7 +187,8 @@ pub fn fsDelete(chan: u64, buf: [*]u8, path: []const u8) union(enum) { ok, err: 
     }, 0)) {
         .ok => |rep| switch (rep) {
             .ok => return .ok,
-            .fs_err => |e| return .{ .err = @enumFromInt(e.code) },
+            // A code this build does not know is an error, not a crash.
+            .fs_err => |e| return .{ .err = std.enums.fromInt(shared.FsErr, e.code) orelse .io },
             else => return .{ .err = .io },
         },
         .err => return .{ .err = .io },

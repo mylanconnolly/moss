@@ -85,7 +85,7 @@ version published.
 
 ## Dig deeper
 
-- [Getting started](start.md): where updating fits.
+- [Getting started](getting-started.md): where updating fits.
 - [Boot and init](boot.md): what the boot partition holds.
 - `tools/rpi5-update.sh` and `boot/conf/msh/update.msh`: both sides,
   each with a header that says what it does.

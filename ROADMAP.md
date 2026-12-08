@@ -266,6 +266,65 @@ the whole record and then ".status"; they now say what their authors
 meant. The editor grammar parses both (regenerated with tree-sitter
 0.26.3), and the lint reads the variable's name from a dotted
 interpolation.
+**Every command has a page (2026-12-08, asked for by the user: "a
+page per command; same info as the help command returns").**
+`docs/commands/NAME.md`, 195 of them: the language's verbs, the
+shell's own commands, and every family a program may be given (files,
+the system, programs and units, the network, TLS, HTTP, the fabric,
+web pages, JavaScript, windows, documents, accounts, settings,
+locales), plus the five functions the system shell defines at startup
+(`update` and its kin). `help NAME` shows a command's page, then a
+guide's; `help commands` is the index; the site has the same pages.
+What a command takes and answers is not written by hand: it is the
+signature the interpreter checks at each call, read by
+`tools/cmdref.zig` from the tables the programs are built with (the
+families' sources compile for the host; the shell's own signatures
+moved to `user/shellsigs.zig` so they could) and written into each
+page's `sig` block. Which commands there are is not a list either: a
+family's commands are the quoted words in its source that its
+signature function answers for. `zig build cmdref` writes the
+synopses and the index; the check (a page for every command, the
+synopsis the signature's, every argument named, a summary, examples,
+no page for a command that is not there, no guide page with a
+command's name) is part of `zig build test`. Three guide pages were
+renamed for that last rule: `getting-started` (`start` is the command
+that starts a service), `updating`, `wireless`.
+The language's verbs were written against the interpreter, their
+examples run by the tests like the guide's. The other 150 were written
+by five helpers, each from one family's implementation and two
+finished pages, and are prose that was read but not run: their
+examples are not executed.
+Reading every command's code to describe it found, and this fixed:
+`mkdir` on a name that is a file answered `io` and never closed the
+descriptor the service had opened, one lost at every try; `tree
+--depth` with a negative number, and a filesystem error code this
+build does not know, ended the program; `passwd` could answer a word
+(`home_elsewhere`) its signature did not list, and `screen` likewise
+(`no_screen`), which the interpreter reports as the host's slip;
+`module` listed `not_found` twice. And in the language, asked for by
+the user on reading the pages: `first` and `last` with no count answer
+the item itself or nothing (they answered a list of one, which is
+shown like the item and is not one, and an empty list for an empty
+one), and a minus sign hard against a number is a negative number as
+an argument too (`round -2.5` was an error).
+Found and NOT fixed, each needing a decision or more than a line:
+`accept` is two commands, a share's and a socket's, and in a shell
+with a network (the serial console's) the socket's wins, so a share
+cannot be accepted there and the socket one has no page; `write` and
+`save` are not atomic and report a full volume as `io`; `save` adds a
+newline to piped input and not to an argument; `send`/`recv` on a TLS
+handle, and `status` on a worker, can answer words their signatures
+lack; a bad reply from an `http-serve` handler ends the server; the
+interactive shell never sets what `domain-rows`, `log-rows` and the
+`machine-*` commands need, so they answer "unavailable" there; `power`
+is taken from any program holding init's channel with no
+administrator's check; `wifi-join` answers `err` for "joined, and not
+saved"; `listen` does not refuse a port already listened on; `gui`'s
+`node:` and `isolate:` fall back in silence, against this document's
+own rule; the window commands send 16 bytes of a title; `login`
+ignores the answer to its `wait`; and the shell's tab completion
+knows a fraction of the commands. The helpers' full notes are in this
+commit's message.
 Open, from the page's own list of limits: nothing prints from the
 middle of a function or loop; only a variable and its fields are
 replaced inside a string; `{}` is a block; a user's function has
