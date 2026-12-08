@@ -582,7 +582,9 @@ Three things follow.
 ```
 
 Inside such a function `$in` is the list still to be made. Reading it
-twice walks it twice, and does its work twice.
+twice walks it twice, and does its work twice. A connection is the one
+source that cannot be walked again: asked a second time,
+[`recv-lines`](commands/recv-lines.md) goes on from where it stopped.
 
 ## Text
 
@@ -733,8 +735,8 @@ and `help where` at a prompt shows it.
   ([`limits`](commands/limits.md), a million items at a prompt).
 - **`cat` and `open` read a file whole**, as one string. For a file
   too large for that, [`read-lines`](commands/read-lines.md) answers
-  its lines as they are asked for. A connection is not yet a source
-  of this kind.
+  its lines as they are asked for, and
+  [`recv-lines`](commands/recv-lines.md) a connection's.
 
 ## Dig deeper
 

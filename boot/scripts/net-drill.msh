@@ -17,6 +17,28 @@ match (from-bytes (recv $a)?) {
   err $e => (err "loopback: ${e}")?
 }
 
+# A connection by line: lines taken as they are asked for, `\r\n` or
+# `\n`, and what came in after the last line taken is not lost: the
+# next reader has it, a `recv` as well as a `recv-lines`.
+send $c "first\r\nsecond\nthird\nfourth\nrest"
+if ($a | recv-lines | first 2 | join ",") != "first,second" { (err "recv-lines: the first two lines are wrong")? }
+if ($a | recv-lines | first) != "third" { (err "recv-lines: the third line was lost")? }
+if (from-bytes (recv $a)?)? != "fourth\nrest" { (err "recv after recv-lines lost what was read ahead")? }
+# More lines than one segment holds, a block at a time, measured as
+# they come, and a last line that has no end.
+let lc = (connect ::1 7778)?
+let la = (accept-connection $l)?
+for i in (range 0 10) {
+  send $lc ((range 0 300 | map { "line ${it} over a connection" } | join "\n") + "\n")
+  let seen = ($la | recv-lines | first 300 | reduce 0 { $acc + ($it | len) })
+  if $seen != 7690 { (err "recv-lines: block ${i} measured ${seen}")? }
+}
+send $lc "the end"
+close $lc
+if ($la | recv-lines | eager) != ["the end"] { (err "recv-lines: the last line, with no end, is wrong")? }
+close $la
+echo "script: connection by line ok"
+
 # A socket handed to a worker: the worker serves the connection on its
 # own net view (the socket crossed to it via a fabric-less handoff).
 let wl = (listen 8090)?
@@ -206,6 +228,13 @@ send $tc "GET / HTTP/1.0\r\n\r\n"
 let page = (from-bytes (recv $tc)?)?
 if ($page | split "\r\n" | first 1) != ["HTTP/1.0 200 ok"] { (err "tls recv: ${page}")? }
 close $tc
+# The same page by line: the status line and then the first header,
+# each asked for on its own, over TLS.
+let tl = (tls-connect tls.moss.test 31910)?
+send $tl "GET / HTTP/1.0\r\n\r\n"
+if ($tl | recv-lines | first) != "HTTP/1.0 200 ok" { (err "tls recv-lines: the status line is wrong")? }
+if ($tl | recv-lines | take-while { $it != "" } | len) < 1 { (err "tls recv-lines: no header came after the status line")? }
+close $tl
 echo "script: tls primitives ok"
 # TLS the other way: this node serves https, and the runner (openssl
 # s_client) fetches one page through a port forward, verifying the

@@ -204,6 +204,7 @@ Sockets, names, interfaces and Wi-Fi, through the network view the program was g
 | [`net-configure`](net-configure.md) | Set how one network interface gets its addresses. |
 | [`net-ifaces`](net-ifaces.md) | List the network interfaces and their addresses. |
 | [`recv`](recv.md) | Wait for bytes from a connection. |
+| [`recv-lines`](recv-lines.md) | A connection's lines, as they arrive and as they are asked for. |
 | [`resolve`](resolve.md) | Look up the addresses of a name. |
 | [`send`](send.md) | Send text or bytes on a connection. |
 | [`status`](status.md) | Say what state a socket or listener is in. |

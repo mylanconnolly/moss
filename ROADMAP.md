@@ -557,7 +557,14 @@ walk given up half way holds nothing. `append PATH TEXT` with it, to
 build a file a piece at a time. The shell drill makes a 2.2 MB file at
 a 2 MB prompt, shows that `cat` cannot hold it, and counts, measures
 and searches its 40,000 lines; a host test walks four megabytes in a
-quarter of one. Open: a connection is not yet such a source; the
+quarter of one. And a connection (2026-12-08, asked for by the
+user): `recv-lines SOCKET` is what comes over a socket or a TLS
+connection as lines, taken as they are asked for. A connection is read
+onward only, so a host source of this kind hands items over one at a
+time (`Source.next`, `Interp.itemsFrom`) and what it read past the
+last line taken is kept by connection for the next reader, `recv`
+included; asking again goes on, it does not start over. Drilled over
+loopback and over TLS. Open: the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a
 stage that stops early.

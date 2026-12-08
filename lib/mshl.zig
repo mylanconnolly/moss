@@ -176,14 +176,23 @@ pub const Record = struct {
     }
 };
 
-/// A text a host can read a piece at a time, for `Interp.linesOf`: a
-/// file, say. `read` fills `buf` with what lies `off` bytes in and
-/// answers how much that was, 0 at the end; `arg` is whatever the host
-/// said names the text (a path). It keeps nothing open between calls,
-/// so a walk that is given up half way leaves nothing behind.
+/// Something a host supplies items from as they are asked for; `arg`
+/// is whatever the host said names it (a path, a connection).
+///
+/// A text that can be read from any place in it (a file) gives `read`,
+/// for `Interp.linesOf`: it fills `buf` with what lies `off` bytes in
+/// and answers how much that was, 0 at the end. The interpreter cuts
+/// the lines. Nothing is kept open between calls, so a walk given up
+/// half way leaves nothing behind, and walking twice reads twice.
+///
+/// What can only be read onward (a connection) gives `next`, for
+/// `Interp.itemsFrom`: the next item, made in `it.arena`, or null at
+/// the end. Whatever it has taken in beyond that item is the host's to
+/// keep for the next call, since nobody can ask for it again.
 pub const Source = struct {
     ctx: *anyopaque,
-    read: *const fn (ctx: *anyopaque, it: *Interp, arg: Value, off: u64, buf: []u8) Error!usize,
+    read: ?*const fn (ctx: *anyopaque, it: *Interp, arg: Value, off: u64, buf: []u8) Error!usize = null,
+    next: ?*const fn (ctx: *anyopaque, it: *Interp, arg: Value) Error!?Value = null,
 };
 
 /// A list as a recipe: a source and the steps laid over it. Nothing in
@@ -205,7 +214,11 @@ pub const Seq = union(enum) {
     take: struct { src: Value, n: usize },
     /// The lines of a text the host reads a piece at a time (a file):
     /// no more of it is in memory than the piece being read.
-    lines: struct { from: *const Source, arg: Value },
+    lines: Supplied,
+    /// Items the host hands over one at a time (a connection's lines).
+    items: Supplied,
+
+    pub const Supplied = struct { from: *const Source, arg: Value };
 
     pub const Stage = struct { src: Value, f: Value };
 
@@ -215,7 +228,7 @@ pub const Seq = union(enum) {
             .range => .{ .nothing, .nothing },
             .map, .filter, .where, .take_while, .skip_while => |st| .{ st.src, st.f },
             .take => |t| .{ t.src, .nothing },
-            .lines => |l| .{ l.arg, .nothing },
+            .lines, .items => |l| .{ l.arg, .nothing },
         };
     }
 
@@ -230,6 +243,7 @@ pub const Seq = union(enum) {
             .skip_while => .{ .skip_while = .{ .src = src, .f = f } },
             .take => |t| .{ .take = .{ .src = src, .n = t.n } },
             .lines => |l| .{ .lines = .{ .from = l.from, .arg = src } },
+            .items => |l| .{ .items = .{ .from = l.from, .arg = src } },
         };
     }
 };
@@ -2965,6 +2979,7 @@ pub const Interp = struct {
         skip_while: struct { src: *Iter, f: Value, skipping: bool = true },
         take: struct { src: *Iter, left: usize },
         lines: struct { from: *const Source, arg: Value, off: u64 = 0, data: []u8, pos: usize = 0, len: usize = 0, ended: bool = false },
+        items: struct { from: *const Source, arg: Value },
     };
     /// How much of a text is read at a time.
     const piece_len = 16 << 10;
@@ -2983,6 +2998,7 @@ pub const Interp = struct {
                 .skip_while => |st| .{ .skip_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
                 .take => |t| .{ .take = .{ .src = try self.iterOf(t.src, cmd), .left = t.n } },
                 .lines => |l| .{ .lines = .{ .from = l.from, .arg = l.arg, .data = try self.arena.alloc(u8, piece_len) } },
+                .items => |l| .{ .items = .{ .from = l.from, .arg = l.arg } },
             },
             else => return self.fail("{s}: needs a list or table, got a {s}", .{ cmd, v.typeName() }),
         };
@@ -3036,6 +3052,10 @@ pub const Interp = struct {
                 t.left -= 1;
                 return self.pull(t.src);
             },
+            .items => |l| {
+                try self.poll();
+                return l.from.next.?(l.from.ctx, self, l.arg);
+            },
             .lines => |*l| {
                 // A line that lies across two pieces is gathered here,
                 // in the item's own memory; the pieces come and go.
@@ -3043,7 +3063,7 @@ pub const Interp = struct {
                 while (true) {
                     if (l.pos == l.len) {
                         if (l.ended) return if (line.items.len > 0) .{ .str = line.items } else null;
-                        l.len = try l.from.read(l.from.ctx, self, l.arg, l.off, l.data);
+                        l.len = try l.from.read.?(l.from.ctx, self, l.arg, l.off, l.data);
                         l.pos = 0;
                         l.off += l.len;
                         if (l.len == 0) l.ended = true;
@@ -3175,6 +3195,12 @@ pub const Interp = struct {
     /// large to hold.
     pub fn linesOf(self: *Interp, from: *const Source, arg: Value) Error!Value {
         return self.mkSeq(.{ .lines = .{ .from = from, .arg = arg } });
+    }
+
+    /// What a host hands over an item at a time, as a list still to
+    /// be made: a connection's lines.
+    pub fn itemsFrom(self: *Interp, from: *const Source, arg: Value) Error!Value {
+        return self.mkSeq(.{ .items = .{ .from = from, .arg = arg } });
     }
 
     fn mkSeq(self: *Interp, q: Seq) Error!Value {
@@ -5825,6 +5851,8 @@ const TestHost = struct {
     last_dropped: u64 = 0,
     reads: usize = 0,
     text_source: Source = undefined,
+    stream_source: Source = undefined,
+    streamed: usize = 0,
 
     fn call(ctx: *anyopaque, it: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
         const self: *TestHost = @ptrCast(@alignCast(ctx));
@@ -5872,6 +5900,13 @@ const TestHost = struct {
             self.text_source = .{ .ctx = ctx, .read = readText };
             return try it.mkResult(true, try it.linesOf(&self.text_source, args[0]));
         }
+        // `stream-lines $sock`: what comes over a connection, a line
+        // at a time. The host's stream is one for all its sockets, and
+        // is read onward only: what one walk took is gone for the next.
+        if (std.mem.eql(u8, name, "stream-lines")) {
+            self.stream_source = .{ .ctx = ctx, .next = nextStreamed };
+            return try it.itemsFrom(&self.stream_source, args[0]);
+        }
         // `call-with F ARG N`: a host that calls a function itself, as
         // a server does for each request, and answers with the last.
         if (std.mem.eql(u8, name, "call-with")) {
@@ -5908,6 +5943,14 @@ const TestHost = struct {
         // The last line has no end, as a file's last line may not.
         if (n > 0 and off + n == total) n -= 1;
         return n;
+    }
+
+    fn nextStreamed(ctx: *anyopaque, it: *Interp, arg: Value) Error!?Value {
+        const self: *TestHost = @ptrCast(@alignCast(ctx));
+        if (arg != .handle or arg.handle.closed) return it.fail("stream-lines: the socket is closed", .{});
+        if (self.streamed == 6) return null;
+        self.streamed += 1;
+        return .{ .str = try std.fmt.allocPrint(it.arena, "sent {d}", .{self.streamed}) };
     }
 
     fn dropSock(ctx: *anyopaque, kind: []const u8, id: u64) void {
@@ -7390,4 +7433,23 @@ test "the lines of a text the host reads a piece at a time" {
         if (t.arena_state.queryCapacity() >= 256 << 10) std.debug.print("{d} KB for: {s}\n", .{ t.arena_state.queryCapacity() >> 10, c[0] });
         try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
     }
+}
+
+test "what a host hands over an item at a time: a connection's lines" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    // Taken as they are asked for, and what was not asked for is still
+    // to come: the next walk goes on where the last one stopped.
+    try expectOut(it, "let s = (open-sock 1); [(stream-lines $s | first 2), (stream-lines $s | first), (stream-lines $s | map { $it | len } | reduce 0 { $acc + $it })]", "[sent 1, sent 2]\nsent 3\n18\n");
+    try expectOut(it, "stream-lines $s | len", "0\n");
+    // The recipe holds the connection: it is not closed under it.
+    t.host.streamed = 0;
+    t.host.dropped = 0;
+    try expectOut(it, "def from-new [] { stream-lines (open-sock 2) | filter { $it != \"sent 1\" } }; from-new | first", "sent 2\n");
+    it.reclaim();
+    try std.testing.expectEqual(@as(usize, 1), t.host.dropped);
+    // A failure while it is walked ends the line, and `try` has it.
+    try expectOut(it, "close-sock $s; match (try { stream-lines $s | first }) { err $e => $e; ok _ => \"no\" }", "stream-lines: the socket is closed\n");
 }

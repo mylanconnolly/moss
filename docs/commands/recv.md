@@ -57,6 +57,7 @@ the session's.
 ## See also
 
 - [`send`](send.md) for the other direction.
+- [`recv-lines`](recv-lines.md) for what arrives as lines.
 - [`from-bytes`](from-bytes.md) to make text of what arrives.
 - [`http-read`](http-read.md) to read a whole HTTP request.
 - [`udp-recv`](udp-recv.md) for datagrams.

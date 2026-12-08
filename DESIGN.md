@@ -6719,6 +6719,18 @@ would do, so that a walk given up after five lines (`first 5`, a
 `find`, an error) has nothing to close. A recipe has no end-of-walk
 hook, and this is why it needs none.
 
+A connection is the source that breaks the rule a recipe rests on: it
+cannot be walked twice. `recv-lines` is still a recipe (the socket's
+handle, which the recipe holds so the socket is not closed under it),
+and the state that a re-walkable source would not need lives in the
+host: a segment brings several lines, a pipeline takes one, and the
+rest (`carries` in `user/netcmds.zig`, by connection) is what the next
+reader gets first, `recv` as well as `recv-lines`. So the host cuts
+these lines and hands them over one at a time (`Source.next`), where
+for a file the interpreter cuts them from pieces it can ask for again.
+The first sketch read pieces as a file's are read, and `recv-lines |
+first` would have thrown away every line that arrived with the first.
+
 Lessons: (1) `try list.append(self.arena, try w.out(item))` takes the
 allocator before `out` has left the item's region: the list's buffer
 went onto the item's stack and the answer came out as 0xaa. Zig

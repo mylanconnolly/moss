@@ -536,6 +536,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "accept-connection")) return .{ .params = &.{.{ .name = "listener", .shape = listener, .optional = true }}, .input = .{ .optional = listener }, .ret = sock_result };
     if (is(u8, name, "send")) return .{ .params = &.{ .{ .name = "socket", .shape = stream }, .{ .name = "data", .shape = data_shape } }, .ret = sent_result };
     if (is(u8, name, "recv")) return .{ .params = &.{ .{ .name = "socket", .shape = stream, .optional = true }, .{ .name = "max", .shape = .int, .optional = true } }, .input = .{ .optional = stream }, .ret = recv_result };
+    if (is(u8, name, "recv-lines")) return .{ .params = &.{.{ .name = "socket", .shape = stream, .optional = true }}, .input = .{ .optional = stream }, .ret = .{ .list_of = &.string } };
     if (is(u8, name, "close")) return .{ .params = &.{.{ .name = "handle", .shape = .handle, .optional = true }}, .input = .{ .optional = .handle }, .ret = .nothing };
     if (is(u8, name, "status")) return .{ .params = &.{.{ .name = "handle", .shape = .handle, .optional = true }}, .input = .{ .optional = .handle }, .ret = any_handle_state };
     if (is(u8, name, "udp-bind")) return .{ .params = &.{.{ .name = "port", .shape = .int }}, .ret = udp_result };
@@ -580,7 +581,106 @@ pub fn signature(name: []const u8) ?mshl.Signature {
 
 pub fn dropSock(ctx: *anyopaque, _: []const u8, id: u64) void {
     const n: *Net = @ptrCast(@alignCast(ctx));
+    carryDrop(carryKey(false, id)); // the number may be used again
     _ = ncall(n, .{ .tcp_close = .{ .sock = id } });
+}
+
+// ------------------------------------------------ a connection by line
+//
+// `recv-lines` answers a connection's lines as they are asked for. A
+// connection is read onward only: what arrives after the last line
+// taken (the rest of the segment it came in) cannot be asked for
+// again, so it is kept here, by connection, and is what the next
+// `recv-lines` or `recv` on that connection gets first.
+
+const carry_max = 4096;
+const max_carries = 8;
+const Carry = struct { used: bool = false, key: u64 = 0, len: usize = 0, buf: [carry_max]u8 = undefined };
+var carries: [max_carries]Carry = @splat(.{});
+
+pub fn carryKey(tls: bool, id: u64) u64 {
+    return (@as(u64, @intFromBool(tls)) << 63) | id;
+}
+
+pub fn carryOf(key: u64) ?*Carry {
+    for (&carries) |*c| if (c.used and c.key == key) return c;
+    return null;
+}
+
+pub fn carryDrop(key: u64) void {
+    if (carryOf(key)) |c| c.used = false;
+}
+
+fn carryKeep(key: u64, bytes: []const u8) bool {
+    if (bytes.len > carry_max) return false;
+    for (&carries) |*c| if (!c.used) {
+        c.* = .{ .used = true, .key = key, .len = bytes.len };
+        @memcpy(c.buf[0..bytes.len], bytes);
+        return true;
+    };
+    return false;
+}
+
+/// What a connection held back for the next reader, as `recv` answers
+/// it; null when there is nothing.
+pub fn carried(it: *mshl.Interp, key: u64) mshl.Error!?Value {
+    const c = carryOf(key) orelse return null;
+    c.used = false;
+    return try okResult(it, .{ .bytes = try it.arena.dupe(u8, c.buf[0..c.len]) });
+}
+
+pub const More = union(enum) { data: []const u8, closed, failed: []const u8 };
+
+/// The connection's next line, without its end (a `\n`, or `\r\n` as
+/// the line protocols send); the last one whether or not it has an
+/// end; null when the peer has closed and nothing is left.
+pub fn nextLine(it: *mshl.Interp, key: u64, ctx: *anyopaque, id: u64, more: *const fn (ctx: *anyopaque, id: u64) More) mshl.Error!?Value {
+    var line: std.ArrayList(u8) = .empty;
+    var held: [carry_max]u8 = undefined;
+    while (true) {
+        var chunk: []const u8 = undefined;
+        if (carryOf(key)) |c| {
+            @memcpy(held[0..c.len], c.buf[0..c.len]);
+            chunk = held[0..c.len];
+            c.used = false;
+        } else switch (more(ctx, id)) {
+            .data => |d| chunk = d,
+            .closed => return if (line.items.len > 0) .{ .str = line.items } else null,
+            .failed => |m| return it.fail("recv-lines: {s}", .{m}),
+        }
+        const nl = std.mem.indexOfScalar(u8, chunk, '\n') orelse {
+            try line.appendSlice(it.arena, chunk);
+            continue;
+        };
+        try line.appendSlice(it.arena, chunk[0..nl]);
+        const rest = chunk[nl + 1 ..];
+        if (rest.len > 0 and !carryKeep(key, rest)) return it.fail("recv-lines: more connections are being read by line at once than this program can hold ({d})", .{max_carries});
+        if (line.items.len > 0 and line.items[line.items.len - 1] == '\r') line.items.len -= 1;
+        return .{ .str = line.items };
+    }
+}
+
+var line_source: mshl.Source = undefined;
+
+fn moreFromSocket(ctx: *anyopaque, id: u64) More {
+    const n: *Net = @ptrCast(@alignCast(ctx));
+    while (true) {
+        const rep = ncall(n, .{ .tcp_recv = .{ .sock = id, .len = carry_max } }) orelse return .{ .failed = "the network service did not answer" };
+        switch (rep) {
+            .num => |x| return if (x.n == 0) .closed else .{ .data = n.buf[0..x.n] },
+            .net_err => |e| {
+                if (e.code == @intFromEnum(shared.NetErr.closed)) return .closed;
+                if (e.code != @intFromEnum(shared.NetErr.would_block)) return .{ .failed = errName(e.code) };
+            },
+            .ok => {},
+        }
+        n.wait();
+    }
+}
+
+fn nextSocketLine(ctx: *anyopaque, it: *mshl.Interp, arg: Value) mshl.Error!?Value {
+    const s = try sockArg(it, arg, "recv-lines", "socket");
+    return nextLine(it, carryKey(false, s), ctx, s, moreFromSocket);
 }
 
 /// Hand a connected socket to a fresh net view; the reply's cap is a
@@ -1160,6 +1260,7 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     if (is(u8, name, "recv")) {
         const sv = input orelse (if (args.len > 0) args[0] else return it.fail("recv: a socket expected", .{}));
         const s = try sockArg(it, sv, "recv", "socket");
+        if (try carried(it, carryKey(false, s))) |v| return v; // what `recv-lines` read past its last line
         const max: u64 = if (args.len > 1 and args[1] == .int and args[1].int > 0) @min(@as(u64, @intCast(args[1].int)), shared.net_max_recv) else shared.net_max_recv;
         while (true) {
             const rep = ncall(n, .{ .tcp_recv = .{ .sock = s, .len = max } }) orelse return it.fail("recv: the network service did not answer", .{});
@@ -1170,6 +1271,12 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
             }
             n.wait();
         }
+    }
+    if (is(u8, name, "recv-lines")) {
+        const sv = input orelse (if (args.len > 0) args[0] else return it.fail("recv-lines: a socket expected", .{}));
+        _ = try sockArg(it, sv, "recv-lines", "socket");
+        line_source = .{ .ctx = n, .next = nextSocketLine };
+        return try it.itemsFrom(&line_source, sv);
     }
     if (is(u8, name, "udp-bind")) {
         const port = args[0].int;
@@ -1212,6 +1319,7 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         const sv = input orelse (if (args.len > 0) args[0] else return it.fail("close: a socket or listener expected", .{}));
         if (sv != .handle) return it.fail("close: a socket or listener expected, got a {s}", .{sv.typeName()});
         if (!sv.handle.closed) {
+            carryDrop(carryKey(false, sv.handle.id));
             _ = ncall(n, .{ .tcp_close = .{ .sock = sv.handle.id } });
             it.closeHandle(sv);
         }
@@ -1231,4 +1339,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept-connection", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept-connection", "send", "recv", "recv-lines", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };

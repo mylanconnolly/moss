@@ -366,7 +366,24 @@ pub fn close(c: Conn) void {
 // --------------------------------------------------------------- commands
 
 fn dropConn(_: *anyopaque, _: []const u8, id: u64) void {
+    netcmds.carryDrop(netcmds.carryKey(true, id));
     close(id);
+}
+
+var line_source: mshl.Source = undefined;
+
+fn moreFromConn(_: *anyopaque, id: u64) netcmds.More {
+    return switch (recvSomeFor(id, wire_wait_ms)) {
+        .data => |d| if (d.len == 0) .closed else .{ .data = d },
+        .closed => .closed,
+        .failed => |m| .{ .failed = m },
+        .timeout => .{ .failed = "timeout" },
+    };
+}
+
+fn nextConnLine(ctx: *anyopaque, it: *mshl.Interp, arg: Value) mshl.Error!?Value {
+    if (arg != .handle or arg.handle.closed) return it.fail("recv-lines: the tls connection is closed", .{});
+    return netcmds.nextLine(it, netcmds.carryKey(true, arg.handle.id), ctx, arg.handle.id, moreFromConn);
 }
 
 fn errResult(it: *mshl.Interp, msg: []const u8) mshl.Error!Value {
@@ -462,8 +479,14 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
         if (sendAll(hv.handle.id, data)) |m| return try errResult(it, m);
         return try okResult(it, .{ .int = @intCast(data.len) });
     }
+    if (is(u8, name, "recv-lines")) {
+        if (hv.handle.closed) return it.fail("recv-lines: the tls connection is closed", .{});
+        line_source = .{ .ctx = n, .next = nextConnLine };
+        return try it.itemsFrom(&line_source, hv);
+    }
     if (is(u8, name, "recv")) {
         if (hv.handle.closed) return it.fail("recv: the tls connection is closed", .{});
+        if (try netcmds.carried(it, netcmds.carryKey(true, hv.handle.id))) |v| return v;
         return switch (recvSomeFor(hv.handle.id, wire_wait_ms)) {
             .data => |d| try okResult(it, .{ .bytes = try it.arena.dupe(u8, d) }),
             .closed => try errResult(it, "closed"),
@@ -473,6 +496,7 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     }
     if (is(u8, name, "close")) {
         if (!hv.handle.closed) {
+            netcmds.carryDrop(netcmds.carryKey(true, hv.handle.id));
             close(hv.handle.id);
             it.closeHandle(hv);
         }
