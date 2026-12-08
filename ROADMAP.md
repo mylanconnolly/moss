@@ -3185,8 +3185,20 @@ Order (each step ends gate-green):
    lists matches only on a terminal that answers where its cursor is
    (`CSI 6n`), and the graphical terminal neither answers nor can
    draw below the line being typed (it keeps one editable line; no
-   cursor up or down). Open: that, which is the terminal learning a
-   screen of cells rather than a line.
+   cursor up or down). Done (2026-12-08), and not by a screen of
+   cells: the terminal keeps its lines whole (that is what lets it
+   re-wrap them at a new width), so the cursor goes back up over
+   committed lines instead. Each line it passes waits in a small
+   `below` list, still shown; going down puts them back; `CSI J`
+   forgets what is under the cursor. It answers `CSI 6n` into what
+   its reader takes as typed, with a column never past the window's
+   edge. The `terminal` row asks for the list and takes it away
+   (seen in its screendumps; the row itself checks only that the
+   terminal answered). Open: a program that addresses the screen by
+   row and column (`CSI r;c H`), which is what a full-screen program
+   needs and what cells would be for; Escape leaves the search only
+   when the next key arrives (the editor cannot tell it from the
+   start of an arrow key without a clock), on every console.
    Run on the board (2026-12-07): the window is there, a USB
    keyboard types into it and the mouse moves the cursor; drawing is
    very slow, and the mouse's wheel does nothing.

@@ -79,6 +79,17 @@ var windowed = false; // mode 2: commit through the frame, not the raw surface
 // of them. The active line is the one being built — a shell's line editor
 // rewrites it in place (CR + overwrite + erase-to-EOL), so it is mutable
 // until a '\n' commits it.
+//
+// A program may also draw under the line it is on and come back to it
+// (the shell's history search lists its matches there): `CSI n A` takes
+// the cursor back up over lines already committed, and each one it
+// passes stops being the active line and waits in `below`, in order,
+// still shown. Going down again ('\n', `CSI n B`) puts them back;
+// `CSI J` forgets the ones below the cursor. So the active line is
+// always the cursor's, the ring is always what is above it, and a
+// terminal that is only ever written downward never has a row in
+// `below` at all. It answers `CSI 6n` (where is the cursor) so that
+// such a program knows it can, and how wide the window is.
 
 const scrollback = 1000; // logical lines kept
 const line_cap = 640; // bytes per logical line (msh's 512 edit line + a prompt, or a soft break)
@@ -91,6 +102,14 @@ var act: [line_cap]u8 = @splat(' ');
 var act_len: usize = 0; // written extent of the active line
 var act_cur: usize = 0; // cursor column within the active line
 
+const below_cap = 24; // rows a program can leave under its cursor
+var below: [below_cap][line_cap]u8 = undefined;
+var below_len: [below_cap]u16 = @splat(0);
+var below_n: usize = 0;
+/// The ring's first line cannot move back when the cursor does: the
+/// slot an older line had may have been written over since.
+var ring_floor: usize = 0;
+
 var clear_base: usize = 0; // logical-line index the last screen-clear (2J) put at the viewport top
 var scroll_off: usize = 0; // display rows scrolled up from the live bottom (0 = following)
 
@@ -99,8 +118,78 @@ var esc: enum { none, esc, csi } = .none;
 var csi_n: usize = 0;
 
 fn firstVisible() usize {
-    return total - @min(total, scrollback);
+    return @max(total - @min(total, scrollback), ring_floor);
 }
+
+/// The model's last line: the active one, or the last row under it.
+fn lastLine() usize {
+    return total + below_n;
+}
+fn endPos() Pos {
+    return .{ .line = lastLine(), .off = modelLine(lastLine()).len };
+}
+
+/// The cursor up a line: the active line waits below, and the line
+/// committed last is the active one again. False at the top of what
+/// can be reached (the ring's start, a cleared screen's top, or more
+/// rows below than are kept).
+fn cursorUp() bool {
+    if (total <= firstVisible() or total <= clear_base or below_n == below_cap) return false;
+    ring_floor = firstVisible();
+    var k = below_n;
+    while (k > 0) : (k -= 1) {
+        below[k] = below[k - 1];
+        below_len[k] = below_len[k - 1];
+    }
+    const n: u16 = @intCast(@min(act_len, line_cap));
+    @memcpy(below[0][0..n], act[0..n]);
+    below_len[0] = n;
+    below_n += 1;
+    total -= 1;
+    const back = bytesAt(total);
+    @memcpy(act[0..back.len], back);
+    act_len = back.len;
+    return true;
+}
+
+/// The cursor down a line that is already there. False when the
+/// active line is the last.
+fn cursorDown() bool {
+    if (below_n == 0) return false;
+    const col = act_cur;
+    const next_len = below_len[0];
+    var next: [line_cap]u8 = undefined;
+    @memcpy(next[0..next_len], below[0][0..next_len]);
+    below_n -= 1;
+    for (0..below_n) |k| {
+        below[k] = below[k + 1];
+        below_len[k] = below_len[k + 1];
+    }
+    commitLine();
+    @memcpy(act[0..next_len], next[0..next_len]);
+    act_len = next_len;
+    act_cur = col;
+    return true;
+}
+
+/// `CSI 6n`: where the cursor is, said as a terminal says it, into
+/// what the window's reader takes as typed. The column is never past
+/// the window's edge, so a program that went as far right as it could
+/// first is told the width. Only a window has a queue to say it into;
+/// the full-screen console says nothing, and its reader shows one
+/// match on the prompt's line as before.
+fn sayCursor() void {
+    if (!windowed or cols == 0) return;
+    var seq: [24]u8 = undefined;
+    const row = @min(rows, @max(@as(usize, 1), rows -| below_n));
+    const s = std.fmt.bufPrint(&seq, "\x1b[{d};{d}R", .{ row, @min(act_cur + 1, cols) }) catch return;
+    for (s) |b| queueKey(b);
+    // Once: a drill's sign that a program asked and was answered.
+    if (!said_once) _ = usys.log(said_log, "term: said where the cursor is");
+    said_once = true;
+}
+var said_log: u64 = 0;
+var said_once = false;
 
 fn lenAt(li: usize) usize {
     return line_len[li % scrollback];
@@ -156,10 +245,24 @@ fn writeByte(b: u8) void {
             esc = .none;
             const n = if (csi_n == 0) 1 else csi_n;
             switch (b) {
+                'A' => for (0..n) |_| {
+                    const col = act_cur;
+                    if (!cursorUp()) break;
+                    act_cur = col;
+                },
+                'B' => for (0..n) |_| {
+                    if (!cursorDown()) break;
+                },
+                'n' => if (csi_n == 6) sayCursor(),
                 'C' => act_cur = @min(act_cur + n, line_cap - 1), // cursor right
                 'D' => act_cur -= @min(n, act_cur), // cursor left
                 'K' => act_len = act_cur, // erase to end of line
-                'J' => clear_base = total, // erase screen: frame the viewport below all prior lines
+                // Erase: the whole screen (2: frame the viewport below
+                // all prior lines), or from the cursor down.
+                'J' => {
+                    below_n = 0;
+                    if (csi_n == 2) clear_base = total else act_len = @min(act_len, act_cur);
+                },
                 'H' => act_cur = 0, // cursor home (paired with 2J; the redraw follows)
                 else => {},
             }
@@ -168,7 +271,9 @@ fn writeByte(b: u8) void {
         .none => {},
     }
     switch (b) {
-        '\n' => commitLine(),
+        '\n' => {
+            if (cursorDown()) act_cur = 0 else commitLine();
+        },
         '\r' => act_cur = 0,
         0x1b => esc = .esc,
         0x08 => act_cur -= @min(@as(usize, 1), act_cur), // backspace: move left
@@ -222,7 +327,10 @@ fn inSel(line: usize, off: usize) bool {
 /// The active line is stored at logical index `total`; every committed
 /// line is below it. Return the bytes of a line by model index.
 fn modelLine(li: usize) []const u8 {
-    return if (li >= total) act[0..act_len] else bytesAt(li);
+    if (li < total) return bytesAt(li);
+    if (li == total) return act[0..act_len];
+    const k = li - total - 1;
+    return if (k < below_n) below[k][0..below_len[k]] else "";
 }
 
 // The clipboard service (clipsvc), reached through the `clip` give.
@@ -257,9 +365,9 @@ fn selectionBounds() ?struct { lo: Pos, hi: Pos } {
     if (!sel_on) return null;
     var lo = selLo();
     var hi = selHi();
-    if (hi.line < firstVisible() or lo.line > total) return null;
+    if (hi.line < firstVisible() or lo.line > lastLine()) return null;
     if (lo.line < firstVisible()) lo = .{ .line = firstVisible(), .off = 0 };
-    if (hi.line > total) hi = .{ .line = total, .off = act_len };
+    if (hi.line > lastLine()) hi = endPos();
     lo.off = @min(lo.off, modelLine(lo.line).len);
     hi.off = @min(hi.off, modelLine(hi.line).len);
     return if (posLT(lo, hi)) .{ .lo = lo, .hi = hi } else null;
@@ -541,7 +649,7 @@ fn menuKey(ch: u8, log_h: u64) bool {
         },
         shared.keyboard.select_all => {
             sel_a = .{ .line = firstVisible(), .off = 0 };
-            sel_b = .{ .line = total, .off = act_len };
+            sel_b = endPos();
             sel_on = posLT(sel_a, sel_b);
             render();
             push();
@@ -578,6 +686,7 @@ fn render() void {
     const cursor_sub = if (cols == 0) 0 else act_cur / cols;
     const act_rows = @max(wrapRows(act_len), cursor_sub + 1);
     w += act_rows;
+    for (0..below_n) |k| w += wrapRows(below_len[k]);
 
     // The live top follows the bottom, but right after a clear it frames
     // the cleared point at the top until enough new content overflows.
@@ -592,6 +701,8 @@ fn render() void {
     li = vis0;
     while (li < total) : (li += 1) dr = drawLogical(dr, top, li, bytesAt(li));
     _ = drawLogical(committed_dr, top, total, act[0..act_len]);
+    var under = committed_dr + act_rows;
+    for (0..below_n) |k| under = drawLogical(under, top, total + 1 + k, below[k][0..below_len[k]]);
 
     const cursor_dr = committed_dr + cursor_sub;
     if (cursor_dr >= top and cursor_dr < top + rows) {
@@ -623,7 +734,7 @@ fn drColToPos(dr: usize, col: usize) Pos {
     var acc: usize = 0;
     const vis0 = firstVisible();
     var li = vis0;
-    while (li <= total) : (li += 1) {
+    while (li <= lastLine()) : (li += 1) {
         const b = modelLine(li);
         const nsub = wrapRows(b.len);
         if (dr < acc + nsub) {
@@ -633,13 +744,13 @@ fn drColToPos(dr: usize, col: usize) Pos {
         }
         acc += nsub;
     }
-    // Past the end: the end of the active line.
-    return .{ .line = total, .off = act_len };
+    // Past the end: the end of the last line.
+    return endPos();
 }
 
 /// Map a surface-local pixel (x, y) to a model position.
 fn posAt(x: usize, y: usize) Pos {
-    if (cols == 0 or rows == 0) return .{ .line = total, .off = act_len };
+    if (cols == 0 or rows == 0) return endPos();
     const relx = if (x >= gox) x - gox else 0;
     const rely = if (y >= goy) y - goy else 0;
     var col = relx / cellw;
@@ -1044,6 +1155,7 @@ fn repaintWin() void {
 
 fn windowedMain(log_h: u64, chan_h: u64) noreturn {
     windowed = true;
+    said_log = log_h;
     wf.setup(disp, log_h, "", font_chan);
     // The frame and grid are independent font clients. Registering the frame
     // is not enough: attach its atlas/metrics before chrome establishes the

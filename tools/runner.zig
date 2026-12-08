@@ -2348,6 +2348,18 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(120);
     _ = q.sendKey("ret");
     sleepMs(400);
+    // The history search lists its matches under the prompt: the shell
+    // asks where the cursor is, the terminal says, and what is drawn
+    // below the line being typed is taken away again when the search
+    // ends. Ctrl-G leaves the line as it was.
+    if (!q.chord("ctrl", "r")) return sfail(spec, log_path, "QMP could not press Ctrl-R");
+    if (!try waitLogN(log_path, "term: said where the cursor is", 1, "the terminal did not answer the shell's question about its cursor", spec, polls)) return false;
+    if (!q.typeText("d")) return sfail(spec, log_path, "QMP could not type into the search");
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/terminal-history-list.ppm");
+    if (!q.chord("ctrl", "g")) return sfail(spec, log_path, "QMP could not press Ctrl-G");
+    sleepMs(200);
+    _ = q.screendump(check_dir ++ "/terminal-history-gone.ppm");
     // Scrollback: fill well past the viewport with empty prompt lines, then
     // page up to the very top and page back down to following. The terminal
     // logs the view state on each scroll, so the markers prove it.
