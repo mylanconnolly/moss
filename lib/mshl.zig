@@ -492,6 +492,8 @@ pub const Error = error{ OutOfMemory, Syntax, Runtime, Exit };
 /// call: arguments and input before, the answer after. `use name` asks
 /// for `module name` first (a bare name is looked up in a store, a path
 /// in the view) and falls back to `open`.
+const int_too_big = "the answer does not fit in an int";
+
 pub const Host = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, it: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value,
@@ -1249,7 +1251,7 @@ pub const Interp = struct {
                 return switch (u.op) {
                     .not => .{ .bool = !(try self.condition(v, "not")) },
                     .neg => switch (v) {
-                        .int => |i| .{ .int = -%i },
+                        .int => |i| .{ .int = std.math.negate(i) catch return self.fail(int_too_big, .{}) },
                         .float => |f| .{ .float = -f },
                         else => self.fail("cannot negate a {s}", .{v.typeName()}),
                     },
@@ -1693,7 +1695,7 @@ pub const Interp = struct {
             .add => {
                 // The numeric tower: two ints stay int; if either side is
                 // a float the other is promoted and the result is float.
-                if (l == .int and r == .int) return .{ .int = l.int +% r.int };
+                if (l == .int and r == .int) return .{ .int = std.math.add(i64, l.int, r.int) catch return self.fail(int_too_big, .{}) };
                 if (isNumber(l) and isNumber(r)) return .{ .float = asFloat(l) + asFloat(r) };
                 if (l == .str and r == .str) return .{ .str = try std.mem.concat(self.arena, u8, &.{ l.str, r.str }) };
                 if (l == .bytes and r == .bytes) return .{ .bytes = try std.mem.concat(self.arena, u8, &.{ l.bytes, r.bytes }) };
@@ -1711,11 +1713,15 @@ pub const Interp = struct {
                 // `float` still convert a number explicitly.
                 if (l == .int and r == .int) {
                     if ((b.op == .div or b.op == .mod) and r.int == 0) return self.fail("division by zero", .{});
+                    // An answer that does not fit is an error, as every
+                    // other wrong answer is: these wrapped round in
+                    // silence, and the least int divided by -1 ended the
+                    // program (2026-12-08, found writing docs/msh.md).
                     return .{ .int = switch (b.op) {
-                        .sub => l.int -% r.int,
-                        .mul => l.int *% r.int,
-                        .div => @divTrunc(l.int, r.int),
-                        .mod => @rem(l.int, r.int),
+                        .sub => std.math.sub(i64, l.int, r.int) catch return self.fail(int_too_big, .{}),
+                        .mul => std.math.mul(i64, l.int, r.int) catch return self.fail(int_too_big, .{}),
+                        .div => std.math.divTrunc(i64, l.int, r.int) catch return self.fail(int_too_big, .{}),
+                        .mod => if (r.int == -1) 0 else @rem(l.int, r.int),
                         else => unreachable,
                     } };
                 }
@@ -1943,7 +1949,12 @@ pub const Interp = struct {
             }
         }
         if (eql(u8, name, "sort-by")) {
-            const v = input.?;
+            // A list of like records written out (`[{ a: 1 }, { a: 2 }]`)
+            // fits the table shape and is not yet a table: made one here.
+            // It was taken for one as it stood, and the shell died of it
+            // (found writing the language's documentation, 2026-12-08).
+            const v = try tableize(self.arena, input.?);
+            if (v != .table) return self.fail("sort-by: input is a list whose items are not records of one shape", .{});
             const key = args[0].str;
             const desc = args.len > 1;
             const ci = v.table.col(key) orelse return self.fail("sort-by: no column '{s}'", .{key});
@@ -1958,7 +1969,8 @@ pub const Interp = struct {
             return .{ .table = .{ .cols = v.table.cols, .rows = rows } };
         }
         if (eql(u8, name, "select")) {
-            const v = input.?;
+            const v = try tableize(self.arena, input.?);
+            if (v == .list) return self.fail("select: input is a list whose items are not records of one shape", .{});
             switch (v) {
                 .table => |t| {
                     const idx = try self.arena.alloc(usize, args.len);
@@ -1990,7 +2002,10 @@ pub const Interp = struct {
             }
         }
         if (eql(u8, name, "get")) {
-            return try self.fieldOf(input.?, args[0].str);
+            // A column of a list of like records, as of a table.
+            const from = input.?;
+            const whole = if (from == .list and std.fmt.parseInt(usize, args[0].str, 10) == error.InvalidCharacter) try tableize(self.arena, from) else from;
+            return try self.fieldOf(whole, args[0].str);
         }
         if (eql(u8, name, "merge")) {
             // A record with the changes laid over the input: the input's
@@ -2018,10 +2033,10 @@ pub const Interp = struct {
             return .{ .record = .{ .keys = keys, .vals = vals } };
         }
         if (eql(u8, name, "keys")) {
-            const names = switch (input.?) {
+            const names = switch (try tableize(self.arena, input.?)) {
                 .record => |r| r.keys,
                 .table => |t| t.cols,
-                else => unreachable,
+                else => return self.fail("keys: input is a list whose items are not records of one shape", .{}),
             };
             const vals = try self.arena.alloc(Value, names.len);
             for (names, 0..) |k, i| vals[i] = .{ .str = k };
@@ -2903,6 +2918,12 @@ pub fn render(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!voi
             try out.append(a, '\n');
         },
         .list => |l| {
+            // Records of one shape are shown as the table they are:
+            // stacked one above the next, nothing says where one ends.
+            if (l.len > 0 and l[0] == .record) {
+                const t = try tableize(a, v);
+                if (t == .table) return render(t, a, out);
+            }
             for (l) |item| {
                 if (item == .record or item == .list or item == .table) {
                     try render(item, a, out);
@@ -4945,4 +4966,128 @@ test "lists and tables add: a view puts literal children beside mapped ones" {
     try expectOut(it, "([{ a: 0 }] + $rows + [{ a: 3 }]) | map { $it.a }", "0\n1\n2\n3\n");
     try expectOut(it, "(type ($rows + $rows))", "list\n");
     try expectRuntime(it, "$rows + 1", "cannot add a table and a int");
+}
+
+test "ints that do not fit are errors, never wrapped" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectRuntime(it, "9223372036854775807 + 1", int_too_big);
+    try expectRuntime(it, "(0 - 9223372036854775807) - 2", int_too_big);
+    try expectRuntime(it, "9223372036854775807 * 2", int_too_big);
+    try expectRuntime(it, "let least = (0 - 9223372036854775807) - 1; $least / -1", int_too_big);
+    try expectRuntime(it, "let least = (0 - 9223372036854775807) - 1; 0 - $least", int_too_big);
+    try expectOut(it, "let least = (0 - 9223372036854775807) - 1; $least % -1", "0\n");
+    try expectOut(it, "9223372036854775806 + 1", "9223372036854775807\n");
+}
+
+test "a list of like records written out is sorted, selected from and read by column as a table" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "let fs = [{ name: a, size: 2 }, { name: b, size: 1 }]; $fs | sort-by size | get name", "b\na\n");
+    try expectOut(it, "$fs | select name", "name\n----\na\nb\n");
+    try expectOut(it, "$fs | keys", "name\nsize\n");
+    try expectOut(it, "$fs | get size", "2\n1\n");
+    try expectOut(it, "$fs", "name  size\n----  ----\na     2\nb     1\n");
+    try expectOut(it, "type $fs", "list\n");
+    // Records that differ are not a table, and say so; they do not end the program.
+    try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | sort-by a", "sort-by: input is a list whose items are not records of one shape");
+    try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | select a", "select: input is a list whose items are not records of one shape");
+    try expectRuntime(it, "[{ a: 1 }, { b: 2 }] | keys", "keys: input is a list whose items are not records of one shape");
+    try expectOut(it, "[{ a: 1 }, { b: 2 }]", "a: 1\nb: 2\n");
+}
+
+/// The host the documentation's examples run on: the language alone,
+/// and the one standard module they `use`.
+const DocHost = struct {
+    fn call(_: *anyopaque, it: *Interp, name: []const u8, args: []const Value, _: ?Value) Error!?Value {
+        if (std.mem.eql(u8, name, "module") and args.len == 1 and args[0] == .str) {
+            if (std.mem.eql(u8, args[0].str, "math")) return try it.mkResult(true, .{ .str = @embedFile("msh/math.msh") });
+            return try it.mkResult(false, .{ .str = "not_found" });
+        }
+        return null;
+    }
+};
+
+test "the documentation's examples say what the language does" {
+    // In docs/*.md, a fenced `msh` block with lines that begin "> " is a
+    // transcript: each such line is typed, and the lines under it are
+    // what must be shown (an error as "error: " and its message). One
+    // session a page, top to bottom, as a reader would type it.
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var dir = std.Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true }) catch return error.SkipZigTest;
+    defer dir.close(io);
+    var walk = dir.iterate();
+    var ran: usize = 0;
+    var wrong: usize = 0;
+    while (try walk.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+        const src = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 << 20));
+        defer gpa.free(src);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        var ctx: u8 = 0;
+        var it = Interp.init(arena_state.allocator(), gpa, .{ .ctx = @ptrCast(&ctx), .call = DocHost.call });
+        defer it.deinit();
+
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        var in_block = false;
+        var typed: ?[]const u8 = null;
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(gpa);
+        while (true) {
+            const next = lines.next();
+            const line = next orelse "```";
+            const fence = std.mem.startsWith(u8, line, "```");
+            const starts = in_block and std.mem.startsWith(u8, line, "> ");
+            // The one before is complete when another is typed or the block ends.
+            if (typed != null and (starts or fence)) {
+                var got: std.ArrayList(u8) = .empty;
+                defer got.deinit(gpa);
+                if (it.run(typed.?)) |_| {
+                    try got.appendSlice(gpa, it.out.items);
+                } else |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => {
+                        try got.appendSlice(gpa, "error: ");
+                        try got.appendSlice(gpa, it.err_msg);
+                        try got.append(gpa, '\n');
+                    },
+                }
+                ran += 1;
+                if (!std.mem.eql(u8, got.items, want.items)) {
+                    wrong += 1;
+                    std.debug.print("docs/{s}: `{s}`\n  the page says:\n{s}  the language says:\n{s}", .{ entry.name, typed.?, want.items, got.items });
+                }
+                typed = null;
+            }
+            if (fence) {
+                in_block = !in_block and std.mem.eql(u8, std.mem.trim(u8, line, " "), "```msh") and next != null;
+            } else if (starts) {
+                typed = line[2..];
+                want.clearRetainingCapacity();
+            } else if (typed != null) {
+                try want.appendSlice(gpa, line);
+                try want.append(gpa, '\n');
+            }
+            if (next == null) break;
+        }
+        // The language's own page names every word the language defines.
+        if (std.mem.eql(u8, entry.name, "msh.md")) {
+            for (builtin_names) |name| {
+                var quoted: [32]u8 = undefined;
+                const q = try std.fmt.bufPrint(&quoted, "`{s}`", .{name});
+                if (std.mem.indexOf(u8, src, q) == null) {
+                    wrong += 1;
+                    std.debug.print("docs/msh.md does not mention {s}\n", .{q});
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    try std.testing.expect(ran > 100);
 }

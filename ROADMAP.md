@@ -231,6 +231,33 @@ screen's, over the same records; the installer's card now wants an
 account of its own before `sysinstall`, which is a step an install
 medium should not need.
 
+**The language has a page that is run (2026-12-08, asked for by the
+user: "in-depth documentation on how msh works").** `docs/msh.md` is
+the language for someone writing it: values, words and strings, lists,
+records and tables, pipelines and every verb, `if` and `match`,
+functions and closures, results with `?` and `try`, shapes and
+signatures, data and JSON, modules, scripts, and a table of every
+built-in. `docs/shell.md` remains the program around it. Each example
+that begins with `>` is a transcript, and a host test types every one
+at the real interpreter, a session a page, and compares what is
+shown; the same test fails if the page does not mention a word the
+language defines. So the page cannot drift, and writing it against
+the interpreter found what reading the code had not:
+`sort-by`, `select` and `keys` ended the program when given a list of
+like records that had been written out and not made by a command (it
+fits the table shape and was taken for a table as it stood: in the
+system, the shell died); `get` could not take a column from one; such
+a list was shown as its records stacked with nothing between them;
+and int arithmetic wrapped round in silence, with the least int
+divided by -1 ending the program. All fixed, each with a test: a list
+of like records is a table to the verbs that work in columns and on
+the screen, and an int that does not fit is an error.
+Open, from the page's own list of limits: nothing prints from the
+middle of a function or loop; `if` is not an expression; only `$name`
+is replaced inside a string; `{}` is a block; a user's function has
+no `signature`. And the commands (`ls`, `fetch`, `wifi-join`, ...)
+have no reference page: `help` and `signature NAME` are what there is.
+
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same
 underlying docs as help within the OS itself").** `docs/*.md` is the
