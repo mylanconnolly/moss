@@ -198,6 +198,39 @@ text scales, and resolutions. The following follow-ons are recorded for later;
 they are not prerequisites for this GUI work or a commitment to build them all
 at once.
 
+**The serial console has a door (2026-12-08, asked for by the user).**
+Its shell is not a session: it holds the whole filesystem, the
+network's control endpoint and the installer, and until now it gave
+its prompt to whoever was at the debug connector once the volume was
+open. With `arg: 1` the shell asks who is there before anything else,
+and does not judge the answer itself: it is given a session manager's
+channel and asks it whether the name and passphrase are an
+administrator's (`SessReq.check`, new: the record is unsealed as a
+login unseals it and what comes out is wiped; no session, the same
+pause before a refusal, which does not say what was wrong). A user who
+is not an administrator is refused. On a machine nobody has an account
+on, the first is made there by the request the screen's first boot
+uses, so a machine with no monitor can be set up. Nothing typed at
+the door goes through the line editor, so none of it is in the
+history. A shell given no session manager stays shut and says so; it
+does not open without one.
+Found on the way: under QEMU the serial profile started no entropy
+driver (the Pi's hardware one is "not for this machine" there), so
+`apply` gave up waiting for the pool after a second, exit 195, and its
+failure took the boot down while the row's script was still being
+typed: the row passed on a system that was shutting down, with no
+users. The virtio driver is started under that profile where the
+machine has the device, and init says a failed step's exit code.
+The `serial` row signs in at each of its three boots, and at the
+first is refused as a user who is not an administrator and with a
+wrong passphrase. No row makes the first account on the serial line
+(every drill's volume has users by then). Open: signing out of the
+console without a restart (`exit` there ends the system, as before);
+the session manager the console asks is a second instance beside the
+screen's, over the same records; the installer's card now wants an
+account of its own before `sysinstall`, which is a step an install
+medium should not need.
+
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same
 underlying docs as help within the OS itself").** `docs/*.md` is the

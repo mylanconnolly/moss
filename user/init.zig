@@ -1397,7 +1397,8 @@ fn superviseDeaths() void {
                 // boot's setup) is run again, and out of budget is
                 // left down with what waits on it not started.
                 if (u.max_restarts == 0) {
-                    warnLine("init: drill step failed: ", u.name);
+                    var why: [64]u8 = undefined;
+                    warnLine(std.fmt.bufPrint(&why, "init: drill step failed (exit {d}): ", .{st.data[1]}) catch "init: drill step failed: ", u.name);
                     shutdown(st.data[1]);
                 }
                 if (u.restarts >= u.max_restarts) {

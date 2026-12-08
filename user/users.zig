@@ -333,7 +333,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
         // refused both to everyone until 2026-12-07, so a machine with
         // no user asked for its first one for ever.
         const admin_only = switch (req) {
-            .login, .wait, .logout, .enrolled, .enroll => true,
+            .login, .wait, .logout, .enrolled, .enroll, .check => true,
             else => false,
         };
         const remote_ok = req == .record or req == .home_challenge;
@@ -400,6 +400,12 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
             .enroll => |e| {
                 lock();
                 const res = enroll(e.name, e.pass);
+                unlock();
+                reply(res);
+            },
+            .check => |c| {
+                lock();
+                const res = check(c.name, c.pass);
                 unlock();
                 reply(res);
             },
@@ -783,6 +789,30 @@ fn enroll(name_w: u64, pass_w: u64) shared.SessResp {
     if (!writeFile(users_view, users_buf, p, renderRecord(&rtext, rec, budget))) return .{ .sess_err = .{ .code = 4 } };
     _ = fsc.fsSync(users_view);
     logName("usersvc: the first user, an administrator: ", name);
+    return .ok;
+}
+
+/// Whether a name and passphrase are an administrator's. The record
+/// is unsealed as a login unseals it and what comes out is wiped: no
+/// session, no key kept. Caller holds the lock.
+fn check(name_w: u64, pass_w: u64) shared.SessResp {
+    const name_src = clientSlice(0, name_w) orelse return .denied;
+    const pass_src = clientSlice(0, pass_w) orelse return .denied;
+    var pass: [256]u8 = undefined;
+    defer @memset(&pass, 0);
+    @memcpy(pass[0..pass_src.len], pass_src);
+    @memset(pass_src, 0);
+    if (!nameOk(name_src)) return refuse("usersvc: an administrator's check refused (bad name)");
+    var name_buf: [max_name]u8 = undefined;
+    @memcpy(name_buf[0..name_src.len], name_src);
+    var budget: Budget = .{};
+    const rec = readRecord(name_buf[0..name_src.len], &budget) orelse return refuse("usersvc: an administrator's check refused (no record)");
+    var fba = std.heap.FixedBufferAllocator.init(&kdf_heap);
+    var kp = usercred.unlock(fba.allocator(), &rec, pass[0..pass_src.len]) catch return refuse("usersvc: an administrator's check refused (the passphrase does not unlock the record)");
+    @memset(std.mem.asBytes(&kp), 0);
+    @memset(&kdf_heap, 0);
+    if (!budget.admin) return refuse("usersvc: an administrator's check refused (not an administrator)");
+    logName("usersvc: an administrator checked in: ", name_buf[0..name_src.len]);
     return .ok;
 }
 

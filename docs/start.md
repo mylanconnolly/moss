@@ -55,9 +55,12 @@ Put the card in the Pi, connect the serial cable, and power on.
 
 The card's own system starts first. It has no volume yet, so it asks
 for a new passphrase (twice), on the serial line and on the monitor;
-this one only protects the card. The monitor then goes on to offer
-the card's system its own setup; leave it, it is not the system you
-are installing. When the serial shell's prompt (`msh>`) appears:
+this one only protects the card. The card's system then wants an
+account of its own before it lets anyone at its shell: on the serial
+line, give a name and a passphrase (twice) when it says no one has an
+account yet. The monitor offers the same setup; either will do, and
+it is the card's account, not the one you will use. When the serial
+shell's prompt (`msh>`) appears:
 
 ```
 msh> sysinstall
@@ -94,13 +97,18 @@ The Pi now starts from the NVMe drive. Three questions, in this order.
 3. **The first account.** A name (lowercase letters, digits, `-` and
    `_`, up to 16) and a passphrase typed twice. This account is an
    administrator. If something is refused the form says what and stays
-   up.
+   up. A machine with no monitor is asked the same on its serial line.
 
 Then the login screen. Sign in with the account you just made; see
 [the desktop](desktop.md).
 
 Setup is asked for only while the machine has no account. Once it has
 one, a start goes: drive passphrase, login screen.
+
+The serial line has a door of its own. Its shell is the system's, not
+a user's: it can reach every file, set up the network, install and
+update. So after the drive's passphrase it asks for an administrator's
+name and passphrase before it shows a prompt, at every start.
 
 ## Step 4: keeping it up to date
 
@@ -130,11 +138,12 @@ anything.
 ## Known limits
 
 - **A serial cable is required.** The installer and `update` run at
-  the serial shell, and a machine with no monitor has no way to do the
-  first-start setup at all.
-- **The serial shell asks for no sign-in.** Whoever can reach the
-  debug connector has an administrator's shell once the drive is
-  unlocked.
+  the serial shell.
+- On a machine with no monitor the first start asks for the account
+  only; the wireless network is joined afterwards with `wifi-join`.
+- The serial shell is one administrator's for as long as the machine
+  runs: there is no signing out of it short of a restart, and `exit`
+  there shuts the machine down.
 - **1920×1080 only**, whatever the monitor: the screen is the one the
   Pi's firmware set up, and the monitor's own modes are not read.
 - **Times are UTC.** There are no time zones yet.

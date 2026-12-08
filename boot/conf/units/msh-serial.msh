@@ -15,15 +15,18 @@
 # in (`usb`).
 {
   image:     shell
+  arg:       1
   budget:    { user: 56mb }
   grant:     [log, spawner]
   profiles:  [serial]
   essential: true
+  after:     apply
   give: [
     { tag: console, unit: uart }
     { tag: view, fs: "", ro: false }
     { tag: docs, fs: boot/docs, ro: true, optional: true }
     { tag: init, self: true }
+    { tag: sess, unit: usersvc }
     { tag: net, netview: net-rp1, optional: true }
     { tag: net_control, unit: net-rp1, control: true, optional: true }
     { tag: conf, fs: conf/app, ro: false, mkdir: true, optional: true }

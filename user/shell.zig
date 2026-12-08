@@ -133,8 +133,9 @@ var box_pool: @import("mosslib").pool.Pool(256, 4096) = .{};
 var interp: mshl.Interp = undefined;
 var host_ctx: u8 = 0;
 
-export fn umain(log_h: u64, boot_chan: u64, _: u64) callconv(.c) noreturn {
+export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
     glog = log_h;
+    front_door = arg & 0xff == 1;
 
     // Our world arrives over the boot channel: console, fs view, init
     // front, fabric.
@@ -235,6 +236,7 @@ export fn umain(log_h: u64, boot_chan: u64, _: u64) callconv(.c) noreturn {
         .signature = hostSignature,
     });
 
+    if (front_door) signIn();
     _ = usys.log(log_h, "msh: up, serving the console");
     tty.out("\r\nmoss shell — 'help' lists commands; tab completes; pipelines carry tables\r\n");
     startup();
@@ -386,6 +388,107 @@ fn askConsole(question: []const u8) bool {
     }
     tty.out("\r\n");
     return typed > 0 and (first == 'y' or first == 'Y');
+}
+
+// ------------------------------------------------------- the front door
+//
+// A shell that is not inside a session (`arg` 1: the serial console's)
+// holds the system's own authority: the whole filesystem, the network's
+// control, the installer. So before its prompt it asks who is there,
+// and only an administrator gets through. It does not judge that
+// itself: the session manager holds the records, and is asked
+// (`SessReq.check`) over the channel this shell's unit is given. On a
+// machine nobody has an account on, the first is made here, as it is
+// at a screen's first boot, by the same request. Nothing typed here
+// goes through the line editor, so none of it is in the history.
+
+var front_door = false;
+
+fn sessAsk(req: shared.SessReq) shared.SessResp {
+    return switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, req, 0)) {
+        .ok => |r| r,
+        .err => .{ .sess_err = .{ .code = 1 } },
+    };
+}
+
+/// A line from the console, shown as it is typed: its length.
+fn askShown(prompt: []const u8, out: []u8) usize {
+    printText(prompt);
+    var n: usize = 0;
+    while (true) {
+        if (consRead(1) == 0) continue;
+        const c = @as(*const volatile u8, @ptrFromInt(cons_buf)).*;
+        if (c == '\r' or c == '\n') break;
+        if (c == 0x7f or c == 8) {
+            if (n > 0) {
+                n -= 1;
+                tty.out("\x08 \x08");
+            }
+            continue;
+        }
+        if (c < 0x20 or c >= 0x7f or n == out.len) continue;
+        out[n] = c;
+        n += 1;
+        tty.out(out[n - 1 .. n]);
+    }
+    tty.out("\r\n");
+    return n;
+}
+
+/// Returns when an administrator has signed in, or has just been made.
+fn signIn() void {
+    if (sess_chan == 0) {
+        _ = usys.warn(glog, "msh: this console's shell was given no session manager to ask; it will not open without one");
+        tty.out("\r\nThis console cannot check who is there (no session manager). It stays shut.\r\n");
+        while (true) usys.sleepMs(60_000);
+    }
+    var name: [16]u8 = undefined;
+    var pass: [128]u8 = undefined;
+    var again: [128]u8 = undefined;
+    defer @memset(&pass, 0);
+    defer @memset(&again, 0);
+    while (true) {
+        const anyone = switch (sessAsk(.enrolled)) {
+            .ok => true,
+            .denied => false,
+            else => {
+                tty.out("\r\nThe session manager did not answer. Trying again.\r\n");
+                usys.sleepMs(2000);
+                continue;
+            },
+        };
+        if (!anyone) {
+            tty.out("\r\nNo one has an account on this machine yet.\r\nCreate the first. It will be an administrator.\r\n");
+            const nn = askShown("name: ", &name);
+            const pn = askHidden("passphrase: ", &pass);
+            const an = askHidden("again: ", &again);
+            if (nn == 0 or pn == 0) {
+                tty.out("A name and a passphrase are both needed.\r\n");
+                continue;
+            }
+            if (pn != an or !std.mem.eql(u8, pass[0..pn], again[0..an])) {
+                tty.out("Those two passphrases were not the same.\r\n");
+                continue;
+            }
+            const made = sessAsk(.{ .enroll = .{ .name = sessWord(0, name[0..nn]), .pass = sessWord(512, pass[0..pn]) } });
+            @memset(sess_buf[0..1024], 0);
+            switch (made) {
+                .ok => return,
+                .denied => tty.out("This machine has an account now.\r\n"),
+                .sess_err => |e| tty.out(if (e.code == 6) "That name cannot be used (lowercase letters, digits, - and _).\r\n" else "The account could not be written.\r\n"),
+                else => tty.out("Refused.\r\n"),
+            }
+            continue;
+        }
+        tty.out("\r\nThis is the system's console. An administrator signs in.\r\n");
+        const nn = askShown("administrator: ", &name);
+        const pn = askHidden("that account's passphrase: ", &pass);
+        if (nn == 0) continue;
+        const rep = sessAsk(.{ .check = .{ .name = sessWord(0, name[0..nn]), .pass = sessWord(512, pass[0..pn]) } });
+        @memset(sess_buf[0..1024], 0);
+        if (rep == .ok) return;
+        tty.out("Not signed in.\r\n");
+    }
 }
 
 /// A line from the console that is not shown as it is typed (a

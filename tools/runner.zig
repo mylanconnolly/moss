@@ -5243,6 +5243,31 @@ fn runSerialOnce(spec: Spec, bin: []const u8, polls: *u64, run_no: u32, append: 
         sockSend(sock, "\r");
     }
 
+    // The console's front door: someone who is not an administrator
+    // (bob), a wrong passphrase, then alice.
+    const door = [_]Typed{
+        .{ .expect = "administrator: ", .send = "bob" },
+        .{ .expect = "that account's passphrase: ", .send = "bob-pass" },
+        .{ .expect = "Not signed in." },
+        .{ .expect = "administrator: ", .send = "alice" },
+        .{ .expect = "that account's passphrase: ", .send = "not alice's" },
+        .{ .expect = "Not signed in." },
+        .{ .expect = "administrator: ", .send = "alice" },
+        .{ .expect = "that account's passphrase: ", .send = "alice-pass" },
+    };
+    for (door[if (what == .script) 0 else 6..]) |step| {
+        if (!waitFor(tap, step.expect, 600, polls)) {
+            std.debug.print("[FAIL] {s}: boot {d}: the console never said '{s}'\n", .{ spec.name, run_no, step.expect });
+            tap.dumpRecent();
+            reportFailure(spec.name, "the console's sign-in did not go as expected", log_path);
+            return false;
+        }
+        const line = step.send orelse continue;
+        tap.clear();
+        sockSend(sock, line);
+        sockSend(sock, "\r");
+    }
+
     if (!waitFor(tap, "Welcome to moss", 600, polls) or !waitFor(tap, "msh> ", 300, polls)) {
         reportFailure(spec.name, "no startup banner / shell prompt on the serial line", log_path);
         return false;

@@ -1166,6 +1166,13 @@ pub const SessReq = union(enum(u64)) {
     /// enrolled, after which users are an administrator's to make.
     /// The passphrase seals the new identity and is kept nowhere.
     enroll: struct { name: u64, pass: u64 },
+    /// Whether this name and passphrase are an administrator's: the
+    /// passphrase unseals the record and the record says so. `.ok` or,
+    /// after a pause, `.denied`, which does not say which was wrong.
+    /// No session is opened. For a front door that lets an
+    /// administrator through to something that is not a session (the
+    /// serial console's system shell); the unbadged holder's to ask.
+    check: struct { name: u64, pass: u64 },
 };
 
 pub const SessResp = union(enum(u64)) {
