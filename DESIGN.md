@@ -6710,6 +6710,15 @@ a pipeline's cost one item and not its length.
 fields by bare name. Over a recipe its condition is made into a
 closure and the row is handed to the call (`call_row`).
 
+A file is a source of the same kind (`Seq.lines`). The host gives a
+function that fills a buffer from an offset (`Source.read`) and the
+interpreter cuts the lines, gathering one that lies across two pieces
+in the item's own memory. Nothing is kept open between pieces:
+`read-lines` opens, reads and closes for each, three calls where one
+would do, so that a walk given up after five lines (`first 5`, a
+`find`, an error) has nothing to close. A recipe has no end-of-walk
+hook, and this is why it needs none.
+
 Lessons: (1) `try list.append(self.arena, try w.out(item))` takes the
 allocator before `out` has left the item's region: the list's buffer
 went onto the item's stack and the answer came out as 0xaa. Zig

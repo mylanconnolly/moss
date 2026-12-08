@@ -147,7 +147,8 @@ One error is about size: every line is evaluated in 2 MB of memory,
 released before the next line. A call and a turn of a loop give back
 what they used when they end, so it is what a line holds at once that
 counts, not how long it runs. A line whose values do not fit (a very
-large file read whole, say) ends with `error: out of memory: the
+large file read whole, say; [`read-lines`](commands/read-lines.md)
+walks one without holding it) ends with `error: out of memory: the
 line's values did not fit in what one line may use (2 MB)`.
 
 ### Stopping a line

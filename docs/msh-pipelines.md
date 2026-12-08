@@ -541,8 +541,9 @@ asks for them one at a time. So only what is asked for is made:
 The first of those squares three numbers, though the range has no end.
 Each item goes the whole way down the pipeline before the next one
 starts, and is given back when it is done with. That is what lets a
-pipeline over something large (every line of a long file, a range of
-a hundred million) run in the memory one item takes, as long as it
+pipeline over something large (every line of a long file from
+[`read-lines`](commands/read-lines.md), a range of a hundred million)
+run in the memory one item takes, as long as it
 ends in something that does not keep them all: `reduce`, `each`,
 `len`, `find`, `any`, `all`, `join`, a `for`.
 
@@ -730,9 +731,10 @@ and `help where` at a prompt shows it.
   `get`, `collect`, and anything a host supplies. A shell also bounds
   how long a list may be made whole
   ([`limits`](commands/limits.md), a million items at a prompt).
-- **A file is still read whole.** `cat` and `open` answer all of a
-  file as one string, so a file is not yet a source that is walked a
-  line at a time.
+- **`cat` and `open` read a file whole**, as one string. For a file
+  too large for that, [`read-lines`](commands/read-lines.md) answers
+  its lines as they are asked for. A connection is not yet a source
+  of this kind.
 
 ## Dig deeper
 

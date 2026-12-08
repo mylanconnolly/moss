@@ -549,11 +549,15 @@ host test walks 300,000 generated lines through `map`, `filter`,
 `where`, a function, `reduce`, `each`, `len` and `for` under 256 KB.
 Changed with it, and documented: what a function does to an item
 happens when the item is asked for (`map { rm … } | first 5` removes
-five), and two stages take turns item by item. Open, and next: a file
-is still read whole, so the user's case (a huge input walked without
-being held) holds for what a program generates and not yet for a file
-or a connection; that needs a source the host supplies, and the drill
-on a file larger than a script's memory goes with it. Also open: the
+five), and two stages take turns item by item. The host's half, done here: a host can
+hand the interpreter a text it reads a piece at a time (`Source`,
+`Interp.linesOf`), and `read-lines PATH` is a file's lines that way:
+16 KB at a time, the file opened and closed around each piece so a
+walk given up half way holds nothing. `append PATH TEXT` with it, to
+build a file a piece at a time. The shell drill makes a 2.2 MB file at
+a 2 MB prompt, shows that `cat` cannot hold it, and counts, measures
+and searches its 40,000 lines; a host test walks four megabytes in a
+quarter of one. Open: a connection is not yet such a source; the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a
 stage that stops early.

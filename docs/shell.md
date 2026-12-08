@@ -66,7 +66,7 @@ bare word is a string, so `hi.txt` and `10.77.0.1` stay whole.
 to a service — a file that may not be there, a view that may be
 read-only, a program that may not be in the store, a peer that may
 close — answers `ok v` or `err word`, never a failed line: `ls`,
-`cat`, `stat`, `write`, `mkdir`, `rm`, `mv`, `ln`, `readlink`, `sync`,
+`cat`, `read-lines`, `stat`, `write`, `append`, `mkdir`, `rm`, `mv`, `ln`, `readlink`, `sync`,
 `source`, `run`, `install`, `start`, `stop`, `share`, `accept-share`,
 `unshare`, `rspawn`, `remote` and every network command. The err is a
 *word* from the protocol's own enumeration (`not_found`, `denied`,

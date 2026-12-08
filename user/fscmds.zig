@@ -70,6 +70,7 @@ const stat_result = mshl.resultShape(mshl.shapeOf(Stat), fs_err);
 const ls_result = mshl.resultShape(mshl.shapeOf([]const Stat), fs_err);
 const text_result = mshl.resultShape(.string, fs_err);
 const done_result = mshl.resultShape(.nothing, fs_err);
+const lines_result = mshl.resultShape(.{ .list_of = &.string }, fs_err);
 const module_err = blk: {
     const alts = [_]Shape{ .{ .word = "not_a_module" }, .{ .word = "bad_digest" }, fs_err };
     break :blk Shape{ .one_of = &alts };
@@ -78,7 +79,7 @@ const module_result = mshl.resultShape(.string, module_err);
 const df_shape = mshl.shapeOf(Df);
 const path_param = Param{ .name = "path", .shape = .string };
 
-pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "write", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file" };
+pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "read-lines", "write", "append", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file" };
 
 // `fs-rows` returns rows ready for the GUI `list` widget: `{ id, cells, icon }`
 // where cells are display strings (name, friendly kind, human size), directories first then alphabetical. Built with
@@ -93,7 +94,8 @@ pub fn signature(name: []const u8) ?Signature {
     if (is(name, "ls")) return .{ .params = &.{.{ .name = "path", .shape = .string, .optional = true }}, .ret = ls_result };
     if (is(name, "tree")) return .{ .params = &.{.{ .name = "path", .shape = .string, .optional = true }}, .rest = .any, .ret = .string };
     if (is(name, "cat") or is(name, "open")) return .{ .params = &.{path_param}, .ret = text_result };
-    if (is(name, "write")) return .{ .params = &.{ path_param, .{ .name = "text" } }, .ret = done_result };
+    if (is(name, "read-lines")) return .{ .params = &.{path_param}, .ret = lines_result };
+    if (is(name, "write") or is(name, "append")) return .{ .params = &.{ path_param, .{ .name = "text" } }, .ret = done_result };
     if (is(name, "save")) return .{ .params = &.{ path_param, .{ .name = "text", .optional = true } }, .input = .{ .optional = .any }, .ret = done_result };
     if (is(name, "stat")) return .{ .params = &.{path_param}, .ret = stat_result };
     if (is(name, "mkdir") or is(name, "rm")) return .{ .params = &.{path_param}, .ret = done_result };
@@ -189,10 +191,28 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
             .err => |e| try errWord(it, e),
         };
     }
+    if (is(name, "read-lines")) {
+        // The file's lines as a list still to be made: whether it can
+        // be read is answered now, and its text is read a piece at a
+        // time as the lines are asked for, never all of it.
+        const t = try fs.resolve(it, args[0].str);
+        switch (fsc.fsStatR(t.chan, t.buf, t.path)) {
+            .ok => |st| if (st.typ == @intFromEnum(shared.FsType.dir)) return try errWord(it, .denied),
+            .err => |e| return try errWord(it, e),
+        }
+        lines_source = .{ .ctx = @constCast(@ptrCast(fs)), .read = readPiece };
+        return try okv(it, try it.linesOf(&lines_source, .{ .str = try a.dupe(u8, args[0].str) }));
+    }
     if (is(name, "write")) {
         var text: std.ArrayList(u8) = .empty;
         try mshl.renderInline(args[1], a, &text);
         return try doneResult(it, try writeFileR(fs, it, args[0].str, text.items));
+    }
+    if (is(name, "append")) {
+        var text: std.ArrayList(u8) = .empty;
+        try mshl.renderInline(args[1], a, &text);
+        const t = try fs.resolve(it, args[0].str);
+        return try doneResult(it, appendFileR(t.chan, t.buf, t.path, text.items));
     }
     if (is(name, "save")) {
         // `x | save path`, or the redirect form (path, rendered text).
@@ -583,6 +603,47 @@ pub fn writeFileViaR(chan: u64, buf: [*]u8, path: []const u8, text: []const u8) 
     };
     _ = fsc.fsDelete(chan, buf, tmp);
     return .{ .err = failed.? };
+}
+
+/// Text added at a file's end, the file made if it is not there. Unlike
+/// a write this is in place: what was there stays whatever happens,
+/// and a failure on the way can leave part of the new text behind it.
+pub fn appendFileR(chan: u64, buf: [*]u8, path: []const u8, text: []const u8) fsc.Outcome(void) {
+    var at: u64 = 0;
+    if (fsc.fsStat(chan, buf, path)) |st| {
+        if (st.typ == @intFromEnum(shared.FsType.dir)) return .{ .err = .denied };
+        at = st.size;
+    }
+    const fd = switch (fsc.fsOpen(chan, buf, path, 1)) {
+        .fd => |f| f,
+        .err => |e| return .{ .err = e },
+    };
+    defer fsc.fsClose(chan, fd);
+    var off: usize = 0;
+    while (off < text.len) {
+        const n = @min(shared.fs_max_io, text.len - off);
+        switch (fsc.fsWriteAtR(chan, buf, fd, at + off, text[off .. off + n])) {
+            .ok => off += n,
+            .err => |e| return .{ .err = e },
+        }
+    }
+    return .{ .ok = {} };
+}
+
+/// One piece of a file for `read-lines`. The file is opened and closed
+/// around each piece, so a walk given up half way holds nothing open.
+var lines_source: mshl.Source = undefined;
+fn readPiece(ctx: *anyopaque, it: *mshl.Interp, arg: Value, off: u64, out: []u8) mshl.Error!usize {
+    const fs: *const Fs = @ptrCast(@alignCast(ctx));
+    const t = try fs.resolve(it, arg.str);
+    const fd = switch (fsc.fsOpen(t.chan, t.buf, t.path, 0)) {
+        .fd => |f| f,
+        .err => |e| return it.fail("read-lines: {s}: {t}", .{ arg.str, e }),
+    };
+    defer fsc.fsClose(t.chan, fd);
+    const n = fsc.fsReadAt(t.chan, fd, off, @min(out.len, shared.fs_max_io)) orelse return it.fail("read-lines: {s}: io", .{arg.str});
+    @memcpy(out[0..n], t.buf[0..n]);
+    return n;
 }
 
 fn writeInPlace(chan: u64, buf: [*]u8, path: []const u8, text: []const u8) fsc.Outcome(void) {

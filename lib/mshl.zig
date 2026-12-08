@@ -176,6 +176,16 @@ pub const Record = struct {
     }
 };
 
+/// A text a host can read a piece at a time, for `Interp.linesOf`: a
+/// file, say. `read` fills `buf` with what lies `off` bytes in and
+/// answers how much that was, 0 at the end; `arg` is whatever the host
+/// said names the text (a path). It keeps nothing open between calls,
+/// so a walk that is given up half way leaves nothing behind.
+pub const Source = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, it: *Interp, arg: Value, off: u64, buf: []u8) Error!usize,
+};
+
 /// A list as a recipe: a source and the steps laid over it. Nothing in
 /// it changes when it is walked (where a walk has got to is the
 /// walker's, an `Interp.Iter`), so it is a value like any other and
@@ -193,6 +203,9 @@ pub const Seq = union(enum) {
     skip_while: Stage,
     /// `first N`.
     take: struct { src: Value, n: usize },
+    /// The lines of a text the host reads a piece at a time (a file):
+    /// no more of it is in memory than the piece being read.
+    lines: struct { from: *const Source, arg: Value },
 
     pub const Stage = struct { src: Value, f: Value };
 
@@ -202,6 +215,7 @@ pub const Seq = union(enum) {
             .range => .{ .nothing, .nothing },
             .map, .filter, .where, .take_while, .skip_while => |st| .{ st.src, st.f },
             .take => |t| .{ t.src, .nothing },
+            .lines => |l| .{ l.arg, .nothing },
         };
     }
 
@@ -215,6 +229,7 @@ pub const Seq = union(enum) {
             .take_while => .{ .take_while = .{ .src = src, .f = f } },
             .skip_while => .{ .skip_while = .{ .src = src, .f = f } },
             .take => |t| .{ .take = .{ .src = src, .n = t.n } },
+            .lines => |l| .{ .lines = .{ .from = l.from, .arg = src } },
         };
     }
 };
@@ -2197,7 +2212,9 @@ pub const Interp = struct {
                 return self.mkResult(true, v);
             },
             .unwrap => |inner| {
-                const v = try self.made(inner);
+                // What an `ok` holds comes out as it is: a list still
+                // to be made stays one (`(read-lines f)? | filter …`).
+                const v = try self.evalNode(inner);
                 if (v != .result) return self.fail("?: needs a result, got a {s}", .{v.typeName()});
                 if (v.result.ok) return v.result.val;
                 self.ret = v;
@@ -2947,7 +2964,10 @@ pub const Interp = struct {
         take_while: struct { src: *Iter, f: Value, done: bool = false },
         skip_while: struct { src: *Iter, f: Value, skipping: bool = true },
         take: struct { src: *Iter, left: usize },
+        lines: struct { from: *const Source, arg: Value, off: u64 = 0, data: []u8, pos: usize = 0, len: usize = 0, ended: bool = false },
     };
+    /// How much of a text is read at a time.
+    const piece_len = 16 << 10;
 
     fn iterOf(self: *Interp, v: Value, cmd: []const u8) Error!*Iter {
         const it = try self.arena.create(Iter);
@@ -2962,6 +2982,7 @@ pub const Interp = struct {
                 .take_while => |st| .{ .take_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
                 .skip_while => |st| .{ .skip_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
                 .take => |t| .{ .take = .{ .src = try self.iterOf(t.src, cmd), .left = t.n } },
+                .lines => |l| .{ .lines = .{ .from = l.from, .arg = l.arg, .data = try self.arena.alloc(u8, piece_len) } },
             },
             else => return self.fail("{s}: needs a list or table, got a {s}", .{ cmd, v.typeName() }),
         };
@@ -3014,6 +3035,29 @@ pub const Interp = struct {
                 if (t.left == 0) return null;
                 t.left -= 1;
                 return self.pull(t.src);
+            },
+            .lines => |*l| {
+                // A line that lies across two pieces is gathered here,
+                // in the item's own memory; the pieces come and go.
+                var line: std.ArrayList(u8) = .empty;
+                while (true) {
+                    if (l.pos == l.len) {
+                        if (l.ended) return if (line.items.len > 0) .{ .str = line.items } else null;
+                        l.len = try l.from.read(l.from.ctx, self, l.arg, l.off, l.data);
+                        l.pos = 0;
+                        l.off += l.len;
+                        if (l.len == 0) l.ended = true;
+                        continue;
+                    }
+                    const rest = l.data[l.pos..l.len];
+                    if (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+                        try line.appendSlice(self.arena, rest[0..nl]);
+                        l.pos += nl + 1;
+                        return .{ .str = line.items };
+                    }
+                    try line.appendSlice(self.arena, rest);
+                    l.pos = l.len;
+                }
             },
         }
     }
@@ -3103,6 +3147,9 @@ pub const Interp = struct {
     /// literal, an argument, a calculation and the prompt do to what
     /// they are given, and what `eager` is for in a pipeline.
     pub fn settle(self: *Interp, v: Value) Error!Value {
+        // A result that holds one (`ok` of a file's lines) holds the
+        // list once it is kept; `?` takes it out as it is.
+        if (v == .result and v.result.val == .seq) return self.mkResult(v.result.ok, try self.settle(v.result.val));
         if (v != .seq) return v;
         var items: std.ArrayList(Value) = .empty;
         var w = try self.walkOf(v, "list");
@@ -3121,6 +3168,13 @@ pub const Interp = struct {
 
     fn made(self: *Interp, n: *Node) Error!Value {
         return self.settle(try self.evalNode(n));
+    }
+
+    /// The lines of a text the host reads a piece at a time, as a list
+    /// still to be made: what a host command answers for a file too
+    /// large to hold.
+    pub fn linesOf(self: *Interp, from: *const Source, arg: Value) Error!Value {
+        return self.mkSeq(.{ .lines = .{ .from = from, .arg = arg } });
     }
 
     fn mkSeq(self: *Interp, q: Seq) Error!Value {
@@ -5769,6 +5823,8 @@ const TestHost = struct {
     closed: usize = 0,
     dropped: usize = 0,
     last_dropped: u64 = 0,
+    reads: usize = 0,
+    text_source: Source = undefined,
 
     fn call(ctx: *anyopaque, it: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
         const self: *TestHost = @ptrCast(@alignCast(ctx));
@@ -5810,6 +5866,12 @@ const TestHost = struct {
             if (std.mem.eql(u8, mname, "std-math")) return try it.mkResult(true, .{ .str = @embedFile("msh/math.msh") });
             return try it.mkResult(false, .{ .str = "not_found" });
         }
+        // `text-lines N`: the lines of a text of N lines that exists
+        // nowhere: the host makes each piece when it is read.
+        if (std.mem.eql(u8, name, "text-lines")) {
+            self.text_source = .{ .ctx = ctx, .read = readText };
+            return try it.mkResult(true, try it.linesOf(&self.text_source, args[0]));
+        }
         // `call-with F ARG N`: a host that calls a function itself, as
         // a server does for each request, and answers with the last.
         if (std.mem.eql(u8, name, "call-with")) {
@@ -5829,6 +5891,23 @@ const TestHost = struct {
             return .nothing;
         }
         return null;
+    }
+
+    /// Line k is "row " and k as eight digits: 13 bytes with its end.
+    fn readText(ctx: *anyopaque, _: *Interp, arg: Value, off: u64, buf: []u8) Error!usize {
+        const self: *TestHost = @ptrCast(@alignCast(ctx));
+        self.reads += 1;
+        const total: u64 = @as(u64, @intCast(arg.int)) * 13;
+        var n: usize = 0;
+        while (n < buf.len and off + n < total) : (n += 1) {
+            const at = off + n;
+            var line: [13]u8 = undefined;
+            _ = std.fmt.bufPrint(&line, "row {d:0>8}\n", .{at / 13}) catch unreachable;
+            buf[n] = line[@intCast(at % 13)];
+        }
+        // The last line has no end, as a file's last line may not.
+        if (n > 0 and off + n == total) n -= 1;
+        return n;
     }
 
     fn dropSock(ctx: *anyopaque, kind: []const u8, id: u64) void {
@@ -7267,6 +7346,43 @@ test "a source of any size is walked in the memory one item takes" {
         .{ "let n = 0; for l in (" ++ lines ++ ") { let n = $n + ($l | len) }; $n", "9788890\n" },
         .{ "def count [] { let n = 0; for l in $in { let n = $n + 1 }; $n }; " ++ lines ++ " | count", "300000\n" },
         .{ "def long [] { $in | filter { ($it | len) > 31 } }; " ++ lines ++ " | long | where ($it | len) > 31 | first 2 | join \"; \"", "line number 10000 of a long file; line number 10001 of a long file\n" },
+    };
+    for (cases) |c| {
+        _ = t.arena_state.reset(.free_all);
+        try expectOut(it, c[0], c[1]);
+        if (t.arena_state.queryCapacity() >= 256 << 10) std.debug.print("{d} KB for: {s}\n", .{ t.arena_state.queryCapacity() >> 10, c[0] });
+        try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
+    }
+}
+
+test "the lines of a text the host reads a piece at a time" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    // Lines come out whole though they lie across the pieces read, the
+    // last one too, which has no end.
+    try expectOut(it, "(text-lines 3)?", "row 00000000\nrow 00000001\nrow 00000002\n");
+    try expectOut(it, "(text-lines 5000)? | len", "5000\n");
+    try expectOut(it, "(text-lines 5000)? | last", "row 00004999\n");
+    try expectOut(it, "(text-lines 0)? | len", "0\n");
+    // Only as much is read as is asked for: one piece here, of a text
+    // that would be a hundred megabytes.
+    t.host.reads = 0;
+    try expectOut(it, "(text-lines 8000000)? | filter { $it != \"row 00000000\" } | first 2", "row 00000001\nrow 00000002\n");
+    try std.testing.expectEqual(@as(usize, 1), t.host.reads);
+    // Kept in a name, it is the list; in a result it is the list too.
+    try expectOut(it, "let ls = (text-lines 3)?; [(type $ls), ($ls | len), $ls.1]", "list\n3\nrow 00000001\n");
+    try expectOut(it, "match (text-lines 2) { ok $ls => ($ls | len); err $e => $e }", "2\n");
+    // Four megabytes of text, read, filtered and counted, in a quarter
+    // of one: it is never there whole.
+    const cases = [_][2][]const u8{
+        .{ "(text-lines 320000)? | len", "320000\n" },
+        .{ "(text-lines 320000)? | filter { $it > \"row 00319997\" } | join \" \"", "row 00319998 row 00319999\n" },
+        .{ "(text-lines 320000)? | where ($it | len) == 12 | reduce 0 { $acc + 1 }", "320000\n" },
+        .{ "let n = 0; for l in (text-lines 320000)? { let n = $n + ($l | len) }; $n", "3840000\n" },
+        .{ "def tally [] { let n = 0; for l in $in { let n = $n + 1 }; $n }; (text-lines 320000)? | tally", "320000\n" },
     };
     for (cases) |c| {
         _ = t.arena_state.reset(.free_all);

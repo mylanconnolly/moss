@@ -5124,6 +5124,19 @@ const shell_script = [_]Step{
     .{ .send = "$spin > 1000", .expect = "true" },
     .{ .send = "limits { loop_turns: 100000 }", .expect = "loop_turns: 100000" },
     .{ .send = "while true { }", .expect = "while: more than 100000 turns" },
+    // A file larger than a line may hold (2 MB), made a piece at a
+    // time, cannot be read whole and can be walked: its lines are
+    // counted, measured and searched in the memory one line takes.
+    .{ .send = "for i in (range 0 40) { append data/big.txt ((range 0 1000 | map { \"line ${it} of a file that is larger than a line may hold\" } | join \"\\n\") + \"\\n\") }", .expect = "" },
+    .{ .send = "((stat data/big.txt)?).size", .expect = "2195600" },
+    .{ .send = "cat data/big.txt | type", .expect = "out of memory" },
+    .{ .send = "(read-lines data/big.txt)? | len", .expect = "40000" },
+    .{ .send = "(read-lines data/big.txt)? | reduce 0 { $acc + ($it | len) }", .expect = "2155600" },
+    .{ .send = "(read-lines data/big.txt)? | filter { $it == \"line 999 of a file that is larger than a line may hold\" } | len", .expect = "40" },
+    .{ .send = "let n = 0; for l in (read-lines data/big.txt)? { let n = $n + 1 }; $n", .expect = "40000" },
+    .{ .send = "(read-lines data/big.txt)? | first 2 | join \"; \"", .expect = "line 0 of a file that is larger than a line may hold; line 1 of a file" },
+    .{ .send = "match (read-lines data/none.txt) { err $e => $e; ok _ => \"found\" }", .expect = "not_found" },
+    .{ .send = "rm data/big.txt", .expect = "" },
     .{ .send = "mkd\t", .expect = "mkdir", .raw = true },
     .{ .send = "\x03", .expect = "^C", .raw = true },
     // Ctrl-R searches what was typed: words whole or letters in order,

@@ -103,6 +103,7 @@ The filesystem, through the view of it the program was given.
 
 | Command | What it does |
 |---|---|
+| [`append`](append.md) | Add text at the end of a file. |
 | [`cat`](cat.md) | Read a whole file as text. |
 | [`df`](df.md) | Say how full the volume is and how it is kept. |
 | [`edit-file`](edit-file.md) | Open a file in the Editor application. |
@@ -118,6 +119,7 @@ The filesystem, through the view of it the program was given.
 | [`module`](module.md) | Find the text of a module by path or by name. |
 | [`mv`](mv.md) | Rename or move a file, a link or a folder. |
 | [`open`](open.md) | Read a whole file as text. |
+| [`read-lines`](read-lines.md) | A file's lines, read as they are asked for and never all at once. |
 | [`readlink`](readlink.md) | Say what a symbolic link names. |
 | [`recompress`](recompress.md) | Store a file or a tree again under the present compression. |
 | [`rm`](rm.md) | Remove a file, a link or an empty folder. |
