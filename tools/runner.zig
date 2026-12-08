@@ -2210,6 +2210,14 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "s")) return false;
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
     if (!try waitLogN(log_path, "chooser: save dialog", 2, "Save As did not render", spec, polls)) return false;
+    // A folder made from the dialog: back one stop from the name is New
+    // Folder; the name field is the folder's until Enter, and the
+    // dialog is then inside it. Up, and round to the name again.
+    if (!q.chord("shift", "tab") or !q.sendKey("ret") or !q.typeText("notes") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "chooser: folder created", 1, "the Save dialog did not make a folder", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-new-folder.ppm");
+    if (!q.chord("shift", "tab") or !q.chord("shift", "tab") or !q.sendKey("ret") or !q.sendKey("tab") or !q.sendKey("tab")) return false;
+    sleepMs(100);
     if (!q.chord("meta_l", "a") or !q.typeText("editor-test.txt") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "chooser: replace confirmation", 1, "existing file overwrite was not confirmed", spec, polls)) return false;
     _ = q.screendump(check_dir ++ "/editor-replace-picker.ppm");

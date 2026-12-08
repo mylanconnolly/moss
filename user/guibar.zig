@@ -51,8 +51,6 @@ const strW = core.strW;
 
 pub const bar_vpad = 8;
 const menu_hpad = 12;
-/// The popup panel's corner: a sheet's, not a control's.
-const pop_radius = 8;
 /// The bar's height, the one place it is derived (`settledWorkArea` asks).
 pub fn barHeight() usize {
     return lineOf(R_UI) + 2 * bar_vpad + pal.border_w;
@@ -330,7 +328,11 @@ fn renderPopup(p: *Popup) void {
     // it through the bar's clip left every row below the bar's height black.)
     const saved = wf.retarget(p.px, p.w, p.h);
     defer wf.restoreTarget(saved);
-    panel(0, 0, p.w, p.h, pop_radius, pal.surface, pal.border, pal.border_w);
+    // The corner is the one the compositor cuts the surface to
+    // (`gpu_rounded`): drawn tighter, on a square surface, what was
+    // outside the panel showed as black corners (the user, on the
+    // Pi's monitor, 2026-12-07).
+    panel(0, 0, p.w, p.h, ui.shape.radius(p.w, p.h), pal.surface, pal.border, pal.border_w);
     // The rows are the toolkit's (`paint.menuItem`), so a popup here and
     // any other menu a program paints are the same rows.
     const b = wf.brush();
@@ -463,7 +465,7 @@ fn openPopupAt(p: *Popup, level: usize, x: usize, y_wanted: usize, avail_h: usiz
     // The submenu never takes the focus: the dropdown keeps the keyboard
     // (a focus loss on a popup is how a click elsewhere dismisses them, so
     // a focused submenu would dismiss its own parent).
-    const flags: u64 = shared.gpu_pointer_tracking | (if (level > 0) shared.gpu_no_focus else @as(u64, 0));
+    const flags: u64 = shared.gpu_pointer_tracking | shared.gpu_rounded | (if (level > 0) shared.gpu_no_focus else @as(u64, 0));
     const cs = switch (usys.callTypedCap(shared.GpuReq, shared.GpuResp, wf.chan, .{ .create_surface = .{ .xy = shared.packPair(@intCast(p.x), @intCast(p.y)), .wh = shared.packPair(@intCast(p.w), @intCast(p.h)), .flags = flags } }, 0)) {
         .ok => |ok| ok,
         .err => return,

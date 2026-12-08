@@ -3213,6 +3213,17 @@ Order (each step ends gate-green):
    host does for its driver, so nothing past the driver knows which
    keyboard it was. The `usbhid` row holds a key and counts it.
    Open: the pause and rate as a setting.
+   Two more from the same sitting. A menu's corners were black: the
+   bar drew a rounded panel on a square surface, and what was outside
+   the panel was the surface's untouched pixels. The popup's surface
+   is now one the compositor cuts round (`gpu_rounded`), with the
+   panel drawn to that corner; true on every machine, seen first on
+   the monitor. And the Save dialog could not make a folder: it has
+   a New Folder button (a stop after Up) that lends the name field
+   to the folder, makes it in the folder shown with the view the
+   dialog already holds, goes into it and gives the file's name
+   back; Escape or Cancel while naming goes back to the dialog and
+   does not close it. The `editor` row makes one.
    Open: 32 bits needs two lines in config.txt, which `update`
    does not write; nothing reads the monitor's EDID; a terminal or
    the desktop on it, and USB keys and pointer into the compositor.

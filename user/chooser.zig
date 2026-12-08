@@ -57,6 +57,13 @@ var list_rect: wf.Rect = undefined;
 var cancel_rect: wf.Rect = undefined;
 var action_rect: wf.Rect = undefined;
 var up_rect: wf.Rect = undefined;
+var folder_rect: wf.Rect = undefined;
+/// Naming a new folder: the name field is the folder's for the while,
+/// and the file's name waits in `kept`.
+var naming = false;
+var kept: [256]u8 = undefined;
+var kept_len: usize = 0;
+const status_saving = "Choose a name and folder. Existing files require confirmation.";
 var row_height: usize = 0;
 
 fn setName(name: []const u8) void {
@@ -110,6 +117,52 @@ fn refresh() void {
         count += 1;
     }
 }
+fn beginNaming() void {
+    kept_len = @min(edit.len, kept.len);
+    @memcpy(kept[0..kept_len], edit.buf[0..kept_len]);
+    setName("");
+    naming = true;
+    focus = 0;
+    status = "Name the new folder, then press Enter. Escape goes back.";
+}
+fn endNaming(say: []const u8) void {
+    naming = false;
+    setName(kept[0..kept_len]);
+    focus = 0;
+    status = say;
+}
+/// Make the folder the field names, in the folder shown, and go into it.
+fn makeFolder() void {
+    var full: [256]u8 = undefined;
+    const path = join(&full, edit.buf[0..edit.len]) orelse {
+        status = "This path is too long.";
+        return;
+    };
+    file.validatePath(path) catch {
+        status = "Enter a valid folder name.";
+        return;
+    };
+    if (std.mem.indexOfScalar(u8, edit.buf[0..edit.len], '/') != null) {
+        status = "A folder's name cannot contain a slash.";
+        return;
+    }
+    if (fs.fsStat(view, buffer, path) != null) {
+        status = "Something with that name is already here.";
+        return;
+    }
+    switch (fs.fsMkdirR(view, buffer, path)) {
+        .ok => {},
+        .err => {
+            status = "The folder could not be created.";
+            return;
+        },
+    }
+    @memcpy(directory[0..path.len], path);
+    dir_len = path.len;
+    refresh();
+    endNaming("Folder created. Choose a name for the document.");
+    _ = usys.log(glog, "chooser: folder created");
+}
 fn up() void {
     dir_len = std.mem.lastIndexOfScalar(u8, directory[0..dir_len], '/') orelse 0;
     refresh();
@@ -142,7 +195,11 @@ fn draw(saving: bool) void {
     const w = area.w -| (2 * gap);
     up_rect = .{ .x = x, .y = area.y + gap, .w = @min(w, wf.strW(wf.R_UI, "Up") + wf.iconSize() + 36), .h = h };
     widgets.Button.draw(up_rect, "Up", "up", focus == 4, false, dir_len == 0);
-    wf.drawStrTrunc(x + up_rect.w + gap, up_rect.y + 10, wf.R_UI, if (dir_len == 0) (if (read_only) "Home · Read-only" else "Home") else directory[0..dir_len], w -| (up_rect.w + gap), wf.pal.text, wf.pal.bg);
+    // Saving, a folder can be made where the document is to go.
+    const fw = if (saving) @min(w -| (up_rect.w + gap), wf.strW(wf.R_UI, "New Folder") + wf.iconSize() + 36) else 0;
+    folder_rect = .{ .x = x + w -| fw, .y = up_rect.y, .w = fw, .h = h };
+    if (saving) widgets.Button.draw(folder_rect, "New Folder", "folder", focus == 5, false, read_only or naming);
+    wf.drawStrTrunc(x + up_rect.w + gap, up_rect.y + 10, wf.R_UI, if (dir_len == 0) (if (read_only) "Home · Read-only" else "Home") else directory[0..dir_len], w -| (up_rect.w + gap + fw + gap), wf.pal.text, wf.pal.bg);
     field_rect = .{ .x = x, .y = up_rect.y + h + gap, .w = w, .h = h };
     widgets.input(field_rect, &edit, focus == 0);
     const footer_y = area.y + area.h -| (h + gap);
@@ -150,7 +207,7 @@ fn draw(saving: bool) void {
     cancel_rect = .{ .x = x, .y = footer_y, .w = bw, .h = h };
     action_rect = .{ .x = x + w -| bw, .y = footer_y, .w = bw, .h = h };
     widgets.Button.draw(cancel_rect, "Cancel", "", focus == 2, false, false);
-    widgets.Button.draw(action_rect, if (saving) (if (replacing) "Replace" else "Save") else "Open", "", focus == 3, true, edit.len == 0 or (saving and read_only));
+    widgets.Button.draw(action_rect, if (naming) "Create" else if (saving) (if (replacing) "Replace" else "Save") else "Open", "", focus == 3, true, edit.len == 0 or (saving and read_only));
     const status_y = footer_y -| (wf.lineOf(wf.R_UI) + gap);
     wf.drawStrTrunc(x, status_y, wf.R_UI, status, w, wf.pal.text_muted, wf.pal.bg);
     list_rect = .{ .x = x, .y = field_rect.y + h + gap, .w = w, .h = status_y -| (field_rect.y + h + gap + gap) };
@@ -178,7 +235,8 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
     edit = .{};
     focus = 0;
     replacing = false;
-    status = if (saving) "Choose a name and folder. Existing files require confirmation." else "Choose a file, or type its name. Enter opens a folder.";
+    naming = false;
+    status = if (saving) status_saving else "Choose a file, or type its name. Enter opens a folder.";
     if (initial.len > 0) {
         if (std.mem.lastIndexOfScalar(u8, initial, '/')) |slash| {
             @memcpy(directory[0..slash], initial[0..slash]);
@@ -213,6 +271,8 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
     while (true) {
         const ev = wf.nextInput() orelse return null;
         var submit = false;
+        // The new-folder button is a stop only where it is drawn and can be used.
+        const stops: usize = if (saving and !read_only) 6 else 5;
         const wheel = if (ev.kind == 1) shared.ptrWheel(ev.btn) else 0;
         if (wheel != 0 and count > 0 and widgets.contains(list_rect, ev.x, ev.y)) {
             selected = if (wheel > 0) selected -| 3 else @min(count - 1, selected + 3);
@@ -221,17 +281,24 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
         }
         switch (ev.kind) {
             0 => switch (ev.ch) {
-                27, shared.keyboard.close_window => return null,
-                9 => focus = (focus + 1) % 5,
-                shared.keyboard.back_tab => focus = (focus + 4) % 5,
+                27, shared.keyboard.close_window => {
+                    if (!naming) return null;
+                    endNaming(status_saving);
+                },
+                9 => focus = (focus + 1) % stops,
+                shared.keyboard.back_tab => focus = (focus + stops - 1) % stops,
                 13, 10 => switch (focus) {
                     1 => {
                         const is_file = selected < count and !rows[selected].dir;
                         enterRow();
                         submit = is_file;
                     },
-                    2 => return null,
+                    2 => {
+                        if (!naming) return null;
+                        endNaming(status_saving);
+                    },
                     4 => up(),
+                    5 => if (!naming) beginNaming(),
                     else => submit = true,
                 },
                 shared.keyboard.up => {
@@ -251,7 +318,11 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
                 .close => return null,
                 .resize_failed => {},
                 .content => |pos| {
-                    if (widgets.contains(cancel_rect, pos.x, pos.y)) return null;
+                    if (widgets.contains(cancel_rect, pos.x, pos.y)) {
+                        if (!naming) return null;
+                        endNaming(status_saving);
+                    }
+                    if (saving and !read_only and !naming and widgets.contains(folder_rect, pos.x, pos.y)) beginNaming();
                     if (widgets.contains(action_rect, pos.x, pos.y)) {
                         focus = 3;
                         submit = true;
@@ -282,6 +353,11 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
             },
             255 => return null,
             else => {},
+        }
+        if (submit and naming) {
+            if (edit.len > 0) makeFolder();
+            draw(saving);
+            continue;
         }
         if (submit and edit.len > 0 and !(saving and read_only)) {
             const path = join(out, edit.buf[0..edit.len]) orelse {
