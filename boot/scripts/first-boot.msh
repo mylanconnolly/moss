@@ -3,18 +3,90 @@
 # first-boot and, under its drill, first-boot-drill). The login screen
 # starts when this has ended.
 #
-# Each step asks the system whether it is owed and is run until it is
-# not. Nothing records that "setup was done": a machine that lost power
-# half way through picks up at the step it had reached, and one already
-# set up passes through without drawing anything. A new step is a
-# question the system can answer, a form, and a line in the list at the
-# bottom, in the place its order calls for.
+# Nothing records that "setup was done". The machine is set up when it
+# has a user, which the session manager says; until then the steps run
+# in their order, and the account is the last, so a machine that lost
+# power half way through is asked again from the start and one already
+# set up passes through without drawing anything. A step that may be
+# skipped (the network) shows what the machine already has when it is
+# asked again. A new step is a form and a line in the list at the
+# bottom, in the place its order calls for, and whatever its unit must
+# be given for it.
 #
 # The volume's passphrase is not a step here. It is asked before there
 # is a volume to hold a program's state or a user's record, by the key
 # service that owns the partition (unit sysvol).
 
-# Step 1: the first account, an administrator, with a name and a
+# Step 1: the network, on a machine with a Wi-Fi card that came up
+# (one without is not asked; a cable needs no step). Looking for
+# networks takes about ten seconds and the form waits for it; the list
+# is what was heard, read again at each drawing. A network joined is
+# saved with the system's settings, and the network service joins it
+# by itself from then on. Skipping is allowed: the account does not
+# need a network.
+def wifi-now [] {
+  match (try { (wifi)? }) {
+    ok $s => $s
+    _ => nothing
+  }
+}
+
+def network-status [] {
+  match (wifi-now) {
+    nothing => "No Wi-Fi card answered."
+    $s => (match $s.state {
+        "joined" => ("Connected to " + $s.network + ".")
+        _ => "Not connected to a wireless network. A cable works too."
+      })
+  }
+}
+
+def network [] {
+  gui {
+    init:    { sel: "", note: "", heard: 0, done: false }
+    title:   "moss"
+    trusted: true
+    view: (fn [state] {
+        {
+          kind: "column"
+          children: [
+            { kind: "label", role: "title", text: "Network" }
+            { kind: "label", text: (network-status) }
+            { kind: "label", muted: true, text: $state.note }
+            { kind: "button", id: "scan", label: "look for networks" }
+            { kind: "list", id: "nets", key: ("heard-" + (str $state.heard)), h: 220, fit: true, selected: $state.sel
+              cols: [{ title: "Name", w: 6 } { title: "Protection", w: 4 } { title: "Signal", w: 2 }]
+              rows: (wifi-heard) }
+            { kind: "field", id: "pass", label: "passphrase", secret: true }
+            { kind: "row", children: [
+                { kind: "button", id: "join", label: "join", variant: "primary", disabled: ($state.sel == "") }
+                { kind: "button", id: "next", label: "continue" }
+              ] }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "scan" => (match (wifi-scan) {
+              ok $l => ($state | merge { heard: ($state.heard + 1), sel: "", note: ((str (len $l)) + " networks heard. Choose one.") })
+              err $e => ($state | merge { note: ("Looking did not work: " + $e + ".") })
+            })
+          "nets" => (match ($ev.col >= 0) {
+              true => $state
+              _ => ($state | merge { sel: $ev.row, note: "" })
+            })
+          "join" => (match (wifi-join $state.sel $ev.fields.pass) {
+              ok $s => ($state | merge { note: "Joined, and saved for the next start." })
+              err $e => ($state | merge { note: ("Not joined: " + $e + ".") })
+            })
+          "next" => ($state | merge { done: true })
+          _ => $state
+        }
+      })
+  }
+}
+
+# Step 2: the first account, an administrator, with a name and a
 # passphrase typed twice. The form checks what it can see; the session
 # manager checks the rest and honours the request only while the
 # machine has no user at all, so this is not a way in later. What it
@@ -62,5 +134,11 @@ def account [] {
 }
 
 # The steps, in their order.
-while (not (enrolled)) { account }
+if (not (enrolled)) {
+  match (wifi-now) {
+    nothing => { log "first-boot: no Wi-Fi card to ask about" }
+    _ => { network }
+  }
+  while (not (enrolled)) { account }
+}
 log "first-boot: this machine is set up"

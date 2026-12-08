@@ -5,7 +5,9 @@
 # on a machine already set up it ends at once.
 #
 # It holds what its steps need and no more: the session manager, for
-# the first user's making. A failure does not end the boot (the restart
+# the first user's making; the network service's view and its control
+# endpoint, to look for a wireless network and join one; and the
+# system's settings writable, where a network joined is saved. A failure does not end the boot (the restart
 # budget): it is run again, and out of tries the screen has no login
 # and the serial console says why.
 {
@@ -21,6 +23,9 @@
     { tag: display, unit: screen }
     { tag: font, unit: fontsvc }
     { tag: sess, unit: usersvc-screen }
+    { tag: net, netview: net-rp1, optional: true }
+    { tag: net_control, unit: net-rp1, control: true, optional: true }
+    { tag: conf, fs: conf/app, ro: false, mkdir: true, optional: true }
     { tag: buf, shm: 1 }
     { tag: locale, unit: localesvc }
     { secret: conf/trust.token }

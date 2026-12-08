@@ -84,6 +84,39 @@ fn writable() bool {
 
 var read_buf: [4 << 10]u8 = undefined;
 
+// The saved wireless networks (`wifi.msh`, beside the other system
+// settings): what a host that holds this view writable gives its
+// network commands as their store, so a network joined from a form is
+// joined again at the next boot. The file holds keys: the staging
+// buffer is wiped behind each use.
+const wifi_file = "wifi.msh";
+
+/// True when this program can keep the saved networks: it holds the
+/// settings, writable.
+pub fn canStoreWifi() bool {
+    return on() and writable();
+}
+
+pub fn wifiFileRead(out: []u8) ?[]const u8 {
+    switch (fsc.fsOpen(view, buf, wifi_file, 0)) {
+        .fd => |fd| fsc.fsClose(view, fd),
+        .err => |e| return if (e == .not_found) "" else null,
+    }
+    defer std.crypto.secureZero(u8, buf[0..out.len]);
+    return fsc.readWhole(view, buf, wifi_file, out);
+}
+
+pub fn wifiFileWrite(text: []const u8) bool {
+    const fd = switch (fsc.fsOpen(view, buf, wifi_file, 1)) {
+        .fd => |fd| fd,
+        .err => return false,
+    };
+    defer fsc.fsClose(view, fd);
+    defer std.crypto.secureZero(u8, buf[0..text.len]);
+    if (!fsc.fsTruncate(view, fd, 0) or !fsc.fsWriteAt(view, buf, fd, 0, text)) return false;
+    return fsc.fsSync(view);
+}
+
 pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
     if (!on()) return null;
 

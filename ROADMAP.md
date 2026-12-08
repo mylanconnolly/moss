@@ -3174,10 +3174,34 @@ Order (each step ends gate-green):
    setup form typed over QMP, the program ending, the login form
    following it, and that user signing in with the passphrase just
    chosen. Not drilled: the retry of a failed step. Owed: the same
-   setup on a machine with only a serial console; more steps where
-   a machine needs them (its name, its time zone, its network), each
-   with its own give; a passphrase's strength said to the person
-   choosing it.
+   setup on a machine with only a serial console; a passphrase's
+   strength said to the person choosing it.
+   **A second step, the network (2026-12-08, asked for by the
+   user).** Before the account, on a machine whose Wi-Fi card came
+   up: look for networks, choose one, type its passphrase, join.
+   What is joined is saved with the system's settings (`wifi.msh`)
+   and the network service joins it by itself from then on; the
+   step can be skipped, since a cable needs none. The unit is given
+   what the step needs: the network service's view and control
+   endpoint and the settings writable. Two things it took: a script
+   runner that holds the settings writable now keeps the networks
+   it joins, as only the serial shell did (a join from a script was
+   made and silently not saved); and `wifi-heard`, the last scan as
+   a list's rows without scanning again, because a form's view is
+   drawn many times and a scan takes ten seconds.
+   With a step that may be skipped, "each step asks whether it is
+   owed" no longer holds, and nothing is recorded to make it hold:
+   the machine is set up when it has a user, the account is the last
+   step, and until then every step is asked again from the start,
+   showing what the machine already has.
+   NOT RUN: QEMU has no Wi-Fi card, so the gate's `firstboot` row
+   takes the "no card" branch; the form was drawn once under QEMU
+   by forcing it, and its scan and join have never run anywhere.
+   Asked for with it and not done, because the system has no such
+   thing yet for a step to set: the machine's name (nothing uses
+   one), its time zone (times are UTC everywhere; that needs zone
+   data), and its region (the system default locale is stored and
+   nothing but Settings reads it).
    Owed, and known when the desktop was first wired (the first of
    these is what the paragraph above replaces on a board; the drills
    keep their seeded accounts):

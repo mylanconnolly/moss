@@ -3489,6 +3489,8 @@ fn firstbootDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     defer q.close();
     fail_qmp = &q;
     defer fail_qmp = null;
+    sleepMs(200);
+    _ = q.screendump(check_dir ++ "/firstboot-form.ppm");
     for ([_][]const u8{ "ada", "ada-pass", "ada-pass" }) |text| {
         if (!q.typeText(text)) return sfail(spec, log_path, "type into the setup form");
         sleepMs(100);

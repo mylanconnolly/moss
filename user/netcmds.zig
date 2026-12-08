@@ -567,6 +567,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // `wifi-forget NAME` takes one away.
     if (is(u8, name, "wifi")) return .{ .ret = .result };
     if (is(u8, name, "wifi-scan")) return .{ .ret = .result };
+    if (is(u8, name, "wifi-heard")) return .{ .ret = .list };
     if (is(u8, name, "wifi-join")) return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "passphrase", .shape = .string, .optional = true } }, .ret = .result };
     if (is(u8, name, "wifi-leave")) return .{ .ret = .result };
     if (is(u8, name, "wifi-saved")) return .{ .ret = .result };
@@ -782,9 +783,64 @@ fn wifiScan(n: *Net, it: *mshl.Interp) mshl.Error!Value {
         count = @intCast(rep.num.n & 0xffff);
         if (rep.num.n >> 16 == 0) break;
     }
-    // One row a name, the strongest of its access points; a network
-    // that hides its name is not one to join by name.
     var nets: [32]shared.WifiNet = undefined;
+    const kept = heardNets(buf, count, &nets);
+    const rows = try a.alloc(Value, kept);
+    for (rows, nets[0..kept], 0..) |*row, w, i| {
+        var name: [32]u8 = undefined;
+        for (w.ssid[0..w.ssid_len], 0..) |ch, k| name[k] = if (ch >= 0x20 and ch < 0x7f) ch else '?';
+        row.* = try mshl.toValue(a, .{
+            .id = try std.fmt.allocPrint(a, "{d}", .{i}),
+            .name = try a.dupe(u8, name[0..w.ssid_len]),
+            .signal = @as(i64, w.rssi),
+            .channel = @as(i64, w.channel),
+            .security = securityText(w.security),
+        });
+    }
+    return try okResult(it, .{ .list = rows });
+}
+
+fn securityText(security: u8) []const u8 {
+    return switch (security) {
+        0 => "open",
+        1 => "WPA2 passphrase",
+        else => "not one this system does",
+    };
+}
+
+/// `wifi-heard`: what the last scan heard, as a list's rows (`id` the
+/// network's name, cells its name, protection and signal), without
+/// scanning again. For a form: its view is drawn many times and a scan
+/// takes seconds, so the form scans once (`wifi-scan`) and draws from
+/// this. Empty where there is nothing to say.
+fn wifiHeard(n: *Net, it: *mshl.Interp) mshl.Error!Value {
+    const a = it.arena;
+    const none: Value = .{ .list = &.{} };
+    if (n.control == 0) return none;
+    const buf = wbuf(n) orelse return none;
+    const rep = wcall(n, .wifi_networks) orelse return none;
+    if (rep != .num) return none;
+    var nets: [32]shared.WifiNet = undefined;
+    const kept = heardNets(buf, @intCast(rep.num.n & 0xffff), &nets);
+    const rows = try a.alloc(Value, kept);
+    for (rows, nets[0..kept]) |*row, w| {
+        var name: [32]u8 = undefined;
+        for (w.ssid[0..w.ssid_len], 0..) |ch, k| name[k] = if (ch >= 0x20 and ch < 0x7f) ch else '?';
+        const cells = try a.alloc(Value, 3);
+        cells[0] = .{ .str = try a.dupe(u8, name[0..w.ssid_len]) };
+        cells[1] = .{ .str = securityText(w.security) };
+        cells[2] = .{ .str = try std.fmt.allocPrint(a, "{d} dBm", .{w.rssi}) };
+        row.* = try mshl.toValue(a, .{
+            .id = cells[0].str,
+            .cells = Value{ .list = cells },
+        });
+    }
+    return .{ .list = rows };
+}
+
+/// One row a name, the strongest of its access points first; a network
+/// that hides its name is not one to join by name. How many were kept.
+fn heardNets(buf: [*]u8, count: usize, nets: *[32]shared.WifiNet) usize {
     var kept: usize = 0;
     for (0..@min(count, nets.len)) |i| {
         const w = shared.WifiNet.decode(buf[i * shared.WifiNet.size ..][0..shared.WifiNet.size]);
@@ -804,23 +860,7 @@ fn wifiScan(n: *Net, it: *mshl.Interp) mshl.Error!Value {
             return x.rssi > y.rssi;
         }
     }.stronger);
-    const rows = try a.alloc(Value, kept);
-    for (rows, nets[0..kept], 0..) |*row, w, i| {
-        var name: [32]u8 = undefined;
-        for (w.ssid[0..w.ssid_len], 0..) |ch, k| name[k] = if (ch >= 0x20 and ch < 0x7f) ch else '?';
-        row.* = try mshl.toValue(a, .{
-            .id = try std.fmt.allocPrint(a, "{d}", .{i}),
-            .name = try a.dupe(u8, name[0..w.ssid_len]),
-            .signal = @as(i64, w.rssi),
-            .channel = @as(i64, w.channel),
-            .security = @as([]const u8, switch (w.security) {
-                0 => "open",
-                1 => "WPA2 passphrase",
-                else => "not one this system does",
-            }),
-        });
-    }
-    return try okResult(it, .{ .list = rows });
+    return kept;
 }
 
 /// The saved networks, from the host's file; false when this host
@@ -1013,6 +1053,7 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     if (is(u8, name, "net-admin")) return Value{ .bool = n.control != 0 };
     if (is(u8, name, "wifi")) return try wifiStatus(n, it);
     if (is(u8, name, "wifi-scan")) return try wifiScan(n, it);
+    if (is(u8, name, "wifi-heard")) return try wifiHeard(n, it);
     if (is(u8, name, "wifi-join")) {
         if (args.len < 1 or args[0] != .str or (args.len > 1 and args[1] != .str)) return it.fail("wifi-join: NAME and, for a protected network, its PASSPHRASE expected", .{});
         return try wifiJoin(n, it, args[0].str, if (args.len > 1) args[1].str else null);
@@ -1190,4 +1231,4 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
     return null;
 }
 
-pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };
+pub const command_names = [_][]const u8{ "connect", "listen", "accept", "send", "recv", "close", "status", "udp-bind", "udp-send", "udp-recv", "resolve", "net-ifaces", "net-configure", "net-admin", "wifi", "wifi-scan", "wifi-heard", "wifi-join", "wifi-leave", "wifi-saved", "wifi-forget", "wifi-tally" };

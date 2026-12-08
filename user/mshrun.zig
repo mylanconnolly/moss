@@ -355,6 +355,12 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     };
     if (setup.has(.locale)) localecmds.setup(setup.cap(.locale), log_h);
     if (setup.has(.conf)) confcmds.setup(setup.cap(.conf), log_h);
+    // A script that may join a wireless network and holds the system's
+    // settings writable keeps the networks it joins, as the serial
+    // shell does (the first boot's setup; an administrator's Settings).
+    if (net) |*n| if (n.control != 0 and confcmds.canStoreWifi()) {
+        n.wifi_store = .{ .read = confcmds.wifiFileRead, .write = confcmds.wifiFileWrite };
+    };
     @import("clipboard.zig").authority = setup.cap(.clip);
     @import("documentlaunch.zig").setup(setup.cap(.picker), init_cap, setup.cap(.display));
     pickcmds.setup(setup.cap(.picker), log_h);
