@@ -309,6 +309,10 @@ which must be a bool, is true.
 error: while: condition is a int, not a bool
 ```
 
+At a prompt one loop may take 100,000 turns before it is taken for a
+mistake, and Ctrl-C stops one sooner; [`limits`](commands/limits.md)
+changes the bound. A script run as a program has none.
+
 The system's own scripts use it to wait for something: the first-start
 setup asks for an account `while (not (enrolled)) { ... }`.
 

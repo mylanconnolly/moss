@@ -234,6 +234,7 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
         .ctx = @ptrCast(&host_ctx),
         .call = hostCall,
         .signature = hostSignature,
+        .interrupted = interrupted,
     });
 
     if (front_door) signIn();
@@ -352,10 +353,59 @@ fn printText(text: []const u8) void {
 // ------------------------------------------------------------ editor io
 
 fn edRead(_: *anyopaque, buf: []u8) usize {
+    // What was typed while the last line ran comes first.
+    if (ahead_len > 0) {
+        const n = @min(buf.len, ahead_len);
+        @memcpy(buf[0..n], ahead[0..n]);
+        std.mem.copyForwards(u8, ahead[0 .. ahead_len - n], ahead[n..ahead_len]);
+        ahead_len -= n;
+        return n;
+    }
     const got = consRead(@min(buf.len, 64));
     const src: [*]const volatile u8 = @ptrFromInt(cons_buf);
     for (0..got) |i| buf[i] = src[i];
     return got;
+}
+
+/// Keys typed while a line runs. The interpreter asks now and then
+/// whether to stop (`interrupted`), and the only way to know is to look
+/// at what has been typed: a Ctrl-C stops the line and takes what was
+/// typed before it along; anything else is kept for the next prompt.
+var ahead: [256]u8 = undefined;
+var ahead_len: usize = 0;
+/// A console that will not say what is typed without waiting cannot be
+/// asked; a line on it runs to its end or its limit, as before.
+var can_look = true;
+
+fn interrupted(_: *anyopaque) bool {
+    if (!can_look) return false;
+    const got = switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cons_chan, .{ .take = .{ .max = 64 } }, 0)) {
+        .ok => |rep| switch (rep) {
+            .n => |x| @min(x.n, 64),
+            else => {
+                can_look = false;
+                return false;
+            },
+        },
+        .err => {
+            can_look = false;
+            return false;
+        },
+    };
+    const src: [*]const volatile u8 = @ptrFromInt(cons_buf);
+    for (0..got) |i| {
+        const c = src[i];
+        if (c == 0x03) {
+            ahead_len = 0;
+            tty.out("^C\r\n");
+            return true;
+        }
+        if (ahead_len < ahead.len) {
+            ahead[ahead_len] = c;
+            ahead_len += 1;
+        }
+    }
+    return false;
 }
 
 fn edWrite(_: *anyopaque, bytes: []const u8) void {
@@ -669,6 +719,29 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (is(name, "clear")) {
         tty.out("\x1b[2J\x1b[H"); // clear the screen, cursor home (ctrl-l does the same)
         return .nothing;
+    }
+    if (is(name, "limits")) {
+        // This shell's bounds on one line, and a change to them: a
+        // record of the ones to change, `null` for none.
+        if (args.len > 0) {
+            const change = args[0].record;
+            for (change.keys, change.vals) |k, v| {
+                if (v != .int and v != .nothing) return it.fail("limits: {s} is a {s}; a limit is a number, or null for none", .{ k, v.typeName() });
+                if (v == .int and v.int < 1) return it.fail("limits: {s} is {d}; a limit is 1 or more, or null for none", .{ k, v.int });
+                if (is(k, "loop_turns")) {
+                    it.limits.loop_turns = if (v == .int) @intCast(v.int) else null;
+                } else if (is(k, "range_items")) {
+                    if (v != .int) return it.fail("limits: range_items cannot be none: a range is built whole, in this line's memory", .{});
+                    it.limits.range_items = @intCast(v.int);
+                } else return it.fail("limits: no limit called {s} (loop_turns, range_items)", .{k});
+            }
+        }
+        const keys = try a.dupe([]const u8, &.{ "loop_turns", "range_items" });
+        const vals = try a.dupe(Value, &.{
+            if (it.limits.loop_turns) |n| Value{ .int = @intCast(n) } else Value.nothing,
+            .{ .int = @intCast(it.limits.range_items) },
+        });
+        return .{ .record = .{ .keys = keys, .vals = vals } };
     }
     if (try workcmds.call(it, name, args, input)) |v| return v;
     if (try fscmds.call(&fs_ctx, it, name, args, input)) |v| return v;

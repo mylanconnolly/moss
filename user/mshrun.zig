@@ -379,6 +379,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
 
     line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
     var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+    // A script run as a program can be stopped, and a real one will
+    // pass any number: its loops have no bound.
+    interp.limits.loop_turns = null;
     // The script: from the boot archive when it is granted and holds the
     // path (a drill's script is an archive path, even when the unit also
     // has a filesystem view for its data), else from the view.
@@ -431,6 +434,9 @@ fn serveRemote(chan_h: u64) noreturn {
     _ = usys.log(glog, "mshrun: remote stage up");
     line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
     var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+    // A script run as a program can be stopped, and a real one will
+    // pass any number: its loops have no bound.
+    interp.limits.loop_turns = null;
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .peer_dead) usys.exit(0);
@@ -626,6 +632,9 @@ fn serveWorker(chan_h: u64, pinned: ?[]const u8) noreturn {
                 _ = usys.replyTyped(shared.WorkResp, chan_h, .ok, 0);
                 line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
                 var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+                // A script run as a program can be stopped, and a real
+                // one will pass any number: its loops have no bound.
+                interp.limits.loop_turns = null;
                 const sock = netcmds.socketValue(&interp, &net.?, q.idx) catch {
                     stash_len = 0;
                     stash_failed = true;
@@ -696,6 +705,9 @@ fn runJob(b: [*]u8, in_len: usize, buf_len: usize) struct { len: usize, failed: 
     line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
     const in_text = line_fba.allocator().dupe(u8, b[0..in_len]) catch usys.exit(3);
     var interp = mshl.Interp.init(line_fba.allocator(), box_pool.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = hostCall, .signature = hostSignature });
+    // A script run as a program can be stopped, and a real one will
+    // pass any number: its loops have no bound.
+    interp.limits.loop_turns = null;
     const outcome = runHandler(&interp, handler_src[0..handler_len], in_text);
     const text = switch (outcome) {
         .value => |t| t,

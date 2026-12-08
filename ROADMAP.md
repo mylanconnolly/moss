@@ -484,6 +484,36 @@ and `collect`, a list of results as one result (`ok` with every value,
 or the first `err`), so that `($xs | map { int $it } | collect)?`
 fails as a whole with the `?` outside the block. The pages say what to
 write for a guard, an early stop and a skipped turn.
+**msh for real programs: measured, and the first step** (2026-12-08; the
+user: "capable enough to be able to write 'real' programs with and
+have a good level of performance", and of memory, "built for those
+paradigms"). Measured first, on the build machine, one statement
+each: `fib 24` (150,000 calls) 45 ms and 8 MB; a million-item `range |
+map | filter | reduce` 305 ms and 205 MB; a 5,000-item list built by
+`$xs + [$i]` in a loop 480 ms and 659 MB; recursion past 200 calls
+refused. Speed is not the trouble; memory is: nothing a statement
+allocates is given back until the statement ends, and a statement has
+2 MB at a prompt and 1 MB in a script, so `range | reduce` ends near
+35,000 items and the list near a few hundred. The order agreed: (1)
+limits that are the host's, and a line that can be stopped; (2) memory
+given back inside a statement; (3) one iterable, pulled from the end
+of the pipeline, so a huge input is walked without being held (the
+user's model: `xs | map { … } | first 5` does five; `eager` runs
+everything and passes it on; `each` is for effects and always runs
+them all); (4) recursion (tail calls in constant stack, a much deeper
+bound otherwise); (5) cheap appending; (6) raw speed last.
+Step 1, done here. The bounds on a loop's turns and a range's items
+were constants in the interpreter (100,000 and a million) and are the
+host's (`Limits`): a shell keeps them and `limits` shows and changes
+them; a script run by `mshrun` has no bound on its loops. And a
+running line can be stopped: the interpreter asks its host now and
+then (every 4,096 calls and loop turns) whether to, the shell looks
+at what has been typed without waiting, and a Ctrl-C ends the line
+with `error: interrupted`, which no `try` catches; other keys typed
+meanwhile wait for the next prompt. The virtio console refused to say
+what was typed without waiting, and answers now. Open: a line waiting
+inside one command (a `sleep`, a `fetch`) is stopped when the command
+returns; `range` is still built whole, so its bound stays.
 
 **Documentation: one source, read in three places (2026-12-08, asked for
 by the user: "a GitHub page with the documentation, but also the same

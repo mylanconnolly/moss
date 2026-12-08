@@ -514,6 +514,21 @@ pub const Host = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, it: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value,
     signature: ?*const fn (ctx: *anyopaque, name: []const u8) ?Signature = null,
+    /// Has the person at the keyboard asked for what is running to
+    /// stop? Asked now and then while a loop turns and calls are made;
+    /// a host with nobody to ask leaves it unset.
+    interrupted: ?*const fn (ctx: *anyopaque) bool = null,
+};
+
+/// How far one line may go before it is taken for a mistake. They are
+/// the host's to set: a shell keeps them, since a goof at a prompt
+/// should come back; a script run as a program has no bound on its
+/// loops, since it can be stopped and a real one will pass any number.
+pub const Limits = struct {
+    /// Turns of one `for` or `while`; null for no bound.
+    loop_turns: ?usize = 100_000,
+    /// Items one `range` may make (it builds them all, for now).
+    range_items: usize = 1_000_000,
 };
 
 /// Commands and keywords defined by the language itself.
@@ -691,6 +706,10 @@ pub const Interp = struct {
     propagating: bool = false,
     ret: Value = .nothing,
     use_depth: usize = 0,
+    limits: Limits = .{},
+    /// Set when the host said stop: an error no `try` catches.
+    stopped: bool = false,
+    polls: u32 = 0,
     /// What came down the pipe to the stage being evaluated: `$in`
     /// there (`5 | $in + 1`, `x | match $in { … }`). A function's own
     /// `$in` is its frame's; this is unset for the length of a call.
@@ -802,6 +821,7 @@ pub const Interp = struct {
     /// until the next call.
     pub fn run(self: *Interp, src: []const u8) Error!Value {
         self.out = .empty;
+        self.stopped = false;
         self.free_frames = .empty; // the host reset the arena: the pool went with it
         self.reclaim();
         var p = Parser{ .it = self, .lex = Lexer{ .src = src } };
@@ -1217,7 +1237,8 @@ pub const Interp = struct {
                 // A loop is for what it does and has no value: it had its
                 // last turn's, which a prompt then showed.
                 if (self.frame) |fr| {
-                    for (items) |item| {
+                    for (items, 0..) |item, turns| {
+                        try self.turn("for", turns);
                         try fr.set(self.arena, f.name, item);
                         _ = try self.evalNode(f.body);
                     }
@@ -1229,7 +1250,8 @@ pub const Interp = struct {
                 // an arena pointer past the line.
                 var current: Value = .nothing;
                 errdefer self.bind(f.name, .nothing) catch {};
-                for (items) |item| {
+                for (items, 0..) |item, turns| {
+                    try self.turn("for", turns);
                     current = item;
                     try self.bindSlot(f.name, item, null);
                     _ = try self.evalNode(f.body);
@@ -1240,7 +1262,7 @@ pub const Interp = struct {
             .while_ => |w| {
                 var guard: usize = 0;
                 while (try self.condition(try self.evalNode(w.cond), "while")) : (guard += 1) {
-                    if (guard == 100_000) return self.fail("while: iteration limit", .{});
+                    try self.turn("while", guard);
                     _ = try self.evalNode(w.body);
                 }
                 return .nothing;
@@ -1322,6 +1344,8 @@ pub const Interp = struct {
                 // a result is already in that vocabulary: it passes through.
                 const v = self.evalNode(inner) catch |e| switch (e) {
                     Error.Runtime => {
+                        // Being told to stop is not a failure to handle.
+                        if (self.stopped) return e;
                         if (self.propagating) {
                             self.propagating = false;
                             return self.ret;
@@ -1528,6 +1552,7 @@ pub const Interp = struct {
         if (self.call_depth == max_call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ cl.name, max_call_depth });
         self.call_depth += 1;
         defer self.call_depth -= 1;
+        try self.poll();
         const outer_in = self.stage_in;
         self.stage_in = null;
         defer self.stage_in = outer_in;
@@ -1593,6 +1618,25 @@ pub const Interp = struct {
         fr.vals.clearRetainingCapacity();
         fr.input = null;
         self.free_frames.append(self.arena, fr) catch {}; // lost to the arena, not leaked
+    }
+
+    /// Now and then, ask the host whether to stop. Called where a
+    /// program can spend unbounded time: each call, each turn of a loop.
+    fn poll(self: *Interp) Error!void {
+        self.polls +%= 1;
+        if (self.polls & 0xfff != 0) return;
+        const ask = self.host.interrupted orelse return;
+        if (!ask(self.host.ctx)) return;
+        self.stopped = true;
+        return self.fail("interrupted", .{});
+    }
+
+    /// One more turn of a loop: within the host's bound, and not stopped.
+    fn turn(self: *Interp, what: []const u8, n: usize) Error!void {
+        if (self.limits.loop_turns) |max| {
+            if (n == max) return self.fail("{s}: more than {d} turns (this host's limit on one loop; `limits` shows and changes it)", .{ what, max });
+        }
+        return self.poll();
     }
 
     /// An unknown name, and when it is a known one with `-something`
@@ -2364,7 +2408,8 @@ pub const Interp = struct {
         if (eql(u8, name, "range")) {
             const lo = args[0].int;
             const hi = args[1].int;
-            if (hi < lo or hi - lo > 1_000_000) return self.fail("range: bad bounds", .{});
+            if (hi < lo) return self.fail("range: from {d} to {d} is backwards", .{ lo, hi });
+            if (hi - lo > self.limits.range_items) return self.fail("range: {d} items is more than this host's limit of {d} (`limits` shows and changes it)", .{ hi - lo, self.limits.range_items });
             const out = try self.arena.alloc(Value, @intCast(hi - lo));
             for (out, 0..) |*o, i| o.* = .{ .int = lo + @as(i64, @intCast(i)) };
             return .{ .list = out };
@@ -5653,6 +5698,37 @@ test "take-while, skip-while and collect: stopping early without a break" {
     // The words another language would have are not this one's.
     try expectRuntime(it, "for x in [1] { break }", "unknown command 'break'");
     try expectRuntime(it, "def f { return 1 }; f", "unknown command 'return'");
+}
+
+test "limits are the host's, and a host can say stop" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits = .{ .loop_turns = 50, .range_items = 100 };
+    try expectRuntime(it, "let n = 0; while true { let n = $n + 1 }", "while: more than 50 turns (this host's limit on one loop; `limits` shows and changes it)");
+    try expectOut(it, "$n", "50\n");
+    try expectRuntime(it, "for x in (range 0 60) { $x }", "for: more than 50 turns (this host's limit on one loop; `limits` shows and changes it)");
+    try expectRuntime(it, "range 0 101", "range: 101 items is more than this host's limit of 100 (`limits` shows and changes it)");
+    try expectRuntime(it, "range 3 0", "range: from 3 to 0 is backwards");
+    // No bound: a program's loop runs as long as it runs.
+    it.limits.loop_turns = null;
+    it.limits.range_items = 1_000_000;
+    try expectOut(it, "let n = 0; while $n < 250000 { let n = $n + 1 }; $n", "250000\n");
+    // A host that says stop ends the line, whatever is around it.
+    const Stop = struct {
+        var asked: usize = 0;
+        fn after3(_: *anyopaque) bool {
+            asked += 1;
+            return asked >= 3;
+        }
+    };
+    it.host.interrupted = Stop.after3;
+    try expectRuntime(it, "let n = 0; match (try { while true { let n = $n + 1 } }) { err _ => \"caught\"; ok _ => \"done\" }", "interrupted");
+    try std.testing.expect(Stop.asked == 3);
+    // The session goes on, and the next line starts clean.
+    it.host.interrupted = null;
+    try expectOut(it, "($n > 0) and ($n < 100000)", "true\n");
 }
 
 test "what was quietly wrong says so" {

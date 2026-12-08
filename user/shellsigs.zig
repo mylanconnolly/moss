@@ -26,17 +26,19 @@ pub const Proc = struct { id: i64, name: []const u8, state: enum { alive, dying,
 pub const Mem = struct { free_mb: i64, total_mb: i64, cores: i64, uptime_s: i64 };
 pub const Svc = struct { name: []const u8, state: enum { up, down }, restarts: i64, max: i64 };
 pub const Node = struct { id: i64, state: enum { up, down }, free_mb: i64 };
+const limits_shape: Shape = .{ .record_of = &.{ .{ .key = "loop_turns", .shape = .{ .one_of = &.{ .int, .nothing } } }, .{ .key = "range_items", .shape = .int } } };
 const ps_shape = mshl.shapeOf([]const Proc);
 const mem_shape = mshl.shapeOf(Mem);
 const svc_shape = mshl.shapeOf([]const Svc);
 const nodes_shape = mshl.shapeOf([]const Node);
 
 /// The names, for whoever lists them.
-pub const command_names = [_][]const u8{ "help", "exit", "clear", "ps", "mem", "svc", "start", "stop", "nodes", "rspawn", "rand", "run", "install", "share", "unshare", "shares", "accept-share", "passwd" };
+pub const command_names = [_][]const u8{ "help", "exit", "clear", "ps", "mem", "svc", "start", "stop", "nodes", "rspawn", "rand", "run", "install", "share", "unshare", "shares", "accept-share", "passwd", "limits" };
 
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(name, "help")) return .{ .params = &.{.{ .name = "topic", .shape = .string, .optional = true }}, .ret = .string };
     if (is(name, "exit") or is(name, "clear")) return .{ .ret = .nothing };
+    if (is(name, "limits")) return .{ .params = &.{.{ .name = "change", .shape = .record, .optional = true }}, .ret = limits_shape };
     if (is(name, "ps")) return .{ .ret = ps_shape };
     if (is(name, "mem")) return .{ .ret = mem_shape };
     if (is(name, "svc")) return .{ .ret = svc_shape };

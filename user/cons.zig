@@ -115,8 +115,15 @@ fn consdrv(log_h: u64, chan_h: u64) noreturn {
             continue;
         };
         switch (req) {
-            // Not a console that says what is typed without waiting.
-            .take, .done => _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0),
+            // What has been typed, without waiting (and that may be
+            // nothing): a shell asks so while a line runs, to hear a
+            // Ctrl-C. It was refused, and a line could not be stopped.
+            .take => |q| {
+                drainRx();
+                replyRead(chan_h, q.max);
+            },
+            // Nothing was put up for the caller.
+            .done => _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0),
             .setup => {
                 if (r.cap != 0) {
                     const m = usys.shmMap(r.cap);

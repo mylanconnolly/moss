@@ -4942,7 +4942,9 @@ const ConsoleTap = struct {
 
 /// A scripted step: `send` goes to the console (with "\r" unless raw),
 /// then `expect` must appear (empty = only the prompt), then the prompt.
-const Step = struct { send: []const u8, expect: []const u8, raw: bool = false };
+/// `running`: the line is still running when the step is over (the next
+/// step is what ends it), so no prompt is waited for.
+const Step = struct { send: []const u8, expect: []const u8, raw: bool = false, running: bool = false };
 
 const shell_script = [_]Step{
     .{ .send = "help", .expect = "commands" },
@@ -5113,6 +5115,15 @@ const shell_script = [_]Step{
     .{ .send = "write data/s5.msh \"let m = (use math); [4, 5] | \\$m.product\"", .expect = "" },
     .{ .send = "run mshrun data/s5.msh", .expect = "20" },
     // The editor: tab completes a command, ctrl-c abandons the line.
+    // A line that would never end is stopped from the keyboard: with
+    // this shell's bound on a loop lifted, a Ctrl-C is what ends it, the
+    // session goes on, and the bound, put back, ends the next one.
+    .{ .send = "limits { loop_turns: null }", .expect = "range_items: 1000000" },
+    .{ .send = "let spin = 0; while true { let spin = $spin + 1 }", .expect = "$spin + 1 }\r\n", .running = true },
+    .{ .send = "\x03", .expect = "error: interrupted", .raw = true },
+    .{ .send = "$spin > 1000", .expect = "true" },
+    .{ .send = "limits { loop_turns: 100000 }", .expect = "loop_turns:  100000" },
+    .{ .send = "while true { }", .expect = "while: more than 100000 turns" },
     .{ .send = "mkd\t", .expect = "mkdir", .raw = true },
     .{ .send = "\x03", .expect = "^C", .raw = true },
     // Ctrl-R searches what was typed: words whole or letters in order,
@@ -5383,7 +5394,7 @@ fn runShellOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extr
         sockSend(sock, step.send);
         if (!step.raw) sockSend(sock, "\r");
         const got = step.expect.len == 0 or waitFor(tap, step.expect, 300, polls);
-        if (!(got and waitFor(tap, "msh> ", 300, polls))) {
+        if (!(got and (step.running or waitFor(tap, "msh> ", 300, polls)))) {
             std.debug.print("[FAIL] {s}: console step '{s}' missing '{s}'\n", .{ spec.name, step.send, step.expect });
             tap.dumpRecent();
             tap.save(std.fmt.allocPrint(gpa, "{s}/{s}-console.log", .{ check_dir, spec.name }) catch "console.log");

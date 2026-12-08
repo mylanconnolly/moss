@@ -148,6 +148,21 @@ released before the next line. A line whose values do not fit (a very
 large file read whole, say) ends with `error: out of memory: the
 line's values did not fit in what one line may use (2 MB)`.
 
+### Stopping a line
+
+Ctrl-C stops a line that is running: `error: interrupted`, and the
+prompt is back. What the line had already done stays done, and what
+you typed while it ran, before the Ctrl-C, is dropped; without one, it
+is waiting at the next prompt. The interpreter looks for the key every
+few thousand calls and loop turns, so a line that is waiting inside
+one command (a `sleep`, a slow `fetch`) is stopped when that command
+comes back, not before.
+
+A shell also bounds what one line may do, as a backstop: one loop may
+take 100,000 turns and one `range` may make a million items.
+[`limits`](commands/limits.md) shows and changes both for this shell.
+A script run as a program has no bound on its loops.
+
 ### The line editor
 
 | Key | Does |

@@ -1,0 +1,15 @@
+def fib [n] { if $n < 2 { $n } else { (fib ($n - 1)) + (fib ($n - 2)) } }
+fib 24
+let i = 0; let s = 0; while $i < 90000 { let s = $s + $i; let i = $i + 1 }; $s
+range 0 1000000 | map { $it * 2 } | filter { $it % 3 == 0 } | reduce 0 { $acc + $it }
+range 0 1000000 | reduce 0 { $acc + $it }
+range 0 200000 | map { { n: $it, sq: $it * $it } } | where sq > 100 | len
+let xs = []; for i in (range 0 5000) { let xs = $xs + [$i] }; $xs | len
+let s = ""; for i in (range 0 5000) { let s = $s + "x" }; $s | len
+range 0 200000 | map { str $it } | join "," | len
+range 0 100000 | map { $it % 1000 } | sort | uniq | len
+range 0 20000 | map { { k: $it % 50, v: $it } } | group-by k | len
+range 0 100000 | map { "item ${it}" } | filter { ($it | len) > 9 } | len
+def count [n, acc] { if $n == 0 { $acc } else { count ($n - 1) ($acc + 1) } }
+count 150 0
+count 5000 0

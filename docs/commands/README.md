@@ -80,6 +80,7 @@ Answered by the interactive shell itself: help, what is running, programs, and s
 | [`exit`](exit.md) | Leave the shell. |
 | [`help`](help.md) | List the commands, or show a page of the documentation. |
 | [`install`](install.md) | Copy a program or module from the system store into your own. |
+| [`limits`](limits.md) | This shell's bounds on one line, and a change to them. |
 | [`mem`](mem.md) | Report free and total memory, cores and uptime. |
 | [`nodes`](nodes.md) | List the machines in the fabric. |
 | [`passwd`](passwd.md) | Change your own passphrase. |

@@ -486,7 +486,7 @@ abc
 4
 9
 > range 3 0
-error: range: bad bounds
+error: range: from 3 to 0 is backwards
 ```
 
 ## Text
