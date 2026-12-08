@@ -8,6 +8,7 @@
 ["ok" "err"] @keyword.operator
 "not" @keyword.operator
 ["and" "or"] @keyword.operator
+["bit-and" "bit-or" "bit-xor" "bit-not" "shift-left" "shift-right"] @keyword.operator
 
 ["==" "!=" "<" "<=" ">" ">=" "+" "-" "*" "/" "%" "=" "=>" "|" "->" ":"] @operator
 (unwrap "?" @operator)

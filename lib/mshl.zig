@@ -737,7 +737,8 @@ pub const builtin_names = [_][]const u8{
     "filter", "reduce",    "any",     "all",       "find",     "range",      "join",    "split",
     "str",    "int",       "float",   "round",     "floor",    "ceil",       "type",    "shape",
     "check",  "signature", "to-data", "from-data", "to-bytes", "from-bytes", "to-json", "from-json",
-    "each",   "eager",     "chunk",   "to-ints",
+    "each",   "eager",     "chunk",   "to-ints",   "bits",     "from-bits",
+    "bit-and", "bit-or",   "bit-xor", "bit-not",   "shift-left", "shift-right",
 };
 
 /// The builtins' signatures: what each takes and answers, checked at
@@ -748,6 +749,7 @@ pub const builtin_names = [_][]const u8{
 const S = struct {
     const str_or_bytes: Shape = .{ .one_of = &.{ .string, .bytes } };
     const bytes_from: Shape = .{ .one_of = &.{ .string, .bytes, ints } };
+    const bit_source: Shape = .{ .one_of = &.{ .int, .bytes, ints } };
     const number_or_text: Shape = .{ .one_of = &.{ .string, .int, .float } };
     const int_or_float: Shape = .{ .one_of = &.{ .int, .float } };
     const table_or_record: Shape = .{ .one_of = &.{ .table, .record } };
@@ -812,6 +814,8 @@ const builtin_sigs = [_]BuiltinSig{
     .{ .name = "signature", .sig = .{ .params = &.{.{ .name = "command", .shape = .string }}, .ret = S.record_or_nothing } },
     .{ .name = "to-bytes", .sig = .{ .params = &.{.{ .name = "value", .shape = S.bytes_from, .optional = true }}, .input = .{ .optional = S.bytes_from }, .ret = .bytes } },
     .{ .name = "to-ints", .sig = .{ .params = &.{.{ .name = "bytes", .shape = .bytes, .optional = true }}, .input = .{ .optional = .bytes }, .ret = S.ints } },
+    .{ .name = "bits", .sig = .{ .params = &.{.{ .name = "widths", .shape = S.ints }}, .input = .{ .required = S.bit_source }, .ret = S.ints } },
+    .{ .name = "from-bits", .sig = .{ .params = &.{.{ .name = "widths", .shape = S.ints }}, .input = .{ .required = S.ints }, .ret = S.ints } },
     .{ .name = "chunk", .sig = .{ .params = &.{.{ .name = "size", .shape = .int }}, .input = S.in_list, .ret = .list } },
     .{ .name = "from-bytes", .sig = .{ .params = &.{.{ .name = "bytes", .shape = .bytes, .optional = true }}, .input = .{ .optional = .bytes }, .ret = S.text_result } },
     .{ .name = "use", .sig = .{ .params = &.{.{ .name = "module", .shape = .string }}, .ret = .record } },
@@ -2206,6 +2210,10 @@ pub const Interp = struct {
                         .float => |f| .{ .float = -f },
                         else => self.fail("cannot negate a {s}", .{v.typeName()}),
                     },
+                    .bit_not => switch (v) {
+                        .int => |i| .{ .int = ~i },
+                        else => self.fail("bit-not needs an int, got a {s}", .{v.typeName()}),
+                    },
                 };
             },
             .fn_ => |f| return self.makeClosure("fn", f.params, f.param_shapes, f.ret, f.body, f.implicit, f.src),
@@ -2751,6 +2759,26 @@ pub const Interp = struct {
                 }
                 return self.fail("cannot add a {s} and a {s}", .{ l.typeName(), r.typeName() });
             },
+            .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => {
+                const word = for (bit_words) |w| {
+                    if (w.op == b.op) break w.word;
+                } else unreachable;
+                if (l != .int or r != .int) return self.fail("{s} needs two ints, got a {s} and a {s}", .{ word, l.typeName(), r.typeName() });
+                switch (b.op) {
+                    .bit_and => return .{ .int = l.int & r.int },
+                    .bit_or => return .{ .int = l.int | r.int },
+                    .bit_xor => return .{ .int = l.int ^ r.int },
+                    else => {},
+                }
+                if (r.int < 0 or r.int > 63) return self.fail("{s}: {d} places; an int has 64 bits, so 0 to 63", .{ word, r.int });
+                const by: u6 = @intCast(r.int);
+                // Right keeps the sign. Left must keep every bit: one
+                // pushed off the end is an answer that does not fit.
+                if (b.op == .shift_right) return .{ .int = l.int >> by };
+                const out = l.int << by;
+                if (out >> by != l.int) return self.fail(int_too_big, .{});
+                return .{ .int = out };
+            },
             .sub, .mul, .div, .mod => {
                 // Two ints: integer arithmetic (division truncates). One or
                 // both floats: the tower promotes to float. `int` and
@@ -3250,6 +3278,44 @@ pub const Interp = struct {
         };
     }
 
+    /// `bits WIDTHS`: bytes, or one int, as the fields of those widths,
+    /// the first field from the top bit down.
+    fn splitBits(self: *Interp, v: Value, widths: []const Value, total: usize) Error!Value {
+        const out = try self.arena.alloc(Value, widths.len);
+        if (v == .int) {
+            // One int is a run of exactly as many bits as the widths ask.
+            if (total > 63) return self.fail("bits: the widths come to {d} bits; one int gives 63 at most (give bytes for more)", .{total});
+            if (v.int < 0 or (v.int >> @intCast(total)) != 0) return self.fail("bits: {d} does not fit in the {d} bits the widths come to", .{ v.int, total });
+            var left = total;
+            for (widths, out) |w, *o| {
+                const width: usize = @intCast(w.int);
+                left -= width;
+                o.* = .{ .int = (v.int >> @intCast(left)) & ((@as(i64, 1) << @intCast(width)) - 1) };
+            }
+            return .{ .list = out };
+        }
+        const n: usize = if (v == .bytes) v.bytes.len else v.list.len;
+        if (total != n * 8) return self.fail("bits: the widths come to {d} bits and there are {d} ({d} bytes)", .{ total, n * 8, n });
+        var at: usize = 0;
+        for (widths, out) |w, *o| {
+            var field: i64 = 0;
+            var k: usize = 0;
+            while (k < @as(usize, @intCast(w.int))) : ({
+                k += 1;
+                at += 1;
+            }) {
+                const byte: i64 = if (v == .bytes) v.bytes[at / 8] else blk: {
+                    const x = v.list[at / 8].int;
+                    if (x < 0 or x > 255) return self.fail("bits: item {d} is {d}; a byte is 0 to 255", .{ at / 8, x });
+                    break :blk x;
+                };
+                field = (field << 1) | ((byte >> @intCast(7 - at % 8)) & 1);
+            }
+            o.* = .{ .int = field };
+        }
+        return .{ .list = out };
+    }
+
     /// The pure builtins. null = not one of ours.
     fn builtin(self: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
         const eql = std.mem.eql;
@@ -3275,6 +3341,32 @@ pub const Interp = struct {
         if (eql(u8, name, "chunk")) {
             if (args[0].int < 1) return self.fail("chunk: size is {d}; it is how many items go in each, 1 or more", .{args[0].int});
             return try self.mkSeq(.{ .chunk = .{ .src = input.?, .n = @intCast(args[0].int) } });
+        }
+        if (eql(u8, name, "bits") or eql(u8, name, "from-bits")) {
+            const widths = args[0].list;
+            var total: usize = 0;
+            for (widths, 0..) |w, i| {
+                if (w.int < 1 or w.int > 63) return self.fail("{s}: width {d} is {d}; a field is 1 to 63 bits", .{ name, i, w.int });
+                total += @intCast(w.int);
+            }
+            if (eql(u8, name, "bits")) return try self.splitBits(input.?, widths, total);
+            // Fields into bytes, the first field's top bit first.
+            const fields = input.?.list;
+            if (fields.len != widths.len) return self.fail("from-bits: {d} values for {d} widths", .{ fields.len, widths.len });
+            if (total % 8 != 0) return self.fail("from-bits: the widths come to {d} bits, which is not a whole number of bytes", .{total});
+            const out = try self.arena.alloc(Value, total / 8);
+            for (out) |*o| o.* = .{ .int = 0 };
+            var at: usize = 0;
+            for (fields, widths, 0..) |f, w, i| {
+                const width: usize = @intCast(w.int);
+                if (f.int < 0 or (f.int >> @intCast(width)) != 0) return self.fail("from-bits: value {d} is {d}, which does not fit in {d} bits", .{ i, f.int, width });
+                var bit = width;
+                while (bit > 0) : (at += 1) {
+                    bit -= 1;
+                    if ((f.int >> @intCast(bit)) & 1 == 1) out[at / 8].int |= @as(i64, 0x80) >> @intCast(at % 8);
+                }
+            }
+            return .{ .list = out };
         }
         if (eql(u8, name, "to-ints")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("to-ints: needs input", .{}));
@@ -4200,7 +4292,7 @@ fn writeStr(s: []const u8, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!
         if (!Lexer.isWordChar(c) or c == ':' or c == '#') bare = false;
     }
     if (bare and s[s.len - 1] == ':') bare = false;
-    for ([_][]const u8{ "true", "false", "null", "nothing", "not", "and", "or", "in", "fn", "match", "try", "shape", "_" }) |kw| {
+    for ([_][]const u8{ "true", "false", "null", "nothing", "not", "and", "or", "in", "fn", "match", "try", "shape", "_", "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right" }) |kw| {
         if (std.mem.eql(u8, s, kw)) bare = false;
     }
     if (bare) return out.appendSlice(a, s);
@@ -4655,7 +4747,26 @@ const Tok = union(enum) {
     eof,
 };
 
-const Op = enum { eq, ne, lt, le, gt, ge, add, sub, mul, div, mod, @"and", @"or", assign };
+const Op = enum { eq, ne, lt, le, gt, ge, add, sub, mul, div, mod, @"and", @"or", assign, bit_and, bit_or, bit_xor, shift_left, shift_right };
+
+/// The operators on an int's bits are words, since `|` is the pipe:
+/// `$flags bit-and 0x80`. `bit-or` and `bit-xor` bind as `+` does,
+/// `bit-and` and the shifts as `*` does.
+const bit_words = [_]struct { word: []const u8, op: Op, tight: bool }{
+    .{ .word = "bit-and", .op = .bit_and, .tight = true },
+    .{ .word = "shift-left", .op = .shift_left, .tight = true },
+    .{ .word = "shift-right", .op = .shift_right, .tight = true },
+    .{ .word = "bit-or", .op = .bit_or, .tight = false },
+    .{ .word = "bit-xor", .op = .bit_xor, .tight = false },
+};
+
+fn bitWord(t: Tok, tight: bool) ?Op {
+    if (t != .word) return null;
+    for (bit_words) |b| {
+        if (b.tight == tight and std.mem.eql(u8, t.word, b.word)) return b.op;
+    }
+    return null;
+}
 
 const Lexer = struct {
     src: []const u8,
@@ -4898,7 +5009,7 @@ pub const Node = union(enum) {
     list: []const *Node,
     record: []const RecField,
     binop: BinOp,
-    unop: struct { op: enum { not, neg }, operand: *Node },
+    unop: struct { op: enum { not, neg, bit_not }, operand: *Node },
     fn_: struct { params: []const []const u8, param_shapes: []const ?Shape, ret: ?Shape, body: *Node, implicit: bool, src: []const u8 },
     match_: Match,
     /// `shape S`: a shape as a value (its `$name`s resolved when evaluated).
@@ -5271,7 +5382,7 @@ const Parser = struct {
     fn argStart(t: Tok) bool {
         return switch (t) {
             .word => |w| !(w.len == 1 and (w[0] == '+' or w[0] == '-' or w[0] == '*' or w[0] == '/' or w[0] == '%')) and
-                !std.mem.eql(u8, w, "and") and !std.mem.eql(u8, w, "or"),
+                !std.mem.eql(u8, w, "and") and !std.mem.eql(u8, w, "or") and bitWord(t, true) == null and bitWord(t, false) == null,
             .string, .number, .var_, .lparen, .lbracket, .lbrace, .neg => true,
             else => false,
         };
@@ -5284,7 +5395,7 @@ const Parser = struct {
     }
 
     fn isKeywordStart(w: []const u8) bool {
-        for ([_][]const u8{ "true", "false", "null", "nothing", "not", "fn", "match", "try", "shape", "if" }) |kw| {
+        for ([_][]const u8{ "true", "false", "null", "nothing", "not", "fn", "match", "try", "shape", "if", "bit-not" }) |kw| {
             if (std.mem.eql(u8, w, kw)) return true;
         }
         return false;
@@ -5553,6 +5664,11 @@ const Parser = struct {
                 _ = p.take();
                 const rhs = try p.mulExpr();
                 lhs = try p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } });
+            } else if (bitWord(t, false)) |op| {
+                _ = p.take();
+                p.setExpr(true);
+                const rhs = try p.mulExpr();
+                lhs = try p.mk(.{ .binop = .{ .op = op, .lhs = lhs, .rhs = rhs } });
             } else break;
         }
         return lhs;
@@ -5567,6 +5683,11 @@ const Parser = struct {
                 _ = p.take();
                 const rhs = try p.unary();
                 lhs = try p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } });
+            } else if (bitWord(t, true)) |op| {
+                _ = p.take();
+                p.setExpr(true);
+                const rhs = try p.unary();
+                lhs = try p.mk(.{ .binop = .{ .op = op, .lhs = lhs, .rhs = rhs } });
             } else break;
         }
         return lhs;
@@ -5579,6 +5700,12 @@ const Parser = struct {
             p.setExpr(true);
             const operand = try p.unary();
             return p.mk(.{ .unop = .{ .op = .neg, .operand = operand } });
+        }
+        if (isWord(t, "bit-not")) {
+            _ = p.take();
+            p.setExpr(true);
+            const operand = try p.unary();
+            return p.mk(.{ .unop = .{ .op = .bit_not, .operand = operand } });
         }
         return p.postfix();
     }
@@ -7527,4 +7654,53 @@ test "bytes as numbers: hex, frames, and matching on them" {
         \\[0x7e, 0x01, 0x01, 0x2c, 0x7e, 0x02, 0, 0, 0x10, 0x01, 0, 0, 0x7e, 0x09, 1, 1] | chunk 4 | map { read-frame $it } | get kind
     , "reading\nstatus\nnoise\nunknown\n");
     try expectOut(it, "[0x7e, 0x01, 0x01, 0x2c] | chunk 4 | map { match $it { [0x7e, 0x01, $hi, $lo] => ($hi * 256 + $lo); _ => 0 } }", "300\n");
+}
+
+test "the bits of an int: operators that are words, and fields by width" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "[(0xA5 bit-and 0x0f), (0xA0 bit-or 0x05), (0xff bit-xor 0x0f), (1 shift-left 4), (0xA5 shift-right 4), (bit-not 0), ((bit-not 0x0f) bit-and 0xff)]", "5\n165\n240\n16\n10\n-1\n240\n");
+    // They bind as + and * do, and tighter than a comparison.
+    try expectOut(it, "[(1 bit-or 2 bit-and 3), (1 + 2 shift-left 4), (0x80 bit-and 0xf0 == 0x80), (2 * 3 bit-or 1)]", "3\n33\ntrue\n7\n");
+    try expectOut(it, "let hi = 0x12; let lo = 0x34; ($hi shift-left 8) bit-or $lo", "4660\n");
+    try expectOut(it, "def is-set [flags, bit] { ($flags shift-right $bit) bit-and 1 == 1 }; [(is-set 0x05 0), (is-set 0x05 1), (is-set 0x05 2)]", "true\nfalse\ntrue\n");
+    try expectOut(it, "-8 shift-right 1", "-4\n");
+    try expectRuntime(it, "1 bit-and \"a\"", "bit-and needs two ints, got a int and a string");
+    try expectRuntime(it, "1.5 shift-left 1", "shift-left needs two ints, got a float and a int");
+    try expectRuntime(it, "1 shift-left 64", "shift-left: 64 places; an int has 64 bits, so 0 to 63");
+    try expectRuntime(it, "0x4000000000000000 shift-left 1", "the answer does not fit in an int");
+    try expectRuntime(it, "bit-not true", "bit-not needs an int, got a bool");
+    // As a word where a value goes, one of them is itself, quoted.
+    try expectOut(it, "\"bit-and\" | len", "7\n");
+    // Fields by width, the first from the top bit.
+    try expectOut(it, "0xA5 | bits [4, 4]", "10\n5\n");
+    try expectOut(it, "0xA5 | bits [1, 1, 2, 4]", "1\n0\n2\n5\n");
+    try expectOut(it, "[0x7e, 0x1a, 0x01, 0x2c] | bits [8, 4, 4, 16]", "126\n1\n10\n300\n");
+    try expectOut(it, "\"AB\" | to-bytes | bits [4, 12]", "4\n322\n");
+    try expectOut(it, "0x1234 | bits [4, 12]", "1\n564\n");
+    try expectOut(it, "[0xff, 0x00, 0xff] | bits [3, 13, 8]", "7\n7936\n255\n");
+    // And back.
+    try expectOut(it, "[10, 5] | from-bits [4, 4]", "165\n");
+    try expectOut(it, "[0x7e, 1, 10, 300] | from-bits [8, 4, 4, 16]", "126\n26\n1\n44\n");
+    try expectOut(it, "([0x7e, 0x1a, 0x01, 0x2c] | bits [8, 4, 4, 16] | from-bits [8, 4, 4, 16]) == [0x7e, 0x1a, 0x01, 0x2c]", "true\n");
+    // A frame with fields narrower than a byte, matched.
+    try expectOut(it,
+        \\def decode [frame] {
+        \\  match ($frame | bits [8, 4, 4, 16]) {
+        \\    [0x7e, 1, $chan, $value] => { chan: $chan, value: $value }
+        \\    [0x7e, $kind, $chan, _] => { chan: $chan, value: 0 - $kind }
+        \\    _ => { chan: -1, value: 0 }
+        \\  }
+        \\}
+        \\[0x7e, 0x1a, 0x01, 0x2c, 0x7e, 0x23, 0, 0, 0, 0, 0, 0] | chunk 4 | map { decode $it } | get value
+    , "300\n-2\n0\n");
+    try expectRuntime(it, "0xA5 | bits [4, 3]", "bits: 165 does not fit in the 7 bits the widths come to");
+    try expectRuntime(it, "[1, 2] | bits [8, 4]", "bits: the widths come to 12 bits and there are 16 (2 bytes)");
+    try expectRuntime(it, "[1, 300] | bits [8, 8]", "bits: item 1 is 300; a byte is 0 to 255");
+    try expectRuntime(it, "5 | bits [0]", "bits: width 0 is 0; a field is 1 to 63 bits");
+    try expectRuntime(it, "[16, 0] | from-bits [4, 4]", "from-bits: value 0 is 16, which does not fit in 4 bits");
+    try expectRuntime(it, "[1] | from-bits [4]", "from-bits: the widths come to 4 bits, which is not a whole number of bytes");
+    try expectRuntime(it, "[1, 2] | from-bits [8]", "from-bits: 2 values for 1 widths");
 }

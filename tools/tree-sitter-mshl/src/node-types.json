@@ -2859,6 +2859,22 @@
     "named": false
   },
   {
+    "type": "bit-and",
+    "named": false
+  },
+  {
+    "type": "bit-not",
+    "named": false
+  },
+  {
+    "type": "bit-or",
+    "named": false
+  },
+  {
+    "type": "bit-xor",
+    "named": false
+  },
+  {
     "type": "bool",
     "named": false
   },
@@ -2977,6 +2993,14 @@
   },
   {
     "type": "shape",
+    "named": false
+  },
+  {
+    "type": "shift-left",
+    "named": false
+  },
+  {
+    "type": "shift-right",
     "named": false
   },
   {

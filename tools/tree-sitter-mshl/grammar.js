@@ -185,12 +185,12 @@ module.exports = grammar({
         prec.left(PREC.or, seq($._expression, 'or', $._expression)),
         prec.left(PREC.and, seq($._expression, 'and', $._expression)),
         prec.left(PREC.compare, seq($._expression, choice('==', '!=', '<', '<=', '>', '>='), $._expression)),
-        prec.left(PREC.add, seq($._expression, choice('+', '-'), $._expression)),
-        prec.left(PREC.mul, seq($._expression, choice('*', '/', '%'), $._expression)),
+        prec.left(PREC.add, seq($._expression, choice('+', '-', 'bit-or', 'bit-xor'), $._expression)),
+        prec.left(PREC.mul, seq($._expression, choice('*', '/', '%', 'bit-and', 'shift-left', 'shift-right'), $._expression)),
       ),
 
     unary_expression: ($) =>
-      choice(prec(PREC.not, seq('not', $._expression)), prec(PREC.unary, seq('-', $._expression))),
+      choice(prec(PREC.not, seq('not', $._expression)), prec(PREC.unary, seq('-', $._expression)), prec(PREC.unary, seq('bit-not', $._expression))),
 
     // `.field` / `.index` glued to a primary; `?` glued after.
     // Glued to its primary, and preferred over reading `.field` as a word.

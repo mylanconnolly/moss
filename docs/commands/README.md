@@ -25,6 +25,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 |---|---|
 | [`all`](all.md) | Whether a function is true of every item. |
 | [`any`](any.md) | Whether a function is true of at least one item. |
+| [`bits`](bits.md) | Bytes, or one int, cut into fields by their widths in bits. |
 | [`ceil`](ceil.md) | Round a number up. |
 | [`check`](check.md) | Test a value against a shape. |
 | [`chunk`](chunk.md) | The items of a list, so many at a time. |
@@ -38,6 +39,7 @@ Part of msh itself: they work anywhere a script runs, and reach nothing outside 
 | [`first`](first.md) | The first item of a list, or the first few. |
 | [`float`](float.md) | Make a number with a fraction of a string or an int. |
 | [`floor`](floor.md) | Round a number down. |
+| [`from-bits`](from-bits.md) | Fields of given widths, packed into bytes. |
 | [`from-bytes`](from-bytes.md) | Read bytes as text. |
 | [`from-data`](from-data.md) | Read a value from text in the language's own notation. |
 | [`from-json`](from-json.md) | Read a value from JSON. |

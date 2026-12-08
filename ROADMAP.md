@@ -579,8 +579,21 @@ network's: a device read onward (a UART, an SPI or I2C transfer) is
 the same kind of source (`Source.next`) when its driver has a command
 for it. Open with it: a pipeline step for each byte is the cost of
 taking them one at a time, right for a message with a layout and wrong
-for bulk, which stays `recv`'s; there is no pattern for bits within a
-byte, and no bit operators to take one apart with. Open: the
+for bulk, which stays `recv`'s (the pages now say which to use when,
+with what each costs). And bits (2026-12-08): six operators on an
+int's bits, as words since `|` is the pipe and in the plain words the
+rest of the language uses (`bit-and`, `bit-or`, `bit-xor`, `bit-not`,
+`shift-left`, `shift-right`; Erlang's `band` and `bsl` were weighed
+and are shorter, harder to read, and collide with a word people
+write); and `bits WIDTHS`, which cuts bytes or an int into fields by
+width from the top bit, with `from-bits` the other way. A frame with
+a four-bit kind and a sixteen-bit reading is then `match ($f | bits
+[8, 4, 4, 16]) { [0x7e, 1, $chan, $value] => … }`: Erlang's binary
+pattern as a verb and the list patterns already there, with no new
+syntax in `match`. A shift that would push a set bit off the top is
+an error, as any answer that does not fit is. Open with it: nothing
+shows an int in sixteens or twos; a field is read high byte first
+only; the six words cannot be bare strings. Open: the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a
 stage that stops early.

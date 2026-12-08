@@ -147,6 +147,62 @@ is printed reads back as a float.
 string
 ```
 
+### Bits
+
+An int is 64 bits, and six operators work on them. They are words,
+since `|` is the pipe, and like every operator they stand apart with
+a space on each side.
+
+| Operator | |
+|---|---|
+| `a bit-and b` | The bits set in both. |
+| `a bit-or b` | The bits set in either. |
+| `a bit-xor b` | The bits set in one and not the other. |
+| `bit-not a` | Every bit turned over. |
+| `a shift-left n` | The bits moved `n` places up: `a` times two, `n` times. |
+| `a shift-right n` | The bits moved `n` places down. |
+
+```msh
+> 0xA5 bit-and 0x0f
+5
+> 0xA0 bit-or 0x05
+165
+> 0xff bit-xor 0x0f
+240
+> 0xA5 shift-right 4
+10
+> 1 shift-left 4
+16
+> let hi = 0x12; let lo = 0x34; ($hi shift-left 8) bit-or $lo
+4660
+> let flags = 0x05; ($flags shift-right 2) bit-and 1 == 1
+true
+```
+
+`bit-and` and the shifts bind as `*` does, `bit-or` and `bit-xor` as
+`+` does, and all of them tighter than a comparison. Brackets say it
+without having to remember.
+
+`bit-not` turns over all 64 bits, so `bit-not 0` is `-1`. For a byte,
+mask what comes back: `(bit-not 0x0f) bit-and 0xff`. A shift is by 0
+to 63 places. `shift-right` keeps the sign. `shift-left` that would
+push a set bit off the top is an error, as any answer that does not
+fit is.
+
+```msh
+> bit-not 0
+-1
+> (bit-not 0x0f) bit-and 0xff
+240
+> 1 shift-left 64
+error: shift-left: 64 places; an int has 64 bits, so 0 to 63
+> 1 bit-and 1.5
+error: bit-and needs two ints, got a int and a float
+```
+
+For more than a flag or two, [`bits`](#bytes) cuts bytes into fields
+by their widths, which reads better than shifting and masking.
+
 ### Arithmetic
 
 `+ - * / %` work on numbers. Two ints make an int, and dividing them
@@ -616,6 +672,39 @@ mark (`0x7e`), a kind, and two bytes of reading:
 -1
 ```
 
+Fields are often narrower than a byte. `bits WIDTHS` cuts bytes (or
+one int) into fields of the widths given, counted in bits from the top
+of the first byte, and answers them as a list; the widths must come to
+exactly the bits there are. Here the second byte is a kind and a
+channel, four bits each, and the reading is sixteen:
+
+```msh
+> [0x7e, 0x1a, 0x01, 0x2c] | bits [8, 4, 4, 16]
+126
+1
+10
+300
+> 0xA5 | bits [1, 1, 2, 4]
+1
+0
+2
+5
+> def decode [f] { match ($f | bits [8, 4, 4, 16]) { [0x7e, 1, $chan, $value] => { chan: $chan, value: $value }; _ => { chan: -1, value: 0 } } }
+> decode [0x7e, 0x1a, 0x01, 0x2c]
+chan:  10
+value: 300
+> [0x7e, 1, 10, 300] | from-bits [8, 4, 4, 16]
+126
+26
+1
+44
+```
+
+`from-bits` is the other way, for the message going out. A field that
+runs over several bytes is read with its high byte first. A device
+that sends the low byte first has its bytes taken singly and joined
+by hand: `($hi shift-left 8) bit-or $lo`.
+
 [`chunk`](commands/chunk.md) cuts a list into lots of a size, and
 [`recv-bytes`](commands/recv-bytes.md) is a connection's bytes as such
 a list, taken as they arrive.
@@ -696,7 +785,10 @@ be read back as a value, use [`to-data`](msh-data.md).
   lose precision, as doubles do.
 - `nan` and infinity cannot be written and no operation makes them.
 - No digit separators, and an int is shown in tens however it was
-  written.
+  written: there is no verb yet that shows one in sixteens or twos.
+- The words `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`
+  and `shift-right` are operators wherever a value could follow one,
+  so as plain strings they are written in quotes.
 - Strings compare byte by byte; there is no alphabetical order for a
   particular language.
 - `{}` is an empty block. There is no way to write an empty record.

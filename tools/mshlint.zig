@@ -278,7 +278,7 @@ const Linter = struct {
         const unary = std.mem.eql(u8, ts.kind(node), "unary_expression");
         const op = ts.child(node, if (unary) 0 else 1);
         const text = ts.text(l.src, op);
-        if (std.ascii.isAlphabetic(text[0])) return; // not, and, or
+        if (std.ascii.isAlphabetic(text[0])) return; // not, and, or, bit-and, shift-left: a word stands apart anyway
         const a = ts.startByte(op);
         const b = ts.endByte(op);
         const space_after = b >= l.src.len or std.ascii.isWhitespace(l.src[b]);

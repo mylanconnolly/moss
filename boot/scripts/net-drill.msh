@@ -54,6 +54,12 @@ def reading [f] {
 if ($ba | recv-bytes | chunk 4 | first 3 | map { reading $it }) != [300, -2, 7] { (err "recv-bytes: the frames read wrong")? }
 if ($ba | recv-bytes | first) != 0xff { (err "recv-bytes: the byte after the frames was lost")? }
 if (from-bytes (recv $ba)?)? != "AB" { (err "recv after recv-bytes lost what was read ahead")? }
+# Fields narrower than a byte: a kind and a channel in one byte, cut
+# by their widths, and the same byte taken apart with the operators.
+send $bc ([0x7e, 2, 10, 300] | from-bits [8, 4, 4, 16] | to-bytes)
+let fields = ($ba | recv-bytes | first 4 | bits [8, 4, 4, 16])
+if $fields != [0x7e, 2, 10, 300] { (err "bits: the fields read wrong")? }
+if ((0x2a shift-right 4) bit-and 0x0f) != 2 or (0x2a bit-and 0x0f) != 10 { (err "the bit operators read 0x2a wrong")? }
 close $bc
 if ($ba | recv-bytes | len) != 0 { (err "recv-bytes: a closed connection has bytes")? }
 close $ba

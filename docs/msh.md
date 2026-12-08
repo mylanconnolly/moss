@@ -229,6 +229,8 @@ answers as a value.
 | `try` | expression | An error as an `err`. |
 | `shape` | expression | A shape, as a value. |
 | `not`, `and`, `or` | operator | On bools. `and` and `or` stop as soon as the answer is known. |
+| `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`, `shift-right` | operator | On the [bits of an int](msh-values.md#bits). |
+| `bits`, `from-bits` | verb | Bytes as fields of given widths, and back. |
 | `true`, `false`, `null` | literal | |
 | `ok`, `err` | verb | Make a result. |
 | `echo` | verb | Arguments as one string. |

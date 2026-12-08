@@ -979,6 +979,14 @@
                   {
                     "type": "STRING",
                     "value": "-"
+                  },
+                  {
+                    "type": "STRING",
+                    "value": "bit-or"
+                  },
+                  {
+                    "type": "STRING",
+                    "value": "bit-xor"
                   }
                 ]
               },
@@ -1013,6 +1021,18 @@
                   {
                     "type": "STRING",
                     "value": "%"
+                  },
+                  {
+                    "type": "STRING",
+                    "value": "bit-and"
+                  },
+                  {
+                    "type": "STRING",
+                    "value": "shift-left"
+                  },
+                  {
+                    "type": "STRING",
+                    "value": "shift-right"
                   }
                 ]
               },
@@ -1054,6 +1074,23 @@
               {
                 "type": "STRING",
                 "value": "-"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "_expression"
+              }
+            ]
+          }
+        },
+        {
+          "type": "PREC",
+          "value": 7,
+          "content": {
+            "type": "SEQ",
+            "members": [
+              {
+                "type": "STRING",
+                "value": "bit-not"
               },
               {
                 "type": "SYMBOL",

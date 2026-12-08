@@ -150,7 +150,7 @@
   // Colour for msh examples. This follows the language's own lexer in
   // spirit, not in law: it is here to make a line easier to read, and
   // it decides nothing.
-  var keywords = { let: 1, def: 1, "if": 1, "else": 1, "for": 1, "in": 1, "while": 1, match: 1, "try": 1, fn: 1, use: 1, not: 1, and: 1, or: 1, shape: 1, ok: 1, err: 1 };
+  var keywords = { let: 1, def: 1, "if": 1, "else": 1, "for": 1, "in": 1, "while": 1, match: 1, "try": 1, fn: 1, use: 1, not: 1, and: 1, or: 1, shape: 1, ok: 1, err: 1, "bit-and": 1, "bit-or": 1, "bit-xor": 1, "bit-not": 1, "shift-left": 1, "shift-right": 1 };
   var consts = { "true": 1, "false": 1, "null": 1, nothing: 1 };
   var ops = { "==": 1, "!=": 1, "<": 1, "<=": 1, ">": 1, ">=": 1, "+": 1, "-": 1, "*": 1, "/": 1, "%": 1, "=": 1, "=>": 1, "->": 1 };
   var names_next = { let: 1, def: 1, "for": 1 };

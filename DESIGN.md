@@ -6740,6 +6740,13 @@ list of ints is what `match` already destructures, literals and
 `..$rest` included. No new pattern syntax was needed for byte streams,
 only hex literals to write the patterns in.
 
+Bits within a byte are fields by width (`bits [8, 4, 4, 16]`), a verb
+that answers a list, so the patterns stay the list patterns. Putting
+widths inside `match` itself (Erlang's `<<kind:4, chan:4>>`) would
+have been a second pattern language for one kind of value. The
+operators are infix words parsed where `+` and `*` are (`bitWord`);
+the lexer already reads `bit-and` as one word.
+
 Lessons: (1) `try list.append(self.arena, try w.out(item))` takes the
 allocator before `out` has left the item's region: the list's buffer
 went onto the item's stack and the answer came out as 0xaa. Zig
