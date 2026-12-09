@@ -114,6 +114,9 @@ pub const Thread = struct {
     /// Where the thread currently is; exactly one is non-null unless the
     /// thread is sleeping (then it sits in the sleepers list) or exited.
     on_cpu: ?u32 = null,
+    /// The core it last ran on: where a wake looks first, since what
+    /// it was working on is in that core's caches.
+    last_cpu: u32 = 0,
     queued_on: ?u32 = null,
     /// IPC mailbox: message words, an optional cap in transit, and the
     /// status the blocked operation completed with.
@@ -568,12 +571,25 @@ pub fn block(list: ?*std.DoublyLinkedList, slot: ?*?*Thread, obj: *lock.SpinLock
 /// Wake a blocked thread the caller has already unlinked (popped from its
 /// queue / cleared from its slot), holding the object's lock.
 pub fn wake(t: *Thread) void {
+    wakeOn(t, false);
+}
+
+/// The same, by a thread that is handing over to the one it wakes: a
+/// caller about to block for its server's reply, a server answering
+/// the caller that is waiting for it. The woken thread goes onto this
+/// core, behind the waker, and runs when the waker blocks or reaches
+/// its next preemption point, with no other core woken for it.
+pub fn wakeHere(t: *Thread) void {
+    wakeOn(t, true);
+}
+
+fn wakeOn(t: *Thread, here: bool) void {
     t.lock.lock();
     std.debug.assert(t.state == .blocked);
     t.block_list = null;
     t.block_slot = null;
     t.block_lock = null;
-    enqueueLocked(t);
+    enqueueOn(t, here);
     t.lock.unlock();
 }
 
@@ -692,7 +708,23 @@ pub fn onTick(is_timekeeper: bool) void {
     // thread no longer belongs here.
     const cur = cpu.current;
     if (cpu.queue.first != null or (cur != cpu.idle and (overBudget(cur) or (cur.affinity == null and !placeable(cur, cpu.id))))) cpu.need_resched = true;
+    // A thread waiting here behind one that is running, while another
+    // core has nothing to do: that core is asked to come and take it.
+    // Handing over keeps a caller and its service on one core, which
+    // is right while they take turns and wrong once one of them has
+    // work of its own; this is what parts them, within a tick.
+    const crowded = cpu.queue.first != null and cur != cpu.idle;
     cpu.lock.unlock();
+    if (crowded) {
+        var i: u32 = 1;
+        while (i < max_cpus) : (i += 1) {
+            const c = (cpu.id + i) % max_cpus;
+            if (!idleNow(c) or cpus[c].reserved_by != null) continue;
+            @atomicStore(bool, &cpus[c].need_resched, true, .release);
+            arch.intc.kick(c);
+            break;
+        }
+    }
     for (evicted[0..ne]) |t| {
         t.lock.lock();
         t.queued_on = null;
@@ -824,13 +856,49 @@ fn resetThread(t: *Thread) void {
     @atomicStore(State, &t.state, .unused, .release);
 }
 
-/// Put a thread (its lock held, on no queue) onto a run queue: its pinned
-/// core, or the next online core round-robin — which also makes unpinned
-/// threads migrate, exercising SMP paths.
+/// Put a thread (its lock held, on no queue) onto a run queue: its
+/// pinned core, or the one where it will run soonest and warmest.
+///
+/// Placement was the next core in rotation, whatever was there, so
+/// that threads would migrate and the SMP paths be exercised. It also
+/// meant that a call to a service and the reply to it each crossed to
+/// another core three times in four, with that core woken by an
+/// interrupt to run a thread whose caller had been on this one; and,
+/// since the rotation is one counter, that whether a program's calls
+/// crossed or stayed was settled by how its wakes happened to fall
+/// against everyone else's, for the whole run. The browser's drill,
+/// a few hundred calls to the font service a frame, took 8 seconds
+/// or 35 (2026-12-09).
+///
+/// Now: a thread woken by one that is handing over to it (`here`)
+/// stays on this core. Any other goes to the core it last ran on if
+/// that is idle, else to any idle core, else to its last core, and
+/// only then round the rotation. An idle core is one running its idle
+/// thread with nothing queued, read without its lock: a guess, which
+/// a steal or the tick's balancing corrects.
 fn enqueueLocked(t: *Thread) void {
+    enqueueOn(t, false);
+}
+
+fn idleNow(c: u32) bool {
+    const cpu = &cpus[c];
+    return cpu.online and cpu.current == cpu.idle and cpu.queue.first == null;
+}
+
+fn enqueueOn(t: *Thread, here: bool) void {
     t.state = .ready;
     t.park = .none;
     const target = t.affinity orelse blk: {
+        const me = thisCpu().id;
+        if (here and placeable(t, me)) break :blk me;
+        const last = t.last_cpu;
+        if (placeable(t, last) and idleNow(last)) break :blk last;
+        var i: u32 = 1;
+        while (i < max_cpus) : (i += 1) {
+            const c = (last + i) % max_cpus;
+            if (placeable(t, c) and idleNow(c)) break :blk c;
+        }
+        if (placeable(t, last)) break :blk last;
         var tries: u32 = 0;
         while (tries < max_cpus) : (tries += 1) {
             const c = @atomicRmw(u32, &balance_next, .Add, 1, .monotonic) % max_cpus;
@@ -880,7 +948,23 @@ pub fn reserveCores(mask: u64, who: *anyopaque) bool {
     }
     c = 0;
     while (c < max_cpus) : (c += 1) {
-        if ((mask >> @intCast(c)) & 1 != 0) cpus[c].reserved_by = who;
+        if ((mask >> @intCast(c)) & 1 == 0) continue;
+        cpus[c].reserved_by = who;
+        // Whoever is there is told to go now, not at its next tick.
+        @atomicStore(bool, &cpus[c].need_resched, true, .release);
+        if (&cpus[c] != thisCpu()) arch.intc.kick(c);
+    }
+    return true;
+}
+
+/// Are `who`'s reserved cores its own yet: each running one of its
+/// threads, or nothing? A spawn waits for this before it answers, so
+/// that a domain told it has a core has it.
+pub fn coresClear(who: *anyopaque) bool {
+    for (&cpus) |*cpu| {
+        if (cpu.reserved_by != who) continue;
+        const cur = cpu.current;
+        if (cur != cpu.idle and cur.user_ctx != who and cur.affinity == null) return false;
     }
     return true;
 }
@@ -927,6 +1011,20 @@ fn overBudget(t: *Thread) bool {
 
 /// Core scheduling decision. Local run-queue lock held, IRQs masked;
 /// returns with the lock released.
+/// May the thread this core is running go on running here when nothing
+/// else is waiting: it is still running, within its budget, and this
+/// is a core it may be on. The last was not asked: a thread on a core
+/// that had since been reserved for another domain left only when one
+/// of the owner's threads arrived to push it out, so a reservation was
+/// not exclusive until then (the CPU drill's one wrong sample in 350,
+/// always the first: 'greedy' still on core 3).
+fn mayStay(prev: *Thread, cpu: *PerCpu) bool {
+    if (prev.state != .running) return false;
+    if (prev == cpu.idle) return true;
+    if (overBudget(prev)) return false;
+    return prev.affinity != null or placeable(prev, cpu.id);
+}
+
 fn scheduleLocked() void {
     const cpu = thisCpu();
     const prev = cpu.current;
@@ -952,12 +1050,14 @@ fn scheduleLocked() void {
         }
         // Nothing of our own, and the running thread is leaving or over
         // budget: before idling, take a thread another core has waiting.
-        if (!(prev.state == .running and !(prev != cpu.idle and overBudget(prev)))) {
+        // An idle core that was kicked looks too (the tick's
+        // balancing kicks one when a thread waits behind another).
+        if (prev == cpu.idle or !mayStay(prev, cpu)) {
             if (stealLocked(cpu)) |t| break :blk t;
         }
         break :blk null;
     };
-    var next: *Thread = if (picked) |t| t else if (prev.state == .running and !(prev != cpu.idle and overBudget(prev))) {
+    var next: *Thread = if (picked) |t| t else if (mayStay(prev, cpu)) {
         prev.switching.store(false, .release);
         cpu.lock.unlock();
         return; // nothing else to run, keep going
@@ -993,7 +1093,7 @@ fn scheduleLocked() void {
         deferred_switches += 1;
         cpu.need_resched = true;
         arch.intc.kick(cpu.id);
-        if (prev.state == .running and !(prev != cpu.idle and overBudget(prev))) {
+        if (mayStay(prev, cpu)) {
             prev.switching.store(false, .release);
             cpu.lock.unlock();
             return;
@@ -1032,6 +1132,7 @@ fn scheduleLocked() void {
     prev.on_cpu = null;
     next.state = .running;
     next.on_cpu = cpu.id;
+    next.last_cpu = cpu.id;
     cpu.current = next;
     cpu.prev = prev;
     arch.mmu.switchUser(next.user_root, next.asid);

@@ -1455,16 +1455,13 @@ fn webpageTestWorker(_: u64) void {
 }
 
 fn browserTestWorker(_: u64) void {
-    // Two and a half minutes, where a run takes forty seconds: about
-    // one run in four draws every frame four times slower (120 ms
-    // where it takes 30; the script's own work is a millisecond either
-    // way), and then needs seventy-five. A frame is mostly round trips
-    // to the font service, one for each piece of text, and in a slow
-    // run the two were on different cores. Under the default minute
-    // the slow runs passed while the drill was a little shorter and
-    // failed, as a hang, once it grew (2026-12-09: found bisecting what
-    // looked like a fault in msh and was not).
-    systemDrillWithin("browser", 150);
+    // The default minute again. It was two and a half for a day: one
+    // run in four drew every frame four times slower and needed more
+    // than a minute, which was the scheduler placing each woken
+    // thread on the next core in rotation, so that the calls to the
+    // font service crossed cores or did not for a whole run (see
+    // `sched.enqueueOn`). A run takes eight seconds now, every time.
+    systemDrill("browser");
 }
 
 /// The two-node browser drill: node 1 (profile webfab) is the desktop
@@ -1786,7 +1783,13 @@ fn cpuTestWorker(_: u64) void {
     const t0 = cycles();
     var bad_placement: u64 = 0;
     var island_seen_on_3: u64 = 0;
-    for (0..samples) |_| {
+    // The first sample that was wrong: which one, on which core, and
+    // what was running there. A count alone said that it happened.
+    var bad_at: usize = 0;
+    var bad_core: u32 = 0;
+    var bad_name_buf: [16]u8 = undefined;
+    var bad_name: []const u8 = "";
+    for (0..samples) |sample| {
         sched.sleep(1);
         var c: u32 = 1;
         while (c < 4) : (c += 1) {
@@ -1797,9 +1800,17 @@ fn cpuTestWorker(_: u64) void {
                     island_seen_on_3 += 1;
                 } else if (owner != null or !sched.isIdle(t)) {
                     bad_placement += 1;
-                }
+                } else continue;
             } else if (owner == @as(*anyopaque, @ptrCast(island))) {
                 bad_placement += 1;
+            } else continue;
+            if (bad_placement == 1 and owner != @as(?*anyopaque, @ptrCast(island))) {
+                bad_at = sample;
+                bad_core = c;
+                const nm = sched.coreCurrentName(c);
+                const k = @min(nm.len, bad_name_buf.len);
+                @memcpy(bad_name_buf[0..k], nm[0..k]);
+                bad_name = bad_name_buf[0..k];
             }
         }
     }
@@ -1824,8 +1835,8 @@ fn cpuTestWorker(_: u64) void {
         log.info("cpu-test: PASS — the CPU budget held a domain to its share, an unlimited sibling took the rest, and a partition kept a core to one domain; nothing leaked", .{});
         arch.power.systemOff();
     } else {
-        std.debug.panic("cpu-test: FAIL — budget {} (q={d}), greedy {} (g={d}), island {} (i={d} on3={d} bad={d}), pmem delta {d}B", .{
-            budget_ok, q, greedy_ok, g, island_ok, i, island_seen_on_3, bad_placement, frames_before -% frames_after,
+        std.debug.panic("cpu-test: FAIL — budget {} (q={d}), greedy {} (g={d}), island {} (i={d} on3={d} bad={d}; the first at sample {d}, core {d} running '{s}'), pmem delta {d}B", .{
+            budget_ok, q, greedy_ok, g, island_ok, i, island_seen_on_3, bad_placement, bad_at, bad_core, bad_name, frames_before -% frames_after,
         });
     }
 }

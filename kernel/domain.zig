@@ -550,6 +550,19 @@ pub fn spawn(name: ?[]const u8, image: ImageSource, manifest: Manifest) Error!*D
     if (d.cores != 0 and !sched.reserveCores(d.cores, @ptrCast(d))) {
         return Error.CoresBusy;
     }
+    if (d.cores != 0) {
+        // The cores are this domain's when the spawn answers: whatever
+        // was running on them has been told to leave, and is waited
+        // for. A second is far longer than it takes; past it, say so.
+        const until = sched.globalTicks() + timer.ticks_per_second;
+        while (!sched.coresClear(@ptrCast(d))) {
+            if (sched.globalTicks() >= until) {
+                log.warn("domain {s}: its reserved cores were not left within a second", .{d.name});
+                break;
+            }
+            sched.yield();
+        }
+    }
     if (manifest.parent) |p| {
         d.parent = p;
         d.kobj.parent = &p.kobj;

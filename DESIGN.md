@@ -4030,6 +4030,62 @@ the victim's and the thread's locks are tried, never waited for, since
 wake holds a thread and then takes a queue and two idle cores may eye
 each other. The dump counts steals. The drill reads 1938‰ under load.
 
+**Where a woken thread goes (2026-12-09).** It went to the next core
+in rotation, whatever was there, so that threads would migrate and
+the SMP paths be exercised. Two things followed. A call to a service
+and the reply to it each crossed to another core three times in four,
+that core woken by an interrupt to run a thread whose partner had
+been on this one. And the rotation is one counter for the machine, so
+whether a program's calls crossed or stayed was settled by how its
+wakes fell against everyone else's, and stayed settled: the browser's
+drill, a few hundred calls to the font service a frame, took 8
+seconds or 35, the same way for the whole run, and so did every
+drill that draws. It was found as a drill that failed one run in
+four, was first taken for a fault in msh (a bisect named a commit
+that had nothing to do with it), then for emulation.
+
+Now `enqueueOn` chooses. A thread woken by one that is handing over
+to it (`wakeHere`: a caller about to block for the reply, a server
+answering the caller that waits) goes on this core, behind the waker:
+it runs when the waker blocks, or at the waker's return from the
+system call, and no other core is woken. Any other wake goes to the
+core the thread last ran on if that is idle, else to any idle core,
+else to its last core, and only then round the rotation. Idle is a
+guess, read without the core's lock. Handing over keeps a caller and
+its service on one core, which is right while they take turns and
+wrong once one of them has work of its own, so the tick parts them:
+a core with a thread waiting behind one that is running asks an idle
+core to come and take it (an idle core that is kicked now looks for
+work, which it did only on its way to becoming idle). That bounds the
+wait at a tick, 10 ms.
+
+Measured under load: `browser` 8 s in nine runs of nine (was 8 or
+34 to 39). The two drills with two machines in them, `webfab` and
+`webexit`, still take anything from 4 s to 15, which this did not
+change and whose cause has not been looked for. The aarch64 drills
+together take 430 to 440 s where they took 460. Under KVM nothing changed,
+which is the caveat: the cost was an interrupt to a sleeping core,
+which emulation makes very slow and hardware does not, so on a real
+machine this is a smaller gain, of cache warmth and wake latency, and
+not measured. What is given up: threads migrate less, so the SMP
+paths are exercised by steals and the tick and no longer by every
+wake.
+
+**A reserved core is the owner's when the spawn answers
+(2026-12-09).** The x86_64 `cpu` drill failed about one run in ten
+with one sample of 350 wrong, and had been put down to load. Made to
+say which sample and what was running, it said the first, and
+'greedy' on core 3: a thread that was on the core before it was
+reserved. A reservation only marked the core. Whoever was there left
+at its next switch, and with nothing queued behind it there was no
+next switch: it left when one of the owner's threads arrived. So
+`reserveCores` tells each core to reschedule at once, a running
+thread that may not be on its core leaves even when nothing is
+waiting (`mayStay`), and `domain.spawn` waits until the cores run
+the owner or nothing. Forty-four runs of forty-four. Lesson: a drill
+that fails with a count should fail with the first instance; this
+one had been called a flake for two months on a number.
+
 **What the faster machine shook loose: the VM torn down under its vCPUs
 (2026-10-08).** The guest drill then failed: the guest powered off
 cleanly, its vCPU 0 thread called exit(0), and the other vCPU threads

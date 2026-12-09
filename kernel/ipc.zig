@@ -233,7 +233,7 @@ pub fn call(ch: *Channel, msg: Msg, caller_badge: u64) CallResult {
 
     if (ch.server_waiting) |server| {
         ch.server_waiting = null;
-        sched.wake(server);
+        sched.wakeHere(server); // we block for its reply on the next line
     }
     sched.block(&ch.callers, null, &ch.lock, null); // releases ch.lock
     restoreIrqs(irqs);
@@ -393,7 +393,7 @@ pub fn replyTo(ch: *Channel, msg: Msg, token: u64) shared.Errno {
     client.ipc_cap_obj = msg.cap_obj;
     client.ipc_cap_badge = msg.cap_badge;
     client.ipc_status = @intFromEnum(shared.Errno.ok);
-    sched.wake(client);
+    sched.wakeHere(client); // it was waiting for this; a server goes on to its next recv
     return .ok;
 }
 

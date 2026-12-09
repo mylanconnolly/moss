@@ -732,11 +732,26 @@ each piece of text, and in a slow run's dump the browser and the font
 service were on different cores. A slow run takes seventy-five
 seconds where a fast one takes thirty-nine; the drill had a minute,
 and the slow runs had been finishing just inside it until the drill
-grew by a few seconds. Its deadline is 150 s now. Open: why one run in
-four is slow is not settled (a synchronous call that wakes its callee
-on another core, under emulation, is the guess), and whether it
-happens on hardware is not known; it is the scheduler's, and
-`webexit` and `webfab`, which draw the same way, show it too. Kept
+grew by a few seconds. Its deadline was 150 s for a day. Settled the
+same day (the user: work on it next): it was the scheduler. A woken
+thread went to the next core in rotation, so a call to a service and
+its reply each usually crossed cores, and the one counter the
+rotation ran on decided for a whole run whether a program's did. A
+thread woken by one handing over to it (a call, a reply) now stays on
+that core; any other goes to its last core if idle, else an idle one;
+and at the tick a core with a thread waiting behind a running one
+asks an idle core to take it (DESIGN: where a woken thread goes).
+`browser` takes 8 s in every run (8 or 34 to 39 before), and the
+drill has its minute back. Found beside it: the
+x86_64 `cpu` drill's one failure in ten, long put down to load, was a
+core that was not yet its owner's when the spawn answered (a thread
+already there stayed until an owner's thread pushed it out); a
+reservation now clears the core and the spawn waits for it. Open:
+the gain on hardware is not measured, and should be smaller (what
+emulation made slow was waking a sleeping core); `webfab` and
+`webexit`, the two-machine drills, still take 4 to 15 s, cause not
+looked for; threads migrate less, so
+less of the gate exercises migration. Kept
 from the hunt: the box pool began every search at its first chunk,
 and now begins at the first free one. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`
