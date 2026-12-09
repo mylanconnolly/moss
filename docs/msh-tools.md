@@ -123,10 +123,15 @@ A finding is an **error** when the line would fail if it ran, and a
 | unbound | error | `$x` that nothing binds: no `let x`, parameter, `for x`, pattern, or implicit name (`$it`, `$in`, `$acc`, `$req`) in any enclosing scope. Also `$x` used before its `let` in the same scope. |
 | typed let | error | A literal that cannot be what its `let` says: `let x: int = "hi"`. Only a literal against a single plain type; anything less certain is left to the interpreter. |
 | match | error | A `match` that is not exhaustive by the interpreter's rule, and an arm after a catch-all, which can never be reached. |
+| call | error | A function of the file's own given the wrong number of arguments; a verb of the language given too few or too many, both a piped value and an argument where it takes one or the other, or a literal that cannot be what the parameter is (`first "two"`, `map 5`). |
+| def | error | A parameter named twice; a `def` named with one of the language's own words (`if`, `let`, `match`). |
+| no such word | error | `return`, `break` or `continue` used as a command: the language has none of them. |
+| comparison | error | A comparison chained to another: `a < b < c`. |
 | unused | warning | A `let` inside a function that nothing reads. |
 | record | warning | The same key twice in one record. |
 | def | warning | A `def` whose name is a built-in's. |
-| lazy map | warning | A `map` whose block does something, feeding a stage that stops early. |
+| lazy block | warning | A `map`, `filter` or `skip-while` whose block does something, feeding a stage that stops early. |
+| endless | warning | A `range` with no end that is asked for whole. |
 | unit | warning | In a unit file, a key the unit loader does not read. |
 
 Some of these need saying more exactly.
@@ -147,13 +152,33 @@ the interpreter.
 errors: the interpreter refuses each, and the grammar alone would read
 them as arithmetic.
 
-**A map that does something.** A pipeline is
+**Calls.** The lint knows how many arguments a function takes when
+the function is a `def` in the same file, and what a verb of the
+language takes from the language's own signatures (the ones
+`signature NAME` shows). It says nothing about a host's command, a
+function from a module, or a name bound with `let`: those it cannot
+see the shape of. A literal is checked only where it cannot be right
+whatever else is true: quoted text where a count goes, a number or
+text where a function goes.
+
+**An endless range.** `range 5` counts from 5 without end, and a
+pipeline takes what it wants of it. Asked for whole it never
+finishes: the warning is for a `range` with one argument whose
+pipeline has no `first`, `take-while`, `find`, `any` or `all`, or has
+one only after a verb that wants every item (`range 0 | sort | first
+3`). It is not given when the pipeline is what a function answers,
+since whoever calls the function may take only some; when a `for`
+walks it, which is a loop that is meant to go on; or when a stage is
+a command the lint does not know.
+
+**A block that does something.** A pipeline is
 [pulled from its end](msh-pipelines.md#when-the-work-is-done), so
 `map` runs its block only for the items that are asked for. `$files |
 map { rm $it.name } | first 5` removes five files. That is reported
 when the block calls a command that changes something and a later
 stage stops early (`first`, `find`, `any`, `all`, `take-while`), with
-only stages that pass items on between them. It is not reported when
+only stages that pass items on between them. The same holds for the
+block of a `filter` or a `skip-while`. It is not reported when
 something that takes every item comes first (`eager`, `sort`, `len`,
 a `let`), or for `each`, which always does them all. The commands
 that count as changing something are the system's own, by name:
@@ -174,8 +199,27 @@ for a path, every folder from the linted file's own upward is tried
 as the view's top (`boot/` for `boot/scripts/x.msh`), and for a bare
 name `lib/msh/NAME.msh` under each. A module that is not found is
 not an error here and is simply not looked into. Only the function's
-own body and the module's other functions it calls are read; a
-function reached through a value (`let f = $m.tidy`) is not followed.
+own body and the module's other functions it calls are read. A
+function reached through a name is followed one step: `let f =
+$m.tidy` or `let f = fn [x] { rm $x }`, then `$f $it` or `f $it`.
+
+**What it does not find.** These would run wrong or fail, and the
+lint says nothing of them today:
+
+- A wrong type that is not a literal: `"a" + $n`, a condition that
+  is not a bool. Nothing is known of a variable's type.
+- A literal with a value that cannot be right: `chunk 0`, `first -1`,
+  `range 3 0`.
+- A field a record does not have, even a record written out a line
+  above.
+- An unknown command. Any word may be a host's command, so a typing
+  mistake in a command's name is found when it runs.
+- A parameter, or a `for`'s variable, that nothing reads.
+- A function that reads `$in` twice, which walks a pipeline twice.
+- A function handed in as an argument and called there: what it does
+  is not followed into the function it was given to.
+- A function whose last statement is a pipeline with a block that
+  does something, when it is the caller that stops early.
 
 **Unused, but not at the top.** A file's top-level `let`s are what a
 module exports (see [Modules](msh-modules.md)), so they are never

@@ -627,8 +627,29 @@ What follows `use` is a path in a view or a name in a store, neither
 of which a tool on a build machine has, so the file is looked for
 from each folder above the linted one (`boot/` for a script's path,
 `lib/msh/NAME.msh` for a name), and a module not found is not looked
-into. The language server does the same. Open: a function reached
-through a value (`let f = $m.tidy`) is not followed. And the HTTP server
+into. The language server does the same. A function reached through
+a name is followed one step (`let f = $m.tidy`, `let f = fn …`). And
+the linter was then gone through for what else it let past (asked for
+by the user), by giving it programs the interpreter refuses. Added,
+each an error where it runs: a `def` of the file's own called with
+the wrong number of arguments; a verb of the language given too few
+or too many, a piped value and an argument where it takes one or the
+other, or a literal that cannot be what the parameter is (from the
+builtins' own signatures, so a new verb is checked with no change to
+the lint); a parameter named twice; a `def` named with one of the
+language's own words (it had been a warning about shadowing);
+`return`, `break` and `continue`, with what to write in their place;
+a chained comparison. Added as warnings: a `range` with no end asked
+for whole, which only became possible this week; and the block check
+widened from `map` to `filter` and `skip-while`. No script in the
+tree trips any of them. Found and left, listed in the tools page
+under "What it does not find": types that are not literals, literal
+values that cannot be right (`chunk 0`), a missing field of a record
+written out, unknown commands (any word may be a host's), unused
+parameters, `$in` read twice, and effects reached through a function
+passed as an argument or through a lazy answer the caller cuts short.
+The first of those needs types the lint does not have; the rest are
+small and were left for want of a case that hurt. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`
 is one host command that runs for as long as its script, and what it
 made for each request with the interpreter's allocator (the request

@@ -210,11 +210,10 @@ const Linter = struct {
             var i: u32 = 0;
             while (i < ts.childCount(ps)) : (i += 1) {
                 const p = ts.child(ps, i);
-                if (ts.is(p, "identifier")) try s.add(l.a, ts.text(l.src, p), .param, p, p);
-                if (ts.is(p, "typed_name")) {
-                    const name = ts.field(p, "name").?;
-                    try s.add(l.a, bareName(ts.text(l.src, name)), .param, p, name);
-                }
+                const name_node = if (ts.is(p, "identifier")) p else if (ts.is(p, "typed_name")) ts.field(p, "name").? else continue;
+                const pname = bareName(ts.text(l.src, name_node));
+                if (s.find(pname)) |have| if (have.kind == .param) try l.report(p, "parameter `{s}` given twice", .{pname});
+                try s.add(l.a, pname, .param, p, name_node);
             }
         }
         try l.collect(body, s);
@@ -227,7 +226,9 @@ const Linter = struct {
         if (std.mem.eql(u8, k, "let_statement")) try l.letShape(node);
         if (std.mem.eql(u8, k, "def_statement")) {
             const name = ts.text(l.src, ts.field(node, "name").?);
-            for (mshl.builtin_names) |b| if (std.mem.eql(u8, b, name)) try l.warn(node, "def {s} shadows the builtin `{s}`", .{ name, name });
+            if (inList(&own_words, name)) {
+                try l.report(node, "def: `{s}` is the language's own word and cannot name a function", .{name});
+            } else for (mshl.builtin_names) |b| if (std.mem.eql(u8, b, name)) try l.warn(node, "def {s} shadows the builtin `{s}`", .{ name, name });
             return l.functionScope(ts.field(node, "parameters"), ts.field(node, "body").?, &.{"in"}, s);
         }
         if (std.mem.eql(u8, k, "fn_expression")) return l.functionScope(ts.field(node, "parameters"), ts.field(node, "body").?, &.{"in"}, s);
@@ -248,8 +249,13 @@ const Linter = struct {
                 b.uses += 1;
                 try l.refs.append(l.a, .{ .start = ts.startByte(name), .end = ts.endByte(name), .binding = b });
             };
+            try l.callShape(node, s);
         }
-        if (std.mem.eql(u8, k, "pipeline")) try l.lazyEffects(node, s);
+        if (std.mem.eql(u8, k, "binary_expression")) try l.chained(node);
+        if (std.mem.eql(u8, k, "pipeline")) {
+            try l.lazyEffects(node, s);
+            try l.endless(node);
+        }
         if (std.mem.eql(u8, k, "match_expression")) try l.matchArms(node);
         if (std.mem.eql(u8, k, "record")) try l.recordKeys(node);
         var i: u32 = 0;
@@ -272,7 +278,8 @@ const Linter = struct {
         var i: u32 = 0;
         while (i < n) : (i += 1) {
             const stage = ts.child(pipeline, i);
-            if (!ts.is(stage, "command") or !std.mem.eql(u8, stageName(l.src, stage), "map")) continue;
+            const verb = stageName(l.src, stage);
+            if (!ts.is(stage, "command") or !inList(&block_stages, verb)) continue;
             const what = l.effectIn(stage, s, 0) orelse continue;
             // The stages after it, until one that takes every item.
             var j = i + 1;
@@ -281,7 +288,7 @@ const Linter = struct {
                 const name = stageName(l.src, later);
                 if (name.len == 0) continue; // the `|` between
                 if (inList(&stoppers, name)) {
-                    try l.warn(stage, "`map` runs its block only for the items `{s}` asks for, and this block does something (`{s}`): use `each` to do it for every item, or put `eager` before `{s}`", .{ name, what, name });
+                    try l.warn(stage, "`{s}` runs its block only for the items `{s}` asks for, and this block does something (`{s}`): use `each` to do it for every item, or put `eager` before `{s}`", .{ verb, name, what, name });
                     break;
                 }
                 if (!inList(&passers, name)) break;
@@ -297,6 +304,8 @@ const Linter = struct {
         // does, read from the module's file.
         if (ts.is(node, "call")) if (ts.field(node, "callee")) |callee| {
             if (l.moduleEffect(callee, s)) return ts.text(l.src, callee);
+            // `$f …` where `let f = …` is a function, or a module's.
+            if (ts.is(callee, "variable")) if (l.letEffect(varName(ts.text(l.src, callee)), s, depth)) return ts.text(l.src, callee);
         };
         if (ts.is(node, "command")) {
             const name = ts.text(l.src, ts.field(node, "name").?);
@@ -308,12 +317,145 @@ const Linter = struct {
                     if (l.effectIn(body, s, depth + 1) != null) return name;
                 };
             };
+            // A name bound with `let` to a function is called by it too.
+            if (l.letEffect(name, s, depth)) return name;
         }
         var i: u32 = 0;
         while (i < ts.childCount(node)) : (i += 1) {
             if (l.effectIn(ts.child(node, i), s, depth)) |name| return name;
         }
         return null;
+    }
+
+    /// Does calling `name` do something, when `name` is bound with
+    /// `let` to a function: a module's (`let f = $m.tidy`), or one
+    /// written there (`let f = fn [x] { rm $x }`)?
+    fn letEffect(l: *Linter, name: []const u8, s: *Scope, depth: u32) bool {
+        if (depth >= 4) return false;
+        const b = s.resolve(name) orelse return false;
+        if (b.kind != .let or b.stmt_end <= b.at) return false;
+        const stmt = c.ts_node_descendant_for_byte_range(l.root, b.at, b.stmt_end);
+        if (!ts.is(stmt, "let_statement")) return false;
+        const value = ts.field(stmt, "value") orelse return false;
+        if (ts.is(value, "field_access")) return l.moduleEffect(value, s);
+        if (ts.is(value, "fn_expression")) return l.effectIn(value, s, depth + 1) != null;
+        return false;
+    }
+
+    /// A command's arguments against what is known of it before it
+    /// runs: a function of this file's takes as many as it has
+    /// parameters, and a builtin what its signature says. Both are
+    /// errors where they run. A name the file binds some other way,
+    /// and a host's command, are not judged.
+    fn callShape(l: *Linter, node: c.TSNode, s: *Scope) Error!void {
+        const name = ts.text(l.src, ts.field(node, "name").?);
+        var args: [16]c.TSNode = undefined;
+        var n: usize = 0;
+        var i: u32 = 1;
+        while (i < ts.childCount(node)) : (i += 1) {
+            const ch = ts.child(node, i);
+            if (!ts.isNamed(ch) or ts.is(ch, "unwrap_mark") or ts.is(ch, "comment")) continue;
+            if (n == args.len) return;
+            args[n] = ch;
+            n += 1;
+        }
+        if (inList(&no_such, name) and s.resolve(name) == null) {
+            return l.report(node, "msh has no `{s}`: {s}", .{ name, if (std.mem.eql(u8, name, "return")) "a function answers its last value, and `?` leaves early with an err" else "a loop runs to its end; `take-while`, `find` and `first` stop a pipeline early" });
+        }
+        if (s.resolve(name)) |b| {
+            if (b.kind != .def or b.stmt_end <= b.at) return;
+            const def = c.ts_node_descendant_for_byte_range(l.root, b.at, b.stmt_end);
+            if (!ts.is(def, "def_statement")) return;
+            var want: usize = 0;
+            if (ts.field(def, "parameters")) |ps| {
+                var j: u32 = 0;
+                while (j < ts.childCount(ps)) : (j += 1) {
+                    if (ts.isNamed(ts.child(ps, j)) and !ts.is(ts.child(ps, j), "comment")) want += 1;
+                }
+            }
+            if (n != want) try l.report(node, "{s}: {d} argument(s) expected, got {d}", .{ name, want, n });
+            return;
+        }
+        const sig = mshl.builtinSignature(name) orelse return;
+        var required: usize = 0;
+        for (sig.params) |p| {
+            if (!p.optional) required += 1;
+        }
+        if (n < required) {
+            var need: std.ArrayList(u8) = .empty;
+            for (sig.params[n..]) |p| {
+                if (p.optional) continue;
+                if (need.items.len > 0) try need.append(l.a, ' ');
+                try need.appendSlice(l.a, p.name);
+            }
+            return l.report(node, "{s}: {s} expected", .{ name, need.items });
+        }
+        if (n > sig.params.len and sig.rest == null) return l.report(node, "{s}: {d} argument(s) at most, got {d}", .{ name, sig.params.len, n });
+        // A verb that takes its one value from the pipe or as an
+        // argument, given both.
+        if (n > 0 and sig.params.len == 1 and sig.params[0].optional and
+            (std.mem.eql(u8, sig.params[0].name, "value") or std.mem.eql(u8, sig.params[0].name, "text")) and piped(node))
+        {
+            return l.report(node, "{s}: its value comes down the pipe or as an argument, not both", .{name});
+        }
+        // A literal that cannot be what the parameter is: text where a
+        // count goes, a number where a function goes.
+        for (args[0..@min(n, sig.params.len)], sig.params[0..@min(n, sig.params.len)]) |arg, param| {
+            const lit = literalKind(l.src, arg) orelse continue;
+            const wrong = switch (param.shape) {
+                .int => lit == .string and ts.is(arg, "string"),
+                .function => true,
+                else => false,
+            };
+            if (wrong) try l.report(arg, "{s}: {s} is {s}, not {s}", .{ name, param.name, std.mem.trim(u8, ts.text(l.src, arg), "\""), if (param.shape == .int) "int" else "function" });
+        }
+    }
+
+    /// `a < b < c`: a comparison answers a bool, and the language
+    /// refuses to compare that against the third.
+    fn chained(l: *Linter, node: c.TSNode) Error!void {
+        if (!isCompare(l.src, node)) return;
+        for ([_]u32{ 0, 2 }) |side| {
+            const operand = ts.child(node, side);
+            if (ts.is(operand, "binary_expression") and isCompare(l.src, operand)) {
+                return l.report(node, "a comparison cannot be chained: write `a < b and b < c`", .{});
+            }
+        }
+    }
+
+    /// `range N` has no end. Bound to a name, shown, sorted or counted
+    /// it is asked for whole, which never finishes: it runs to the
+    /// shell's bound on a list, or without one until it is stopped.
+    /// Nothing is said when a later stage takes only some (`first`,
+    /// `take-while`, `find`, `any`, `all`), when the pipeline is what a
+    /// function answers (whoever called it may stop it), or when it is
+    /// what a `for` walks.
+    fn endless(l: *Linter, pipeline: c.TSNode) Error!void {
+        const n = ts.childCount(pipeline);
+        if (n == 0) return;
+        const head = ts.child(pipeline, 0);
+        if (!ts.is(head, "command") or !std.mem.eql(u8, stageName(l.src, head), "range")) return;
+        var args: u32 = 0;
+        var i: u32 = 1;
+        while (i < ts.childCount(head)) : (i += 1) {
+            if (ts.isNamed(ts.child(head, i)) and !ts.is(ts.child(head, i), "unwrap_mark")) args += 1;
+        }
+        if (args != 1) return;
+        i = 1;
+        while (i < n) : (i += 1) {
+            const name = stageName(l.src, ts.child(pipeline, i));
+            if (name.len == 0) continue; // the `|` between
+            if (inList(&stoppers, name)) return;
+            if (inList(&passers, name)) continue;
+            // What a host's command or a function of the program's does
+            // with it is not known here. Any other verb of the language
+            // wants every item (`sort`, `len`, `reduce`, `last`), and
+            // a `first` after one of those comes too late.
+            if (mshl.builtinSignature(name) == null) return;
+            return l.warn(head, "`range` with no end is asked for whole here, by `{s}`, which never finishes: give it an end, or take some of it with `first`, `take-while` or `find` before `{s}`", .{ name, name });
+        }
+        if (handedOn(pipeline)) return;
+        try l.warn(head, "`range` with no end is asked for whole here, which never finishes: give it an end, or take some of it with `first`, `take-while` or `find`", .{});
     }
 
     /// Is `callee` a function of a module (`$m.name`, with `let m = (use
@@ -622,6 +764,70 @@ fn loadFromDisk(a: std.mem.Allocator, from_named: []const u8, module: []const u8
             if (dir.len >= 8 * 3 - 1) return null; // eight folders up is far enough
             dir = (if (dir.len == 0) a.dupe(u8, "..") else std.fs.path.join(a, &.{ dir, ".." })) catch return null;
         } else dir = std.fs.path.dirname(dir) orelse "";
+    }
+}
+
+/// Stages that run a block for each item they are asked for.
+const block_stages = [_][]const u8{ "map", "filter", "skip-while" };
+/// Words a `def` cannot take: the interpreter reads them itself.
+const own_words = [_][]const u8{ "let", "def", "if", "for", "while", "true", "false", "null", "nothing", "not", "fn", "match", "try", "shape", "bit-not" };
+/// Words of other languages that msh, by decision, does not have.
+const no_such = [_][]const u8{ "return", "break", "continue" };
+
+fn isCompare(src: []const u8, node: c.TSNode) bool {
+    if (ts.childCount(node) != 3) return false;
+    const op = ts.text(src, ts.child(node, 1));
+    return inList(&.{ "==", "!=", "<", "<=", ">", ">=" }, op);
+}
+
+/// Does this command have something piped to it?
+fn piped(node: c.TSNode) bool {
+    const parent = c.ts_node_parent(node);
+    if (c.ts_node_is_null(parent) or !ts.is(parent, "pipeline")) return false;
+    return ts.startByte(ts.child(parent, 0)) != ts.startByte(node);
+}
+
+/// Is this pipeline handed on unmade: the last statement of a function
+/// (through any `if`, `match` or block it ends in), or what a `for`
+/// walks?
+fn handedOn(pipeline: c.TSNode) bool {
+    var node = pipeline;
+    while (true) {
+        const parent = c.ts_node_parent(node);
+        if (c.ts_node_is_null(parent)) return false;
+        const k = ts.kind(parent);
+        if (std.mem.eql(u8, k, "for_statement")) {
+            const iter = ts.field(parent, "iterable") orelse return false;
+            return ts.startByte(iter) <= ts.startByte(pipeline) and ts.endByte(pipeline) <= ts.endByte(iter);
+        }
+        if (std.mem.eql(u8, k, "paren")) {
+            // `(range 0)` as a `for`'s source is walked; anywhere else
+            // a bracketed pipeline is a value, made whole.
+            const up = c.ts_node_parent(parent);
+            if (c.ts_node_is_null(up) or !ts.is(up, "for_statement")) return false;
+            node = parent;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "block")) {
+            // Last in its block?
+            var last: ?c.TSNode = null;
+            var i: u32 = 0;
+            while (i < ts.childCount(parent)) : (i += 1) {
+                if (ts.isNamed(ts.child(parent, i)) and !ts.is(ts.child(parent, i), "comment")) last = ts.child(parent, i);
+            }
+            if (last == null or ts.startByte(last.?) != ts.startByte(node)) return false;
+            const owner = c.ts_node_parent(parent);
+            if (c.ts_node_is_null(owner)) return false;
+            const ok = ts.kind(owner);
+            if (std.mem.eql(u8, ok, "def_statement") or std.mem.eql(u8, ok, "fn_expression") or std.mem.eql(u8, ok, "lambda_block")) return true;
+            node = parent;
+            continue;
+        }
+        if (std.mem.eql(u8, k, "if_statement") or std.mem.eql(u8, k, "match_arm") or std.mem.eql(u8, k, "match_expression")) {
+            node = parent;
+            continue;
+        }
+        return false;
     }
 }
 
@@ -1118,4 +1324,123 @@ test "a map that does something through a module's function" {
         \\$files | map { $m.tidy $it } | eager | first 5
         \\
     , &.{});
+}
+
+test "a call that cannot be right: the file's own functions and the language's verbs" {
+    try expectDiags(
+        \\def add [a, b] { $a + $b }
+        \\def none [] { 1 }
+        \\add 1
+        \\add 1 2 3
+        \\none 5
+        \\[1, 2] | first 1 2
+        \\[1, 2] | first "two"
+        \\[1, 2] | map
+        \\[1, 2] | map 5
+        \\[1, 2] | reduce { $acc + $it }
+        \\"x" | len 3
+        \\def twice [a, a] { $a }
+        \\def if [x] { $x }
+        \\for x in [1] { break }
+        \\def early [x] { return $x }
+        \\1 < 2 < 3
+        \\
+    , &.{
+        "3:1: add: 2 argument(s) expected, got 1",
+        "4:1: add: 2 argument(s) expected, got 3",
+        "5:1: none: 0 argument(s) expected, got 1",
+        "6:10: first: 1 argument(s) at most, got 2",
+        "7:16: first: count is two, not int",
+        "8:10: map: f expected",
+        "9:14: map: f is 5, not function",
+        "10:10: reduce: f expected",
+        "11:7: len: its value comes down the pipe or as an argument, not both",
+        "12:15: parameter `a` given twice",
+        "13:1: def: `if` is the language's own word and cannot name a function",
+        "14:16: msh has no `break`: a loop runs to its end; `take-while`, `find` and `first` stop a pipeline early",
+        "15:17: msh has no `return`: a function answers its last value, and `?` leaves early with an err",
+        "16:1: a comparison cannot be chained: write `a < b and b < c`",
+    });
+    // Right, or not for the lint to say.
+    try expectDiags(
+        \\def add [a, b] { $a + $b }
+        \\def return [x] { $x }
+        \\let f = fn [x] { $x }
+        \\add 1 2
+        \\return 5
+        \\f 1 2 3
+        \\[1, 2] | first
+        \\[1, 2] | first 2
+        \\[1, 2] | map { $it }
+        \\[1, 2] | map $f
+        \\[1, 2] | reduce 0 { $acc + $it }
+        \\len "x"
+        \\"x" | len
+        \\echo a b c d
+        \\range 0 3
+        \\(1 < 2) == (2 < 3)
+        \\1 < 2 and 2 < 3
+        \\some-host-command 1 2 3
+        \\
+    , &.{});
+}
+
+test "a range with no end, asked for whole" {
+    try expectDiags(
+        \\range 0
+        \\let all = (range 0 | map { $it * 2 })
+        \\range 0 | filter { $it > 3 } | len
+        \\range 0 | sort | first 3
+        \\def count-up [] { range 0 | len }
+        \\
+    , &.{
+        "1:1: `range` with no end is asked for whole here, which never finishes: give it an end, or take some of it with `first`, `take-while` or `find`",
+        "2:12: `range` with no end is asked for whole here, which never finishes: give it an end, or take some of it with `first`, `take-while` or `find`",
+        "3:1: `range` with no end is asked for whole here, by `len`, which never finishes: give it an end, or take some of it with `first`, `take-while` or `find` before `len`",
+        "4:1: `range` with no end is asked for whole here, by `sort`, which never finishes: give it an end, or take some of it with `first`, `take-while` or `find` before `sort`",
+        "5:19: `range` with no end is asked for whole here, by `len`, which never finishes: give it an end, or take some of it with `first`, `take-while` or `find` before `len`",
+    });
+    try expectDiags(
+        \\range 0 5
+        \\range 0 | map { $it * 2 } | first 3
+        \\range 0 | take-while { $it < 5 } | len
+        \\range 0 | chunk 4 | uniq | find { true }
+        \\def evens [] { range 0 | filter { $it % 2 == 0 } }
+        \\def pick [n] { if $n > 0 { range 0 | map { $it + $n } } else { range 0 } }
+        \\for i in (range 0) { echo $i }
+        \\for i in (range 0 | map { $it * 2 }) { echo $i }
+        \\range 0 | my-stage
+        \\
+    , &.{});
+}
+
+test "a block that does something, in any stage that runs one, and through a name" {
+    const Fake = struct {
+        fn load(_: std.mem.Allocator, _: []const u8, module: []const u8) ?[]const u8 {
+            if (std.mem.eql(u8, module, "files")) return "def tidy [f] { rm $f.name }\ndef size-of [f] { $f.size }\n";
+            return null;
+        }
+    };
+    module_loader = Fake.load;
+    defer module_loader = null;
+    try expectDiags(
+        \\let files = (ls data)
+        \\$files | filter { rm $it.name; true } | first
+        \\$files | skip-while { note $it.name; false } | find { true }
+        \\let m = (use files)
+        \\let tidy = $m.tidy
+        \\let wipe = fn [f] { write $f.name "" }
+        \\let size = $m.size-of
+        \\$files | map { $tidy $it } | first 2
+        \\$files | map { tidy $it } | first 2
+        \\$files | map { $wipe $it } | any { true }
+        \\$files | map { $size $it } | first 2
+        \\
+    , &.{
+        "2:10: `filter` runs its block only for the items `first` asks for, and this block does something (`rm`): use `each` to do it for every item, or put `eager` before `first`",
+        "3:10: `skip-while` runs its block only for the items `find` asks for, and this block does something (`note`): use `each` to do it for every item, or put `eager` before `find`",
+        "8:10: `map` runs its block only for the items `first` asks for, and this block does something (`$tidy`): use `each` to do it for every item, or put `eager` before `first`",
+        "9:10: `map` runs its block only for the items `first` asks for, and this block does something (`tidy`): use `each` to do it for every item, or put `eager` before `first`",
+        "10:10: `map` runs its block only for the items `any` asks for, and this block does something (`$wipe`): use `each` to do it for every item, or put `eager` before `any`",
+    });
 }
