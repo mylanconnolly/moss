@@ -523,8 +523,8 @@ next begins.
 ## When the work is done
 
 A pipeline is pulled from its end. `range`, `map`, `filter`, `where`,
-`take-while`, `skip-while`, `chunk` and `first N` do no work when they
-run:
+`take-while`, `skip-while`, `chunk`, `uniq` and `first N` do no work
+when they run:
 each hands on a list still to be made, and the stage that wants items
 asks for them one at a time. So only what is asked for is made:
 
@@ -546,7 +546,8 @@ pipeline over something large (every line of a long file from
 [`read-lines`](commands/read-lines.md), a range of a hundred million)
 run in the memory one item takes, as long as it
 ends in something that does not keep them all: `reduce`, `each`,
-`len`, `find`, `any`, `all`, `join`, a `for`.
+`len`, `find`, `any`, `all`, `join`, `last`, `sort | first N`, a
+`for`.
 
 ### What it costs
 
@@ -752,9 +753,11 @@ and `help where` at a prompt shows it.
   is a string; a column name anywhere else is just that string.
 - There is no way to run two stages at the same time. An item goes
   through the stages one after another.
-- **The verbs that need every item have every item in memory**:
-  `sort`, `sort-by`, `uniq`, `group-by`, `reverse`, `last`, `select`,
-  `get`, `collect`, and anything a host supplies. A shell also bounds
+- **Some verbs need every item, and hold them**: `sort` and `sort-by`
+  (unless `first N` follows, when only the best N are kept),
+  `group-by` (its answer is every row), `reverse`, `select`, `get`,
+  `collect`, and anything a host supplies. `uniq` holds one of each
+  different item, and `last` only what it answers. A shell also bounds
   how long a list may be made whole
   ([`limits`](commands/limits.md), a million items at a prompt).
 - **`cat` and `open` read a file whole**, as one string. For a file

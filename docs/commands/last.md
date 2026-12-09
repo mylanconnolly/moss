@@ -12,6 +12,18 @@ empty. With a count, that many items from the end, as a list (or a
 table, for a table), in their original order. Asking for more than
 there are gives all of them.
 
+## How much it holds
+
+There is no knowing which item is last without going to the end, so
+`last` goes through every item. It keeps only what it will answer:
+one item, or the count asked for, however long the list.
+
+```msh
+> range 0 100000 | map { "line ${it}" } | last 2
+line 99998
+line 99999
+```
+
 ## Arguments
 
 | Argument | |

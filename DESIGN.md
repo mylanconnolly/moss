@@ -6747,6 +6747,18 @@ have been a second pattern language for one kind of value. The
 operators are infix words parsed where `+` and `*` are (`bitWord`);
 the lexer already reads `bit-and` as one word.
 
+The verbs that seemed to need every item need different things.
+`uniq` needs what it has met, which must outlast every item's region
+and belongs to no region a walk can reach (a region two levels up
+cannot be allocated in while one between is open): it is kept in a
+box nothing holds (`scratchBox`), which the end of the walker's call
+or turn frees like any other unheld box. `last N` and `sort | first
+N` need N items, kept in an array made before the loop's mark and
+squeezed as `reduce`'s carried value is. That `first` after `sort`
+changes what `sort` holds is decided where the walk starts (`iterOf`
+sees a `take` over a `sort`), which only a recipe makes possible: an
+eager `sort` has answered before `first` is read.
+
 Lessons: (1) `try list.append(self.arena, try w.out(item))` takes the
 allocator before `out` has left the item's region: the list's buffer
 went onto the item's stack and the answer came out as 0xaa. Zig

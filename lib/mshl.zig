@@ -212,6 +212,12 @@ pub const Seq = union(enum) {
     skip_while: Stage,
     /// `first N`.
     take: struct { src: Value, n: usize },
+    /// `uniq`: each item the first time it is met.
+    uniq: struct { src: Value },
+    /// `sort`, and `sort-by COLUMN` (`key` is the column's name, or
+    /// nothing): every item is needed before the first can be given,
+    /// unless only the first few are wanted (`sort | first N`).
+    sort: struct { src: Value, key: Value, desc: bool },
     /// `chunk N`: the items N at a time, each lot a list.
     chunk: struct { src: Value, n: usize },
     /// The lines of a text the host reads a piece at a time (a file):
@@ -231,6 +237,8 @@ pub const Seq = union(enum) {
             .map, .filter, .where, .take_while, .skip_while => |st| .{ st.src, st.f },
             .take => |t| .{ t.src, .nothing },
             .chunk => |t| .{ t.src, .nothing },
+            .uniq => |t| .{ t.src, .nothing },
+            .sort => |t| .{ t.src, t.key },
             .lines, .items => |l| .{ l.arg, .nothing },
         };
     }
@@ -246,6 +254,8 @@ pub const Seq = union(enum) {
             .skip_while => .{ .skip_while = .{ .src = src, .f = f } },
             .take => |t| .{ .take = .{ .src = src, .n = t.n } },
             .chunk => |t| .{ .chunk = .{ .src = src, .n = t.n } },
+            .uniq => .{ .uniq = .{ .src = src } },
+            .sort => |t| .{ .sort = .{ .src = src, .key = f, .desc = t.desc } },
             .lines => |l| .{ .lines = .{ .from = l.from, .arg = src } },
             .items => |l| .{ .items = .{ .from = l.from, .arg = src } },
         };
@@ -3015,6 +3025,9 @@ pub const Interp = struct {
         skip_while: struct { src: *Iter, f: Value, skipping: bool = true },
         take: struct { src: *Iter, left: usize },
         chunk: struct { src: *Iter, n: usize },
+        /// What has been met is kept in a box of its own: it must
+        /// outlast every item, and goes when the walk's caller does.
+        uniq: struct { src: *Iter, box: *Box, seen: std.ArrayList(Value) = .empty },
         lines: struct { from: *const Source, arg: Value, off: u64 = 0, data: []u8, pos: usize = 0, len: usize = 0, ended: bool = false },
         items: struct { from: *const Source, arg: Value },
     };
@@ -3022,6 +3035,18 @@ pub const Interp = struct {
     const piece_len = 16 << 10;
 
     fn iterOf(self: *Interp, v: Value, cmd: []const u8) Error!*Iter {
+        if (v == .seq) switch (v.seq.*) {
+            // Every item is needed before the first: made here, where
+            // the walk starts, and walked as the list it then is.
+            .sort => |q| return self.iterOf(try self.sorted(q.src, q.key, q.desc, null), cmd),
+            // Unless only the first few are wanted: then only the
+            // best few are ever kept.
+            .take => |t| if (t.src == .seq and t.src.seq.* == .sort) {
+                const q = t.src.seq.sort;
+                return self.iterOf(try self.sorted(q.src, q.key, q.desc, t.n), cmd);
+            },
+            else => {},
+        };
         const it = try self.arena.create(Iter);
         it.* = switch (v) {
             .list => |l| .{ .list = .{ .items = l } },
@@ -3035,6 +3060,8 @@ pub const Interp = struct {
                 .skip_while => |st| .{ .skip_while = .{ .src = try self.iterOf(st.src, cmd), .f = st.f } },
                 .take => |t| .{ .take = .{ .src = try self.iterOf(t.src, cmd), .left = t.n } },
                 .chunk => |t| .{ .chunk = .{ .src = try self.iterOf(t.src, cmd), .n = t.n } },
+                .uniq => |t| .{ .uniq = .{ .src = try self.iterOf(t.src, cmd), .box = try self.scratchBox() } },
+                .sort => unreachable, // made above
                 .lines => |l| .{ .lines = .{ .from = l.from, .arg = l.arg, .data = try self.arena.alloc(u8, piece_len) } },
                 .items => |l| .{ .items = .{ .from = l.from, .arg = l.arg } },
             },
@@ -3090,6 +3117,36 @@ pub const Interp = struct {
                 t.left -= 1;
                 return self.pull(t.src);
             },
+            .uniq => |*u| {
+                while (true) {
+                    const born = self.box_seq;
+                    const reg = self.enter();
+                    const item = (self.pull(u.src) catch |e| {
+                        self.leaveFailed(reg);
+                        return e;
+                    }) orelse {
+                        self.leave(reg);
+                        return null;
+                    };
+                    const met = for (u.seen.items) |have| {
+                        if (sameItem(have, item)) break true;
+                    } else false;
+                    if (met) {
+                        _ = try self.leaveKeeping(reg, .nothing, born);
+                        continue;
+                    }
+                    const a = u.box.arena.allocator();
+                    const copy = dupValue(a, item) catch |e| {
+                        self.leaveFailed(reg);
+                        return e;
+                    };
+                    u.seen.append(a, copy) catch |e| {
+                        self.leaveFailed(reg);
+                        return e;
+                    };
+                    return try self.leaveKeeping(reg, item, born);
+                }
+            },
             .chunk => |c| {
                 // The last lot is what was left, when that is not N.
                 const lot = try self.arena.alloc(Value, c.n);
@@ -3126,6 +3183,117 @@ pub const Interp = struct {
                 }
             },
         }
+    }
+
+    /// A box that holds nothing yet, for memory that must outlast the
+    /// items of a walk and has no name: nothing holds it, so it goes
+    /// when the call or the turn it was made in ends.
+    fn scratchBox(self: *Interp) Error!*Box {
+        const b = try self.heap.create(Box);
+        b.* = .{ .rc = 0, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
+        b.dead = true;
+        b.next_dead = self.dead;
+        self.dead = b;
+        return b;
+    }
+
+    /// The items of `src` in order: all of them, or with `most` only
+    /// the first that many, which is all that is then ever kept (the
+    /// lines of a file of any size, `sort | first 10`). `key` is the
+    /// column for `sort-by`, or nothing for `sort`.
+    fn sorted(self: *Interp, src: Value, key: Value, desc: bool, most: ?usize) Error!Value {
+        const cmd: []const u8 = if (key == .str) "sort-by" else "sort";
+        const n = most orelse {
+            const all = try self.settle(src);
+            return if (key == .str) self.sortRows(all, key.str, desc) else self.sortItems(all, desc);
+        };
+        const best = try self.arena.alloc(Value, n);
+        for (best) |*b| b.* = .nothing;
+        var have: usize = 0;
+        var w = try self.walkOf(src, cmd);
+        errdefer w.failed();
+        var lp = self.loopBegin();
+        while (try w.next()) |item| {
+            const k = try self.sortKey(item, key, cmd);
+            if (have > 0) {
+                const k0 = try self.sortKey(best[0], key, cmd);
+                if (compareValues(k0, k) == null) return self.fail("{s}: {s} a {s} and a {s}, which have no order", .{ cmd, if (key == .str) "the column holds" else "the list holds", k0.typeName(), k.typeName() });
+            } else if (compareValues(k, k) == null) return self.fail("{s}: a {s} has no order", .{ cmd, k.typeName() });
+            // Where it goes among the best so far: after its equals,
+            // so items that compare the same stay in the order met.
+            var at = have;
+            while (at > 0) : (at -= 1) {
+                const c = compareValues(try self.sortKey(best[at - 1], key, cmd), k).?;
+                if (if (desc) c != .lt else c != .gt) break;
+            }
+            if (at == n) continue;
+            const kept = try w.out(item);
+            if (have < n) have += 1;
+            var i = have - 1;
+            while (i > at) : (i -= 1) best[i] = best[i - 1];
+            best[at] = kept;
+            const home = lp.home orelse continue;
+            if (self.stacks[home].since(lp.mark) <= lp.limit) continue;
+            try self.compact(home, lp.mark, best);
+            lp.limit = 2 * self.stacks[home].since(lp.mark) + compact_slack;
+        }
+        return tableize(self.arena, .{ .list = best[0..have] });
+    }
+
+    /// What an item is ordered by: itself, or its field for `sort-by`.
+    fn sortKey(self: *Interp, item: Value, key: Value, cmd: []const u8) Error!Value {
+        if (key != .str) {
+            if (item == .record) return self.fail("sort: records have no order of their own; sort-by COLUMN sorts them by a field", .{});
+            return item;
+        }
+        if (item != .record) return self.fail("{s}: input is a list whose items are not records of one shape", .{cmd});
+        return item.record.get(key.str) orelse self.fail("{s}: no column '{s}'", .{ cmd, key.str });
+    }
+
+    fn sortItems(self: *Interp, v: Value, desc: bool) Error!Value {
+        // A plain list in its values' own order. A table's rows
+        // have none of their own: that is `sort-by COLUMN`.
+        if (v == .table) return self.fail("sort: a table is sorted by a column: sort-by COLUMN", .{});
+        const items = try self.arena.dupe(Value, v.list);
+        for (items) |item| {
+            if (item == .record) return self.fail("sort: records have no order of their own; sort-by COLUMN sorts them by a field", .{});
+            if (compareValues(items[0], item) == null) {
+                return self.fail("sort: the list holds a {s} and a {s}, which have no order", .{ items[0].typeName(), item.typeName() });
+            }
+        }
+        std.mem.sort(Value, items, desc, struct {
+            fn lessThan(d: bool, a: Value, b: Value) bool {
+                const c = compareValues(a, b) orelse .eq;
+                return if (d) c == .gt else c == .lt;
+            }
+        }.lessThan);
+        return .{ .list = items };
+    }
+
+    fn sortRows(self: *Interp, input: Value, key: []const u8, desc: bool) Error!Value {
+        // A list of like records written out (`[{ a: 1 }, { a: 2 }]`)
+        // fits the table shape and is not yet a table: made one here.
+        // It was taken for one as it stood, and the shell died of it
+        // (found writing the language's documentation, 2026-12-08).
+        const v = try tableize(self.arena, input);
+        if (v != .table) return self.fail("sort-by: input is a list whose items are not records of one shape", .{});
+        const ci = v.table.col(key) orelse return self.fail("sort-by: no column '{s}'", .{key});
+        const rows = try self.arena.dupe([]const Value, v.table.rows);
+        // Values with no order between them (a number and a word)
+        // cannot be sorted; they were left as they came, in silence.
+        for (rows) |row| {
+            if (compareValues(rows[0][ci], row[ci]) == null) {
+                return self.fail("sort-by: column '{s}' holds a {s} and a {s}, which have no order", .{ key, rows[0][ci].typeName(), row[ci].typeName() });
+            }
+        }
+        const Ctx = struct { ci: usize, desc: bool };
+        std.mem.sort([]const Value, rows, Ctx{ .ci = ci, .desc = desc }, struct {
+            fn lessThan(ctx: Ctx, a: []const Value, b: []const Value) bool {
+                const c = compareValues(a[ctx.ci], b[ctx.ci]) orelse .eq;
+                return if (ctx.desc) c == .gt else c == .lt;
+            }
+        }.lessThan);
+        return .{ .table = .{ .cols = v.table.cols, .rows = rows } };
     }
 
     /// The next item of `src` that the function passes (for
@@ -3258,7 +3426,7 @@ pub const Interp = struct {
     /// The verbs that take what is piped to them an item at a time,
     /// and so are handed a recipe as it is.
     fn takesItems(name: []const u8) bool {
-        const names = [_][]const u8{ "map", "filter", "take-while", "skip-while", "first", "each", "reduce", "any", "all", "find", "len", "eager", "join", "chunk" };
+        const names = [_][]const u8{ "map", "filter", "take-while", "skip-while", "first", "each", "reduce", "any", "all", "find", "len", "eager", "join", "chunk", "uniq", "sort", "sort-by", "last" };
         for (names) |n| if (std.mem.eql(u8, n, name)) return true;
         return false;
     }
@@ -3395,10 +3563,35 @@ pub const Interp = struct {
                 if (args[0].int < 0) return self.fail("first: count is {d}; it is how many to take, 0 or more", .{args[0].int});
                 return try self.mkSeq(.{ .take = .{ .src = input.?, .n = @intCast(args[0].int) } });
             }
-            var w = try self.walkOf(input.?, "first");
+            var w = try self.walkOf(if (input.?.seq.* == .sort) try self.mkSeq(.{ .take = .{ .src = input.?, .n = 1 } }) else input.?, "first");
             errdefer w.failed();
             const item = (try w.next()) orelse return .nothing;
             return try w.out(item);
+        }
+        if (input != null and input.? == .seq and eql(u8, name, "last")) {
+            // Walked to its end with only the last few kept: what is
+            // let go as a newer item takes its place is squeezed out.
+            if (args.len > 0 and args[0].int < 0) return self.fail("last: count is {d}; it is how many to take, 0 or more", .{args[0].int});
+            const n: usize = if (args.len > 0) @intCast(args[0].int) else 1;
+            const ring = try self.arena.alloc(Value, n);
+            for (ring) |*r| r.* = .nothing;
+            var seen: usize = 0;
+            var w = try self.walkOf(input.?, "last");
+            errdefer w.failed();
+            var lp = self.loopBegin();
+            while (try w.next()) |item| : (seen += 1) {
+                if (n == 0) continue;
+                ring[seen % n] = try w.out(item);
+                const home = lp.home orelse continue;
+                if (self.stacks[home].since(lp.mark) <= lp.limit) continue;
+                try self.compact(home, lp.mark, ring);
+                lp.limit = 2 * self.stacks[home].since(lp.mark) + compact_slack;
+            }
+            const have = @min(seen, n);
+            if (args.len == 0) return if (have == 0) .nothing else ring[(seen - 1) % n];
+            const out = try self.arena.alloc(Value, have);
+            for (out, 0..) |*o, i| o.* = ring[(seen - have + i) % n];
+            return try tableize(self.arena, .{ .list = out });
         }
         if (eql(u8, name, "len")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("len: needs input", .{}));
@@ -3459,30 +3652,15 @@ pub const Interp = struct {
             }
         }
         if (eql(u8, name, "sort")) {
-            // A plain list in its values' own order. A table's rows
-            // have none of their own: that is `sort-by COLUMN`.
-            const v = input.?;
-            if (v == .table) return self.fail("sort: a table is sorted by a column: sort-by COLUMN", .{});
-            const items = try self.arena.dupe(Value, v.list);
-            for (items) |item| {
-                if (item == .record) return self.fail("sort: records have no order of their own; sort-by COLUMN sorts them by a field", .{});
-                if (compareValues(items[0], item) == null) {
-                    return self.fail("sort: the list holds a {s} and a {s}, which have no order", .{ items[0].typeName(), item.typeName() });
-                }
-            }
-            std.mem.sort(Value, items, args.len > 0, struct {
-                fn lessThan(desc: bool, a: Value, b: Value) bool {
-                    const c = compareValues(a, b) orelse .eq;
-                    return if (desc) c == .gt else c == .lt;
-                }
-            }.lessThan);
-            return .{ .list = items };
+            if (input.? == .seq) return try self.mkSeq(.{ .sort = .{ .src = input.?, .key = .nothing, .desc = args.len > 0 } });
+            return try self.sortItems(input.?, args.len > 0);
         }
         if (eql(u8, name, "uniq")) {
             // Each item once, where it first stood. Items are few
             // enough at a prompt that each is looked for among the kept.
             const v = input.?;
             switch (v) {
+                .seq => return try self.mkSeq(.{ .uniq = .{ .src = v } }),
                 .list => |l| {
                     var out: std.ArrayList(Value) = .empty;
                     next: for (l) |item| {
@@ -3539,31 +3717,8 @@ pub const Interp = struct {
             return .{ .table = .{ .cols = cols, .rows = rows } };
         }
         if (eql(u8, name, "sort-by")) {
-            // A list of like records written out (`[{ a: 1 }, { a: 2 }]`)
-            // fits the table shape and is not yet a table: made one here.
-            // It was taken for one as it stood, and the shell died of it
-            // (found writing the language's documentation, 2026-12-08).
-            const v = try tableize(self.arena, input.?);
-            if (v != .table) return self.fail("sort-by: input is a list whose items are not records of one shape", .{});
-            const key = args[0].str;
-            const desc = args.len > 1;
-            const ci = v.table.col(key) orelse return self.fail("sort-by: no column '{s}'", .{key});
-            const rows = try self.arena.dupe([]const Value, v.table.rows);
-            // Values with no order between them (a number and a word)
-            // cannot be sorted; they were left as they came, in silence.
-            for (rows) |row| {
-                if (compareValues(rows[0][ci], row[ci]) == null) {
-                    return self.fail("sort-by: column '{s}' holds a {s} and a {s}, which have no order", .{ key, rows[0][ci].typeName(), row[ci].typeName() });
-                }
-            }
-            const Ctx = struct { ci: usize, desc: bool };
-            std.mem.sort([]const Value, rows, Ctx{ .ci = ci, .desc = desc }, struct {
-                fn lessThan(ctx: Ctx, a: []const Value, b: []const Value) bool {
-                    const c = compareValues(a[ctx.ci], b[ctx.ci]) orelse .eq;
-                    return if (ctx.desc) c == .gt else c == .lt;
-                }
-            }.lessThan);
-            return .{ .table = .{ .cols = v.table.cols, .rows = rows } };
+            if (input.? == .seq) return try self.mkSeq(.{ .sort = .{ .src = input.?, .key = args[0], .desc = args.len > 1 } });
+            return try self.sortRows(input.?, args[0].str, args.len > 1);
         }
         if (eql(u8, name, "select")) {
             const v = try tableize(self.arena, input.?);
@@ -3963,7 +4118,7 @@ pub const Interp = struct {
             .bytes => v == .bytes,
             .list => v == .list or v == .table or v == .seq,
             .record => v == .record,
-            .table => v == .table or (v == .list and for (v.list) |x| {
+            .table => v == .table or v == .seq or (v == .list and for (v.list) |x| {
                 if (x != .record) break false;
             } else true),
             .function => v == .func,
@@ -7703,4 +7858,50 @@ test "the bits of an int: operators that are words, and fields by width" {
     try expectRuntime(it, "[16, 0] | from-bits [4, 4]", "from-bits: value 0 is 16, which does not fit in 4 bits");
     try expectRuntime(it, "[1] | from-bits [4]", "from-bits: the widths come to 4 bits, which is not a whole number of bytes");
     try expectRuntime(it, "[1, 2] | from-bits [8]", "from-bits: 2 values for 1 widths");
+}
+
+test "sort, uniq and last over a list still to be made" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    // `uniq` gives each new item as it is met, so it can be stopped.
+    try expectOut(it, "range 0 | map { $it % 5 } | uniq | first 3", "0\n1\n2\n");
+    try expectOut(it, "range 0 20 | map { $it % 4 } | uniq", "0\n1\n2\n3\n");
+    try expectOut(it, "range 0 6 | map { { k: $it % 2, tag: \"t\" } } | uniq | get k", "0\n1\n");
+    try expectOut(it, "range 0 5 | map { 1.0 * ($it % 2) } | uniq | len", "2\n");
+    // `last` goes to the end and keeps only what it will answer.
+    try expectOut(it, "[(range 0 1000 | map { \"n${it}\" } | last), (range 0 0 | last), (range 0 3 | last 0 | len)]", "n999\n\n0\n");
+    try expectOut(it, "range 0 1000 | map { \"n${it}\" } | last 3", "n997\nn998\nn999\n");
+    try expectOut(it, "range 0 2 | last 5", "0\n1\n");
+    // `sort` needs every item; `sort | first N` keeps the best N.
+    try expectOut(it, "range 0 50 | map { ($it * 37) % 50 } | sort | first 4", "0\n1\n2\n3\n");
+    try expectOut(it, "range 0 50 | map { ($it * 37) % 50 } | sort --desc | first 3", "49\n48\n47\n");
+    try expectOut(it, "range 0 50 | map { ($it * 37) % 50 } | sort | first", "0\n");
+    try expectOut(it, "range 0 7 | map { ($it * 3) % 7 } | sort", "0\n1\n2\n3\n4\n5\n6\n");
+    try expectOut(it, "range 0 7 | map { ($it * 3) % 7 } | sort | last 2", "5\n6\n");
+    // By a column, and items that compare the same stay as they came.
+    try expectOut(it, "range 0 40 | map { { n: $it, k: $it % 3 } } | sort-by k | first 3 | get n", "0\n3\n6\n");
+    try expectOut(it, "range 0 40 | map { { n: $it, k: $it % 3 } } | sort-by k --desc | first 2 | get n", "2\n5\n");
+    try expectOut(it, "range 0 6 | map { { n: $it, k: $it % 3 } } | sort-by k | get n", "0\n3\n1\n4\n2\n5\n");
+    try expectRuntime(it, "range 0 3 | map { if $it == 2 { \"a\" } else { $it } } | sort | first 2", "sort: the list holds a int and a string, which have no order");
+    try expectRuntime(it, "range 0 3 | map { { n: $it } } | sort | first 1", "sort: records have no order of their own; sort-by COLUMN sorts them by a field");
+    try expectRuntime(it, "range 0 3 | map { { n: $it } } | sort-by m | first 1", "sort-by: no column 'm'");
+    // 300,000 lines: the ten that sort first, the last five, and the
+    // distinct ones, none of it needing the lines held.
+    const lines = "range 0 300000 | map { \"line ${it} of many\" }";
+    const cases = [_][2][]const u8{
+        .{ lines ++ " | sort | first 3 | join \"; \"", "line 0 of many; line 1 of many; line 10 of many\n" },
+        .{ lines ++ " | sort --desc | first", "line 99999 of many\n" },
+        .{ lines ++ " | last 2 | join \"; \"", "line 299998 of many; line 299999 of many\n" },
+        .{ lines ++ " | map { $it | len } | uniq | map { str $it } | join \",\"", "14,15,16,17,18,19\n" },
+        .{ "range 0 300000 | map { { n: $it, k: ($it * 7919) % 300007 } } | sort-by k | first 2 | get k", "0\n1\n" },
+    };
+    for (cases) |c| {
+        _ = t.arena_state.reset(.free_all);
+        try expectOut(it, c[0], c[1]);
+        if (t.arena_state.queryCapacity() >= 256 << 10) std.debug.print("{d} KB for: {s}\n", .{ t.arena_state.queryCapacity() >> 10, c[0] });
+        try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
+    }
 }

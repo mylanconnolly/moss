@@ -14,6 +14,25 @@ first. Items that are equal keep the order they came in.
 It sorts a plain list. A table's rows have no order of their own, so a
 table is sorted by one of its columns with [`sort-by`](sort-by.md).
 
+## How much it holds
+
+Putting a list in order needs every item, so `sort` holds them all.
+The exception is when only the first few are wanted: in `sort | first
+N` (and `sort | first`) no more than the best N are ever kept, however
+long the list. That is how the smallest or largest few of something
+too large to hold are found:
+
+```msh
+> range 0 100000 | map { ($it * 7919) % 100003 } | sort | first 3
+0
+1
+2
+> range 0 100000 | map { ($it * 7919) % 100003 } | sort --desc | first
+100002
+```
+
+The saving is in memory. Every item is still looked at once.
+
 ## Arguments
 
 | Argument | |

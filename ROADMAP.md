@@ -593,7 +593,19 @@ pattern as a verb and the list patterns already there, with no new
 syntax in `match`. A shift that would push a set bit off the top is
 an error, as any answer that does not fit is. Open with it: nothing
 shows an int in sixteens or twos; a field is read high byte first
-only; the six words cannot be bare strings. Open: the
+only; the six words cannot be bare strings. And the verbs that held
+every item (2026-12-08, asked for by the user), each as far as it can
+go: `uniq` is a step of the recipe, giving each new item as it is met
+and holding one of each different item; `last` walks to the end
+keeping only what it answers; `sort` and `sort-by` still need every
+item, except that `sort | first N` keeps only the best N (the ten
+smallest lines of a file of any size, in the memory ten take).
+`group-by` is left as it was: its answer holds every row, so there is
+nothing for it to let go of, and the page says so and points at
+`reduce` for counting. A host test holds each of the three to 256 KB
+over 300,000 items. Open with it: `uniq` looks for each item among
+the ones kept, which is slow for very many different items; a verb
+that counts by a column without keeping rows does not exist. Open: the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a
 stage that stops early.

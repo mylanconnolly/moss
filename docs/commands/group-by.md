@@ -16,6 +16,14 @@ So counting by a column is `group-by` and then `select`, and anything
 else about each group (a total, the largest) is a `map` over the
 groups that reads `rows`.
 
+## How much it holds
+
+Everything. The answer has every row in it, in the `rows` column, so
+there is nothing `group-by` could let go of, and a table too large to
+hold is too large to group. To count by a column over something that
+large, keep the counts and not the rows, with
+[`reduce`](reduce.md).
+
 ## Arguments
 
 | Argument | |

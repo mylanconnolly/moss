@@ -16,6 +16,23 @@ A list of records that all have the same fields is treated as a table.
 A list of anything else is refused: `sort-by` needs a column to sort
 by.
 
+## How much it holds
+
+Putting rows in order needs every row, so `sort-by` holds them all.
+The exception is when only the first few are wanted: in `sort-by
+COLUMN | first N` no more than the best N rows are ever kept, however
+many there are.
+
+```msh
+> range 0 100000 | map { { n: $it, k: ($it * 7919) % 100003 } } | sort-by k | first 2 | get n
+0
+47318
+```
+
+Over a list still to be made, a row that lacks the column, or holds
+something with no order against the others, is an error when that row
+is reached.
+
 ## Arguments
 
 | Argument | |
