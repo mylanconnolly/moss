@@ -60,6 +60,8 @@ fn watchCores(me: u32) void {
         reported = true;
         log.takeover(); // no driver is going to print this
         log.err("timer: core {d} has not ticked for {d}s (seen by core {d}); it was running {s}", .{ c, stall_seconds, me, sched.coreCurrentName(c) });
+        @import("lock.zig").dump(log.err);
+        @import("pmem.zig").debugDump(log.err);
         sched.debugDump();
         domain.debugDump();
         ipc.debugDumpNotifications();

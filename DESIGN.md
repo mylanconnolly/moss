@@ -4071,6 +4071,28 @@ not measured. What is given up: threads migrate less, so the SMP
 paths are exercised by steals and the tick and no longer by every
 wake.
 
+**What a stopped core was doing (2026-12-09).** A core that stalls
+has interrupts masked and cannot be asked, and the watchdog's report
+named the thread it ran and nothing else. Now a spinlock's word is
+one more than the core that holds it, and each core keeps two notes
+(`lock.waiting`, `lock.taken`): the lock it is waiting for and the
+lock it took last, each with the address it asked from. The report
+prints them (`lock: core 0 WAITS for … held by core 1; …`), which is
+the chain of who waits for whom, and `pmem.scan` adds how far a
+search for frames in a row had got. The notes are kept only once
+every core is up (`lock.watched`): before that a core may not know
+which it is. The first stall it met read as three cores in a row
+behind one search, described in ROADMAP; the two locks in it are held
+for less now (`createShmBy` takes its frames with the lock let go,
+`allocContiguous` begins where memory does). Lessons: (1) "a core
+stalled" with a thread's name sent the reading to that thread's
+service for two months; the lock chain took one failure to read.
+(2) The runner already saved every core's PC at a failure
+(`<name>-vcpus.txt`); it said the holder was still in its loop,
+which is what told a crawl from a deadlock. (3) Under emulation,
+time with interrupts masked is not like other time, so a section
+that is merely long on hardware is a stopped machine in a drill.
+
 **A reserved core is the owner's when the spawn answers
 (2026-12-09).** The x86_64 `cpu` drill failed about one run in ten
 with one sample of 350 wrong, and had been put down to load. Made to

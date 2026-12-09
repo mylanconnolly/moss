@@ -36,7 +36,7 @@ Linux, where every boot is TCG). `run-login`'s second seat wants a `nc`.
 
 ```sh
 zig build check      # every drill in build.zig's variants list under QEMU (81 today, +6 again on a ReleaseSafe kernel) + host unit tests
-zig build check -Donly=fs,ipc+rs   # a subset;  -Dsoak=10 repeats each test (intermittent failures);  -Djobs=1 runs one at a time
+zig build check -Donly=fs,ipc+rs   # a subset;  -Dsoak=10 repeats each test (intermittent failures);  -Djobs=1 runs one at a time;  -Dcopies=6 runs the selection six times at once;  tools/gate.sh is the whole gate, both architectures side by side
 zig build run        # boot interactively (TCG; Ctrl-A X exits)
 zig build run-hvf    # boot with Hypervisor.framework acceleration (Apple Silicon)
 zig build -Darch=x86_64 run   # the x86_64 port (Limine on OVMF, x2APIC, VT-d, AMD-V) — KVM where available

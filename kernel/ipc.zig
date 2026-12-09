@@ -803,30 +803,42 @@ pub fn dumpShms() void {
 pub fn createShmBy(npages: u32, creator: []const u8) ?*Shm {
     if (npages == 0 or npages > shm_max_pages) return null;
     // The refusals below log — after the lock is let go, never under it.
+    //
+    // The lock is held to take an object and no longer. The frames
+    // were taken and zeroed under it too, as many as nine megabytes of
+    // them, with interrupts masked and every other buffer's count
+    // waiting on every other core; and behind a frame allocator that
+    // was itself slow, that was three cores stopped until the watchdog
+    // spoke (2026-12-09, the two-machine drills' "the login form never
+    // rendered"). An object taken and not yet filled is nobody else's:
+    // nothing can name it until this returns.
     const irqs = shm_lock.lockIrqSave();
-    for (shms) |*s| {
+    const taken: ?*Shm = for (shms) |*s| {
         if (!s.active) {
-            s.* = .{ .active = true, .refs = 1, .npages = npages };
+            s.* = .{ .active = true, .refs = 1, .npages = 0 };
             const k = @min(creator.len, 16);
             @memcpy(s.creator[0..k], creator[0..k]);
             trace.record(.shm_create, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), npages);
-            for (0..npages) |i| {
-                const page = kalloc.allocPage(&shm_account) catch {
-                    for (0..i) |j| kalloc.freePage(&shm_account, mem.physToPtr([*]u8, s.pages[j]));
-                    s.* = .{};
-                    const used = shm_account.balance() / 1024;
-                    const limit = shm_account.limit / 1024;
-                    shm_lock.unlockRestore(irqs);
-                    // Say so, with the ledger: a refused buffer surfaces far
-                    // away (a document that will not open) with no other trace.
-                    log.info("shm: refused {d} pages for {s}: account {d}/{d} KB", .{ npages, creator, used, limit });
-                    return null;
-                };
-                s.pages[i] = mem.virtToPhys(@intFromPtr(page));
-            }
-            shm_lock.unlockRestore(irqs);
-            return s;
+            break s;
         }
+    } else null;
+    if (taken) |s| {
+        shm_lock.unlockRestore(irqs);
+        for (0..npages) |i| {
+            const page = kalloc.allocPage(&shm_account) catch {
+                for (0..i) |j| kalloc.freePage(&shm_account, mem.physToPtr([*]u8, s.pages[j]));
+                const again = shm_lock.lockIrqSave();
+                s.* = .{};
+                shm_lock.unlockRestore(again);
+                // Say so, with the ledger: a refused buffer surfaces far
+                // away (a document that will not open) with no other trace.
+                log.info("shm: refused {d} pages for {s}: account {d}/{d} KB", .{ npages, creator, shm_account.balance() / 1024, shm_account.limit / 1024 });
+                return null;
+            };
+            s.pages[i] = mem.virtToPhys(@intFromPtr(page));
+        }
+        s.npages = npages;
+        return s;
     }
     // No free object: say so, and once, who holds them all (the dump is a
     // diagnostic peek without the lock, like the leak bar's).
@@ -847,17 +859,25 @@ pub fn refShm(s: *Shm) void {
 
 pub fn unrefShm(s: *Shm) void {
     const irqs = shm_lock.lockIrqSave();
-    defer shm_lock.unlockRestore(irqs);
     if (s.refs == 0) std.debug.panic("unrefShm: no ref to drop ({d} pages, created by {s})", .{ s.npages, s.creator });
     s.refs -= 1;
     trace.record(.shm_unref, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), s.refs);
-    if (s.refs == 0) {
-        trace.record(.shm_free, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), 0);
-        for (0..s.npages) |i| {
-            kalloc.freePage(&shm_account, mem.physToPtr([*]u8, s.pages[i]));
-        }
-        s.* = .{};
+    if (s.refs != 0) {
+        shm_lock.unlockRestore(irqs);
+        return;
     }
+    // The last ref: the frames go back with the lock let go, as they
+    // were taken (see `createShmBy`). The object stays taken until
+    // they have, so it cannot be handed out half emptied; nothing
+    // names it any more.
+    trace.record(.shm_free, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), 0);
+    shm_lock.unlockRestore(irqs);
+    for (0..s.npages) |i| {
+        kalloc.freePage(&shm_account, mem.physToPtr([*]u8, s.pages[i]));
+    }
+    const again = shm_lock.lockIrqSave();
+    s.* = .{};
+    shm_lock.unlockRestore(again);
 }
 
 // -------------------------------------------------------------- releasing

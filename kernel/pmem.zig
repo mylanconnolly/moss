@@ -24,6 +24,8 @@ var alloc_limit: usize = 0;
 var free_frames: usize = 0;
 var total_frames: usize = 0;
 var cursor: usize = 0;
+/// The lowest frame that is memory at all.
+var first_frame: usize = 0;
 var lk: lock.SpinLock = .{};
 
 /// Take the machine's RAM (`regions`) less what is already spoken for
@@ -66,9 +68,11 @@ pub fn init(regions: []const arch.platform.MemRegion, reserved: []const arch.pla
     bitmap = mem.physToPtr([*]u8, at)[0..bytes];
     @memset(bitmap, 0);
 
+    first_frame = frame_count;
     for (regions) |r| {
         const first = mem.alignUp(r.base, mem.page_size) / mem.page_size;
         const last = mem.alignDown(r.base + r.size, mem.page_size) / mem.page_size;
+        first_frame = @min(first_frame, first);
         var f = first;
         while (f < last and f < frame_count) : (f += 1) {
             if (!testBit(f)) {
@@ -131,15 +135,31 @@ pub fn alloc() ?u64 {
 pub fn allocContiguous(n: usize) ?u64 {
     const irqs = lk.lockIrqSave();
     defer lk.unlockRestore(irqs);
+    scan = .{ .n = n, .at = 0, .calls = scan.calls + 1, .live = true };
+    defer scan.live = false;
+    // From the first frame there is, a byte of the map at a time where
+    // a byte is all taken or all free. It began at frame 0 and looked
+    // at free frames one by one: on a machine whose memory starts at a
+    // gigabyte that is thirty thousand steps before the first frame
+    // that could be had, with this lock held and interrupts masked.
     var run: usize = 0;
-    var f: usize = 0;
-    while (f < alloc_limit) : (f += 1) {
-        // A byte with nothing free: step over it whole (most of a big
-        // machine's bitmap, once memory is in use).
-        if (f % 8 == 0 and f + 8 <= alloc_limit and bitmap[f / 8] == 0) {
-            run = 0;
-            f += 7;
-            continue;
+    var f: usize = first_frame & ~@as(usize, 7);
+    while (f < alloc_limit) {
+        scan.at = f;
+        if (f % 8 == 0 and f + 8 <= alloc_limit) {
+            const b = bitmap[f / 8];
+            if (b == 0) {
+                run = 0;
+                f += 8;
+                continue;
+            }
+            // All free, and not the byte the run ends in: that one is
+            // counted frame by frame, to end on the exact frame.
+            if (b == 0xff and run + 8 < n) {
+                run += 8;
+                f += 8;
+                continue;
+            }
         }
         if (testBit(f)) {
             run += 1;
@@ -154,8 +174,18 @@ pub fn allocContiguous(n: usize) ?u64 {
         } else {
             run = 0;
         }
+        f += 1;
     }
     return null;
+}
+
+/// Where a search for frames in a row has got to, for the report on a
+/// core that has stopped: it runs with the allocator's lock held and
+/// interrupts masked, and cannot be asked.
+pub var scan: struct { n: usize = 0, at: usize = 0, calls: usize = 0, live: bool = false } = .{};
+
+pub fn debugDump(comptime say: anytype) void {
+    say("pmem: {d} searches for frames in a row; the last for {d}, {s} at frame {d} of {d} ({d} free of {d})", .{ scan.calls, scan.n, if (scan.live) "STILL RUNNING" else "ended", scan.at, alloc_limit, free_frames, total_frames });
 }
 
 pub fn freeContiguous(pa: u64, n: usize) void {

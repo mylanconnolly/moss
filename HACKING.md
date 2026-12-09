@@ -609,8 +609,17 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   `zig-out/check/<name>-vcpus.txt` has every core's PC and link
   register at the failure; `llvm-nm -n` on the drill's ELF
   (`.zig-cache/o/*/moss-check-<name>.elf`, the aarch64 one) names
-  them. `-Donly=<name> -Dsoak=N -Djobs=1` reproduces without the
-  gate's load, and a failure that reproduces alone is not load. The
+  them. A stall's report also says, for each core, the lock it waits
+  for, which core holds that, and the lock it took last and from
+  where (`lock: core N WAITS for …`; `llvm-nm -n` names the lock,
+  `llvm-addr2line -f -e` the place), and how far a search for frames
+  in a row had got: read the chain before the threads.
+  `-Donly=<name> -Dsoak=N -Djobs=1` reproduces without the
+  gate's load, and a failure that reproduces alone is not load;
+  `-Donly=<name> -Dsoak=10 -Dcopies=6` is the opposite, sixty runs
+  under more load than the gate's in the time of ten, for one that
+  shows one time in ten (past six copies of a two-machine drill the
+  harness itself starts to miss). The
   same message twice is not the same cause twice: on 2026-11-30 one
   drill name hid a scheduler deadlock and a test race, and fixing the
   first only unmasked the second.

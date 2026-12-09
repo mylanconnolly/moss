@@ -15,8 +15,11 @@ pub fn build(b: *std.Build) void {
     // `-Djobs=N` runs N drills at once (default a quarter of the cores,
     // at most 4; `-Djobs=1` is the sequential flake-hunt mode).
     const soak = b.option(u32, "soak", "check: run each OS test this many times") orelse 1;
+    const copies = b.option(u16, "copies", "check: the whole run this many times at once, each in zig-out/soak/N (with -Donly and -Dsoak: a flaky hunt, in parallel)") orelse 1;
+    const lane = b.option(u16, "lane", "check: run in zig-out/soak/laneN with ports of its own, beside another check started separately (the other architecture's)") orelse 0;
     const jobs = b.option(u16, "jobs", "check: run this many OS tests at once (default cores/4, at most 4; 1 = sequential)") orelse 0;
     const only = b.option([]const u8, "only", "check: run only these OS tests (comma-separated; `name+rs` = ReleaseSafe pass)");
+    const host_tests = b.option(bool, "host-tests", "check: run the host unit tests first (default: yes for the whole gate, no with -Donly)") orelse (only == null);
     const force_tcg = b.option(bool, "tcg", "check (x86_64): software emulation even where KVM exists — QEMU's full `max` CPU (PCIDs) instead of the host's") orelse false;
     const require_kvm = b.option(bool, "require-kvm", "check (x86_64): require KVM; fail instead of falling back to TCG") orelse false;
     const force_hvf = b.option(bool, "hvf", "check (aarch64): Hypervisor.framework instead of TCG (-cpu host, no EL2: skip the hypervisor drills with -Donly)") orelse false;
@@ -1843,6 +1846,8 @@ pub fn build(b: *std.Build) void {
     run_check.step.dependOn(&b.addInstallArtifact(dot_responder, .{}).step);
     if (soak > 1) run_check.addArgs(&.{ "--repeat", b.fmt("{d}", .{soak}) });
     if (jobs > 0) run_check.addArgs(&.{ "--jobs", b.fmt("{d}", .{jobs}) });
+    if (copies > 1) run_check.addArgs(&.{ "--copies", b.fmt("{d}", .{copies}) });
+    if (lane > 0) run_check.addArgs(&.{ "--lane", b.fmt("{d}", .{lane}) });
     if (only) |o| run_check.addArgs(&.{ "--only", o });
 
     const all_test_opts = [_][]const u8{
@@ -2007,7 +2012,13 @@ pub fn build(b: *std.Build) void {
     };
     // The gate: every drill and the suffixed rows, on whichever port -Darch names.
     const check_step = b.step("check", "Run the full OS test suite in QEMU (plus host unit tests); -Darch=x86_64 runs it on the x86_64 port");
-    check_step.dependOn(test_step);
+    // The host tests ride with the whole gate, and not with a part of
+    // it: they take forty seconds, and `-Donly=ipc`, a drill of one
+    // second run to see a change, waited for them every time (as did
+    // every round of a flaky hunt). `-Dhost-tests=false` leaves them
+    // out of a whole run too, for the second architecture's check
+    // when the first has run them.
+    if (host_tests) check_step.dependOn(test_step);
     check_step.dependOn(&run_check.step);
 }
 

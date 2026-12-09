@@ -67,6 +67,7 @@ pub fn bringUp() void {
         while (online.load(.acquire) != expect) std.atomic.spinLoopHint();
     }
     log.info("smp: {d} cores online", .{online.load(.acquire)});
+    @atomicStore(bool, &@import("../../lock.zig").watched, true, .monotonic);
 }
 
 /// Entered by the loader on the new core, on its stack, under its page

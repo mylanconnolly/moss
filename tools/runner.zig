@@ -294,10 +294,20 @@ const launcher_ready_line = "launcher: ready count=";
 // once, before it runs anything; everything a drill binds or dials on the
 // host goes through these.
 threadlocal var slot: u16 = 0;
+/// Where this process's slots begin: 0, or what `--copies` gave a copy
+/// so that its ports are not another copy's.
+var slot_base: u16 = 0;
 const port_base: u16 = 31900;
 const port_span: u16 = 20;
+/// Where the slots of a copy or a lane have their ports. The first
+/// eight slots end at 32060, and the system hands out 32768 and up to
+/// outgoing connections: a lane whose ports were simply further along
+/// had one taken from under it by another drill's connection, and its
+/// first node never started.
+const far_port_base: u16 = 20000;
 fn hostPort(offset: u16) u16 {
-    return port_base + slot * port_span + offset;
+    if (slot < max_jobs) return port_base + slot * port_span + offset;
+    return far_port_base + (slot - max_jobs) * port_span + offset;
 }
 fn clusterPort() u16 {
     return hostPort(1);
@@ -332,6 +342,18 @@ fn tlsSrvPort() u16 {
 const guest_tls_port: u16 = 31910;
 const guest_locale_port: u16 = 31912;
 var guest_ports_lock: Io.Mutex = .init;
+/// The same between two runs started separately (`--lane`): a
+/// directory that one of them has made. It is under `zig-out/bin`,
+/// which every lane's own directory links to, so it is one place. One
+/// left by a run that was killed is taken over after a quarter hour.
+fn guestPortsHeld(take: bool) void {
+    const cmd = if (take)
+        "d=zig-out/bin/.guest-ports; until mkdir \"$d\" 2>/dev/null; do find \"$d\" -maxdepth 0 -mmin +15 -exec rmdir {} \\; 2>/dev/null; sleep 0.2; done"
+    else
+        "rmdir zig-out/bin/.guest-ports 2>/dev/null";
+    var child = std.process.spawn(io, .{ .argv = &.{ "sh", "-c", cmd }, .stdin = .ignore }) catch return;
+    _ = child.wait(io) catch {};
+}
 /// The fabric-login drill's own hub port: a listener the three-node
 /// drill left in TIME_WAIT must never be the one node 2 dials.
 fn floginPort() u16 {
@@ -359,6 +381,8 @@ pub fn main(init: std.process.Init) !u8 {
     var repeat: u32 = 1;
     var only: ?[]const u8 = null;
     var jobs_n: u16 = defaultJobs();
+    var copies: u16 = 1;
+    var lane: u16 = 0;
     var i: usize = 1;
     while (i < argv.len and std.mem.startsWith(u8, argv[i], "--")) {
         if (i + 1 >= argv.len) break;
@@ -366,6 +390,12 @@ pub fn main(init: std.process.Init) !u8 {
             repeat = std.fmt.parseInt(u32, argv[i + 1], 10) catch 0;
         } else if (std.mem.eql(u8, argv[i], "--jobs")) {
             jobs_n = std.fmt.parseInt(u16, argv[i + 1], 10) catch 0;
+        } else if (std.mem.eql(u8, argv[i], "--copies")) {
+            copies = std.fmt.parseInt(u16, argv[i + 1], 10) catch 0;
+        } else if (std.mem.eql(u8, argv[i], "--lane")) {
+            lane = std.fmt.parseInt(u16, argv[i + 1], 10) catch 0;
+        } else if (std.mem.eql(u8, argv[i], "--slot-base")) {
+            slot_base = std.fmt.parseInt(u16, argv[i + 1], 10) catch 0;
         } else if (std.mem.eql(u8, argv[i], "--only")) {
             only = argv[i + 1];
         } else if (std.mem.eql(u8, argv[i], "--arch")) {
@@ -394,8 +424,9 @@ pub fn main(init: std.process.Init) !u8 {
         } else break;
         i += 2;
     }
-    if ((require_kvm and (target_arch != .x86_64 or force_tcg)) or repeat == 0 or jobs_n == 0 or argv.len - i < 2 or (argv.len - i) % 2 != 0) {
-        std.debug.print("usage: runner [--repeat N] [--jobs N] [--only a,b] [--arch aarch64|x86_64] [--tcg | --require-kvm] [--limine DIR] [--ovmf FD] [--ovmf-vars FD] <name> <kernel> ...\n", .{});
+    if (copies > 1 or lane > 0) return runCopies(argv, copies, lane);
+    if ((require_kvm and (target_arch != .x86_64 or force_tcg)) or repeat == 0 or jobs_n == 0 or copies == 0 or argv.len - i < 2 or (argv.len - i) % 2 != 0) {
+        std.debug.print("usage: runner [--repeat N] [--jobs N] [--copies N] [--lane N] [--only a,b] [--arch aarch64|x86_64] [--tcg | --require-kvm] [--limine DIR] [--ovmf FD] [--ovmf-vars FD] <name> <kernel> ...\n", .{});
         return 2;
     }
     cwd.createDirPath(io, check_dir) catch {};
@@ -460,6 +491,81 @@ pub fn main(init: std.process.Init) !u8 {
     return 1;
 }
 
+/// `--copies N`: the whole run, N times over at once. A soak ran its
+/// repeats one after another because every run of a drill writes the
+/// same files (its log, its disk, its screenshots) and binds the same
+/// ports, so sixty tries at a failure that shows one time in ten were
+/// sixty runs in a row, forty minutes. Each copy is this program again
+/// in a directory of its own (`zig-out/soak/K`, which holds links to
+/// everything here but `zig-out/check`, so every path a drill is given
+/// or writes means the same thing there) with slots of its own for
+/// its ports. `--copies 8 --repeat 8` is sixty-four runs in the time
+/// of eight. Not for the two drills whose guests dial a fixed host
+/// port (`net`, `locale`): their copies would bind the same one.
+///
+/// `--lane N` is one such copy, in `zig-out/soak/laneN`, for a second
+/// run beside another that was started on its own: the x86_64 gate
+/// while the aarch64 one runs. The two drills with a fixed port wait
+/// for it across lanes (`guestPortsHeld`).
+fn runCopies(argv: []const []const u8, copies: u16, lane: u16) !u8 {
+    const farm =
+        \\set -e
+        \\d="zig-out/soak/$1"; shift
+        \\root=$(pwd)
+        \\rm -rf "$d"; mkdir -p "$d/zig-out/check"
+        \\for e in "$root"/* "$root"/.zig-cache; do
+        \\  b=$(basename "$e"); [ "$b" = zig-out ] || ln -s "$e" "$d/$b"
+        \\done
+        \\for e in "$root"/zig-out/*; do
+        \\  b=$(basename "$e"); [ "$b" = check ] || [ "$b" = soak ] || ln -s "$e" "$d/zig-out/$b"
+        \\done
+        \\cd "$d"; exec "$@"
+    ;
+    const started = Io.Clock.awake.now(io);
+    const kids = try gpa.alloc(?std.process.Child, copies);
+    for (kids, 0..) |*kid, k| {
+        var args: std.ArrayList([]const u8) = .empty;
+        const dir = if (lane > 0) try std.fmt.allocPrint(gpa, "lane{d}", .{lane}) else try std.fmt.allocPrint(gpa, "{d}", .{k});
+        const base = if (lane > 0) (16 + lane) * max_jobs else k * max_jobs;
+        try args.appendSlice(gpa, &.{ "sh", "-c", farm, "sh", dir, argv[0] });
+        try args.appendSlice(gpa, &.{ "--slot-base", try std.fmt.allocPrint(gpa, "{d}", .{base}) });
+        var a: usize = 1;
+        while (a < argv.len) : (a += 1) {
+            if (std.mem.eql(u8, argv[a], "--copies") or std.mem.eql(u8, argv[a], "--lane")) {
+                a += 1;
+                continue;
+            }
+            try args.append(gpa, argv[a]);
+        }
+        kid.* = std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore }) catch |e| blk: {
+            std.debug.print("runner: could not start copy {d}: {t}\n", .{ k, e });
+            break :blk null;
+        };
+    }
+    var failed: u16 = 0;
+    for (kids, 0..) |*kid, k| {
+        const ok = if (kid.*) |*c| blk: {
+            const term = c.wait(io) catch break :blk false;
+            break :blk term == .exited and term.exited == 0;
+        } else false;
+        if (!ok) {
+            failed += 1;
+            if (lane == 0) std.debug.print("copies: copy {d} FAILED (its logs: zig-out/soak/{d}/zig-out/check)\n", .{ k, k });
+        }
+    }
+    const wall = started.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    if (lane > 0) {
+        if (failed != 0) std.debug.print("lane {d}: its logs are in zig-out/soak/lane{d}/zig-out/check\n", .{ lane, lane });
+        return @intFromBool(failed != 0);
+    }
+    if (failed == 0) {
+        std.debug.print("copies: all {d} passed ({d}s wall)\n", .{ copies, @divTrunc(wall, 1000) });
+        return 0;
+    }
+    std.debug.print("copies: {d} of {d} FAILED ({d}s wall)\n", .{ failed, copies, @divTrunc(wall, 1000) });
+    return 1;
+}
+
 /// One drill to run: its spec (name already labelled), kernel image, and
 /// the result once a worker has run it `repeat` times.
 const Job = struct {
@@ -488,7 +594,7 @@ const Pool = struct {
     next: std.atomic.Value(usize) = .init(0),
 
     fn worker(p: *Pool, index: u16) void {
-        slot = index;
+        slot = slot_base + index;
         while (true) {
             const n = p.next.fetchAdd(1, .monotonic);
             if (n >= p.jobs.len) return;
@@ -516,6 +622,8 @@ fn runJob(j: *Job) void {
     const guest_dialed = j.spec.kind == .net or j.spec.kind == .localeupd;
     if (guest_dialed) guest_ports_lock.lockUncancelable(io);
     defer if (guest_dialed) guest_ports_lock.unlock(io);
+    if (guest_dialed) guestPortsHeld(true);
+    defer if (guest_dialed) guestPortsHeld(false);
     var ok = true;
     var runs: u32 = 0;
     while (ok and runs < j.repeat) : (runs += 1) {
@@ -1396,6 +1504,54 @@ fn listCount(content: []const u8, id: []const u8) u32 {
     const at = std.mem.lastIndexOf(u8, content, key) orelse return 0;
     const eol = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse content.len;
     return parseAfter(content[at..eol], "count=") orelse 0;
+}
+
+/// Open the browser's Site panel and leave it open with list `id`
+/// showing a second row (node 2, once membership has gossiped).
+///
+/// Site toggles the panel, and this went by the clock: click, wait a
+/// second (later four), and click again if the list was not there. On
+/// a loaded host the first click's panel was only slow to draw, the
+/// second closed it, and the list line the first had logged was then
+/// read as "open, two rows": the row's click landed on the page, and
+/// the drill failed as "the page was not hosted on node 2" (one run
+/// in a hundred at the gate's load, 2026-12-09). It goes by what the
+/// program says now: a click is done when it logs `action site`, the
+/// panel is open after an odd number of those, and its list counts
+/// only when it was logged after the last of them.
+fn openSiteList(spec: Spec, log1: []const u8, q: *Qmp, id: []const u8, never: []const u8) bool {
+    var kb: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&kb, "gui: list {s} ", .{id}) catch return false;
+    const act = "gui: action site";
+    var tries: usize = 0;
+    while (tries < 40) : (tries += 1) {
+        const before = std.mem.count(u8, readLog(log1), act);
+        const site = widgetCenter(readLog(log1), "site") orelse return sfail(spec, log1, "find the Site button");
+        if (!clickScanout(q, site[0], site[1])) return sfail(spec, log1, "click Site");
+        var waited: u32 = 0;
+        while (std.mem.count(u8, readLog(log1), act) <= before) : (waited += poll_ms) {
+            if (waited > 30_000) return sfail(spec, log1, "have a click on Site acted on");
+            sleepMs(poll_ms);
+        }
+        if (before % 2 == 0) {
+            // Open: its list is logged when it is drawn.
+            waited = 0;
+            while (waited <= 15_000) : (waited += poll_ms) {
+                const content = readLog(log1);
+                const acted = std.mem.lastIndexOf(u8, content, act).?;
+                if (std.mem.lastIndexOf(u8, content, key)) |at| {
+                    if (at > acted) {
+                        if (listCount(content, id) >= 2) return true;
+                        break; // open, and node 2 is not in it yet
+                    }
+                }
+                sleepMs(poll_ms);
+            }
+        }
+        sleepMs(500);
+    }
+    reportFailure(spec.name, never, log1);
+    return false;
 }
 
 fn waitListGeom(spec: Spec, log_path: []const u8, polls: *u64, id: []const u8) ?[4]u32 {
@@ -6047,16 +6203,7 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     // The Site panel's "Render on" list: this machine, then the live
     // peers. Node 2 appears once membership has gossiped; the panel is
     // toggled until it lists two rows.
-    var tries: usize = 0;
-    while (listCount(readLog(log1), "render") < 2) : (tries += 1) {
-        if (tries >= 40) {
-            reportFailure(spec.name, "the Render-on list never listed node 2", log1);
-            return false;
-        }
-        const site = widgetCenter(readLog(log1), "site") orelse return sfail(spec, log1, "find the Site button");
-        if (!clickScanout(&q, site[0], site[1])) return sfail(spec, log1, "click Site");
-        sleepMs(1000);
-    }
+    if (!openSiteList(spec, log1, &q, "render", "the Render-on list never listed node 2")) return false;
     const g = parseListGeom(readLog(log1), "render") orelse {
         reportFailure(spec.name, "could not parse the Render-on list's geometry", log1);
         return false;
@@ -6183,21 +6330,7 @@ fn runWebExit(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, go1[0], go1[1])) return sfail(spec, log1, "click Go");
     if (!try waitLogN(log1, "page t1: load failed", 1, "the direct load did not fail as it should", spec, polls)) return false;
     // Through node 2: the Site panel's "Fetch via" list, second row.
-    var tries: usize = 0;
-    while (listCount(readLog(log1), "exit") < 2) : (tries += 1) {
-        if (tries >= 40) {
-            reportFailure(spec.name, "the Fetch-via list never listed node 2", log1);
-            return false;
-        }
-        const site = widgetCenter(readLog(log1), "site") orelse return sfail(spec, log1, "find the Site button");
-        if (!clickScanout(&q, site[0], site[1])) return sfail(spec, log1, "click Site");
-        // Site toggles its panel: a second click on a panel that was
-        // only slow to draw closes it, and the row's click then lands
-        // on the page. Wait for the list for as long as a loaded host
-        // can take before deciding the click opened nothing new.
-        var waited: u32 = 0;
-        while (waited < 4000 and listCount(readLog(log1), "exit") < 2) : (waited += 100) sleepMs(100);
-    }
+    if (!openSiteList(spec, log1, &q, "exit", "the Fetch-via list never listed node 2")) return false;
     const g = parseListGeom(readLog(log1), "exit") orelse {
         reportFailure(spec.name, "could not parse the Fetch-via list's geometry", log1);
         return false;

@@ -179,7 +179,17 @@ an old volume was reproduced.
 stops that drill at its first failure (the repeats of one label run back
 to back in one worker). `-Djobs=N` becomes `--jobs N`, the number of
 drills in flight; `-Djobs=1` is the sequential mode — use it when hunting
-a hang, so contention is not a factor in what the dump shows. `-Donly=a,b` becomes `--only`:
+a hang, so contention is not a factor in what the dump shows.
+`-Dcopies=K` becomes `--copies K`: the runner starts itself K times,
+each in a directory of its own (`zig-out/soak/0` … with links to
+everything but `zig-out/check`) and with ports of its own, so the
+repeats of one drill run side by side; `-Dlane=N` is one such copy,
+for a second check beside another (`tools/gate.sh` runs the x86_64
+drills that way while the aarch64 ones run). The two drills whose
+guest dials a fixed host port (`net`, `locale`) take turns across
+lanes and must not be run as copies. `-Donly=a,b` becomes `--only`
+(and leaves out the host tests, which otherwise run before the
+drills; `-Dhost-tests=false` leaves them out of a whole run):
 labels not listed are skipped, and a bare name matches both its Debug
 and its `+rs` row. On any failure the runner copies the run's log to
 `<label>-failed.log`, which no later run overwrites — a failure that
@@ -392,7 +402,7 @@ Verify in QEMU rather than reason from memory.
 - The hang watchdog exists only in the system drills (`systemDrill`);
   the kernel-driven drills (`ipc`, `sched`, `vm` and the rest) rely on
   the runner's timeout and print no dumps on a hang.
-- `-Dsoak` repeats a whole drill; there is no way to repeat one step
+- `-Dsoak` (and `-Dcopies`) repeats a whole drill; there is no way to repeat one step
   inside it.
 - Host unit tests cover the pure libraries and the ABI, not the kernel:
   kernel code is tested only under QEMU.

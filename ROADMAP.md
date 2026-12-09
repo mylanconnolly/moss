@@ -748,10 +748,50 @@ core that was not yet its owner's when the spawn answered (a thread
 already there stayed until an owner's thread pushed it out); a
 reservation now clears the core and the spawn waits for it. Open:
 the gain on hardware is not measured, and should be smaller (what
-emulation made slow was waking a sleeping core); `webfab` and
-`webexit`, the two-machine drills, still take 4 to 15 s, cause not
-looked for; threads migrate less, so
-less of the gate exercises migration. Kept
+emulation made slow was waking a sleeping core); threads migrate
+less, so less of the gate exercises migration. The two-machine
+drills, looked at next (2026-12-09): `webfab` and `webexit` took 4 to
+15 s and failed about one run in ten with "the login form never
+rendered" and a core stalled with interrupts masked. The stall's
+report could only name the thread a stopped core was running, so the
+spinlocks were made to say more: a lock holds the number of the core
+that has it, each core notes the lock it waits for and the one it
+took last and from where, and the report prints the chain. It read:
+a core waiting for the shared buffers' lock, held by a core (making
+the login form's 4 MB buffer) waiting for the frame allocator's,
+held by the GPU driver's core in one search for 64 frames in a row,
+still running after three seconds and 13,000 steps in. So no
+deadlock, and a crawl: under emulation a core that runs with
+interrupts masked while one is pending is slowed enormously (the
+guess is the emulator's own lock, taken at every block of code in
+that state; not shown), and the cores spinning behind it are in the
+same state and make it worse. What sets it off is ours: a section
+longer than a tick with interrupts masked and others waiting. Both
+in the chain are shortened. A shared buffer's lock is held to take
+the object and no longer; its frames (up to nine megabytes) are
+taken, zeroed and given back with the lock let go. A search for
+frames in a row begins at the first frame that is memory, not at
+frame 0, and goes a byte of the map at a time over stretches all
+free or all taken. No stall in 170 runs, and the two drills take 4
+to 6 s. Open: whether the crawl is what is said; other long sections
+with interrupts masked are not looked for, and the report will name
+the next one. And the gate itself (the user: these runs are costing
+us): `zig build check` ran the host tests first, forty seconds,
+whatever was asked, so a one-second drill took forty-five and the
+gate ran them three times. A part of the gate (`-Donly`) leaves them
+out; `-Dcopies=K` runs the selection K times at once, each copy in a
+directory and with ports of its own, where a soak ran its repeats
+one after another; `tools/gate.sh` runs the two architectures side
+by side. The gate takes 195 s where it took 480, one drill 5 s where
+it took 45, and 120 runs of a flaky drill six minutes where they
+took forty. The first run of the gate that way failed, and of
+something that had been there all along: the harness opened the
+browser's Site panel by the clock (click, wait a second, click again
+if the list was not there), and on a loaded host the second click
+closed a panel that was only slow to draw, so "the page was not
+hosted on node 2" one run in a hundred. It goes by what the program
+logs now (`openSiteList`): ninety-six runs of ninety-six at six
+copies. Open: more than four drills at once is not tried. Kept
 from the hunt: the box pool began every search at its first chunk,
 and now begins at the first free one. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`

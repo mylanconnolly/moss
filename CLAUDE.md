@@ -14,8 +14,14 @@ frontier — every unstarted arc and every residual, kept current; the
   a GICv2 machine (`+gicv2` rows), + host unit tests; drills run 3 at a time on the M3
   (`-Djobs=N`, default cores/4), ~2 min; the net drill needs `openssl`
   on PATH. Run before every commit. Failure logs: `zig-out/check/*.log`.
-  `-Donly=a,b+rs` for a subset, `-Dsoak=N` to repeat (flaky hunts),
-  `-Djobs=1` to take contention out of a hang before reading its dump.
+  `-Donly=a,b+rs` for a subset (which skips the host tests: 5 s for one
+  drill, not 45), `-Dsoak=N` to repeat, `-Dcopies=K` to run the whole
+  selection K times at once (a flaky hunt: `-Donly=x -Dsoak=10
+  -Dcopies=6` is sixty runs in the time of ten; logs in
+  `zig-out/soak/K/zig-out/check`), `-Djobs=1` to take contention out
+  of a hang before reading its dump. `tools/gate.sh` is the whole gate
+  with both architectures side by side, ~3.5 min: use it before a
+  commit.
   `-Dhvf` runs it under Hypervisor.framework (10-20x faster; skips the
   four EL2 drills) — not the gate, but the speed a user sees; `run-gui
   -Dhvf` likewise.

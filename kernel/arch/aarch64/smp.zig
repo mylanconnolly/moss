@@ -54,6 +54,7 @@ pub fn bringUp() void {
         }
     }
     log.info("smp: {d} cores online", .{online.load(.acquire)});
+    @atomicStore(bool, &@import("../../lock.zig").watched, true, .monotonic);
 }
 
 export fn secondaryEntry() callconv(.c) noreturn {
