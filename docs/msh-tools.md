@@ -162,8 +162,20 @@ that count as changing something are the system's own, by name:
 `install`, `notify`, `share`, `unshare`, `passwd`, `update`,
 `wifi-join`, `wifi-leave`, `wifi-forget`, `net-configure`,
 `dispatch`, and a `>` redirect. A function of the file's own that
-calls one counts. A program's own command that the lint has not heard
-of does not, and neither does a function from a module.
+calls one counts, and so does a module's, called as `$m.name` where
+`let m = (use …)` is in scope: the module's file is read and the
+function looked into. A program's own command that the lint has not
+heard of does not count.
+
+A module is looked for on disk the way a program would find it, as
+nearly as a tool can tell. What is written after `use` is a path in
+the view a program is given, or a bare name the store resolves; so
+for a path, every folder from the linted file's own upward is tried
+as the view's top (`boot/` for `boot/scripts/x.msh`), and for a bare
+name `lib/msh/NAME.msh` under each. A module that is not found is
+not an error here and is simply not looked into. Only the function's
+own body and the module's other functions it calls are read; a
+function reached through a value (`let f = $m.tidy`) is not followed.
 
 **Unused, but not at the top.** A file's top-level `let`s are what a
 module exports (see [Modules](msh-modules.md)), so they are never

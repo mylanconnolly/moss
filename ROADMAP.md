@@ -619,8 +619,16 @@ values are kept in, a megabyte shared with them; it is now the line's
 memory, in blocks that are handed back when the walk's box is freed
 and used again by the next (`Pieces`), so the bound is the line's and
 a loop that asks for `uniq` each turn does not grow. Open with it: a
-verb that counts by a column without keeping rows does not exist; the
-lint does not see through a module's functions. And the HTTP server
+verb that counts by a column without keeping rows does not exist.
+The lint then saw through a module's functions (2026-12-09): for
+`$m.name` with `let m = (use …)` in scope it reads the module's file
+and looks into the function, and the module's own functions it calls.
+What follows `use` is a path in a view or a name in a store, neither
+of which a tool on a build machine has, so the file is looked for
+from each folder above the linted one (`boot/` for a script's path,
+`lib/msh/NAME.msh` for a name), and a module not found is not looked
+into. The language server does the same. Open: a function reached
+through a value (`let f = $m.tidy`) is not followed. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`
 is one host command that runs for as long as its script, and what it
 made for each request with the interpreter's allocator (the request

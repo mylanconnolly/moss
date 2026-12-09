@@ -119,6 +119,8 @@ pub const Ref = struct { start: u32, end: u32, binding: *Binding };
 const Linter = struct {
     a: std.mem.Allocator,
     src: []const u8,
+    /// The file's own path: where a module it uses is looked for from.
+    path: []const u8 = "",
     root: c.TSNode,
     diags: std.ArrayList(Diag) = .empty,
     scopes: std.ArrayList(*Scope) = .empty,
@@ -291,6 +293,11 @@ const Linter = struct {
     /// there is one.
     fn effectIn(l: *Linter, node: c.TSNode, s: *Scope, depth: u32) ?[]const u8 {
         if (ts.is(node, "redirect")) return ">";
+        // `$m.tidy …` where `m` is a module: what the module's function
+        // does, read from the module's file.
+        if (ts.is(node, "call")) if (ts.field(node, "callee")) |callee| {
+            if (l.moduleEffect(callee, s)) return ts.text(l.src, callee);
+        };
         if (ts.is(node, "command")) {
             const name = ts.text(l.src, ts.field(node, "name").?);
             if (inList(&effect_names, name)) return name;
@@ -307,6 +314,25 @@ const Linter = struct {
             if (l.effectIn(ts.child(node, i), s, depth)) |name| return name;
         }
         return null;
+    }
+
+    /// Is `callee` a function of a module (`$m.name`, with `let m = (use
+    /// …)` in scope) that does something? The module is read through
+    /// `module_loader`; one that cannot be found says nothing.
+    fn moduleEffect(l: *Linter, callee: c.TSNode, s: *Scope) bool {
+        if (!ts.is(callee, "field_access")) return false;
+        const base = ts.child(callee, 0);
+        const name_node = ts.field(callee, "field") orelse return false;
+        if (!ts.is(base, "variable")) return false;
+        const b = s.resolve(varName(ts.text(l.src, base))) orelse return false;
+        if (b.kind != .let or b.stmt_end <= b.at) return false;
+        const stmt = c.ts_node_descendant_for_byte_range(l.root, b.at, b.stmt_end);
+        const module = useOf(l.src, stmt) orelse return false;
+        const load = module_loader orelse return false;
+        const text = load(l.a, l.path, module) orelse return false;
+        const tree = ts.Tree.parse(text) catch return false;
+        defer tree.deinit();
+        return defDoes(text, tree.root(), ts.text(l.src, name_node), 0);
     }
 
     /// In a string a variable is `${name}`, braces always. The grammar
@@ -516,6 +542,89 @@ const effect_names = [_][]const u8{
     "wifi-join",  "wifi-leave",  "wifi-forget",   "net-configure",       "dispatch",
 };
 
+/// How the lint reads a module another file uses: `from` is the file
+/// being linted, `module` what it wrote after `use`. The command-line
+/// tool sets it to look on disk; unset, modules are not looked into.
+pub var module_loader: ?*const fn (a: std.mem.Allocator, from: []const u8, module: []const u8) ?[]const u8 = null;
+
+/// What a statement `use`s, if it does: `let m = (use lib/x.msh)`.
+fn useOf(src: []const u8, node: c.TSNode) ?[]const u8 {
+    if (ts.is(node, "command") and std.mem.eql(u8, ts.text(src, ts.field(node, "name").?), "use")) {
+        const arg = ts.field(node, "argument") orelse return null;
+        return std.mem.trim(u8, ts.text(src, arg), "\"");
+    }
+    var i: u32 = 0;
+    while (i < ts.childCount(node)) : (i += 1) {
+        if (useOf(src, ts.child(node, i))) |m| return m;
+    }
+    return null;
+}
+
+/// Does the module's top-level `def name` do something: call one of
+/// `effect_names`, redirect, or call another of the module's own
+/// functions that does?
+fn defDoes(src: []const u8, root: c.TSNode, name: []const u8, depth: u32) bool {
+    var i: u32 = 0;
+    while (i < ts.childCount(root)) : (i += 1) {
+        const stmt = ts.child(root, i);
+        if (!ts.is(stmt, "def_statement")) continue;
+        if (!std.mem.eql(u8, ts.text(src, ts.field(stmt, "name").?), name)) continue;
+        return doesIn(src, root, ts.field(stmt, "body").?, depth);
+    }
+    return false;
+}
+
+fn doesIn(src: []const u8, root: c.TSNode, node: c.TSNode, depth: u32) bool {
+    if (ts.is(node, "redirect")) return true;
+    if (ts.is(node, "command")) {
+        const name = ts.text(src, ts.field(node, "name").?);
+        if (inList(&effect_names, name)) return true;
+        if (depth < 4 and defDoes(src, root, name, depth + 1)) return true;
+    }
+    var i: u32 = 0;
+    while (i < ts.childCount(node)) : (i += 1) {
+        if (doesIn(src, root, ts.child(node, i), depth)) return true;
+    }
+    return false;
+}
+
+/// A module's file, for the command-line tool. What is written after
+/// `use` is a path in the view a program is given, or a bare name the
+/// store resolves; on disk the view's top is some folder above the
+/// file (`boot/` for `boot/scripts/x.msh`), and the store's modules
+/// are `lib/msh/NAME.msh`. So: every folder from the file's own
+/// upward, the first where the module is found.
+var loader_io: std.Io = undefined;
+
+/// Have modules read from disk (the command-line tool, and the
+/// language server, whose files are named by `file://` addresses).
+pub fn modulesFromDisk(io: std.Io) void {
+    loader_io = io;
+    module_loader = loadFromDisk;
+}
+
+fn loadFromDisk(a: std.mem.Allocator, from_named: []const u8, module: []const u8) ?[]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const bare = std.mem.indexOfScalar(u8, module, '/') == null;
+    const from = if (std.mem.startsWith(u8, from_named, "file://")) from_named["file://".len..] else from_named;
+    var dir: []const u8 = std.fs.path.dirname(from) orelse "";
+    while (true) {
+        const candidate = (if (bare)
+            std.fs.path.join(a, &.{ dir, "lib", "msh", std.fmt.allocPrint(a, "{s}.msh", .{module}) catch return null })
+        else
+            std.fs.path.join(a, &.{ dir, module })) catch return null;
+        if (cwd.readFileAlloc(loader_io, candidate, a, .limited(4 << 20))) |text| return text else |_| {}
+        // Above a path given from where the tool was run (`main.msh`,
+        // run in its own folder) are that folder's parents.
+        if (std.fs.path.isAbsolute(dir)) {
+            dir = std.fs.path.dirname(dir) orelse return null;
+        } else if (dir.len == 0 or std.mem.endsWith(u8, dir, "..")) {
+            if (dir.len >= 8 * 3 - 1) return null; // eight folders up is far enough
+            dir = (if (dir.len == 0) a.dupe(u8, "..") else std.fs.path.join(a, &.{ dir, ".." })) catch return null;
+        } else dir = std.fs.path.dirname(dir) orelse "";
+    }
+}
+
 fn inList(list: []const []const u8, name: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
@@ -661,7 +770,7 @@ pub fn analyze(a: std.mem.Allocator, path: []const u8, src: []const u8) Error!An
     const tree = try ts.Tree.parse(src);
     errdefer tree.deinit();
     const root = tree.root();
-    var l = Linter{ .a = a, .src = src, .root = root };
+    var l = Linter{ .a = a, .src = src, .path = path, .root = root };
     const top = try l.newScope(null, true, 0, @intCast(src.len));
     if (c.ts_node_has_error(root)) {
         try l.syntax(root);
@@ -689,6 +798,7 @@ pub fn lint(a: std.mem.Allocator, path: []const u8, src: []const u8) Error![]Dia
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const a = init.arena.allocator();
+    modulesFromDisk(io);
     var files: std.ArrayList([]const u8) = .empty;
     var stdin: ?[]const u8 = null;
     var it = std.process.Args.Iterator.init(init.minimal.args);
@@ -959,6 +1069,53 @@ test "a map that does something, feeding a stage that stops early" {
         \\$files | map { $it.size * 2 } | find { $it > 10 }
         \\let all = ($files | map { rm $it.name })
         \\$all | first 5
+        \\
+    , &.{});
+}
+
+test "a map that does something through a module's function" {
+    const Fake = struct {
+        fn load(_: std.mem.Allocator, from: []const u8, module: []const u8) ?[]const u8 {
+            if (!std.mem.eql(u8, from, "test.msh")) return null;
+            if (std.mem.eql(u8, module, "scripts/files.msh") or std.mem.eql(u8, module, "files")) return 
+            \\def size-of [f] { $f.size }
+            \\def tidy [f] { rm $f.name }
+            \\def careful [f] { if $f.size > 0 { tidy $f } }
+            \\def log [f] { echo $f.name > seen.txt }
+            \\
+            ;
+            return null;
+        }
+    };
+    module_loader = Fake.load;
+    defer module_loader = null;
+    try expectDiags(
+        \\let m = (use scripts/files.msh)
+        \\let files = (ls data)
+        \\$files | map { $m.tidy $it } | first 5
+        \\$files | map { $m.careful $it } | find { $it == 1 }
+        \\$files | map { $m.log $it } | any { true }
+        \\let lib = (use files)
+        \\$files | map { $lib.tidy $it } | first
+        \\
+    , &.{
+        "3:10: `map` runs its block only for the items `first` asks for, and this block does something (`$m.tidy`): use `each` to do it for every item, or put `eager` before `first`",
+        "4:10: `map` runs its block only for the items `find` asks for, and this block does something (`$m.careful`): use `each` to do it for every item, or put `eager` before `find`",
+        "5:10: `map` runs its block only for the items `any` asks for, and this block does something (`$m.log`): use `each` to do it for every item, or put `eager` before `any`",
+        "7:10: `map` runs its block only for the items `first` asks for, and this block does something (`$lib.tidy`): use `each` to do it for every item, or put `eager` before `first`",
+    });
+    // A function that does nothing, one the module does not have, a
+    // module that is not found, a name that is no module: nothing.
+    try expectDiags(
+        \\let m = (use scripts/files.msh)
+        \\let gone = (use scripts/none.msh)
+        \\let r = { tidy: 1 }
+        \\let files = (ls data)
+        \\$files | map { $m.size-of $it } | first 5
+        \\$files | map { $m.unknown $it } | first 5
+        \\$files | map { $gone.tidy $it } | first 5
+        \\$files | map { $r.tidy $it } | first 5
+        \\$files | map { $m.tidy $it } | eager | first 5
         \\
     , &.{});
 }

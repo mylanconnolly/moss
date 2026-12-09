@@ -389,6 +389,7 @@ fn int(v: json.Value, name: []const u8) error{BadParams}!u32 {
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = std.heap.c_allocator;
+    mshlint.modulesFromDisk(io); // a module's functions are looked into, as the command-line lint does
     var s = Server{ .gpa = gpa };
     defer s.deinit();
     var rbuf: [1 << 16]u8 = undefined;
