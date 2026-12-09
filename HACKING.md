@@ -283,7 +283,18 @@ prompt only; remember the `?` after a stage that answers a result). A LANGUAGE f
 values, syntax, an operator) belongs in `lib/mshl.zig` with a host test
 beside it — `zig test lib/mshl.zig` runs in a second, every test under
 the leak-detecting allocator, so a value that escapes without being
-counted fails the test; the QEMU check is for integration. A change to
+counted fails the test; the QEMU check is for integration. In the
+evaluator's hot path an answer is written through a pointer (`evalInto`,
+`callInto`, `pullInto`, `liftIn`), never returned: a returned `Error!Value`
+is copied at every step, and that was most of what a calculation cost
+(`zig build-exe -OReleaseSafe --dep mshl -Mroot=tools/bench/mshbench.zig
+-Mmshl=lib/mshl.zig`, then `perf record` on `tools/bench/msh.txt`, is
+how it was found). Never `out.* = f(out.*)` in one step. A new verb
+goes in `builtin_sigs` and in one of `verbs1`…`verbs9` as `verb ==
+vid("name")`. A host whose scripts may recurse deep gives
+`Host.stack` and the three `Limits.stack_*` (see `usys.deep_stack`
+and the top of `user/shell.zig`); run the interpreter's tests with
+`-OReleaseSafe` too after touching `onStack`. A change to
 the *syntax* also changes `tools/tree-sitter-mshl/grammar.js`, with a
 corpus entry for it (`tree-sitter generate && tree-sitter test`; record
 a new tree with `tree-sitter test -u` and read it before trusting it),

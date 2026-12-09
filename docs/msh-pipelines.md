@@ -557,8 +557,8 @@ Time, a little for every item at every step. Asking for the next item
 is cheap. A step that calls a function (`map`, `filter`, `where`,
 `reduce`, `each`) calls it once an item, and that call is most of the
 cost. On the machine moss is built on a million items through one such
-step take about a fifth of a second, and a million only counted take
-a thirtieth; a Raspberry Pi is slower.
+step take about 60 milliseconds, and a million only counted take 15;
+a Raspberry Pi is slower.
 
 So it matters what an item is. A file's lines
 ([`read-lines`](commands/read-lines.md)) and a connection's

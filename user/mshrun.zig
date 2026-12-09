@@ -43,6 +43,14 @@ const Value = mshl.Value;
 /// and so must what was already in use when the interpreter began.
 const stack_pages = 128;
 const stack_reserve = 176 << 10;
+/// How much more stack calls may take once they have nested past this
+/// one, a piece at a time and given back as they return (see
+/// `usys.deep_stack`): some thousands of levels, and the end of a
+/// function that calls itself without stopping. It is set a little
+/// under what a line's memory lets calls nest anyway (each one that
+/// waits holds its names there), so that a recursion without end is
+/// told it is one.
+const stack_room = 4 << 20;
 
 comptime {
     asm (usys.imageHeaderStack("mshrun", stack_pages));
@@ -391,6 +399,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     interp.limits.loop_turns = null;
     interp.limits.call_depth = 1 << 20; // bounded by the stack, below
     interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
+    interp.limits.stack_reserve = stack_reserve;
+    interp.limits.stack_room = stack_room;
+    interp.host.stack = .{ .ctx = usys.deep_stack.ctx, .take = usys.deep_stack.take, .give = usys.deep_stack.give };
     // The script: from the boot archive when it is granted and holds the
     // path (a drill's script is an archive path, even when the unit also
     // has a filesystem view for its data), else from the view.
@@ -448,6 +459,9 @@ fn serveRemote(chan_h: u64) noreturn {
     interp.limits.loop_turns = null;
     interp.limits.call_depth = 1 << 20; // bounded by the stack, below
     interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
+    interp.limits.stack_reserve = stack_reserve;
+    interp.limits.stack_room = stack_room;
+    interp.host.stack = .{ .ctx = usys.deep_stack.ctx, .take = usys.deep_stack.take, .give = usys.deep_stack.give };
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .peer_dead) usys.exit(0);
@@ -648,6 +662,9 @@ fn serveWorker(chan_h: u64, pinned: ?[]const u8) noreturn {
                 interp.limits.loop_turns = null;
                 interp.limits.call_depth = 1 << 20; // bounded by the stack, below
                 interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
+                interp.limits.stack_reserve = stack_reserve;
+                interp.limits.stack_room = stack_room;
+                interp.host.stack = .{ .ctx = usys.deep_stack.ctx, .take = usys.deep_stack.take, .give = usys.deep_stack.give };
                 const sock = netcmds.socketValue(&interp, &net.?, q.idx) catch {
                     stash_len = 0;
                     stash_failed = true;
@@ -723,6 +740,9 @@ fn runJob(b: [*]u8, in_len: usize, buf_len: usize) struct { len: usize, failed: 
     interp.limits.loop_turns = null;
     interp.limits.call_depth = 1 << 20; // bounded by the stack, below
     interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
+    interp.limits.stack_reserve = stack_reserve;
+    interp.limits.stack_room = stack_room;
+    interp.host.stack = .{ .ctx = usys.deep_stack.ctx, .take = usys.deep_stack.take, .give = usys.deep_stack.give };
     const outcome = runHandler(&interp, handler_src[0..handler_len], in_text);
     const text = switch (outcome) {
         .value => |t| t,

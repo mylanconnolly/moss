@@ -715,11 +715,21 @@ pub const Scope = struct {
 
     fn find(s: *Scope, name: []const u8) ?*Slot {
         for (s.names.items, 0..) |n, i| {
-            if (std.mem.eql(u8, n, name)) return &s.slots.items[i];
+            if (nameEq(n, name)) return &s.slots.items[i];
         }
         return null;
     }
 };
+
+/// Are two names the same? Asked for every name a program reads, of
+/// every name in reach, so the common answer (no: another length,
+/// another first letter) is given without a call.
+inline fn nameEq(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (a.ptr == b.ptr or a.len == 0) return true;
+    if (a[0] != b[0]) return false;
+    return std.mem.eql(u8, a[1..], b[1..]);
+}
 
 /// A function call's locals: captures, parameters, `$in`, and every
 /// `let` in the body. The lists are the line's memory and are used
@@ -731,7 +741,6 @@ const Frame = struct {
     /// out when a loop's turn first needs to know, and kept until the
     /// name is bound again.
     refs: std.ArrayList(Refs) = .empty,
-    input: ?Value,
     /// What this call answers is carried on by its caller (`reduce`).
     carry: bool = false,
 
@@ -740,15 +749,37 @@ const Frame = struct {
     fn get(f: *Frame, name: []const u8) ?Value {
         var i = f.names.items.len;
         while (i > 0) : (i -= 1) {
-            if (std.mem.eql(u8, f.names.items[i - 1], name)) return f.vals.items[i - 1];
+            if (nameEq(f.names.items[i - 1], name)) return f.vals.items[i - 1];
         }
         return null;
+    }
+
+    /// Room for the `n` names a call begins with. A new frame is given
+    /// what it asks for and a little over, and no more: the lists'
+    /// own way of growing gave a frame of two names 630 bytes, and a
+    /// function that calls itself and waits holds a frame a level, so
+    /// that was what bounded how deep it could go in a line's memory.
+    fn room(f: *Frame, a: std.mem.Allocator, n: usize) Error!void {
+        if (f.names.capacity >= n) return;
+        const want = @max(n + 2, 4);
+        try f.names.ensureTotalCapacityPrecise(a, want);
+        try f.vals.ensureTotalCapacityPrecise(a, want);
+        try f.refs.ensureTotalCapacityPrecise(a, want);
+    }
+
+    /// One more name, in room already made. A name already there is
+    /// hidden by it (names are looked for from the newest), which is
+    /// what a parameter does to a capture of the same name.
+    fn push(f: *Frame, name: []const u8, v: *const Value) void {
+        f.names.appendAssumeCapacity(name);
+        f.vals.appendAssumeCapacity(v.*);
+        f.refs.appendAssumeCapacity(.unknown);
     }
 
     fn set(f: *Frame, a: std.mem.Allocator, name: []const u8, v: Value) Error!void {
         var i = f.names.items.len;
         while (i > 0) : (i -= 1) {
-            if (std.mem.eql(u8, f.names.items[i - 1], name)) {
+            if (nameEq(f.names.items[i - 1], name)) {
                 f.vals.items[i - 1] = v;
                 f.refs.items[i - 1] = .unknown;
                 return;
@@ -781,6 +812,21 @@ pub const Host = struct {
     /// stop? Asked now and then while a loop turns and calls are made;
     /// a host with nobody to ask leaves it unset.
     interrupted: ?*const fn (ctx: *anyopaque) bool = null,
+    /// More stack, for calls that nest deeper than the host's own goes;
+    /// a host with none to give leaves it unset, and its own stack is
+    /// then the bound.
+    stack: ?StackSource = null,
+};
+
+/// Where a host finds more stack when its own runs low (see
+/// `Limits.stack_floor`): memory of its own choosing, a piece at a
+/// time, each taken when calls nest that deep and handed back when
+/// they have returned. `take` answers `bytes` of memory or null when
+/// there is none; `give` has back exactly what a `take` answered.
+pub const StackSource = struct {
+    ctx: *anyopaque,
+    take: *const fn (ctx: *anyopaque, bytes: usize) ?[]align(16) u8,
+    give: *const fn (ctx: *anyopaque, piece: []align(16) u8) void,
 };
 
 /// How far one line may go before it is taken for a mistake. They are
@@ -802,20 +848,27 @@ pub const Limits = struct {
     /// this is the stack itself, with whatever the host keeps back for
     /// the commands a function may run at the bottom of it.
     stack_floor: usize = 0,
+    /// How much stack, in all, calls may take from the host's
+    /// `stack` source once they have passed the floor; 0 for none.
+    stack_room: usize = 0,
+    /// What is kept back at the bottom of each piece taken, as the
+    /// floor keeps it back on the host's own stack: room for the
+    /// commands a function may run there.
+    stack_reserve: usize = 0,
 };
 
 /// Commands and keywords defined by the language itself.
 pub const builtin_names = [_][]const u8{
-    "echo",   "len",       "first",   "last",      "reverse",  "where",      "sort-by", "select",
-    "sort",   "uniq",      "group-by", "take-while", "skip-while", "collect",
-    "get",    "merge",     "lines",   "keys",      "let",      "def",        "fn",      "if",
-    "for",    "while",     "match",   "try",       "use",      "not",        "and",     "or",
-    "true",   "false",     "null",    "else",      "in",       "ok",         "err",     "map",
-    "filter", "reduce",    "any",     "all",       "find",     "range",      "join",    "split",
-    "str",    "int",       "float",   "round",     "floor",    "ceil",       "type",    "shape",
-    "check",  "signature", "to-data", "from-data", "to-bytes", "from-bytes", "to-json", "from-json",
-    "each",   "eager",     "chunk",   "to-ints",   "bits",     "from-bits",
-    "bit-and", "bit-or",   "bit-xor", "bit-not",   "shift-left", "shift-right",
+    "echo",       "len",         "first",    "last",       "reverse",    "where",     "sort-by", "select",
+    "sort",       "uniq",        "group-by", "take-while", "skip-while", "collect",   "get",     "merge",
+    "lines",      "keys",        "let",      "def",        "fn",         "if",        "for",     "while",
+    "match",      "try",         "use",      "not",        "and",        "or",        "true",    "false",
+    "null",       "else",        "in",       "ok",         "err",        "map",       "filter",  "reduce",
+    "any",        "all",         "find",     "range",      "join",       "split",     "str",     "int",
+    "float",      "round",       "floor",    "ceil",       "type",       "shape",     "check",   "signature",
+    "to-data",    "from-data",   "to-bytes", "from-bytes", "to-json",    "from-json", "each",    "eager",
+    "chunk",      "to-ints",     "bits",     "from-bits",  "bit-and",    "bit-or",    "bit-xor", "bit-not",
+    "shift-left", "shift-right",
 };
 
 /// The builtins' signatures: what each takes and answers, checked at
@@ -901,10 +954,102 @@ const builtin_sigs = [_]BuiltinSig{
 /// A builtin's signature, or null for a name that is not one (or
 /// `where`, which takes an expression).
 pub fn builtinSignature(name: []const u8) ?Signature {
-    for (builtin_sigs) |b| {
-        if (std.mem.eql(u8, b.name, name)) return b.sig;
+    return builtin_sigs[verbOf(name) orelse return null].sig;
+}
+
+/// Which of the language's own verbs a name is: its place in
+/// `builtin_sigs`. A call finds this out once, the first time it is
+/// made, and keeps it (`Call.verb`); found by name every time, a verb
+/// called on each of a million items was mostly the looking.
+fn verbOf(name: []const u8) ?u8 {
+    for (builtin_sigs, 0..) |b, i| {
+        if (nameEq(b.name, name)) return @intCast(i);
     }
     return null;
+}
+
+/// The same for a name written in this file, worked out when it is
+/// compiled: a verb `builtin` answers to and the table does not hold
+/// does not build.
+inline fn vid(comptime name: []const u8) u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        for (builtin_sigs, 0..) |b, i| {
+            if (std.mem.eql(u8, b.name, name)) break :blk i;
+        }
+        @compileError("builtin_sigs has no '" ++ name ++ "'");
+    };
+}
+
+/// What a call's name is when it is no function of the program's.
+const verb_unset: u8 = 0xff;
+const verb_host: u8 = 0xfe;
+const verb_where: u8 = 0xfd;
+
+/// The verbs that take what is piped to them an item at a time, and
+/// so are handed a list still to be made as it is.
+const takes_items: [builtin_sigs.len]bool = blk: {
+    const names = [_][]const u8{ "map", "filter", "take-while", "skip-while", "first", "each", "reduce", "any", "all", "find", "len", "eager", "join", "chunk", "uniq", "sort", "sort-by", "last" };
+    var out = [1]bool{false} ** builtin_sigs.len;
+    for (names) |n| out[vid(n)] = true;
+    break :blk out;
+};
+
+/// Run `f(ctx)` with the stack beginning at `top` (the high end of a
+/// piece of memory, a multiple of 16), and come back to this one. The
+/// only machine code the language has: there is no other way to say
+/// where the stack is. It keeps the frame register, which every
+/// function it could call gives back as it found it, and finds its
+/// own stack again through that.
+fn onStackCode() callconv(.naked) void {
+    switch (@import("builtin").cpu.arch) {
+        .x86_64 => asm volatile (
+            \\ push %%rbp
+            \\ mov %%rsp, %%rbp
+            \\ mov %%rdi, %%rsp
+            \\ mov %%rdx, %%rdi
+            \\ call *%%rsi
+            \\ mov %%rbp, %%rsp
+            \\ pop %%rbp
+            \\ ret
+        ),
+        .aarch64 => asm volatile (
+            \\ stp x29, x30, [sp, #-16]!
+            \\ mov x29, sp
+            \\ mov sp, x0
+            \\ mov x0, x2
+            \\ blr x1
+            \\ mov sp, x29
+            \\ ldp x29, x30, [sp], #16
+            \\ ret
+        ),
+        else => unreachable,
+    }
+}
+const can_hop = switch (@import("builtin").cpu.arch) {
+    .x86_64, .aarch64 => true,
+    else => false,
+};
+fn onStack(top: usize, f: *const fn (*anyopaque) callconv(.c) void, ctx: *anyopaque) void {
+    const hop: *const fn (usize, *const fn (*anyopaque) callconv(.c) void, *anyopaque) callconv(.c) void = @ptrCast(&onStackCode);
+    hop(top, f, ctx);
+}
+
+/// Room for `n` of something, to be written before anything reads it.
+/// An allocator's own `alloc` writes over what it hands out in a build
+/// that checks, which for the small things a program makes all the
+/// time (a call's arguments, a record's fields) was a sixth of the work.
+fn rawAlloc(a: std.mem.Allocator, comptime T: type, n: usize) Error![]T {
+    if (debug_build) return a.alloc(T, n);
+    if (n == 0) return &.{};
+    const p = a.rawAlloc(n * @sizeOf(T), .of(T), @returnAddress()) orelse return Error.OutOfMemory;
+    return @as([*]T, @ptrCast(@alignCast(p)))[0..n];
+}
+
+fn rawDupe(a: std.mem.Allocator, comptime T: type, src: []const T) Error![]T {
+    const out = try rawAlloc(a, T, src.len);
+    @memcpy(out, src);
+    return out;
 }
 
 /// A signature as one line: `first [count?: int] (input: list) -> list`.
@@ -1295,10 +1440,18 @@ pub const Interp = struct {
     /// Set when the host said stop: an error no `try` catches.
     stopped: bool = false,
     polls: u32 = 0,
+    /// The stack taken from the host beyond its own (see `callDeeper`):
+    /// the floor of the piece calls are on now (0 on the host's own),
+    /// how many pieces and how many bytes are in use, and one piece
+    /// kept ready while calls are still being made.
+    deep_floor: usize = 0,
+    deep_pieces: u8 = 0,
+    deep_bytes: usize = 0,
+    deep_spare: ?[]align(16) u8 = null,
     /// What came down the pipe to the stage being evaluated: `$in`
     /// there (`5 | $in + 1`, `x | match $in { … }`). A function's own
     /// `$in` is its frame's; this is unset for the length of a call.
-    stage_in: ?Value = null,
+    stage_in: ?*const Value = null,
     call_depth: usize = 0,
     /// A function ended by calling another: what `callOnce` answered
     /// is that call (see `tailTo`), not an answer.
@@ -1403,6 +1556,7 @@ pub const Interp = struct {
             s.held = false;
         }
         self.reclaim();
+        self.deepDone();
     }
 
     /// Parse and evaluate one program; the value of its last statement is
@@ -1437,7 +1591,9 @@ pub const Interp = struct {
     }
 
     fn settleStmt(self: *Interp, stmt: *Node) Error!Value {
-        return self.settle(try self.evalStmt(stmt));
+        var v: Value = undefined;
+        try self.evalStmt(stmt, &v);
+        return self.settle(v);
     }
 
     /// Run a script the way the prompt runs lines: every top-level
@@ -1693,13 +1849,29 @@ pub const Interp = struct {
 
     /// Leave with an answer: it is copied out first.
     fn leaveWith(self: *Interp, reg: Region, v: Value) Error!Value {
-        self.moved_pieces.clearRetainingCapacity();
-        const out = self.lift(reg.parent, self.youngOf(reg), v) catch |e| {
+        var out = v;
+        try self.leaveWithAt(reg, &out);
+        return out;
+    }
+
+    /// The same, with the answer where it is. One that is all in
+    /// itself (a number, a truth) or is held elsewhere (a function)
+    /// has nothing to copy.
+    fn leaveWithAt(self: *Interp, reg: Region, v: *Value) Error!void {
+        switch (v.*) {
+            .nothing, .bool, .int, .float, .func, .handle => {},
+            else => try self.liftAt(reg, v),
+        }
+        self.leave(reg);
+    }
+
+    noinline fn liftAt(self: *Interp, reg: Region, v: *Value) Error!void {
+        self.moved_pieces.items.len = 0;
+        const y = self.youngOf(reg);
+        self.liftIn(reg.parent, &y, v) catch |e| {
             self.leaveFailed(reg);
             return e;
         };
-        self.leave(reg);
-        return out;
     }
 
     /// What `reg` made, and where it goes when it is copied out.
@@ -1745,8 +1917,7 @@ pub const Interp = struct {
 
         const To = union(enum) { copy, line, stack: *Stack };
 
-
-        fn has(y: Young, addr: usize, len: usize) bool {
+        fn has(y: *const Young, addr: usize, len: usize) bool {
             if (len == 0) return false;
             if (y.stack.young(y.mark, addr)) return true;
             for (y.going) |b| if (!b.scratch and b.arena.has(addr)) return true;
@@ -1760,7 +1931,7 @@ pub const Interp = struct {
     /// times, and needed twice its size each time. The piece is
     /// remembered: whatever else is in it has moved too, and is still
     /// to be looked into (see `inMoved`).
-    fn moved(self: *Interp, y: Young, addr: usize, bytes: usize) bool {
+    fn moved(self: *Interp, y: *const Young, addr: usize, bytes: usize) bool {
         if (y.to == .copy or bytes < move_min) return false;
         self.moved_pieces.ensureUnusedCapacity(self.line, 1) catch return false;
         const piece = y.stack.give(y.mark, addr) orelse return false;
@@ -1791,57 +1962,83 @@ pub const Interp = struct {
     /// `v` with every part of it that is in `y` copied into `a`; the
     /// parts made before are shared, not copied, and not looked into
     /// (nothing old points at anything new).
-    noinline fn lift(self: *Interp, a: std.mem.Allocator, y: Young, v: Value) Error!Value {
-        switch (v) {
-            .nothing, .bool, .int, .float => return v,
-            .func, .handle => return v,
-            .str => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .str = try self.liftBytes(a, t) } else v,
-            .bytes => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .bytes = try self.liftBytes(a, t) } else v,
-            .list => |l| return .{ .list = try self.liftVals(a, y, l) },
-            .record => |r| return .{ .record = .{ .keys = try self.liftStrs(a, y, r.keys), .vals = try self.liftVals(a, y, r.vals) } },
-            .table => |t| {
-                const cols = try self.liftStrs(a, y, t.cols);
+    fn lift(self: *Interp, a: std.mem.Allocator, y: Young, v: Value) Error!Value {
+        var out = v;
+        try self.liftIn(a, &y, &out);
+        return out;
+    }
+
+    /// The same, for a value where it is: what it holds that is young
+    /// is copied, and the value is made to name the copies. A value
+    /// passed about whole to be answered whole was copied at every
+    /// step, as answers were (see `evalNode`).
+    noinline fn liftIn(self: *Interp, a: std.mem.Allocator, y: *const Young, v: *Value) Error!void {
+        switch (v.*) {
+            .nothing, .bool, .int, .float => {},
+            .func, .handle => {},
+            .str => |*t| {
+                if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) t.* = try self.liftBytes(a, t.*);
+            },
+            .bytes => |*t| {
+                if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) t.* = try self.liftBytes(a, t.*);
+            },
+            .list => |*l| l.* = try self.liftVals(a, y, l.*),
+            .record => |*r| {
+                r.keys = try self.liftStrs(a, y, r.keys);
+                r.vals = try self.liftVals(a, y, r.vals);
+            },
+            .table => |*t| {
+                t.cols = try self.liftStrs(a, y, t.cols);
                 if (!y.has(@intFromPtr(t.rows.ptr), t.rows.len)) {
                     if (self.inMoved(@intFromPtr(t.rows.ptr), t.rows.len)) {
                         for (@constCast(t.rows)) |*r| r.* = try self.liftVals(a, y, r.*);
                     }
-                    return .{ .table = .{ .cols = cols, .rows = t.rows } };
+                    return;
                 }
                 const rows = try a.alloc([]const Value, t.rows.len);
                 for (t.rows, 0..) |r, i| rows[i] = try self.liftVals(a, y, r);
-                return .{ .table = .{ .cols = cols, .rows = rows } };
+                t.rows = rows;
             },
-            .result => |r| {
+            .result => |*rp| {
+                const r = rp.*;
                 if (!y.has(@intFromPtr(r), 1)) {
-                    if (self.inMoved(@intFromPtr(r), 1)) @constCast(r).val = try self.lift(a, y, r.val);
-                    return v;
+                    if (self.inMoved(@intFromPtr(r), 1)) try self.liftIn(a, y, &@constCast(r).val);
+                    return;
                 }
                 const out = try a.create(Result);
-                out.* = .{ .ok = r.ok, .val = try self.lift(a, y, r.val) };
-                return .{ .result = out };
+                out.* = .{ .ok = r.ok, .val = r.val };
+                try self.liftIn(a, y, &out.val);
+                rp.* = out;
             },
-            .shape => |sh| return if (y.has(@intFromPtr(sh), 1) or self.inMoved(@intFromPtr(sh), 1)) .{ .shape = try dupShapePtr(a, sh) } else v,
-            .seq => |q| {
-                if (!y.has(@intFromPtr(q), 1) and !self.inMoved(@intFromPtr(q), 1)) return v;
+            .shape => |*sh| {
+                if (y.has(@intFromPtr(sh.*), 1) or self.inMoved(@intFromPtr(sh.*), 1)) sh.* = try dupShapePtr(a, sh.*);
+            },
+            .seq => |*qp| {
+                const q = qp.*;
+                if (!y.has(@intFromPtr(q), 1) and !self.inMoved(@intFromPtr(q), 1)) return;
                 const out = try a.create(Seq);
                 const ps = q.parts();
-                out.* = q.with(try self.lift(a, y, ps[0]), try self.lift(a, y, ps[1]));
-                return .{ .seq = out };
+                var p0 = ps[0];
+                var p1 = ps[1];
+                try self.liftIn(a, y, &p0);
+                try self.liftIn(a, y, &p1);
+                out.* = q.with(p0, p1);
+                qp.* = out;
             },
         }
     }
 
-    fn liftVals(self: *Interp, a: std.mem.Allocator, y: Young, vs: []const Value) Error![]const Value {
+    fn liftVals(self: *Interp, a: std.mem.Allocator, y: *const Young, vs: []const Value) Error![]const Value {
         if (!y.has(@intFromPtr(vs.ptr), vs.len)) {
             if (self.inMoved(@intFromPtr(vs.ptr), vs.len)) {
-                for (@constCast(vs)) |*x| x.* = try self.lift(a, y, x.*);
+                for (@constCast(vs)) |*x| try self.liftIn(a, y, x);
             }
             return vs;
         }
         if (self.moved(y, @intFromPtr(vs.ptr), vs.len * @sizeOf(Value))) {
             // The list went whole; what its items point at is still to
             // be brought out, and is written where the items are.
-            for (@constCast(vs)) |*x| x.* = try self.lift(a, y, x.*);
+            for (@constCast(vs)) |*x| try self.liftIn(a, y, x);
             return vs;
         }
         // A list that had room to grow keeps it where it goes: copied
@@ -1853,8 +2050,14 @@ pub const Interp = struct {
         if (grow) |g| {
             if (g.box == null and g.used == vs.len) room = @max(g.cap, vs.len) else g.ptr = 0;
         }
-        const out = try a.alloc(Value, room);
-        for (vs, 0..) |x, i| out[i] = try self.lift(a, y, x);
+        const out = try rawAlloc(a, Value, room);
+        for (vs, out[0..vs.len]) |*x, *o| {
+            o.* = x.*;
+            switch (x.*) {
+                .nothing, .bool, .int, .float, .func, .handle => {},
+                else => try self.liftIn(a, y, o),
+            }
+        }
         if (grow) |g| {
             if (g.ptr != 0) g.* = .{ .ptr = @intFromPtr(out.ptr), .cap = room, .used = vs.len };
         }
@@ -1863,18 +2066,18 @@ pub const Interp = struct {
 
     /// Text or bytes copied out, with its room to grow if it had some.
     fn liftBytes(self: *Interp, a: std.mem.Allocator, t: []const u8) Error![]const u8 {
-        const g = self.growOf(@intFromPtr(t.ptr)) orelse return a.dupe(u8, t);
+        const g = self.growOf(@intFromPtr(t.ptr)) orelse return rawDupe(a, u8, t);
         if (g.box != null or g.used != t.len) {
             g.ptr = 0;
-            return a.dupe(u8, t);
+            return rawDupe(a, u8, t);
         }
-        const out = try a.alloc(u8, @max(g.cap, t.len));
+        const out = try rawAlloc(a, u8, @max(g.cap, t.len));
         @memcpy(out[0..t.len], t);
         g.* = .{ .ptr = @intFromPtr(out.ptr), .cap = out.len, .used = t.len };
         return out[0..t.len];
     }
 
-    fn liftStrs(self: *Interp, a: std.mem.Allocator, y: Young, ss: []const []const u8) Error![]const []const u8 {
+    fn liftStrs(self: *Interp, a: std.mem.Allocator, y: *const Young, ss: []const []const u8) Error![]const []const u8 {
         if (!y.has(@intFromPtr(ss.ptr), ss.len)) {
             if (self.inMoved(@intFromPtr(ss.ptr), ss.len)) {
                 for (@constCast(ss)) |*t| {
@@ -1883,8 +2086,8 @@ pub const Interp = struct {
             }
             return ss;
         }
-        const out = try a.alloc([]const u8, ss.len);
-        for (ss, 0..) |t, i| out[i] = if (y.has(@intFromPtr(t.ptr), t.len)) try a.dupe(u8, t) else t;
+        const out = try rawAlloc(a, []const u8, ss.len);
+        for (ss, 0..) |t, i| out[i] = if (y.has(@intFromPtr(t.ptr), t.len)) try rawDupe(a, u8, t) else t;
         return out;
     }
 
@@ -2246,14 +2449,23 @@ pub const Interp = struct {
     // ---------------------------------------------------------- variables
 
     pub fn lookup(self: *Interp, name: []const u8) ?Value {
+        return if (self.lookupPtr(name)) |p| p.* else null;
+    }
+
+    /// Where a name's value is, to be read at once: the next thing
+    /// bound may move it.
+    fn lookupPtr(self: *Interp, name: []const u8) ?*const Value {
         if (self.stage_in) |v| {
-            if (std.mem.eql(u8, name, "in")) return v;
+            if (name.len == 2 and name[0] == 'i' and name[1] == 'n') return v;
         }
         if (self.frame) |f| {
-            if (f.get(name)) |v| return v;
+            var i = f.names.items.len;
+            while (i > 0) : (i -= 1) {
+                if (nameEq(f.names.items[i - 1], name)) return &f.vals.items[i - 1];
+            }
         }
         if (self.scope) |s| {
-            if (s.find(name)) |slot| return slot.value;
+            if (s.find(name)) |slot| return &slot.value;
         }
         return null;
     }
@@ -2295,15 +2507,40 @@ pub const Interp = struct {
 
     // --------------------------------------------------------- evaluation
 
-    noinline fn evalBlock(self: *Interp, stmts: []const *Node) Error!Value {
+    fn evalBlock(self: *Interp, stmts: []const *Node) Error!Value {
+        var v: Value = undefined;
+        try self.blockInto(stmts, &v);
+        return v;
+    }
+
+    noinline fn blockInto(self: *Interp, stmts: []const *Node, out: *Value) Error!void {
         // A statement that is not the last is there for what it does:
         // a list it leaves still to be made is made, and dropped.
-        var last: Value = .nothing;
+        out.* = .nothing;
         for (stmts, 0..) |s, i| {
-            last = try self.evalStmt(s);
-            if (i + 1 < stmts.len) _ = try self.settle(last);
+            try self.evalStmt(s, out);
+            if (i + 1 < stmts.len and (out.* == .seq or out.* == .result)) try self.settleAt(out);
         }
-        return last;
+    }
+
+    /// Room for `n` values, to be written before anything reads them.
+    /// The allocator's own `alloc` writes over what it hands out in a
+    /// build that checks, which for a call's one or two arguments was
+    /// a sixth of what the call cost.
+    fn valuesRaw(self: *Interp, n: usize) Error![]Value {
+        return rawAlloc(self.arena, Value, n);
+    }
+
+    /// `settle`, where the value is.
+    noinline fn settleAt(self: *Interp, out: *Value) Error!void {
+        const v = out.*;
+        out.* = try self.settle(v);
+    }
+
+    /// A node's value with any list in it made, written to `out`.
+    inline fn madeInto(self: *Interp, n: *Node, out: *Value) Error!void {
+        try self.evalInto(n, out);
+        if (out.* == .seq or out.* == .result) try self.settleAt(out);
     }
 
     fn condition(self: *Interp, v: Value, what: []const u8) Error!bool {
@@ -2313,22 +2550,27 @@ pub const Interp = struct {
         };
     }
 
-    fn evalStmt(self: *Interp, n: *Node) Error!Value {
-        return switch (n.*) {
-            .let, .def, .for_, .while_ => self.evalStmtRest(n),
-            else => self.evalNode(n),
-        };
+    fn evalStmt(self: *Interp, n: *Node, out: *Value) Error!void {
+        switch (n.*) {
+            .let, .def, .for_, .while_ => {
+                out.* = .nothing;
+                return self.evalStmtRest(n);
+            },
+            else => return self.evalInto(n, out),
+        }
     }
 
-    noinline fn evalStmtRest(self: *Interp, n: *Node) Error!Value {
+    /// The statements that are there for what they do, and answer
+    /// nothing.
+    noinline fn evalStmtRest(self: *Interp, n: *Node) Error!void {
         switch (n.*) {
-            .let => |l| {
+            .let => |*l| {
                 // `let x = $y` at a top level shares y's box.
                 if (self.frame == null and l.expr.* == .var_ and l.shape == null) {
                     if (self.scope) |s| if (s.find(l.expr.var_)) |src| if (src.box) |b| {
                         b.rc += 1;
                         try self.bindSlot(l.name, src.value, b);
-                        return .nothing;
+                        return;
                     };
                 }
                 // `let x = $x + …`: the name grows by what is added, and
@@ -2338,34 +2580,30 @@ pub const Interp = struct {
                 if (grows_self and self.frame == null) {
                     if (self.scope) |sc| if (sc.find(l.name)) |slot| if (slot.box != null) {
                         const r = try self.made(l.expr.binop.rhs);
-                        if (try self.boxAppend(l.name, slot, r)) return .nothing;
+                        if (try self.boxAppend(l.name, slot, r)) return;
                         // Not something that grows: the usual way, with
                         // what was added already worked out.
                         const whole = try self.addValues(slot.value, r, false);
                         try self.bind(l.name, whole);
-                        return .nothing;
+                        return;
                     };
                 }
                 // A name holds a list that has been made: its work is
                 // done once, here, however often the name is read.
-                const v = if (grows_self and self.frame != null and self.in_turn)
-                    try self.evalBinopC(&l.expr.binop, true)
+                var v: Value = undefined;
+                if (grows_self and self.frame != null and self.in_turn)
+                    try self.evalBinopC(&l.expr.binop, true, &v)
                 else
-                    try self.settle(try self.evalNode(l.expr));
+                    try self.madeInto(l.expr, &v);
                 if (l.shape) |s| {
                     if (try self.mismatch(v, s, l.name)) |why| return self.fail("let: {s}", .{why});
                 }
                 try self.bind(l.name, v);
-                return .nothing;
+                return;
             },
             .def => |d| {
                 try self.bind(d.name, try self.makeClosure(d.name, d.params, d.param_shapes, d.ret, d.body, false, d.src));
-                return .nothing;
-            },
-            .if_ => |c| {
-                if (try self.condition(try self.evalNode(c.cond), "if")) return self.evalNode(c.then);
-                if (c.else_) |e| return self.evalNode(e);
-                return .nothing;
+                return;
             },
             .for_ => |f| {
                 const iter = try self.evalNode(f.iter);
@@ -2394,13 +2632,13 @@ pub const Interp = struct {
                         try fr.set(self.line, f.name, item);
                         const reg = self.enter();
                         self.in_turn = true;
-                        _ = self.made(f.body) catch |e| {
+                        self.bodyTurn(f.body) catch |e| {
                             self.leaveFailed(reg);
                             return e;
                         };
                         try self.turnEnd(&lp, reg);
                     }
-                    return .nothing;
+                    return;
                 }
                 // Top level: the loop variable is bound unboxed while the
                 // loop runs (no copy per row), and boxed once at the end —
@@ -2414,14 +2652,14 @@ pub const Interp = struct {
                     try self.bindSlot(f.name, item, null);
                     const reg = self.enter();
                     self.in_turn = true;
-                    _ = self.made(f.body) catch |e| {
+                    self.bodyTurn(f.body) catch |e| {
                         self.leaveFailed(reg);
                         return e;
                     };
                     try self.turnEnd(&lp, reg);
                 }
                 try self.bind(f.name, current);
-                return .nothing;
+                return;
             },
             .while_ => |w| {
                 // The condition is part of the turn: what it makes is
@@ -2436,19 +2674,25 @@ pub const Interp = struct {
                     };
                     if (!go) {
                         self.leave(reg);
-                        return .nothing;
+                        return;
                     }
                     try self.turnEnd(&lp, reg);
                 }
             },
-            else => return self.evalNode(n),
+            else => unreachable,
         }
     }
 
     /// `for` over a list still to be made: an item is asked for at the
     /// top of each turn and is the turn's own, so a source of any size
     /// is walked in the memory one turn takes.
-    noinline fn forEach(self: *Interp, name: []const u8, body: *Node, source: Value) Error!Value {
+    /// A loop's body, for what it does.
+    fn bodyTurn(self: *Interp, body: *Node) Error!void {
+        var v: Value = undefined;
+        return self.madeInto(body, &v);
+    }
+
+    noinline fn forEach(self: *Interp, name: []const u8, body: *Node, source: Value) Error!void {
         // Where the walk has got to is made before the loop's mark: what
         // is squeezed out after a turn is only what came after it.
         const iter = try self.iterOf(source, "for");
@@ -2462,7 +2706,7 @@ pub const Interp = struct {
             };
             if (!go) {
                 self.leave(reg);
-                return .nothing;
+                return;
             }
             try self.turnEnd(&lp, reg);
         }
@@ -2475,15 +2719,17 @@ pub const Interp = struct {
         // item is the turn's, and a name outlives the turn.
         try self.bind(name, item);
         self.in_turn = true;
-        _ = try self.made(body);
+        try self.bodyTurn(body);
         return true;
     }
 
     fn whileTurn(self: *Interp, cond: *Node, body: *Node, n: usize) Error!bool {
-        if (!try self.condition(try self.evalNode(cond), "while")) return false;
+        var c: Value = undefined;
+        try self.evalInto(cond, &c);
+        if (!try self.condition(c, "while")) return false;
         try self.turn("while", n);
         self.in_turn = true;
-        _ = try self.made(body);
+        try self.bodyTurn(body);
         return true;
     }
 
@@ -2494,32 +2740,63 @@ pub const Interp = struct {
     /// held room for all of them at every level (1.8 KB here, 14 to 22
     /// a level in all), which on moss, where a shell has 512 KB of
     /// stack, ended a recursion some thirty deep in a fault.
+    ///
+    /// An answer is written where it is wanted (`out`) and not handed
+    /// back: handed back, each function on the way copied it, forty
+    /// bytes and an error beside them, and the copying was more than
+    /// half of what a small calculation cost. On an error `out` holds
+    /// nothing that may be used.
     pub fn evalNode(self: *Interp, n: *Node) Error!Value {
-        // Each case hands its answer straight back (`return f(…)`): as
-        // one `return switch` every case kept an answer of its own.
+        var v: Value = undefined;
+        try self.evalInto(n, &v);
+        return v;
+    }
+
+    fn evalInto(self: *Interp, n: *Node, out: *Value) Error!void {
         switch (n.*) {
-            .block => |*stmts| return self.evalBlock(stmts.*),
-            .pipeline => |*p| return self.evalPipelineT(p, false),
-            .call => |*c| return self.evalCallT(c, null, false),
-            .callv => |*c| return self.evalCallvT(c, null, false),
-            .lit => |*v| return v.*,
-            .var_ => |*name| return self.evalVar(name.*),
-            .binop => |*b| return self.evalBinop(b),
-            .match_ => |*m| return self.evalMatchT(m, false),
-            .if_ => |*c| return self.evalIf(c.cond, c.then, c.else_, false),
-            .let, .def, .for_, .while_ => return self.evalStmtRest(n),
-            else => return self.evalRest(n),
+            .block => |*stmts| return self.blockInto(stmts.*, out),
+            .pipeline => |*p| return self.evalPipelineT(p, false, out),
+            .call => |*c| return self.evalCallT(c, null, false, out),
+            .callv => |*c| return self.evalCallvT(c, null, false, out),
+            .lit => |*v| out.* = v.*,
+            .var_ => |*name| return self.evalVar(name.*, out),
+            .binop => |*b| return self.evalBinop(b, out),
+            .match_ => |*m| return self.matchInto(m, false, out),
+            .if_ => |*c| return self.evalIf(c.cond, c.then, c.else_, false, out),
+            .let, .def, .for_, .while_ => {
+                out.* = .nothing;
+                return self.evalStmtRest(n);
+            },
+            else => return self.restInto(n, out),
         }
     }
 
-    noinline fn evalVar(self: *Interp, name: []const u8) Error!Value {
-        return self.lookup(name) orelse self.unknownVar(name);
+    noinline fn restInto(self: *Interp, n: *Node, out: *Value) Error!void {
+        out.* = try self.evalRest(n);
     }
 
-    noinline fn evalIf(self: *Interp, cond: *Node, then: *Node, else_: ?*Node, tail: bool) Error!Value {
-        if (try self.condition(try self.evalNode(cond), "if")) return if (tail) self.evalTail(then) else self.evalNode(then);
-        const e = else_ orelse return .nothing;
-        return if (tail) self.evalTail(e) else self.evalNode(e);
+    noinline fn matchInto(self: *Interp, m: *const Match, tail: bool, out: *Value) Error!void {
+        out.* = try self.evalMatchT(m, tail);
+    }
+
+    fn evalVar(self: *Interp, name: []const u8, out: *Value) Error!void {
+        const p = self.lookupPtr(name) orelse return self.unknownVar(name);
+        out.* = p.*;
+    }
+
+    noinline fn evalIf(self: *Interp, cond: *Node, then: *Node, else_: ?*Node, tail: bool, out: *Value) Error!void {
+        // The condition is worked out where the answer will be.
+        try self.evalInto(cond, out);
+        const yes = switch (out.*) {
+            .bool => |b| b,
+            else => return self.fail("if: condition is a {s}, not a bool", .{out.typeName()}),
+        };
+        if (yes) return if (tail) self.evalTail(then, out) else self.evalInto(then, out);
+        const e = else_ orelse {
+            out.* = .nothing;
+            return;
+        };
+        return if (tail) self.evalTail(e, out) else self.evalInto(e, out);
     }
 
     /// The nodes a call seldom passes through on its way to another.
@@ -2560,20 +2837,24 @@ pub const Interp = struct {
                 return self.fieldOf(base, f.name);
             },
             .list => |items| {
-                const vals = try self.arena.alloc(Value, items.len);
-                for (items, 0..) |item, i| vals[i] = try self.made(item);
+                const vals = try self.valuesRaw(items.len);
+                for (items, vals) |item, *slot| try self.madeInto(item, slot);
                 return .{ .list = vals };
             },
             .record => |fields| {
-                const keys = try self.arena.alloc([]const u8, fields.len);
-                const vals = try self.arena.alloc(Value, fields.len);
-                for (fields, 0..) |f, i| {
-                    keys[i] = f.key;
-                    vals[i] = try self.made(f.value);
+                const keys = try rawAlloc(self.arena, []const u8, fields.len);
+                const vals = try self.valuesRaw(fields.len);
+                for (fields, keys, vals) |f, *k, *slot| {
+                    k.* = f.key;
+                    try self.madeInto(f.value, slot);
                 }
                 return .{ .record = .{ .keys = keys, .vals = vals } };
             },
-            .binop => |*b| return self.evalBinop(b),
+            .binop => |*b| {
+                var v: Value = undefined;
+                try self.evalBinop(b, &v);
+                return v;
+            },
             .unop => |u| {
                 const v = try self.made(u.operand);
                 return switch (u.op) {
@@ -2624,7 +2905,7 @@ pub const Interp = struct {
                 self.propagating = true;
                 return Error.Runtime;
             },
-            .let, .def, .if_, .for_, .while_ => return self.evalStmt(n),
+            .let, .def, .if_, .for_, .while_ => return self.evalNode(n),
         }
     }
 
@@ -2814,10 +3095,21 @@ pub const Interp = struct {
     /// is, to be walked by whoever it was piped to.
     fn callLazy(self: *Interp, fv: Value, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
         if (fv != .func) return self.fail("cannot call a {s}", .{fv.typeName()});
-        if (self.call_depth == self.limits.call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ fv.func.name, self.limits.call_depth });
-        if (@frameAddress() < self.limits.stack_floor) return self.fail("{s}: calls nested {d} deep, which is as deep as this program's stack goes; a function whose last act is the call does not nest, however long it goes on", .{ fv.func.name, self.call_depth });
+        var v: Value = undefined;
+        try self.callInto(fv.func, args, if (input) |*x| x else null, names, &v);
+        return v;
+    }
+
+    /// What is handed in by address (the input here, the answer
+    /// everywhere) is read where it lies and never copied on the way.
+    noinline fn callInto(self: *Interp, cl: *const Closure, args: []const Value, input: ?*const Value, names: ?[]const []const u8, out: *Value) Error!void {
+        if (self.call_depth == self.limits.call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ cl.name, self.limits.call_depth });
+        if (@frameAddress() < (if (self.deep_floor != 0) self.deep_floor else self.limits.stack_floor)) return self.callDeeper(cl, args, input, names, out);
         self.call_depth += 1;
-        defer self.call_depth -= 1;
+        defer {
+            self.call_depth -= 1;
+            if (self.call_depth == 0 and self.deep_spare != null) self.deepDone();
+        }
         try self.poll();
         const outer_in = self.stage_in;
         self.stage_in = null;
@@ -2831,18 +3123,18 @@ pub const Interp = struct {
         // given was made in the one that just ended, and is carried
         // over in the caller's memory, squeezed as a loop's names are.
         var carried = [1]Value{.nothing};
-        var cur_fn = fv;
+        var cur_fn = cl;
         var cur_args = args;
         var cur_in = input;
         var cur_names = names;
         var lp = self.loopBegin();
         var turns: usize = 0;
         while (true) : (turns += 1) {
-            const out = try self.callOnce(cur_fn.func, cur_args, cur_in, cur_names);
-            if (!self.tail_asked) return out;
+            try self.callOnce(cur_fn, cur_args, cur_in, cur_names, out);
+            if (!self.tail_asked) return;
             self.tail_asked = false;
             // `out` is what the next call takes: [function, input, args…].
-            carried[0] = out;
+            carried[0] = out.*;
             if (lp.home) |home| {
                 if (self.stacks[home].since(lp.mark) > lp.limit) {
                     try self.compact(home, lp.mark, &carried);
@@ -2850,39 +3142,120 @@ pub const Interp = struct {
                 }
             }
             const next = carried[0].list;
-            cur_fn = next[0];
-            cur_in = if (next[1] == .nothing and !self.tail_had_input) null else next[1];
+            cur_fn = next[0].func;
+            cur_in = if (next[1] == .nothing and !self.tail_had_input) null else &next[1];
             cur_args = next[2..];
             cur_names = null;
             // It is a loop, and bounded as one is.
             if (self.limits.loop_turns) |max| {
-                if (turns + 1 == max) return self.fail("{s}: more than {d} calls one after another, each the last act of the one before (this host's limit on one loop; `limits` shows and changes it)", .{ cur_fn.func.name, max });
+                if (turns + 1 == max) return self.fail("{s}: more than {d} calls one after another, each the last act of the one before (this host's limit on one loop; `limits` shows and changes it)", .{ cur_fn.name, max });
             }
             try self.poll();
         }
+    }
+
+    /// The stack has run low, and calls are still nesting: the next is
+    /// made on a piece of stack taken from the host, and the piece is
+    /// handed back when it returns. So how deep a function may call
+    /// itself while it waits for the answer is a matter of memory the
+    /// host is willing to give, and not of the stack a program was
+    /// started with (which on moss is paid for whole at the start by
+    /// every program, deep or not). The pieces double in size, so a
+    /// recursion a little too deep for the stack costs a little, and
+    /// one thousands deep does not spend itself on what each piece
+    /// keeps back at its bottom.
+    noinline fn callDeeper(self: *Interp, cl: *const Closure, args: []const Value, input: ?*const Value, names: ?[]const []const u8, out: *Value) Error!void {
+        const src = self.host.stack orelse return self.tooDeep(cl, false);
+        if (!can_hop) return self.tooDeep(cl, false);
+        const want = (deep_first << @as(u2, @intCast(@min(self.deep_pieces, 3)))) + self.limits.stack_reserve;
+        var piece: []align(16) u8 = undefined;
+        if (self.deep_spare != null and self.deep_spare.?.len == want) {
+            piece = self.deep_spare.?;
+            self.deep_spare = null;
+        } else {
+            if (self.deep_bytes + want > self.limits.stack_room) return self.tooDeep(cl, true);
+            piece = src.take(src.ctx, want) orelse return self.tooDeep(cl, true);
+            std.debug.assert(piece.len == want);
+        }
+        // The lowest word of the piece is a mark: nothing below the
+        // piece faults when a command goes deeper than was kept back
+        // for it, as the page under the host's own stack does.
+        const mark: *usize = @ptrCast(piece.ptr);
+        mark.* = deep_mark;
+        var job = DeepCall{ .it = self, .cl = cl, .args = args, .input = input, .names = names, .out = out };
+        const was_floor = self.deep_floor;
+        self.deep_floor = @intFromPtr(piece.ptr) + 64 + self.limits.stack_reserve;
+        self.deep_pieces += 1;
+        self.deep_bytes += want;
+        onStack(@intFromPtr(piece.ptr) + piece.len, &DeepCall.run, &job);
+        self.deep_floor = was_floor;
+        self.deep_pieces -= 1;
+        self.deep_bytes -= want;
+        if (mark.* != deep_mark) @panic("msh: a call ran off the bottom of its piece of stack");
+        // Kept for the next call that goes this deep, while calls are
+        // still being made: a recursion that crosses from one piece to
+        // the next a thousand times asks the host once.
+        if (self.deep_spare) |old| src.give(src.ctx, old);
+        self.deep_spare = piece;
+        if (self.call_depth == 0) self.deepDone();
+        if (job.err) |e| return e;
+    }
+
+    const deep_first: usize = 256 << 10;
+    const deep_mark: usize = 0x6d73685f73746b21;
+
+    const DeepCall = struct {
+        it: *Interp,
+        cl: *const Closure,
+        args: []const Value,
+        input: ?*const Value,
+        names: ?[]const []const u8,
+        out: *Value,
+        err: ?Error = null,
+
+        fn run(ctx: *anyopaque) callconv(.c) void {
+            const j: *DeepCall = @ptrCast(@alignCast(ctx));
+            j.it.callInto(j.cl, j.args, j.input, j.names, j.out) catch |e| {
+                j.err = e;
+            };
+        }
+    };
+
+    /// The outermost call has returned: the piece kept ready goes back.
+    fn deepDone(self: *Interp) void {
+        const piece = self.deep_spare orelse return;
+        self.deep_spare = null;
+        if (self.host.stack) |src| src.give(src.ctx, piece);
+    }
+
+    noinline fn tooDeep(self: *Interp, cl: *const Closure, asked: bool) Error {
+        if (asked) return self.fail("{s}: calls nested {d} deep, which is as deep as this host lets them go ({d} KB of stack beyond its own); a function whose last act is the call does not nest, however long it goes on", .{ cl.name, self.call_depth, self.limits.stack_room >> 10 });
+        return self.fail("{s}: calls nested {d} deep, which is as deep as this program's stack goes; a function whose last act is the call does not nest, however long it goes on", .{ cl.name, self.call_depth });
     }
 
     /// One call: a frame, the call's own memory, the body. Answers the
     /// function's answer, or, with `tail_asked` set, the call it ended
     /// by asking for: a list of the function, its input and its
     /// arguments, copied out to the caller's memory like an answer.
-    noinline fn callOnce(self: *Interp, cl: *const Closure, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
-        const fr = try self.allocFrame(input);
+    noinline fn callOnce(self: *Interp, cl: *const Closure, args: []const Value, input: ?*const Value, names: ?[]const []const u8, out: *Value) Error!void {
+        const fr = try self.allocFrame();
         fr.carry = self.carry_call;
         const flat = self.flat_call;
         self.carry_call = false;
         self.flat_call = false;
         errdefer self.releaseFrame(fr);
-        for (cl.captures) |c| try fr.set(self.line, c.name, c.value);
-        try fr.set(self.line, "in", input orelse .nothing);
+        try fr.room(self.line, cl.captures.len + 1 + args.len);
+        for (cl.captures) |*c| fr.push(c.name, &c.value);
+        const no_input: Value = .nothing;
+        fr.push("in", input orelse &no_input);
         if (cl.implicit) {
             const nms = names orelse &[_][]const u8{"it"};
-            for (args, 0..) |a, i| {
-                if (i < nms.len) try fr.set(self.line, nms[i], a);
+            for (args, 0..) |*a, i| {
+                if (i < nms.len) fr.push(nms[i], a);
             }
         } else {
             if (args.len != cl.params.len) return self.fail("{s}: {d} argument(s) expected, got {d}", .{ cl.name, cl.params.len, args.len });
-            for (cl.params, args) |p, a| try fr.set(self.line, p, a);
+            for (cl.params, args) |p, *a| fr.push(p, a);
         }
         const saved_frame = self.frame;
         const saved_scope = self.scope;
@@ -2905,19 +3278,19 @@ pub const Interp = struct {
             const was_turn = self.in_turn;
             self.in_turn = false;
             defer self.in_turn = was_turn;
-            return self.callBody(cl, args) catch |e| {
+            return self.callBody(cl, args, out) catch |e| {
                 self.tail_asked = false;
                 return e;
             };
         }
         const born = self.box_seq;
         const reg = self.enter();
-        const out = self.callBody(cl, args) catch |e| {
+        self.callBody(cl, args, out) catch |e| {
             self.tail_asked = false;
             self.leaveFailed(reg);
             return e;
         };
-        return self.leaveKeeping(reg, out, born) catch |e| {
+        return self.leaveKeepingAt(reg, out, born) catch |e| {
             self.tail_asked = false;
             return e;
         };
@@ -2925,14 +3298,14 @@ pub const Interp = struct {
 
     /// The last thing a function does is call `fv`: said to `callLazy`,
     /// which makes the call once this function has gone.
-    fn tailTo(self: *Interp, fv: Value, args: []const Value, input: ?Value) Error!Value {
-        const next = try self.arena.alloc(Value, args.len + 2);
-        next[0] = fv;
-        next[1] = input orelse .nothing;
+    fn tailTo(self: *Interp, cl: *const Closure, args: []const Value, input: ?*const Value, out: *Value) Error!void {
+        const next = try self.valuesRaw(args.len + 2);
+        next[0] = .{ .func = cl };
+        next[1] = if (input) |v| v.* else .nothing;
         @memcpy(next[2..], args);
         self.tail_asked = true;
         self.tail_had_input = input != null;
-        return .{ .list = next };
+        out.* = .{ .list = next };
     }
 
     /// A function's body, or the part of it whose value is the
@@ -2941,21 +3314,27 @@ pub const Interp = struct {
     /// `match` takes, the last stage of a pipeline. Anything else is
     /// worked out as usual. A call inside a `try`, or one a `?` has
     /// still to look at, is not the last act.
-    fn evalTail(self: *Interp, n: *Node) Error!Value {
+    fn evalTail(self: *Interp, n: *Node, out: *Value) Error!void {
         switch (n.*) {
-            .block => |stmts| {
-                if (stmts.len == 0) return .nothing;
-                for (stmts[0 .. stmts.len - 1]) |st| _ = try self.settle(try self.evalStmt(st));
-                return self.evalTail(stmts[stmts.len - 1]);
+            .block => |*stmts| {
+                if (stmts.len == 0) {
+                    out.* = .nothing;
+                    return;
+                }
+                for (stmts.*[0 .. stmts.len - 1]) |st| {
+                    try self.evalStmt(st, out);
+                    if (out.* == .seq or out.* == .result) try self.settleAt(out);
+                }
+                return self.evalTail(stmts.*[stmts.len - 1], out);
             },
-            .if_ => |c| return self.evalIf(c.cond, c.then, c.else_, true),
-            .match_ => |*m| return self.evalMatchT(m, true),
-            .pipeline => |*p| return self.evalPipelineT(p, true),
-            .call => |*c| return self.evalCallT(c, null, true),
-            .callv => |*c| return self.evalCallvT(c, null, true),
+            .if_ => |*c| return self.evalIf(c.cond, c.then, c.else_, true, out),
+            .match_ => |*m| return self.matchInto(m, true, out),
+            .pipeline => |*p| return self.evalPipelineT(p, true, out),
+            .call => |*c| return self.evalCallT(c, null, true, out),
+            .callv => |*c| return self.evalCallvT(c, null, true, out),
             // What `reduce` carries, added to: made where it is kept.
-            .binop => |*b| return if (b.op == .add and b.lhs.* == .var_ and self.frame != null and self.frame.?.carry) self.evalBinopC(b, true) else self.evalBinop(b),
-            else => return self.evalNode(n),
+            .binop => |*b| return if (b.op == .add and b.lhs.* == .var_ and self.frame != null and self.frame.?.carry) self.evalBinopC(b, true, out) else self.evalBinop(b, out),
+            else => return self.evalInto(n, out),
         }
     }
 
@@ -2968,26 +3347,37 @@ pub const Interp = struct {
     /// an answer can point into a box that is going (at a string
     /// written in a block's body, at what the block captured): those
     /// parts are copied out with the rest.
-    noinline fn leaveKeeping(self: *Interp, reg: Region, out: Value, born: u64) Error!Value {
-        if (!self.anyDead(born)) return self.leaveWith(reg, out);
+    fn leaveKeeping(self: *Interp, reg: Region, out: Value, born: u64) Error!Value {
+        var v = out;
+        try self.leaveKeepingAt(reg, &v, born);
+        return v;
+    }
+
+    /// The same, with the answer where it is and left there.
+    fn leaveKeepingAt(self: *Interp, reg: Region, out: *Value, born: u64) Error!void {
+        if (self.dead == null or !self.anyDead(born)) return self.leaveWithAt(reg, out);
+        return self.leaveFreeing(reg, out, born);
+    }
+
+    noinline fn leaveFreeing(self: *Interp, reg: Region, out: *Value, born: u64) Error!void {
         const from = self.kept.items.len;
         defer self.unkeep(from);
-        self.keepRefs(out) catch return self.leaveWith(reg, out);
+        self.keepRefs(out.*) catch return self.leaveWithAt(reg, out);
         const picked = self.pickDead(born);
         var y = self.youngOf(reg);
         y.going = self.going.items[picked..];
         self.moved_pieces.clearRetainingCapacity();
-        const answer = self.lift(reg.parent, y, out) catch |e| {
+        const answer = self.lift(reg.parent, y, out.*) catch |e| {
             self.unpick(picked);
             self.leaveFailed(reg);
             return e;
         };
         self.leave(reg);
         self.freePicked(picked);
-        return answer;
+        out.* = answer;
     }
 
-    noinline fn callBody(self: *Interp, cl: *const Closure, args: []const Value) Error!Value {
+    noinline fn callBody(self: *Interp, cl: *const Closure, args: []const Value, out: *Value) Error!void {
         // Annotated parameters are checked in the function's own scope
         // (a `$Shape` in them is the function's, not the caller's).
         if (!cl.implicit) {
@@ -2998,35 +3388,34 @@ pub const Interp = struct {
         }
         // A function that says what it answers (`-> int`) has its
         // answer checked here, so it waits for it: no call is its last.
-        const out = (if (cl.ret == null) self.evalTail(cl.body) else self.evalNode(cl.body)) catch |e| blk: {
-            if (e == Error.Runtime and self.propagating) {
-                self.propagating = false;
-                break :blk self.ret;
-            }
-            return e;
+        (if (cl.ret == null) self.evalTail(cl.body, out) else self.evalInto(cl.body, out)) catch |e| {
+            if (e != Error.Runtime or !self.propagating) return e;
+            self.propagating = false;
+            out.* = self.ret;
         };
         if (cl.ret) |r| {
-            if (try self.mismatch(out, r, "return")) |why| return self.fail("{s}: {s}", .{ cl.name, why });
+            if (try self.mismatch(out.*, r, "return")) |why| return self.fail("{s}: {s}", .{ cl.name, why });
         }
-        return out;
     }
 
-    fn allocFrame(self: *Interp, input: ?Value) Error!*Frame {
-        if (self.free_frames.pop()) |fr| {
-            fr.input = input;
+    fn allocFrame(self: *Interp) Error!*Frame {
+        if (self.free_frames.items.len > 0) {
+            const fr = self.free_frames.items[self.free_frames.items.len - 1];
+            self.free_frames.items.len -= 1;
             return fr;
         }
         const fr = try self.line.create(Frame);
-        fr.* = .{ .input = input };
+        fr.* = .{};
         self.frames_made += 1;
         return fr;
     }
 
     fn releaseFrame(self: *Interp, fr: *Frame) void {
-        fr.names.clearRetainingCapacity();
-        fr.vals.clearRetainingCapacity();
-        fr.refs.clearRetainingCapacity();
-        fr.input = null;
+        // Shortened, not cleared: clearing writes over what was there
+        // in a build that checks, three lists a call.
+        fr.names.items.len = 0;
+        fr.vals.items.len = 0;
+        fr.refs.items.len = 0;
         fr.carry = false;
         self.free_frames.append(self.line, fr) catch {}; // lost to the line, not leaked
     }
@@ -3062,24 +3451,29 @@ pub const Interp = struct {
     }
 
     noinline fn evalCallv(self: *Interp, c: Callv, input: ?Value) Error!Value {
-        return self.evalCallvT(&c, input, false);
+        var v: Value = undefined;
+        try self.evalCallvT(&c, if (input) |*x| x else null, false, &v);
+        return v;
     }
 
-    noinline fn evalCallvT(self: *Interp, c: *const Callv, input: ?Value, tail: bool) Error!Value {
-        const f = try self.evalNode(c.callee);
+    noinline fn evalCallvT(self: *Interp, c: *const Callv, input: ?*const Value, tail: bool, out: *Value) Error!void {
+        var f: Value = undefined;
+        try self.evalInto(c.callee, &f);
         // `x | $f`: a function is called with the input; `$f` alone, or a
         // value that is not a function, is itself.
         if (c.args.len == 0) {
-            if (f == .func and input != null) return if (tail) self.tailTo(f, &.{}, input) else self.callLazy(f, &.{}, input, null);
-            return f;
+            if (f == .func and input != null) return if (tail) self.tailTo(f.func, &.{}, input, out) else self.callInto(f.func, &.{}, input, null, out);
+            out.* = f;
+            return;
         }
         // `$a -1` is a call of `$a` with one argument. When `$a` is
         // no function, that is rarely what was meant.
         if (f == .int or f == .float) return self.fail("cannot call a {s}: a value followed by more is a call of it with arguments (for arithmetic, put a space on each side of the operator)", .{f.typeName()});
-        const args = try self.arena.alloc(Value, c.args.len);
-        for (c.args, 0..) |a, i| args[i] = try self.settle(try self.evalNode(a));
-        if (tail and f == .func) return self.tailTo(f, args, input);
-        return self.callLazy(f, args, input, null);
+        const args = try self.valuesRaw(c.args.len);
+        for (c.args, args) |a, *slot| try self.madeInto(a, slot);
+        if (f != .func) return self.fail("cannot call a {s}", .{f.typeName()});
+        if (tail) return self.tailTo(f.func, args, input, out);
+        return self.callInto(f.func, args, input, null, out);
     }
 
     // -------------------------------------------------------------- match
@@ -3118,7 +3512,9 @@ pub const Interp = struct {
             if (arm.guard) |g| {
                 if (!try self.condition(try self.evalNode(g), "match guard")) continue;
             }
-            return if (tail) self.evalTail(arm.body) else self.evalNode(arm.body);
+            var v: Value = undefined;
+            try (if (tail) self.evalTail(arm.body, &v) else self.evalInto(arm.body, &v));
+            return v;
         }
         var buf: std.ArrayList(u8) = .empty;
         try renderInline(subject, self.arena, &buf);
@@ -3191,31 +3587,73 @@ pub const Interp = struct {
         }
     }
 
-    noinline fn evalBinop(self: *Interp, b: *const BinOp) Error!Value {
+    fn evalBinop(self: *Interp, b: *const BinOp, out: *Value) Error!void {
         // Short-circuit logic first.
         switch (b.op) {
-            .@"and" => {
-                if (!try self.condition(try self.evalNode(b.lhs), "and")) return .{ .bool = false };
-                return .{ .bool = try self.condition(try self.evalNode(b.rhs), "and") };
-            },
-            .@"or" => {
-                if (try self.condition(try self.evalNode(b.lhs), "or")) return .{ .bool = true };
-                return .{ .bool = try self.condition(try self.evalNode(b.rhs), "or") };
-            },
-            else => {},
+            .@"and", .@"or" => return self.evalLogic(b, out),
+            else => return self.evalBinopC(b, false, out),
         }
-        return self.evalBinopC(b, false);
+    }
+
+    noinline fn evalLogic(self: *Interp, b: *const BinOp, out: *Value) Error!void {
+        const word: []const u8 = if (b.op == .@"and") "and" else "or";
+        try self.evalInto(b.lhs, out);
+        const l = try self.condition(out.*, word);
+        if (l == (b.op == .@"or")) {
+            out.* = .{ .bool = l };
+            return;
+        }
+        try self.evalInto(b.rhs, out);
+        // Not in one step: the answer would be begun before the
+        // condition had been read out of the same place.
+        const r = try self.condition(out.*, word);
+        out.* = .{ .bool = r };
     }
 
     /// `carry`: what this answers is kept by whoever is waiting (a name
     /// a loop binds each turn, what a function hands to its last call,
     /// what `reduce` carries), so a list or a string that has to be
     /// made anew is made there, with room to grow.
-    noinline fn evalBinopC(self: *Interp, b: *const BinOp, carry: bool) Error!Value {
-        const l = try self.made(b.lhs);
-        const r = try self.made(b.rhs);
-        if (b.op == .add) return self.addValues(l, r, carry);
-        return self.binopValues(b, l, r);
+    noinline fn evalBinopC(self: *Interp, b: *const BinOp, carry: bool, out: *Value) Error!void {
+        var l: Value = undefined;
+        var r: Value = undefined;
+        try self.madeInto(b.lhs, &l);
+        try self.madeInto(b.rhs, &r);
+        // Two ints, which is most of what a program calculates.
+        if (l == .int and r == .int) ints: {
+            const x = l.int;
+            const y = r.int;
+            switch (b.op) {
+                .add, .sub, .mul => {
+                    const ans = switch (b.op) {
+                        .add => @addWithOverflow(x, y),
+                        .sub => @subWithOverflow(x, y),
+                        else => @mulWithOverflow(x, y),
+                    };
+                    if (ans[1] != 0) return self.fail(int_too_big, .{});
+                    out.* = .{ .int = ans[0] };
+                },
+                .div, .mod => {
+                    // Nothing to divide by, or the one answer that does
+                    // not fit: said by the long way round.
+                    if (y == 0 or y == -1) break :ints;
+                    out.* = .{ .int = if (b.op == .div) @divTrunc(x, y) else @rem(x, y) };
+                },
+                .eq => out.* = .{ .bool = x == y },
+                .ne => out.* = .{ .bool = x != y },
+                .lt => out.* = .{ .bool = x < y },
+                .le => out.* = .{ .bool = x <= y },
+                .gt => out.* = .{ .bool = x > y },
+                .ge => out.* = .{ .bool = x >= y },
+                else => break :ints,
+            }
+            return;
+        }
+        return self.binopSlow(b, &l, &r, carry, out);
+    }
+
+    noinline fn binopSlow(self: *Interp, b: *const BinOp, l: *const Value, r: *const Value, carry: bool, out: *Value) Error!void {
+        out.* = if (b.op == .add) try self.addValues(l.*, r.*, carry) else try self.binopValues(b, l.*, r.*);
     }
 
     noinline fn addValues(self: *Interp, l: Value, r: Value, carry: bool) Error!Value {
@@ -3454,14 +3892,34 @@ pub const Interp = struct {
     }
 
     noinline fn evalPipeline(self: *Interp, p: Pipeline) Error!Value {
-        return self.evalPipelineT(&p, false);
+        var v: Value = undefined;
+        try self.evalPipelineT(&p, false, &v);
+        return v;
     }
 
     /// `tail`: the pipeline's value is the running function's, so its
     /// last stage, when it is a call of a function, is the function's
     /// last act (see `evalTail`).
-    noinline fn evalPipelineT(self: *Interp, p: *const Pipeline, tail: bool) Error!Value {
-        var input: ?Value = null;
+    fn evalPipelineT(self: *Interp, p: *const Pipeline, tail: bool, out: *Value) Error!void {
+        // One stage and nowhere to send it: the stage is the pipeline
+        // (every call written as a statement is one of these).
+        if (p.stages.len == 1 and p.redirect == null) {
+            const stage = p.stages[0];
+            switch (stage.*) {
+                .call => |*c| return self.evalCallT(c, null, tail, out),
+                .callv => |*c| return self.evalCallvT(c, null, tail, out),
+                .unwrap => {},
+                else => return if (tail) self.evalTail(stage, out) else self.evalInto(stage, out),
+            }
+        }
+        out.* = try self.pipelineStages(p, tail);
+    }
+
+    noinline fn pipelineStages(self: *Interp, p: *const Pipeline, tail: bool) Error!Value {
+        // What the stage before answered, and what this one does: two
+        // places, since a stage reads the one while it writes the other.
+        var prev: Value = undefined;
+        var have = false;
         // What came down the pipe is `$in` for the length of the stage
         // it came to: in a calculation (`5 | $in + 1`), and in a
         // command's arguments, which are worked out here before the
@@ -3470,21 +3928,25 @@ pub const Interp = struct {
         const outer_in = self.stage_in;
         defer self.stage_in = outer_in;
         for (p.stages, 0..) |stage, i| {
-            if (input) |piped| self.stage_in = piped;
+            const input: ?*const Value = if (have) &prev else null;
+            if (have) self.stage_in = &prev;
             const last = tail and p.redirect == null and i + 1 == p.stages.len;
-            input = switch (stage.*) {
-                .call => |*c| try self.evalCallT(c, input, last),
-                .callv => |*c| try self.evalCallvT(c, input, last),
-                .unwrap => |inner| try self.unwrapStage(stage, inner, input),
+            var v: Value = undefined;
+            switch (stage.*) {
+                .call => |*c| try self.evalCallT(c, input, last, &v),
+                .callv => |*c| try self.evalCallvT(c, input, last, &v),
+                .unwrap => |inner| v = try self.unwrapStage(stage, inner, if (have) prev else null),
                 // A `match` or a bracketed pipeline standing as the
                 // last stage: the function's last act may be inside it.
-                else => if (last) try self.evalTail(stage) else try self.evalNode(stage),
-            };
+                else => try (if (last) self.evalTail(stage, &v) else self.evalInto(stage, &v)),
+            }
+            prev = v;
+            have = true;
         }
-        if (self.tail_asked) return input.?;
-        const v = input orelse .nothing;
-        if (p.redirect) |path| return self.redirectTo(v, path);
-        return v;
+        if (self.tail_asked) return prev;
+        if (!have) return .nothing;
+        if (p.redirect) |path| return self.redirectTo(prev, path);
+        return prev;
     }
 
     noinline fn unwrapStage(self: *Interp, stage: *Node, inner: *Node, input: ?Value) Error!Value {
@@ -3512,41 +3974,59 @@ pub const Interp = struct {
     }
 
     noinline fn evalCall(self: *Interp, c: Call, input: ?Value) Error!Value {
-        return self.evalCallT(&c, input, false);
+        var v: Value = undefined;
+        var call = c;
+        try self.evalCallT(&call, if (input) |*x| x else null, false, &v);
+        return v;
     }
 
-    noinline fn evalCallT(self: *Interp, c: *const Call, input: ?Value, tail: bool) Error!Value {
+    noinline fn evalCallT(self: *Interp, c: *Call, input: ?*const Value, tail: bool, out: *Value) Error!void {
+        if (c.verb == verb_unset) c.verb = if (std.mem.eql(u8, c.name, "where")) verb_where else verbOf(c.name) orelse verb_host;
         // Language-level commands that need unevaluated arguments.
-        if (std.mem.eql(u8, c.name, "where")) return self.cmdWhere(c.*, input);
+        if (c.verb == verb_where) {
+            out.* = try self.cmdWhere(c.*, if (input) |v| v.* else null);
+            return;
+        }
 
         // An argument is a list that has been made; what comes down the
         // pipe may still be on its way, for a function of the program's
         // and for the verbs that take it an item at a time.
-        const args = try self.arena.alloc(Value, c.args.len);
-        for (c.args, 0..) |a, i| {
+        const args = try self.valuesRaw(c.args.len);
+        for (c.args, args) |a, *slot| {
             // What a function hands to its last call is carried on by
             // the caller: `f ($n - 1) ($acc + [$n])` grows `$acc` there.
-            args[i] = if (tail and a.* == .binop and a.binop.op == .add and a.binop.lhs.* == .var_)
-                try self.evalBinopC(&a.binop, true)
+            if (tail and a.* == .binop and a.binop.op == .add and a.binop.lhs.* == .var_)
+                try self.evalBinopC(&a.binop, true, slot)
             else
-                try self.settle(try self.evalNode(a));
+                try self.madeInto(a, slot);
         }
-        if (self.lookup(c.name)) |v| {
-            if (v == .func) return if (tail) self.tailTo(v, args, input) else self.callLazy(v, args, input, null);
+        if (self.lookupPtr(c.name)) |v| {
+            if (v.* == .func) {
+                const f = v.func;
+                return if (tail) self.tailTo(f, args, input, out) else self.callInto(f, args, input, null, out);
+            }
         }
-        const in: ?Value = if (input == null or takesItems(c.name)) input else try self.settle(input.?);
-        // A builtin is checked against its signature like any command
-        // (its answer is its own business).
-        if (builtinSignature(c.name)) |sig| try self.checkCall(c.name, sig, args, in);
-        if (try self.builtin(c.name, args, in)) |v| return v;
-        return self.hostCall(c.*, args, in);
+        out.* = try self.commandCall(c, args, if (input) |v| v.* else null);
     }
 
-    noinline fn hostCall(self: *Interp, c: Call, args: []const Value, input: ?Value) Error!Value {
+    /// A call of something that is not a function of the program's: a
+    /// verb of the language, or a command of the host's.
+    noinline fn commandCall(self: *Interp, c: *const Call, args: []const Value, input: ?Value) Error!Value {
+        const verb = c.verb;
+        const in: ?Value = if (input == null or (verb < builtin_sigs.len and takes_items[verb])) input else try self.settle(input.?);
+        if (verb >= builtin_sigs.len) return self.hostCall(c, args, in);
+        // A builtin is checked against its signature like any command
+        // (its answer is its own business).
+        try self.checkCall(c.name, &builtin_sigs[verb].sig, args, in);
+        if (try self.builtin(verb, args, in)) |v| return v;
+        return self.hostCall(c, args, in);
+    }
+
+    noinline fn hostCall(self: *Interp, c: *const Call, args: []const Value, input: ?Value) Error!Value {
         // A host command with a signature is checked at the boundary,
         // both ways.
         const sig: ?Signature = if (self.host.signature) |f| f(self.host.ctx, c.name) else null;
-        if (sig) |s| try self.checkCall(c.name, s, args, input);
+        if (sig) |*s| try self.checkCall(c.name, s, args, input);
         if (try self.host.call(self.host.ctx, self, c.name, args, input)) |v| {
             if (sig) |s| {
                 if (try self.mismatch(v, s.ret, "answer")) |why| return self.fail("{s}: {s} (the host's slip, not yours)", .{ c.name, why });
@@ -3557,7 +4037,7 @@ pub const Interp = struct {
     }
 
     /// The arguments and the input against a signature.
-    noinline fn checkCall(self: *Interp, name: []const u8, sig: Signature, args: []const Value, input: ?Value) Error!void {
+    noinline fn checkCall(self: *Interp, name: []const u8, sig: *const Signature, args: []const Value, input: ?Value) Error!void {
         var required: usize = 0;
         for (sig.params) |p| {
             if (!p.optional) required += 1;
@@ -3609,7 +4089,7 @@ pub const Interp = struct {
             if (temp) |t| self.releaseFrame(t);
         }
         if (self.frame == null) {
-            temp = try self.allocFrame(null);
+            temp = try self.allocFrame();
             self.frame = temp;
         }
         switch (in) {
@@ -3738,34 +4218,63 @@ pub const Interp = struct {
 
     /// The next item, or null at the end. What it makes is made in
     /// whatever memory is current: the caller's, for this one item.
-    noinline fn pull(self: *Interp, it: *Iter) Error!?Value {
+    fn pull(self: *Interp, it: *Iter) Error!?Value {
+        var v: Value = undefined;
+        return if (try self.pullInto(it, &v)) v else null;
+    }
+
+    /// The next item, written to `out`; false at the end. The steps a
+    /// long pipeline spends its time in are here, and write the item
+    /// where it is wanted; the rest are `pullRest`.
+    noinline fn pullInto(self: *Interp, it: *Iter, out: *Value) Error!bool {
         switch (it.*) {
             .list => |*l| {
-                if (l.i == l.items.len) return null;
+                if (l.i == l.items.len) return false;
                 l.i += 1;
-                return l.items[l.i - 1];
-            },
-            .table => |*t| {
-                if (t.i == t.t.rows.len) return null;
-                t.i += 1;
-                return .{ .record = t.t.row(t.i - 1) };
+                out.* = l.items[l.i - 1];
+                return true;
             },
             .range => |*r| {
                 if (r.hi) |hi| {
-                    if (r.next >= hi) return null;
+                    if (r.next >= hi) return false;
                 }
                 // A range without end is stopped from outside.
                 try self.poll();
                 const n = r.next;
                 r.next = std.math.add(i64, n, 1) catch return self.fail(int_too_big, .{});
-                return .{ .int = n };
+                out.* = .{ .int = n };
+                return true;
             },
-            .map => |m| {
-                const item = (try self.pull(m.src)) orelse return null;
-                return try self.callValue(m.f, &.{item}, null, null);
+            .map => |*m| {
+                var item: [1]Value = undefined;
+                if (!try self.pullInto(m.src, &item[0])) return false;
+                if (m.f != .func) return self.fail("cannot call a {s}", .{m.f.typeName()});
+                try self.callInto(m.f.func, &item, null, null, out);
+                if (out.* == .seq or out.* == .result) try self.settleAt(out);
+                return true;
             },
-            .filter => |f| return self.pullPassing(f.src, f.f, "filter"),
-            .where => |f| return self.pullPassing(f.src, f.f, "where"),
+            .filter => |*f| return self.pullPassing(f.src, &f.f, "filter", out),
+            .where => |*f| return self.pullPassing(f.src, &f.f, "where", out),
+            .take => |*t| {
+                if (t.left == 0) return false;
+                t.left -= 1;
+                return self.pullInto(t.src, out);
+            },
+            else => {
+                out.* = (try self.pullRest(it)) orelse return false;
+                return true;
+            },
+        }
+    }
+
+    noinline fn pullRest(self: *Interp, it: *Iter) Error!?Value {
+        switch (it.*) {
+            .list, .range, .map, .filter, .where, .take => unreachable,
+            .table => |*t| {
+                if (t.i == t.t.rows.len) return null;
+                t.i += 1;
+                return .{ .record = t.t.row(t.i - 1) };
+            },
             .take_while => |*t| {
                 if (t.done) return null;
                 const item = (try self.pull(t.src)) orelse return null;
@@ -3776,12 +4285,8 @@ pub const Interp = struct {
             .skip_while => |*k| {
                 if (!k.skipping) return self.pull(k.src);
                 k.skipping = false;
-                return self.pullPassing(k.src, k.f, "skip-while");
-            },
-            .take => |*t| {
-                if (t.left == 0) return null;
-                t.left -= 1;
-                return self.pull(t.src);
+                var v: Value = undefined;
+                return if (try self.pullPassing(k.src, &k.f, "skip-while", &v)) v else null;
             },
             .uniq => |*u| {
                 while (true) {
@@ -4001,30 +4506,45 @@ pub const Interp = struct {
     /// `skip-while`, the first it does not). An item that does not
     /// pass is given back before the next is asked for: a filter that
     /// turns away ten thousand in a row holds one.
-    noinline fn pullPassing(self: *Interp, src: *Iter, f: Value, what: []const u8) Error!?Value {
-        const skipping = std.mem.eql(u8, what, "skip-while");
+    noinline fn pullPassing(self: *Interp, src: *Iter, f: *const Value, what: []const u8, out: *Value) Error!bool {
+        const skipping = what[0] == 's';
+        const where = what[0] == 'w';
+        if (f.* != .func) return self.fail("cannot call a {s}", .{f.typeName()});
+        var item: [1]Value = undefined;
+        var said: Value = undefined;
         while (true) {
             const born = self.box_seq;
             const reg = self.enter();
-            const item = (self.pull(src) catch |e| {
+            const more = self.pullInto(src, &item[0]) catch |e| {
                 self.leaveFailed(reg);
                 return e;
-            }) orelse {
+            };
+            if (!more) {
                 self.leave(reg);
-                return null;
-            };
-            if (std.mem.eql(u8, what, "where")) self.call_row = if (item == .record) item.record else null;
-            const yes = self.passes(f, item, what) catch |e| {
+                return false;
+            }
+            if (where) self.call_row = if (item[0] == .record) item[0].record else null;
+            const yes = self.passes(f.func, &item, what, &said) catch |e| {
                 self.leaveFailed(reg);
                 return e;
             };
-            if (yes != skipping) return try self.leaveKeeping(reg, item, born);
-            _ = try self.leaveKeeping(reg, .nothing, born);
+            if (yes != skipping) {
+                out.* = item[0];
+                try self.leaveKeepingAt(reg, out, born);
+                return true;
+            }
+            said = .nothing;
+            try self.leaveKeepingAt(reg, &said, born);
         }
     }
 
-    fn passes(self: *Interp, f: Value, item: Value, what: []const u8) Error!bool {
-        return self.condition(try self.callValue(f, &.{item}, null, null), what);
+    fn passes(self: *Interp, f: *const Closure, item: *const [1]Value, what: []const u8, said: *Value) Error!bool {
+        try self.callInto(f, item, null, null, said);
+        if (said.* == .seq or said.* == .result) try self.settleAt(said);
+        return switch (said.*) {
+            .bool => |b| b,
+            else => self.fail("{s}: condition is a {s}, not a bool", .{ what, said.typeName() }),
+        };
     }
 
     /// A walk over a list, a table's rows or a recipe, an item at a
@@ -4041,22 +4561,29 @@ pub const Interp = struct {
         born: u64 = 0,
 
         fn next(w: *Walk) Error!?Value {
+            var v: Value = undefined;
+            return if (try w.nextInto(&v)) v else null;
+        }
+
+        /// The next item, written to `out`; false at the end.
+        fn nextInto(w: *Walk, item: *Value) Error!bool {
             w.end();
             w.born = w.it.box_seq;
             if (w.lazy) w.reg = w.it.enter();
-            const item = w.it.pull(w.iter) catch |e| {
+            const more = w.it.pullInto(w.iter, item) catch |e| {
                 w.failed();
                 return e;
             };
-            if (item == null) w.end();
-            return item;
+            if (!more) w.end();
+            return more;
         }
 
         /// Nothing of this item is wanted.
         fn end(w: *Walk) void {
             const r = w.reg orelse return;
             w.reg = null;
-            _ = w.it.leaveKeeping(r, .nothing, w.born) catch {};
+            var none: Value = .nothing;
+            w.it.leaveKeepingAt(r, &none, w.born) catch {};
         }
 
         /// An error is on its way out through this item's memory.
@@ -4067,9 +4594,16 @@ pub const Interp = struct {
 
         /// `v` is wanted after this item's memory is gone.
         fn out(w: *Walk, v: Value) Error!Value {
-            const r = w.reg orelse return v;
+            var kept = v;
+            try w.outAt(&kept);
+            return kept;
+        }
+
+        /// The same, for a value where it is.
+        fn outAt(w: *Walk, v: *Value) Error!void {
+            const r = w.reg orelse return;
             w.reg = null;
-            return w.it.leaveKeeping(r, v, w.born);
+            return w.it.leaveKeepingAt(r, v, w.born);
         }
     };
 
@@ -4131,14 +4665,6 @@ pub const Interp = struct {
         return .{ .seq = out };
     }
 
-    /// The verbs that take what is piped to them an item at a time,
-    /// and so are handed a recipe as it is.
-    fn takesItems(name: []const u8) bool {
-        const names = [_][]const u8{ "map", "filter", "take-while", "skip-while", "first", "each", "reduce", "any", "all", "find", "len", "eager", "join", "chunk", "uniq", "sort", "sort-by", "last" };
-        for (names) |n| if (std.mem.eql(u8, n, name)) return true;
-        return false;
-    }
-
     // ----------------------------------------------------------- builtins
 
     /// Items of a list, or the rows of a table as records.
@@ -4193,19 +4719,38 @@ pub const Interp = struct {
     }
 
     /// The pure builtins. null = not one of ours.
-    noinline fn builtin(self: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
+    ///
+    /// The verbs are worked out in nine functions and not one. As one,
+    /// it kept room on the stack for every verb at once, thirteen
+    /// kilobytes of it, and a function that calls itself through a
+    /// verb (`$xs | map { walk $it }`) paid that at every level.
+    noinline fn builtin(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
         const eql = std.mem.eql;
+        const name = builtin_sigs[verb].name;
         // A verb that takes its one value from the pipe or as an
         // argument was given both: `"x" | len 3` measured "x" and said
         // nothing of the 3.
         if (input != null and args.len > 0) {
-            if (builtinSignature(name)) |sig| {
-                if (sig.params.len == 1 and sig.params[0].optional and (eql(u8, sig.params[0].name, "value") or eql(u8, sig.params[0].name, "text"))) {
-                    return self.fail("{s}: its value comes down the pipe or as an argument, not both", .{name});
-                }
+            const sig = &builtin_sigs[verb].sig;
+            if (sig.params.len == 1 and sig.params[0].optional and (eql(u8, sig.params[0].name, "value") or eql(u8, sig.params[0].name, "text"))) {
+                return self.fail("{s}: its value comes down the pipe or as an argument, not both", .{name});
             }
         }
-        if (eql(u8, name, "echo")) {
+        if (try self.verbs1(verb, args, input)) |v| return v;
+        if (try self.verbs2(verb, args, input)) |v| return v;
+        if (try self.verbs3(verb, args, input)) |v| return v;
+        if (try self.verbs4(verb, args, input)) |v| return v;
+        if (try self.verbs5(verb, args, input)) |v| return v;
+        if (try self.verbs6(verb, args, input)) |v| return v;
+        if (try self.verbs7(verb, args, input)) |v| return v;
+        if (try self.verbs8(verb, args, input)) |v| return v;
+        if (try self.verbs9(verb, args, input)) |v| return v;
+        return null;
+    }
+
+    noinline fn verbs1(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
+        const name = builtin_sigs[verb].name;
+        if (verb == vid("echo")) {
             var buf: std.ArrayList(u8) = .empty;
             for (args, 0..) |a, i| {
                 if (i > 0) try buf.append(self.arena, ' ');
@@ -4213,19 +4758,19 @@ pub const Interp = struct {
             }
             return .{ .str = buf.items };
         }
-        if (eql(u8, name, "eager")) return try self.settle(input.?);
-        if (eql(u8, name, "chunk")) {
+        if (verb == vid("eager")) return try self.settle(input.?);
+        if (verb == vid("chunk")) {
             if (args[0].int < 1) return self.fail("chunk: size is {d}; it is how many items go in each, 1 or more", .{args[0].int});
             return try self.mkSeq(.{ .chunk = .{ .src = input.?, .n = @intCast(args[0].int) } });
         }
-        if (eql(u8, name, "bits") or eql(u8, name, "from-bits")) {
+        if (verb == vid("bits") or verb == vid("from-bits")) {
             const widths = args[0].list;
             var total: usize = 0;
             for (widths, 0..) |w, i| {
                 if (w.int < 1 or w.int > 63) return self.fail("{s}: width {d} is {d}; a field is 1 to 63 bits", .{ name, i, w.int });
                 total += @intCast(w.int);
             }
-            if (eql(u8, name, "bits")) return try self.splitBits(input.?, widths, total);
+            if (verb == vid("bits")) return try self.splitBits(input.?, widths, total);
             // Fields into bytes, the first field's top bit first.
             const fields = input.?.list;
             if (fields.len != widths.len) return self.fail("from-bits: {d} values for {d} widths", .{ fields.len, widths.len });
@@ -4244,13 +4789,13 @@ pub const Interp = struct {
             }
             return .{ .list = out };
         }
-        if (eql(u8, name, "to-ints")) {
+        if (verb == vid("to-ints")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("to-ints: needs input", .{}));
             const out = try self.arena.alloc(Value, v.bytes.len);
             for (v.bytes, out) |b, *o| o.* = .{ .int = b };
             return .{ .list = out };
         }
-        if (eql(u8, name, "each")) {
+        if (verb == vid("each")) {
             // For what the function does: every item, in order, and
             // no answer. Nothing is kept, so a source of any size is
             // walked in the memory one item takes.
@@ -4259,14 +4804,19 @@ pub const Interp = struct {
             while (try w.next()) |item| _ = try self.callValue(args[0], &.{item}, null, null);
             return .nothing;
         }
-        if (input != null and input.? == .seq and eql(u8, name, "len")) {
+        return null;
+    }
+
+    noinline fn verbs2(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
+        const name = builtin_sigs[verb].name;
+        if (input != null and input.? == .seq and verb == vid("len")) {
             var n: i64 = 0;
             var w = try self.walkOf(input.?, "len");
             errdefer w.failed();
             while (try w.next()) |_| n += 1;
             return .{ .int = n };
         }
-        if (input != null and input.? == .seq and eql(u8, name, "first")) {
+        if (input != null and input.? == .seq and verb == vid("first")) {
             if (args.len > 0) {
                 if (args[0].int < 0) return self.fail("first: count is {d}; it is how many to take, 0 or more", .{args[0].int});
                 return try self.mkSeq(.{ .take = .{ .src = input.?, .n = @intCast(args[0].int) } });
@@ -4276,7 +4826,7 @@ pub const Interp = struct {
             const item = (try w.next()) orelse return .nothing;
             return try w.out(item);
         }
-        if (input != null and input.? == .seq and eql(u8, name, "last")) {
+        if (input != null and input.? == .seq and verb == vid("last")) {
             // Walked to its end with only the last few kept: what is
             // let go as a newer item takes its place is squeezed out.
             if (args.len > 0 and args[0].int < 0) return self.fail("last: count is {d}; it is how many to take, 0 or more", .{args[0].int});
@@ -4301,7 +4851,7 @@ pub const Interp = struct {
             for (out, 0..) |*o, i| o.* = ring[(seen - have + i) % n];
             return try tableize(self.arena, .{ .list = out });
         }
-        if (eql(u8, name, "len")) {
+        if (verb == vid("len")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("len: needs input", .{}));
             return .{ .int = @intCast(switch (v) {
                 .str => |s| std.unicode.utf8CountCodepoints(s) catch s.len,
@@ -4312,7 +4862,7 @@ pub const Interp = struct {
                 else => return self.fail("len: cannot measure a {s}", .{v.typeName()}),
             }) };
         }
-        if (eql(u8, name, "first") or eql(u8, name, "last")) {
+        if (verb == vid("first") or verb == vid("last")) {
             const v = input.?;
             if (args.len > 0 and args[0].int < 0) return self.fail("{s}: count is {d}; it is how many to take, 0 or more", .{ name, args[0].int });
             const n: usize = if (args.len > 0) @intCast(args[0].int) else 1;
@@ -4328,7 +4878,7 @@ pub const Interp = struct {
             // "definitely not great"). With a count it is a list.
             if (args.len == 0) {
                 if (total == 0) return .nothing;
-                const at = if (eql(u8, name, "first")) 0 else total - 1;
+                const at = if (verb == vid("first")) 0 else total - 1;
                 return switch (v) {
                     .list => |l| l[at],
                     .table => |t| .{ .record = t.row(at) },
@@ -4336,14 +4886,19 @@ pub const Interp = struct {
                 };
             }
             const k = @min(n, total);
-            const lo = if (eql(u8, name, "first")) 0 else total - k;
+            const lo = if (verb == vid("first")) 0 else total - k;
             return switch (v) {
                 .list => |l| .{ .list = l[lo .. lo + k] },
                 .table => |t| .{ .table = .{ .cols = t.cols, .rows = t.rows[lo .. lo + k] } },
                 else => unreachable,
             };
         }
-        if (eql(u8, name, "reverse")) {
+        return null;
+    }
+
+    noinline fn verbs3(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
+        const eql = std.mem.eql;
+        if (verb == vid("reverse")) {
             const v = input.?;
             switch (v) {
                 .list => |l| {
@@ -4359,15 +4914,15 @@ pub const Interp = struct {
                 else => unreachable,
             }
         }
-        if (eql(u8, name, "sort")) {
+        if (verb == vid("sort")) {
             if (input.? == .seq) return try self.mkSeq(.{ .sort = .{ .src = input.?, .key = .nothing, .desc = args.len > 0 } });
             return try self.sortItems(input.?, args.len > 0);
         }
         // Each item once, where it first stood: a step of the recipe
         // whatever it is given, so a list, a table and a list still to
         // be made agree on what "the same" is.
-        if (eql(u8, name, "uniq")) return try self.mkSeq(.{ .uniq = .{ .src = input.? } });
-        if (eql(u8, name, "group-by")) {
+        if (verb == vid("uniq")) return try self.mkSeq(.{ .uniq = .{ .src = input.? } });
+        if (verb == vid("group-by")) {
             // The rows that share a column's value, together: a row for
             // each value in the order it was first met, with how many
             // rows have it and the rows themselves.
@@ -4400,11 +4955,15 @@ pub const Interp = struct {
             }
             return .{ .table = .{ .cols = cols, .rows = rows } };
         }
-        if (eql(u8, name, "sort-by")) {
+        if (verb == vid("sort-by")) {
             if (input.? == .seq) return try self.mkSeq(.{ .sort = .{ .src = input.?, .key = args[0], .desc = args.len > 1 } });
             return try self.sortRows(input.?, args[0].str, args.len > 1);
         }
-        if (eql(u8, name, "select")) {
+        return null;
+    }
+
+    noinline fn verbs4(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
+        if (verb == vid("select")) {
             const v = try tableize(self.arena, input.?);
             if (v == .list) return self.fail("select: input is a list whose items are not records of one shape", .{});
             switch (v) {
@@ -4437,13 +4996,13 @@ pub const Interp = struct {
                 else => unreachable,
             }
         }
-        if (eql(u8, name, "get")) {
+        if (verb == vid("get")) {
             // A column of a list of like records, as of a table.
             const from = input.?;
             const whole = if (from == .list and std.fmt.parseInt(usize, args[0].str, 10) == error.InvalidCharacter) try tableize(self.arena, from) else from;
             return try self.fieldOf(whole, args[0].str);
         }
-        if (eql(u8, name, "merge")) {
+        if (verb == vid("merge")) {
             // A record with the changes laid over the input: the input's
             // keys keep their order, a changed key keeps its place with the
             // new value, a new key goes on the end. What a state update in
@@ -4468,7 +5027,7 @@ pub const Interp = struct {
             };
             return .{ .record = .{ .keys = keys, .vals = vals } };
         }
-        if (eql(u8, name, "keys")) {
+        if (verb == vid("keys")) {
             const names = switch (try tableize(self.arena, input.?)) {
                 .record => |r| r.keys,
                 .table => |t| t.cols,
@@ -4478,21 +5037,26 @@ pub const Interp = struct {
             for (names, 0..) |k, i| vals[i] = .{ .str = k };
             return .{ .list = vals };
         }
-        if (eql(u8, name, "to-data")) {
+        return null;
+    }
+
+    noinline fn verbs5(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
+        const name = builtin_sigs[verb].name;
+        if (verb == vid("to-data")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("to-data: needs input", .{}));
             if (!v.isData()) return self.fail("to-data: a {s} is not data (functions, results, handles and bytes never are)", .{v.typeName()});
             var buf: std.ArrayList(u8) = .empty;
             try writeData(v, self.arena, &buf);
             return .{ .str = buf.items };
         }
-        if (eql(u8, name, "to-json")) {
+        if (verb == vid("to-json")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("to-json: needs input", .{}));
             if (!v.isData()) return self.fail("to-json: a {s} is not data (functions, results, handles and bytes never are)", .{v.typeName()});
             var buf: std.ArrayList(u8) = .empty;
             try json.encode(v, self.arena, &buf);
             return .{ .str = buf.items };
         }
-        if (eql(u8, name, "from-json")) {
+        if (verb == vid("from-json")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("from-json: needs input", .{}));
             const text: []const u8 = switch (v) {
                 .str => |t| t,
@@ -4506,7 +5070,7 @@ pub const Interp = struct {
             };
             return try tableize(self.arena, parsed);
         }
-        if (eql(u8, name, "from-data")) {
+        if (verb == vid("from-data")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("from-data: needs input", .{}));
             if (v != .str) return self.fail("from-data: needs text", .{});
             // Text that is not data is this command's failure, which a
@@ -4518,7 +5082,7 @@ pub const Interp = struct {
             };
             return try tableize(self.arena, parsed);
         }
-        if (eql(u8, name, "lines")) {
+        if (verb == vid("lines")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("lines: needs input", .{}));
             var out: std.ArrayList(Value) = .empty;
             var itl = std.mem.splitScalar(u8, v.str, '\n');
@@ -4528,20 +5092,24 @@ pub const Interp = struct {
             return .{ .list = out.items };
         }
         // Results.
-        if (eql(u8, name, "ok") or eql(u8, name, "err")) {
+        if (verb == vid("ok") or verb == vid("err")) {
             if (args.len > 1) return self.fail("{s}: one value expected", .{name});
-            return try self.mkResult(eql(u8, name, "ok"), if (args.len == 1) args[0] else (input orelse .nothing));
+            return try self.mkResult(verb == vid("ok"), if (args.len == 1) args[0] else (input orelse .nothing));
         }
+        return null;
+    }
+
+    noinline fn verbs6(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
         // Higher-order verbs: the function is called with each item (a
         // block argument sees it as `$it`).
-        if (eql(u8, name, "map")) return try self.mkSeq(.{ .map = .{ .src = input.?, .f = args[0] } });
-        if (eql(u8, name, "filter")) return try self.mkSeq(.{ .filter = .{ .src = input.?, .f = args[0] } });
+        if (verb == vid("map")) return try self.mkSeq(.{ .map = .{ .src = input.?, .f = args[0] } });
+        if (verb == vid("filter")) return try self.mkSeq(.{ .filter = .{ .src = input.?, .f = args[0] } });
         // The items before the first for which the function is not
         // true, or the ones from it on. This is how a pipeline stops
         // early: the language has no `break`.
-        if (eql(u8, name, "take-while")) return try self.mkSeq(.{ .take_while = .{ .src = input.?, .f = args[0] } });
-        if (eql(u8, name, "skip-while")) return try self.mkSeq(.{ .skip_while = .{ .src = input.?, .f = args[0] } });
-        if (eql(u8, name, "collect")) {
+        if (verb == vid("take-while")) return try self.mkSeq(.{ .take_while = .{ .src = input.?, .f = args[0] } });
+        if (verb == vid("skip-while")) return try self.mkSeq(.{ .skip_while = .{ .src = input.?, .f = args[0] } });
+        if (verb == vid("collect")) {
             // A list of results as one result: `ok` with every value, or
             // the first `err`. It is how many things that can each fail
             // are asked for as a whole: `($xs | map { int $it } | collect)?`.
@@ -4554,20 +5122,26 @@ pub const Interp = struct {
             }
             return try self.mkResult(true, try tableize(self.arena, .{ .list = vals }));
         }
-        if (eql(u8, name, "reduce")) {
+        if (verb == vid("reduce")) {
             // What is carried from item to item is replaced each time:
             // the ones left behind are squeezed out as a loop's are.
             var acc = [1]Value{args[0]};
+            if (args[1] != .func) return self.fail("cannot call a {s}", .{args[1].typeName()});
             var w = try self.walkOf(input.?, "reduce");
             var lp = self.loopBegin();
             errdefer w.failed();
-            while (try w.next()) |item| {
+            // What the function is given: what is carried, and the item.
+            var pair: [2]Value = undefined;
+            while (try w.nextInto(&pair[1])) {
                 // The function's answer is what is carried, and it runs
                 // in this item's own memory, so that a list it adds to
                 // is one step from where it is kept.
                 self.carry_call = true;
                 self.flat_call = w.reg != null;
-                acc[0] = try w.out(try self.callValue(args[1], &.{ acc[0], item }, null, &.{ "acc", "it" }));
+                pair[0] = acc[0];
+                try self.callInto(args[1].func, &pair, null, &.{ "acc", "it" }, &acc[0]);
+                if (acc[0] == .seq or acc[0] == .result) try self.settleAt(&acc[0]);
+                try w.outAt(&acc[0]);
                 const home = lp.home orelse continue;
                 if (self.stacks[home].since(lp.mark) <= lp.limit) continue;
                 try self.compact(home, lp.mark, &acc);
@@ -4575,8 +5149,13 @@ pub const Interp = struct {
             }
             return acc[0];
         }
-        if (eql(u8, name, "any") or eql(u8, name, "all")) {
-            const want_any = eql(u8, name, "any");
+        return null;
+    }
+
+    noinline fn verbs7(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
+        const name = builtin_sigs[verb].name;
+        if (verb == vid("any") or verb == vid("all")) {
+            const want_any = verb == vid("any");
             var w = try self.walkOf(input.?, name);
             errdefer w.failed();
             while (try w.next()) |item| {
@@ -4588,7 +5167,7 @@ pub const Interp = struct {
             }
             return .{ .bool = !want_any };
         }
-        if (eql(u8, name, "find")) {
+        if (verb == vid("find")) {
             var w = try self.walkOf(input.?, "find");
             errdefer w.failed();
             while (try w.next()) |item| {
@@ -4596,7 +5175,7 @@ pub const Interp = struct {
             }
             return .nothing;
         }
-        if (eql(u8, name, "range")) {
+        if (verb == vid("range")) {
             const lo = args[0].int;
             if (args.len == 1) return try self.mkSeq(.{ .range = .{ .lo = lo, .hi = null } });
             const hi = args[1].int;
@@ -4604,7 +5183,7 @@ pub const Interp = struct {
             return try self.mkSeq(.{ .range = .{ .lo = lo, .hi = hi } });
         }
         // Strings and bytes.
-        if (eql(u8, name, "join")) {
+        if (verb == vid("join")) {
             // The text is all that is kept: the items come and go.
             const sep = if (args.len > 0) args[0].str else "";
             var buf: std.ArrayList(u8) = .empty;
@@ -4621,7 +5200,7 @@ pub const Interp = struct {
             }
             return .{ .str = buf.items };
         }
-        if (eql(u8, name, "split")) {
+        if (verb == vid("split")) {
             const v = input.?;
             const sep = if (args.len > 0) args[0].str else " ";
             if (sep.len == 0) return self.fail("split: empty separator", .{});
@@ -4630,13 +5209,18 @@ pub const Interp = struct {
             while (its.next()) |part| try out.append(self.arena, .{ .str = part });
             return .{ .list = out.items };
         }
-        if (eql(u8, name, "str")) {
+        return null;
+    }
+
+    noinline fn verbs8(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
+        const name = builtin_sigs[verb].name;
+        if (verb == vid("str")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("str: needs input", .{}));
             var buf: std.ArrayList(u8) = .empty;
             try renderInline(v, self.arena, &buf);
             return .{ .str = buf.items };
         }
-        if (eql(u8, name, "int")) {
+        if (verb == vid("int")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("int: needs input", .{}));
             return switch (v) {
                 .int => try self.mkResult(true, v),
@@ -4651,7 +5235,7 @@ pub const Interp = struct {
                 else => unreachable,
             };
         }
-        if (eql(u8, name, "float")) {
+        if (verb == vid("float")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("float: needs input", .{}));
             return switch (v) {
                 .float => try self.mkResult(true, v),
@@ -4663,21 +5247,25 @@ pub const Interp = struct {
                 else => unreachable,
             };
         }
-        if (eql(u8, name, "round") or eql(u8, name, "floor") or eql(u8, name, "ceil")) {
+        if (verb == vid("round") or verb == vid("floor") or verb == vid("ceil")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("{s}: needs input", .{name}));
             return switch (v) {
                 .int => v,
-                .float => |f| .{ .float = if (eql(u8, name, "round")) @round(f) else if (eql(u8, name, "floor")) @floor(f) else @ceil(f) },
+                .float => |f| .{ .float = if (verb == vid("round")) @round(f) else if (verb == vid("floor")) @floor(f) else @ceil(f) },
                 else => unreachable,
             };
         }
-        if (eql(u8, name, "type")) {
+        if (verb == vid("type")) {
             const v = input orelse (if (args.len > 0) args[0] else .nothing);
             return .{ .str = v.typeName() };
         }
+        return null;
+    }
+
+    noinline fn verbs9(self: *Interp, verb: u8, args: []const Value, input: ?Value) Error!?Value {
         // Shapes at a boundary: `x | check $Shape` is `ok x`, or an err
         // saying what does not fit.
-        if (eql(u8, name, "check")) {
+        if (verb == vid("check")) {
             if (args.len == 0 or args[args.len - 1] != .shape) return self.fail("check: a shape expected (last)", .{});
             const s = args[args.len - 1].shape.*;
             const v = input orelse (if (args.len == 2) args[0] else return self.fail("check: needs input, or a value before the shape", .{}));
@@ -4686,12 +5274,12 @@ pub const Interp = struct {
         }
         // `signature NAME`: a host command's signature as a record (its
         // shapes as shape values), or nothing.
-        if (eql(u8, name, "signature")) {
+        if (verb == vid("signature")) {
             const hosted: ?Signature = if (self.host.signature) |f| f(self.host.ctx, args[0].str) else null;
             const sig = hosted orelse builtinSignature(args[0].str) orelse return .nothing;
             return try self.signatureRecord(args[0].str, sig);
         }
-        if (eql(u8, name, "to-bytes")) {
+        if (verb == vid("to-bytes")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("to-bytes: needs input", .{}));
             return switch (v) {
                 .str => |s| .{ .bytes = s },
@@ -4708,12 +5296,12 @@ pub const Interp = struct {
                 else => unreachable,
             };
         }
-        if (eql(u8, name, "from-bytes")) {
+        if (verb == vid("from-bytes")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("from-bytes: needs input", .{}));
             if (!std.unicode.utf8ValidateSlice(v.bytes)) return try self.mkResult(false, .{ .str = "not valid UTF-8" });
             return try self.mkResult(true, .{ .str = v.bytes });
         }
-        if (eql(u8, name, "use")) return try self.cmdUse(args);
+        if (verb == vid("use")) return try self.cmdUse(args);
         return null;
     }
 
@@ -5920,7 +6508,14 @@ pub const Node = union(enum) {
 
 const Pipeline = struct { stages: []const *Node, redirect: ?[]const u8 };
 const RecField = struct { key: []const u8, value: *Node };
-const Call = struct { name: []const u8, args: []const *Node };
+const Call = struct {
+    name: []const u8,
+    args: []const *Node,
+    /// Which verb or command the name is, once the call has been made
+    /// (see `verbOf`); a function of the program's is looked for first
+    /// every time, since a name can be bound to one at any moment.
+    verb: u8 = verb_unset,
+};
 const Callv = struct { callee: *Node, args: []const *Node };
 const BinOp = struct { op: Op, lhs: *Node, rhs: *Node };
 const StrPart = union(enum) { text: []const u8, var_: []const u8 };
@@ -7646,6 +8241,81 @@ test "a function that calls itself without end is an error, not a fault" {
     try std.testing.expect(std.mem.indexOf(u8, it.err_msg, "which is as deep as this program's stack goes") != null);
     try expectOut(it, "depth 5", "5\n");
     it.limits.stack_floor = 0;
+}
+
+test "calls that nest past the host's stack go on in pieces the host gives" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    if (!can_hop) return error.SkipZigTest;
+    const Lent = struct {
+        taken: usize = 0,
+        given: usize = 0,
+        out: usize = 0,
+        most: usize = 0,
+        fn take(ctx: *anyopaque, bytes: usize) ?[]align(16) u8 {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            const m = std.heap.page_allocator.alignedAlloc(u8, .@"16", bytes) catch return null;
+            p.taken += 1;
+            p.out += bytes;
+            p.most = @max(p.most, p.out);
+            return m;
+        }
+        fn give(ctx: *anyopaque, piece: []align(16) u8) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.given += 1;
+            p.out -= piece.len;
+            std.heap.page_allocator.free(piece);
+        }
+    };
+    var pieces = Lent{};
+    it.host.stack = .{ .ctx = @ptrCast(&pieces), .take = Lent.take, .give = Lent.give };
+    it.limits.call_depth = 1 << 20;
+    // What is kept back is for whatever runs between one call and
+    // the next, and in a build that does not optimize the verbs'
+    // one function alone takes a great deal.
+    it.limits.stack_reserve = 1 << 20;
+    it.limits.stack_room = 1 << 30;
+    // The host's own stack ends a little below here: a few levels.
+    it.limits.stack_floor = @frameAddress() - (256 << 10);
+    try expectOut(it, "def depth [n] { if $n == 0 { 0 } else { 1 + (depth ($n - 1)) } }; depth 5", "5\n");
+    try std.testing.expectEqual(@as(usize, 0), pieces.taken);
+    // Far deeper than that stack goes, and the answer comes back up
+    // through every piece.
+    try expectOut(it, "depth 4000", "4000\n");
+    try std.testing.expect(pieces.taken > 1);
+    // Each call that waits holds its frame in the line's memory, and
+    // little else: under 500 bytes a level.
+    try std.testing.expect(t.arena_state.queryCapacity() < 3 << 20);
+    try std.testing.expectEqual(pieces.taken, pieces.given);
+    try std.testing.expectEqual(@as(usize, 0), pieces.out);
+    // Through a verb that calls a block that calls the function, and
+    // with what is answered built on the way back up.
+    try expectOut(it, "def down [n] { if $n == 0 { [] } else { [$n] | map { down ($it - 1) } | first } }; down 600 | len", "0\n");
+    try expectOut(it, "def upto [n] { if $n == 0 { [] } else { (upto ($n - 1)) + [$n] } }; upto 1500 | len", "1500\n");
+    // A recursion that goes down and up across the edge of a piece
+    // many times asks the host for it once.
+    const before = pieces.taken;
+    try expectOut(it, "def fib [n] { if $n < 2 { $n } else { (fib ($n - 1)) + (fib ($n - 2)) } }; def at [d, n] { if $d == 0 { fib $n } else { 0 + (at ($d - 1) $n) } }; at 300 15", "610\n");
+    try std.testing.expect(pieces.taken - before <= 16);
+    // An error comes up through the pieces like an answer, a `try`
+    // catches it, and every piece is given back.
+    try expectRuntime(it, "def bad [n] { if $n == 0 { 1 / 0 } else { 1 + (bad ($n - 1)) } }; bad 3000", "division by zero");
+    try expectOut(it, "match (try { bad 3000 }) { err $e => \"caught\"; ok _ => \"no\" }", "caught\n");
+    try std.testing.expectEqual(@as(usize, 0), pieces.out);
+    // Without end, it stops at what the host allows, in words.
+    pieces.most = 0;
+    it.limits.stack_room = 8 << 20;
+    try std.testing.expectError(Error.Runtime, it.run("def forever [n] { 1 + (forever ($n + 1)) }; forever 0"));
+    try std.testing.expect(std.mem.indexOf(u8, it.err_msg, "which is as deep as this host lets them go (8192 KB of stack beyond its own)") != null);
+    try std.testing.expect(pieces.most <= 8 << 20);
+    try std.testing.expectEqual(@as(usize, 0), pieces.out);
+    it.limits.stack_room = 1 << 30;
+    try expectOut(it, "depth 2000", "2000\n");
+    try std.testing.expectEqual(pieces.taken, pieces.given);
+    it.limits.stack_floor = 0;
+    it.host.stack = null;
 }
 
 test "a function whose last act is a call does not nest" {

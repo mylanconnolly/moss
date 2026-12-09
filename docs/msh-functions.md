@@ -359,11 +359,23 @@ comes back:
 5
 ```
 
-Here the answer is added to, so `count-up` waits. Calls that wait may
-nest only so deep, since each is held on the program's own stack:
-about forty calls on moss, where the bound is the stack itself, and
-past it the call is refused with an error and not a crash. For
-anything deep, write the function the first way.
+Here the answer is added to, so `count-up` waits. Each call that
+waits is held, with its names, until the one it called comes back,
+and that costs memory a level: about 350 bytes of the line's memory
+and 1 to 4 KB of stack. A program's own stack holds a couple of
+hundred such calls. Past that the shell and a script take more
+stack as they need it and give it back as the calls return, so on
+moss a function may wait some 4,000 to 6,000 calls deep at a prompt
+and 1,500 to 2,000 in a script. Past that the call is refused with
+an error, not a crash, and the session goes on:
+
+```
+error: deep: calls nested 5837 deep, which is as deep as this host lets them go (8192 KB of stack beyond its own); a function whose last act is the call does not nest, however long it goes on
+```
+
+A walk down a tree, or a list a few thousand long taken one item at
+a time, is well within that. For anything that may run without a
+bound, write the function the first way.
 
 Three things make a call wait that may not look as if they do:
 
@@ -407,9 +419,10 @@ ok 3 err not a number: two
 - **A function's bare name as an argument is a string.** `map twice`
   is refused; write `map $twice`.
 - **A block sees only `$it`** (and `$acc` in `reduce`).
-- **Calls that wait for their answer nest about forty deep** on moss
-  (as deep as the program's stack goes); a call that is the last
-  thing a function does is not counted.
+- **Calls that wait for their answer nest some thousands deep and no
+  further**: 4,000 to 6,000 at a prompt and 1,500 to 2,000 in a
+  script on moss, fewer when each level holds much. A call that is
+  the last thing a function does is not counted.
 - **A function you write has no `signature` to ask for**, though its
   shapes are checked on every call.
 - A `def` may take the name of a built-in verb, which [the

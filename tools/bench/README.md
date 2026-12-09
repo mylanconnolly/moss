@@ -11,3 +11,9 @@ moss, where a statement has 2 MB at a prompt and 1 MB in a script.
 
 The baseline (2026-12-08, the build machine) is in ROADMAP.md under
 "msh for real programs". Each step of that work is measured against it.
+
+To see where the time goes, build it the same way and run `perf record`
+on it, then `perf report` and `perf annotate -s mshl.Interp.<function>`.
+That is how step 6 found that answers handed back by value were most
+of the cost. `fib 24` is 11 ms and the million-item pipeline 132 ms
+after that step, on the same machine.

@@ -6786,6 +6786,80 @@ buffer, holding functions made a moment before. (6) What is not fixed by this is
 stage's whole answer lives until the statement ends, and that is the
 next step's (one iterable, pulled from the end).
 
+### msh: answers written in place, and stack by the piece (as built, 2026-12-09)
+
+**Where the time went.** `perf` on the benchmark put most of a small
+calculation in two instructions: a 32-byte load of an answer just
+handed back. `Error!Value` is 48 bytes and is returned through
+memory; the callee writes its parts (a tag, eight bytes of payload,
+an error code) and the caller reads the whole with one wide load,
+which cannot be forwarded from several narrow stores and waits for
+them to land. A model of the evaluator with nothing else in it
+measured 7.6 ns a node that way and 3.2 ns writing through a
+pointer, and the width of a value made almost no difference (40 or
+24 bytes), so the value was left as it is.
+
+So the hot path writes answers where they are wanted. `evalInto(n,
+out)` is the evaluator; `evalNode` is a wrapper for the callers that
+are not hot. The same for a block, `if`, the operators, a pipeline, a
+call (`callInto`, `callOnce`, `callBody`, `evalTail`), a pipeline's
+items (`pullInto`, `Walk.nextInto`, `outAt`) and the copying-out at a
+region's end (`leaveKeepingAt`, `liftIn`, which changes a value where
+it is). A call's input goes by address. On an error `out` holds
+nothing that may be used. The one rule to keep: never write `out.* =
+f(out.*)` in one step, since the result is begun before the argument
+is read (`true and 1` answered `true` until this was seen).
+
+**What else was on the path.** A call site keeps which verb its name
+is (`Call.verb`, an index into `builtin_sigs`, found the first time
+the call is made); `builtin` takes the index, and its fifty
+comparisons are of a byte against constants (`vid("str")` is worked
+out when the file is compiled, and a verb missing from the table does
+not build). A function of the program's is still looked for first on
+every call, since a name can be bound at any moment. `Allocator.alloc`
+fills what it returns with 0xaa in a build with safety on, which moss
+ships: `rawAlloc` here goes round that for the arguments of a call, a
+record's fields, a list's items and what `lift` copies. Clearing an
+array list does the same, so a frame's lists are shortened, not
+cleared.
+
+**The stack.** A waiting call cost 8 to 11 KB and costs 1 to 4: the
+answers no longer sit in every frame on the way, and `builtin`, whose
+one function held 13.4 KB for every verb at once, is nine functions
+(`verbs1` to `verbs9`), the largest 3 KB. Then `callInto` compares its
+frame with the floor of the stack it is on, and below it calls
+`callDeeper`: a piece is taken from `Host.stack`, the call is made on
+it (`onStack`, eight instructions of assembly for each of the two
+architectures, the only ones in the language), and the piece is kept
+ready until the outermost call returns, so a recursion that crosses
+the edge a thousand times asks once. Each piece keeps
+`Limits.stack_reserve` back at its bottom, as the floor does on the
+program's own stack, for the commands a function may run there; the
+pieces double from 256 KB to 2 MB so that what is kept back is a
+small part of a deep recursion and a shallow one costs little. The
+lowest word of a piece is a mark, checked when the piece comes back:
+nothing below a piece faults. On moss a piece is a shared buffer
+(`usys.deep_stack`): the kernel already lets a domain put a thread's
+stack where it likes, and a buffer is the one kind of memory a domain
+can ask for after it has started. A static buffer would have been
+reserved against every script's budget at its start, which is what
+raising the stack would have done and why neither was.
+
+Lessons: (1) Measure before choosing. The plan was name lookup and
+the size of a value; the profile said copies, and a twenty-line model
+confirmed it before anything was changed. (2) A naked function
+declared `noreturn` is believed: the optimizer dropped everything
+after the call to it, and execution ran on into the function again.
+It passed in a debug build and jumped into the stack in an optimized
+one, so the interpreter's tests are worth running both ways when
+assembly is involved. (3) `%` in Zig's inline assembly is an escape;
+a register is `%%rbp`. (4) A build runner's "failed command" line is
+printed for a step that wrote to stderr; the exit code is what says
+whether it failed. (5) Two bounds on the same thing should be set so
+the one with the better message is met first: a recursion without end
+ran out of the line's memory (350 bytes a level) before it ran out of
+stack, and said so in words that did not mention recursion.
+
 ### msh: a pipeline pulled from its end (as built, 2026-12-08)
 
 `range | map | filter | reduce` over a million items held three

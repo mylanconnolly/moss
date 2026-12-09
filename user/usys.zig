@@ -33,6 +33,47 @@ pub fn stackFloor(here: usize, comptime pages: usize, comptime reserve: usize) u
     return here - (pages * 4096 - reserve);
 }
 
+/// More stack for an interpreter whose calls have nested past its own
+/// (`mshl.StackSource`): a piece is a buffer of this program's, made
+/// and mapped when calls go that deep, unmapped and dropped when they
+/// have come back. A program's own stack is paid for whole when it
+/// starts, by every program that runs a script; this is paid for only
+/// by the one that recurses, and only while it does. Each piece is one
+/// of the domain's mapping windows, of which the interpreter asks for
+/// a dozen at most.
+pub const deep_stack = struct {
+    const Piece = struct { va: u64 = 0, handle: u64 = 0 };
+    var pieces: [16]Piece = @splat(.{});
+
+    pub fn take(_: *anyopaque, bytes: usize) ?[]align(16) u8 {
+        const slot = for (&pieces) |*p| {
+            if (p.va == 0) break p;
+        } else return null;
+        const made = shmCreate((bytes + 4095) / 4096);
+        if (made.err != .ok) return null;
+        const mapped = shmMap(made.data[0]);
+        if (mapped.err != .ok) {
+            _ = capDrop(made.data[0]);
+            return null;
+        }
+        slot.* = .{ .va = mapped.data[0], .handle = made.data[0] };
+        return @as([*]align(16) u8, @ptrFromInt(mapped.data[0]))[0..bytes];
+    }
+
+    pub fn give(_: *anyopaque, piece: []align(16) u8) void {
+        for (&pieces) |*p| {
+            if (p.va != @intFromPtr(piece.ptr)) continue;
+            _ = shmUnmap(p.va);
+            _ = capDrop(p.handle);
+            p.* = .{};
+            return;
+        }
+    }
+
+    var nothing: u8 = 0;
+    pub const ctx: *anyopaque = @ptrCast(&nothing);
+};
+
 pub fn imageHeaderStack(comptime name: []const u8, comptime stack_pages: u32) []const u8 {
     if (name.len > 15) @compileError("image name too long: " ++ name);
     return std.fmt.comptimePrint(

@@ -750,6 +750,52 @@ pair any host command with a loop of its own can use (`Interp.round`,
 after its probes, 1.6 MB through a script that has 1 MB; with the
 change taken out the server answers nine of them and dies. The
 worker-pool `serve` makes nothing per connection and needed nothing.
+Step 6, speed and depth, done here (2026-12-09). Profiled first, and
+the time was not where it was looked for: more than half of a small
+calculation was the copying of answers. Every function on the way to
+a number handed it back by value, forty bytes with an error beside
+them, and each copy read as one wide load what had just been written
+as several narrow stores, which a processor waits for. Answers are
+now written where they are wanted: the evaluator, the operators, a
+call, a pipeline's items and the copying-out at a region's end all
+take the address to write to, and a call's input goes by address too.
+With it: a call site keeps which verb its name is, found once, where
+`str` on each of a million items was found by name through fifty
+comparisons a time; the small allocations a program makes all the
+time (a call's arguments, a record's fields, a frame's lists) are no
+longer written over with 0xaa first, which a build that checks does
+to everything it hands out and which was a sixth of a call; two ints
+are added, compared and divided without leaving the function that
+read them. Measured as moss builds it, before and after: `fib 24`
+50 ms to 11; a counting `while` of 90,000 turns 23 to 7; a million
+items through `map | filter | reduce` 493 to 132, through `reduce`
+alone 199 to 56; 200,000 records made and filtered 115 to 42; 200,000
+numbers made strings and joined 85 to 36; a sort and `uniq` of
+100,000 38 to 21. Memory is what it was. And depth: a call that waits
+cost 8 to 11 KB of stack and costs 1 to 4 (the copies were most of
+it, and the verbs' one function, which held 13 KB for all fifty verbs
+at once, is nine), and when the stack a program was started with
+runs low the next call is made on a piece of stack the host gives
+and takes back (`Host.stack`; the pieces double, 256 KB to 2 MB, and
+`Limits.stack_room` bounds them). The shell and `mshrun` give pieces
+that are shared buffers of their own, made as calls deepen and
+dropped as they return: 8 MB for a shell, 4 for a script. A frame was
+630 bytes of the line and is 350, which is the other thing a waiting
+call holds. Measured on moss: a function that calls itself and waits
+went 41 deep (42 on x86_64) and goes 5,837 (4,412) at a prompt; the
+shell drill sums to 3,000 by waiting calls, walks a tree through
+`map`, and is refused in words when it never stops. Open: a value is
+still 40 bytes (24 would need a record and a table held by address,
+some ninety places; it would save memory and little time, by a
+measurement made for this). The pieces are charged to the machine's
+account for shared buffers and not to the program's own budget, since
+a buffer is the only memory a program can ask for after it starts;
+they are bounded and given back, but a budget does not see them. A
+host command's own dispatch (the shell's commands are found by name,
+one comparison after another) is as it was. Records are copied out of
+each region they pass through, which is now the largest part of a
+pipeline of them. Calls deeper than a line's memory holds names for
+(about 6,000 at a prompt) need the line, not the stack.
 Open: the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a

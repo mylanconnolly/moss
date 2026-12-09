@@ -51,6 +51,14 @@ const Program = progload.Program;
 /// and so must what was already in use when the interpreter began.
 const stack_pages = 128;
 const stack_reserve = 176 << 10;
+/// How much more stack calls may take once they have nested past this
+/// one, a piece at a time and given back as they return (see
+/// `usys.deep_stack`): some thousands of levels, and the end of a
+/// function that calls itself without stopping. It is set a little
+/// under what a line's memory lets calls nest anyway (each one that
+/// waits holds its names there), so that a recursion without end is
+/// told it is one.
+const stack_room = 8 << 20;
 
 comptime {
     asm (usys.imageHeaderStack("shell", stack_pages));
@@ -248,6 +256,9 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
     // know what a call costs.
     interp.limits.call_depth = 1 << 20;
     interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
+    interp.limits.stack_reserve = stack_reserve;
+    interp.limits.stack_room = stack_room;
+    interp.host.stack = .{ .ctx = usys.deep_stack.ctx, .take = usys.deep_stack.take, .give = usys.deep_stack.give };
 
     if (front_door) signIn();
     _ = usys.log(log_h, "msh: up, serving the console");

@@ -5149,13 +5149,18 @@ const shell_script = [_]Step{
     .{ .send = "$spin > 1000", .expect = "true" },
     .{ .send = "limits { loop_turns: 100000 }", .expect = "loop_turns: 100000" },
     .{ .send = "while true { }", .expect = "while: more than 100000 turns" },
-    // A function that calls itself and waits for the answer goes as
-    // deep as this shell's stack and is then refused, in words: it was
-    // a fault that ended the shell some thirty calls in (the count
-    // that was meant to stop it allowed two hundred). One whose last
-    // act is the call does not nest at all.
-    .{ .send = "def deep [n] { 1 + (deep ($n + 1)) }; deep 0", .expect = "which is as deep as this program's stack goes" },
+    // A function that calls itself and waits for the answer goes on
+    // past this shell's stack, in pieces of stack taken as it deepens
+    // and given back as it returns: three thousand deep here, where
+    // forty was the end. One that never stops is refused, in words,
+    // when it has taken what the shell allows (it was a fault that
+    // ended the shell some thirty calls in). One whose last act is
+    // the call does not nest at all.
     .{ .send = "def sum-to [n] { if $n == 0 { 0 } else { $n + (sum-to ($n - 1)) } }; sum-to 20", .expect = "210" },
+    .{ .send = "sum-to 3000", .expect = "4501500" },
+    .{ .send = "def tree [d] { if $d == 0 { 1 } else { [1, 2] | map { tree ($d - 1) } | reduce 0 { $acc + $it } } }; tree 10", .expect = "1024" },
+    .{ .send = "def deep [n] { 1 + (deep ($n + 1)) }; deep 0", .expect = "which is as deep as this host lets them go" },
+    .{ .send = "sum-to 3000", .expect = "4501500" },
     .{ .send = "def count [n, acc] { if $n == 0 { $acc } else { count ($n - 1) ($acc + 1) } }; count 50000 0", .expect = "50000" },
     // A file larger than a line may hold (2 MB), made a piece at a
     // time, cannot be read whole and can be walked: its lines are
