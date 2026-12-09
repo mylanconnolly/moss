@@ -6682,6 +6682,46 @@ to the other stayed there as spares, and the giver asked the line
 for more each turn. No test held a loop that carried a large value to
 a bound; one does now.
 
+### msh: adding to a list without copying it (as built, 2026-12-09)
+
+Values are immutable and lists are slices, so `$xs + [$x]` was a new
+allocation and a copy. Nothing needs to change for the longer list to
+share the shorter one's storage: a slice says where it starts and how
+long it is, and one that starts in the same place and is longer does
+not disturb the other. The interpreter remembers the last few buffers
+it gave room to (`Grow`: start, capacity, and the length of the
+longest value made in it). `l + r` writes `r` after `l` and answers
+the longer slice when `l` is that longest value and there is room;
+otherwise it makes a new buffer with room. Two values grown from one
+(`$a + [3]`, `$a + [4]`) therefore differ: the second finds it is not
+the longest and gets a buffer of its own. A remembered buffer is
+forgotten when its memory is released.
+
+The part that took the thought is where the buffer lives. A buffer
+in a turn's own region is copied out whole when the turn ends, which
+is the cost that was to be avoided. From the innermost region one
+other region can be allocated in, the one that is waiting for it: it
+is on the other stack and nothing is above it. So where an added-to
+value is known to be kept by the waiting region, the buffer is made
+there (`carry`), and what is appended is copied over as an answer
+would be (`lift`), since a buffer in the older region may not hold
+pointers into the newer: a loop's `let xs = $xs + …`, the arguments
+of a tail call, and `reduce`'s block, whose call is made flat in the
+item's region so that the region waiting is the one that keeps the
+answer. Anywhere else it is not known that the answer is kept, and a
+buffer made in a caller's region for an answer the caller drops
+would pile up there with nothing to squeeze it out; so anywhere else
+a new buffer is the current region's. At the top level a name's value
+is a box, and the room is in the box.
+
+Lessons: (1) squeezing a loop's leftovers copied each list to its
+exact length, which took its room away, so the next item made a new
+buffer, which made garbage, which brought the next squeeze: the whole
+list every turn, by a different road (10 s for 20,000 items). A copy
+keeps the room. (2) The same pattern in a region where nobody keeps
+the answer is a leak into the caller; it is the caller's syntax, not
+the value, that says whether it is kept.
+
 A host command with a loop of its own (`http-serve`: a request each
 time round) is the one place the interpreter cannot see where a round
 ends, so the host says: `it.round()` before, `it.roundEnd(r)` after,

@@ -544,6 +544,56 @@ making a new one and giving it the old name.
 4
 ```
 
+### Building a list or a string
+
+A new list each time sounds as if adding an item must cost the whole
+list, and written carelessly it does. Written in one of three ways it
+costs the item, because the longer list starts in the same place as
+the shorter and nothing that holds the shorter can tell:
+
+- **A name that grows by itself**, in a loop or straight down:
+  `let xs = $xs + [$x]`, `let text = $text + $line`.
+- **What a function hands to its last call**:
+  `gather ($n - 1) ($acc + [$n])`
+  (see [recursion](msh-functions.md#recursion-and-its-limit)).
+- **What `reduce` carries**, when the block ends by adding to it:
+  `reduce [] { $acc + [$it] }`.
+
+```msh
+> def squares [n] { let out = []; for i in (range 0 $n) { let out = $out + [$i * $i] }; $out }
+> squares 5
+0
+1
+4
+9
+16
+> range 0 5 | reduce "" { $acc + (str $it) }
+01234
+> def gather [n, acc] { if $n == 0 { $acc } else { gather ($n - 1) ($acc + [$n]) } }
+> gather 4 []
+4
+3
+2
+1
+```
+
+Tens of thousands of items built these ways take a moment. Two names
+that began as the same list still go their own ways:
+
+```msh
+> let a = [1, 2]; let b = $a + [3]; let c = $a + [4]; [$a, $b, $c]
+[1, 2]
+[1, 2, 3]
+[1, 2, 4]
+```
+
+What still costs the whole list every time: adding at the front
+(`[$x] + $xs`), a second name (`let ys = $xs + [$x]`, turn after
+turn), a function of your own that does the adding for you, and
+text built with `"${text}more"` where `$text + "more"` would do. Where
+a verb says what is wanted (`map`, `filter`, `join`), it is shorter
+and cheaper than any of these.
+
 ## Records
 
 A record is named fields in braces. A field is reached with a dot and

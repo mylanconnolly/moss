@@ -681,7 +681,32 @@ each stack can take the other's spares. Open: calls that wait nest
 (512 KB, less what is kept back) over what a level costs; deeper needs either more stack for the interpreter hosts
 (every page is charged to the program's budget at spawn, so that is
 a decision about budgets) or an evaluator that keeps its own stack,
-which belongs with step 6. And the HTTP server
+which belongs with step 6 (the user, 2026-12-09: leave it as it
+stands until then). Step 5, cheap appending, done here. `$xs + [$x]`
+copied the list, so building one an item at a time cost its length
+squared: 775 ms for 6,000 items in a function, 480 ms for 5,000 at a
+prompt. A value does not change, but one can be longer than another
+and begin in the same place: a list or a string made by `+` is given
+room after it, and adding to the longest one there is of a buffer
+writes into the room and answers the longer value. What had to be
+right is where the buffer is. In a turn's or a call's own memory it
+would be copied out whole every turn, so the three places an added-to
+value is kept by whoever is waiting say so, and it is made there: a
+name a loop binds to itself plus something (`let xs = $xs + …`), what
+a function hands to its last call (`f … ($acc + …)`), and what
+`reduce` carries when its block ends by adding to it (the call then
+runs in the item's own memory, one step from where the answer is
+kept). At the top level a name is a box, and `let x = $x + …` adds
+into the box, or into a new one with room when that runs out. A
+buffer copied out or squeezed keeps its room. Measured: 6,000 items
+in a function 2 ms, 5,000 at a prompt under one; 60,000 by each of
+the routes in a debug-built test. Memory is what it was. Open: only
+those shapes are cheap (adding at the front, a second name, a helper
+that adds, and `"${s}more"` still copy); and building a list in a
+function costs some 500 bytes an item of the line's memory, as it did
+before this step, because pieces of a stack that are too small for
+the next request are never joined or handed back, which is the next
+thing to fix in memory and is noted for step 6. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`
 is one host command that runs for as long as its script, and what it
 made for each request with the interpreter's allocator (the request

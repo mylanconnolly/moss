@@ -732,6 +732,8 @@ const Frame = struct {
     /// name is bound again.
     refs: std.ArrayList(Refs) = .empty,
     input: ?Value,
+    /// What this call answers is carried on by its caller (`reduce`).
+    carry: bool = false,
 
     const Refs = enum { unknown, none, some };
 
@@ -1112,8 +1114,12 @@ const Stack = struct {
     /// grows a little next time still fits it.
     fn roomFor(len: usize) usize {
         if (len <= chunk_min) return chunk_min;
-        if (len <= 1 << 20) return std.math.ceilPowerOfTwo(usize, len) catch len;
-        return std.mem.alignForward(usize, len, 1 << 20);
+        // To the next quarter of the way between two powers of two: a
+        // size has few classes, so pieces are used again, and no piece
+        // is more than a quarter larger than what was asked.
+        const top = std.math.ceilPowerOfTwo(usize, len) catch return len;
+        const step = top / 8;
+        return std.mem.alignForward(usize, len, step);
     }
 
     /// The last thing handed out can grow or shrink where it is.
@@ -1178,6 +1184,17 @@ pub const Interp = struct {
     going: std.ArrayList(*Box) = .empty,
     /// The line's memory for a walk's working storage, handed back.
     pieces: Pieces = .{},
+    /// The regions open now, outermost first, as far as `trail.len`.
+    trail: [48]Span = undefined,
+    /// The memory current now is a loop turn's own.
+    in_turn: bool = false,
+    /// Lists and strings that were given room to grow (see `addValues`).
+    grows: [8]Grow = @splat(.{}),
+    grow_next: u8 = 0,
+    /// For the call about to be made: what it answers is carried on by
+    /// its caller (`reduce`), and it runs in the caller's own memory.
+    carry_call: bool = false,
+    flat_call: bool = false,
     /// Pieces of a stack that changed hands in the copy under way.
     moved_pieces: std.ArrayList([]u8) = .empty,
     /// Boxes and scopes: must support free (a pool, a GPA, the testing
@@ -1480,7 +1497,65 @@ pub const Interp = struct {
     // the caller's before the call's own is let go.
 
     /// A call's or a turn's own memory, while it runs.
-    const Region = struct { parent: std.mem.Allocator, parent_which: ?u1, stack: u1, mark: Stack.Mark };
+    const Region = struct { parent: std.mem.Allocator, parent_which: ?u1, stack: u1, mark: Stack.Mark, was_turn: bool = false };
+
+    /// A region as `near` needs it: where it is, and whether the one it
+    /// was entered from is the other stack (a host may have put its own
+    /// allocator in between).
+    const Span = struct { stack: u1, mark: Stack.Mark, parent_is_stack: bool };
+
+    /// A list or a string with room after it. Values do not change, but
+    /// one may be longer than another and start the same: `$xs + [$x]`
+    /// writes into the room after `$xs` when `$xs` is the longest there
+    /// is of its buffer (`used`), and answers the longer one. So adding
+    /// an item a turn costs the item, not the list.
+    const Grow = struct { ptr: usize = 0, cap: usize = 0, used: usize = 0, box: ?*Box = null };
+
+    fn growOf(self: *Interp, ptr: usize) ?*Grow {
+        for (&self.grows) |*g| if (g.ptr == ptr and ptr != 0) return g;
+        return null;
+    }
+
+    fn growAdd(self: *Interp, ptr: usize, cap: usize, used: usize, box: ?*Box) void {
+        self.grows[self.grow_next] = .{ .ptr = ptr, .cap = cap, .used = used, .box = box };
+        self.grow_next = (self.grow_next + 1) % @as(u8, self.grows.len);
+    }
+
+    /// Memory is about to be given back: what grew there is forgotten.
+    fn growsDropped(self: *Interp, stack: *const Stack, mark: Stack.Mark) void {
+        for (&self.grows) |*g| {
+            if (g.ptr != 0 and g.box == null and stack.young(mark, g.ptr)) g.ptr = 0;
+        }
+    }
+
+    const Near = enum { no, current, parent };
+
+    /// Is this address in the memory current now, or in the memory of
+    /// whoever is waiting for it (a turn's loop, a call's caller)? Those
+    /// are the two places something can be put from here: the waiting
+    /// one is on the other stack, with nothing above it.
+    fn near(self: *Interp, addr: usize) Near {
+        if (self.depth == 0 or self.depth > self.trail.len) return .no;
+        const here = self.trail[self.depth - 1];
+        if (self.arena.ptr != @as(*anyopaque, &self.stacks[here.stack])) return .no;
+        if (self.stacks[here.stack].young(here.mark, addr)) return .current;
+        if (self.depth < 2 or !here.parent_is_stack) return .no;
+        const par = self.trail[self.depth - 2];
+        if (self.stacks[par.stack].young(par.mark, addr)) return .parent;
+        return .no;
+    }
+
+    /// Can something be put in the waiting region from here?
+    fn parentOpen(self: *Interp) bool {
+        if (self.depth < 2 or self.depth > self.trail.len) return false;
+        const here = self.trail[self.depth - 1];
+        return here.parent_is_stack and self.arena.ptr == @as(*anyopaque, &self.stacks[here.stack]);
+    }
+
+    fn curYoung(self: *Interp) Young {
+        const here = self.trail[self.depth - 1];
+        return .{ .stack = &self.stacks[here.stack], .mark = here.mark };
+    }
 
     /// The host reset the line's allocator: the stacks' memory and the
     /// frames went with it. Nothing to do inside an evaluation.
@@ -1493,6 +1568,9 @@ pub const Interp = struct {
         // A walk's working memory was the line's, and went with it: a
         // box that held some has nothing left to free.
         self.pieces = .{};
+        for (&self.grows) |*g| {
+            if (g.box == null) g.ptr = 0;
+        }
         var b = self.dead;
         while (b) |box| : (b = box.next_dead) {
             if (box.scratch) box.arena.first = null;
@@ -1513,7 +1591,11 @@ pub const Interp = struct {
             st.from = self.line;
             st.other = &self.stacks[i ^ 1];
         }
-        const reg = Region{ .parent = self.arena, .parent_which = self.which, .stack = w, .mark = self.stacks[w].mark() };
+        const reg = Region{ .parent = self.arena, .parent_which = self.which, .stack = w, .mark = self.stacks[w].mark(), .was_turn = self.in_turn };
+        if (self.depth < self.trail.len) {
+            self.trail[self.depth] = .{ .stack = w, .mark = reg.mark, .parent_is_stack = self.which != null and self.arena.ptr == @as(*anyopaque, &self.stacks[self.which.?]) };
+        }
+        self.in_turn = false;
         self.arena = self.stacks[w].allocator();
         self.which = w;
         self.depth += 1;
@@ -1521,6 +1603,8 @@ pub const Interp = struct {
     }
 
     fn leave(self: *Interp, reg: Region) void {
+        self.growsDropped(&self.stacks[reg.stack], reg.mark);
+        self.in_turn = reg.was_turn;
         self.stacks[reg.stack].release(reg.mark);
         self.arena = reg.parent;
         self.which = reg.parent_which;
@@ -1653,8 +1737,8 @@ pub const Interp = struct {
         switch (v) {
             .nothing, .bool, .int, .float => return v,
             .func, .handle => return v,
-            .str => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .str = try a.dupe(u8, t) } else v,
-            .bytes => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .bytes = try a.dupe(u8, t) } else v,
+            .str => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .str = try self.liftBytes(a, t) } else v,
+            .bytes => |t| return if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) .{ .bytes = try self.liftBytes(a, t) } else v,
             .list => |l| return .{ .list = try self.liftVals(a, y, l) },
             .record => |r| return .{ .record = .{ .keys = try self.liftStrs(a, y, r.keys), .vals = try self.liftVals(a, y, r.vals) } },
             .table => |t| {
@@ -1702,9 +1786,34 @@ pub const Interp = struct {
             for (@constCast(vs)) |*x| x.* = try self.lift(a, y, x.*);
             return vs;
         }
-        const out = try a.alloc(Value, vs.len);
+        // A list that had room to grow keeps it where it goes: copied
+        // to its exact length it would be made anew at the next item
+        // added, and a loop squeezing out what it had replaced would
+        // then copy the whole list every turn.
+        var room: usize = vs.len;
+        const grow = self.growOf(@intFromPtr(vs.ptr));
+        if (grow) |g| {
+            if (g.box == null and g.used == vs.len) room = @max(g.cap, vs.len) else g.ptr = 0;
+        }
+        const out = try a.alloc(Value, room);
         for (vs, 0..) |x, i| out[i] = try self.lift(a, y, x);
-        return out;
+        if (grow) |g| {
+            if (g.ptr != 0) g.* = .{ .ptr = @intFromPtr(out.ptr), .cap = room, .used = vs.len };
+        }
+        return out[0..vs.len];
+    }
+
+    /// Text or bytes copied out, with its room to grow if it had some.
+    fn liftBytes(self: *Interp, a: std.mem.Allocator, t: []const u8) Error![]const u8 {
+        const g = self.growOf(@intFromPtr(t.ptr)) orelse return a.dupe(u8, t);
+        if (g.box != null or g.used != t.len) {
+            g.ptr = 0;
+            return a.dupe(u8, t);
+        }
+        const out = try a.alloc(u8, @max(g.cap, t.len));
+        @memcpy(out[0..t.len], t);
+        g.* = .{ .ptr = @intFromPtr(out.ptr), .cap = out.len, .used = t.len };
+        return out[0..t.len];
     }
 
     fn liftStrs(self: *Interp, a: std.mem.Allocator, y: Young, ss: []const []const u8) Error![]const []const u8 {
@@ -1738,13 +1847,16 @@ pub const Interp = struct {
             r.* = self.lift(other.allocator(), y, r.*) catch {
                 // No room to do it: nothing has moved yet.
                 @memcpy(roots, saved);
+                self.growsDropped(other, om);
                 other.release(om);
                 return;
             };
         }
+        self.growsDropped(home, mark);
         home.release(mark);
         const back = Young{ .stack = other, .mark = om };
         for (roots) |*r| r.* = try self.lift(home.allocator(), back, r.*);
+        self.growsDropped(other, om);
         other.release(om);
     }
 
@@ -2036,6 +2148,9 @@ pub const Interp = struct {
     }
 
     fn freeBox(self: *Interp, b: *Box) void {
+        for (&self.grows) |*g| {
+            if (g.box == b) g.* = .{};
+        }
         if (b.value == .func) {
             const cl = b.value.func;
             for (cl.captures) |c| self.releaseValue(c.value);
@@ -2159,9 +2274,27 @@ pub const Interp = struct {
                         return .nothing;
                     };
                 }
+                // `let x = $x + …`: the name grows by what is added, and
+                // is not made again.
+                const grows_self = l.shape == null and l.expr.* == .binop and l.expr.binop.op == .add and
+                    l.expr.binop.lhs.* == .var_ and std.mem.eql(u8, l.expr.binop.lhs.var_, l.name);
+                if (grows_self and self.frame == null) {
+                    if (self.scope) |sc| if (sc.find(l.name)) |slot| if (slot.box != null) {
+                        const r = try self.made(l.expr.binop.rhs);
+                        if (try self.boxAppend(l.name, slot, r)) return .nothing;
+                        // Not something that grows: the usual way, with
+                        // what was added already worked out.
+                        const whole = try self.addValues(slot.value, r, false);
+                        try self.bind(l.name, whole);
+                        return .nothing;
+                    };
+                }
                 // A name holds a list that has been made: its work is
                 // done once, here, however often the name is read.
-                const v = try self.settle(try self.evalNode(l.expr));
+                const v = if (grows_self and self.frame != null and self.in_turn)
+                    try self.evalBinopC(&l.expr.binop, true)
+                else
+                    try self.settle(try self.evalNode(l.expr));
                 if (l.shape) |s| {
                     if (try self.mismatch(v, s, l.name)) |why| return self.fail("let: {s}", .{why});
                 }
@@ -2203,6 +2336,7 @@ pub const Interp = struct {
                         try self.turn("for", turns);
                         try fr.set(self.line, f.name, item);
                         const reg = self.enter();
+                        self.in_turn = true;
                         _ = self.made(f.body) catch |e| {
                             self.leaveFailed(reg);
                             return e;
@@ -2222,6 +2356,7 @@ pub const Interp = struct {
                     current = item;
                     try self.bindSlot(f.name, item, null);
                     const reg = self.enter();
+                    self.in_turn = true;
                     _ = self.made(f.body) catch |e| {
                         self.leaveFailed(reg);
                         return e;
@@ -2282,6 +2417,7 @@ pub const Interp = struct {
         // At the top level the name is bound as a `let` binds it: the
         // item is the turn's, and a name outlives the turn.
         try self.bind(name, item);
+        self.in_turn = true;
         _ = try self.made(body);
         return true;
     }
@@ -2289,6 +2425,7 @@ pub const Interp = struct {
     fn whileTurn(self: *Interp, cond: *Node, body: *Node, n: usize) Error!bool {
         if (!try self.condition(try self.evalNode(cond), "while")) return false;
         try self.turn("while", n);
+        self.in_turn = true;
         _ = try self.made(body);
         return true;
     }
@@ -2674,6 +2811,10 @@ pub const Interp = struct {
     /// arguments, copied out to the caller's memory like an answer.
     noinline fn callOnce(self: *Interp, cl: *const Closure, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
         const fr = try self.allocFrame(input);
+        fr.carry = self.carry_call;
+        const flat = self.flat_call;
+        self.carry_call = false;
+        self.flat_call = false;
         errdefer self.releaseFrame(fr);
         for (cl.captures) |c| try fr.set(self.line, c.name, c.value);
         try fr.set(self.line, "in", input orelse .nothing);
@@ -2701,6 +2842,17 @@ pub const Interp = struct {
         }
         // The call's own memory: given back when it returns, its answer
         // copied out to the caller first.
+        if (flat) {
+            // In the caller's own memory, which the caller is about to
+            // leave with this answer (`reduce`, an item at a time).
+            const was_turn = self.in_turn;
+            self.in_turn = false;
+            defer self.in_turn = was_turn;
+            return self.callBody(cl, args) catch |e| {
+                self.tail_asked = false;
+                return e;
+            };
+        }
         const born = self.box_seq;
         const reg = self.enter();
         const out = self.callBody(cl, args) catch |e| {
@@ -2744,6 +2896,8 @@ pub const Interp = struct {
             .pipeline => |*p| return self.evalPipelineT(p, true),
             .call => |*c| return self.evalCallT(c, null, true),
             .callv => |*c| return self.evalCallvT(c, null, true),
+            // What `reduce` carries, added to: made where it is kept.
+            .binop => |*b| return if (b.op == .add and b.lhs.* == .var_ and self.frame != null and self.frame.?.carry) self.evalBinopC(b, true) else self.evalBinop(b),
             else => return self.evalNode(n),
         }
     }
@@ -2816,6 +2970,7 @@ pub const Interp = struct {
         fr.vals.clearRetainingCapacity();
         fr.refs.clearRetainingCapacity();
         fr.input = null;
+        fr.carry = false;
         self.free_frames.append(self.line, fr) catch {}; // lost to the line, not leaked
     }
 
@@ -2992,8 +3147,177 @@ pub const Interp = struct {
             },
             else => {},
         }
+        return self.evalBinopC(b, false);
+    }
+
+    /// `carry`: what this answers is kept by whoever is waiting (a name
+    /// a loop binds each turn, what a function hands to its last call,
+    /// what `reduce` carries), so a list or a string that has to be
+    /// made anew is made there, with room to grow.
+    noinline fn evalBinopC(self: *Interp, b: *const BinOp, carry: bool) Error!Value {
         const l = try self.made(b.lhs);
         const r = try self.made(b.rhs);
+        if (b.op == .add) return self.addValues(l, r, carry);
+        return self.binopValues(b, l, r);
+    }
+
+    noinline fn addValues(self: *Interp, l: Value, r: Value, carry: bool) Error!Value {
+        // The numeric tower: two ints stay int; if either side is
+        // a float the other is promoted and the result is float.
+        if (l == .int and r == .int) return .{ .int = std.math.add(i64, l.int, r.int) catch return self.fail(int_too_big, .{}) };
+        if (isNumber(l) and isNumber(r)) return .{ .float = asFloat(l) + asFloat(r) };
+        if (l == .str and r == .str) return .{ .str = try self.addBytes(l.str, r.str, carry) };
+        if (l == .bytes and r == .bytes) return .{ .bytes = try self.addBytes(l.bytes, r.bytes, carry) };
+        if (l == .list and r == .list) return .{ .list = try self.addItems(l.list, r.list, carry) };
+        // Lists concatenate; a table (what `map` over records or a
+        // `where` yields) joins as its rows, so a view can put
+        // literal children beside mapped ones.
+        if ((l == .list or l == .table) and (r == .list or r == .table)) {
+            return .{ .list = try std.mem.concat(self.arena, Value, &.{ try self.itemsOf(l, "+"), try self.itemsOf(r, "+") }) };
+        }
+        return self.fail("cannot add a {s} and a {s}", .{ l.typeName(), r.typeName() });
+    }
+
+    /// One list after another. Into the room after the first when it
+    /// has some and is the longest of its buffer; else a new buffer
+    /// with room, here or (`carry`) where the answer will be kept.
+    fn addItems(self: *Interp, l: []const Value, r: []const Value, carry: bool) Error![]const Value {
+        const total = l.len + r.len;
+        if (l.len > 0) if (self.growOf(@intFromPtr(l.ptr))) |g| {
+            if (g.box == null and g.used == l.len and total <= g.cap) switch (self.near(g.ptr)) {
+                .no => {},
+                .current => {
+                    @memcpy(@constCast(l.ptr)[l.len..total], r);
+                    g.used = total;
+                    return l.ptr[0..total];
+                },
+                .parent => {
+                    // What is added was made here and is going to
+                    // live there: it is copied over, as an answer is.
+                    const pa = self.stacks[self.trail[self.depth - 2].stack].allocator();
+                    const y = self.curYoung();
+                    for (@constCast(l.ptr)[l.len..total], r) |*d, x| d.* = try self.lift(pa, y, x);
+                    g.used = total;
+                    return l.ptr[0..total];
+                },
+            };
+        };
+        const there = carry and self.parentOpen();
+        const a = if (there) self.stacks[self.trail[self.depth - 2].stack].allocator() else self.arena;
+        const cap = total + @max(8, total / 4);
+        const buf = try a.alloc(Value, cap);
+        if (there) {
+            const y = self.curYoung();
+            for (buf[0..l.len], l) |*d, x| d.* = try self.lift(a, y, x);
+            for (buf[l.len..total], r) |*d, x| d.* = try self.lift(a, y, x);
+        } else {
+            @memcpy(buf[0..l.len], l);
+            @memcpy(buf[l.len..total], r);
+        }
+        self.growAdd(@intFromPtr(buf.ptr), cap, total, null);
+        return buf[0..total];
+    }
+
+    /// The same for text and bytes, which hold nothing to copy over.
+    fn addBytes(self: *Interp, l: []const u8, r: []const u8, carry: bool) Error![]const u8 {
+        const total = l.len + r.len;
+        if (l.len > 0) if (self.growOf(@intFromPtr(l.ptr))) |g| {
+            if (g.box == null and g.used == l.len and total <= g.cap and self.near(g.ptr) != .no) {
+                @memcpy(@constCast(l.ptr)[l.len..total], r);
+                g.used = total;
+                return l.ptr[0..total];
+            }
+        };
+        const there = carry and self.parentOpen();
+        const a = if (there) self.stacks[self.trail[self.depth - 2].stack].allocator() else self.arena;
+        const cap = total + @max(32, total / 4);
+        const buf = try a.alloc(u8, cap);
+        @memcpy(buf[0..l.len], l);
+        @memcpy(buf[l.len..total], r);
+        self.growAdd(@intFromPtr(buf.ptr), cap, total, null);
+        return buf[0..total];
+    }
+
+    /// `let x = $x + …` at the top level: the name's value is in a box,
+    /// and so is the room. What is added goes into the box after what
+    /// is there, and the name is the longer value; a box that another
+    /// name shares, and anything that is not a list or a string added
+    /// to its like, is bound the usual way. True when it was done.
+    fn boxAppend(self: *Interp, name: []const u8, slot: *Scope.Slot, r: Value) Error!bool {
+        const b = slot.box orelse return false;
+        if (b.rc != 1 or b.scratch) return false;
+        switch (slot.value) {
+            .list => |old| {
+                if (r != .list) return false;
+                const total = old.len + r.list.len;
+                if (self.growOf(@intFromPtr(old.ptr))) |g| {
+                    if (g.box == b and g.used == old.len and total <= g.cap and old.len > 0) {
+                        const dst = @constCast(old.ptr)[0..total];
+                        for (dst[old.len..], r.list) |*d, x| d.* = try self.dupRetained(b.arena.allocator(), x);
+                        g.used = total;
+                        slot.value = .{ .list = dst };
+                        b.value = slot.value;
+                        return true;
+                    }
+                }
+                // No room: a new box with some, and the old one goes
+                // when this turn does.
+                const nb = try self.heap.create(Box);
+                nb.* = .{ .rc = 1, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
+                errdefer {
+                    nb.arena.deinit();
+                    self.heap.destroy(nb);
+                }
+                const a = nb.arena.allocator();
+                const cap = total + @max(8, total / 4);
+                const dst = try a.alloc(Value, cap);
+                var done: usize = 0;
+                errdefer for (dst[0..done]) |x| self.releaseValue(x);
+                for (old) |x| {
+                    dst[done] = try self.dupRetained(a, x);
+                    done += 1;
+                }
+                for (r.list) |x| {
+                    dst[done] = try self.dupRetained(a, x);
+                    done += 1;
+                }
+                nb.value = .{ .list = dst[0..total] };
+                try self.bindSlot(name, nb.value, nb);
+                self.growAdd(@intFromPtr(dst.ptr), cap, total, nb);
+                return true;
+            },
+            .str => |old| {
+                if (r != .str) return false;
+                const total = old.len + r.str.len;
+                if (self.growOf(@intFromPtr(old.ptr))) |g| {
+                    if (g.box == b and g.used == old.len and total <= g.cap and old.len > 0) {
+                        @memcpy(@constCast(old.ptr)[old.len..total], r.str);
+                        g.used = total;
+                        slot.value = .{ .str = old.ptr[0..total] };
+                        b.value = slot.value;
+                        return true;
+                    }
+                }
+                const nb = try self.heap.create(Box);
+                nb.* = .{ .rc = 1, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
+                errdefer {
+                    nb.arena.deinit();
+                    self.heap.destroy(nb);
+                }
+                const cap = total + @max(32, total / 4);
+                const dst = try nb.arena.allocator().alloc(u8, cap);
+                @memcpy(dst[0..old.len], old);
+                @memcpy(dst[old.len..total], r.str);
+                nb.value = .{ .str = dst[0..total] };
+                try self.bindSlot(name, nb.value, nb);
+                self.growAdd(@intFromPtr(dst.ptr), cap, total, nb);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    noinline fn binopValues(self: *Interp, b: *const BinOp, l: Value, r: Value) Error!Value {
         switch (b.op) {
             .eq, .ne => {
                 const same = if (isNumber(l) and isNumber(r)) blk: {
@@ -3017,21 +3341,7 @@ pub const Interp = struct {
                     else => unreachable,
                 } };
             },
-            .add => {
-                // The numeric tower: two ints stay int; if either side is
-                // a float the other is promoted and the result is float.
-                if (l == .int and r == .int) return .{ .int = std.math.add(i64, l.int, r.int) catch return self.fail(int_too_big, .{}) };
-                if (isNumber(l) and isNumber(r)) return .{ .float = asFloat(l) + asFloat(r) };
-                if (l == .str and r == .str) return .{ .str = try std.mem.concat(self.arena, u8, &.{ l.str, r.str }) };
-                if (l == .bytes and r == .bytes) return .{ .bytes = try std.mem.concat(self.arena, u8, &.{ l.bytes, r.bytes }) };
-                // Lists concatenate; a table (what `map` over records or a
-                // `where` yields) joins as its rows, so a view can put
-                // literal children beside mapped ones.
-                if ((l == .list or l == .table) and (r == .list or r == .table)) {
-                    return .{ .list = try std.mem.concat(self.arena, Value, &.{ try self.itemsOf(l, "+"), try self.itemsOf(r, "+") }) };
-                }
-                return self.fail("cannot add a {s} and a {s}", .{ l.typeName(), r.typeName() });
-            },
+            .add => return self.addValues(l, r, false),
             .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => {
                 const word = for (bit_words) |w| {
                     if (w.op == b.op) break w.word;
@@ -3156,7 +3466,14 @@ pub const Interp = struct {
         // pipe may still be on its way, for a function of the program's
         // and for the verbs that take it an item at a time.
         const args = try self.arena.alloc(Value, c.args.len);
-        for (c.args, 0..) |a, i| args[i] = try self.settle(try self.evalNode(a));
+        for (c.args, 0..) |a, i| {
+            // What a function hands to its last call is carried on by
+            // the caller: `f ($n - 1) ($acc + [$n])` grows `$acc` there.
+            args[i] = if (tail and a.* == .binop and a.binop.op == .add and a.binop.lhs.* == .var_)
+                try self.evalBinopC(&a.binop, true)
+            else
+                try self.settle(try self.evalNode(a));
+        }
         if (self.lookup(c.name)) |v| {
             if (v == .func) return if (tail) self.tailTo(v, args, input) else self.callLazy(v, args, input, null);
         }
@@ -4181,6 +4498,11 @@ pub const Interp = struct {
             var lp = self.loopBegin();
             errdefer w.failed();
             while (try w.next()) |item| {
+                // The function's answer is what is carried, and it runs
+                // in this item's own memory, so that a list it adds to
+                // is one step from where it is kept.
+                self.carry_call = true;
+                self.flat_call = w.reg != null;
                 acc[0] = try w.out(try self.callValue(args[1], &.{ acc[0], item }, null, &.{ "acc", "it" }));
                 const home = lp.home orelse continue;
                 if (self.stacks[home].since(lp.mark) <= lp.limit) continue;
@@ -8362,4 +8684,73 @@ test "what uniq has met is in the line's memory, and is given back" {
     it.lineReset();
     it.deinit();
     for (heap.used) |u| try std.testing.expect(!u);
+}
+
+test "adding to a list or a string costs what is added, and changes nothing else" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    // Two lists made from one: each has its own end, and the one they
+    // were made from is as it was. At the top level and in a function.
+    try expectOut(it, "let a = [1, 2]; let b = $a + [3]; let c = $a + [4]; [$a, $b, $c]", "[1, 2]\n[1, 2, 3]\n[1, 2, 4]\n");
+    try expectOut(it, "def two [] { let a = [1] + [2]; let b = $a + [3]; let c = $a + [4]; let d = $b + [5]; let e = $b + [6]; [$a, $b, $c, $d, $e] }; two", "[1, 2]\n[1, 2, 3]\n[1, 2, 4]\n[1, 2, 3, 5]\n[1, 2, 3, 6]\n");
+    try expectOut(it, "def words [] { let a = \"ab\" + \"cd\"; let b = $a + \"X\"; let c = $a + \"Y\"; [$a, $b, $c] }; words", "abcd\nabcdX\nabcdY\n");
+    // A name that shares its value with another grows on its own.
+    try expectOut(it, "let a = [1]; let a = $a + [2]; let b = $a; let a = $a + [3]; let b = $b + [9]; let a = $a + [4]; [$a, $b]", "[1, 2, 3, 4]\n[1, 2, 9]\n");
+    try expectOut(it, "let s = \"a\"; let s = $s + \"b\"; let u = $s; let s = $s + \"c\"; let u = $u + \"Z\"; [$s, $u]", "abc\nabZ\n");
+    // In a loop in a function: the name grows, a second name that was
+    // the same list does not, and what was passed in is untouched.
+    try expectOut(it,
+        \\def grow [start, n] {
+        \\  let xs = $start
+        \\  let seen = []
+        \\  let text = ""
+        \\  for i in (range 0 $n) {
+        \\    if $i == 2 { let seen = $xs }
+        \\    let xs = $xs + ["n${i}"]
+        \\    let text = $text + "${i},"
+        \\  }
+        \\  [$xs, $seen, $text]
+        \\}
+        \\let orig = [zero]; [(grow $orig 5), $orig]
+    , "[[zero, n0, n1, n2, n3, n4], [zero, n0, n1], 0,1,2,3,4,]\n[zero]\n");
+    // More lists growing at once than are remembered: slower, and right.
+    try expectOut(it,
+        \\def many [n] {
+        \\  let a = []; let b = []; let c = []; let d = []; let e = []; let f = []; let g = []; let h = []; let i = []; let j = []
+        \\  for k in (range 0 $n) {
+        \\    let a = $a + [$k]; let b = $b + [$k]; let c = $c + [$k]; let d = $d + [$k]; let e = $e + [$k]
+        \\    let f = $f + [$k]; let g = $g + [$k]; let h = $h + [$k]; let i = $i + [$k]; let j = $j + [$k]
+        \\  }
+        \\  [$a, $e, $j] | map { ($it | len) * 1000 + ($it | last) }
+        \\}
+        \\many 40
+    , "40039\n40039\n40039\n");
+    // What a function hands to its last call, and what `reduce`
+    // carries, grow the same way.
+    try expectOut(it, "def gather [n, acc] { if $n == 0 { $acc } else { gather ($n - 1) ($acc + [\"i${n}\"]) } }; let g = (gather 300 [start]); [($g | len), ($g | first), $g.1, ($g | last)]", "301\nstart\ni300\ni1\n");
+    try expectOut(it, "let r = (range 0 300 | reduce [] { $acc + [\"v${it}\"] }); [($r | len), ($r | first), ($r | last)]", "300\nv0\nv299\n");
+    try expectOut(it, "[a, b, c] | reduce \"\" { $acc + $it + \"-\" }", "a-b-c-\n");
+    try expectOut(it, "let r = ([1, 2, 3] | reduce [[]] { $acc + [($acc | last) + [$it]] }); $r", "[]\n[1]\n[1, 2]\n[1, 2, 3]\n");
+    // Functions and handles added are held: at the top, and in a loop.
+    t.host.dropped = 0;
+    try expectOut(it, "let socks = []; for i in (range 0 6) { let socks = $socks + [(open-sock $i)] }; $socks | len", "6\n");
+    try std.testing.expectEqual(@as(usize, 0), t.host.dropped);
+    try expectOut(it, "def held [n] { let hs = []; let fs = []; for i in (range 0 $n) { let hs = $hs + [(open-sock $i)]; let k = $i; let fs = $fs + [(fn [x] { $x + $k })] }; [($hs | len), ($fs | map { $it 100 })] }; held 4", "4\n[100, 101, 102, 103]\n");
+    try std.testing.expectEqual(@as(usize, 4), t.host.dropped);
+    try expectOut(it, "let socks = 0", "");
+    it.reclaim();
+    try std.testing.expectEqual(@as(usize, 10), t.host.dropped);
+    // Many items: by the item, not by the list. Each of these was a
+    // copy of the whole list a turn, and would not finish here.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def build [n] { let xs = []; for i in (range 0 $n) { let xs = $xs + [\"item ${i}\"] }; [($xs | len), ($xs | last)] }; build 60000", "60000\nitem 59999\n");
+    try expectOut(it, "def text [n] { let s = \"\"; let i = 0; while $i < $n { let s = $s + \"ab\"; let i = $i + 1 }; $s | len }; text 120000", "240000\n");
+    try expectOut(it, "let xs = []; for i in (range 0 60000) { let xs = $xs + [$i] }; [($xs | len), ($xs | last)]", "60000\n59999\n");
+    try expectOut(it, "let s = \"\"; for i in (range 0 120000) { let s = $s + \"x\" }; $s | len", "120000\n");
+    try expectOut(it, "range 0 60000 | reduce [] { $acc + [$it] } | len", "60000\n");
+    try expectOut(it, "def gather [n, acc] { if $n == 0 { $acc } else { gather ($n - 1) ($acc + [$n]) } }; gather 60000 [] | len", "60000\n");
+    try expectOut(it, "let xs = 0; let s = 0", "");
 }
