@@ -790,6 +790,16 @@ pub const Limits = struct {
     loop_turns: ?usize = 100_000,
     /// Items one `range` may make (it builds them all, for now).
     list_items: usize = 1_000_000,
+    /// How deep calls may nest, where a function waits for the answer
+    /// of the one it called. Each costs the host's own stack, so the
+    /// bound is the host's to set by the stack it has. A function
+    /// whose last act is a call does not wait and is not counted.
+    call_depth: usize = max_call_depth,
+    /// The lowest address the host's stack may reach in a call, or 0
+    /// for no such bound. A count of calls cannot know what each cost;
+    /// this is the stack itself, with whatever the host keeps back for
+    /// the commands a function may run at the bottom of it.
+    stack_floor: usize = 0,
 };
 
 /// Commands and keywords defined by the language itself.
@@ -946,6 +956,12 @@ const Stack = struct {
     n: usize = 0,
     off: usize = 0,
     from: std.mem.Allocator = undefined,
+    /// The other stack. A piece that changes hands (`give`, `take`)
+    /// ends as a spare of the stack it went to, and the one it came
+    /// from must be able to have it back: before this each took new
+    /// memory for every piece it had given away, and a loop that
+    /// carried a large list from turn to turn grew without end.
+    other: ?*Stack = null,
 
     const chunk_align = 16;
     const chunk_min = 16 << 10;
@@ -1049,6 +1065,18 @@ const Stack = struct {
         for (s.chunks.items[s.n..], s.n..) |c, i| {
             if (c.len >= need and (best == null or c.len < s.chunks.items[best.?].len)) best = i;
         }
+        if (best == null) if (s.other) |o| {
+            // One of the other stack's spares, taken over.
+            var theirs: ?usize = null;
+            for (o.chunks.items[o.n..], o.n..) |c, i| {
+                if (c.len >= need and (theirs == null or c.len < o.chunks.items[theirs.?].len)) theirs = i;
+            }
+            if (theirs) |i| {
+                s.chunks.ensureUnusedCapacity(s.from, 1) catch return null;
+                s.chunks.appendAssumeCapacity(o.chunks.swapRemove(i));
+                best = s.chunks.items.len - 1;
+            }
+        };
         if (best == null) {
             // A spare piece that can grow where it is (the last thing
             // the line's allocator gave out can) is better than a new
@@ -1116,10 +1144,15 @@ const Stack = struct {
 /// Bindings per scope.
 pub const max_vars = 128;
 const max_use_depth = 8;
-/// How deep calls may nest. A call costs the host's own stack (about a
-/// kilobyte at its worst, measured), and the hosts on moss have 512 KB
-/// of it: without a bound, a function that calls itself without end
-/// is a fault in the shell, not an error at its prompt.
+/// How deep calls may nest, for a host that says nothing else. A call
+/// that waits for its answer costs the host's own stack: 8 to 11 KB a
+/// level as measured in a release build (2026-12-09; it had been
+/// written here as "about a kilobyte", was 14 to 22 KB, and the
+/// evaluator's hot path was cut up to get it down), and four times
+/// that in a debug one. Without a bound a function that calls itself
+/// without end is a fault in the shell, not an error at its prompt. A
+/// count is only safe where the stack is large; a host with a small
+/// one gives the address its stack may not pass (`Limits.stack_floor`).
 pub const max_call_depth = 200;
 
 pub const Interp = struct {
@@ -1191,6 +1224,10 @@ pub const Interp = struct {
     /// `$in` is its frame's; this is unset for the length of a call.
     stage_in: ?Value = null,
     call_depth: usize = 0,
+    /// A function ended by calling another: what `callOnce` answered
+    /// is that call (see `tailTo`), not an answer.
+    tail_asked: bool = false,
+    tail_had_input: bool = false,
 
     pub fn init(arena: std.mem.Allocator, heap: std.mem.Allocator, host: Host) Interp {
         return .{ .arena = arena, .line = arena, .heap = heap, .host = host };
@@ -1422,7 +1459,7 @@ pub const Interp = struct {
         }
     }
 
-    pub fn fail(self: *Interp, comptime fmt: []const u8, args: anytype) Error {
+    pub noinline fn fail(self: *Interp, comptime fmt: []const u8, args: anytype) Error {
         self.err_msg = std.fmt.allocPrint(self.arena, fmt, args) catch "error";
         return Error.Runtime;
     }
@@ -1472,7 +1509,10 @@ pub const Interp = struct {
 
     fn enter(self: *Interp) Region {
         const w: u1 = if (self.which) |x| x ^ 1 else 0;
-        self.stacks[w].from = self.line;
+        for (&self.stacks, 0..) |*st, i| {
+            st.from = self.line;
+            st.other = &self.stacks[i ^ 1];
+        }
         const reg = Region{ .parent = self.arena, .parent_which = self.which, .stack = w, .mark = self.stacks[w].mark() };
         self.arena = self.stacks[w].allocator();
         self.which = w;
@@ -1609,7 +1649,7 @@ pub const Interp = struct {
     /// `v` with every part of it that is in `y` copied into `a`; the
     /// parts made before are shared, not copied, and not looked into
     /// (nothing old points at anything new).
-    fn lift(self: *Interp, a: std.mem.Allocator, y: Young, v: Value) Error!Value {
+    noinline fn lift(self: *Interp, a: std.mem.Allocator, y: Young, v: Value) Error!Value {
         switch (v) {
             .nothing, .bool, .int, .float => return v,
             .func, .handle => return v,
@@ -1686,7 +1726,7 @@ pub const Interp = struct {
     /// the old value behind each time; this is what takes them away,
     /// and it is called when they have come to outweigh what is kept,
     /// so its cost is a share of the work that made them.
-    fn compact(self: *Interp, w: u1, mark: Stack.Mark, roots: []Value) Error!void {
+    noinline fn compact(self: *Interp, w: u1, mark: Stack.Mark, roots: []Value) Error!void {
         self.moved_pieces.clearRetainingCapacity();
         const home = &self.stacks[w];
         const other = &self.stacks[w ^ 1];
@@ -1794,7 +1834,7 @@ pub const Interp = struct {
     /// loop began, its memory is given back, the boxes it made and
     /// left are freed, and when the values it has replaced have piled
     /// up they are squeezed out.
-    fn turnEnd(self: *Interp, lp: *Loop, reg: Region) Error!void {
+    noinline fn turnEnd(self: *Interp, lp: *Loop, reg: Region) Error!void {
         // The boxes the turn made and left go with it, once the locals
         // have been held and what they point at inside those boxes
         // copied out.
@@ -2083,7 +2123,7 @@ pub const Interp = struct {
 
     // --------------------------------------------------------- evaluation
 
-    fn evalBlock(self: *Interp, stmts: []const *Node) Error!Value {
+    noinline fn evalBlock(self: *Interp, stmts: []const *Node) Error!Value {
         // A statement that is not the last is there for what it does:
         // a list it leaves still to be made is made, and dropped.
         var last: Value = .nothing;
@@ -2102,6 +2142,13 @@ pub const Interp = struct {
     }
 
     fn evalStmt(self: *Interp, n: *Node) Error!Value {
+        return switch (n.*) {
+            .let, .def, .for_, .while_ => self.evalStmtRest(n),
+            else => self.evalNode(n),
+        };
+    }
+
+    noinline fn evalStmtRest(self: *Interp, n: *Node) Error!Value {
         switch (n.*) {
             .let => |l| {
                 // `let x = $y` at a top level shares y's box.
@@ -2209,7 +2256,7 @@ pub const Interp = struct {
     /// `for` over a list still to be made: an item is asked for at the
     /// top of each turn and is the turn's own, so a source of any size
     /// is walked in the memory one turn takes.
-    fn forEach(self: *Interp, name: []const u8, body: *Node, source: Value) Error!Value {
+    noinline fn forEach(self: *Interp, name: []const u8, body: *Node, source: Value) Error!Value {
         // Where the walk has got to is made before the loop's mark: what
         // is squeezed out after a turn is only what came after it.
         const iter = try self.iterOf(source, "for");
@@ -2246,7 +2293,43 @@ pub const Interp = struct {
         return true;
     }
 
+    /// The stack a call costs is the host's, and a function that calls
+    /// itself costs it once a level: so the nodes a call passes
+    /// through are each worked out in a function of their own, small,
+    /// and this only says which. One function with every case in it
+    /// held room for all of them at every level (1.8 KB here, 14 to 22
+    /// a level in all), which on moss, where a shell has 512 KB of
+    /// stack, ended a recursion some thirty deep in a fault.
     pub fn evalNode(self: *Interp, n: *Node) Error!Value {
+        // Each case hands its answer straight back (`return f(…)`): as
+        // one `return switch` every case kept an answer of its own.
+        switch (n.*) {
+            .block => |*stmts| return self.evalBlock(stmts.*),
+            .pipeline => |*p| return self.evalPipelineT(p, false),
+            .call => |*c| return self.evalCallT(c, null, false),
+            .callv => |*c| return self.evalCallvT(c, null, false),
+            .lit => |*v| return v.*,
+            .var_ => |*name| return self.evalVar(name.*),
+            .binop => |*b| return self.evalBinop(b),
+            .match_ => |*m| return self.evalMatchT(m, false),
+            .if_ => |*c| return self.evalIf(c.cond, c.then, c.else_, false),
+            .let, .def, .for_, .while_ => return self.evalStmtRest(n),
+            else => return self.evalRest(n),
+        }
+    }
+
+    noinline fn evalVar(self: *Interp, name: []const u8) Error!Value {
+        return self.lookup(name) orelse self.unknownVar(name);
+    }
+
+    noinline fn evalIf(self: *Interp, cond: *Node, then: *Node, else_: ?*Node, tail: bool) Error!Value {
+        if (try self.condition(try self.evalNode(cond), "if")) return if (tail) self.evalTail(then) else self.evalNode(then);
+        const e = else_ orelse return .nothing;
+        return if (tail) self.evalTail(e) else self.evalNode(e);
+    }
+
+    /// The nodes a call seldom passes through on its way to another.
+    noinline fn evalRest(self: *Interp, n: *Node) Error!Value {
         switch (n.*) {
             .block => |stmts| return self.evalBlock(stmts),
             .pipeline => |p| return self.evalPipeline(p),
@@ -2296,7 +2379,7 @@ pub const Interp = struct {
                 }
                 return .{ .record = .{ .keys = keys, .vals = vals } };
             },
-            .binop => |b| return self.evalBinop(b),
+            .binop => |*b| return self.evalBinop(b),
             .unop => |u| {
                 const v = try self.made(u.operand);
                 return switch (u.op) {
@@ -2362,7 +2445,7 @@ pub const Interp = struct {
     /// Build a closure in a box of its own: the tree copied, the locals
     /// of the enclosing function that the body names snapshotted, the
     /// current scope retained.
-    fn makeClosure(self: *Interp, name: []const u8, params: []const []const u8, param_shapes: []const ?Shape, ret: ?Shape, body: *Node, implicit: bool, src: []const u8) Error!Value {
+    noinline fn makeClosure(self: *Interp, name: []const u8, params: []const []const u8, param_shapes: []const ?Shape, ret: ?Shape, body: *Node, implicit: bool, src: []const u8) Error!Value {
         const scope = try self.cur();
         const b = try self.heap.create(Box);
         b.* = .{ .rc = 0, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
@@ -2537,14 +2620,59 @@ pub const Interp = struct {
     /// is, to be walked by whoever it was piped to.
     fn callLazy(self: *Interp, fv: Value, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
         if (fv != .func) return self.fail("cannot call a {s}", .{fv.typeName()});
-        const cl = fv.func;
-        if (self.call_depth == max_call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ cl.name, max_call_depth });
+        if (self.call_depth == self.limits.call_depth) return self.fail("{s}: calls nested more than {d} deep", .{ fv.func.name, self.limits.call_depth });
+        if (@frameAddress() < self.limits.stack_floor) return self.fail("{s}: calls nested {d} deep, which is as deep as this program's stack goes; a function whose last act is the call does not nest, however long it goes on", .{ fv.func.name, self.call_depth });
         self.call_depth += 1;
         defer self.call_depth -= 1;
         try self.poll();
         const outer_in = self.stage_in;
         self.stage_in = null;
         defer self.stage_in = outer_in;
+        // A function whose last act is to call a function does not
+        // wait for the answer: there is nothing left for it to do with
+        // one. Its frame and its memory go, and the call is made from
+        // here in its place, so a function that calls itself last
+        // (`count ($n - 1) ($acc + 1)`) runs like a loop, as deep as it
+        // likes, in the stack one call takes. What the next call is
+        // given was made in the one that just ended, and is carried
+        // over in the caller's memory, squeezed as a loop's names are.
+        var carried = [1]Value{.nothing};
+        var cur_fn = fv;
+        var cur_args = args;
+        var cur_in = input;
+        var cur_names = names;
+        var lp = self.loopBegin();
+        var turns: usize = 0;
+        while (true) : (turns += 1) {
+            const out = try self.callOnce(cur_fn.func, cur_args, cur_in, cur_names);
+            if (!self.tail_asked) return out;
+            self.tail_asked = false;
+            // `out` is what the next call takes: [function, input, args…].
+            carried[0] = out;
+            if (lp.home) |home| {
+                if (self.stacks[home].since(lp.mark) > lp.limit) {
+                    try self.compact(home, lp.mark, &carried);
+                    lp.limit = 2 * self.stacks[home].since(lp.mark) + compact_slack;
+                }
+            }
+            const next = carried[0].list;
+            cur_fn = next[0];
+            cur_in = if (next[1] == .nothing and !self.tail_had_input) null else next[1];
+            cur_args = next[2..];
+            cur_names = null;
+            // It is a loop, and bounded as one is.
+            if (self.limits.loop_turns) |max| {
+                if (turns + 1 == max) return self.fail("{s}: more than {d} calls one after another, each the last act of the one before (this host's limit on one loop; `limits` shows and changes it)", .{ cur_fn.func.name, max });
+            }
+            try self.poll();
+        }
+    }
+
+    /// One call: a frame, the call's own memory, the body. Answers the
+    /// function's answer, or, with `tail_asked` set, the call it ended
+    /// by asking for: a list of the function, its input and its
+    /// arguments, copied out to the caller's memory like an answer.
+    noinline fn callOnce(self: *Interp, cl: *const Closure, args: []const Value, input: ?Value, names: ?[]const []const u8) Error!Value {
         const fr = try self.allocFrame(input);
         errdefer self.releaseFrame(fr);
         for (cl.captures) |c| try fr.set(self.line, c.name, c.value);
@@ -2576,10 +2704,48 @@ pub const Interp = struct {
         const born = self.box_seq;
         const reg = self.enter();
         const out = self.callBody(cl, args) catch |e| {
+            self.tail_asked = false;
             self.leaveFailed(reg);
             return e;
         };
-        return self.leaveKeeping(reg, out, born);
+        return self.leaveKeeping(reg, out, born) catch |e| {
+            self.tail_asked = false;
+            return e;
+        };
+    }
+
+    /// The last thing a function does is call `fv`: said to `callLazy`,
+    /// which makes the call once this function has gone.
+    fn tailTo(self: *Interp, fv: Value, args: []const Value, input: ?Value) Error!Value {
+        const next = try self.arena.alloc(Value, args.len + 2);
+        next[0] = fv;
+        next[1] = input orelse .nothing;
+        @memcpy(next[2..], args);
+        self.tail_asked = true;
+        self.tail_had_input = input != null;
+        return .{ .list = next };
+    }
+
+    /// A function's body, or the part of it whose value is the
+    /// function's: a call there is the function's last act. The last
+    /// statement of a block, either branch of an `if`, the arm a
+    /// `match` takes, the last stage of a pipeline. Anything else is
+    /// worked out as usual. A call inside a `try`, or one a `?` has
+    /// still to look at, is not the last act.
+    fn evalTail(self: *Interp, n: *Node) Error!Value {
+        switch (n.*) {
+            .block => |stmts| {
+                if (stmts.len == 0) return .nothing;
+                for (stmts[0 .. stmts.len - 1]) |st| _ = try self.settle(try self.evalStmt(st));
+                return self.evalTail(stmts[stmts.len - 1]);
+            },
+            .if_ => |c| return self.evalIf(c.cond, c.then, c.else_, true),
+            .match_ => |*m| return self.evalMatchT(m, true),
+            .pipeline => |*p| return self.evalPipelineT(p, true),
+            .call => |*c| return self.evalCallT(c, null, true),
+            .callv => |*c| return self.evalCallvT(c, null, true),
+            else => return self.evalNode(n),
+        }
     }
 
     /// Leave with an answer, and free the boxes made since `born` that
@@ -2591,7 +2757,7 @@ pub const Interp = struct {
     /// an answer can point into a box that is going (at a string
     /// written in a block's body, at what the block captured): those
     /// parts are copied out with the rest.
-    fn leaveKeeping(self: *Interp, reg: Region, out: Value, born: u64) Error!Value {
+    noinline fn leaveKeeping(self: *Interp, reg: Region, out: Value, born: u64) Error!Value {
         if (!self.anyDead(born)) return self.leaveWith(reg, out);
         const from = self.kept.items.len;
         defer self.unkeep(from);
@@ -2610,7 +2776,7 @@ pub const Interp = struct {
         return answer;
     }
 
-    fn callBody(self: *Interp, cl: *const Closure, args: []const Value) Error!Value {
+    noinline fn callBody(self: *Interp, cl: *const Closure, args: []const Value) Error!Value {
         // Annotated parameters are checked in the function's own scope
         // (a `$Shape` in them is the function's, not the caller's).
         if (!cl.implicit) {
@@ -2619,7 +2785,9 @@ pub const Interp = struct {
                 if (try self.mismatch(a, s, p)) |why| return self.fail("{s}: {s}", .{ cl.name, why });
             }
         }
-        const out = self.evalNode(cl.body) catch |e| blk: {
+        // A function that says what it answers (`-> int`) has its
+        // answer checked here, so it waits for it: no call is its last.
+        const out = (if (cl.ret == null) self.evalTail(cl.body) else self.evalNode(cl.body)) catch |e| blk: {
             if (e == Error.Runtime and self.propagating) {
                 self.propagating = false;
                 break :blk self.ret;
@@ -2672,7 +2840,7 @@ pub const Interp = struct {
 
     /// An unknown name, and when it is a known one with `-something`
     /// after it, what was probably meant.
-    fn unknownVar(self: *Interp, name: []const u8) Error {
+    noinline fn unknownVar(self: *Interp, name: []const u8) Error {
         if (std.mem.indexOfScalar(u8, name, '-')) |dash| {
             if (self.lookup(name[0..dash]) != null) {
                 return self.fail("unknown variable ${s} (to subtract from ${s}, put a space on each side of the `-`)", .{ name, name[0..dash] });
@@ -2681,12 +2849,16 @@ pub const Interp = struct {
         return self.fail("unknown variable ${s}", .{name});
     }
 
-    fn evalCallv(self: *Interp, c: Callv, input: ?Value) Error!Value {
+    noinline fn evalCallv(self: *Interp, c: Callv, input: ?Value) Error!Value {
+        return self.evalCallvT(&c, input, false);
+    }
+
+    noinline fn evalCallvT(self: *Interp, c: *const Callv, input: ?Value, tail: bool) Error!Value {
         const f = try self.evalNode(c.callee);
         // `x | $f`: a function is called with the input; `$f` alone, or a
         // value that is not a function, is itself.
         if (c.args.len == 0) {
-            if (f == .func and input != null) return self.callLazy(f, &.{}, input, null);
+            if (f == .func and input != null) return if (tail) self.tailTo(f, &.{}, input) else self.callLazy(f, &.{}, input, null);
             return f;
         }
         // `$a -1` is a call of `$a` with one argument. When `$a` is
@@ -2694,6 +2866,7 @@ pub const Interp = struct {
         if (f == .int or f == .float) return self.fail("cannot call a {s}: a value followed by more is a call of it with arguments (for arithmetic, put a space on each side of the operator)", .{f.typeName()});
         const args = try self.arena.alloc(Value, c.args.len);
         for (c.args, 0..) |a, i| args[i] = try self.settle(try self.evalNode(a));
+        if (tail and f == .func) return self.tailTo(f, args, input);
         return self.callLazy(f, args, input, null);
     }
 
@@ -2701,7 +2874,11 @@ pub const Interp = struct {
 
     const Bind = struct { name: []const u8, value: Value };
 
-    fn evalMatch(self: *Interp, m: Match) Error!Value {
+    noinline fn evalMatch(self: *Interp, m: Match) Error!Value {
+        return self.evalMatchT(&m, false);
+    }
+
+    noinline fn evalMatchT(self: *Interp, m: *const Match, tail: bool) Error!Value {
         const subject = try self.made(m.subject);
         // `match v: shape { … }`: the subject must have the shape, and the
         // arms must cover it — checked here, where the shape is known,
@@ -2729,14 +2906,14 @@ pub const Interp = struct {
             if (arm.guard) |g| {
                 if (!try self.condition(try self.evalNode(g), "match guard")) continue;
             }
-            return self.evalNode(arm.body);
+            return if (tail) self.evalTail(arm.body) else self.evalNode(arm.body);
         }
         var buf: std.ArrayList(u8) = .empty;
         try renderInline(subject, self.arena, &buf);
         return self.fail("match: no arm matches {s}", .{buf.items});
     }
 
-    fn matchPattern(self: *Interp, pat: *const Pattern, v: Value, binds: *std.ArrayList(Bind)) Error!bool {
+    noinline fn matchPattern(self: *Interp, pat: *const Pattern, v: Value, binds: *std.ArrayList(Bind)) Error!bool {
         switch (pat.*) {
             .wild => return true,
             .bind => |name| {
@@ -2780,7 +2957,7 @@ pub const Interp = struct {
 
     // ---------------------------------------------------------- operators
 
-    fn fieldOf(self: *Interp, base: Value, name: []const u8) Error!Value {
+    noinline fn fieldOf(self: *Interp, base: Value, name: []const u8) Error!Value {
         switch (base) {
             .record => |r| return r.get(name) orelse self.fail("no field '{s}'", .{name}),
             .table => |t| {
@@ -2802,7 +2979,7 @@ pub const Interp = struct {
         }
     }
 
-    fn evalBinop(self: *Interp, b: BinOp) Error!Value {
+    noinline fn evalBinop(self: *Interp, b: *const BinOp) Error!Value {
         // Short-circuit logic first.
         switch (b.op) {
             .@"and" => {
@@ -2909,7 +3086,14 @@ pub const Interp = struct {
         }
     }
 
-    fn evalPipeline(self: *Interp, p: Pipeline) Error!Value {
+    noinline fn evalPipeline(self: *Interp, p: Pipeline) Error!Value {
+        return self.evalPipelineT(&p, false);
+    }
+
+    /// `tail`: the pipeline's value is the running function's, so its
+    /// last stage, when it is a call of a function, is the function's
+    /// last act (see `evalTail`).
+    noinline fn evalPipelineT(self: *Interp, p: *const Pipeline, tail: bool) Error!Value {
         var input: ?Value = null;
         // What came down the pipe is `$in` for the length of the stage
         // it came to: in a calculation (`5 | $in + 1`), and in a
@@ -2918,28 +3102,38 @@ pub const Interp = struct {
         // (a function's own input, inside one).
         const outer_in = self.stage_in;
         defer self.stage_in = outer_in;
-        for (p.stages) |stage| {
+        for (p.stages, 0..) |stage, i| {
             if (input) |piped| self.stage_in = piped;
+            const last = tail and p.redirect == null and i + 1 == p.stages.len;
             input = switch (stage.*) {
-                .call => |c| try self.evalCall(c, input),
-                .callv => |c| try self.evalCallv(c, input),
-                .unwrap => |inner| switch (inner.*) {
-                    .call => |c| try self.unwrapValue(try self.evalCall(c, input)),
-                    .callv => |c| try self.unwrapValue(try self.evalCallv(c, input)),
-                    else => try self.evalNode(stage),
-                },
-                else => try self.evalNode(stage),
+                .call => |*c| try self.evalCallT(c, input, last),
+                .callv => |*c| try self.evalCallvT(c, input, last),
+                .unwrap => |inner| try self.unwrapStage(stage, inner, input),
+                // A `match` or a bracketed pipeline standing as the
+                // last stage: the function's last act may be inside it.
+                else => if (last) try self.evalTail(stage) else try self.evalNode(stage),
             };
         }
-        var v = input orelse .nothing;
-        if (p.redirect) |path| {
-            var text: std.ArrayList(u8) = .empty;
-            try render(v, self.arena, &text);
-            const args = [_]Value{ .{ .str = path }, .{ .str = text.items } };
-            v = (try self.host.call(self.host.ctx, self, "save", &args, null)) orelse
-                return self.fail("cannot redirect: no save command", .{});
-        }
+        if (self.tail_asked) return input.?;
+        const v = input orelse .nothing;
+        if (p.redirect) |path| return self.redirectTo(v, path);
         return v;
+    }
+
+    noinline fn unwrapStage(self: *Interp, stage: *Node, inner: *Node, input: ?Value) Error!Value {
+        return switch (inner.*) {
+            .call => |c| self.unwrapValue(try self.evalCall(c, input)),
+            .callv => |c| self.unwrapValue(try self.evalCallv(c, input)),
+            else => self.evalNode(stage),
+        };
+    }
+
+    noinline fn redirectTo(self: *Interp, v: Value, path: []const u8) Error!Value {
+        var text: std.ArrayList(u8) = .empty;
+        try render(v, self.arena, &text);
+        const args = [_]Value{ .{ .str = path }, .{ .str = text.items } };
+        return (try self.host.call(self.host.ctx, self, "save", &args, null)) orelse
+            return self.fail("cannot redirect: no save command", .{});
     }
 
     fn unwrapValue(self: *Interp, v: Value) Error!Value {
@@ -2950,9 +3144,13 @@ pub const Interp = struct {
         return Error.Runtime;
     }
 
-    fn evalCall(self: *Interp, c: Call, input: ?Value) Error!Value {
+    noinline fn evalCall(self: *Interp, c: Call, input: ?Value) Error!Value {
+        return self.evalCallT(&c, input, false);
+    }
+
+    noinline fn evalCallT(self: *Interp, c: *const Call, input: ?Value, tail: bool) Error!Value {
         // Language-level commands that need unevaluated arguments.
-        if (std.mem.eql(u8, c.name, "where")) return self.cmdWhere(c, input);
+        if (std.mem.eql(u8, c.name, "where")) return self.cmdWhere(c.*, input);
 
         // An argument is a list that has been made; what comes down the
         // pipe may still be on its way, for a function of the program's
@@ -2960,17 +3158,17 @@ pub const Interp = struct {
         const args = try self.arena.alloc(Value, c.args.len);
         for (c.args, 0..) |a, i| args[i] = try self.settle(try self.evalNode(a));
         if (self.lookup(c.name)) |v| {
-            if (v == .func) return self.callLazy(v, args, input, null);
+            if (v == .func) return if (tail) self.tailTo(v, args, input) else self.callLazy(v, args, input, null);
         }
         const in: ?Value = if (input == null or takesItems(c.name)) input else try self.settle(input.?);
         // A builtin is checked against its signature like any command
         // (its answer is its own business).
         if (builtinSignature(c.name)) |sig| try self.checkCall(c.name, sig, args, in);
         if (try self.builtin(c.name, args, in)) |v| return v;
-        return self.hostCall(c, args, in);
+        return self.hostCall(c.*, args, in);
     }
 
-    fn hostCall(self: *Interp, c: Call, args: []const Value, input: ?Value) Error!Value {
+    noinline fn hostCall(self: *Interp, c: Call, args: []const Value, input: ?Value) Error!Value {
         // A host command with a signature is checked at the boundary,
         // both ways.
         const sig: ?Signature = if (self.host.signature) |f| f(self.host.ctx, c.name) else null;
@@ -2985,7 +3183,7 @@ pub const Interp = struct {
     }
 
     /// The arguments and the input against a signature.
-    fn checkCall(self: *Interp, name: []const u8, sig: Signature, args: []const Value, input: ?Value) Error!void {
+    noinline fn checkCall(self: *Interp, name: []const u8, sig: Signature, args: []const Value, input: ?Value) Error!void {
         var required: usize = 0;
         for (sig.params) |p| {
             if (!p.optional) required += 1;
@@ -3022,7 +3220,7 @@ pub const Interp = struct {
         }
     }
 
-    fn cmdWhere(self: *Interp, c: Call, input: ?Value) Error!Value {
+    noinline fn cmdWhere(self: *Interp, c: Call, input: ?Value) Error!Value {
         if (c.args.len != 1) return self.fail("where: one condition expected", .{});
         const cond = c.args[0];
         const in = input orelse return self.fail("where: needs input", .{});
@@ -3128,7 +3326,7 @@ pub const Interp = struct {
     /// How much of a text is read at a time.
     const piece_len = 16 << 10;
 
-    fn iterOf(self: *Interp, v: Value, cmd: []const u8) Error!*Iter {
+    noinline fn iterOf(self: *Interp, v: Value, cmd: []const u8) Error!*Iter {
         if (v == .seq) switch (v.seq.*) {
             // Every item is needed before the first: made here, where
             // the walk starts, and walked as the list it then is.
@@ -3166,7 +3364,7 @@ pub const Interp = struct {
 
     /// The next item, or null at the end. What it makes is made in
     /// whatever memory is current: the caller's, for this one item.
-    fn pull(self: *Interp, it: *Iter) Error!?Value {
+    noinline fn pull(self: *Interp, it: *Iter) Error!?Value {
         switch (it.*) {
             .list => |*l| {
                 if (l.i == l.items.len) return null;
@@ -3330,7 +3528,7 @@ pub const Interp = struct {
     /// the first that many, which is all that is then ever kept (the
     /// lines of a file of any size, `sort | first 10`). `key` is the
     /// column for `sort-by`, or nothing for `sort`.
-    fn sorted(self: *Interp, src: Value, key: Value, desc: bool, most: ?usize) Error!Value {
+    noinline fn sorted(self: *Interp, src: Value, key: Value, desc: bool, most: ?usize) Error!Value {
         const cmd: []const u8 = if (key == .str) "sort-by" else "sort";
         const n = most orelse {
             const all = try self.settle(src);
@@ -3379,7 +3577,7 @@ pub const Interp = struct {
         return item.record.get(key.str) orelse self.fail("{s}: no column '{s}'", .{ cmd, key.str });
     }
 
-    fn sortItems(self: *Interp, v: Value, desc: bool) Error!Value {
+    noinline fn sortItems(self: *Interp, v: Value, desc: bool) Error!Value {
         // A plain list in its values' own order. A table's rows
         // have none of their own: that is `sort-by COLUMN`.
         if (v == .table) return self.fail("sort: a table is sorted by a column: sort-by COLUMN", .{});
@@ -3399,7 +3597,7 @@ pub const Interp = struct {
         return .{ .list = items };
     }
 
-    fn sortRows(self: *Interp, input: Value, key: []const u8, desc: bool) Error!Value {
+    noinline fn sortRows(self: *Interp, input: Value, key: []const u8, desc: bool) Error!Value {
         // A list of like records written out (`[{ a: 1 }, { a: 2 }]`)
         // fits the table shape and is not yet a table: made one here.
         // It was taken for one as it stood, and the shell died of it
@@ -3429,7 +3627,7 @@ pub const Interp = struct {
     /// `skip-while`, the first it does not). An item that does not
     /// pass is given back before the next is asked for: a filter that
     /// turns away ten thousand in a row holds one.
-    fn pullPassing(self: *Interp, src: *Iter, f: Value, what: []const u8) Error!?Value {
+    noinline fn pullPassing(self: *Interp, src: *Iter, f: Value, what: []const u8) Error!?Value {
         const skipping = std.mem.eql(u8, what, "skip-while");
         while (true) {
             const born = self.box_seq;
@@ -3509,7 +3707,7 @@ pub const Interp = struct {
     /// in order. Anything else is itself. This is what `let`, a
     /// literal, an argument, a calculation and the prompt do to what
     /// they are given, and what `eager` is for in a pipeline.
-    pub fn settle(self: *Interp, v: Value) Error!Value {
+    pub noinline fn settle(self: *Interp, v: Value) Error!Value {
         // A result that holds one (`ok` of a file's lines) holds the
         // list once it is kept; `?` takes it out as it is.
         if (v == .result and v.result.val == .seq) return self.mkResult(v.result.ok, try self.settle(v.result.val));
@@ -3577,7 +3775,7 @@ pub const Interp = struct {
 
     /// `bits WIDTHS`: bytes, or one int, as the fields of those widths,
     /// the first field from the top bit down.
-    fn splitBits(self: *Interp, v: Value, widths: []const Value, total: usize) Error!Value {
+    noinline fn splitBits(self: *Interp, v: Value, widths: []const Value, total: usize) Error!Value {
         const out = try self.arena.alloc(Value, widths.len);
         if (v == .int) {
             // One int is a run of exactly as many bits as the widths ask.
@@ -3614,7 +3812,7 @@ pub const Interp = struct {
     }
 
     /// The pure builtins. null = not one of ours.
-    fn builtin(self: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
+    noinline fn builtin(self: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
         const eql = std.mem.eql;
         // A verb that takes its one value from the pipe or as an
         // argument was given both: `"x" | len 3` measured "x" and said
@@ -4138,7 +4336,7 @@ pub const Interp = struct {
     /// host without one answers `open`) — evaluated in a scope of its
     /// own; its bindings come back as a record. Functions in it keep the
     /// scope alive and call each other by name.
-    fn cmdUse(self: *Interp, args: []const Value) Error!Value {
+    noinline fn cmdUse(self: *Interp, args: []const Value) Error!Value {
         const path = args[0].str;
         if (self.use_depth == max_use_depth) return self.fail("use: modules nested too deep at {s}", .{path});
         var answer = try self.host.call(self.host.ctx, self, "module", args, null);
@@ -4179,7 +4377,7 @@ pub const Interp = struct {
 
     /// A shape with every `$name` looked up: what `shape …` evaluates to,
     /// so a shape value carries no names to resolve later.
-    fn resolveShape(self: *Interp, s: Shape) Error!Shape {
+    noinline fn resolveShape(self: *Interp, s: Shape) Error!Shape {
         switch (s) {
             .ref => |name| {
                 const v = self.lookup(name) orelse return self.fail("shape: unknown variable ${s}", .{name});
@@ -4212,7 +4410,7 @@ pub const Interp = struct {
     /// Null when `v` has shape `s`; else why not — "path is 3, not
     /// string", "path.size is a string, not int", "path has no field
     /// 'size'" — with `path` naming what was checked.
-    pub fn mismatch(self: *Interp, v: Value, s: Shape, path: []const u8) Error!?[]const u8 {
+    pub noinline fn mismatch(self: *Interp, v: Value, s: Shape, path: []const u8) Error!?[]const u8 {
         const fits: bool = switch (s) {
             .any => true,
             .nothing => v == .nothing,
@@ -4271,7 +4469,7 @@ pub const Interp = struct {
         return try self.explain(v, s, path);
     }
 
-    fn explain(self: *Interp, v: Value, s: Shape, path: []const u8) Error![]const u8 {
+    noinline fn explain(self: *Interp, v: Value, s: Shape, path: []const u8) Error![]const u8 {
         var buf: std.ArrayList(u8) = .empty;
         try buf.appendSlice(self.arena, path);
         try buf.appendSlice(self.arena, " is ");
@@ -4302,7 +4500,7 @@ pub const Interp = struct {
     /// literal; `bool` both literals; `ok S` an `ok p` whose `p` covers
     /// S; a record shape a record pattern whose fields all cover theirs;
     /// a list shape `[..]`; everything else a catch-all.
-    fn uncovered(self: *Interp, s: Shape, pats: []const *const Pattern) Error!?Shape {
+    noinline fn uncovered(self: *Interp, s: Shape, pats: []const *const Pattern) Error!?Shape {
         for (pats) |p| if (p.irrefutable()) return null;
         switch (s) {
             .one_of => |alts| {
@@ -4406,7 +4604,7 @@ pub const Interp = struct {
         return true;
     }
 
-    fn signatureRecord(self: *Interp, name: []const u8, sig: Signature) Error!Value {
+    noinline fn signatureRecord(self: *Interp, name: []const u8, sig: Signature) Error!Value {
         const a = self.arena;
         const params = try a.alloc(Value, sig.params.len);
         for (sig.params, 0..) |p, i| {
@@ -7050,9 +7248,60 @@ test "a function that calls itself without end is an error, not a fault" {
     // A function that never stops calling itself is an error at the
     // prompt, and the session goes on: it was a stack overflow, which
     // on moss is the shell's own fault and its end.
-    try expectRuntime(it, "def forever [n] { forever ($n + 1) }; forever 0", "forever: calls nested more than 200 deep");
-    try expectOut(it, "depth 150", "150\n");
+    it.limits.call_depth = 100;
+    try expectRuntime(it, "def forever [n] { 1 + (forever ($n + 1)) }; forever 0", "forever: calls nested more than 100 deep");
+    try expectOut(it, "depth 90", "90\n");
     try expectOut(it, "match (try { forever 0 }) { err $e => \"caught\"; ok _ => \"no\" }", "caught\n");
+    // A host with a small stack bounds it by the stack: here, by an
+    // address a little below where the test stands.
+    it.limits.call_depth = 100_000;
+    it.limits.stack_floor = @frameAddress() - (768 << 10);
+    try std.testing.expectError(Error.Runtime, it.run("forever 0"));
+    try std.testing.expect(std.mem.indexOf(u8, it.err_msg, "which is as deep as this program's stack goes") != null);
+    try expectOut(it, "depth 5", "5\n");
+    it.limits.stack_floor = 0;
+}
+
+test "a function whose last act is a call does not nest" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    it.limits.loop_turns = null;
+    it.limits.call_depth = 50;
+    // Far past any depth, in the memory and the stack of one call.
+    try expectOut(it, "def count [n, acc] { if $n == 0 { $acc } else { count ($n - 1) ($acc + 1) } }; count 300000 0", "300000\n");
+    try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
+    // Through `match`, a block, the last stage of a pipeline, a value
+    // that is a function, and two functions that call each other.
+    try expectOut(it, "def down [n] { match $n { 0 => \"done\"; _ => { let m = $n - 1; down $m } } }; down 5000", "done\n");
+    try expectOut(it, "def even [n] { if $n == 0 { true } else { odd ($n - 1) } }; def odd [n] { if $n == 0 { false } else { even ($n - 1) } }; [(even 10000), (odd 7)]", "true\ntrue\n");
+    try expectOut(it, "def drain [] { if ($in | len) == 0 { \"empty\" } else { $in | first (($in | len) - 1) | drain } }; range 0 400 | eager | drain", "empty\n");
+    try expectOut(it, "let step = fn [n, f] { if $n == 0 { \"end\" } else { $f ($n - 1) $f } }; $step 3000 $step", "end\n");
+    // What it carries from call to call is kept, and what it let go
+    // of is given back: a list built up, and a string.
+    _ = t.arena_state.reset(.free_all);
+    try expectOut(it, "def gather [n, acc] { if $n == 0 { $acc } else { gather ($n - 1) ($acc + [\"item ${n}\"]) } }; let all = (gather 2000 []); [($all | len), ($all | first), ($all | last)]", "2000\nitem 2000\nitem 1\n");
+    try std.testing.expect(t.arena_state.queryCapacity() < 2 << 20);
+    try expectOut(it, "def spell [n, s] { if $n == 0 { $s } else { spell ($n - 1) \"${s}x\" } }; spell 3000 \"\" | len", "3000\n");
+    // Functions and handles made on the way go with the call that made
+    // them, and the one carried along is kept.
+    t.host.dropped = 0;
+    try expectOut(it, "def chain [n, f] { if $n == 0 { $f 1 } else { let k = $n; let s = (open-sock $n); chain ($n - 1) (fn [x] { $x + $k }) } }; chain 50 (fn [x] { $x })", "2\n");
+    try std.testing.expectEqual(@as(usize, 50), t.host.dropped);
+    // A call that is not the last act still nests: its answer is used.
+    try expectRuntime(it, "def sum [n] { if $n == 0 { 0 } else { $n + (sum ($n - 1)) } }; sum 100", "sum: calls nested more than 50 deep");
+    try expectOut(it, "def tried [n] { if $n == 0 { 0 } else { try { tried ($n - 1) } } }; tried 100", "err tried: calls nested more than 50 deep\n");
+    // A function that says what it answers has its answer checked, so
+    // it waits for it.
+    try expectRuntime(it, "def typed [n] -> int { if $n == 0 { 0 } else { typed ($n - 1) } }; typed 100", "typed: calls nested more than 50 deep");
+    // One that never ends is a loop that never ends, bounded as one is.
+    it.limits.loop_turns = 1000;
+    try expectRuntime(it, "def forever [n] { forever ($n + 1) }; forever 0", "forever: more than 1000 calls one after another, each the last act of the one before (this host's limit on one loop; `limits` shows and changes it)");
+    // An error deep in the chain says so, and `?` leaves from it.
+    it.limits.loop_turns = null;
+    try expectRuntime(it, "def until [n] { if $n == 0 { fails } else { until ($n - 1) } }; until 500", "fails: as asked");
+    try expectOut(it, "def seek [n] { if $n == 0 { (err \"none\")? } else { seek ($n - 1) } }; match (seek 500) { err $e => $e; ok _ => \"found\" }", "none\n");
 }
 
 test "a function that remembers a function is released with the session" {

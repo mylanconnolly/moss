@@ -5149,6 +5149,14 @@ const shell_script = [_]Step{
     .{ .send = "$spin > 1000", .expect = "true" },
     .{ .send = "limits { loop_turns: 100000 }", .expect = "loop_turns: 100000" },
     .{ .send = "while true { }", .expect = "while: more than 100000 turns" },
+    // A function that calls itself and waits for the answer goes as
+    // deep as this shell's stack and is then refused, in words: it was
+    // a fault that ended the shell some thirty calls in (the count
+    // that was meant to stop it allowed two hundred). One whose last
+    // act is the call does not nest at all.
+    .{ .send = "def deep [n] { 1 + (deep ($n + 1)) }; deep 0", .expect = "which is as deep as this program's stack goes" },
+    .{ .send = "def sum-to [n] { if $n == 0 { 0 } else { $n + (sum-to ($n - 1)) } }; sum-to 20", .expect = "210" },
+    .{ .send = "def count [n, acc] { if $n == 0 { $acc } else { count ($n - 1) ($acc + 1) } }; count 50000 0", .expect = "50000" },
     // A file larger than a line may hold (2 MB), made a piece at a
     // time, cannot be read whole and can be walked: its lines are
     // counted, measured and searched in the memory one line takes.

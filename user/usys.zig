@@ -23,6 +23,16 @@ pub fn imageHeader(comptime name: []const u8) []const u8 {
 /// The same, asking the kernel for `stack_pages` of user stack (0 = the
 /// kernel's default): what the interpreter hosts open with, since a
 /// script's frames plus a TLS handshake outgrow the default.
+/// The lowest address a program's stack may reach in an msh call, for
+/// `mshl.Limits.stack_floor`: `here` is an address near the top of the
+/// stack (the caller's own frame, early in the program), `pages` what
+/// the image asked for, and `reserve` what is kept back below a call
+/// for the commands a function may run there (a TLS handshake wants
+/// more than 120 KB) and for the top of the stack already in use.
+pub fn stackFloor(here: usize, comptime pages: usize, comptime reserve: usize) usize {
+    return here - (pages * 4096 - reserve);
+}
+
 pub fn imageHeaderStack(comptime name: []const u8, comptime stack_pages: u32) []const u8 {
     if (name.len > 15) @compileError("image name too long: " ++ name);
     return std.fmt.comptimePrint(

@@ -649,7 +649,39 @@ written out, unknown commands (any word may be a host's), unused
 parameters, `$in` read twice, and effects reached through a function
 passed as an argument or through a lazy answer the caller cuts short.
 The first of those needs types the lint does not have; the rest are
-small and were left for want of a case that hurt. And the HTTP server
+small and were left for want of a case that hurt. Step 4, recursion,
+done here (2026-12-09). A function whose last act is a call does not
+wait for the answer: its frame and its memory go and the call is made
+in its place, from a loop in the caller, so `count ($n - 1) ($acc +
+1)` runs as long as it likes in the stack and the memory of one call.
+The last act is the last statement of the body, through an `if`, the
+arm a `match` takes, a block, and the last stage of a pipeline; the
+call may be of any function. What it hands the next call is carried
+in the caller's memory and squeezed as a loop's names are. A call
+inside a `try`, under a `?`, used in a calculation, or in a function
+that declares what it answers, waits as before. One that never ends
+is bounded as a loop is. For calls that do wait, the measuring found
+that the bound of 200 had never protected anything on moss: a level
+cost 14 to 22 KB of the host's stack in a release build (the comment
+said about one), a shell has 512 KB, and recursion some thirty deep
+was a fault that ended the shell. Two things done: the evaluator's
+hot path was cut into small functions, each case answering straight
+back (8 to 11 KB a level now); and the bound a host with a small
+stack sets is the stack itself (`Limits.stack_floor`, an address the
+stack may not pass in a call, with 176 KB kept back below it for the
+commands a function may run there), which the shell and `mshrun` set.
+The shell drill recurses without end and is refused in words, then
+counts to 50,000 by tail calls. Found on the way and fixed: a piece
+of a stack that changed hands (step 2's move for large values) ended
+as a spare of the stack it went to and was never the other's again,
+so a loop or a recursion carrying a large list took new memory every
+turn: 600 MB for a 4,000-item list built by tail calls, 3 MB now that
+each stack can take the other's spares. Open: calls that wait nest
+41 deep on moss as measured (42 on x86_64), which is the stack
+(512 KB, less what is kept back) over what a level costs; deeper needs either more stack for the interpreter hosts
+(every page is charged to the program's budget at spawn, so that is
+a decision about budgets) or an evaluator that keeps its own stack,
+which belongs with step 6. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`
 is one host command that runs for as long as its script, and what it
 made for each request with the interpreter's allocator (the request

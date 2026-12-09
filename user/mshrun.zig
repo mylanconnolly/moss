@@ -37,8 +37,15 @@ const mosslib = @import("mosslib");
 const mshl = mosslib.mshl;
 const Value = mshl.Value;
 
+/// The stack this image asks for, and what of it is kept back below
+/// the deepest msh call: a command run at the bottom of a recursion
+/// (a `fetch` over TLS wants more than 120 KB) must still have room,
+/// and so must what was already in use when the interpreter began.
+const stack_pages = 128;
+const stack_reserve = 176 << 10;
+
 comptime {
-    asm (usys.imageHeaderStack("mshrun", 128));
+    asm (usys.imageHeaderStack("mshrun", stack_pages));
 }
 
 pub const panic = std.debug.FullPanic(uPanic);
@@ -382,6 +389,8 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
     interp.limits.loop_turns = null;
+    interp.limits.call_depth = 1 << 20; // bounded by the stack, below
+    interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
     // The script: from the boot archive when it is granted and holds the
     // path (a drill's script is an archive path, even when the unit also
     // has a filesystem view for its data), else from the view.
@@ -437,6 +446,8 @@ fn serveRemote(chan_h: u64) noreturn {
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
     interp.limits.loop_turns = null;
+    interp.limits.call_depth = 1 << 20; // bounded by the stack, below
+    interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
     while (true) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .peer_dead) usys.exit(0);
@@ -635,6 +646,8 @@ fn serveWorker(chan_h: u64, pinned: ?[]const u8) noreturn {
                 // A script run as a program can be stopped, and a real
                 // one will pass any number: its loops have no bound.
                 interp.limits.loop_turns = null;
+                interp.limits.call_depth = 1 << 20; // bounded by the stack, below
+                interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
                 const sock = netcmds.socketValue(&interp, &net.?, q.idx) catch {
                     stash_len = 0;
                     stash_failed = true;
@@ -708,6 +721,8 @@ fn runJob(b: [*]u8, in_len: usize, buf_len: usize) struct { len: usize, failed: 
     // A script run as a program can be stopped, and a real one will
     // pass any number: its loops have no bound.
     interp.limits.loop_turns = null;
+    interp.limits.call_depth = 1 << 20; // bounded by the stack, below
+    interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
     const outcome = runHandler(&interp, handler_src[0..handler_len], in_text);
     const text = switch (outcome) {
         .value => |t| t,

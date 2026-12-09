@@ -320,9 +320,34 @@ names instead of the session's, and cannot see or change yours.
 
 ## Recursion and its limit
 
-A function may call itself. Calls may nest 200 deep; past that the
-call is refused with an error, so a function that never stops calling
-itself ends in a message and not a crash.
+A function may call itself, and there are two ways it can, which
+cost very differently.
+
+**When the call is the last thing the function does**, the function
+does not wait for the answer: there is nothing left for it to do with
+one. It is gone before the call is made, so such calls do not pile
+up. A function written this way runs like a loop, as long as it
+likes, in the memory of one call:
+
+```msh
+> def count [n, acc] { if $n == 0 { $acc } else { count ($n - 1) ($acc + 1) } }
+> count 50000 0
+50000
+> def even [n] { if $n == 0 { true } else { odd ($n - 1) } }
+> def odd [n] { if $n == 0 { false } else { even ($n - 1) } }
+> even 5000
+true
+```
+
+What is carried goes along as an argument (`$acc` above). The last
+thing a function does is the last statement of its body, through
+either branch of an `if`, the arm a `match` takes, and the last stage
+of a pipeline; and it may be a call of any function, not only of
+itself.
+
+**When the function still has something to do with the answer**, it
+waits, and each call that waits is held until the one it called
+comes back:
 
 ```msh
 > def count-up [n] { if $n == 0 { [] } else { (count-up ($n - 1)) + [$n] } }
@@ -332,10 +357,25 @@ itself ends in a message and not a crash.
 3
 4
 5
-> def forever [n] { forever ($n + 1) }
-> forever 0
-error: forever: calls nested more than 200 deep
 ```
+
+Here the answer is added to, so `count-up` waits. Calls that wait may
+nest only so deep, since each is held on the program's own stack:
+about forty calls on moss, where the bound is the stack itself, and
+past it the call is refused with an error and not a crash. For
+anything deep, write the function the first way.
+
+Three things make a call wait that may not look as if they do:
+
+- Something done with the answer: `1 + (f …)`, `(f …) | len`, `[(f …)]`.
+- A `try` around the call, or a `?` after it: the answer is still to
+  be looked at.
+- A function that says what it answers (`-> int`): its answer is
+  checked when it comes back.
+
+A function that calls itself last and never stops is a loop that
+never stops. A shell bounds it as it bounds a loop
+([`limits`](commands/limits.md)), and Ctrl-C stops it.
 
 For walking a long list, `map`, `filter` and `reduce` have no such
 limit. A call's memory is given back when it returns, so each item
@@ -367,7 +407,9 @@ ok 3 err not a number: two
 - **A function's bare name as an argument is a string.** `map twice`
   is refused; write `map $twice`.
 - **A block sees only `$it`** (and `$acc` in `reduce`).
-- **Calls nest at most 200 deep.**
+- **Calls that wait for their answer nest about forty deep** on moss
+  (as deep as the program's stack goes); a call that is the last
+  thing a function does is not counted.
 - **A function you write has no `signature` to ask for**, though its
   shapes are checked on every call.
 - A `def` may take the name of a built-in verb, which [the

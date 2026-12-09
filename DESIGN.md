@@ -6648,6 +6648,40 @@ whether an address is inside it. An older box still waits for the
 statement's end: something older may be reading it, as `for v in $l {
 let l = … }` is.
 
+### msh: a call that is a function's last act (as built, 2026-12-09)
+
+`callLazy` is a loop. `callOnce` runs one function: frame, region,
+body. The body is evaluated by `evalTail`, which follows the part of
+it whose value is the function's (the last statement of a block,
+either branch of an `if`, the arm a `match` takes, the last stage of
+a pipeline) and, when what it finds there is a call of a function,
+does not make it: it answers the call (`tailTo`: the function, its
+input, its arguments, as a list) with `tail_asked` set. `callOnce`
+leaves the region with that list as its answer, so it is copied out
+like any other; the loop unpacks it and goes round. Everything else
+is evaluated by `evalNode` as before, which never asks: a call under
+`try`, `?`, an operator or an argument is never the last act. The
+list carried from one round to the next is squeezed in the caller's
+region as `reduce`'s carried value is.
+
+The stack a waiting call costs was measured for this and was not what
+was thought: 14 to 22 KB a level where the cap's comment said about
+one, so the cap of 200 allowed 4 MB of a 512 KB stack. Where it went:
+a function with every case of a switch in it keeps room for all of
+them (`evalNode` 1.8 KB), a `return switch` keeps an answer per case,
+and a payload captured by value is a copy. The hot path is now small
+functions that take pointers and return directly, at 8 to 11 KB a
+level. The bound is the stack: a host gives the address it may not
+pass in a call, and the interpreter compares its own frame against
+it.
+
+Lessons: (1) a count is not a measure; the cap was written from a
+number nobody had taken. (2) An optimisation that moves memory
+between two pools needs the way back: pieces handed from one stack
+to the other stayed there as spares, and the giver asked the line
+for more each turn. No test held a loop that carried a large value to
+a bound; one does now.
+
 A host command with a loop of its own (`http-serve`: a request each
 time round) is the one place the interpreter cannot see where a round
 ends, so the host says: `it.round()` before, `it.roundEnd(r)` after,

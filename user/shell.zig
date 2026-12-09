@@ -45,8 +45,15 @@ const writeFileVia = fscmds.writeFileVia;
 const progload = @import("progload.zig");
 const Program = progload.Program;
 
+/// The stack this image asks for, and what of it is kept back below
+/// the deepest msh call: a command run at the bottom of a recursion
+/// (a `fetch` over TLS wants more than 120 KB) must still have room,
+/// and so must what was already in use when the interpreter began.
+const stack_pages = 128;
+const stack_reserve = 176 << 10;
+
 comptime {
-    asm (usys.imageHeaderStack("shell", 128));
+    asm (usys.imageHeaderStack("shell", stack_pages));
 }
 
 pub const panic = std.debug.FullPanic(uPanic);
@@ -236,6 +243,11 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
         .signature = hostSignature,
         .interrupted = interrupted,
     });
+    // Calls that wait for their answer are bounded by the stack this
+    // image has (see the header above), not by a count that cannot
+    // know what a call costs.
+    interp.limits.call_depth = 1 << 20;
+    interp.limits.stack_floor = usys.stackFloor(@frameAddress(), stack_pages, stack_reserve);
 
     if (front_door) signIn();
     _ = usys.log(log_h, "msh: up, serving the console");

@@ -146,6 +146,11 @@ squeezed out, which costs a share of the work that made them. There
 are two stacks, taken in turn, so that an answer can be copied onto
 the top of the caller's before the call's own is let go.
 
+A function whose last act is to call a function does not keep its
+frame or its memory for the call: both go, and the call is made in
+its place. So a function that calls itself last is a loop, and costs
+one call however long it runs.
+
 The effect is that a line costs what it holds at its deepest moment,
 not the sum of what it has done: a loop that runs all day in a script
 stays the size of one turn, `fib 24` (150,000 calls) uses 90 KB where
