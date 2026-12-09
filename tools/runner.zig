@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -109,6 +109,10 @@ const specs = [_]Spec{
     .{ .name = "explorer", .kind = .explorer, .pass = "explorer-test: PASS", .extra = "gui: list files", .append = "profile=explorer", .timeout_s = 120 },
     .{ .name = "netconf", .kind = .netconf, .pass = "netconf-test: PASS", .extra = "netconf: net1 echoed", .always_extra = "netsvc: net0 dhcp bound 10.0.2.15/24 via 10.0.2.2", .extra2 = "netconf: net1 leased again", .second_run_extra = "netsvc: settings read from conf/app/net.msh", .append = "profile=netconf" },
     .{ .name = "activity", .kind = .activity, .pass = "activity-test: PASS", .extra = "activity: stop win-beta ok=true", .always_extra = "init: stopped by request: win-beta", .extra2 = "win-alpha: closed", .append = "profile=activity", .timeout_s = 120 },
+    // The same update through the window: an administrator's Software
+    // Update asks the fixture's server, is offered drill-5, installs it
+    // through the update service, and the runner reads the partition.
+    .{ .name = "updgui", .kind = .updgui, .pass = "updgui-test: PASS", .extra = "softupdate: installed drill-5", .always_extra = "softupdate: closed", .extra2 = "sysupdate: drill-5 (NOT signed) is on the boot partition", .append = "profile=updgui unattended root=" ++ sysvol_root, .timeout_s = 180 },
     .{ .name = "help", .kind = .help, .pass = "help-test: PASS", .extra = "webpage: loading http://docs.moss.internal/getting-started", .always_extra = "help: closed", .append = "profile=help", .timeout_s = 180 },
     .{ .name = "console", .kind = .console, .pass = "console-test: PASS", .extra = "console: filter 'fontsvc'", .always_extra = "console: paused", .extra2 = "console: closed", .append = "profile=console", .timeout_s = 120 },
     .{ .name = "nodes", .kind = .nodes, .pass = "nodes-test: PASS", .extra = "fab: remote node=1 ok=true", .always_extra = "nodes: members=2 up=2", .extra2 = "nodes: closed", .append = "profile=nodes", .timeout_s = 180 },
@@ -681,7 +685,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .shell) return runShell(spec, bin, polls);
     if (spec.kind == .serial) return runSerial(spec, bin, polls);
     if (spec.kind == .install) return runInstall(spec, bin, polls);
-    if (spec.kind == .update) return runUpdate(spec, bin, polls);
+    if (spec.kind == .update or spec.kind == .updgui) return runUpdate(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -714,7 +718,13 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         .sysvol => try appendDisk(&args, disk),
         // The disk, and a network whose 10.0.2.100:9002 is the update
         // server: a script the runner writes, started once a request.
-        .update => {
+        .update, .updgui => {
+            if (spec.kind == .updgui) try args.appendSlice(gpa, &.{
+                "-device", gpu_device,
+                "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
+                "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
+                "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
+            });
             try appendDisk(&args, disk);
             try args.appendSlice(gpa, &.{
                 "-netdev",
@@ -1025,6 +1035,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .help) {
         if (!try helpDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .updgui) {
+        if (!try softupdateDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .nodevm) {
         if (!try nodevmDrive(spec, log_path, polls)) return false;
@@ -2024,6 +2037,43 @@ fn explorerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 /// The Console drill: the log viewer comes up with the boot log, is
 /// filtered to one source (typed, then Filter), paused, a row selected,
 /// and closed with Cmd-W; the app's own notes carry each step.
+/// The Software Update drill: the window says what is running; the
+/// server's address is typed and saved; Check is offered drill-5;
+/// Install fetches it, the service checks and writes it; the window
+/// says it is installed, and is closed without restarting.
+fn softupdateDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (!try waitLogN(log_path, "gui: ready", 1, "Software Update never came up", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    sleepMs(800);
+    // With no server set, Check says so and nothing is fetched.
+    const check = widgetCenter(readLog(log_path), "check") orelse return sfail(spec, log_path, "no Check button was logged");
+    if (!clickScanout(&q, check[0], check[1])) return sfail(spec, log_path, "click Check");
+    if (!try waitLogN(log_path, "softupdate: not checked: No update server is set", 1, "a check with no server did not say so", spec, polls)) return false;
+    const field = widgetCenter(readLog(log_path), "server-0") orelse return sfail(spec, log_path, "no server field was logged");
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the server field");
+    sleepMs(200);
+    if (!q.typeText("http://10.0.2.100:9002") or !q.sendKey("ret")) return sfail(spec, log_path, "type the server");
+    if (!try waitLogN(log_path, "softupdate: server saved", 1, "the server was not saved", spec, polls)) return false;
+    sleepMs(300);
+    if (!clickScanout(&q, check[0], check[1])) return sfail(spec, log_path, "click Check again");
+    if (!try waitLogN(log_path, "softupdate: offered drill-5", 1, "the server's update was not offered", spec, polls)) return false;
+    sleepMs(600);
+    _ = q.screendump(check_dir ++ "/updgui-offer.ppm");
+    const install = widgetCenter(readLog(log_path), "install") orelse return sfail(spec, log_path, "no Install button was logged");
+    if (!clickScanout(&q, install[0], install[1])) return sfail(spec, log_path, "click Install");
+    if (!try waitLogN(log_path, "softupdate: installed drill-5", 1, "the update was not installed", spec, polls)) return false;
+    sleepMs(600);
+    _ = q.screendump(check_dir ++ "/updgui-installed.ppm");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Software Update");
+    return try waitLogN(log_path, "softupdate: closed", 1, "Software Update did not close", spec, polls);
+}
+
 /// The Help drill: the window opens on a guide, its page loaded from
 /// this program and not a network (there is none in the profile); a
 /// row of the list shows another page; a phrase is searched for and the
@@ -7289,6 +7339,7 @@ fn installBootImage() ![]u8 {
 }
 
 const update_cmdline = "profile=update unattended root=" ++ sysvol_root ++ "\n";
+const updgui_cmdline = "profile=updgui unattended root=" ++ sysvol_root ++ "\n";
 /// The update row's: flags for one boot, the standing `quiet` set
 /// aside; and what the drill leaves.
 const update_cmdline_once = "profile=update unattended root=" ++ sysvol_root ++ " debug=nvme once later:quiet\n";
@@ -7306,7 +7357,7 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const old_kernel = try gpa.alloc(u8, 40_000);
     @memset(old_kernel, 0x6f);
     fat.buildTestWith(before, &.{
-        .{ .name = fat.shortName("cmdline.txt"), .bytes = if (std.mem.eql(u8, spec.name, "updkey")) update_cmdline else update_cmdline_once },
+        .{ .name = fat.shortName("cmdline.txt"), .bytes = if (spec.kind == .updgui) updgui_cmdline else if (std.mem.eql(u8, spec.name, "updkey")) update_cmdline else update_cmdline_once },
         .{ .name = fat.shortName("kernel8.img"), .bytes = old_kernel },
     }, 3, 8, 2);
     {
@@ -7375,7 +7426,16 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
 
     if (!try runOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
     const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
-    if (keyed) {
+    if (spec.kind == .updgui) {
+        // The window's own lines were waited for; the service says it
+        // took an unsigned update, as the serial row's does.
+        for ([_][]const u8{
+            "softupdate: offered drill-5",
+            "sysupdate: this image takes UNSIGNED updates",
+        }) |want| {
+            if (std.mem.indexOf(u8, readLog(log1), want) == null) return sfail(spec, log1, try std.fmt.allocPrint(gpa, "the log lacks: {s}", .{want}));
+        }
+    } else if (keyed) {
         for ([_][]const u8{
             "sysupdate: updates signed by key ",
             "updkey: check: moss dev is running; drill-7 is available",
@@ -7417,7 +7477,7 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
     fat.readAll(mem.dev(), &vol, cmd.file, cmd_bytes) catch return sfail(spec, log1, "the command line does not read");
     // No update changes it; the update row's script set flags in it,
     // and every word that is the system's is as it was.
-    if (!std.mem.eql(u8, cmd_bytes, if (keyed) update_cmdline else update_cmdline_after)) return sfail(spec, log1, "the command line is not the one expected");
+    if (!std.mem.eql(u8, cmd_bytes, if (spec.kind == .updgui) updgui_cmdline else if (keyed) update_cmdline else update_cmdline_after)) return sfail(spec, log1, "the command line is not the one expected");
     const table = vol.fat_sectors * 512;
     if (!std.mem.eql(u8, part[vol.reserved * 512 ..][0..table], part[(vol.reserved + vol.fat_sectors) * 512 ..][0..table])) return sfail(spec, log1, "the two tables differ");
     var used: u64 = 0;

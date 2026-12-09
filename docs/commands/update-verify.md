@@ -57,8 +57,9 @@ match (update-verify state/update) { ok $m => $m.version; err $why => $why }
 
 Init's channel, an init that has a `sysupdate` unit, and a filesystem
 view to hand the folder from. The update service starts only on a system
-that was started from a disk with a boot partition. A session's init has
-no such unit, so the command answers `err` there.
+that was started from a disk with a boot partition. An application in a session reaches that unit through the
+machine's init, which only an administrator's session is handed;
+anywhere else in a session the command answers `err`.
 
 The command holds nothing of the boot partition. The update service is
 its one writer, and it trusts nothing the caller says: it reads the

@@ -2042,6 +2042,12 @@ fn mkListEvent(it: *mshl.Interp, id: []const u8, row: []const u8, activated: boo
     return .{ .record = .{ .keys = keys, .vals = vals } };
 }
 
+fn wantsAgain(state: Value) bool {
+    if (state != .record) return false;
+    const d = state.record.get("again") orelse return false;
+    return d.asBool();
+}
+
 pub fn isDone(state: Value) bool {
     if (state != .record) return false;
     const d = state.record.get("done") orelse return false;
@@ -2701,7 +2707,15 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         var fired_page: ?guipage.Event = null;
         var ticked = false;
         var closed = false;
-        input: while (true) {
+        // A state that says `again: true` is not waited on: what it
+        // shows has been drawn, and `update` is called at once with
+        // `{ id: "again" }`. That is how a script does a long thing in
+        // steps with the window saying where it has got to: without it
+        // a click that starts a download leaves the window as it was
+        // until the download is over.
+        const once_more = remote_node == 0 and wantsAgain(state);
+        if (once_more) fired = "again";
+        input: while (!once_more) {
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
             if (ev.kind == 7) {
                 if (!wf.outputChanged(ev, title, minimized)) _ = usys.warn(log_h, "gui: output resize failed; keeping the window");

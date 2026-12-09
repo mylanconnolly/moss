@@ -1257,11 +1257,26 @@ const UpdateAsk = union(enum) { digest: []const u8, check, apply };
 /// deciding whether they are an update is the service's, which trusts
 /// nothing this command says. All this command holds is a filesystem
 /// view; the boot partition is the service's alone.
+/// Whose unit the update service is: the machine's init. A program
+/// started by that init asks its own; an application in a session
+/// asks the machine's, which only an administrator's session is
+/// handed (`sysinit`), and anyone else's asks the session's init,
+/// which has no such unit and says so.
+fn updateInit() u64 {
+    return if (machine_init != 0) machine_init else init_chan;
+}
+
+const build_result = mshl.resultShape(.string, .string);
+/// What is running, for a program that cannot read the system volume:
+/// the text of `conf/build.msh` in the boot archive, from a host that
+/// holds the archive.
+pub var build_text: ?*const fn () ?[]const u8 = null;
+
 fn sysUpdate(it: *mshl.Interp, dir: []const u8, ask_for: UpdateAsk) mshl.Error!Value {
     if (fs_chan == 0) return try errResult(it, "this program has no filesystem to hand a directory from");
     if (dir.len == 0 or dir.len > 200) return try errResult(it, "a directory's path expected");
     const w = shared.strToWords("sysupdate");
-    const chan = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, init_chan, .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
+    const chan = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, updateInit(), .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
         .ok => |ok| if (ok.rep == .connected and ok.cap != 0) ok.cap else return try errResult(it, "no update service here: init has no sysupdate unit, or the system was not started from a disk with a boot partition"),
         .err => return try errResult(it, "init did not answer"),
     };
@@ -1298,7 +1313,7 @@ fn sysUpdate(it: *mshl.Interp, dir: []const u8, ask_for: UpdateAsk) mshl.Error!V
 /// command carries the words and the answer.
 fn bootFlags(it: *mshl.Interp, verb: []const u8, flags: []const u8) mshl.Error!Value {
     const w = shared.strToWords("sysupdate");
-    const chan = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, init_chan, .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
+    const chan = switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, updateInit(), .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
         .ok => |ok| if (ok.rep == .connected and ok.cap != 0) ok.cap else return try errResult(it, "no update service here: init has no sysupdate unit, or the system was not started from a disk with a boot partition"),
         .err => return try errResult(it, "init did not answer"),
     };
@@ -1626,6 +1641,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // mark when the app it launched exits. Reachable only from a program
     // that holds init's front channel.
     if (std.mem.eql(u8, name, "confirm")) return .{ .params = &.{.{ .name = "question", .shape = .string }}, .ret = .bool };
+    if (std.mem.eql(u8, name, "build-info")) return .{ .ret = build_result };
     if (std.mem.eql(u8, name, "note")) return .{ .params = &.{.{ .name = "line", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
     if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
@@ -1822,6 +1838,11 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             .err => |e| e == .peer_dead, // init went down with the request
         };
         return .{ .bool = ok };
+    }
+    if (is(u8, name, "build-info")) {
+        const f = build_text orelse return try errResult(it, "this program was not given the system's build record");
+        const text = f() orelse return try errResult(it, "the system's build record is not in the boot archive");
+        return try it.mkResult(true, .{ .str = try it.arena.dupe(u8, text) });
     }
     if (is(u8, name, "confirm")) return .{ .bool = if (ask) |f| f(args[0].str) else false };
     if (is(u8, name, "note")) {
@@ -2200,4 +2221,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };
+pub const command_names = [_][]const u8{ "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };

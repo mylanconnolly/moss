@@ -306,6 +306,11 @@ export fn kmain(boot_arg: u64) noreturn {
             std.debug.panic("spawn boot-watch: {t}", .{e});
         };
     }
+    if (build_options.updgui_test) {
+        _ = sched.spawn("boot-watch", updguiTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
     if (build_options.help_test) {
         _ = sched.spawn("boot-watch", helpTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1099,6 +1104,11 @@ fn explorerTestWorker(_: u64) void {
 /// its confirm step; init logs the requested stop and the table flips.
 fn activityTestWorker(_: u64) void {
     systemDrill("activity");
+}
+/// The Software Update drill: the window asks the fixture's server,
+/// installs what it offers, and closes.
+fn updguiTestWorker(_: u64) void {
+    systemDrillWithin("updgui", 120);
 }
 /// The Help drill: the documentation in a window, its page a page
 /// domain that this boot gives no network.

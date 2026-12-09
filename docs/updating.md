@@ -3,7 +3,9 @@
 ## In one breath
 
 A moss machine is brought up to date with one command, `update`, typed
-at its serial shell. It asks a server you name whether there is a
+at its serial shell, or with **Software Update** on the desktop, which
+an administrator uses and which does the same thing. It asks a server
+you name whether there is a
 newer version, shows what changed and who vouches for it, and on a yes
 downloads it, checks every byte against a signed list, and writes it
 where the machine starts from. The version that is running keeps
@@ -46,6 +48,28 @@ signed by another key, altered after signing, or older than what is
 running. That is why the server can be plain HTTP: nobody on the way
 can change an update and still have it accepted.
 
+## On the desktop
+
+**Software Update** is under **Applications…**. It says which version
+is running. **Check for updates** asks the server; when it has
+something newer the window names it, says who vouches for it and lists
+what changed, and **Install** fetches it and hands it to the update
+service, exactly as `update` does. **Restart now** restarts the
+machine into it. Nothing changes in the running system before that.
+
+The update server's address is at the bottom of the window. It is the
+same address the serial shell's `update-server` sets: either place
+sets it for both.
+
+Only an administrator can use it. The update service belongs to the
+machine and not to a session, and a session is given a way to reach
+it only when it is an administrator's; restarting the machine is an
+administrator's too. For anyone else the window shows what is running
+and says who can update.
+
+The files it fetches are kept in `updates/` in the administrator's
+home, which the update service is handed to read, and nothing else.
+
 ## The commands
 
 | Command | What it does |
@@ -72,8 +96,10 @@ version published.
 
 ## Known limits
 
-- `update` runs at the serial shell only; there is no update button on
-  the desktop.
+- On the desktop, **Software Update** is an administrator's: for
+  anyone else it shows what is running and no more. While a file is
+  being fetched its window does not answer, and it shows no progress
+  through the file. It does not check on its own; it checks when asked.
 - A system built before its key existed takes unsigned updates, and
   says so at every step. It starts taking signed ones only from the
   first version built with the key, which it must take once unsigned.

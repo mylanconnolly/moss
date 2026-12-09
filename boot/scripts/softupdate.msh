@@ -1,0 +1,213 @@
+# Software Update: what is running, what the update server has, and a
+# button that installs it.
+#
+# It does what `update` does at the serial console, with the same
+# commands and the same judge. The files are fetched into this user's
+# home (`updates/`; on the system volume, `state/update/`); the update service, which holds the boot partition
+# and nothing else, is handed that folder to read, checks the manifest's
+# signature and each file's digest itself, and writes. The service is a
+# unit of the machine's init, which only an administrator's session is
+# handed: for anyone else every step answers that there is no update
+# service, and the window says who can do this.
+#
+# A step that takes time is done on its own turn (`again: true`), so
+# the window has said what it is about to do before it does it.
+#
+# The server's address is a system setting (`update`), which the serial
+# console's `update-server` writes too, so the two agree.
+#
+# State: { phase, mine, server, dir, offer, at, note, gen, again }.
+
+def server-now {
+  match (sysconf-read "update") {
+    ok $text => (from-data $text | get server)
+    err _ => ""
+  }
+}
+
+# Where the fetched files are kept, to be handed to the update service:
+# where the serial console keeps them when this program was given the
+# system volume, and a folder of the home when it was given a home (a
+# session's). Looked for once, when the window opens.
+def files-dir {
+  match (stat "state") {
+    ok _ => "state/update"
+    err _ => "updates"
+  }
+}
+
+def running {
+  match (build-info) {
+    ok $text => (from-data $text)
+    err _ => { board: "", version: "unknown", build: 0 }
+  }
+}
+
+# Ask the server what it has, and the update service whether it is
+# what it says it is. Nothing is written but the two small files.
+def offer [server, mine, dir] {
+  if $server == "" { (err "No update server is set. An administrator sets one below.")? }
+  match (mkdir $dir) {
+    _ => ""
+  }
+  let base = ($server + "/" + $mine.board + "/")
+  let got = (fetch ($base + "manifest.msh") { to: ($dir + "/manifest.msh") })?
+  if $got.status != 200 { (err ("The update server answered " + (str $got.status) + " for " + $base + "manifest.msh"))? }
+  let sig = (fetch ($base + "manifest.sig") { to: ($dir + "/manifest.sig") })?
+  if $sig.status != 200 {
+    match (rm ($dir + "/manifest.sig")) {
+      _ => ""
+    }
+  }
+  let seen = (update-verify $dir)?
+  let manifest = ((open ($dir + "/manifest.msh"))? | from-data)
+  ok { base: $base, manifest: $manifest, signed: $seen.signed }
+}
+
+# One file of the offer: fetched, and its digest the manifest's.
+def fetch-one [o, f, dir] {
+  let got = (fetch ($o.base + $f.name) { to: ($dir + "/" + $f.name) })?
+  if $got.status != 200 { (err ("The update server answered " + (str $got.status) + " for " + $f.name))? }
+  let d = (update-digest $dir $f.name)?
+  if $d.sha256 != $f.sha256 { (err ($f.name + " did not arrive as the manifest describes it; nothing was written."))? }
+  ok $f.name
+}
+
+# The file at a place in the manifest's list.
+def file-at [files, i] { $files | first ($i + 1) | last }
+
+# Say a thing in the log, and answer the state: what the window did is
+# then in the machine's log, where an administrator reads it.
+def said [text, state] {
+  note ("softupdate: " + $text)
+  $state
+}
+
+def vouched [signed] {
+  if $signed { "Signed by this system's update key." } else { "NOT signed: this system takes unsigned updates, and nobody vouches for this one." }
+}
+
+def changes [o] {
+  $o.manifest.changes | map { "  • " + $it } | join "\n"
+}
+
+def headline [state] {
+  match $state.phase {
+    "checking" => "Asking the update server…"
+    "current" => ("moss " + $state.mine.version + " is running. The server has nothing newer.")
+    "offer" => ("moss " + $state.offer.manifest.version + " is available. moss " + $state.mine.version + " is running.")
+    "fetching" => ("Fetching " + (file-at $state.offer.manifest.files $state.at).name + "…")
+    "applying" => "Writing the boot partition and reading it back…"
+    "installed" => ("moss " + $state.offer.manifest.version + " is installed. Restart to run it.")
+    "failed" => "The update was not installed."
+    _ => ("moss " + $state.mine.version + " is running.")
+  }
+}
+
+let final = (gui {
+    init:  { phase: "idle", mine: (running), server: (server-now), dir: (files-dir), offer: nothing, at: 0, note: "", gen: 0, again: false }
+    title: "Software Update"
+    width: 720
+    view: (fn [state] {
+        let admin = (sysconf-admin)
+        let busy = $state.again
+        let field = ("server-" + (str $state.gen))
+        {
+          kind: "column"
+          gap:  14
+          children: [
+            { kind: "label", role: "title", text: (headline $state) }
+            # A place of one height for what is said about the offer:
+            # the window is sized when it opens, and a list of changes
+            # that arrived later pushed the headline out of it.
+            {
+              kind: "scroll"
+              id:   "about"
+              h:    150
+              child: { kind: "label", muted: true, wrap: true, text: (match $state.phase {
+                    "offer" => ((vouched $state.offer.signed) + "\n" + (changes $state.offer))
+                    "installed" => "The running system is unchanged until the restart."
+                    _ => $state.note
+                  }) }
+            }
+            {
+              kind: "row"
+              gap:  8
+              children: [
+                { kind: "button", id: "check", label: "Check for updates", variant: (match $state.phase { "offer" => ""; "installed" => ""; _ => "primary" }), disabled: ($busy or (not $admin)) }
+                { kind: "button", id: "install", label: "Install", variant: "primary", disabled: ($busy or $state.phase != "offer") }
+                { kind: "button", id: "restart", label: "Restart now", variant: "primary", disabled: ($state.phase != "installed") }
+              ]
+            }
+            {
+              kind: "section"
+              gap:  8
+              children: [
+                { kind: "label", muted: true, wrap: true, text: (match $admin {
+                      true => "The update server. Updates are fetched from here and checked against this system's update key before anything is written."
+                      _ => "Updating the system needs an administrator. The update server is shown; only an administrator can change it or install from it."
+                    }) }
+                {
+                  kind: "row"
+                  gap:  8
+                  children: [
+                    { kind: "field", id: $field, flex: 1, value: $state.server, submit: "save" }
+                    { kind: "button", id: "save", label: "Save", disabled: ($busy or (not $admin)) }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "check" => ($state | merge { phase: "checking", note: "", again: true })
+          "install" => ($state | merge { phase: "fetching", at: 0, note: "", again: true })
+          "restart" => {
+            power restart
+            $state
+          }
+          "save" => {
+            let url = ($ev.fields | get ("server-" + (str $state.gen)))
+            let scheme = ($url | split "://" | first)
+            if $scheme != "http" and $scheme != "https" {
+              $state | merge { note: "An update server is written as http://HOST:PORT or https://HOST." }
+            } else {
+              match (sysconf-write "update" ("{ server: \"" + $url + "\" }\n")) {
+                ok _ => (said "server saved" ($state | merge { server: $url, phase: "idle", offer: nothing, note: "Saved." }))
+                err $why => ($state | merge { note: ("The server was not saved: " + $why) })
+              }
+            }
+          }
+          "again" => (match $state.phase {
+              "checking" => (match (offer $state.server $state.mine $state.dir) {
+                  ok $o => (if $o.manifest.build <= $state.mine.build {
+                      said ("nothing newer than " + $state.mine.version) ($state | merge { phase: "current", offer: $o, again: false })
+                    } else {
+                      said ("offered " + $o.manifest.version) ($state | merge { phase: "offer", offer: $o, again: false })
+                    })
+                  err $why => (said ("not checked: " + $why) ($state | merge { phase: "idle", note: $why, again: false }))
+                })
+              "fetching" => {
+                let files = $state.offer.manifest.files
+                match (fetch-one $state.offer (file-at $files $state.at) $state.dir) {
+                  ok _ => (if ($state.at + 1) < ($files | len) {
+                      $state | merge { at: ($state.at + 1) }
+                    } else {
+                      $state | merge { phase: "applying" }
+                    })
+                  err $why => (said ("not installed: " + $why) ($state | merge { phase: "failed", note: $why, again: false }))
+                }
+              }
+              "applying" => (match (update-apply $state.dir) {
+                  ok _ => (said ("installed " + $state.offer.manifest.version) ($state | merge { phase: "installed", again: false }))
+                  err $why => (said ("not installed: " + $why) ($state | merge { phase: "failed", note: $why, again: false }))
+                })
+              _ => ($state | merge { again: false })
+            })
+          _ => $state
+        }
+      })
+  })
+"softupdate: closed"

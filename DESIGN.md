@@ -7159,6 +7159,53 @@ one run in several under load, when the windows had settled in the
 other order. The drill reads which window the top bar says is active
 before it clicks.
 
+### Software Update: the console's update, in a window (as built, 2026-12-09)
+
+Updating was the serial console's alone, and for reasons that are the
+design: the update service is a unit of the machine's init, a session's
+init has no such unit, and a session's files are a home and not the
+system volume. None of that changed. What an application in a session
+needed was already handed to an administrator's session for the Nodes
+application: the machine's init (`sysinit`). The update commands
+(`update-verify`, `update-digest`, `update-apply`, the boot flags) now
+ask that init for the service when the program holds it, and their own
+init otherwise; so in an administrator's session they reach the
+service, and in anyone else's they ask the session's init, which has
+none, and answer the sentence they always did.
+
+The rest is what the console's `update` does, with the window's own
+places. The files are fetched into a folder of the home (`updates/`),
+and the service is handed a read-only view of that folder, as it is
+handed `state/update` at the console: the service reads the manifest,
+the signature and the files itself, and trusts nothing the window
+says. What is running comes from the boot archive (`build-info`),
+since a session cannot read the system volume. The server's address
+is a system setting (`sysconf-write "update"`), which only an
+administrator's session can write; the console's `update-server`
+writes the same setting and reads it when its own file is absent.
+Restarting is asked of the session's own init, which refuses anyone
+but an administrator.
+
+A step that takes time is a turn of its own. `gui` waited for input
+after every draw, so a click that began a download left the window
+unchanged until the download ended. A state with `again: true` is
+drawn and then `update` is called at once (`{ id: "again" }`): the
+script is a small machine (checking, fetching each file, applying)
+that says what it is about to do before it does it.
+
+The flow is written twice, in `boot/conf/msh/update.msh` and in
+`scripts/softupdate.msh`. Making it one module was weighed and left:
+the console's `update` is how the Pi is updated, the Pi has no other
+door, and the window is the newer and less proven of the two.
+
+Lessons: (1) The top of the system volume takes no new folders, and a
+home does: `mkdir` answered `denied` and the script had thrown the
+answer away, so the failure surfaced two steps later as a file that
+could not be opened. (2) The window grew when an offer's list of
+changes arrived and its headline scrolled away, the Pictures lesson
+again a few hours on; what changes size has a place of one height.
+(3) A name beginning with a dot is not a file's name here.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

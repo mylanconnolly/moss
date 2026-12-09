@@ -164,6 +164,7 @@ Starting and talking to other programs, the system's units, installing and updat
 | [`boot-flags-next`](boot-flags-next.md) | Set the boot flags for the next boot only. |
 | [`boot-flags-set`](boot-flags-set.md) | Set the boot flags for every boot from the next. |
 | [`browse-rows`](browse-rows.md) | List a folder on another node, as rows for a list widget. |
+| [`build-info`](build-info.md) | Tell which build of the system is running. |
 | [`call`](call.md) | Send a value to a worker or service and wait for the answer. |
 | [`confirm`](confirm.md) | Ask the person at the console a yes or no question. |
 | [`dial`](dial.md) | Start a service unit through init and get a handle to call it. |

@@ -18,6 +18,14 @@ The command waits for as long as the window is open. It ends when
 `update` answers a state whose `done` field is true, or when the
 window's close button is pressed.
 
+A state whose `again` field is true is not waited on. The window is
+drawn as that state has it, and `update` is called at once with
+`{ id: "again" }`. A script does a long thing in steps this way, each
+step answering a state that says what the next will do, so the window
+has said "Fetching…" before the fetch begins. The script must answer
+`again: false` when it is finished, or it never waits for the person
+again.
+
 Tab moves the focus between widgets and Enter fires the focused one.
 A click focuses the widget under it and fires it. Text typed into a
 field stays with the runtime and reaches the script in the `fields`

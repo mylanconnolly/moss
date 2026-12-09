@@ -45,8 +45,9 @@ if $f.pending { echo ("next boot only: " + $f.next) }
 Init's channel and an init that has a `sysupdate` unit. The update
 service holds the boot partition, where the boot's arguments are kept in
 `cmdline.txt`; it starts only on a system that was started from a disk
-with a boot partition. A session's init has no such unit, so the command
-answers `err` there.
+with a boot partition. An application in a session reaches that unit through the
+machine's init, which only an administrator's session is handed;
+anywhere else in a session the command answers `err`.
 
 ## See also
 

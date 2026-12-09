@@ -287,6 +287,13 @@ fn loadWorkerStage(it: *mshl.Interp) ?u64 {
     return progload.loadImage(it, "mshrun", &stores, &run_stage);
 }
 
+/// `build-info`: the build record, from the boot archive this program
+/// was granted.
+fn buildText() ?[]const u8 {
+    if (blob.len == 0) return null;
+    return shared.marcFind(blob, "conf/build.msh");
+}
+
 fn helpLocal(url: []const u8) ?@import("webhost.zig").Local {
     const s = helpcmds.serve(url) orelse return null;
     return .{ .bytes = s.bytes, .ct = s.ct, .status = s.status };
@@ -349,6 +356,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     // manager's `sysinit` when it gave one (an administrator's session),
     // else our own init — which IS the machine's for a system unit.
     workcmds.machine_init = if (setup.has(.sysinit)) setup.cap(.sysinit) else init_cap;
+    workcmds.build_text = buildText;
     workcmds.log_h = log_h;
     fabcmds.log_h = log_h;
     // Always wired: `net-ifaces` answers an empty list without a view and

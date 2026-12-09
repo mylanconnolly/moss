@@ -18,9 +18,15 @@
 
 # What the server offers, beside what is running.
 def update-offer {
+  # The address is kept in two places that say the same: this console's
+  # own file, and the system's settings, where Software Update on the
+  # desktop reads and writes it. The console's is read first.
   let server = (match (open conf/update.msh) {
       ok $text => (from-data $text | get server)
-      err _ => ""
+      err _ => (match (open conf/app/update.msh) {
+          ok $text => (from-data $text | get server)
+          err _ => ""
+        })
     })
   if $server == "" { (err "no update server is set; set one with: update-server http://HOST:PORT")? }
   let mine = ((open boot/conf/build.msh)? | from-data)
@@ -79,6 +85,11 @@ def update-server [url] {
   let scheme = ($url | split "://" | first 1).0
   if $scheme != "http" and $scheme != "https" { (err ("an update server is given as http://HOST:PORT, bare or in double quotes; this is not one: " + $url))? }
   (("{ server: \"" + $url + "\" }\n") | save conf/update.msh)?
+  # And where the desktop's Software Update looks. On a system with no
+  # desktop there is no such folder, and nothing reads it.
+  match (("{ server: \"" + $url + "\" }\n") | save conf/app/update.msh) {
+    _ => ""
+  }
   ok $url
 }
 

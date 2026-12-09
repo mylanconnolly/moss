@@ -240,7 +240,28 @@ on the dock or in a menu (the dock's drills count its pills); its
 page reserves 118 MB as every page domain does, so Help and the
 browser cannot both be open in a 360 MB session, which is a question
 about the session's budget or about a page image that reserves less.
-Software update is next.
+Software Update (the third, the same day): what `update` does at the
+serial console, in a window, for an administrator. It says what is
+running, asks the server, shows what is offered with who vouches for
+it and what changed, installs it through the update service and
+offers a restart (DESIGN: Software Update). No new authority: the
+update commands reach the service through the machine's init, which
+an administrator's session was already handed, and the service checks
+and writes as it does for the console. The server's address is one
+setting for both. `gui` learned `again`, so the window says what it
+is doing between the steps. A new drill (`updgui`): the window as a
+unit of the machine, the serial row's fixture server and boot
+partition; no server set and it says so, the address typed and saved,
+drill-5 offered and installed, the kernel on the partition read back
+by the runner. Open, and the first three matter: the drill runs the
+window as the machine's own unit, so the path an administrator's
+session takes (the service reached through `sysinit`, the files in a
+home) is exercised by no drill, and neither is the refusal a user who
+is not an administrator meets; it has not been run on the Pi, where
+the image is fifty megabytes and the window does not answer while it
+is fetched; the flow is written twice (console and window). No
+progress through a file, no checking on its own, and it is in
+Applications and not on the dock.
 
 **The serial console has a door (2026-12-08, asked for by the user).**
 Its shell is not a session: it holds the whole filesystem, the

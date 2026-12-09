@@ -43,7 +43,8 @@ On the dock:
 From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
 log; an administrator's only), **Nodes** (other moss machines
-pooled with this one), **Pictures** and **Help**.
+pooled with this one), **Pictures**, **Help** and **Software Update**
+(an administrator's; see [Updating](updating.md)).
 
 ### Help
 

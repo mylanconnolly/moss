@@ -1,0 +1,21 @@
+# The Software Update drill's app (profile `updgui`): the window, as a
+# unit of the machine's own init, so the update service it asks is its
+# init's (in a session that is the `sysinit` an administrator is
+# handed). Its view is the system volume, its settings the system's.
+{
+  image:     mshrun
+  script:    scripts/softupdate.msh
+  grant:     [log, bootfs]
+  budget:    { user: 24mb }
+  profiles:  [updgui]
+  essential: true
+  give: [
+    { tag: init, self: true }
+    { tag: display, unit: compositor-ptr }
+    { tag: font, unit: fontsvc }
+    { tag: net, netview: net }
+    { tag: conf, fs: conf/app, ro: false, mkdir: true }
+    { tag: view, fs: "", ro: false }
+    { tag: buf, shm: 1 }
+  ]
+}

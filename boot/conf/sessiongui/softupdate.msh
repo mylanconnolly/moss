@@ -1,0 +1,31 @@
+# The Software Update app (lazy: the launcher starts it). What is
+# running, what the update server has, and a button that installs it:
+# what `update` does at the serial console, in a window.
+#
+# It fetches (the session's network, the assets tier for an https
+# server's roots) into this user's home and hands that folder to the
+# update service to read. The service is a unit of the machine's init,
+# which a session is handed only when it is an administrator's
+# (`sysinit`, optional): for anyone else the window shows what is
+# running and says who can update. The server's address is a system
+# setting (`conf`), which only an administrator's session can write.
+# Restarting is asked of the session's own init, which refuses anyone
+# but an administrator. Non-essential.
+{
+  app:       { name: "Software Update", description: "See what is running and install a newer system", icon: refresh, window: "Software Update", dock: false, order: 15 }
+  image:     mshrun
+  script:    scripts/softupdate.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: sysinit, session: true, optional: true }
+    { tag: display, session: true }
+    { tag: font, session: true }
+    { tag: net, session: true, optional: true }
+    { tag: assets, session: true }
+    { tag: conf, session: true, optional: true }
+    { tag: view, fs: "", ro: false }
+  ]
+}
