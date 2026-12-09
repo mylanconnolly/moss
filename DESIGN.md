@@ -6648,6 +6648,16 @@ whether an address is inside it. An older box still waits for the
 statement's end: something older may be reading it, as `for v in $l {
 let l = … }` is.
 
+A host command with a loop of its own (`http-serve`: a request each
+time round) is the one place the interpreter cannot see where a round
+ends, so the host says: `it.round()` before, `it.roundEnd(r)` after,
+`it.roundFailed(r)` on the way out of an error. It is a region like a
+call's, with no answer to copy out, and the boxes made in it that
+nothing holds go with it. Nothing made in a round may be kept past
+it, which for `http-serve` meant only moving the per-request work
+into a function of its own: what it keeps between requests (the open
+connections, bytes read past a request) was already the host's.
+
 Lessons: (1) a region must not be left with anything pointing into it,
 and the things that did were not values: the error message, the value
 a `?` is unwinding with, and a frame's own lists, which now live in

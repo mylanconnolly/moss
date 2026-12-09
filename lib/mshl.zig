@@ -1423,6 +1423,28 @@ pub const Interp = struct {
         self.depth -= 1;
     }
 
+    /// A round of a host command's own loop. A command that does the
+    /// same work many times in one call (a server, a request at a
+    /// time) lives for as long as a statement does, and what it makes
+    /// with `it.arena` would pile up for that long. Between `round`
+    /// and `roundEnd` it has memory of its own, given back at the end
+    /// with the boxes made in it that nothing holds. Nothing made in a
+    /// round may be kept past it.
+    pub const Round = struct { reg: Region, born: u64 };
+
+    pub fn round(self: *Interp) Round {
+        return .{ .born = self.box_seq, .reg = self.enter() };
+    }
+
+    pub fn roundEnd(self: *Interp, r: Round) void {
+        _ = self.leaveKeeping(r.reg, .nothing, r.born) catch {};
+    }
+
+    /// The round ended in an error on its way out: its message is kept.
+    pub fn roundFailed(self: *Interp, r: Round) void {
+        self.leaveFailed(r.reg);
+    }
+
     /// Leave with an answer: it is copied out first.
     fn leaveWith(self: *Interp, reg: Region, v: Value) Error!Value {
         self.moved_pieces.clearRetainingCapacity();

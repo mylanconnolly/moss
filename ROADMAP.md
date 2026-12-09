@@ -617,7 +617,19 @@ function of the file's own that calls one. No script in the tree
 trips it. Open with it: what `uniq` has met is in the pool names are
 kept in (1 MB), which bounds how many different items it can meet; a
 verb that counts by a column without keeping rows does not exist; the
-lint does not see through a module's functions. Open: the
+lint does not see through a module's functions. And the HTTP server
+(2026-12-09, found in step 2 and asked for by the user): `http-serve`
+is one host command that runs for as long as its script, and what it
+made for each request with the interpreter's allocator (the request
+record, the bytes read, the reply) stayed until the script ended, so
+a server lived for as many requests as fit in a megabyte. A request
+now has memory of its own, given back when it is answered, through a
+pair any host command with a loop of its own can use (`Interp.round`,
+`roundEnd`). The network drill sends a hundred requests of 16 KB
+after its probes, 1.6 MB through a script that has 1 MB; with the
+change taken out the server answers nine of them and dies. The
+worker-pool `serve` makes nothing per connection and needed nothing.
+Open: the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a
 stage that stops early.

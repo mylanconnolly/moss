@@ -232,7 +232,7 @@ const specs = [_]Spec{
         .second_run_extra = "existing mossfs found (encrypted, key verified)",
         .append = "profile=fs",
     },
-    .{ .name = "net", .kind = .net, .pass = "net-test: PASS", .extra = "mshrun: script: served 7", .always_extra = "echocli: handed-off socket echoed on a new view", .append = "profile=net" },
+    .{ .name = "net", .kind = .net, .pass = "net-test: PASS", .extra = "mshrun: script: served 107", .always_extra = "echocli: handed-off socket echoed on a new view", .append = "profile=net" },
     .{ .name = "dot", .kind = .dot, .pass = "dot-test: PASS", .extra = "mshrun: script: dot resolve ok", .append = "profile=dot" },
     .{ .name = "jsrun", .kind = .web, .pass = "jsrun-test: PASS", .extra = "mshrun: script: jsrun ok", .always_extra = "mshrun: script: js-run value ok", .append = "profile=jsrun" },
     .{ .name = "acid3", .kind = .web, .pass = "acid3-test: PASS", .extra = "mshrun: script: acid3 done", .append = "profile=acid3", .timeout_s = 150 },
@@ -4674,6 +4674,31 @@ fn httpProbe(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (std.mem.indexOf(u8, resp.items, p.expect) == null or std.mem.indexOf(u8, resp.items, p.expect2) == null) {
             std.debug.print("[FAIL] {s}: http probe {d} got:\n{s}\n", .{ spec.name, i, resp.items });
             reportFailure(spec.name, "an http probe answered wrong", log_path);
+            return false;
+        }
+    }
+    // A server lives as long as its script, and each request has memory
+    // of its own that it gives back: a hundred requests of 16 KB each,
+    // 1.6 MB of bodies read, handed to the handler and echoed, through
+    // a script that has 1 MB. Before requests gave their memory back
+    // this ended the script part of the way through.
+    const body = [_]u8{'m'} ** (16 << 10);
+    for (0..100) |k| {
+        const stream = tcpConnect(httpPort()) catch {
+            reportFailure(spec.name, "the script's http server stopped answering part way through a hundred requests", log_path);
+            return false;
+        };
+        defer stream.close(io);
+        sockSend(stream, "POST /echo HTTP/1.1\r\nHost: moss\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n");
+        sockSend(stream, &body);
+        var resp: std.ArrayList(u8) = .empty;
+        defer resp.deinit(gpa);
+        var rbuf: [4096]u8 = undefined;
+        var reader = stream.reader(io, &rbuf);
+        reader.interface.appendRemainingUnlimited(gpa, &resp) catch {};
+        if (std.mem.indexOf(u8, resp.items, "x-method: POST") == null or !std.mem.endsWith(u8, resp.items, body[0..4096]) or resp.items.len < body.len) {
+            std.debug.print("[FAIL] {s}: large request {d} got {d} bytes:\n{s}\n", .{ spec.name, k, resp.items.len, resp.items[0..@min(resp.items.len, 300)] });
+            reportFailure(spec.name, "the script's http server did not echo a large request", log_path);
             return false;
         }
     }

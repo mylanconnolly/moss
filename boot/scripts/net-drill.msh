@@ -189,7 +189,7 @@ def handler [req] {
 }
 let srv = (listen 8080)?
 echo "script: serving http"
-let n = (http-serve $srv $handler 7)?
+let n = (http-serve $srv $handler 107)?
 echo "script: served ${n}"
 # Datagrams over loopback, both families: a bound port hears what an
 # ephemeral socket sends it, with the sender's address and port.

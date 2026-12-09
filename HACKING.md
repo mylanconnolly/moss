@@ -324,8 +324,12 @@ into the store at boot and `use name` finds it. New `.msh` files
 are formatted and lint clean before they are committed; the two test
 steps name any that are not. The memory
 rules for host code: a host command builds its value in `it.arena` and
-never keeps a pointer to one past the call; anything that must outlive
-the line goes through `setVar` (a box); flags read out of data files
+never keeps a pointer to one past the call (`it.arena` is the caller's
+own memory, given back when the caller's function or loop turn ends,
+not when the line does); a command that loops for as long as its
+script runs (a server) wraps each time round in `it.round()` and
+`it.roundEnd(r)`, or what it makes piles up for as long as it runs;
+anything that must outlive the line goes through `setVar` (a box); flags read out of data files
 are `Value.asBool()` — `true` and nothing else — because the language
 coerces nothing, and a host command that wants a number takes an int,
 not text it parses.

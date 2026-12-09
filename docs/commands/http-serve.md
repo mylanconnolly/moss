@@ -12,6 +12,13 @@ calls the handler with it, and writes what the handler returns as the
 response. It goes on until it has answered `count` requests, or for
 good when no count is given. On a `tls-listener` it serves HTTPS.
 
+A request is given back when it has been answered: its record, the
+bytes that were read and the reply are let go before the next is
+taken. So a server costs what one request costs, however many it
+answers, and can run for as long as the system does. What a handler
+wants to remember from one request to the next it must put somewhere
+that lasts: a file, or another program.
+
 It is one loop in one program: requests are answered one at a time,
 in turn across up to eight open connections. A connection is kept for
 more requests as HTTP/1.1 allows, and closed after 3 seconds with

@@ -431,6 +431,43 @@ fn connOfHandle(it: *mshl.Interp, v: Value, cmd: []const u8) mshl.Error!Conn {
     return .{ .plain = try netcmds.sockArg(it, v, cmd, "socket") };
 }
 
+/// One request from a connection that has one: read, handed to the
+/// handler, answered. `more` is whether the server will take another
+/// after it (a kept connection is only worth keeping then).
+fn serveOne(n: *Net, it: *mshl.Interp, c: Conn, handler: Value, more: bool) mshl.Error!enum { idle, failed, served, served_last } {
+    const is = std.mem.eql;
+    const req = switch (try readRequest(n, it, c, poll_ms)) {
+        .request => |r| r,
+        // A wake that carried no request (a tls key update, a
+        // poll the peer's bytes have not caught up with).
+        .idle => return .idle,
+        .failed => |m| {
+            if (!is(u8, m, "closed")) _ = try writeResponse(n, it, c, .{ .record = .{ .keys = &.{ "status", "body" }, .vals = &.{ .{ .int = 400 }, .{ .str = m } } } }, false);
+            return .failed;
+        },
+    };
+    // The handler runs in its own line-sized world; a failure is
+    // a 500 with the message, never the end of the server.
+    const reply: Value = blk: {
+        const out = it.callValue(handler, &.{try requestRecord(it, req)}, null, &.{"req"}) catch |err| switch (err) {
+            mshl.Error.Runtime => break :blk .{ .record = .{ .keys = &.{ "status", "body" }, .vals = &.{ .{ .int = 500 }, .{ .str = it.err_msg } } } },
+            else => return err,
+        };
+        if (out == .result) {
+            if (!out.result.ok) {
+                var msg: std.ArrayList(u8) = .empty;
+                try mshl.renderInline(out.result.val, it.arena, &msg);
+                break :blk .{ .record = .{ .keys = &.{ "status", "body" }, .vals = &.{ .{ .int = 500 }, .{ .str = msg.items } } } };
+            }
+            break :blk out.result.val;
+        }
+        break :blk out;
+    };
+    const keep = req.keep and !wantsClose(reply) and more;
+    const sent = (try sendReply(n, it, c, reply, keep, is(u8, req.method, "HEAD"))) == null;
+    return if (sent and keep) .served else .served_last;
+}
+
 /// null = not an HTTP command.
 pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
     const is = std.mem.eql;
@@ -492,47 +529,31 @@ pub fn call(n: *Net, it: *mshl.Interp, name: []const u8, args: []const Value, in
                     continue;
                 }
                 progress = true;
-                const req = switch (try readRequest(n, it, e.c, poll_ms)) {
-                    .request => |r| r,
-                    // A wake that carried no request (a tls key update, a
-                    // poll the peer's bytes have not caught up with).
-                    .idle => {
-                        i += 1;
-                        continue;
-                    },
-                    .failed => |m| {
-                        if (!is(u8, m, "closed")) _ = try writeResponse(n, it, e.c, .{ .record = .{ .keys = &.{ "status", "body" }, .vals = &.{ .{ .int = 400 }, .{ .str = m } } } }, false);
-                        open.drop(n, i);
-                        continue;
-                    },
+                // A request has memory of its own, given back when it
+                // has been answered: a server runs for as long as the
+                // script does, and what each request made (its record,
+                // the bytes read, the reply) stayed until the script
+                // ended, so a server lived for as many requests as fit.
+                const r = it.round();
+                const did = serveOne(n, it, e.c, args[1], left == null or left.? > 1) catch |err| {
+                    it.roundFailed(r);
+                    return err;
                 };
-                // The handler runs in its own line-sized world; a failure is
-                // a 500 with the message, never the end of the server.
-                const reply: Value = blk: {
-                    const out = it.callValue(args[1], &.{try requestRecord(it, req)}, null, &.{"req"}) catch |err| switch (err) {
-                        mshl.Error.Runtime => break :blk .{ .record = .{ .keys = &.{ "status", "body" }, .vals = &.{ .{ .int = 500 }, .{ .str = it.err_msg } } } },
-                        else => return err,
-                    };
-                    if (out == .result) {
-                        if (!out.result.ok) {
-                            var msg: std.ArrayList(u8) = .empty;
-                            try mshl.renderInline(out.result.val, it.arena, &msg);
-                            break :blk .{ .record = .{ .keys = &.{ "status", "body" }, .vals = &.{ .{ .int = 500 }, .{ .str = msg.items } } } };
+                it.roundEnd(r);
+                switch (did) {
+                    .idle => i += 1,
+                    .failed => open.drop(n, i),
+                    .served, .served_last => {
+                        served += 1;
+                        if (left) |*k| k.* -= 1;
+                        if (did == .served_last) {
+                            open.drop(n, i);
+                        } else {
+                            e.last = usys.nowMs();
+                            i += 1;
                         }
-                        break :blk out.result.val;
-                    }
-                    break :blk out;
-                };
-                served += 1;
-                if (left) |*k| k.* -= 1;
-                const keep = req.keep and !wantsClose(reply) and (left == null or left.? > 0);
-                const sent = (try sendReply(n, it, e.c, reply, keep, is(u8, req.method, "HEAD"))) == null;
-                if (!sent or !keep) {
-                    open.drop(n, i);
-                    continue;
+                    },
                 }
-                e.last = usys.nowMs();
-                i += 1;
             }
             // Kept connections quiet for `idle_ms` go.
             const now = usys.nowMs();
