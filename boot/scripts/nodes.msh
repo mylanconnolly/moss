@@ -100,7 +100,7 @@ let final = (gui {
                 { kind: "label", muted: true, text: $n.summary }
               ] }
             {
-              kind: "list", id: "nodes", key: "nodes", h: 172, fit: true
+              kind: "list", id: "nodes", key: "nodes", h: 172, fit: true, grow: true
               selected: $state.sel
               empty:    (match $n.available { true => "No node has joined the fabric yet."; _ => "This machine is not part of a fabric." })
               cols:     [{ title: "Name", w: 3 } { title: "Role", w: 4 } { title: "State", w: 3 } { title: "Memory", w: 4 }]

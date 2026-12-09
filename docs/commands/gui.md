@@ -89,6 +89,16 @@ Any child may also carry `flex` (its share of a row's width), `grow`
 (its share of a column's spare height) and `align` (`"center"`,
 `"end"` or `"top"`).
 
+A window is as tall as its content until it is made larger (maximized,
+or on a tall screen). What happens to the extra height is `grow`'s to
+say. A list, a chart, a page, an image or a `scroll` area with `grow`
+takes it. A column or a section with `grow` takes it too, and keeps
+what it holds at its top, so a growing column that holds nothing
+(`{ kind: "column", grow: true, children: [] }`) is a gap that pushes
+whatever follows it to the bottom of the window. A `split` passes its
+height to both panes. With no `grow` anywhere, a larger window has its
+content at the top and nothing below it.
+
 The root of the tree may carry two more keys. `dialog` is a record
 `{ id, title, cancel, w, children }` drawn as a sheet over the
 window; while it is there only its widgets take input, and Escape

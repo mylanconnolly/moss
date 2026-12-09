@@ -261,7 +261,23 @@ is not an administrator meets; it has not been run on the Pi, where
 the image is fifty megabytes and the window does not answer while it
 is fetched; the flow is written twice (console and window). No
 progress through a file, no checking on its own, and it is in
-Applications and not on the dock.
+Applications and not on the dock. Run on the Pi the same evening by
+the user, and it did not know the update server: the address had
+been set at the console before the window existed, in the console's
+own file, which a session cannot read. The step that keeps the
+system's settings at every start (`apply`) now carries that file to
+the setting when the setting is absent, and the console reads the
+setting first, so there is one address; the serial row sets one the
+old way, runs `apply`, and reads it where the window does.
+And made as large as the screen it "looks awful" (the user, with
+photographs): its content in a band at the top, and Files the same.
+A column that is offered more height than it needs now takes it, and
+a `scroll` area grows, so a window can keep its controls at the
+bottom; Files' panes, Nodes' and Settings' lists and Software
+Update's message take a larger window's height. Open: every other
+window of ours has been looked at only at the size it opens at (Demo
+and the Settings forms stay at the top, which may be right for a
+form); a window cannot say how small it may be made.
 
 **The serial console has a door (2026-12-08, asked for by the user).**
 Its shell is not a session: it holds the whole filesystem, the

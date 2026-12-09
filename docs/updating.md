@@ -59,7 +59,8 @@ machine into it. Nothing changes in the running system before that.
 
 The update server's address is at the bottom of the window. It is the
 same address the serial shell's `update-server` sets: either place
-sets it for both.
+sets it for both. An address set at the console by a version before
+this window existed is carried over when the machine next starts.
 
 Only an administrator can use it. The update service belongs to the
 machine and not to a session, and a session is given a way to reach

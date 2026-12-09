@@ -116,7 +116,7 @@ let final = (gui {
           kind: "column"
           gap:  14
           children: [
-            { kind: "label", role: "title", text: (headline $state) }
+            { kind: "label", role: "title", wrap: true, text: (headline $state) }
             # A place of one height for what is said about the offer:
             # the window is sized when it opens, and a list of changes
             # that arrived later pushed the headline out of it.
@@ -124,6 +124,9 @@ let final = (gui {
               kind: "scroll"
               id:   "about"
               h:    150
+              # It takes what a larger window has to give, so the
+              # buttons and the server stay at the bottom of the window.
+              grow: true
               child: { kind: "label", muted: true, wrap: true, text: (match $state.phase {
                     "offer" => ((vouched $state.offer.signed) + "\n" + (changes $state.offer))
                     "installed" => "The running system is unchanged until the restart."

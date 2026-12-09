@@ -157,8 +157,16 @@ pub fn Engine(comptime Tree: type) type {
                 height += layout(t, child, 0, 0, width, share, false).h;
                 before += weight;
             }
+            // A column that is offered more than it needs takes it: the
+            // room is its own, below what it holds. So a column that
+            // grows and holds nothing is a gap that takes up the slack,
+            // which is how the rest of a window is kept at its bottom,
+            // and a panel that grows is a panel to the bottom. A column
+            // reported its natural height whatever it was offered, and
+            // a window made larger had its content in a band at the top.
+            const total = @max(height + 2 * inset, avail_h);
             if (do_paint) {
-                if (section) t.sectionBegin(x, y, avail_w, height + 2 * inset);
+                if (section) t.sectionBegin(x, y, avail_w, total);
                 defer if (section) t.sectionEnd();
                 var yy = y + inset;
                 before = 0;
@@ -174,7 +182,7 @@ pub fn Engine(comptime Tree: type) type {
                     before += weight;
                 }
             }
-            return .{ .w = avail_w, .h = height + 2 * inset };
+            return .{ .w = avail_w, .h = total };
         }
 
         /// A fixed-width left pane, a rule, and a right pane filling the
@@ -269,7 +277,9 @@ pub fn Engine(comptime Tree: type) type {
                 .column => column(t, n, x, y, avail_w, avail_h, do_paint, false),
                 .section => column(t, n, x, y, avail_w, avail_h, do_paint, true),
                 .scroll => blk: {
-                    const h = t.scrollHeight(n);
+                    // Its own height, or the offer when that is more (a
+                    // scrolling area that grows with its window).
+                    const h = @max(t.scrollHeight(n), avail_h);
                     if (!do_paint) break :blk .{ .w = avail_w, .h = h };
                     const child = t.scrollChild(n) orelse break :blk .{};
                     break :blk t.viewportPaint(n, child, x, y, avail_w, h);
@@ -494,6 +504,37 @@ test "a column offers its spare height to the children that grow" {
     try std.testing.expectEqual(@as(usize, 40 + 230 + 10), t.paints[2].y);
     // An offer smaller than the natural height changes nothing.
     try std.testing.expectEqual(@as(usize, 120), TestTree.Eng.measure(&t, &col, 200, 100).h);
+}
+
+test "a column offered more than it needs takes it, so a growing empty one keeps the rest at the bottom" {
+    const top = TestNode{ .w = 40, .h = 30 };
+    const gap = TestNode{ .kind = .column, .grow = 1 };
+    const bottom = TestNode{ .w = 40, .h = 20 };
+    const col = TestNode{ .kind = .column, .gap = 10, .children = &.{ &top, &gap, &bottom } };
+    var t = TestTree{};
+    // No offer: the gap is nothing, 30 + 10 + 0 + 10 + 20.
+    try std.testing.expectEqual(@as(usize, 70), TestTree.Eng.measure(&t, &col, 200, 0).h);
+    // Offered 400: the last child sits at the bottom, 400 - 20.
+    const size = TestTree.Eng.paint(&t, &col, 0, 0, 200, 400);
+    try std.testing.expectEqual(@as(usize, 400), size.h);
+    try std.testing.expectEqual(@as(usize, 0), t.paints[0].y);
+    try std.testing.expectEqual(@as(usize, 380), t.paints[1].y);
+    // A column that does not grow is offered nothing and stays as it is.
+    const inner = TestNode{ .kind = .column, .children = &.{&top} };
+    const outer = TestNode{ .kind = .column, .children = &.{ &inner, &bottom } };
+    var u = TestTree{};
+    _ = TestTree.Eng.paint(&u, &outer, 0, 0, 200, 400);
+    try std.testing.expectEqual(@as(usize, 30), u.paints[1].y);
+}
+
+test "a scroll area that grows takes the height it is offered" {
+    const tall: TestNode = .{ .w = 100, .h = 900 };
+    const sc: TestNode = .{ .kind = .scroll, .scroll_h = 150, .grow = 1, .children = &.{&tall} };
+    const foot = TestNode{ .w = 40, .h = 20 };
+    const col = TestNode{ .kind = .column, .children = &.{ &sc, &foot } };
+    var t = TestTree{};
+    try std.testing.expectEqual(@as(usize, 170), TestTree.Eng.measure(&t, &col, 300, 0).h);
+    try std.testing.expectEqual(@as(usize, 500), TestTree.Eng.paint(&t, &col, 0, 0, 300, 500).h);
 }
 
 test "a grid fills equal tracks left to right then down, each row as tall as its tallest cell" {

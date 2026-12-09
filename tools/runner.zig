@@ -2070,6 +2070,18 @@ fn softupdateDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "softupdate: installed drill-5", 1, "the update was not installed", spec, polls)) return false;
     sleepMs(600);
     _ = q.screendump(check_dir ++ "/updgui-installed.ppm");
+    // Made as large as the screen, the window keeps its buttons and
+    // the server at its bottom and gives the room to what it says: it
+    // had left them in a band at the top, with nothing below (the
+    // user's photograph of it on the Pi).
+    const max_dot = parseDot(readLog(log_path), "max=") orelse return sfail(spec, log_path, "find the maximize dot");
+    const save_before = widgetCenter(readLog(log_path), "save") orelse return sfail(spec, log_path, "find Save");
+    if (!clickScanout(&q, max_dot[0], max_dot[1])) return sfail(spec, log_path, "click the maximize dot");
+    if (!try waitLogN(log_path, "gui: maximized", 1, "the window did not maximize", spec, polls)) return false;
+    sleepMs(800);
+    _ = q.screendump(check_dir ++ "/updgui-max.ppm");
+    const save_after = widgetCenter(readLog(log_path), "save") orelse return sfail(spec, log_path, "find Save in the larger window");
+    if (save_after[1] < 800 or save_after[1] <= save_before[1] + 100) return sfail(spec, log_path, "the larger window left its controls where the smaller one had them");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Software Update");
     return try waitLogN(log_path, "softupdate: closed", 1, "Software Update did not close", spec, polls);
 }
@@ -5537,6 +5549,17 @@ const serial_script = [_]Step{
     // Every port as its register reads, and how the driver was woken.
     .{ .send = "usb-ports", .expect = "over_current" },
     .{ .send = "usb-tally", .expect = "port_events" },
+    // An update server set at the console before the desktop's Software
+    // Update existed is in the console's own file and nowhere else. The
+    // step that keeps the system's settings carries it to where the
+    // window reads it (it runs at every start; here it is run by hand),
+    // and leaves alone one that is already there.
+    .{ .send = "write conf/update.msh \"{ server: \\\"http://carried.test:8642\\\" }\"", .expect = "" },
+    .{ .send = "run apply | where name == update", .expect = "carried" },
+    .{ .send = "cat conf/app/update.msh", .expect = "http://carried.test:8642" },
+    .{ .send = "write conf/update.msh \"{ server: \\\"http://other.test:1\\\" }\"", .expect = "" },
+    .{ .send = "run apply | len", .expect = "" },
+    .{ .send = "cat conf/app/update.msh", .expect = "http://carried.test:8642" },
 };
 
 /// The serial-console drill: QEMU's serial port is a TCP chardev that

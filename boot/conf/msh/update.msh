@@ -18,12 +18,14 @@
 
 # What the server offers, beside what is running.
 def update-offer {
-  # The address is kept in two places that say the same: this console's
-  # own file, and the system's settings, where Software Update on the
-  # desktop reads and writes it. The console's is read first.
-  let server = (match (open conf/update.msh) {
+  # The address is the system's `update` setting, which Software Update
+  # on the desktop reads and writes too, so there is one address. This
+  # console's own file is where it was kept before, and is read when
+  # the setting is not there (a system with no desktop has no settings
+  # folder; `update-server` writes both).
+  let server = (match (open conf/app/update.msh) {
       ok $text => (from-data $text | get server)
-      err _ => (match (open conf/app/update.msh) {
+      err _ => (match (open conf/update.msh) {
           ok $text => (from-data $text | get server)
           err _ => ""
         })

@@ -1714,6 +1714,26 @@ fn apply(chan_h: u64) noreturn {
         }
     }
 
+    // The update server's address, where the desktop's Software Update
+    // reads it. `update-server` at the console kept it in a file of
+    // its own (`conf/update.msh`) before there was a window to read
+    // it, and writes both places now; a machine whose address was set
+    // before that has only the old file, and its window showed no
+    // server at all. Carried once: a setting that is there is left.
+    {
+        var there: [512]u8 = undefined;
+        var old: [512]u8 = undefined;
+        if (readInto(cv, cbuf, "app/update.msh", &there) == null) {
+            if (readInto(cv, cbuf, "update.msh", &old)) |address| {
+                _ = fsc.fsMkdir(cv, cbuf, "app");
+                if (!writeFile(cv, cbuf, "app/update.msh", address)) usys.exit(193);
+                logName("apply: settings carried from the console's file: ", "update");
+                row(&res, &rows, "settings", "update", "carried");
+                written += 1;
+            }
+        }
+    }
+
     if (!fsc.fsSync(cv)) usys.exit(194);
     var line: [128]u8 = undefined;
     var nb: [24]u8 = undefined;

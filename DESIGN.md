@@ -7204,7 +7204,27 @@ answer away, so the failure surfaced two steps later as a file that
 could not be opened. (2) The window grew when an offer's list of
 changes arrived and its headline scrolled away, the Pictures lesson
 again a few hours on; what changes size has a place of one height.
-(3) A name beginning with a dot is not a file's name here.
+(3) A name beginning with a dot is not a file's name here. (4) "Either
+place sets it for both" was true of an address set from then on and
+false of the one already set: the Pi's had been set at the console
+weeks before, in the console's own file, and the window on the first
+machine it ran on showed no server (the user, the same evening). The
+drill had typed the address into the window, so it could not have
+met this; the case that mattered was the machine that already
+existed. `apply`, which keeps the settings at every start, carries
+the console's file to the setting when the setting is absent, and
+the console reads the setting first.
+(5) Maximized on the Pi, the window was a band at the top of an empty
+screen, and Files did not use the height it was given either (the
+user's photographs). The layout engine had the means, `grow`, and two
+gaps: a container offered more than it needed reported its natural
+height, so nothing could be put at the bottom, and a `scroll` area
+took no offer. A column now takes what it is offered (a growing empty
+one is the gap that pins the rest to the bottom, a growing section is
+a panel to the bottom), a `scroll` grows, and Files, Nodes, Settings'
+lists and this window say what grows. No drill had ever looked at a
+window of ours at any size but the one it opened at, except Activity's;
+the `updgui` drill maximizes and checks where the buttons went.
 
 ### GUIs in mshl
 

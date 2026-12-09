@@ -108,7 +108,7 @@ def displays-page [state] {
   { kind: "column", gap: 12, children: [
       { kind: "label", wrap: true, muted: true, text: ("Current: " + $info.mode + " · native " + (str $info.preferred_width) + " × " + (str $info.preferred_height)) }
       { kind: "label", wrap: true, muted: true, text: ("Monitor: " + $info.monitor) }
-      { kind: "list", id: "resolution", key: "modes", h: 200, rows: (display-modes), active: ($state.choice != "") }
+      { kind: "list", id: "resolution", key: "modes", h: 200, grow: true, rows: (display-modes), active: ($state.choice != "") }
       { kind: "row", children: [
           { kind: "button", id: "preview", label: "Preview resolution", variant: "primary", disabled: (($state.choice == "") or (not $info.can_change)) }
           { kind: "label", muted: true, flex: 1, text: $state.note }
@@ -128,7 +128,7 @@ def network-page [state] {
   let f = ($ifs | find (fn [r] { $r.id == $state.sel }))
   { kind: "column", gap: 12, children: [
       { kind: "label", wrap: true, muted: true, text: (match (len $ifs) { 0 => "No network interfaces are available to this session."; _ => "The interfaces on this machine. Select one to see, or change, how it is addressed." }) }
-      { kind: "list", id: "ifaces", key: "ifaces", h: 200, auto: true, fit: true, selected: $state.sel
+      { kind: "list", id: "ifaces", key: "ifaces", h: 200, auto: true, fit: true, grow: true, selected: $state.sel
         cols: [{ title: "Name", w: 3 } { title: "Mode", w: 4 } { title: "Address", w: 5 } { title: "Gateway", w: 5 }]
         rows: $ifs }
       (match $f {

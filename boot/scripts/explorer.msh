@@ -114,6 +114,9 @@ let final = (gui {
             {
               kind:   "split"
               left_w: 200
+              # The panes take whatever height the window has: made
+              # larger, it shows more files, not more nothing below.
+              grow: true
               left: {
                 kind: "section"
                 gap:  12
