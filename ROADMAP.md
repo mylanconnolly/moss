@@ -702,11 +702,43 @@ buffer copied out or squeezed keeps its room. Measured: 6,000 items
 in a function 2 ms, 5,000 at a prompt under one; 60,000 by each of
 the routes in a debug-built test. Memory is what it was. Open: only
 those shapes are cheap (adding at the front, a second name, a helper
-that adds, and `"${s}more"` still copy); and building a list in a
-function costs some 500 bytes an item of the line's memory, as it did
-before this step, because pieces of a stack that are too small for
-the next request are never joined or handed back, which is the next
-thing to fix in memory and is noted for step 6. And the HTTP server
+that adds, and `"${s}more"` still copy). What a list costs in memory
+was then looked at (the user: fix it now): a list of 3,000 short
+strings built in a function held 1.1 MB of the line in twenty-one
+pieces, for 150 KB of items, because a piece of a stack that was done
+with was kept as it was and used again only by something no larger;
+every size a growing list had been stayed behind. The two stacks now
+share one store of the line's memory that joins free pieces lying
+side by side and cuts a request from the result (`Lumps`), taking
+from the line 64 KB at a time so that what comes back has neighbours.
+And a list being gathered (`settle`) grows in a buffer of that store,
+which takes each earlier size back, and is copied once to where it is
+wanted. On a fixed buffer, as moss has: 3,000 items built in a
+function 546 KB (was 1.1 MB and more), 6,000 in 1.2 MB, a 3,000-item
+`map` bound to a name 372 KB (was 564). A test builds 4,000-item
+lists four ways inside one megabyte. Open: that is still three to
+four times what the list holds, which is what copying costs (the old
+buffer, the new one, and the copy a squeeze makes on the other stack
+are all there at once); less needs a buffer that grows where it is.
+A statement that does next to nothing now takes 128 KB of the line,
+two slabs, where it took 32. Found by this round's gate, and not
+msh's: the aarch64 `browser` drill had been failing about one run in
+four since the bit-operators commit, which a bisect named and which
+had nothing to do with it. Timed, the script's `update` and `view`
+take a millisecond in every run; what differs is that in one run in
+four every frame is drawn four times slower (120 ms for 30), for the
+whole run. A frame is mostly round trips to the font service, one for
+each piece of text, and in a slow run's dump the browser and the font
+service were on different cores. A slow run takes seventy-five
+seconds where a fast one takes thirty-nine; the drill had a minute,
+and the slow runs had been finishing just inside it until the drill
+grew by a few seconds. Its deadline is 150 s now. Open: why one run in
+four is slow is not settled (a synchronous call that wakes its callee
+on another core, under emulation, is the guess), and whether it
+happens on hardware is not known; it is the scheduler's, and
+`webexit` and `webfab`, which draw the same way, show it too. Kept
+from the hunt: the box pool began every search at its first chunk,
+and now begins at the first free one. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`
 is one host command that runs for as long as its script, and what it
 made for each request with the interpreter's allocator (the request

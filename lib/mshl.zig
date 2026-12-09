@@ -945,6 +945,117 @@ pub fn signatureText(a: std.mem.Allocator, name: []const u8, sig: Signature) Err
     return out.items;
 }
 
+/// The line's memory in pieces, for the two stacks: handed out, taken
+/// back, and JOINED. The line's allocator gives nothing back (on moss
+/// it is a fixed buffer), so a piece that is done with has to be used
+/// again here or not at all. Kept as they came, pieces were used again
+/// only by something no larger than they were: a list that grew turn
+/// by turn left every size it had been behind it, and a list of 3,000
+/// items held 1.1 MB in twenty-one pieces for 150 KB of items. Free
+/// pieces that lie side by side are one piece, and a larger request
+/// is cut from it.
+const Lumps = struct {
+    from: std.mem.Allocator = undefined,
+    /// Free pieces, by address, no two of them touching.
+    free: std.ArrayList(Free) = .empty,
+    /// Pieces handed out and not yet back.
+    out: usize = 0,
+
+    const Free = struct { addr: usize, len: usize };
+    const Piece = []align(Stack.chunk_align) u8;
+    comptime {
+        std.debug.assert(Stack.chunk_min % grain == 0 and slab % grain == 0);
+    }
+    /// Pieces are whole grains, and memory is asked of the line a slab
+    /// at a time, so that what comes back has neighbours to join.
+    const grain = 4096;
+    const slab = 64 << 10;
+
+    fn take(l: *Lumps, need: usize) ?Piece {
+        const len = sized(need);
+        // Room in the list for every piece out to come back to.
+        l.free.ensureTotalCapacity(l.from, l.free.items.len + l.out + 2) catch return null;
+        var best: ?usize = null;
+        for (l.free.items, 0..) |f, i| {
+            if (f.len >= len and (best == null or f.len < l.free.items[best.?].len)) best = i;
+        }
+        const i = best orelse {
+            const got = l.from.alignedAlloc(u8, .fromByteUnits(Stack.chunk_align), @max(len, slab)) catch
+                l.from.alignedAlloc(u8, .fromByteUnits(Stack.chunk_align), len) catch return null;
+            l.out += 1;
+            if (got.len == len) return got;
+            l.out += 1;
+            l.give(@alignCast(got[len..]));
+            return @alignCast(got[0..len]);
+        };
+        // Every size here is a whole number of grains, so what is left
+        // of a piece is nothing or a piece.
+        const f = &l.free.items[i];
+        const addr = f.addr;
+        if (f.len > len) {
+            f.addr += len;
+            f.len -= len;
+        } else _ = l.free.orderedRemove(i);
+        l.out += 1;
+        return @as([*]align(Stack.chunk_align) u8, @ptrFromInt(addr))[0..len];
+    }
+
+    /// The store as an allocator that takes back what it gave: for a
+    /// buffer that grows and is copied out at the end (a list being
+    /// gathered), whose every earlier size would otherwise be left
+    /// behind in the region it was gathered in.
+    fn allocator(l: *Lumps) std.mem.Allocator {
+        return .{ .ptr = l, .vtable = &vtable };
+    }
+
+    const vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = noResize, .remap = noRemap, .free = freeBack };
+
+    fn sized(len: usize) usize {
+        return std.mem.alignForward(usize, @max(len, Stack.chunk_min), grain);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const l: *Lumps = @ptrCast(@alignCast(ctx));
+        if (alignment.toByteUnits() > Stack.chunk_align) return null;
+        return (l.take(len) orelse return null).ptr;
+    }
+
+    fn freeBack(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const l: *Lumps = @ptrCast(@alignCast(ctx));
+        l.give(@alignCast(memory.ptr[0..sized(memory.len)]));
+    }
+
+    fn noResize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+        return sized(new_len) == sized(memory.len);
+    }
+
+    fn noRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return if (noResize(ctx, memory, alignment, new_len, ra)) memory.ptr else null;
+    }
+
+    fn give(l: *Lumps, piece: Piece) void {
+        l.out -|= 1;
+        const addr = @intFromPtr(piece.ptr);
+        var at: usize = 0;
+        while (at < l.free.items.len and l.free.items[at].addr < addr) at += 1;
+        // Joined to the one before, the one after, or both.
+        if (at > 0 and l.free.items[at - 1].addr + l.free.items[at - 1].len == addr) {
+            l.free.items[at - 1].len += piece.len;
+            if (at < l.free.items.len and addr + piece.len == l.free.items[at].addr) {
+                l.free.items[at - 1].len += l.free.items[at].len;
+                _ = l.free.orderedRemove(at);
+            }
+            return;
+        }
+        if (at < l.free.items.len and addr + piece.len == l.free.items[at].addr) {
+            l.free.items[at].addr = addr;
+            l.free.items[at].len += piece.len;
+            return;
+        }
+        l.free.insertAssumeCapacity(at, .{ .addr = addr, .len = piece.len });
+    }
+};
+
 /// One of the interpreter's two STACKS: memory handed out by moving a
 /// mark forward, and given back by moving it back. A call or a turn of
 /// a loop takes its temporaries from one and returns all of them at
@@ -952,21 +1063,17 @@ pub fn signatureText(a: std.mem.Allocator, name: []const u8, sig: Signature) Err
 /// line's allocator and are kept for the next use; nothing is handed
 /// back to it, so what a line costs is its deepest moment, not its sum.
 const Stack = struct {
-    /// In use: `chunks[0..n]`, the last one filled to `off`. The rest
-    /// are spare.
+    /// The pieces in use, the last one filled to `off`. `n` is how
+    /// many there are.
     chunks: std.ArrayList([]align(chunk_align) u8) = .empty,
     n: usize = 0,
     off: usize = 0,
-    from: std.mem.Allocator = undefined,
-    /// The other stack. A piece that changes hands (`give`, `take`)
-    /// ends as a spare of the stack it went to, and the one it came
-    /// from must be able to have it back: before this each took new
-    /// memory for every piece it had given away, and a loop that
-    /// carried a large list from turn to turn grew without end.
-    other: ?*Stack = null,
+    /// Where pieces come from and go back to: one store for both
+    /// stacks (see `Lumps`).
+    lumps: *Lumps = undefined,
 
     const chunk_align = 16;
-    const chunk_min = 16 << 10;
+    const chunk_min = 8 << 10;
 
     const Mark = struct { n: usize, off: usize };
 
@@ -985,6 +1092,8 @@ const Stack = struct {
                 @memset(c[if (i == m.n) m.off else 0..if (i == s.n) s.off else c.len], 0xaa);
             }
         }
+        for (s.chunks.items[m.n..]) |c| s.lumps.give(c);
+        s.chunks.items.len = m.n;
         s.n = m.n;
         s.off = m.off;
     }
@@ -1034,14 +1143,14 @@ const Stack = struct {
 
     /// Put a piece back as it was before `give` (it is the top one).
     fn ungive(s: *Stack, piece: []align(chunk_align) u8) void {
-        s.chunks.insertAssumeCapacity(s.n, piece);
+        s.chunks.appendAssumeCapacity(piece);
         s.n += 1;
         s.off = piece.len;
     }
 
     /// Take a full piece as this stack's own, on top.
     fn take(s: *Stack, piece: []align(chunk_align) u8) error{OutOfMemory}!void {
-        try s.chunks.insert(s.from, s.n, piece);
+        try s.chunks.append(s.lumps.from, piece);
         s.n += 1;
         s.off = piece.len;
     }
@@ -1062,64 +1171,13 @@ const Stack = struct {
         // a vector) gets room to be put where it needs to be.
         const pad = if (alignment.toByteUnits() > chunk_align) alignment.toByteUnits() else 0;
         const need = len + pad;
-        // The smallest spare piece that fits, else a new one.
-        var best: ?usize = null;
-        for (s.chunks.items[s.n..], s.n..) |c, i| {
-            if (c.len >= need and (best == null or c.len < s.chunks.items[best.?].len)) best = i;
-        }
-        if (best == null) if (s.other) |o| {
-            // One of the other stack's spares, taken over.
-            var theirs: ?usize = null;
-            for (o.chunks.items[o.n..], o.n..) |c, i| {
-                if (c.len >= need and (theirs == null or c.len < o.chunks.items[theirs.?].len)) theirs = i;
-            }
-            if (theirs) |i| {
-                s.chunks.ensureUnusedCapacity(s.from, 1) catch return null;
-                s.chunks.appendAssumeCapacity(o.chunks.swapRemove(i));
-                best = s.chunks.items.len - 1;
-            }
-        };
-        if (best == null) {
-            // A spare piece that can grow where it is (the last thing
-            // the line's allocator gave out can) is better than a new
-            // one beside it: a list growing turn by turn would
-            // otherwise leave every size it has been behind.
-            const want = roomFor(need);
-            for (s.chunks.items[s.n..], s.n..) |*c, i| {
-                const grown = if (s.from.resize(c.*, want)) want else if (s.from.resize(c.*, need)) need else continue;
-                c.* = @alignCast(c.ptr[0..grown]);
-                best = i;
-                break;
-            }
-        }
-        if (best == null) {
-            const want = roomFor(need);
-            const piece = s.from.alignedAlloc(u8, .fromByteUnits(chunk_align), want) catch
-                s.from.alignedAlloc(u8, .fromByteUnits(chunk_align), need) catch return null;
-            s.chunks.append(s.from, piece) catch {
-                s.from.free(piece);
-                return null;
-            };
-            best = s.chunks.items.len - 1;
-        }
-        std.mem.swap([]align(chunk_align) u8, &s.chunks.items[s.n], &s.chunks.items[best.?]);
+        s.chunks.ensureUnusedCapacity(s.lumps.from, 1) catch return null;
+        const top = s.lumps.take(need) orelse return null;
+        s.chunks.appendAssumeCapacity(top);
         s.n += 1;
-        const top = s.chunks.items[s.n - 1];
         const at = alignment.forward(@intFromPtr(top.ptr)) - @intFromPtr(top.ptr);
         s.off = at + len;
         return top.ptr + at;
-    }
-
-    /// How big a piece to ask for: more than was asked, so that what
-    /// grows a little next time still fits it.
-    fn roomFor(len: usize) usize {
-        if (len <= chunk_min) return chunk_min;
-        // To the next quarter of the way between two powers of two: a
-        // size has few classes, so pieces are used again, and no piece
-        // is more than a quarter larger than what was asked.
-        const top = std.math.ceilPowerOfTwo(usize, len) catch return len;
-        const step = top / 8;
-        return std.mem.alignForward(usize, len, step);
     }
 
     /// The last thing handed out can grow or shrink where it is.
@@ -1172,6 +1230,7 @@ pub const Interp = struct {
     /// memory.
     line: std.mem.Allocator,
     stacks: [2]Stack = .{ .{}, .{} },
+    lumps: Lumps = .{},
     /// Which stack `arena` is, when it is one.
     which: ?u1 = null,
     /// Calls and turns in progress.
@@ -1576,6 +1635,7 @@ pub const Interp = struct {
             if (box.scratch) box.arena.first = null;
         }
         self.stacks = .{ .{}, .{} };
+        self.lumps = .{};
         self.which = null;
         self.arena = self.line;
     }
@@ -1587,10 +1647,8 @@ pub const Interp = struct {
 
     fn enter(self: *Interp) Region {
         const w: u1 = if (self.which) |x| x ^ 1 else 0;
-        for (&self.stacks, 0..) |*st, i| {
-            st.from = self.line;
-            st.other = &self.stacks[i ^ 1];
-        }
+        self.lumps.from = self.line;
+        for (&self.stacks) |*st| st.lumps = &self.lumps;
         const reg = Region{ .parent = self.arena, .parent_which = self.which, .stack = w, .mark = self.stacks[w].mark(), .was_turn = self.in_turn };
         if (self.depth < self.trail.len) {
             self.trail[self.depth] = .{ .stack = w, .mark = reg.mark, .parent_is_stack = self.which != null and self.arena.ptr == @as(*anyopaque, &self.stacks[self.which.?]) };
@@ -1840,7 +1898,6 @@ pub const Interp = struct {
         const home = &self.stacks[w];
         const other = &self.stacks[w ^ 1];
         const om = other.mark();
-        other.from = self.line;
         const saved = other.allocator().dupe(Value, roots) catch return;
         const y = Young{ .stack = home, .mark = mark };
         for (roots) |*r| {
@@ -4029,7 +4086,14 @@ pub const Interp = struct {
         // list once it is kept; `?` takes it out as it is.
         if (v == .result and v.result.val == .seq) return self.mkResult(v.result.ok, try self.settle(v.result.val));
         if (v != .seq) return v;
+        // The list is gathered in a buffer of the store's, which takes
+        // back each size the buffer has been, and copied once to where
+        // it is wanted: gathered in place, every size it had been was
+        // left there, and a list cost three times what it holds.
+        self.lumps.from = self.line;
+        const gather = self.lumps.allocator();
         var items: std.ArrayList(Value) = .empty;
+        defer items.deinit(gather);
         var w = try self.walkOf(v, "list");
         errdefer w.failed();
         while (try w.next()) |item| {
@@ -4039,9 +4103,9 @@ pub const Interp = struct {
             // Out of the item's memory first: `self.arena` is that
             // memory until it is.
             const kept = try w.out(item);
-            try items.append(self.arena, kept);
+            try items.append(gather, kept);
         }
-        return tableize(self.arena, .{ .list = items.items });
+        return tableize(self.arena, .{ .list = try self.arena.dupe(Value, items.items) });
     }
 
     fn made(self: *Interp, n: *Node) Error!Value {
@@ -8471,8 +8535,9 @@ test "the lines of a text the host reads a piece at a time" {
     // Kept in a name, it is the list; in a result it is the list too.
     try expectOut(it, "let ls = (text-lines 3)?; [(type $ls), ($ls | len), $ls.1]", "list\n3\nrow 00000001\n");
     try expectOut(it, "match (text-lines 2) { ok $ls => ($ls | len); err $e => $e }", "2\n");
-    // Four megabytes of text, read, filtered and counted, in a quarter
-    // of one: it is never there whole.
+    // Four megabytes of text, read, filtered and counted, in half of
+    // one (memory is taken from the line 64 KB at a time): it is never
+    // there whole.
     const cases = [_][2][]const u8{
         .{ "(text-lines 320000)? | len", "320000\n" },
         .{ "(text-lines 320000)? | filter { $it > \"row 00319997\" } | join \" \"", "row 00319998 row 00319999\n" },
@@ -8483,8 +8548,8 @@ test "the lines of a text the host reads a piece at a time" {
     for (cases) |c| {
         _ = t.arena_state.reset(.free_all);
         try expectOut(it, c[0], c[1]);
-        if (t.arena_state.queryCapacity() >= 256 << 10) std.debug.print("{d} KB for: {s}\n", .{ t.arena_state.queryCapacity() >> 10, c[0] });
-        try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
+        if (t.arena_state.queryCapacity() >= 512 << 10) std.debug.print("{d} KB for: {s}\n", .{ t.arena_state.queryCapacity() >> 10, c[0] });
+        try std.testing.expect(t.arena_state.queryCapacity() < 512 << 10);
     }
 }
 
@@ -8753,4 +8818,38 @@ test "adding to a list or a string costs what is added, and changes nothing else
     try expectOut(it, "range 0 60000 | reduce [] { $acc + [$it] } | len", "60000\n");
     try expectOut(it, "def gather [n, acc] { if $n == 0 { $acc } else { gather ($n - 1) ($acc + [$n]) } }; gather 60000 [] | len", "60000\n");
     try expectOut(it, "let xs = 0; let s = 0", "");
+}
+
+test "a list built in a function costs a few times what it holds, not ten" {
+    // The line as moss gives it: a fixed buffer, which hands nothing
+    // back, so what the interpreter does not use again is gone.
+    const storage = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(storage);
+    var line = std.heap.FixedBufferAllocator.init(storage);
+    var host = TestHost{};
+    var it = Interp.init(line.allocator(), std.testing.allocator, .{ .ctx = &host, .call = TestHost.call, .signature = TestHost.signature });
+    defer it.deinit();
+    it.limits.loop_turns = null;
+    _ = try it.run("def build [n] { let xs = []; for i in (range 0 $n) { let xs = $xs + [\"item ${i}\"] }; $xs | len }");
+    // 4,000 items of some 50 bytes each, in a megabyte: it took 1.5.
+    const cases = [_][2][]const u8{
+        .{ "build 4000", "4000\n" },
+        .{ "def gather [n, acc] { if $n == 0 { $acc } else { gather ($n - 1) ($acc + [\"item ${n}\"]) } }; gather 4000 [] | len", "4000\n" },
+        .{ "range 0 4000 | reduce [] { $acc + [\"v${it}\"] } | len", "4000\n" },
+        .{ "let xs = (range 0 5000 | map { \"item ${it}\" }); $xs | len", "5000\n" },
+        .{ "def rows [n] { range 0 $n | map { { id: $it, name: \"row ${it}\" } } }; rows 2500 | where id > 5 | len", "2494\n" },
+    };
+    for (cases) |c| {
+        line.reset();
+        _ = it.run(c[0]) catch |e| {
+            std.debug.print("{t}: {s}\n  in: {s}\n", .{ e, it.err_msg, c[0] });
+            return e;
+        };
+        try std.testing.expectEqualStrings(c[1], it.out.items);
+    }
+    // Pieces given back are joined: after all that, what is free is a
+    // few large pieces, not one for every size a list has been.
+    try std.testing.expect(it.lumps.free.items.len <= 6);
+    line.reset();
+    _ = try it.run("let xs = 0");
 }

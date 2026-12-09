@@ -577,7 +577,11 @@ the shorter and nothing that holds the shorter can tell:
 1
 ```
 
-Tens of thousands of items built these ways take a moment. Two names
+Tens of thousands of items built these ways take a moment. In memory
+a list built an item at a time costs, at its worst moment, three to
+four times what it holds, since growing means copying to somewhere
+larger: about 180 bytes for each short string. A line has 2 MB at a
+shell and 1 MB in a script. Two names
 that began as the same list still go their own ways:
 
 ```msh

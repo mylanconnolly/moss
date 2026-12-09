@@ -6722,6 +6722,34 @@ keeps the room. (2) The same pattern in a region where nobody keeps
 the answer is a leak into the caller; it is the caller's syntax, not
 the value, that says whether it is kept.
 
+### msh: the line's memory, joined (as built, 2026-12-09)
+
+The line's allocator on moss is a fixed buffer: it gives memory out
+and takes nothing back. The interpreter's two stacks therefore kept
+every piece they were done with, to use again, and used one again
+only for a request no larger than the piece. A list that grows asks
+for a larger piece each time; each smaller one stayed, useless to the
+next. Measured on a 3,000-item list: twenty-one pieces, 1.1 MB, for
+150 KB of items.
+
+`Lumps` is one store for both stacks. Free pieces are kept by
+address, and a piece given back is joined to the free piece before
+it, after it, or both; a request is cut from the smallest free piece
+that holds it. Sizes are whole grains of 4 KB, so what is left of a
+cut is nothing or a piece. Memory is asked of the line 64 KB at a
+time so that a piece coming back has neighbours to join, and on a
+fixed buffer one slab lies against the next, so slabs join too.
+
+It is also an allocator in its own right, for a buffer that grows
+and is then copied out: `settle` gathers a list in it. A growing
+array list frees each size it has been, which a stack cannot take
+back and this can.
+
+What it does not change: growing by copying needs the old buffer and
+the new at once, and squeezing a loop's leftovers copies what is live
+to the other stack and back. A list built an item at a time still
+costs three to four times what it holds at its worst moment.
+
 A host command with a loop of its own (`http-serve`: a request each
 time round) is the one place the interpreter cannot see where a round
 ends, so the host says: `it.round()` before, `it.roundEnd(r)` after,

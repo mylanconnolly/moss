@@ -22,6 +22,13 @@ pub fn Pool(comptime chunk: usize, comptime nchunks: usize) type {
         /// How many chunks were in use at that refusal (a report after
         /// a teardown would otherwise count what the teardown freed).
         last_busy: usize = 0,
+        /// No chunk below this is free: where a search begins. Every
+        /// search began at the first chunk, and a program that keeps
+        /// half the pool (a browser's state and its pages) paid for
+        /// walking that half at each of the hundreds of boxes a
+        /// redraw makes: a keystroke took several times what it
+        /// should, and a drill ran out of its minute (2026-12-09).
+        low: usize = 0,
 
         pub fn allocator(self: *Self) std.mem.Allocator {
             return .{ .ptr = self, .vtable = &vtable };
@@ -41,7 +48,8 @@ pub fn Pool(comptime chunk: usize, comptime nchunks: usize) type {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (alignment.toByteUnits() > chunk) return null;
             const n = chunksFor(len);
-            var i: usize = 0;
+            while (self.low < nchunks and self.used[self.low]) self.low += 1;
+            var i: usize = self.low;
             var longest: usize = 0;
             while (i + n <= nchunks) {
                 var run: usize = 0;
@@ -49,6 +57,7 @@ pub fn Pool(comptime chunk: usize, comptime nchunks: usize) type {
                 if (run == n) {
                     @memset(self.used[i .. i + n], true);
                     self.peak = @max(self.peak, i + n);
+                    if (i == self.low) self.low = i + n;
                     return @ptrCast(&self.buf[i * chunk]);
                 }
                 longest = @max(longest, run);
@@ -71,6 +80,7 @@ pub fn Pool(comptime chunk: usize, comptime nchunks: usize) type {
             const new = chunksFor(new_len);
             if (new <= old) {
                 @memset(self.used[i + new .. i + old], false);
+                if (new < old) self.low = @min(self.low, i + new);
                 return true;
             }
             if (i + new > nchunks) return false;
@@ -88,6 +98,7 @@ pub fn Pool(comptime chunk: usize, comptime nchunks: usize) type {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const i = self.indexOf(memory.ptr);
             @memset(self.used[i .. i + chunksFor(memory.len)], false);
+            self.low = @min(self.low, i);
         }
     };
 }
@@ -114,4 +125,34 @@ test "pool: allocate, free, reuse, grow in place" {
     _ = try arena.allocator().alloc(u8, 300);
     arena.deinit();
     for (p.used) |u| try std.testing.expect(!u);
+}
+
+test "pool: a search begins where the free chunks do" {
+    const P = Pool(64, 64);
+    const p = try std.testing.allocator.create(P);
+    defer std.testing.allocator.destroy(p);
+    p.* = .{};
+    const a = p.allocator();
+    var held: [40][]u8 = undefined;
+    for (&held) |*h| h.* = try a.alloc(u8, 64);
+    try std.testing.expectEqual(@as(usize, 40), p.low);
+    // A hole lower down is found again, and filled first.
+    a.free(held[7]);
+    try std.testing.expectEqual(@as(usize, 7), p.low);
+    const again = try a.alloc(u8, 10);
+    try std.testing.expectEqual(@intFromPtr(held[7].ptr), @intFromPtr(again.ptr));
+    // A run that does not fit the first hole goes further on, and the
+    // hole is still where the next small one goes.
+    a.free(again);
+    const two = try a.alloc(u8, 100);
+    try std.testing.expectEqual(@as(usize, 40), (@intFromPtr(two.ptr) - @intFromPtr(&p.buf)) / 64);
+    try std.testing.expectEqual(@as(usize, 7), p.low);
+    const small = try a.alloc(u8, 1);
+    try std.testing.expectEqual(@intFromPtr(held[7].ptr), @intFromPtr(small.ptr));
+    a.free(small);
+    a.free(two);
+    for (held[0..7]) |h| a.free(h);
+    for (held[8..]) |h| a.free(h);
+    for (p.used) |u| try std.testing.expect(!u);
+    try std.testing.expectEqual(@as(usize, 0), p.low);
 }

@@ -144,7 +144,11 @@ again every turn leaves its old value behind each time, and when the
 values left behind have come to outweigh the ones kept they are
 squeezed out, which costs a share of the work that made them. There
 are two stacks, taken in turn, so that an answer can be copied onto
-the top of the caller's before the call's own is let go.
+the top of the caller's before the call's own is let go. Both take
+their memory from the line in pieces and give the pieces back to one
+store, which joins free pieces that lie side by side: the line's own
+allocator hands nothing back, so a piece is used again here or not
+at all.
 
 A function whose last act is to call a function does not keep its
 frame or its memory for the call: both go, and the call is made in

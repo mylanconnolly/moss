@@ -1455,7 +1455,16 @@ fn webpageTestWorker(_: u64) void {
 }
 
 fn browserTestWorker(_: u64) void {
-    systemDrill("browser");
+    // Two and a half minutes, where a run takes forty seconds: about
+    // one run in four draws every frame four times slower (120 ms
+    // where it takes 30; the script's own work is a millisecond either
+    // way), and then needs seventy-five. A frame is mostly round trips
+    // to the font service, one for each piece of text, and in a slow
+    // run the two were on different cores. Under the default minute
+    // the slow runs passed while the drill was a little shorter and
+    // failed, as a hang, once it grew (2026-12-09: found bisecting what
+    // looked like a fault in msh and was not).
+    systemDrillWithin("browser", 150);
 }
 
 /// The two-node browser drill: node 1 (profile webfab) is the desktop
