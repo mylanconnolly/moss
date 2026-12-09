@@ -52,6 +52,7 @@ const families = [_]Family{
     .{ .title = "JavaScript", .about = "Running a script in a sandbox.", .source = "user/jscmds.zig", .signature = cmds.jscmds.signature },
     .{ .title = "Windows and the display", .about = "For a script that has a display: a window from a description, and the screen.", .source = "user/guicmds.zig", .signature = cmds.guicmds.signature },
     .{ .title = "Documents", .about = "The Open and Save dialogs.", .source = "user/pickcmds.zig", .signature = cmds.pickcmds.signature },
+    .{ .title = "Help", .about = "For the Help application: the documentation that ships with the system.", .source = "user/helpcmds.zig", .signature = cmds.helpcmds.signature },
     .{ .title = "Accounts and sessions", .about = "For the login screen and the first-boot setup: signing in and making the first account.", .source = "user/sesscmds.zig", .signature = cmds.sesscmds.signature },
     .{ .title = "System settings", .about = "The system's layer of settings.", .source = "user/confcmds.zig", .signature = cmds.confcmds.signature },
     .{ .title = "Language and region", .about = "Numbers, dates and money written the way a locale writes them.", .source = "user/localecmds.zig", .signature = cmds.localecmds.signature },

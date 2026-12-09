@@ -409,8 +409,20 @@ pub const Exit = struct {
 /// A broker client's state: the resource it has open and the
 /// connection it parks between requests. A page has one; a script
 /// domain lent the network has one.
+/// A resource this program answers for itself, with no network: what
+/// `local` gave for a URL. The bytes are the giver's and stay as they
+/// are until the next open.
+pub const Local = struct { bytes: []const u8, ct: []const u8, status: u64 = 200 };
+/// A host that serves some addresses itself says so here (Help serves
+/// the documentation that ships with the system): asked before the
+/// network is, for every URL a page opens. Null: this is not one of
+/// mine, and the network (if this program has one) is asked.
+pub var local: ?*const fn (url: []const u8) ?Local = null;
+
 pub const Client = struct {
     open: ?Resource = null,
+    /// What is left of a local resource being read.
+    local_left: ?[]const u8 = null,
     /// The fetches leave through a peer's `webexit` (stage 12's other
     /// half): the dialed session and its buffer, and the client this
     /// one is there.
@@ -2207,6 +2219,18 @@ pub const Host = struct {
     /// only if its `Access-Control-Allow-Origin` names it or is `*` —
     /// the simple CORS case (no credentials, no preflight).
     pub fn brokerOpenFrom(h: *Host, c: *Client, url_in: []const u8, post_in: bool, body_in: []const u8, origin: []const u8, tag: []const u8) OpenOut {
+        c.local_left = null;
+        if (local) |serve| if (serve(url_in)) |l| {
+            if (c.open) |*res| {
+                res.conn.close(h.net);
+                c.open = null;
+            }
+            c.local_left = l.bytes;
+            // The URL is copied: the caller's buffer may carry the answer.
+            if (url_in.len > h.url_buf.len) return .{ .refused = .bad_url };
+            @memcpy(h.url_buf[0..url_in.len], url_in);
+            return .{ .opened = .{ .status = l.status, .url = h.url_buf[0..url_in.len], .ct = l.ct } };
+        };
         if (c.exit) |*x| return h.exitOpen(x, url_in, post_in, body_in, origin, tag);
         if (c.open) |*res| {
             res.conn.close(h.net);
@@ -2451,6 +2475,12 @@ pub const Host = struct {
     }
 
     pub fn brokerRead(h: *Host, c: *Client, out: []u8, tag: []const u8) ReadOut {
+        if (c.local_left) |left| {
+            const n = @min(left.len, out.len);
+            @memcpy(out[0..n], left[0..n]);
+            c.local_left = if (n == left.len) null else left[n..];
+            return .{ .len = n, .end = if (n == left.len) .done else .more };
+        }
         if (c.exit) |*x| return h.exitRead(x, out, tag);
         const res: *Resource = if (c.open) |*r| r else return .{ .len = 0, .end = .failed };
         var produced: usize = 0;
@@ -2548,6 +2578,7 @@ pub const Host = struct {
 
     /// Drop what `c` has open (a cancel, a teardown).
     pub fn brokerCancel(h: *Host, c: *Client) void {
+        c.local_left = null;
         if (c.exit) |*x| {
             if (x.reading) x.reading = false;
             _ = usys.callTyped(wire.ExitReq, wire.ExitResp, x.chan, .{ .cancel = .{ .client = x.id, .key = x.key } }, 0);

@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -109,6 +109,7 @@ const specs = [_]Spec{
     .{ .name = "explorer", .kind = .explorer, .pass = "explorer-test: PASS", .extra = "gui: list files", .append = "profile=explorer", .timeout_s = 120 },
     .{ .name = "netconf", .kind = .netconf, .pass = "netconf-test: PASS", .extra = "netconf: net1 echoed", .always_extra = "netsvc: net0 dhcp bound 10.0.2.15/24 via 10.0.2.2", .extra2 = "netconf: net1 leased again", .second_run_extra = "netsvc: settings read from conf/app/net.msh", .append = "profile=netconf" },
     .{ .name = "activity", .kind = .activity, .pass = "activity-test: PASS", .extra = "activity: stop win-beta ok=true", .always_extra = "init: stopped by request: win-beta", .extra2 = "win-alpha: closed", .append = "profile=activity", .timeout_s = 120 },
+    .{ .name = "help", .kind = .help, .pass = "help-test: PASS", .extra = "webpage: loading http://docs.moss.internal/getting-started", .always_extra = "help: closed", .append = "profile=help", .timeout_s = 180 },
     .{ .name = "console", .kind = .console, .pass = "console-test: PASS", .extra = "console: filter 'fontsvc'", .always_extra = "console: paused", .extra2 = "console: closed", .append = "profile=console", .timeout_s = 120 },
     .{ .name = "nodes", .kind = .nodes, .pass = "nodes-test: PASS", .extra = "fab: remote node=1 ok=true", .always_extra = "nodes: members=2 up=2", .extra2 = "nodes: closed", .append = "profile=nodes", .timeout_s = 180 },
     .{ .name = "nodevm", .kind = .nodevm, .pass = "nodevm-test: PASS", .extra = "fab: remote node=2 ok=true", .always_extra = "init: stopped by request: vmnode", .extra2 = "nodes: closed", .append = "profile=nodevm", .timeout_s = 240 },
@@ -692,7 +693,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .browse) return runBrowse(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -924,7 +925,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1021,6 +1022,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .console) {
         if (!try consoleDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .help) {
+        if (!try helpDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .nodevm) {
         if (!try nodevmDrive(spec, log_path, polls)) return false;
@@ -2020,6 +2024,45 @@ fn explorerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 /// The Console drill: the log viewer comes up with the boot log, is
 /// filtered to one source (typed, then Filter), paused, a row selected,
 /// and closed with Cmd-W; the app's own notes carry each step.
+/// The Help drill: the window opens on a guide, its page loaded from
+/// this program and not a network (there is none in the profile); a
+/// row of the list shows another page; a phrase is searched for and the
+/// list is the pages that say it; a page of the result is opened.
+fn helpDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (!try waitLogN(log_path, "gui: ready", 1, "Help never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webpage: loading http://docs.moss.internal/getting-started", 1, "the first page was never asked for", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webpage: loaded in", 1, "the first page never loaded", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    sleepMs(1200);
+    _ = q.screendump(check_dir ++ "/help.ppm");
+    // The guides: the first row is another page than the one shown.
+    const g = waitListGeom(spec, log_path, polls, "guides") orelse return sfail(spec, log_path, "the guides' geometry was not logged");
+    if (listCount(readLog(log_path), "guides") < 20) return sfail(spec, log_path, "the list shows too few guides");
+    if (listCount(readLog(log_path), "commands") < 150) return sfail(spec, log_path, "the list shows too few commands");
+    if (!clickScanout(&q, g[0], g[1] + g[2] / 2)) return sfail(spec, log_path, "click the first guide");
+    if (!try waitLogN(log_path, "webpage: loaded in", 2, "the page chosen from the list never loaded", spec, polls)) return false;
+    // Search: the pages that say a phrase few pages say.
+    const field = widgetCenter(readLog(log_path), "find-0") orelse return sfail(spec, log_path, "no search field was logged");
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the search field");
+    sleepMs(200);
+    if (!q.typeText("from-bits") or !q.sendKey("ret")) return sfail(spec, log_path, "type the search");
+    const found = waitListGeom(spec, log_path, polls, "found") orelse return sfail(spec, log_path, "the search's list was not logged");
+    const n = listCount(readLog(log_path), "found");
+    if (n == 0 or n > 12) return sfail(spec, log_path, "the search did not narrow the pages");
+    if (!clickScanout(&q, found[0], found[1] + found[2] / 2)) return sfail(spec, log_path, "open a found page");
+    if (!try waitLogN(log_path, "webpage: loaded in", 3, "the found page never loaded", spec, polls)) return false;
+    sleepMs(800);
+    _ = q.screendump(check_dir ++ "/help-found.ppm");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Help");
+    return try waitLogN(log_path, "help: closed", 1, "Help did not close", spec, polls);
+}
+
 fn consoleDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "gui: ready", 1, "Console never came up", spec, polls)) return false;
     if (!try waitLogN(log_path, "console: up total=", 1, "the log was never read", spec, polls)) return false;
@@ -3839,6 +3882,13 @@ fn desktopSignIn(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, user: [
 /// bar applies her saved scale to the whole session), the dock launches the
 /// settings app (admin-editable) and a demo window, and the top bar's system
 /// menu logs her out — tearing the whole session down.
+/// Is the window the top bar last named as active this one?
+fn activeIs(content: []const u8, title: []const u8) bool {
+    const key = "topbar: active ";
+    const at = std.mem.lastIndexOf(u8, content, key) orelse return false;
+    return std.mem.startsWith(u8, content[at + key.len ..], title);
+}
+
 /// The drill's picture: a 6 by 4 PNG (colour type 2), blue 200 in every
 /// pixel, as the numbers `to-bytes` takes, in three runs.
 const drill_png = [3][]const u8{
@@ -4181,9 +4231,22 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try openAppMenu(spec, log_path, polls, &q, "Window", 1280, 1024)) return false;
     if (!q.sendKey("end") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "pictures: closed", 1, "Pictures did not close", spec, polls)) return false;
+    sleepMs(500);
     // The selected view belongs to the document now; closing Files must not
     // revoke it or leave the editor dependent on the sender process.
-    if (!clickScanout(&q, files[0], files[1])) return false;
+    // Files is brought to the front if it is not there: with Pictures
+    // gone it usually is, and a click on the pill of the window in
+    // front puts it away.
+    if (!activeIs(readLog(log_path), "Files")) {
+        if (!clickScanout(&q, files[0], files[1])) return false;
+    }
+    {
+        var waited: u32 = 0;
+        while (!activeIs(readLog(log_path), "Files")) : (waited += poll_ms) {
+            if (waited > 15_000) return sfail(spec, log_path, "bring Files to the front");
+            sleepMs(poll_ms);
+        }
+    }
     sleepMs(200);
     if (!try openAppMenu(spec, log_path, polls, &q, "Window", 1280, 1024)) return false;
     if (!q.sendKey("end") or !q.sendKey("ret")) return false;

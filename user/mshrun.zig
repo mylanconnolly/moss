@@ -22,6 +22,7 @@ const webcmds = @import("webcmds.zig");
 const webrender = @import("webrender.zig");
 const jscmds = @import("jscmds.zig");
 const pickcmds = @import("pickcmds.zig");
+const helpcmds = @import("helpcmds.zig");
 const tlscmds = @import("tlscmds.zig");
 const fabcmds = @import("fabcmds.zig");
 const workcmds = @import("workcmds.zig");
@@ -203,6 +204,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     if (webrender.signature(name)) |sig| return sig;
     if (jscmds.signature(name)) |sig| return sig;
     if (pickcmds.signature(name)) |sig| return sig;
+    if (helpcmds.signature(name)) |sig| return sig;
     return syscmds.signature(name);
 }
 
@@ -236,6 +238,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (try webrender.call(it, name, args, input)) |v| return v;
     if (try jscmds.call(it, name, args, input)) |v| return v;
     if (try pickcmds.call(it, name, args, input)) |v| return v;
+    if (try helpcmds.call(it, name, args, input)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     return null;
 }
@@ -282,6 +285,11 @@ fn fail(what: []const u8, msg: []const u8) noreturn {
 /// `spawn` result's err.
 fn loadWorkerStage(it: *mshl.Interp) ?u64 {
     return progload.loadImage(it, "mshrun", &stores, &run_stage);
+}
+
+fn helpLocal(url: []const u8) ?@import("webhost.zig").Local {
+    const s = helpcmds.serve(url) orelse return null;
+    return .{ .bytes = s.bytes, .ct = s.ct, .status = s.status };
 }
 
 export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {
@@ -386,6 +394,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     @import("guipicture.zig").receiver = setup.cap(.documents);
     @import("guipicture.zig").log_h = log_h;
     pickcmds.setup(setup.cap(.picker), log_h);
+    // The documentation, for a program that was given it: its pages
+    // are answered here when a page of its window asks for one.
+    helpcmds.setup(setup.cap(.docs));
+    if (helpcmds.available()) @import("webhost.zig").local = helpLocal;
     @import("documentlaunch.zig").log_h = log_h;
     @import("appsclient.zig").authority = init_cap;
     guicmds.output_control = setup.cap(.display_control);

@@ -1,0 +1,21 @@
+# The Help drill's app (profile `help`): the documentation in a window,
+# with what the session's Help has less the session. The pages come
+# from the boot archive's `docs/`, the page's image from the store and
+# its fonts from the assets tier; there is no network in the profile,
+# which is the point.
+{
+  image:     mshrun
+  script:    scripts/help.msh
+  grant:     [log, spawner, bootfs]
+  budget:    { user: 148mb, kobj: 4mb }
+  profiles:  [help]
+  essential: true
+  give: [
+    { tag: init, self: true }
+    { tag: display, unit: compositor-ptr }
+    { tag: font, unit: fontsvc }
+    { tag: assets, fs: assets, ro: true }
+    { tag: store, fs: img, ro: true }
+    { tag: docs, fs: boot/docs, ro: true }
+  ]
+}

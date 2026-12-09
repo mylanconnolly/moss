@@ -7103,6 +7103,62 @@ writes the bytes now, which is how the drill makes its picture.
 (5) The launcher's refusal said "could not start" and not what init
 had answered; it says now.
 
+### Help: the documentation in a page that reaches nothing (as built, 2026-12-09)
+
+The pages under `docs/` were already read in two places from one
+source: the site, and `help` at a shell. Help is the third, and the
+one the Markdown reader's own comment had promised ("shown inside the
+system by its web engine").
+
+A `page` leaf is a page domain, and the program that shows it is its
+broker: every resource the page asks for, it asks the broker for.
+`webhost.local` is a hook in that broker, asked before the network:
+given a URL, it may answer the bytes itself. Help's is
+`helpcmds.serve`, which answers `http://docs.moss.internal/NAME` with
+`docs/NAME.md` (from the read-only `docs` view every session is
+handed) through `markdown.toHtml`, wrapped in a page with one style
+sheet that follows the session's light or dark. A link between pages
+is relative, so the page resolves it against that address and asks
+the broker again. The host name is made up and nothing resolves it:
+Help is given no network view, and a URL that is not its own goes to
+a connection that cannot be made. A page host used to refuse to start
+without a network view; one that answers its pages itself now may.
+
+The window is a script (`scripts/help.msh`): two lists from
+`help-pages`, a field whose phrase `help-search` looks for in every
+page's source, and the page. When a link is followed inside the page
+the leaf reports the new URL and `help-page-of` turns it back into a
+page, so the list's selection follows.
+
+What it costs is what a page costs: the page domain's image reserves
+118 MB whatever it shows, so Help's budget is 148 MB of a session's
+360, and it cannot be open beside the browser (256). A native reader
+of Markdown would be a tenth of that and would draw tables and code
+worse; the choice was for the pages as they are on the site.
+
+Lessons: (1) "the page host is not set up" was the whole of what a
+page that could not start said, and only to the script, as an event
+few scripts show; a leaf that cannot get its page now says why in the
+log, once. (2) Two checks said "pages need a network" (`available`
+and `unavailableReason`), and relaxing one left the other: the
+message did not change, which is how it was found. (3) The drill for
+an application that is one unit file is eight edits in five files
+(option, option list twice, profile enum, kernel worker, runner kind,
+spec and driver, unit), and a script that makes them must match each
+place exactly: two half-applied runs left `build.zig` naming an
+option twice. (4) Two arrays in a file every script runner carries
+are 1.3 MB in every script: on x86_64 a `run` from a shell, whose
+budget is twelve megabytes, was refused for room, and the gate found
+it where the aarch64 drills had not. They are a buffer taken when a
+program is given the documentation, and by nobody else. The viewer's
+region had been kept out of the runner for this reason a few hours
+before; the lesson did not carry to the next file. (5) The picture
+steps added to the `guishell` drill clicked the Files pill to bring
+Files forward when Files was already in front, which puts it away:
+one run in several under load, when the windows had settled in the
+other order. The drill reads which window the top bar says is active
+before it clicks.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

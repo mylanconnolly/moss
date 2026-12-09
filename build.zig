@@ -263,6 +263,11 @@ pub fn build(b: *std.Build) void {
         "activity-test",
         "Run the Activity drill: the task-manager app lists the session's units and force-quits one",
     ) orelse false;
+    const help_test = b.option(
+        bool,
+        "help-test",
+        "Run the Help drill: the documentation in a window, a page drawn by the web engine with no network, the list, a link and a search (profile=help)",
+    ) orelse false;
     const console_test = b.option(
         bool,
         "console-test",
@@ -586,6 +591,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "explorer_test", explorer_test);
     build_opts.addOption(bool, "activity_test", activity_test);
     build_opts.addOption(bool, "console_test", console_test);
+    build_opts.addOption(bool, "help_test", help_test);
     build_opts.addOption(bool, "nodes_test", nodes_test);
     build_opts.addOption(bool, "nodevm_test", nodevm_test);
     build_opts.addOption(bool, "netconf_test", netconf_test);
@@ -1060,7 +1066,8 @@ pub fn build(b: *std.Build) void {
         "conf/skel/font.msh",                "conf/sessiongui/medit.msh",
         "conf/units/gui-medit.msh",          "conf/sessiongui/filepicker.msh",
         "conf/sessiongui/pictures.msh",      "conf/sessiongui/picturebroker.msh",
-        "scripts/pictures.msh",
+        "scripts/pictures.msh",              "conf/sessiongui/help.msh",
+        "scripts/help.msh",                  "conf/units/gui-help.msh",
         "conf/units/editor-filepicker.msh",  "conf/sessiongui/chooser.msh",
         "conf/units/chooser.msh",            "conf/units/uart.msh",
         "conf/units/ramblk.msh",             "conf/units/msh-serial.msh",
@@ -1272,7 +1279,7 @@ pub fn build(b: *std.Build) void {
             "webpage_test",   "browser_test",    "jsrun_test",     "acid3_test",
             "webfab_test",    "webexit_test",    "sysvol_test",    "install_test",
             "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
-            "firstboot_test", "passform_test",
+            "firstboot_test", "passform_test",   "help_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1875,7 +1882,7 @@ pub fn build(b: *std.Build) void {
         "webpage_test",   "browser_test",    "jsrun_test",     "acid3_test",
         "webfab_test",    "webexit_test",    "sysvol_test",    "install_test",
         "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
-        "firstboot_test", "passform_test",
+        "firstboot_test", "passform_test",   "help_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1892,7 +1899,7 @@ pub fn build(b: *std.Build) void {
         "netconf",   "console",   "nodes",     "nodevm",   "web",        "webpage",
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
         "install",   "update",    "updkey",    "usb",      "usbhid",     "firstboot",
-        "passform",
+        "passform",  "help",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves

@@ -891,6 +891,7 @@ fn publishCustomMenus() void {
     }
 }
 
+var page_refusal_logged: []const u8 = "";
 /// The interpreter of the running `gui`, for staging the page image.
 var page_it: ?*mshl.Interp = null;
 
@@ -919,6 +920,13 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     const it = page_it orelse return .{ .w = avail_w, .h = h };
     const s = guipage.slotFor(it, id, node) orelse {
         fillRect(x, y, avail_w, h, pal.bg);
+        // Said in the log when it changes: the script hears it as an
+        // event, and a script that does not show it left no trace.
+        if (!std.mem.eql(u8, page_refusal_logged, guipage.last_refusal)) {
+            page_refusal_logged = guipage.last_refusal;
+            var line: [200]u8 = undefined;
+            _ = usys.warn(log_h, std.fmt.bufPrint(&line, "gui: page {s} unavailable: {s}", .{ id, guipage.last_refusal }) catch "gui: page unavailable");
+        }
         guipage.pushFor(id, .unavailable, 0, guipage.last_refusal);
         return .{ .w = avail_w, .h = h };
     };

@@ -304,6 +304,16 @@ The Open and Save dialogs.
 |---|---|
 | [`save-as`](save-as.md) | Ask the user where to save some data, and save it there. |
 
+## Help
+
+For the Help application: the documentation that ships with the system.
+
+| Command | What it does |
+|---|---|
+| [`help-page-of`](help-page-of.md) | Tell which documentation page an address in Help is. |
+| [`help-pages`](help-pages.md) | List the pages of the documentation that ships with the system. |
+| [`help-search`](help-search.md) | Find the documentation pages that say a phrase. |
+
 ## Accounts and sessions
 
 For the login screen and the first-boot setup: signing in and making the first account.

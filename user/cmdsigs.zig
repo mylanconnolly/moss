@@ -17,6 +17,7 @@ pub const webrender = @import("webrender.zig");
 pub const jscmds = @import("jscmds.zig");
 pub const guicmds = @import("guicmds.zig");
 pub const pickcmds = @import("pickcmds.zig");
+pub const helpcmds = @import("helpcmds.zig");
 pub const sesscmds = @import("sesscmds.zig");
 pub const confcmds = @import("confcmds.zig");
 pub const localecmds = @import("localecmds.zig");

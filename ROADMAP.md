@@ -222,7 +222,25 @@ into memory reserved against a session's 360 MB (a decoder that
 scales as it reads would lift that); scaling at full size is
 exercised by no test (the drill's picture is 6 by 4); Files decides
 by the name's ending, so a picture without one goes to the Editor and
-is refused there as not text. Help and software update are next.
+is refused there as not text.
+Help (the second of the three, the same day): the documentation that
+ships with the system, in a window. The guides and the 218 command
+pages in two lists, a field that finds the pages saying a phrase, and
+the page itself drawn by the web engine from the same Markdown the
+site and `help` read (DESIGN: Help). The program is the page's broker
+and answers its requests for pages itself; it has no network, so a
+link between pages is followed and a link out of them is not, and the
+line under the page says where it pointed. A page host may now start
+without a network view when its program serves pages of its own. A
+new drill (`help`, profile `help`, no network in it) opens the
+window, loads a page from the list, searches, and opens a found page.
+Open: no back or forward and no search within a page; a link that
+leaves cannot be handed to the browser; it is in Applications and not
+on the dock or in a menu (the dock's drills count its pills); its
+page reserves 118 MB as every page domain does, so Help and the
+browser cannot both be open in a 360 MB session, which is a question
+about the session's budget or about a page image that reserves less.
+Software update is next.
 
 **The serial console has a door (2026-12-08, asked for by the user).**
 Its shell is not a session: it holds the whole filesystem, the

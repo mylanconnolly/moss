@@ -179,7 +179,8 @@ pub fn setStorageDir(view_chan: u64, buf: [*]u8, dir: []const u8) void {
 pub fn available() bool {
     if (spawner == 0) return false;
     const n = net orelse return false;
-    return n.chan != 0;
+    // With a network to fetch over, or with pages of its own to give.
+    return n.chan != 0 or webhost.local != null;
 }
 
 /// Why a page cannot be hosted, for the app's event: the step of
@@ -188,7 +189,10 @@ pub fn available() bool {
 /// on an old disk showed that message for a stale image).
 pub fn unavailableReason() []const u8 {
     if (spawner == 0) return "this program holds no spawner";
-    if (net == null or net.?.chan == 0) return "this program holds no network view";
+    // A program that answers its pages itself (Help) needs no network
+    // for them, and a page of its that asks for anything else is
+    // refused where the connection would be made.
+    if ((net == null or net.?.chan == 0) and webhost.local == null) return "this program holds no network view";
     return host_refusal;
 }
 

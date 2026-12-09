@@ -1,0 +1,27 @@
+# The Help app (lazy: the launcher starts it). The documentation that
+# ships with the system, the pages `help` shows at a shell, in a window:
+# a list, a search, and the page drawn by the web engine.
+#
+# The page is a page domain, as a tab of the browser is, so this holds
+# a spawner for it, the store its image is staged from, and the fonts
+# it rasterizes. What it does not hold is a network: it answers the
+# page's requests for pages itself, from the read-only `docs` view, and
+# a page that asks for anything else is told no. Its budget hosts the
+# one page. Non-essential: closing its window ends only this.
+{
+  app:       { name: "Help", description: "Read how the system works and what each command does", icon: file-text, window: "Help", dock: false, order: 90 }
+  image:     mshrun
+  script:    scripts/help.msh
+  budget:    { user: 148mb, kobj: 4mb }
+  grant:     [log, spawner, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: clip, unit: clipsvc }
+    { tag: display, session: true }
+    { tag: font, session: true }
+    { tag: assets, session: true }
+    { tag: store, session: true }
+    { tag: docs, session: true }
+  ]
+}

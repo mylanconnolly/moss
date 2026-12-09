@@ -1,0 +1,110 @@
+# Help: the documentation that ships with the system, in a window.
+#
+# The pages are the ones `help` shows at a shell and the site is built
+# from. On the left, the guides and every command's page, and a field
+# that finds the pages saying a phrase. On the right, the page, drawn
+# by the web engine in a domain of its own; this program answers its
+# requests for pages itself and has no network, so a link between
+# pages is followed and a link out of them fails and is said to.
+#
+# State: { page, nav, pages, found, phrase, gen, note }. page is a
+# page's path (`msh-values`, `commands/ls`); nav is counted up to send
+# the page there; pages is what there is, asked for once; found is the
+# list a search left (nothing when there is none); gen renumbers the
+# field so Clear empties it.
+
+def address [page] { "http://docs.moss.internal/" + $page }
+
+let final = (gui {
+    init:  { page: "getting-started", nav: 1, pages: (help-pages), found: nothing, phrase: "", gen: 0, note: "" }
+    title: "Help"
+    width: 1180
+    view: (fn [state] {
+        let searching = ($state.found != nothing)
+        let field = ("find-" + (str $state.gen))
+        {
+          kind:   "split"
+          left_w: 280
+          left: {
+            kind: "column"
+            gap:  8
+            children: [
+              {
+                kind: "row"
+                gap:  6
+                children: [
+                  { kind: "field", id: $field, flex: 1, value: $state.phrase, submit: "find" }
+                  { kind: "button", id: "find", icon: "magnifying-glass", icon_only: true, label: "Find" }
+                ]
+              }
+              (match $searching {
+                  true => {
+                    kind: "column"
+                    gap:  6
+                    grow: true
+                    children: [
+                      {
+                        kind: "row"
+                        gap:  6
+                        children: [
+                          { kind: "label", flex: 1, muted: true, text: ((str ($state.found | len)) + " pages say \"" + $state.phrase + "\"") }
+                          { kind: "button", id: "clear", label: "Clear" }
+                        ]
+                      }
+                      { kind: "list", id: "found", key: "found", h: 520, fit: true, grow: true, selected: $state.page, empty: "No page says that.", cols: [{ title: "Page", w: 1 }], rows: $state.found }
+                    ]
+                  }
+                  _ => {
+                    kind: "column"
+                    gap:  6
+                    grow: true
+                    children: [
+                      { kind: "list", id: "guides", key: "guides", h: 250, fit: true, grow: true, selected: $state.page, empty: "The documentation is not in this session.", cols: [{ title: "Guides", w: 1 }], rows: $state.pages.guides }
+                      { kind: "list", id: "commands", key: "commands", h: 250, fit: true, grow: true, selected: $state.page, cols: [{ title: "Commands", w: 1 }], rows: $state.pages.commands }
+                    ]
+                  }
+                })
+            ]
+          }
+          right: {
+            kind: "column"
+            gap:  6
+            children: [
+              { kind: "page", id: "doc", url: (address $state.page), nav: $state.nav, h: 620, grow: true, scripts: false }
+              { kind: "label", muted: true, wrap: true, text: $state.note }
+            ]
+          }
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "find" => {
+            let phrase = ($ev.fields | get ("find-" + (str $state.gen)))
+            if $phrase == "" {
+              $state | merge { found: nothing, phrase: "" }
+            } else {
+              $state | merge { found: (help-search $phrase), phrase: $phrase }
+            }
+          }
+          "clear" => ($state | merge { found: nothing, phrase: "", gen: ($state.gen + 1) })
+          "doc" => (match $ev.kind {
+              # A link was followed inside the page: the lists follow
+              # it. One that leaves the documentation is not a page of
+              # ours, and the page says what happened.
+              "url" => (match (help-page-of $ev.text) {
+                  "" => ($state | merge { note: ("That link leaves the documentation: " + $ev.text) })
+                  $page => ($state | merge { page: $page, note: "" })
+                })
+              _ => $state
+            })
+          _ => (match ($ev.col >= 0) {
+              true => $state
+              _ => (match $ev.row {
+                  "" => $state
+                  $page => ($state | merge { page: $page, nav: ($state.nav + 1), note: "" })
+                })
+            })
+        }
+      })
+  })
+"help: closed"

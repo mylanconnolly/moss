@@ -43,7 +43,24 @@ On the dock:
 From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
 log; an administrator's only), **Nodes** (other moss machines
-pooled with this one) and **Pictures**.
+pooled with this one), **Pictures** and **Help**.
+
+### Help
+
+These pages, in a window: the guides and every command's page in a
+list on the left, the page on the right. Type a phrase in the field
+and press Enter to see only the pages that say it; **Clear** brings
+the lists back. A link from one page to another is followed in place
+and the list follows it.
+
+The pages are the ones `help` shows at a shell and the ones on the
+site. They are drawn by the same engine as the browser's pages, in a
+sandbox of their own, and Help has no network: a link that leaves
+the documentation does not open, and the line under the page says
+where it pointed.
+
+Not there yet: no back and forward, no search inside a page, and a
+link to somewhere else cannot be sent to the browser.
 
 ### Pictures
 
