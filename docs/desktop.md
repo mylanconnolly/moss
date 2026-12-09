@@ -34,7 +34,7 @@ On the dock:
 | Application | What it is for |
 |---|---|
 | Settings | Appearance (text size, light or dark, contrast), language, display resolution, and the network's interfaces. |
-| Files | Browse your files and open text documents. |
+| Files | Browse your files, and open a text document in Editor or a picture in Pictures. |
 | Terminal | The `msh` shell in a window. |
 | Editor | Text documents, in tabs. |
 | Web | A browser whose pages are each a sandboxed program. |
@@ -42,8 +42,29 @@ On the dock:
 
 From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
-log; an administrator's only) and **Nodes** (other moss machines
-pooled with this one).
+log; an administrator's only), **Nodes** (other moss machines
+pooled with this one) and **Pictures**.
+
+### Pictures
+
+Open a PNG, a JPEG or a GIF in Files (double-click it, or select it
+and press Enter) and it is shown in Pictures, whole. **Larger** and
+**Smaller** change its size, **Whole** goes back, and while it is
+larger than the window the four direction buttons move the view over
+it. The line below says its name, size in pixels, kind and size on
+disk.
+
+Pictures is handed the one file you opened, to read. It cannot see
+the folder the file is in or anything else of yours, and it has no
+network: decoding a file from anywhere is the riskiest thing a
+desktop does with one, so the program that does it holds nothing
+else.
+
+Not there yet: a picture is opened from Files only (Pictures has no
+Open of its own); there is no next or previous picture, no dragging
+to move the view, no rotating and no printing; an animated GIF shows
+its first frame; a picture of more than about twelve megapixels, or a
+file over 48 MB, is refused with a sentence saying so.
 
 An application that is running has a lit pill on the dock; clicking
 the pill brings its window forward, or back from minimized.

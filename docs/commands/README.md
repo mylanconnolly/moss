@@ -132,6 +132,7 @@ The filesystem, through the view of it the program was given.
 | [`stat`](stat.md) | Describe one file, folder or link. |
 | [`sync`](sync.md) | Have everything written so far put on the disk. |
 | [`tree`](tree.md) | Draw a folder and everything under it as text. |
+| [`view-file`](view-file.md) | Open a picture in the Pictures application. |
 | [`write`](write.md) | Put text in a file, replacing what it held. |
 
 ## The system
@@ -289,6 +290,7 @@ For a script that has a display: a window from a description, and the screen.
 | [`display-revert`](display-revert.md) | Give up a previewed resolution and go back. |
 | [`gui`](gui.md) | Open a window described by a state, a view and an update. |
 | [`page-info`](page-info.md) | Report the memory and state of a page in a window. |
+| [`picture-info`](picture-info.md) | Tell what picture this program was last handed. |
 | [`quit-window`](quit-window.md) | Ask a running window to close itself. |
 | [`restore-window`](restore-window.md) | Bring a running window forward by its title. |
 | [`sessionfont`](sessionfont.md) | Set or clear the session's font and appearance layer. |

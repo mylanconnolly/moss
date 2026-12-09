@@ -39,6 +39,7 @@ pub const Value = mshl.Value;
 const wf = @import("windowframe.zig");
 const widgets = @import("widgets.zig");
 const textkeys = @import("textkeys.zig");
+const guipicture = @import("guipicture.zig");
 const guipage = @import("guipage.zig");
 
 // The window frame — the chrome, the compositor surface, the drawing
@@ -173,6 +174,8 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // `page-info ID`: what the page domain behind a `page` leaf holds —
     // its memory against its budget, and whether it is alive.
     if (std.mem.eql(u8, name, "page-info")) return .{ .params = &.{.{ .name = "id", .shape = .string }}, .ret = .record };
+    // `picture-info`: the picture this program was last handed.
+    if (std.mem.eql(u8, name, "picture-info")) return .{ .ret = .record };
     if (std.mem.eql(u8, name, "display-info")) return .{ .ret = .record };
     if (std.mem.eql(u8, name, "display-modes")) return .{ .ret = .list };
     if (std.mem.eql(u8, name, "display-preview")) return .{ .params = &.{.{ .name = "mode", .shape = .string }}, .ret = .bool };
@@ -951,6 +954,48 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     return .{ .w = avail_w, .h = h };
 }
 
+/// `{ kind: "image", h, zoom, pan_x, pan_y }`: the picture this program
+/// was handed (`guipicture`), in the room offered (or `h`, 300 by
+/// default). `zoom` is a percentage of the picture's own size, or 0
+/// (the default) for the whole picture, never enlarged; `pan_x` and
+/// `pan_y`, 0 to 1000, say where in a picture larger than the leaf the
+/// leaf looks. With no picture the leaf is its ground and nothing else.
+var image_logged: [5]usize = @splat(0);
+fn layoutImage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usize, paint: bool) Size {
+    const h = @max(@as(usize, @intCast(std.math.clamp(intField(rec, "h", 300), 40, 4000))), avail_h);
+    if (!paint) return .{ .w = avail_w, .h = h };
+    const zoom: u32 = @intCast(std.math.clamp(intField(rec, "zoom", 0), 0, 800) * 10);
+    const place: guipicture.Placing = .{
+        .zoom = zoom,
+        .pan_x = @intCast(std.math.clamp(intField(rec, "pan_x", 500), 0, 1000)),
+        .pan_y = @intCast(std.math.clamp(intField(rec, "pan_y", 500), 0, 1000)),
+    };
+    const sx0 = wf.clip_x0;
+    const sy0 = wf.clip_y0;
+    const sx1 = wf.clip_x1;
+    const sy1 = wf.clip_y1;
+    wf.clip_x0 = @max(wf.clip_x0, x);
+    wf.clip_y0 = @max(wf.clip_y0, wf.clipY(y));
+    wf.clip_x1 = @min(wf.clip_x1, x + avail_w);
+    wf.clip_y1 = @min(wf.clip_y1, wf.clipY(y + h));
+    var ctx: BlitCtx = .{ .x = x, .y = y };
+    const drawn = guipicture.draw(avail_w, h, place, pal.bg, @ptrCast(&ctx), blitRow);
+    if (!drawn) fillRect(x, y, avail_w, h, pal.bg);
+    // Where it is, said when that changes (the page leaf's habit): a
+    // drill looks at the screen there.
+    const sy = wf.screenY(y);
+    if (drawn and sy >= 0 and (image_logged[0] != wf.win_x + x or image_logged[1] != wf.win_y + @as(usize, @intCast(sy)) or image_logged[2] != avail_w or image_logged[3] != h or image_logged[4] != zoom)) {
+        image_logged = .{ wf.win_x + x, wf.win_y + @as(usize, @intCast(sy)), avail_w, h, zoom };
+        var line: [128]u8 = undefined;
+        _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: image at {d},{d} size {d}x{d} zoom={d}", .{ image_logged[0], image_logged[1], avail_w, h, zoom / 10 }) catch "gui: image");
+    }
+    wf.clip_x0 = sx0;
+    wf.clip_y0 = sy0;
+    wf.clip_x1 = sx1;
+    wf.clip_y1 = sy1;
+    return .{ .w = avail_w, .h = h };
+}
+
 /// A leaf's zoom (percent, over the user's font scale), the session's
 /// appearance for the page's media queries, and its find.
 fn pageExtras(rec: mshl.Record) guipage.Extras {
@@ -1273,6 +1318,7 @@ fn leafLayout(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     if (std.mem.eql(u8, kind, "tabs")) return layoutTabs(rec, x, y, avail_w, paint);
     if (std.mem.eql(u8, kind, "meter")) return layoutMeter(rec, x, y, avail_w, paint);
     if (std.mem.eql(u8, kind, "page")) return layoutPage(rec, x, y, avail_w, avail_h, paint);
+    if (std.mem.eql(u8, kind, "image")) return layoutImage(rec, x, y, avail_w, avail_h, paint);
     return .{};
 }
 
@@ -2126,6 +2172,19 @@ fn callUpdate(it: *mshl.Interp, update: Value, state: Value, ev: Value) mshl.Err
 }
 
 pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
+    if (std.mem.eql(u8, name, "picture-info")) {
+        const i = &guipicture.info;
+        return try mshl.toValue(it.arena, .{
+            .present = i.present,
+            .ok = i.ok,
+            .name = try it.arena.dupe(u8, i.nameText()),
+            .width = @as(i64, i.w),
+            .height = @as(i64, i.h),
+            .bytes = @as(i64, @intCast(i.bytes)),
+            .format = i.format,
+            .why = i.why,
+        });
+    }
     if (std.mem.eql(u8, name, "apps")) {
         const ac = @import("appsclient.zig");
         var catalog: ac.Catalog = .{};
@@ -2679,6 +2738,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             // and never while minimized (nothing is on screen to update).
             if (ev.kind == 2) {
                 guipage.tick();
+                guipicture.tick();
                 // A page's news first: an event for `update`, or a fresh
                 // commit to blit.
                 if (guipage.take()) |pe| {

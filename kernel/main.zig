@@ -1018,7 +1018,10 @@ fn fontscaleTestWorker(_: u64) void {
 /// holds a display), so the session domain runs a GUI shell as the user
 /// instead of a shell on a terminal; the host signs in and logs out of it.
 fn guishellTestWorker(_: u64) void {
-    systemDrill("guishell");
+    // Two minutes: it signs in, opens Settings, the Terminal, Files, the
+    // Editor and now Pictures (whose picture it types in, byte by
+    // byte), and under the gate's load that is past the default minute.
+    systemDrillWithin("guishell", 120);
 }
 /// The non-admin settings drill: the same guishell profile (via -append),
 /// but the host signs in as bob (no `admin: true`), so the session's conf

@@ -883,6 +883,9 @@ pub const ImageId = enum(u64) {
     xhci = 64,
     usbhid = 65,
     passform = 66,
+    /// The picture viewer: the script runner built with a region for
+    /// a picture's pixels (user/pictures.zig).
+    pictures = 67,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1340,9 +1343,13 @@ pub const CapTag = enum(u64) {
     /// `docs/`, the pages the site is built from): what `help` reads.
     /// A session manager forwards it to its sessions.
     docs = 44,
+    /// The picture broker (a second selected-document broker, whose
+    /// documents are pictures): what Files offers a picture through.
+    /// Its receiver is the viewer's `documents`.
+    pictures = 45,
 };
 
-pub const cap_tag_count = 45;
+pub const cap_tag_count = 46;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver

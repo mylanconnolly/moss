@@ -4,6 +4,10 @@
 pub const max_bytes = 256 * 1024;
 pub const name_offset = max_bytes;
 pub const pages = 65;
+/// A picture broker's documents are not text and are not held whole:
+/// the recipient reads one in pieces (`read_at`, at most `max_bytes`
+/// each, into the same buffer), up to this much in all.
+pub const max_picture_bytes = 48 << 20;
 pub const Req = union(enum(u64)) {
     register: void,
     attach_buf: void,
@@ -17,6 +21,11 @@ pub const Req = union(enum(u64)) {
     cancel_offer: struct { ticket: u64 },
     /// Exported receiver capability only; transfers a selected-document channel.
     take: void,
+    /// A picture broker's document only: up to `max` bytes of the
+    /// selected file from `off`, into the buffer's data area. The reply
+    /// is `bytes`; a text broker refuses it, as a picture broker
+    /// refuses `load`, `open` and the saves.
+    read_at: struct { off: u64, max: u64 },
     save: struct { len: u64 },
     save_as: struct { len: u64 },
     /// Chooser only (the badge the broker minted for it in `hello`): wait
@@ -40,6 +49,9 @@ pub const Resp = union(enum(u64)) {
     /// A dialog job for the chooser: saving or opening, with the initial
     /// name (name_len bytes at name_offset in the chooser's buffer).
     job: struct { saving: u64, name_len: u64 },
+    /// `len` bytes of the file are in the data area; `total` is its
+    /// size; its name (name_len bytes) is at name_offset.
+    bytes: struct { len: u64, total: u64, name_len: u64 },
 };
 
 /// The broker's one call on the chooser, right after init started it: the
@@ -63,4 +75,5 @@ pub const Error = enum(u64) {
     not_file,
     busy,
     commit_uncertain,
+    not_picture,
 };

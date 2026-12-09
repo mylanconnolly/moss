@@ -106,7 +106,9 @@ pub const Event = struct {
     text: [2048]u8 = undefined,
     text_len: usize = 0,
 
-    pub const Kind = enum { title, url, load, hover, crashed, unavailable, download, found, selection, focus };
+    /// `picture` is not a page's: a viewer was handed one (`guipicture`),
+    /// and the news travels the same way.
+    pub const Kind = enum { title, url, load, hover, crashed, unavailable, download, found, selection, focus, picture };
 
     pub fn idText(e: *const Event) []const u8 {
         return e.id[0..e.id_len];

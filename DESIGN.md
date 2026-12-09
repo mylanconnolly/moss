@@ -7045,6 +7045,64 @@ block makes what it drops. (4) Laziness moves an error to where the
 list is made, and `try { xs | map { … } }` still catches it because
 `try` makes what it is given.
 
+### Pictures: a second broker, and a viewer that holds one file (as built, 2026-12-09)
+
+The first application whose input is not text. Three things had to
+exist, and none of them is the application.
+
+**A picture reaches it as a document.** Files hands a text file to
+the Editor through the selected-document broker (`filepicker`): the
+broker is given a fresh view of the file's folder and the file's
+name, and the Editor gets an endpoint that reads and writes that one
+file. A picture goes the same way through the same program run a
+second time (`picturebroker`, `arg: 2`). It is a second broker and
+not a second kind of document in one, because a broker has one queue
+and one receiver, and whoever holds the receiver takes what is next:
+the viewer decodes files from anywhere, and its receiver must not be
+able to take a text document on its way to the Editor. In picture
+mode the broker does not load the file (a document buffer is 256 KiB
+and a photograph is megabytes): it checks that it is a regular file
+of at most 48 MB that begins as a PNG, a JPEG or a GIF does, and
+serves it in pieces (`read_at`). It decodes nothing; it holds a
+read-only view of the home, and the decoder is the viewer's. Files
+picks the broker by the file's name (`view-file` or `edit-file`), and
+the broker looks at the file.
+
+**The viewer is the script runner with memory for pixels.** A decoded
+picture is four bytes a pixel, and a script has a megabyte. The
+runtime does the work (`user/guipicture.zig`): it polls the receiver
+on the GUI loop's tick, reads the file into the top of a region,
+decodes from the bottom (lib/image), and keeps a window's worth of
+scaled pixels above what the decoder left. The script is told a
+picture came and asks what it is (`picture-info`); an `image` leaf
+draws it. The region is the root file's to declare
+(`picture_region_bytes`): `user/pictures.zig` is `mshrun` built again
+with 72 MB of it, so only the viewer reserves it, where a region in
+`mshrun` itself would have been charged to every script that runs.
+
+**What it holds.** `documents` (the picture broker's receiver), the
+display and the fonts. No view, no network, no spawner.
+
+Scaling: shown smaller, a screen pixel is the average of up to
+sixteen of the picture's, spread over the ones it covers; shown
+larger, it is the one it falls in. The result is kept until the
+picture, the leaf's size, the zoom or the place changes.
+
+Lessons: (1) A unit file naming an image that is not in
+`shared.ImageId` is dropped without a word, and the failure shows up
+as "could not start" in another program: the list in `build.zig` and
+the enum are two places, and `init` says nothing of a unit it could
+not read. (2) A region reserved at spawn is a budget question before
+it is a memory one: 160 MB did not fit a session's 360, and 72 does;
+the size of a picture that can be shown is what the session's budget
+leaves. (3) A window is sized by what its view first answers, so a
+view that grows when its content arrives leaves the content below
+the fold: the picture's place is in the tree from the start.
+(4) `write` showed a bytes value as the words `<bytes: 114>`; it
+writes the bytes now, which is how the drill makes its picture.
+(5) The launcher's refusal said "could not start" and not what init
+had answered; it says now.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

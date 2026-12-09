@@ -73,6 +73,20 @@ def crumb [state] {
   }
 }
 
+# A file that goes to Pictures and not to the Editor: by its name's
+# ending, since that is all a listing says of a file. The broker looks
+# at the file itself before it offers it, and says so when the name
+# lied.
+def is-picture [name] {
+  match ($name | split "." | last) {
+    "png" => true; "PNG" => true
+    "jpg" => true; "JPG" => true
+    "jpeg" => true; "JPEG" => true
+    "gif" => true; "GIF" => true
+    _ => false
+  }
+}
+
 let final = (gui {
     init:  { path: "", depth: 0, node: 0, note: "" }
     title: "Files"
@@ -156,12 +170,21 @@ let final = (gui {
               true => (match $state.node {
                   0 => (match (fs-rows (join-path $state.path $ev.row)) {
                       ok _ => { { path: (join-path $state.path $ev.row), depth: $state.depth, node: 0, note: "" } }
-                      _ => (match (edit-file (join-path $state.path $ev.row)) {
-                          ok _ => {
-                            echo ("files: sent to editor " + (join-path $state.path $ev.row))
-                            { path: $state.path, depth: $state.depth, node: $state.node, note: "Sent to Editor" }
-                          }
-                          err $why => { { path: $state.path, depth: $state.depth, node: $state.node, note: $why } }
+                      _ => (match (is-picture $ev.row) {
+                          true => (match (view-file (join-path $state.path $ev.row)) {
+                              ok _ => {
+                                echo ("files: sent to pictures " + (join-path $state.path $ev.row))
+                                { path: $state.path, depth: $state.depth, node: $state.node, note: "Sent to Pictures" }
+                              }
+                              err $why => { { path: $state.path, depth: $state.depth, node: $state.node, note: $why } }
+                            })
+                          _ => (match (edit-file (join-path $state.path $ev.row)) {
+                              ok _ => {
+                                echo ("files: sent to editor " + (join-path $state.path $ev.row))
+                                { path: $state.path, depth: $state.depth, node: $state.node, note: "Sent to Editor" }
+                              }
+                              err $why => { { path: $state.path, depth: $state.depth, node: $state.node, note: $why } }
+                            })
                         })
                     })
                   _ => (match (browse-rows $state.node (join-path $state.path $ev.row)) {

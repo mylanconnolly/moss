@@ -3839,6 +3839,14 @@ fn desktopSignIn(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, user: [
 /// bar applies her saved scale to the whole session), the dock launches the
 /// settings app (admin-editable) and a demo window, and the top bar's system
 /// menu logs her out — tearing the whole session down.
+/// The drill's picture: a 6 by 4 PNG (colour type 2), blue 200 in every
+/// pixel, as the numbers `to-bytes` takes, in three runs.
+const drill_png = [3][]const u8{
+    "137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 6, 0, 0, 0, 4, 8, 2, 0, 0, 0, 34, 102, 217, 20, 0, 0, 0, 57, 73",
+    "68, 65, 84, 120, 218, 13, 200, 65, 1, 0, 48, 12, 2, 49, 228, 84, 4, 34, 42, 7, 57, 21, 129, 136, 147, 181, 229, 25, 73, 140, 88, 17, 113, 2, 33, 153, 49, 107",
+    "98, 206, 224, 95, 97, 194, 134, 132, 11, 228, 87, 153, 178, 37, 229, 10, 229, 1, 190, 32, 36, 145, 160, 171, 180, 145, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130",
+};
+
 fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     var q = qmpConnect(qmpPort()) catch {
         reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
@@ -4006,6 +4014,16 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(500);
     if (!q.typeText("write zz-one.txt \"First Files document\"; write zz-two.txt \"Second Files document\"") or !q.sendKey("ret")) return sfail(spec, log_path, "seed Files handoff documents");
     sleepMs(700);
+    // A picture: a 6 by 4 PNG whose every pixel has 200 of blue, written
+    // as bytes from the prompt. (One file more and the listing scrolls,
+    // and the rows below are clicked by where they are.)
+    // In three lines: a prompt's line holds a few hundred characters.
+    if (!q.typeText("let a = [" ++ drill_png[0] ++ "]") or !q.sendKey("ret")) return sfail(spec, log_path, "seed the picture");
+    sleepMs(500);
+    if (!q.typeText("let b = [" ++ drill_png[1] ++ "]") or !q.sendKey("ret")) return sfail(spec, log_path, "seed the picture");
+    sleepMs(500);
+    if (!q.typeText("write zy-pic.png (to-bytes ($a + $b + [" ++ drill_png[2] ++ "]))") or !q.sendKey("ret")) return sfail(spec, log_path, "seed the picture");
+    sleepMs(700);
     if (!q.typeText("exit")) return sfail(spec, log_path, "type exit");
     _ = q.sendKey("ret");
     if (!try waitLogN(log_path, "dock: running terminal=false", 1, "shell did not exit", spec, polls)) return false;
@@ -4131,6 +4149,38 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "w")) return false;
     if (!try waitLogN(log_path, "editor: tab 2/2 zz-two.txt", 2, "duplicate handoff tab did not close", spec, polls)) return false;
     sleepMs(300);
+    // A picture goes to Pictures, by another broker: the viewer is handed
+    // that one file and shows it. Its row sorts just before the two
+    // documents'.
+    if (!clickScanout(&q, files[0], files[1])) return false;
+    sleepMs(250);
+    const pic_y = one_y - fg[2];
+    if (!clickScanout(&q, fg[0], pic_y)) return false;
+    sleepMs(80);
+    if (!clickScanout(&q, fg[0], pic_y)) return false;
+    if (!try waitLogN(log_path, "pictures: showing zy-pic.png 6x4 PNG", 1, "the viewer did not decode the picture it was handed", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: image at ", 1, "the viewer never drew the picture", spec, polls)) return false;
+    sleepMs(700);
+    {
+        const content = readLog(log_path);
+        const at = std.mem.lastIndexOf(u8, content, "gui: image at ").?;
+        const line = content[at..@min(content.len, at + 96)];
+        const ix = parseAfter(line, "at ") orelse return sfail(spec, log_path, "parse the picture's place");
+        const iy = parseAfter(line, ",") orelse return sfail(spec, log_path, "parse the picture's place");
+        const iw = parseAfter(line, "size ") orelse return sfail(spec, log_path, "parse the picture's size");
+        const ih = parseAfter(line, "x") orelse return sfail(spec, log_path, "parse the picture's size");
+        _ = q.screendump(check_dir ++ "/pictures.ppm");
+        const shot = readPpm(check_dir ++ "/pictures.ppm") orelse return sfail(spec, log_path, "read the Pictures screendump");
+        // Shown whole and never enlarged, it is 6 by 4 in the middle of
+        // its leaf: the pixel there is the picture's (200 of blue), and
+        // the leaf's corner is the window's ground.
+        const mid = pixelAt(shot, ix + iw / 2, iy + ih / 2);
+        const corner = pixelAt(shot, ix + 4, iy + 4);
+        if (mid[2] < 190 or mid[2] > 210 or (corner[0] == mid[0] and corner[1] == mid[1] and corner[2] == mid[2])) return sfail(spec, log_path, "the picture's pixels are not on the screen");
+    }
+    if (!try openAppMenu(spec, log_path, polls, &q, "Window", 1280, 1024)) return false;
+    if (!q.sendKey("end") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "pictures: closed", 1, "Pictures did not close", spec, polls)) return false;
     // The selected view belongs to the document now; closing Files must not
     // revoke it or leave the editor dependent on the sender process.
     if (!clickScanout(&q, files[0], files[1])) return false;
@@ -6780,6 +6830,8 @@ const Qmp = struct {
                 ':' => "semicolon",
                 '_' => "minus",
                 '&' => "7",
+                '$' => "4",
+                '+' => "equal",
                 else => null,
             };
             if (shifted) |key| {
@@ -6795,6 +6847,8 @@ const Qmp = struct {
                     '=' => "equal",
                     ';' => "semicolon",
                     ',' => "comma",
+                    '[' => "bracket_left",
+                    ']' => "bracket_right",
                     else => return false,
                 };
                 if (!q.sendKey(qcode)) return false;

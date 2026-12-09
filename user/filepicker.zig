@@ -35,6 +35,13 @@ const Client = struct {
     offered_at: u64 = 0, // cycles when the sender committed (enqueue)
 };
 const receiver_badge: u64 = 1;
+/// The second kind of broker (`arg` bit 1): its documents are pictures,
+/// offered by Files and read in pieces by the viewer. It is a separate
+/// program from the text broker and not a mode of one queue, so that
+/// the viewer, whose business is parsing files from anywhere, holds a
+/// receiver that can only ever be handed pictures: there is one queue
+/// to a broker, and whoever holds its receiver takes what is next.
+var pictures: bool = false;
 const ClientSlab = struct {
     next: ?*ClientSlab = null,
     count: usize = 0,
@@ -182,7 +189,9 @@ fn offerDocument(chan: u64, sender: *Client, parent_view: u64, name_len: u64) p.
         _ = usys.warn(glog, "filepicker: offer refused: the view would not take the buffer");
         return failure(error.Unavailable);
     }
-    _ = file.load(parent_view, documentBuffer(offered_client), basename, &scratch) catch |err| {
+    // A picture is looked at, not loaded: it is far larger than the
+    // text this buffer holds, and it is read later in pieces.
+    _ = (if (pictures) file.checkPicture(parent_view, documentBuffer(offered_client), basename) else if (file.load(parent_view, documentBuffer(offered_client), basename, &scratch)) |text| @as(u64, text.len) else |err| err) catch |err| {
         var l: [96]u8 = undefined;
         _ = usys.warn(glog, std.fmt.bufPrint(&l, "filepicker: offer refused: load failed ({s})", .{@errorName(err)}) catch "filepicker: offer refused: load failed");
         return failure(err);
@@ -212,6 +221,7 @@ fn failure(err: file.Error) p.Resp {
         error.NotFile => .not_file,
         error.TemporaryFileBusy => .busy,
         error.CommitUncertain => .commit_uncertain,
+        error.NotPicture => .not_picture,
         else => .unavailable,
     }) } };
 }
@@ -423,7 +433,8 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     _ = blob_va;
     _ = blob_len;
     glog = log_h;
-    if (arg == 1) queued_offer_ttl_s = 1;
+    if (arg & 1 != 0) queued_offer_ttl_s = 1;
+    pictures = arg & 2 != 0;
     const receiver = usys.chanMint(chan_h, receiver_badge);
     if (receiver.err != .ok) usys.exit(1);
     const setup = boot.takeExport(chan_h, receiver.data[1]);
@@ -566,7 +577,28 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             _ = usys.replyTypedTo(p.Resp, chan_h, failure(error.Unavailable), 0, r.token);
             continue;
         }
-        if (req != .open and req != .load and req != .save and req != .save_as) {
+        if (req == .read_at) {
+            // A piece of the one file this endpoint is for.
+            if (!pictures or c.selected_view == 0) {
+                _ = usys.replyTypedTo(p.Resp, chan_h, failure(error.Unavailable), 0, r.token);
+                continue;
+            }
+            const path = c.path[0..c.len];
+            const total = file.checkPicture(documentView(c), documentBuffer(c), path) catch |err| {
+                _ = usys.replyTypedTo(p.Resp, chan_h, failure(err), 0, r.token);
+                continue;
+            };
+            const dst: [*]u8 = @ptrFromInt(c.va);
+            const want: usize = @intCast(@min(req.read_at.max, p.max_bytes));
+            const got = file.readPiece(documentView(c), documentBuffer(c), path, req.read_at.off, dst[0..want]) catch |err| {
+                _ = usys.replyTypedTo(p.Resp, chan_h, failure(err), 0, r.token);
+                continue;
+            };
+            @memcpy(dst[p.name_offset..][0..c.len], path);
+            _ = usys.replyTypedTo(p.Resp, chan_h, .{ .bytes = .{ .len = got, .total = total, .name_len = c.len } }, 0, r.token);
+            continue;
+        }
+        if (pictures or (req != .open and req != .load and req != .save and req != .save_as)) {
             _ = usys.replyTypedTo(p.Resp, chan_h, failure(error.Unavailable), 0, r.token);
             continue;
         }

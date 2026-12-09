@@ -37,6 +37,8 @@ pub const Fs = struct {
     root: u64,
     /// A host-provided, capability-scoped selected-document handoff.
     edit: ?*const fn (u64, [*]u8, []const u8) ?[]const u8 = null,
+    /// The same for a picture, to the viewer.
+    show: ?*const fn (u64, [*]u8, []const u8) ?[]const u8 = null,
     /// The stores `use NAME` consults, in order (the user's own, then
     /// the system's); absent ones are null.
     stores: []const ?Store = &.{},
@@ -79,7 +81,7 @@ const module_result = mshl.resultShape(.string, module_err);
 const df_shape = mshl.shapeOf(Df);
 const path_param = Param{ .name = "path", .shape = .string };
 
-pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "read-lines", "write", "append", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file" };
+pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "read-lines", "write", "append", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file", "view-file" };
 
 // `fs-rows` returns rows ready for the GUI `list` widget: `{ id, cells, icon }`
 // where cells are display strings (name, friendly kind, human size), directories first then alphabetical. Built with
@@ -90,7 +92,7 @@ const edit_result = mshl.resultShape(.nothing, .string);
 
 /// The signature of a file command; null when the name is not one.
 pub fn signature(name: []const u8) ?Signature {
-    if (is(name, "edit-file")) return .{ .params = &.{path_param}, .ret = edit_result };
+    if (is(name, "edit-file") or is(name, "view-file")) return .{ .params = &.{path_param}, .ret = edit_result };
     if (is(name, "ls")) return .{ .params = &.{.{ .name = "path", .shape = .string, .optional = true }}, .ret = ls_result };
     if (is(name, "tree")) return .{ .params = &.{.{ .name = "path", .shape = .string, .optional = true }}, .rest = .any, .ret = .string };
     if (is(name, "cat") or is(name, "open")) return .{ .params = &.{path_param}, .ret = text_result };
@@ -144,6 +146,12 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
         const edit = fs.edit orelse return try errName(it, "Opening in Editor is unavailable in this session.");
         const target = try fs.resolve(it, args[0].str);
         if (edit(target.chan, target.buf, target.path)) |why| return try errName(it, why);
+        return try okv(it, Value.nothing);
+    }
+    if (is(name, "view-file")) {
+        const show = fs.show orelse return try errName(it, "Opening in Pictures is unavailable in this session.");
+        const target = try fs.resolve(it, args[0].str);
+        if (show(target.chan, target.buf, target.path)) |why| return try errName(it, why);
         return try okv(it, Value.nothing);
     }
     if (is(name, "ls")) return try lsTable(fs, it, if (args.len > 0) args[0].str else "");
@@ -200,17 +208,21 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
             .ok => |st| if (st.typ == @intFromEnum(shared.FsType.dir)) return try errWord(it, .denied),
             .err => |e| return try errWord(it, e),
         }
-        lines_source = .{ .ctx = @constCast(@ptrCast(fs)), .read = readPiece };
+        lines_source = .{ .ctx = @ptrCast(@constCast(fs)), .read = readPiece };
         return try okv(it, try it.linesOf(&lines_source, .{ .str = try a.dupe(u8, args[0].str) }));
     }
     if (is(name, "write")) {
+        // Bytes are written as they are: shown as text they were the
+        // words "<bytes: 114>", and a script could not make a file
+        // that was not text.
+        if (args[1] == .bytes) return try doneResult(it, try writeFileR(fs, it, args[0].str, args[1].bytes));
         var text: std.ArrayList(u8) = .empty;
         try mshl.renderInline(args[1], a, &text);
         return try doneResult(it, try writeFileR(fs, it, args[0].str, text.items));
     }
     if (is(name, "append")) {
         var text: std.ArrayList(u8) = .empty;
-        try mshl.renderInline(args[1], a, &text);
+        if (args[1] == .bytes) try text.appendSlice(a, args[1].bytes) else try mshl.renderInline(args[1], a, &text);
         const t = try fs.resolve(it, args[0].str);
         return try doneResult(it, appendFileR(t.chan, t.buf, t.path, text.items));
     }

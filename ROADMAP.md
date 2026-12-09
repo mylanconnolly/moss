@@ -199,6 +199,31 @@ text scales, and resolutions. The following follow-ons are recorded for later;
 they are not prerequisites for this GUI work or a commitment to build them all
 at once.
 
+**Pictures (2026-12-09, asked for by the user: an image viewer, help
+and software update as the first applications the desktop lacks).**
+A PNG, a JPEG or a GIF opened in Files is shown in a new application,
+whole, larger or smaller, with the view moved over it by buttons. The
+decoders were there (the browser's); what was not was a way for a
+picture to reach a program, a place to hold its pixels, and a widget
+to draw it (DESIGN: Pictures). Files offers the picture through a
+second instance of the document broker, which looks at the file's
+first bytes and serves it in pieces; the viewer holds that broker's
+receiver and nothing else of the user's, no view and no network. It
+is the script runner built with a 72 MB region, so its script is
+sixty lines and no other script pays for the region. `write` writes a
+bytes value as bytes. The `guishell` drill makes a 6 by 4 PNG at the
+prompt, opens it from Files and reads its blue off the screen. Open:
+no Open of its own (the broker's chooser is the text broker's), no
+next or previous (it is not given the folder, by design; a broker
+that can be asked for the file after this one would do it), no
+dragging, rotating or printing; an animated GIF is its first frame;
+about twelve megapixels at most, since the picture is decoded whole
+into memory reserved against a session's 360 MB (a decoder that
+scales as it reads would lift that); scaling at full size is
+exercised by no test (the drill's picture is 6 by 4); Files decides
+by the name's ending, so a picture without one goes to the Editor and
+is refused there as not text. Help and software update are next.
+
 **The serial console has a door (2026-12-08, asked for by the user).**
 Its shell is not a session: it holds the whole filesystem, the
 network's control endpoint and the installer, and until now it gave

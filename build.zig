@@ -717,6 +717,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "xhci", .src = "user/xhci.zig" },
         .{ .name = "usbhid", .src = "user/usbhid.zig" },
         .{ .name = "passform", .src = "user/passform.zig" },
+        .{ .name = "pictures", .src = "user/pictures.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -1058,6 +1059,8 @@ pub fn build(b: *std.Build) void {
         "scripts/demo.msh",                  "scripts/gui-shell.msh",
         "conf/skel/font.msh",                "conf/sessiongui/medit.msh",
         "conf/units/gui-medit.msh",          "conf/sessiongui/filepicker.msh",
+        "conf/sessiongui/pictures.msh",      "conf/sessiongui/picturebroker.msh",
+        "scripts/pictures.msh",
         "conf/units/editor-filepicker.msh",  "conf/sessiongui/chooser.msh",
         "conf/units/chooser.msh",            "conf/units/uart.msh",
         "conf/units/ramblk.msh",             "conf/units/msh-serial.msh",

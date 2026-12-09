@@ -101,7 +101,7 @@ pub const Client = struct {
             else => return error.InvalidReply,
         }
     }
-    fn fail(code: u64) error{ FileNotFound, InvalidPath, NotFile, DocumentBusy, ReadOnly, DiskFull, NotText, FileTooLarge, SaveUncertain, DocumentUnavailable } {
+    fn fail(code: u64) error{ FileNotFound, InvalidPath, NotFile, DocumentBusy, ReadOnly, DiskFull, NotText, NotPicture, FileTooLarge, SaveUncertain, DocumentUnavailable } {
         return switch (code) {
             @intFromEnum(p.Error.not_found) => error.FileNotFound,
             @intFromEnum(p.Error.bad_path) => error.InvalidPath,
@@ -110,10 +110,35 @@ pub const Client = struct {
             @intFromEnum(p.Error.read_only) => error.ReadOnly,
             @intFromEnum(p.Error.no_space) => error.DiskFull,
             @intFromEnum(p.Error.not_text) => error.NotText,
+            @intFromEnum(p.Error.not_picture) => error.NotPicture,
             @intFromEnum(p.Error.too_large) => error.FileTooLarge,
             @intFromEnum(p.Error.commit_uncertain) => error.SaveUncertain,
             else => error.DocumentUnavailable,
         };
+    }
+    /// A picture broker's document, a piece at a time: up to `dst.len`
+    /// bytes from `off` (a call carries at most `max_bytes`), and the
+    /// file's whole size. The name is set as `load` sets it.
+    pub fn readAt(self: *Client, off: u64, dst: []u8) !struct { len: usize, total: u64 } {
+        if (self.chan == 0 or self.va == 0) return error.DocumentUnavailable;
+        const want = @min(dst.len, p.max_bytes);
+        const r = switch (usys.callTyped(p.Req, p.Resp, self.chan, .{ .read_at = .{ .off = off, .max = want } }, 0)) {
+            .ok => |v| v,
+            .err => return error.DocumentUnavailable,
+        };
+        switch (r) {
+            .bytes => |b| {
+                if (b.len > want or b.name_len > self.name.len) return error.InvalidReply;
+                const src: [*]const u8 = @ptrFromInt(self.va);
+                @memcpy(dst[0..@intCast(b.len)], src[0..@intCast(b.len)]);
+                @memcpy(self.name[0..@intCast(b.name_len)], src[p.name_offset..][0..@intCast(b.name_len)]);
+                self.name_len = @intCast(b.name_len);
+                self.read_only = true;
+                return .{ .len = @intCast(b.len), .total = b.total };
+            },
+            .failed => |f| return fail(f.code),
+            else => return error.InvalidReply,
+        }
     }
     pub fn load(self: *Client) !?[]const u8 {
         return self.request(.load);

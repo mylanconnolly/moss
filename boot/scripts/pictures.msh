@@ -1,0 +1,83 @@
+# Pictures: the picture Files handed over, and nothing else.
+#
+# A picture arrives as an event (`{ id: "picture" }`) when the runtime
+# has read and decoded it; `picture-info` says what it is, or why it
+# could not be shown. The window shows it whole to begin with. Zoom
+# enlarges it by steps; while it is larger than the window the arrows
+# move the view over it.
+#
+# State: { zoom, x, y }. zoom is a percentage of the picture's own
+# size, 0 for "the whole picture"; x and y are where the view is, 0 to
+# 1000 across what does not fit.
+
+def step-up [z] { match $z { 0 => 100; _ => (if $z >= 800 { 800 } else { $z * 2 }) } }
+def step-down [z] { if $z <= 25 { 25 } else { $z / 2 } }
+def nudge [v, by] {
+  let n = $v + $by
+  if $n < 0 { 0 } else { if $n > 1000 { 1000 } else { $n } }
+}
+def size-text [n] {
+  if $n >= 1048576 { (str ($n / 1048576)) + " MB" } else { if $n >= 1024 { (str ($n / 1024)) + " KB" } else { (str $n) + " bytes" } }
+}
+
+let final = (gui {
+    init:  { zoom: 0, x: 500, y: 500 }
+    title: "Pictures"
+    width: 900
+    tick:  500
+    view: (fn [state] {
+        let p = (picture-info)
+        let moving = ($p.ok and $state.zoom != 0)
+        # The picture's place is always in the window, so the window is
+        # the size a picture needs before one has come.
+        {
+          kind: "column"
+          gap:  10
+          children: [
+            {
+              kind: "row"
+              gap:  8
+              children: [
+                { kind: "button", id: "fit", label: "Whole", disabled: (not $moving) }
+                { kind: "button", id: "smaller", icon: "magnifying-glass-minus", label: "Smaller", disabled: (not $moving) }
+                { kind: "button", id: "larger", icon: "magnifying-glass-plus", label: "Larger", disabled: (not $p.ok) }
+                { kind: "button", id: "left", label: "Left", disabled: (not $moving) }
+                { kind: "button", id: "right", label: "Right", disabled: (not $moving) }
+                { kind: "button", id: "up", label: "Up", disabled: (not $moving) }
+                { kind: "button", id: "down", label: "Down", disabled: (not $moving) }
+              ]
+            }
+            { kind: "image", id: "picture", h: 520, grow: true, zoom: $state.zoom, pan_x: $state.x, pan_y: $state.y }
+            {
+              kind:  "label"
+              muted: true
+              wrap:  true
+              text: (match $p.present {
+                  true => (match $p.ok {
+                      true => ($p.name + " · " + (str $p.width) + " × " + (str $p.height) + " · " + $p.format + " · " + (size-text $p.bytes) + " · " + (match $state.zoom {
+                            0 => "whole picture"
+                            $z => ((str $z) + "%")
+                          }))
+                      _ => ($p.name + ": " + $p.why)
+                    })
+                  _ => "Open a picture from Files: a PNG, a JPEG or a GIF."
+                })
+            }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "picture" => { zoom: 0, x: 500, y: 500 }
+          "fit" => ($state | merge { zoom: 0, x: 500, y: 500 })
+          "larger" => ($state | merge { zoom: (step-up $state.zoom) })
+          "smaller" => ($state | merge { zoom: (step-down $state.zoom) })
+          "left" => ($state | merge { x: (nudge $state.x -125) })
+          "right" => ($state | merge { x: (nudge $state.x 125) })
+          "up" => ($state | merge { y: (nudge $state.y -125) })
+          "down" => ($state | merge { y: (nudge $state.y 125) })
+          _ => $state
+        }
+      })
+  })
+"pictures: closed"

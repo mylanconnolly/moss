@@ -20,6 +20,7 @@ pub const Error = error{
     Unavailable,
     TemporaryFileBusy,
     CommitUncertain,
+    NotPicture,
 };
 
 pub fn message(err: Error) []const u8 {
@@ -34,6 +35,7 @@ pub fn message(err: Error) []const u8 {
         error.Unavailable => "The filesystem is unavailable. Your edits are still here.",
         error.TemporaryFileBusy => "Unable to reserve a temporary file. Try saving again.",
         error.CommitUncertain => "The file was replaced, but its disk flush failed. Keep your edits and retry.",
+        error.NotPicture => "This file is not a PNG, JPEG or GIF picture.",
     };
 }
 
@@ -62,6 +64,47 @@ pub fn validatePath(path: []const u8) Error!void {
 pub fn validateText(data: []const u8) Error!void {
     if (data.len > max_bytes) return error.TooLarge;
     if (std.mem.indexOfScalar(u8, data, 0) != null or !std.unicode.utf8ValidateSlice(data)) return error.NotText;
+}
+
+/// What a picture broker asks of a file before it offers it: a regular
+/// file, not larger than a picture may be, that begins as a PNG, a JPEG
+/// or a GIF does. Nothing is decoded here: the broker holds the user's
+/// home, and a picture's decoder belongs in the program that shows it.
+pub fn checkPicture(chan: u64, buf: [*]u8, path: []const u8) Error!u64 {
+    try validatePath(path);
+    if (chan == 0) return error.Unavailable;
+    const st = switch (fs.fsStatR(chan, buf, path)) {
+        .ok => |value| value,
+        .err => |err| return convert(err),
+    };
+    if (st.typ != @intFromEnum(shared.FsType.file)) return error.NotFile;
+    if (st.size > shared.picker.max_picture_bytes) return error.TooLarge;
+    var head: [8]u8 = @splat(0);
+    const n = try readPiece(chan, buf, path, 0, &head);
+    const png = n >= 8 and std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n");
+    const jpeg = n >= 3 and head[0] == 0xff and head[1] == 0xd8 and head[2] == 0xff;
+    const gif = n >= 6 and (std.mem.eql(u8, head[0..6], "GIF87a") or std.mem.eql(u8, head[0..6], "GIF89a"));
+    if (!png and !jpeg and !gif) return error.NotPicture;
+    return st.size;
+}
+
+/// Up to `dst.len` bytes of a file from `off`: how many there were.
+pub fn readPiece(chan: u64, buf: [*]u8, path: []const u8, off: u64, dst: []u8) Error!usize {
+    const fd = switch (fs.fsOpen(chan, buf, path, 0)) {
+        .fd => |value| value,
+        .err => |err| return convert(err),
+    };
+    defer fs.fsClose(chan, fd);
+    var got: usize = 0;
+    while (got < dst.len) {
+        const want = @min(shared.fs_max_io, dst.len - got);
+        const n = fs.fsReadAt(chan, fd, off + got, want) orelse return error.Unavailable;
+        if (n > want) return error.Unavailable;
+        if (n == 0) break;
+        @memcpy(dst[got .. got + n], buf[0..n]);
+        got += n;
+    }
+    return got;
 }
 
 /// `dst` is scratch storage: failure can alter it, so only replace the document

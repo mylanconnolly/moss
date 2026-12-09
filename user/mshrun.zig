@@ -52,8 +52,12 @@ const stack_reserve = 176 << 10;
 /// told it is one.
 const stack_room = 4 << 20;
 
+/// The name the image carries: `mshrun`, or what a program built from
+/// this one with something more calls itself (`user/pictures.zig`).
+const image_name = if (@hasDecl(@import("root"), "runner_image_name")) @import("root").runner_image_name else "mshrun";
+
 comptime {
-    asm (usys.imageHeaderStack("mshrun", stack_pages));
+    asm (usys.imageHeaderStack(image_name, stack_pages));
 }
 
 pub const panic = std.debug.FullPanic(uPanic);
@@ -111,7 +115,7 @@ fn poolBusy() usize {
     return busy;
 }
 var host_ctx: u8 = 0;
-var fs_ctx = fscmds.Fs{ .edit = @import("documentlaunch.zig").open, .resolve = resolve, .root = 0, .derive = viewDerive, .leave = viewLeave, .depth = viewDepth };
+var fs_ctx = fscmds.Fs{ .edit = @import("documentlaunch.zig").open, .show = @import("documentlaunch.zig").view, .resolve = resolve, .root = 0, .derive = viewDerive, .leave = viewLeave, .depth = viewDepth };
 /// The stores `use NAME` reads a module from: `img/` in the view when
 /// there is one, and the system store when the manifest gives it.
 var stores: [2]?fscmds.Store = .{ null, null };
@@ -378,6 +382,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     };
     @import("clipboard.zig").authority = setup.cap(.clip);
     @import("documentlaunch.zig").setup(setup.cap(.picker), init_cap, setup.cap(.display));
+    @import("documentlaunch.zig").setupPictures(setup.cap(.pictures));
+    @import("guipicture.zig").receiver = setup.cap(.documents);
+    @import("guipicture.zig").log_h = log_h;
     pickcmds.setup(setup.cap(.picker), log_h);
     @import("documentlaunch.zig").log_h = log_h;
     @import("appsclient.zig").authority = init_cap;

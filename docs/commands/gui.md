@@ -74,6 +74,7 @@ nothing.
 | `chart` | `title`, `caption`, `values`, `h` | A history graph. `values` is a list of numbers from 0 to 1000, the newest last. |
 | `meter` | `label`, `value`, or `labels`, `values` | One bar, or a bar for each of `values`, each from 0 to 1000. |
 | `breadcrumbs` | `id`, `path`, `root`, `can_lock`, `can_leave` | A path as a row of parts. A click on a part fires a list event with that part's path in `row`. |
+| `image` | `h`, `zoom`, `pan_x`, `pan_y` | The picture this program was handed (see [`picture-info`](picture-info.md)), in the room offered or `h` pixels tall (300 if left out). `zoom` is a percentage of its own size, or 0 for the whole picture, never enlarged. `pan_x` and `pan_y`, 0 to 1000, say where the view is over a picture larger than its place. With no picture it draws nothing. |
 | `page` | `id`, `url`, `nav`, `visible`, `h`, `scripts`, `zoom`, `find`, `find_nav`, `node`, `exit` | A web page in its own domain. Fires `{ id, kind, text, code }`. |
 
 Any child may also carry `flex` (its share of a row's width), `grow`

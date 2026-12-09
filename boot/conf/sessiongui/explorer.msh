@@ -12,6 +12,7 @@
   essential: false
   give: [
     { tag: picker, unit: filepicker }
+    { tag: pictures, unit: picturebroker }
     { tag: init, self: true }
     { tag: clip, unit: clipsvc }
     { tag: display, session: true }

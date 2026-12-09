@@ -1,0 +1,19 @@
+# The picture broker: the selected-document broker (`filepicker`) run a
+# second time, for pictures (`arg: 2`). Files offers it the one picture
+# the user opened, with a view of that picture's folder; the viewer is
+# handed an endpoint that reads that file and nothing else. It is a
+# separate broker from the Editor's because a broker has one queue and
+# one receiver: the viewer's business is decoding files from anywhere,
+# and its receiver must never be handed a text document on its way to
+# the Editor. It starts when Files first offers a picture.
+{
+  image:     filepicker
+  arg:       2
+  budget:    { user: 16mb }
+  grant:     [log]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: view, fs: "", ro: true }
+  ]
+}
