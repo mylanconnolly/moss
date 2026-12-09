@@ -28,8 +28,24 @@ many different items there are, not with how many items.
 2
 ```
 
-Each item is looked for among the ones kept, so a list with very many
-different items is slow to go through this way.
+An item is found among the ones kept by what it holds, so very many
+different items cost no more each than a few. What is kept is in the
+memory a program's names are kept in (1 MB at a shell and in a
+script), which is what bounds how many different items there can be.
+
+Two items are the same when they hold the same: a number is the same
+as another of the same worth (`1` and `1.0`), in an item and in the
+fields of a row; a record is the same whatever order its fields are
+in; a list must match item for item.
+
+```msh
+> [1, 1.0, 2, "1", 2.0] | uniq
+1
+2
+1
+> [{ a: 1, b: x }, { b: x, a: 1.0 }] | uniq | len
+1
+```
 
 ## Arguments
 

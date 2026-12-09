@@ -3027,7 +3027,15 @@ pub const Interp = struct {
         chunk: struct { src: *Iter, n: usize },
         /// What has been met is kept in a box of its own: it must
         /// outlast every item, and goes when the walk's caller does.
-        uniq: struct { src: *Iter, box: *Box, seen: std.ArrayList(Value) = .empty },
+        uniq: struct {
+            src: *Iter,
+            box: *Box,
+            seen: std.ArrayList(Value) = .empty,
+            /// Open addressing over `seen`: a slot holds an item's
+            /// place in it plus one, or 0. Kept under half full.
+            slots: []u32 = &.{},
+            hashes: std.ArrayList(u64) = .empty,
+        },
         lines: struct { from: *const Source, arg: Value, off: u64 = 0, data: []u8, pos: usize = 0, len: usize = 0, ended: bool = false },
         items: struct { from: *const Source, arg: Value },
     };
@@ -3128,19 +3136,25 @@ pub const Interp = struct {
                         self.leave(reg);
                         return null;
                     };
-                    const met = for (u.seen.items) |have| {
-                        if (sameItem(have, item)) break true;
-                    } else false;
+                    // Looked up by what it holds, so an item is found
+                    // among any number met before it in a step or two.
+                    const h = hashItem(item);
+                    var met = false;
+                    if (u.slots.len > 0) {
+                        var at = h & (u.slots.len - 1);
+                        while (u.slots[at] != 0) : (at = (at + 1) & (u.slots.len - 1)) {
+                            const i = u.slots[at] - 1;
+                            if (u.hashes.items[i] == h and sameRow(u.seen.items[i], item)) {
+                                met = true;
+                                break;
+                            }
+                        }
+                    }
                     if (met) {
                         _ = try self.leaveKeeping(reg, .nothing, born);
                         continue;
                     }
-                    const a = u.box.arena.allocator();
-                    const copy = dupValue(a, item) catch |e| {
-                        self.leaveFailed(reg);
-                        return e;
-                    };
-                    u.seen.append(a, copy) catch |e| {
+                    self.uniqKeep(u, item, h) catch |e| {
                         self.leaveFailed(reg);
                         return e;
                     };
@@ -3183,6 +3197,27 @@ pub const Interp = struct {
                 }
             },
         }
+    }
+
+    /// Remember an item `uniq` has not met before.
+    fn uniqKeep(self: *Interp, u: anytype, item: Value, h: u64) Error!void {
+        _ = self;
+        const a = u.box.arena.allocator();
+        if ((u.seen.items.len + 1) * 2 > u.slots.len) {
+            const bigger = try a.alloc(u32, @max(16, u.slots.len * 2));
+            @memset(bigger, 0);
+            for (u.hashes.items, 0..) |old, i| {
+                var at = old & (bigger.len - 1);
+                while (bigger[at] != 0) at = (at + 1) & (bigger.len - 1);
+                bigger[at] = @intCast(i + 1);
+            }
+            u.slots = bigger;
+        }
+        try u.seen.append(a, try dupValue(a, item));
+        try u.hashes.append(a, h);
+        var at = h & (u.slots.len - 1);
+        while (u.slots[at] != 0) at = (at + 1) & (u.slots.len - 1);
+        u.slots[at] = @intCast(u.seen.items.len);
     }
 
     /// A box that holds nothing yet, for memory that must outlast the
@@ -3655,34 +3690,10 @@ pub const Interp = struct {
             if (input.? == .seq) return try self.mkSeq(.{ .sort = .{ .src = input.?, .key = .nothing, .desc = args.len > 0 } });
             return try self.sortItems(input.?, args.len > 0);
         }
-        if (eql(u8, name, "uniq")) {
-            // Each item once, where it first stood. Items are few
-            // enough at a prompt that each is looked for among the kept.
-            const v = input.?;
-            switch (v) {
-                .seq => return try self.mkSeq(.{ .uniq = .{ .src = v } }),
-                .list => |l| {
-                    var out: std.ArrayList(Value) = .empty;
-                    next: for (l) |item| {
-                        for (out.items) |have| if (sameItem(have, item)) continue :next;
-                        try out.append(self.arena, item);
-                    }
-                    return .{ .list = out.items };
-                },
-                .table => |t| {
-                    var out: std.ArrayList([]const Value) = .empty;
-                    next: for (t.rows) |row| {
-                        have: for (out.items) |kept| {
-                            for (kept, row) |a, b| if (!sameItem(a, b)) continue :have;
-                            continue :next;
-                        }
-                        try out.append(self.arena, row);
-                    }
-                    return .{ .table = .{ .cols = t.cols, .rows = out.items } };
-                },
-                else => unreachable,
-            }
-        }
+        // Each item once, where it first stood: a step of the recipe
+        // whatever it is given, so a list, a table and a list still to
+        // be made agree on what "the same" is.
+        if (eql(u8, name, "uniq")) return try self.mkSeq(.{ .uniq = .{ .src = input.? } });
         if (eql(u8, name, "group-by")) {
             // The rows that share a column's value, together: a row for
             // each value in the order it was first met, with how many
@@ -4555,6 +4566,60 @@ fn dupNodes(a: std.mem.Allocator, ns: []const *Node) Error![]const *Node {
 /// equal only to themselves.
 /// The same item, to `uniq` and `group-by`: equal as `==` has it, so
 /// an int and a float of one value are one.
+/// Two items `uniq` takes for one: the same value, where a number is
+/// the same as another of the same worth (`1` and `1.0`), in an item
+/// and in the fields of a row.
+fn sameRow(a: Value, b: Value) bool {
+    if (a != .record or b != .record) return sameItem(a, b);
+    if (a.record.keys.len != b.record.keys.len) return false;
+    for (a.record.keys, a.record.vals) |k, v| {
+        const o = b.record.get(k) orelse return false;
+        if (!sameItem(v, o)) return false;
+    }
+    return true;
+}
+
+/// A number that two items have in common whenever `sameRow` says
+/// they are one (and, with luck, seldom otherwise).
+fn hashItem(v: Value) u64 {
+    const mix = std.hash.Wyhash.hash;
+    return switch (v) {
+        .nothing => 1,
+        .bool => |b| if (b) 2 else 3,
+        // By worth: `1` and `1.0` are one item.
+        .int, .float => blk: {
+            const f = asFloat(v);
+            const bits: u64 = @bitCast(if (f == 0) @as(f64, 0) else f);
+            break :blk mix(4, std.mem.asBytes(&bits));
+        },
+        .str => |t| mix(5, t),
+        .bytes => |t| mix(6, t),
+        .list => |l| blk: {
+            var h: u64 = 7;
+            for (l) |x| h = mix(h, std.mem.asBytes(&hashItem(x)));
+            break :blk h;
+        },
+        // Fields in any order are the same record.
+        .record => |r| blk: {
+            var h: u64 = 8;
+            for (r.keys, r.vals) |k, x| h +%= mix(hashItem(x), k);
+            break :blk h;
+        },
+        .table => |t| blk: {
+            var h: u64 = 9;
+            for (t.rows) |row| {
+                for (row) |x| h = mix(h, std.mem.asBytes(&hashItem(x)));
+            }
+            break :blk h;
+        },
+        .func => |f| mix(10, std.mem.asBytes(&@intFromPtr(f))),
+        .handle => |f| mix(11, std.mem.asBytes(&@intFromPtr(f))),
+        .result => |r| mix(if (r.ok) 12 else 13, std.mem.asBytes(&hashItem(r.val))),
+        .shape => 14,
+        .seq => |q| mix(15, std.mem.asBytes(&@intFromPtr(q))),
+    };
+}
+
 fn sameItem(a: Value, b: Value) bool {
     const numbers = (a == .int or a == .float) and (b == .int or b == .float);
     if (numbers) return compareValues(a, b) == .eq;
@@ -7871,6 +7936,19 @@ test "sort, uniq and last over a list still to be made" {
     try expectOut(it, "range 0 20 | map { $it % 4 } | uniq", "0\n1\n2\n3\n");
     try expectOut(it, "range 0 6 | map { { k: $it % 2, tag: \"t\" } } | uniq | get k", "0\n1\n");
     try expectOut(it, "range 0 5 | map { 1.0 * ($it % 2) } | uniq | len", "2\n");
+    // What is the same: a number of the same worth, in an item and in
+    // a row's fields; a record whatever order its fields are in; a
+    // list item for item. And a list, a table and a list still to be
+    // made agree.
+    try expectOut(it, "[1, 1.0, 2, \"1\", 2.0, 1] | uniq", "1\n2\n1\n");
+    try expectOut(it, "[{ a: 1, b: x }, { b: x, a: 1.0 }, { a: 2, b: x }] | uniq | get a", "1\n2\n");
+    try expectOut(it, "[[1, 2], [1, 2], [2, 1], [], []] | uniq | len", "3\n");
+    try expectOut(it, "[(ok 1), (ok 1), (err 1), null, null, true] | uniq | len", "4\n");
+    try expectOut(it, "ls | select type | uniq | len", "2\n");
+    // Very many different items: each is found by what it holds.
+    try expectOut(it, "range 0 60000 | uniq | len", "60000\n");
+    try expectOut(it, "range 0 60000 | map { \"k${it}\" } | uniq | len", "60000\n");
+    try expectOut(it, "range 0 200000 | map { $it % 1000 } | uniq | len", "1000\n");
     // `last` goes to the end and keeps only what it will answer.
     try expectOut(it, "[(range 0 1000 | map { \"n${it}\" } | last), (range 0 0 | last), (range 0 3 | last 0 | len)]", "n999\n\n0\n");
     try expectOut(it, "range 0 1000 | map { \"n${it}\" } | last 3", "n997\nn998\nn999\n");

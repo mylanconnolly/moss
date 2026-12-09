@@ -126,6 +126,7 @@ A finding is an **error** when the line would fail if it ran, and a
 | unused | warning | A `let` inside a function that nothing reads. |
 | record | warning | The same key twice in one record. |
 | def | warning | A `def` whose name is a built-in's. |
+| lazy map | warning | A `map` whose block does something, feeding a stage that stops early. |
 | unit | warning | In a unit file, a key the unit loader does not read. |
 
 Some of these need saying more exactly.
@@ -145,6 +146,24 @@ the interpreter.
 `$a >2`) and a `-` with a space after it where it negates (`- $a`) are
 errors: the interpreter refuses each, and the grammar alone would read
 them as arithmetic.
+
+**A map that does something.** A pipeline is
+[pulled from its end](msh-pipelines.md#when-the-work-is-done), so
+`map` runs its block only for the items that are asked for. `$files |
+map { rm $it.name } | first 5` removes five files. That is reported
+when the block calls a command that changes something and a later
+stage stops early (`first`, `find`, `any`, `all`, `take-while`), with
+only stages that pass items on between them. It is not reported when
+something that takes every item comes first (`eager`, `sort`, `len`,
+a `let`), or for `each`, which always does them all. The commands
+that count as changing something are the system's own, by name:
+`write`, `append`, `save`, `rm`, `mkdir`, `mv`, `ln`, `send`,
+`udp-send`, `close`, `note`, `sync`, `start`, `stop`, `run`,
+`install`, `notify`, `share`, `unshare`, `passwd`, `update`,
+`wifi-join`, `wifi-leave`, `wifi-forget`, `net-configure`,
+`dispatch`, and a `>` redirect. A function of the file's own that
+calls one counts. A program's own command that the lint has not heard
+of does not, and neither does a function from a module.
 
 **Unused, but not at the top.** A file's top-level `let`s are what a
 module exports (see [Modules](msh-modules.md)), so they are never

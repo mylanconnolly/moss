@@ -590,7 +590,8 @@ Three things follow.
 - **What a function does to an item happens when the item is asked
   for.** `$files | map { rm $it.name } | first 5` removes five files.
   When every one must be done, say so: `each` when the answers are
-  not wanted, `eager` when they are.
+  not wanted, `eager` when they are. [`mshlint`](msh-tools.md) warns
+  of a `map` that does something in front of a stage that stops.
 - **Two stages take turns.** In `xs | map { A } | map { B }` the first
   item goes through `A` and `B` before the second goes through `A`.
 - **A function whose last statement is a pipeline hands it on still

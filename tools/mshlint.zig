@@ -247,10 +247,66 @@ const Linter = struct {
                 try l.refs.append(l.a, .{ .start = ts.startByte(name), .end = ts.endByte(name), .binding = b });
             };
         }
+        if (std.mem.eql(u8, k, "pipeline")) try l.lazyEffects(node, s);
         if (std.mem.eql(u8, k, "match_expression")) try l.matchArms(node);
         if (std.mem.eql(u8, k, "record")) try l.recordKeys(node);
         var i: u32 = 0;
         while (i < ts.childCount(node)) : (i += 1) try l.check(ts.child(node, i), s);
+    }
+
+    /// A pipeline is pulled from its end, so `map` runs its block only
+    /// for the items that are asked for. When the block does something
+    /// (removes a file, sends a message) and a later stage stops early
+    /// (`first`, `find`, `any`, `all`, `take-while`), the something
+    /// happens for some items and not the rest: almost never what was
+    /// meant. `each` does it for all of them, and `eager` before the
+    /// stage that stops has it all done first.
+    ///
+    /// What "does something" is a list (`effect_names`): the lint
+    /// cannot know a host's commands, so it knows the system's. A
+    /// function of the file's own is looked into.
+    fn lazyEffects(l: *Linter, pipeline: c.TSNode, s: *Scope) Error!void {
+        const n = ts.childCount(pipeline);
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const stage = ts.child(pipeline, i);
+            if (!ts.is(stage, "command") or !std.mem.eql(u8, stageName(l.src, stage), "map")) continue;
+            const what = l.effectIn(stage, s, 0) orelse continue;
+            // The stages after it, until one that takes every item.
+            var j = i + 1;
+            while (j < n) : (j += 1) {
+                const later = ts.child(pipeline, j);
+                const name = stageName(l.src, later);
+                if (name.len == 0) continue; // the `|` between
+                if (inList(&stoppers, name)) {
+                    try l.warn(stage, "`map` runs its block only for the items `{s}` asks for, and this block does something (`{s}`): use `each` to do it for every item, or put `eager` before `{s}`", .{ name, what, name });
+                    break;
+                }
+                if (!inList(&passers, name)) break;
+            }
+        }
+    }
+
+    /// The name of a command in the subtree that does something, if
+    /// there is one.
+    fn effectIn(l: *Linter, node: c.TSNode, s: *Scope, depth: u32) ?[]const u8 {
+        if (ts.is(node, "redirect")) return ">";
+        if (ts.is(node, "command")) {
+            const name = ts.text(l.src, ts.field(node, "name").?);
+            if (inList(&effect_names, name)) return name;
+            // A function of this file's: what its body does, it does.
+            if (depth < 4) if (s.resolve(name)) |b| if (b.kind == .def and b.stmt_end > b.at) {
+                const def = c.ts_node_descendant_for_byte_range(l.root, b.at, b.stmt_end);
+                if (ts.is(def, "def_statement")) if (ts.field(def, "body")) |body| {
+                    if (l.effectIn(body, s, depth + 1) != null) return name;
+                };
+            };
+        }
+        var i: u32 = 0;
+        while (i < ts.childCount(node)) : (i += 1) {
+            if (l.effectIn(ts.child(node, i), s, depth)) |name| return name;
+        }
+        return null;
     }
 
     /// In a string a variable is `${name}`, braces always. The grammar
@@ -446,6 +502,31 @@ const Linter = struct {
         return null;
     }
 };
+
+/// Stages that stop before the end of what they are given.
+const stoppers = [_][]const u8{ "first", "find", "any", "all", "take-while" };
+/// Stages that hand items on one at a time, as `map` does: a stage
+/// that stops, after one of these, still stops the `map`.
+const passers = [_][]const u8{ "map", "filter", "where", "skip-while", "chunk", "uniq" };
+/// The system's commands that change something outside the program.
+const effect_names = [_][]const u8{
+    "write",      "append",      "save",          "rm",       "mkdir",   "mv",      "ln",
+    "send",       "udp-send",    "close",         "note",     "sync",    "start",   "stop",
+    "run",        "install",     "notify",        "share",    "unshare", "passwd",  "update",
+    "wifi-join",  "wifi-leave",  "wifi-forget",   "net-configure",       "dispatch",
+};
+
+fn inList(list: []const []const u8, name: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, name)) return true;
+    return false;
+}
+
+/// A pipeline stage's command name; empty for anything else.
+fn stageName(src: []const u8, stage: c.TSNode) []const u8 {
+    if (ts.is(stage, "where_command")) return "where";
+    if (!ts.is(stage, "command")) return "";
+    return ts.text(src, ts.field(stage, "name").?);
+}
 
 fn varName(v: []const u8) []const u8 {
     return if (v.len > 0 and v[0] == '$') v[1..] else v;
@@ -850,4 +931,34 @@ test "syntax errors are located" {
     const diags = try lint(arena.allocator(), "t.msh", "let x = (1 + \n");
     try std.testing.expect(diags.len >= 1);
     try std.testing.expect(std.mem.startsWith(u8, diags[0].msg, "syntax error"));
+}
+
+test "a map that does something, feeding a stage that stops early" {
+    try expectDiags(
+        \\let files = (ls data)
+        \\$files | map { rm $it.name } | first 5
+        \\$files | map { $it.name } | filter { $it != "x" } | map { write $it "" } | find { $it == 1 }
+        \\def tidy [f] { rm $f.name; 1 }
+        \\$files | map { tidy $it } | take-while { $it == 1 }
+        \\$files | map { echo $it.name > out.txt } | any { true }
+        \\
+    , &.{
+        "2:10: `map` runs its block only for the items `first` asks for, and this block does something (`rm`): use `each` to do it for every item, or put `eager` before `first`",
+        "3:53: `map` runs its block only for the items `find` asks for, and this block does something (`write`): use `each` to do it for every item, or put `eager` before `find`",
+        "5:10: `map` runs its block only for the items `take-while` asks for, and this block does something (`tidy`): use `each` to do it for every item, or put `eager` before `take-while`",
+        "6:10: `map` runs its block only for the items `any` asks for, and this block does something (`>`): use `each` to do it for every item, or put `eager` before `any`",
+    });
+    // Every item is taken, or nothing is done: nothing to say.
+    try expectDiags(
+        \\let files = (ls data)
+        \\$files | map { rm $it.name } | len
+        \\$files | map { rm $it.name } | eager | first 5
+        \\$files | map { rm $it.name } | sort | first 5
+        \\$files | each { rm $it.name }
+        \\$files | map { stat $it.name } | first 5
+        \\$files | map { $it.size * 2 } | find { $it > 10 }
+        \\let all = ($files | map { rm $it.name })
+        \\$all | first 5
+        \\
+    , &.{});
 }

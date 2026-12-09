@@ -603,9 +603,21 @@ smallest lines of a file of any size, in the memory ten take).
 `group-by` is left as it was: its answer holds every row, so there is
 nothing for it to let go of, and the page says so and points at
 `reduce` for counting. A host test holds each of the three to 256 KB
-over 300,000 items. Open with it: `uniq` looks for each item among
-the ones kept, which is slow for very many different items; a verb
-that counts by a column without keeping rows does not exist. Open: the
+over 300,000 items. `uniq` then finds an item by what it holds (a
+hash over the ones kept, in its box): 300,000 different items in
+66 ms on the build machine, where each had been looked for among all
+the others. Every `uniq` is now the one step, so a list, a table and
+a list still to be made agree on what the same is (`1` and `1.0`, in
+an item and in a row's fields; a record in any field order). And the
+lint warns of a `map` whose block does something in front of a stage
+that stops early, naming the command and the two ways out (`each`,
+`eager`); what does something is a list of the system's commands,
+since a host's are not the lint's to know, plus a redirect and a
+function of the file's own that calls one. No script in the tree
+trips it. Open with it: what `uniq` has met is in the pool names are
+kept in (1 MB), which bounds how many different items it can meet; a
+verb that counts by a column without keeping rows does not exist; the
+lint does not see through a module's functions. Open: the
 verbs that need every item (`sort`, `group-by`, `uniq`, `last`) hold
 every item; lint does not yet warn of a `map` with an effect feeding a
 stage that stops early.
