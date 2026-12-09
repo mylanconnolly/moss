@@ -547,8 +547,12 @@ pub const Box = struct {
     dead: bool = false,
     /// When it was made, by the interpreter's count: a call or a turn
     /// of a loop that ends frees the boxes made during it that nothing
-    /// holds (see `Interp.drain`).
+    /// holds (see `Interp.pickDead`).
     born: u64 = 0,
+    /// Working memory for a walk (what `uniq` has met), not a value:
+    /// its blocks are the line's, nothing points into it, and it is
+    /// forgotten, not freed, if the line's memory is reset first.
+    scratch: bool = false,
 };
 
 /// A box's own memory: blocks from the heap, filled from the front and
@@ -562,6 +566,11 @@ pub const BoxArena = struct {
     first: ?*Block = null,
     /// Bytes of the first block in use, its header included.
     used: usize = 0,
+    /// The most a block grows to by doubling (one asked for whole can
+    /// be larger), and whether every block is a power of two in size,
+    /// as `Pieces` wants them.
+    cap: usize = 4096,
+    pow2: bool = false,
 
     const Block = struct { next: ?*Block, len: usize };
     const block_align = 16;
@@ -606,8 +615,9 @@ pub const BoxArena = struct {
         // A new block: the first fits one chunk of the hosts' pool, and
         // each is twice the last until a page.
         const pad = if (alignment.toByteUnits() > block_align) alignment.toByteUnits() else 0;
-        const grown = if (a.first) |b| @min(b.len * 2, 4096) else 256;
-        const size = @max(grown, header + pad + len);
+        const grown = if (a.first) |b| @min(b.len * 2, a.cap) else 256;
+        var size = @max(grown, header + pad + len);
+        if (a.pow2) size = std.math.ceilPowerOfTwo(usize, size) catch return null;
         const bytes = a.heap.alignedAlloc(u8, .fromByteUnits(block_align), size) catch return null;
         const b: *Block = @ptrCast(bytes.ptr);
         b.* = .{ .next = a.first, .len = size };
@@ -636,6 +646,51 @@ pub const BoxArena = struct {
         const b = a.first orelse return;
         const start = @intFromPtr(memory.ptr) -% @intFromPtr(b);
         if (start < b.len and start + memory.len == a.used) a.used = start;
+    }
+};
+
+/// Blocks of the line's memory that are handed back and used again:
+/// where a walk's working memory comes from. The line's allocator
+/// gives nothing back (a fixed buffer), so a block that is done with
+/// is kept here for the next that asks for one its size. Every block
+/// is a power of two, so a size has few classes and a block is used
+/// again by exactly what fits it.
+const Pieces = struct {
+    from: std.mem.Allocator = undefined,
+    spare: std.ArrayList([]align(BoxArena.block_align) u8) = .empty,
+
+    fn allocator(p: *Pieces) std.mem.Allocator {
+        return .{ .ptr = p, .vtable = &vtable };
+    }
+
+    const vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = noResize, .remap = noRemap, .free = free };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const p: *Pieces = @ptrCast(@alignCast(ctx));
+        if (alignment.toByteUnits() > BoxArena.block_align) return null;
+        for (p.spare.items, 0..) |piece, i| {
+            if (piece.len == len) {
+                _ = p.spare.swapRemove(i);
+                return piece.ptr;
+            }
+        }
+        // Room in the list for it to come back to, before it is given.
+        p.spare.ensureUnusedCapacity(p.from, 1) catch return null;
+        const piece = p.from.alignedAlloc(u8, .fromByteUnits(BoxArena.block_align), len) catch return null;
+        return piece.ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const p: *Pieces = @ptrCast(@alignCast(ctx));
+        p.spare.append(p.from, @alignCast(memory)) catch {}; // lost to the line, not leaked
+    }
+
+    fn noResize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn noRemap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
     }
 };
 
@@ -1088,6 +1143,8 @@ pub const Interp = struct {
     /// then.
     kept: std.ArrayList(*Box) = .empty,
     going: std.ArrayList(*Box) = .empty,
+    /// The line's memory for a walk's working storage, handed back.
+    pieces: Pieces = .{},
     /// Pieces of a stack that changed hands in the copy under way.
     moved_pieces: std.ArrayList([]u8) = .empty,
     /// Boxes and scopes: must support free (a pool, a GPA, the testing
@@ -1396,6 +1453,13 @@ pub const Interp = struct {
         self.kept = .empty;
         self.going = .empty;
         self.moved_pieces = .empty;
+        // A walk's working memory was the line's, and went with it: a
+        // box that held some has nothing left to free.
+        self.pieces = .{};
+        var b = self.dead;
+        while (b) |box| : (b = box.next_dead) {
+            if (box.scratch) box.arena.first = null;
+        }
         self.stacks = .{ .{}, .{} };
         self.which = null;
         self.arena = self.line;
@@ -1503,7 +1567,7 @@ pub const Interp = struct {
         fn has(y: Young, addr: usize, len: usize) bool {
             if (len == 0) return false;
             if (y.stack.young(y.mark, addr)) return true;
-            for (y.going) |b| if (b.arena.has(addr)) return true;
+            for (y.going) |b| if (!b.scratch and b.arena.has(addr)) return true;
             return false;
         }
     };
@@ -3246,8 +3310,16 @@ pub const Interp = struct {
     /// items of a walk and has no name: nothing holds it, so it goes
     /// when the call or the turn it was made in ends.
     fn scratchBox(self: *Interp) Error!*Box {
+        // The box is the heap's, and small. What goes in it is the
+        // line's memory, in blocks that come back when the box is
+        // freed: a set of what has been met can be as large as a line
+        // may be, not as large as the pool that holds a program's
+        // named values.
+        self.pieces.from = self.line;
         const b = try self.heap.create(Box);
-        b.* = .{ .rc = 0, .arena = BoxArena.init(self.heap), .value = .nothing, .born = self.stamp() };
+        b.* = .{ .rc = 0, .arena = BoxArena.init(self.pieces.allocator()), .value = .nothing, .born = self.stamp(), .scratch = true };
+        b.arena.cap = 64 << 10;
+        b.arena.pow2 = true;
         b.dead = true;
         b.next_dead = self.dead;
         self.dead = b;
@@ -8004,4 +8076,41 @@ test "sort, uniq and last over a list still to be made" {
         if (t.arena_state.queryCapacity() >= 256 << 10) std.debug.print("{d} KB for: {s}\n", .{ t.arena_state.queryCapacity() >> 10, c[0] });
         try std.testing.expect(t.arena_state.queryCapacity() < 256 << 10);
     }
+}
+
+test "what uniq has met is in the line's memory, and is given back" {
+    // A heap too small for what is met: the pool on moss is a megabyte,
+    // and a set of different items may be as large as a line may be.
+    const Pool = @import("pool.zig").Pool(256, 192); // 48 KB, freed and used again as the hosts' is
+    const heap = try std.testing.allocator.create(Pool);
+    defer std.testing.allocator.destroy(heap);
+    heap.* = .{};
+    var line = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer line.deinit();
+    var host = TestHost{};
+    var it = Interp.init(line.allocator(), heap.allocator(), .{ .ctx = &host, .call = TestHost.call, .signature = TestHost.signature });
+    it.limits.loop_turns = null;
+    _ = try it.run("range 0 30000 | map { \"a different item, number ${it}\" } | uniq | len");
+    try std.testing.expectEqualStrings("30000\n", it.out.items);
+    // Asked for again and again, in a loop in a function and at the
+    // top: the blocks one walk gives back are the next one's.
+    _ = line.reset(.free_all);
+    _ = try it.run("def distinct [n] { range 0 $n | map { $it % 500 } | uniq | len }; let total = 0; for i in (range 0 300) { let total = $total + (distinct 2000) }; $total");
+    try std.testing.expectEqualStrings("150000\n", it.out.items);
+    try std.testing.expect(line.queryCapacity() < 512 << 10);
+    _ = line.reset(.free_all);
+    _ = try it.run("def many [] { let n = 0; for i in (range 0 300) { let n = $n + (range 0 2000 | map { $it % 500 } | uniq | len) }; $n }; many");
+    try std.testing.expectEqualStrings("150000\n", it.out.items);
+    try std.testing.expect(line.queryCapacity() < 512 << 10);
+    // The line's memory reset with a walk's box not yet freed (the
+    // statement that made it was the line's last): nothing is touched.
+    _ = line.reset(.free_all);
+    _ = try it.run("range 0 100 | uniq | len");
+    _ = line.reset(.free_all);
+    _ = try it.run("range 0 100 | uniq | len");
+    try std.testing.expectEqualStrings("100\n", it.out.items);
+    _ = line.reset(.free_all);
+    it.lineReset();
+    it.deinit();
+    for (heap.used) |u| try std.testing.expect(!u);
 }

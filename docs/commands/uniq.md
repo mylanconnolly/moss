@@ -30,8 +30,10 @@ many different items there are, not with how many items.
 
 An item is found among the ones kept by what it holds, so very many
 different items cost no more each than a few. What is kept is in the
-memory a program's names are kept in (1 MB at a shell and in a
-script), which is what bounds how many different items there can be.
+line's own memory (2 MB at a shell, 1 MB in a script), so that is
+what bounds how many different items there can be: tens of thousands
+of short ones. It is given back when the pipeline is done, and a
+loop that asks for `uniq` each turn uses the same memory each time.
 
 Two items are the same when they hold the same: a number is the same
 as another of the same worth (`1` and `1.0`), in an item and in the

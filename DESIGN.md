@@ -6762,7 +6762,17 @@ The verbs that seemed to need every item need different things.
 and belongs to no region a walk can reach (a region two levels up
 cannot be allocated in while one between is open): it is kept in a
 box nothing holds (`scratchBox`), which the end of the walker's call
-or turn frees like any other unheld box. `last N` and `sort | first
+or turn frees like any other unheld box. The box is the heap's; what
+is in it is the line's memory, in power-of-two blocks that come back
+to a list when the box is freed and go out again to the next that
+asks (`Pieces`): the pool that holds a program's named values is a
+megabyte in 256-byte chunks, and a set of what has been met should
+be bounded by what a line may use, not by that. Two things follow
+from the blocks being the line's. Nothing can point into such a box,
+so it is left out of the copy-out check that other boxes about to go
+need. And when the host resets the line with one not yet freed (the
+last statement's), the box forgets its blocks instead of freeing
+them into memory that is no longer there. `last N` and `sort | first
 N` need N items, kept in an array made before the loop's mark and
 squeezed as `reduce`'s carried value is. That `first` after `sort`
 changes what `sort` holds is decided where the walk starts (`iterOf`

@@ -614,8 +614,11 @@ that stops early, naming the command and the two ways out (`each`,
 `eager`); what does something is a list of the system's commands,
 since a host's are not the lint's to know, plus a redirect and a
 function of the file's own that calls one. No script in the tree
-trips it. Open with it: what `uniq` has met is in the pool names are
-kept in (1 MB), which bounds how many different items it can meet; a
+trips it. What `uniq` has met was at first in the pool a program's named
+values are kept in, a megabyte shared with them; it is now the line's
+memory, in blocks that are handed back when the walk's box is freed
+and used again by the next (`Pieces`), so the bound is the line's and
+a loop that asks for `uniq` each turn does not grow. Open with it: a
 verb that counts by a column without keeping rows does not exist; the
 lint does not see through a module's functions. And the HTTP server
 (2026-12-09, found in step 2 and asked for by the user): `http-serve`
