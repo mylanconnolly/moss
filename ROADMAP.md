@@ -288,12 +288,12 @@ functionality)").** A volume commits within two seconds of holding
 anything uncommitted, where it had waited for 144 dirty blocks or a
 sign-out and so lost a saved setting to any restart that was not a
 sign-out (DESIGN: What a volume was told). Sizes are written by one
-piece of code, `lib/size.zig`, reached from scripts as `fmt-size`
+piece of code, `shared/size.zig`, reached from scripts as `fmt-size`
 (DESIGN: Sizes). Open: init's power-off does not ask the users
 service to sync open homes, so up to two seconds of a home can still
 go; I did not reproduce the zone's loss on the Pi itself; a size's
-decimal mark ignores the locale; drivers' and services' log lines
-still write MB and KB their own way.
+decimal mark ignores the locale. The log's lines use it too, but
+for the ones that hold a figure against a limit, which stay exact.
 
 **Homes the size of the disk (2026-12-10, the user: "Why is it 8MB?
 That's kind of an insane amount", then: default to the remaining

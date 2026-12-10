@@ -239,7 +239,7 @@ fn begin(confirm: u64) ?Refusal {
     }
     copied = 0;
     state = .copying;
-    say("sysinstall: begun: {d} KB of the boot partition to copy onto a disk of {d} MB", .{ plan.copy / 2, targetMb() });
+    say("sysinstall: begun: {f} of the boot partition to copy onto a disk of {f}", .{ shared.sizes.fmt(plan.copy * 512), shared.sizes.fmt(dst.sectors * 512) });
     return null;
 }
 
@@ -256,7 +256,7 @@ fn step() ?Refusal {
     }
     if (copied < plan.copy) {
         // A line every 8 MB: a card is slow, and the caller is waiting.
-        if (copied % 16384 == 0) say("sysinstall: {d} of {d} MB copied", .{ copied / 2048, (plan.copy + 2047) / 2048 });
+        if (copied % 16384 == 0) say("sysinstall: {f} of {f} copied", .{ shared.sizes.fmt(copied * 512), shared.sizes.fmt(plan.copy * 512) });
         return null;
     }
     return finish();
@@ -387,7 +387,7 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         _ = usys.warn(log_h, "sysinstall: the target disk was not given or does not answer");
         usys.exit(1);
     };
-    say("sysinstall: holding a boot partition of {d} MB to read and a disk of {d} MB to overwrite; nothing is written until asked", .{ (src.sectors + 2047) / 2048, targetMb() });
+    say("sysinstall: holding a boot partition of {f} to read and a disk of {f} to overwrite; nothing is written until asked", .{ shared.sizes.fmt(src.sectors * 512), shared.sizes.fmt(dst.sectors * 512) });
 
     var buf: ?[*]u8 = null;
     var buf_len: usize = 0;

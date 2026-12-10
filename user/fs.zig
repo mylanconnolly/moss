@@ -784,11 +784,11 @@ fn setupFile(view: u64) shared.FsResp {
         const before = mfs.nsecs;
         var line: [96]u8 = undefined;
         if (mfs.grow()) |grew| {
-            if (grew) _ = usys.log(glog, std.fmt.bufPrint(&line, "homefs: grown from {d} MB to {d} MB", .{ before >> 11, mfs.nsecs >> 11 }) catch "homefs: grown");
+            if (grew) _ = usys.log(glog, std.fmt.bufPrint(&line, "homefs: grown from {f} to {f}", .{ shared.sizes.fmt(before * 512), shared.sizes.fmt(mfs.nsecs * 512) }) catch "homefs: grown");
         } else |err| {
             // The home is as it was (nothing is the volume's until the
             // last write), and is tried again the next time.
-            _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: NOT grown from {d} MB to {d} MB: {t}", .{ before >> 11, sized.nsecs >> 11, err }) catch "homefs: NOT grown");
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: NOT grown from {f} to {f}: {t}", .{ shared.sizes.fmt(before * 512), shared.sizes.fmt(sized.nsecs * 512), err }) catch "homefs: NOT grown");
         }
     }
     backingRefresh();
@@ -829,7 +829,7 @@ fn backingFailed(what: []const u8, off: u64) mossfs.DevError {
     if (!backing_said) {
         backing_said = true;
         var line: [96]u8 = undefined;
-        _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: the volume under this home failed a {s} at {d} MB", .{ what, off >> 20 }) catch "homefs: the volume under this home failed");
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: the volume under this home failed a {s} {f} into its file", .{ what, shared.sizes.fmt(off) }) catch "homefs: the volume under this home failed");
     }
     return error.IoError;
 }
@@ -870,7 +870,7 @@ fn fileWrite(_: *anyopaque, sector: u64, _: u64, src: []const u8) mossfs.DevErro
             if (!backing_said) {
                 backing_said = true;
                 var line: [96]u8 = undefined;
-                _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: the volume under this home refused a write at {d} MB: {t}", .{ off >> 20, e }) catch "homefs: a write was refused");
+                _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: the volume under this home refused a write {f} into its file: {t}", .{ shared.sizes.fmt(off), e }) catch "homefs: a write was refused");
             }
             return error.IoError;
         },

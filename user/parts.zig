@@ -192,7 +192,7 @@ fn describe(sectors: u64) void {
     } else say("parts: a disk of {d} sectors, {d} partition(s)", .{ sectors, n });
     for (t, 0..) |p, i| {
         const q = p orelse continue;
-        say("parts: {d}: {s} '{s}', {d} sectors from {d} ({d} MB)", .{ i, @tagName(q.kind()), std.mem.sliceTo(&q.name, 0), q.sectors, q.first, q.sectors / 2048 });
+        say("parts: {d}: {s} '{s}', {d} sectors from {d} ({f})", .{ i, @tagName(q.kind()), std.mem.sliceTo(&q.name, 0), q.sectors, q.first, shared.sizes.fmt(q.sectors * 512) });
     }
 }
 

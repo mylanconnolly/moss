@@ -1,7 +1,8 @@
 //! size: how a count of bytes is written for a person, and read back.
 //!
 //! One place, so that Files, Software Update, Activity, a download's
-//! progress and the shell say the same size the same way. Until
+//! progress, the shell and the log (the kernel's lines too, which is
+//! why this is in `shared`) say the same size the same way. Until
 //! 2026-12-10 each wrote its own: Files said a 100 GB disk had
 //! "104857600 KB available".
 //!
@@ -41,6 +42,24 @@ pub fn format(buf: *[max_len]u8, bytes: u64) []const u8 {
         unit += 1; // 1023.6 KB is 1 MB
     }
 }
+
+/// A size as an argument to a formatted line: `{f}` with `fmt(bytes)`.
+///
+///     log.info("pmem: {f} free of {f}", .{ size.fmt(free), size.fmt(total) });
+pub const Fmt = struct {
+    bytes: u64,
+
+    pub fn format(self: Fmt, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var buf: [max_len]u8 = undefined;
+        try w.writeAll(size_format(&buf, self.bytes));
+    }
+};
+
+pub fn fmt(bytes: u64) Fmt {
+    return .{ .bytes = bytes };
+}
+
+const size_format = format;
 
 /// The same, in memory of the caller's choosing.
 pub fn alloc(a: std.mem.Allocator, bytes: u64) error{OutOfMemory}![]const u8 {
@@ -92,6 +111,11 @@ test "format: the largest unit, three figures, to the nearest" {
         const n = @as(u64, 1) << @intCast(bit);
         for ([_]u64{ n -| 1, n, n +| 1, n +| n / 2 }) |v| try std.testing.expect(format(&b, v).len <= max_len);
     }
+}
+
+test "fmt: a size in a formatted line" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("pmem: 3.9 GB free of 4 GB", try std.fmt.bufPrint(&b, "pmem: {f} free of {f}", .{ fmt(4190000000), fmt(4 << 30) }));
 }
 
 test "parseKb: the sizes a person types" {

@@ -107,7 +107,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
             if (args[2] != .record) return it.fail("{s}: OPTIONS is a record, such as {{ disk: 20gb }}", .{name});
             if (args[2].record.get("disk")) |d| switch (d) {
                 .int => |n| disk_kb = @intCast(@max(n, 0) >> 10),
-                .str => |t| disk_kb = mosslib.size.parseKb(t) orelse return try errResult(it, "a size is written like 20gb or 500mb"),
+                .str => |t| disk_kb = shared.sizes.parseKb(t) orelse return try errResult(it, "a size is written like 20gb or 500mb"),
                 else => return try errResult(it, "a size is written like 20gb or 500mb"),
             };
             if (args[2].record.get("admin")) |ad| admin = ad == .bool and ad.bool;
@@ -141,7 +141,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
         if (args.len != 2 or args[0] != .str) return it.fail("user-limit: NAME and SIZE expected", .{});
         const kb: u64 = switch (args[1]) {
             .int => |n| @intCast(@max(n, 0) >> 10),
-            .str => |t| mosslib.size.parseKb(t) orelse return try errResult(it, "a size is written like 20gb or 500mb, or none"),
+            .str => |t| shared.sizes.parseKb(t) orelse return try errResult(it, "a size is written like 20gb or 500mb, or none"),
             else => return try errResult(it, "a size is written like 20gb or 500mb, or none"),
         };
         if (kb != 0 and kb < 16 << 10) return try errResult(it, "a home is at least 16mb");

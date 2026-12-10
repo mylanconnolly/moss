@@ -1058,18 +1058,18 @@ const Progress = struct {
         p.shown = true;
         const ms = @max(now - p.started_ms, 1);
         // Sizes as every other part of the system writes them.
-        var gb: [mosslib.size.max_len]u8 = undefined;
-        var rb: [mosslib.size.max_len]u8 = undefined;
-        var tb: [mosslib.size.max_len]u8 = undefined;
-        const g = mosslib.size.format(&gb, got);
-        const r = mosslib.size.format(&rb, got * 1000 / ms);
+        var gb: [shared.sizes.max_len]u8 = undefined;
+        var rb: [shared.sizes.max_len]u8 = undefined;
+        var tb: [shared.sizes.max_len]u8 = undefined;
+        const g = shared.sizes.format(&gb, got);
+        const r = shared.sizes.format(&rb, got * 1000 / ms);
         var line: [160]u8 = undefined;
         const text = if (last and p.discarded)
             std.fmt.bufPrint(&line, "  {s} in {d}.{d} s ({s}/s); discarded", .{ g, ms / 1000, ms % 1000 / 100, r })
         else if (last)
             std.fmt.bufPrint(&line, "  {s}: {s} in {d}.{d} s ({s}/s); {d}.{d} s of it writing the file", .{ p.name, g, ms / 1000, ms % 1000 / 100, r, p.writing_ms / 1000, p.writing_ms % 1000 / 100 })
         else if (p.total) |total|
-            std.fmt.bufPrint(&line, "  {s}: {s} of {s}, {d}% ({s}/s)", .{ p.name, g, mosslib.size.format(&tb, total), got * 100 / @max(total, 1), r })
+            std.fmt.bufPrint(&line, "  {s}: {s} of {s}, {d}% ({s}/s)", .{ p.name, g, shared.sizes.format(&tb, total), got * 100 / @max(total, 1), r })
         else
             std.fmt.bufPrint(&line, "  {s}: {s} ({s}/s)", .{ p.name, g, r });
         show(text catch return, last);

@@ -829,7 +829,7 @@ fn setDisk(badge: u64, name_w: u64, kb: u64) shared.SessResp {
     if (!replaceFile(users_view, users_buf, cat3(&path, name, ".msh", "", "", ""), renderRecord(&rtext, rec, budget))) return .{ .sess_err = .{ .code = 4 } };
     _ = fsc.fsSync(users_view);
     var line: [96]u8 = undefined;
-    _ = usys.log(glog, if (kb == 0) (std.fmt.bufPrint(&line, "usersvc: {s}'s home has no limit of its own", .{name}) catch "usersvc: a home limit lifted") else (std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {d} MB", .{ name, kb >> 10 }) catch "usersvc: a home limit set"));
+    _ = usys.log(glog, if (kb == 0) (std.fmt.bufPrint(&line, "usersvc: {s}'s home has no limit of its own", .{name}) catch "usersvc: a home limit lifted") else (std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {f}", .{ name, shared.sizes.fmt(kb << 10) }) catch "usersvc: a home limit set"));
     return .ok;
 }
 
@@ -866,7 +866,7 @@ fn addUser(badge: u64, name_w: u64, pass_w: u64, policy: u64) shared.SessResp {
     logName(if (badge == 0) "usersvc: the first user, an administrator: " else if (budget.admin) "usersvc: a new user, an administrator: " else "usersvc: a new user: ", name);
     if (budget.disk_kb != 0) {
         var line: [96]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {d} MB", .{ name, budget.disk_kb >> 10 }) catch "usersvc: a home limit set");
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {f}", .{ name, shared.sizes.fmt(budget.disk_kb << 10) }) catch "usersvc: a home limit set");
     }
     return .ok;
 }

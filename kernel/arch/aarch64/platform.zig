@@ -63,7 +63,7 @@ pub fn discover(boot_arg: u64) Info {
     reserved_buf[2] = .{ .base = 0, .size = mem.page_size };
     // What firmware keeps for itself (the Pi's lives below the image).
     const kept = fdt.reservedRegions(reserved_buf[3..]);
-    for (kept) |r| log.info("devicetree: firmware keeps 0x{x} + {d}KB", .{ r.base, r.size >> 10 });
+    for (kept) |r| log.info("devicetree: firmware keeps 0x{x} + {f}", .{ r.base, @import("shared").sizes.fmt(r.size) });
     cpuinfo.setCores(fdt.cpus(&cpu_buf));
     log.info("board: {s}, {d} cores in the devicetree; console divisor {d}/64 (a {d} Hz clock at 115200)", .{ board.name(), cpuinfo.core_count, pl011.divisor(), @as(u64, pl011.divisor()) * 115200 / 4 });
     _ = bcmiommu.find(fdt);

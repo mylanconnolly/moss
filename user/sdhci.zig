@@ -329,7 +329,7 @@ fn bringUp() bool {
         }
     } else warn("sdhci: the card did not answer the high-speed question (error bits {x:0>4}); staying at 25 MHz", .{last_error});
 
-    say("sdhci: a card of {d} MB, four data lines, {d} MHz; blocks moved by this program, the controller's interrupt unused", .{ sectors / 2048, speed });
+    say("sdhci: a card of {f}, four data lines, {d} MHz; blocks moved by this program, the controller's interrupt unused", .{ shared.sizes.fmt(sectors * 512), speed });
     return true;
 }
 

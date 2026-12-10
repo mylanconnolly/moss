@@ -7386,16 +7386,24 @@ of seconds in it.
 Files told the user their disk had "104857600 KB available". Each
 place that showed a size divided for itself: Files in KB, Activity in
 whole MB, downloads in tenths of MB, `ls` with a truncating formatter
-of its own. `lib/size.zig` is now the one writer (`format`) and the
+of its own. `shared/size.zig` is now the one writer (`format`) and the
 one reader (`parseKb`, which a typed limit such as `20gb` goes
 through): the largest unit that leaves 1 or more, three figures at
 most, rounded to the nearest, and what rounds up to the next unit
 written in it. `fmt-size` gives it to scripts, in every program that
 runs one; `df` answers bytes (`free`, `total`) beside the old `_kb`
 pair. Files, Software Update, Activity, `ls` and download progress
-use it. Left as they were: the log lines of drivers and services,
-which are for whoever reads the log and are matched by drills. Not
-done: the decimal mark is a full stop in every locale.
+use it. The log does too (asked for by the user the same day), which
+is why the file is in `shared`: the kernel writes its memory map with
+it. A formatted line takes a size as `{f}` with `sizes.fmt(bytes)`.
+Converted: what describes a thing (a disk, a card, a partition, RAM,
+a home, the store's free space, an update's files, a page's body).
+Left exact, in KB: what is held against a limit to find a fault (a
+domain's quota at a refused spawn, the shared-memory account, an
+out-of-memory report, a stack's high-water mark, the page engine's
+memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
+KB budget is the wrong answer to the question those lines exist for.
+Not done: the decimal mark is a full stop in every locale.
 
 ### Time zones (as built, 2026-12-09)
 

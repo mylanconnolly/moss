@@ -23,8 +23,8 @@ A KB is 1024 bytes, as everywhere in the system: `8mb` in a unit
 file, a budget, `df`.
 
 Every part of the system that shows a size writes it this way
-(Files, Software Update, Activity, a download's progress, `ls`), from
-one piece of code. A script that shows one should use this and not
+(Files, Software Update, Activity, a download's progress, `ls`, the
+log), from one piece of code. A script that shows one should use this and not
 divide by 1024 itself.
 
 ## Arguments

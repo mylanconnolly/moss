@@ -1855,13 +1855,13 @@ fn installImages(view: u64, buf: [*]u8) u64 {
     // 2026-09-28; the writes that failed then went unlogged.
     var line: [160]u8 = undefined;
     const st = fsc.fsStatfs(view);
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "init: store: {d} images installed, {d} stale removed, {d} manifests rewritten, {d} writes failed; {d} of {d} MB free", .{
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "init: store: {d} images installed, {d} stale removed, {d} manifests rewritten, {d} writes failed; {f} of {f} free", .{
         installed,
         pruned,
         store_rewritten,
         store_failed,
-        if (st) |x| x.free_blocks * 4096 / (1 << 20) else 0,
-        if (st) |x| x.total_blocks * 4096 / (1 << 20) else 0,
+        shared.sizes.fmt(if (st) |x| x.free_blocks * 4096 else 0),
+        shared.sizes.fmt(if (st) |x| x.total_blocks * 4096 else 0),
     }) catch "init: store installed");
     return installed;
 }

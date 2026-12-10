@@ -85,7 +85,7 @@ const specs = [_]Spec{
         .pass = "blk-test: PASS",
         .extra = "blkuser: ring speedup",
         .always_extra = "partdrill: the partition named at boot (root=) was found by its GUID",
-        .extra2 = "sdhci: a card of 4096 MB",
+        .extra2 = "sdhci: a card of 4 GB",
         .extra3 = "partdrill: PASS (nvme)",
         // How much is said (shared.LogLevel): the boot says `quiet`, so
         // init and every unit keep to warnings — but for the four it

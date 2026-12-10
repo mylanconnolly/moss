@@ -2320,7 +2320,7 @@ pub const Host = struct {
                     .data => |bytes| {
                         if (got + bytes.len > head_buf.len) {
                             conn.close(h.net);
-                            logf(h.log, "webhost: {s}: {s}: the head is longer than {d} KB", .{ tag, url, head_buf.len / 1024 });
+                            logf(h.log, "webhost: {s}: {s}: the head is longer than {f}", .{ tag, url, shared.sizes.fmt(head_buf.len) });
                             return .{ .refused = .protocol };
                         }
                         @memcpy(head_buf[got .. got + bytes.len], bytes);
@@ -2534,7 +2534,7 @@ pub const Host = struct {
                         // A body that took its time is worth a line (a
                         // window of loss, a slow peer); the quick ones are not.
                         const took = usys.nowMs() - res.opened_ms;
-                        if (took >= slow_body_ms) logf(h.log, "webhost: {s}: body {d} KB in {d} ms", .{ tag, res.got_bytes / 1024, took });
+                        if (took >= slow_body_ms) logf(h.log, "webhost: {s}: body {f} in {d} ms", .{ tag, shared.sizes.fmt(res.got_bytes), took });
                     }
                 },
                 .none => {

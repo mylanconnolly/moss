@@ -536,7 +536,7 @@ fn apply() ?Refusal {
         download = Download.open(f.name) orelse return "a file the manifest names is not in the directory";
         defer download.close();
         if (download.size != f.size) return "a file changed while it was being applied";
-        say("sysupdate: writing {s}, {d} KB", .{ f.name, f.size / 1024 });
+        say("sysupdate: writing {s}, {f}", .{ f.name, shared.sizes.fmt(f.size) });
         fat.replace(part.dev(), &name, @intCast(f.size), .{ .ctx = &download, .fillFn = Download.fill }, &chain_scratch) catch |e| {
             warn("sysupdate: writing {s} stopped: {s}; the boot partition has the old file or the new one, whole", .{ f.name, @errorName(e) });
             return switch (e) {
@@ -626,7 +626,7 @@ export fn umain(log: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         _ = usys.warn(log_h, "sysupdate: this image does not say whose updates it takes (conf/update.key); none are taken");
         usys.exit(1);
     };
-    say("sysupdate: holding the boot partition this system started from ({d} MB), board {s}, build {d}; nothing is written until asked", .{ part.sectors / 2048, own_board[0..own_board_len], own_build });
+    say("sysupdate: holding the boot partition this system started from ({f}), board {s}, build {d}; nothing is written until asked", .{ shared.sizes.fmt(part.sectors * 512), own_board[0..own_board_len], own_build });
     switch (trust) {
         .key => |k| say("sysupdate: updates signed by key {s} are taken, and no others", .{std.fmt.bytesToHex(k, .lower)[0..16]}),
         .unsigned => _ = usys.warn(log_h, "sysupdate: this image takes UNSIGNED updates (built without an update key): nobody vouches for what it installs"),

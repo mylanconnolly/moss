@@ -1100,7 +1100,7 @@ fn creditUntouched(d: *Domain) void {
     const total = (d.lazy_end -| d.lazy_base) / mem.page_size;
     // A census for the big images (the page domain's 114 MB of arenas):
     // how much of what spawn no longer zeroes was faulted in after all.
-    if (total >= 256) log.info("domain {s}: touched {d} of {d} lazy pages ({d} KB)", .{ d.name, total - d.lazy_left, total, (total - d.lazy_left) * mem.page_size / 1024 });
+    if (total >= 256) log.info("domain {s}: touched {d} of {d} lazy pages ({f})", .{ d.name, total - d.lazy_left, total, shared.sizes.fmt((total - d.lazy_left) * mem.page_size) });
     if (d.lazy_left != 0) d.user_mem.credit(d.lazy_left * mem.page_size);
     d.lazy_left = 0;
     d.lazy_base = 0;

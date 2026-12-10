@@ -40,7 +40,7 @@ export fn kmain(boot_arg: u64) noreturn {
     // The machine as firmware describes it: memory, devices, arguments.
     const plat = arch.platform.discover(boot_arg);
     for (plat.regions) |r| {
-        if (r.size >= 1 << 20) log.info("ram: 0x{x} + {d}MB", .{ r.base, r.size >> 20 }) else log.info("ram: 0x{x} + {d}KB", .{ r.base, r.size >> 10 });
+        log.info("ram: 0x{x} + {f}", .{ r.base, shared.sizes.fmt(r.size) });
     }
     if (plat.bootargs) |args| {
         boot_node = parseNodeArg(args);
@@ -57,7 +57,7 @@ export fn kmain(boot_arg: u64) noreturn {
     // port knows where it put them.
     pmem.init(plat.regions, plat.reserved);
     const s = pmem.stats();
-    log.info("pmem: {d}MB free of {d}MB", .{ s.free_bytes >> 20, s.total_bytes >> 20 });
+    log.info("pmem: {f} free of {f}", .{ shared.sizes.fmt(s.free_bytes), shared.sizes.fmt(s.total_bytes) });
 
     arch.mmu.init(plat.regions) catch |e| std.debug.panic("mmu build failed: {t}", .{e});
     arch.mmu.activate();

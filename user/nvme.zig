@@ -356,7 +356,7 @@ fn bringUp() bool {
     if (!run(&admin, .{ .opcode = 0x05, .prp1 = mdev + 3 * 4096, .cdw10 = size | 1, .cdw11 = 1 }, 2000)) return failed("Create I/O Completion Queue");
     if (!run(&admin, .{ .opcode = 0x01, .prp1 = mdev + 2 * 4096, .cdw10 = size | 1, .cdw11 = (1 << 16) | 1 }, 2000)) return failed("Create I/O Submission Queue");
 
-    say("nvme: a drive of {d} MB, 512-byte blocks; one command at a time, polled, the controller's interrupt unused", .{sectors / 2048});
+    say("nvme: a drive of {f}, 512-byte blocks; one command at a time, polled, the controller's interrupt unused", .{shared.sizes.fmt(sectors * 512)});
     // Whether the drive answers a write before it is on the flash (its
     // volatile write cache; Get Features 6). Off, every write waits
     // for the flash. Only reported: the filesystem flushes where it

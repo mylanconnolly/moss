@@ -2557,6 +2557,7 @@ pub fn userPolicy(admin: bool, disk_kb: u64) u64 {
     return (disk_kb & ~(@as(u64, 1) << 63)) | (@as(u64, @intFromBool(admin)) << 63);
 }
 
+pub const sizes = @import("size.zig");
 pub const civil = @import("civil.zig");
 pub const tz = @import("tz.zig");
 /// The 8x16 console font (printable ASCII), shared by the kernel's
@@ -3284,6 +3285,8 @@ test {
     _ = menus;
     _ = apps;
     _ = civil;
+    _ = tz;
+    _ = sizes;
 }
 
 test "marcFind walks an archive and misses cleanly" {
