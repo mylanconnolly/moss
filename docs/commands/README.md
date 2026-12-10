@@ -172,7 +172,12 @@ Starting and talking to other programs, the system's units, installing and updat
 | [`dispatch`](dispatch.md) | Start a worker on a value without waiting for it. |
 | [`domain-rows`](domain-rows.md) | Every domain on the machine, as rows for a list widget. |
 | [`launch`](launch.md) | Start a unit through init and let go of it. |
+| [`log-boots`](log-boots.md) | The boots whose log the system kept. |
+| [`log-forget`](log-forget.md) | Delete a kept boot's log from the disk. |
+| [`log-limits`](log-limits.md) | How much of the machine's log is kept on the disk, and by what limits. |
+| [`log-limits-set`](log-limits-set.md) | Change how much of the machine's log is kept. |
 | [`log-rows`](log-rows.md) | The machine's log, as rows for a list widget. |
+| [`log-text`](log-text.md) | The newest lines of a boot's log, as one text. |
 | [`lookup`](lookup.md) | Get a handle to a service a node has published. |
 | [`machine-launch`](machine-launch.md) | Start one of the machine's units through the machine's init. |
 | [`machine-unit-stop`](machine-unit-stop.md) | Stop one of the machine's units. |

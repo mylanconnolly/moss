@@ -56,7 +56,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 
 // Includes lazy GUI services as well as the drill profiles in the archive.
 const max_units = 192;
-const max_gives = 16;
+const max_gives = 20;
 
 const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, usb_class, root, bootpart, self_init, session_cap };
 
@@ -1086,8 +1086,8 @@ fn giveOne(u: *Unit, g: Give) bool {
             // two of them (two terminals asking for help, two
             // browsers reading the trust roots) read each other's
             // requests.
-            if (g.tag == .docs or g.tag == .assets) {
-                const i = @intFromEnum(g.tag);
+            if (g.tag == .docs or g.tag == .assets or from == .logs) {
+                const i = @intFromEnum(from);
                 if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
                 const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", true) orelse return false;
                 defer _ = usys.capDrop(own);
@@ -1492,6 +1492,18 @@ fn shutdown(code: u64) noreturn {
             }
         }
     }
+    // Then the log keeper writes what it has read of the log (this
+    // request's lines among it), so the commit below keeps it: a clean
+    // restart loses none of the boot's log. It answers `none` when it
+    // keeps nothing this boot; that is its own to have said.
+    if (!session_mode) if (unitByName("logkeep")) |lk| {
+        if (lk.chan_b != 0 and liveUp(lk)) {
+            switch (usys.callTyped(shared.LogKeepReq, shared.LogKeepResp, lk.chan_b, .flush, 0)) {
+                .ok => {},
+                .err => warnLine("init: the log keeper did not answer before going down: ", lk.name),
+            }
+        }
+    };
     if (unitByName("fs")) |fs| {
         if (fs.chan_b != 0 and liveUp(fs)) {
             if (fsc.fsSync(fs.chan_b)) {

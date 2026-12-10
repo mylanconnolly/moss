@@ -40,7 +40,7 @@ graph TD
 | `boot/` | immutable, from the boot archive | nobody (built in) | init, and whoever is granted it |
 | `conf/` | survives reboot | the admin, and `apply` from `conf/system.msh` | the service the file is for |
 | `img/` | immutable content, survives reboot | init at boot (the installer) | shells, to run programs |
-| `state/` | survives reboot | the owning service | the owning service |
+| `state/` | survives reboot | the owning service | the owning service (`state/log`, the kept log, also an administrator's session; see below) |
 | `data/` | survives reboot | granted case by case | granted case by case |
 | `volatile/` | cleared at every mount | the owning service | the owning service |
 | `home/` | survives reboot | the session manager and each user's own session | the user's session only |
@@ -207,6 +207,92 @@ user fills it) and the system store arrives as a separate read-only
 capability from the session manager. `install NAME` copies a program —
 image and manifest, verified against the digest — from the system store
 into the user's own, after which `run NAME` finds the user's copy first.
+
+### The kept log
+
+The machine's log is kept on the system volume, in `state/log`, by
+the log keeper (`logkeep`), so the log of a boot that crashed, hung or
+was restarted can be read after it: in the Logs application, or with
+[`log-boots`](commands/log-boots.md) and
+[`log-rows`](commands/log-rows.md). The kernel keeps only the recent
+log, in memory; the keeper reads it under the `introspect` grant and
+is the one writer of the folder, which is all of the filesystem it
+holds. It holds no network.
+
+Who can read it: an administrator's session, which the users service
+hands a read-only view of the folder (`logs`) and the keeper's control
+endpoint (`logctl`: forget a boot, change the limits). Anyone else's
+session is handed neither. The folder is as private as the system
+volume: encrypted when the volume is.
+
+A boot's log goes through these steps:
+
+1. **Written.** The keeper reads the ring from its first byte when it
+   starts and then once a second, and appends what it read. The
+   filesystem commits within two seconds. On a restart or shut down
+   from the menu, init asks the keeper to write what it has read before
+   the filesystem commits for the last time, so nothing up to that
+   request is lost.
+2. **Trimmed.** A boot keeps at most `max_boot` (2 MB): its first half,
+   then the newest two quarters. The middle of a boot that wrote more
+   is dropped, and the reader says so where it was.
+3. **Let go.** The oldest boots are deleted when there are more than
+   `keep_boots` (8), when they began more than `keep_days` (30) days
+   ago, or when the folder would hold more than `max_total` (16 MB).
+   The keeper applies the limits when it starts, at each new segment,
+   every ten minutes and when they change. This boot is never let go.
+   A boot whose start is not known is never let go by age.
+4. **Forgotten**, when an administrator asks (Logs' Forget…,
+   [`log-forget`](commands/log-forget.md)).
+
+The limits are kept in `state/log/limits.msh` and changed through the
+keeper ([`log-limits-set`](commands/log-limits-set.md), Logs'
+Limits…), which moves any value into its bounds; a missing file means
+the defaults, and one it cannot read is said once in the log. They
+are not in `conf/app` with the other system settings because a view of
+`conf/app` would let the keeper read the rest of it, the saved
+wireless networks' keys among them.
+
+What is not kept: a kernel panic or a hang stops the keeper with
+everything else, so the last second or two before one, and the
+panic's own lines, are not on the disk. A boot with no system volume
+keeps nothing, and the keeper says so once.
+
+The files, in `state/log`, sort by name:
+
+| File | |
+|---|---|
+| `boot-000042-00.log` | The start of boot 42. |
+| `boot-000042-07.log` | A later segment of it (numbered 1 to 99, and round again; only the newest two exist). |
+| `boot-000042.start` | When boot 42 began, in Unix milliseconds, once the clock was known. |
+| `limits.msh` | The limits. |
+
+A boot's number is one past the highest the folder holds. A segment
+is plain text. Its first line is a header, the rest are records, one
+a line:
+
+```
+# moss-log 1 boot=42 seg=0 after=0 first=1 build=dev board=virt started=unknown
+1 +0.057 - [info ] tables: 64 domains, 256 threads, 256 channels
+17 +2.318 2026-12-10T18:04:07.330Z [fontsvc] fontsvc: up (ui 16px, scale 1.00) dark
+```
+
+The header says the format's version, the boot, the segment and the
+one before it (`after`), the number of the segment's first record, the
+build and board (from `conf/build.msh`), and when the boot began
+(`unknown` while the clock was not set). A record is its number in the
+boot (from 1, one more a line), the time since the boot began, the
+wall clock's time (`-` while it was not known), and the line as the
+kernel wrote it without its own stamp: the source in brackets, then
+the message. The kernel's own lines have their level as the source.
+A boot's number and a record's number together are a place to resume
+reading from, for a program that one day sends the log to another
+machine. There is no level beyond the kernel's: a program's line has
+none.
+
+The volume already compresses every block it writes (LZ4, unless
+`fs-compression` is `off`), so the kept log takes about what LZ4 would
+make of it on the disk; the sizes above are of the text.
 
 ## In detail
 

@@ -41,8 +41,8 @@ On the dock:
 | Demo | The controls the interface is built from, to look at. |
 
 From **Applications…** only: **Activity** (what is running, what it
-costs, and a way to stop an application), **Console** (the machine's
-log; an administrator's only), **Nodes** (other moss machines
+costs, and a way to stop an application), **Logs** (the machine's
+log, this boot's and the ones before; an administrator's only), **Nodes** (other moss machines
 pooled with this one), **Pictures**, **Help**, **Calendar**, **Calculator**,
 **Users**, **Disks**, **Permissions** and **Software Update** (an administrator's; see [Updating](updating.md)).
 
@@ -62,6 +62,43 @@ where it pointed.
 
 Not there yet: no back and forward, no search inside a page, and a
 link to somewhere else cannot be sent to the browser.
+
+### Logs
+
+**Logs** is the machine's log: every line the kernel and every
+program wrote, with its time and its source. It is an administrator's:
+the log is every program's, so anyone else's session is not handed
+it and the window says so.
+
+On the left, the boots and the sources. **This boot** is the log as
+it is written, the newest line at the bottom; **Pause** holds it still
+to read, **Resume** catches up. Below it are the boots before, kept on
+the disk, newest first: after a crash, a hang or a restart, the boot
+that went wrong is there to read. Pick a source to see only the lines
+one program wrote (the applications written in msh all write as
+`mshrun`), or type a phrase and press **Filter** for the lines
+that say it. Select a line to read the whole of it under the table.
+
+**Copy line** puts the selected line on the clipboard, and **Copy
+shown** the newest lines shown that fit on it (4 KB). **Save…** asks
+where to save the lines shown, the newest 256 KB of them, as a text
+file: that is how a boot's log is taken off the machine, to send to
+someone.
+
+Under the boots, how much is kept: "1.2 MB of 16 MB, 3 of 8 boots, 30
+days". **Forget…** deletes the boot you are looking at, or every
+earlier one, after asking. **Limits…** sets how much is kept: how
+many boots, for how many days, how much in all and for one boot. When
+any is reached the oldest boot goes; this boot's never does.
+
+What is kept: by default the last eight boots and thirty days, at most
+2 MB a boot (its start and its newest lines) and 16 MB in all. The log
+is written once a second, and everything is written when the machine
+is restarted or shut down from the menu. A crash stops the keeping
+with everything else, so the last second or two before one, and a
+kernel panic's own lines, are not kept. See [Filesystems and
+views](filesystem.md#the-kept-log) for where it is kept and the
+format of a saved file.
 
 ### Disks
 

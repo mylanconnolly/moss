@@ -1,0 +1,29 @@
+# The log keeper: the machine's log, kept on the system volume so it
+# can be read after a crash, a hang or a restart (the Logs app's
+# earlier boots). It reads the kernel's ring under the `introspect`
+# grant and appends it, once a second, to a file for this boot in
+# state/log: that folder, read-write, is all of the filesystem it holds.
+# Within limits an administrator sets (state/log/limits.msh, through
+# Logs or `log-limits-set`): by default eight boots, thirty days, 2 MB a
+# boot and 16 MB in all. Its control endpoint (forget a boot, set the
+# limits) goes to the users service, and from it to an administrator's
+# session alone.
+# Init asks it to write what it has read before the filesystem commits
+# on the way down. A panic or a hang stops it with everything else: the
+# last second or so before one is not kept.
+# Only where there is a system volume to keep it on: the machine's own
+# profiles (the Raspberry Pi's `serial`, the desktop's `guishell`). The
+# view is optional so that a boot whose volume does not come up starts
+# the keeper anyway, and it says once that nothing is kept.
+{
+  image:    logkeep
+  grant:    [log, introspect]
+  budget:   { user: 4mb }
+  profiles: [serial, guishell]
+  give: [
+    { tag: view, fs: state/log, ro: false, mkdir: true, optional: true }
+    # What build this is, for each file's header.
+    { tag: buf, shm: 1 }
+    { file: conf/build.msh }
+  ]
+}

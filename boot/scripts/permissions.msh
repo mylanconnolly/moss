@@ -47,6 +47,8 @@ def reach [g] {
     "documents" => "One document at a time: the one you open with it or save from it"
     "pictures" => "One picture at a time: the one you open with it"
     "staging" => "The folder where a system update is kept before it is installed"
+    "logs" => "The machine's log as it was kept on the disk, this boot and the ones before (read)"
+    "logctl" => "Delete the machine's kept logs, and set how much of them is kept"
     "console" => "A terminal"
     "buf" => "Memory of its own"
     _ => ("Something named " + $g.tag + ", from " + $g.by + (match $g.of { "" => ""; _ => (" " + $g.of) }))
@@ -58,7 +60,7 @@ def granted [word] {
     "log" => "Write lines to the machine's log"
     "spawner" => "Start programs of its own (a page of the web, a worker)"
     "bootfs" => "Read the files the system was started with: its programs and scripts"
-    "introspect" => "See every program running on the machine and what it costs (an administrator's)"
+    "introspect" => "See every program running on the machine, what it costs, and the machine's log as it is written (an administrator's)"
     "clock" => "Set the machine's clock"
     "hypervisor" => "Run another machine inside this one"
     _ => ("The kernel's " + $word)

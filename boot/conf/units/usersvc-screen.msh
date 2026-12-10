@@ -26,6 +26,11 @@
     # roots for an app that fetches over TLS, fonts for one hosting pages.
     { tag: assets, fs: assets, ro: true }
     { tag: staging, fs: state/update, ro: false, mkdir: true }
+    # The kept log (the log keeper's folder), read-only: handed on to an
+    # administrator's session alone, for the Logs app's earlier boots.
+    { tag: logs, fs: state/log, ro: true, mkdir: true }
+    # And the keeper's control endpoint: forget a kept boot, set the limits.
+    { tag: logctl, unit: logkeep, control: true, optional: true }
     { tag: net_control, unit: net-rp1, control: true, optional: true }
     { tag: init, self: true }
   ]

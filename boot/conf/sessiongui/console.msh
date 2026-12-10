@@ -1,10 +1,18 @@
-# The Console app (lazy — the launcher starts it; not on the dock, like a
-# utility). The machine's log, live, filtered, paused, followed. The
-# `introspect` grant is the whole point: the log is every domain's, so
-# a session init honours the grant only for an administrator's session;
-# for anyone else the table says so and shows nothing. Non-essential.
+# The Logs app (lazy — the launcher starts it; not on the dock, like a
+# utility). The machine's log: this boot's, live, filtered, paused,
+# followed; and the boots before it, as the log keeper kept them on the
+# system volume. A line or the lines shown can be copied, and a boot's
+# log saved where the user chooses. The `introspect` grant and the
+# `logs` view are the whole point: the log is every domain's, so a
+# session init honours the grant only for an administrator's session,
+# and the session manager hands the kept log (and `logctl`, the keeper's
+# endpoint to forget a boot or set the limits) only to one; for anyone
+# else the table says so and shows nothing. The picker is for Save: the
+# app writes nothing itself and holds no view of the home. The file is
+# still `console` (the unit's name, which drills and a user's own
+# conf/units/ may name). Non-essential.
 {
-  app:       { name: "Console", description: "Read the machine's log as it is written", icon: console, window: "Console", dock: false, order: 70 }
+  app:       { name: "Logs", description: "Read the machine's log, this boot's and earlier ones, and save or copy it", icon: console, window: "Logs", dock: false, order: 70 }
   image:     mshrun
   script:    scripts/console.msh
   budget:    { user: 16mb }
@@ -15,5 +23,9 @@
     { tag: display, session: true }
     { tag: display_control, session: true }
     { tag: font, session: true }
+    { tag: logs, session: true, optional: true }
+    { tag: logctl, session: true, optional: true }
+    { tag: picker, unit: filepicker }
+    { tag: clip, unit: clipsvc }
   ]
 }

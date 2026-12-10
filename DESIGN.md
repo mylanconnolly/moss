@@ -7417,6 +7417,126 @@ memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
 KB budget is the wrong answer to the question those lines exist for.
 Not done: the decimal mark is a full stop in every locale.
 
+### The kept log, and Logs (as built, 2026-12-10)
+
+Asked for by the user because there is no console channel from the
+dev machine to the Pi: when something went wrong there, there was
+nothing to show. The Console app read the kernel's ring, live, and the
+ring is in memory: a crash, a hang and a power cycle took the evidence.
+Then, the same day: "a complete logging lifecycle", limits by age and
+size, old logs compressed, room left to send logs to another machine
+later, and "keep this pleasant to use and tidy".
+
+**Who owns what.** A new service, `logkeep` (`user/logkeep.zig`), is
+the one reader of the ring for keeping and the one writer of
+`state/log` on the system volume. Its unit gives it `introspect` (the
+existing `log_read` path; no new syscall) and a read-write view of
+that one folder, nothing else of the filesystem and no network. It
+runs in the profiles with a system volume of the machine's own
+(`serial`, the Pi's; `guishell`, the desktop's); the view is optional,
+so a boot whose volume does not come up starts it and it says once
+that nothing is kept. Nothing falls back to memory. The kernel is not
+in the path and was not changed: a panic's tail is not kept, and that
+is said in every place that describes the keeping.
+
+Reading: two capabilities, both following `staging`'s pattern. `logs`
+(CapTag 47) is a read-only view of `state/log`, which init hands the
+users service and the users service derives for an administrator's
+graphical session alone; the session's init derives one per unit (a
+view has one holder's buffer). `logctl` (CapTag 48) is the keeper's
+control endpoint: the keeper mints a badged copy of its boot channel
+and hands it to init with `ready` (`takeExport`, as the network
+service does), and the users service passes it to the same sessions.
+Deletion and the limits are requests to the keeper over it; the
+session never holds a writable view of the folder. Init keeps the
+unbadged channel and asks `flush` in `shutdown()`, after the users
+service has committed the homes and before the filesystem's last
+commit, so a restart from the menu loses none of the boot; the
+restart drill's first boot is read back with init's
+`power request: restart` line in it.
+
+**The lifecycle.** Written (once a second, or when a 64 KB batch
+fills; from the ring's first byte at start, with a line saying how
+many bytes the ring had already dropped, if any); trimmed (a boot
+holds `max_boot`: its first half in segment 0, then segments of a
+quarter, the newest two kept, numbered 1 to 99 round, each header
+naming the one before it so a reader orders them and sees a gap); let
+go (at start, on each new segment, every ten minutes and when the
+limits change: past `keep_boots`, older than `keep_days`, or the folder
+past `max_total`, oldest first, never the current boot, never an
+undated boot by age); forgotten on request. `lib/logkeep.zig` holds
+the names, the record format, `place` (segments) and `forget` (the
+limits), host-tested.
+
+**The format** (version 1, plain text): a header line per segment,
+`# moss-log 1 boot= seg= after= first= build= board= started=`, then
+`seq +uptime wall [source] message`. The ring's stamp is either the
+time since boot (`+12.345`, before the clock is known) or the wall
+clock's time of day; the keeper turns each into both, taking a time
+of day on the day that puts it just before the moment it read it
+(`upMs`), which is exact while the ring holds less than a day. Boot
+and sequence number are a cursor: a shipper to another machine would
+be a domain of its own with a network capability the keeper does not
+have, reading the kept folder read-only (`logs`) from where it left
+off. The kernel's lines carry their level; a program's line has no
+level, and none is invented.
+
+**The limits** live in `state/log/limits.msh`, written by the keeper
+alone (beside, then renamed; a leftover is settled at start). The
+brief was `conf/app/log.msh` through `sysconf-write`; the keeper would
+then need a view of `conf/app`, which holds `wifi.msh` with the saved
+networks' keys, and there is no narrower give for one file. The
+session reads the file through `logs` (`log-limits`) and changes it
+through `logctl` (`log-limits-set`), whose values are clamped by the
+same `clamp` the keeper uses. Defaults 8 boots, 30 days, 2 MB a boot,
+16 MB in all; at most 100, 3650, 64 MB, 1 GB.
+
+**Compression was not built.** mossfs compresses every block it writes
+with LZ4 unless the volume's compression is `off` (`fs-compression`),
+so a log file is already stored about as LZ4 would store it; a second
+LZ4 pass by the keeper would save almost nothing on the disk and add a
+container format, a crash-safe rewrite and a decompressing reader. The
+sizes the limits count are of the text, which over-counts the disk.
+
+**Reading** (`user/logread.zig`, moved out of `workcmds`): `log-rows`
+gains optional `boot` and `source` and answers the sources present;
+`log-boots`, `log-text`, `log-limits`, `log-limits-set`, `log-forget`
+are new. A kept boot is scanned once per change of (boot, size,
+filter, source), only the newest 300 matching lines held (it was 400). The scans'
+memory (two row stores and a 256 KB text ring) is a shared-memory
+region made on first use: in .bss it would be charged to every script
+runner at spawn, and the interpreter's box pool is 1 MB in all.
+`log-text` is what Copy and Save use: the newest whole lines that fit
+(the clipboard client takes 4 KB; the Save dialog 256 KB), a kept
+boot's header first when saving.
+
+**Logs** is the Console app renamed (the unit file stays
+`console.msh`: drills and a user's own `conf/units/` name it), with a
+split: boots and sources on the left, the table and the line below on
+the right, Copy line, Copy shown and Save… (through the picker: the
+app holds no view of the home) under it, the kept use and Forget… and
+Limits… under the boots, each with a sheet. Drills: `restart` now
+boots its disk twice: the second boot's alice opens Logs, picks boot
+1 (136 lines), filters to the Restart that ended it, saves it through
+the Save dialog and forgets it through the keeper; `guishell` copies a
+line as alice and sees the kept log; `guishellro` sees bob handed
+neither the grant nor the kept log on a disk that has one.
+
+Found on the way: Logs ended "out of memory" in `guishell` on its first
+render, with the render scratch (512 KB) "full" and a 768 KB request
+refused. The scratch was an arena over a fixed buffer, and an arena's
+nodes grow by half again: a render that used about 300 KB had asked
+for nodes summing to the whole buffer. The buffer is a bump allocator
+already and is reset whole after each render, so it is used directly
+now (`guieval.Epoch`): the same 136-row view peaks at 125 KB, not 247.
+A row costs about 1 KB on a window's first render and half that after,
+so the table holds 300 rows (it held 400), and the selected line is
+kept in the state when it is clicked rather than found among the rows
+at every render. The users service's unit had sixteen gives, init's
+limit; a seventeenth made the unit invalid and the desktop never came
+up (`max_gives` is 20 now). Every application written in msh logs as
+`mshrun`, so the source picker does not tell one from another.
+
 ### How full a home is (as built, 2026-12-10)
 
 Asked for by the user: "display home usage as a percentage. maybe a

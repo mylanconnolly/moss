@@ -143,7 +143,9 @@ const specs = [_]Spec{
     .{ .name = "guishellro", .kind = .guishellro, .pass = "guishellro-test: PASS", .extra = "settings: admin=false", .always_extra = "settings: system read-only", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "display", .kind = .display, .pass = "display-test: PASS", .extra = "gpu: output 1920x1080", .always_extra = "display: mode confirmed", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "power", .kind = .power, .pass = "power-test: PASS", .extra = "users: session asked to shut down", .always_extra = "power-test: powered off by request", .extra2 = "init: power request: off", .append = "profile=guishell", .timeout_s = 120 },
-    .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .append = "profile=guishell", .timeout_s = 120 },
+    // Two boots of one disk: Restart, then the log keeper's copy of the
+    // first boot read back in Logs by an administrator, and Restart again.
+    .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180 },
     .{ .name = "largetext", .kind = .largetext, .pass = "largetext-test: PASS", .extra = "ui 48px, scale 3.00", .always_extra = "editor: exit", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "fabgui", .kind = .fabgui, .pass = "fabgui-test: PASS", .extra = "fabgui: done count=2", .append = "profile=fabgui", .timeout_s = 180 },
     .{ .name = "fabsignal", .kind = .fabsignal, .pass = "fabsignal-test: PASS", .extra = "fabsig: woke bits=5", .append = "profile=fabsig", .timeout_s = 180 },
@@ -1124,7 +1126,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         if (!try powerDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .restart) {
-        if (!try restartDrive(spec, log_path, polls)) return false;
+        if (!try restartDrive(spec, log_path, polls, run_no)) return false;
     }
     const verdict = watch(log_path, spec, extra, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
@@ -3873,8 +3875,99 @@ fn powerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 }
 /// The restart drill (`restart`): Restart instead; root exits with the
 /// restart code and the kernel resets, which -no-reboot turns into an exit.
-fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
-    return powerMenuDrive(spec, log_path, polls, "Restart", "init: power request: restart", "Restart did not reach the system init");
+///
+/// Then the same disk boots again, and the log keeper's copy of the
+/// first boot is what this one reads: alice opens Logs, picks the
+/// earlier boot, finds in it the line the first boot's Restart wrote
+/// (`init: power request: restart`, the last thing init logged before
+/// it asked the keeper to write and the filesystem to commit), saves
+/// that boot's lines through the Save dialog, and restarts again.
+fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool {
+    if (run_no == 1) {
+        if (!try powerMenuDrive(spec, log_path, polls, "Restart", "init: power request: restart", "Restart did not reach the system init")) return false;
+        // The keeper caught the boot from the ring's first line.
+        if (!try waitLogN(log_path, "logkeep: keeping this boot's log as boot 1", 1, "the log keeper did not keep the first boot", spec, polls)) return false;
+        if (countOccurrences(readLog(log_path), "before they could be kept") != 0) return sfail(spec, log_path, "keep the first boot's log from its first line");
+        return true;
+    }
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    if (!try waitLogN(log_path, "logkeep: keeping this boot's log as boot 2 in state/log (1 earlier kept", 1, "the log keeper did not begin the second boot after the first", spec, polls)) return false;
+    if (!try desktopSignIn(spec, log_path, polls, &q, "alice", "alice-pass")) return false;
+    if (!try waitLogN(log_path, "topbar: ready", 1, "the desktop top bar never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
+    sleepMs(500);
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Logs");
+    if (!try waitLogN(log_path, launcher_ready_line, 1, "the launcher did not open for Logs", spec, polls)) return false;
+    if (!q.typeText("logs") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Logs");
+    if (!try waitLogN(log_path, "console: up total=", 1, "Logs never read this boot's log", spec, polls)) return false;
+    if (!try waitLogN(log_path, "console: kept boots=2", 1, "Logs did not list the first boot beside this one", spec, polls)) return false;
+    // The boot picker: "This boot", then boot 1.
+    var boots: ?[4]u32 = null;
+    var waited: u32 = 0;
+    while (waited < 30_000) : (waited += poll_ms) {
+        if (listCount(readLog(log_path), "boots") == 2) {
+            boots = parseListGeom(readLog(log_path), "boots");
+            break;
+        }
+        sleepMs(poll_ms);
+        polls.* += 1;
+    }
+    const bg = boots orelse return sfail(spec, log_path, "see the boot picker with two boots");
+    sleepMs(300);
+    if (!clickScanout(&q, bg[0], bg[1] + bg[2] + bg[2] / 2)) return sfail(spec, log_path, "pick the first boot");
+    if (!try waitLogN(log_path, "console: boot 1 total=", 1, "picking the first boot did not read its kept log", spec, polls)) return false;
+    const total = parseAfter(readLog(log_path), "console: boot 1 total=") orelse 0;
+    if (total < 100) return sfail(spec, log_path, "read back the first boot's whole log (too few lines)");
+    _ = q.screendump(check_dir ++ "/logs-boot1.ppm");
+    // Its last words: the Restart that ended it.
+    const field = widgetCenter(readLog(log_path), "filter-0") orelse return sfail(spec, log_path, "find the filter field");
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the filter field");
+    sleepMs(200);
+    if (!q.typeText("power request: restart")) return sfail(spec, log_path, "type the filter");
+    const apply = widgetCenter(readLog(log_path), "apply") orelse return sfail(spec, log_path, "find the Filter button");
+    if (!clickScanout(&q, apply[0], apply[1])) return sfail(spec, log_path, "click Filter");
+    if (!try waitLogN(log_path, "console: filter 'power request: restart' matched=", 1, "the filter was not applied to the first boot", spec, polls)) return false;
+    if ((parseAfter(readLog(log_path), "console: filter 'power request: restart' matched=") orelse 0) == 0) return sfail(spec, log_path, "find the first boot's Restart in its kept log");
+    sleepMs(600);
+    _ = q.screendump(check_dir ++ "/logs-boot1-filtered.ppm");
+    // Save it where alice chooses.
+    const save = widgetCenter(readLog(log_path), "save") orelse return sfail(spec, log_path, "find Save");
+    if (!clickScanout(&q, save[0], save[1])) return sfail(spec, log_path, "click Save");
+    if (!try waitLogN(log_path, "chooser: save dialog", 1, "the Save dialog did not open for the log", spec, polls)) return false;
+    sleepMs(300);
+    if (!q.chord("meta_l", "a") or !q.typeText("boot-1-log.txt") or !q.sendKey("ret")) return sfail(spec, log_path, "name the saved log");
+    if (!try waitLogN(log_path, "console: saved boot-1-log.txt lines=", 1, "the first boot's line was not saved through the picker", spec, polls)) return false;
+    sleepMs(800); // the Save dialog is closing; Logs must have the focus
+    // Forget it: the sheet opens on Cancel, Tab reaches "Forget boot 1",
+    // and the keeper, asked through its control endpoint, deletes it.
+    const forget = widgetCenter(readLog(log_path), "forget") orelse return sfail(spec, log_path, "find Forget");
+    if (!clickScanout(&q, forget[0], forget[1])) return sfail(spec, log_path, "click Forget");
+    if (!try waitLogN(log_path, "gui: dialog forget-sheet open", 1, "the Forget sheet did not open", spec, polls)) return false;
+    sleepMs(300);
+    if (!q.sendKey("tab")) return false;
+    sleepMs(100);
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "logkeep: forgot boot 1, as an administrator asked", 1, "the log keeper did not forget the first boot", spec, polls)) return false;
+    if (!try waitLogN(log_path, "console: kept boots=1", 1, "Logs still listed the forgotten boot", spec, polls)) return false;
+    sleepMs(500);
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Logs");
+    if (!try waitLogN(log_path, "console: closed", 1, "Logs did not close", spec, polls)) return false;
+    sleepMs(300);
+    return systemMenuRestart(spec, log_path, polls, &q);
+}
+fn systemMenuRestart(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const popups = countOccurrences(readLog(log_path), "topbar: popup at");
+    const menu = topbarMenu(readLog(log_path), "system") orelse return sfail(spec, log_path, "find the system menu");
+    if (!clickScanout(q, menu[0], menu[1])) return sfail(spec, log_path, "click the system menu");
+    if (!try waitLogN(log_path, "topbar: popup at", popups + 1, "the system menu did not open", spec, polls)) return false;
+    sleepMs(300);
+    return systemMenuChoose(spec, log_path, polls, q, "Restart", "init: power request: restart", "Restart did not reach the system init");
 }
 fn powerMenuDrive(spec: Spec, log_path: []const u8, polls: *u64, label: []const u8, marker: []const u8, why: []const u8) !bool {
     var q = qmpConnect(qmpPort()) catch {
@@ -4441,16 +4534,25 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "w")) return false;
     if (!try waitLogN(log_path, "gui: closed", closed_before + 1, "Settings did not close after the network step", spec, polls)) return false;
 
-    // Console: an administrator's session reads the machine's log.
-    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Console");
-    if (!try waitLogN(log_path, launcher_ready_line, 6, "the launcher did not open for Console", spec, polls)) return false;
-    if (!q.typeText("console") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Console");
-    if (!try waitLogN(log_path, "console: up total=", 1, "Console never read the log for alice", spec, polls)) return false;
+    // Logs: an administrator's session reads the machine's log, and is
+    // handed the kept log (this boot, the disk's first, is all it has).
+    // A line selected is copied.
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Logs");
+    if (!try waitLogN(log_path, launcher_ready_line, 6, "the launcher did not open for Logs", spec, polls)) return false;
+    if (!q.typeText("logs") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Logs");
+    if (!try waitLogN(log_path, "console: up total=", 1, "Logs never read the log for alice", spec, polls)) return false;
+    if (!try waitLogN(log_path, "console: kept boots=1", 1, "Logs was not handed the kept log for alice", spec, polls)) return false;
+    const log_lines = waitListGeom(spec, log_path, polls, "lines") orelse return false;
     sleepMs(800);
     _ = q.screendump(check_dir ++ "/console-alice.ppm");
+    if (!clickScanout(&q, log_lines[0], log_lines[1] + log_lines[2] / 2)) return sfail(spec, log_path, "select a line in Logs");
+    sleepMs(600);
+    const copy_line = widgetCenter(readLog(log_path), "copy-line") orelse return sfail(spec, log_path, "find Copy line");
+    if (!clickScanout(&q, copy_line[0], copy_line[1])) return sfail(spec, log_path, "click Copy line");
+    if (!try waitLogN(log_path, "console: copied 1 line", 1, "Copy line did not copy the selected line", spec, polls)) return false;
     const closed_before_console = countOccurrences(readLog(log_path), "gui: closed");
-    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Console");
-    if (!try waitLogN(log_path, "gui: closed", closed_before_console + 1, "Console did not close", spec, polls)) return false;
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Logs");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_console + 1, "Logs did not close", spec, polls)) return false;
 
     // An app that is not on the dock gets a pill while it runs: Activity
     // from the launcher adds a seventh pill, which toggles its window like
@@ -4903,19 +5005,23 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "activity: system unavailable", 1, "the System tab did not report the missing grant", spec, polls)) return false;
     if (countOccurrences(readLog(log_path), "activity: system domains=") != 0) return sfail(spec, log_path, "a non-administrator listed the machine's domains");
     sleepMs(300);
-    // Console for bob: the grant is refused, the table says so, no line
-    // of the machine's log is read.
-    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Console");
-    if (!try waitLogN(log_path, launcher_ready_line, 2, "the launcher did not open for Console", spec, polls)) return false;
-    if (!q.typeText("console") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Console");
-    if (!try waitLogN(log_path, "init: introspect grant refused (not an administrator's session): console", 1, "the session init did not refuse Console's introspect grant", spec, polls)) return false;
-    if (!try waitLogN(log_path, "console: unavailable", 1, "Console did not report the missing grant", spec, polls)) return false;
+    // Logs for bob: the grant is refused, the table says so, no line of
+    // the machine's log is read; and the kept log, which this disk has
+    // (the log keeper keeps this boot), is not handed to him.
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Logs");
+    if (!try waitLogN(log_path, launcher_ready_line, 2, "the launcher did not open for Logs", spec, polls)) return false;
+    if (!q.typeText("logs") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Logs");
+    if (!try waitLogN(log_path, "init: introspect grant refused (not an administrator's session): console", 1, "the session init did not refuse Logs' introspect grant", spec, polls)) return false;
+    if (!try waitLogN(log_path, "console: unavailable", 1, "Logs did not report the missing grant", spec, polls)) return false;
+    if (!try waitLogN(log_path, "console: no kept logs (no logs view)", 1, "Logs did not report the kept log missing", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "logkeep: keeping this boot's log as boot 1") != 1) return sfail(spec, log_path, "have the log keeper keep the boot bob looks at");
     if (countOccurrences(readLog(log_path), "console: up total=") != 0) return sfail(spec, log_path, "a non-administrator read the machine's log");
+    if (countOccurrences(readLog(log_path), "console: kept boots=") != 0) return sfail(spec, log_path, "a non-administrator read the kept log");
     sleepMs(500);
     _ = q.screendump(check_dir ++ "/console-bob.ppm");
     const closed_before_console = countOccurrences(readLog(log_path), "gui: closed");
-    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Console");
-    if (!try waitLogN(log_path, "gui: closed", closed_before_console + 1, "Console did not close for bob", spec, polls)) return false;
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Logs");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_console + 1, "Logs did not close for bob", spec, polls)) return false;
     _ = q.screendump(check_dir ++ "/activity-bob.ppm");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Activity");
     if (!try waitLogN(log_path, "activity: closed", 1, "Activity did not close", spec, polls)) return false;

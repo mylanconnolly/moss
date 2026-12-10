@@ -18,7 +18,6 @@ const mshl = @import("mosslib").mshl;
 const Value = mshl.Value;
 pub const Epoch = struct {
     it: *mshl.Interp = undefined,
-    scratch: std.heap.ArenaAllocator = undefined,
     outer: std.mem.Allocator = undefined,
     out: std.ArrayList(u8) = .empty,
     ret: Value = .nothing,
@@ -66,8 +65,13 @@ pub const Epoch = struct {
         const pending = it.detachDead(roots);
         scratch_busy = true;
         scratch_fba = std.heap.FixedBufferAllocator.init(&scratch_storage);
-        self.* = .{ .it = it, .scratch = std.heap.ArenaAllocator.init(.{ .ptr = &scratch_fba, .vtable = &Counted.vtable }), .outer = it.arena, .out = it.out, .ret = it.ret, .err_msg = it.err_msg, .roots = held, .pending = pending, .active = true };
-        it.arena = self.scratch.allocator();
+        self.* = .{ .it = it, .outer = it.arena, .out = it.out, .ret = it.ret, .err_msg = it.err_msg, .roots = held, .pending = pending, .active = true };
+        // The fixed buffer itself, not an arena over it: an arena's nodes
+        // grow by half again each time, and a render that needed 300 KB
+        // asked for a 768 KB node and was refused with a third of the
+        // buffer unused (Logs, 2026-12-10). The buffer is a bump
+        // allocator already, and is reset whole after each render.
+        it.arena = .{ .ptr = &scratch_fba, .vtable = &Counted.vtable };
         it.out = .empty;
         it.err_msg = "";
     }
@@ -89,7 +93,7 @@ pub const Epoch = struct {
         // which the pool, fragmented by the snapshots it also holds,
         // could refuse with most of its chunks free (the browser's
         // download turn, after a page's events, 2026-09-18).
-        _ = self.scratch.reset(.free_all);
+        scratch_fba.reset();
         self.it.reclaim();
     }
 
@@ -116,7 +120,7 @@ pub const Epoch = struct {
         if (self.roots) |box| self.it.releaseHostValue(box);
         self.it.reclaimKeeping(self.returned);
         self.it.restoreDead(self.pending);
-        self.scratch.deinit();
+        scratch_fba.reset();
         scratch_busy = false;
         self.active = false;
     }

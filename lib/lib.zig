@@ -44,9 +44,11 @@ pub const wifinets = @import("wifinets.zig");
 pub const usb = @import("usb.zig");
 pub const xts = @import("xts.zig");
 pub const rnghealth = @import("rnghealth.zig");
+pub const logkeep = @import("logkeep.zig");
 
 test {
     _ = rnghealth;
+    _ = logkeep;
     _ = editor;
     _ = edid;
     _ = ui;

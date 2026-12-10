@@ -730,6 +730,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "usbhid", .src = "user/usbhid.zig" },
         .{ .name = "passform", .src = "user/passform.zig" },
         .{ .name = "pictures", .src = "user/pictures.zig" },
+        .{ .name = "logkeep", .src = "user/logkeep.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -1087,7 +1088,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/rng200-dump.msh",       "conf/units/rp1-pins.msh",
         "conf/units/pcie-rp1.msh",          "conf/units/net-rp1.msh",
         "conf/net-rp1.msh",                 "conf/units/clock-rp1.msh",
-        "conf/clock-rp1.msh",               "conf/units/thermal.msh",
+        "conf/clock-rp1.msh",               "conf/units/thermal.msh", "conf/units/logkeep.msh",
         "conf/units/rp1-clocks.msh",        "conf/units/firmware.msh",
         "conf/units/blk-parts.msh",         "conf/units/part-make.msh",
         "conf/units/part-check.msh",        "conf/units/sd.msh",

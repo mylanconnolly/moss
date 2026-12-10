@@ -1,55 +1,277 @@
-# Console: the machine's log, live. Every line the kernel and every
-# domain printed, from the kernel's ring (`log-rows`), one row per line —
-# time, source, message — the newest at the bottom and the list following
-# it as lines arrive. Filter keeps the lines containing a phrase (type it,
-# press Filter; Clear drops it); Pause stops pulling so a stretch can be
-# read, Resume catches up. Select a row to read its whole line below the
-# table. The log is the whole machine's, so the session's init grants
-# the introspect it needs only to an administrator; anyone else sees the
-# table say so.
+# Logs: the machine's log. Every line the kernel and every domain
+# printed, one row per line — time, source, message — the newest at the
+# bottom.
 #
-# State: { filter, gen, paused, sel }. gen renumbers the filter field so
-# Clear reseeds it empty (a field keeps its own text by id).
+# On the left, which boot and which source. "This boot" is the kernel's
+# ring, live: the list follows it as lines arrive, Pause stops pulling
+# so a stretch can be read, Resume catches up. An earlier boot is what
+# the log keeper kept of it on the system volume (`log-boots`): it does
+# not change, so there is nothing to pause. A source keeps the lines one
+# program wrote. Filter keeps the lines containing a phrase (type it,
+# press Filter; Clear drops it). Select a row to read its whole line
+# below the table.
+#
+# Copy line puts the selected line on the clipboard; Copy shown the
+# newest lines shown that fit on it (4 KB). Save… writes the lines
+# shown, the newest 256 KB of them, where the user chooses in the Save
+# dialog: this app holds no view of the home and writes nothing itself.
+#
+# The log is the whole machine's, so the session's init grants the
+# introspect it needs only to an administrator, and the session manager
+# hands the kept log only to one; anyone else sees the table say so.
+#
+# Under the boots, how much is kept against its limits. An
+# administrator's Logs can ask the log keeper (`logctl`) to forget a
+# boot or every earlier one (Forget…, with a sheet to confirm), and to
+# keep by other limits (Limits…: how many boots, how many days, how much
+# in all and for one boot). The keeper is the one writer of the kept
+# log; this window only asks.
+#
+# State: { filter, gen, paused, sel, line, boot, source, note, boots,
+# lim, asking }. line is the selected row's whole text. gen renumbers the filter field so Clear reseeds it empty (a
+# field keeps its own text by id), and the limits' fields each time the
+# sheet opens. boot is "live" or a kept boot's id; source is "(all)" or
+# one source. boots and lim are read when the window opens and again
+# after a change made here: the earlier boots do not change otherwise.
+# asking is "", "forget" or "limits": the sheet that is open.
+
+# The source to filter by: "" for all of them.
+def chosen-source [state] {
+  match $state.source { "(all)" => ""; $s => $s }
+}
+
+# What a saved file is called.
+def save-name [state] {
+  match $state.boot { "live" => "moss-log-this-boot.txt"; $b => ("moss-log-boot-" + $b + ".txt") }
+}
+
+# The sheet over the window, or nothing.
+def sheet [state] {
+  match $state.asking {
+    "forget" => {
+      id:     "forget-sheet"
+      title:  "Forget kept logs?"
+      cancel: "sheet-cancel"
+      gap:    16
+      children: [
+        { kind: "label", wrap: true, text: (match $state.boot {
+              "live" => "Every earlier boot's log is deleted from the disk. This boot's is kept."
+              $b => ("Boot " + $b + "'s log, or every earlier boot's, is deleted from the disk. This boot's is kept.")
+            }) }
+        { kind: "row", gap: 12, align: "end", children: [
+            { kind: "button", id: "sheet-cancel", label: "Cancel" }
+            (match $state.boot {
+                "live" => { kind: "label", text: "" }
+                $b => { kind: "button", id: "forget-one", label: ("Forget boot " + $b), variant: "danger" }
+              })
+            { kind: "button", id: "forget-all", label: "Forget every earlier boot", variant: "danger" }
+          ] }
+      ]
+    }
+    "limits" => {
+      id:     "limits-sheet"
+      title:  "What is kept"
+      cancel: "sheet-cancel"
+      w:      460
+      gap:    12
+      children: [
+        { kind: "label", wrap: true, muted: true, text: "The oldest boots are deleted when there are more than this many, when they are older than this, or when the logs need more room than this. This boot's log is never deleted, only kept within its own size." }
+        { kind: "field", id: ("lim-boots-" + (str $state.gen)), label: "Boots", value: (str $state.lim.keep_boots) }
+        { kind: "field", id: ("lim-days-" + (str $state.gen)), label: "Days (0: no limit)", value: (str $state.lim.keep_days) }
+        { kind: "field", id: ("lim-total-" + (str $state.gen)), label: "In all", value: $state.lim.max_total_text }
+        { kind: "field", id: ("lim-boot-" + (str $state.gen)), label: "One boot", value: $state.lim.max_boot_text }
+        { kind: "row", gap: 12, align: "end", children: [
+            { kind: "button", id: "sheet-cancel", label: "Cancel" }
+            { kind: "button", id: "limits-save", label: "Keep by these", variant: "primary" }
+          ] }
+      ]
+    }
+    _ => nothing
+  }
+}
+
+# A count the user typed, or -1 for one that is not (which the keeper's
+# command refuses, saying what it takes).
+def count-of [text] {
+  match (int $text) { ok $n => $n; _ => -1 }
+}
 
 let final = (gui {
-    init:  { filter: "", gen: 0, paused: false, sel: "" }
-    title: "Console"
-    width: 900
+    init:  { filter: "", gen: 0, paused: false, sel: "", line: "", boot: "live", source: "(all)", note: "", boots: (log-boots), lim: (log-limits), asking: "" }
+    title: "Logs"
+    width: 1120
     tick:  1000
     view: (fn [state] {
-        let l = (log-rows $state.filter $state.paused)
-        let picked = ($l.rows | find (fn [r] { $r.id == $state.sel }))
+        let live = ($state.boot == "live")
+        let l = (log-rows $state.filter $state.paused $state.boot (chosen-source $state))
+        let earlier = ($state.boots | filter { not $it.current })
         {
-          kind: "column"
-          gap:  10
+          kind:   "column"
+          gap:    10
+          dialog: (sheet $state)
           children: [
             { kind: "row", gap: 8, children: [
-                { kind: "field", id: ("filter-" + (str $state.gen)), flex: 1, value: $state.filter }
+                { kind: "field", id: ("filter-" + (str $state.gen)), flex: 1, value: $state.filter, submit: "apply" }
                 { kind: "button", id: "apply", label: "Filter", variant: "primary" }
                 { kind: "button", id: "clear", label: "Clear", disabled: ($state.filter == "") }
-                { kind: "button", id: "pause", label: (match $state.paused { true => "Resume"; _ => "Pause" }) }
+                { kind: "button", id: "pause", label: (match $state.paused { true => "Resume"; _ => "Pause" }), disabled: (not $live) }
               ] }
             {
-              kind: "list", id: "lines", key: "lines", h: 380, fit: true, grow: true
-              tail:     (not $state.paused)
-              selected: $state.sel
-              empty:    (match $l.available { true => "Nothing has been logged yet."; _ => "The machine log needs an administrator's session." })
-              cols:     [{ title: "Time", w: 3 } { title: "Source", w: 2 } { title: "Message", w: 11 }]
-              rows:     $l.rows
+              kind:   "split"
+              left_w: 250
+              grow:   true
+              left: { kind: "column", gap: 8, grow: true, children: [
+                  {
+                    kind: "list", id: "boots", key: "boots", h: 130, fit: true
+                    selected: $state.boot
+                    cols:     [{ title: "Boot", w: 1 }]
+                    rows:     ([{ id: "live", cells: ["This boot"] }] + ($earlier | map { { id: $it.id, cells: [$it.label] } }))
+                  }
+                  {
+                    kind: "list", id: "sources", key: ("sources:" + $state.boot), h: 230, fit: true, grow: true
+                    selected: $state.source
+                    cols:     [{ title: "Source", w: 1 }]
+                    rows:     ([{ id: "(all)", cells: ["All sources"] }] + ($l.sources | map { { id: $it, cells: [$it] } }))
+                  }
+                  (match $state.lim.available {
+                      true => { kind: "column", gap: 6, children: [
+                          { kind: "label", muted: true, wrap: true, text: ("Kept on the disk: " + $state.lim.summary) }
+                          (match $state.lim.can_change {
+                              true => { kind: "row", gap: 6, children: [
+                                  { kind: "button", id: "forget", label: "Forget…", disabled: (($earlier | len) == 0) }
+                                  { kind: "button", id: "limits", label: "Limits…" }
+                                ] }
+                              _ => { kind: "label", text: "" }
+                            })
+                        ] }
+                      _ => { kind: "label", muted: true, wrap: true, text: "Earlier boots are not kept here." }
+                    })
+                ] }
+              right: { kind: "column", gap: 8, grow: true, children: [
+                  {
+                    kind: "list", id: "lines", key: ("lines:" + $state.boot), h: 380, fit: true, grow: true
+                    tail:     ($live and (not $state.paused))
+                    selected: $state.sel
+                    empty:    (match $l.available { true => "No line here matches."; _ => "The machine log needs an administrator's session." })
+                    cols:     [{ title: "Time", w: 3 } { title: "Source", w: 2 } { title: "Message", w: 11 }]
+                    rows:     $l.rows
+                  }
+                  { kind: "label", muted: true, wrap: true, text: (match $state.line { "" => $l.summary; $t => $t }) }
+                ] }
             }
-            { kind: "label", muted: true, wrap: true, text: (match $picked { nothing => $l.summary; $r => $r.text }) }
+            { kind: "row", gap: 8, children: [
+                { kind: "button", id: "copy-line", label: "Copy line", disabled: ($state.line == "") }
+                { kind: "button", id: "copy-shown", label: "Copy shown", disabled: (($l.rows | len) == 0) }
+                { kind: "button", id: "save", label: "Save…", disabled: (($l.rows | len) == 0) }
+                { kind: "label", muted: true, flex: 1, text: $state.note }
+              ] }
           ]
         }
       })
     update: (fn [state, ev] {
         match $ev.id {
-          "apply" => ($state | merge { filter: ($ev.fields | get ("filter-" + (str $state.gen))), sel: "" })
-          "clear" => ($state | merge { filter: "", gen: ($state.gen + 1), sel: "" })
+          "apply" => ($state | merge { filter: ($ev.fields | get ("filter-" + (str $state.gen))), sel: "", line: "", note: "" })
+          "clear" => ($state | merge { filter: "", gen: ($state.gen + 1), sel: "", line: "", note: "" })
           "pause" => ($state | merge { paused: (not $state.paused) })
+          "boots" => (match ($ev.col >= 0) {
+              true => $state
+              _ => (match $ev.row {
+                  "" => $state
+                  $b => ($state | merge { boot: $b, source: "(all)", sel: "", line: "", note: "" })
+                })
+            })
+          "sources" => (match ($ev.col >= 0) {
+              true => $state
+              _ => (match $ev.row {
+                  "" => $state
+                  $s => ($state | merge { source: $s, sel: "", line: "" })
+                })
+            })
           "lines" => (match ($ev.col >= 0) {
               true => $state
-              _ => ($state | merge { sel: $ev.row })
+              _ => {
+                # The line is read here, once, and kept: looking it up in
+                # the rows at every render cost a closure call a row.
+                let l = (log-rows $state.filter true $state.boot (chosen-source $state))
+                match ($l.rows | find (fn [r] { $r.id == $ev.row })) {
+                  nothing => ($state | merge { sel: $ev.row, line: "" })
+                  $r => ($state | merge { sel: $ev.row, line: $r.text })
+                }
+              }
             })
+          "forget" => ($state | merge { asking: "forget" })
+          "limits" => ($state | merge { asking: "limits", gen: ($state.gen + 1), lim: (log-limits) })
+          "sheet-cancel" => ($state | merge { asking: "" })
+          "forget-one" => {
+            let b = $state.boot
+            match (log-forget $b) {
+              ok $n => {
+                log ("console: forgot boot " + $b)
+                $state | merge { asking: "", boot: "live", source: "(all)", sel: "", line: "", boots: (log-boots), lim: (log-limits), note: ("Boot " + $b + "'s log is deleted.") }
+              }
+              err $e => ($state | merge { asking: "", note: $e })
+            }
+          }
+          "forget-all" => (match (log-forget "all") {
+              ok $n => {
+                log ("console: forgot " + (str $n) + " earlier boots")
+                $state | merge { asking: "", boot: "live", source: "(all)", sel: "", line: "", boots: (log-boots), lim: (log-limits), note: ("Deleted the logs of " + (str $n) + " earlier boots.") }
+              }
+              err $e => ($state | merge { asking: "", note: $e })
+            })
+          "limits-save" => {
+            let g = (str $state.gen)
+            let want = {
+              keep_boots: (count-of ($ev.fields | get ("lim-boots-" + $g)))
+              keep_days:  (count-of ($ev.fields | get ("lim-days-" + $g)))
+              max_total:  ($ev.fields | get ("lim-total-" + $g))
+              max_boot:   ($ev.fields | get ("lim-boot-" + $g))
+            }
+            match (log-limits-set $want) {
+              ok $l => {
+                log ("console: limits set: " + $l.summary)
+                $state | merge { asking: "", lim: $l, boots: (log-boots), note: ("Keeping " + $l.summary + ".") }
+              }
+              err $e => ($state | merge { note: $e })
+            }
+          }
+          "copy-line" => (match (copy-text $state.line) {
+              true => {
+                log "console: copied 1 line"
+                $state | merge { note: "Copied the line." }
+              }
+              _ => ($state | merge { note: "The line could not be copied." })
+            })
+          "copy-shown" => {
+            let t = (log-text $state.boot $state.filter (chosen-source $state) 4096)
+            match (copy-text $t.text) {
+              true => {
+                log ("console: copied " + (str $t.lines) + " lines")
+                $state | merge { note: (match ($t.lines < $t.matched) {
+                      true => ("Copied the newest " + (str $t.lines) + " of " + (str $t.matched) + " lines: the clipboard holds 4 KB.")
+                      _ => ("Copied " + (str $t.lines) + " lines.")
+                    }) }
+              }
+              _ => ($state | merge { note: "The lines could not be copied." })
+            }
+          }
+          "save" => {
+            let t = (log-text $state.boot $state.filter (chosen-source $state) 262144)
+            match (save-as (save-name $state) $t.text) {
+              ok $s => {
+                log ("console: saved " + $s.name + " lines=" + (str $t.lines))
+                $state | merge { note: (match ($t.lines < $t.matched) {
+                      true => ("Saved the newest " + (str $t.lines) + " of " + (str $t.matched) + " lines as " + $s.name + " (256 KB at most).")
+                      _ => ("Saved " + (str $t.lines) + " lines as " + $s.name + ".")
+                    }) }
+              }
+              err cancelled => $state
+              err $e => {
+                log ("console: not saved: " + $e)
+                $state | merge { note: $e }
+              }
+            }
+          }
           _ => $state
         }
       })

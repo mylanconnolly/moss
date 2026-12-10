@@ -281,6 +281,52 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Logs, and a kept log (2026-12-10, asked for by the user: there is no
+console channel from the dev machine to the Pi, so when something goes
+wrong there is nothing to show; then "a complete logging lifecycle").**
+The machine's log is kept on the system volume by a service of its
+own, `logkeep`, and the Console app is now **Logs**, which reads it
+(DESIGN: The kept log, and Logs). The keeper holds `introspect` and a
+read-write view of `state/log` and nothing else: it reads the ring
+from its first byte, appends numbered, timed records once a second,
+writes everything when init asks on the way down (so a restart from
+the menu keeps its own last lines), keeps each boot within `max_boot`
+(its first half and newest lines) and lets the oldest boots go by
+count, age or the folder's total, never the current one. The limits
+(8 boots, 30 days, 2 MB a boot, 16 MB in all by default; at most 100,
+3650, 64 MB, 1 GB) are kept in `state/log/limits.msh` and changed
+through the keeper. An administrator's session alone is handed the
+folder read-only (`logs`) and the keeper's control endpoint (`logctl`:
+forget a boot, set the limits), as `introspect` is honoured only
+there. Logs: this boot live or an earlier one, a source, a filter,
+Copy line, Copy shown (4 KB), Save… through the Save dialog (256 KB),
+Forget… and Limits…. Commands: `log-rows` (now `boot`, `source`),
+`log-boots`, `log-text`, `log-limits`, `log-limits-set`, `log-forget`.
+Drills: `restart` boots its disk twice and reads, saves and forgets
+the first boot from the second; `guishell` copies a line; `guishellro`
+sees bob handed neither. Not built, on purpose: compressing old logs,
+which the volume already does to every block (LZ4). Found: the users
+service's unit was at init's limit of sixteen gives (now twenty), and
+a window's render scratch was an arena whose growth by half wasted up
+to a third of its 512 KB (the buffer is used directly now; the table
+holds 300 rows, not 400).
+Open: **sending logs to another machine** (a shipper domain with a
+network capability the keeper does not hold, reading the kept folder
+read-only by its cursor, boot and record number; TLS; which protocol,
+syslog over TLS or something of the fabric's, is the user's to
+decide); the last second or two before a panic or a hang, and the
+panic's own lines, are not kept (a userspace keeper stops with the
+machine; the kernel stays out of the disk's path); the kept log is as
+private as the system volume (encrypted when it is); a program's line
+has no level, only the kernel's do; every msh application logs as
+`mshrun`, so a source cannot tell them apart; a boot's start is
+recorded only once the clock is known, and the times are UTC; the
+current boot is taken to be the newest kept one (it is unless the
+keeper did not start); the limits are not in `conf/app` (the keeper
+would see the saved networks' keys there) and `apply` does not set
+them; Copy shown takes 4 KB and Save 256 KB, so a whole 2 MB boot is
+saved only in parts by filter or source.
+
 **Permissions (2026-12-10; the sixth and last of the applications
 the user chose on 2026-12-09).** A window that says in words what
 each application of the session can reach, asked of the session's

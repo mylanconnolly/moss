@@ -204,6 +204,13 @@ var docs_cap: u64 = 0;
 /// system volume): an administrator's session is handed a view of it.
 var staging_cap: u64 = 0;
 var staging_buf: ?[*]u8 = null;
+/// The kept log (`state/log`, read-only): what the log keeper wrote of
+/// this boot and the earlier ones. An administrator's session alone is
+/// handed a view of it, as only it is granted `introspect`.
+var logs_cap: u64 = 0;
+var logs_buf: ?[*]u8 = null;
+/// The log keeper's control endpoint (forget, limits), likewise.
+var logctl_cap: u64 = 0;
 var docs_buf: ?[*]u8 = null;
 var net_control_cap: u64 = 0;
 var fabric_cap: u64 = 0;
@@ -316,6 +323,8 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     assets_cap = setup.cap(.assets);
     docs_cap = setup.cap(.docs);
     staging_cap = setup.cap(.staging);
+    logs_cap = setup.cap(.logs);
+    logctl_cap = setup.cap(.logctl);
     net_control_cap = setup.cap(.net_control);
     fabric_cap = setup.cap(.fabric);
     gui_sessions = disp_cap != 0;
@@ -1370,6 +1379,16 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
             _ = usys.capDrop(own);
         }
     }
+    // The kept log, read-only, to an administrator's session: the log is
+    // every domain's, so it goes where the live one (`introspect`) does.
+    if (ok and gui_sessions and budget.admin and logs_cap != 0) {
+        if (logs_buf == null) logs_buf = @ptrFromInt(fsc.attachBuf(logs_cap).va);
+        if (fsc.fsDerive(logs_cap, logs_buf.?, "", true)) |own| {
+            ok = boot.giveCap(b, .logs, own);
+            _ = usys.capDrop(own);
+        }
+    }
+    if (ok and gui_sessions and budget.admin and logctl_cap != 0) ok = boot.giveCap(b, .logctl, logctl_cap);
     // The fabric: every GUI session sees the cluster; an administrator's
     // session also gets the machine's init, to start and stop its units
     // (a guest node) — the session's own `init` is only the session's.

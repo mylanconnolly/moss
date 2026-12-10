@@ -364,6 +364,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     workcmds.machine_init = if (setup.has(.sysinit)) setup.cap(.sysinit) else init_cap;
     workcmds.build_text = buildText;
     workcmds.log_h = log_h;
+    // The kept log, read-only, and the log keeper's control endpoint: an
+    // administrator's session hands them to the Logs app.
+    workcmds.setupKept(if (setup.has(.logs)) setup.cap(.logs) else 0, if (setup.has(.logctl)) setup.cap(.logctl) else 0);
     fabcmds.log_h = log_h;
     // Always wired: `net-ifaces` answers an empty list without a view and
     // `net-admin` false without the control cap, so a settings page can

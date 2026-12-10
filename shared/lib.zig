@@ -892,6 +892,8 @@ pub const ImageId = enum(u64) {
     /// The picture viewer: the script runner built with a region for
     /// a picture's pixels (user/pictures.zig).
     pictures = 67,
+    /// The log keeper: the machine's log, written to the system volume.
+    logkeep = 68,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1421,9 +1423,45 @@ pub const CapTag = enum(u64) {
     /// home is too small for a system image and is not where one
     /// belongs.
     staging = 46,
+    /// The kept log (`state/log` on the system volume), read-only: what
+    /// the log keeper wrote of this boot and the boots before it. The
+    /// users service is handed a view of it and hands one to an
+    /// administrator's session alone, as `introspect` is honoured only
+    /// there: the log is every domain's.
+    logs = 47,
+    /// The log keeper's control endpoint: forget kept boots and set the
+    /// limits on what is kept. The keeper is the one writer of the kept
+    /// log; this is how an administrator asks it. Handed, like `logs`,
+    /// to an administrator's session alone.
+    logctl = 48,
 };
 
-pub const cap_tag_count = 47;
+pub const cap_tag_count = 49;
+
+/// The log keeper's channel (`logkeep`). Init holds its boot channel
+/// and asks `flush` on the way down: the keeper reads the log's newest
+/// lines and writes them to the volume before it answers, so a restart
+/// or a power-off keeps the lines up to its own request. The rest are
+/// asked through its control endpoint (`logctl`, badged), which an
+/// administrator's session is handed; asked on anything else they are
+/// refused.
+pub const LogKeepReq = union(enum(u64)) {
+    flush: void,
+    /// Delete a kept boot's files; `boot` 0 = every boot but this one.
+    forget: struct { boot: u64 },
+    /// New limits, kept in `limits.msh` and applied at once: `counts` is
+    /// keep_boots | keep_days << 32; the sizes are in KB.
+    set_limits: struct { counts: u64, max_total_kb: u64, max_boot_kb: u64 },
+};
+pub const LogKeepResp = union(enum(u64)) {
+    /// Done (`forget`: `n` boots deleted).
+    ok: struct { n: u64 },
+    /// Nothing is kept this boot (no volume, or writing failed).
+    none: void,
+    /// Not on this channel, or not a boot the folder holds (this boot
+    /// cannot be forgotten).
+    refused: void,
+};
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
