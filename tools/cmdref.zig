@@ -53,6 +53,7 @@ const families = [_]Family{
     .{ .title = "Windows and the display", .about = "For a script that has a display: a window from a description, and the screen.", .source = "user/guicmds.zig", .signature = cmds.guicmds.signature },
     .{ .title = "Documents", .about = "The Open and Save dialogs.", .source = "user/pickcmds.zig", .signature = cmds.pickcmds.signature },
     .{ .title = "Help", .about = "For the Help application: the documentation that ships with the system.", .source = "user/helpcmds.zig", .signature = cmds.helpcmds.signature },
+    .{ .title = "Users", .about = "The machine's accounts, from a session: an administrator's may add, change and remove users; anyone's may list itself and change its own passphrase.", .source = "user/acctcmds.zig", .signature = cmds.acctcmds.signature },
     .{ .title = "Accounts and sessions", .about = "For the login screen and the first-boot setup: signing in and making the first account.", .source = "user/sesscmds.zig", .signature = cmds.sesscmds.signature },
     .{ .title = "System settings", .about = "The system's layer of settings.", .source = "user/confcmds.zig", .signature = cmds.confcmds.signature },
     .{ .title = "Language and region", .about = "Numbers, dates and money written the way a locale writes them.", .source = "user/localecmds.zig", .signature = cmds.localecmds.signature },

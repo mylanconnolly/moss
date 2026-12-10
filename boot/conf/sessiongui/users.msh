@@ -1,0 +1,19 @@
+# Users: the machine's accounts, in a window. An administrator adds
+# and removes users, says who is an administrator and how large each
+# home may grow; anyone changes their own passphrase. It holds the
+# session's channel to the session manager, which decides what the
+# asker may do, and the display: no files, no network.
+{
+  app:       { name: "Users", description: "Add users, set how much room each has, and change your passphrase", icon: house, window: "Users", dock: false, order: 30 }
+  image:     mshrun
+  script:    scripts/users.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: font, session: true }
+    { tag: sess, session: true }
+  ]
+}

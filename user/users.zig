@@ -455,9 +455,27 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
                 _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {d} open home{s} committed before the power went", .{ homes, if (homes == 1) "" else "s" }) catch "usersvc: open homes committed");
                 reply(.ok);
             },
+            .users => {
+                lock();
+                const res = doUsers(badge);
+                unlock();
+                reply(res);
+            },
+            .set_admin => |e| {
+                lock();
+                const res = setPolicy(badge, e.name, .{ .admin = e.on != 0 });
+                unlock();
+                reply(res);
+            },
+            .remove_user => |e| {
+                lock();
+                const res = removeUser(badge, e.name);
+                unlock();
+                reply(res);
+            },
             .set_disk => |e| {
                 lock();
-                const res = setDisk(badge, e.name, e.kb);
+                const res = setPolicy(badge, e.name, .{ .disk_kb = e.kb });
                 unlock();
                 reply(res);
             },
@@ -821,12 +839,75 @@ fn anyUser() bool {
     return std.mem.indexOf(u8, users_buf[0..@min(n, 1024)], ".msh") != null;
 }
 
-/// What a user's home may grow to, set by an administrator
-/// (SessReq.set_disk). The record keeps its identity; only the policy
-/// is rewritten. Caller holds the lock.
-fn setDisk(badge: u64, name_w: u64, kb: u64) shared.SessResp {
+/// The names of the machine's users, from the records there are.
+const UserNames = struct {
+    text: [1024]u8 = undefined,
+    len: usize = 0,
+    at: usize = 0,
+
+    fn list() UserNames {
+        var u: UserNames = .{};
+        const n = fsc.fsList(users_view, users_buf, "") orelse return u;
+        u.len = @min(n, u.text.len);
+        @memcpy(u.text[0..u.len], users_buf[0..u.len]);
+        return u;
+    }
+
+    fn next(u: *UserNames) ?[]const u8 {
+        while (u.at < u.len) {
+            const end = std.mem.indexOfScalarPos(u8, u.text[0..u.len], u.at, '\n') orelse u.len;
+            const line = std.mem.trim(u8, u.text[u.at..end], " \r/");
+            u.at = end + 1;
+            if (std.mem.endsWith(u8, line, ".msh") and nameOk(line[0 .. line.len - 4])) return line[0 .. line.len - 4];
+        }
+        return null;
+    }
+};
+
+fn adminCount() usize {
+    var names = UserNames.list();
+    var n: usize = 0;
+    while (names.next()) |name| {
+        var b: Budget = .{};
+        if (readRecord(name, &b) != null and b.admin) n += 1;
+    }
+    return n;
+}
+
+/// The machine's users (SessReq.users): all of them to an
+/// administrator, oneself to anyone else. Caller holds the lock.
+fn doUsers(badge: u64) shared.SessResp {
+    const me = callerSession(badge) orelse return .{ .sess_err = .{ .code = 5 } };
+    const cb = client_bufs[badge];
+    if (cb.va == 0) return .{ .sess_err = .{ .code = 6 } };
+    const out = @as([*]u8, @ptrFromInt(cb.va))[0 .. cb.pages * 4096];
+    const mine = me.name[0..me.name_len];
+    var n: usize = putStr(out, 0, "[\n");
+    var names = UserNames.list();
+    while (names.next()) |name| {
+        const you = std.mem.eql(u8, name, mine);
+        if (!me.admin and !you) continue;
+        var b: Budget = .{};
+        if (readRecord(name, &b) == null) continue;
+        if (n + 160 > out.len) break; // what fits; the page is the buffer
+        n = putStr(out, n, "  { name: \"");
+        n = putStr(out, n, name);
+        n = putStr(out, n, if (b.admin) "\", admin: true, disk: " else "\", admin: false, disk: ");
+        n = putNum(out, n, b.disk_kb << 10);
+        n = putStr(out, n, if (sessionOpen(name) or leaseHeld(name)) ", open: true" else ", open: false");
+        n = putStr(out, n, if (you) ", you: true }\n" else ", you: false }\n");
+    }
+    n = putStr(out, n, "]\n");
+    return .{ .data = .{ .len = n } };
+}
+
+/// One thing about a user that an administrator sets (SessReq.set_disk,
+/// set_admin). The record keeps its identity; only the policy is
+/// rewritten. Caller holds the lock.
+const PolicyChange = union(enum) { disk_kb: u64, admin: bool };
+fn setPolicy(badge: u64, name_w: u64, change: PolicyChange) shared.SessResp {
     const asker = callerSession(badge) orelse return .denied;
-    if (!asker.admin) return refuse("usersvc: a home's limit refused (asked for by a user who is not an administrator)");
+    if (!asker.admin) return refuse("usersvc: a change to a user refused (asked for by a user who is not an administrator)");
     const name_src = clientSlice(badge, name_w) orelse return .denied;
     if (!nameOk(name_src)) return .{ .sess_err = .{ .code = 2 } };
     var name_buf: [max_name]u8 = undefined;
@@ -835,13 +916,55 @@ fn setDisk(badge: u64, name_w: u64, kb: u64) shared.SessResp {
     var budget: Budget = .{};
     const rec = readRecord(name, &budget) orelse return .{ .sess_err = .{ .code = 2 } };
     if (budget.home_node != 0) return .{ .sess_err = .{ .code = 9 } };
-    budget.disk_kb = kb;
+    switch (change) {
+        .disk_kb => |kb| budget.disk_kb = kb,
+        .admin => |on| {
+            // A machine with no administrator could never have another.
+            if (budget.admin and !on and adminCount() <= 1) return .{ .sess_err = .{ .code = 12 } };
+            budget.admin = on;
+        },
+    }
     var path: [max_name + 4]u8 = undefined;
     var rtext: [1024]u8 = undefined;
     if (!replaceFile(users_view, users_buf, cat3(&path, name, ".msh", "", "", ""), renderRecord(&rtext, rec, budget))) return .{ .sess_err = .{ .code = 4 } };
     _ = fsc.fsSync(users_view);
     var line: [96]u8 = undefined;
-    _ = usys.log(glog, if (kb == 0) (std.fmt.bufPrint(&line, "usersvc: {s}'s home has no limit of its own", .{name}) catch "usersvc: a home limit lifted") else (std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {f}", .{ name, shared.sizes.fmt(kb << 10) }) catch "usersvc: a home limit set"));
+    _ = usys.log(glog, switch (change) {
+        .disk_kb => |kb| if (kb == 0) (std.fmt.bufPrint(&line, "usersvc: {s}'s home has no limit of its own", .{name}) catch "usersvc: a home limit lifted") else (std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {f}", .{ name, shared.sizes.fmt(kb << 10) }) catch "usersvc: a home limit set"),
+        .admin => |on| std.fmt.bufPrint(&line, "usersvc: {s} is {s} an administrator", .{ name, if (on) "now" else "no longer" }) catch "usersvc: an administrator changed",
+    });
+    return .ok;
+}
+
+/// A user removed (SessReq.remove_user): the record, the standing
+/// shares, the home. Caller holds the lock.
+fn removeUser(badge: u64, name_w: u64) shared.SessResp {
+    const asker = callerSession(badge) orelse return .denied;
+    if (!asker.admin) return refuse("usersvc: a user's removal refused (asked for by a user who is not an administrator)");
+    const name_src = clientSlice(badge, name_w) orelse return .denied;
+    if (!nameOk(name_src)) return .{ .sess_err = .{ .code = 2 } };
+    var name_buf: [max_name]u8 = undefined;
+    @memcpy(name_buf[0..name_src.len], name_src);
+    const name = name_buf[0..name_src.len];
+    if (std.mem.eql(u8, name, asker.name[0..asker.name_len])) return .{ .sess_err = .{ .code = 13 } };
+    var budget: Budget = .{};
+    _ = readRecord(name, &budget) orelse return .{ .sess_err = .{ .code = 2 } };
+    if (sessionOpen(name) or leaseHeld(name)) return .{ .sess_err = .{ .code = 11 } };
+    if (budget.admin and adminCount() <= 1) return .{ .sess_err = .{ .code = 12 } };
+    var path: [max_name + 8]u8 = undefined;
+    // The record first: from here the name opens nothing.
+    if (fsc.fsDelete(users_view, users_buf, cat3(&path, name, ".msh", "", "", "")) != .ok) return .{ .sess_err = .{ .code = 4 } };
+    if (shares_view != 0) {
+        _ = fsc.fsDelete(shares_view, shares_buf, cat3(&path, name, ".msh", "", "", ""));
+    }
+    // A user who never signed in has no home to remove.
+    var home_gone = true;
+    if (home_view != 0 and fsc.fsStat(home_view, home_buf, name) != null) {
+        _ = fsc.fsDelete(home_view, home_buf, cat3(&path, name, "/vol", "", "", ""));
+        home_gone = fsc.fsDelete(home_view, home_buf, name) == .ok;
+    }
+    _ = fsc.fsSync(users_view);
+    if (home_gone) logName("usersvc: removed, with their home: ", name) else warnName("usersvc: removed, but their home could not be: ", name);
     return .ok;
 }
 

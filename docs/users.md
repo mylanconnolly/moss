@@ -257,6 +257,14 @@ home is never made smaller.
 A home takes space on the disk only as it is written to, so a limit
 reserves nothing.
 
+The same requests, as commands in a session's shell and as buttons
+in the **Users** application: `user-list`, `user-add`, `user-limit`,
+`user-admin` (who is an administrator; a machine keeps at least
+one), `user-remove` (the record and the home, for good; not oneself,
+not someone signed in) and `passwd`. The session manager decides
+each by who is asking. An administrator is told of every user; anyone
+else's `user-list` is their own row.
+
 ### When the machine is turned off under you
 
 An administrator can restart or turn off the machine while others

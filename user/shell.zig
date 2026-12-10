@@ -31,6 +31,7 @@ const tlscmds = @import("tlscmds.zig");
 const fabcmds = @import("fabcmds.zig");
 const syscmds = @import("syscmds.zig");
 const mosslib = @import("mosslib");
+const acctcmds = @import("acctcmds.zig");
 const mshl = mosslib.mshl;
 const Value = mshl.Value;
 const Target = fscmds.Target;
@@ -109,6 +110,12 @@ var stores: [2]?Store = .{ null, null };
 /// sharing; absent in the system shell.
 var sess_chan: u64 = 0;
 var sess_buf: [*]u8 = undefined;
+var sess_attached = false;
+/// The page this shell shares with the session manager, for the
+/// account commands (acctcmds).
+fn sessPage() ?[*]u8 {
+    return if (sess_attached) sess_buf else null;
+}
 /// Views other users shared and this shell accepted, addressed as
 /// `@name/path`. A revoked or dead share fails its calls; `accept-share`
 /// again replaces a dead mount of the same name.
@@ -239,10 +246,12 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
         const sm = if (sh.err == .ok) usys.shmMap(sh.data[0]) else sh;
         if (sh.err != .ok or sm.err != .ok) usys.exit(150);
         sess_buf = @ptrFromInt(sm.data[0]);
+        sess_attached = true;
         switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .attach_buf, sh.data[0])) {
             .ok => {},
             .err => usys.exit(151),
         }
+        acctcmds.setup(sess_chan, sessPage);
     }
 
     line_fba = std.heap.FixedBufferAllocator.init(&heap_line);
@@ -660,8 +669,8 @@ const command_names = [_][]const u8{
     "mkdir", "rm",      "mv",     "ln",           "readlink", "sync",     "df",
     "ps",    "mem",     "svc",    "start",        "stop",     "nodes",    "rspawn",
     "rand",  "run",     "help",   "exit",         "clear",    "source",   "install",
-    "share", "unshare", "shares", "accept-share", "passwd",   "user-add", "user-limit",
-};
+    "share", "unshare", "shares", "accept-share",
+} ++ acctcmds.command_names;
 
 /// Tab completion: command names in command position, paths elsewhere
 /// (listing the prefix's directory through the view; directories get a
@@ -826,9 +835,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (is(name, "install")) return try cmdInstall(it, args[0].str);
     if (is(name, "share")) return try cmdShare(it, args[0].str, args[1].str, args[2].str, args.len > 3);
     if (is(name, "unshare")) return try cmdUnshare(it, args[0].str);
-    if (is(name, "passwd")) return try cmdPasswd(it, args[0].str, args[1].str);
-    if (is(name, "user-add")) return try cmdUserAdd(it, args);
-    if (is(name, "user-limit")) return try cmdUserLimit(it, args);
+    if (try acctcmds.call(it, name, args)) |v| return v;
     if (is(name, "shares")) return try cmdShares(it);
     if (is(name, "accept-share")) return try cmdAccept(it, args[0].str);
     return null;
@@ -1150,78 +1157,8 @@ fn cmdShare(it: *mshl.Interp, path: []const u8, name: []const u8, user: []const 
     return try okv(it, .nothing);
 }
 
-/// `passwd OLD NEW`: the manager proves OLD and seals the identity
-/// again under NEW; both leave this buffer wiped.
-fn cmdPasswd(it: *mshl.Interp, old: []const u8, new: []const u8) mshl.Error!Value {
-    if (sess_chan == 0) return try errWord(it, "no_session");
-    if (old.len == 0 or old.len > 256 or new.len == 0 or new.len > 256) return it.fail("passwd: a passphrase is 1 to 256 bytes", .{});
-    const ow = sessWord(0, old);
-    const nw = sessWord(512, new);
-    defer @memset(sess_buf[0..1024], 0);
-    switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .passwd = .{ .old = ow, .new = nw } }, 0)) {
-        .ok => |rep| if (rep != .ok) return try errWord(it, sessWordOf(rep)),
-        .err => |e| return it.fail("passwd: {t}", .{e}),
-    }
-    return try okv(it, .nothing);
-}
 
-/// `user-limit NAME SIZE`: what a user's home may grow to (`20gb`;
-/// `none` for the volume's free space), from an administrator's
-/// session. In force when the home is next opened.
-fn cmdUserLimit(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
-    if (sess_chan == 0) return try errWord(it, "no_session");
-    const user = args[0].str;
-    if (user.len == 0 or user.len > 16) return it.fail("user-limit: a name is 1 to 16 characters", .{});
-    const kb: u64 = switch (args[1]) {
-        .int => |n| @intCast(@max(n, 0) >> 10),
-        .str => |t| shared.sizes.parseKb(t) orelse return it.fail("user-limit: a size is written like 20gb or 500mb, or none", .{}),
-        else => return it.fail("user-limit: a size is written like 20gb or 500mb, or none", .{}),
-    };
-    if (kb != 0 and kb < 16 << 10) return it.fail("user-limit: a home is at least 16mb", .{});
-    switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .set_disk = .{ .name = sessWord(0, user), .kb = kb } }, 0)) {
-        .ok => |rep| if (rep != .ok) return try errWord(it, sessWordOf(rep)),
-        .err => |e| return it.fail("user-limit: {t}", .{e}),
-    }
-    return try okv(it, .nothing);
-}
 
-/// `user-add NAME PASS [{ disk: 20gb, admin: true }]`: another user of
-/// this machine, from an administrator's session. The session manager
-/// decides whether the asker may (`SessReq.add_user`).
-fn cmdUserAdd(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
-    if (sess_chan == 0) return try errWord(it, "no_session");
-    const user = args[0].str;
-    const pass = args[1].str;
-    if (user.len == 0 or user.len > 16) return it.fail("user-add: a name is 1 to 16 characters", .{});
-    if (pass.len == 0 or pass.len > 256) return it.fail("user-add: a passphrase is 1 to 256 bytes", .{});
-    var disk_kb: u64 = 0;
-    var admin = false;
-    if (args.len > 2 and args[2] == .record) {
-        if (args[2].record.get("disk")) |d| switch (d) {
-            .int => |n| disk_kb = @intCast(@max(n, 0) >> 10),
-            .str => |t| disk_kb = shared.sizes.parseKb(t) orelse return it.fail("user-add: a size is written like 20gb or 500mb", .{}),
-            else => return it.fail("user-add: a size is written like 20gb or 500mb", .{}),
-        };
-        if (args[2].record.get("admin")) |ad| admin = ad == .bool and ad.bool;
-    }
-    if (disk_kb != 0 and disk_kb < 16 << 10) return it.fail("user-add: a home is at least 16mb", .{});
-    const nw = sessWord(0, user);
-    const pw = sessWord(512, pass);
-    defer @memset(sess_buf[0..1024], 0);
-    switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .add_user = .{ .name = nw, .pass = pw, .policy = shared.userPolicy(admin, disk_kb) } }, 0)) {
-        .ok => |rep| if (rep != .ok) return try errWord(it, switch (rep) {
-            .sess_err => |e| switch (e.code) {
-                6 => "bad_name",
-                10 => "exists",
-                else => "refused",
-            },
-            .denied => "denied",
-            else => "refused",
-        }),
-        .err => |e| return it.fail("user-add: {t}", .{e}),
-    }
-    return try okv(it, .nothing);
-}
 
 fn cmdUnshare(it: *mshl.Interp, name: []const u8) mshl.Error!Value {
     if (sess_chan == 0) return try errWord(it, "no_session");

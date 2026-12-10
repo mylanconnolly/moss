@@ -89,7 +89,6 @@ Answered by the interactive shell itself: help, what is running, programs, and s
 | [`limits`](limits.md) | This shell's bounds on one line, and a change to them. |
 | [`mem`](mem.md) | Report free and total memory, cores and uptime. |
 | [`nodes`](nodes.md) | List the machines in the fabric. |
-| [`passwd`](passwd.md) | Change your own passphrase. |
 | [`ps`](ps.md) | List the running domains, as a table. |
 | [`rand`](rand.md) | Answer 16 random bytes as 32 hex digits. |
 | [`rspawn`](rspawn.md) | Start a program on another node of the fabric and call it once. |
@@ -100,8 +99,6 @@ Answered by the interactive shell itself: help, what is running, programs, and s
 | [`stop`](stop.md) | Stop a service and keep it from being restarted. |
 | [`svc`](svc.md) | List the units init knows, as a table. |
 | [`unshare`](unshare.md) | Withdraw a share you offered. |
-| [`user-add`](user-add.md) | Make another user of this machine. |
-| [`user-limit`](user-limit.md) | Set how large a user's home may grow. |
 
 ## Files
 
@@ -317,6 +314,19 @@ For the Help application: the documentation that ships with the system.
 | [`help-page-of`](help-page-of.md) | Tell which documentation page an address in Help is. |
 | [`help-pages`](help-pages.md) | List the pages of the documentation that ships with the system. |
 | [`help-search`](help-search.md) | Find the documentation pages that say a phrase. |
+
+## Users
+
+The machine's accounts, from a session: an administrator's may add, change and remove users; anyone's may list itself and change its own passphrase.
+
+| Command | What it does |
+|---|---|
+| [`passwd`](passwd.md) | Change your own passphrase. |
+| [`user-add`](user-add.md) | Make another user of this machine. |
+| [`user-admin`](user-admin.md) | Make a user an administrator, or stop them being one. |
+| [`user-limit`](user-limit.md) | Set how large a user's home may grow. |
+| [`user-list`](user-list.md) | List the users of this machine. |
+| [`user-remove`](user-remove.md) | Remove a user and everything in their home. |
 
 ## Accounts and sessions
 

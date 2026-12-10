@@ -26,10 +26,7 @@ match (cat "conf/timezone.msh") {
   ok $t => { sessionzone ($t | from-data | get "zone") }
   # (`try`: a session that was handed no settings has no such command.)
   _ => (match (try { sysconf-read "timezone" }) {
-      ok $r => (match $r {
-          ok $t => { sessionzone ($t | from-data | get "default") }
-          _ => null
-        })
+      ok $t => { sessionzone ($t | from-data | get "default") }
       _ => null
     })
 }

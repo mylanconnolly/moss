@@ -261,6 +261,7 @@ const specs = [_]Spec{
         .extra = "usersvc: 1 open home committed before the power went",
         .always_extra = "homefs: grown from 16 MB to 24 MB",
         .extra2 = "usersvc: a new user: carol",
+        .extra3 = "usersvc: removed, with their home: carol",
         .append = "profile=login",
         .timeout_s = 120,
     },
@@ -4520,6 +4521,52 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Software Update");
     if (!try waitLogN(log_path, "gui: closed", closed_before_update + 1, "Software Update did not close", spec, polls)) return false;
 
+    // Users, in an administrator's session: the two accounts the
+    // system came with are listed; a third is added with a limit on
+    // its home, made an administrator, and removed, which takes two
+    // presses. Each is a request the session manager logs.
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Users");
+    if (!try waitLogN(log_path, launcher_ready_line, 9, "the launcher did not open for Users", spec, polls)) return false;
+    if (!q.typeText("users") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Users");
+    _ = waitListGeom(spec, log_path, polls, "users") orelse return sfail(spec, log_path, "the list of users was not laid out");
+    if (listCount(readLog(log_path), "users") != 2) return sfail(spec, log_path, "Users did not list the machine's two accounts");
+    if (!try waitLogN(log_path, "topbar: active Users", 1, "Users did not come to the front", spec, polls)) return false;
+    sleepMs(400);
+    const add_tab = tabCenter(readLog(log_path), "tabs", 1) orelse return sfail(spec, log_path, "find the Add a user tab");
+    if (!clickScanout(&q, add_tab[0], add_tab[1])) return sfail(spec, log_path, "click the Add a user tab");
+    if (!try waitLogN(log_path, "gui: widget add at", 1, "the Add a user page was not laid out", spec, polls)) return false;
+    sleepMs(300);
+    for ([_][2][]const u8{ .{ "name-0", "dana" }, .{ "pass-0", "dana-pass" }, .{ "again-0", "dana-pass" }, .{ "disk-0", "16mb" } }) |f| {
+        const at = widgetCenter(readLog(log_path), f[0]) orelse return sfail(spec, log_path, "a field of the new user's was not logged");
+        if (!clickScanout(&q, at[0], at[1])) return sfail(spec, log_path, "click a field of the new user's");
+        sleepMs(200);
+        if (!q.typeText(f[1])) return sfail(spec, log_path, "type into a field of the new user's");
+        sleepMs(150);
+    }
+    const add = widgetCenter(readLog(log_path), "add") orelse return sfail(spec, log_path, "no Add user button was logged");
+    if (!clickScanout(&q, add[0], add[1])) return sfail(spec, log_path, "click Add user");
+    if (!try waitLogN(log_path, "usersvc: a new user: dana", 1, "the new user was not made", spec, polls)) return false;
+    if (!try waitLogN(log_path, "usersvc: dana's home may grow to 16 MB", 1, "the new user's limit was not kept", spec, polls)) return false;
+    // She is selected, so her panel is there: its toggle and its button.
+    if (!try waitLogN(log_path, "gui: widget remove at", 1, "the new user's panel was not shown", spec, polls)) return false;
+    sleepMs(400);
+    if (listCount(readLog(log_path), "users") != 3) return sfail(spec, log_path, "the list did not gain the new user");
+    _ = q.screendump(check_dir ++ "/users.ppm");
+    const admin_t = widgetCenter(readLog(log_path), "admin") orelse return sfail(spec, log_path, "no Administrator toggle was logged");
+    if (!clickScanout(&q, admin_t[0], admin_t[1])) return sfail(spec, log_path, "click the Administrator toggle");
+    if (!try waitLogN(log_path, "usersvc: dana is now an administrator", 1, "the new user was not made an administrator", spec, polls)) return false;
+    sleepMs(500);
+    for (0..2) |press| {
+        const rm = widgetCenter(readLog(log_path), "remove") orelse return sfail(spec, log_path, "no Remove button was logged");
+        if (!clickScanout(&q, rm[0], rm[1])) return sfail(spec, log_path, "click Remove");
+        sleepMs(600);
+        if (press == 0 and countOccurrences(readLog(log_path), "usersvc: removed") != 0) return sfail(spec, log_path, "a user was removed at the first press");
+    }
+    if (!try waitLogN(log_path, "usersvc: removed, with their home: dana", 1, "the user was not removed at the second press", spec, polls)) return false;
+    const closed_before_users = countOccurrences(readLog(log_path), "gui: closed");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Users");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_users + 1, "Users did not close", spec, polls)) return false;
+
     // Log out from the top bar — its menu sits above the windows — ending the
     // whole session.
     return desktopLogout(spec, log_path, polls, &q);
@@ -6016,6 +6063,22 @@ const login_script = [_]LoginStep{
     // before the system volume and the power: bob's is one.
     .{ .con = 0, .send = "alice", .expect = "passphrase: ", .prompt = "" },
     .{ .con = 0, .send = "alice-new", .expect = "moss shell" },
+    // The accounts, from an administrator's shell and from one that
+    // is not. A machine keeps an administrator; nobody removes
+    // themselves or someone who is signed in; a removed user is gone.
+    .{ .con = 0, .send = "user-list | len", .expect = "3" },
+    .{ .con = 1, .send = "user-list | get name", .expect = "bob" },
+    .{ .con = 1, .send = "user-list | len", .expect = "1" },
+    .{ .con = 1, .send = "user-remove carol", .expect = "err denied" },
+    .{ .con = 0, .send = "user-admin carol true", .expect = "" },
+    .{ .con = 0, .send = "user-list | where admin == true | len", .expect = "2" },
+    .{ .con = 0, .send = "user-admin carol false", .expect = "" },
+    .{ .con = 0, .send = "user-admin alice false", .expect = "err last_admin" },
+    .{ .con = 0, .send = "user-remove alice", .expect = "err yourself" },
+    .{ .con = 0, .send = "user-remove bob", .expect = "err signed_in" },
+    .{ .con = 0, .send = "user-list | where name == carol | get disk", .expect = "25165824" },
+    .{ .con = 0, .send = "user-remove carol", .expect = "" },
+    .{ .con = 0, .send = "user-list | len", .expect = "2" },
     .{ .con = 1, .send = "write late.txt \"written as the power went\"", .expect = "" },
     .{ .con = 0, .send = "power shutdown", .expect = "", .prompt = "" },
 };

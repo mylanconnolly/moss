@@ -33,7 +33,7 @@ const svc_shape = mshl.shapeOf([]const Svc);
 const nodes_shape = mshl.shapeOf([]const Node);
 
 /// The names, for whoever lists them.
-pub const command_names = [_][]const u8{ "help", "exit", "clear", "ps", "mem", "svc", "start", "stop", "nodes", "rspawn", "rand", "run", "install", "share", "unshare", "shares", "accept-share", "passwd", "user-add", "user-limit", "limits" };
+pub const command_names = [_][]const u8{ "help", "exit", "clear", "ps", "mem", "svc", "start", "stop", "nodes", "rspawn", "rand", "run", "install", "share", "unshare", "shares", "accept-share", "limits" } ++ @import("acctcmds.zig").command_names;
 
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(name, "help")) return .{ .params = &.{.{ .name = "topic", .shape = .string, .optional = true }}, .ret = .string };
@@ -51,8 +51,6 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(name, "share")) return .{ .params = &.{ .{ .name = "path", .shape = .string }, .{ .name = "name", .shape = .string }, .{ .name = "user", .shape = .string }, .{ .name = "mode", .shape = .{ .word = "rw" }, .optional = true } }, .ret = sess_result };
     if (is(name, "unshare") or is(name, "accept-share")) return .{ .params = &.{.{ .name = "name", .shape = .string }}, .ret = sess_result };
     if (is(name, "shares")) return .{ .ret = .table };
-    if (is(name, "user-limit")) return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "size", .shape = .{ .one_of = &.{ .int, .string } } } }, .ret = sess_result };
-    if (is(name, "user-add")) return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "pass", .shape = .string }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = sess_result };
-    if (is(name, "passwd")) return .{ .params = &.{ .{ .name = "old", .shape = .string }, .{ .name = "new", .shape = .string } }, .ret = sess_result };
+    if (@import("acctcmds.zig").signature(name)) |sig| return sig;
     return null;
 }

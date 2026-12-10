@@ -1191,6 +1191,22 @@ pub const SessReq = union(enum(u64)) {
     /// is what it may not grow past. sess_err 2: no such user; 9: the
     /// home is on another node, and is set there.
     set_disk: struct { name: u64, kb: u64 },
+    /// The machine's users, as an mshl table literal in my buffer:
+    /// `{ name, admin, disk, open, you }` each (`disk` in bytes, 0 for
+    /// no limit; `open`, signed in now). Reply `data { len }`. An
+    /// administrator's session is told of every user; anyone else's
+    /// of its own alone.
+    users: void,
+    /// Make a user an administrator or stop them being one, from an
+    /// administrator's session. sess_err 2: no such user; 9: the home
+    /// is on another node; 12: they are the last administrator, and a
+    /// machine with none could never have another.
+    set_admin: struct { name: u64, on: u64 },
+    /// Remove a user: their record, their standing shares and their
+    /// home, which cannot be had back. From an administrator's
+    /// session. sess_err 2: no such user; 11: they are signed in;
+    /// 12: the last administrator; 13: yourself.
+    remove_user: struct { name: u64 },
     /// Whether this name and passphrase are an administrator's: the
     /// passphrase unseals the record and the record says so. `.ok` or,
     /// after a pause, `.denied`, which does not say which was wrong.

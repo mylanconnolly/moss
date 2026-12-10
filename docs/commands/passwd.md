@@ -4,7 +4,7 @@ Change your own passphrase.
 
 ```sig
 passwd [old: string, new: string]
-    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere | bad_name)
+    -> ok nothing | err (denied | not_found | exists | bad_name | signed_in | last_admin | yourself | home_elsewhere | no_session | refused)
 ```
 
 `passwd` asks the session manager to change the passphrase of the

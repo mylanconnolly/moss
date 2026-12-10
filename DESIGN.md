@@ -7417,6 +7417,59 @@ memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
 KB budget is the wrong answer to the question those lines exist for.
 Not done: the decimal mark is a full stop in every locale.
 
+### Users: the accounts, in a window (as built, 2026-12-10)
+
+The third of the applications the user chose. What an administrator
+could do to accounts was two commands in a shell; the rest was a file
+and a restart.
+
+**The requests.** Three more to the session manager, beside
+`add_user` and `set_disk`: `users` (a table; every user to an
+administrator, one's own row to anyone else), `set_admin`, and
+`remove_user` (the record, the standing shares, the home). The rules
+are the manager's: a machine keeps one administrator, nobody removes
+themselves, a user who is signed in is not removed. `set_disk` and
+`set_admin` are one function that rewrites a record's policy and
+keeps its identity.
+
+**The commands** are one module, `user/acctcmds.zig`: `user-list`,
+`user-add`, `user-limit`, `user-admin`, `user-remove`, `passwd`, for
+the shell in a terminal and for a window's script alike, answering
+`ok` or `err` with one word. The shell had its own copies of three of
+them with its own words, and a script had a fourth with sentences;
+they are gone. The first-boot window's `enroll` keeps its sentences
+and shares the options' parsing.
+
+**The window** (`scripts/users.msh`) holds the session's channel to
+the manager and the display: no files, no network. Three tabs for an
+administrator (the list with the selected user's panel, add a user,
+your passphrase), two for anyone else. Removing takes two presses of
+a button that says the second time what it will do.
+
+Drills: `login` runs every command from an administrator's shell and
+from bob's (who is told only of himself, and no to the rest), with
+the three refusals; `guishell` adds a user with a 16 MB limit in the
+window, makes them an administrator, and removes them at the second
+press and not the first.
+
+Lessons: (1) `try { command }` answers the command's own result, not
+a result holding it. I had written `ok $r => (match $r { ok … })`
+twice: in this window, where the inner match had no arm and the
+window died on its first success, and the day before in the top bar,
+where a default arm hid it and the system's default time zone was
+never applied at sign-in. Fixed in both. (2) A window is sized by the
+page it opens on, so the taller Add page scrolled inside a short
+window and the drill's clicks at its logged positions went nowhere.
+Every page lives in one scroll of a set height. (3) The command was
+`users` until the reference refused it: `help users` is the guide.
+
+Not done: an administrator cannot set another user's passphrase (a
+user who forgets theirs cannot be helped, and their home could not be
+opened anyway: the passphrase seals the key); no window shows how
+much of its limit a home has used; the console's system shell has no
+session and so none of these commands; removal is not undoable and
+has no grace period.
+
 ### Calendar (as built, 2026-12-10)
 
 The clock on the top bar is pressed for the month. The bar had menus

@@ -19,5 +19,6 @@ pub const guicmds = @import("guicmds.zig");
 pub const pickcmds = @import("pickcmds.zig");
 pub const helpcmds = @import("helpcmds.zig");
 pub const sesscmds = @import("sesscmds.zig");
+pub const acctcmds = @import("acctcmds.zig");
 pub const confcmds = @import("confcmds.zig");
 pub const localecmds = @import("localecmds.zig");

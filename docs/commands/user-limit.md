@@ -4,7 +4,7 @@ Set how large a user's home may grow.
 
 ```sig
 user-limit [name: string, size: int | string]
-    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere | bad_name)
+    -> ok nothing | err (denied | not_found | exists | bad_name | signed_in | last_admin | yourself | home_elsewhere | no_session | refused)
 ```
 
 `user-limit` asks the session manager to change the size of a user's
@@ -24,12 +24,25 @@ is the size it will not grow past, and nothing is taken away.
 
 ## Answers
 
-In a shell: `ok` with nothing, or `err` with a word. `denied`: you
-are not an administrator. `not_found`: there is no such user.
-`home_elsewhere`: the user's home is on another machine, and its
-size is set there.
+`ok` with nothing, or `err` with a word, the same in a shell and in
+a window's script.
 
-In a window's script the `err` is a sentence to show the person.
+`err` holds one word:
+
+| Word | |
+|---|---|
+| `denied` | You are not an administrator. |
+| `not_found` | There is no such user. |
+| `exists` | There is a user of that name already. |
+| `bad_name` | A name is 1 to 16 lowercase letters, digits, `-` and `_`. |
+| `signed_in` | They are signed in; a user is removed when they are not. |
+| `last_admin` | They are the only administrator, and a machine keeps one. |
+| `yourself` | A user does not remove themselves. |
+| `home_elsewhere` | Their home is on another machine, and is managed there. |
+| `no_session` | This program has no session to ask from (the serial console's system shell has none). |
+| `refused` | The record could not be written. |
+
+A size that is not one, or one under 16 MB, stops the line.
 
 ## Examples
 

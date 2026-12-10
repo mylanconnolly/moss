@@ -281,6 +281,17 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Users (2026-12-10; the third of the applications the user chose).**
+A window for the machine's accounts, and the commands under it:
+list, add with a limit, change the limit, make an administrator,
+remove, change one's own passphrase (DESIGN: Users). The account
+commands are one module for the shell and for windows. Found on the
+way: the system's default time zone was never applied at sign-in (a
+misread `try`), fixed. Open: nobody can reset a forgotten passphrase,
+and by design nobody could open that home; no use-against-limit
+figure; no drill applies the system's default zone at a sign-in; the
+house icon stands in for one of people.
+
 **Calendar (2026-12-10; the second of the applications the user
 chose on 2026-12-09).** Pressing the top bar's clock opens the month,
 today marked, in the session's zone and language (DESIGN: Calendar).

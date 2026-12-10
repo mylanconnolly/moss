@@ -1,0 +1,232 @@
+# Users: the machine's accounts.
+#
+# Every button is one of the account commands (`user-list`, `user-add`,
+# `user-limit`, `user-admin`, `user-remove`, `passwd`), which are
+# requests to the session manager. It decides: an administrator's
+# session may do all of it, anyone else sees themselves and changes
+# their own passphrase. This script shows what came back.
+#
+# State: { tab, sel, note, gen, sure }. `sel` is the selected user's name;
+# `gen` renews the fields' ids so they empty after a thing is done;
+# `sure` is the name a removal has been asked for once already.
+
+# What a refusal says to a person.
+def why [word] {
+  match $word {
+    "denied" => "Only an administrator can do that."
+    "not_found" => "There is no such user."
+    "exists" => "There is already a user of that name."
+    "bad_name" => "A name is 1 to 16 lowercase letters, digits, - and _."
+    "signed_in" => "They are signed in. A user is removed when they are not."
+    "last_admin" => "They are the only administrator, and a machine keeps one."
+    "yourself" => "You cannot remove yourself."
+    "home_elsewhere" => "Their home is on another machine, and is managed there."
+    # A line that stopped says why in a sentence: here, only a size
+    # that was not one can.
+    _ => (match (($word | split " " | len) > 1) {
+        true => "A size is written like 20gb or 500mb, and is at least 16mb."
+        _ => "That could not be done."
+      })
+  }
+}
+
+def room [u] {
+  match $u.disk {
+    0 => "No limit"
+    _ => (fmt-size $u.disk)
+  }
+}
+
+def role [u] {
+  match $u.admin { true => "Administrator"; _ => "User" }
+}
+
+def me [all] {
+  $all | find (fn [u] { $u.you })
+}
+
+def done [state, text] {
+  $state | merge { note: $text, gen: ($state.gen + 1), sure: "" }
+}
+
+# The selected user's panel, an administrator's.
+def chosen [state, u] {
+  let g = (str $state.gen)
+  {
+    kind: "section"
+    gap:  8
+    children: [
+      { kind: "label", text: ($u.name + (match $u.you { true => " (you)"; _ => "" })) }
+      { kind: "label", muted: true, wrap: true, text: ((role $u) + " · room for files: " + (room $u) + (match $u.open { true => " · signed in"; _ => "" })) }
+      {
+        kind: "row"
+        gap:  8
+        children: [
+          { kind: "field", id: ("limit-" + $g), flex: 1, label: "largest their files may grow to, such as 20gb (empty: all free space)", submit: "setlimit" }
+          { kind: "button", id: "setlimit", label: "Set" }
+        ]
+      }
+      {
+        kind: "row"
+        gap:  8
+        children: [
+          { kind: "toggle", id: "admin", label: "Administrator", on: $u.admin }
+          { kind: "button", id: "remove", label: (match ($state.sure == $u.name) { true => "Remove them and all their files"; _ => "Remove user…" }), variant: "danger", disabled: $u.you }
+        ]
+      }
+    ]
+  }
+}
+
+def add-panel [state] {
+  let g = (str $state.gen)
+  {
+    kind: "section"
+    gap:  8
+    children: [
+      { kind: "label", text: "Add a user" }
+      { kind: "field", id: ("name-" + $g), label: "name" }
+      { kind: "field", id: ("pass-" + $g), label: "their first passphrase", secret: true }
+      { kind: "field", id: ("again-" + $g), label: "again", secret: true }
+      { kind: "field", id: ("disk-" + $g), label: "largest their files may grow to, such as 20gb (empty: all free space)" }
+      { kind: "button", id: "add", label: "Add user", variant: "primary" }
+    ]
+  }
+}
+
+def pass-panel [state] {
+  let g = (str $state.gen)
+  {
+    kind: "section"
+    gap:  8
+    children: [
+      { kind: "label", text: "Your passphrase" }
+      { kind: "field", id: ("old-" + $g), label: "the one you have", secret: true }
+      { kind: "field", id: ("new-" + $g), label: "a new one", secret: true }
+      { kind: "field", id: ("new2-" + $g), label: "again", secret: true }
+      { kind: "button", id: "passwd", label: "Change passphrase" }
+    ]
+  }
+}
+
+# Which page a tab is: an administrator has three, anyone else two.
+def page-of [admin, tab] {
+  match $admin {
+    true => (match $tab { 1 => "add"; 2 => "pass"; _ => "list" })
+    _ => (match $tab { 1 => "pass"; _ => "list" })
+  }
+}
+
+let final = (gui {
+    init:  { tab: 0, sel: "", note: "", gen: 0, sure: "" }
+    title: "Users"
+    width: 720
+    view: (fn [state] {
+        let all = (user-list)
+        let self = (me $all)
+        let admin = (match $self { nothing => false; $u => $u.admin })
+        let picked = ($all | find (fn [u] { $u.name == $state.sel }))
+        # A page at a time: the whole of it was taller than a screen.
+        {
+          kind: "column"
+          gap:  12
+          children: [
+            { kind: "tabs", id: "tabs", bar: true, items: (match $admin { true => ["Users", "Add a user", "Your passphrase"]; _ => ["Your account", "Your passphrase"] }), selected: $state.tab }
+            # One height for every page: a window is sized when it
+            # opens, by the page it opens on.
+            { kind: "scroll", id: "page", h: 540, grow: true, child: (match (page-of $admin $state.tab) {
+                  "add" => (add-panel $state)
+                  "pass" => (pass-panel $state)
+                  _ => {
+                    kind: "column"
+                    gap:  12
+                    children: [
+                      { kind: "label", wrap: true, muted: true, text: (match $admin {
+                            true => "The people who can sign in to this machine. Each has a home that only they can open."
+                            _ => "Your account on this machine. An administrator manages the others."
+                          }) }
+                      { kind: "list", id: "users", key: ("users:" + (str $state.gen)), h: 180, fit: true, selected: $state.sel, cols: [{ title: "Name", w: 3 } { title: "Role", w: 3 } { title: "Room", w: 2 } { title: "", w: 2 }], rows: ($all | map { { id: $it.name, cells: [$it.name, (role $it), (room $it), (match $it.open { true => "Signed in"; _ => "" })] } }) }
+                      (match $admin {
+                          true => (match $picked {
+                              nothing => { kind: "label", muted: true, text: "Select a user to change them." }
+                              $u => (chosen $state $u)
+                            })
+                          _ => { kind: "label", text: "" }
+                        })
+                    ]
+                  }
+                }) }
+            { kind: "label", wrap: true, text: $state.note }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        let g = (str $state.gen)
+        match $ev.id {
+          "tabs" => (match ($ev.col >= 0) {
+              true => ($state | merge { tab: $ev.col, note: "", sure: "" })
+              _ => $state
+            })
+          "users" => (match ($ev.col >= 0) {
+              true => $state
+              _ => ($state | merge { sel: $ev.row, note: "", sure: "" })
+            })
+          "setlimit" => {
+            let text = ($ev.fields | get ("limit-" + $g))
+            # (`try`: a size that is not one stops the line, and is an
+            # `err` like any other here.)
+            match (try { user-limit $state.sel $text }) {
+              ok _ => (done $state ("Saved. It is in force the next time " + $state.sel + " signs in."))
+              err $w => ($state | merge { note: (why $w) })
+            }
+          }
+          "admin" => {
+            let now = (((user-list) | find (fn [u] { $u.name == $state.sel })).admin)
+            match (user-admin $state.sel (not $now)) {
+              ok _ => (done $state (match $now { true => ($state.sel + " is no longer an administrator."); _ => ($state.sel + " is now an administrator.") }))
+              err $w => ($state | merge { note: (why $w) })
+            }
+          }
+          "remove" => (match ($state.sure == $state.sel) {
+              true => (match (user-remove $state.sel) {
+                  ok _ => (done ($state | merge { sel: "" }) "Removed, with everything in their home.")
+                  err $w => ($state | merge { note: (why $w), sure: "" })
+                })
+              _ => ($state | merge { sure: $state.sel, note: ("Everything in " + $state.sel + "'s home will be gone for good. Press again to remove them.") })
+            })
+          "add" => {
+            let name = ($ev.fields | get ("name-" + $g))
+            let pass = ($ev.fields | get ("pass-" + $g))
+            if ($name == "") or ($pass == "") {
+              $state | merge { note: "A name and a passphrase are both needed." }
+            } else {
+              if $pass != ($ev.fields | get ("again-" + $g)) {
+                $state | merge { note: "Those two passphrases were not the same." }
+              } else {
+                match (try { user-add $name $pass { disk: ($ev.fields | get ("disk-" + $g)) } }) {
+                  ok _ => (done ($state | merge { sel: $name, tab: 0 }) ($name + " can sign in now."))
+                  err $w => ($state | merge { note: (why $w) })
+                }
+              }
+            }
+          }
+          "passwd" => {
+            let new = ($ev.fields | get ("new-" + $g))
+            if $new == "" {
+              $state | merge { note: "A new passphrase is needed." }
+            } else {
+              if $new != ($ev.fields | get ("new2-" + $g)) {
+                $state | merge { note: "Those two new passphrases were not the same." }
+              } else {
+                match (passwd ($ev.fields | get ("old-" + $g)) $new) {
+                  ok _ => (done $state "Your passphrase is changed. Your files are as they were.")
+                  err _ => ($state | merge { note: "That is not the passphrase you have." })
+                }
+              }
+            }
+          }
+          _ => $state
+        }
+      })
+  })
+"users: closed"

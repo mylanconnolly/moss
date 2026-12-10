@@ -28,6 +28,7 @@ const fabcmds = @import("fabcmds.zig");
 const workcmds = @import("workcmds.zig");
 const guicmds = @import("guicmds.zig");
 const sesscmds = @import("sesscmds.zig");
+const acctcmds = @import("acctcmds.zig");
 const loader = @import("loader.zig");
 const progload = @import("progload.zig");
 const syscmds = @import("syscmds.zig");
@@ -192,6 +193,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
         if (guicmds.signature(name)) |sig| return sig;
     }
     if (sesscmds.on()) {
+        if (acctcmds.signature(name)) |sig| return sig;
         if (sesscmds.signature(name)) |sig| return sig;
     }
     if (confcmds.on()) {
@@ -226,6 +228,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
         if (try guicmds.call(it, name, args, input)) |v| return v;
     }
     if (sesscmds.on()) {
+        if (try acctcmds.call(it, name, args)) |v| return v;
         if (try sesscmds.call(it, name, args)) |v| return v;
     }
     if (confcmds.on()) {
@@ -411,7 +414,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     guicmds.output_control = setup.cap(.display_control);
     guicmds.pool_busy = poolBusy;
     if (setup.has(.display)) guicmds.setup(setup.cap(.display), log_h, setup.secret(), if (setup.has(.font)) setup.cap(.font) else 0, fab_chan);
-    if (setup.has(.sess)) sesscmds.setup(setup.cap(.sess), if (setup.has(.console)) setup.cap(.console) else 0);
+    if (setup.has(.sess)) {
+        sesscmds.setup(setup.cap(.sess), if (setup.has(.console)) setup.cap(.console) else 0);
+        acctcmds.setup(setup.cap(.sess), sesscmds.page);
+    }
     if (view_chan != 0) tlscmds.setRootsView(view_chan, view_buf);
     if (assets_chan != 0) tlscmds.setRootsAssetsView(assets_chan, assets_buf);
     tlscmds.setIdentity(setup.file(.cert) orelse "", setup.secret());

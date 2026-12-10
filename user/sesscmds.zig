@@ -11,6 +11,7 @@ const std = @import("std");
 const shared = @import("shared");
 const usys = @import("usys.zig");
 const mosslib = @import("mosslib");
+const acctcmds = @import("acctcmds.zig");
 const mshl = mosslib.mshl;
 const Value = mshl.Value;
 
@@ -33,16 +34,19 @@ pub fn on() bool {
 
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "enrolled")) return .{ .ret = .bool };
-    if (std.mem.eql(u8, name, "enroll") or std.mem.eql(u8, name, "user-add")) {
+    if (std.mem.eql(u8, name, "enroll")) {
         return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "pass", .shape = .string }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = .any };
-    }
-    if (std.mem.eql(u8, name, "user-limit")) {
-        return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "size", .shape = .{ .one_of = &.{ .int, .string } } } }, .ret = .any };
     }
     if (std.mem.eql(u8, name, "login")) {
         return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "pass", .shape = .string } }, .ret = .any };
     }
     return null;
+}
+
+/// The page shared with the session manager, for the account commands
+/// a session's script has beside these (acctcmds).
+pub fn page() ?[*]u8 {
+    return if (ensureBuf()) sess_buf else null;
 }
 
 /// One shared buffer with usersvc, attached on first use (badge 0 — the
@@ -90,30 +94,18 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     }
     // `enroll NAME PASS [OPTIONS]`: make the machine's first user (an
     // administrator), at the login screen; refused once anyone is
-    // enrolled. `user-add NAME PASS [OPTIONS]`: make another, from an
-    // administrator's session. One request to the session manager
-    // (`add_user`), which decides by who is asking; the two names are
-    // for the two places it is asked from. OPTIONS: `disk`, what the
-    // home may grow to (bytes, or text such as "20gb"; none, and it
-    // has the volume's free space), and `admin`.
-    if (std.mem.eql(u8, name, "enroll") or std.mem.eql(u8, name, "user-add")) {
+    // enrolled. The request is the one `user-add` makes from an
+    // administrator's session (acctcmds): the session manager decides
+    // by who is asking. OPTIONS: `disk`, what the home may grow to.
+    // Its errors are sentences, for the first-boot window to show.
+    if (std.mem.eql(u8, name, "enroll")) {
         if (args.len < 2 or args.len > 3 or args[0] != .str or args[1] != .str) return it.fail("{s}: NAME and PASS (strings) expected", .{name});
         const user = args[0].str;
         const pass = args[1].str;
         if (user.len == 0 or user.len > 16 or pass.len == 0 or pass.len > 256) return try errResult(it, "a name is 1 to 16 letters and a passphrase 1 to 256");
-        var disk_kb: u64 = 0;
-        var admin = false;
-        if (args.len == 3) {
-            if (args[2] != .record) return it.fail("{s}: OPTIONS is a record, such as {{ disk: 20gb }}", .{name});
-            if (args[2].record.get("disk")) |d| switch (d) {
-                .int => |n| disk_kb = @intCast(@max(n, 0) >> 10),
-                .str => |t| disk_kb = shared.sizes.parseKb(t) orelse return try errResult(it, "a size is written like 20gb or 500mb"),
-                else => return try errResult(it, "a size is written like 20gb or 500mb"),
-            };
-            if (args[2].record.get("admin")) |ad| admin = ad == .bool and ad.bool;
-        }
-        // Below this a home could not hold its own settings.
-        if (disk_kb != 0 and disk_kb < 16 << 10) return try errResult(it, "a home is at least 16mb");
+        const o = acctcmds.options(if (args.len == 3) args[2] else null) orelse return try errResult(it, "a size is written like 20gb or 500mb, and a home is at least 16mb");
+        const disk_kb = o.disk_kb;
+        const admin = true;
         if (!ensureBuf()) return it.fail("{s}: cannot attach a buffer to the session manager", .{name});
         const nw = sessWord(0, user);
         const pw = sessWord(512, pass);
@@ -123,7 +115,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
             .err => return it.fail("{s}: the session manager did not answer", .{name}),
         };
         if (rep != .ok) return try errResult(it, switch (rep) {
-            .denied => if (name[0] == 'e') "this machine already has users" else "only an administrator makes users",
+            .denied => "this machine already has users",
             .sess_err => |e| switch (e.code) {
                 6 => "that name cannot be used (lowercase letters, digits, - and _)",
                 10 => "there is a user of that name",
@@ -133,35 +125,6 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
         });
         const r = try it.arena.create(mshl.Result);
         r.* = .{ .ok = true, .val = .{ .str = try it.arena.dupe(u8, user) } };
-        return .{ .result = r };
-    }
-    // `user-limit NAME SIZE`: what a user's home may grow to, from an
-    // administrator's session (`set_disk`).
-    if (std.mem.eql(u8, name, "user-limit")) {
-        if (args.len != 2 or args[0] != .str) return it.fail("user-limit: NAME and SIZE expected", .{});
-        const kb: u64 = switch (args[1]) {
-            .int => |n| @intCast(@max(n, 0) >> 10),
-            .str => |t| shared.sizes.parseKb(t) orelse return try errResult(it, "a size is written like 20gb or 500mb, or none"),
-            else => return try errResult(it, "a size is written like 20gb or 500mb, or none"),
-        };
-        if (kb != 0 and kb < 16 << 10) return try errResult(it, "a home is at least 16mb");
-        if (args[0].str.len == 0 or args[0].str.len > 16) return try errResult(it, "there is no such user");
-        if (!ensureBuf()) return it.fail("user-limit: cannot attach a buffer to the session manager", .{});
-        const rep = switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .set_disk = .{ .name = sessWord(0, args[0].str), .kb = kb } }, 0)) {
-            .ok => |r| r,
-            .err => return it.fail("user-limit: the session manager did not answer", .{}),
-        };
-        if (rep != .ok) return try errResult(it, switch (rep) {
-            .denied => "only an administrator sets a limit",
-            .sess_err => |e| switch (e.code) {
-                2 => "there is no such user",
-                9 => "that home is on another machine, and its limit is set there",
-                else => "the account could not be written",
-            },
-            else => "refused",
-        });
-        const r = try it.arena.create(mshl.Result);
-        r.* = .{ .ok = true, .val = .{ .str = try it.arena.dupe(u8, args[0].str) } };
         return .{ .result = r };
     }
     if (!std.mem.eql(u8, name, "login")) return null;

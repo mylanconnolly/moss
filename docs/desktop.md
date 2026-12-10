@@ -43,8 +43,8 @@ On the dock:
 From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
 log; an administrator's only), **Nodes** (other moss machines
-pooled with this one), **Pictures**, **Help**, **Calendar** and
-**Software Update** (an administrator's; see [Updating](updating.md)).
+pooled with this one), **Pictures**, **Help**, **Calendar**, **Users**
+and **Software Update** (an administrator's; see [Updating](updating.md)).
 
 ### Help
 
@@ -62,6 +62,24 @@ where it pointed.
 
 Not there yet: no back and forward, no search inside a page, and a
 link to somewhere else cannot be sent to the browser.
+
+### Users
+
+**Users** shows the accounts on this machine. Anyone can change
+their own passphrase there. An administrator also sees every user,
+and can:
+
+- **add a user**, with their first passphrase and, if wanted, the
+  largest their files may grow to (`20gb`); left empty, they have
+  whatever room the disk has;
+- select a user to **change that limit**, make them an
+  **administrator** or stop them being one;
+- **remove a user**, which takes two presses and removes everything
+  in their home for good.
+
+A machine keeps at least one administrator, nobody removes
+themselves, and a user who is signed in is not removed. A change to
+someone's limit or role is in force the next time they sign in.
 
 ### The clock and the calendar
 
