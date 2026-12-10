@@ -12,7 +12,7 @@
 # still the page's broker. Non-essential: closing its window ends only
 # this.
 {
-  app:       { name: "Web", description: "Browse the web in sandboxed pages", icon: network, window: "Web", dock: true, order: 55 }
+  app:       { name: "Web", description: "Browse the web in sandboxed pages", icon: globe, window: "Web", dock: true, order: 55 }
   image:     mshrun
   script:    scripts/browser.msh
   budget:    { user: 256mb, kobj: 8mb }

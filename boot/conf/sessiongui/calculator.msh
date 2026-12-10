@@ -2,7 +2,7 @@
 # nothing else: no files, no network, no session manager. The
 # arithmetic is in the program itself (`calc`).
 {
-  app:       { name: "Calculator", description: "Work sums out exactly: 0.1 + 0.2 is 0.3", icon: plus, window: "Calculator", dock: false, order: 45 }
+  app:       { name: "Calculator", description: "Work sums out exactly: 0.1 + 0.2 is 0.3", icon: calculator, window: "Calculator", dock: false, order: 45 }
   image:     mshrun
   script:    scripts/calculator.msh
   budget:    { user: 24mb }

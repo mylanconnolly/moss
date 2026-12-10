@@ -4,7 +4,7 @@
 # session's channel to the session manager, which decides what the
 # asker may do, and the display: no files, no network.
 {
-  app:       { name: "Users", description: "Add users, set how much room each has, and change your passphrase", icon: house, window: "Users", dock: false, order: 30 }
+  app:       { name: "Users", description: "Add users, set how much room each has, and change your passphrase", icon: users, window: "Users", dock: false, order: 30 }
   image:     mshrun
   script:    scripts/users.msh
   budget:    { user: 24mb }

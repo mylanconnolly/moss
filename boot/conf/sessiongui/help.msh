@@ -9,7 +9,7 @@
 # a page that asks for anything else is told no. Its budget hosts the
 # one page. Non-essential: closing its window ends only this.
 {
-  app:       { name: "Help", description: "Read how the system works and what each command does", icon: file-text, window: "Help", dock: false, order: 90 }
+  app:       { name: "Help", description: "Read how the system works and what each command does", icon: question, window: "Help", dock: false, order: 90 }
   image:     mshrun
   script:    scripts/help.msh
   budget:    { user: 148mb, kobj: 4mb }

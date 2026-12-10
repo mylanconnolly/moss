@@ -10,7 +10,7 @@
 # made to break its decoder breaks a program that can reach nothing.
 # Non-essential: closing its window ends only this.
 {
-  app:       { name: "Pictures", description: "Look at a picture opened from Files", icon: find, window: "Pictures", dock: false, order: 45 }
+  app:       { name: "Pictures", description: "Look at a picture opened from Files", icon: image, window: "Pictures", dock: false, order: 45 }
   image:     pictures
   script:    scripts/pictures.msh
   budget:    { user: 88mb }

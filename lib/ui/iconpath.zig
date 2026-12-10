@@ -103,6 +103,9 @@ fn value(tag: []const u8, name: []const u8, default: f32) f32 {
 fn path(b: *Builder, text: []const u8) void {
     var n = Numbers{ .text = text };
     var cmd: u8 = 0;
+    // The second control point of the curve before this one, if the
+    // segment before this one was a curve: what `S` mirrors.
+    var last_c2: ?Point = null;
     while (true) {
         n.skip();
         if (n.pos == text.len) break;
@@ -111,7 +114,9 @@ fn path(b: *Builder, text: []const u8) void {
             n.pos += 1;
         }
         const origin = if (std.ascii.isLower(cmd)) b.current else Point{ .x = 0, .y = 0 };
-        switch (std.ascii.toUpper(cmd)) {
+        const upper = std.ascii.toUpper(cmd);
+        if (upper != 'C' and upper != 'S') last_c2 = null;
+        switch (upper) {
             'M' => {
                 b.move(n.point(origin));
                 cmd = if (cmd == 'm') 'l' else 'L';
@@ -124,6 +129,18 @@ fn path(b: *Builder, text: []const u8) void {
                 const p2 = n.point(origin);
                 const end = n.point(origin);
                 b.cubic(b.current, p1, p2, end, 0);
+                last_c2 = p2;
+            },
+            // A curve that leaves as the last one arrived: its first
+            // control point is the last one's second, mirrored in the
+            // point between them.
+            'S' => {
+                const from = b.current;
+                const p1: Point = if (last_c2) |c| .{ .x = 2 * from.x - c.x, .y = 2 * from.y - c.y } else from;
+                const p2 = n.point(origin);
+                const end = n.point(origin);
+                b.cubic(from, p1, p2, end, 0);
+                last_c2 = p2;
             },
             'A' => {
                 const rx = n.number();
@@ -175,13 +192,25 @@ fn decode(svg: []const u8) Builder {
             std.debug.assert(std.mem.startsWith(u8, tag, "rect ") and value(tag, "width", 0) == 256 and value(tag, "height", 0) == 256 and std.mem.eql(u8, attr(tag, "fill").?, "none"));
             continue; // non-painting viewBox rectangle
         }
-        std.debug.assert(value(tag, "stroke-width", 0) == 16 and attr(tag, "transform") == null);
+        // One transform is understood, on a rectangle (below).
+        std.debug.assert(value(tag, "stroke-width", 0) == 16 and (attr(tag, "transform") == null or std.mem.startsWith(u8, tag, "rect ")));
         std.debug.assert(std.mem.eql(u8, attr(tag, "stroke-linecap").?, "round") and std.mem.eql(u8, attr(tag, "stroke-linejoin").?, "round"));
         if (std.mem.startsWith(u8, tag, "path ")) {
             path(&b, attr(tag, "d").?);
         } else if (std.mem.startsWith(u8, tag, "line ")) {
             b.move(.{ .x = value(tag, "x1", 0), .y = value(tag, "y1", 0) });
             b.line(.{ .x = value(tag, "x2", 0), .y = value(tag, "y2", 0) });
+        } else if (std.mem.startsWith(u8, tag, "polygon ")) {
+            // A polyline that returns to where it began.
+            var n = Numbers{ .text = attr(tag, "points").? };
+            const zero = Point{ .x = 0, .y = 0 };
+            b.move(n.point(zero));
+            n.skip();
+            while (n.pos < n.text.len) {
+                b.line(n.point(zero));
+                n.skip();
+            }
+            b.line(b.start);
         } else if (std.mem.startsWith(u8, tag, "polyline ")) {
             var n = Numbers{ .text = attr(tag, "points").? };
             const zero = Point{ .x = 0, .y = 0 };
@@ -197,12 +226,33 @@ fn decode(svg: []const u8) Builder {
             b.move(.{ .x = c.x + r, .y = c.y });
             b.circular(c, r, 0, 2 * std.math.pi, b.current);
         } else if (std.mem.startsWith(u8, tag, "rect ")) {
-            const x = value(tag, "x", 0);
-            const y = value(tag, "y", 0);
-            const w = value(tag, "width", 0);
-            const h = value(tag, "height", 0);
+            var x = value(tag, "x", 0);
+            var y = value(tag, "y", 0);
+            var w = value(tag, "width", 0);
+            var h = value(tag, "height", 0);
             const r = value(tag, "rx", 0);
-            std.debug.assert(r > 0 and r * 2 <= @min(w, h) and value(tag, "ry", r) == r);
+            // A quarter turn about the top right corner of the grid
+            // (`calculator`): the rectangle with its sides exchanged.
+            // (x, y) goes to (256 - y, x).
+            if (attr(tag, "transform")) |t| {
+                std.debug.assert(std.mem.eql(u8, t, "translate(256) rotate(90)"));
+                const nx = 256 - y - h;
+                y = x;
+                x = nx;
+                const nw = h;
+                h = w;
+                w = nw;
+            }
+            std.debug.assert(r * 2 <= @min(w, h) and value(tag, "ry", r) == r);
+            if (r == 0) {
+                // Square corners (`calculator`'s display).
+                b.move(.{ .x = x, .y = y });
+                b.line(.{ .x = x + w, .y = y });
+                b.line(.{ .x = x + w, .y = y + h });
+                b.line(.{ .x = x, .y = y + h });
+                b.line(b.start);
+                continue;
+            }
             b.move(.{ .x = x + r, .y = y });
             b.line(.{ .x = x + w - r, .y = y });
             b.arc(r, false, true, .{ .x = x + w, .y = y + r });

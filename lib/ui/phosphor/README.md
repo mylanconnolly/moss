@@ -10,6 +10,17 @@ The browser's chrome added `caret-left`, `caret-right`, `arrow-right`, `plus`,
 `magnifying-glass-minus`, `magnifying-glass-plus` and `info` from the same
 revision (2026-09-18).
 
+The applications of 2026-12-10 added `calendar-blank`, `calculator`,
+`users`, `hard-drives` and `shield-check`, and four older ones were
+given icons of their own in place of borrowed ones: `image`
+(Pictures), `question` (Help), `globe` (Web) and `note-pencil`
+(Editor). The same revision, fetched from
+`raw.githubusercontent.com/phosphor-icons/core/<revision>/raw/regular/`.
+They brought three things the compiler had not met: the `S` path
+command, a `polygon`, and in `calculator` a rectangle with square
+corners and one turned a quarter (`translate(256) rotate(90)`), the
+only transform it understands.
+
 Moss keeps its semantic names (`settings`, `refresh`, etc.) and also accepts
 the upstream names. `lib/ui/icons.zig` records the mapping. The regular weight
 uses rounded 16-unit strokes on a 256-unit viewBox.

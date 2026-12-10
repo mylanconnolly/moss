@@ -5,7 +5,7 @@
 const std = @import("std");
 const path = @import("iconpath.zig");
 const Segment = path.Segment;
-pub const Icon = enum { folder, file, home, settings, terminal, grid, up, refresh, lock, back, network, close, activity, console, moss, forward, go, add, bookmark, bookmarks, find, zoom_out, zoom_in, info, caret_back };
+pub const Icon = enum { folder, file, home, settings, terminal, grid, up, refresh, lock, back, network, close, activity, console, moss, forward, go, add, bookmark, bookmarks, find, zoom_out, zoom_in, info, caret_back, calendar, calculator, users, disks, shield, image, help, globe, edit };
 pub fn parse(name: []const u8) ?Icon {
     if (std.mem.eql(u8, name, "file-text")) return .file;
     if (std.mem.eql(u8, name, "house")) return .home;
@@ -29,6 +29,12 @@ pub fn parse(name: []const u8) ?Icon {
     if (std.mem.eql(u8, name, "magnifying-glass")) return .find;
     if (std.mem.eql(u8, name, "magnifying-glass-minus")) return .zoom_out;
     if (std.mem.eql(u8, name, "magnifying-glass-plus")) return .zoom_in;
+    // The applications of 2026-12-10, and better ones for four older.
+    if (std.mem.eql(u8, name, "calendar-blank")) return .calendar;
+    if (std.mem.eql(u8, name, "hard-drives")) return .disks;
+    if (std.mem.eql(u8, name, "shield-check")) return .shield;
+    if (std.mem.eql(u8, name, "question")) return .help;
+    if (std.mem.eql(u8, name, "note-pencil")) return .edit;
     return std.meta.stringToEnum(Icon, name);
 }
 fn segments(icon: Icon) []const Segment {
@@ -58,6 +64,15 @@ fn segments(icon: Icon) []const Segment {
         .zoom_out => path.fromSvg(@embedFile("phosphor/regular/magnifying-glass-minus.svg")),
         .zoom_in => path.fromSvg(@embedFile("phosphor/regular/magnifying-glass-plus.svg")),
         .info => path.fromSvg(@embedFile("phosphor/regular/info.svg")),
+        .calendar => path.fromSvg(@embedFile("phosphor/regular/calendar-blank.svg")),
+        .calculator => path.fromSvg(@embedFile("phosphor/regular/calculator.svg")),
+        .users => path.fromSvg(@embedFile("phosphor/regular/users.svg")),
+        .disks => path.fromSvg(@embedFile("phosphor/regular/hard-drives.svg")),
+        .shield => path.fromSvg(@embedFile("phosphor/regular/shield-check.svg")),
+        .image => path.fromSvg(@embedFile("phosphor/regular/image.svg")),
+        .help => path.fromSvg(@embedFile("phosphor/regular/question.svg")),
+        .globe => path.fromSvg(@embedFile("phosphor/regular/globe.svg")),
+        .edit => path.fromSvg(@embedFile("phosphor/regular/note-pencil.svg")),
     };
 }
 /// Base sizes are logical pixels at the 16px UI font size. Icons follow the

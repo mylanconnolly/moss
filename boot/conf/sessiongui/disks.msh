@@ -4,7 +4,7 @@
 # administrator the disks and their partitions (numbers from the
 # machine's init) and each user's limit (from the session manager).
 {
-  app:       { name: "Disks", description: "See the machine's disks, their partitions, and how full the system is", icon: folder, window: "Disks", dock: false, order: 35 }
+  app:       { name: "Disks", description: "See the machine's disks, their partitions, and how full the system is", icon: hard-drives, window: "Disks", dock: false, order: 35 }
   image:     mshrun
   script:    scripts/disks.msh
   budget:    { user: 24mb }
