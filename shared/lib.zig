@@ -959,6 +959,17 @@ pub const FaultMsg = union(enum(u64)) {
 /// Init's front-channel protocol: ask to be connected to a service; the
 /// reply attaches a fresh channel-B cap for it.
 pub const InitRequest = union(enum(u64)) {
+    /// What a unit of this init's was granted and given, as its unit
+    /// file says and as this init made it so. +shm buffer, filled with
+    /// an mshl record: `{ unit, app, grants: [word], gives: [{ tag,
+    /// by, of, ro, held }] }`. `by` is how it was given (`session`:
+    /// handed on from what the session holds; `unit`: a channel to
+    /// another unit; `fs`: a view of a folder; `init`: this init's own
+    /// channel; and the rest by their names), `of` is which, and
+    /// `held` is whether there was one to give. `index` counts this
+    /// init's units from 0. -> `listed { n }`, the text's length;
+    /// `failed` past the last unit.
+    unit_grants: struct { index: u64 },
     /// What disks the machine has and how each is divided, for an
     /// administrator to read. `disk` counts the machine's partition
     /// services from 0; `slot` is a slot of that disk's table, or

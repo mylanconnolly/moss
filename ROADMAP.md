@@ -281,6 +281,16 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Permissions (2026-12-10; the sixth and last of the applications
+the user chose on 2026-12-09).** A window that says in words what
+each application of the session can reach, asked of the session's
+init, which handed it (DESIGN: Permissions). With it the set is
+complete: Calendar, Users, Calculator, Disks, Permissions, and the
+time zone. Open: what a program is handed while it runs (a picked
+document, an accepted share) is not shown; the machine's units are
+not listed; nothing can be changed, and whether a user may take a
+grant away from a program is undecided.
+
 **Disks (2026-12-10; the fifth of the applications the user chose).**
 A window that shows the system volume's use, each user's limit, and
 for an administrator the disks and their partitions; `disks` is the

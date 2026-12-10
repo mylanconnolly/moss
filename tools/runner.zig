@@ -4626,6 +4626,25 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Disks");
     if (!try waitLogN(log_path, "gui: closed", closed_before_disks + 1, "Disks did not close", spec, polls)) return false;
 
+    // Permissions: what each application was handed, from the init
+    // that handed it. The first application in the list is selected
+    // and its reach is shown.
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Permissions");
+    if (!try waitLogN(log_path, launcher_ready_line, 12, "the launcher did not open for Permissions", spec, polls)) return false;
+    if (!q.typeText("permissions") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Permissions");
+    if (!try waitLogN(log_path, "permissions: ", 1, "Permissions did not ask the session's init", spec, polls)) return false;
+    const units = waitListGeom(spec, log_path, polls, "units") orelse return sfail(spec, log_path, "Permissions did not list the applications");
+    if (listCount(readLog(log_path), "units") < 12) return sfail(spec, log_path, "Permissions listed fewer applications than the session has");
+    if (!try waitLogN(log_path, "topbar: active Permissions", 1, "Permissions did not come to the front", spec, polls)) return false;
+    sleepMs(400);
+    if (!clickScanout(&q, units[0], units[1] + units[2] / 2)) return sfail(spec, log_path, "select an application");
+    if (!try waitLogN(log_path, "permissions: showing ", 1, "the application's reach was not shown", spec, polls)) return false;
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/permissions.ppm");
+    const closed_before_perm = countOccurrences(readLog(log_path), "gui: closed");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Permissions");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_perm + 1, "Permissions did not close", spec, polls)) return false;
+
     // Log out from the top bar — its menu sits above the windows — ending the
     // whole session.
     return desktopLogout(spec, log_path, polls, &q);

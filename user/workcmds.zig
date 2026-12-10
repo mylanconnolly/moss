@@ -1276,6 +1276,33 @@ pub const Partition = struct { slot: i64, kind: enum { boot, moss, other }, star
 pub const Disk = struct { name: []const u8, size: i64, table: bool, parts: []const Partition };
 const disks_result = mshl.resultShape(mshl.shapeOf([]const Disk), .{ .word = "denied" });
 
+/// `unit-grants`: what each unit of this program's init was granted
+/// and given, a record to a unit, as the init itself tells it.
+fn unitGrants(it: *mshl.Interp) mshl.Error!Value {
+    if (init_chan == 0) return it.fail("unit-grants: this program cannot reach init", .{});
+    const a = it.arena;
+    const sh = usys.shmCreate(1);
+    if (sh.err != .ok) return it.fail("unit-grants: out of shared memory", .{});
+    defer _ = usys.capDrop(sh.data[0]);
+    const m = usys.shmMap(sh.data[0]);
+    if (m.err != .ok) return it.fail("unit-grants: cannot map the buffer", .{});
+    defer _ = usys.shmUnmap(m.data[0]);
+    const text: [*]const u8 = @ptrFromInt(m.data[0]);
+    var all: std.ArrayList(Value) = .empty;
+    var index: u64 = 0;
+    while (index < 256) : (index += 1) {
+        const n = switch (usys.callTyped(shared.InitRequest, shared.InitReply, init_chan, .{ .unit_grants = .{ .index = index } }, sh.data[0])) {
+            .ok => |rep| switch (rep) {
+                .listed => |l| l.n,
+                else => break,
+            },
+            .err => break,
+        };
+        try all.append(a, it.parseData(try a.dupe(u8, text[0..@intCast(@min(n, 4096))])) catch continue);
+    }
+    return .{ .list = all.items };
+}
+
 /// `disks`: the machine's disks and how each is divided, from the
 /// machine's init, which only an administrator's program can ask.
 fn disks(it: *mshl.Interp) mshl.Error!Value {
@@ -1695,6 +1722,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "confirm")) return .{ .params = &.{.{ .name = "question", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "build-info")) return .{ .ret = build_result };
     if (std.mem.eql(u8, name, "disks")) return .{ .ret = disks_result };
+    if (std.mem.eql(u8, name, "unit-grants")) return .{ .ret = .list };
     if (std.mem.eql(u8, name, "note")) return .{ .params = &.{.{ .name = "line", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
     if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
@@ -1893,6 +1921,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         return .{ .bool = ok };
     }
     if (is(u8, name, "disks")) return try disks(it);
+    if (is(u8, name, "unit-grants")) return try unitGrants(it);
     if (is(u8, name, "build-info")) {
         const f = build_text orelse return try errResult(it, "this program was not given the system's build record");
         const text = f() orelse return try errResult(it, "the system's build record is not in the boot archive");
@@ -2275,4 +2304,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "disks", "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };
+pub const command_names = [_][]const u8{ "unit-grants", "disks", "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };

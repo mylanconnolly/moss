@@ -7417,6 +7417,42 @@ memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
 KB budget is the wrong answer to the question those lines exist for.
 Not done: the decimal mark is a full stop in every locale.
 
+### Permissions: what each application can reach (as built, 2026-12-10)
+
+The sixth and last of the applications the user chose. On another
+system this is a list of switches: what a program asked to be allowed,
+out of everything it could otherwise try. Here there is nothing a
+program could try. It reaches what it holds, it holds what its unit
+file says, and the session's init made that so when it started it.
+So the window has nothing to enforce and nothing to guess: it asks
+the init that did the handing.
+
+`InitRequest.unit_grants { index }` answers one unit as an mshl
+record: the kernel grants its unit file names, and each give with how
+it came (`session`, `unit`, `fs`, `init`), which one, whether it can
+write, and whether the session had it to give. `unit-grants` is the
+command; the script turns each give into a sentence ("Your whole
+home: read and change every file in it"; "One document at a time: the
+one you open with it").
+
+What it shows that a list of switches cannot: that the list is
+whole. Files' reach includes the home; Pictures' is one picture at a
+time; Calculator's is the screen and the clipboard and no file at
+all. And what was asked for and not given (`held: false`) is listed
+apart: for a user who is not an administrator, Software Update asked
+for the machine's init and did not get it.
+
+It does not change anything. A grant is the system's description of
+the program; changing it is editing a unit file, an administrator's
+act on the system volume, and a per-user override of it is a design
+(what a user may take away from a program, and how the program is
+told) that this window does not settle by having a switch.
+
+Not done: grants made while a program runs (a document handed over
+by the picker, a share accepted) are not in the unit file and are
+not shown; the machine's own units (drivers, services) are not
+listed, only the session's; nothing can be changed.
+
 ### Disks: what there is, read and not changed (as built, 2026-12-10)
 
 The fifth of the applications the user chose. It shows three things,

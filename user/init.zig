@@ -1679,6 +1679,18 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
             logLine("init: power request: ", if (action == .restart) "restart" else "off");
             shutdown(shared.powerExit(action));
         },
+        .unit_grants => |q| {
+            if (r.cap == 0) return failReply(chan, .bad_arg);
+            const m = usys.shmMap(r.cap);
+            _ = usys.capDrop(r.cap);
+            if (m.err != .ok) return failReply(chan, .bad_arg);
+            defer _ = usys.shmUnmap(m.data[0]);
+            if (q.index >= nunits) return failReply(chan, .bad_arg);
+            const u = &units[@intCast(q.index)];
+            var w: std.Io.Writer = .fixed(@as([*]u8, @ptrFromInt(m.data[0]))[0 .. m.data[1] * 4096]);
+            describeGrants(&w, u) catch return failReply(chan, .no_space);
+            _ = usys.replyTyped(shared.InitReply, chan, .{ .listed = .{ .n = w.buffered().len } }, 0);
+        },
         .disk_info => |q| {
             // The machine's disks are the machine's init's to describe.
             if (session_mode) return failReply(chan, .denied);
@@ -1802,6 +1814,42 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
 
 fn failReply(chan: u64, e: shared.Errno) void {
     _ = usys.replyTyped(shared.InitReply, chan, .{ .failed = .{ .err = @intFromEnum(e) } }, 0);
+}
+
+/// A unit's grants and gives as an mshl record (InitRequest.unit_grants):
+/// what its unit file asked for, and whether this init had it to give.
+fn describeGrants(w: *std.Io.Writer, u: *const Unit) std.Io.Writer.Error!void {
+    const app_name: []const u8 = if (u.app) |*a| std.mem.sliceTo(&a.name, 0) else "";
+    try w.print("{{ unit: \"{s}\", app: \"{s}\", grants: [", .{ u.name, app_name });
+    const F = shared.SpawnFlags;
+    inline for (.{ .{ F.grant_log, "log" }, .{ F.grant_spawner, "spawner" }, .{ F.grant_bootfs, "bootfs" }, .{ F.grant_introspect, "introspect" }, .{ F.grant_clock, "clock" }, .{ F.grant_hypervisor, "hypervisor" } }) |g| {
+        if (u.flags & g[0] != 0) try w.print("\"{s}\" ", .{g[1]});
+    }
+    try w.writeAll("], gives: [\n");
+    for (u.gives[0..u.ngives]) |g| {
+        const by: []const u8 = switch (g.kind) {
+            .session_cap => "session",
+            .unit => "unit",
+            .view => "fs",
+            .self_init => "init",
+            .netview => "net",
+            else => @tagName(g.kind),
+        };
+        // Which: for what the session hands on, the capability's own
+        // name there; for a view, its folder; else the unit or device.
+        const of: []const u8 = if (g.kind == .session_cap) (if (g.name.len > 0) g.name else @tagName(g.tag)) else g.name;
+        const held = switch (g.kind) {
+            .session_cap => blk: {
+                const from: shared.CapTag = if (g.name.len > 0) (std.meta.stringToEnum(shared.CapTag, g.name) orelse break :blk false) else g.tag;
+                break :blk session_caps[@intFromEnum(from)] != 0;
+            },
+            else => true,
+        };
+        // A view's `ro` is its own; a channel is neither.
+        const ro = (g.kind == .view or g.kind == .session_cap) and g.ro;
+        try w.print("  {{ tag: \"{s}\", by: \"{s}\", of: \"{s}\", ro: {}, held: {} }}\n", .{ @tagName(g.tag), by, of, ro, held });
+    }
+    try w.writeAll("] }\n");
 }
 
 /// Services are units, reached by name.

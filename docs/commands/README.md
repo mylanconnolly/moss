@@ -189,6 +189,7 @@ Starting and talking to other programs, the system's units, installing and updat
 | [`spawn`](spawn.md) | Start a worker: a block running in a domain of its own. |
 | [`sys-stats`](sys-stats.md) | The machine's memory, cores, load and uptime, as a record. |
 | [`sysinstall`](sysinstall.md) | Install this system onto another disk, or show the plan. |
+| [`unit-grants`](unit-grants.md) | Say what each program of this session was granted and given. |
 | [`unit-rows`](unit-rows.md) | The units init supervises, as rows for a list widget. |
 | [`unit-stop`](unit-stop.md) | Ask init to stop a unit. |
 | [`unit-up`](unit-up.md) | Say whether init has a unit up. |

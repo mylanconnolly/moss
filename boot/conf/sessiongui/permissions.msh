@@ -1,0 +1,17 @@
+# Permissions: what each application of this session can reach. It
+# asks the session's own init, which made every one of them from its
+# unit file and so knows exactly what each was handed. It holds that
+# channel and the display: no files, no network.
+{
+  app:       { name: "Permissions", description: "See what each application can reach, and what it cannot", icon: lock-simple, window: "Permissions", dock: false, order: 36 }
+  image:     mshrun
+  script:    scripts/permissions.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: font, session: true }
+  ]
+}

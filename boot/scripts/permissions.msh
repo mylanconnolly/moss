@@ -1,0 +1,141 @@
+# Permissions: what each application of this session can reach.
+#
+# A moss program can reach what it was handed and nothing else: there
+# is no list of things it is forbidden, because there is nothing it
+# could have tried. What it was handed is written in its unit file and
+# made so by the session's init when it starts the program. This
+# window asks that init (`unit-grants`) and says it in words.
+#
+# It shows; it does not change. What an application is handed is the
+# system's description of it, which is not this window's to edit.
+#
+# State: { sel, all }. `sel` is the selected unit; `all` is whether
+# the session's services are listed with its applications.
+
+# One thing a program was handed, in a sentence. `g` is { tag, by, of,
+# ro, held }.
+def reach [g] {
+  let rw = (match $g.ro { true => "read"; _ => "read and change" })
+  match $g.tag {
+    "view" => (match $g.by {
+        "fs" => (match $g.of {
+            "" => ("Your whole home: " + $rw + " every file in it")
+            _ => ("The folder " + $g.of + " of your home: " + $rw)
+          })
+        _ => (match $g.of {
+            "staging" => "The folder where a system update is kept before it is installed"
+            "conf" => "How full the system volume is (through the settings, which it cannot change)"
+            _ => ("A folder the session holds (" + $g.of + "): " + $rw)
+          })
+      })
+    "display" => "Show windows on the screen, and take the keys and pointer while one of them is in front"
+    "display_control" => "Change the display's resolution and arrangement"
+    "font" => "Draw text"
+    "locale" => "Write dates, times and numbers in your language and time zone"
+    "clip" => "The clipboard: what you copy, and what you paste"
+    "picker" => "Ask you to choose a file to open or a place to save: it is handed the one you choose, and sees no other"
+    "net" => "The network: open connections to other machines"
+    "net_control" => "Change the network's settings"
+    "assets" => "The certificates and fonts the system ships (read)"
+    "store" => "The programs the system has (read)"
+    "docs" => "The documentation (read)"
+    "conf" => "The system's settings"
+    "sess" => "Ask the session manager: your account, your passphrase, and for an administrator every account"
+    "init" => "Start and stop the other applications of your session"
+    "sysinit" => "The machine itself: its units, its power, its disks, its updates (an administrator's)"
+    "fabric" => "Other moss machines pooled with this one"
+    "documents" => "One document at a time: the one you open with it or save from it"
+    "pictures" => "One picture at a time: the one you open with it"
+    "staging" => "The folder where a system update is kept before it is installed"
+    "console" => "A terminal"
+    "buf" => "Memory of its own"
+    _ => ("Something named " + $g.tag + ", from " + $g.by + (match $g.of { "" => ""; _ => (" " + $g.of) }))
+  }
+}
+
+def granted [word] {
+  match $word {
+    "log" => "Write lines to the machine's log"
+    "spawner" => "Start programs of its own (a page of the web, a worker)"
+    "bootfs" => "Read the files the system was started with: its programs and scripts"
+    "introspect" => "See every program running on the machine and what it costs (an administrator's)"
+    "clock" => "Set the machine's clock"
+    "hypervisor" => "Run another machine inside this one"
+    _ => ("The kernel's " + $word)
+  }
+}
+
+def title [u] {
+  match $u.app { "" => $u.unit; _ => $u.app }
+}
+
+def reaches [u] {
+  let had = ($u.gives | filter { $it.held } | map { reach $it })
+  let not = ($u.gives | filter { not $it.held } | map { reach $it })
+  { had: (($u.grants | map { granted $it }) + $had), not: $not }
+}
+
+let units = (unit-grants)
+note ("permissions: " + (str ($units | filter { $it.app != "" } | len)) + " applications, " + (str ($units | len)) + " units")
+
+let final = (gui {
+    init:  { sel: "", all: false }
+    title: "Permissions"
+    width: 860
+    view: (fn [state] {
+        let shown = ($units | filter { $state.all or ($it.app != "") })
+        let picked = ($units | find (fn [u] { $u.unit == $state.sel }))
+        {
+          kind: "column"
+          gap:  10
+          children: [
+            { kind: "label", wrap: true, muted: true, text: "A program here can reach what it was handed when it was started, and nothing else. This is what each was handed." }
+            {
+              kind:   "split"
+              left_w: 260
+              grow:   true
+              left: { kind: "column", gap: 8, grow: true, children: [
+                  { kind: "list", id: "units", key: (match $state.all { true => "units:all"; _ => "units:apps" }), h: 420, fit: true, grow: true, selected: $state.sel, cols: [{ title: "Application", w: 1 }], rows: ($shown | map { { id: $it.unit, cells: [(title $it)] } }) }
+                  { kind: "toggle", id: "all", label: "And the services", on: $state.all }
+                ] }
+              right: (match $picked {
+                  nothing => { kind: "label", muted: true, wrap: true, text: "Select an application to see what it can reach." }
+                  $u => {
+                    kind: "scroll"
+                    id:   ("can:" + $u.unit)
+                    h:    420
+                    grow: true
+                    child: {
+                      kind: "column"
+                      gap:  8
+                      children: [
+                        { kind: "label", role: "title", wrap: true, text: (title $u) }
+                        { kind: "label", wrap: true, text: (((reaches $u).had | map { "• " + $it }) | join "\n") }
+                        (match (((reaches $u).not | len) > 0) {
+                            true => { kind: "label", muted: true, wrap: true, text: ("Asked for, and not handed to it in this session:\n" + (((reaches $u).not | map { "• " + $it }) | join "\n")) }
+                            _ => { kind: "label", text: "" }
+                          })
+                        { kind: "label", muted: true, wrap: true, text: ("Set by the system's description of it, the unit " + $u.unit + ". It can reach nothing that is not listed here: not your files, the network or another program, unless one of those is above.") }
+                      ]
+                    }
+                  }
+                })
+            }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "units" => (match ($ev.col >= 0) {
+              true => $state
+              _ => {
+                note ("permissions: showing " + $ev.row)
+                $state | merge { sel: $ev.row }
+              }
+            })
+          "all" => ($state | merge { all: (not $state.all) })
+          _ => $state
+        }
+      })
+  })
+"permissions: closed"

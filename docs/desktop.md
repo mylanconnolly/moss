@@ -44,7 +44,7 @@ From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
 log; an administrator's only), **Nodes** (other moss machines
 pooled with this one), **Pictures**, **Help**, **Calendar**, **Calculator**,
-**Users**, **Disks** and **Software Update** (an administrator's; see [Updating](updating.md)).
+**Users**, **Disks**, **Permissions** and **Software Update** (an administrator's; see [Updating](updating.md)).
 
 ### Help
 
@@ -72,6 +72,22 @@ boot partition, which a moss volume, and how large each is.
 
 It only shows. Unlocking a volume, formatting and partitioning are
 not in it yet.
+
+### Permissions
+
+**Permissions** lists your session's applications. Select one and it
+says, in words, everything that application can reach: your files or
+only the one you open, the network, the clipboard, the screen. A
+program in moss can reach what it was handed when it was started and
+nothing else, so the list is complete: what is not on it, the
+application cannot touch.
+
+Where an application asked for something your session does not have
+(a thing only an administrator's session is handed), that is listed
+apart, as asked for and not given.
+
+It shows and does not change: what an application is handed is set
+by the system's description of it.
 
 ### Calculator
 
