@@ -130,7 +130,45 @@ const Session = struct {
 /// the user is an administrator — a policy bit, not an identity: an admin's
 /// GUI session is handed a read-WRITE view of the system settings layer, so
 /// they can change the defaults; everyone else gets it read-only.
-const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_permille: u64 = 0, home_node: u64 = 0, admin: bool = false };
+/// `disk_kb`: what the user's home may grow to; 0 is no limit of its
+/// own (the home is sized to the volume it is on).
+const Budget = struct { kobj_kb: u64 = 1 << 10, user_kb: u64 = 4 << 10, cpu_permille: u64 = 0, home_node: u64 = 0, admin: bool = false, disk_kb: u64 = 0 };
+
+/// What a user made by a person is given: room for a graphical session
+/// and half the machine's processor time (what conf/system.msh gives
+/// the drills' users).
+const person_budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 328 << 10, .cpu_permille = 500 };
+
+/// A record's or a description's `budget: { kobj, user, cpu, disk }`
+/// and `admin`, over what `budget` already says: read in one place,
+/// for a stored record and for conf/system.msh alike.
+fn policyFrom(r: anytype, budget: *Budget) void {
+    if (r.get("budget")) |b| {
+        if (b == .record) {
+            if (int(b.record.get("kobj"))) |x| budget.kobj_kb = @intCast(@max(@divTrunc(x, 1024), 0));
+            if (int(b.record.get("user"))) |x| budget.user_kb = @intCast(@max(@divTrunc(x, 1024), 0));
+            if (int(b.record.get("cpu"))) |x| budget.cpu_permille = @intCast(@max(x, 0));
+            if (int(b.record.get("disk"))) |x| budget.disk_kb = @intCast(@max(@divTrunc(x, 1024), 0));
+        }
+    }
+    if (r.get("admin")) |a| budget.admin = a == .bool and a.bool;
+}
+
+/// A new identity sealed under `pass`, written to `path` as a record with
+/// `budget`'s policy: how every user is made, by the login screen, by
+/// an administrator, or from the system's description.
+const MakeError = error{ Random, Seal, Write };
+fn makeUser(view: u64, vbuf: [*]u8, path: []const u8, pass: []const u8, kdf: usercred.Kdf, budget: Budget) MakeError!usercred.Record {
+    var seed: [usercred.seed_len]u8 = undefined;
+    defer @memset(&seed, 0);
+    var salt: [usercred.salt_len]u8 = undefined;
+    if (usys.getrandom(&seed) != .ok or usys.getrandom(&salt) != .ok) return error.Random;
+    var kfba = std.heap.FixedBufferAllocator.init(&kdf_heap);
+    const rec = usercred.create(kfba.allocator(), &seed, &salt, pass, kdf) catch return error.Seal;
+    var rtext: [1024]u8 = undefined;
+    if (!writeFile(view, vbuf, path, renderRecord(&rtext, rec, budget))) return error.Write;
+    return rec;
+}
 
 /// Homes leased to sessions on other nodes: one lease or one local
 /// session per home at a time. A lease is born at the challenge (so
@@ -341,12 +379,12 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
         // refused both to everyone until 2026-12-07, so a machine with
         // no user asked for its first one for ever.
         const admin_only = switch (req) {
-            .login, .wait, .logout, .enrolled, .enroll, .check => true,
+            .login, .wait, .logout, .enrolled, .check => true,
             else => false,
         };
         const remote_ok = req == .record or req == .home_challenge;
         const lease_ok = req == .attach_buf or req == .home_lease;
-        const allowed = if (badge == remote_badge) remote_ok else if (leaseOf(badge) != null) lease_ok else if (badge == 0) (admin_only or req == .attach_buf or req == .record) else (!admin_only and req != .record and req != .home_challenge and req != .home_lease);
+        const allowed = if (badge == remote_badge) remote_ok else if (leaseOf(badge) != null) lease_ok else if (badge == 0) (admin_only or req == .attach_buf or req == .record or req == .add_user) else (!admin_only and req != .record and req != .home_challenge and req != .home_lease);
         if (!allowed) {
             if (r.cap != 0) _ = usys.capDrop(r.cap);
             reply(.{ .sess_err = .{ .code = 5 } });
@@ -405,9 +443,15 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
                 unlock();
                 reply(if (any) .ok else .denied);
             },
-            .enroll => |e| {
+            .set_disk => |e| {
                 lock();
-                const res = enroll(e.name, e.pass);
+                const res = setDisk(badge, e.name, e.kb);
+                unlock();
+                reply(res);
+            },
+            .add_user => |e| {
+                lock();
+                const res = addUser(badge, e.name, e.pass, e.policy);
                 unlock();
                 reply(res);
             },
@@ -765,13 +809,38 @@ fn anyUser() bool {
     return std.mem.indexOf(u8, users_buf[0..@min(n, 1024)], ".msh") != null;
 }
 
-/// The machine's first user: an administrator, made by whoever is at
-/// the login screen while nobody is enrolled. The passphrase seals a
-/// fresh identity and is wiped; nothing of it is written. Caller
-/// holds the lock.
-fn enroll(name_w: u64, pass_w: u64) shared.SessResp {
-    const name_src = clientSlice(0, name_w) orelse return .denied;
-    const pass_src = clientSlice(0, pass_w) orelse return .denied;
+/// What a user's home may grow to, set by an administrator
+/// (SessReq.set_disk). The record keeps its identity; only the policy
+/// is rewritten. Caller holds the lock.
+fn setDisk(badge: u64, name_w: u64, kb: u64) shared.SessResp {
+    const asker = callerSession(badge) orelse return .denied;
+    if (!asker.admin) return refuse("usersvc: a home's limit refused (asked for by a user who is not an administrator)");
+    const name_src = clientSlice(badge, name_w) orelse return .denied;
+    if (!nameOk(name_src)) return .{ .sess_err = .{ .code = 2 } };
+    var name_buf: [max_name]u8 = undefined;
+    @memcpy(name_buf[0..name_src.len], name_src);
+    const name = name_buf[0..name_src.len];
+    var budget: Budget = .{};
+    const rec = readRecord(name, &budget) orelse return .{ .sess_err = .{ .code = 2 } };
+    if (budget.home_node != 0) return .{ .sess_err = .{ .code = 9 } };
+    budget.disk_kb = kb;
+    var path: [max_name + 4]u8 = undefined;
+    var rtext: [1024]u8 = undefined;
+    if (!replaceFile(users_view, users_buf, cat3(&path, name, ".msh", "", "", ""), renderRecord(&rtext, rec, budget))) return .{ .sess_err = .{ .code = 4 } };
+    _ = fsc.fsSync(users_view);
+    var line: [96]u8 = undefined;
+    _ = usys.log(glog, if (kb == 0) (std.fmt.bufPrint(&line, "usersvc: {s}'s home has no limit of its own", .{name}) catch "usersvc: a home limit lifted") else (std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {d} MB", .{ name, kb >> 10 }) catch "usersvc: a home limit set"));
+    return .ok;
+}
+
+/// A user made by a person (SessReq.add_user): the machine's first,
+/// an administrator, by whoever is at the login screen while nobody
+/// is enrolled; any other by an administrator's session. The
+/// passphrase seals a fresh identity and is wiped; nothing of it is
+/// written. Caller holds the lock.
+fn addUser(badge: u64, name_w: u64, pass_w: u64, policy: u64) shared.SessResp {
+    const name_src = clientSlice(badge, name_w) orelse return .denied;
+    const pass_src = clientSlice(badge, pass_w) orelse return .denied;
     var pass: [256]u8 = undefined;
     defer @memset(&pass, 0);
     @memcpy(pass[0..pass_src.len], pass_src);
@@ -780,23 +849,25 @@ fn enroll(name_w: u64, pass_w: u64) shared.SessResp {
     var name_buf: [max_name]u8 = undefined;
     @memcpy(name_buf[0..name_src.len], name_src);
     const name = name_buf[0..name_src.len];
-    if (anyUser()) return refuse("usersvc: a first user refused (this machine has users)");
-    // What conf/system.msh gives an administrator in the drills: room
-    // for a graphical session and half the machine's processor time.
-    const budget: Budget = .{ .kobj_kb = 4 << 10, .user_kb = 328 << 10, .cpu_permille = 500, .admin = true };
-    const kdf: usercred.Kdf = .{ .ln = 11 };
-    var seed: [usercred.seed_len]u8 = undefined;
-    defer @memset(&seed, 0);
-    var salt: [usercred.salt_len]u8 = undefined;
-    if (usys.getrandom(&seed) != .ok or usys.getrandom(&salt) != .ok) return .{ .sess_err = .{ .code = 4 } };
-    var kfba = std.heap.FixedBufferAllocator.init(&kdf_heap);
-    const rec = usercred.create(kfba.allocator(), &seed, &salt, pass[0..pass_src.len], kdf) catch return .{ .sess_err = .{ .code = 4 } };
+    var budget = person_budget;
+    budget.disk_kb = policy & ~(@as(u64, 1) << 63);
+    if (badge == 0) {
+        if (anyUser()) return refuse("usersvc: a first user refused (this machine has users)");
+        budget.admin = true;
+    } else {
+        const asker = callerSession(badge) orelse return .denied;
+        if (!asker.admin) return refuse("usersvc: a new user refused (asked for by a user who is not an administrator)");
+        if (userExists(name)) return .{ .sess_err = .{ .code = 10 } };
+        budget.admin = policy >> 63 != 0;
+    }
     var path: [max_name + 4]u8 = undefined;
-    const p = cat3(&path, name, ".msh", "", "", "");
-    var rtext: [1024]u8 = undefined;
-    if (!writeFile(users_view, users_buf, p, renderRecord(&rtext, rec, budget))) return .{ .sess_err = .{ .code = 4 } };
+    _ = makeUser(users_view, users_buf, cat3(&path, name, ".msh", "", "", ""), pass[0..pass_src.len], .{ .ln = 11 }, budget) catch return .{ .sess_err = .{ .code = 4 } };
     _ = fsc.fsSync(users_view);
-    logName("usersvc: the first user, an administrator: ", name);
+    logName(if (badge == 0) "usersvc: the first user, an administrator: " else if (budget.admin) "usersvc: a new user, an administrator: " else "usersvc: a new user: ", name);
+    if (budget.disk_kb != 0) {
+        var line: [96]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {s}'s home may grow to {d} MB", .{ name, budget.disk_kb >> 10 }) catch "usersvc: a home limit set");
+    }
     return .ok;
 }
 
@@ -1050,15 +1121,8 @@ fn readRecord(name: []const u8, budget: *Budget) ?usercred.Record {
         rec.kdf.p = @intCast(@max(int(k.record.get("p")) orelse 1, 1));
     }
     if (rec.kdf.memoryBytes() + (64 << 10) > kdf_heap_len) return null; // a cost this custodian cannot pay
-    if (r.get("budget")) |b| {
-        if (b == .record) {
-            if (int(b.record.get("kobj"))) |x| budget.kobj_kb = @intCast(@divTrunc(x, 1024));
-            if (int(b.record.get("user"))) |x| budget.user_kb = @intCast(@divTrunc(x, 1024));
-            if (int(b.record.get("cpu"))) |x| budget.cpu_permille = @intCast(@max(x, 0));
-        }
-    }
+    policyFrom(r, budget);
     if (int(r.get("home"))) |h| budget.home_node = @intCast(@max(h, 0));
-    if (r.get("admin")) |a| budget.admin = a == .bool and a.bool;
     return rec;
 }
 
@@ -1073,7 +1137,7 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
     // reached through a lease — the key stays here either way.
     const backing = if (s.home_node != 0) mountRemoteHome(s) else localHomeDir(name);
     const voldir = backing orelse return false;
-    const view = openHome(s, voldir) orelse {
+    const view = openHome(s, voldir, budget.disk_kb) orelse {
         _ = usys.capDrop(voldir);
         return false;
     };
@@ -1352,7 +1416,7 @@ fn doHomeLease(badge: u64, sig_off: u64) void {
 /// The home service over `voldir` (the ciphertext directory, local or
 /// remote), keyed from the unlocked identity. Returns the session's
 /// root view of the volume; `voldir` stays the caller's to drop.
-fn openHome(s: *Session, voldir: u64) ?u64 {
+fn openHome(s: *Session, voldir: u64, disk_kb: u64) ?u64 {
     // The service's root-view buffer, shared with us: the key is staged
     // through it, and derive requests travel through it.
     const sh = usys.shmCreate(1);
@@ -1382,6 +1446,12 @@ fn openHome(s: *Session, voldir: u64) ?u64 {
         for (key, 0..) |kb, i| dst[i] = kb;
         ok = boot.give(b, .{ .secret = .{ .off = 0, .len = 32 } }, 0);
         for (0..32) |i| dst[i] = 0;
+    }
+    // The home's size: the user's limit in KB, 0 for the volume's own.
+    if (ok) {
+        var num: [24]u8 = undefined;
+        const w = shared.strToWords(std.fmt.bufPrint(&num, "{d}", .{disk_kb}) catch "0");
+        ok = boot.give(b, .{ .arg = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
     }
     if (ok) ok = boot.giveCap(b, .view, voldir) and boot.give(b, .go, 0);
     if (!ok) return null;
@@ -1649,14 +1719,7 @@ fn apply(chan_h: u64) noreturn {
             // user (to refresh it) as well as a new one, so raising a budget
             // in the config reaches an account that already exists.
             var budget: Budget = .{ .kobj_kb = 2 << 10, .user_kb = 12 << 10, .cpu_permille = 500 };
-            if (u.record.get("budget")) |b| {
-                if (b == .record) {
-                    if (int(b.record.get("kobj"))) |x| budget.kobj_kb = @intCast(@max(@divTrunc(x, 1024), 0));
-                    if (int(b.record.get("user"))) |x| budget.user_kb = @intCast(@max(@divTrunc(x, 1024), 0));
-                    if (int(b.record.get("cpu"))) |x| budget.cpu_permille = @intCast(@max(x, 0));
-                }
-            }
-            if (u.record.get("admin")) |ad| budget.admin = ad == .bool and ad.bool;
+            policyFrom(u.record, &budget);
             if (exists) {
                 // Rewrite the stored record's policy (budget + admin) from
                 // the config, keeping its crypto — so a budget change reaches
@@ -1683,19 +1746,14 @@ fn apply(chan_h: u64) noreturn {
                 row(&res, &rows, "user", name, "kdf too costly");
                 continue;
             }
-            var seed: [usercred.seed_len]u8 = undefined;
-            var salt: [usercred.salt_len]u8 = undefined;
-            randomOrDie(&seed);
-            randomOrDie(&salt);
-            var kfba = std.heap.FixedBufferAllocator.init(&kdf_heap);
-            const rec = usercred.create(kfba.allocator(), &seed, &salt, pass, kdf) catch {
-                @memset(&seed, 0);
-                usys.exit(191);
-            };
-            @memset(&seed, 0);
-            var rtext: [1024]u8 = undefined;
-            const rendered = renderRecord(&rtext, rec, budget);
-            if (!writeFile(cv, cbuf, p, rendered)) usys.exit(192);
+            // (The pool may not have seeded this early in a boot.)
+            var probe: [8]u8 = undefined;
+            randomOrDie(&probe);
+            const rec = makeUser(cv, cbuf, p, pass, kdf, budget) catch |e| usys.exit(switch (e) {
+                error.Random => 195,
+                error.Seal => 191,
+                error.Write => 192,
+            });
             var line: [96]u8 = undefined;
             var hex: [16]u8 = undefined;
             _ = usys.log(glog, cat3(&line, "apply: created user ", name, " (key ", usercred.hexEncode(&hex, rec.pk[0..8]), "...)"));
@@ -1872,6 +1930,11 @@ fn renderRecord(out: *[1024]u8, rec: usercred.Record, budget: Budget) []const u8
     n = putNum(out, n, budget.user_kb);
     n = putStr(out, n, "kb, cpu: ");
     n = putNum(out, n, budget.cpu_permille);
+    if (budget.disk_kb != 0) {
+        n = putStr(out, n, ", disk: ");
+        n = putNum(out, n, budget.disk_kb);
+        n = putStr(out, n, "kb");
+    }
     n = putStr(out, n, " }");
     if (budget.admin) n = putStr(out, n, ",\n  admin: true");
     n = putStr(out, n, " }\n");

@@ -1777,6 +1777,16 @@ pub const Fs = struct {
     fn origFileNodePtr(fs: *Fs, orig: *const Dnode, h: u8, nid: u64) Error!BlockPtr {
         if (orig.level == 0 or h > orig.level) return .{};
         if (h == orig.level) return if (nid == 0) orig.indirect else BlockPtr{};
+        // A node the old tree was too low to have. Without this the
+        // walk below wrapped (`d % ptrs_per_block`) and answered the
+        // node 256 places back: in the txg a file's tree gained a
+        // level, the first node of the new part was built from a copy
+        // of the first node of the old part, sharing its children, and
+        // that old node was freed while the tree still pointed at it.
+        // Any file written past 256 MB, or past 64 GB, was damaged
+        // near its start a few commits later (found 2026-12-10, by a
+        // home volume grown to 100 GB inside one).
+        if (nid >= treeCapacity(orig.level - h)) return .{};
         var node = orig.indirect;
         var cur = orig.level;
         var index = nid;
@@ -1901,6 +1911,9 @@ pub const Fs = struct {
     fn origObjmapNodePtr(fs: *Fs, old_level: u8, h: u8, nid: u64) Error!BlockPtr {
         if (h > old_level) return .{};
         if (h == old_level) return if (nid == 0) fs.obj_root else BlockPtr{};
+        // A node the old map was too low to have (see
+        // `origFileNodePtr`: the same wrap, at the 8,193rd object).
+        if (nid >= treeCapacity(old_level - h)) return .{};
         var node = fs.obj_root;
         var cur = old_level;
         var index = nid;
@@ -2259,6 +2272,264 @@ pub const Fs = struct {
         fs.sb_mac_key = ks.sb_mac_key;
     }
 
+    // -------------------------------------------------------------- grow
+    //
+    // A volume takes in what its device has grown by, in one step that
+    // a loss of power leaves either not begun or done.
+    //
+    // Nothing committed reaches past the old end, so everything the
+    // larger volume needs is written there first: the bitmaps of the
+    // groups that are new, a whole new group table, and a new copy of
+    // each old bitmap block that has to say something different. Then
+    // one superblock names the new table, the new size and the new
+    // count of groups. Until it lands the old superblock stands, and
+    // what was written lies in sectors the old volume calls used and
+    // never reads.
+    //
+    // The old bitmap blocks that change are the ones covering the tail
+    // of a last group the old size cut short (free now), and the ones
+    // covering the blocks this makes garbage: the old table's nodes,
+    // and the old copies of the bitmap blocks themselves, which is a
+    // chain followed until it closes (`growTouch`). So nothing leaks,
+    // whenever the power goes.
+
+    const max_gt_leaves = (max_groups + gt_per_block - 1) / gt_per_block;
+    const grow_max_pairs = 1024;
+    const GrowPair = struct { group: u32, sub: u32, old: BlockPtr, addr: u64 = 0, new_ptr: BlockPtr = .{}, delta: i64 = 0 };
+    const GrowWork = struct {
+        pairs: [grow_max_pairs]GrowPair,
+        npairs: usize,
+        /// First sectors of the blocks made garbage (each `spb` long).
+        frees: [grow_max_pairs + max_gt_leaves + ptrs_per_block + 4]u64,
+        nfrees: usize,
+        leaf_addr: [max_gt_leaves]u64,
+        leaf_ptr: [max_gt_leaves]BlockPtr,
+    };
+    /// One at a time: a volume is grown by the one service that has it.
+    var grow_work: GrowWork = undefined;
+
+    fn growFindPair(w: *GrowWork, group: u32, sub: u32) ?*GrowPair {
+        for (w.pairs[0..w.npairs]) |*p| {
+            if (p.group == group and p.sub == sub) return p;
+        }
+        return null;
+    }
+
+    /// The bitmap block for (group, sub) is to be written anew; its old
+    /// copy is garbage, which is a bit in some bitmap block, and so on.
+    fn growTouch(fs: *Fs, w: *GrowWork, group0: u32, sub0: u32) Error!void {
+        var group = group0;
+        var sub = sub0;
+        while (growFindPair(w, group, sub) == null) {
+            if (w.npairs == w.pairs.len or w.nfrees == w.frees.len) return Error.Overflow;
+            const old = try fs.groupBitmapPtr(group, sub);
+            if (old.isHole() or old.sec() % 8 != 0 or old.sec() >= fs.nsecs) return Error.Corrupt;
+            w.pairs[w.npairs] = .{ .group = group, .sub = sub, .old = old };
+            w.npairs += 1;
+            w.frees[w.nfrees] = old.sec();
+            w.nfrees += 1;
+            group = @intCast(old.sec() / fs.group_secs);
+            sub = @intCast((old.sec() % fs.group_secs) / bits_per_bblock);
+        }
+    }
+
+    fn growFree(fs: *Fs, w: *GrowWork, p: BlockPtr) Error!void {
+        if (p.isHole() or p.sec() % 8 != 0 or p.sec() >= fs.nsecs) return Error.Corrupt;
+        if (w.nfrees == w.frees.len) return Error.Overflow;
+        w.frees[w.nfrees] = p.sec();
+        w.nfrees += 1;
+        try fs.growTouch(w, @intCast(p.sec() / fs.group_secs), @intCast((p.sec() % fs.group_secs) / bits_per_bblock));
+    }
+
+    /// Grow the mounted volume to its device's size (as far as the
+    /// group table reaches). Answers whether it grew: a device no
+    /// larger, or larger by too little to be worth a group table, is
+    /// `false` and nothing is written. To be called before anything
+    /// else is done to the volume after `mount` (and `setKey`).
+    pub fn grow(fs: *Fs) Error!bool {
+        if (fs.enc and !fs.key_ok) return Error.NoKey;
+        if (fs.dd_count != 0 or fs.freed_count != 0 or fs.super_dirty) try fs.commit();
+        const gsecs = fs.group_secs;
+        const bbpg = fs.bblocks_per_group;
+        const old = fs.nsecs;
+        const old_gcount = fs.gcount;
+        var new_nsecs = @min(fs.dev.nsecs, @as(u64, max_groups) * gsecs) & ~@as(u64, 7);
+        // A last group with no room past its own bitmaps is left off.
+        if (new_nsecs % gsecs != 0 and new_nsecs % gsecs < (@as(u64, bbpg) + 1) * spb) new_nsecs -= new_nsecs % gsecs;
+        const s0 = (old + 7) & ~@as(u64, 7);
+        if (new_nsecs <= old or new_nsecs < s0 + spb) return false;
+        const new_gcount: u32 = @intCast((new_nsecs + gsecs - 1) / gsecs);
+        const old_leaves: u64 = (old_gcount + gt_per_block - 1) / gt_per_block;
+        const gt_leaves: u64 = (new_gcount + gt_per_block - 1) / gt_per_block;
+        const new_level: u8 = if (gt_leaves <= 1) 0 else if (gt_leaves <= ptrs_per_block) 1 else 2;
+        const l1_count: u64 = if (new_level == 2) (gt_leaves + ptrs_per_block - 1) / ptrs_per_block else 0;
+
+        // What becomes garbage: the old table, whole.
+        const w = &grow_work;
+        w.npairs = 0;
+        w.nfrees = 0;
+        for (0..old_leaves) |i| try fs.growFree(w, try fs.gtLeafPtr(i));
+        if (fs.gt_level >= 1) {
+            try fs.growFree(w, fs.gt_root);
+            if (fs.gt_level == 2) {
+                var root: [block_size]u8 = undefined;
+                try fs.readPtrCopy(fs.gt_root, &root);
+                for (0..(old_leaves + ptrs_per_block - 1) / ptrs_per_block) |i| try fs.growFree(w, getPtr(root[i * 16 ..]));
+            }
+        }
+        // And the tail of a last group the old size cut short.
+        if (old < @as(u64, old_gcount) * gsecs) {
+            const g_last = old_gcount - 1;
+            var sub: u32 = @intCast((old - @as(u64, g_last) * gsecs) / bits_per_bblock);
+            while (sub < bbpg) : (sub += 1) try fs.growTouch(w, g_last, sub);
+        }
+
+        // Where the new blocks go: from the old end on, stepping over
+        // the places the new groups' own bitmaps take.
+        var cursor = s0;
+        const Take = struct {
+            fn next(cur: *u64, first_new: u64, gs: u64, bb: u64, end: u64) Error!u64 {
+                const g = cur.* / gs;
+                if (g >= first_new and cur.* < g * gs + bb * spb) cur.* = g * gs + bb * spb;
+                if (cur.* + spb > end) return Error.NoSpace;
+                cur.* += spb;
+                return cur.* - spb;
+            }
+        };
+        for (w.pairs[0..w.npairs]) |*p| p.addr = try Take.next(&cursor, old_gcount, gsecs, bbpg, new_nsecs);
+        for (0..gt_leaves) |i| w.leaf_addr[i] = try Take.next(&cursor, old_gcount, gsecs, bbpg, new_nsecs);
+        var l1_addr: [2]u64 = .{ 0, 0 };
+        if (l1_count > l1_addr.len) return Error.TooLarge;
+        for (0..l1_count) |i| l1_addr[i] = try Take.next(&cursor, old_gcount, gsecs, bbpg, new_nsecs);
+        const root_addr: u64 = if (new_level >= 1) try Take.next(&cursor, old_gcount, gsecs, bbpg, new_nsecs) else 0;
+        const taken_end = cursor;
+
+        // The old bitmap blocks that change.
+        var bm: [block_size]u8 = undefined;
+        for (w.pairs[0..w.npairs]) |*p| {
+            try fs.readPtrCopy(p.old, &bm);
+            const g_start = @as(u64, p.group) * gsecs;
+            const base = g_start + @as(u64, p.sub) * bits_per_bblock;
+            var before: i64 = 0;
+            for (bm) |b| before += @intFromBool(b == 0);
+            for (w.frees[0..w.nfrees]) |f| {
+                if (f >= base and f < base + bits_per_bblock and f < g_start + gsecs) bm[@intCast((f - base) / 8)] = 0;
+            }
+            if (base + bits_per_bblock > old) {
+                for (&bm, 0..) |*b, bi| {
+                    const secb = base + bi * 8;
+                    if (secb + 8 <= old) continue;
+                    for (0..8) |bit| {
+                        const sec = secb + bit;
+                        if (sec < old) continue;
+                        // (A few sectors before the first whole block,
+                        // when the old end was no multiple of 8, are
+                        // free for a data run to take.)
+                        const used = sec >= new_nsecs or sec >= g_start + gsecs or (sec >= s0 and sec < taken_end);
+                        const mask = @as(u8, 1) << @intCast(bit);
+                        if (used) b.* |= mask else b.* &= ~mask;
+                    }
+                }
+            }
+            var after: i64 = 0;
+            for (bm) |b| after += @intFromBool(b == 0);
+            p.delta = after - before;
+            fs.dev.write(p.addr, spb, &bm) catch return Error.IoError;
+            p.new_ptr = .{ .w = BlockPtr.pack(p.addr, spb, 0), .csum = xxsum(&bm) };
+        }
+
+        // The table: the old groups' entries as they were, with the
+        // changed bitmap blocks and counts; the new groups' entries,
+        // and their bitmaps written as `format` writes them.
+        var leaf: [block_size]u8 = undefined;
+        for (0..gt_leaves) |li| {
+            if (li < old_leaves) try fs.readPtrCopy(try fs.gtLeafPtr(li), &leaf) else @memset(&leaf, 0);
+            for (0..gt_per_block) |slot| {
+                const g: u64 = li * gt_per_block + slot;
+                const entry = leaf[slot * gt_entry_size ..][0..gt_entry_size];
+                if (g >= new_gcount) {
+                    @memset(entry, 0);
+                    continue;
+                }
+                if (g < old_gcount) continue;
+                @memset(entry, 0);
+                const g_start = g * gsecs;
+                var free_bytes: u32 = 0;
+                for (0..bbpg) |sub| {
+                    const base = g_start + sub * bits_per_bblock;
+                    for (&bm, 0..) |*b, bi| {
+                        const sec = base + bi * 8;
+                        const used = sec >= new_nsecs or sec >= g_start + gsecs or sec < g_start + @as(u64, bbpg) * spb or sec < taken_end;
+                        b.* = if (used) 0xff else 0;
+                        if (!used) free_bytes += 1;
+                    }
+                    const a = g_start + sub * spb;
+                    fs.dev.write(a, spb, &bm) catch return Error.IoError;
+                    putPtr(entry[sub * 16 ..], .{ .w = BlockPtr.pack(a, spb, 0), .csum = xxsum(&bm) });
+                }
+                puU(u32, entry[128..132], free_bytes);
+                // (Past the count of groups until the superblock lands,
+                // so nothing reads it if this fails first.)
+                fs.gfree[@intCast(g)] = free_bytes;
+            }
+            for (w.pairs[0..w.npairs]) |*p| {
+                if (p.group / gt_per_block != li) continue;
+                const entry = leaf[(p.group % gt_per_block) * gt_entry_size ..][0..gt_entry_size];
+                putPtr(entry[@as(usize, p.sub) * 16 ..], p.new_ptr);
+                const count: i64 = @as(i64, leU(u32, entry[128..132])) + p.delta;
+                if (count < 0) return Error.Corrupt;
+                puU(u32, entry[128..132], @intCast(count));
+            }
+            fs.dev.write(w.leaf_addr[li], spb, &leaf) catch return Error.IoError;
+            w.leaf_ptr[li] = .{ .w = BlockPtr.pack(w.leaf_addr[li], spb, 0), .csum = xxsum(&leaf) };
+        }
+        var new_root: BlockPtr = w.leaf_ptr[0];
+        if (new_level >= 1) {
+            var node: [block_size]u8 = undefined;
+            var l1_ptr: [2]BlockPtr = .{ .{}, .{} };
+            for (0..l1_count) |i| {
+                @memset(&node, 0);
+                for (0..ptrs_per_block) |k| {
+                    const li = i * ptrs_per_block + k;
+                    if (li >= gt_leaves) break;
+                    putPtr(node[k * 16 ..], w.leaf_ptr[li]);
+                }
+                fs.dev.write(l1_addr[i], spb, &node) catch return Error.IoError;
+                l1_ptr[i] = .{ .w = BlockPtr.pack(l1_addr[i], spb, 0), .csum = xxsum(&node) };
+            }
+            @memset(&node, 0);
+            if (new_level == 1) {
+                for (0..gt_leaves) |i| putPtr(node[i * 16 ..], w.leaf_ptr[i]);
+            } else {
+                for (0..l1_count) |i| putPtr(node[i * 16 ..], l1_ptr[i]);
+            }
+            fs.dev.write(root_addr, spb, &node) catch return Error.IoError;
+            new_root = .{ .w = BlockPtr.pack(root_addr, spb, 0), .csum = xxsum(&node) };
+        }
+
+        // Barrier, the superblock that makes it so, barrier.
+        fs.dev.flush() catch return Error.IoError;
+        var blk: [block_size]u8 = undefined;
+        fillSuper(&blk, fs.txg + 1, fs.slot_next, new_nsecs, gsecs, bbpg, new_gcount, fs.obj_root, fs.obj_level, new_root, new_level, fs.free_hint, fs.enc, fs.compression);
+        sealSuper(&blk, fs.enc, &fs.sb_mac_key);
+        fs.dev.write((fs.slot_next % sb_slots) * spb, spb, &blk) catch return Error.IoError;
+        fs.dev.flush() catch return Error.IoError;
+
+        // The volume in memory, as a mount would now find it.
+        for (w.frees[0..w.nfrees]) |f| fs.cacheDrop(f);
+        fs.txg += 1;
+        fs.slot_next = (fs.slot_next + 1) % sb_slots;
+        fs.nsecs = new_nsecs;
+        fs.gcount = new_gcount;
+        fs.gt_root = new_root;
+        fs.gt_level = new_level;
+        // Nothing from here on can fail: the volume has grown, and
+        // saying otherwise would be a lie about the medium.
+        for (w.pairs[0..w.npairs]) |*p| fs.gfree[p.group] = @intCast(@as(i64, fs.gfree[p.group]) + p.delta);
+        fs.hints = @splat(.{});
+        return true;
+    }
+
     // ------------------------------------------------------------ format
 
     /// Create a fresh filesystem. `group_blocks` tunes allocation-group
@@ -2334,12 +2605,17 @@ pub const Fs = struct {
                 const sec_base = g_start + sub * bits_per_bblock;
                 for (0..block_size) |bi| {
                     var byte: u8 = 0;
-                    for (0..8) |bit| {
-                        const sec = sec_base + bi * 8 + bit;
+                    const secb = sec_base + bi * 8;
+                    // Every edge but the volume's end is a multiple of
+                    // 8, so a byte is all one thing unless the end is
+                    // inside it: a large volume is a great many bytes.
+                    const bits: usize = if (nsecs > secb and nsecs < secb + 8) 8 else 1;
+                    for (0..bits) |bit| {
+                        const sec = secb + bit;
                         const used = sec >= nsecs or sec >= g_start + gsecs or
                             (g == 0 and sec < cursor) or
                             (g != 0 and sec >= bm_base and sec < bm_base + @as(u64, bbpg) * spb);
-                        if (used) byte |= @as(u8, 1) << @intCast(bit);
+                        if (used) byte |= if (bits == 1) 0xff else @as(u8, 1) << @intCast(bit);
                     }
                     bm[bi] = byte;
                     if (byte == 0) free_bytes += 1;
@@ -2545,7 +2821,7 @@ fn mountKeyed(f: *Fs, dev: BlockDev) !void {
 /// mounted: nothing dirty.
 const Audit = struct {
     f: *Fs,
-    seen: [test_secs / 8]u8 = @splat(0),
+    seen: []u8,
 
     fn mark(a: *Audit, p: BlockPtr) !void {
         var i: u64 = 0;
@@ -2553,7 +2829,7 @@ const Audit = struct {
     }
 
     fn markSec(a: *Audit, sec: u64) !void {
-        if (sec >= test_secs) return error.AuditOutOfRange;
+        if (sec >= a.f.nsecs) return error.AuditOutOfRange;
         const bit = @as(u8, 1) << @intCast(sec % 8);
         if (a.seen[sec / 8] & bit != 0) {
             std.debug.print("audit: sector {d} is reached twice\n", .{sec});
@@ -2591,7 +2867,9 @@ const Audit = struct {
     fn run(f: *Fs) !void {
         const a = try testing.allocator.create(Audit);
         defer testing.allocator.destroy(a);
-        a.* = .{ .f = f };
+        a.* = .{ .f = f, .seen = try testing.allocator.alloc(u8, @intCast((f.nsecs + 7) / 8)) };
+        defer testing.allocator.free(a.seen);
+        @memset(a.seen, 0);
         for (0..sb_slots * spb) |sec| try a.markSec(sec);
         try a.tree(f.obj_root, f.obj_level, dnodeLeaf);
         try a.tree(f.gt_root, f.gt_level, gtLeaf);
@@ -2607,12 +2885,16 @@ const Audit = struct {
         var leaked: u64 = 0;
         var loose: u64 = 0;
         var sec: u64 = 0;
+        var bm: [block_size]u8 = undefined;
+        var bm_of: u64 = std.math.maxInt(u64);
         while (sec < f.nsecs) : (sec += 1) {
             const group: u32 = @intCast(sec / f.group_secs);
             const inner = sec % f.group_secs;
-            const bp = try f.groupBitmapPtr(group, @intCast(inner / bits_per_bblock));
-            var bm: [block_size]u8 = undefined;
-            try f.readPtrCopy(bp, &bm);
+            const which = @as(u64, group) * 8 + inner / bits_per_bblock;
+            if (which != bm_of) {
+                try f.readPtrCopy(try f.groupBitmapPtr(group, @intCast(inner / bits_per_bblock)), &bm);
+                bm_of = which;
+            }
             const bit = inner % bits_per_bblock;
             const used = bm[@intCast(bit / 8)] & (@as(u8, 1) << @intCast(bit % 8)) != 0;
             const reached = a.seen[sec / 8] & (@as(u8, 1) << @intCast(sec % 8)) != 0;
@@ -2627,7 +2909,7 @@ const Audit = struct {
         for (0..f.gcount) |g| {
             var free_bytes: u32 = 0;
             for (0..f.bblocks_per_group) |sub| {
-                var bm: [block_size]u8 = undefined;
+                bm_of = std.math.maxInt(u64);
                 try f.readPtrCopy(try f.groupBitmapPtr(@intCast(g), @intCast(sub)), &bm);
                 for (bm, 0..) |b, bi| {
                     if (sub * bits_per_bblock + bi * 8 + spb > f.group_secs) break;
@@ -2650,6 +2932,490 @@ test "audit: a fresh volume and a used one hold what their bitmaps say" {
         const dev = freshDev(&rd);
         try fmtDev(dev);
         try mountKeyed(&t_fs, dev);
+        try Audit.run(&t_fs);
+    }
+}
+
+/// A device of any size that holds only the sectors written to it.
+const SparseDev = struct {
+    map: std.AutoHashMap(u64, [sector_size]u8),
+
+    fn dev(sd: *SparseDev) BlockDev {
+        return .{ .ctx = sd, .readFn = doRead, .writeFn = doWrite, .flushFn = doFlush, .nsecs = 0 };
+    }
+    fn doRead(ctx: *anyopaque, sector: u64, count: u64, dst: []u8) DevError!void {
+        const sd: *SparseDev = @ptrCast(@alignCast(ctx));
+        for (0..count) |i| {
+            const to = dst[i * sector_size ..][0..sector_size];
+            if (sd.map.get(sector + i)) |held| @memcpy(to, &held) else @memset(to, 0);
+        }
+    }
+    fn doWrite(ctx: *anyopaque, sector: u64, count: u64, src: []const u8) DevError!void {
+        const sd: *SparseDev = @ptrCast(@alignCast(ctx));
+        for (0..count) |i| sd.map.put(sector + i, src[i * sector_size ..][0..sector_size].*) catch return DevError.IoError;
+    }
+    fn doFlush(_: *anyopaque) DevError!void {}
+};
+
+/// A file of `len` bytes, each a function of its place and `salt`.
+fn growFile(f: *Fs, name: []const u8, len: usize, salt: u8) !void {
+    const obj = try f.allocObject(.file, 7);
+    try f.dirAdd(root_obj, name, obj, .file, 7);
+    var buf: [block_size]u8 = undefined;
+    var off: usize = 0;
+    while (off < len) : (off += block_size) {
+        for (&buf, 0..) |*b, i| b.* = @truncate((off + i) *% 31 +% salt);
+        _ = try f.writeObj(obj, off, buf[0..@min(block_size, len - off)], 7);
+        if (off % (16 * block_size) == 0) try f.sync(7);
+    }
+    try f.sync(7);
+}
+
+fn growFileIs(f: *Fs, name: []const u8, len: usize, salt: u8) !void {
+    const found = (try f.dirLookup(root_obj, name)) orelse return error.GrowFileMissing;
+    var buf: [block_size]u8 = undefined;
+    var off: usize = 0;
+    while (off < len) : (off += block_size) {
+        const want = @min(block_size, len - off);
+        const n = try f.readObj(found.obj, off, buf[0..want]);
+        try testing.expectEqual(want, n);
+        for (buf[0..want], 0..) |b, i| try testing.expectEqual(@as(u8, @truncate((off + i) *% 31 +% salt)), b);
+    }
+}
+
+test "grow: a volume takes in a larger device, keeps what it held, and uses the new room" {
+    const Case = struct { gsecs: u64, old: u64 };
+    const cases = [_]Case{
+        .{ .gsecs = test_group_secs, .old = 6000 }, // a last group cut short
+        .{ .gsecs = test_group_secs, .old = 8192 }, // an end on a group's edge
+        .{ .gsecs = test_group_secs, .old = 2048 }, // one group, and that cut short
+        .{ .gsecs = test_group_secs, .old = 6004 }, // an end that is no multiple of 8
+        .{ .gsecs = 256, .old = 2000 }, // one table leaf to three: the table gains a level
+        .{ .gsecs = 256, .old = 9000 }, // two leaves to three, under a root already
+    };
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        for (cases) |c| {
+            var rd: RamDev = undefined;
+            _ = freshDev(&rd);
+            var small = rd.dev();
+            small.nsecs = c.old;
+            try Fs.format(small, c.gsecs, t_key);
+            try mountKeyed(&t_fs, small);
+            // Enough commits that the table and the bitmaps have moved
+            // from where `format` put them.
+            try growFile(&t_fs, "a", 40_000, 1);
+            try growFile(&t_fs, "b", 90_000, 2);
+            _ = try t_fs.dirRemove(root_obj, "a", 8);
+            try t_fs.sync(8);
+            try growFile(&t_fs, "c", 30_000, 3);
+            const free_small = try t_fs.freeBlocksTotal();
+
+            const dev = rd.dev();
+            try mountKeyed(&t_fs, dev);
+            try testing.expectEqual(c.old, t_fs.nsecs);
+            try testing.expect(try t_fs.grow());
+            try testing.expectEqual(@as(u64, test_secs), t_fs.nsecs);
+            try Audit.run(&t_fs);
+            const free_big = try t_fs.freeBlocksTotal();
+            // The new room, less the table and the new groups' bitmaps.
+            const added = (test_secs - c.old) / spb;
+            try testing.expect(free_big > free_small + added - added / 8 - 8);
+            try testing.expect(free_big <= free_small + added + 8);
+            // What a mount of it finds is what growing left in memory.
+            try mountKeyed(&t_fs2, dev);
+            try testing.expectEqual(t_fs.nsecs, t_fs2.nsecs);
+            try testing.expectEqual(t_fs.gcount, t_fs2.gcount);
+            try testing.expectEqualSlices(u32, t_fs.gfree[0..t_fs.gcount], t_fs2.gfree[0..t_fs2.gcount]);
+            try Audit.run(&t_fs2);
+            try growFileIs(&t_fs2, "b", 90_000, 2);
+            try growFileIs(&t_fs2, "c", 30_000, 3);
+            // More than the old volume could have held.
+            const big = @as(usize, @intCast(free_small + added / 2)) * block_size;
+            try growFile(&t_fs, "d", big, 4);
+            try mountKeyed(&t_fs2, dev);
+            try Audit.run(&t_fs2);
+            try growFileIs(&t_fs2, "d", big, 4);
+            try growFileIs(&t_fs2, "b", 90_000, 2);
+            // The same device again: nothing to take in.
+            try testing.expect(!try t_fs2.grow());
+        }
+    }
+}
+
+test "grow: power lost at any write leaves the old volume or the new one, whole" {
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        for ([_]u64{ 6000, 8192 }) |old| {
+            var rd: RamDev = undefined;
+            _ = freshDev(&rd);
+            var small = rd.dev();
+            small.nsecs = old;
+            try Fs.format(small, test_group_secs, t_key);
+            try mountKeyed(&t_fs, small);
+            try growFile(&t_fs, "a", 40_000, 1);
+            try growFile(&t_fs, "b", 90_000, 2);
+            _ = try t_fs.dirRemove(root_obj, "a", 8);
+            try t_fs.sync(8);
+            @memcpy(&t_snap, &t_storage);
+
+            rd.wlog_len = 0;
+            try mountKeyed(&t_fs, rd.dev());
+            try testing.expect(try t_fs.grow());
+            const total_writes = rd.wlog_len;
+
+            for (0..2) |tear| {
+                var cut: usize = 0;
+                while (cut <= total_writes) : (cut += 1) {
+                    @memcpy(&t_storage, &t_snap);
+                    rd = .{ .secs = &t_storage };
+                    rd.cut_after = cut;
+                    rd.tear_final = tear == 1 and cut > 0;
+                    try mountKeyed(&t_fs2, rd.dev());
+                    _ = t_fs2.grow() catch false;
+
+                    rd.cut_after = null;
+                    rd.tear_final = false;
+                    try mountKeyed(&t_fs, rd.dev());
+                    try testing.expect(t_fs.nsecs == old or t_fs.nsecs == test_secs);
+                    try Audit.run(&t_fs);
+                    try growFileIs(&t_fs, "b", 90_000, 2);
+                    // And a volume the power caught is grown the next time.
+                    if (t_fs.nsecs == old) {
+                        try testing.expect(try t_fs.grow());
+                        try Audit.run(&t_fs);
+                        try growFileIs(&t_fs, "b", 90_000, 2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a file written a block at a time, far apart: the write that fills a txg commits it" {
+    // What a volume in a file does to the volume under it when it is
+    // formatted or grown: one block every 16 MB, thousands of times.
+    var sparse: SparseDev = .{ .map = .init(testing.allocator) };
+    defer sparse.map.deinit();
+    var dev = sparse.dev();
+    dev.nsecs = 16 << 21; // 16 GB
+    try Fs.format(dev, 262144, &test_master_key);
+    try t_fs.mount(dev);
+    try t_fs.setKey(&test_master_key);
+    const obj = try t_fs.allocObject(.file, 1);
+    try t_fs.dirAdd(root_obj, "vol", obj, .file, 1);
+    var blk: [block_size]u8 = undefined;
+    for (0..700) |i| {
+        @memset(&blk, @truncate(i));
+        _ = try t_fs.writeObj(obj, i * (16 << 20), &blk, 2);
+        try t_fs.maybeCommit(2);
+    }
+    // And read back before anything is asked to be durable, a window
+    // at a time, as the volume in the file reads its own blocks.
+    var win: [32 << 10]u8 = undefined;
+    for ([_]usize{ 0, 1, 350, 699 }) |i| {
+        const n = try t_fs.readObj(obj, i * (16 << 20), &win);
+        try testing.expect(n >= block_size);
+        try testing.expectEqual(@as(u8, @truncate(i)), win[100]);
+    }
+    try t_fs.sync(3);
+    try t_fs2.mount(dev);
+    try t_fs2.setKey(&test_master_key);
+    for (0..700) |i| {
+        _ = try t_fs2.readObj(obj, i * (16 << 20), &blk);
+        try testing.expectEqual(@as(u8, @truncate(i)), blk[100]);
+    }
+}
+
+/// A volume's device that is a file of another volume: what a home is.
+/// Reads come a 32 KB window at a time, as the home's service asks.
+const FileDev = struct {
+    outer: *Fs,
+    obj: u32,
+    /// What was written, sector by sector, to hold each read against.
+    shadow: ?*std.AutoHashMap(u64, [sector_size]u8) = null,
+
+    fn dev(fd: *FileDev, nsecs: u64) BlockDev {
+        return .{ .ctx = fd, .readFn = doRead, .writeFn = doWrite, .flushFn = doFlush, .nsecs = nsecs };
+    }
+    fn doRead(ctx: *anyopaque, sector: u64, count: u64, dst: []u8) DevError!void {
+        const fd: *FileDev = @ptrCast(@alignCast(ctx));
+        const off = sector * sector_size;
+        const len = count * sector_size;
+        var win: [32 << 10]u8 = undefined;
+        const base = off - off % win.len;
+        const n = fd.outer.readObj(fd.obj, base, &win) catch return DevError.IoError;
+        @memset(win[n..], 0);
+        @memcpy(dst[0..len], win[off - base ..][0..len]);
+        if (fd.shadow) |sh| {
+            for (0..count) |i| {
+                const want = sh.get(sector + i) orelse continue;
+                if (!std.mem.eql(u8, &want, dst[i * sector_size ..][0..sector_size])) {
+                    std.debug.print("file device: sector {d} (byte {d} of the file, window at {d}, {d} bytes read of it) is not what was written\n", .{ sector + i, (sector + i) * sector_size, base, n });
+                    return DevError.IoError;
+                }
+            }
+        }
+    }
+    fn doWrite(ctx: *anyopaque, sector: u64, _: u64, src: []const u8) DevError!void {
+        const fd: *FileDev = @ptrCast(@alignCast(ctx));
+        if (fd.shadow) |sh| {
+            for (0..src.len / sector_size) |i| sh.put(sector + i, src[i * sector_size ..][0..sector_size].*) catch return DevError.IoError;
+        }
+        _ = fd.outer.writeObj(fd.obj, sector * sector_size, src, 5) catch return DevError.IoError;
+        fd.outer.maybeCommit(5) catch return DevError.IoError;
+    }
+    fn doFlush(ctx: *anyopaque) DevError!void {
+        const fd: *FileDev = @ptrCast(@alignCast(ctx));
+        fd.outer.sync(5) catch return DevError.IoError;
+    }
+};
+
+test "grow: a volume in a file of another, from 16 MB to 100 GB" {
+    // The Pi's case, at its scale: a home made small, with the 16 MB
+    // groups a small volume gets, grown to most of a large disk.
+    var sparse: SparseDev = .{ .map = .init(testing.allocator) };
+    defer sparse.map.deinit();
+    var disk = sparse.dev();
+    disk.nsecs = 128 << 21;
+    try Fs.format(disk, 262144, &test_master_key);
+    const outer = try testing.allocator.create(Fs);
+    defer testing.allocator.destroy(outer);
+    try outer.mount(disk);
+    try outer.setKey(&test_master_key);
+    const obj = try outer.allocObject(.file, 1);
+    try outer.dirAdd(root_obj, "vol", obj, .file, 1);
+    var shadow = std.AutoHashMap(u64, [sector_size]u8).init(testing.allocator);
+    defer shadow.deinit();
+    var file: FileDev = .{ .outer = outer, .obj = obj, .shadow = &shadow };
+
+    try Fs.format(file.dev(32768), 32768, &test_master_key);
+    try t_fs.mount(file.dev(32768));
+    try t_fs.setKey(&test_master_key);
+    try growFile(&t_fs, "b", 90_000, 2);
+
+    const big = file.dev(100 << 21);
+    try t_fs.mount(big);
+    try t_fs.setKey(&test_master_key);
+    try testing.expect(try t_fs.grow());
+    try testing.expectEqual(@as(u64, 100 << 21), t_fs.nsecs);
+    try growFile(&t_fs, "c", 300_000, 3);
+    try t_fs2.mount(big);
+    try t_fs2.setKey(&test_master_key);
+    try testing.expectEqualSlices(u32, t_fs.gfree[0..t_fs.gcount], t_fs2.gfree[0..t_fs2.gcount]);
+    try growFileIs(&t_fs2, "b", 90_000, 2);
+    try growFileIs(&t_fs2, "c", 300_000, 3);
+}
+
+test "a file's tree gains a level: what it held is still its own, and nothing is freed twice" {
+    // The first megabyte, committed; then a write past 256 MB, where
+    // the tree goes from two levels to three; then the first megabyte
+    // again after enough commits to hand out anything wrongly freed.
+    // And the same across 64 GB, three levels to four.
+    for ([_]u64{ 256 << 20, 64 << 30 }) |edge| {
+        var sparse: SparseDev = .{ .map = .init(testing.allocator) };
+        defer sparse.map.deinit();
+        var dev = sparse.dev();
+        dev.nsecs = 2 << 21; // 2 GB, of which little is written
+        try Fs.format(dev, 262144, null);
+        try t_fs.mount(dev);
+        const obj = try t_fs.allocObject(.file, 1);
+        try t_fs.dirAdd(root_obj, "big", obj, .file, 1);
+        var blk: [block_size]u8 = undefined;
+        const Put = struct {
+            fn at(f: *Fs, o: u32, idx: u64, b: *[block_size]u8) !void {
+                for (b, 0..) |*x, i| x.* = @truncate(idx *% 131 +% i +% 1);
+                _ = try f.writeObj(o, idx * block_size, b, 2);
+                try f.maybeCommit(2);
+            }
+        };
+        const edge_blk = edge / block_size;
+        for (0..300) |i| try Put.at(&t_fs, obj, i, &blk);
+        // Something just under the edge too, so the old tree is as
+        // tall as it gets before it grows.
+        try Put.at(&t_fs, obj, edge_blk - 300, &blk);
+        try t_fs.sync(3);
+        for (0..40) |i| try Put.at(&t_fs, obj, edge_blk + 8 + i, &blk);
+        try t_fs.sync(4);
+        // Churn: every commit frees and reuses blocks.
+        for (0..6) |round| {
+            for (0..120) |i| try Put.at(&t_fs, obj, edge_blk + 100 + round * 7 + i, &blk);
+            try t_fs.sync(5);
+        }
+        try t_fs2.mount(dev);
+        try Audit.run(&t_fs2);
+        var idxs: std.ArrayList(u64) = .empty;
+        defer idxs.deinit(testing.allocator);
+        for (0..300) |i| try idxs.append(testing.allocator, i);
+        try idxs.append(testing.allocator, edge_blk - 300);
+        for (0..40) |i| try idxs.append(testing.allocator, edge_blk + 8 + i);
+        for (idxs.items) |idx| {
+            const n = try t_fs2.readObj(obj, idx * block_size, &blk);
+            try testing.expectEqual(@as(usize, block_size), n);
+            for (blk, 0..) |x, i| try testing.expectEqual(@as(u8, @truncate(idx *% 131 +% i +% 1)), x);
+        }
+        // What was never written past the edge reads as nothing, not
+        // as a copy of the file's start.
+        _ = try t_fs2.readObj(obj, (edge_blk + 1) * block_size, &blk);
+        for (blk) |x| try testing.expectEqual(@as(u8, 0), x);
+    }
+}
+
+test "the object map gains a level: the first objects are still themselves" {
+    // 8,192 objects fill a map of one root. The next one's leaf was
+    // built from a copy of the first leaf, and the first leaf freed.
+    var sparse: SparseDev = .{ .map = .init(testing.allocator) };
+    defer sparse.map.deinit();
+    var dev = sparse.dev();
+    dev.nsecs = 1 << 21; // 1 GB
+    try Fs.format(dev, 262144, null);
+    try t_fs.mount(dev);
+    const first = try t_fs.allocObject(.file, 1);
+    try t_fs.dirAdd(root_obj, "first", first, .file, 1);
+    _ = try t_fs.writeObj(first, 0, "the first file", 1);
+    try t_fs.sync(1);
+    var last: u32 = first;
+    while (last < 8192 + 80) {
+        last = try t_fs.allocObject(.file, 2);
+        _ = try t_fs.writeObj(last, 0, std.mem.asBytes(&last), 2);
+        try t_fs.maybeCommit(2);
+    }
+    try t_fs.sync(3);
+    // Churn, so that anything wrongly freed is handed out again.
+    for (0..6) |round| {
+        for (0..100) |i| {
+            const o: u32 = @intCast(8192 + 40 + i);
+            _ = try t_fs.writeObj(o, 0, std.mem.asBytes(&round), 4);
+            try t_fs.maybeCommit(4);
+        }
+        try t_fs.sync(4);
+    }
+    try t_fs2.mount(dev);
+    try Audit.run(&t_fs2);
+    try testing.expectEqual(ObjType.dir, (try t_fs2.dnodeOf(root_obj)).typ);
+    const found = (try t_fs2.dirLookup(root_obj, "first")).?;
+    var buf: [32]u8 = undefined;
+    const n = try t_fs2.readObj(found.obj, 0, &buf);
+    try testing.expectEqualStrings("the first file", buf[0..n]);
+    for ([_]u32{ first + 1, 100, 8191, 8192, 8200 }) |o| {
+        var got: u32 = 0;
+        _ = try t_fs2.readObj(o, 0, std.mem.asBytes(&got));
+        try testing.expectEqual(o, got);
+    }
+    // An object past the edge that was never made is free, not a
+    // copy of an early one.
+    try testing.expectEqual(ObjType.free, (try t_fs2.dnodeOf(8192 + 2000)).typ);
+}
+
+test "a file written near and far by turns reads back what was written" {
+    // One block every 16 MB, with now and then a block back near the
+    // start: what a volume in a file does to the volume under it when
+    // it grows. Every block is read back, before and after a mount.
+    for ([_]?*const [32]u8{ null, &test_master_key }) |key| {
+        t_key = key;
+        defer t_key = null;
+        var sparse: SparseDev = .{ .map = .init(testing.allocator) };
+        defer sparse.map.deinit();
+        var dev = sparse.dev();
+        dev.nsecs = 128 << 21;
+        try Fs.format(dev, 262144, key);
+        try mountKeyed(&t_fs, dev);
+        const obj = try t_fs.allocObject(.file, 1);
+        try t_fs.dirAdd(root_obj, "vol", obj, .file, 1);
+        var wrote: std.ArrayList(u64) = .empty;
+        defer wrote.deinit(testing.allocator);
+        const near0: u64 = (16 << 20) / block_size;
+        const far_step: u64 = (16 << 20) / block_size;
+        var order: std.ArrayList(u64) = .empty;
+        defer order.deinit(testing.allocator);
+        try order.append(testing.allocator, near0 + 1);
+        try order.append(testing.allocator, near0);
+        var far: u64 = 2;
+        for (0..229) |li| {
+            for (0..28) |_| {
+                try order.append(testing.allocator, far * far_step);
+                far += 1;
+            }
+            try order.append(testing.allocator, near0 + 2 + li);
+        }
+        var blk: [block_size]u8 = undefined;
+        for (order.items) |idx| {
+            for (&blk, 0..) |*x, i| x.* = @truncate(idx *% 131 +% i +% 1);
+            _ = try t_fs.writeObj(obj, idx * block_size, &blk, 2);
+            try t_fs.maybeCommit(2);
+        }
+        for ([_]*Fs{ &t_fs, &t_fs2 }) |f| {
+            if (f == &t_fs2) {
+                try t_fs.sync(3);
+                try mountKeyed(f, dev);
+            }
+            for (order.items, 0..) |idx, nth| {
+                const n = try f.readObj(obj, idx * block_size, &blk);
+                try testing.expectEqual(@as(usize, block_size), n);
+                for (blk, 0..) |x, i| {
+                    if (x != @as(u8, @truncate(idx *% 131 +% i +% 1))) {
+                        std.debug.print("block {d} (the {d}th written) reads {d} at byte {d}, {s} a mount\n", .{ idx, nth, x, i, if (f == &t_fs) "before" else "after" });
+                        return error.ReadBackWrong;
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "grow: from 16 MB to 100 GB on a plain device" {
+    var sparse: SparseDev = .{ .map = .init(testing.allocator) };
+    defer sparse.map.deinit();
+    var dev = sparse.dev();
+    dev.nsecs = 32768;
+    try Fs.format(dev, 32768, &test_master_key);
+    try t_fs.mount(dev);
+    try t_fs.setKey(&test_master_key);
+    try growFile(&t_fs, "b", 90_000, 2);
+    dev.nsecs = 100 << 21;
+    try t_fs.mount(dev);
+    try t_fs.setKey(&test_master_key);
+    try testing.expect(try t_fs.grow());
+    try testing.expectEqual(@as(u64, 100 << 21), t_fs.nsecs);
+    try growFile(&t_fs, "c", 300_000, 3);
+    try t_fs2.mount(dev);
+    try t_fs2.setKey(&test_master_key);
+    try testing.expectEqualSlices(u32, t_fs.gfree[0..t_fs.gcount], t_fs2.gfree[0..t_fs2.gcount]);
+    try growFileIs(&t_fs2, "b", 90_000, 2);
+    try growFileIs(&t_fs2, "c", 300_000, 3);
+}
+
+test "grow: past what one root of the group table holds, and again" {
+    // 7,168 groups fill a table of one root, so
+    // 7,100 growing to 7,200 gains the second level, and 7,200 to 7,300
+    // grows a table that has it.
+    // (Group 0 holds the table `format` writes, so a group is no
+    // smaller than that: the device is 8 GB, and holds only the
+    // sectors that were written.)
+    const gsecs = 2304;
+    const sizes = [_]u64{ 7100 * gsecs, 7200 * gsecs, 7300 * gsecs };
+    var sparse: SparseDev = .{ .map = .init(testing.allocator) };
+    defer sparse.map.deinit();
+    var dev = sparse.dev();
+    dev.nsecs = sizes[0];
+    try Fs.format(dev, gsecs, null);
+    try t_fs.mount(dev);
+    try testing.expectEqual(@as(u8, 1), t_fs.gt_level);
+    try growFile(&t_fs, "b", 90_000, 2);
+    for (sizes[1..]) |size| {
+        dev.nsecs = size;
+        try t_fs.mount(dev);
+        try testing.expect(try t_fs.grow());
+        try testing.expectEqual(size, t_fs.nsecs);
+        try testing.expectEqual(@as(u8, 2), t_fs.gt_level);
+        try Audit.run(&t_fs);
+        try t_fs2.mount(dev);
+        try testing.expectEqualSlices(u32, t_fs.gfree[0..t_fs.gcount], t_fs2.gfree[0..t_fs2.gcount]);
+        try growFileIs(&t_fs2, "b", 90_000, 2);
+        try growFile(&t_fs2, if (size == sizes[1]) "c" else "d", 200_000, 5);
+        try t_fs.mount(dev);
         try Audit.run(&t_fs);
     }
 }

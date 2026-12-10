@@ -4,7 +4,7 @@ Withdraw a share you offered.
 
 ```sig
 unshare [name: string]
-    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere)
+    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere | bad_name)
 ```
 
 `unshare` takes back an offer you made with `share`. The filesystem

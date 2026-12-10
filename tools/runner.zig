@@ -259,6 +259,8 @@ const specs = [_]Spec{
         .kind = .login,
         .pass = "login-test: PASS",
         .extra = "usersvc: every console had its session and logged out",
+        .always_extra = "homefs: grown from 16 MB to 24 MB",
+        .extra2 = "usersvc: a new user: carol",
         .append = "profile=login",
         .timeout_s = 120,
     },
@@ -5943,6 +5945,32 @@ const login_script = [_]LoginStep{
     .{ .con = 1, .send = "let m = (use math); [2, 3] | $m.sum", .expect = "5" },
     .{ .con = 1, .send = "install math", .expect = "installed math into your store" },
     .{ .con = 1, .send = "ls img? | where name == math.msh | len", .expect = "1" },
+    // Users and the room they have. A home with no limit of its own is
+    // as large as the volume it is on (the drill's disk is 32 MB; every
+    // home was 8 MB whatever the disk until 2026-12-10). An
+    // administrator makes a user with a limit, which is the size the
+    // home is made at; raises it, and the home grows when it is next
+    // opened, keeping what it held. Nobody else may do either.
+    .{ .con = 0, .send = "(df).total_kb > 16384", .expect = "true" },
+    .{ .con = 1, .send = "user-add mallory mallory-pass", .expect = "err denied" },
+    .{ .con = 0, .send = "user-add carol carol-pass { disk: 16mb }", .expect = "" },
+    .{ .con = 0, .send = "user-add carol other-pass", .expect = "err exists" },
+    .{ .con = 0, .send = "exit", .expect = "bye", .prompt = login_prompt },
+    .{ .con = 0, .send = "carol", .expect = "passphrase: ", .prompt = "" },
+    .{ .con = 0, .send = "carol-pass", .expect = "moss shell" },
+    .{ .con = 0, .send = "(df).total_kb", .expect = "16384" },
+    .{ .con = 0, .send = "write kept.txt \"carol was here\"", .expect = "" },
+    .{ .con = 0, .send = "user-limit carol 24mb", .expect = "err denied" },
+    .{ .con = 0, .send = "exit", .expect = "bye", .prompt = login_prompt },
+    .{ .con = 0, .send = "alice", .expect = "passphrase: ", .prompt = "" },
+    .{ .con = 0, .send = "alice-new", .expect = "moss shell" },
+    .{ .con = 0, .send = "user-limit nobody 24mb", .expect = "err not_found" },
+    .{ .con = 0, .send = "user-limit carol 24mb", .expect = "" },
+    .{ .con = 0, .send = "exit", .expect = "bye", .prompt = login_prompt },
+    .{ .con = 0, .send = "carol", .expect = "passphrase: ", .prompt = "" },
+    .{ .con = 0, .send = "carol-pass", .expect = "moss shell" },
+    .{ .con = 0, .send = "(df).total_kb", .expect = "24576" },
+    .{ .con = 0, .send = "cat kept.txt", .expect = "carol was here" },
     .{ .con = 0, .send = "exit", .expect = "bye", .prompt = login_prompt },
     // The last logout ends the drill: the manager exits, no prompt follows.
     .{ .con = 1, .send = "exit", .expect = "bye", .prompt = "" },

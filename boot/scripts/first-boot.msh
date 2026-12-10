@@ -107,6 +107,7 @@ def account [] {
             { kind: "field", id: "user", label: "name" }
             { kind: "field", id: "pass", label: "passphrase", secret: true }
             { kind: "field", id: "again", label: "again", secret: true }
+            { kind: "field", id: "disk", label: "largest their files may grow to, such as 20gb (empty: all the disk's free space)" }
             { kind: "button", id: "create", label: "create account", variant: "primary" }
           ]
         }
@@ -118,7 +119,7 @@ def account [] {
               { note: "A name and a passphrase are both needed.", done: false }
             } else {
               if ($ev.fields.pass == $ev.fields.again) {
-                match (enroll $ev.fields.user $ev.fields.pass) {
+                match (enroll $ev.fields.user $ev.fields.pass { disk: $ev.fields.disk }) {
                   ok $who => { { note: "", done: true } }
                   err $e => { { note: ("That did not work: " + $e + "."), done: false } }
                 }

@@ -4,7 +4,7 @@ Offer another user a view of a folder or file in your home.
 
 ```sig
 share [path: string, name: string, user: string, mode?: rw]
-    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere)
+    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere | bad_name)
 ```
 
 `share` makes a view of `path`, hands it to the session manager, and

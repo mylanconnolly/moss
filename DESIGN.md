@@ -7246,6 +7246,106 @@ runs a session's program outside a session tests the program and not
 what the session hands it; the gap was written down as open the day
 the window landed and was the bug.
 
+### A home as large as the disk, and a limit for each user (as built, 2026-12-10)
+
+Every home was 8 MB, on any disk. The number was the test device's
+size the day home volumes landed (2026-09-03), kept as a constant, and
+this document said of it "reported, not enforced" when it was the size
+the volume was formatted at and so a wall. The first thing to meet it
+was a system image on the Pi. The user's decision: a home defaults to
+the remaining space; a limit can be set when a user is made, the same
+way at first boot and afterwards.
+
+**The size is a limit, not a reservation.** A home is a mossfs volume
+in a file, and the file holds what was written. So the volume's size
+is the user's `disk` budget when their record has one and otherwise
+the whole of the system volume; several homes can each be "the whole
+disk" at once, and what they share is its free space. `df` in a home
+never says more than the system volume has, and a write to a home is
+refused as no-space when the system volume is at its last 8 MB: a
+refusal a program can read, in place of a device that fails under a
+commit. Not done: a home's freed blocks are not given back to the
+system volume (no discard through a file), and a home is never made
+smaller.
+
+**Growing (`mossfs.Fs.grow`).** A volume's size was fixed at format:
+the group table, the count of groups and the bitmap of a last group
+cut short all say it. Growing writes everything the larger volume
+needs past the old end, where nothing committed reaches: the bitmaps
+of the new groups, a whole new group table, and new copies of the old
+bitmap blocks that must say something different. Then one superblock
+names the new table, size and count. Before it lands the old
+superblock stands and the new blocks lie in sectors the old volume
+calls used; after, it is the new volume. The old bitmap blocks that
+change are the ones over the freed tail of the last group and the
+ones over the blocks this turns into garbage (the old table, and the
+old copies of those bitmap blocks themselves, a chain followed until
+it closes), so nothing leaks at any cut. Tests: six shapes of growth
+(a cut group, a group's edge, one group, an end off a multiple of 8,
+a table gaining a level, a table under a root) plain and encrypted,
+audited against the bitmaps and then filled past the old size; power
+lost at every write of a grow, torn and clean, 1 of 2 outcomes each
+time and audited; and a sparse 8 GB device to take the table past one
+root and grow it again. `format` builds a large volume's bitmaps a
+byte at a time now, not a bit.
+
+**One way to make a user.** There were two (`enroll` for the first
+user, `apply` for a description's) with the sealing written twice and
+the budget parsed in three places, and none after first boot. Now:
+`SessReq.add_user { name, pass, policy }`, answered by one function
+(`makeUser`, which `apply` calls too). The unbadged holder may ask
+while there is no user, and gets an administrator; an administrator's
+session may ask at any time; nobody else. `policy` carries the disk
+limit and the administrator bit. `enroll` (first-boot window),
+the console's first-user questions and `user-add` (a session) are
+that request; `user-limit` (`set_disk`) changes the limit, which the
+home takes at its next opening. The home service is told the limit as
+its start argument, the way a session is told its user's name.
+
+**The bug this found: a file past 256 MB damaged itself.** Before
+publishing I ran the Pi's case once at its scale (a 16 MB home grown
+to 100 GB on a 128 GB disk, under KVM) and the grow failed: the
+system volume gave back a hole where the home's new group table had
+been written. It was not the grow. `origFileNodePtr`, which a commit
+uses to find the old copy of a node it is rebuilding, walked the old
+tree with `d % ptrs_per_block` and no check that the old tree was
+tall enough to have that node at all. In the commit where a file's
+tree gains a level, the first node of the new part does not exist in
+the old tree; the walk wrapped and answered the node 256 places
+back. The new node was built from a copy of it, sharing its
+children, and the old one was freed while the tree still pointed at
+it. A few commits later its sectors were handed out again. So any
+file written past 256 MB (two levels to three), or past 64 GB, was
+damaged near its start, some commits after the write that did it.
+`origObjmapNodePtr` had the same walk: the 8,193rd object on a volume
+would have done it to the first 32 objects, the root directory among
+them. Nothing had written a file that large or made that many files:
+the largest thing on any volume was a 53 MB system image, and a home
+was 8 MB. A home is now a file of gigabytes, which is why it showed.
+Both walks refuse a node the old tree could not hold. Tests that fail
+without the fix: a file taken across each edge and churned, audited;
+the object map taken past 8,192; a near-and-far write pattern, every
+block read back; and the Pi's case itself as a host test (a volume in
+a file of another volume, 16 MB to 100 GB, every read held against
+what was written).
+
+Lessons: (0) Run the real case at the real size once before it goes
+to the real machine. The drill's 16 MB to 24 MB passed, the host
+tests passed, the gate was green, and the Pi would have been told
+"NOT grown" at its next sign-in, by a three-month-old bug two layers
+down. (1) A constant with a comment saying it does not matter is
+worth one grep before it ships to a real disk. The design note was
+written from the comment and not from the code. (2) `makeUser` took a
+name and built the path; `apply`'s view is `conf/`, not `conf/users/`,
+and the drill's users were made where no login looked. It takes the
+path. (4) The first grow read its new table back to count free
+space after the superblock was written; when that read failed the
+volume had grown and said it had not. Nothing after the superblock
+may fail. (3) A leak "cleaned up in the next transaction" was the first
+design for the old table's blocks; a crash sweep with an audit would
+have failed it, which is why the chain is closed inside the one
+superblock write instead.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

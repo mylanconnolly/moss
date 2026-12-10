@@ -4,7 +4,7 @@ Take a share another user offered and mount it as @NAME.
 
 ```sig
 accept-share [name: string]
-    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere)
+    -> ok nothing | err (not_found | denied | no_such_user | exists | no_session | refused | no_room | home_elsewhere | bad_name)
 ```
 
 `accept-share` asks the session manager for the view another user offered

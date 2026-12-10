@@ -230,6 +230,33 @@ flowchart LR
   M --> E["effective\ntheme: light (user)\ntab_width: 4 (system)\ntelemetry: false (locked)"]
 ```
 
+### Making users, and the room each has
+
+A user is made in one way, by one request to the session manager
+(`add_user`), whoever asks:
+
+- On a machine with no user, the login screen asks for the first: the
+  first-boot window's `enroll`, or the serial console's questions. That
+  user is an administrator.
+- After that, an administrator's session asks:
+  `user-add carol "a first passphrase"`. Anyone else is refused.
+- `conf/system.msh` and `apply` (below) make users through the same
+  code, for a machine set up from a description.
+
+Each can say how large the user's home may grow:
+`user-add carol "…" { disk: 20gb }`, a field on the first-boot window,
+a question at the console, or `disk` in a description's `budget`.
+With no limit a home is as large as the disk, and homes without
+limits share its free space, first come first served. That is the
+default because a machine with one user should not need the question
+answered; a machine with several wants limits, and
+`user-limit carol 50gb` sets or changes one later. A larger size is in
+force at the user's next sign-in, when the home grows in place. A
+home is never made smaller.
+
+A home takes space on the disk only as it is written to, so a limit
+reserves nothing.
+
 ### Changing a passphrase
 
 `passwd OLD NEW` changes the user's own passphrase. The manager proves
@@ -402,7 +429,8 @@ when every console has had a session and none is open.
   `sealed` (48 bytes hex: 32-byte seed + 16-byte AEGIS-256 tag), `kdf`
   (`ln`, `r`, `p`; defaults 12, 8, 1 — scrypt memory is 128 · 2^ln · r
   bytes), `budget` (`kobj`, `user` in bytes with size suffixes, `cpu`
-  in permille of a core). The seal uses a fixed nonce and the label
+  in permille of a core, and `disk`, the size the home may grow to,
+  absent for no limit), `admin`. The seal uses a fixed nonce and the label
   `moss-user-seed-v1`; the key it protects is derived from a per-user
   random salt and used once per seal, so the nonce is unique by
   construction.

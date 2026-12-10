@@ -1162,13 +1162,29 @@ pub const SessReq = union(enum(u64)) {
     /// exists, `denied` when none does: the login screen asks, and
     /// where there is none offers to make the first.
     enrolled: void,
-    /// Make the machine's first user, an administrator, from a name
-    /// and a passphrase (words into the unbadged holder's buffer, as
-    /// `login`'s). Only while no record exists, and only from the
-    /// unbadged holder (the login screen): `denied` once anyone is
-    /// enrolled, after which users are an administrator's to make.
-    /// The passphrase seals the new identity and is kept nowhere.
-    enroll: struct { name: u64, pass: u64 },
+    /// Make a user, from a name and a passphrase (words into the
+    /// caller's buffer, as `login`'s). The one way a user is made by a
+    /// person, whoever asks:
+    ///
+    ///   - the unbadged holder (the login screen), only while no
+    ///     record exists: the machine's first user, an administrator
+    ///     whatever `policy` says;
+    ///   - an administrator's session, at any time.
+    ///
+    /// Anyone else is `denied`. `policy`: bit 63, an administrator;
+    /// the rest, the size the user's home may grow to in KB, 0 for no
+    /// limit of its own (the volume's free space is the limit, shared
+    /// with every other home that has none). sess_err 6: a name that
+    /// cannot be used; 10: there is a user of that name. The
+    /// passphrase seals the new identity and is kept nowhere.
+    add_user: struct { name: u64, pass: u64, policy: u64 },
+    /// What a user's home may grow to, in KB (0: no limit of its own),
+    /// from an administrator's session; anyone else is `denied`. The
+    /// record is rewritten and the home takes the size when it is next
+    /// opened. A home is never made smaller: a limit below what it has
+    /// is what it may not grow past. sess_err 2: no such user; 9: the
+    /// home is on another node, and is set there.
+    set_disk: struct { name: u64, kb: u64 },
     /// Whether this name and passphrase are an administrator's: the
     /// passphrase unseals the record and the record says so. `.ok` or,
     /// after a pause, `.denied`, which does not say which was wrong.
@@ -2536,6 +2552,39 @@ test "interface records round-trip" {
 }
 
 /// The calendar: Unix time to dates and back, ISO and HTTP text.
+/// `SessReq.add_user`'s policy word.
+pub fn userPolicy(admin: bool, disk_kb: u64) u64 {
+    return (disk_kb & ~(@as(u64, 1) << 63)) | (@as(u64, @intFromBool(admin)) << 63);
+}
+
+/// A size a person typed, in KB: `20gb`, `500 MB`, `4096kb`, or a bare
+/// number of bytes. Empty, `0` and `none` are 0, which is "no limit"
+/// wherever a limit is asked for. Null when it is not a size.
+pub fn parseSizeKb(text: []const u8) ?u64 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "none")) return 0;
+    var digits: usize = 0;
+    while (digits < t.len and t[digits] >= '0' and t[digits] <= '9') digits += 1;
+    if (digits == 0) return null;
+    const n = std.fmt.parseInt(u64, t[0..digits], 10) catch return null;
+    const unit = std.mem.trim(u8, t[digits..], " ");
+    const shift: u6 = if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "b")) 0 else if (std.ascii.eqlIgnoreCase(unit, "kb")) 10 else if (std.ascii.eqlIgnoreCase(unit, "mb")) 20 else if (std.ascii.eqlIgnoreCase(unit, "gb")) 30 else if (std.ascii.eqlIgnoreCase(unit, "tb")) 40 else return null;
+    const bytes = std.math.shlExact(u64, n, shift) catch return null;
+    return bytes >> 10;
+}
+
+test "parseSizeKb: the sizes a person types" {
+    try std.testing.expectEqual(@as(?u64, 20 << 20), parseSizeKb("20gb"));
+    try std.testing.expectEqual(@as(?u64, 500 << 10), parseSizeKb(" 500 MB "));
+    try std.testing.expectEqual(@as(?u64, 4096), parseSizeKb("4096kb"));
+    try std.testing.expectEqual(@as(?u64, 1), parseSizeKb("1024"));
+    try std.testing.expectEqual(@as(?u64, 0), parseSizeKb(""));
+    try std.testing.expectEqual(@as(?u64, 0), parseSizeKb("none"));
+    try std.testing.expectEqual(@as(?u64, null), parseSizeKb("lots"));
+    try std.testing.expectEqual(@as(?u64, null), parseSizeKb("20 parsecs"));
+    try std.testing.expectEqual(@as(?u64, null), parseSizeKb("99999999999tb"));
+}
+
 pub const civil = @import("civil.zig");
 pub const tz = @import("tz.zig");
 /// The 8x16 console font (printable ASCII), shared by the kernel's

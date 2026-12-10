@@ -100,6 +100,8 @@ Answered by the interactive shell itself: help, what is running, programs, and s
 | [`stop`](stop.md) | Stop a service and keep it from being restarted. |
 | [`svc`](svc.md) | List the units init knows, as a table. |
 | [`unshare`](unshare.md) | Withdraw a share you offered. |
+| [`user-add`](user-add.md) | Make another user of this machine. |
+| [`user-limit`](user-limit.md) | Set how large a user's home may grow. |
 
 ## Files
 

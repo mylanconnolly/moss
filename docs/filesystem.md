@@ -236,8 +236,16 @@ into the user's own, after which `run NAME` finds the user's copy first.
   file-backed block device (reads past the end are zeros, so a fresh
   file is a blank disk that formats itself). The key is
   `HKDF(identity seed)`; the service receives it as a secret over its
-  boot channel and never writes it anywhere. The volume reports a
-  capacity of 8 MB; the file grows on demand within the system volume.
+  boot channel and never writes it anywhere. The file holds only what
+  was written, so a home's size is a limit and not a reservation: the
+  user's `disk` budget when their record has one, otherwise the whole
+  of the system volume. A home smaller than that is grown when it is
+  opened (`Fs.grow`: the new groups' bitmaps and a new group table are
+  written past the old end, then one superblock makes them the
+  volume's; whole or not at all). A home is never made smaller. Its
+  free space is never reported as more than the system volume has,
+  and a write is refused as "no space" when the system volume is down
+  to its last 8 MB.
 - **Encryption.** Both volumes are mossfs v3/v4: per-block LZ4 where it
   saves space, AES-256-XTS over object data, indirect blocks and the
   object map, keyed MACs as block checksums; allocation metadata stays
@@ -257,7 +265,19 @@ into the user's own, after which `run NAME` finds the user's copy first.
 
 ## Known limits and bugs
 
-- A home volume's 8 MB capacity is reported, not enforced.
+- Homes with no limit share the system volume's free space, first come
+  first served: one user can fill it for the rest. A limit
+  (`user-limit`) is what prevents that, and nothing sets one by
+  default.
+- A home is never made smaller, and space a home has freed is not
+  given back to the system volume: the file behind it keeps every
+  block it ever wrote.
+- A home made before 2026-12-10 has 16 MB allocation groups and so
+  grows to 128 GB at most; one made since reaches 1 TB.
+- Builds before 2026-12-10 damaged a file once it was written past
+  256 MB (and a volume at its 8,193rd object). Fixed; a volume is not
+  checked for damage an older build did, and no file that large is
+  known to have been written.
 - Sharing between users is per session and in memory: a view of one
   home reaches another user's shell through the session manager
   (`share`, `accept-share`, `@name/…`, `unshare` — see docs/users.md) and is

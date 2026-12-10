@@ -281,6 +281,33 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Homes the size of the disk (2026-12-10, the user: "Why is it 8MB?
+That's kind of an insane amount", then: default to the remaining
+space, configurable when users are added and at first boot, unified).**
+A home is as large as the system volume unless its user has a `disk`
+limit; existing homes grow in place at their next sign-in, in one
+crash-safe step (DESIGN: A home as large as the disk). Users are made
+one way (`add_user`): the first-boot window and the console's first
+user, `user-add` from an administrator's session, and `apply`; each
+can set the limit, and `user-limit` changes it. The `login` drill has
+alice (no limit) see the whole volume, makes carol at 16 MB, raises
+her to 24, and finds her file after the home grew; bob may do none of
+it. Open: no window for any of this yet (the Users application is
+next but two); homes without limits can fill the disk for each other;
+freed space in a home is not returned to the system volume, and a
+home never shrinks; a home made before today grows to 128 GB at most
+(its groups are 16 MB); a home on another node keeps its size, since
+its volume cannot be asked; the Pi's own home has not been grown yet:
+the first sign-in after this update does it (16 MB to 100 GB took 2 s
+under KVM; not timed on the Pi's disk). Found on the way, and fixed:
+mossfs damaged any file written past 256 MB, and would have damaged a
+volume at its 8,193rd object (DESIGN, same section). Open from that:
+the other tree walks were read and are bounded, but no test takes a
+single file through all four levels with an audit at each commit;
+a volume that already holds a file over 256 MB written by an older
+build may be damaged and nothing checks for it (none is known: the
+largest file any build wrote was a 53 MB image).
+
 **Time zones (2026-12-09, asked for by the user: "a way to set
 timezones in the os. Maybe in settings?").** A session has a time
 zone: a place, from the IANA database, whose clocks the system

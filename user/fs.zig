@@ -653,11 +653,36 @@ var is_home = false;
 // holds ciphertext and this service, spawned per session and destroyed
 // with it, is the only holder of the plaintext.
 
-/// Capacity a home volume reports (the file grows as blocks are written).
-const home_capacity_secs: u64 = 16384; // 8 MB
+/// How large a home volume is. The file behind it holds only what was
+/// written, so the size is a limit and not a reservation:
+///
+///   - the user's `disk` budget, when their record has one (the users
+///     service hands it over as the start argument, in KB);
+///   - otherwise the whole of the volume the file is on, so a home
+///     with no limit has whatever room there is;
+///   - `home_floor_secs` when neither is known (a home on another
+///     node, whose volume cannot be asked), and never less.
+///
+/// A home made smaller than that is grown to it when it is opened
+/// (`mossfs.Fs.grow`: one superblock, whole or not at all); every home
+/// made before 2026-12-10 was 8 MB whatever the disk, which a system
+/// image did not fit in and nothing much else did either. A home is
+/// never made smaller: a limit below what it has is a limit on what it
+/// may grow to.
+const home_floor_secs: u64 = 16384; // 8 MB
+/// What the volume behind the file must keep free for a write to the
+/// home to be taken. A home's size is a promise several homes can hold
+/// at once; the room is the volume's, and a write that would run it
+/// out is refused as "no space" here, where it is an answer, and not
+/// found out as a failed device under a commit.
+const backing_reserve_blocks: u64 = 2048; // 8 MB
+var backing_free: u64 = std.math.maxInt(u64);
+var backing_age: u32 = 0;
+var backing_said = false;
 var file_view: u64 = 0;
 var file_buf: [*]u8 = undefined;
 var file_fd: u64 = 0;
+var want_secs: u64 = 0;
 
 fn homefs(log_h: u64, chan_h: u64) noreturn {
     glog = log_h;
@@ -674,6 +699,10 @@ fn homefs(log_h: u64, chan_h: u64) noreturn {
     }
     const backing = setup.cap(.view);
     if (backing == 0 or pending_key == null) usys.exit(230);
+    // The size: the user's limit in KB, or the volume the file is on.
+    const limit_kb = std.fmt.parseInt(u64, setup.arg(), 10) catch 0;
+    file_view = backing;
+    want_secs = if (limit_kb != 0) limit_kb * 2 else if (fsc.fsStatfs(backing)) |st| st.total_blocks * mossfs.spb else 0;
     _ = setupFile(backing);
     serve();
 }
@@ -690,9 +719,42 @@ fn setupFile(view: u64) shared.FsResp {
         .readFn = fileRead,
         .writeFn = fileWrite,
         .flushFn = fileFlush,
-        .nsecs = home_capacity_secs,
+        .nsecs = 1 << 44, // to read what is there, whatever its size
     };
-    return attachVolume(dev, home_capacity_secs);
+    // What it is now (0: not yet a volume), and what it should be.
+    const have: u64 = if (mfs.mount(dev)) |_| mfs.nsecs else |_| 0;
+    const want = @max(want_secs, home_floor_secs);
+    var sized = dev;
+    sized.nsecs = @max(have, want);
+    const resp = attachVolume(sized, sized.nsecs);
+    if (disk_ok and mfs.nsecs < sized.nsecs) {
+        const before = mfs.nsecs;
+        var line: [96]u8 = undefined;
+        if (mfs.grow()) |grew| {
+            if (grew) _ = usys.log(glog, std.fmt.bufPrint(&line, "homefs: grown from {d} MB to {d} MB", .{ before >> 11, mfs.nsecs >> 11 }) catch "homefs: grown");
+        } else |err| {
+            // The home is as it was (nothing is the volume's until the
+            // last write), and is tried again the next time.
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: NOT grown from {d} MB to {d} MB: {t}", .{ before >> 11, sized.nsecs >> 11, err }) catch "homefs: NOT grown");
+        }
+    }
+    backingRefresh();
+    return resp;
+}
+
+/// The room the volume behind the file has, asked again every so often.
+fn backingRefresh() void {
+    backing_age = 0;
+    backing_free = if (fsc.fsStatfs(file_view)) |st| st.free_blocks else std.math.maxInt(u64);
+}
+
+/// Whether a home may take another write: the volume behind it has
+/// room. Asked of that volume every 32 writes (1 MB at most).
+fn backingHasRoom() bool {
+    if (!is_home) return true;
+    backing_age += 1;
+    if (backing_age >= 32 or backing_free < 2 * backing_reserve_blocks) backingRefresh();
+    return backing_free >= backing_reserve_blocks;
 }
 
 /// The read-ahead window: a volume behind a view — a remote home's,
@@ -709,6 +771,16 @@ fn raInvalidate() void {
     ra_len = 0;
 }
 
+/// Said once: the volume under this one failed it, and at what.
+fn backingFailed(what: []const u8, off: u64) mossfs.DevError {
+    if (!backing_said) {
+        backing_said = true;
+        var line: [96]u8 = undefined;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: the volume under this home failed a {s} at {d} MB", .{ what, off >> 20 }) catch "homefs: the volume under this home failed");
+    }
+    return error.IoError;
+}
+
 /// Past the file's end reads as zeros: a fresh volume file is blank.
 fn fileRead(_: *anyopaque, sector: u64, count: u64, dst: []u8) mossfs.DevError!void {
     const off = sector * mossfs.sector_size;
@@ -719,7 +791,7 @@ fn fileRead(_: *anyopaque, sector: u64, count: u64, dst: []u8) mossfs.DevError!v
         return;
     }
     if (len > shared.fs_max_io) {
-        const n = fsc.fsReadAt(file_view, file_fd, off, len) orelse return error.IoError;
+        const n = fsc.fsReadAt(file_view, file_fd, off, len) orelse return backingFailed("read", off);
         const k = @min(n, len);
         @memcpy(dst[0..k], file_buf[0..k]);
         @memset(dst[k..len], 0);
@@ -727,7 +799,7 @@ fn fileRead(_: *anyopaque, sector: u64, count: u64, dst: []u8) mossfs.DevError!v
     }
     // A window aligned to its own size, holding the request.
     const win = off - off % shared.fs_max_io;
-    const n = fsc.fsReadAt(file_view, file_fd, win, shared.fs_max_io) orelse return error.IoError;
+    const n = fsc.fsReadAt(file_view, file_fd, win, shared.fs_max_io) orelse return backingFailed("read", win);
     @memcpy(ra_buf[0..n], file_buf[0..n]);
     @memset(ra_buf[n..], 0); // past the end: zeros
     ra_off = win;
@@ -737,7 +809,19 @@ fn fileRead(_: *anyopaque, sector: u64, count: u64, dst: []u8) mossfs.DevError!v
 
 fn fileWrite(_: *anyopaque, sector: u64, _: u64, src: []const u8) mossfs.DevError!void {
     const off = sector * mossfs.sector_size;
-    if (!fsc.fsWriteAt(file_view, file_buf, file_fd, off, src)) return error.IoError;
+    switch (fsc.fsWriteAtR(file_view, file_buf, file_fd, off, src)) {
+        .ok => {},
+        .err => |e| {
+            // Said once: the volume under this one refused a write,
+            // and why is the only thing worth knowing about it.
+            if (!backing_said) {
+                backing_said = true;
+                var line: [96]u8 = undefined;
+                _ = usys.warn(glog, std.fmt.bufPrint(&line, "homefs: the volume under this home refused a write at {d} MB: {t}", .{ off >> 20, e }) catch "homefs: a write was refused");
+            }
+            return error.IoError;
+        },
+    }
     // Keep the window true: patch what it covers, drop it otherwise.
     if (ra_len != 0) {
         if (off >= ra_off and off + src.len <= ra_off + ra_len) {
@@ -749,7 +833,7 @@ fn fileWrite(_: *anyopaque, sector: u64, _: u64, src: []const u8) mossfs.DevErro
 }
 
 fn fileFlush(_: *anyopaque) mossfs.DevError!void {
-    if (!fsc.fsSync(file_view)) return error.IoError;
+    if (!fsc.fsSync(file_view)) return backingFailed("sync", 0);
 }
 
 /// True when superblock sectors 0..63 are entirely zero (blank disk).
@@ -1035,6 +1119,7 @@ fn doWrite(v: *View, fdn: u64, off: u64, len: u64) shared.FsResp {
     // The object may have been deleted out from under the fd.
     const dn = mfs.dnodeOf(fd.obj) catch |err| return mapErr(err);
     if (dn.typ != .file) return ferr(.bad_fd);
+    if (!backingHasRoom()) return ferr(.no_space);
     const n = mfs.writeObj(fd.obj, off, src, nowSec()) catch |err| return mapErr(err);
     return .{ .num = .{ .n = n } };
 }
@@ -1197,7 +1282,12 @@ fn doClose(v: *View, fdn: u64) shared.FsResp {
 
 fn doStatfs(v: *View) shared.FsResp {
     if (!disk_ok) return ferr(.io);
-    const free = mfs.freeBlocksTotal() catch |err| return mapErr(err);
+    var free = mfs.freeBlocksTotal() catch |err| return mapErr(err);
+    // A home has no more room than the volume its file is on.
+    if (is_home) {
+        backingRefresh();
+        free = @min(free, backing_free -| backing_reserve_blocks);
+    }
     return .{ .statfs = .{
         .free_blocks = free,
         .total_blocks = mfs.nsecs / mossfs.spb,
