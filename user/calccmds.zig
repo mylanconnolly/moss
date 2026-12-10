@@ -11,11 +11,14 @@ const Value = mshl.Value;
 pub const command_names = [_][]const u8{ "calc", "calc-back" };
 
 /// What `calc` answers. `whole`: `text` is all of the value (it ended,
-/// or its repeating part is marked), not a cut of it.
-pub const Answer = struct { text: []const u8, whole: bool, fraction: []const u8 };
+/// or its repeating part is marked), not a cut of it. `approx`: `text`
+/// is not the value's digits but the nearest short decimal, `≈ 1`, for
+/// a value that could not be told from it. `exact`: a short exact form
+/// of a value that is not a fraction (`2√2`, `3π/4`), or empty.
+pub const Answer = struct { text: []const u8, whole: bool, fraction: []const u8, approx: bool, exact: []const u8 };
 /// Why not. `at` is the character where an expression stopped making
 /// sense, for `syntax`; 0 otherwise.
-pub const Refusal = struct { why: enum { syntax, divide_by_zero, not_whole, too_large }, at: i64 };
+pub const Refusal = struct { why: enum { syntax, divide_by_zero, not_real, cannot_tell, too_large }, at: i64 };
 const result = mshl.resultShape(mshl.shapeOf(Answer), mshl.shapeOf(Refusal));
 
 pub fn signature(name: []const u8) ?mshl.Signature {
@@ -36,16 +39,29 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     }
     if (!std.mem.eql(u8, name, "calc")) return null;
     const figures: usize = if (args.len > 1 and args[1] == .int) @intCast(std.math.clamp(args[1].int, 4, 2000)) else 40;
+    // Working out a root or a sine makes and drops a good many large
+    // numbers; they go in a scratch arena that is let go after, and
+    // only the answer is copied into the script's memory.
+    var scratch = std.heap.ArenaAllocator.init(it.heap);
+    defer scratch.deinit();
     var at: usize = 0;
-    const w = calc.calculate(it.arena, args[0].str, figures, &at) catch |err| {
+    const w = calc.calculate(scratch.allocator(), args[0].str, figures, &at) catch |err| {
         const why: @FieldType(Refusal, "why") = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Syntax => .syntax,
             error.DivideByZero => .divide_by_zero,
-            error.NotWhole => .not_whole,
+            error.NotReal => .not_real,
+            error.Undecidable => .cannot_tell,
             error.TooLarge => .too_large,
         };
         return try it.mkResult(false, try mshl.toValue(it.arena, Refusal{ .why = why, .at = if (err == error.Syntax) @intCast(at) else 0 }));
     };
-    return try it.mkResult(true, try mshl.toValue(it.arena, Answer{ .text = w.text, .whole = w.whole, .fraction = w.fraction }));
+    const answer: Answer = .{
+        .text = try it.arena.dupe(u8, w.text),
+        .whole = w.whole,
+        .fraction = try it.arena.dupe(u8, w.fraction),
+        .approx = w.approx,
+        .exact = try it.arena.dupe(u8, w.exact),
+    };
+    return try it.mkResult(true, try mshl.toValue(it.arena, answer));
 }

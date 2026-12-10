@@ -306,10 +306,15 @@ of whole numbers of any size, with no floating point; answers written
 whole, with a repeat marked, or cut and saying so, and never rounded
 (DESIGN: Calculator). `calc` is the command, in every program that
 runs a script. Held to Python's `fractions` over 2,500 random
-expressions. Open: roots, logarithms and trigonometry, which need
-numbers that give more digits on demand and are left out sooner than
-approximated; no history; msh cannot take a character off a string
-(`calc-back` stands in).
+expressions. Second pass the same day: roots, powers, `e`, logarithms
+and trigonometry, exact where a fraction times π, √n, e^r or ln r
+says so (`√2·√8 = 4`, `sin 30° = 1/2`), otherwise digits from interval
+arithmetic that are certain, or marked `≈` on a digit's edge; held to
+Python's `decimal` over 446 expressions and 320 function values.
+Open: a sum of different kinds (`ln 2 + ln 3`) is not simplified, so
+some exact answers come out `≈`; no keys for the functions, and the
+window's design is to be redone; no history; msh cannot take a
+character off a string (`calc-back` stands in).
 
 **Users (2026-12-10; the third of the applications the user chose).**
 A window for the machine's accounts, and the commands under it:

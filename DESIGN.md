@@ -7531,14 +7531,73 @@ and written with the repeat in brackets (`0.(3)`, `0.1(6)`,
 begin as early as it does (`0.(09)`, not `0.0(90)`). One too long
 for the room is cut and ends in `…`.
 
-**What is left out.** Roots, logarithms, trigonometry, powers that
-are not whole. Their answers are not fractions. Computing them to
-some digits and then calculating on with those digits is how a
-calculator comes to say `√2 × √2 = 1.9999999999999998`; doing them
-right is a number that can be asked for more digits on demand
-(Boehm's constructive reals, which Android's calculator uses), a
-larger piece of work than this. The window says roots are not worked
-out, and does not offer a key for them.
+**Roots, logarithms and trigonometry** (the same day, second pass).
+Their answers are not fractions, and computing them to some digits
+and then calculating on with those digits is how a calculator comes
+to say `√2 × √2 = 1.9999999999999998`. They are done the way
+Android's calculator does them, in two layers.
+
+*A symbolic layer keeps common answers exact.* A value is `q × irr`:
+an exact fraction times one of `1`, `π`, `√n` (n whole, its small
+square factors taken into `q`), `e^r` and `ln r` (r a fraction, above
+1 and not a power of anything smaller: `ln 8` is `3 ln 2`,
+`ln(1/2)` is `-ln 2`), or a tree, the expression that makes it.
+Arithmetic simplifies where the kinds allow and otherwise builds a
+tree: `√2·√8 = √16 = 4`, `e^a·e^b = e^(a+b)`, `2π + 3π = 5π`, a power
+of a fraction is exact when the root is (`(-8)^(1/3) = -2`), `ln e^5
+= 5`, `e^(ln 5) = 5`, `log x = ln x / ln 10` (so `log 1000 = 3`),
+`sin`, `cos`, `tan` of a multiple of π/6 or π/4 come from a table,
+and `asin`, `acos`, `atan` of the table's values go back to multiples
+of π. A fraction to a fractional power that is not exact is kept as
+`e^(c ln b)` and recognised again, so `(2^(1/3))^3` and
+`2^(1/3)·2^(2/3)` are `2`. A tree equal in structure to another adds
+to it (`sin 1 - sin 1 = 0`). The window shows these exact forms under
+the digits (`2√2`, `3π/4`, `e^3`).
+
+*A tree is turned into digits by interval arithmetic.* Each node is
+worked out as a pair of binary fractions `m·2^e`, one at most the
+value and one at least it, each kept to `p` significant bits and
+rounded the safe way: low ends down, high ends up. `exp` reduces by
+`k ln 2` and sums its Taylor series; `ln` writes `x = f·2^E` with
+`3/4 ≤ f < 3/2` and sums `2 atanh((f-1)/(f+1))`; `sin` and `cos`
+reduce by quarter turns of π and sum their series at one point of the
+interval, then widen by the interval's width (neither moves faster
+than its angle); `atan` halves its argument with `atan x = 2 atan(x /
+(1 + √(1+x²)))` and sums the alternating series; `asin`, `acos`,
+`tan` come from those; `π` is Machin's `16 atan(1/5) - 4 atan(1/239)`
+and `ln 2` is `2 atanh(1/3)`. Every series is summed in fixed point,
+a low and a high sum, with a bound on the rest added: twice the next
+term where the terms are positive and at most halve, the next term
+itself where they alternate and fall. Each bound is written beside
+its loop.
+
+Why intervals and not what Boehm's constructive reals do (each
+operation works out how many digits its arguments must give it):
+there every operation carries its own error analysis, and one wrong
+one gives a wrong digit with nothing to show for it. Here each
+primitive only has to be right about its own interval, which is a
+local and checkable claim, and the answer checks itself: whatever
+went into it, the value is between the two ends. A step that is
+less careful than it could be costs digits, which are found missing
+and asked for again with twice the bits; it never costs a wrong one.
+
+*Writing.* The two ends are written in decimal, cut; where they agree
+on the figures asked for, those digits are the value's, and are
+shown followed by `…`, as a long fraction is. If not, the bits are
+doubled, up to `max(4 × first, 4096)`. A value that sits on a digit
+boundary the symbolic layer did not catch (`sin(1)^2 + cos(1)^2`,
+exactly 1) never settles; after the last try it is written as the
+shortest decimal between the two ends and marked `≈` (`approx`), the
+one answer whose digits are not promised. A division by an interval
+that holds zero, or a root or logarithm of one that reaches below it,
+is retried the same way and, still undecided at the end, refused as
+`cannot_tell` rather than guessed. Bounds: `e^r` with `|r|` past
+100,000 is `too_large`, as is any end past `max_bits` either way, and
+an interval that at the last try is still too wide for one digit
+(`e^10000 + 1 - e^10000`: the 1 is 14,000 bits below the rest);
+trigonometry of angles past 2^20000; trees deeper than 400. A
+fraction goes in with as many bits after the point as the others
+have in all, so `sin(10^5000)` is worked from the right angle.
 
 **Tests.** 2,500 expressions made at random and worked out with
 Python's `fractions.Fraction`, which shares no code with this
@@ -7550,6 +7609,20 @@ run. Cut answers are held, digit by digit, against one big division.
 The size of a value is bounded (400,000 bits) and a power is checked
 against the bound before it is worked out: `9^9^9` is refused, not
 attempted.
+
+The irrational part is held to Python's `decimal` at 160 digits
+(`tools/calc-irrational-fixture.py`; mpmath is not on the machine).
+Roots, `exp`, `ln` and `log10` are decimal's own; π is the
+Gauss-Legendre iteration, sin and cos their series after whole turns
+of 2π, atan and asin Newton's method on those, so none is made the
+way this file makes it, and the script checks them against each other
+(Machin, sin² + cos² = 1, 4 atan 1 = π) before it writes anything.
+446 expressions (46 chosen, 400 random over every function inside its
+domain) to 50 figures must be the start of the reference's 60 cut
+digits; 320 single function values must lie inside the interval at
+64, 128 and 256 bits, which must narrow each time. Beside them: sixty
+sums that must come out as exact fractions, the `≈` cases, every
+refusal, and the hard values' time.
 
 **The window** keeps the sum as text and asks `calc` for its value.
 An answer is carried forward as the sum that made it, in brackets,
@@ -7563,7 +7636,26 @@ take a character off a string; the delete key is a command
 (`calc-back`) because of it, which is a gap in the language and not
 a design.
 
-Not done: roots and the rest, as above; a history of sums; the
+Lessons from the second pass: (3) the rule first written for `≈`,
+"the shortest decimal both ends round to", wrote `tan(atan(3.7))` as
+`≈ 4`: at one figure both ends do round to 4. The rule that is right
+is the shortest decimal *between* the ends; the decimal fixture
+found it. (4) A series summed with a fixed number of bits after the
+point loses a value that is itself tiny: `sin(π·10^-2000)` came out
+`≈ 0`. `sin`, `atan` and `ln` near 1 now take as many more bits as
+their argument has leading zeros. (5) `ln(10^100000)` took 3.6 s:
+looking for it as a perfect power ran Newton's root for 46 primes on
+a 332,000-bit number, and then the exact form wrote all 100,001
+digits out to find it too long. Numbers past 8,192 bits are not
+searched and long exact forms are not written. (6) Working each end
+of an interval alone ran four series per logarithm; one series over
+the interval (every term rises with the argument) halved the tests'
+time. (7) The symbolic layer is products of one kind: `ln 2 + ln 3`
+is a tree, so `e^(ln 2 + ln 3)` is `≈ 6`, not 6.
+
+Not done: a sum of different kinds is a tree, so `ln 2 + ln 3` is not
+`ln 6` and `(√2 + √3)^2 - 2√6` is `≈ 5`; no degree mode (`°` after a
+number instead); no keys for the functions; a history of sums; the
 keys do not fill their cells; an answer's decimal mark and the
 keypad's are a full stop in every locale, and a comma is refused.
 

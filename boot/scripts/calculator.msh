@@ -2,8 +2,10 @@
 #
 # The arithmetic is `calc`'s: every value is a fraction of two whole
 # numbers of any size, so nothing is rounded on the way (0.1 + 0.2 is
-# 0.3, and 1/3*3 is 1). This script keeps the sum as the text the
-# person typed and asks for its value again whenever it is shown.
+# 0.3, and 1/3*3 is 1), or a fraction times a root, π, a power of e or
+# a logarithm, kept exactly (√2 × √2 is 2). This script keeps the sum
+# as the text the person typed and asks for its value again whenever it
+# is shown.
 #
 # An answer is carried forward as the sum that made it, in brackets,
 # and never as the digits it was shown with: 1/3 carried forward and
@@ -17,7 +19,8 @@
 def said [r] {
   match $r.why {
     "divide_by_zero" => "That divides by zero."
-    "not_whole" => "A power is a whole number here: roots are not worked out."
+    "not_real" => "That has no value among the real numbers."
+    "cannot_tell" => "That depends on whether a value is zero, and it is too near zero to tell."
     "too_large" => "That is too large to work out."
     _ => "That is not a sum yet."
   }
@@ -76,7 +79,13 @@ let final = (gui {
             { kind: "label", role: "title", wrap: true, text: (match $shown { nothing => " "; $a => $a.text }) }
             { kind: "label", muted: true, wrap: true, text: (match $shown {
                   nothing => (match $state.expr { "" => " "; _ => (match (calc $state.expr) { err $r => (said $r); _ => " " }) })
-                  $a => (match $a.fraction { "" => (match $a.whole { true => " "; _ => "It goes on: every digit shown is right, and none is rounded." }); $f => ("exactly " + $f) })
+                  $a => (match $a.approx {
+                      true => "Nearly: the value is too near this to tell apart, and may be it exactly."
+                      _ => (match $a.fraction {
+                          "" => (match $a.exact { "" => (match $a.whole { true => " "; _ => "It goes on: every digit shown is right, and none is rounded." }); $x => ("exactly " + $x) })
+                          $f => ("exactly " + $f)
+                        })
+                    })
                 }) }
             { kind: "grid", cols: 4, gap: 6, children: [
                 (key "7") (key "8") (key "9") (key "÷")

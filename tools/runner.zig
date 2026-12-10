@@ -4605,6 +4605,26 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             _ = q.screendump(check_dir ++ "/calculator.ppm");
         }
     }
+    // A root, typed into the field and not pressed: √8/√2 is 2 exactly,
+    // where a calculator that rounds says 2.0000000000000004. Clear
+    // renews the field's id; the new one is the last logged.
+    {
+        const fields_before = countOccurrences(readLog(log_path), "gui: widget expr-");
+        const actions = countOccurrences(readLog(log_path), "gui: action ");
+        const clear = widgetCenter(readLog(log_path), "clear") orelse return sfail(spec, log_path, "the calculator's Clear was not logged");
+        if (!clickScanout(&q, clear[0], clear[1])) return sfail(spec, log_path, "press the calculator's Clear");
+        if (!try waitLogN(log_path, "gui: action ", actions + 1, "the calculator's Clear did nothing", spec, polls)) return false;
+        if (!try waitLogN(log_path, "gui: widget expr-", fields_before + 1, "the calculator's field was not renewed", spec, polls)) return false;
+        const content = readLog(log_path);
+        const i = std.mem.lastIndexOf(u8, content, "gui: widget expr-").?;
+        const id_start = i + "gui: widget ".len;
+        const id_end = std.mem.indexOfScalarPos(u8, content, id_start, ' ') orelse return sfail(spec, log_path, "the calculator's field was logged short");
+        const calc_field = widgetCenter(content, content[id_start..id_end]) orelse return sfail(spec, log_path, "the calculator's field was not logged");
+        if (!clickScanout(&q, calc_field[0], calc_field[1])) return sfail(spec, log_path, "click the calculator's field");
+        sleepMs(200);
+        if (!q.typeText("sqrt(8)/sqrt(2)") or !q.sendKey("ret")) return sfail(spec, log_path, "type a root into the calculator");
+        if (!try waitLogN(log_path, "calculator: sqrt(8)/sqrt(2) = 2", 1, "the calculator did not work a root out exactly", spec, polls)) return false;
+    }
     const closed_before_calc = countOccurrences(readLog(log_path), "gui: closed");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Calculator");
     if (!try waitLogN(log_path, "gui: closed", closed_before_calc + 1, "Calculator did not close", spec, polls)) return false;
@@ -6148,6 +6168,9 @@ const login_script = [_]LoginStep{
     .{ .con = 1, .send = "(calc \"0.1 + 0.2\")?.text", .expect = "0.3" },
     .{ .con = 1, .send = "(calc \"1/3*3 + 1e20 - 1e20\")?.text", .expect = "1" },
     .{ .con = 1, .send = "(calc \"2/3\" 8)?.text", .expect = "0.(6)" },
+    .{ .con = 1, .send = "(calc \"sqrt(2)*sqrt(8) + sin(pi/6)\")?.text", .expect = "4.5" },
+    .{ .con = 1, .send = "(calc \"pi\" 12)?.text", .expect = "3.14159265358" },
+    .{ .con = 1, .send = "match (calc \"ln(-1)\") { ok $a => $a.text; err $r => $r.why }", .expect = "not_real" },
     .{ .con = 0, .send = "user-list | len", .expect = "3" },
     .{ .con = 1, .send = "user-list | get name", .expect = "bob" },
     .{ .con = 1, .send = "user-list | len", .expect = "1" },

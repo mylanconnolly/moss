@@ -102,9 +102,21 @@ long to show ends in `…`: the digits shown are all right, and the
 last is not rounded. After **=**, an operator carries on from the
 answer itself and not from the digits that were shown.
 
-It adds, subtracts, multiplies, divides, takes whole powers (`^`)
-and percentages. There are no roots, logarithms or trigonometry yet:
-it will not approximate, and those need more than fractions.
+It adds, subtracts, multiplies, divides, takes powers (`^`) and
+percentages, and typed into the field it takes roots (`sqrt(2)` or
+`√2`), `pi` and `e`, `ln`, `log`, `exp`, `sin`, `cos`, `tan` and
+their inverses, in radians or with `°` after a number. These are kept
+exactly where they can be: `√2 × √2` is `2`, `sin(30°)` is `0.5`,
+and under a root's digits it says what it is exactly (`2√2`). Where
+the answer is not a fraction its digits are worked out to be certain,
+and the ones shown are all right and end in `…`.
+
+One kind of answer is not certain. A sum that is really a short
+number, such as `sin(1)^2 + cos(1)^2`, which is 1, can be worked to
+thousands of digits without its digits settling, so after a while the
+calculator shows the nearest short number marked `≈`, and says it may
+be the value exactly. A sum that divides by such a value is refused:
+it cannot tell whether it divides by zero.
 
 ### How full your home is
 
