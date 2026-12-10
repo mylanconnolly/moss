@@ -300,6 +300,38 @@ formatting and partitioning from a window, each of which needs an
 answer to who holds the disk while it is written. Also open: which
 partition is the system's, partition names, a home's use.
 
+**Exact numbers in msh (2026-12-10; the user: "make those functions
+available to msh so we can perform exact math in scripts/programs as
+well").** The Calculator's arithmetic as a value: `exact "0.1"`, `exact
+2`, and `+ - * / %`, unary minus and the comparisons work on it, an int
+beside it taken exactly and a float refused with a message that says
+to write the number as text (DESIGN: Exact numbers in msh). The
+functions are commands, `exact-sqrt` ... `exact-abs` and `exact-pow`
+(msh has no `^`), `exact-write` writes one as `calc` does; `str`,
+`type`, `int`, `float`, `round`, `floor`, `ceil`, shapes (`x: exact`),
+`match`, `sort`, `to-data`/`from-data` know it. Comparisons are exact
+or the line fails saying it cannot tell, never a guess. The value is
+kept flat (`calc.flatten`: bytes, no pointer), so it is copied and
+lifted as text is; each step works in a scratch arena given back when
+it ends, and a loop's memory does not grow with its length. Bounds
+refuse cleanly: a fraction past 400,000 bits, an expression past
+2,000 steps or 400 deep. The commands live in `lib/mshexact.zig`,
+which every host registers (through `user/calccmds.zig`) and the
+language's tests and doc examples run. One page, `docs/arithmetic.md`,
+now explains the arithmetic for the Calculator and msh both. Open,
+and a decision for the user: **whether a decimal written in a script
+should be exact by default** (so `0.1 + 0.2 == 0.3` without `exact`),
+deliberately not done; it changes what every existing script's
+decimals mean and how fast they run, and is to be put to the user
+once exact numbers have been used for a while. Also open: two equal
+expressions of different kinds are not seen equal (`√2 + √3 ==
+√3 + √2` cannot tell); `sort` and `==` on exact numbers allocate and
+can fail, which `uniq` and `group-by` do not (they compare the kept
+bytes, so they are exact for fractions and by expression otherwise);
+an exact number is 15 to 50 times slower than an int; `to-json`
+refuses one; `exact` cannot be handed a literal's source text, so
+`exact 0.1` is refused rather than read as a tenth.
+
 **Calculator (2026-12-10; the fourth of the applications the user
 chose, "it'll need to be correct").** Exact arithmetic on fractions
 of whole numbers of any size, with no floating point; answers written

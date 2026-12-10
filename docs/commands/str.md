@@ -9,7 +9,9 @@ str [value?: any] (input?: any)
 
 The string a value would be shown as on one line. It is the
 conversion to use before joining a number to text with `+`, since
-nothing converts by itself.
+nothing converts by itself. An [exact number](../msh-values.md#exact-numbers) is
+written as the calculator writes it, to 40 figures (`0.(3)`, or cut
+and ending in `…`); [`exact-write`](exact-write.md) takes the figures.
 
 ## Arguments
 

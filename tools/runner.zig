@@ -2709,9 +2709,11 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         sleepMs(10);
     }
     sleepMs(150);
-    // Completion must reach msh: "ex" alone is not a command. Insert a
+    // Completion must reach msh: "exi" alone is not a command. Insert a
     // typo, move left, Delete it, then Tab-complete exit and execute it.
-    if (!q.typeText("exz")) return sfail(spec, log_path, "type exit prefix");
+    // ("ex" no longer completes to one command: the exact numbers'
+    // `exact`, `exact-sqrt`, ... begin with it too.)
+    if (!q.typeText("exiz")) return sfail(spec, log_path, "type exit prefix");
     // Each navigation action expands to a console sequence and a redraw.
     // Pace the device injection so the QEMU keyboard queue can replenish.
     for ([_][]const u8{ "left", "delete", "tab" }) |key| {
@@ -6207,6 +6209,13 @@ const login_script = [_]LoginStep{
     .{ .con = 1, .send = "(calc \"sqrt(2)*sqrt(8) + sin(pi/6)\")?.text", .expect = "4.5" },
     .{ .con = 1, .send = "(calc \"pi\" 12)?.text", .expect = "3.14159265358" },
     .{ .con = 1, .send = "match (calc \"ln(-1)\") { ok $a => $a.text; err $r => $r.why }", .expect = "not_real" },
+    // Exact numbers in a script: the same arithmetic, as values.
+    .{ .con = 1, .send = "(exact \"0.1\") + (exact \"0.2\") == (exact \"0.3\")", .expect = "true" },
+    .{ .con = 1, .send = "let s = (exact 0); for i in (range 0 1000) { let s = $s + (exact \"0.1\") }; \"tenths=\" + (str $s) + \";\"", .expect = "tenths=100;" },
+    .{ .con = 1, .send = "\"third=\" + (str ((exact \"1\") / 3))", .expect = "third=0.(3)" },
+    .{ .con = 1, .send = "\"sin=\" + (str (exact-sin (exact \"pi/6\"))) + \" root=\" + (str ((exact-sqrt 2) * (exact-sqrt 8)))", .expect = "sin=0.5 root=4" },
+    .{ .con = 1, .send = "\"kind=\" + (exact 2 | type)", .expect = "kind=exact" },
+    .{ .con = 1, .send = "exact 0.1", .expect = "a float is not exact" },
     .{ .con = 0, .send = "user-list | len", .expect = "3" },
     .{ .con = 1, .send = "user-list | get name", .expect = "bob" },
     .{ .con = 1, .send = "user-list | len", .expect = "1" },

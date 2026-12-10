@@ -86,12 +86,19 @@
 const std = @import("std");
 const debug_build = @import("builtin").mode == .Debug;
 const json = @import("json.zig");
+const calc = @import("calc.zig");
 
 pub const Value = union(enum) {
     nothing,
     bool: bool,
     int: i64,
     float: f64,
+    /// An exact number (lib/calc.zig): a fraction of whole numbers of
+    /// any size, or one times π, a root, a power of e or a logarithm,
+    /// or an expression of those worked out to as many digits as are
+    /// asked for. Kept flat (`calc.flatten`): bytes with no pointer in
+    /// them, so it is copied and lifted as text is. Made by `exact`.
+    exact: []const u8,
     str: []const u8,
     bytes: []const u8,
     list: []const Value,
@@ -119,6 +126,7 @@ pub const Value = union(enum) {
             .bool => "bool",
             .int => "int",
             .float => "float",
+            .exact => "exact",
             .str => "string",
             .bytes => "bytes",
             .list => "list",
@@ -148,7 +156,7 @@ pub const Value = union(enum) {
     /// The literal subset: what a data file can hold.
     pub fn isData(v: Value) bool {
         return switch (v) {
-            .nothing, .bool, .int, .str => true,
+            .nothing, .bool, .int, .str, .exact => true,
             .float => |f| std.math.isFinite(f),
             .bytes, .func, .result, .handle, .shape, .seq => false,
             .list => |l| for (l) |x| {
@@ -295,6 +303,7 @@ pub const Shape = union(enum) {
     bool,
     int,
     float,
+    exact,
     string,
     bytes,
     list,
@@ -327,7 +336,7 @@ pub const Shape = union(enum) {
     /// Render as it is written.
     pub fn write(s: Shape, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!void {
         switch (s) {
-            .any, .nothing, .bool, .int, .float, .string, .bytes, .list, .record, .table, .function, .result, .shape, .handle => try out.appendSlice(a, @tagName(s)),
+            .any, .nothing, .bool, .int, .float, .exact, .string, .bytes, .list, .record, .table, .function, .result, .shape, .handle => try out.appendSlice(a, @tagName(s)),
             .kind => |k| {
                 try out.appendSlice(a, "handle ");
                 try out.appendSlice(a, k);
@@ -880,8 +889,8 @@ const S = struct {
     const str_or_bytes: Shape = .{ .one_of = &.{ .string, .bytes } };
     const bytes_from: Shape = .{ .one_of = &.{ .string, .bytes, ints } };
     const bit_source: Shape = .{ .one_of = &.{ .int, .bytes, ints } };
-    const number_or_text: Shape = .{ .one_of = &.{ .string, .int, .float } };
-    const int_or_float: Shape = .{ .one_of = &.{ .int, .float } };
+    const number_or_text: Shape = .{ .one_of = &.{ .string, .int, .float, .exact } };
+    const number: Shape = .{ .one_of = &.{ .int, .float, .exact } };
     const table_or_record: Shape = .{ .one_of = &.{ .table, .record } };
     const record_or_nothing: Shape = .{ .one_of = &.{ .record, .nothing } };
     const strings: Shape = .{ .list_of = &.string };
@@ -936,9 +945,9 @@ const builtin_sigs = [_]BuiltinSig{
     .{ .name = "str", .sig = .{ .params = &.{S.value_param}, .input = S.in_any, .ret = .string } },
     .{ .name = "int", .sig = .{ .params = &.{.{ .name = "value", .shape = S.number_or_text, .optional = true }}, .input = .{ .optional = S.number_or_text }, .ret = S.int_result } },
     .{ .name = "float", .sig = .{ .params = &.{.{ .name = "value", .shape = S.number_or_text, .optional = true }}, .input = .{ .optional = S.number_or_text }, .ret = S.float_result } },
-    .{ .name = "round", .sig = .{ .params = &.{.{ .name = "value", .shape = S.int_or_float, .optional = true }}, .input = .{ .optional = S.int_or_float }, .ret = S.int_or_float } },
-    .{ .name = "floor", .sig = .{ .params = &.{.{ .name = "value", .shape = S.int_or_float, .optional = true }}, .input = .{ .optional = S.int_or_float }, .ret = S.int_or_float } },
-    .{ .name = "ceil", .sig = .{ .params = &.{.{ .name = "value", .shape = S.int_or_float, .optional = true }}, .input = .{ .optional = S.int_or_float }, .ret = S.int_or_float } },
+    .{ .name = "round", .sig = .{ .params = &.{.{ .name = "value", .shape = S.number, .optional = true }}, .input = .{ .optional = S.number }, .ret = S.number } },
+    .{ .name = "floor", .sig = .{ .params = &.{.{ .name = "value", .shape = S.number, .optional = true }}, .input = .{ .optional = S.number }, .ret = S.number } },
+    .{ .name = "ceil", .sig = .{ .params = &.{.{ .name = "value", .shape = S.number, .optional = true }}, .input = .{ .optional = S.number }, .ret = S.number } },
     .{ .name = "type", .sig = .{ .params = &.{S.value_param}, .input = S.in_any, .ret = .string } },
     .{ .name = "check", .sig = .{ .params = &.{ .{ .name = "value" }, .{ .name = "shape", .shape = .shape, .optional = true } }, .input = S.in_any, .ret = .result } },
     .{ .name = "signature", .sig = .{ .params = &.{.{ .name = "command", .shape = .string }}, .ret = S.record_or_nothing } },
@@ -1687,6 +1696,20 @@ pub const Interp = struct {
                 }
                 return self.fail("data: literal expected", .{});
             },
+            // An exact number, as `writeData` writes one: `(exact "1/3")`.
+            // Read here, by the calculator's parser; nothing is run.
+            .pipeline => |pl| if (pl.redirect == null and pl.stages.len == 1) {
+                const c = switch (pl.stages[0].*) {
+                    .call => |c| c,
+                    else => return self.fail("data: literal expected (no commands, variables, or operators)", .{}),
+                };
+                if (std.mem.eql(u8, c.name, "exact") and c.args.len == 1 and c.args[0].* == .lit and c.args[0].lit == .str) {
+                    var sc = self.exactScratch();
+                    defer sc.deinit();
+                    return self.exactValue(sc.allocator(), try self.exactOf(sc.allocator(), c.args[0].lit, "data: exact", true), "data: exact");
+                }
+                return self.fail("data: literal expected (no commands, variables, or operators)", .{});
+            } else return self.fail("data: literal expected (no commands, variables, or operators)", .{}),
             else => return self.fail("data: literal expected (no commands, variables, or operators)", .{}),
         }
     }
@@ -1979,7 +2002,7 @@ pub const Interp = struct {
             .str => |*t| {
                 if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) t.* = try self.liftBytes(a, t.*);
             },
-            .bytes => |*t| {
+            .bytes, .exact => |*t| {
                 if (y.has(@intFromPtr(t.ptr), t.len) and !self.moved(y, @intFromPtr(t.ptr), t.len)) t.* = try self.liftBytes(a, t.*);
             },
             .list => |*l| l.* = try self.liftVals(a, y, l.*),
@@ -2862,6 +2885,7 @@ pub const Interp = struct {
                     .neg => switch (v) {
                         .int => |i| .{ .int = std.math.negate(i) catch return self.fail(int_too_big, .{}) },
                         .float => |f| .{ .float = -f },
+                        .exact => self.exactNeg(v),
                         else => self.fail("cannot negate a {s}", .{v.typeName()}),
                     },
                     .bit_not => switch (v) {
@@ -3528,7 +3552,17 @@ pub const Interp = struct {
                 try binds.append(self.arena, .{ .name = name, .value = v });
                 return true;
             },
-            .lit => |l| return valueEql(l, v),
+            .lit => |l| {
+                // An exact number is equal to the int it is: `2 =>`
+                // matches `(exact "4/2")`, worked out as `==` is.
+                if (v == .exact and l == .int) {
+                    var sc = self.exactScratch();
+                    defer sc.deinit();
+                    return try self.exactOrder(sc.allocator(), v, l, "match") == .eq;
+                }
+                if (v == .exact and l == .float) return self.fail("match: {s}", .{float_not_exact});
+                return valueEql(l, v);
+            },
             .ok => |inner| return v == .result and v.result.ok and try self.matchPattern(inner, v.result.val, binds),
             .err => |inner| return v == .result and !v.result.ok and try self.matchPattern(inner, v.result.val, binds),
             .list => |lp| {
@@ -3660,6 +3694,7 @@ pub const Interp = struct {
         // The numeric tower: two ints stay int; if either side is
         // a float the other is promoted and the result is float.
         if (l == .int and r == .int) return .{ .int = std.math.add(i64, l.int, r.int) catch return self.fail(int_too_big, .{}) };
+        if (l == .exact or r == .exact) return self.exactBinop(.add, l, r);
         if (isNumber(l) and isNumber(r)) return .{ .float = asFloat(l) + asFloat(r) };
         if (l == .str and r == .str) return .{ .str = try self.addBytes(l.str, r.str, carry) };
         if (l == .bytes and r == .bytes) return .{ .bytes = try self.addBytes(l.bytes, r.bytes, carry) };
@@ -3812,7 +3847,180 @@ pub const Interp = struct {
         }
     }
 
+    // ------------------------------------------------- exact numbers
+    //
+    // Each step on exact numbers works in a scratch arena of its own
+    // (`exactScratch`): the big numbers it makes and drops are let go
+    // when it ends, and only its answer, flat, is copied into the
+    // line's memory. Nothing a script holds points into a scratch.
+
+    /// Where one step on exact numbers works. The caller `deinit`s it.
+    pub fn exactScratch(self: *Interp) std.heap.ArenaAllocator {
+        return std.heap.ArenaAllocator.init(self.heap);
+    }
+
+    /// The line fails for a calculator's refusal, in words.
+    pub noinline fn exactFail(self: *Interp, what: []const u8, e: calc.Error) Error {
+        return switch (e) {
+            error.OutOfMemory => Error.OutOfMemory,
+            error.DivideByZero => self.fail("{s}: division by zero", .{what}),
+            error.NotReal => self.fail("{s}: the answer is not a real number", .{what}),
+            error.Undecidable => self.fail("{s}: cannot tell: a value could not be told apart from zero, or from the edge it was being taken to, with as many digits as this works to", .{what}),
+            error.TooLarge => self.fail("{s}: too large to work with exactly (a fraction past {d} bits, an expression past {d} steps or 400 deep, or a step past 2^40 bits); write it out with exact-write and start again from its digits", .{ what, calc.max_bits, calc.max_flat_nodes }),
+            error.Syntax => self.fail("{s}: not an exact number", .{what}),
+        };
+    }
+
+    pub const float_not_exact = "a float is not exact (0.1 as a float is not one tenth): write the number as text, exact \"0.1\", or make the exact number a float with `float`";
+
+    /// A value as an exact number's value, in `a`: an exact number's
+    /// own, an int's exactly, and (`text`: a command's argument) a
+    /// text's in the calculator's syntax. A float is refused, saying
+    /// why: it is not the number it was written as.
+    pub fn exactOf(self: *Interp, a: std.mem.Allocator, v: Value, what: []const u8, text: bool) Error!calc.Val {
+        switch (v) {
+            .exact => |x| return calc.unflatten(a, x) catch |e| self.exactFail(what, e),
+            .int => |i| return calc.fromInt(a, i) catch |e| self.exactFail(what, e),
+            .float => return self.fail("{s}: {s}", .{ what, float_not_exact }),
+            .str => |s| if (text) {
+                var at: usize = 0;
+                return calc.eval(a, s, &at) catch |e| switch (e) {
+                    error.Syntax => self.fail("{s}: not a number: \"{s}\" (it stops making sense at byte {d})", .{ what, s, at }),
+                    else => self.exactFail(what, e),
+                };
+            },
+            else => {},
+        }
+        return self.fail("{s}: needs an exact number or an int, got a {s}", .{ what, v.typeName() });
+    }
+
+    /// A calculator's value as an exact number, in the line's memory.
+    pub fn exactValue(self: *Interp, scratch: std.mem.Allocator, v: calc.Val, what: []const u8) Error!Value {
+        calc.check(scratch, v) catch |e| return self.exactFail(what, e);
+        const flat = calc.flatten(scratch, v) catch |e| return self.exactFail(what, e);
+        return .{ .exact = try rawDupe(self.arena, u8, flat) };
+    }
+
+    /// Two exact numbers (or one and an int) against each other: right,
+    /// or the line fails saying it cannot tell. Never a guess.
+    fn exactOrder(self: *Interp, a: std.mem.Allocator, l: Value, r: Value, what: []const u8) Error!std.math.Order {
+        if (l == .exact and r == .exact and std.mem.eql(u8, l.exact, r.exact)) return .eq;
+        const x = try self.exactOf(a, l, what, false);
+        const y = try self.exactOf(a, r, what, false);
+        return calc.compare(a, x, y) catch |e| switch (e) {
+            error.Undecidable => self.fail("{s}: cannot tell these exact numbers apart: they agree to as many digits as this works to (about 1,200) and may be equal", .{what}),
+            else => self.exactFail(what, e),
+        };
+    }
+
+    fn opWord(op: Op) []const u8 {
+        return switch (op) {
+            .eq => "==",
+            .ne => "!=",
+            .lt => "<",
+            .le => "<=",
+            .gt => ">",
+            .ge => ">=",
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .mod => "%",
+            else => for (bit_words) |w| {
+                if (w.op == op) break w.word;
+            } else @tagName(op),
+        };
+    }
+
+    /// An operator with an exact number on one side or both. An int on
+    /// the other side is that number exactly; a float is refused.
+    noinline fn exactBinop(self: *Interp, op: Op, l: Value, r: Value) Error!Value {
+        const word = opWord(op);
+        const cmp = switch (op) {
+            .eq, .ne, .lt, .le, .gt, .ge => true,
+            else => false,
+        };
+        const numeric = (l == .exact or l == .int or l == .float) and (r == .exact or r == .int or r == .float);
+        if (!numeric) {
+            if ((op == .eq or op == .ne) and (l == .nothing or r == .nothing)) return .{ .bool = op == .ne };
+            if (op == .eq or op == .ne) return self.fail("cannot compare a {s} with a {s}", .{ l.typeName(), r.typeName() });
+            if (cmp) return self.fail("cannot order a {s} against a {s}", .{ l.typeName(), r.typeName() });
+            if (op == .add) return self.fail("cannot add a {s} and a {s}", .{ l.typeName(), r.typeName() });
+            return self.fail("arithmetic needs numbers, got a {s} and a {s}", .{ l.typeName(), r.typeName() });
+        }
+        if (l == .float or r == .float) return self.fail("{s} of a float and an exact number: {s}", .{ word, float_not_exact });
+        var sc = self.exactScratch();
+        defer sc.deinit();
+        const a = sc.allocator();
+        if (cmp) {
+            const c = try self.exactOrder(a, l, r, word);
+            return .{ .bool = switch (op) {
+                .eq => c == .eq,
+                .ne => c != .eq,
+                .lt => c == .lt,
+                .le => c != .gt,
+                .gt => c == .gt,
+                .ge => c != .lt,
+                else => unreachable,
+            } };
+        }
+        const x = try self.exactOf(a, l, word, false);
+        const y = try self.exactOf(a, r, word, false);
+        const v: calc.Val = switch (op) {
+            .add => calc.vAdd(a, x, y),
+            .sub => calc.vSub(a, x, y),
+            .mul => calc.vMul(a, x, y),
+            .div => calc.vDiv(a, x, y),
+            // As `%` on ints: what is left over after the whole number
+            // of times toward zero, so it has the sign of the left side.
+            .mod => blk: {
+                const q = calc.vDiv(a, x, y) catch |e| break :blk e;
+                const t = calc.toWhole(a, q, .trunc) catch |e| break :blk e;
+                const m = calc.vMul(a, t, y) catch |e| break :blk e;
+                break :blk calc.vSub(a, x, m);
+            },
+            else => return self.fail("{s} needs two ints, got a {s} and a {s}", .{ word, l.typeName(), r.typeName() }),
+        } catch |e| return self.exactFail(word, e);
+        return self.exactValue(a, v, word);
+    }
+
+    noinline fn exactNeg(self: *Interp, v: Value) Error!Value {
+        var sc = self.exactScratch();
+        defer sc.deinit();
+        const a = sc.allocator();
+        const x = try self.exactOf(a, v, "-", false);
+        return self.exactValue(a, calc.vNeg(a, x) catch |e| return self.exactFail("-", e), "-");
+    }
+
+    /// `int`, `float`, `round`, `floor` and `ceil` of an exact number.
+    noinline fn exactConvert(self: *Interp, verb: []const u8, x: []const u8) Error!Value {
+        var sc = self.exactScratch();
+        defer sc.deinit();
+        const a = sc.allocator();
+        const v = calc.unflatten(a, x) catch |e| return self.exactFail(verb, e);
+        if (std.mem.eql(u8, verb, "float")) {
+            const f = calc.toFloat(a, v) catch |e| switch (e) {
+                error.OutOfMemory => return Error.OutOfMemory,
+                error.TooLarge => return try self.mkResult(false, .{ .str = "too large for a float" }),
+                else => return try self.mkResult(false, .{ .str = "cannot tell which float is nearest: the value is too near half way between two" }),
+            };
+            return try self.mkResult(true, .{ .float = f });
+        }
+        if (std.mem.eql(u8, verb, "int")) {
+            // As text is: a whole number is its int, anything else is
+            // not one (round, floor or ceil say which to take).
+            if (calc.flatInt(x)) |i| return try self.mkResult(true, .{ .int = i });
+            const w = calc.writeVal(a, v, exact_figures) catch |e| return self.exactFail(verb, e);
+            const whole = v.isRational() and v.q.isWhole();
+            return try self.mkResult(false, .{ .str = try std.fmt.allocPrint(self.arena, "{s}: {s}", .{ if (whole) "too large for an int" else "not a whole number", w.text }) });
+        }
+        const r: calc.Rounding = if (std.mem.eql(u8, verb, "round")) .round else if (std.mem.eql(u8, verb, "floor")) .floor else .ceil;
+        const w = calc.toWhole(a, v, r) catch |e| return self.exactFail(verb, e);
+        return self.exactValue(a, w, verb);
+    }
+
     noinline fn binopValues(self: *Interp, b: *const BinOp, l: Value, r: Value) Error!Value {
+        if (l == .exact or r == .exact) return self.exactBinop(b.op, l, r);
         switch (b.op) {
             .eq, .ne => {
                 const same = if (isNumber(l) and isNumber(r)) blk: {
@@ -4423,13 +4631,13 @@ pub const Interp = struct {
             const k = try self.sortKey(item, key, cmd);
             if (have > 0) {
                 const k0 = try self.sortKey(best[0], key, cmd);
-                if (compareValues(k0, k) == null) return self.fail("{s}: {s} a {s} and a {s}, which have no order", .{ cmd, if (key == .str) "the column holds" else "the list holds", k0.typeName(), k.typeName() });
-            } else if (compareValues(k, k) == null) return self.fail("{s}: a {s} has no order", .{ cmd, k.typeName() });
+                if (try self.orderOf(k0, k, cmd) == null) return self.fail("{s}: {s} a {s} and a {s}, which have no order", .{ cmd, if (key == .str) "the column holds" else "the list holds", k0.typeName(), k.typeName() });
+            } else if (try self.orderOf(k, k, cmd) == null) return self.fail("{s}: a {s} has no order", .{ cmd, k.typeName() });
             // Where it goes among the best so far: after its equals,
             // so items that compare the same stay in the order met.
             var at = have;
             while (at > 0) : (at -= 1) {
-                const c = compareValues(try self.sortKey(best[at - 1], key, cmd), k).?;
+                const c = (try self.orderOf(try self.sortKey(best[at - 1], key, cmd), k, cmd)).?;
                 if (if (desc) c != .lt else c != .gt) break;
             }
             if (at == n) continue;
@@ -4456,6 +4664,37 @@ pub const Interp = struct {
         return item.record.get(key.str) orelse self.fail("{s}: no column '{s}'", .{ cmd, key.str });
     }
 
+    /// Two values' order, as `compareValues` has it, and exact numbers
+    /// (with each other and with ints) worked out: right, or the line
+    /// fails saying it cannot tell. A float and an exact number fail.
+    fn orderOf(self: *Interp, a: Value, b: Value, cmd: []const u8) Error!?std.math.Order {
+        if (a != .exact and b != .exact) return compareValues(a, b);
+        if (!((a == .exact or a == .int or a == .float) and (b == .exact or b == .int or b == .float))) return null;
+        if (a == .float or b == .float) return self.fail("{s}: {s}", .{ cmd, float_not_exact });
+        var sc = self.exactScratch();
+        defer sc.deinit();
+        return try self.exactOrder(sc.allocator(), a, b, cmd);
+    }
+
+    /// A sort's comparison, which may fail (an exact number's): the
+    /// first failure is kept and the sort's answer is not used.
+    const SortCtx = struct {
+        it: *Interp,
+        desc: bool,
+        cmd: []const u8,
+        ci: usize = 0,
+        err: ?Error = null,
+
+        fn less(c: *SortCtx, a: Value, b: Value) bool {
+            if (c.err != null) return false;
+            const o = (c.it.orderOf(a, b, c.cmd) catch |e| {
+                c.err = e;
+                return false;
+            }) orelse .eq;
+            return if (c.desc) o == .gt else o == .lt;
+        }
+    };
+
     noinline fn sortItems(self: *Interp, v: Value, desc: bool) Error!Value {
         // A plain list in its values' own order. A table's rows
         // have none of their own: that is `sort-by COLUMN`.
@@ -4463,16 +4702,17 @@ pub const Interp = struct {
         const items = try self.arena.dupe(Value, v.list);
         for (items) |item| {
             if (item == .record) return self.fail("sort: records have no order of their own; sort-by COLUMN sorts them by a field", .{});
-            if (compareValues(items[0], item) == null) {
+            if (try self.orderOf(items[0], item, "sort") == null) {
                 return self.fail("sort: the list holds a {s} and a {s}, which have no order", .{ items[0].typeName(), item.typeName() });
             }
         }
-        std.mem.sort(Value, items, desc, struct {
-            fn lessThan(d: bool, a: Value, b: Value) bool {
-                const c = compareValues(a, b) orelse .eq;
-                return if (d) c == .gt else c == .lt;
+        var ctx: SortCtx = .{ .it = self, .desc = desc, .cmd = "sort" };
+        std.mem.sort(Value, items, &ctx, struct {
+            fn lessThan(c: *SortCtx, a: Value, b: Value) bool {
+                return c.less(a, b);
             }
         }.lessThan);
+        if (ctx.err) |e| return e;
         return .{ .list = items };
     }
 
@@ -4488,17 +4728,17 @@ pub const Interp = struct {
         // Values with no order between them (a number and a word)
         // cannot be sorted; they were left as they came, in silence.
         for (rows) |row| {
-            if (compareValues(rows[0][ci], row[ci]) == null) {
+            if (try self.orderOf(rows[0][ci], row[ci], "sort-by") == null) {
                 return self.fail("sort-by: column '{s}' holds a {s} and a {s}, which have no order", .{ key, rows[0][ci].typeName(), row[ci].typeName() });
             }
         }
-        const Ctx = struct { ci: usize, desc: bool };
-        std.mem.sort([]const Value, rows, Ctx{ .ci = ci, .desc = desc }, struct {
-            fn lessThan(ctx: Ctx, a: []const Value, b: []const Value) bool {
-                const c = compareValues(a[ctx.ci], b[ctx.ci]) orelse .eq;
-                return if (ctx.desc) c == .gt else c == .lt;
+        var ctx: SortCtx = .{ .it = self, .desc = desc, .cmd = "sort-by", .ci = ci };
+        std.mem.sort([]const Value, rows, &ctx, struct {
+            fn lessThan(c: *SortCtx, a: []const Value, b: []const Value) bool {
+                return c.less(a[c.ci], b[c.ci]);
             }
         }.lessThan);
+        if (ctx.err) |e| return e;
         return .{ .table = .{ .cols = v.table.cols, .rows = rows } };
     }
 
@@ -5053,7 +5293,13 @@ pub const Interp = struct {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("to-json: needs input", .{}));
             if (!v.isData()) return self.fail("to-json: a {s} is not data (functions, results, handles and bytes never are)", .{v.typeName()});
             var buf: std.ArrayList(u8) = .empty;
-            try json.encode(v, self.arena, &buf);
+            json.encode(v, self.arena, &buf) catch |e| switch (e) {
+                // `isData` has passed it: what JSON cannot hold is an
+                // exact number (a reader would take any number for a
+                // double).
+                Error.Runtime => return self.fail("to-json: JSON has no exact numbers; write one as text first (str, or exact-write)", .{}),
+                else => return e,
+            };
             return .{ .str = buf.items };
         }
         if (verb == vid("from-json")) {
@@ -5216,12 +5462,19 @@ pub const Interp = struct {
         const name = builtin_sigs[verb].name;
         if (verb == vid("str")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("str: needs input", .{}));
+            if (v == .exact) {
+                var sc = self.exactScratch();
+                defer sc.deinit();
+                const w = exactWritten(sc.allocator(), v.exact, exact_figures) catch |e| return self.exactFail("str", e);
+                return .{ .str = try rawDupe(self.arena, u8, w.text) };
+            }
             var buf: std.ArrayList(u8) = .empty;
             try renderInline(v, self.arena, &buf);
             return .{ .str = buf.items };
         }
         if (verb == vid("int")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("int: needs input", .{}));
+            if (v == .exact) return try self.exactConvert("int", v.exact);
             return switch (v) {
                 .int => try self.mkResult(true, v),
                 .float => |f| if (std.math.isFinite(f) and f > -9.3e18 and f < 9.3e18)
@@ -5237,6 +5490,7 @@ pub const Interp = struct {
         }
         if (verb == vid("float")) {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("float: needs input", .{}));
+            if (v == .exact) return try self.exactConvert("float", v.exact);
             return switch (v) {
                 .float => try self.mkResult(true, v),
                 .int => |i| try self.mkResult(true, .{ .float = @floatFromInt(i) }),
@@ -5251,6 +5505,7 @@ pub const Interp = struct {
             const v = input orelse (if (args.len > 0) args[0] else return self.fail("{s}: needs input", .{name}));
             return switch (v) {
                 .int => v,
+                .exact => |x| try self.exactConvert(name, x),
                 .float => |f| .{ .float = if (verb == vid("round")) @round(f) else if (verb == vid("floor")) @floor(f) else @ceil(f) },
                 else => unreachable,
             };
@@ -5391,6 +5646,7 @@ pub const Interp = struct {
             .bool => v == .bool,
             .int => v == .int,
             .float => v == .float,
+            .exact => v == .exact,
             .string => v == .str,
             .bytes => v == .bytes,
             .list => v == .list or v == .table or v == .seq,
@@ -5687,6 +5943,14 @@ pub fn writeData(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!
             try out.appendSlice(a, try floatText(a, f));
         },
         .str => |s| try writeStr(s, a, out),
+        // The sum that makes it, which `literal` reads back (and which,
+        // as code, makes it too): `(exact "1/3")`.
+        .exact => |x| {
+            const text = exactSource(a, x) catch |e| return if (e == error.OutOfMemory) Error.OutOfMemory else Error.Runtime;
+            try out.appendSlice(a, "(exact ");
+            try writeStr(text, a, out);
+            try out.append(a, ')');
+        },
         .list => |l| {
             try out.append(a, '[');
             for (l, 0..) |item, i| {
@@ -5860,6 +6124,8 @@ fn hashItem(v: Value) u64 {
         },
         .str => |t| mix(5, t),
         .bytes => |t| mix(6, t),
+        // A whole number is one item with the int it equals.
+        .exact => |x| if (exactInt(x)) |i| hashItem(.{ .int = i }) else mix(16, x),
         .list => |l| blk: {
             var h: u64 = 7;
             for (l) |x| h = mix(h, std.mem.asBytes(&hashItem(x)));
@@ -5889,6 +6155,8 @@ fn hashItem(v: Value) u64 {
 fn sameItem(a: Value, b: Value) bool {
     const numbers = (a == .int or a == .float) and (b == .int or b == .float);
     if (numbers) return compareValues(a, b) == .eq;
+    if (a == .exact and b == .int) return exactInt(a.exact) == b.int;
+    if (a == .int and b == .exact) return exactInt(b.exact) == a.int;
     return valueEql(a, b);
 }
 
@@ -5901,6 +6169,11 @@ pub fn valueEql(a: Value, b: Value) bool {
         .float => a.float == b.float,
         .str => std.mem.eql(u8, a.str, b.str),
         .bytes => std.mem.eql(u8, a.bytes, b.bytes),
+        // The same bytes are the same value; for a fraction, different
+        // bytes are a different one. Two expressions that are equal
+        // and kept differently are told apart only by `==`, which
+        // works them out (`Interp.exactOrder`).
+        .exact => std.mem.eql(u8, a.exact, b.exact),
         .list => blk: {
             if (a.list.len != b.list.len) break :blk false;
             for (a.list, b.list) |x, y| {
@@ -5975,6 +6248,36 @@ fn asFloat(v: Value) f64 {
     };
 }
 
+// ------------------------------------------------------- exact numbers
+//
+// An exact number is `calc`'s value kept flat (see `Value.exact`). The
+// language does its operators and comparisons (`Interp.exactBinop`,
+// `Interp.exactOrder`); the commands that make one and take one apart
+// are the host's (user/calccmds.zig), through the `pub` calls here.
+
+/// The figures an exact number is written to by `str`: `calc`'s own.
+pub const exact_figures = 40;
+
+/// An exact number's value, its parts made in `a`.
+pub fn exactVal(a: std.mem.Allocator, x: []const u8) calc.Error!calc.Val {
+    return calc.unflatten(a, x);
+}
+
+/// An exact number written in decimal, as `calc` writes it.
+pub fn exactWritten(a: std.mem.Allocator, x: []const u8, figures: usize) calc.Error!calc.Written {
+    return calc.writeVal(a, try calc.unflatten(a, x), figures);
+}
+
+/// The sum that makes an exact number, in the calculator's syntax.
+pub fn exactSource(a: std.mem.Allocator, x: []const u8) calc.Error![]const u8 {
+    return calc.source(a, try calc.unflatten(a, x));
+}
+
+/// The int an exact number is, when it is a whole number that fits.
+fn exactInt(x: []const u8) ?i64 {
+    return calc.flatInt(x);
+}
+
 /// Deep copy into another allocator (values outlive the line arena).
 /// Functions are shared, not copied: a function IS its box.
 pub fn dupValue(a: std.mem.Allocator, v: Value) Error!Value {
@@ -5983,6 +6286,7 @@ pub fn dupValue(a: std.mem.Allocator, v: Value) Error!Value {
         .shape => |s| .{ .shape = try dupShapePtr(a, s) },
         .str => |s| .{ .str = try a.dupe(u8, s) },
         .bytes => |s| .{ .bytes = try a.dupe(u8, s) },
+        .exact => |s| .{ .exact = try a.dupe(u8, s) },
         .list => |l| blk: {
             const out = try a.alloc(Value, l.len);
             for (l, 0..) |x, i| out[i] = try dupValue(a, x);
@@ -6051,7 +6355,7 @@ pub fn render(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!voi
             try renderInline(v, a, out);
             try out.append(a, '\n');
         },
-        .bool, .int, .float, .str, .bytes, .func, .handle, .shape, .seq => {
+        .bool, .int, .float, .exact, .str, .bytes, .func, .handle, .shape, .seq => {
             try renderInline(v, a, out);
             try out.append(a, '\n');
         },
@@ -6142,6 +6446,15 @@ pub fn renderInline(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Err
             try out.appendSlice(a, std.fmt.bufPrint(&buf, "{d}", .{i}) catch "?");
         },
         .float => |f| try out.appendSlice(a, try floatText(a, f)),
+        .exact => |x| {
+            // What `str` gives; one that cannot be written says so (and
+            // `str` fails on it).
+            const w = exactWritten(a, x, exact_figures) catch |e| switch (e) {
+                error.OutOfMemory => return Error.OutOfMemory,
+                else => return out.appendSlice(a, "<exact: cannot be written>"),
+            };
+            try out.appendSlice(a, w.text);
+        },
         .str => |s| try out.appendSlice(a, s),
         .bytes => |b| {
             var buf: [32]u8 = undefined;
@@ -6958,11 +7271,11 @@ const Parser = struct {
     }
 
     const shape_names = [_]struct { name: []const u8, shape: Shape }{
-        .{ .name = "any", .shape = .any },       .{ .name = "nothing", .shape = .nothing }, .{ .name = "null", .shape = .nothing },
-        .{ .name = "bool", .shape = .bool },     .{ .name = "int", .shape = .int },         .{ .name = "float", .shape = .float },
-        .{ .name = "string", .shape = .string }, .{ .name = "bytes", .shape = .bytes },     .{ .name = "list", .shape = .list },
-        .{ .name = "record", .shape = .record }, .{ .name = "table", .shape = .table },     .{ .name = "function", .shape = .function },
-        .{ .name = "result", .shape = .result }, .{ .name = "shape", .shape = .shape },
+        .{ .name = "any", .shape = .any },           .{ .name = "nothing", .shape = .nothing }, .{ .name = "null", .shape = .nothing },
+        .{ .name = "bool", .shape = .bool },         .{ .name = "int", .shape = .int },         .{ .name = "float", .shape = .float },
+        .{ .name = "exact", .shape = .exact },       .{ .name = "string", .shape = .string },   .{ .name = "bytes", .shape = .bytes },
+        .{ .name = "list", .shape = .list },         .{ .name = "record", .shape = .record },   .{ .name = "table", .shape = .table },
+        .{ .name = "function", .shape = .function }, .{ .name = "result", .shape = .result },   .{ .name = "shape", .shape = .shape },
     };
 
     fn isShapeKeyword(w: []const u8) bool {
@@ -7517,7 +7830,7 @@ const TestHost = struct {
 
     fn call(ctx: *anyopaque, it: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
         const self: *TestHost = @ptrCast(@alignCast(ctx));
-        _ = input;
+        if (try DocHost.mshexact.call(it, name, args, input)) |v| return v;
         if (std.mem.eql(u8, name, "ls")) {
             const cols = [_][]const u8{ "name", "type", "size" };
             const rows = [_][]const Value{
@@ -7647,7 +7960,7 @@ const TestHost = struct {
         if (std.mem.eql(u8, name, "open")) return .{ .params = &.{path}, .ret = open_shape };
         if (std.mem.eql(u8, name, "save")) return .{ .params = &.{ path, .{ .name = "text", .optional = true } }, .input = .{ .optional = .any }, .ret = .nothing };
         if (std.mem.eql(u8, name, "lies")) return .{ .ret = .string };
-        return null;
+        return DocHost.mshexact.signature(name);
     }
 };
 
@@ -8853,9 +9166,16 @@ test "what was quietly wrong says so" {
 }
 
 /// The host the documentation's examples run on: the language alone,
-/// and the one standard module they `use`.
+/// the exact numbers' commands (lib/mshexact.zig, which every host
+/// has), and the one standard module they `use`.
 const DocHost = struct {
-    fn call(_: *anyopaque, it: *Interp, name: []const u8, args: []const Value, _: ?Value) Error!?Value {
+    const mshexact = @import("mshexact.zig");
+    fn signature(_: *anyopaque, name: []const u8) ?Signature {
+        return mshexact.signature(name);
+    }
+
+    fn call(_: *anyopaque, it: *Interp, name: []const u8, args: []const Value, input: ?Value) Error!?Value {
+        if (try mshexact.call(it, name, args, input)) |v| return v;
         if (std.mem.eql(u8, name, "module") and args.len == 1 and args[0] == .str) {
             if (std.mem.eql(u8, args[0].str, "math")) return try it.mkResult(true, .{ .str = @embedFile("msh/math.msh") });
             return try it.mkResult(false, .{ .str = "not_found" });
@@ -8884,7 +9204,7 @@ test "the documentation's examples say what the language does" {
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             defer arena_state.deinit();
             var ctx: u8 = 0;
-            var it = Interp.init(arena_state.allocator(), gpa, .{ .ctx = @ptrCast(&ctx), .call = DocHost.call });
+            var it = Interp.init(arena_state.allocator(), gpa, .{ .ctx = @ptrCast(&ctx), .call = DocHost.call, .signature = DocHost.signature });
             defer it.deinit();
 
             var lines = std.mem.splitScalar(u8, src, '\n');
@@ -9522,4 +9842,232 @@ test "a list built in a function costs a few times what it holds, not ten" {
     try std.testing.expect(it.lumps.free.items.len <= 6);
     line.reset();
     _ = try it.run("let xs = 0");
+}
+
+test "exact numbers: made from text and ints, never from a float" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "0.1 + 0.2 == 0.3", "false\n");
+    try expectOut(it, "(exact \"0.1\") + (exact \"0.2\") == (exact \"0.3\")", "true\n");
+    try expectOut(it, "exact \"0.1\"", "0.1\n");
+    try expectOut(it, "exact 2 | type", "exact\n");
+    try expectOut(it, "exact \"1/3\"", "0.(3)\n");
+    try expectOut(it, "\"22/7\" | exact", "3.(142857)\n");
+    try expectOut(it, "exact (exact \"1/3\")", "0.(3)\n");
+    try expectOut(it, "exact \"pi\"", "3.141592653589793238462643383279502884197\u{2026}\n");
+    try expectOut(it, "exact 9223372036854775807", "9223372036854775807\n");
+    try expectRuntime(it, "exact 0.1", "exact: " ++ Interp.float_not_exact);
+    try expectRuntime(it, "exact \"0.1 +\"", "exact: not a number: \"0.1 +\" (it stops making sense at byte 5)");
+    try expectRuntime(it, "exact \"1/0\"", "exact: division by zero");
+    try expectRuntime(it, "exact [1]", "exact: value is a list, not exact | int | string | float");
+}
+
+test "exact numbers: operators, ints promoted, floats refused" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "(exact 1) + 2", "3\n");
+    try expectOut(it, "2 - (exact \"1/2\")", "1.5\n");
+    try expectOut(it, "(exact 3) * (exact \"1/3\")", "1\n");
+    try expectOut(it, "(exact 1) / 3", "0.(3)\n");
+    try expectOut(it, "1 / (exact 3) * 3 | type", "exact\n");
+    try expectOut(it, "(exact \"7/2\") % 2", "1.5\n");
+    try expectOut(it, "(exact \"-7/2\") % 2", "-1.5\n");
+    try expectOut(it, "-(exact \"1/3\")", "-0.(3)\n");
+    try expectOut(it, "let x = (exact \"1/3\"); -$x", "-0.(3)\n");
+    try expectRuntime(it, "(exact 1) / 0", "/: division by zero");
+    try expectRuntime(it, "(exact 1) % (exact 0)", "%: division by zero");
+    try expectRuntime(it, "1.5 + (exact 1)", "+ of a float and an exact number: " ++ Interp.float_not_exact);
+    try expectRuntime(it, "(exact 1) * 0.5", "* of a float and an exact number: " ++ Interp.float_not_exact);
+    try expectRuntime(it, "(exact 1) + \"a\"", "cannot add a exact and a string");
+    try expectRuntime(it, "(exact 1) - [1]", "arithmetic needs numbers, got a exact and a list");
+    try expectRuntime(it, "(exact 1) bit-and 1", "bit-and needs two ints, got a exact and a int");
+    // The functions, and powers.
+    try expectOut(it, "exact-sqrt 2", "1.414213562373095048801688724209698078569\u{2026}\n");
+    try expectOut(it, "(exact-sqrt 2) * (exact-sqrt 8)", "4\n");
+    try expectOut(it, "exact-sin (exact \"pi/6\")", "0.5\n");
+    try expectOut(it, "exact-ln (exact-exp 5)", "5\n");
+    try expectOut(it, "exact-log 1000", "3\n");
+    try expectOut(it, "exact-abs -3", "3\n");
+    try expectOut(it, "(exact-pow 2 \"1/2\") == (exact-sqrt 2)", "true\n");
+    try expectOut(it, "exact-pow (exact \"2/3\") -3", "3.375\n");
+    try expectOut(it, "(exact-atan 1) == (exact \"pi\") / 4", "true\n");
+    try expectRuntime(it, "exact-sqrt -1", "exact-sqrt: the answer is not a real number");
+    try expectRuntime(it, "exact-ln 0", "exact-ln: the answer is not a real number");
+    try expectRuntime(it, "exact-sqrt 2.0", "exact-sqrt: " ++ Interp.float_not_exact);
+}
+
+test "exact numbers: comparisons are right or refuse" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "(exact \"1/3\") < (exact \"0.34\")", "true\n");
+    try expectOut(it, "(exact \"1/3\") >= (exact \"1/3\")", "true\n");
+    try expectOut(it, "(exact \"1/3\") != 0", "true\n");
+    try expectOut(it, "(exact-sqrt 2) > (exact \"1.41421356237\")", "true\n");
+    try expectOut(it, "(exact \"pi\") < (exact \"355/113\")", "true\n");
+    try expectOut(it, "(exact \"4/2\") == 2", "true\n");
+    try expectOut(it, "3 > (exact \"e\")", "true\n");
+    try expectOut(it, "(exact 1) == null", "false\n");
+    try expectRuntime(it, "(exact \"sin(1)^2 + cos(1)^2\") == 1", "==: cannot tell these exact numbers apart: they agree to as many digits as this works to (about 1,200) and may be equal");
+    try expectRuntime(it, "(exact 1) < 1.5", "< of a float and an exact number: " ++ Interp.float_not_exact);
+    try expectRuntime(it, "(exact 1) == \"1\"", "cannot compare a exact with a string");
+    try expectOut(it, "match (exact \"4/2\") { 2 => \"two\", _ => \"other\" }", "two\n");
+    try expectOut(it, "match (exact \"5/2\") { 2 => \"two\", _ => \"other\" }", "other\n");
+    try expectOut(it, "[(exact \"1/2\"), 0, (exact \"1/3\"), -1] | sort", "-1\n0\n0.(3)\n0.5\n");
+    try expectOut(it, "[{ n: (exact \"1/2\") }, { n: (exact \"1/3\") }] | sort-by n | get n", "0.(3)\n0.5\n");
+    try expectRuntime(it, "[(exact \"1/2\"), 0.5] | sort", "sort: " ++ Interp.float_not_exact);
+    try expectOut(it, "[(exact 2), 2, (exact \"4/2\"), 3] | uniq | len", "2\n");
+}
+
+test "exact numbers: str, type, int, float, round, shapes, data" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    try expectOut(it, "str ((exact \"1\") / 3)", "0.(3)\n");
+    try expectOut(it, "str ((exact \"1\") / 3) | type", "string\n");
+    try expectOut(it, "let x = (exact \"1/7\"); \"x is ${x}\"", "x is 0.(142857)\n");
+    try expectOut(it, "type (exact 1)", "exact\n");
+    try expectOut(it, "exact-write (exact \"1/3\") 10 | to-data", "{text: \"0.(3)\", whole: true, fraction: \"1/3\", approx: false, exact: \"\"}\n");
+    try expectOut(it, "exact-sqrt 8 | exact-write 6 | get exact", "2\u{221a}2\n");
+    try expectOut(it, "exact-write \"sin(1)^2 + cos(1)^2\" | get text", "\u{2248} 1\n");
+    try expectOut(it, "int (exact \"4/2\")", "2\n");
+    try expectOut(it, "int (exact \"5/2\")", "err not a whole number: 2.5\n");
+    try expectOut(it, "int (exact \"2^70\")", "err too large for an int: 1180591620717411303424\n");
+    try expectOut(it, "float (exact \"1/3\")", "0.3333333333333333\n");
+    try expectOut(it, "(float (exact \"1/10\"))? == 0.1", "true\n");
+    try expectOut(it, "float (exact \"10^400\")", "err too large for a float\n");
+    try expectOut(it, "round (exact \"5/2\")", "3\n");
+    try expectOut(it, "round (exact \"-5/2\")", "-3\n");
+    try expectOut(it, "floor (exact \"-5/2\")", "-3\n");
+    try expectOut(it, "ceil (exact \"-5/2\")", "-2\n");
+    try expectOut(it, "floor (exact-sqrt 2) | type", "exact\n");
+    try expectOut(it, "floor ((exact \"pi\") * 1000000)", "3141592\n");
+    try expectRuntime(it, "floor (exact \"sin(1)^2 + cos(1)^2\")", "floor: cannot tell: a value could not be told apart from zero, or from the edge it was being taken to, with as many digits as this works to");
+    // Shapes.
+    try expectOut(it, "def half [x: exact] { $x / 2 }; half (exact 3)", "1.5\n");
+    try expectRuntime(it, "half 3", "half: x is 3, not exact");
+    try expectOut(it, "exact 1 | check (shape exact) | type", "result\n");
+    try expectOut(it, "(signature exact-sqrt).returns", "exact\n");
+    // Data: written as the code that makes it, and read back equal.
+    try expectOut(it, "exact \"1/3\" | to-data", "(exact \"1/3\")\n");
+    try expectOut(it, "[(exact \"-3/4\"), { x: (exact-sqrt 2) }] | to-data", "[(exact \"-3/4\"), {x: (exact \"sqrt(2)\")}]\n");
+    try expectOut(it, "let v = (exact \"pi/7 + sqrt(3)\"); ($v | to-data | from-data) == $v", "true\n");
+    try expectOut(it, "{ a: (exact \"1/3\") } | to-data | from-data | get a | type", "exact\n");
+    try expectRuntime(it, "from-data \"(exact \\\"1/\\\")\"", "data: exact: not a number: \"1/\" (it stops making sense at byte 2)");
+    try expectRuntime(it, "from-data \"(other \\\"1\\\")\"", "data: literal expected (no commands, variables, or operators)");
+    try expectRuntime(it, "exact 1 | to-json", "to-json: JSON has no exact numbers; write one as text first (str, or exact-write)");
+}
+
+test "exact numbers: kept across lines, calls, closures, lists, pipes and loops" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    // Bound at the prompt, used on later lines.
+    try expectOut(it, "let third = (exact 1) / 3", "");
+    try expectOut(it, "let tenth = (exact \"0.1\")", "");
+    try expectOut(it, "$third * 3", "1\n");
+    // Returned from a function made inside it, and captured by a closure.
+    try expectOut(it, "def frac [n, d] { let q = (exact $n) / $d; $q }; let f = (frac 2 6); $f == $third", "true\n");
+    try expectOut(it, "def adder [x] { fn [y] { $x + $y } }; let add-third = (adder $third); $add-third 1", "1.(3)\n");
+    try expectOut(it, "$add-third $tenth", "0.4(3)\n");
+    // In a list and a record that outlive the line.
+    try expectOut(it, "let xs = [$third, (exact-sqrt 2), ((exact 1) / 7)]; let r = { a: ($xs | last), b: [$tenth] }", "");
+    try expectOut(it, "$xs | map { str $it } | join \" \"", "0.(3) 1.414213562373095048801688724209698078569\u{2026} 0.(142857)\n");
+    try expectOut(it, "$r.a + $r.b.0", "0.2(428571)\n");
+    // Through a pipe and a map.
+    try expectOut(it, "range 1 4 | map { (exact 1) / $it } | reduce (exact 0) { $acc + $it }", "1.8(3)\n");
+    // A loop: ten thousand tenths are a thousand, exactly.
+    try expectOut(it, "let s = (exact 0); for i in (range 0 10000) { let s = $s + $tenth }; $s", "1000\n");
+    try expectOut(it, "def sum-to [n] { let s = (exact 0); for i in (range 1 ($n + 1)) { let s = $s + (exact 1) / $i }; $s }; sum-to 20 | exact-write | get fraction", "55835135/15519504\n");
+    // The names went away with their values: the leak check at stop.
+    try expectOut(it, "let third = 0; let xs = 0; let r = 0; let f = 0; let add-third = 0; let s = 0", "");
+}
+
+test "exact numbers: a value that grows past the bound is refused, not kept" {
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const it = &t.it;
+    // A fraction squared: its size doubles each time.
+    try expectRuntime(it, "let x = (exact \"3/7\"); for i in (range 0 40) { let x = $x * $x }", "*: too large to work with exactly (a fraction past 400000 bits, an expression past 2000 steps or 400 deep, or a step past 2^40 bits); write it out with exact-write and start again from its digits");
+    // An expression squared: its steps double each time.
+    try expectRuntime(it, "let y = (exact-sqrt 2) + (exact-sqrt 3); for i in (range 0 40) { let y = $y * $y }", "*: too large to work with exactly (a fraction past 400000 bits, an expression past 2000 steps or 400 deep, or a step past 2^40 bits); write it out with exact-write and start again from its digits");
+    // An expression grown a step at a time.
+    try expectRuntime(it, "let z = (exact 0); for i in (range 2 3000) { let z = $z + (exact-sqrt $i) }", "+: too large to work with exactly (a fraction past 400000 bits, an expression past 2000 steps or 400 deep, or a step past 2^40 bits); write it out with exact-write and start again from its digits");
+    // What was written out and started again from is fine.
+    try expectOut(it, "let w = (exact-sqrt 2) + (exact-sqrt 3); let w = (exact (exact-write $w 30 | get text | split \"\u{2026}\" | first)); type $w", "exact\n");
+}
+
+/// The bytes a heap has out, and the most it had at once.
+const CountingHeap = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(c: *CountingHeap) std.mem.Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn note(c: *CountingHeap, old: usize, new: usize) void {
+        c.live = c.live - old + new;
+        c.peak = @max(c.peak, c.live);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *CountingHeap = @ptrCast(@alignCast(ctx));
+        const p = c.child.rawAlloc(len, al, ra) orelse return null;
+        c.note(0, len);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        const c: *CountingHeap = @ptrCast(@alignCast(ctx));
+        if (!c.child.rawResize(m, al, n, ra)) return false;
+        c.note(m.len, n);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const c: *CountingHeap = @ptrCast(@alignCast(ctx));
+        const p = c.child.rawRemap(m, al, n, ra) orelse return null;
+        c.note(m.len, n);
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const c: *CountingHeap = @ptrCast(@alignCast(ctx));
+        c.child.rawFree(m, al, ra);
+        c.note(m.len, 0);
+    }
+};
+
+test "exact numbers: a long loop's memory does not grow with its length" {
+    // The most memory a loop of exact arithmetic holds at once, for a
+    // loop and one ten times as long: each turn's numbers, and each
+    // step's scratch, are given back.
+    var peaks: [2]usize = undefined;
+    for ([_]usize{ 1000, 10000 }, 0..) |n, k| {
+        var heap: CountingHeap = .{ .child = std.testing.allocator };
+        var line = std.heap.ArenaAllocator.init(heap.allocator());
+        defer line.deinit();
+        var host: TestHost = .{};
+        var it = Interp.init(line.allocator(), heap.allocator(), .{ .ctx = &host, .call = TestHost.call, .signature = TestHost.signature });
+        defer it.deinit();
+        const src = try std.fmt.allocPrint(std.testing.allocator,
+            \\let x = (exact "1/3"); let s = (exact 0); let big = (exact-sqrt 2)
+            \\for i in (range 0 {d}) {{
+            \\  let s = $s + $x * $i / 7
+            \\  let r = ((exact-sqrt 2) * $big > 1) and ($s >= 0)
+            \\  let t = (str $s)
+            \\}}
+            \\$s == (exact {d}) * ({d} - 1) / 42
+        , .{ n, n, n });
+        defer std.testing.allocator.free(src);
+        try expectOut(&it, src, "true\n");
+        peaks[k] = heap.peak;
+    }
+    // The answer itself grows (a few digits), nothing else does.
+    try std.testing.expect(peaks[1] < peaks[0] + 64 * 1024);
 }

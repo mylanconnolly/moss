@@ -42,7 +42,9 @@ pub fn encode(v: Value, a: std.mem.Allocator, out: *std.ArrayList(u8)) Error!voi
             }
             try out.append(a, ']');
         },
-        .bytes, .func, .result, .handle, .shape, .seq => return Error.Runtime,
+        // JSON's numbers are read as doubles: an exact one is not sent as
+        // one, or as text that a reader would take for a number.
+        .exact, .bytes, .func, .result, .handle, .shape, .seq => return Error.Runtime,
     }
 }
 

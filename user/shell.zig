@@ -801,7 +801,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
         if (try fabcmds.call(&fab_ctx, it, name, args, input)) |v| return v;
     }
     if (try webcmds.call(it, name, args, input)) |v| return v;
-    if (try calccmds.call(it, name, args)) |v| return v;
+    if (try calccmds.call(it, name, args, input)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     if (is(name, "ps")) return try psTable(it);
     if (is(name, "mem")) {

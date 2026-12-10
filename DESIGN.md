@@ -7740,6 +7740,147 @@ the window (none of the drills run the Calculator at 1.0× or 2×); an
 answer's decimal mark and the keypad's are a full stop in every
 locale, and a comma is refused.
 
+### Exact numbers in msh (as built, 2026-12-10)
+
+The user, after the Calculator: "it'd be awesome if we can make those
+functions available to msh so we can perform exact math in
+scripts/programs as well. since the OS is integrated I feel like this
+should be possible". The design was put to the user and accepted
+before it was built. Pure computation: no capability, no service,
+nothing in the kernel. The language learns a value and its operators
+(`lib/mshl.zig`); the commands that make and take one apart are in
+`lib/mshexact.zig`, registered by every host through
+`user/calccmds.zig`; the arithmetic is `lib/calc.zig`'s, shared with
+`calc` and not copied.
+
+**The value.** `Value.exact` is a slice of bytes: `calc.flatten` of a
+`calc.Val`, with no pointer in it (each big integer as a sign, a limb
+count and its limbs; a tree in prefix order). `calc.unflatten` makes
+the value again. The alternative, a `Val` held by pointer, has big
+integers and a tree of nodes behind it, and every place msh copies or
+lifts a value (`liftIn`, `dupValue`, a box, a moved stack piece, a
+compaction) would have had to follow it. Bytes are lifted exactly as
+`bytes` are, by the same branch, so nothing new can dangle; `Value`
+stays 40 bytes. The cost is that every operation unflattens its
+operands and flattens its answer. Text (the sum, re-parsed) was the
+other candidate; flat bytes are linear to read and write where a long
+decimal is quadratic to parse, and text is still had where it is
+wanted: `calc.source` writes the sum that makes a value, which is
+what `to-data` saves. A fraction is in lowest terms, so one fraction
+is always the same bytes; `valueEql` (and so `uniq`, `group-by`)
+compares bytes, which is exact for fractions and "the same
+expression" otherwise, and a whole number is one item with the int it
+equals (`calc.flatInt` reads it from the bytes, making nothing).
+
+**Where the work happens.** Each operator, conversion and command
+makes a scratch arena on the interpreter's heap (`exactScratch`),
+works in it, copies only the flattened answer into the line's memory
+(`exactValue`), and lets it go. Nothing a script holds points into a
+scratch. A loop of 1,000 and one of 10,000 turns of exact sums,
+comparisons and `str` peak at the same heap (126,768 and 126,792
+bytes; the test holds them within 64 KB).
+
+**A value is checked when it is made.** `calc` finds a division by a
+value that cannot be told from zero when it writes the answer. A
+script's value is kept, so `exactValue` first runs `calc.check`: a
+tree is worked out once as an interval, more bits until no step needs
+to know more than it can. `1/(sin(1)^2 + cos(1)^2 - 1)` is refused
+when it is made, as `calc` refuses it; `sin(1)^2 + cos(1)^2 - 1`
+passes (its interval is there, about zero) and writes `≈ 0`.
+
+**The float rule.** `exact` takes an int or text; a float is refused,
+and a float on either side of an operator with an exact number is an
+error, both with one message that says to write the number as text
+(`exact "0.1"`) or to make the exact number a float with `float`. A
+float is not the decimal it was written as, and by the time a command
+sees `0.1` the lexer has made it the double; the language does not
+hand a command a literal's source text, and was not taught to.
+Converting silently would be exact arithmetic on the wrong number,
+which is the error this exists to remove.
+
+**Comparisons are right or refuse.** `calc.compare`: two fractions by
+cross-multiplying; otherwise the sign of the difference, which is
+exact when the two are of one kind (`π/2 - π/3` is `π/6`) and
+otherwise worked out as an interval with more bits until it is on one
+side of zero, up to 4,096 bits (about 1,200 digits). Equal values that
+are not seen to be equal never come down on a side, and the line fails
+saying it cannot tell. Byte-equal values are equal without working.
+`match` arms that are ints compare as `==` does; `sort` and `sort-by`
+compare through the interpreter (`orderOf`), a failure kept by the
+comparator and raised after the sort. `int`, `float`, `round`,
+`floor`, `ceil` (`calc.toWhole`, `calc.toFloat`) are decided by both
+ends of an interval going to the same answer, and refused on an edge
+not seen; the double is the nearest, ties to even, from a fraction by
+one division with its remainder. `round`, `floor`, `ceil` of an exact
+number answer an exact number (a float gives a float, an int an int);
+`int` makes the int, an `err` for one that is not whole, as for text.
+
+**Bounds.** A fraction past `max_bits` (400,000 bits) is refused by
+the library as before. A kept value is also refused past 256 KB of
+bytes or 2,000 nodes counted each time they are reached
+(`calc.max_flat_nodes`): a tree is a DAG in memory, `x * x` shares its
+child, and squaring an expression twenty times would be a million
+nodes written out. A tree deeper than 400 is refused by `mkNode` as
+before. Each is an msh error that says to write the value out with
+`exact-write` and start again from its digits; the tests drive a
+fraction squared, an expression squared and an expression summed a
+root at a time into each bound.
+
+**Cost** (ReleaseSafe, x86_64 laptop, 10,000 turns): adding a tenth
+8.8 ms against 0.6 ms for ints or floats; `x * a * 7 / 3` 18.5 ms;
+comparing two fractions 2.6 ms against 0.5 ms; `√2` against a fraction
+28 ms (an interval each time); `str` of `1/7` 14 ms; `1/n` summed for
+n to 2,000, whose denominators reach hundreds of digits, 127 ms.
+
+**Tests.** `lib/calc.zig`: kept values round-trip through bytes and
+through text for 25 values of every kind, squaring an expression hits
+the node bound; `compare` exact, of one kind, by intervals, and
+refusing; `toWhole` in four modes including `e^100` and edges;
+`toFloat` against Zig's own constants, ties, subnormals, the largest
+double, overflow. `lib/mshl.zig`, seven tests: construction and the
+float refusal; every operator with promotion and refusals; comparisons
+incl. one that cannot tell, `match`, `sort`, `uniq`; `str`, `type`,
+conversions, shapes, data round trip; the lifetime cases (a `let` at
+the prompt used on later lines, returned from a `def`, captured by a
+closure, in a list and a record that outlive the line, through a
+pipe and `reduce`, ten thousand turns of a loop, all released at the
+end under the testing allocator's leak check); the bounds; a long
+loop's peak heap. The `login` drill types six lines of it at a real
+console. Every example in `docs/arithmetic.md`, `docs/msh-values.md`
+and the fourteen command pages is run by the documentation test, which
+runs the exact commands now.
+
+Lessons: (1) `let x = exact "1/3"` is a syntax error: `let` takes an
+expression, and a command in one goes in brackets. So does a command
+followed by an operator: `exact-pow 2 3 == 8` reads `==` as an
+argument. Every example was written wrong once. (2) A value that
+divided by an undecided zero was made without complaint and failed
+only when shown, as `<exact: cannot be written>` at the prompt: the
+library only finds out when it writes. Hence `calc.check` at every
+made value. (3) The documentation test runs a page's examples on a
+host of its own, which had none of the shell's commands; the exact
+commands were moved into `lib/` so the examples that teach them are
+run, and `cmdref`, which finds a family's commands by the quoted words
+in its source, was given `lib/mshexact.zig` as a second source for
+Arithmetic. (4) A repeat is written only when it fits in the figures:
+`1/7` to four figures is `0.1428…`, which a page had promised as
+`0.(142857)`. (5) Fourteen new command names change what
+Tab does: `ex` alone completed to `exit`, and now stops at `ex`,
+since `exact` and its family begin with it. The `terminal` drill typed
+`ex` and Tab and hung, on both machines; it types `exi` now. A user
+used to `ex` Tab will meet the same.
+
+Not done: plain decimals in a script are floats, and whether they
+should be exact by default is the user's decision, not taken (ROADMAP);
+two equal expressions of different kinds are not seen equal; `sort`
+of exact numbers allocates per comparison; `to-json` refuses an exact
+number (JSON's numbers are read as doubles); an exact number past
+what can be written (`e^10000 + 1 - e^10000`) is kept and shows as
+`<exact: cannot be written>`, `str` failing on it; the linter and the
+tree-sitter grammar do not know `exact` as a shape name (it parses as
+a word, which the linter leaves to the runtime), since regenerating
+the grammar needs a CLI that is not installed here.
+
 ### Users: the accounts, in a window (as built, 2026-12-10)
 
 The third of the applications the user chose. What an administrator

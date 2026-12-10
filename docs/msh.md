@@ -31,7 +31,7 @@ cannot say something the language does not do.
 
 | Page | What it covers |
 |---|---|
-| [Values and types](msh-values.md) | Every type and how it is written: numbers, strings and what goes inside them, bools, nothing, lists, records, tables, bytes; the operators; variables; how a value is shown. |
+| [Values and types](msh-values.md) | Every type and how it is written: numbers (and exact numbers), strings and what goes inside them, bools, nothing, lists, records, tables, bytes; the operators; variables; how a value is shown. |
 | [Pipelines and verbs](msh-pipelines.md) | How a pipeline is read, and every verb: `where`, `sort-by`, `select`, `get`, `first`, `map`, `filter`, `reduce`, the text verbs. |
 | [Decisions and loops](msh-control.md) | `if` and `match` as values, every kind of pattern, how a `match` is checked for missed cases, `for` and `while`. |
 | [Functions](msh-functions.md) | `def` and `fn`, the input `$in`, blocks, functions that make functions, what a function can and cannot see, recursion. |
@@ -116,6 +116,23 @@ error: cannot add a int and a string
 2
 > "there are " + (str ($files | len)) + " files"
 there are 3 files
+```
+
+A number is an int or a float, and a float is a double: `0.1 + 0.2` is
+not `0.3`. Where a sum must be right, an **exact number** is kept
+exactly, as a fraction of whole numbers of any size, with the same
+operators. It is made from text, never from a float, since a float is
+not the decimal it was written as.
+([Exact numbers](msh-values.md#exact-numbers), and [Exact
+arithmetic](arithmetic.md) for how it works and how to read an answer)
+
+```msh
+> 0.1 + 0.2
+0.30000000000000004
+> (exact "0.1") + (exact "0.2")
+0.3
+> (exact 1) / 3 * 3 == 1
+true
 ```
 
 `if` and `match` choose, and each is a value.

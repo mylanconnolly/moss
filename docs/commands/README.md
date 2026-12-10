@@ -320,12 +320,26 @@ For the Help application: the documentation that ships with the system.
 
 ## Arithmetic
 
-Sums worked out exactly, with fractions of whole numbers of any size and no rounding on the way.
+Sums worked out exactly, with fractions of whole numbers of any size and no rounding on the way, and exact numbers for a script. [Exact arithmetic](../arithmetic.md) is the guide to them.
 
 | Command | What it does |
 |---|---|
 | [`calc`](calc.md) | Work a sum out, exactly. |
 | [`calc-back`](calc-back.md) | Take the last character off a sum. |
+| [`exact`](exact.md) | Make an exact number. |
+| [`exact-abs`](exact-abs.md) | The size of an exact number, without its sign. |
+| [`exact-acos`](exact-acos.md) | The angle whose cosine is an exact number, in radians. |
+| [`exact-asin`](exact-asin.md) | The angle whose sine is an exact number, in radians. |
+| [`exact-atan`](exact-atan.md) | The angle whose tangent is an exact number, in radians. |
+| [`exact-cos`](exact-cos.md) | The cosine of an exact number of radians. |
+| [`exact-exp`](exact-exp.md) | `e` to the power of an exact number. |
+| [`exact-ln`](exact-ln.md) | The natural logarithm of an exact number. |
+| [`exact-log`](exact-log.md) | The logarithm to the base 10 of an exact number. |
+| [`exact-pow`](exact-pow.md) | One exact number to the power of another. |
+| [`exact-sin`](exact-sin.md) | The sine of an exact number of radians. |
+| [`exact-sqrt`](exact-sqrt.md) | The square root of an exact number, exactly. |
+| [`exact-tan`](exact-tan.md) | The tangent of an exact number of radians. |
+| [`exact-write`](exact-write.md) | Write an exact number in decimal, to as many figures as asked. |
 
 ## Users
 

@@ -262,7 +262,7 @@ error: first: count is two, not int
 > "x" | reverse
 error: reverse: input is x, not list
 > int [1]
-error: int: value is a list, not string | int | float
+error: int: value is a list, not string | int | float | exact
 > range
 error: range: from expected
 ```

@@ -1,14 +1,17 @@
 //! calc: the `calc` command, exact arithmetic for a script
-//! (lib/calc.zig). In every program that runs one: it asks nothing of
-//! anything.
+//! (lib/calc.zig), and the exact numbers' commands (`exact`,
+//! `exact-write`, `exact-sqrt`, ...: lib/mshexact.zig, where the
+//! language's own tests reach them too). In every program that runs one:
+//! they ask nothing of anything.
 
 const std = @import("std");
 const mosslib = @import("mosslib");
 const mshl = mosslib.mshl;
 const calc = mosslib.calc;
+const exact = mosslib.mshexact;
 const Value = mshl.Value;
 
-pub const command_names = [_][]const u8{ "calc", "calc-back" };
+pub const command_names = [_][]const u8{ "calc", "calc-back" } ++ exact.command_names;
 
 /// What `calc` answers. `whole`: `text` is all of the value (it ended,
 /// or its repeating part is marked), not a cut of it. `approx`: `text`
@@ -22,12 +25,14 @@ pub const Refusal = struct { why: enum { syntax, divide_by_zero, not_real, canno
 const result = mshl.resultShape(mshl.shapeOf(Answer), mshl.shapeOf(Refusal));
 
 pub fn signature(name: []const u8) ?mshl.Signature {
+    if (exact.signature(name)) |sig| return sig;
     if (std.mem.eql(u8, name, "calc-back")) return .{ .params = &.{.{ .name = "expression", .shape = .string }}, .ret = .string };
     if (!std.mem.eql(u8, name, "calc")) return null;
     return .{ .params = &.{ .{ .name = "expression", .shape = .string }, .{ .name = "figures", .shape = .int, .optional = true } }, .ret = result };
 }
 
-pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!?Value {
+pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
+    if (try exact.call(it, name, args, input)) |v| return v;
     // `calc-back TEXT`: a sum with its last character taken off, a
     // whole character (`×` is two bytes): a calculator's delete key.
     if (std.mem.eql(u8, name, "calc-back")) {

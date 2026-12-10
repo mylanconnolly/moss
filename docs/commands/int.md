@@ -3,12 +3,15 @@
 Make a whole number of a string or a float.
 
 ```sig
-int [value?: string | int | float] (input?: string | int | float)
+int [value?: string | int | float | exact] (input?: string | int | float | exact)
     -> ok int | err string
 ```
 
 Reads a string as a whole number, or drops the fraction of a
-float. Because a string may not be a number, the answer is a result:
+float. An [exact number](../msh-values.md#exact-numbers) that is a
+whole number is its int; one that is not is an `err`, as a string with
+a fraction is (`round`, `floor` or `ceil` first say which whole number
+to take). Because a string may not be a number, the answer is a result:
 handle the `err`, or use `?` to say that a bad number is a failure.
 
 Only digits are read. A size suffix is part of the language's own
@@ -18,7 +21,7 @@ numbers, not of a string: `int "4kb"` is an `err`.
 
 | Argument | |
 |---|---|
-| `value` | A string, int or float, when it is not taken from the pipe. Give one or the other. |
+| `value` | A string, int, float or exact number, when it is not taken from the pipe. Give one or the other. |
 | input | The same, from the pipe. |
 
 ## Answers
@@ -43,6 +46,10 @@ err not a number: forty-two
 err not a number: 4kb
 > "7" | int
 7
+> int (exact "12/4")
+3
+> int (exact "5/2")
+err not a whole number: 2.5
 ```
 
 ## Needs

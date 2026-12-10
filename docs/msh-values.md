@@ -22,6 +22,7 @@ lines under it are what the interpreter printed. This is one page of
 |---|---|---|
 | `int` | `42`, `-5`, `4kb` | 64-bit, signed. |
 | `float` | `1.5`, `2e3` | A double. |
+| `exact` | `exact "0.1"`, `exact 2` | A number kept exactly: see [Exact numbers](#exact-numbers). |
 | `string` | `"hi there"`, or a bare word: `moss` | UTF-8 text. |
 | `bool` | `true`, `false` | |
 | `nothing` | `null`, `nothing` | The absent value. |
@@ -38,6 +39,8 @@ lines under it are what the interpreter printed. This is one page of
 int
 > type 1.5
 float
+> type (exact "1/3")
+exact
 > type moss
 string
 > type true
@@ -294,6 +297,193 @@ err not a number: forty-two
 ok 1.5
 > int (round 2.6)
 3
+```
+
+### Exact numbers
+
+A float is a binary fraction of 53 bits, so most decimals are not
+floats at all: `0.1` is stored as the double nearest a tenth, and the
+small errors add up where anyone can see them. An **exact number** is
+the system's [exact arithmetic](arithmetic.md) as a value: a fraction
+of two whole numbers of any size, kept in lowest terms, or one times
+`π`, a square root, a power of `e` or a logarithm, or an expression of
+those that gives as many true digits as are asked for. Nothing is
+rounded while it is worked on. How the value is kept and how to read
+what it shows (`0.(3)`, `…`, `≈`) is on that page; this is how a
+script uses it.
+
+`exact` makes one, from an int or from text in the calculator's
+syntax (`"0.1"`, `"1/3"`, `"sqrt(2)*pi"`, `"pi"`, `"e"`). The
+operators work on it, and an int beside it is taken exactly.
+
+```msh
+> 0.1 + 0.2 == 0.3
+false
+> (exact "0.1") + (exact "0.2") == (exact "0.3")
+true
+> (exact 1) / 3
+0.(3)
+> (exact "1/3") * 3
+1
+> 2 - (exact "1/2")
+1.5
+> exact "22/7"
+3.(142857)
+> exact "pi"
+3.141592653589793238462643383279502884197…
+> -(exact "1/3")
+-0.(3)
+> (exact "7/2") % 2
+1.5
+```
+
+`exact` does not take a float, and nothing mixes a float with an
+exact number. A float is not the number it was written as (`0.1` is
+0.1000000000000000055511151231257827…), so making it exact would be
+exact arithmetic on the wrong number, and doing it silently would hide
+exactly the error this is for. By the time a command sees `0.1` it is
+already the float, so the number is written as text instead:
+
+```msh
+> exact 0.1
+error: exact: a float is not exact (0.1 as a float is not one tenth): write the number as text, exact "0.1", or make the exact number a float with `float`
+> (exact 1) + 0.5
+error: + of a float and an exact number: a float is not exact (0.1 as a float is not one tenth): write the number as text, exact "0.1", or make the exact number a float with `float`
+> (exact 1) + (exact "0.5")
+1.5
+> exact "1/0"
+error: exact: division by zero
+> exact "1 +"
+error: exact: not a number: "1 +" (it stops making sense at byte 3)
+```
+
+There is no `^` in msh; a power, a root and the functions are
+commands, each named `exact-` and then the calculator's name for it:
+[`exact-pow`](commands/exact-pow.md), [`exact-sqrt`](commands/exact-sqrt.md),
+`exact-sin`, `exact-cos`, `exact-tan`, `exact-asin`, `exact-acos`,
+`exact-atan`, `exact-ln`, `exact-log` (base 10), `exact-exp` and
+`exact-abs`. Each takes an exact number, an int or text, and answers an
+exact number. Angles are in radians. What has an exact answer gets it:
+
+```msh
+> exact-sqrt 2
+1.414213562373095048801688724209698078569…
+> (exact-sqrt 2) * (exact-sqrt 8)
+4
+> exact-sin (exact "pi/6")
+0.5
+> exact-ln (exact-exp 5)
+5
+> exact-pow 2 10
+1024
+> exact-pow (exact "2/3") -3
+3.375
+> exact-sqrt -1
+error: exact-sqrt: the answer is not a real number
+```
+
+**Comparisons are right or they refuse.** Two fractions are compared
+exactly, and so are two values of one kind (`π/2` and `π/3`). Anything
+else is compared by working out the difference, to more and more
+digits, until it is seen to be above or below zero. A difference that
+is zero but was not seen to be (`sin(1)^2 + cos(1)^2` is 1, and is
+not simplified to it) never comes down on one side; after about 1,200
+digits the line fails, saying it cannot tell, rather than answer
+`true` or `false` by a guess. A `match` arm that is an int matches an
+exact number equal to it.
+
+```msh
+> (exact "1/3") < (exact "0.3334")
+true
+> (exact-sqrt 2) > (exact "1.41421356237")
+true
+> (exact "pi") < (exact "355/113")
+true
+> (exact "4/2") == 2
+true
+> (exact "sin(1)^2 + cos(1)^2") == 1
+error: ==: cannot tell these exact numbers apart: they agree to as many digits as this works to (about 1,200) and may be equal
+> match (exact "6/3") { 2 => "two"; _ => "other" }
+two
+> [(exact "1/2"), 0, (exact "1/3")] | sort
+0
+0.(3)
+0.5
+```
+
+**Getting it out.** `str`, a string's `${...}` and the prompt write
+it as the calculator does, to 40 significant figures: the whole of
+it when it ends or repeats, cut and marked `…` when it does not.
+[`exact-write`](commands/exact-write.md) writes it to as many figures
+as are asked for, as the record [`calc`](commands/calc.md) answers.
+`int` gives the int an exact whole number is, and an `err` for one
+that is not whole; `round`, `floor` and `ceil` take it to an exact
+whole number first (a half rounds away from zero). `float` gives the
+nearest float. Each of those is decided exactly, or refused when the
+value cannot be told from the edge between two answers.
+
+```msh
+> str ((exact 1) / 7)
+0.(142857)
+> exact-write (exact "1/3") 10 | to-data
+{text: "0.(3)", whole: true, fraction: "1/3", approx: false, exact: ""}
+> (exact-write (exact "1/7") 4).text
+0.1428…
+> (exact-write (exact-sqrt 2) 6).text
+1.41421…
+> (exact-write (exact-sqrt 8) 6).exact
+2√2
+> int (exact "4/2")
+2
+> int (exact "5/2")
+err not a whole number: 2.5
+> round (exact "5/2")
+3
+> floor ((exact "pi") * 1000)
+3141
+> int (floor (exact-sqrt 2))
+1
+> float (exact "1/3")
+0.3333333333333333
+```
+
+An exact number is data. `to-data` writes it as the code that makes
+it, and `from-data` reads that back to the same value; JSON has no
+exact numbers and `to-json` refuses one. A shape names it `exact`.
+
+```msh
+> exact "1/3" | to-data
+(exact "1/3")
+> exact-sqrt 2 | to-data
+(exact "sqrt(2)")
+> let v = (exact "pi/7"); ($v | to-data | from-data) == $v
+true
+> def half [x: exact] { $x / 2 }; half (exact 3)
+1.5
+> half 3
+error: half: x is 3, not exact
+```
+
+**What it costs.** An exact number is much slower than an int or a
+float. A loop of 10,000 turns that adds `0.1` takes about 9 ms exact
+against 0.6 ms with ints or floats (about 0.8 µs a step against
+0.06 µs, ReleaseSafe on an x86_64 laptop); a comparison of two
+fractions about 0.2 µs more than one of ints, and one that has to work
+out `√2` against a fraction about 3 µs. Sums whose fractions grow
+cost more as they grow: adding `1/n` for n up to 2,000 takes about
+120 ms. A loop's memory does not grow with its length: each step works
+in memory of its own, given back when it ends.
+
+**Bounds.** A value too large to keep is refused, as an error that
+says so, never kept or quietly rounded: a fraction past 400,000 bits
+(about 120,000 digits), an expression more than 400 steps deep or
+past 2,000 steps in all (squaring an expression doubles it). To go on,
+write the value out to the digits you need with `exact-write` and
+start again from them.
+
+```msh
+> let x = (exact "3/7"); for i in (range 0 40) { let x = $x * $x }
+error: *: too large to work with exactly (a fraction past 400000 bits, an expression past 2000 steps or 400 deep, or a step past 2^40 bits); write it out with exact-write and start again from its digits
 ```
 
 ## Strings
@@ -834,9 +1024,16 @@ be read back as a value, use [`to-data`](msh-data.md).
 
 ## Known limits
 
-- There are two kinds of number and nothing above them: no big
-  integers, no exact decimals. An int and a float compared past 2^53
-  lose precision, as doubles do.
+- An int is 64 bits and a float a double; a number past those, or a
+  decimal that must be right, is an [exact number](#exact-numbers),
+  made with `exact`, and is far slower. A decimal written in a script
+  (`0.1`) is a float, not an exact number: whether plain decimals
+  should be exact is an open question, not decided. An int and a float
+  compared past 2^53 lose precision, as doubles do.
+- An exact number and a float do not mix, and two exact numbers that
+  are equal but are not seen to be cannot be compared (the line
+  fails). `exact` reads text, not a float, so there is no exact number
+  of a float's value except by writing its digits.
 - `nan` and infinity cannot be written and no operation makes them.
 - No digit separators, and an int is shown in tens however it was
   written: there is no verb yet that shows one in sixteens or twos.

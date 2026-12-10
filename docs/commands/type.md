@@ -8,7 +8,7 @@ type [value?: any] (input?: any)
 ```
 
 The name of a value's type, as a string: one of `nothing`, `bool`,
-`int`, `float`, `string`, `bytes`, `list`, `record`, `table`,
+`int`, `float`, `exact`, `string`, `bytes`, `list`, `record`, `table`,
 `function`, `result`, `shape`, or for a handle the kind of thing it
 stands for.
 

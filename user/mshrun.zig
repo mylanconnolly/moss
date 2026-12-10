@@ -244,7 +244,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (try jscmds.call(it, name, args, input)) |v| return v;
     if (try pickcmds.call(it, name, args, input)) |v| return v;
     if (try helpcmds.call(it, name, args, input)) |v| return v;
-    if (try calccmds.call(it, name, args)) |v| return v;
+    if (try calccmds.call(it, name, args, input)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     return null;
 }

@@ -21,6 +21,7 @@ pub const heapalloc = @import("heapalloc.zig");
 pub const settings = @import("settings.zig");
 pub const sntp = @import("sntp.zig");
 pub const calc = @import("calc.zig");
+pub const mshexact = @import("mshexact.zig");
 pub const tls = @import("tls.zig");
 pub const tthint = @import("tthint.zig");
 pub const usercred = @import("usercred.zig");
@@ -64,6 +65,7 @@ test {
     _ = settings;
     _ = sntp;
     _ = calc;
+    _ = mshexact;
     _ = tls;
     _ = tthint;
     _ = usercred;

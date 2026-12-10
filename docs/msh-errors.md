@@ -298,7 +298,7 @@ answering.
 
 ```msh
 > int [1]
-error: int: value is a list, not string | int | float
+error: int: value is a list, not string | int | float | exact
 ```
 
 ## Known limits

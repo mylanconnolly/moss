@@ -2584,6 +2584,469 @@ pub fn calculate(a: Allocator, src: []const u8, figures: usize, at: ?*usize) Err
     return writeVal(a, try eval(a, src, at), figures);
 }
 
+// ------------------------------------------------------- kept values
+//
+// A script keeps a value from one line to the next and copies it about
+// as it likes: into a list, out of a function, into a name that lives
+// for the session. A value of big numbers and pointers would have to be
+// followed everywhere it went. So a value a script holds is kept flat:
+// a run of bytes (`flatten`) that `unflatten` makes into a value again.
+// It holds no pointer, so copying it is copying bytes. A fraction is
+// kept in lowest terms, so one fraction is always the same bytes.
+
+/// The most bytes a kept value may take: two fractions of `max_bits`
+/// each fit with room to spare.
+pub const max_flat = 256 << 10;
+/// The most steps the expression of a kept value may have, each counted
+/// every time it is reached: `x * x` of an expression is twice its
+/// steps, so squaring one again and again is refused here and not left
+/// to grow without bound.
+pub const max_flat_nodes = 2000;
+
+const Limb = std.math.big.Limb;
+
+const Flat = struct {
+    a: Allocator,
+    out: std.ArrayList(u8) = .empty,
+    nodes: usize = 0,
+
+    fn bytes(f: *Flat, s: []const u8) Error!void {
+        if (f.out.items.len + s.len > max_flat) return Error.TooLarge;
+        try f.out.appendSlice(f.a, s);
+    }
+
+    fn byte(f: *Flat, b: u8) Error!void {
+        try f.bytes(&.{b});
+    }
+
+    fn int(f: *Flat, x: *const Int) Error!void {
+        const c = x.toConst();
+        try f.byte(if (c.positive) 0 else 1);
+        const n: u32 = @intCast(c.limbs.len);
+        try f.bytes(std.mem.asBytes(&n));
+        try f.bytes(std.mem.sliceAsBytes(c.limbs));
+    }
+
+    fn num(f: *Flat, x: Num) Error!void {
+        try f.int(&x.n);
+        try f.int(&x.d);
+    }
+
+    fn val(f: *Flat, v: Val) Error!void {
+        try f.num(v.q);
+        try f.byte(@intFromEnum(std.meta.activeTag(v.irr)));
+        switch (v.irr) {
+            .one, .pi => {},
+            .sqrt => |n| try f.int(&n),
+            .exp, .ln => |r| try f.num(r),
+            .tree => |t| try f.node(t),
+        }
+    }
+
+    fn node(f: *Flat, n: *const Node) Error!void {
+        f.nodes += 1;
+        if (f.nodes > max_flat_nodes) return Error.TooLarge;
+        try f.byte(@intFromEnum(std.meta.activeTag(n.op)));
+        switch (n.op) {
+            .leaf => |v| try f.val(v),
+            .add, .mul, .div => |k| {
+                try f.node(k[0]);
+                try f.node(k[1]);
+            },
+            .powi => |p| {
+                try f.bytes(std.mem.asBytes(&p.n));
+                try f.node(p.x);
+            },
+            .powq => |p| {
+                try f.num(p.y);
+                try f.node(p.x);
+            },
+            .func => |fx| {
+                try f.byte(@intFromEnum(fx.f));
+                try f.node(fx.x);
+            },
+        }
+    }
+};
+
+/// `v` as bytes that hold no pointer, for keeping (see above).
+/// `Error.TooLarge` past `max_flat` bytes or `max_flat_nodes` steps.
+pub fn flatten(a: Allocator, v: Val) Error![]const u8 {
+    var f: Flat = .{ .a = a };
+    try f.val(v);
+    return f.out.items;
+}
+
+const Unflat = struct {
+    a: Allocator,
+    src: []const u8,
+    at: usize = 0,
+
+    fn take(u: *Unflat, n: usize) Error![]const u8 {
+        if (n > u.src.len - u.at) return Error.Syntax;
+        defer u.at += n;
+        return u.src[u.at..][0..n];
+    }
+
+    fn byte(u: *Unflat) Error!u8 {
+        return (try u.take(1))[0];
+    }
+
+    fn int(u: *Unflat) Error!Int {
+        const positive = try u.byte() == 0;
+        const n = std.mem.bytesToValue(u32, try u.take(4));
+        if (n == 0) return Error.Syntax;
+        const raw = try u.take(@as(usize, n) * @sizeOf(Limb));
+        const limbs = try u.a.alloc(Limb, n);
+        @memcpy(std.mem.sliceAsBytes(limbs), raw);
+        const c: std.math.big.int.Const = .{ .limbs = limbs, .positive = positive };
+        return c.toManaged(u.a);
+    }
+
+    fn num(u: *Unflat) Error!Num {
+        const n = try u.int();
+        return .{ .n = n, .d = try u.int() };
+    }
+
+    fn val(u: *Unflat) Error!Val {
+        const q = try u.num();
+        const tag = std.enums.fromInt(std.meta.Tag(Irr), try u.byte()) orelse return Error.Syntax;
+        return .{ .q = q, .irr = switch (tag) {
+            .one => .one,
+            .pi => .pi,
+            .sqrt => .{ .sqrt = try u.int() },
+            .exp => .{ .exp = try u.num() },
+            .ln => .{ .ln = try u.num() },
+            .tree => .{ .tree = try u.node() },
+        } };
+    }
+
+    fn node(u: *Unflat) Error!*const Node {
+        const Tag = std.meta.Tag(@FieldType(Node, "op"));
+        const tag = std.enums.fromInt(Tag, try u.byte()) orelse return Error.Syntax;
+        return mkNode(u.a, switch (tag) {
+            .leaf => .{ .leaf = try u.val() },
+            .add => .{ .add = .{ try u.node(), try u.node() } },
+            .mul => .{ .mul = .{ try u.node(), try u.node() } },
+            .div => .{ .div = .{ try u.node(), try u.node() } },
+            .powi => blk: {
+                const n = std.mem.bytesToValue(i64, try u.take(8));
+                break :blk .{ .powi = .{ .n = n, .x = try u.node() } };
+            },
+            .powq => blk: {
+                const y = try u.num();
+                break :blk .{ .powq = .{ .y = y, .x = try u.node() } };
+            },
+            .func => blk: {
+                const f = std.enums.fromInt(Func, try u.byte()) orelse return Error.Syntax;
+                break :blk .{ .func = .{ .f = f, .x = try u.node() } };
+            },
+        });
+    }
+};
+
+/// The value `flatten` kept. Its parts are made in `a`.
+pub fn unflatten(a: Allocator, bytes: []const u8) Error!Val {
+    var u: Unflat = .{ .a = a, .src = bytes };
+    const v = try u.val();
+    if (u.at != bytes.len) return Error.Syntax;
+    return v;
+}
+
+/// The whole number a kept value is, when it is one that fits an i64;
+/// read from the bytes, with nothing made.
+pub fn flatInt(bytes: []const u8) ?i64 {
+    const L = @sizeOf(Limb);
+    // n: a sign, a count, the limbs; d: the same; then the kind.
+    if (bytes.len < 5) return null;
+    const nl = std.mem.bytesToValue(u32, bytes[1..5]);
+    if (nl != 1 or L > 8) return null;
+    const d_at = 5 + L;
+    if (bytes.len != d_at + 5 + L + 1) return null;
+    if (bytes[d_at] != 0 or std.mem.bytesToValue(u32, bytes[d_at + 1 ..][0..4]) != 1) return null;
+    if (std.mem.bytesToValue(Limb, bytes[d_at + 5 ..][0..L]) != 1) return null;
+    if (bytes[bytes.len - 1] != @intFromEnum(std.meta.Tag(Irr).one)) return null;
+    const m: u64 = std.mem.bytesToValue(Limb, bytes[5..][0..L]);
+    if (bytes[0] == 0) return std.math.cast(i64, m);
+    if (m == @as(u64, 1) << 63) return std.math.minInt(i64);
+    return -(std.math.cast(i64, m) orelse return null);
+}
+
+/// `v` written as a sum `eval` reads back to the same value: `1/3`,
+/// `(3/4)*pi`, `sqrt(2)`, `((1) + (sqrt(3)))`. Not for reading: it is
+/// the form a value is saved in as text.
+pub fn source(a: Allocator, v: Val) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try srcVal(a, &out, v);
+    return out.items;
+}
+
+fn srcNum(a: Allocator, out: *std.ArrayList(u8), x: Num) Error!void {
+    try out.appendSlice(a, try dec(a, x.n));
+    if (!x.isWhole()) {
+        try out.append(a, '/');
+        try out.appendSlice(a, try dec(a, x.d));
+    }
+}
+
+fn srcVal(a: Allocator, out: *std.ArrayList(u8), v: Val) Error!void {
+    if (v.irr == .one) return srcNum(a, out, v.q);
+    if (!v.q.isOne()) {
+        try out.append(a, '(');
+        try srcNum(a, out, v.q);
+        try out.appendSlice(a, ")*");
+    }
+    switch (v.irr) {
+        .one => unreachable,
+        .pi => try out.appendSlice(a, "pi"),
+        .sqrt => |n| try out.print(a, "sqrt({s})", .{try dec(a, n)}),
+        .exp, .ln => |r| {
+            try out.appendSlice(a, if (v.irr == .exp) "exp(" else "ln(");
+            try srcNum(a, out, r);
+            try out.append(a, ')');
+        },
+        .tree => |t| try srcNode(a, out, t),
+    }
+}
+
+fn srcNode(a: Allocator, out: *std.ArrayList(u8), n: *const Node) Error!void {
+    switch (n.op) {
+        .leaf => |v| {
+            try out.append(a, '(');
+            try srcVal(a, out, v);
+            try out.append(a, ')');
+        },
+        .add, .mul, .div => |k| {
+            try out.append(a, '(');
+            try srcNode(a, out, k[0]);
+            try out.appendSlice(a, switch (n.op) {
+                .add => " + ",
+                .mul => " * ",
+                else => " / ",
+            });
+            try srcNode(a, out, k[1]);
+            try out.append(a, ')');
+        },
+        .powi => |p| {
+            try out.append(a, '(');
+            try srcNode(a, out, p.x);
+            try out.print(a, ")^({d})", .{p.n});
+        },
+        .powq => |p| {
+            try out.append(a, '(');
+            try srcNode(a, out, p.x);
+            try out.appendSlice(a, ")^(");
+            try srcNum(a, out, p.y);
+            try out.append(a, ')');
+        },
+        .func => |f| {
+            try out.appendSlice(a, @tagName(f.f));
+            try out.append(a, '(');
+            try srcNode(a, out, f.x);
+            try out.append(a, ')');
+        },
+    }
+}
+
+/// A whole number, as a value.
+pub fn fromInt(a: Allocator, i: i64) Error!Val {
+    return rational(try Num.fromInt(a, i));
+}
+
+/// A function of a value: `sqrt`, `sin`, ... as the calculator has it.
+pub fn func(a: Allocator, f: Func, x: Val) Error!Val {
+    return apply(a, f, x);
+}
+
+/// Whether `v` has a value that can be worked out at all: a tree is
+/// worked out once as an interval, with more bits until no step on the
+/// way needs to know more than it can (a division by a value that
+/// cannot be told from zero never can: `1/(sin(1)^2 + cos(1)^2 - 1)`
+/// is `Error.Undecidable`). `calc` finds that out when it writes an
+/// answer; a value a script keeps is checked when it is made, so that
+/// a value is never kept that nothing can use. A value that is zero and
+/// not seen to be (`sin(1)^2 + cos(1)^2 - 1`) passes: its interval is
+/// there, about zero.
+pub fn check(a: Allocator, v: Val) Error!void {
+    if (v.irr != .tree) return;
+    const b = bitsFor(20);
+    var ev: Ev = .{ .a = a, .p = b.first };
+    while (true) {
+        if (ev.node(v.irr.tree)) |_| return else |err| switch (err) {
+            error.NeedPrecision => {},
+            else => |e| return e,
+        }
+        if (ev.p >= b.cap) return Error.Undecidable;
+        ev.p = @min(2 * ev.p, b.cap);
+    }
+}
+
+/// The sign of `v`: -1, 0 or 1. A value that is not seen to be zero
+/// and cannot be told from it is `Error.Undecidable`, never a guess.
+pub fn signVal(a: Allocator, v: Val) Error!i32 {
+    return signOf(a, v);
+}
+
+/// `x` against `y`. Fractions, and values of one kind (`π/2` and `π`),
+/// are compared exactly; anything else by the sign of the difference,
+/// worked out as an interval with more bits until it is on one side of
+/// zero. Two values that are equal and not seen to be (`sin(1)^2 +
+/// cos(1)^2` and `1`) are `Error.Undecidable`.
+pub fn compare(a: Allocator, x: Val, y: Val) Error!std.math.Order {
+    if (x.irr == .one and y.irr == .one) return order(a, x.q, y.q);
+    const s = try signOf(a, try vSub(a, x, y));
+    return std.math.order(s, 0);
+}
+
+/// Which whole number a value is taken to: `floor` the one at most it,
+/// `ceil` the one at least it, `trunc` toward zero, `round` the nearest
+/// with a half away from zero (as `2.5` is `3`).
+pub const Rounding = enum { floor, ceil, trunc, round };
+
+fn wholeNum(a: Allocator, x: Num, r: Rounding) Error!Int {
+    var q = try Int.init(a);
+    var rem = try Int.init(a);
+    switch (r) {
+        .floor => try q.divFloor(&rem, &x.n, &x.d),
+        .trunc => try q.divTrunc(&rem, &x.n, &x.d),
+        .ceil => {
+            var n = try x.n.cloneWithDifferentAllocator(a);
+            n.negate();
+            try q.divFloor(&rem, &n, &x.d);
+            q.negate();
+        },
+        .round => {
+            // sign × floor(|x| + 1/2) = sign × floor((2|n| + d) / 2d).
+            var n = try x.n.cloneWithDifferentAllocator(a);
+            n.abs();
+            try n.shiftLeft(&n, 1);
+            try n.add(&n, &x.d);
+            var d2 = try Int.init(a);
+            try d2.shiftLeft(&x.d, 1);
+            try q.divFloor(&rem, &n, &d2);
+            if (x.negative()) q.negate();
+        },
+    }
+    return q;
+}
+
+/// `wholeNum` of an interval's end, which may be far too small to be
+/// worth making into a fraction.
+fn dyWhole(a: Allocator, d: Dy, r: Rounding) Error!Int {
+    if (d.isZero()) return Int.initSet(a, 0);
+    if (d.top() > max_bits) return Error.TooLarge;
+    if (d.top() < -2) {
+        // Under a quarter in size.
+        const pos = d.sign() > 0;
+        return Int.initSet(a, @as(i64, switch (r) {
+            .floor => if (pos) 0 else -1,
+            .ceil => if (pos) 1 else 0,
+            .trunc, .round => 0,
+        }));
+    }
+    return wholeNum(a, try dyNum(a, d), r);
+}
+
+/// `v` taken to a whole number. A value that is not a fraction is
+/// worked out until both ends of its interval go to the same whole
+/// number; one exactly on the edge (a whole number for `floor`, a half
+/// for `round`) that was not seen to be is `Error.Undecidable`.
+pub fn toWhole(a: Allocator, v: Val, r: Rounding) Error!Val {
+    if (v.irr == .one) return rational(.{ .n = try wholeNum(a, v.q, r), .d = try Int.initSet(a, 1) });
+    const n = try toNode(a, v);
+    const b = bitsFor(20);
+    var cap = b.cap;
+    var ev: Ev = .{ .a = a, .p = b.first };
+    while (true) {
+        if (ev.node(n)) |x| {
+            const lo = try dyWhole(a, x.lo, r);
+            const hi = try dyWhole(a, x.hi, r);
+            if (lo.order(hi) == .eq) return rational(.{ .n = lo, .d = try Int.initSet(a, 1) });
+            // A large value needs as many bits as it has before its
+            // last whole digit is known.
+            const t = @max(x.lo.top(), x.hi.top());
+            if (t > 0) cap = @max(cap, b.cap + @as(usize, @intCast(t)));
+        } else |err| switch (err) {
+            error.NeedPrecision => {},
+            else => |e| return e,
+        }
+        if (ev.p >= cap) return Error.Undecidable;
+        ev.p = @min(2 * ev.p, cap);
+    }
+}
+
+/// The nearest double to a fraction (ties to even), or ±inf past the
+/// largest.
+fn numF64(a: Allocator, x: Num) Error!f64 {
+    if (x.isZero()) return 0;
+    var n = try x.n.cloneWithDifferentAllocator(a);
+    n.abs();
+    const bn: i64 = @intCast(n.bitCountAbs());
+    const bd: i64 = @intCast(x.d.bitCountAbs());
+    // n·2^k/d is then at least 2^52 and under 2^54; never past 2^-1074
+    // for its last bit, the least a double has.
+    var k: i64 = @min(53 - (bn - bd), 1074);
+    var q = try Int.init(a);
+    var rem = try Int.init(a);
+    var bot = try Int.init(a);
+    while (true) {
+        var top = try n.cloneWithDifferentAllocator(a);
+        try bot.copy(x.d.toConst());
+        if (k >= 0) try top.shiftLeft(&top, @intCast(k)) else try bot.shiftLeft(&bot, @intCast(-k));
+        try q.divFloor(&rem, &top, &bot);
+        if (q.bitCountAbs() > 53) {
+            k -= 1;
+            continue;
+        }
+        break;
+    }
+    try rem.shiftLeft(&rem, 1);
+    const half = rem.order(bot);
+    if (half == .gt or (half == .eq and q.isOdd())) try q.addScalar(&q, 1);
+    const m = q.toConst().toInt(u64) catch unreachable;
+    if (-k > 2000) return if (x.negative()) -std.math.inf(f64) else std.math.inf(f64);
+    const f = std.math.ldexp(@as(f64, @floatFromInt(m)), @intCast(-k));
+    return if (x.negative()) -f else f;
+}
+
+fn dyF64(a: Allocator, d: Dy) Error!f64 {
+    if (d.isZero()) return 0;
+    const s: f64 = @floatFromInt(d.sign());
+    if (d.top() > 1100) return s * std.math.inf(f64);
+    // Under half the least double: it is zero.
+    if (d.top() < -1080) return s * 0.0;
+    return numF64(a, try dyNum(a, d));
+}
+
+/// The double nearest `v` (ties to even). `Error.TooLarge` past the
+/// largest double; `Error.Undecidable` for a value exactly half way
+/// between two doubles that was not seen to be.
+pub fn toFloat(a: Allocator, v: Val) Error!f64 {
+    if (v.irr == .one) {
+        const f = try numF64(a, v.q);
+        if (std.math.isInf(f)) return Error.TooLarge;
+        return f;
+    }
+    const n = try toNode(a, v);
+    const b = bitsFor(20);
+    var ev: Ev = .{ .a = a, .p = b.first };
+    while (true) {
+        if (ev.node(n)) |x| {
+            const lo = try dyF64(a, x.lo);
+            const hi = try dyF64(a, x.hi);
+            if (lo == hi) {
+                if (std.math.isInf(lo)) return Error.TooLarge;
+                return lo;
+            }
+        } else |err| switch (err) {
+            error.NeedPrecision => {},
+            else => |e| return e,
+        }
+        if (ev.p >= b.cap) return Error.Undecidable;
+        ev.p = @min(2 * ev.p, b.cap);
+    }
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -3187,4 +3650,123 @@ test "calc: a power too large to be exact is written in digits, and small ones s
     // Under the bound, a power is still a fraction: 2^100000 is exact.
     try testing.expect((try eval(a, "2^100000", null)).isRational());
     try testing.expect(!(try eval(a, "2^(10^7)", null)).isRational());
+}
+
+test "calc: a kept value is bytes that make the same value again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "0",              "-7",                  "1/3",        "-22/7",             "123456789012345678901234567890/7",
+        "pi",             "-3*pi/4",             "sqrt(2)",    "2*sqrt(18)/3",      "e",
+        "exp(-1/2)",      "ln(2)",               "-ln(10)/3",  "sqrt(2) + sqrt(3)", "sin(1)^2 + cos(1)^2",
+        "2^(1/3)",        "(1 + 1/1e9)^1e9",     "pi/sqrt(2)", "abs(sin(-1))",      "1/(pi + 1)",
+        "atan(1/2) - pi", "(sqrt(2) + 1)^(2/3)", "log(7)",     "-asin(1/3) * e",    "tan(1)^3 / 2",
+    }) |src| {
+        const v = eval(a, src, null) catch |e| {
+            std.debug.print("{s}: {}\n", .{ src, e });
+            return e;
+        };
+        const flat = try flatten(a, v);
+        const back = try unflatten(a, flat);
+        try testing.expectEqualSlices(u8, flat, try flatten(a, back));
+        const want = try writeVal(a, v, 30);
+        try testing.expectEqualStrings(want.text, (try writeVal(a, back, 30)).text);
+        // And as text: what to-data saves, read back.
+        const text = try source(a, v);
+        const again = eval(a, text, null) catch |e| {
+            std.debug.print("{s} -> {s}: {}\n", .{ src, text, e });
+            return e;
+        };
+        try testing.expectEqualStrings(want.text, (try writeVal(a, again, 30)).text);
+        try testing.expectEqual(std.math.Order.eq, compare(a, v, again) catch |e| blk: {
+            // A tree against its own reading is not always seen equal.
+            try testing.expectEqual(Error.Undecidable, e);
+            break :blk .eq;
+        });
+    }
+    try testing.expectEqualStrings("1/3", try source(a, try eval(a, "2/6", null)));
+    try testing.expectEqualStrings("(-3/4)*pi", try source(a, try eval(a, "-3*pi/4", null)));
+    try testing.expectEqualStrings("((sqrt(2)) + (sqrt(3)))", try source(a, try eval(a, "sqrt(2) + sqrt(3)", null)));
+    // Squaring an expression doubles its steps: refused, not grown.
+    var x = try eval(a, "sqrt(2) + sqrt(3)", null);
+    var i: usize = 0;
+    var err: ?Error = null;
+    while (i < 30) : (i += 1) {
+        x = try vMul(a, x, x);
+        _ = flatten(a, x) catch |e| {
+            err = e;
+            break;
+        };
+    }
+    try testing.expectEqual(@as(?Error, Error.TooLarge), err);
+    try testing.expect(i < 15);
+}
+
+test "calc: compare is exact or says it cannot tell" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { []const u8, []const u8, ?std.math.Order };
+    for ([_]Case{
+        .{ "0.1 + 0.2", "0.3", .eq },
+        .{ "1/3", "0.3333333333333333", .gt },
+        .{ "-1/2", "-1/3", .lt },
+        .{ "pi", "355/113", .lt },
+        .{ "pi/2", "pi/3", .gt },
+        .{ "sqrt(2)", "1.41421356237", .gt },
+        .{ "sqrt(2)*sqrt(8)", "4", .eq },
+        .{ "sqrt(2) + sqrt(3)", "pi", .gt },
+        .{ "e^100", "e^100 + 1/10^50", .lt },
+        .{ "sin(1)^2 + cos(1)^2", "1", null },
+        .{ "sqrt(2) + sqrt(3)", "sqrt(3) + sqrt(2)", null },
+    }) |c| {
+        const x = try eval(a, c[0], null);
+        const y = try eval(a, c[1], null);
+        if (c[2]) |want| {
+            try testing.expectEqual(want, try compare(a, x, y));
+            try testing.expectEqual(want.invert(), try compare(a, y, x));
+        } else try testing.expectError(Error.Undecidable, compare(a, x, y));
+    }
+    try testing.expectEqual(@as(i32, -1), try signVal(a, try eval(a, "1 - pi/3", null)));
+    // A value that can be worked out, and one that cannot.
+    try check(a, try eval(a, "sin(1)^2 + cos(1)^2 - 1", null));
+    try check(a, try eval(a, "1/(pi - 3)", null));
+    try testing.expectError(Error.Undecidable, check(a, try eval(a, "1/(sin(1)^2 + cos(1)^2 - 1)", null)));
+    try testing.expectEqual(@as(i32, 0), try signVal(a, try eval(a, "0", null)));
+}
+
+test "calc: whole numbers and doubles of a value, or a refusal" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const W = struct { []const u8, Rounding, []const u8 };
+    for ([_]W{
+        .{ "-7/2", .floor, "-4" },               .{ "-7/2", .ceil, "-3" },           .{ "-7/2", .trunc, "-3" },
+        .{ "-7/2", .round, "-4" },               .{ "5/2", .round, "3" },            .{ "7/3", .round, "2" },
+        .{ "8", .floor, "8" },                   .{ "pi*10^6", .floor, "3141592" },  .{ "pi*10^6", .round, "3141593" },
+        .{ "-pi", .trunc, "-3" },                .{ "-pi", .floor, "-4" },           .{ "e^100", .floor, "26881171418161354484126255515800135873611118" },
+        .{ "sin(1)^2 + cos(1)^2", .round, "1" }, .{ "1/(10^30 + pi)", .floor, "0" }, .{ "-1/(10^30 + pi)", .floor, "-1" },
+    }) |c| {
+        const w = try toWhole(a, try eval(a, c[0], null), c[1]);
+        try testing.expect(w.isRational() and w.q.isWhole());
+        try testing.expectEqualStrings(c[2], try dec(a, w.q.n));
+    }
+    // On the edge and not seen to be: refused.
+    try testing.expectError(Error.Undecidable, toWhole(a, try eval(a, "sin(1)^2 + cos(1)^2", null), .floor));
+    try testing.expectError(Error.Undecidable, toWhole(a, try eval(a, "sin(1)^2 + cos(1)^2 - 1/2", null), .round));
+
+    const F = struct { []const u8, f64 };
+    for ([_]F{
+        .{ "1/10", 0.1 },                                  .{ "1/3", 1.0 / 3.0 },                     .{ "-2/3", -2.0 / 3.0 },
+        .{ "pi", std.math.pi },                            .{ "sqrt(2)", @sqrt(2.0) },                .{ "e", std.math.e },
+        .{ "2^-1074", 0x1p-1074 },                         .{ "3*2^-1076", 0x1p-1074 },               .{ "1/10^400", 0 },
+        .{ "2^1023*(2 - 2^-52)", std.math.floatMax(f64) }, .{ "9007199254740993", 9007199254740992 }, .{ "9007199254740995", 9007199254740996 },
+        .{ "ln(2)", std.math.ln2 },
+    }) |c| {
+        try testing.expectEqual(c[1], try toFloat(a, try eval(a, c[0], null)));
+    }
+    try testing.expectError(Error.TooLarge, toFloat(a, try eval(a, "10^400", null)));
+    try testing.expectError(Error.TooLarge, toFloat(a, try eval(a, "e^1000", null)));
+    try testing.expectEqual(@as(f64, 1), try toFloat(a, try eval(a, "sin(1)^2 + cos(1)^2", null)));
 }
