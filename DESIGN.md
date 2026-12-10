@@ -7371,10 +7371,22 @@ the loss there; this is the only path I found by which a saved
 setting does not survive, and it was certain to lose it for that
 sequence.
 
-Not done: a restart from the machine's own init still destroys open
-sessions without asking their homes to sync, so the last two seconds
-of a home can go; the owner of that is the users service, which holds
-the homes, and init should ask it before the power goes.
+**Open homes at power-off (the same day, asked for by the user).** A
+restart from the machine's own init destroyed open sessions without
+their homes being asked to sync, so the last two seconds of a home
+could still go. The homes are the users service's and nobody else can
+reach them, so init asks it (`SessReq.settle`) before it syncs the
+system volume and before anything is destroyed; the service syncs
+each open home and answers. The sessions are not ended, only made
+whole. The `login` drill ends that way now: bob writes a file and
+stays signed in, alice turns the machine off, and the log has "1 open
+home committed before the power went" ahead of the system volume's
+own commit. Writing that drill found that `power` in an
+administrator's console session had never reached the machine: only
+the screen's sessions were listened to for it, and four of the users
+service's unit files did not hand it its init to ask. Both fixed.
+Not done: the settled homes are not read back after a restart by any
+drill (the commit itself is mossfs's, tested there).
 
 Lesson: "durable at logout" was written down as the home's contract
 in September and read as a feature. It is a statement that nothing

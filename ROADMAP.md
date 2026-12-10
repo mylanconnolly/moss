@@ -289,9 +289,9 @@ anything uncommitted, where it had waited for 144 dirty blocks or a
 sign-out and so lost a saved setting to any restart that was not a
 sign-out (DESIGN: What a volume was told). Sizes are written by one
 piece of code, `shared/size.zig`, reached from scripts as `fmt-size`
-(DESIGN: Sizes). Open: init's power-off does not ask the users
-service to sync open homes, so up to two seconds of a home can still
-go; I did not reproduce the zone's loss on the Pi itself; a size's
+(DESIGN: Sizes). Init's power-off asks the users service to commit
+open homes first (`settle`), and a console session's `power` reaches
+the machine, which it never had. Open: I did not reproduce the zone's loss on the Pi itself; a size's
 decimal mark ignores the locale. The log's lines use it too, but
 for the ones that hold a figure against a limit, which stay exact.
 

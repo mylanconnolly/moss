@@ -258,7 +258,7 @@ const specs = [_]Spec{
         .name = "login",
         .kind = .login,
         .pass = "login-test: PASS",
-        .extra = "usersvc: every console had its session and logged out",
+        .extra = "usersvc: 1 open home committed before the power went",
         .always_extra = "homefs: grown from 16 MB to 24 MB",
         .extra2 = "usersvc: a new user: carol",
         .append = "profile=login",
@@ -5985,8 +5985,14 @@ const login_script = [_]LoginStep{
     .{ .con = 0, .send = "(df).total_kb", .expect = "24576" },
     .{ .con = 0, .send = "cat kept.txt", .expect = "carol was here" },
     .{ .con = 0, .send = "exit", .expect = "bye", .prompt = login_prompt },
-    // The last logout ends the drill: the manager exits, no prompt follows.
-    .{ .con = 1, .send = "exit", .expect = "bye", .prompt = "" },
+    // The machine goes down under bob. He writes a file and stays
+    // signed in; alice, an administrator, turns the machine off the
+    // moment after. Init asks the users service to commit open homes
+    // before the system volume and the power: bob's is one.
+    .{ .con = 0, .send = "alice", .expect = "passphrase: ", .prompt = "" },
+    .{ .con = 0, .send = "alice-new", .expect = "moss shell" },
+    .{ .con = 1, .send = "write late.txt \"written as the power went\"", .expect = "" },
+    .{ .con = 0, .send = "power shutdown", .expect = "", .prompt = "" },
 };
 
 fn runLogin(spec: Spec, bin: []const u8, polls: *u64) !bool {

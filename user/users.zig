@@ -379,7 +379,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
         // refused both to everyone until 2026-12-07, so a machine with
         // no user asked for its first one for ever.
         const admin_only = switch (req) {
-            .login, .wait, .logout, .enrolled, .check => true,
+            .login, .wait, .logout, .enrolled, .check, .settle => true,
             else => false,
         };
         const remote_ok = req == .record or req == .home_challenge;
@@ -442,6 +442,18 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
                 const any = anyUser();
                 unlock();
                 reply(if (any) .ok else .denied);
+            },
+            .settle => {
+                lock();
+                var homes: u64 = 0;
+                for (&sessions) |*s| {
+                    if (!s.used or s.fs_chan == 0) continue;
+                    if (fsc.fsSync(s.fs_chan)) homes += 1 else warnName("usersvc: a home did not commit before the power went: ", s.name[0..s.name_len]);
+                }
+                unlock();
+                var line: [80]u8 = undefined;
+                _ = usys.log(glog, std.fmt.bufPrint(&line, "usersvc: {d} open home{s} committed before the power went", .{ homes, if (homes == 1) "" else "s" }) catch "usersvc: open homes committed");
+                reply(.ok);
             },
             .set_disk => |e| {
                 lock();
@@ -1503,17 +1515,7 @@ fn waitThread(_: u64) callconv(.c) void {
             if (sessionOf(sid)) |still| close(still);
             unlock();
         }
-        const wants_power = code == shared.exit_power_off or code == shared.exit_power_restart;
-        // A session that ended asking for the machine's power is heard
-        // only if its user is an administrator. Its own init refuses
-        // the request first; this is the check that counts, since that
-        // init runs inside the session.
-        if (wants_power and !was_admin) _ = usys.warn(glog, "users: a session that was not an administrator's ended asking for the machine's power; refused");
-        if (wants_power and was_admin and init_chan != 0) {
-            _ = usys.log(glog, if (code == shared.exit_power_restart) "users: session asked to restart" else "users: session asked to shut down");
-            const action: shared.PowerAction = if (code == shared.exit_power_restart) .restart else .off;
-            _ = usys.callTyped(shared.InitRequest, shared.InitReply, init_chan, .{ .power = .{ .action = @intFromEnum(action) } }, 0);
-        }
+        heardPower(code, was_admin);
         // A reply wakes its caller on another core: the next wait may
         // arrive before replyTypedTo returns. Release the worker slot
         // first and use the captured token, which that wait may replace.
@@ -1587,6 +1589,26 @@ const Console = struct {
     }
 };
 
+/// A session ended with `code`. One that ended asking for the
+/// machine's power is heard only if its user is an administrator. Its
+/// own init refuses the request first; this is the check that counts,
+/// since that init runs inside the session. For a session on a console
+/// as much as one on the screen: until 2026-12-10 only the screen's was
+/// heard, and `power shutdown` in an administrator's console session
+/// ended the session and left the machine up.
+fn heardPower(code: u64, was_admin: bool) void {
+    const wants_power = code == shared.exit_power_off or code == shared.exit_power_restart;
+    if (!wants_power) return;
+    if (!was_admin) {
+        _ = usys.warn(glog, "users: a session that was not an administrator's ended asking for the machine's power; refused");
+        return;
+    }
+    if (init_chan == 0) return;
+    _ = usys.log(glog, if (code == shared.exit_power_restart) "users: session asked to restart" else "users: session asked to shut down");
+    const action: shared.PowerAction = if (code == shared.exit_power_restart) .restart else .off;
+    _ = usys.callTyped(shared.InitRequest, shared.InitReply, init_chan, .{ .power = .{ .action = @intFromEnum(action) } }, 0);
+}
+
 fn consoleThread(i: u64) callconv(.c) void {
     const s = usys.shmCreate(1);
     if (s.err != .ok) usys.exit(184);
@@ -1611,16 +1633,23 @@ fn consoleThread(i: u64) callconv(.c) void {
                 // The console is the session's shell's now; watch the domain.
                 lock();
                 const ctl = if (sessionOf(x.sid)) |sess| sess.ctl else 0;
+                const was_admin = if (sessionOf(x.sid)) |sess| sess.admin else false;
                 unlock();
+                var code: u64 = 0;
                 while (ctl != 0) {
                     const st = usys.domainStat(ctl);
-                    if (st.err != .ok or st.data[0] == @intFromEnum(shared.DomainState.dead)) break;
+                    if (st.err != .ok) break;
+                    if (st.data[0] == @intFromEnum(shared.DomainState.dead)) {
+                        code = st.data[1];
+                        break;
+                    }
                     usys.sleepMs(500);
                 }
                 lock();
                 if (sessionOf(x.sid)) |sess| close(sess);
                 console_done[i] = true;
                 unlock();
+                heardPower(code, was_admin);
                 if (login_drill) maybeFinish();
             },
             else => c.write("login refused\r\n"),

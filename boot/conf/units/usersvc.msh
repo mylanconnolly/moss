@@ -13,5 +13,8 @@
     { tag: conf, fs: conf/app, ro: true, mkdir: true }
     { tag: store, fs: img, ro: true }
     { tag: docs, fs: boot/docs, ro: true, optional: true }
+    # Its own init: an administrator's session that ends asking for the
+    # machine's power is passed on, from a console as from the screen.
+    { tag: init, self: true }
   ]
 }

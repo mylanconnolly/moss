@@ -1178,6 +1178,12 @@ pub const SessReq = union(enum(u64)) {
     /// cannot be used; 10: there is a user of that name. The
     /// passphrase seals the new identity and is kept nowhere.
     add_user: struct { name: u64, pass: u64, policy: u64 },
+    /// The machine is going down: put on the medium what every open
+    /// home has been told, and answer `ok` when each has committed.
+    /// The unbadged holder's to ask (init, which started this service
+    /// and is about to destroy it). The sessions are not ended: there
+    /// is no time for that; their homes are made whole.
+    settle: void,
     /// What a user's home may grow to, in KB (0: no limit of its own),
     /// from an administrator's session; anyone else is `denied`. The
     /// record is rewritten and the home takes the size when it is next

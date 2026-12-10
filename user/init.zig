@@ -1466,6 +1466,20 @@ fn superviseDeaths() void {
 /// the same promise a crash gets (recent acknowledgements may be lost,
 /// never structure), over a few microseconds.
 fn shutdown(code: u64) noreturn {
+    // First the homes of whoever is signed in, which only the users
+    // service can reach: each is a volume in a file of the system
+    // volume, so they are made whole before it is. Until 2026-12-10 a
+    // restart that was not a sign-out (the console's, another
+    // administrator's) took what an open home had not yet committed.
+    if (!session_mode) {
+        for (units[0..nunits]) |*u| {
+            if (u.image != .users or u.chan_b == 0 or !liveUp(u)) continue;
+            switch (usys.callTyped(shared.SessReq, shared.SessResp, u.chan_b, .settle, 0)) {
+                .ok => |rep| if (rep != .ok) warnLine("init: the users service would not commit open homes before going down: ", u.name),
+                .err => warnLine("init: the users service did not answer before going down: ", u.name),
+            }
+        }
+    }
     if (unitByName("fs")) |fs| {
         if (fs.chan_b != 0 and liveUp(fs)) {
             if (fsc.fsSync(fs.chan_b)) {

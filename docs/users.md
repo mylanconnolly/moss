@@ -257,6 +257,15 @@ home is never made smaller.
 A home takes space on the disk only as it is written to, so a limit
 reserves nothing.
 
+### When the machine is turned off under you
+
+An administrator can restart or turn off the machine while others
+are signed in. Their sessions end without a sign-out, but nothing
+they saved is lost: before the power goes, init asks the session
+manager to put every open home on the disk, and then does the same
+for the system volume. What a program had not yet saved is gone, as
+with any power-off.
+
 ### Changing a passphrase
 
 `passwd OLD NEW` changes the user's own passphrase. The manager proves
