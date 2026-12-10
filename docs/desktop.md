@@ -106,6 +106,13 @@ It adds, subtracts, multiplies, divides, takes whole powers (`^`)
 and percentages. There are no roots, logarithms or trigonometry yet:
 it will not approximate, and those need more than fractions.
 
+### How full your home is
+
+The bottom of **Files** says how much your home holds and how much
+room it has left, with a bar for the share used. With a limit on
+your home the room is what is left of the limit; without one it is
+what the disk has left, which everyone's files draw on.
+
 ### Users
 
 **Users** shows the accounts on this machine. Anyone can change

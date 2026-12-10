@@ -4,12 +4,17 @@ Say how full the volume is and how it is kept.
 
 ```sig
 df
-    -> { free: int, total: int, free_kb: int, total_kb: int, encrypted: bool, read_only: bool, compression: normal | fast | off }
+    -> { used: int, free: int, total: int, free_kb: int, total_kb: int, encrypted: bool, read_only: bool, compression: normal | fast | off }
 ```
 
 `df` answers one record about the volume this program's view is on:
-`free` and `total`, its free and whole size in bytes (what
-[`fmt-size`](fmt-size.md) takes); `free_kb` and `total_kb`, the same
+`used`, `free` and `total` in bytes (what
+[`fmt-size`](fmt-size.md) takes): what the volume holds, the room it
+has left, and its whole size. In a home with no limit `total` is the
+whole disk and `free` is what the disk has left, which other homes
+draw on too, so `used` is not the difference of the two: it is what
+this home holds. How full a home is, as a share, is `used` against
+`used + free`; `free_kb` and `total_kb`, the same
 in units of 1024 bytes; `encrypted`, whether the volume is; `read_only`, whether this
 view forbids writing; and `compression`, the volume's setting for
 what is written.

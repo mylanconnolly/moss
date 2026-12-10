@@ -50,7 +50,17 @@ def vol-line [] {
   let d = (df)
   let enc = (match ($d | get "encrypted") { true => "Encrypted"; _ => "Unencrypted" })
   let rw = (match ($d | get "read_only") { true => "Read-only"; _ => "Read & write" })
-  ($enc + " · " + $rw + " · " + (fmt-size ($d | get "free")) + " available")
+  ($enc + " · " + $rw + " · " + (fmt-size ($d | get "used")) + " used, " + (fmt-size ($d | get "free")) + " available")
+}
+
+# How full: what this home holds, of that and the room it still has,
+# in thousandths (what a meter takes).
+def vol-full [] {
+  let d = (df)
+  match (($d.used + $d.free) > 0) {
+    true => (($d.used * 1000) / ($d.used + $d.free))
+    _ => 0
+  }
 }
 
 # The footer: the local volume's facts, or the remote node we browse.
@@ -147,6 +157,12 @@ let final = (gui {
               }
             }
             { kind: "label", muted: true, text: (match $state.note { "" => ((str (len $rows)) + " items · " + (footer $state)); _ => $state.note }) }
+            # How full the home is, as a bar: what it holds against
+            # that and the room left to it.
+            (match ($state | get "node") {
+                0 => { kind: "meter", label: "Used", value: (vol-full) }
+                _ => { kind: "label", text: "" }
+              })
           ]
         }
       })

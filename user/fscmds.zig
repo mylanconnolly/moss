@@ -63,7 +63,10 @@ pub const Stat = struct { name: []const u8, type: shared.FsType, size: i64, mtim
 /// `df`.
 /// `free` and `total` are bytes, what `fmt-size` takes; the `_kb`
 /// pair is the older spelling, kept for the scripts that use it.
-pub const Df = struct { free: i64, total: i64, free_kb: i64, total_kb: i64, encrypted: bool, read_only: bool, compression: shared.FsCompression };
+/// `used` is what the volume itself holds. For a home with no limit
+/// `total` is the whole disk and `free` what the disk has left, which
+/// other homes use too: `used` is this one's alone.
+pub const Df = struct { used: i64, free: i64, total: i64, free_kb: i64, total_kb: i64, encrypted: bool, read_only: bool, compression: shared.FsCompression };
 /// `recompress`.
 pub const Recompressed = struct { files: i64, kb: i64 };
 const recompress_result = mshl.resultShape(mshl.shapeOf(Recompressed), fs_err);
@@ -287,7 +290,7 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
     }
     if (is(name, "df")) {
         const st = fsc.fsStatfs(fs.root) orelse return it.fail("df: the filesystem did not answer", .{});
-        return try mshl.toValue(a, Df{ .free = @intCast(st.free_blocks * 4096), .total = @intCast(st.total_blocks * 4096), .free_kb = @intCast(st.free_blocks * 4), .total_kb = @intCast(st.total_blocks * 4), .encrypted = st.encrypted, .read_only = st.read_only, .compression = st.compression });
+        return try mshl.toValue(a, Df{ .used = @intCast(st.used_blocks * 4096), .free = @intCast(st.free_blocks * 4096), .total = @intCast(st.total_blocks * 4096), .free_kb = @intCast(st.free_blocks * 4), .total_kb = @intCast(st.total_blocks * 4), .encrypted = st.encrypted, .read_only = st.read_only, .compression = st.compression });
     }
     if (is(name, "fs-compression")) {
         if (args.len > 0) {

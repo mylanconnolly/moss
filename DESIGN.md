@@ -7417,6 +7417,21 @@ memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
 KB budget is the wrong answer to the question those lines exist for.
 Not done: the decimal mark is a full stop in every locale.
 
+### How full a home is (as built, 2026-12-10)
+
+Asked for by the user: "display home usage as a percentage. maybe a
+bar in the files app?" A home's size less its free space is not what
+it holds: with no limit its size is the disk's, and its free space is
+never reported as more than the disk has left, which other homes and
+the system use too. So the filesystem service reports what the volume
+itself has in use (its own blocks, bookkeeping included) in the
+unused bits of `statfs`'s flags, `df` answers it as `used`, and Files
+shows "60 KB used, 5.1 MB available" over a bar of used against used
+plus available. Not done: an administrator cannot see another user's
+use (a home's use is known to its own service, which runs only while
+its user is signed in); a new home shows a few megabytes used before
+anything is put in it (its bitmaps).
+
 ### Permissions: what each application can reach (as built, 2026-12-10)
 
 The sixth and last of the applications the user chose. On another

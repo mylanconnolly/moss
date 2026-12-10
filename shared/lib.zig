@@ -2237,6 +2237,11 @@ pub const FsResp = union(enum(u64)) {
     // `flags`: bit 0 = the volume is encrypted, bit 1 = this view is
     // read-only, bits 2-3 = the volume's FsCompression. Packed into one word because a typed message carries only
     // its tag plus three payload words.
+    /// `flags`: bit 0 encrypted, bit 1 this view cannot write, bits
+    /// 2-3 the compression; from bit 8 up, the blocks the volume has
+    /// in use. That is its own, whatever `free_blocks` says: a home's
+    /// free space is never more than the volume its file is on has,
+    /// so its size less its free space is not what it holds.
     statfs: struct { free_blocks: u64, total_blocks: u64, flags: u64 },
     fs_err: struct { code: u64 },
 };

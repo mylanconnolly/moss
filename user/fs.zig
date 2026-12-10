@@ -1336,6 +1336,7 @@ fn doClose(v: *View, fdn: u64) shared.FsResp {
 fn doStatfs(v: *View) shared.FsResp {
     if (!disk_ok) return ferr(.io);
     var free = mfs.freeBlocksTotal() catch |err| return mapErr(err);
+    const used = mfs.nsecs / mossfs.spb -| free;
     // A home has no more room than the volume its file is on.
     if (is_home) {
         backingRefresh();
@@ -1344,7 +1345,7 @@ fn doStatfs(v: *View) shared.FsResp {
     return .{ .statfs = .{
         .free_blocks = free,
         .total_blocks = mfs.nsecs / mossfs.spb,
-        .flags = @as(u64, @intFromBool(mfs.enc)) | (@as(u64, @intFromBool(v.ro)) << 1) | (@as(u64, @intFromEnum(mfs.compression)) << 2),
+        .flags = @as(u64, @intFromBool(mfs.enc)) | (@as(u64, @intFromBool(v.ro)) << 1) | (@as(u64, @intFromEnum(mfs.compression)) << 2) | (used << 8),
     } };
 }
 

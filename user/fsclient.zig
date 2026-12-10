@@ -261,7 +261,7 @@ pub fn fsSync(chan: u64) bool {
     }
 }
 
-pub const Statfs = struct { free_blocks: u64, total_blocks: u64, encrypted: bool, read_only: bool = false, compression: shared.FsCompression = .normal };
+pub const Statfs = struct { free_blocks: u64, total_blocks: u64, used_blocks: u64 = 0, encrypted: bool, read_only: bool = false, compression: shared.FsCompression = .normal };
 
 /// Set the volume's compression (a read-write view of the whole volume).
 pub fn fsCompressionR(chan: u64, to: shared.FsCompression) Outcome(void) {
@@ -288,6 +288,7 @@ pub fn fsStatfs(chan: u64) ?Statfs {
             .statfs => |st| return .{
                 .free_blocks = st.free_blocks,
                 .total_blocks = st.total_blocks,
+                .used_blocks = st.flags >> 8,
                 .encrypted = st.flags & 1 != 0,
                 .read_only = st.flags & 2 != 0,
                 .compression = std.enums.fromInt(shared.FsCompression, (st.flags >> 2) & 3) orelse .normal,
