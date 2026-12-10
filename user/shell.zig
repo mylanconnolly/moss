@@ -30,7 +30,8 @@ const webcmds = @import("webcmds.zig");
 const tlscmds = @import("tlscmds.zig");
 const fabcmds = @import("fabcmds.zig");
 const syscmds = @import("syscmds.zig");
-const mshl = @import("mosslib").mshl;
+const mosslib = @import("mosslib");
+const mshl = mosslib.mshl;
 const Value = mshl.Value;
 const Target = fscmds.Target;
 const pathArg = fscmds.pathArg;
@@ -546,7 +547,7 @@ fn signIn() void {
             // The same question the graphical first boot asks.
             var size: [24]u8 = undefined;
             const sn = askShown("largest their files may grow to, such as 20gb (Enter: all the disk's free space): ", &size);
-            const disk_kb = shared.parseSizeKb(size[0..sn]) orelse {
+            const disk_kb = mosslib.size.parseKb(size[0..sn]) orelse {
                 tty.out("A size is written like 20gb or 500mb.\r\n");
                 continue;
             };
@@ -1173,7 +1174,7 @@ fn cmdUserLimit(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
     if (user.len == 0 or user.len > 16) return it.fail("user-limit: a name is 1 to 16 characters", .{});
     const kb: u64 = switch (args[1]) {
         .int => |n| @intCast(@max(n, 0) >> 10),
-        .str => |t| shared.parseSizeKb(t) orelse return it.fail("user-limit: a size is written like 20gb or 500mb, or none", .{}),
+        .str => |t| mosslib.size.parseKb(t) orelse return it.fail("user-limit: a size is written like 20gb or 500mb, or none", .{}),
         else => return it.fail("user-limit: a size is written like 20gb or 500mb, or none", .{}),
     };
     if (kb != 0 and kb < 16 << 10) return it.fail("user-limit: a home is at least 16mb", .{});
@@ -1198,7 +1199,7 @@ fn cmdUserAdd(it: *mshl.Interp, args: []const Value) mshl.Error!Value {
     if (args.len > 2 and args[2] == .record) {
         if (args[2].record.get("disk")) |d| switch (d) {
             .int => |n| disk_kb = @intCast(@max(n, 0) >> 10),
-            .str => |t| disk_kb = shared.parseSizeKb(t) orelse return it.fail("user-add: a size is written like 20gb or 500mb", .{}),
+            .str => |t| disk_kb = mosslib.size.parseKb(t) orelse return it.fail("user-add: a size is written like 20gb or 500mb", .{}),
             else => return it.fail("user-add: a size is written like 20gb or 500mb", .{}),
         };
         if (args[2].record.get("admin")) |ad| admin = ad == .bool and ad.bool;

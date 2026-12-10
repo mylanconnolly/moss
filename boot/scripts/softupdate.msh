@@ -47,7 +47,7 @@ def offer [server, mine, dir] {
     ok _ => ""
     err $why => (if $why != "exists" { (err ("There is nowhere to keep the update's files (" + $why + ")."))? })
   }
-  note ("softupdate: staging " + (str (df).free_kb) + " KB free")
+  note ("softupdate: staging " + (fmt-size (df).free) + " free")
   let base = ($server + "/" + $mine.board + "/")
   let got = (fetch ($base + "manifest.msh") { to: ($dir + "/manifest.msh") })?
   if $got.status != 200 { (err ("The update server answered " + (str $got.status) + " for " + $base + "manifest.msh"))? }
@@ -60,8 +60,8 @@ def offer [server, mine, dir] {
   let seen = (update-verify $dir)?
   let manifest = ((open ($dir + "/manifest.msh"))? | from-data)
   # Said before the first byte is fetched, and not found out halfway.
-  let need = ((($manifest.files | reduce 0 { $acc + $it.size }) / 1024) + 1)
-  if $need > (df).free_kb { (err ("The update is " + (str $need) + " KB and the system volume has " + (str (df).free_kb) + " KB free."))? }
+  let need = ($manifest.files | reduce 0 { $acc + $it.size })
+  if $need > (df).free { (err ("The update is " + (fmt-size $need) + " and the system volume has " + (fmt-size (df).free) + " free."))? }
   ok { base: $base, manifest: $manifest, signed: $seen.signed }
 }
 

@@ -669,7 +669,7 @@ fn unitRows(it: *mshl.Interp, sort_name: []const u8, selected: []const u8) mshl.
         cells[1] = .{ .str = try a.dupe(u8, state) };
         cells[2] = .{ .str = if (r.up != 0) try std.fmt.allocPrint(a, "{d}.{d}%", .{ pm / 10, pm % 10 }) else "" };
         const used = userUsedKb(r);
-        cells[3] = .{ .str = if (r.up != 0) try std.fmt.allocPrint(a, "{d}.{d} / {d} MB", .{ used / 1024, (used % 1024) * 10 / 1024, (r.user_kb & 0xffff_ffff) / 1024 }) else "" };
+        cells[3] = .{ .str = if (r.up != 0) try std.fmt.allocPrint(a, "{s} / {s}", .{ try mosslib.size.alloc(a, used << 10), try mosslib.size.alloc(a, (r.user_kb & 0xffff_ffff) << 10) }) else "" };
         cells[4] = .{ .str = if (r.up != 0) try std.fmt.allocPrint(a, "{d}", .{r.threads}) else "" };
         cells[5] = .{ .str = if (r.restarts == 0) "" else try std.fmt.allocPrint(a, "{d} / {d}", .{ r.restarts, r.max_restarts }) };
         cells[6] = try unitHistory(a, r.name, if (r.up != 0) pm else 0);
@@ -685,7 +685,7 @@ fn unitRows(it: *mshl.Interp, sort_name: []const u8, selected: []const u8) mshl.
         .running = running,
         .mem_kb = @as(i64, @intCast(mem_kb)),
         .cpu_pm = @as(i64, @intCast(cpu_pm)),
-        .summary = try std.fmt.allocPrint(a, "{d} running \u{00b7} {d} MB \u{00b7} CPU {d}.{d}%", .{ running, mem_kb / 1024, cpu_pm / 10, cpu_pm % 10 }),
+        .summary = try std.fmt.allocPrint(a, "{d} running \u{00b7} {s} \u{00b7} CPU {d}.{d}%", .{ running, try mosslib.size.alloc(a, mem_kb << 10), cpu_pm / 10, cpu_pm % 10 }),
         .have = sel_have,
         .up = sel_up,
         .name = try a.dupe(u8, sel_name),
@@ -777,7 +777,7 @@ fn sysStats(it: *mshl.Interp) mshl.Error!Value {
         .cpu_history = try historyValue(a, &stat_cpu_hist),
         .mem_history = try historyValue(a, &stat_mem_hist),
         .cpu_text = try std.fmt.allocPrint(a, "{d}.{d}%", .{ cpu_pm / 10, cpu_pm % 10 }),
-        .mem_text = try std.fmt.allocPrint(a, "{d} / {d} MB", .{ used >> 20, total >> 20 }),
+        .mem_text = try std.fmt.allocPrint(a, "{s} / {s}", .{ try mosslib.size.alloc(a, used), try mosslib.size.alloc(a, total) }),
         .machine_text = try std.fmt.allocPrint(a, "{d} cores \u{00b7} up {d}h {d:0>2}m {d:0>2}s", .{ cores, uptime_s / 3600, (uptime_s / 60) % 60, uptime_s % 60 }),
     });
 }

@@ -4678,9 +4678,17 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "gui: closed", closed_before + 1, "Settings did not close before the Activity step", spec, polls)) return false;
     if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher");
     if (!try waitLogN(log_path, launcher_ready_line, 1, "the launcher did not open for Activity", spec, polls)) return false;
+    const act_tabs = countOccurrences(readLog(log_path), "gui: tab tabs 1 at");
+    const act_front = countOccurrences(readLog(log_path), "topbar: active Activity");
     if (!q.typeText("activity") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Activity");
     if (!try waitLogN(log_path, "init: introspect grant refused (not an administrator's session): activity", 1, "the session init did not refuse the introspect grant", spec, polls)) return false;
     if (!try waitLogN(log_path, "activity: machine cores=", 1, "Activity never came up for bob", spec, polls)) return false;
+    // Its tabs laid out and its window in front before the click: half
+    // a second was not that under the gate's load, and a click on a
+    // window not yet in front brings it forward and presses nothing
+    // (the drill sat out its two minutes there, 2026-12-09 and -10).
+    if (!try waitLogN(log_path, "gui: tab tabs 1 at", act_tabs + 1, "Activity's tabs were not laid out", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: active Activity", act_front + 1, "Activity did not come to the front", spec, polls)) return false;
     sleepMs(500);
     const tab = tabCenter(readLog(log_path), "tabs", 1) orelse return sfail(spec, log_path, "find the System tab");
     if (!clickScanout(&q, tab[0], tab[1])) return sfail(spec, log_path, "click the System tab");
@@ -4742,6 +4750,11 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, zuse[0], zuse[1])) return sfail(spec, log_path, "click Use this zone");
     if (!try waitLogN(log_path, "locale: zone Asia/Kolkata", 1, "bob's zone did not reach the locale service", spec, polls)) return false;
     if (countOccurrences(readLog(log_path), "gui: widget zsys at") != 0) return sfail(spec, log_path, "a non-administrator was offered the system's zone");
+    // The choice is a small file in bob's home, and is on the medium
+    // within two seconds without his signing out: a machine restarted
+    // from its console, or one that lost power, kept nothing a home
+    // had been told since sign-in (the Pi's time zone, 2026-12-10).
+    if (!try waitLogN(log_path, "homefs: what was written is committed within 2 s of it", 1, "bob's home did not commit his choice on its own", spec, polls)) return false;
     sleepMs(500);
     _ = q.screendump(check_dir ++ "/settings-time-bob.ppm");
     const closed_before_net = countOccurrences(readLog(log_path), "gui: closed");

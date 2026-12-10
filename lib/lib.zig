@@ -19,6 +19,7 @@ pub const mshl = @import("mshl.zig");
 pub const pool = @import("pool.zig");
 pub const heapalloc = @import("heapalloc.zig");
 pub const settings = @import("settings.zig");
+pub const size = @import("size.zig");
 pub const sntp = @import("sntp.zig");
 pub const tls = @import("tls.zig");
 pub const tthint = @import("tthint.zig");
@@ -61,6 +62,7 @@ test {
     _ = heapalloc;
     _ = pool;
     _ = settings;
+    _ = size;
     _ = sntp;
     _ = tls;
     _ = tthint;

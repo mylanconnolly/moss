@@ -4,12 +4,13 @@ Say how full the volume is and how it is kept.
 
 ```sig
 df
-    -> { free_kb: int, total_kb: int, encrypted: bool, read_only: bool, compression: normal | fast | off }
+    -> { free: int, total: int, free_kb: int, total_kb: int, encrypted: bool, read_only: bool, compression: normal | fast | off }
 ```
 
 `df` answers one record about the volume this program's view is on:
-`free_kb` and `total_kb`, its free and whole size in units of 1024
-bytes; `encrypted`, whether the volume is; `read_only`, whether this
+`free` and `total`, its free and whole size in bytes (what
+[`fmt-size`](fmt-size.md) takes); `free_kb` and `total_kb`, the same
+in units of 1024 bytes; `encrypted`, whether the volume is; `read_only`, whether this
 view forbids writing; and `compression`, the volume's setting for
 what is written.
 

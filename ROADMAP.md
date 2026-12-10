@@ -281,6 +281,20 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Small writes kept, and sizes written one way (2026-12-10, the
+user: "timezone doesn't stick", and "the size is expressed in KB
+always; we should humanize byte sizes better (and make this a shared
+functionality)").** A volume commits within two seconds of holding
+anything uncommitted, where it had waited for 144 dirty blocks or a
+sign-out and so lost a saved setting to any restart that was not a
+sign-out (DESIGN: What a volume was told). Sizes are written by one
+piece of code, `lib/size.zig`, reached from scripts as `fmt-size`
+(DESIGN: Sizes). Open: init's power-off does not ask the users
+service to sync open homes, so up to two seconds of a home can still
+go; I did not reproduce the zone's loss on the Pi itself; a size's
+decimal mark ignores the locale; drivers' and services' log lines
+still write MB and KB their own way.
+
 **Homes the size of the disk (2026-12-10, the user: "Why is it 8MB?
 That's kind of an insane amount", then: default to the remaining
 space, configurable when users are added and at first boot, unified).**

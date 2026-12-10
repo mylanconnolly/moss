@@ -158,9 +158,61 @@ fn fssvc(log_h: u64, chan_h: u64, blob_va: u64, blob_len: u64) noreturn {
 }
 
 /// The view protocol, for every client badge, forever.
+/// How long the volume may hold what it has acknowledged before it is
+/// on the medium. A commit is taken between operations when enough is
+/// dirty (`maybeCommit`), which a stream of writes reaches at once and
+/// a saved setting never does: until 2026-12-10 a small write waited
+/// for the next large one, or for a `sync`, and a home is synced only
+/// when its session ends. A time zone chosen in Settings was lost
+/// when the machine was restarted from the console (the Pi, that
+/// day); so would anything small have been, at any loss of power,
+/// however long before. Now a bell rings this long after the volume
+/// first holds something uncommitted, and the commit is taken then.
+/// A home's commit lands in a file of the system volume, which holds
+/// it no longer than this itself.
+const commit_within_ms = 2000;
+var commit_bell: u64 = 0;
+var commit_armed = false;
+var commit_bell_said = false;
+
+fn commitBellSetup() void {
+    const nc = usys.notifyCreate();
+    if (nc.err != .ok) return; // no bell: commits are by size and by sync, as before
+    if (usys.notifyBind(nc.data[0]) != .ok) return;
+    commit_bell = nc.data[0];
+}
+
+/// After an operation: if the volume holds something uncommitted and
+/// no bell is set, set one.
+fn commitBellArm() void {
+    if (commit_bell == 0 or commit_armed or !disk_ok or !mfs.hasWork()) return;
+    commit_armed = usys.timerArm(commit_bell, usys.msToTicks(commit_within_ms), 1) == .ok;
+}
+
+/// The bell rang: commit, and stop the bell until there is more.
+fn commitBellRang() void {
+    _ = usys.notifyWait(commit_bell);
+    _ = usys.timerArm(commit_bell, 0, 1);
+    commit_armed = false;
+    if (!disk_ok or !mfs.hasWork()) return;
+    if (!commit_bell_said) {
+        commit_bell_said = true;
+        _ = usys.log(glog, if (is_home) "homefs: what was written is committed within 2 s of it (the first such commit)" else "fssvc: what was written is committed within 2 s of it (the first such commit)");
+    }
+    mfs.commit() catch {
+        _ = usys.warn(glog, "fssvc: a timed commit failed; what it holds waits for the next");
+        commitBellArm();
+    };
+}
+
 fn serve() noreturn {
+    commitBellSetup();
     while (true) {
         const r = usys.recvMsg(serve_a);
+        if (r.err == .interrupted) {
+            commitBellRang();
+            continue;
+        }
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err == .client_dead) {
             releaseView(r.badge);
@@ -210,6 +262,7 @@ fn serve() noreturn {
         }
         // Batched durability: commit between ops when enough is dirty.
         if (disk_ok) mfs.maybeCommit(nowSec()) catch {};
+        commitBellArm();
         if (timed) tallyAfter(began, switch (req) {
             .write => |io| io.len,
             else => 0,

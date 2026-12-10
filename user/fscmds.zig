@@ -20,6 +20,7 @@ const usys = @import("usys.zig");
 const fsc = @import("fsclient.zig");
 const loader = @import("loader.zig");
 const mshl = @import("mosslib").mshl;
+const sizes = @import("mosslib").size;
 const Value = mshl.Value;
 const Shape = mshl.Shape;
 const Param = mshl.Param;
@@ -60,7 +61,9 @@ pub const Fs = struct {
 /// One entry, as `stat` answers and `ls` lists.
 pub const Stat = struct { name: []const u8, type: shared.FsType, size: i64, mtime: i64 };
 /// `df`.
-pub const Df = struct { free_kb: i64, total_kb: i64, encrypted: bool, read_only: bool, compression: shared.FsCompression };
+/// `free` and `total` are bytes, what `fmt-size` takes; the `_kb`
+/// pair is the older spelling, kept for the scripts that use it.
+pub const Df = struct { free: i64, total: i64, free_kb: i64, total_kb: i64, encrypted: bool, read_only: bool, compression: shared.FsCompression };
 /// `recompress`.
 pub const Recompressed = struct { files: i64, kb: i64 };
 const recompress_result = mshl.resultShape(mshl.shapeOf(Recompressed), fs_err);
@@ -81,7 +84,7 @@ const module_result = mshl.resultShape(.string, module_err);
 const df_shape = mshl.shapeOf(Df);
 const path_param = Param{ .name = "path", .shape = .string };
 
-pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "read-lines", "write", "append", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file", "view-file" };
+pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "read-lines", "write", "append", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file", "view-file", "fmt-size" };
 
 // `fs-rows` returns rows ready for the GUI `list` widget: `{ id, cells, icon }`
 // where cells are display strings (name, friendly kind, human size), directories first then alphabetical. Built with
@@ -106,6 +109,7 @@ pub fn signature(name: []const u8) ?Signature {
     if (is(name, "readlink")) return .{ .params = &.{path_param}, .ret = text_result };
     if (is(name, "sync")) return .{ .ret = done_result };
     if (is(name, "df")) return .{ .ret = df_shape };
+    if (is(name, "fmt-size")) return .{ .params = &.{.{ .name = "bytes", .shape = .int, .optional = true }}, .input = .{ .optional = .int }, .ret = .string };
     // `fs-compression` says the volume's setting; `fs-compression fast`
     // (normal, fast, off) sets it, for what is written from then on.
     if (is(name, "fs-compression")) return .{ .params = &.{.{ .name = "to", .shape = compression_shape, .optional = true }}, .ret = compression_result };
@@ -273,9 +277,17 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
         };
     }
     if (is(name, "sync")) return try doneResult(it, fsc.fsSyncR(fs.root));
+    // `fmt-size BYTES`: a count of bytes as a person reads it. Here
+    // because every program that runs a script has these commands,
+    // whatever else it was handed; it asks nothing of the filesystem.
+    if (is(name, "fmt-size")) {
+        const v = if (args.len > 0) args[0] else (input orelse return it.fail("fmt-size: a number of bytes expected", .{}));
+        if (v != .int) return it.fail("fmt-size: a number of bytes expected, got a {s}", .{v.typeName()});
+        return .{ .str = try sizes.alloc(a, @intCast(@max(v.int, 0))) };
+    }
     if (is(name, "df")) {
         const st = fsc.fsStatfs(fs.root) orelse return it.fail("df: the filesystem did not answer", .{});
-        return try mshl.toValue(a, Df{ .free_kb = @intCast(st.free_blocks * 4), .total_kb = @intCast(st.total_blocks * 4), .encrypted = st.encrypted, .read_only = st.read_only, .compression = st.compression });
+        return try mshl.toValue(a, Df{ .free = @intCast(st.free_blocks * 4096), .total = @intCast(st.total_blocks * 4096), .free_kb = @intCast(st.free_blocks * 4), .total_kb = @intCast(st.total_blocks * 4), .encrypted = st.encrypted, .read_only = st.read_only, .compression = st.compression });
     }
     if (is(name, "fs-compression")) {
         if (args.len > 0) {
@@ -422,21 +434,9 @@ pub fn lsTable(fs: *const Fs, it: *mshl.Interp, path_arg: []const u8) mshl.Error
     return try okv(it, try mshl.toValue(a, @as([]const Stat, rows.items)));
 }
 
-/// A human-readable byte count ("2.1 KB"), in the interpreter's arena.
+/// A byte count as a person reads it, in the interpreter's arena.
 fn humanSize(a: std.mem.Allocator, bytes: i64) mshl.Error![]const u8 {
-    const b: u64 = if (bytes < 0) 0 else @intCast(bytes);
-    if (b < 1024) return try std.fmt.allocPrint(a, "{d} B", .{b});
-    const units = [_][]const u8{ "KB", "MB", "GB", "TB" };
-    var v: u64 = b;
-    var rem: u64 = 0;
-    var u: usize = 0;
-    while (v >= 1024 and u < units.len) : (u += 1) {
-        rem = v % 1024;
-        v /= 1024;
-    }
-    // One decimal from the remainder (rem/1024 * 10).
-    const tenths = rem * 10 / 1024;
-    return try std.fmt.allocPrint(a, "{d}.{d} {s}", .{ v, tenths, units[u - 1] });
+    return sizes.alloc(a, @intCast(@max(bytes, 0)));
 }
 
 /// Directories before files, then case-sensitive by name — a stable order

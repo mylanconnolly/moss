@@ -2557,34 +2557,6 @@ pub fn userPolicy(admin: bool, disk_kb: u64) u64 {
     return (disk_kb & ~(@as(u64, 1) << 63)) | (@as(u64, @intFromBool(admin)) << 63);
 }
 
-/// A size a person typed, in KB: `20gb`, `500 MB`, `4096kb`, or a bare
-/// number of bytes. Empty, `0` and `none` are 0, which is "no limit"
-/// wherever a limit is asked for. Null when it is not a size.
-pub fn parseSizeKb(text: []const u8) ?u64 {
-    const t = std.mem.trim(u8, text, " \t\r\n");
-    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "none")) return 0;
-    var digits: usize = 0;
-    while (digits < t.len and t[digits] >= '0' and t[digits] <= '9') digits += 1;
-    if (digits == 0) return null;
-    const n = std.fmt.parseInt(u64, t[0..digits], 10) catch return null;
-    const unit = std.mem.trim(u8, t[digits..], " ");
-    const shift: u6 = if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "b")) 0 else if (std.ascii.eqlIgnoreCase(unit, "kb")) 10 else if (std.ascii.eqlIgnoreCase(unit, "mb")) 20 else if (std.ascii.eqlIgnoreCase(unit, "gb")) 30 else if (std.ascii.eqlIgnoreCase(unit, "tb")) 40 else return null;
-    const bytes = std.math.shlExact(u64, n, shift) catch return null;
-    return bytes >> 10;
-}
-
-test "parseSizeKb: the sizes a person types" {
-    try std.testing.expectEqual(@as(?u64, 20 << 20), parseSizeKb("20gb"));
-    try std.testing.expectEqual(@as(?u64, 500 << 10), parseSizeKb(" 500 MB "));
-    try std.testing.expectEqual(@as(?u64, 4096), parseSizeKb("4096kb"));
-    try std.testing.expectEqual(@as(?u64, 1), parseSizeKb("1024"));
-    try std.testing.expectEqual(@as(?u64, 0), parseSizeKb(""));
-    try std.testing.expectEqual(@as(?u64, 0), parseSizeKb("none"));
-    try std.testing.expectEqual(@as(?u64, null), parseSizeKb("lots"));
-    try std.testing.expectEqual(@as(?u64, null), parseSizeKb("20 parsecs"));
-    try std.testing.expectEqual(@as(?u64, null), parseSizeKb("99999999999tb"));
-}
-
 pub const civil = @import("civil.zig");
 pub const tz = @import("tz.zig");
 /// The 8x16 console font (printable ASCII), shared by the kernel's

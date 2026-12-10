@@ -250,7 +250,12 @@ into the user's own, after which `run NAME` finds the user's copy first.
   saves space, AES-256-XTS over object data, indirect blocks and the
   object map, keyed MACs as block checksums; allocation metadata stays
   in plaintext so mounting is keyless. Durability is by transaction
-  group; `sync` is a barrier; logout syncs before the home service goes.
+  group: a commit is taken when enough is dirty, at a `sync`, and
+  otherwise within 2 seconds of the volume first holding something
+  uncommitted. Logout syncs before the home service goes. A home's
+  commit lands in a file of the system volume, which holds it no
+  longer than that itself: about 4 seconds at most from a program
+  being told "written" in a home to the bytes being on the disk.
 - **Stores.** Digest names are 32 hex characters (SHA-256 truncated to
   16 bytes). The manifest record's `image` must be exactly that; `grant`
   may contain `introspect`; `give` entries with `fs: arg` derive a view

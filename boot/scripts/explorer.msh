@@ -50,7 +50,7 @@ def vol-line [] {
   let d = (df)
   let enc = (match ($d | get "encrypted") { true => "Encrypted"; _ => "Unencrypted" })
   let rw = (match ($d | get "read_only") { true => "Read-only"; _ => "Read & write" })
-  ($enc + " · " + $rw + " · " + (str ($d | get "free_kb")) + " KB available")
+  ($enc + " · " + $rw + " · " + (fmt-size ($d | get "free")) + " available")
 }
 
 # The footer: the local volume's facts, or the remote node we browse.

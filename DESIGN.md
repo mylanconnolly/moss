@@ -7346,6 +7346,57 @@ design for the old table's blocks; a crash sweep with an audit would
 have failed it, which is why the chain is closed inside the one
 superblock write instead.
 
+### What a volume was told is on the medium within two seconds (as built, 2026-12-10)
+
+The user set a time zone, the machine was restarted, and it was back
+on UTC. The zone is a 30-byte file in the home. A volume committed
+when 144 blocks were dirty, or at a `sync`; a home is synced when its
+session ends; and nothing else ever made a small write durable. A
+saved setting waited in memory for the next large write or the
+sign-out. A restart from the serial console (which is how I had told
+the user to install that update), another administrator's restart, or
+a loss of power took everything every open home had been told since
+sign-in. The system volume was the same, with init's sync before a
+power-off as its only barrier: a crash took whatever small writes had
+come since the last large one, however old.
+
+Now the filesystem service binds a notification and, after an
+operation that leaves the volume holding something uncommitted, arms
+it for two seconds; when it rings the service commits and disarms it.
+No periodic wake-up: an idle volume has no bell. A home's commit is a
+write to a file of the system volume, which is then bound by its own
+bell. `guishellro` waits for bob's home to say it committed his zone
+without his signing out. I cannot see the Pi and did not reproduce
+the loss there; this is the only path I found by which a saved
+setting does not survive, and it was certain to lose it for that
+sequence.
+
+Not done: a restart from the machine's own init still destroys open
+sessions without asking their homes to sync, so the last two seconds
+of a home can go; the owner of that is the users service, which holds
+the homes, and init should ask it before the power goes.
+
+Lesson: "durable at logout" was written down as the home's contract
+in September and read as a feature. It is a statement that nothing
+is durable before logout. A contract about durability needs a number
+of seconds in it.
+
+### Sizes, written one way (as built, 2026-12-10)
+
+Files told the user their disk had "104857600 KB available". Each
+place that showed a size divided for itself: Files in KB, Activity in
+whole MB, downloads in tenths of MB, `ls` with a truncating formatter
+of its own. `lib/size.zig` is now the one writer (`format`) and the
+one reader (`parseKb`, which a typed limit such as `20gb` goes
+through): the largest unit that leaves 1 or more, three figures at
+most, rounded to the nearest, and what rounds up to the next unit
+written in it. `fmt-size` gives it to scripts, in every program that
+runs one; `df` answers bytes (`free`, `total`) beside the old `_kb`
+pair. Files, Software Update, Activity, `ls` and download progress
+use it. Left as they were: the log lines of drivers and services,
+which are for whoever reads the log and are matched by drills. Not
+done: the decimal mark is a full stop in every locale.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

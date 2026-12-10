@@ -1044,11 +1044,6 @@ const Progress = struct {
     /// The body went nowhere: the last line says that instead.
     discarded: bool = false,
 
-    fn tenths(bytes: u64) struct { u64, u64 } {
-        const t = bytes * 10 / (1 << 20);
-        return .{ t / 10, t % 10 };
-    }
-
     fn report(p: *Progress, got: u64, last: bool) void {
         const show = on_progress orelse return;
         const now = usys.nowMs();
@@ -1062,17 +1057,21 @@ const Progress = struct {
         p.shown_ms = now;
         p.shown = true;
         const ms = @max(now - p.started_ms, 1);
-        const g = tenths(got);
-        const r = tenths(got * 1000 / ms);
+        // Sizes as every other part of the system writes them.
+        var gb: [mosslib.size.max_len]u8 = undefined;
+        var rb: [mosslib.size.max_len]u8 = undefined;
+        var tb: [mosslib.size.max_len]u8 = undefined;
+        const g = mosslib.size.format(&gb, got);
+        const r = mosslib.size.format(&rb, got * 1000 / ms);
         var line: [160]u8 = undefined;
         const text = if (last and p.discarded)
-            std.fmt.bufPrint(&line, "  {d}.{d} MB in {d}.{d} s ({d}.{d} MB/s); discarded", .{ g[0], g[1], ms / 1000, ms % 1000 / 100, r[0], r[1] })
+            std.fmt.bufPrint(&line, "  {s} in {d}.{d} s ({s}/s); discarded", .{ g, ms / 1000, ms % 1000 / 100, r })
         else if (last)
-            std.fmt.bufPrint(&line, "  {s}: {d}.{d} MB in {d}.{d} s ({d}.{d} MB/s); {d}.{d} s of it writing the file", .{ p.name, g[0], g[1], ms / 1000, ms % 1000 / 100, r[0], r[1], p.writing_ms / 1000, p.writing_ms % 1000 / 100 })
-        else if (p.total) |total| blk: {
-            const t = tenths(total);
-            break :blk std.fmt.bufPrint(&line, "  {s}: {d}.{d} of {d}.{d} MB, {d}% ({d}.{d} MB/s)", .{ p.name, g[0], g[1], t[0], t[1], got * 100 / @max(total, 1), r[0], r[1] });
-        } else std.fmt.bufPrint(&line, "  {s}: {d}.{d} MB ({d}.{d} MB/s)", .{ p.name, g[0], g[1], r[0], r[1] });
+            std.fmt.bufPrint(&line, "  {s}: {s} in {d}.{d} s ({s}/s); {d}.{d} s of it writing the file", .{ p.name, g, ms / 1000, ms % 1000 / 100, r, p.writing_ms / 1000, p.writing_ms % 1000 / 100 })
+        else if (p.total) |total|
+            std.fmt.bufPrint(&line, "  {s}: {s} of {s}, {d}% ({s}/s)", .{ p.name, g, mosslib.size.format(&tb, total), got * 100 / @max(total, 1), r })
+        else
+            std.fmt.bufPrint(&line, "  {s}: {s} ({s}/s)", .{ p.name, g, r });
         show(text catch return, last);
     }
 };
