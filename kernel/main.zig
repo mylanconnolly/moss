@@ -1031,7 +1031,9 @@ fn guishellTestWorker(_: u64) void {
     // Two minutes: it signs in, opens Settings, the Terminal, Files, the
     // Editor and now Pictures (whose picture it types in, byte by
     // byte), and under the gate's load that is past the default minute.
-    systemDrillWithin("guishell", 120);
+    // (Four minutes since 2026-12-10: Calendar, Users, Calculator
+    // and Disks are opened in it too.)
+    systemDrillWithin("guishell", 240);
 }
 /// The non-admin settings drill: the same guishell profile (via -append),
 /// but the host signs in as bob (no `admin: true`), so the session's conf

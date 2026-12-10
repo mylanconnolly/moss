@@ -168,6 +168,7 @@ Starting and talking to other programs, the system's units, installing and updat
 | [`call`](call.md) | Send a value to a worker or service and wait for the answer. |
 | [`confirm`](confirm.md) | Ask the person at the console a yes or no question. |
 | [`dial`](dial.md) | Start a service unit through init and get a handle to call it. |
+| [`disks`](disks.md) | List the machine's disks and their partitions. |
 | [`dispatch`](dispatch.md) | Start a worker on a value without waiting for it. |
 | [`domain-rows`](domain-rows.md) | Every domain on the machine, as rows for a list widget. |
 | [`launch`](launch.md) | Start a unit through init and let go of it. |

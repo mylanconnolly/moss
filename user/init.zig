@@ -534,6 +534,11 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 // under this tag (a program whose whole filesystem is
                 // that one folder).
                 if (str(sv)) |from| give.name = poolDup(from);
+                // `ro: true` on a session's view: a view of that view
+                // that cannot write (a program that reads the system
+                // volume's size through the settings view, and is not
+                // to have the settings to change).
+                give.ro = if (gr.get("ro")) |rv| rv.asBool() else false;
             } else continue;
             if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
             if (gr.get("unlock")) |x| give.unlock = poolDup(str(x) orelse continue);
@@ -1062,6 +1067,13 @@ fn giveOne(u: *Unit, g: Give) bool {
             const from: shared.CapTag = if (g.name.len > 0) (std.meta.stringToEnum(shared.CapTag, g.name) orelse return false) else g.tag;
             const cap = session_caps[@intFromEnum(from)];
             if (cap == 0) return false;
+            if (from == .conf and g.ro) {
+                const i = @intFromEnum(from);
+                if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
+                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", true) orelse return false;
+                defer _ = usys.capDrop(own);
+                return boot.giveCap(u.chan_b, g.tag, own);
+            }
             if (from == .staging) {
                 const i = @intFromEnum(from);
                 if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
@@ -1666,6 +1678,41 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
             _ = usys.replyTyped(shared.InitReply, chan, .powering, 0);
             logLine("init: power request: ", if (action == .restart) "restart" else "off");
             shutdown(shared.powerExit(action));
+        },
+        .disk_info => |q| {
+            // The machine's disks are the machine's init's to describe.
+            if (session_mode) return failReply(chan, .denied);
+            var nth: u64 = 0;
+            for (units[0..nunits]) |*p| {
+                if (!p.partitions or !applicable(p, 0)) continue;
+                if (nth != q.disk) {
+                    nth += 1;
+                    continue;
+                }
+                if (!ensureUp(p)) return failReply(chan, .no_space);
+                const ask: shared.PartReq = if (q.slot == shared.disk_whole) .disk else .{ .info = .{ .index = q.slot } };
+                const info = switch (usys.callTyped(shared.PartReq, shared.PartResp, p.chan_b, ask, 0)) {
+                    .ok => |rep| switch (rep) {
+                        .info => |i| i,
+                        else => return failReply(chan, .bad_arg),
+                    },
+                    .err => return failReply(chan, .peer_dead),
+                };
+                if (q.slot != shared.disk_whole) {
+                    _ = usys.replyTyped(shared.InitReply, chan, .{ .part = .{ .kind = info.kind, .first = info.first, .sectors = info.sectors } }, 0);
+                    return;
+                }
+                // The disk is named for the unit that drives it: the
+                // one this partition service was given as its disk.
+                var driver: []const u8 = p.name;
+                for (p.gives[0..p.ngives]) |g| {
+                    if (g.tag == .disk and g.kind == .unit) driver = g.name;
+                }
+                const w = shared.strToWords(driver);
+                _ = usys.replyTyped(shared.InitReply, chan, .{ .disk = .{ .a = w[0], .b = w[1], .sectors = info.sectors } }, 0);
+                return;
+            }
+            return failReply(chan, .bad_arg);
         },
         .stop_named => |c| {
             var nbuf: [24]u8 = undefined;

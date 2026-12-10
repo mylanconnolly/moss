@@ -1267,6 +1267,58 @@ fn updateInit() u64 {
 }
 
 const build_result = mshl.resultShape(.string, .string);
+
+/// One partition of a disk, as `disks` lists it. `kind`: what the
+/// table says it is for. Sizes and places are bytes.
+pub const Partition = struct { slot: i64, kind: enum { boot, moss, other }, start: i64, size: i64 };
+/// One disk. `name` is the unit that drives it (`nvme`, `sd`, `blk`);
+/// `table` is whether it has a partition table at all.
+pub const Disk = struct { name: []const u8, size: i64, table: bool, parts: []const Partition };
+const disks_result = mshl.resultShape(mshl.shapeOf([]const Disk), .{ .word = "denied" });
+
+/// `disks`: the machine's disks and how each is divided, from the
+/// machine's init, which only an administrator's program can ask.
+fn disks(it: *mshl.Interp) mshl.Error!Value {
+    const init = updateInit();
+    if (init == 0) return try it.mkResult(false, .{ .str = "denied" });
+    var all: std.ArrayList(Disk) = .empty;
+    var d: u64 = 0;
+    while (d < 16) : (d += 1) {
+        const whole = switch (usys.callTyped(shared.InitRequest, shared.InitReply, init, .{ .disk_info = .{ .disk = d, .slot = shared.disk_whole } }, 0)) {
+            .ok => |rep| switch (rep) {
+                .disk => |x| x,
+                // Past the last disk; or, at the first, an init that
+                // will not say (a session's own).
+                .failed => |f| if (d == 0 and f.err == @intFromEnum(shared.Errno.denied)) return try it.mkResult(false, .{ .str = "denied" }) else break,
+                else => break,
+            },
+            .err => break,
+        };
+        var nbuf: [24]u8 = undefined;
+        const name = try it.arena.dupe(u8, shared.wordsToStr(&nbuf, .{ whole.a, whole.b, 0 }));
+        var parts: std.ArrayList(Partition) = .empty;
+        var has_table = false;
+        var slot: u64 = 0;
+        while (slot < 128) : (slot += 1) {
+            switch (usys.callTyped(shared.InitRequest, shared.InitReply, init, .{ .disk_info = .{ .disk = d, .slot = slot } }, 0)) {
+                .ok => |rep| switch (rep) {
+                    .part => |p| {
+                        has_table = true;
+                        try parts.append(it.arena, .{ .slot = @intCast(slot), .kind = switch (p.kind) {
+                            1 => .boot,
+                            2 => .moss,
+                            else => .other,
+                        }, .start = @intCast(p.first * 512), .size = @intCast(p.sectors * 512) });
+                    },
+                    else => {},
+                },
+                .err => break,
+            }
+        }
+        try all.append(it.arena, .{ .name = name, .size = @intCast(whole.sectors * 512), .table = has_table, .parts = parts.items });
+    }
+    return try it.mkResult(true, try mshl.toValue(it.arena, @as([]const Disk, all.items)));
+}
 /// What is running, for a program that cannot read the system volume:
 /// the text of `conf/build.msh` in the boot archive, from a host that
 /// holds the archive.
@@ -1642,6 +1694,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // that holds init's front channel.
     if (std.mem.eql(u8, name, "confirm")) return .{ .params = &.{.{ .name = "question", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "build-info")) return .{ .ret = build_result };
+    if (std.mem.eql(u8, name, "disks")) return .{ .ret = disks_result };
     if (std.mem.eql(u8, name, "note")) return .{ .params = &.{.{ .name = "line", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
     if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
@@ -1839,6 +1892,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         };
         return .{ .bool = ok };
     }
+    if (is(u8, name, "disks")) return try disks(it);
     if (is(u8, name, "build-info")) {
         const f = build_text orelse return try errResult(it, "this program was not given the system's build record");
         const text = f() orelse return try errResult(it, "the system's build record is not in the boot archive");
@@ -2221,4 +2275,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };
+pub const command_names = [_][]const u8{ "disks", "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };

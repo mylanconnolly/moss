@@ -7417,6 +7417,45 @@ memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
 KB budget is the wrong answer to the question those lines exist for.
 Not done: the decimal mark is a full stop in every locale.
 
+### Disks: what there is, read and not changed (as built, 2026-12-10)
+
+The fifth of the applications the user chose. It shows three things,
+each from the domain that owns it, and changes none:
+
+  - **the system volume**: its size, what is free, whether it is
+    encrypted. `df`, through a view of the settings layer that
+    cannot write. A unit file can now ask for a session's view
+    read-only (`{ tag: view, session: conf, ro: true }`); before, a
+    program that wanted the volume's size through that view would
+    have been handed the settings to change with it.
+  - **the disks and their partitions**: `disks`. The machine's init
+    holds each partition service's channel already (it asks them for
+    partitions on its units' behalf), so it answers
+    `disk_info { disk, slot }` by asking the service and relaying
+    three numbers. Only the machine's init does; a session's own
+    refuses. No channel to a disk is handed out by it. The partition
+    service gained `disk` (the whole disk's size, and whether it has
+    a table).
+  - **each user's limit**: `user-list`, the session manager's.
+
+**Not in it, on purpose: unlock, format, partition.** Each is a
+write to a whole disk or a partition, and the question each raises is
+who holds that disk while it is written and what happens to whoever
+held it before (a filesystem service is the one writer of its
+partition, invariant 11). The installer answers it for one case by
+being a unit of its own that is given the whole disk and nothing
+else. A window that formats is a second answer and should be decided
+as one, not arrive as a button.
+
+Drills: `update`, whose disk is a card's (a boot partition and a
+volume), lists it and checks both partitions' kinds, the boot
+partition's place and size; `guishell` opens the window and finds
+the volume and both users' rows.
+
+Not done: a partition's name and which one the system volume is;
+a home's use against its limit; disks the system has no partition
+service for; anything that writes.
+
 ### Calculator: arithmetic that is right (as built, 2026-12-10)
 
 The fourth of the applications the user chose, with one instruction:

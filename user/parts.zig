@@ -85,6 +85,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         const table = read();
         switch (req) {
             .count => reply(chan_h, .{ .count = .{ .n = if (table == null) 0 else parttable.max_parts } }),
+            .disk => reply(chan_h, .{ .info = .{ .kind = @intFromBool(table != null), .first = 0, .sectors = capacity(disk) orelse 0 } }),
             .info => |q| {
                 const p = slot(table, q.index) orelse {
                     reply(chan_h, .refused);

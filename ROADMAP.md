@@ -281,6 +281,15 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Disks (2026-12-10; the fifth of the applications the user chose).**
+A window that shows the system volume's use, each user's limit, and
+for an administrator the disks and their partitions; `disks` is the
+command (DESIGN: Disks). It reads and changes nothing. Open, and a
+decision for the user before any of it is built: unlocking,
+formatting and partitioning from a window, each of which needs an
+answer to who holds the disk while it is written. Also open: which
+partition is the system's, partition names, a home's use.
+
 **Calculator (2026-12-10; the fourth of the applications the user
 chose, "it'll need to be correct").** Exact arithmetic on fractions
 of whole numbers of any size, with no floating point; answers written

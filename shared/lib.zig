@@ -393,6 +393,9 @@ pub const PartReq = union(enum(u64)) {
     count: void,
     /// -> info, or refused for an unused or unusable slot.
     info: struct { index: u64 },
+    /// -> info for the whole disk: `first` 0, `sectors` its size, and
+    /// `kind` 1 when it has a partition table, 0 when it has none.
+    disk: void,
     /// The reply attaches a block channel (`BlkReq`) to partition
     /// `index` and nothing else.
     derive: struct { index: u64 },
@@ -401,6 +404,9 @@ pub const PartReq = union(enum(u64)) {
     /// has none.
     derive_id: struct { lo: u64, hi: u64 },
 };
+
+/// `InitRequest.disk_info`'s slot for the disk itself.
+pub const disk_whole: u64 = 0xffff_ffff;
 
 pub const PartResp = union(enum(u64)) {
     ok: void,
@@ -953,6 +959,14 @@ pub const FaultMsg = union(enum(u64)) {
 /// Init's front-channel protocol: ask to be connected to a service; the
 /// reply attaches a fresh channel-B cap for it.
 pub const InitRequest = union(enum(u64)) {
+    /// What disks the machine has and how each is divided, for an
+    /// administrator to read. `disk` counts the machine's partition
+    /// services from 0; `slot` is a slot of that disk's table, or
+    /// `disk_whole` for the disk itself. -> `disk` or `part`; `failed`
+    /// past the last disk, for an unused slot, and from a session's
+    /// own init, which has no disks. Numbers only: no channel to a
+    /// disk or a partition is handed out by this.
+    disk_info: struct { disk: u64, slot: u64 },
     /// Read explicit app metadata without starting anything. +shm buffer,
     /// filled with apps.Record; start/next are opaque unit-table cursors.
     apps: struct { start: u64 = 0 },
@@ -993,6 +1007,11 @@ pub fn powerExit(action: PowerAction) u64 {
 }
 
 pub const InitReply = union(enum(u64)) {
+    /// `disk_info` answered for a whole disk: the name of the unit
+    /// that drives it (two words), and its size.
+    disk: struct { a: u64, b: u64, sectors: u64 },
+    /// `disk_info` answered for a partition (`PartResp.info`'s words).
+    part: struct { kind: u64, first: u64, sectors: u64 },
     apps: struct { n: u64, total: u64, next: u64 },
     connected: void,
     failed: struct { err: u64 },

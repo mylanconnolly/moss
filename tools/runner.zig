@@ -139,7 +139,7 @@ const specs = [_]Spec{
     .{ .name = "lconsole", .kind = .lconsole, .pass = "lconsole-test: PASS", .extra = "login: session ok who=alice", .append = "profile=lconsole", .timeout_s = 120 },
     .{ .name = "gisession", .kind = .gisession, .pass = "gisession-test: PASS", .extra = "gui: session ok who=alice", .append = "profile=gisession", .timeout_s = 120 },
     .{ .name = "gboom", .kind = .gboom, .pass = "gboom-test: PASS", .extra = "gui: session survived count=1", .append = "profile=gboom", .timeout_s = 120 },
-    .{ .name = "guishell", .kind = .guishell, .pass = "guishell-test: PASS", .extra = "dock: activate settings", .always_extra = "settings: admin=true", .extra2 = "topbar: exit note=logging out", .extra3 = "netroute: leased path echoed", .append = "profile=guishell", .timeout_s = 120 },
+    .{ .name = "guishell", .kind = .guishell, .pass = "guishell-test: PASS", .extra = "dock: activate settings", .always_extra = "settings: admin=true", .extra2 = "topbar: exit note=logging out", .extra3 = "netroute: leased path echoed", .append = "profile=guishell", .timeout_s = 240 },
     .{ .name = "guishellro", .kind = .guishellro, .pass = "guishellro-test: PASS", .extra = "settings: admin=false", .always_extra = "settings: system read-only", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "display", .kind = .display, .pass = "display-test: PASS", .extra = "gpu: output 1920x1080", .always_extra = "display: mode confirmed", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "power", .kind = .power, .pass = "power-test: PASS", .extra = "users: session asked to shut down", .always_extra = "power-test: powered off by request", .extra2 = "init: power request: off", .append = "profile=guishell", .timeout_s = 120 },
@@ -4608,6 +4608,23 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const closed_before_calc = countOccurrences(readLog(log_path), "gui: closed");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Calculator");
     if (!try waitLogN(log_path, "gui: closed", closed_before_calc + 1, "Calculator did not close", spec, polls)) return false;
+
+    // Disks: the system volume's size and room, and each user's
+    // limit. (This machine's disk has no partition table, so there are
+    // no partitions to list: the `update` row lists a card's.)
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Disks");
+    if (!try waitLogN(log_path, launcher_ready_line, 11, "the launcher did not open for Disks", spec, polls)) return false;
+    if (!q.typeText("disks") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Disks");
+    if (!try waitLogN(log_path, "disks: system volume ", 1, "Disks did not read the system volume", spec, polls)) return false;
+    if (std.mem.indexOf(u8, readLog(log_path), "disks: system volume This program was not shown") != null) return sfail(spec, log_path, "Disks was not shown the system volume");
+    _ = waitListGeom(spec, log_path, polls, "homes") orelse return sfail(spec, log_path, "Disks did not list the users' room");
+    if (listCount(readLog(log_path), "homes") != 2) return sfail(spec, log_path, "Disks did not list both users");
+    if (!try waitLogN(log_path, "topbar: active Disks", 1, "Disks did not come to the front", spec, polls)) return false;
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/disks.ppm");
+    const closed_before_disks = countOccurrences(readLog(log_path), "gui: closed");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Disks");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_disks + 1, "Disks did not close", spec, polls)) return false;
 
     // Log out from the top bar — its menu sits above the windows — ending the
     // whole session.

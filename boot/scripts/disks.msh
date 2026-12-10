@@ -1,0 +1,77 @@
+# Disks: what storage the machine has, and how it is used.
+#
+# It reads, and changes nothing. Three things, from three places:
+#
+#   - the system volume (its size, what is free, whether it is
+#     encrypted): `df`, through the one view this program has;
+#   - the disks and their partitions: `disks`, which the machine's
+#     init answers for an administrator's program and refuses others;
+#   - how much room each user may take: `user-list`, the session
+#     manager's, which tells an administrator of everyone and anyone
+#     else of themselves.
+#
+# Unlocking, formatting and partitioning are not here. Each needs a
+# decision about who may hold a disk to write it, which this window
+# does not make by being a window.
+
+def what [kind] {
+  match (str $kind) {
+    "boot" => "Boot partition (the firmware reads it)"
+    "moss" => "A moss volume"
+    _ => "Another system's"
+  }
+}
+
+def volume-line {
+  match (try { df }) {
+    ok $v => ((fmt-size $v.free) + " free of " + (fmt-size $v.total) + (match $v.encrypted { true => " · encrypted"; _ => " · not encrypted" }) + " · compression " + (str $v.compression))
+    err _ => "This program was not shown the system volume."
+  }
+}
+
+def disk-rows [all] {
+  $all | map { let d = $it; ([{ id: $d.name, cells: [$d.name, (match $d.table { true => "The whole disk"; _ => "The whole disk (no partition table)" }), (fmt-size $d.size)] }] + ($d.parts | map { { id: ($d.name + ":" + (str $it.slot)), cells: ["", (what $it.kind), (fmt-size $it.size)] } })) } | reduce [] { $acc + $it }
+}
+
+def room [u] {
+  match $u.disk { 0 => "No limit: shares the free space"; _ => (fmt-size $u.disk) }
+}
+
+let seen = (match (disks) { ok $d => $d; err _ => nothing })
+note ("disks: system volume " + (volume-line) + "; " + (match $seen { nothing => "disks not shown"; $d => ((str ($d | len)) + " disks") }))
+
+let final = (gui {
+    init:  { tick: 0 }
+    title: "Disks"
+    width: 720
+    view: (fn [state] {
+        let all = (match (disks) { ok $d => $d; err _ => nothing })
+        let people = (user-list)
+        {
+          kind: "column"
+          gap:  12
+          children: [
+            { kind: "section", gap: 6, children: [
+                { kind: "label", text: "The system volume" }
+                { kind: "label", wrap: true, muted: true, text: (volume-line) }
+              ] }
+            (match $all {
+                nothing => { kind: "label", wrap: true, muted: true, text: "The machine's disks and their partitions are shown to an administrator." }
+                $d => { kind: "list", id: "disks", key: "disks", h: 220, fit: true, grow: true, empty: "This machine's disk has no partition table: the system volume is the whole of it.", cols: [{ title: "Disk", w: 2 } { title: "What", w: 6 } { title: "Size", w: 2, right: true }], rows: (disk-rows $d) }
+              })
+            { kind: "list", id: "homes", key: "homes", h: 130, fit: true, cols: [{ title: "User", w: 3 } { title: "Room for their files", w: 6 }], rows: ($people | map { { id: $it.name, cells: [$it.name, (room $it)] } }) }
+            { kind: "row", gap: 8, children: [
+                { kind: "button", id: "look", label: "Look again" }
+                { kind: "label", muted: true, wrap: true, text: "Nothing here changes a disk." }
+              ] }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "look" => { tick: ($state.tick + 1) }
+          _ => $state
+        }
+      })
+  })
+"disks: closed"

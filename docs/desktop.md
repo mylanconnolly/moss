@@ -44,7 +44,7 @@ From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
 log; an administrator's only), **Nodes** (other moss machines
 pooled with this one), **Pictures**, **Help**, **Calendar**, **Calculator**,
-**Users** and **Software Update** (an administrator's; see [Updating](updating.md)).
+**Users**, **Disks** and **Software Update** (an administrator's; see [Updating](updating.md)).
 
 ### Help
 
@@ -62,6 +62,16 @@ where it pointed.
 
 Not there yet: no back and forward, no search inside a page, and a
 link to somewhere else cannot be sent to the browser.
+
+### Disks
+
+**Disks** shows how full the system volume is and whether it is
+encrypted, and how much room each user may take. An administrator
+also sees the machine's disks and their partitions: which is the
+boot partition, which a moss volume, and how large each is.
+
+It only shows. Unlocking a volume, formatting and partitioning are
+not in it yet.
 
 ### Calculator
 

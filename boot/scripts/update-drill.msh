@@ -7,6 +7,17 @@ def fail [why] {
 
 let mine = ((open boot/conf/build.msh)? | from-data)
 
+# The machine's disks, as an administrator's program is told of them:
+# this boot's one disk, with the table a card has. A boot partition,
+# then the system's volume, and nothing else.
+let all = (disks)?
+if ($all | len) != 1 { (fail ("disks: " + (str ($all | len)) + " disks, not the one"))? }
+let d = ($all | first)
+if (not $d.table) or ($d.parts | len) != 2 { (fail "disks: the disk's two partitions were not listed")? }
+if (str ($d.parts | first).kind) != "boot" or (str ($d.parts | last).kind) != "moss" { (fail "disks: the partitions are not a boot partition and a moss volume")? }
+if ($d.parts | first).size != 2097152 or ($d.parts | first).start != 1048576 { (fail "disks: the boot partition is not where and what it is")? }
+echo ("update: disks: " + $d.name + ", " + (fmt-size $d.size) + ": boot " + (fmt-size ($d.parts | first).size) + ", moss " + (fmt-size ($d.parts | last).size))
+
 # The boot's flags. This boot's were for it alone (`once`), with
 # `quiet` set aside: the update service was started to put that back.
 let f = (boot-flags)?

@@ -1,0 +1,21 @@
+# Disks: what storage the machine has and how it is used. It reads and
+# changes nothing: the system volume's size and free space (through a
+# view of the settings layer that cannot write), and for an
+# administrator the disks and their partitions (numbers from the
+# machine's init) and each user's limit (from the session manager).
+{
+  app:       { name: "Disks", description: "See the machine's disks, their partitions, and how full the system is", icon: folder, window: "Disks", dock: false, order: 35 }
+  image:     mshrun
+  script:    scripts/disks.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: sysinit, session: true, optional: true }
+    { tag: display, session: true }
+    { tag: font, session: true }
+    { tag: sess, session: true }
+    { tag: view, session: conf, ro: true, optional: true }
+  ]
+}
