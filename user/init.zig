@@ -527,8 +527,13 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 if (gr.get("port")) |pt| give.port = @intCast(int(pt) orelse 0);
             } else if (gr.get("self") != null) {
                 give.kind = .self_init;
-            } else if (gr.get("session") != null) {
+            } else if (gr.get("session")) |sv| {
                 give.kind = .session_cap;
+                // `session: true` hands on the session's capability of
+                // this tag; `session: staging` hands on its `staging`
+                // under this tag (a program whose whole filesystem is
+                // that one folder).
+                if (str(sv)) |from| give.name = poolDup(from);
             } else continue;
             if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
             if (gr.get("unlock")) |x| give.unlock = poolDup(str(x) orelse continue);
@@ -1054,8 +1059,16 @@ fn giveOne(u: *Unit, g: Give) bool {
         },
         .self_init => return boot.giveCap(u.chan_b, g.tag, front_b),
         .session_cap => {
-            const cap = session_caps[@intFromEnum(g.tag)];
+            const from: shared.CapTag = if (g.name.len > 0) (std.meta.stringToEnum(shared.CapTag, g.name) orelse return false) else g.tag;
+            const cap = session_caps[@intFromEnum(from)];
             if (cap == 0) return false;
+            if (from == .staging) {
+                const i = @intFromEnum(from);
+                if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
+                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", false) orelse return false;
+                defer _ = usys.capDrop(own);
+                return boot.giveCap(u.chan_b, g.tag, own);
+            }
             // A filesystem view has one holder's buffer: every unit
             // gets a view of its own derived from the session's, or
             // two of them (two terminals asking for help, two

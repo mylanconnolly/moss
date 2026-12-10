@@ -36,6 +36,7 @@
     # The assets tier, read-only, forwarded to every GUI session: trust
     # roots for an app that fetches over TLS, fonts for one hosting pages.
     { tag: assets, fs: assets, ro: true }
+    { tag: staging, fs: state/update, ro: false, mkdir: true }
     { tag: net_control, unit: net-cluster, control: true, optional: true }
     # The fabric, so a session's Nodes (and Files' Network sidebar) see
     # the machines this one is clustered with; pulls the fabric stack up.

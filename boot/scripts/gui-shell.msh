@@ -103,6 +103,40 @@ def personal-page [state] {
     ] }
 }
 
+# What the session's clocks say now, and where that is.
+def time-sample [] {
+  match (time-now) {
+    ok $n => ((match (fmt-date "" "long") { ok $d => $d; _ => "" }) + " · " + (match (fmt-time) { ok $t => $t; _ => "" }) + " " + $n.abbrev)
+    _ => "This machine has no clock."
+  }
+}
+
+# Date & Time: the time zone. A zone is a place (`America/Chicago`), not
+# a number of hours: its clocks change with the seasons where they do,
+# and the system knows when. Yours is kept in your home; the system's
+# default, for anyone who has chosen none, is an administrator's.
+def time-page [state] {
+  let found = (timezones $state.zphrase).zones
+  { kind: "column", gap: 12, grow: true, children: [
+      { kind: "label", wrap: true, muted: true, text: "The time zone your session shows dates and times in." }
+      { kind: "label", role: "title", wrap: true, text: (time-sample) }
+      { kind: "label", wrap: true, muted: true, text: ("Your zone: " + $state.zone + " · System default: " + $state.syszone) }
+      { kind: "row", gap: 8, children: [
+          { kind: "field", id: ("zfind-" + (str $state.zgen)), flex: 1, value: $state.zphrase, submit: "zfind" }
+          { kind: "button", id: "zfind", label: "Find" }
+        ] }
+      { kind: "list", id: "zones", key: ("zones:" + $state.zphrase), h: 220, fit: true, grow: true, selected: $state.zpick, empty: "No zone has that in its name.", cols: [{ title: "Zone", w: 1 }], rows: ($found | map { { id: $it, cells: [$it] } }) }
+      { kind: "row", gap: 8, children: [
+          { kind: "button", id: "zuse", label: "Use this zone", variant: "primary", disabled: ($state.zpick == "") }
+          (match $state.admin {
+              true => { kind: "button", id: "zsys", label: "Make it the system default", disabled: ($state.zpick == "") }
+              _ => { kind: "label", muted: true, text: "" }
+            })
+        ] }
+      { kind: "label", wrap: true, muted: true, text: $state.note }
+    ] }
+}
+
 def displays-page [state] {
   let info = (display-info)
   { kind: "column", gap: 12, children: [
@@ -264,16 +298,25 @@ while $running {
     ok $t => { ($t | from-data | get "default") }
     _ => "en-US"
   }
+  let myzone = match (cat "conf/timezone.msh") {
+    ok $t => { ($t | from-data | get "zone") }
+    _ => "none chosen"
+  }
+  let syszone = match (sysconf-read "timezone") {
+    ok $t => { ($t | from-data | get "default") }
+    _ => "UTC"
+  }
   let r = (gui {
-      init:  { tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", note: $note, action: "", done: false }
+      init:  { zone: $myzone, syszone: $syszone, zpick: "", zphrase: "", zgen: 0, tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", note: $note, action: "", done: false }
       title: "Settings"
       width: 640
       view: (fn [state] {
           { kind: "column", gap: 12, menus: (settings-menus $state), children: [
-              { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network"], selected: $state.tab }
+              { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network", "Date & Time"], selected: $state.tab }
               (match $state.tab {
                   1 => (displays-page $state)
                   2 => (network-page $state)
+                  3 => (time-page $state)
                   _ => (personal-page $state)
                 })
               { kind: "button", id: "logout", label: "Close" }
@@ -292,6 +335,24 @@ while $running {
             "colors" => ($state | merge { colors: (match $state.colors { "cb-safe" => "default"; _ => "cb-safe" }) })
             "myloc" => ($state | merge { myloc: (match $state.myloc { "en-US" => "de-DE"; "de-DE" => "fr-FR"; "fr-FR" => "ja-JP"; _ => "en-US" }) })
             "cycleloc" => ($state | merge { sysloc: (match $state.sysloc { "en-US" => "de-DE"; "de-DE" => "fr-FR"; "fr-FR" => "ja-JP"; _ => "en-US" }) })
+            "zfind" => ($state | merge { zphrase: ($ev.fields | get ("zfind-" + (str $state.zgen))), note: "" })
+            "zones" => (match ($ev.col >= 0) {
+                true => $state
+                _ => ($state | merge { zpick: $ev.row, note: "" })
+              })
+            "zuse" => {
+              # Kept in this user's home and put in force at once; the
+              # top bar's clock shows it from its next tick.
+              save "conf/timezone.msh" (to-data { zone: $state.zpick })
+              match (sessionzone $state.zpick) {
+                ok _ => ($state | merge { zone: $state.zpick, note: ("Your sessions now show " + $state.zpick + " time.") })
+                err _ => ($state | merge { note: "That zone is not in this system's time zone data." })
+              }
+            }
+            "zsys" => (match (sysconf-write "timezone" (to-data { default: $state.zpick })) {
+                ok _ => ($state | merge { syszone: $state.zpick, note: ("The system default is now " + $state.zpick + ", for anyone who has not chosen a zone.") })
+                err $why => ($state | merge { note: ("The system default was not saved: " + $why) })
+              })
             "resolution" => ($state | merge { choice: $ev.row, note: "" })
             "ifaces" => (match ($ev.col >= 0) {
                 true => $state

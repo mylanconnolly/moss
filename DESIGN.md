@@ -7226,6 +7226,75 @@ lists and this window say what grows. No drill had ever looked at a
 window of ours at any size but the one it opened at, except Activity's;
 the `updgui` drill maximizes and checks where the buttons went.
 
+**Where the files go (2026-12-10, found by the user on the Pi:
+"fetch: writing the file failed").** The window fetched into the
+administrator's home. A home is 8 MB and the Pi's image is 53: it
+could never have worked on a real machine, and the drill did not
+know, because it ran the window as a unit of the machine with the
+system volume under it. The staging folder is now a capability
+(`CapTag.staging`): init hands the users service a view of
+`state/update`, the users service hands a view of that to an
+administrator's desktop session and to no other, and the window's
+unit takes it as its whole filesystem (`{ tag: view, session:
+staging }`, a new form of give: the session's capability of one tag
+handed on under another). Software Update no longer holds the home
+at all. It says how much room there is and refuses an update that
+does not fit before fetching a byte. The `guishell` drill now opens
+the window in alice's session, saves a server and checks: the check
+fails at the server, having found its folder. Lesson: a drill that
+runs a session's program outside a session tests the program and not
+what the session hands it; the gap was written down as open the day
+the window landed and was the bug.
+
+### Time zones (as built, 2026-12-09)
+
+Every date and time the system showed was UTC. A zone is now the
+session's, as its locale is, and held in the same place.
+
+**The data** is the IANA time zone database, and not a table of
+offsets: a zone's offset is a fact about a zone and an instant.
+`tools/tz-project.py` reads the compiled database of the machine it is
+run on (TZif: for each zone its changes, and a POSIX rule for the
+years after the last) and writes `assets/locale/tz.db`: 313 zones (the
+ones `zone1970.tab` lists, and UTC), changes from 1970, 194 KB. It is
+a manual refresh, like the locale data's, and the gate reads only
+what it wrote.
+
+**The reader** is `shared/tz.zig`: `Zone.at(unix)` is the last change
+at or before the instant, or the rule when the instant is past every
+change the file holds. The rule is the whole POSIX TZ grammar the
+database uses (`CST6CDT,M3.2.0,M11.1.0`, `<+0330>-3:30`, summer across
+the new year, a turn at 3 a.m.). It is tested against a second
+implementation: the same script writes what Python's `zoneinfo` says
+for every zone at 14,544 instants (either side of a sample of each
+zone's changes, either side of the turns the rule makes in 2045 and
+2070, and the seasons of years between), and the host test wants the
+same answer for each. They agreed at the first run. A file cut short
+anywhere is refused whole.
+
+**The service.** The locale service holds the session's zone beside
+its locale (`set_zone`), reads `tz.db` beside `cldr.db`, and applies
+the zone to the instant before it formats a date or a time, so
+everything that formats through it follows. `sessionzone`,
+`timezones` and `time-now` are the commands. The top bar's script puts
+the user's zone in force at sign-in (their `conf/timezone.msh`, else
+the system's `timezone` setting, else UTC) and takes it out at
+sign-out. Settings has a Date & Time tab: a search over the names, the
+zone for oneself, and for an administrator the system's default.
+
+Not done: what does not go through the locale service is still UTC
+(file dates in a listing, the machine's log, the serial console). The
+zone is the service's, and the service is one for the machine, as the
+session's locale already was: two sessions at once would share it.
+
+Lessons: (1) The drill's host could not find the row to click after
+the search, because a list's geometry was logged only when the
+window's widgets moved, and a search leaves the list where it was
+with other rows in it. The count of each list's rows is part of what
+is announced now. (2) Paging: the names are more than the client's
+one-page buffer holds, so the service answers from the nth zone on
+and the command asks until it gets none.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

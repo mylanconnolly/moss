@@ -2,8 +2,11 @@
 # button that installs it.
 #
 # It does what `update` does at the serial console, with the same
-# commands and the same judge. The files are fetched into this user's
-# home (`updates/`; on the system volume, `state/update/`); the update service, which holds the boot partition
+# commands and the same judge. The files are fetched into the one
+# folder this program holds: the system volume's `state/update`, which
+# an administrator's session is handed (a home is 8 MB and a system
+# image is 50: the first version fetched into the home, and on a real
+# machine could not). The update service, which holds the boot partition
 # and nothing else, is handed that folder to read, checks the manifest's
 # signature and each file's digest itself, and writes. The service is a
 # unit of the machine's init, which only an administrator's session is
@@ -26,15 +29,8 @@ def server-now {
 }
 
 # Where the fetched files are kept, to be handed to the update service:
-# where the serial console keeps them when this program was given the
-# system volume, and a folder of the home when it was given a home (a
-# session's). Looked for once, when the window opens.
-def files-dir {
-  match (stat "state") {
-    ok _ => "state/update"
-    err _ => "updates"
-  }
-}
+# a folder of the staging folder, which is all this program can reach.
+def files-dir { "files" }
 
 def running {
   match (build-info) {
@@ -48,8 +44,10 @@ def running {
 def offer [server, mine, dir] {
   if $server == "" { (err "No update server is set. An administrator sets one below.")? }
   match (mkdir $dir) {
-    _ => ""
+    ok _ => ""
+    err $why => (if $why != "exists" { (err ("There is nowhere to keep the update's files (" + $why + ")."))? })
   }
+  note ("softupdate: staging " + (str (df).free_kb) + " KB free")
   let base = ($server + "/" + $mine.board + "/")
   let got = (fetch ($base + "manifest.msh") { to: ($dir + "/manifest.msh") })?
   if $got.status != 200 { (err ("The update server answered " + (str $got.status) + " for " + $base + "manifest.msh"))? }
@@ -61,6 +59,9 @@ def offer [server, mine, dir] {
   }
   let seen = (update-verify $dir)?
   let manifest = ((open ($dir + "/manifest.msh"))? | from-data)
+  # Said before the first byte is fetched, and not found out halfway.
+  let need = ((($manifest.files | reduce 0 { $acc + $it.size }) / 1024) + 1)
+  if $need > (df).free_kb { (err ("The update is " + (str $need) + " KB and the system volume has " + (str (df).free_kb) + " KB free."))? }
   ok { base: $base, manifest: $manifest, signed: $seen.signed }
 }
 

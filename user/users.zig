@@ -162,6 +162,10 @@ var net_cap: u64 = 0;
 var assets_cap: u64 = 0;
 var assets_buf: ?[*]u8 = null;
 var docs_cap: u64 = 0;
+/// Where an update is kept while it is fetched (`state/update` on the
+/// system volume): an administrator's session is handed a view of it.
+var staging_cap: u64 = 0;
+var staging_buf: ?[*]u8 = null;
 var docs_buf: ?[*]u8 = null;
 var net_control_cap: u64 = 0;
 var fabric_cap: u64 = 0;
@@ -273,6 +277,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     net_cap = setup.cap(.net);
     assets_cap = setup.cap(.assets);
     docs_cap = setup.cap(.docs);
+    staging_cap = setup.cap(.staging);
     net_control_cap = setup.cap(.net_control);
     fabric_cap = setup.cap(.fabric);
     gui_sessions = disp_cap != 0;
@@ -1157,6 +1162,15 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
         }
     }
     if (ok and gui_sessions and budget.admin and net_control_cap != 0) ok = boot.giveCap(b, .net_control, net_control_cap);
+    // The update's staging folder, to an administrator's session: what
+    // Software Update fetches into and hands the update service.
+    if (ok and gui_sessions and budget.admin and staging_cap != 0) {
+        if (staging_buf == null) staging_buf = @ptrFromInt(fsc.attachBuf(staging_cap).va);
+        if (fsc.fsDerive(staging_cap, staging_buf.?, "", false)) |own| {
+            ok = boot.giveCap(b, .staging, own);
+            _ = usys.capDrop(own);
+        }
+    }
     // The fabric: every GUI session sees the cluster; an administrator's
     // session also gets the machine's init, to start and stop its units
     // (a guest node) — the session's own `init` is only the session's.

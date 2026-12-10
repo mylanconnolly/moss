@@ -15,7 +15,7 @@
     { tag: font, unit: fontsvc }
     { tag: net, netview: net }
     { tag: conf, fs: conf/app, ro: false, mkdir: true }
-    { tag: view, fs: "", ro: false }
+    { tag: view, fs: state/update, ro: false, mkdir: true }
     { tag: buf, shm: 1 }
   ]
 }

@@ -1037,7 +1037,9 @@ fn guishellTestWorker(_: u64) void {
 /// but the host signs in as bob (no `admin: true`), so the session's conf
 /// view is read-only and the settings app's system pane is not editable.
 fn guishellroTestWorker(_: u64) void {
-    systemDrill("guishellro");
+    // Two minutes: with the Date & Time steps it is past the default
+    // minute under the gate's load (it ran out in the System tab).
+    systemDrillWithin("guishellro", 120);
 }
 /// The display-settings drill: bob's desktop again, but the host drives
 /// live resolution changes through Settings (preview, expiry rollback,

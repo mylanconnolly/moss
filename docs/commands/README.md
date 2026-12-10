@@ -349,6 +349,9 @@ Numbers, dates and money written the way a locale writes them.
 | [`locale-default`](locale-default.md) | Tell the session's current locale. |
 | [`locales`](locales.md) | List the locales the system has data for. |
 | [`sessionlocale`](sessionlocale.md) | Set the locale the whole session formats with. |
+| [`sessionzone`](sessionzone.md) | Set the time zone the whole session shows dates and times in. |
+| [`time-now`](time-now.md) | Tell the date and time in the session's time zone. |
+| [`timezones`](timezones.md) | List the time zones the system knows. |
 
 ## Updating and restarting
 

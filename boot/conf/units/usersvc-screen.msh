@@ -25,6 +25,7 @@
     # The assets tier, read-only, forwarded to every GUI session: trust
     # roots for an app that fetches over TLS, fonts for one hosting pages.
     { tag: assets, fs: assets, ro: true }
+    { tag: staging, fs: state/update, ro: false, mkdir: true }
     { tag: net_control, unit: net-rp1, control: true, optional: true }
     { tag: init, self: true }
   ]

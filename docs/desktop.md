@@ -33,7 +33,7 @@ On the dock:
 
 | Application | What it is for |
 |---|---|
-| Settings | Appearance (text size, light or dark, contrast), language, display resolution, and the network's interfaces. |
+| Settings | Appearance (text size, light or dark, contrast), language, display resolution, the network's interfaces, and the time zone. |
 | Files | Browse your files, and open a text document in Editor or a picture in Pictures. |
 | Terminal | The `msh` shell in a window. |
 | Editor | Text documents, in tabs. |
@@ -62,6 +62,27 @@ where it pointed.
 
 Not there yet: no back and forward, no search inside a page, and a
 link to somewhere else cannot be sent to the browser.
+
+### The time zone
+
+**Settings → Date & Time** shows what your session's clocks say and
+lists the world's time zones. Type part of a name (`chicago`,
+`lisbon`) and press Enter, select the zone, and **Use this zone**:
+the top bar's clock and every date and time on the desktop are that
+zone's at once, and at each sign-in from then on. An administrator
+also sees **Make it the system default**, the zone for anyone who
+has chosen none.
+
+A zone is a place, not a number of hours. Where clocks go forward
+and back with the seasons the system knows the dates, so there is
+nothing to change twice a year. The zones come from the IANA time
+zone database, the one every other system uses.
+
+Not there yet: the list is by zone name only, so a town that is not
+a zone's own name is not found by typing it; file dates in the
+shell and the machine's log are in UTC, as is everything at the
+serial console; and newer zone data arrives with a newer system,
+not on its own.
 
 ### Pictures
 

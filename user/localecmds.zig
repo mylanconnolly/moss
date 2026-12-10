@@ -175,6 +175,76 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
         vals[1] = .{ .list = try rows.toOwnedSlice(it.arena) };
         return .{ .record = .{ .keys = keys, .vals = vals } };
     }
+    if (std.mem.eql(u8, name, "timezones")) {
+        // Asked for in pieces: the names are more than one buffer holds.
+        var rows: std.ArrayList(Value) = .empty;
+        var release: []const u8 = "";
+        while (true) {
+            const from = rows.items.len;
+            const len: usize = switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, chan, .{ .zones = .{ .from = from } }, 0)) {
+                .ok => |rep| switch (rep) {
+                    .formatted => |f| @intCast(@min(f.len, buf_len)),
+                    else => return it.fail("timezones: no time zone data", .{}),
+                },
+                .err => return it.fail("timezones: the locale service did not answer", .{}),
+            };
+            var lines = std.mem.tokenizeScalar(u8, buf[0..len], '\n');
+            if (from == 0) release = try it.arena.dupe(u8, lines.next() orelse "");
+            const before = rows.items.len;
+            while (lines.next()) |zone| try rows.append(it.arena, try strValue(it, zone));
+            if (rows.items.len == before) break;
+        }
+        // With a phrase, only the zones whose names hold it, in either
+        // case: there are three hundred, and a list of them is searched.
+        var kept: std.ArrayList(Value) = .empty;
+        const phrase = strAt(args, 0) orelse "";
+        for (rows.items) |r| {
+            if (phrase.len == 0 or std.ascii.indexOfIgnoreCase(r.str, phrase) != null) try kept.append(it.arena, r);
+        }
+        return try mshl.toValue(it.arena, .{ .tzdata = release, .zones = kept.items });
+    }
+    if (std.mem.eql(u8, name, "sessionzone")) {
+        const zone = strAt(args, 0) orelse "";
+        if (zone.len > buf_len) return it.fail("sessionzone: name too long", .{});
+        @memcpy(buf[0..zone.len], zone);
+        return switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, chan, .{ .set_zone = .{ .len = zone.len } }, 0)) {
+            .ok => |rep| switch (rep) {
+                .ok => try it.mkResult(true, try strValue(it, if (zone.len > 0) zone else "UTC")),
+                else => try it.mkResult(false, try strValue(it, "no_zone")),
+            },
+            .err => it.fail("sessionzone: the locale service did not answer", .{}),
+        };
+    }
+    if (std.mem.eql(u8, name, "time-now")) {
+        const rep = switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, chan, .now, 0)) {
+            .ok => |rep| switch (rep) {
+                .now => |n| n,
+                else => return try it.mkResult(false, try strValue(it, "no_clock")),
+            },
+            .err => return it.fail("time-now: the locale service did not answer", .{}),
+        };
+        const unix: i64 = @bitCast(rep.unix);
+        const offset: i64 = @bitCast(rep.offset);
+        const text = buf[0..@intCast(@min(rep.flags >> 1, buf_len))];
+        var parts = std.mem.splitScalar(u8, text, '\n');
+        const zone = parts.first();
+        const abbrev = parts.next() orelse "";
+        const c = shared.civil.fromUnix(unix + offset);
+        return try it.mkResult(true, try mshl.toValue(it.arena, .{
+            .unix = unix,
+            .zone = try it.arena.dupe(u8, zone),
+            .abbrev = try it.arena.dupe(u8, abbrev),
+            .offset = offset,
+            .summer = rep.flags & 1 != 0,
+            .year = c.year,
+            .month = @as(i64, c.month),
+            .day = @as(i64, c.day),
+            .hour = @as(i64, c.hour),
+            .minute = @as(i64, c.minute),
+            .second = @as(i64, c.second),
+            .weekday = @as(i64, c.weekday),
+        }));
+    }
     return null;
 }
 
@@ -183,6 +253,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
 const num_or_int: mshl.Shape = .{ .one_of = &.{ .int, .float } };
 const loc_param: mshl.Param = .{ .name = "locale", .shape = .string, .optional = true };
 const dt_result = mshl.resultShape(.string, .string);
+const now_result = mshl.resultShape(.record, .string);
 
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "fmt-number"))
@@ -201,7 +272,13 @@ pub fn signature(name: []const u8) ?mshl.Signature {
         return .{ .params = &.{.{ .name = "tag", .shape = .string, .optional = true }}, .ret = dt_result };
     if (std.mem.eql(u8, name, "locale-default"))
         return .{ .ret = .string };
+    if (std.mem.eql(u8, name, "timezones"))
+        return .{ .params = &.{.{ .name = "phrase", .shape = .string, .optional = true }}, .ret = .record };
+    if (std.mem.eql(u8, name, "sessionzone"))
+        return .{ .params = &.{.{ .name = "zone", .shape = .string, .optional = true }}, .ret = dt_result };
+    if (std.mem.eql(u8, name, "time-now"))
+        return .{ .ret = now_result };
     return null;
 }
 
-pub const command_names = [_][]const u8{ "fmt-number", "fmt-int", "fmt-money", "fmt-date", "fmt-time", "locales", "sessionlocale", "locale-default" };
+pub const command_names = [_][]const u8{ "fmt-number", "fmt-int", "fmt-money", "fmt-date", "fmt-time", "locales", "sessionlocale", "locale-default", "timezones", "sessionzone", "time-now" };

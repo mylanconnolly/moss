@@ -1347,9 +1347,15 @@ pub const CapTag = enum(u64) {
     /// documents are pictures): what Files offers a picture through.
     /// Its receiver is the viewer's `documents`.
     pictures = 45,
+    /// A folder of the system volume (`state/update`) where an update
+    /// is kept between its fetching and its writing: handed to the
+    /// users service, and by it to an administrator's session alone. A
+    /// home is too small for a system image and is not where one
+    /// belongs.
+    staging = 46,
 };
 
-pub const cap_tag_count = 46;
+pub const cap_tag_count = 47;
 
 /// What a device is, by virtio device id (the modern PCI device id minus
 /// 0x1040). A device cap is handed over with its kind so the receiver
@@ -1893,6 +1899,19 @@ pub const LocaleReq = union(enum(u64)) {
     /// The current session default locale tag, into the buffer. Reply
     /// `formatted` + the length.
     get_default: void,
+    /// The time zones there are, newline-joined into the buffer, as many
+    /// as fit from the `from`th on; the first answer (from 0) begins
+    /// with the database's release. Reply `formatted` + the length, 0
+    /// when there are no more.
+    zones: struct { from: u64 },
+    /// Set the session's time zone to `buf[0..len]` (`America/Chicago`;
+    /// empty reverts to UTC). Reply `ok`, or `loc_err` for a name the
+    /// database does not have.
+    set_zone: struct { len: u64 },
+    /// The instant, as the session's zone has it. Reply `now`, with the
+    /// zone's name and then what it calls this time of year (`CDT`),
+    /// newline-joined, in the buffer.
+    now: void,
 };
 pub const LocaleResp = union(enum(u64)) {
     ok: void,
@@ -1901,6 +1920,10 @@ pub const LocaleResp = union(enum(u64)) {
     /// The result string is in the client buffer at [0..len].
     formatted: struct { len: u64 },
     loc_err: struct { code: u64 },
+    /// Unix seconds; seconds east of UTC as an i64's bits; bit 0 of
+    /// `flags` is summer time, the rest the length of what is in the
+    /// buffer.
+    now: struct { unix: u64, offset: u64, flags: u64 },
 };
 
 /// The system clipboard service (clipsvc). One shared text value; a client
@@ -2514,6 +2537,7 @@ test "interface records round-trip" {
 
 /// The calendar: Unix time to dates and back, ISO and HTTP text.
 pub const civil = @import("civil.zig");
+pub const tz = @import("tz.zig");
 /// The 8x16 console font (printable ASCII), shared by the kernel's
 /// framebuffer console and the userspace terminal.
 pub const font8x16 = @import("font8x16.zig");

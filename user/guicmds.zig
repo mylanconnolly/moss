@@ -2660,6 +2660,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             for (f.id) |c| layout_hash = (layout_hash ^ c) *% 0x100000001b3;
             layout_hash = (layout_hash ^ (f.bx + f.by * 7919 + f.bw * 104729)) *% 0x100000001b3;
         }
+        // And how many rows each list has: a search that leaves a list
+        // where it was with other rows in it changed what a host would
+        // click, and said nothing.
+        for (list_hits[0..nlisthit]) |lh| layout_hash = (layout_hash ^ lh.st.nrows) *% 0x100000001b3;
         if (!announced or layout_hash != announced_layout) {
             announced_layout = layout_hash;
             if (!announced) _ = usys.log(log_h, "gui: ready");

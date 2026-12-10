@@ -20,6 +20,19 @@ match (cat "conf/locale.msh") {
   ok $l => { sessionlocale ($l | from-data | get "locale") }
   _ => null
 }
+# And the time zone: this user's, else the system's, else UTC. Every
+# date and time the session shows is the zone's from here on.
+match (cat "conf/timezone.msh") {
+  ok $t => { sessionzone ($t | from-data | get "zone") }
+  # (`try`: a session that was handed no settings has no such command.)
+  _ => (match (try { sysconf-read "timezone" }) {
+      ok $r => (match $r {
+          ok $t => { sessionzone ($t | from-data | get "default") }
+          _ => null
+        })
+      _ => null
+    })
+}
 
 def clock-now [] {
   match (fmt-time) {
@@ -71,4 +84,5 @@ let final = (gui {
 # defaults so the next login starts clean, then exit (essential → teardown).
 sessionfont
 sessionlocale
+sessionzone
 echo ("topbar: exit note=" + (str $final.note))

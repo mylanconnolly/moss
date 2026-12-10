@@ -253,13 +253,15 @@ is doing between the steps. A new drill (`updgui`): the window as a
 unit of the machine, the serial row's fixture server and boot
 partition; no server set and it says so, the address typed and saved,
 drill-5 offered and installed, the kernel on the partition read back
-by the runner. Open, and the first three matter: the drill runs the
-window as the machine's own unit, so the path an administrator's
-session takes (the service reached through `sysinit`, the files in a
-home) is exercised by no drill, and neither is the refusal a user who
-is not an administrator meets; it has not been run on the Pi, where
-the image is fifty megabytes and the window does not answer while it
-is fetched; the flow is written twice (console and window). No
+by the runner. The first run on the Pi failed (2026-12-10): the files
+went to the home, which is 8 MB. They go to a staging folder of the
+system volume now, a capability an administrator's session is handed,
+and `guishell` opens the window in a session (DESIGN). Open: the
+refusal a user who is not an administrator meets is not drilled; no
+drill installs from inside a session (the session drill has no
+server); the window does not answer while fifty megabytes are
+fetched; a home is 8 MB whatever the disk, which Pictures and every
+other program that saves will meet; the flow is written twice (console and window). No
 progress through a file, no checking on its own, and it is in
 Applications and not on the dock. Run on the Pi the same evening by
 the user, and it did not know the update server: the address had
@@ -278,6 +280,28 @@ Update's message take a larger window's height. Open: every other
 window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
+
+**Time zones (2026-12-09, asked for by the user: "a way to set
+timezones in the os. Maybe in settings?").** A session has a time
+zone: a place, from the IANA database, whose clocks the system
+follows through every change (DESIGN: Time zones). Settings has a
+Date & Time tab where a user finds a zone by name and takes it, and
+an administrator sets the default for those who have chosen none;
+the top bar's clock and every date and time formatted on the desktop
+are the zone's from then on and at each sign-in. The reader is
+checked against Python's own implementation at 14,544 instants over
+all 313 zones. The `locale` drill sets Kolkata and Chicago and checks
+offset, name and hour; `guishellro` has a user who is not an
+administrator search for a zone and take it. This is the first of a
+set the user chose the same day: the clock and calendar, a
+calculator, users, disks and permissions follow. Open: file dates in
+a listing, the machine's log and the serial console are still UTC;
+the zone is the one locale service's, so two sessions at once would
+share it (as they share a locale); the search is over zone names, so
+a town that is not a zone's name is not found (the database's
+`zone1970.tab` has countries and comments that would help); newer
+zone data comes with a newer system, where the locale data has an
+updater; no drill crosses a change of the clocks.
 
 **The serial console has a door (2026-12-08, asked for by the user).**
 Its shell is not a session: it holds the whole filesystem, the

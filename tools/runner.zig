@@ -152,7 +152,7 @@ const specs = [_]Spec{
     .{ .name = "cascade", .kind = .cascade, .pass = "cascade-test: PASS", .extra = "win-mid: closed", .append = "profile=cascade", .timeout_s = 120 },
     .{ .name = "editor", .kind = .editor, .pass = "editor-test: PASS", .extra = "editor: exit", .append = "profile=editor", .timeout_s = 120 },
     .{ .name = "terminal", .kind = .terminal, .pass = "terminal-test: PASS", .extra = "term: console up", .append = "profile=terminal", .timeout_s = 120 },
-    .{ .name = "locale", .kind = .blk, .pass = "locale-test: PASS", .extra = "loc de-DE: 1.234,56", .always_extra = "loc en-US: 1,234.56", .extra2 = "locale: CLDR 48.2.0 formatted", .append = "profile=locale", .timeout_s = 120 },
+    .{ .name = "locale", .kind = .blk, .pass = "locale-test: PASS", .extra = "loc de-DE: 1.234,56", .always_extra = "loc en-US: 1,234.56", .extra2 = "locale: CLDR 48.2.0 formatted", .extra3 = "zones: tzdata 2026f, 313 zones; Kolkata 19800 IST", .append = "profile=locale", .timeout_s = 120 },
     .{ .name = "localeupd", .kind = .localeupd, .pass = "localeupd-test: PASS", .extra = "localeupd: installed CLDR 48.2.0-upd", .append = "profile=localeupd", .timeout_s = 120 },
     .{ .name = "fontrescan", .kind = .blk, .pass = "fontrescan-test: PASS", .extra = "IBM Plex Serif' (fs)", .always_extra = "Source Code Pro' (fs)", .extra2 = "Source Code Pro ExtraLight' (fs)", .append = "profile=fontrescan", .timeout_s = 120 },
     .{ .name = "smmu", .kind = .blk, .pass = "smmu-test: PASS", .extra = "smmu: DMA refused", .extra_x86 = "vtd: DMA refused" },
@@ -4468,6 +4468,31 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "gui: closed", closed_before_activity + 1, "Activity did not close", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready n=6", six_before + 1, "the dock kept Activity's pill after it closed", spec, polls)) return false;
 
+    // Software Update in an administrator's session: it is handed the
+    // system volume's staging folder and nothing of the home, where a
+    // system image does not fit (8 MB; found on the Pi, 2026-12-10, the
+    // drill of the window having run it outside a session). A check
+    // gets as far as asking the server, of which this machine has none
+    // that answers: what matters is that there was somewhere to write.
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Software Update");
+    if (!try waitLogN(log_path, launcher_ready_line, 8, "the launcher did not open for Software Update", spec, polls)) return false;
+    if (!q.typeText("software") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Software Update");
+    if (!try waitLogN(log_path, "gui: widget check at", 1, "Software Update never came up for alice", spec, polls)) return false;
+    sleepMs(400);
+    const field = widgetCenter(readLog(log_path), "server-0") orelse return sfail(spec, log_path, "no server field was logged");
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the server field");
+    sleepMs(200);
+    if (!q.typeText("http://10.0.2.2:9") or !q.sendKey("ret")) return sfail(spec, log_path, "type a server");
+    if (!try waitLogN(log_path, "softupdate: server saved", 1, "the server was not saved in a session", spec, polls)) return false;
+    sleepMs(400);
+    const check = widgetCenter(readLog(log_path), "check") orelse return sfail(spec, log_path, "no Check button was logged");
+    if (!clickScanout(&q, check[0], check[1])) return sfail(spec, log_path, "click Check for updates");
+    if (!try waitLogN(log_path, "softupdate: staging ", 1, "an administrator's Software Update had nowhere to keep an update", spec, polls)) return false;
+    if (!try waitLogN(log_path, "softupdate: not checked:", 1, "the check did not come back", spec, polls)) return false;
+    const closed_before_update = countOccurrences(readLog(log_path), "gui: closed");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Software Update");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_update + 1, "Software Update did not close", spec, polls)) return false;
+
     // Log out from the top bar — its menu sits above the windows — ending the
     // whole session.
     return desktopLogout(spec, log_path, polls, &q);
@@ -4596,9 +4621,15 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const row = popupItem(readLog(log_path), "High contrast") orelse return sfail(spec, log_path, "find the High contrast row");
         const fired_before = countOccurrences(readLog(log_path), "gui: menu item contrast");
         const accepted_before = countOccurrences(readLog(log_path), "accepted=true");
+        const menus_before = countOccurrences(readLog(log_path), "topbar: custom menus");
         if (!clickScanout(&q, row[0], row[1])) return sfail(spec, log_path, "pick High contrast");
         if (!try waitLogN(log_path, "gui: menu item contrast", fired_before + 1, "the submenu item did not reach Settings", spec, polls)) return false;
         if (!try waitLogN(log_path, "accepted=true", accepted_before + 1, "the compositor refused the application key", spec, polls)) return false;
+        // The bar has the menus the change made before the menu is
+        // opened again: a fixed third of a second was not that, with
+        // the gate's other drills running (Settings took 1.3 s, the
+        // menu was reopened on the old label, 2026-12-10).
+        if (!try waitLogN(log_path, "topbar: custom menus", menus_before + 1, "the bar did not get the menus the change made", spec, polls)) return false;
         sleepMs(300);
         // The view carries the menus, so the item now reads with a mark;
         // and Text size nests a level deeper: Larger, then Smaller (two
@@ -4689,6 +4720,28 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(300);
     if (countOccurrences(readLog(log_path), "gui: widget netapply at") != 0) return sfail(spec, log_path, "a non-administrator was offered Apply");
     _ = q.screendump(check_dir ++ "/settings-network-bob.ppm");
+    // Date & Time: bob, who is no administrator, finds a zone by name,
+    // takes it for his own sessions, and the locale service has it; he
+    // is not offered the system's default.
+    const time_tab = tabCenter(readLog(log_path), "tabs", 3) orelse return sfail(spec, log_path, "find the Date & Time tab");
+    if (!clickScanout(&q, time_tab[0], time_tab[1])) return sfail(spec, log_path, "click the Date & Time tab");
+    _ = waitListGeom(spec, log_path, polls, "zones") orelse return sfail(spec, log_path, "the zone list was not laid out");
+    if (listCount(readLog(log_path), "zones") < 300) return sfail(spec, log_path, "the zone list is short of the database");
+    const zfind = widgetCenter(readLog(log_path), "zfind-0") orelse return sfail(spec, log_path, "no zone search field was logged");
+    if (!clickScanout(&q, zfind[0], zfind[1])) return sfail(spec, log_path, "click the zone search field");
+    sleepMs(200);
+    if (!q.typeText("kolkata") or !q.sendKey("ret")) return sfail(spec, log_path, "type the zone search");
+    sleepMs(600);
+    if (listCount(readLog(log_path), "zones") != 1) return sfail(spec, log_path, "a search for kolkata did not leave one zone");
+    const zrows = parseListGeom(readLog(log_path), "zones") orelse return sfail(spec, log_path, "the found zone's row");
+    if (!clickScanout(&q, zrows[0], zrows[1] + zrows[2] / 2)) return sfail(spec, log_path, "select the zone");
+    sleepMs(300);
+    const zuse = widgetCenter(readLog(log_path), "zuse") orelse return sfail(spec, log_path, "no Use button was logged");
+    if (!clickScanout(&q, zuse[0], zuse[1])) return sfail(spec, log_path, "click Use this zone");
+    if (!try waitLogN(log_path, "locale: zone Asia/Kolkata", 1, "bob's zone did not reach the locale service", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "gui: widget zsys at") != 0) return sfail(spec, log_path, "a non-administrator was offered the system's zone");
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/settings-time-bob.ppm");
     const closed_before_net = countOccurrences(readLog(log_path), "gui: closed");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Settings");
     if (!try waitLogN(log_path, "gui: closed", closed_before_net + 1, "Settings did not close for bob", spec, polls)) return false;

@@ -26,6 +26,6 @@
     { tag: net, session: true, optional: true }
     { tag: assets, session: true }
     { tag: conf, session: true, optional: true }
-    { tag: view, fs: "", ro: false }
+    { tag: view, session: staging, optional: true }
   ]
 }

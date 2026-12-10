@@ -85,9 +85,59 @@ fn setDefault(tag: []const u8) bool {
     return true;
 }
 
+// The time zones, beside the locales: the IANA database as one file
+// (shared/tz.zig), read when first asked for and again when it changes.
+// The session's zone is a name, and what the clocks of that place say
+// is asked of the database for each instant: a zone is not a number.
+const tz = shared.tz;
+var tz_store: [256 << 10]u8 = undefined;
+var tzdb: tz.Db = .{};
+var tz_ok = false;
+var tz_mtime: u64 = 0;
+var tz_size: u64 = 0;
+var zone_buf: [48]u8 = undefined;
+var zone_len: usize = 0;
+
+fn ensureTz() bool {
+    if (!vbuf_ok) return tz_ok;
+    const st = fsc.fsStat(view, vbuf, "tz.db") orelse return tz_ok;
+    if (tz_ok and st.mtime == tz_mtime and st.size == tz_size) return true;
+    const bytes = fsc.readWhole(view, vbuf, "tz.db", &tz_store) orelse return tz_ok;
+    tzdb = tz.Db.parse(bytes) catch return tz_ok;
+    tz_ok = true;
+    tz_mtime = st.mtime;
+    tz_size = st.size;
+    return true;
+}
+
+fn zoneName() []const u8 {
+    return if (zone_len > 0) zone_buf[0..zone_len] else "UTC";
+}
+
+fn setZone(name: []const u8) bool {
+    if (name.len == 0) {
+        zone_len = 0;
+        return true;
+    }
+    if (name.len > zone_buf.len or !ensureTz()) return false;
+    if (tzdb.find(name) == null) return false;
+    @memcpy(zone_buf[0..name.len], name);
+    zone_len = name.len;
+    return true;
+}
+
+/// What the session's zone says at an instant; UTC when there is no
+/// database to ask or the zone has gone from it.
+fn zoneAt(unix: i64) tz.Info {
+    if (zone_len == 0 or !ensureTz()) return tz.utc;
+    const z = tzdb.find(zoneName()) orelse return tz.utc;
+    return z.at(unix);
+}
+
 fn nowDt() ?locale.DateTime {
     const ms = usys.wallMs() orelse return null;
-    const c = civil.fromUnix(@intCast(ms / 1000));
+    const unix: i64 = @intCast(ms / 1000);
+    const c = civil.fromUnix(unix + zoneAt(unix).offset);
     return .{
         .year = c.year,
         .month = @intCast(c.month),
@@ -286,6 +336,63 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                 @memcpy(b[pre.len .. pre.len + k], cur[0..k]);
                 _ = usys.log(glog, b[0 .. pre.len + k]);
                 _ = usys.replyTyped(shared.LocaleResp, chan_h, .ok, 0);
+            },
+            .zones => |q| {
+                const c = clientFor(r.badge);
+                if (c == null or c.?.req_va == 0 or !ensureTz()) {
+                    _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .loc_err = .{ .code = 16 } }, 0);
+                    continue;
+                }
+                const cbuf: [*]u8 = @ptrFromInt(c.?.req_va);
+                const clen = c.?.req_len;
+                var n: usize = 0;
+                if (q.from == 0) {
+                    n += copyInto(cbuf, clen, n, tzdb.version);
+                    n += copyInto(cbuf, clen, n, "\n");
+                }
+                var it = tzdb.zones();
+                var i: u64 = 0;
+                while (it.next()) |z| : (i += 1) {
+                    if (i < q.from) continue;
+                    // Whole names only: the caller asks again from the
+                    // next one.
+                    if (n + z.name.len + 1 > clen) break;
+                    n += copyInto(cbuf, clen, n, z.name);
+                    n += copyInto(cbuf, clen, n, "\n");
+                }
+                _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .formatted = .{ .len = n } }, 0);
+            },
+            .set_zone => |q| {
+                const c = clientFor(r.badge);
+                if (c == null or c.?.req_va == 0 or q.len > c.?.req_len) {
+                    _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .loc_err = .{ .code = 17 } }, 0);
+                    continue;
+                }
+                const cbuf: [*]u8 = @ptrFromInt(c.?.req_va);
+                if (!setZone(if (q.len > 0) cbuf[0..@intCast(q.len)] else "")) {
+                    _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .loc_err = .{ .code = 18 } }, 0);
+                    continue;
+                }
+                var b: [64]u8 = undefined;
+                _ = usys.log(glog, std.fmt.bufPrint(&b, "locale: zone {s}", .{zoneName()}) catch "locale: zone set");
+                _ = usys.replyTyped(shared.LocaleResp, chan_h, .ok, 0);
+            },
+            .now => {
+                const c = clientFor(r.badge);
+                const ms = usys.wallMs();
+                if (c == null or c.?.req_va == 0 or ms == null) {
+                    _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .loc_err = .{ .code = 19 } }, 0);
+                    continue;
+                }
+                const unix: i64 = @intCast(ms.? / 1000);
+                const info = zoneAt(unix);
+                const cbuf: [*]u8 = @ptrFromInt(c.?.req_va);
+                const clen = c.?.req_len;
+                var n: usize = 0;
+                n += copyInto(cbuf, clen, n, zoneName());
+                n += copyInto(cbuf, clen, n, "\n");
+                n += copyInto(cbuf, clen, n, info.abbrev);
+                _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .now = .{ .unix = @bitCast(unix), .offset = @bitCast(@as(i64, info.offset)), .flags = @as(u64, @intFromBool(info.dst)) | (@as(u64, n) << 1) } }, 0);
             },
             .get_default => {
                 const c = clientFor(r.badge);

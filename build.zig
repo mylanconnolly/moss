@@ -1196,6 +1196,9 @@ pub fn build(b: *std.Build) void {
         // The CLDR locale database (tools/cldrgen from third_party/cldr),
         // seeded where the locale service reads it and swaps it live.
         .{ .at = "assets/locale/cldr.db", .from = "assets/locale/cldr.db" },
+        // The time zone database (tools/tz-project.py from the IANA
+        // database of the machine it was run on), beside it.
+        .{ .at = "assets/locale/tz.db", .from = "assets/locale/tz.db" },
     };
     for (asset_files) |a| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{a.at}), b.path(a.from));

@@ -19,3 +19,12 @@ runtime auto-updater's fetch.
 
 Source: unicode-org/cldr-json, packages cldr-numbers-full, cldr-dates-full,
 cldr-core (supplemental/currencyData.json for fraction digits).
+
+## Time zones
+
+`assets/locale/tz.db` is beside the locale database and is made the
+same way, by hand: `python3 tools/tz-project.py` distils the compiled
+IANA time zone database of the machine it is run on
+(`/usr/share/zoneinfo`; release **2026f** as committed, public domain)
+into the file `shared/tz.zig` reads, and writes the host tests' copy
+and their fixture under `shared/testdata/`.

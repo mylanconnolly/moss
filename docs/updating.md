@@ -68,8 +68,11 @@ it only when it is an administrator's; restarting the machine is an
 administrator's too. For anyone else the window shows what is running
 and says who can update.
 
-The files it fetches are kept in `updates/` in the administrator's
-home, which the update service is handed to read, and nothing else.
+The files it fetches are kept in `state/update/files` on the system
+volume, the one folder the window can reach: an administrator's
+session is handed it, and the update service is handed it to read.
+Before fetching, the window compares the update's size with the
+space free there and says so when it does not fit.
 
 ## The commands
 

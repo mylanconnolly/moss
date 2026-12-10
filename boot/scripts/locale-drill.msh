@@ -19,3 +19,31 @@ match (fmt-date "ja-JP" "long") {
 }
 let names = (locales)
 echo ("locale: CLDR " + $names.cldr + " formatted")
+
+# Time zones, from the IANA database beside the locales. A zone is a
+# place; what its clocks say is asked for the instant. Kolkata has one
+# answer all year, so it can be checked to the second; Chicago has two.
+let all = (timezones)
+if ($all.zones | len) < 300 { (err ("timezones: only " + (str ($all.zones | len)) + " zones"))? }
+if ((timezones "chicago").zones | first) != "America/Chicago" { (err "timezones: a search for chicago did not find America/Chicago")? }
+match (sessionzone "Mars/Olympus_Mons") {
+  err "no_zone" => ""
+  _ => (err "sessionzone: took a zone that is not in the database")?
+}
+let utc = (time-now)?
+if $utc.zone != "UTC" or $utc.offset != 0 { (err "time-now: the session did not begin on UTC")? }
+(sessionzone "Asia/Kolkata")?
+let k = (time-now)?
+if $k.offset != 19800 or $k.abbrev != "IST" or $k.summer { (err ("time-now: Kolkata is +19800 IST, not " + (str $k.offset) + " " + $k.abbrev))? }
+# The hour it shows is the instant's, moved by the zone's offset.
+if (($k.unix + $k.offset) % 86400) / 3600 != $k.hour { (err "time-now: the hour is not the instant's in the zone")? }
+(sessionzone "America/Chicago")?
+let c = (time-now)?
+if not (($c.offset == -21600 and $c.abbrev == "CST" and (not $c.summer)) or ($c.offset == -18000 and $c.abbrev == "CDT" and $c.summer)) { (err ("time-now: Chicago is CST or CDT, not " + (str $c.offset) + " " + $c.abbrev))? }
+match (fmt-time "en-US") {
+  ok $t => echo ("time chicago: " + $t + " " + $c.abbrev)
+  err $e => (err ("fmt-time in a zone: " + $e))?
+}
+(sessionzone)?
+if (time-now)?.zone != "UTC" { (err "sessionzone: with no name it did not go back to UTC")? }
+echo ("zones: tzdata " + $all.tzdata + ", " + (str ($all.zones | len)) + " zones; Kolkata " + (str $k.offset) + " " + $k.abbrev)
