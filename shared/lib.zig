@@ -1930,6 +1930,11 @@ pub const LocaleReq = union(enum(u64)) {
     /// empty reverts to UTC). Reply `ok`, or `loc_err` for a name the
     /// database does not have.
     set_zone: struct { len: u64 },
+    /// What a calendar is labelled with, in the session's locale: the
+    /// twelve months' names, then the seven days' short names from
+    /// Sunday, then `0` or `1` for whether a week begins on Sunday or
+    /// Monday there, one to a line, in the buffer. Reply `formatted`.
+    names: void,
     /// The instant, as the session's zone has it. Reply `now`, with the
     /// zone's name and then what it calls this time of year (`CDT`),
     /// newline-joined, in the buffer.

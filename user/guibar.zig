@@ -162,10 +162,40 @@ fn openMenuIs(id: []const u8) bool {
     return pops[0].open and std.mem.eql(u8, pops[0].menu_id, id);
 }
 
+/// A `{ kind: "button", id, text }` on the bar: text that can be
+/// pressed, which fires `update(state, { menu: id, item: id })`. The
+/// clock is one: a press opens the calendar.
+const BarButton = struct {
+    name: [24]u8 = @splat(0),
+    len: usize = 0,
+    bx: usize = 0,
+    bw: usize = 0,
+
+    fn id(b: *const BarButton) []const u8 {
+        return b.name[0..b.len];
+    }
+};
+var bar_buttons: [4]BarButton = @splat(.{});
+var bar_nbuttons: usize = 0;
+
+fn buttonAt(lx: usize) ?[]const u8 {
+    for (bar_buttons[0..bar_nbuttons]) |*b| {
+        if (lx >= b.bx and lx < b.bx + b.bw) return b.id();
+    }
+    return null;
+}
+
 fn drawBarItem(item: Value, x: usize, cy: usize) usize {
     if (item != .record) return 0;
     const rec = item.record;
     const width = barItemWidth(item);
+    if (std.mem.eql(u8, strField(rec, "kind"), "button") and bar_nbuttons < bar_buttons.len) {
+        const name = strField(rec, "id");
+        const b = &bar_buttons[bar_nbuttons];
+        b.* = .{ .bx = x, .bw = width, .len = @min(name.len, b.name.len) };
+        @memcpy(b.name[0..b.len], name[0..b.len]);
+        bar_nbuttons += 1;
+    }
     if (std.mem.eql(u8, strField(rec, "kind"), "menu")) {
         const id = strField(rec, "id");
         const bg = if (openMenuIs(id)) pal.surface_hi else pal.surface;
@@ -194,6 +224,7 @@ fn drawTitleCell(title: []const u8, x: usize, cy: usize) usize {
 
 fn renderBar(tree: Value) void {
     bar_nmenus = 0;
+    bar_nbuttons = 0;
     fillAll(pal.surface);
     fillRect(0, wf.win_h - pal.border_w, wf.win_w, pal.border_w, pal.border);
     const cy = (wf.win_h -| lineOf(R_UI)) / 2;
@@ -680,6 +711,10 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
         }
         if (!announced) {
             _ = usys.log(core.log_h, "topbar: ready");
+            for (bar_buttons[0..bar_nbuttons]) |*b| {
+                var bb: [80]u8 = undefined;
+                _ = usys.log(core.log_h, std.fmt.bufPrint(&bb, "topbar: button {s} cx={d} cy={d}", .{ b.id(), b.bx + b.bw / 2, wf.win_h / 2 }) catch "topbar: button");
+            }
             for (bar_menus[0..bar_nmenus]) |m| {
                 var mb: [64]u8 = undefined;
                 _ = usys.log(core.log_h, std.fmt.bufPrint(&mb, "topbar: menu {s} cx={d} cy={d}", .{ m.id, m.bx + m.bw / 2, wf.win_h / 2 }) catch "topbar: menu");
@@ -687,6 +722,7 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
             announced = true;
         }
         var selected: ?Selected = null;
+        var pressed: ?[]const u8 = null;
         input: while (true) {
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
             if (ev.kind == 2 or ev.kind == 7) {
@@ -753,6 +789,10 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                         .none => {},
                     }
                 } else if (ev.surface == wf.surf and (press or (anyOpen() and !down))) {
+                    if (press and !anyOpen() and buttonAt(ev.x) != null) {
+                        pressed = buttonAt(ev.x);
+                        break :input;
+                    }
                     if (menuAt(ev.x)) |mi| {
                         const was_this = openMenuIs(bar_menus[mi].id);
                         if (was_this) {
@@ -840,6 +880,16 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                 },
                 else => {},
             }
+        }
+        if (pressed) |id| {
+            bar_dirty = true;
+            var sl: [96]u8 = undefined;
+            _ = usys.log(core.log_h, std.fmt.bufPrint(&sl, "topbar: pressed {s}", .{id}) catch "topbar: pressed");
+            const ev = try mkMenuEvent(it, id, id);
+            state = try it.callValue(update, &.{ state, ev }, null, null);
+            tree = try it.callValue(view, &.{state}, null, null);
+            evaluated = true;
+            if (isDone(state)) break;
         }
         if (selected) |sel| {
             bar_dirty = true;

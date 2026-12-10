@@ -215,6 +215,57 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
             .err => it.fail("sessionzone: the locale service did not answer", .{}),
         };
     }
+    // `month-of [YEAR MONTH]`: a month laid out as a calendar shows it,
+    // in the session's zone and locale. With no arguments, this month.
+    if (std.mem.eql(u8, name, "month-of")) {
+        const now = switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, chan, .now, 0)) {
+            .ok => |rep| switch (rep) {
+                .now => |n| n,
+                else => return try it.mkResult(false, try strValue(it, "no_clock")),
+            },
+            .err => return it.fail("month-of: the locale service did not answer", .{}),
+        };
+        const today = shared.civil.fromUnix(@as(i64, @bitCast(now.unix)) + @as(i64, @bitCast(now.offset)));
+        const year: i64 = if (args.len > 0 and args[0] == .int) args[0].int else today.year;
+        const month: i64 = if (args.len > 1 and args[1] == .int) args[1].int else today.month;
+        if (month < 1 or month > 12 or year < 1 or year > 9999) return it.fail("month-of: a year from 1 to 9999 and a month from 1 to 12", .{});
+        const len: usize = switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, chan, .names, 0)) {
+            .ok => |rep| switch (rep) {
+                .formatted => |f| @intCast(@min(f.len, buf_len)),
+                else => return try it.mkResult(false, try strValue(it, "no_locale")),
+            },
+            .err => return it.fail("month-of: the locale service did not answer", .{}),
+        };
+        var lines = std.mem.splitScalar(u8, try it.arena.dupe(u8, buf[0..len]), '\n');
+        var months: [12][]const u8 = undefined;
+        var days: [7][]const u8 = undefined;
+        for (&months) |*m| m.* = lines.next() orelse "";
+        for (&days) |*d| d.* = lines.next() orelse "";
+        const sunday_first = std.mem.eql(u8, lines.next() orelse "1", "0");
+        // The first of the month, and the first of the next: the
+        // weekday of the one, and how many days lie between them.
+        const first = shared.civil.fromUnix(shared.civil.toUnix(year, @intCast(month), 1, 12, 0, 0));
+        const next = shared.civil.toUnix(if (month == 12) year + 1 else year, @intCast(if (month == 12) 1 else month + 1), 1, 12, 0, 0);
+        const ndays: i64 = @divFloor(next - shared.civil.toUnix(year, @intCast(month), 1, 12, 0, 0), 86400);
+        // Columns the first day is in from the week's start (weekday
+        // is 1 for Monday to 7 for Sunday).
+        const lead: i64 = if (sunday_first) @mod(@as(i64, first.weekday), 7) else @as(i64, first.weekday) - 1;
+        var head: std.ArrayList(Value) = .empty;
+        for (0..7) |i| try head.append(it.arena, try strValue(it, days[(i + @as(usize, if (sunday_first) 0 else 1)) % 7]));
+        // Cells, a week to a row: 0 where the month has no day.
+        var cells: std.ArrayList(Value) = .empty;
+        var at: i64 = -lead;
+        while (at < ndays or @mod(at + lead, 7) != 0) : (at += 1) try cells.append(it.arena, .{ .int = if (at >= 0 and at < ndays) at + 1 else 0 });
+        return try it.mkResult(true, try mshl.toValue(it.arena, .{
+            .year = year,
+            .month = month,
+            .name = try it.arena.dupe(u8, months[@intCast(month - 1)]),
+            .days = ndays,
+            .weekdays = head.items,
+            .cells = cells.items,
+            .today = if (today.year == year and today.month == month) @as(i64, today.day) else @as(i64, 0),
+        }));
+    }
     if (std.mem.eql(u8, name, "time-now")) {
         const rep = switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, chan, .now, 0)) {
             .ok => |rep| switch (rep) {
@@ -278,7 +329,9 @@ pub fn signature(name: []const u8) ?mshl.Signature {
         return .{ .params = &.{.{ .name = "zone", .shape = .string, .optional = true }}, .ret = dt_result };
     if (std.mem.eql(u8, name, "time-now"))
         return .{ .ret = now_result };
+    if (std.mem.eql(u8, name, "month-of"))
+        return .{ .params = &.{ .{ .name = "year", .shape = .int, .optional = true }, .{ .name = "month", .shape = .int, .optional = true } }, .ret = now_result };
     return null;
 }
 
-pub const command_names = [_][]const u8{ "fmt-number", "fmt-int", "fmt-money", "fmt-date", "fmt-time", "locales", "sessionlocale", "locale-default", "timezones", "sessionzone", "time-now" };
+pub const command_names = [_][]const u8{ "fmt-number", "fmt-int", "fmt-money", "fmt-date", "fmt-time", "locales", "sessionlocale", "locale-default", "timezones", "sessionzone", "time-now", "month-of" };

@@ -281,6 +281,15 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Calendar (2026-12-10; the second of the applications the user
+chose on 2026-12-09).** Pressing the top bar's clock opens the month,
+today marked, in the session's zone and language (DESIGN: Calendar).
+`guishell` presses the clock, steps a month and comes back. Open: no
+events; the week's first day is a short list of regions and not data;
+the grid's rows are uneven; it uses the grid icon, as the system has
+no calendar icon (the icons are a vendored subset, and adding to it
+is a download the user has not been asked about).
+
 **Small writes kept, and sizes written one way (2026-12-10, the
 user: "timezone doesn't stick", and "the size is expressed in KB
 always; we should humanize byte sizes better (and make this a shared

@@ -4470,6 +4470,31 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "gui: closed", closed_before_activity + 1, "Activity did not close", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready n=6", six_before + 1, "the dock kept Activity's pill after it closed", spec, polls)) return false;
 
+    // The clock is pressed for the month. Calendar opens with today
+    // marked; the next month has no today, and "This month" brings it
+    // back. It holds the locale service and the display, and nothing
+    // else.
+    const clock = topbarButton(readLog(log_path), "clock") orelse return sfail(spec, log_path, "the bar logged no clock to press");
+    if (!clickScanout(&q, clock[0], clock[1])) return sfail(spec, log_path, "press the clock");
+    if (!try waitLogN(log_path, "topbar: pressed clock", 1, "the bar did not take the press on its clock", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: widget today at", 1, "Calendar did not open on a month with today in it", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: active Calendar", 1, "Calendar did not come to the front", spec, polls)) return false;
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/calendar.ppm");
+    const next = widgetCenter(readLog(log_path), "next") orelse return sfail(spec, log_path, "no next-month button was logged");
+    const widgets_before = countOccurrences(readLog(log_path), "gui: widget this at");
+    if (!clickScanout(&q, next[0], next[1])) return sfail(spec, log_path, "click next month");
+    // The set of widgets changed (no today), so it is announced again.
+    if (!try waitLogN(log_path, "gui: widget this at", widgets_before + 1, "the next month was not laid out", spec, polls)) return false;
+    sleepMs(300);
+    const this = widgetCenter(readLog(log_path), "this") orelse return sfail(spec, log_path, "no This month button was logged");
+    const todays = countOccurrences(readLog(log_path), "gui: widget today at");
+    if (!clickScanout(&q, this[0], this[1])) return sfail(spec, log_path, "click This month");
+    if (!try waitLogN(log_path, "gui: widget today at", todays + 1, "This month did not bring today back", spec, polls)) return false;
+    const closed_before_cal = countOccurrences(readLog(log_path), "gui: closed");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Calendar");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_cal + 1, "Calendar did not close", spec, polls)) return false;
+
     // Software Update in an administrator's session: it is handed the
     // system volume's staging folder and nothing of the home, where a
     // system image does not fit (8 MB; found on the Pi, 2026-12-10, the
@@ -7884,6 +7909,17 @@ fn popupItem(content: []const u8, label: []const u8) ?[2]u32 {
 fn topbarMenu(content: []const u8, id: []const u8) ?[2]u32 {
     var kb: [48]u8 = undefined;
     const key = std.fmt.bufPrint(&kb, "topbar: menu {s} cx=", .{id}) catch return null;
+    const at = std.mem.lastIndexOf(u8, content, key) orelse return null;
+    const line = content[at..];
+    const cx = parseAfter(line, "cx=") orelse return null;
+    const cy = parseAfter(line, "cy=") orelse return null;
+    return .{ cx, cy };
+}
+
+/// A pressable item on the bar (`topbar: button <id> cx= cy=`).
+fn topbarButton(content: []const u8, id: []const u8) ?[2]u32 {
+    var kb: [48]u8 = undefined;
+    const key = std.fmt.bufPrint(&kb, "topbar: button {s} cx=", .{id}) catch return null;
     const at = std.mem.lastIndexOf(u8, content, key) orelse return null;
     const line = content[at..];
     const cx = parseAfter(line, "cx=") orelse return null;

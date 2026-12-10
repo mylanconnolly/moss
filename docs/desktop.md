@@ -43,8 +43,8 @@ On the dock:
 From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
 log; an administrator's only), **Nodes** (other moss machines
-pooled with this one), **Pictures**, **Help** and **Software Update**
-(an administrator's; see [Updating](updating.md)).
+pooled with this one), **Pictures**, **Help**, **Calendar** and
+**Software Update** (an administrator's; see [Updating](updating.md)).
 
 ### Help
 
@@ -62,6 +62,18 @@ where it pointed.
 
 Not there yet: no back and forward, no search inside a page, and a
 link to somewhere else cannot be sent to the browser.
+
+### The clock and the calendar
+
+Press the clock on the top bar and Calendar opens: the date and time
+where your time zone is, and the month with today marked. The arrows
+step a month back and forward, **This month** returns, and **Change
+time zone…** opens Settings. The names of the months and days are
+your language's, and the week begins on Sunday or Monday as it does
+where your language's region is.
+
+It shows the month and nothing more: there are no events or
+reminders, and nothing to pick a date for.
 
 ### The time zone
 

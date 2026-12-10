@@ -52,7 +52,7 @@ Only `view` and `update` are required.
 | `node` | A fabric node's number: run `view` and `update` there, with this program only drawing. It needs the fabric; if the node cannot be reached the app runs here. |
 | `menus` | The window's menus in the top bar: a record whose keys are menu titles and whose values are lists of items `{ text, id }`, with `"-"` for a rule and `items` for a nested menu. An item may carry `disabled` and `shortcut`. Choosing one fires `{ id }`. The string `"files"` asks for the file manager's menus instead. |
 | `bindings` | For the `"files"` menus: a record naming the event or widget id behind each item, from `up`, `lock`, `leave`, `refresh`, `home`, `open` and `location`. An item with no binding is disabled. |
-| `bar` | `true` runs the resident top bar instead of a window. Its view has its own shape. |
+| `bar` | `true` runs the resident top bar instead of a window. Its view answers `{ left, right }`, each a list of `{ kind: "menu", id, title, items }`, `{ kind: "label", text }` and `{ kind: "button", id, text }`. A chosen menu item fires `{ menu, item }`; a pressed button fires the same with its `id` as both. |
 | `dock` | `true` runs the resident dock instead of a window. Its view answers `{ items: [{ title, unit, running }] }` and a click fires `{ item, unit, title }`. |
 | `dismissible` | Read with `dock`. |
 | `trace_input` | `true` writes a line to the log each time handled input has been drawn. |

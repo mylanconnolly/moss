@@ -351,6 +351,7 @@ Numbers, dates and money written the way a locale writes them.
 | [`fmt-time`](fmt-time.md) | Write the time now the way a locale writes it. |
 | [`locale-default`](locale-default.md) | Tell the session's current locale. |
 | [`locales`](locales.md) | List the locales the system has data for. |
+| [`month-of`](month-of.md) | Lay a month out the way a calendar shows it. |
 | [`sessionlocale`](sessionlocale.md) | Set the locale the whole session formats with. |
 | [`sessionzone`](sessionzone.md) | Set the time zone the whole session shows dates and times in. |
 | [`time-now`](time-now.md) | Tell the date and time in the session's time zone. |

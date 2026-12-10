@@ -1,0 +1,18 @@
+# Calendar: the month, and the time where the session is. Opened by a
+# press on the top bar's clock, or from Applications. It holds the
+# locale service (the session's zone and the names of months and days)
+# and the display, and nothing else: no files, no network.
+{
+  app:       { name: "Calendar", description: "See the month and the time in your time zone", icon: squares-four, window: "Calendar", dock: false, order: 40 }
+  image:     mshrun
+  script:    scripts/calendar.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: font, session: true }
+    { tag: locale, session: true }
+  ]
+}

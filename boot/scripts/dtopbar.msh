@@ -59,7 +59,8 @@ let final = (gui {
           ]
           right: [
             { kind: "label", muted: true, text: (date-now) }
-            { kind: "label", text: (clock-now) }
+            # The clock is pressed for the month: Calendar's window.
+            { kind: "button", id: "clock", text: (clock-now) }
           ]
         }
       })
@@ -71,6 +72,10 @@ let final = (gui {
           }
           "Shut Down" => {
             if (power "shutdown") { { note: "shutting down", done: true } } else { { note: "Only an administrator can shut this machine down." } }
+          }
+          "clock" => {
+            launch "calendar"
+            { note: "" }
           }
           "Settings…" => {
             launch "settings"

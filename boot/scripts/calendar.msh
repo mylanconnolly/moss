@@ -1,0 +1,101 @@
+# Calendar: a month at a time, today marked, and the time as the
+# session's zone has it.
+#
+# The month's shape (how many days, which column the first is in, the
+# names over the columns) comes from `month-of`, which asks the locale
+# service: the zone decides what today is, the locale what the days and
+# months are called and which day a week begins on. This script only
+# lays the cells out and steps the month.
+#
+# State: { year, month }: the month shown. 0 for both is "this month",
+# which follows the clock across midnight on the last day.
+
+def shown [state] {
+  match (if $state.year == 0 { month-of } else { month-of $state.year $state.month }) {
+    ok $m => $m
+    err _ => nothing
+  }
+}
+
+def step [m, by] {
+  let at = (($m.year * 12) + ($m.month - 1) + $by)
+  { year: ($at / 12), month: (($at % 12) + 1) }
+}
+
+def clock-line {
+  match (time-now) {
+    ok $n => ((match (fmt-date "" "long") { ok $d => $d; _ => "" }) + " · " + (match (fmt-time) { ok $t => $t; _ => "" }) + " " + $n.abbrev)
+    _ => "This machine does not know the time."
+  }
+}
+
+def zone-line {
+  match (time-now) {
+    ok $n => ("Time zone: " + $n.zone)
+    _ => ""
+  }
+}
+
+def cell [m, day] {
+  if $day == 0 {
+    { kind: "label", text: "" }
+  } else {
+    if $day == $m.today {
+      { kind: "button", id: "today", label: (str $day), variant: "primary" }
+    } else {
+      { kind: "label", text: (str $day) }
+    }
+  }
+}
+
+let final = (gui {
+    init:  { year: 0, month: 0 }
+    title: "Calendar"
+    width: 480
+    tick:  1000
+    view: (fn [state] {
+        match (shown $state) {
+          nothing => { kind: "label", wrap: true, text: "This machine does not know the date." }
+          $m => {
+            kind: "column"
+            gap:  12
+            children: [
+              { kind: "label", wrap: true, text: (clock-line) }
+              {
+                kind: "row"
+                gap:  8
+                children: [
+                  { kind: "button", id: "prev", icon: "caret-left", icon_only: true, label: "Previous month" }
+                  { kind: "button", id: "next", icon: "caret-right", icon_only: true, label: "Next month" }
+                  { kind: "label", role: "title", text: ($m.name + " " + (str $m.year)) }
+                ]
+              }
+              { kind: "grid", cols: 7, gap: 6, children: (($m.weekdays | map { { kind: "label", muted: true, text: $it } }) + ($m.cells | map { cell $m $it })) }
+              {
+                kind: "row"
+                gap:  8
+                children: [
+                  { kind: "button", id: "this", label: "This month", disabled: ($state.year == 0) }
+                  { kind: "button", id: "zone", label: "Change time zone…" }
+                ]
+              }
+              { kind: "label", muted: true, wrap: true, text: (zone-line) }
+            ]
+          }
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "prev" => (match (shown $state) { nothing => $state; $m => (step $m -1) })
+          "next" => (match (shown $state) { nothing => $state; $m => (step $m 1) })
+          "this" => { year: 0, month: 0 }
+          "today" => { year: 0, month: 0 }
+          "zone" => {
+            launch "settings"
+            $state
+          }
+          _ => $state
+        }
+      })
+  })
+"calendar: closed"

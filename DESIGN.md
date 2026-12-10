@@ -7417,6 +7417,29 @@ memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
 KB budget is the wrong answer to the question those lines exist for.
 Not done: the decimal mark is a full stop in every locale.
 
+### Calendar (as built, 2026-12-10)
+
+The clock on the top bar is pressed for the month. The bar had menus
+and labels; it has a third kind of item, a button, which fires the
+event a menu item does with its id for both words, and the bar's
+script launches Calendar for `clock`. Calendar is a lazy session
+application that holds the locale service and the display and no
+filesystem.
+
+The month's shape is `month-of`'s to say, not the script's: the
+session's zone decides what today is, and the locale decides the
+names and where a week begins, so the command asks the locale
+service for both (`now`, and a new `names`) and does the arithmetic
+with `shared.civil`. The script lays seven columns out and steps the
+month. The week's first day is not in the locale data the system
+carries (CLDR's weekData): Sunday for a short list of regions, Monday
+otherwise.
+
+Not done: events; picking a date for another program; a week's first
+day from data; the row with today in it is taller than the others
+(today is a button, the rest are labels); the bar's button has no
+hover or pressed look.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

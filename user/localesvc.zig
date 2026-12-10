@@ -337,6 +337,37 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                 _ = usys.log(glog, b[0 .. pre.len + k]);
                 _ = usys.replyTyped(shared.LocaleResp, chan_h, .ok, 0);
             },
+            .names => {
+                const c = clientFor(r.badge);
+                const loc = localeFor(defaultTag());
+                if (c == null or c.?.req_va == 0 or loc == null) {
+                    _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .loc_err = .{ .code = 20 } }, 0);
+                    continue;
+                }
+                const cbuf: [*]u8 = @ptrFromInt(c.?.req_va);
+                const clen = c.?.req_len;
+                var n: usize = 0;
+                for (loc.?.months_wide) |m| {
+                    n += copyInto(cbuf, clen, n, m);
+                    n += copyInto(cbuf, clen, n, "\n");
+                }
+                for (loc.?.days_abbr) |d| {
+                    n += copyInto(cbuf, clen, n, d);
+                    n += copyInto(cbuf, clen, n, "\n");
+                }
+                // The week's first day is not in the locale data this
+                // system carries (CLDR's weekData): Sunday where the
+                // region is one of the few large ones that count so,
+                // Monday (ISO 8601) everywhere else.
+                const tag = defaultTag();
+                const region = if (tag.len >= 5) tag[tag.len - 2 ..] else "";
+                var sunday = false;
+                for ([_][]const u8{ "US", "CA", "MX", "JP", "BR", "IL", "IN", "KR", "TW", "HK", "PH", "AU" }) |sun| {
+                    if (std.mem.eql(u8, region, sun)) sunday = true;
+                }
+                n += copyInto(cbuf, clen, n, if (sunday) "0" else "1");
+                _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .formatted = .{ .len = n } }, 0);
+            },
             .zones => |q| {
                 const c = clientFor(r.badge);
                 if (c == null or c.?.req_va == 0 or !ensureTz()) {
