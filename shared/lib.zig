@@ -209,6 +209,12 @@ pub const Syscall = enum(u64) {
     /// mshrun used to probe slot 2 with `sysinfo`, which an introspect cap
     /// passes too, and took a ledger-reader for a spawner.
     cap_kind = 45,
+    /// log_read(introspect, from, buf, len, which) — `which` 0 is the live
+    /// log, as below; 1 the previous boot's records from the kept ring
+    /// (`shared.keptring`): `pos text\n` lines from position `from` on,
+    /// x2 = the first one's position, x3 = where to resume; 2 a
+    /// `keptring.Info` into buf; 3 releases (zeroes) the previous
+    /// boot's records. One authority for all four.
     /// log_read(introspect, from, buf, len) -> x1 = bytes copied, x2 = the
     /// offset they start at (`from`, or later when the ring has dropped
     /// the older bytes — the reader then resumes at a line boundary),
@@ -2667,6 +2673,7 @@ pub fn userPolicy(admin: bool, disk_kb: u64) u64 {
 pub const sizes = @import("size.zig");
 pub const civil = @import("civil.zig");
 pub const tz = @import("tz.zig");
+pub const keptring = @import("keptring.zig");
 /// The 8x16 console font (printable ASCII), shared by the kernel's
 /// framebuffer console and the userspace terminal.
 pub const font8x16 = @import("font8x16.zig");
@@ -3363,7 +3370,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with
@@ -3389,6 +3396,7 @@ pub const lib_dir = "lib/";
 pub const assets_dir = "assets/";
 
 test {
+    _ = keptring;
     _ = menus;
     _ = apps;
     _ = civil;

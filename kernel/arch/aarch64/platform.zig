@@ -24,7 +24,12 @@ pub const MemRegion = dt.MemRegion;
 pub const PcieHost = dt.PcieHost;
 pub const Reg = dt.Reg;
 
+/// Where the log is kept across a warm reset (see `shared.keptring`),
+/// or why it is not.
+pub const KeptRing = union(enum) { range: Reg, none: []const u8 };
+
 pub const Info = struct {
+    kept_ring: KeptRing = .{ .none = "not looked for" },
     regions: []const MemRegion,
     /// Firmware memory the allocator must not hand out (the tree itself).
     reserved: []const Reg,
@@ -62,16 +67,32 @@ pub fn discover(boot_arg: u64) Info {
     // "none" too easily (a board whose RAM starts at 0 has one).
     reserved_buf[2] = .{ .base = 0, .size = mem.page_size };
     // What firmware keeps for itself (the Pi's lives below the image).
-    const kept = fdt.reservedRegions(reserved_buf[3..]);
+    const kept = fdt.reservedRegions(reserved_buf[3 .. reserved_buf.len - 1]);
     for (kept) |r| log.info("devicetree: firmware keeps 0x{x} + {f}", .{ r.base, @import("shared").sizes.fmt(r.size) });
     cpuinfo.setCores(fdt.cpus(&cpu_buf));
     log.info("board: {s}, {d} cores in the devicetree; console divisor {d}/64 (a {d} Hz clock at 115200)", .{ board.name(), cpuinfo.core_count, pl011.divisor(), @as(u64, pl011.divisor()) * 115200 / 4 });
     _ = bcmiommu.find(fdt);
     const pcie = fdt.pcieHost();
     if (pcie == null) log.warn("devicetree: no PCIe host; userspace drivers will find no devices", .{});
+    // The kept ring: the top of RAM below 4 GB, the same place every
+    // boot on the same machine. QEMU's virt loads the image and the tree
+    // at the bottom of RAM on a reset and leaves the rest; the Pi's
+    // firmware keeps its things low (TF-A at 0, the tree below 1 GB).
+    // Whatever is reserved there already wins: no ring then, and the
+    // boot's line says why.
+    var nres: usize = 3 + kept.len;
+    const kept_ring = keptRange(regions, reserved_buf[0..nres]);
+    switch (kept_ring) {
+        .range => |r| {
+            reserved_buf[nres] = r;
+            nres += 1;
+        },
+        .none => {},
+    }
     known = .{
+        .kept_ring = kept_ring,
         .regions = regions,
-        .reserved = reserved_buf[0 .. 3 + kept.len],
+        .reserved = reserved_buf[0..nres],
         .bootargs = fdt.bootargs(),
         .pcie = pcie,
         .smmu = fdt.smmu(),
@@ -81,6 +102,27 @@ pub fn discover(boot_arg: u64) Info {
         .dtb = .{ .base = boot_arg, .size = fdt.totalSize() },
     };
     return known;
+}
+
+fn keptRange(regions: []const MemRegion, reserved: []const Reg) KeptRing {
+    const size: u64 = @import("shared").keptring.region_size;
+    const reach: u64 = 4 << 30;
+    var top: u64 = 0;
+    var base: u64 = 0;
+    for (regions) |r| {
+        const end = @min(r.base + r.size, reach) & ~@as(u64, 0xffff);
+        if (end <= r.base or end - r.base < size + (16 << 20)) continue;
+        if (end > top) {
+            top = end;
+            base = end - size;
+        }
+    }
+    if (top == 0) return .{ .none = "no RAM below 4 GB to keep it in" };
+    for (reserved) |x| {
+        if (x.size == 0 or x.base >= top or x.base + x.size <= base) continue;
+        return .{ .none = "the top of RAM below 4 GB is firmware's or the image's" };
+    }
+    return .{ .range = .{ .base = base, .size = size } };
 }
 
 /// The real-time clock, read once: Unix seconds from the PL031's data

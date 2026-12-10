@@ -47,11 +47,23 @@ export fn kmain(boot_arg: u64) noreturn {
         if (boot_node != 0) log.info("bootargs: node id {d}", .{boot_node});
         boot_profile = parseProfile(args);
         interactive_boot = std.mem.indexOf(u8, args, "interactive") != null;
+        // What a panic does after it has printed: halt (the default), or
+        // with `panic=reset` start the machine again, so a machine nobody
+        // is at comes back and the next boot recovers the panic's lines.
+        var words = std.mem.tokenizeScalar(u8, args, ' ');
+        while (words.next()) |w| {
+            if (std.mem.eql(u8, w, "panic=reset")) log.panic_reset = true;
+        }
         // Kept as given for the platform's holder (boot_args).
         const keep = @min(args.len, syscall.boot_args_buf.len);
         @memcpy(syscall.boot_args_buf[0..keep], args[0..keep]);
         syscall.boot_args_len = keep;
     }
+
+    // The kept ring, before anything can take its memory: the previous
+    // boot's lines, if a warm reset left them, and this boot's from its
+    // first line on.
+    log.adoptKept(plat.kept_ring);
 
     // The image and firmware's data are not the allocator's to give: the
     // port knows where it put them.
@@ -253,6 +265,11 @@ export fn kmain(boot_arg: u64) noreturn {
     }
     if (build_options.restart_test) {
         _ = sched.spawn("boot-watch", restartTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
+    if (build_options.keptring_test) {
+        _ = sched.spawn("boot-watch", keptringTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
         };
     }
@@ -631,7 +648,7 @@ fn domainTestWorker(_: u64) void {
         log.info("domain-test: PASS — pmem identical ({d}MB free), quotas zero", .{
             frames_after >> 20,
         });
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("domain-test: LEAK — {d}B of frames unaccounted", .{
             frames_before -% frames_after,
@@ -793,7 +810,7 @@ fn ipcTestWorker(_: u64) void {
     const shm_left = ipc.shm_account.balance();
     if (frames_after == frames_before and shm_left == 0 and askr.exit_code == 7) {
         log.info("ipc-test: PASS — pmem identical, shm account zero, death observed", .{});
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("ipc-test: FAIL — pmem delta {d}B, shm {d}B, askr exit {d}", .{
             frames_before -% frames_after, shm_left, askr.exit_code,
@@ -829,7 +846,7 @@ fn initTestWorker(_: u64) void {
     const frames_after = pmem.stats().free_bytes;
     if (frames_after == frames_before and root.exit_code == 0) {
         log.info("init-test: PASS — userspace tree finished clean, pmem identical", .{});
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("init-test: FAIL — pmem delta {d}B, root exit {d}", .{
             frames_before -% frames_after, root.exit_code,
@@ -884,7 +901,7 @@ fn sandboxTestWorker(_: u64) void {
     const frames_after = pmem.stats().free_bytes;
     if (frames_after == frames_before) {
         log.info("sandbox-test: PASS — subtree reclaimed, budgets zero, pmem identical", .{});
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("sandbox-test: FAIL — {d}B unaccounted", .{frames_before -% frames_after});
     }
@@ -915,7 +932,7 @@ fn flapTestWorker(_: u64) void {
     const frames_after = pmem.stats().free_bytes;
     if (root.exit_code == 77 and frames_after == frames_before) {
         log.info("flap-test: PASS — escalation reached the top (code 77), pmem identical", .{});
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("flap-test: FAIL — root exit {d}, pmem delta {d}B", .{
             root.exit_code, frames_before -% frames_after,
@@ -1065,6 +1082,40 @@ fn powerTestWorker(_: u64) void {
 /// The restart drill: Restart instead of Shut Down; the kernel resets.
 fn restartTestWorker(_: u64) void {
     systemDrill("restart");
+}
+
+/// The kept-ring drill, three boots of one machine (`panic=reset`):
+///   1. panics at once, before anything of userspace has started: the
+///      log keeper never sees this boot;
+///   2. starts the system, and panics ten seconds in, the keeper having
+///      kept most of the boot by then. Boot 1 panicked early, so this
+///      panic halts instead of resetting (the loop guard); the runner
+///      resets the machine;
+///   3. starts the system, whose `keptcheck` step reads the kept log:
+///      boot 1 recovered whole, boot 2 kept with its panic recovered.
+/// Which boot this is, the kept ring's generation says.
+fn keptringTestWorker(_: u64) void {
+    // A port that keeps no ring has said so in its boot line; there is
+    // nothing more to show.
+    if (log.keptInfo().state == 2) {
+        log.info("keptring-test: PASS — this machine keeps no ring, and said why", .{});
+        stopOff();
+    }
+    switch (log.keptInfo().gen) {
+        1 => std.debug.panic("keptring-test: a deliberate panic early in boot 1", .{}),
+        2 => {
+            _ = sched.spawn("kept-panic", keptringLatePanic, 0, .{}) catch |e| {
+                std.debug.panic("spawn kept-panic: {t}", .{e});
+            };
+            systemDrillWithin("keptring", 120);
+        },
+        else => systemDrillWithin("keptring", 120),
+    }
+}
+
+fn keptringLatePanic(_: u64) void {
+    sched.sleep(10 * timer.ticks_per_second);
+    std.debug.panic("keptring-test: a deliberate panic late in boot 2", .{});
 }
 
 /// The fabric GUI drill: node 2 (profile "fabgui") runs a GUI whose app
@@ -1383,10 +1434,10 @@ fn guiRunWorker(_: u64) void {
     // the system menu comes back as a reset; anything else powers off.
     if (root.exit_code == shared.exit_power_restart) {
         log.info("gui-run: restart requested; resetting", .{});
-        arch.power.systemReset();
+        stopReset();
     }
     log.info("gui-run: the app exited; powering off", .{});
-    arch.power.systemOff();
+    stopOff();
 }
 
 fn systemDrill(comptime name: []const u8) void {
@@ -1446,13 +1497,13 @@ fn systemDrillWithin(comptime name: []const u8, comptime hang_seconds: u64) void
     // ends QEMU, and the line before it is the drill's verdict.
     if (code == shared.exit_power_restart) {
         log.info(name ++ "-test: restart requested; resetting", .{});
-        arch.power.systemReset();
+        stopReset();
     }
     const clean = code == 0 or code == shared.exit_power_off;
     if (clean and frames_after == frames_before and ipc.shm_account.balance() == 0) {
         if (code == shared.exit_power_off) log.info(name ++ "-test: powered off by request", .{});
         log.info(name ++ "-test: PASS — the system booted from unit files, ran its drill, and shut down clean", .{});
-        arch.power.systemOff();
+        stopOff();
     } else {
         ipc.dumpShms();
         trace.dump();
@@ -1653,7 +1704,7 @@ fn rngTestWorker(_: u64) void {
     const frames_after = pmem.stats().free_bytes;
     if (frames_after == frames_before) {
         log.info("rng-test: PASS — hardware entropy through a sandboxed driver, getrandom fail-closed and policed, nothing leaked", .{});
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("rng-test: FAIL — {d}B unaccounted", .{frames_before -% frames_after});
     }
@@ -1721,7 +1772,7 @@ fn smmuTestWorker(_: u64) void {
     const frames_after = pmem.stats().free_bytes;
     if (intact and faulted and frames_after == frames_before and ipc.shm_account.balance() == 0) {
         log.info("smmu-test: PASS — DMA confined to the holder's address space: the rogue's write to kernel memory was refused ({d} refusals recorded, canary intact), nothing leaked", .{arch.iommu.fault_count});
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("smmu-test: FAIL — canary intact {}, fault matched {} (count {d}, sid {d}, addr 0x{x}), pmem delta {d}B", .{
             intact, faulted, arch.iommu.fault_count, arch.iommu.last_fault_sid, arch.iommu.last_fault_addr, frames_before -% frames_after,
@@ -1761,7 +1812,7 @@ fn vmTestWorker(which: u64) void {
     } else {
         log.info("vm-test: PASS — a guest ran in its own second-stage world: its device accesses trapped to the VMM, timer ticks injected, its power-off honoured, nothing leaked", .{});
     }
-    arch.power.systemOff();
+    stopOff();
 }
 
 /// This kernel is a guest: the system boot under the profile its VMM
@@ -1860,7 +1911,7 @@ fn cpuTestWorker(_: u64) void {
     const island_ok = i >= 850 and i <= 1100 and island_seen_on_3 >= samples * 5 / 7 and bad_placement == 0;
     if (budget_ok and greedy_ok and island_ok and frames_after == frames_before) {
         log.info("cpu-test: PASS — the CPU budget held a domain to its share, an unlimited sibling took the rest, and a partition kept a core to one domain; nothing leaked", .{});
-        arch.power.systemOff();
+        stopOff();
     } else {
         std.debug.panic("cpu-test: FAIL — budget {} (q={d}), greedy {} (g={d}), island {} (i={d} on3={d} bad={d}; the first at sample {d}, core {d} running '{s}'), pmem delta {d}B", .{
             budget_ok, q, greedy_ok, g, island_ok, i, island_seen_on_3, bad_placement, bad_at, bad_core, bad_name, frames_before -% frames_after,
@@ -1882,7 +1933,7 @@ fn panTestWorker(_: u64) void {
     sched.sleep(20);
     _ = hello;
     log.info("pan-test: no fault — this CPU has no PAN; range checks alone (ARMv8.0 behaviour)", .{});
-    arch.power.systemOff();
+    stopOff();
 }
 
 /// The VMM: log, the boot archive (guest images), the hypervisor cap
@@ -1964,7 +2015,7 @@ fn vmnodeTestWorker(_: u64) void {
     // leak bar is the other VM tests' job.
     _ = frames_before;
     log.info("vmnode-test: PASS — one box, two pool nodes: a moss guest with passed-through devices joined the fabric and ran a remote spawn", .{});
-    arch.power.systemOff();
+    stopOff();
 }
 
 var boot_node: u64 = 0;
@@ -2121,7 +2172,7 @@ fn fabricTestWorker(arg: u64) void {
             fabPump(fab_ch, 2);
         }
         log.info("fabric-test: untrusted identity rejected (as designed)", .{});
-        arch.power.systemOff();
+        stopOff();
     }
 
     if (node != 1) {
@@ -2198,7 +2249,7 @@ fn fabricTestWorker(arg: u64) void {
             }
             if (drill == 1 and t == 120) {
                 log.info("fabric-test: node {d} powering off mid-life (drill)", .{node});
-                arch.power.systemOff();
+                stopOff();
             }
             // Node 3 keeps trying to come back once cut off: after its
             // revocation every attempt must be refused at the handshake.
@@ -2333,7 +2384,7 @@ fn fabricTestWorker(arg: u64) void {
     log.info("fabric-test: node 3 revoked by the trust root; dropped from membership", .{});
     fabPump(fab_ch, 100); // node 3's rejoin attempts must hit the refusal
     log.info("fabric-test: PASS — join, gossip, placement, death, rejoin, respawn, authorization, revocation", .{});
-    arch.power.systemOff();
+    stopOff();
 }
 
 /// One-shot membership query: is `node` up in this fabric's view?
@@ -2634,10 +2685,35 @@ fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
         if (words[0] <= fp) break;
         fp = words[0];
     }
+    // The kept ring says the boot ended in a panic, and when; with
+    // `panic=reset` the machine starts again and the next boot recovers
+    // these lines. Unless the boot before this one also panicked soon
+    // after it began: then this halts, so an early panic does not reset
+    // forever (keptring.resetAllowed).
+    log.keptStop(true);
+    if (log.panic_reset and log.reset_allowed) {
+        log.print("\n!! resetting (panic=reset)\n", .{});
+        log.keptStop(true);
+        arch.power.systemReset();
+    }
     log.print("\n!! core halted\n", .{});
+    log.keptStop(true);
     halt();
 }
 
 fn halt() noreturn {
     while (true) arch.cpu.halt();
+}
+
+/// The machine stops because it was asked to: the kept ring says so
+/// first (a clean stop), and is put in memory, then the port resets or
+/// powers off.
+fn stopReset() noreturn {
+    log.keptStop(false);
+    arch.power.systemReset();
+}
+
+fn stopOff() noreturn {
+    log.keptStop(false);
+    arch.power.systemOff();
 }

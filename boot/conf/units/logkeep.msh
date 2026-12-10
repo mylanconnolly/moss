@@ -20,7 +20,7 @@
   image:    logkeep
   grant:    [log, introspect]
   budget:   { user: 4mb }
-  profiles: [serial, guishell, gboom]
+  profiles: [serial, guishell, gboom, keptring]
   give: [
     { tag: view, fs: state/log, ro: false, mkdir: true, optional: true }
     # What build this is, for each file's header.

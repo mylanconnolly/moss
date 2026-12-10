@@ -22,7 +22,12 @@ pub const Reg = struct { base: u64, size: u64 };
 /// The PCIe host bridge as pci.zig wants it (from the MCFG, later).
 pub const PcieHost = struct { ecam_base: u64, mmio_base: u64, mmio_size: u64, intx_base: u32 };
 
+/// Where the log is kept across a warm reset (see `shared.keptring`),
+/// or why it is not.
+pub const KeptRing = union(enum) { range: Reg, none: []const u8 };
+
 pub const Info = struct {
+    kept_ring: KeptRing = .{ .none = "not looked for" },
     regions: []const MemRegion,
     reserved: []const Reg,
     bootargs: ?[]const u8,
@@ -151,7 +156,16 @@ pub fn discover(boot_arg: u64) Info {
             };
         }
     }
+    const kept_ring = keptRange(region_buf[0..nr], reserved_buf[0..nres]);
+    switch (kept_ring) {
+        .range => |r| if (nres < max_regions) {
+            reserved_buf[nres] = r;
+            nres += 1;
+        },
+        .none => {},
+    }
     return .{
+        .kept_ring = kept_ring,
         .regions = region_buf[0..nr],
         .reserved = reserved_buf[0..nres],
         .bootargs = bootargs,
@@ -197,4 +211,22 @@ pub fn initInterrupts(info: *const Info) void {
 /// this is the fallback for a device without it.
 pub fn intxIntid(host: PcieHost, slot: u8, pin: u8) u32 {
     return host.intx_base + ((@as(u32, slot) + pin - 1) % 4);
+}
+
+fn keptRange(regions: []const MemRegion, reserved: []const Reg) KeptRing {
+    const size: u64 = @import("shared").keptring.region_size;
+    // OVMF and the loader lay memory out a little differently each
+    // boot near the top of low memory (their own allocations come from
+    // there), so the top of a region is not the same place twice. The
+    // first large usable region below 4 GB, 32 MB into it, is.
+    for (regions) |r| {
+        if (r.base >= (4 << 30) or r.size < (64 << 20)) continue;
+        const base = (r.base + (32 << 20) + 0xffff) & ~@as(u64, 0xffff);
+        const clash = for (reserved) |x| {
+            if (x.size != 0 and x.base < base + size and x.base + x.size > base) break true;
+        } else false;
+        if (clash) return .{ .none = "the first large usable region below 4 GB is the loader's or the image's" };
+        return .{ .range = .{ .base = base, .size = size } };
+    }
+    return .{ .none = "no usable region below 4 GB of 64 MB or more" };
 }

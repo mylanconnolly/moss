@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -41,6 +41,11 @@ const Spec = struct {
     panic_is_failure: bool = true,
     /// Second run on the same disk (persistence); this marker must appear.
     second_run_extra: ?[]const u8 = null,
+    /// The second run is the same machine after a warm reset (memory
+    /// kept, as a restart or a panic with `panic=reset` leaves it): one
+    /// QEMU, one log, the second run reading what follows the first
+    /// run's pass line.
+    warm: bool = false,
     /// Boot arguments (QEMU -append): the unit-file drills pick a profile.
     append: ?[]const u8 = null,
     timeout_s: u64 = 90,
@@ -148,7 +153,12 @@ const specs = [_]Spec{
     .{ .name = "power", .kind = .power, .pass = "power-test: PASS", .extra = "users: session asked to shut down", .always_extra = "power-test: powered off by request", .extra2 = "init: power request: off", .append = "profile=guishell", .timeout_s = 120 },
     // Two boots of one disk: Restart, then the log keeper's copy of the
     // first boot read back in Logs by an administrator, and Restart again.
-    .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180 },
+    // Three boots of one machine with `panic=reset`: an early panic the
+    // log keeper never saw, a late one it had mostly kept (halted by the
+    // loop guard; the runner resets it), and a third boot that reads
+    // both back from the kept log.
+    .{ .name = "keptring", .kind = .keptring, .pass = "keptring-test: PASS", .extra = "keptcheck: done", .panic_is_failure = false, .append = "profile=keptring panic=reset", .timeout_s = 240 },
+    .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180, .warm = true },
     .{ .name = "largetext", .kind = .largetext, .pass = "largetext-test: PASS", .extra = "ui 48px, scale 3.00", .always_extra = "editor: exit", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "fabgui", .kind = .fabgui, .pass = "fabgui-test: PASS", .extra = "fabgui: done count=2", .append = "profile=fabgui", .timeout_s = 180 },
     .{ .name = "fabsignal", .kind = .fabsignal, .pass = "fabsignal-test: PASS", .extra = "fabsig: woke bits=5", .append = "profile=fabsig", .timeout_s = 180 },
@@ -705,11 +715,12 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .browse) return runBrowse(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
     if (!try runOnce(spec, bin, disk, 1, spec.extra, polls)) return false;
+    if (spec.warm) return true; // its second run was the same machine's
     if (spec.second_run_extra) |extra2| {
         return runOnce(spec, bin, disk, 2, extra2, polls);
     }
@@ -932,6 +943,12 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // (the shell's filesystem view).
         // The GUI front door: the graphical devices, a disk for the users
         // volume, and QMP to type and screendump.
+        // The kept-ring drill: a disk for the kept log, and QMP to reset
+        // the machine the loop guard halted.
+        .keptring => {
+            try appendDisk(&args, disk);
+            try args.appendSlice(gpa, &.{ "-qmp", try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}) });
+        },
         .gseat, .gsession, .firstboot, .passform, .lconsole, .gisession, .gboom => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
@@ -1138,7 +1155,30 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     if (spec.kind == .restart) {
         if (!try restartDrive(spec, log_path, polls, run_no)) return false;
     }
+    if (spec.kind == .keptring) {
+        if (!try keptringDrive(spec, log_path, polls)) return false;
+    }
     const verdict = watch(log_path, spec, extra, polls);
+    if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
+    if (verdict.ok and spec.warm and run_no == 1) return warmSecond(spec, log_path, polls);
+    return verdict.ok;
+}
+
+/// A warm drill's second run: the machine reset itself at the end of
+/// the first (a restart, a panic with `panic=reset`) and boots again in
+/// the same QEMU, its memory kept. The log from just after the first
+/// run's pass line is the second boot's.
+fn warmSecond(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    log_skip = 0;
+    defer log_skip = 0;
+    const all = readLogAll(log_path);
+    const at = std.mem.indexOf(u8, all, spec.pass) orelse return sfail(spec, log_path, "find the first boot's end in the log");
+    log_skip = std.mem.indexOfScalarPos(u8, all, at, '\n') orelse all.len;
+    switch (spec.kind) {
+        .restart => if (!try restartDrive(spec, log_path, polls, 2)) return false,
+        else => {},
+    }
+    const verdict = watch(log_path, spec, spec.second_run_extra, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
     return verdict.ok;
 }
@@ -3836,7 +3876,7 @@ fn waitLogN(log_path: []const u8, needle: []const u8, n_needed: usize, why: []co
         polls.* += 1;
         const content = readLog(log_path);
         if (countOccurrences(content, needle) >= n_needed) return true;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if ((spec.panic_is_failure and std.mem.indexOf(u8, content, "KERNEL PANIC") != null) or n * poll_ms / 1000 > spec.timeout_s) {
             reportFailure(spec.name, why, log_path);
             return false;
         }
@@ -3907,6 +3947,14 @@ fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !boo
     defer q.close();
     fail_qmp = &q;
     defer fail_qmp = null;
+    // The same machine after a warm reset: the kernel found the first
+    // boot's ring, and the keeper added to boot 1 only the lines it had
+    // not kept (those after its last write: init's last words, the
+    // kernel's reset line), as a clean stop, unmarked.
+    if (!try waitLogN(log_path, "previous ring: found ", 1, "the kernel did not find the first boot's ring after the reset", spec, polls)) return false;
+    if (std.mem.indexOf(u8, readLog(log_path), "stopped cleanly") == null) return sfail(spec, log_path, "see the first boot's ring say it stopped cleanly");
+    if (!try waitLogN(log_path, "logkeep: previous ring: ", 1, "the log keeper did not read the first boot's ring", spec, polls)) return false;
+    if (std.mem.indexOf(u8, readLog(log_path), "records added to boot 1 (") == null) return sfail(spec, log_path, "add the first boot's last lines to boot 1");
     if (!try waitLogN(log_path, "logkeep: keeping this boot's log as boot 2 in state/log (1 earlier kept", 1, "the log keeper did not begin the second boot after the first", spec, polls)) return false;
     if (!try desktopSignIn(spec, log_path, polls, &q, "alice", "alice-pass")) return false;
     if (!try waitLogN(log_path, "topbar: ready", 1, "the desktop top bar never came up", spec, polls)) return false;
@@ -3943,7 +3991,22 @@ fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !boo
     const apply = widgetCenter(readLog(log_path), "apply") orelse return sfail(spec, log_path, "find the Filter button");
     if (!clickScanout(&q, apply[0], apply[1])) return sfail(spec, log_path, "click Filter");
     if (!try waitLogN(log_path, "console: filter 'power request: restart' matched=", 1, "the filter was not applied to the first boot", spec, polls)) return false;
-    if ((parseAfter(readLog(log_path), "console: filter 'power request: restart' matched=") orelse 0) == 0) return sfail(spec, log_path, "find the first boot's Restart in its kept log");
+    // Twice (the session's init and the machine's), and not more: the
+    // lines recovered from the ring were not ones already kept.
+    if ((parseAfter(readLog(log_path), "console: filter 'power request: restart' matched=") orelse 0) != 2) return sfail(spec, log_path, "find the first boot's Restart in its kept log, once from each init");
+    // And the kernel's last line before the reset, which only the ring
+    // could have kept: the keeper was gone by then.
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the filter field again");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a") or !q.typeText("restart requested; resetting")) return sfail(spec, log_path, "type the second filter");
+    if (!clickScanout(&q, apply[0], apply[1])) return sfail(spec, log_path, "click Filter again");
+    if (!try waitLogN(log_path, "console: filter 'restart requested; resetting' matched=", 1, "the second filter was not applied", spec, polls)) return false;
+    if ((parseAfter(readLog(log_path), "console: filter 'restart requested; resetting' matched=") orelse 0) != 1) return sfail(spec, log_path, "find the kernel's reset line, recovered from the ring, once");
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the filter field a third time");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a") or !q.typeText("power request: restart")) return sfail(spec, log_path, "type the filter back");
+    if (!clickScanout(&q, apply[0], apply[1])) return sfail(spec, log_path, "click Filter a third time");
+    if (!try waitLogN(log_path, "console: filter 'power request: restart' matched=", 2, "the filter was not applied again", spec, polls)) return false;
     sleepMs(600);
     _ = q.screendump(check_dir ++ "/logs-boot1-filtered.ppm");
     // Save it where alice chooses.
@@ -3981,6 +4044,26 @@ fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !boo
     sleepMs(300);
     return systemMenuRestart(spec, log_path, polls, &q);
 }
+/// The kept-ring drill's host side: watch the first boot panic and
+/// reset itself, the second take the first back from the ring and then
+/// panic and halt (the loop guard: the first panicked early), and reset
+/// the machine so the third can check the kept log.
+fn keptringDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (std.mem.indexOf(u8, readLog(log_path), "keeps no ring") != null) return true;
+    if (!try waitLogN(log_path, "keptring-test: a deliberate panic early in boot 1", 1, "the first boot did not panic", spec, polls)) return false;
+    if (!try waitLogN(log_path, "!! resetting (panic=reset)", 1, "the first boot's panic did not reset the machine", spec, polls)) return false;
+    if (!try waitLogN(log_path, "previous ring: that boot panicked", 1, "the second boot did not find the first's panic in the ring", spec, polls)) return false;
+    if (std.mem.indexOf(u8, readLog(log_path), "panic=reset's loop guard") == null) return sfail(spec, log_path, "arm the loop guard after an early panic");
+    if (!try waitLogN(log_path, "records added to a new boot 1 (", 1, "the log keeper did not make a boot of the first boot's ring", spec, polls)) return false;
+    if (!try waitLogN(log_path, "keptring-test: a deliberate panic late in boot 2", 1, "the second boot did not panic", spec, polls)) return false;
+    if (!try waitLogN(log_path, "!! core halted", 1, "the loop guard did not halt the second boot", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "!! resetting (panic=reset)") != 1) return sfail(spec, log_path, "halt rather than reset the second time");
+    var q = qmpConnect(qmpPort()) catch return sfail(spec, log_path, "reach QEMU's QMP port");
+    defer q.close();
+    if (!q.execute("{\"execute\":\"system_reset\"}")) return sfail(spec, log_path, "reset the halted machine");
+    return true;
+}
+
 fn systemMenuRestart(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
     const popups = countOccurrences(readLog(log_path), "topbar: popup at");
     const menu = topbarMenu(readLog(log_path), "system") orelse return sfail(spec, log_path, "find the system menu");
@@ -7522,8 +7605,17 @@ fn ppmUint(data: []const u8, i: *usize) ?usize {
 
 /// A log as read for matching: every line's clock stamp removed (see
 /// stripLine), so markers name what was said, not when.
+/// A warm drill's second run reads the log from here on (what the first
+/// run's boot wrote is behind it).
+var log_skip: usize = 0;
+
 fn readLog(path: []const u8) []const u8 {
-    const raw = cwd.readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return "";
+    const all = readLogAll(path);
+    return all[@min(log_skip, all.len)..];
+}
+
+fn readLogAll(path: []const u8) []const u8 {
+    const raw = cwd.readFileAlloc(io, path, gpa, .limited(4 << 20)) catch return "";
     var out = gpa.alloc(u8, raw.len) catch return raw;
     var n: usize = 0;
     var lines = std.mem.splitScalar(u8, raw, '\n');

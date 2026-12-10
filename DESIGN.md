@@ -7599,6 +7599,115 @@ time); Logs is handed the locale channel and shows each time on the
 session's clock, asking once per hour of log, and names the zone in
 the column's title. Records and saved files stay UTC.
 
+### The kept ring: a boot's end recovered after a reset (as built, 2026-12-10)
+
+The kept log lost what the machine did after the keeper's last write:
+a panic's own lines, the second or so before a hang. A userspace keeper
+cannot keep what is logged after it stops. The kernel can keep it in
+memory, as long as the memory outlives the boot: pstore's idea.
+
+**What the kernel does.** It still only appends to its own log, in its
+own memory; it never writes a disk. `print` feeds every byte to a line
+assembler, and each whole line is appended, framed, to a half of the
+*kept ring* (shared/keptring.zig): `len u16 | sum u16 | pos u64 |
+text`, `pos` being the line's place in the live log (bytes written
+before it, monotonic from boot), the sum a 16-bit Fletcher. The header
+carries magic, version, size, a random boot `nonce`, a generation, the
+flags (`panicked` with the seconds since boot, `clean_stop`), `tail`
+and `head`, and a check over the fields that do not change. Appending
+moves `tail` past the records it overwrites, writes the bytes, then
+moves `head`: a stop at any instruction leaves a valid prefix. Two
+halves: each boot writes the one the previous boot did not, so the
+previous ring stays in place, read-only, until released. No new lock:
+the append happens under the log's own spinlock, already held by
+`print`; the cost is a copy and a sum per line.
+
+At boot, before the allocator runs, the kernel takes the port's range
+(`platform.Info.kept_ring`, the one HAL addition; the port has already
+reserved it), picks the newest valid half (`pick`), walks it
+(`Walk`: every read bounded, a record that does not check ends the
+walk, its offset reported), begins its own half in the other, copies
+in the lines logged so far, and says what it found in one line. The
+walker is host-tested against garbage, truncated regions, heads out of
+range, lengths past the end, wrapped rings, and a last record torn at
+every byte. On a panic or a requested stop the kernel sets the flag
+and cleans the region from the caches (`cpu.cleanToMemory`, `dc cvac`
+on aarch64; x86's caches are coherent with a reset).
+
+**The ABI**, one selector on `log_read`'s fifth argument, same
+`introspect` authority, no new capability: 0 the live log, unchanged;
+1 the previous boot's records from position `from`, as `pos text`
+lines; 2 a `keptring.Info`; 3 release (zero) the previous records.
+
+**What the keeper does.** At start it asks for the info. If the ring
+holds a previous boot, it looks for it by nonce in the newest kept
+boot's newest segment header (format 2 adds `nonce=`), takes the
+`pos` of that segment's last record (format 2 records are
+`seq@pos …`), and appends the ring's records past it: as they are
+after a clean stop; between two `[logkeep] recovered:` lines after any
+other, so the boot is listed as "ended by a panic" or "stopped
+unexpectedly". A boot it never saw (one that stopped before the
+keeper started) becomes a boot of its own, numbered before the
+current one, `recovered=1` in its header; boot numbers are the
+folder's, not the machine's. Then it commits and releases the ring.
+The limits apply as to any boot, and a recovered boot is at most one
+ring (128 KB).
+
+The coordinator asked for the kept `seq` to be the kernel's sequence.
+The kernel's own position is better: it is already what `log_read`
+returns as `start` for the live log, so the keeper knows every live
+line's position without a new kernel counter, and it is the ring
+records' `pos` too. Format 2 keeps the keeper's line count as `seq`
+(what `lines` is) beside it. No file per boot.
+
+**Per port, as found** (each in QEMU, with the boot line as evidence):
+- aarch64 `virt`: a reset reloads the image and the tree at the
+  bottom of RAM and leaves the rest. The range is the top 256 KB of
+  RAM below 4 GB. The `restart` drill's second boot: "previous ring:
+  found 8772 bytes, 146 records … at 0x5ffc0000, stopped cleanly",
+  the keeper adding 9 lines; Logs then counts 146 lines of boot 1,
+  each once.
+- x86_64 OVMF and Limine: the first choice, the top of usable memory
+  below 4 GB, moved between boots (0x1db70000, then 0x1db90000: the
+  firmware lays the top of low memory out a little differently each
+  time). 32 MB into the first usable region of 64 MB or more is the
+  same place each boot and survives: "found 9999 bytes, 174 records …
+  at 0x3780000".
+- Raspberry Pi 5: not testable from here. The range is the top of RAM
+  below 4 GB, refused (with the reason in the line) if firmware's
+  reservations, the tree or the image overlap it. Whether the
+  bootloader leaves RAM alone across a reset, and whether the last
+  lines before a reset not asked for (no cache clean) reach memory,
+  is what the line will say.
+
+**`panic=reset`**, a boot argument, default off on every image: after
+printing, a panic resets the machine instead of halting its core. The
+loop guard: when the previous boot panicked less than 60 s after it
+began, this boot halts on a panic (and says so at boot), so a machine
+that panics early every time does not reset forever
+(`keptring.resetAllowed`, host-tested).
+
+**Drills.** `restart` is now one QEMU across the reset (`warm`: the
+runner reads the second boot's log after the first's pass line), and
+asserts the ring was found, stopped cleanly, the keeper added only
+lines it did not have (each init's `power request: restart` twice, not
+four times; the kernel's reset line once). `keptring` (aarch64 and
+x86_64) boots three times: a panic before userspace (the keeper never
+sees it; the next boot makes it boot 1 from the ring alone), then a
+panic ten seconds in (halted by the guard; the runner resets it over
+QMP), then a check that both are in the kept log and marked.
+
+**Cost.** 256 KB of RAM reserved on a port that keeps a ring. Released
+records are zeroed but their half is not given back to the allocator:
+the next boot writes it, and the leak bar measures free memory across
+a drill, which a release in the middle would change.
+
+Found on the way: a panic halts only the core that panics; the other
+cores run on (the `keptring` drill's second boot kept running its
+check after "core halted"). `waitLogN` failed every drill at the first
+"KERNEL PANIC" even where a panic is the point; it now respects
+`panic_is_failure`.
+
 ### How full a home is (as built, 2026-12-10)
 
 Asked for by the user: "display home usage as a percentage. maybe a

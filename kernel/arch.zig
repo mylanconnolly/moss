@@ -63,7 +63,10 @@ pub const vm = impl.vm;
 /// `initInterrupts`, `initIommu`, `intxIntid`, the `MemRegion` and
 /// `PcieHost` shapes.
 /// Also `platform.rtcSeconds(&info)`: the machine's real-time clock
-/// read once at boot, or null.
+/// read once at boot, or null. And `Info.kept_ring` (a `KeptRing`): the
+/// physical range, `shared.keptring.region_size` long, where the log is
+/// kept across a warm reset, the same range every boot and already in
+/// `Info.reserved`; or `.none` with the reason the port keeps none.
 pub const platform = impl.platform;
 /// The boot console: `write`.
 pub const console = impl.console;

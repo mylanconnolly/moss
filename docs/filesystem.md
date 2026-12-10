@@ -264,10 +264,29 @@ How long a line can be lost for: a line that says something went
 wrong is on the disk about a quarter of a second after it is logged
 (the next look at the ring, a write and a commit); any other line
 within about three seconds (a second to be written, two to be
-committed). What is not kept: a kernel panic or a hang stops the
-keeper with everything else, so the lines in those windows before one,
-and the panic's own lines, are not on the disk. A boot with no system volume
-keeps nothing, and the keeper says so once.
+committed). A kernel panic or a hang stops the keeper with everything
+else, so the lines in those windows before one, and the panic's own
+lines, are not on the disk when the machine stops. They are in the
+kernel's *kept ring* (see [Boot and init](boot.md#the-kernels-part)):
+memory a warm reset leaves alone. On the next boot the keeper reads
+it and adds what it had not kept:
+
+- to that boot's file, when it is the boot the keeper last kept (the
+  ring's boot nonce is in each file's header): the records after the
+  last one the file has, by their place in the kernel's log. After a
+  clean restart these are the few lines logged after the keeper's last
+  write, and they are added as they are. After any other stop they are
+  set between two lines of the keeper's own, `[logkeep] recovered: …`,
+  and the boot is listed as "ended by a panic" or "stopped
+  unexpectedly";
+- as a boot of its own, numbered before this one, when the keeper
+  never saw it (it panicked before the keeper started). The header
+  says `recovered=1`, and its build and start are not known.
+
+The keeper then tells the kernel to let the ring go (it is zeroed).
+A power cycle that lost the memory recovers nothing, and the boot's
+line says so. A boot with no system volume keeps nothing, and the
+keeper says so once.
 
 The files, in `state/log`, sort by name:
 
@@ -283,26 +302,35 @@ is plain text. Its first line is a header, the rest are records, one
 a line:
 
 ```
-# moss-log 1 boot=42 seg=0 after=0 first=1 build=dev board=virt started=unknown
-1 +0.057 - [info ] tables: 64 domains, 256 threads, 256 channels
-17 +2.318 2026-12-10T18:04:07.330Z [fontsvc] fontsvc: up (ui 16px, scale 1.00) dark
+# moss-log 2 boot=42 seg=0 after=0 first=1 nonce=5f0c91d2a7e4b318 build=dev board=virt started=unknown
+1@0 +0.057 - [info ] tables: 64 domains, 256 threads, 256 channels
+17@1043 +2.318 2026-12-10T18:04:07.330Z [fontsvc] fontsvc: up (ui 16px, scale 1.00) dark
 ```
 
-The header says the format's version, the boot, the segment and the
-one before it (`after`), the number of the segment's first record, the
-build and board (from `conf/build.msh`), and when the boot began
-(`unknown` while the clock was not set). A record is its number in the
-boot (from 1, one more a line), the time since the boot began, the
-wall clock's time (`-` while it was not known), and the line as the
+The header says the format's version (2), the boot, the segment and
+the one before it (`after`), the number of the segment's first record,
+the boot's `nonce` (the kernel's name for the boot, which its kept
+ring carries too), the build and board (from `conf/build.msh`), and
+when the boot began (`unknown` while the clock was not set; a boot
+recovered from the ring alone says `recovered=1`). A record is
+`seq@pos`: its number in the boot (from 1, one more a line) and its
+place in the kernel's log of that boot (the bytes the log had written
+before it, which the kernel assigns), then the time since the boot
+began (`+?` for a line recovered after the boot ended, whose stamp was
+the wall clock's), the wall clock's time (`-` while it was not known;
+a recovered line has the time of day only), and the line as the
 kernel wrote it without its own stamp: the source in brackets, then
 the message. The kernel's own lines have their level as the source;
 a program's source is its domain's name, which for a program that
 runs a script is its unit's name (`calculator`, `console`), given by
-the init that started it.
-A boot's number and a record's number together are a place to resume
-reading from, for a program that one day sends the log to another
-machine. There is no level beyond the kernel's: a program's line has
-none.
+the init that started it. Format 1, before the kept ring, had `seq`
+alone and no nonce; it is still read.
+
+The boot's nonce and a record's place are a place to resume reading
+from: how the keeper matches what it recovers from the kernel's ring,
+and how a program that one day sends the log to another machine would
+know where it left off. There is no level beyond the kernel's: a
+program's line has none.
 
 The volume already compresses every block it writes (LZ4, unless
 `fs-compression` is `off`), so the kept log takes about what LZ4 would

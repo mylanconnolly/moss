@@ -577,7 +577,26 @@ fn sysLogRead(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     // Read into a kernel buffer under the log's lock, then out to the
     // caller: the ring is never copied through a user pointer.
     var tmp: [log_read_max]u8 = undefined;
-    const r = log.read(from, tmp[0..len]);
+    // The selector (arg 4): 0 the live log; 1 the previous boot's
+    // records from the kept ring, `pos text` lines from position `from`;
+    // 2 what the kept ring holds (`shared.keptring.Info`); 3 release the
+    // previous boot's records (zeroed). Same authority as the live log.
+    const r: log.Read = switch (frame.arg(4)) {
+        0 => log.read(from, tmp[0..len]),
+        1 => log.readPrev(from, tmp[0..len]),
+        2 => blk: {
+            const ki = log.keptInfo();
+            const bytes = std.mem.asBytes(&ki);
+            if (len < bytes.len) return errno(.bad_arg);
+            @memcpy(tmp[0..bytes.len], bytes);
+            break :blk .{ .n = bytes.len, .start = 0, .head = 0 };
+        },
+        3 => blk: {
+            log.releasePrev();
+            break :blk .{ .n = 0, .start = 0, .head = 0 };
+        },
+        else => return errno(.bad_arg),
+    };
     arch.uaccess.copyToUser(ptr, tmp[0..r.n]);
     frame.set(1, r.n);
     frame.set(2, r.start);

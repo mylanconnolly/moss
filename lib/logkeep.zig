@@ -37,7 +37,10 @@
 
 const std = @import("std");
 
-pub const format_version = 1;
+/// 2 since the kept ring: a record's number carries the line's place in
+/// the kernel's log (`seq@pos`), and a header names the boot's `nonce`.
+/// A reader takes 1 as well.
+pub const format_version = 2;
 
 // ------------------------------------------------------------ limits
 /// The four limits, in the units of the settings file. Whichever is
@@ -188,6 +191,8 @@ fn back(n: u32, k: u32) u32 {
 /// time of day when it was known, else the time since boot.
 pub const Parts = struct {
     seq: ?u64 = null,
+    /// The line's place in the kernel's log of its boot (format 2).
+    pos: ?u64 = null,
     up: []const u8 = "",
     wall: []const u8 = "",
     time: []const u8,
@@ -204,16 +209,20 @@ pub fn parseLine(line: []const u8) Parts {
     if (rest.len > 0 and rest[0] >= '0' and rest[0] <= '9') kept: {
         // A kept record: `seq +up wall [source] message`.
         const a = std.mem.indexOfScalar(u8, rest, ' ') orelse break :kept;
-        const seq = std.fmt.parseInt(u64, rest[0..a], 10) catch break :kept;
+        const id = rest[0..a];
+        const at = std.mem.indexOfScalar(u8, id, '@');
+        const seq = std.fmt.parseInt(u64, id[0 .. at orelse id.len], 10) catch break :kept;
+        const pos: ?u64 = if (at) |i| (std.fmt.parseInt(u64, id[i + 1 ..], 10) catch break :kept) else null;
         const r1 = rest[a + 1 ..];
         if (r1.len == 0 or r1[0] != '+') break :kept;
         const b = std.mem.indexOfScalar(u8, r1, ' ') orelse break :kept;
         const r2 = r1[b + 1 ..];
         const c = std.mem.indexOfScalar(u8, r2, ' ') orelse break :kept;
         p.seq = seq;
+        p.pos = pos;
         p.up = r1[0..b];
         p.wall = r2[0..c];
-        p.time = if (p.wall.len >= 23 and p.wall[10] == 'T') p.wall[11..23] else p.up;
+        p.time = if (p.wall.len >= 23 and p.wall[10] == 'T') p.wall[11..23] else if (p.wall.len > 1) p.wall else p.up;
         rest = r2[c + 1 ..];
         return sourced(p, rest);
     }
@@ -609,4 +618,21 @@ test "trouble is forced to the disk at most every 250 ms, and a storm is not" {
     try std.testing.expectEqual(Pace.Now.later, p.trouble(t));
     // A new window: forced again.
     try std.testing.expectEqual(Pace.Now.force, p.trouble(1000 + Pace.window_ms));
+}
+
+test "format 2: a record's place in the kernel's log, and a recovered one" {
+    const k = parseLine("17@20345 +2.318 2026-12-10T18:04:07.431Z [fontsvc] fontsvc: up");
+    try std.testing.expectEqual(@as(?u64, 17), k.seq);
+    try std.testing.expectEqual(@as(?u64, 20345), k.pos);
+    try std.testing.expectEqualStrings("fontsvc", k.source);
+    // Recovered after the boot ended: no time since boot, the ring's
+    // own stamp as the wall clock's.
+    const r = parseLine("18@20400 +? 18:04:09.002 [info ] restart-test: restart requested");
+    try std.testing.expectEqual(@as(?u64, 20400), r.pos);
+    try std.testing.expectEqualStrings("18:04:09.002", r.time);
+    try std.testing.expectEqualStrings("kernel", r.source);
+    // Format 1 still reads.
+    try std.testing.expectEqual(@as(?u64, null), parseLine("17 +2.318 - [init] x").pos);
+    try std.testing.expect(parseLine("17@x +2.318 - [init] x").seq == null);
+    try std.testing.expectEqualStrings("ab12", headerField("# moss-log 2 boot=3 nonce=ab12 first=1", "nonce").?);
 }

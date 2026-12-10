@@ -30,6 +30,39 @@ parsed from `profile=<name>` in the boot arguments; without one the
 profile is `system`. The kernel's only remaining job is to wait for the
 system to shut itself down and verify nothing leaked.
 
+The kernel also keeps its log, framed, in a range of memory a warm
+reset leaves alone (the port says where, `kept_ring`): the *kept ring*.
+The next boot finds it, says what it found in one line, and the log
+keeper adds what it had not kept to the boot's file: a panic's own
+lines, the second or so before a hang, the last lines of a restart.
+The line, read early in every boot's log:
+
+| Line | What it means |
+|---|---|
+| `previous ring: found N bytes, M records of boot NONCE at 0xADDR, stopped cleanly` | The last boot restarted or powered off as it was asked to. |
+| `… ended by a panic` and `previous ring: that boot panicked S s after it began` | It panicked. |
+| `… stopped without a word (a hang, a reset or the power)` | Neither: a hang the watchdog or a person reset, or a reset button. |
+| `…; records torn at offset X, the ones before kept` | It stopped in the middle of a line; what came before is whole. |
+| `previous ring: none at 0xADDR (header magic absent)` | Nothing there: the first boot after the power was off, or the machine cleared its memory. |
+| `previous ring: none at 0xADDR (header checksum bad / header version mismatch / header bounds bad)` | Something is there, and it is not a ring this kernel will read. |
+| `previous ring: not kept on this machine (why)` | The port keeps no ring here, and says why. |
+
+On QEMU's `virt` (aarch64) the range is the top of RAM below 4 GB; on
+x86_64 under OVMF and Limine it is 32 MB into the first large usable
+region (the top of memory is laid out a little differently by the
+firmware each boot); on the Raspberry Pi 5 it is the top of RAM below
+4 GB, and whether its firmware leaves memory alone across a reset is
+what the line will say. It costs 256 KB of RAM, reserved for the
+boot's life.
+
+**`panic=reset`** in the boot arguments makes a panic reset the
+machine after it has printed, so a machine nobody is at comes back
+and the next boot recovers the panic's lines. Without it (the default
+on every image) a panic halts, as it always has. A boot whose previous
+boot panicked less than 60 seconds after it began halts on a panic
+even with `panic=reset`, and says so at boot: a machine that panics
+early in every boot does not reset forever.
+
 ### Root, pcisvc, init
 
 Root is deliberately near-finished. It spawns **pcisvc**, the PCI

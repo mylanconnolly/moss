@@ -164,7 +164,7 @@ fn openSeg(n: u32, after: u32) bool {
     var sb: [32]u8 = undefined;
     const c = usys.clockGet();
     const started: []const u8 = if (c.source != .none) wallText(&sb, c.boot_epoch_ms) else "unknown";
-    const head = std.fmt.bufPrint(&hb, "# moss-log {d} boot={d} seg={d} after={d} first={d} build={s} board={s} started={s}\n", .{ keep.format_version, boot_no, n, after, seq, build_version, build_board, started }) catch return false;
+    const head = std.fmt.bufPrint(&hb, "# moss-log {d} boot={d} seg={d} after={d} first={d} nonce={x:0>16} build={s} board={s} started={s}\n", .{ keep.format_version, boot_no, n, after, seq, ring_info.nonce, build_version, build_board, started }) catch return false;
     switch (fsc.fsWriteAtR(view, vbuf, seg_fd, 0, head)) {
         .ok => seg_size = head.len,
         .err => |e| {
@@ -206,14 +206,14 @@ fn writeOut() void {
 }
 
 /// One ring line as a record: `seq +up wall [source] message`.
-fn record(line: []const u8, epoch_ms: u64, read_wall_ms: u64, read_up_ms: u64) void {
+fn record(line: []const u8, pos: u64, epoch_ms: u64, read_wall_ms: u64, read_up_ms: u64) void {
     if (npend + line.len + 96 > pend.len) writeOut();
     if (npend + line.len + 96 > pend.len) npend = 0; // not keeping: drop, but keep counting
     const st = keep.parseStamp(line);
     const up = keep.upMs(st.stamp, epoch_ms, read_wall_ms, read_up_ms);
     var wb: [32]u8 = undefined;
     const wall: []const u8 = if (epoch_ms != 0) wallText(&wb, epoch_ms + up) else "-";
-    const head = std.fmt.bufPrint(pend[npend..], "{d} +{d}.{d:0>3} {s} ", .{ seq, up / 1000, up % 1000, wall }) catch return;
+    const head = std.fmt.bufPrint(pend[npend..], "{d}@{d} +{d}.{d:0>3} {s} ", .{ seq, pos, up / 1000, up % 1000, wall }) catch return;
     npend += head.len;
     const rest = st.rest[0..@min(st.rest.len, 1024)];
     @memcpy(pend[npend .. npend + rest.len], rest);
@@ -249,7 +249,11 @@ fn pull() void {
         data = data[0 .. last + 1];
         from = r.start + data.len;
         var it = std.mem.splitScalar(u8, data[0..last], '\n');
-        while (it.next()) |line| record(line, epoch, epoch + up_now, up_now);
+        var line_at: u64 = r.start;
+        while (it.next()) |line| {
+            record(line, line_at, epoch, epoch + up_now, up_now);
+            line_at += line.len + 1;
+        }
         if (from >= r.head) break;
     }
     if (lost > 0 and keeping) warnf("logkeep: {d} bytes of the log went from the ring before they could be kept", .{lost});
@@ -434,6 +438,186 @@ fn settleLimitsFile() void {
     } else _ = fsc.fsDelete(view, vbuf, keep.limits_tmp);
 }
 
+// ------------------------------------------------------------ the kept ring
+/// What the kernel's kept ring holds (`log_read`'s info selector).
+var ring_info: shared.keptring.Info = std.mem.zeroes(shared.keptring.Info);
+var ring_buf: [2048]u8 = undefined;
+
+fn readRingInfo() void {
+    const r = usys.logReadSel(introspect_h, 0, &ring_buf, 2) orelse return;
+    if (r.n < @sizeOf(shared.keptring.Info)) return;
+    @memcpy(std.mem.asBytes(&ring_info), ring_buf[0..@sizeOf(shared.keptring.Info)]);
+}
+
+/// How the previous boot ended, as its ring says.
+fn howEnded(out: []u8) []const u8 {
+    const F = shared.keptring.Flags;
+    if (ring_info.prev_flags & F.panicked != 0) return std.fmt.bufPrint(out, "by a kernel panic {d} s after it began", .{ring_info.prev_panic_s}) catch "by a kernel panic";
+    if (ring_info.prev_flags & F.clean_stop != 0) return "cleanly, as it was asked to";
+    return "without a word (a hang, a reset or the power)";
+}
+
+/// The newest segment of boot `n` (by the first record each header
+/// names), the nonce its header gives, and its size.
+const Newest = struct { seg: u32, nonce: u64, size: u64 };
+fn newestSegment(listing: []const u8, n: u32) ?Newest {
+    var best: ?Newest = null;
+    var best_first: u64 = 0;
+    var it = std.mem.splitScalar(u8, listing, '\n');
+    while (it.next()) |name| {
+        const p = keep.parseName(name) orelse continue;
+        if (p.boot != n or p.seg == null) continue;
+        const st = fsc.fsStat(view, vbuf, name) orelse continue;
+        var hb: [256]u8 = undefined;
+        const head = readAt(name, 0, &hb) orelse continue;
+        const line = head[0 .. std.mem.indexOfScalar(u8, head, '\n') orelse head.len];
+        const first = std.fmt.parseInt(u64, keep.headerField(line, "first") orelse "0", 10) catch 0;
+        const nonce = std.fmt.parseInt(u64, keep.headerField(line, "nonce") orelse "0", 16) catch 0;
+        if (best == null or first >= best_first) {
+            best = .{ .seg = p.seg.?, .nonce = nonce, .size = st.size };
+            best_first = first;
+        }
+    }
+    return best;
+}
+
+fn readAt(name: []const u8, off: u64, dst: []u8) ?[]const u8 {
+    const fd = switch (fsc.fsOpen(view, vbuf, name, 0)) {
+        .fd => |f| f,
+        .err => return null,
+    };
+    defer fsc.fsClose(view, fd);
+    const got = fsc.fsReadAt(view, fd, off, dst.len) orelse return null;
+    @memcpy(dst[0..got], vbuf[0..got]);
+    return dst[0..got];
+}
+
+/// Write the pending bytes at the end of a file.
+fn appendTo(name: []const u8, create: bool) bool {
+    if (npend == 0) return true;
+    const fd = switch (fsc.fsOpen(view, vbuf, name, if (create) 1 else 0)) {
+        .fd => |f| f,
+        .err => return false,
+    };
+    defer fsc.fsClose(view, fd);
+    const size = (fsc.fsStat(view, vbuf, name) orelse return false).size;
+    var off: usize = 0;
+    while (off < npend) {
+        const n = @min(npend - off, shared.fs_max_io);
+        switch (fsc.fsWriteAtR(view, vbuf, fd, size + off, pend[off .. off + n])) {
+            .ok => {},
+            .err => return false,
+        }
+        off += n;
+    }
+    npend = 0;
+    return true;
+}
+
+fn pendLine(comptime fmt: []const u8, args: anytype) void {
+    const line = std.fmt.bufPrint(pend[npend..], fmt ++ "\n", args) catch return;
+    npend += line.len;
+}
+
+/// The previous boot's end, from the kernel's kept ring (a warm reset
+/// left it in memory): the records past the last one this folder has
+/// of that boot. A boot this keeper never saw (it stopped before the
+/// keeper started) becomes a boot of its own, numbered before this one.
+/// A clean stop adds its last lines quietly; any other stop is marked,
+/// before and after them. Then the kernel is told to let them go.
+fn recoverPrevious() void {
+    readRingInfo();
+    if (ring_info.state != 1) return;
+    defer _ = usys.logReadSel(introspect_h, 0, &ring_buf, 3);
+    const listing = listFolder() orelse return;
+    var target: u32 = 0;
+    var seg_name: [40]u8 = undefined;
+    var name: []const u8 = "";
+    var last_pos: ?u64 = null;
+    var last_seq: u64 = 0;
+    if (nkept > 0) {
+        const nb = kept[nkept - 1].n;
+        if (newestSegment(listing, nb)) |ns| if (ns.nonce == ring_info.prev_nonce) {
+            target = nb;
+            name = keep.segName(&seg_name, nb, ns.seg);
+            var tb: [1400]u8 = undefined;
+            const tail_len = @min(ns.size, tb.len);
+            if (readAt(name, ns.size - tail_len, tb[0..tail_len])) |tail| {
+                const body = std.mem.trimEnd(u8, tail, "\n");
+                const from_i = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |i| i + 1 else 0;
+                const lp = keep.parseLine(body[from_i..]);
+                last_pos = lp.pos;
+                last_seq = lp.seq orelse 0;
+            }
+        };
+    }
+    const fresh = target == 0;
+    if (fresh) {
+        target = if (nkept == 0) 1 else kept[nkept - 1].n + 1;
+        name = keep.segName(&seg_name, target, 0);
+    }
+    var hb: [64]u8 = undefined;
+    const how = howEnded(&hb);
+    const clean = ring_info.prev_flags & shared.keptring.Flags.clean_stop != 0;
+    npend = 0;
+    if (fresh) pendLine("# moss-log {d} boot={d} seg=0 after=0 first=1 nonce={x:0>16} build=- board=- started=unknown recovered=1", .{ keep.format_version, target, ring_info.prev_nonce });
+    var tb: [80]u8 = undefined;
+    const torn: []const u8 = if (ring_info.prev_torn_at != std.math.maxInt(u64)) (std.fmt.bufPrint(&tb, "; its records were torn at offset {d}, and the ones before kept", .{ring_info.prev_torn_at}) catch "") else "";
+    var s = last_seq;
+    var added: u64 = 0;
+    var last_added: u64 = 0;
+    var at: u64 = if (last_pos) |p| p + 1 else 0;
+    var guard: usize = 0;
+    while (guard < 4096) : (guard += 1) {
+        const r = usys.logReadSel(introspect_h, at, &ring_buf, 1) orelse break;
+        if (r.n == 0) break;
+        var it = std.mem.splitScalar(u8, ring_buf[0..r.n], '\n');
+        while (it.next()) |rec| {
+            if (rec.len == 0) continue;
+            const sp = std.mem.indexOfScalar(u8, rec, ' ') orelse continue;
+            const pos = std.fmt.parseInt(u64, rec[0..sp], 10) catch continue;
+            if (last_pos) |lp| if (pos <= lp) continue;
+            const text = rec[sp + 1 ..];
+            if (npend + text.len + 200 > pend.len) {
+                if (!appendTo(name, fresh)) return warnf("logkeep: the previous boot's end could not be written", .{});
+            }
+            if (added == 0 and !clean) {
+                s += 1;
+                pendLine("{d}@{d} +? - [logkeep] recovered: the lines below were kept in memory and read back after the boot ended {s}{s}", .{ s, pos, how, torn });
+            }
+            const st = keep.parseStamp(text);
+            var ub: [24]u8 = undefined;
+            const up: []const u8 = switch (st.stamp) {
+                .up_ms => |u| std.fmt.bufPrint(&ub, "+{d}.{d:0>3}", .{ u / 1000, u % 1000 }) catch "+?",
+                else => "+?",
+            };
+            const wall: []const u8 = switch (st.stamp) {
+                .day_ms => text[0 .. std.mem.indexOfScalar(u8, text, ' ') orelse 0],
+                else => "-",
+            };
+            s += 1;
+            pendLine("{d}@{d} {s} {s} {s}", .{ s, pos, up, if (wall.len == 0) "-" else wall, st.rest[0..@min(st.rest.len, 1024)] });
+            added += 1;
+            last_added = pos;
+        }
+        if (r.head <= at) break;
+        at = r.head;
+    }
+    if (added > 0 and !clean) {
+        s += 1;
+        pendLine("{d}@{d} +? - [logkeep] recovered: end; the boot ended {s}", .{ s, last_added, how });
+    }
+    if (added > 0) {
+        if (!appendTo(name, fresh)) return warnf("logkeep: the previous boot's end could not be written", .{});
+        if (!fsc.fsSync(view)) warnf("logkeep: the filesystem did not commit when asked", .{});
+    }
+    if (added == 0) {
+        logf("logkeep: previous ring: boot {d} ({x:0>16}) has every one of its {d} records already; it ended {s}", .{ target, ring_info.prev_nonce, ring_info.prev_records, how });
+    } else {
+        logf("logkeep: previous ring: {d} of its {d} records added to {s}boot {d} ({x:0>16}); it ended {s}", .{ added, ring_info.prev_records, if (fresh) "a new " else "", target, ring_info.prev_nonce, how });
+    }
+}
+
 // ------------------------------------------------------------ start
 /// Read the limits, let go what they say, and begin this boot one past
 /// the newest the folder holds.
@@ -445,8 +629,13 @@ fn begin() bool {
         return false;
     };
     const before = nkept;
-    boot_no = if (nkept == 0) 1 else kept[nkept - 1].n + 1;
     keeping = true;
+    // The end of the boot before this one, from the kernel's kept ring:
+    // added to that boot's file, or a boot of its own when the keeper
+    // never saw it (it stopped before the keeper started).
+    recoverPrevious();
+    _ = listFolder();
+    boot_no = if (nkept == 0) 1 else kept[nkept - 1].n + 1;
     if (!openSeg(0, 0)) return false;
     tidy();
     logf("logkeep: keeping this boot's log as boot {d} in state/log ({d} earlier kept, {d} let go; limits {d} boots, {d} days, {f} in all, {f} a boot)", .{ boot_no, nkept -| 1, before -| (nkept -| 1), limits.keep_boots, limits.keep_days, shared.sizes.fmt(limits.max_total), shared.sizes.fmt(limits.max_boot) });

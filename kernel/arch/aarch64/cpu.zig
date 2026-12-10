@@ -68,6 +68,22 @@ pub fn zeroPages(ptr: [*]u8, len: usize) void {
     }
 }
 
+/// Write a range's cache lines back to memory (`dc cvac`), for memory
+/// another boot is to read after a reset that may not write them back:
+/// the kept ring.
+pub fn cleanToMemory(ptr: [*]const u8, len: usize) void {
+    const line: usize = 64;
+    var a = @intFromPtr(ptr) & ~(line - 1);
+    const end = @intFromPtr(ptr) + len;
+    while (a < end) : (a += line) {
+        asm volatile ("dc cvac, %[a]"
+            :
+            : [a] "r" (a),
+            : .{ .memory = true });
+    }
+    asm volatile ("dsb sy" ::: .{ .memory = true });
+}
+
 /// The counter's frequency (a constant).
 pub fn cycleHz() u64 {
     return asm ("mrs %[v], cntfrq_el0"

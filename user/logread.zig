@@ -120,6 +120,10 @@ const Boot = struct {
     start_ms: u64 = 0,
     /// The last record's number: how many lines the boot wrote.
     lines: u64 = 0,
+    /// How it ended, when the keeper recovered its end from the kernel's
+    /// kept ring after a stop that was not asked for ("" otherwise).
+    stopped: [24]u8 = undefined,
+    stopped_len: usize = 0,
     /// Lines were dropped between two segments (the boot passed max_boot).
     gap: bool = false,
     current: bool = false,
@@ -194,6 +198,14 @@ fn listBoots() void {
             const body = std.mem.trimEnd(u8, tail, "\n");
             const from = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |nl| nl + 1 else 0;
             b.lines = keep.parseLine(body[from..]).seq orelse b.firsts[last] -| 1;
+            // The keeper's last word on a boot whose end it recovered.
+            const end_mark = "[logkeep] recovered: end; the boot ended ";
+            if (std.mem.lastIndexOf(u8, body, end_mark)) |m| {
+                const rest = body[m + end_mark.len ..];
+                const why: []const u8 = if (std.mem.startsWith(u8, rest, "by a kernel panic")) "ended by a panic" else "stopped unexpectedly";
+                @memcpy(b.stopped[0..why.len], why);
+                b.stopped_len = why.len;
+            }
         }
     }
     std.mem.sort(Boot, boots[0..nboots], {}, struct {
@@ -614,10 +626,11 @@ pub fn bootList(it: *mshl.Interp, log_h: u64) mshl.Error!Value {
         const size_text = std.fmt.bufPrint(&sb, "{f}", .{size}) catch "";
         var db: [40]u8 = undefined;
         const when: []const u8 = if (b.start_ms != 0) civilText(&db, b.start_ms) else "";
+        const stopped = b.stopped[0..b.stopped_len];
         const label = if (when.len > 0)
-            try std.fmt.allocPrint(a, "Boot {d}{s}, {s}, {s}", .{ b.n, if (b.current) " (this boot)" else "", when, size_text })
+            try std.fmt.allocPrint(a, "Boot {d}{s}, {s}, {s}{s}{s}", .{ b.n, if (b.current) " (this boot)" else "", when, size_text, if (stopped.len > 0) ", " else "", stopped })
         else
-            try std.fmt.allocPrint(a, "Boot {d}{s}, {s}", .{ b.n, if (b.current) " (this boot)" else "", size_text });
+            try std.fmt.allocPrint(a, "Boot {d}{s}, {s}{s}{s}", .{ b.n, if (b.current) " (this boot)" else "", size_text, if (stopped.len > 0) ", " else "", stopped });
         out[i] = try mshl.toValue(a, .{
             .id = try std.fmt.allocPrint(a, "{d}", .{b.n}),
             .boot = @as(i64, b.n),
@@ -627,6 +640,7 @@ pub fn bootList(it: *mshl.Interp, log_h: u64) mshl.Error!Value {
             .lines = @as(i64, @intCast(b.lines)),
             .current = b.current,
             .partial = b.gap,
+            .stopped = try a.dupe(u8, stopped),
             .label = label,
         });
     }

@@ -1,0 +1,32 @@
+# The kept-ring drill's look at the kept log, on its third boot. Boot 1
+# panicked before anything of userspace started, so the log keeper
+# never saw it: all it has of boot 1 is what the kernel's kept ring
+# held across the reset. Boot 2 was kept as it ran and then panicked;
+# the keeper added the panic's own lines from the ring. This step waits
+# for the keeper to have done both, reads them as Logs would, and says
+# what it found; a line with ": FAIL" fails the drill.
+# On the second boot this waits until that boot's panic ends it; on the
+# third the keeper has added boot 2's end within a second or so. (A
+# third boot that never gets there is the kernel's hang deadline.)
+while (log-boots | len) < 3 {
+  sleep 500
+}
+let boots = (log-boots | sort-by boot)
+def has [id, text] {
+  (log-text $id $text "" 4096).matched > 0
+}
+match (len $boots) >= 3 {
+  true => {
+    let one = ($boots | first)
+    let two = ($boots | first 2 | last)
+    let early = (has $one.id "a deliberate panic early in boot 1")
+    let late = (has $two.id "a deliberate panic late in boot 2")
+    let marks = (($one.stopped == "ended by a panic") and ($two.stopped == "ended by a panic"))
+    log ("keptcheck: boot 1 recovered from the ring alone: " + (str $early) + "; boot 2's panic kept: " + (str $late) + "; both marked: " + (str $marks))
+    match ($early and $late and $marks) {
+      true => (log "keptcheck: done")
+      _ => (log "keptcheck: FAIL the kept log does not hold both panics")
+    }
+  }
+  _ => (log ("keptcheck: FAIL only " + (str (len $boots)) + " boots kept"))
+}

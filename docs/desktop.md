@@ -102,7 +102,13 @@ when the machine is restarted or shut down from the menu. A crash of
 the whole machine stops the keeping with everything else, so the last
 lines before one (a quarter of a second for one that says something
 went wrong, up to three for any other), and a kernel panic's own
-lines, are not kept. See [Filesystems and
+lines, are not on the disk when it stops. After a warm reset (a
+restart, a panic, a hang someone reset) the next boot reads them back
+from memory the reset left alone and adds them, and the boot is
+listed as "ended by a panic" or "stopped unexpectedly", the recovered
+lines set between two lines that say so. A boot that panicked before
+the log keeper started is listed as a boot of its own. Only the power
+going off loses them. See [Filesystems and
 views](filesystem.md#the-kept-log) for where it is kept and the
 format of a saved file.
 

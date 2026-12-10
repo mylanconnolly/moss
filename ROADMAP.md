@@ -281,6 +281,32 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**The kept ring: a boot's end recovered after a reset (2026-12-10,
+agreed with the user).** The kernel also keeps its log, framed, in
+memory a warm reset leaves alone (a range the port provides through
+the HAL, `kept_ring`; 256 KB), and says in one line at boot what it
+found there: found N bytes M records of boot NONCE, how it ended,
+torn at an offset, or why none. The log keeper reads the previous
+boot's records under `introspect` (`log_read`'s new selector, the one
+kernel change), adds the ones it had not kept to that boot (matched by
+the boot's nonce and each line's place in the kernel's log; format 2
+records are `seq@pos`), or makes a boot of them when it never saw the
+boot, marks a stop nobody asked for, and lets the ring go. Found per
+port: QEMU `virt` keeps RAM across a reset (top of RAM below 4 GB);
+OVMF moves the top of low memory between boots, and 32 MB into the
+first large usable region is stable on x86_64; the Pi 5 is unknown
+and its boot line will say. `panic=reset` (off on every image) resets
+after a panic, except after a boot that panicked within 60 s (the
+loop guard). Drills: `restart` crosses its reset in one QEMU and
+asserts nothing is duplicated; `keptring` panics before userspace and
+late, and reads both back (DESIGN: The kept ring). Open: whether the
+Pi keeps memory across a reset, and whether its last lines reach
+memory without a cache clean (a hang or a watchdog reset does not
+clean); whether the Pi should reset on a panic (the user's to decide);
+a panic halts only its own core, the others run on; recovered lines'
+times are the ring's stamps (time of day, UTC), not the session's
+zone; a released ring's 128 KB is not given back for the boot.
+
 **Logs: trouble at once, a whole boot saved (2026-12-10, the finishing
 round agreed with the user).** A line that says something went wrong
 (the kernel's warnings and errors, init's word of a death or a
@@ -298,7 +324,7 @@ domain is named after its unit by init, so the log's sources are
 Init says `unit failed (exit N)` apart from a clean close (DESIGN:
 The kept log: trouble at once). Open: a program's own warnings carry
 no level and are not trouble; a saved file is not one replacement
-past its first part; the panic's tail (stage two, below).
+past its first part; the panic's tail (now the kept ring, above).
 
 **Logs, and a kept log (2026-12-10, asked for by the user: there is no
 console channel from the dev machine to the Pi, so when something goes

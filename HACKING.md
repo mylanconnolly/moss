@@ -222,6 +222,12 @@ non-admin session logs the refusal and the unit runs without it
 (Activity's System tab and Console say so). Note that Console's own
 notes are log lines too: a command that logs on every call would feed
 itself a new line per tick, so `log-rows` logs on changes only.
+The log's lock also covers the kept ring (kernel/log.zig, the end of
+the file): every line is appended there too, framed, under the same
+lock, with no allocation and work bounded by the line. Anything added
+to the log path keeps that: no lock taken inside it, no logging from
+it. A drill that crosses a reset in one QEMU sets `.warm = true`: its
+second run reads the log after the first run's pass line.
 A new session app also changes one runner constant, `launcher_ready_line`
 in `tools/runner.zig` (the launcher logs how many apps it found), and is
 listed in `build.zig`'s archive files with its script.

@@ -1,0 +1,14 @@
+# The kept-ring drill's check (scripts/keptcheck.msh): a read-only view
+# of the log keeper's folder and nothing else. Essential: when it is
+# done, the boot is.
+{
+  image:     mshrun
+  script:    scripts/keptcheck.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [keptring]
+  essential: true
+  give: [
+    { tag: logs, fs: state/log, ro: true, mkdir: true }
+  ]
+}

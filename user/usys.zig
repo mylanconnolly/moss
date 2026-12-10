@@ -511,6 +511,15 @@ pub fn logRead(introspect_h: u64, from: u64, buf: []u8) ?LogRead {
     return .{ .n = @intCast(r.data[0]), .start = r.data[1], .head = r.data[2] };
 }
 
+/// log_read with a selector (`shared.keptring`): 1 the previous boot's
+/// records from the kept ring, `pos text` lines from `from`; 2 a
+/// `keptring.Info`; 3 release the previous boot's records.
+pub fn logReadSel(introspect_h: u64, from: u64, buf: []u8, which: u64) ?LogRead {
+    const r = syscall6(.log_read, introspect_h, from, @intFromPtr(buf.ptr), buf.len, which, 0);
+    if (r.err != .ok) return null;
+    return .{ .n = @intCast(r.data[0]), .start = r.data[1], .head = r.data[2] };
+}
+
 pub fn domainList(spawner_h: u64, buf: []u8) IpcResult {
     return syscall6(.domain_list, spawner_h, @intFromPtr(buf.ptr), buf.len, 0, 0, 0);
 }

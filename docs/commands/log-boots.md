@@ -21,7 +21,7 @@ and has `current` true.
 ## Answers
 
 A list of records `{ id, boot, label, started, size, size_text,
-lines, current, partial }`:
+lines, current, partial, stopped }`:
 
 | Field | |
 |---|---|
@@ -34,6 +34,7 @@ lines, current, partial }`:
 | `lines` | How many lines the boot wrote: its last line's number. |
 | `current` | `true` for this boot. |
 | `partial` | `true` when lines in its middle were not kept: it passed its limit (`max_boot`). |
+| `stopped` | `"ended by a panic"` or `"stopped unexpectedly"` when the boot's end was recovered from the kernel's kept ring after a stop nobody asked for; `""` otherwise. The label says it too. |
 
 The list is empty when the program was not handed the kept log: in a
 session that is not an administrator's, or on a machine with no system

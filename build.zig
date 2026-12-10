@@ -208,6 +208,11 @@ pub fn build(b: *std.Build) void {
         "restart-test",
         "Run the restart drill: the system menu's Restart resets the machine the same way",
     ) orelse false;
+    const keptring_test = b.option(
+        bool,
+        "keptring-test",
+        "Run the kept-ring drill: panics with panic=reset, early and late, and the kept log recovers both",
+    ) orelse false;
     const fabgui_test = b.option(
         bool,
         "fabgui-test",
@@ -585,6 +590,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "largetext_test", largetext_test);
     build_opts.addOption(bool, "power_test", power_test);
     build_opts.addOption(bool, "restart_test", restart_test);
+    build_opts.addOption(bool, "keptring_test", keptring_test);
     build_opts.addOption(bool, "fabgui_test", fabgui_test);
     build_opts.addOption(bool, "fabsignal_test", fabsignal_test);
     build_opts.addOption(bool, "locale_test", locale_test);
@@ -1088,7 +1094,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/rng200-dump.msh",       "conf/units/rp1-pins.msh",
         "conf/units/pcie-rp1.msh",          "conf/units/net-rp1.msh",
         "conf/net-rp1.msh",                 "conf/units/clock-rp1.msh",
-        "conf/clock-rp1.msh",               "conf/units/thermal.msh", "conf/units/logkeep.msh", "conf/units/logcheck.msh", "scripts/logcheck.msh",
+        "conf/clock-rp1.msh",               "conf/units/thermal.msh", "conf/units/logkeep.msh", "conf/units/logcheck.msh", "scripts/logcheck.msh", "conf/units/keptcheck.msh", "scripts/keptcheck.msh",
         "conf/units/rp1-clocks.msh",        "conf/units/firmware.msh",
         "conf/units/blk-parts.msh",         "conf/units/part-make.msh",
         "conf/units/part-check.msh",        "conf/units/sd.msh",
@@ -1296,6 +1302,7 @@ pub fn build(b: *std.Build) void {
             "webfab_test",    "webexit_test",    "sysvol_test",    "install_test",
             "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
             "firstboot_test", "passform_test",   "help_test",      "updgui_test",
+            "keptring_test",
         }) |on| gopts.addOption(bool, on, false);
         gopts.addOption(bool, "guest_kernel", true);
         const gmod = b.createModule(.{
@@ -1899,6 +1906,7 @@ pub fn build(b: *std.Build) void {
         "webfab_test",    "webexit_test",    "sysvol_test",    "install_test",
         "update_test",    "updkey_test",     "usb_test",       "usbhid_test",
         "firstboot_test", "passform_test",   "help_test",      "updgui_test",
+        "keptring_test",
     };
     const variants = [_][]const u8{
         "panic",     "fault",     "sched",     "domain",   "ipc",        "init",
@@ -1915,7 +1923,7 @@ pub fn build(b: *std.Build) void {
         "netconf",   "console",   "nodes",     "nodevm",   "web",        "webpage",
         "browser",   "jsrun",     "acid3",     "webfab",   "webexit",    "sysvol",
         "install",   "update",    "updkey",    "usb",      "usbhid",     "firstboot",
-        "passform",  "help",      "updgui",
+        "passform",  "help",      "updgui",    "keptring",
     };
     // The same drills once more under a ReleaseSafe kernel (the `+rs`
     // rows): the optimizer reorders and merges what a Debug build leaves
