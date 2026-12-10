@@ -4326,9 +4326,17 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // the close chord below go out before the reopened Editor existed
     // whenever the relaunch was slow (a load-dependent flake, 2026-10-08).
     const loaded_before = countOccurrences(readLog(log_path), "editor: loaded zz-one.txt bytes=22");
+    const lists_before = countOccurrences(readLog(log_path), "gui: list files ");
+    const fronts_before = countOccurrences(readLog(log_path), "topbar: active Files");
     if (!clickScanout(&q, files[0], files[1])) return false;
     if (!try waitLogN(log_path, "dock: running explorer=true", 3, "Files did not relaunch for persistence check", spec, polls)) return false;
-    sleepMs(200);
+    // Its list laid out and its window in front before the row is
+    // double-clicked: 200 ms after the dock said it was running was
+    // neither, with the gate's other drills going, and the drill sat
+    // out its time on a click that reached nothing (2026-12-10).
+    if (!try waitLogN(log_path, "gui: list files ", lists_before + 1, "the relaunched Files did not lay its list out", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: active Files", fronts_before + 1, "the relaunched Files did not come to the front", spec, polls)) return false;
+    sleepMs(300);
     if (!clickScanout(&q, fg[0], one_y)) return false;
     sleepMs(80);
     if (!clickScanout(&q, fg[0], one_y)) return false;
@@ -4566,6 +4574,40 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const closed_before_users = countOccurrences(readLog(log_path), "gui: closed");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Users");
     if (!try waitLogN(log_path, "gui: closed", closed_before_users + 1, "Users did not close", spec, polls)) return false;
+
+    // Calculator: sums a binary fraction gets wrong, pressed on its
+    // keys. 0.1 + 0.2 is 0.3. A third is written with its repeat
+    // marked, and carried forward as the sum that made it: times 3 it
+    // is 1, which the digits it was shown with would not be.
+    if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Calculator");
+    if (!try waitLogN(log_path, launcher_ready_line, 10, "the launcher did not open for Calculator", spec, polls)) return false;
+    if (!q.typeText("calculator") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Calculator");
+    if (!try waitLogN(log_path, "gui: widget equals at", 1, "Calculator never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: active Calculator", 1, "Calculator did not come to the front", spec, polls)) return false;
+    sleepMs(400);
+    const sums = [_]struct { keys: []const []const u8, says: []const u8 }{
+        .{ .keys = &.{ "k:0", "k:.", "k:1", "k:+", "k:0", "k:.", "k:2", "equals" }, .says = "calculator: 0.1+0.2 = 0.3" },
+        .{ .keys = &.{ "clear", "k:1", "k:\u{00f7}", "k:3", "equals" }, .says = "calculator: 1\u{00f7}3 = 0.(3)" },
+        .{ .keys = &.{ "k:\u{00d7}", "k:3", "equals" }, .says = "calculator: (1\u{00f7}3)\u{00d7}3 = 1" },
+        .{ .keys = &.{ "clear", "k:1", "k:\u{00f7}", "k:0", "equals" }, .says = "calculator: 1\u{00f7}0: divide_by_zero" },
+    };
+    for (sums, 0..) |sum, si| {
+        for (sum.keys) |k| {
+            const actions = countOccurrences(readLog(log_path), "gui: action ");
+            const at = widgetCenter(readLog(log_path), k) orelse return sfail(spec, log_path, "a key of the calculator's was not logged");
+            if (!clickScanout(&q, at[0], at[1])) return sfail(spec, log_path, "press a key of the calculator's");
+            if (!try waitLogN(log_path, "gui: action ", actions + 1, "a key of the calculator's did nothing", spec, polls)) return false;
+            sleepMs(120);
+        }
+        if (!try waitLogN(log_path, sum.says, 1, "the calculator did not work a sum out as it should", spec, polls)) return false;
+        if (si == 1) {
+            sleepMs(300);
+            _ = q.screendump(check_dir ++ "/calculator.ppm");
+        }
+    }
+    const closed_before_calc = countOccurrences(readLog(log_path), "gui: closed");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Calculator");
+    if (!try waitLogN(log_path, "gui: closed", closed_before_calc + 1, "Calculator did not close", spec, polls)) return false;
 
     // Log out from the top bar — its menu sits above the windows — ending the
     // whole session.
@@ -6066,6 +6108,10 @@ const login_script = [_]LoginStep{
     // The accounts, from an administrator's shell and from one that
     // is not. A machine keeps an administrator; nobody removes
     // themselves or someone who is signed in; a removed user is gone.
+    // Arithmetic that is right, at a prompt.
+    .{ .con = 1, .send = "(calc \"0.1 + 0.2\")?.text", .expect = "0.3" },
+    .{ .con = 1, .send = "(calc \"1/3*3 + 1e20 - 1e20\")?.text", .expect = "1" },
+    .{ .con = 1, .send = "(calc \"2/3\" 8)?.text", .expect = "0.(6)" },
     .{ .con = 0, .send = "user-list | len", .expect = "3" },
     .{ .con = 1, .send = "user-list | get name", .expect = "bob" },
     .{ .con = 1, .send = "user-list | len", .expect = "1" },

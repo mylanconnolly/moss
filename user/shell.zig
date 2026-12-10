@@ -32,6 +32,7 @@ const fabcmds = @import("fabcmds.zig");
 const syscmds = @import("syscmds.zig");
 const mosslib = @import("mosslib");
 const acctcmds = @import("acctcmds.zig");
+const calccmds = @import("calccmds.zig");
 const mshl = mosslib.mshl;
 const Value = mshl.Value;
 const Target = fscmds.Target;
@@ -670,7 +671,7 @@ const command_names = [_][]const u8{
     "ps",    "mem",     "svc",    "start",        "stop",     "nodes",    "rspawn",
     "rand",  "run",     "help",   "exit",         "clear",    "source",   "install",
     "share", "unshare", "shares", "accept-share",
-} ++ acctcmds.command_names;
+} ++ acctcmds.command_names ++ calccmds.command_names;
 
 /// Tab completion: command names in command position, paths elsewhere
 /// (listing the prefix's directory through the view; directories get a
@@ -744,6 +745,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
         if (fabcmds.signature(name)) |sig| return sig;
     }
     if (webcmds.signature(name)) |sig| return sig;
+    if (calccmds.signature(name)) |sig| return sig;
     if (syscmds.signature(name)) |sig| return sig;
     return shellsigs.signature(name);
 }
@@ -799,6 +801,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
         if (try fabcmds.call(&fab_ctx, it, name, args, input)) |v| return v;
     }
     if (try webcmds.call(it, name, args, input)) |v| return v;
+    if (try calccmds.call(it, name, args)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     if (is(name, "ps")) return try psTable(it);
     if (is(name, "mem")) {

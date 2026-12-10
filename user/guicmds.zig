@@ -176,6 +176,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "page-info")) return .{ .params = &.{.{ .name = "id", .shape = .string }}, .ret = .record };
     // `picture-info`: the picture this program was last handed.
     if (std.mem.eql(u8, name, "picture-info")) return .{ .ret = .record };
+    if (std.mem.eql(u8, name, "copy-text")) return .{ .params = &.{.{ .name = "text", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "display-info")) return .{ .ret = .record };
     if (std.mem.eql(u8, name, "display-modes")) return .{ .ret = .list };
     if (std.mem.eql(u8, name, "display-preview")) return .{ .params = &.{.{ .name = "mode", .shape = .string }}, .ret = .bool };
@@ -2186,6 +2187,10 @@ fn callUpdate(it: *mshl.Interp, update: Value, state: Value, ev: Value) mshl.Err
 }
 
 pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
+    // `copy-text TEXT`: put text on the clipboard, as a selection
+    // copied with the keyboard is. False where the program was handed
+    // no clipboard.
+    if (std.mem.eql(u8, name, "copy-text")) return .{ .bool = @import("clipboard.zig").set(args[0].str) };
     if (std.mem.eql(u8, name, "picture-info")) {
         const i = &guipicture.info;
         return try mshl.toValue(it.arena, .{

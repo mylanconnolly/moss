@@ -43,8 +43,8 @@ On the dock:
 From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Console** (the machine's
 log; an administrator's only), **Nodes** (other moss machines
-pooled with this one), **Pictures**, **Help**, **Calendar**, **Users**
-and **Software Update** (an administrator's; see [Updating](updating.md)).
+pooled with this one), **Pictures**, **Help**, **Calendar**, **Calculator**,
+**Users** and **Software Update** (an administrator's; see [Updating](updating.md)).
 
 ### Help
 
@@ -62,6 +62,23 @@ where it pointed.
 
 Not there yet: no back and forward, no search inside a page, and a
 link to somewhere else cannot be sent to the browser.
+
+### Calculator
+
+**Calculator** works sums out exactly. It keeps every number as a
+fraction of whole numbers, so `0.1 + 0.2` is `0.3`, and a third
+multiplied by three is `1`. Type the sum or press its keys, and
+**=** or Enter.
+
+An answer that repeats is shown with the repeating part in brackets
+(`0.(3)`), and under it the fraction it is exactly (`1/3`). One too
+long to show ends in `…`: the digits shown are all right, and the
+last is not rounded. After **=**, an operator carries on from the
+answer itself and not from the digits that were shown.
+
+It adds, subtracts, multiplies, divides, takes whole powers (`^`)
+and percentages. There are no roots, logarithms or trigonometry yet:
+it will not approximate, and those need more than fractions.
 
 ### Users
 

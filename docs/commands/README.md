@@ -284,6 +284,7 @@ For a script that has a display: a window from a description, and the screen.
 |---|---|
 | [`appearance`](appearance.md) | Report the theme, contrast and colours now in effect. |
 | [`apps`](apps.md) | List the session's applications. |
+| [`copy-text`](copy-text.md) | Put text on the clipboard. |
 | [`display-confirm`](display-confirm.md) | Keep the resolution being previewed. |
 | [`display-info`](display-info.md) | Describe the display and its current resolution. |
 | [`display-modes`](display-modes.md) | List the resolutions the display offers. |
@@ -314,6 +315,15 @@ For the Help application: the documentation that ships with the system.
 | [`help-page-of`](help-page-of.md) | Tell which documentation page an address in Help is. |
 | [`help-pages`](help-pages.md) | List the pages of the documentation that ships with the system. |
 | [`help-search`](help-search.md) | Find the documentation pages that say a phrase. |
+
+## Arithmetic
+
+Sums worked out exactly, with fractions of whole numbers of any size and no rounding on the way.
+
+| Command | What it does |
+|---|---|
+| [`calc`](calc.md) | Work a sum out, exactly. |
+| [`calc-back`](calc-back.md) | Take the last character off a sum. |
 
 ## Users
 

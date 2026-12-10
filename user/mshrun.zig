@@ -29,6 +29,7 @@ const workcmds = @import("workcmds.zig");
 const guicmds = @import("guicmds.zig");
 const sesscmds = @import("sesscmds.zig");
 const acctcmds = @import("acctcmds.zig");
+const calccmds = @import("calccmds.zig");
 const loader = @import("loader.zig");
 const progload = @import("progload.zig");
 const syscmds = @import("syscmds.zig");
@@ -207,6 +208,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     if (jscmds.signature(name)) |sig| return sig;
     if (pickcmds.signature(name)) |sig| return sig;
     if (helpcmds.signature(name)) |sig| return sig;
+    if (calccmds.signature(name)) |sig| return sig;
     return syscmds.signature(name);
 }
 
@@ -242,6 +244,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (try jscmds.call(it, name, args, input)) |v| return v;
     if (try pickcmds.call(it, name, args, input)) |v| return v;
     if (try helpcmds.call(it, name, args, input)) |v| return v;
+    if (try calccmds.call(it, name, args)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     return null;
 }

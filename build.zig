@@ -1076,6 +1076,7 @@ pub fn build(b: *std.Build) void {
         "scripts/help.msh",                 "conf/units/gui-help.msh",
         "scripts/calendar.msh",             "conf/sessiongui/calendar.msh",
         "scripts/users.msh",                "conf/sessiongui/users.msh",
+        "scripts/calculator.msh",           "conf/sessiongui/calculator.msh",
         "scripts/softupdate.msh",           "conf/sessiongui/softupdate.msh",
         "conf/units/gui-softupdate.msh",    "conf/units/editor-filepicker.msh",
         "conf/sessiongui/chooser.msh",      "conf/units/chooser.msh",

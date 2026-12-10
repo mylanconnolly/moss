@@ -7417,6 +7417,66 @@ memory accounts, the write tallies). `8 MB` for 8,252 KB of an 8,192
 KB budget is the wrong answer to the question those lines exist for.
 Not done: the decimal mark is a full stop in every locale.
 
+### Calculator: arithmetic that is right (as built, 2026-12-10)
+
+The fourth of the applications the user chose, with one instruction:
+"We should be careful with the calc because it'll need to be correct.
+I remember reading articles about how androids calculator is much
+more accurate than ios."
+
+**No floating point.** `lib/calc.zig` keeps every value as a fraction
+of two whole numbers of any size (the standard library's big
+integers; its own fraction on top, in lowest terms with a positive
+denominator). Sums, differences, products, quotients and whole powers
+of fractions are fractions, so nothing is rounded while a sum is
+worked out. `0.1 + 0.2` is `0.3`, `1/3*3` is `1`, `1e20 + 1 - 1e20`
+is `1`.
+
+**Writing the answer** is the one place a number is shortened, and it
+is not rounded there either. Digits come from long division; every
+digit written is a digit of the value. A value that ends is written
+whole. One that repeats is found by a remainder coming round again
+and written with the repeat in brackets (`0.(3)`, `0.1(6)`,
+`3.(142857)`), which is the whole value too; the repeat is said to
+begin as early as it does (`0.(09)`, not `0.0(90)`). One too long
+for the room is cut and ends in `…`.
+
+**What is left out.** Roots, logarithms, trigonometry, powers that
+are not whole. Their answers are not fractions. Computing them to
+some digits and then calculating on with those digits is how a
+calculator comes to say `√2 × √2 = 1.9999999999999998`; doing them
+right is a number that can be asked for more digits on demand
+(Boehm's constructive reals, which Android's calculator uses), a
+larger piece of work than this. The window says roots are not worked
+out, and does not offer a key for them.
+
+**Tests.** 2,500 expressions made at random and worked out with
+Python's `fractions.Fraction`, which shares no code with this
+(`tools/calc-fixture.py`): the answer must be the same fraction, and
+when written whole and read back must be the same number. The two
+languages each apply their own order of operations to the same
+tokens, so precedence is held to Python's. They agreed at the first
+run. Cut answers are held, digit by digit, against one big division.
+The size of a value is bounded (400,000 bits) and a power is checked
+against the bound before it is worked out: `9^9^9` is refused, not
+attempted.
+
+**The window** keeps the sum as text and asks `calc` for its value.
+An answer is carried forward as the sum that made it, in brackets,
+never as the digits it was shown with: a third carried forward and
+multiplied by three is 1. `guishell` presses that out on the keys.
+
+Lessons: (1) msh strings have no `\u{…}` escape; a key labelled
+`u{00f7}` was the result, found by the drill not finding the key.
+The characters themselves go in the script. (2) msh has no way to
+take a character off a string; the delete key is a command
+(`calc-back`) because of it, which is a gap in the language and not
+a design.
+
+Not done: roots and the rest, as above; a history of sums; the
+keys do not fill their cells; an answer's decimal mark and the
+keypad's are a full stop in every locale, and a comma is refused.
+
 ### Users: the accounts, in a window (as built, 2026-12-10)
 
 The third of the applications the user chose. What an administrator

@@ -281,6 +281,17 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Calculator (2026-12-10; the fourth of the applications the user
+chose, "it'll need to be correct").** Exact arithmetic on fractions
+of whole numbers of any size, with no floating point; answers written
+whole, with a repeat marked, or cut and saying so, and never rounded
+(DESIGN: Calculator). `calc` is the command, in every program that
+runs a script. Held to Python's `fractions` over 2,500 random
+expressions. Open: roots, logarithms and trigonometry, which need
+numbers that give more digits on demand and are left out sooner than
+approximated; no history; msh cannot take a character off a string
+(`calc-back` stands in).
+
 **Users (2026-12-10; the third of the applications the user chose).**
 A window for the machine's accounts, and the commands under it:
 list, add with a limit, change the limit, make an administrator,

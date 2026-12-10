@@ -1,0 +1,17 @@
+# Calculator: sums worked out exactly. It holds the display and
+# nothing else: no files, no network, no session manager. The
+# arithmetic is in the program itself (`calc`).
+{
+  app:       { name: "Calculator", description: "Work sums out exactly: 0.1 + 0.2 is 0.3", icon: plus, window: "Calculator", dock: false, order: 45 }
+  image:     mshrun
+  script:    scripts/calculator.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: font, session: true }
+    { tag: clip, unit: clipsvc }
+  ]
+}
