@@ -311,10 +311,21 @@ and trigonometry, exact where a fraction times π, √n, e^r or ln r
 says so (`√2·√8 = 4`, `sin 30° = 1/2`), otherwise digits from interval
 arithmetic that are certain, or marked `≈` on a digit's edge; held to
 Python's `decimal` over 446 expressions and 320 function values.
-Open: a sum of different kinds (`ln 2 + ln 3`) is not simplified, so
-some exact answers come out `≈`; no keys for the functions, and the
-window's design is to be redone; no history; msh cannot take a
-character off a string (`calc-back` stands in).
+Third pass the same day: the window rebuilt (the user: "improve the
+calculator display"): a display panel with the answer in large
+figures that shrink to fit and never move the keys, a 5-column keypad
+whose keys fill their cells with the functions on keys (and their
+inverses behind `inv`), and a history of the last eight sums, a row
+pressed bringing its sum back; maximized, the keys grow. For it the
+toolkit gained a `display` font role, a label's `shrink`, a button's
+`fill` and `quiet`/`accent` variants, a field's `align: "end"`, and a
+grid that grows. And whole powers too large to be exact
+(`(1+1/1e9)^1e9`, `2^(10^7)`, `9^9^9`) are written in digits from
+intervals instead of refused. Open: a sum of different kinds
+(`ln 2 + ln 3`) is not simplified, so some exact answers come out
+`≈`; the history is not kept past the window; no drill runs the
+window at 1.0× or 2×; msh cannot take a character off a string
+(`calc-back` stands in).
 
 **Users (2026-12-10; the third of the applications the user chose).**
 A window for the machine's accounts, and the commands under it:

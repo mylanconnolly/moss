@@ -2043,7 +2043,9 @@ pub const FontGlyph = extern struct {
 
 /// The text roles a client asks for; fontsvc maps each to a family and a
 /// base size, then applies the accessibility scale.
-pub const FontRole = enum(u64) { ui = 0, title = 1, mono = 2 };
+/// `display` is the large figures of a readout (the Calculator's answer),
+/// in the title family.
+pub const FontRole = enum(u64) { ui = 0, title = 1, mono = 2, display = 3 };
 
 /// Pack/unpack a rect's two u32 halves into the u64 fields above.
 pub fn packPair(a: u32, b: u32) u64 {

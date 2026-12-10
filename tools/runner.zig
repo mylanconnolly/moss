@@ -4578,7 +4578,10 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // Calculator: sums a binary fraction gets wrong, pressed on its
     // keys. 0.1 + 0.2 is 0.3. A third is written with its repeat
     // marked, and carried forward as the sum that made it: times 3 it
-    // is 1, which the digits it was shown with would not be.
+    // is 1, which the digits it was shown with would not be. A function
+    // key writes its sign: √2 × √2 is 2, not 2.0000000000000004. π is
+    // cut, never rounded, and the screenshot is taken with it showing
+    // and five sums in the history.
     if (!q.chord("meta_l", "spc")) return sfail(spec, log_path, "open the launcher for Calculator");
     if (!try waitLogN(log_path, launcher_ready_line, 10, "the launcher did not open for Calculator", spec, polls)) return false;
     if (!q.typeText("calculator") or !q.sendKey("ret")) return sfail(spec, log_path, "launch Calculator");
@@ -4590,6 +4593,8 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         .{ .keys = &.{ "clear", "k:1", "k:\u{00f7}", "k:3", "equals" }, .says = "calculator: 1\u{00f7}3 = 0.(3)" },
         .{ .keys = &.{ "k:\u{00d7}", "k:3", "equals" }, .says = "calculator: (1\u{00f7}3)\u{00d7}3 = 1" },
         .{ .keys = &.{ "clear", "k:1", "k:\u{00f7}", "k:0", "equals" }, .says = "calculator: 1\u{00f7}0: divide_by_zero" },
+        .{ .keys = &.{ "clear", "k:\u{221a}", "k:2", "k:\u{00d7}", "k:\u{221a}", "k:2", "equals" }, .says = "calculator: \u{221a}2\u{00d7}\u{221a}2 = 2" },
+        .{ .keys = &.{ "k:\u{03c0}", "equals" }, .says = "calculator: \u{03c0} = 3.14159265358979323846264338327\u{2026}" },
     };
     for (sums, 0..) |sum, si| {
         for (sum.keys) |k| {
@@ -4600,10 +4605,41 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             sleepMs(120);
         }
         if (!try waitLogN(log_path, sum.says, 1, "the calculator did not work a sum out as it should", spec, polls)) return false;
-        if (si == 1) {
+        if (si == sums.len - 1) {
+            if (!try waitLogN(log_path, "gui: list history ", 1, "the calculator's history was not logged", spec, polls)) return false;
             sleepMs(300);
             _ = q.screendump(check_dir ++ "/calculator.ppm");
         }
+    }
+    // A sum from the history, newest first: π, √2×√2, (1÷3)×3, 1÷3,
+    // 0.1+0.2. The fourth row's sum comes back into the field, and is
+    // worked out again from the sum, not from its digits.
+    {
+        const content = readLog(log_path);
+        if (listCount(content, "history") != 5) return sfail(spec, log_path, "the calculator's history did not hold five sums");
+        const g = parseListGeom(content, "history") orelse return sfail(spec, log_path, "the calculator's history was logged short");
+        if (!clickScanout(&q, g[0], g[1] + 3 * g[2] + g[2] / 2)) return sfail(spec, log_path, "press a row of the calculator's history");
+        if (!try waitLogN(log_path, "calculator: back to 1\u{00f7}3", 1, "a row of the calculator's history did not bring its sum back", spec, polls)) return false;
+        sleepMs(200);
+        const actions = countOccurrences(readLog(log_path), "gui: action ");
+        const eq = widgetCenter(readLog(log_path), "equals") orelse return sfail(spec, log_path, "the calculator's = was not logged");
+        if (!clickScanout(&q, eq[0], eq[1])) return sfail(spec, log_path, "press the calculator's =");
+        if (!try waitLogN(log_path, "gui: action ", actions + 1, "the calculator's = did nothing", spec, polls)) return false;
+        if (!try waitLogN(log_path, "calculator: 1\u{00f7}3 = 0.(3)", 2, "a sum from the history did not come to what it did", spec, polls)) return false;
+    }
+    // Made as large as the screen, the keys grow into the room (the
+    // grid grows and every key fills its cell) and the history takes
+    // the height beside them: nothing is left in a corner.
+    {
+        const maxed_before = countOccurrences(readLog(log_path), "gui: maximized");
+        const max_dot = parseDot(readLog(log_path), "max=") orelse return sfail(spec, log_path, "find the calculator's maximize dot");
+        const eq_before = widgetCenter(readLog(log_path), "equals") orelse return sfail(spec, log_path, "the calculator's = was not logged");
+        if (!clickScanout(&q, max_dot[0], max_dot[1])) return sfail(spec, log_path, "click the calculator's maximize dot");
+        if (!try waitLogN(log_path, "gui: maximized", maxed_before + 1, "the calculator did not maximize", spec, polls)) return false;
+        sleepMs(800);
+        _ = q.screendump(check_dir ++ "/calculator-max.ppm");
+        const eq_after = widgetCenter(readLog(log_path), "equals") orelse return sfail(spec, log_path, "find = in the larger calculator");
+        if (eq_after[1] <= eq_before[1] + 50) return sfail(spec, log_path, "the larger calculator left its keys where the smaller one had them");
     }
     // A root, typed into the field and not pressed: √8/√2 is 2 exactly,
     // where a calculator that rounds says 2.0000000000000004. Clear

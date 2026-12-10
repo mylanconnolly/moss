@@ -68,15 +68,15 @@ nothing.
 |---|---|---|
 | `column` | `children`, `gap` | Its children, one under another. |
 | `row` | `children`, `gap` | Its children, side by side. |
-| `grid` | `children`, `cols`, `gap` | Its children in columns. `cols` is a count, or a list of weights. |
+| `grid` | `children`, `cols`, `gap` | Its children in columns, each row as tall as its tallest child. `cols` is a count, or a list of weights. With `grow` it takes the height it is offered and shares the extra evenly among its rows; each child is then offered its row's height (which a `fill` button takes). |
 | `section` | `children`, `gap` | A column on a bordered panel. |
 | `scroll` | `id`, `h`, `child` | One child in a scrolling area `h` pixels tall (240 if left out). |
 | `split` | `left`, `right`, `left_w` | Two panes with a divider. `left_w` is the left pane's width (220 if left out). |
-| `label` | `text`, `muted`, `role`, `wrap` | A line of text. `role: "title"` is the heading style. `wrap: true` breaks it over lines. |
+| `label` | `text`, `muted`, `role`, `wrap`, `shrink` | A line of text. `role: "title"` is the heading style, `role: "display"` the large figures of a readout. `wrap: true` breaks it over lines. `shrink: true` draws text too wide for one line in its role in the next smaller one that holds it (display, title, then body text, wrapped if `wrap`), and keeps the height of one line of the role it was given, its text on the bottom of it, so a readout does not move what is below it. |
 | `icon` | `name`, `size` | A named icon. `size` is from 12 to 64. |
-| `button` | `id`, `label`, `icon`, `icon_only`, `variant`, `disabled` | Fires `{ id, fields }`. `variant` is `"primary"` or `"danger"`. |
+| `button` | `id`, `label`, `icon`, `icon_only`, `variant`, `disabled`, `fill` | Fires `{ id, fields }`. `variant` is `"primary"` (the accent fill), `"danger"`, `"quiet"` (flat, a step below a raised button: secondary keys) or `"accent"` (raised, its label in the accent colour: a keypad's operators). `fill: true` makes it as wide as its place (a grid cell, a row's `flex` share, a column's width) and as tall as any height it is offered beyond its own. |
 | `toggle`, `checkbox` | `id`, `label`, `on`, `disabled` | A switch or a box. Fires `{ id, fields }`; the script flips `on` in its state. |
-| `field` | `id`, `label`, `value`, `secret`, `submit` | A line of text to edit. `value` is its first content. `secret: true` shows dots. `submit` names a button that Enter presses. |
+| `field` | `id`, `label`, `value`, `secret`, `submit` | A line of text to edit. `value` is its first content. `secret: true` shows dots. `submit` names a button that Enter presses. A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
 | `list` | `id`, `key`, `rows`, `cols`, `h`, `auto`, `selected`, `sort`, `tail`, `fit`, `empty`, `active` | A scrolling table. Each row is `{ id, cells }`, with an optional `icon`. Each of `cols` is `{ title, w, right }`. Fires `{ id, row, activated, col }`. |
 | `tabs` | `id`, `items`, `selected`, `bar` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. |
 | `chart` | `title`, `caption`, `values`, `h` | A history graph. `values` is a list of numbers from 0 to 1000, the newest last. |
@@ -87,13 +87,15 @@ nothing.
 
 Any child may also carry `flex` (its share of a row's width), `grow`
 (its share of a column's spare height) and `align` (`"center"`,
-`"end"` or `"top"`).
+`"end"` or `"top"`). `align` places a child narrower than its place;
+a wrapped label also aligns each of its lines that way.
 
 A window is as tall as its content until it is made larger (maximized,
 or on a tall screen). What happens to the extra height is `grow`'s to
 say. A list, a chart, a page, an image or a `scroll` area with `grow`
-takes it. A column or a section with `grow` takes it too, and keeps
-what it holds at its top, so a growing column that holds nothing
+takes it, and a `grid` with `grow` shares it among its rows. A column
+or a section with `grow` takes it too, and keeps what it holds at its
+top, so a growing column that holds nothing
 (`{ kind: "column", grow: true, children: [] }`) is a gap that pushes
 whatever follows it to the bottom of the window. A `split` passes its
 height to both panes. With no `grow` anywhere, a larger window has its

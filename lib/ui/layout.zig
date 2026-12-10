@@ -40,7 +40,9 @@
 //! at the track's start unless it asks for the centre or the end — and
 //! the same `alignOf` moves a narrow child inside a row's flex track or
 //! a column's width, so a dialog's buttons can sit centred or a form's
-//! Apply at the right without a spacer widget.
+//! Apply at the right without a spacer widget. A grid that grows shares
+//! the height it is offered among its rows, and offers each cell its
+//! row's height (a keypad that grows with its window).
 //!
 //! Heights flow down as an *offer*: `avail_h` is the height a node may
 //! take, 0 meaning "your natural height". A column keeps its fixed
@@ -218,11 +220,17 @@ pub fn Engine(comptime Tree: type) type {
 
         /// Column tracks of fixed count, filled left to right then down.
         /// Each row is as tall as its tallest cell measured at its track's
-        /// width (natural height: a grid is for controls and labels, not
-        /// for the tables that grow); cells centre vertically on the row
-        /// unless the grid is top-aligned, and sit in their track as
-        /// `alignOf` says. Weights of zero (or none) mean equal tracks.
-        fn grid(t: *Tree, n: Node, x: usize, y: usize, avail_w: usize, do_paint: bool) Size {
+        /// width; cells centre vertically on the row unless the grid is
+        /// top-aligned, and sit in their track as `alignOf` says. Weights
+        /// of zero (or none) mean equal tracks.
+        ///
+        /// A grid is its natural height, unless it grows (`grow` on the
+        /// grid itself) and is offered more: then its rows share the
+        /// extra evenly and each cell is offered its row's height, so a
+        /// keypad's keys that fill their cells grow with the window. A
+        /// grid that does not grow is never offered height, whatever its
+        /// parent is offered.
+        fn grid(t: *Tree, n: Node, x: usize, y: usize, avail_w: usize, avail_h: usize, do_paint: bool) Size {
             const children = t.children(n);
             const g = t.gap(n);
             const top = t.alignTop(n);
@@ -240,34 +248,54 @@ pub fn Engine(comptime Tree: type) type {
                 total = ncols;
             }
             const inner = avail_w -| g * (ncols - 1);
-            var height: usize = 0;
+            // The natural height, and how much more each row may take.
+            var natural: usize = 0;
+            var nrows: usize = 0;
             var i: usize = 0;
             while (i < children.len) : (i += ncols) {
-                const row_n = @min(ncols, children.len - i);
+                if (i > 0) natural += g;
+                natural += gridRowHeight(t, children[i..@min(i + ncols, children.len)], inner, &weights, total);
+                nrows += 1;
+            }
+            const stretch = t.grow(n) > 0 and avail_h > natural;
+            const extra = if (stretch) avail_h - natural else 0;
+            if (!do_paint) return .{ .w = avail_w, .h = natural + extra };
+            var height: usize = 0;
+            var r: usize = 0;
+            i = 0;
+            while (i < children.len) : ({
+                i += ncols;
+                r += 1;
+            }) {
+                const cells = children[i..@min(i + ncols, children.len)];
                 if (i > 0) height += g;
-                var row_h: usize = 0;
+                const row_h = gridRowHeight(t, cells, inner, &weights, total) + flow.trackWidth(extra, nrows, r, 1);
+                const offer: usize = if (stretch) row_h else 0;
                 var before: usize = 0;
-                for (0..row_n) |c| {
+                var xx = x;
+                for (cells, 0..) |child, c| {
                     const tw = flow.trackWidth(inner, total, before, weights[c]);
-                    row_h = @max(row_h, layout(t, children[i + c], 0, 0, tw, 0, false).h);
+                    const sz = layout(t, child, 0, 0, tw, offer, false);
+                    const dx = shift(t.alignOf(child), tw, sz.w);
+                    _ = t.childPaint(child, xx + dx, if (top) y + height else y + height + (row_h -| sz.h) / 2, tw - dx, offer);
+                    xx += tw + g;
                     before += weights[c];
-                }
-                if (do_paint) {
-                    before = 0;
-                    var xx = x;
-                    for (0..row_n) |c| {
-                        const tw = flow.trackWidth(inner, total, before, weights[c]);
-                        const child = children[i + c];
-                        const sz = layout(t, child, 0, 0, tw, 0, false);
-                        const dx = shift(t.alignOf(child), tw, sz.w);
-                        _ = t.childPaint(child, xx + dx, if (top) y + height else y + height + (row_h - sz.h) / 2, tw - dx, 0);
-                        xx += tw + g;
-                        before += weights[c];
-                    }
                 }
                 height += row_h;
             }
             return .{ .w = avail_w, .h = height };
+        }
+
+        /// A grid row's natural height: its tallest cell at its track's width.
+        fn gridRowHeight(t: *Tree, cells: []const Node, inner: usize, weights: *const [max_tracks]usize, total: usize) usize {
+            var row_h: usize = 0;
+            var before: usize = 0;
+            for (cells, 0..) |child, c| {
+                const tw = flow.trackWidth(inner, total, before, weights[c]);
+                row_h = @max(row_h, layout(t, child, 0, 0, tw, 0, false).h);
+                before += weights[c];
+            }
+            return row_h;
         }
 
         fn layout(t: *Tree, n: Node, x: usize, y: usize, avail_w: usize, avail_h: usize, do_paint: bool) Size {
@@ -285,7 +313,7 @@ pub fn Engine(comptime Tree: type) type {
                     break :blk t.viewportPaint(n, child, x, y, avail_w, h);
                 },
                 .split => split(t, n, x, y, avail_w, avail_h, do_paint),
-                .grid => grid(t, n, x, y, avail_w, do_paint),
+                .grid => grid(t, n, x, y, avail_w, avail_h, do_paint),
                 .leaf => if (do_paint) t.leafPaint(n, x, y, avail_w, avail_h) else t.leafMeasure(n, avail_w, avail_h),
             };
         }
@@ -606,4 +634,31 @@ test "measure and paint agree on a grid inside a column" {
         const p = E.paint(&t, &outer, 7, 9, w, 0);
         try std.testing.expectEqual(m, p);
     }
+}
+
+test "a grid that grows shares the extra height among its rows and offers each cell its row's height" {
+    const key = TestNode{ .w = 30, .h = 20, .grow = 1 }; // a key that fills its cell
+    const label = TestNode{ .w = 30, .h = 20 }; // a cell that keeps its own height
+    const cells = [_]*const TestNode{ &key, &key, &label, &key };
+    const grows = TestNode{ .kind = .grid, .gap = 10, .grow = 1, .tracks = &.{ 0, 0 }, .children = &cells };
+    var t = TestTree{};
+    // Natural: two 20-tall rows and a gap.
+    try std.testing.expectEqual(Size{ .w = 200, .h = 50 }, E.measure(&t, &grows, 200, 0));
+    // Offered 110: 60 more, 30 to each row, so rows of 50 and the second at 60.
+    try std.testing.expectEqual(Size{ .w = 200, .h = 110 }, E.measure(&t, &grows, 200, 110));
+    try std.testing.expectEqual(Size{ .w = 200, .h = 110 }, E.paint(&t, &grows, 0, 0, 200, 110));
+    try std.testing.expectEqual(@as(usize, 0), t.paints[0].y);
+    try std.testing.expectEqual(@as(usize, 60 + 15), t.paints[2].y); // the label, centred on its 50-tall row
+    try std.testing.expectEqual(@as(usize, 60), t.paints[3].y); // the key fills it from the top
+    // In a column that offers its spare height to the grid, the same.
+    const foot = TestNode{ .w = 40, .h = 20 };
+    const col = TestNode{ .kind = .column, .children = &.{ &grows, &foot } };
+    var u = TestTree{};
+    _ = E.paint(&u, &col, 0, 0, 200, 130);
+    try std.testing.expectEqual(@as(usize, 110), u.paints[4].y); // the foot, below a 110-tall grid
+    // A grid that does not grow keeps its natural height, whatever it is offered.
+    const fixed = TestNode{ .kind = .grid, .gap = 10, .tracks = &.{ 0, 0 }, .children = &cells };
+    var v = TestTree{};
+    try std.testing.expectEqual(Size{ .w = 200, .h = 50 }, E.paint(&v, &fixed, 0, 0, 200, 110));
+    try std.testing.expectEqual(@as(usize, 30), v.paints[3].y);
 }

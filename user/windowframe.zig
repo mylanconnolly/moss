@@ -46,7 +46,7 @@ pub fn atlasView() ?AtlasView {
     return .{ .px = atlas, .w = atlas_w };
 }
 var font_ok = false; // fontsvc is attached and usable
-pub const n_roles = 3;
+pub const n_roles = 4;
 var role_line: [n_roles]usize = @splat(0);
 var role_asc: [n_roles]usize = @splat(0);
 var role_px: [n_roles]u64 = @splat(0);
@@ -262,10 +262,11 @@ pub fn brush() ui.Brush {
     return .{ .canvas = &brush_canvas, .face = face(), .pal = &pal, .icons = &icon_cache, .icon_px = iconSize() };
 }
 /// A brush whose `.ui` role is `role` (the title role for a wrapped
-/// heading): the toolkit's text helpers measure in `.ui`.
+/// heading, the display role for a readout): the toolkit's text helpers
+/// measure in `.ui`.
 pub fn brushFor(role: u64) ui.Brush {
     var b = brush();
-    if (role == R_TITLE) b.face = titleFace();
+    if (role != R_UI and role < n_roles) b.face = roleFace(role);
     return b;
 }
 
@@ -333,6 +334,7 @@ fn drawTextBitmap(x: usize, y: usize, s: []const u8, fg: u32, bg: u32) void {
 
 pub const R_UI: u64 = @intFromEnum(shared.FontRole.ui);
 pub const R_TITLE: u64 = @intFromEnum(shared.FontRole.title);
+pub const R_DISPLAY: u64 = @intFromEnum(shared.FontRole.display);
 
 /// Attach our request/response buffer to fontsvc, once. Both rendering
 /// (glyph runs) and the per-user layer push (`applyUserLayer`) stage
@@ -537,7 +539,7 @@ fn roleOf(role: u64) ui.typeface.Role {
 /// A face's context says which frame role its `.ui` is: the ordinary
 /// face maps roles one to one; the title face (`brushFor(R_TITLE)`)
 /// measures and draws `.ui` in the title role, so a toolkit text helper
-/// that works in `.ui` serves a heading too.
+/// that works in `.ui` serves a heading too (and so on for each role).
 fn frameRole(ctx: *anyopaque, role: ui.typeface.Role) u64 {
     const base: *const u8 = @ptrCast(ctx);
     return if (role == .ui) base.* else @intFromEnum(role);
@@ -577,12 +579,12 @@ fn faceDraw(ctx: *anyopaque, canvas: *const ui.Canvas, x: usize, y_top: usize, r
 }
 const face_vtable: ui.Typeface.VTable = .{ .measure = faceMeasure, .metrics = faceMetrics, .draw = faceDraw };
 var face_ctx: u8 = R_UI;
-var title_face_ctx: u8 = R_TITLE;
+var role_face_ctx: [n_roles]u8 = .{ 0, 1, 2, 3 };
 pub fn face() ui.Typeface {
     return .{ .ctx = @ptrCast(&face_ctx), .vtable = &face_vtable };
 }
-fn titleFace() ui.Typeface {
-    return .{ .ctx = @ptrCast(&title_face_ctx), .vtable = &face_vtable };
+fn roleFace(role: u64) ui.Typeface {
+    return .{ .ctx = @ptrCast(&role_face_ctx[role]), .vtable = &face_vtable };
 }
 
 // ------------------------------------------------------------ the chrome

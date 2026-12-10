@@ -64,6 +64,7 @@ pub const lineOf = wf.lineOf;
 const clipReset = wf.clipReset;
 pub const R_UI = wf.R_UI;
 const R_TITLE = wf.R_TITLE;
+const R_DISPLAY = wf.R_DISPLAY;
 const win_w_default = wf.win_w_default;
 const win_h_min = wf.win_h_min;
 /// The work area once the desktop chrome has caught up with a scale
@@ -539,6 +540,8 @@ const FieldBuf = struct {
     id_len: usize = 0,
     edit: ui.text.Editor = .{},
     secret: bool = false,
+    /// `align: "end"`: the text sits at the right end (`paint.fieldShift`).
+    end: bool = false,
 };
 var field_bufs: [max_fields]FieldBuf = @splat(.{});
 
@@ -587,8 +590,9 @@ fn fieldClick(focus: Focus, x: usize, select: bool) void {
     const ed = &f.edit;
     var dots: [64]u8 = @splat('*');
     const shown = if (f.secret) dots[0..ed.len] else ed.buf[0..ed.len];
-    const local = x -| (focus.bx + ui.paint.field_inset);
     const room = ui.paint.fieldRoom(focus.bw);
+    const shift = if (ed.first == 0 and strW(R_UI, shown) <= room) ui.paint.fieldShift(wf.brush(), focus.bw, shown, f.end) else 0;
+    const local = x -| (focus.bx + ui.paint.field_inset + shift);
     var pos = ed.first;
     while (pos < ed.len) {
         const next = ed.next(pos);
@@ -1310,9 +1314,8 @@ fn leafLayout(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
         return layoutLabel(rec, x, y, avail_w, paint);
     }
     if (std.mem.eql(u8, kind, "button")) {
-        if (paint) return drawButton(rec, x, y, avail_w);
-        const size = ui.paint.buttonSize(wf.brush(), if (iconOnly(rec)) "" else strField(rec, "label"), ui.icons.parse(strField(rec, "icon")));
-        return .{ .w = @min(avail_w, size.w), .h = size.h };
+        if (paint) return drawButton(rec, x, y, avail_w, avail_h);
+        return buttonBox(rec, avail_w, avail_h);
     }
     if (std.mem.eql(u8, kind, "toggle") or std.mem.eql(u8, kind, "checkbox")) return layoutToggle(rec, x, y, avail_w, paint);
     if (std.mem.eql(u8, kind, "field")) {
@@ -1449,15 +1452,37 @@ fn flexWeight(node: Value) usize {
     if (node != .record) return 0;
     return @intCast(std.math.clamp(intField(node.record, "flex", 0), 0, 64));
 }
+/// `{ kind: "label", text, role, muted, wrap, shrink, align }`. `role` is
+/// "title" (the heading style) or "display" (a readout's large figures).
+/// `shrink: true` draws text too wide for one line in its role in the
+/// next smaller role that fits (display, title, body), and in body text
+/// (wrapped if `wrap`) when none does; the label keeps the height of one
+/// line of the role it was given, its text on that line's bottom, so a
+/// readout does not move what is below it as its text grows and shrinks.
+/// `align: "center"` or `"end"` places the label in its track (the
+/// engine's) and, wrapped, each line within the label.
 fn layoutLabel(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool) Size {
     const text = strField(rec, "text");
     const muted = boolField(rec, "muted", false);
-    const strong = std.mem.eql(u8, strField(rec, "role"), "title");
-    const role: u64 = if (strong) R_TITLE else R_UI;
-    const ink = if (strong) pal.title else if (muted) pal.text_muted else pal.text;
+    const role_name = strField(rec, "role");
+    const given: u64 = if (std.mem.eql(u8, role_name, "title")) R_TITLE else if (std.mem.eql(u8, role_name, "display")) R_DISPLAY else R_UI;
+    const ink = if (given != R_UI) pal.title else if (muted) pal.text_muted else pal.text;
+    var role = given;
+    if (boolField(rec, "shrink", false) and avail_w > 0) {
+        // The largest role, from the one given down, that holds it on one line.
+        const steps = [_]u64{ R_DISPLAY, R_TITLE, R_UI };
+        var i: usize = 0;
+        while (steps[i] != given) i += 1;
+        while (i + 1 < steps.len and strW(steps[i], text) > avail_w) i += 1;
+        role = steps[i];
+    }
+    // The height kept for the role given: text in a smaller one sits on
+    // the bottom of it.
+    const slot = if (role != given) lineOf(given) else 0;
     if (!boolField(rec, "wrap", false) or avail_w == 0) {
-        if (paint) drawStrTrunc(x, y, role, text, avail_w, ink, content_bg);
-        return .{ .w = @min(avail_w, strW(role, text)), .h = lineOf(role) };
+        const h = lineOf(role);
+        if (paint) drawStrTrunc(x, y + (slot -| h), role, text, avail_w, ink, content_bg);
+        return .{ .w = @min(avail_w, strW(role, text)), .h = @max(h, slot) };
     }
     // Wrapped: the toolkit breaks the lines (`paint.wrapText`, host-tested);
     // the title role is measured and drawn through a brush of that role.
@@ -1465,11 +1490,21 @@ fn layoutLabel(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool
     const n = ui.paint.wrapText(wf.brushFor(role), text, avail_w, &lines);
     if (n == max_label_lines) warnLimit("wrapped label lines", max_label_lines, text[0..@min(text.len, 24)]);
     var width: usize = 0;
-    for (lines[0..n], 0..) |line, i| {
-        if (paint) drawStr(x, y + i * lineOf(role), role, line, ink, content_bg);
-        width = @max(width, @min(avail_w, strW(role, line)));
+    for (lines[0..n]) |line| width = @max(width, @min(avail_w, strW(role, line)));
+    const h = @max(1, n) * lineOf(role);
+    if (paint) {
+        const al = mshl_tree.alignOf(.{ .record = rec });
+        for (lines[0..n], 0..) |line, i| {
+            const lw = @min(avail_w, strW(role, line));
+            const dx = switch (al) {
+                .start => 0,
+                .center => (width - lw) / 2,
+                .end => width - lw,
+            };
+            drawStr(x + dx, y + (slot -| h) + i * lineOf(role), role, line, ink, content_bg);
+        }
     }
-    return .{ .w = width, .h = @max(1, n) * lineOf(role) };
+    return .{ .w = width, .h = @max(h, slot) };
 }
 /// Lines a wrapped label can run to (a paragraph, not a document).
 const max_label_lines = 64;
@@ -1615,21 +1650,32 @@ fn crumbHit(f: Focus, x: usize, y: usize) ?usize {
     return ui.paint.breadcrumbHit(wf.brush(), f.bw, labels, x - f.bx, @intCast(yy));
 }
 
-fn drawButton(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
+/// A button's box: its natural size, or with `fill: true` the whole
+/// width it is offered and any height offered beyond its own (a key in
+/// a grid that grows).
+fn buttonBox(rec: mshl.Record, avail_w: usize, avail_h: usize) Size {
+    const size = ui.paint.buttonSize(wf.brush(), if (iconOnly(rec)) "" else strField(rec, "label"), ui.icons.parse(strField(rec, "icon")));
+    if (boolField(rec, "fill", false)) return .{ .w = avail_w, .h = @max(size.h, avail_h) };
+    return .{ .w = @min(avail_w, size.w), .h = size.h };
+}
+
+fn drawButton(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usize) Size {
     const variant = strField(rec, "variant");
     const disabled = boolField(rec, "disabled", false);
     const focused = !disabled and wf.win_focused and nfoc == sel_focus;
     const label = if (iconOnly(rec)) "" else strField(rec, "label");
     const icon = ui.icons.parse(strField(rec, "icon"));
-    const size = ui.paint.buttonSize(wf.brush(), label, icon);
-    const w = @min(avail_w, size.w);
-    const h = size.h;
+    const box = buttonBox(rec, avail_w, avail_h);
+    const w = box.w;
+    const h = box.h;
     // The toolkit paints it (lib/ui/paint.zig); this is the binding: the
     // record's fields and the runtime's focus/hover/press state as a style.
     ui.paint.button(wf.brush(), .{ .x = x, .y = y, .w = w, .h = h }, label, icon, .{
         .focused = focused,
         .primary = std.mem.eql(u8, variant, "primary"),
         .danger = std.mem.eql(u8, variant, "danger"),
+        .quiet = std.mem.eql(u8, variant, "quiet"),
+        .accent = std.mem.eql(u8, variant, "accent"),
         .disabled = disabled,
         .hovered = !disabled and hovered == nfoc,
         .pressed = !disabled and pressed == nfoc,
@@ -1682,7 +1728,8 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
     }
     const bh = lineOf(R_UI) + 2 * fpy;
     fb.secret = boolField(rec, "secret", false);
-    ui.paint.field(wf.brush(), .{ .x = x, .y = yy, .w = avail_w, .h = bh }, &fb.edit, .{ .focused = focused, .secret = fb.secret });
+    fb.end = std.mem.eql(u8, strField(rec, "align"), "end");
+    ui.paint.field(wf.brush(), .{ .x = x, .y = yy, .w = avail_w, .h = bh }, &fb.edit, .{ .focused = focused, .secret = fb.secret, .end = fb.end });
     if (nfoc < focusables.len) {
         // `submit: "go"`: Enter in the field presses that button.
         recordFocus(.{ .id = id, .is_field = true, .submit = strField(rec, "submit"), .bx = x, .by = yy, .bw = avail_w, .bh = bh });

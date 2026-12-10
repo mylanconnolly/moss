@@ -31,6 +31,17 @@ written is a digit of the true answer:
 
 Very large and very small answers are written as `1.2345e+29`.
 
+A whole power whose exact answer would run past about 120,000 digits
+is not worked out exactly: `(1 + 1/1e9)^1e9` is a fraction of nine
+billion digits, `2^(10^7)` a whole number of three million. It is
+worked out the way a root is (below), as a pair of binary fractions
+either side of it, and written cut: `2.71828182709990432237664…` and
+`9.04981730636080030139640266770…e+3010299`. Every digit is still the
+value's; what is lost is the whole of it, so such an answer is never
+`whole` and never has a `fraction`, though it is one. A power of ten
+like this, `10^(10^6)`, is exactly on a digit's edge and comes out
+`≈ 1e+1000000`.
+
 ## Roots, logarithms and angles
 
 An answer that is not a fraction (`√2`, `π`, `sin 1`) is not worked
@@ -116,7 +127,7 @@ odd: `(-8)^(1/3)` is `-2`, `(-8)^(1/2)` is refused.
 | `divide_by_zero` | `1/0`, or `1/(√2*√2 - 2)`, whose divisor is found to be exactly zero. |
 | `not_real` | The answer is not a real number: `√-1`, `ln 0`, `asin 2`, `tan(π/2)`. |
 | `cannot_tell` | A step had to know whether a value is zero (to divide by it, or to take its root or logarithm) and the value is too near zero to tell, after a few thousand bits: `1/(sin(1)^2 + cos(1)^2 - 1)`, whose divisor is zero but not seen to be. |
-| `too_large` | The answer, or a step towards it, is past about 120,000 digits (`9^9^9`), or is `e` to a power past 100,000 (`exp(10^9)`), or a step is so large beside the answer that not one of its digits can be told with the bits `calc` will use (`e^10000 + 1 - e^10000`). |
+| `too_large` | The answer, or a step towards it, is past 2^40 bits (about 330 billion digits) either way: `9^9^9` is written (`4.28124773175747048036987115930…e+369693099`), `9^9^9^9` is refused. Or an exponent does not fit in 64 bits (`2^(2^70)`), or a number is written with more than about 120,000 digits (`1e999999999`), or it is `e` to a power past 100,000 (`exp(10^9)`), or a function is taken of a value nearer zero than 400,000 bits (`sin(2^(-10^7))`), or a step is so large beside the answer that not one of its digits can be told with the bits `calc` will use (`e^10000 + 1 - e^10000`). |
 
 ## Examples
 

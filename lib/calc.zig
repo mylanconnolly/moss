@@ -6,7 +6,10 @@
 //! every value as an exact fraction of two whole numbers of any size.
 //! Addition, subtraction, multiplication, division and whole powers of
 //! fractions are fractions, so nothing is ever rounded while a sum is
-//! worked out, and the answer is the true one.
+//! worked out, and the answer is the true one. (A whole power whose
+//! exact value would be larger than `max_bits`, `2^(10^7)`, is the one
+//! fraction kept as the expression that makes it and written from an
+//! interval, as an irrational value is below.)
 //!
 //! Rounding happens in one place, when the answer is written in
 //! decimal, and there it is not rounding either: digits are produced by
@@ -57,14 +60,27 @@ pub const Error = error{
     /// cos(1)^2 - 1)`, whose divisor is zero but not found to be.
     Undecidable,
     /// The answer, or a step on the way to it, is too large to hold:
-    /// more than `max_bits` bits (`9^9^9`, `exp(10^9)`).
+    /// past `iv_max_bits` bits either way (`9^9^9^9`), `e` to a power
+    /// past `exp_limit` (`exp(10^9)`), or a number written with more
+    /// than `max_bits` bits (`1e999999999`).
     TooLarge,
     OutOfMemory,
 };
 
-/// The size a value may reach: 400,000 bits is about 120,000 decimal
-/// digits. A power is checked against it before it is worked out.
+/// The size an exact value may reach: 400,000 bits is about 120,000
+/// decimal digits. A whole power is checked against it before it is
+/// worked out; one past it is kept as the power (`iv_max_bits`).
 pub const max_bits = 400_000;
+
+/// How large (or small) a value worked out as an interval may be: its
+/// size in bits, either way. A whole power whose exact value would pass
+/// `max_bits` (`2^(10^7)`, `(1 + 1/1e9)^1e9`) is worked out this way,
+/// as a binary fraction of a few hundred bits times a power of two, and
+/// written in digits with an exponent; it never becomes a whole number
+/// of that size. 2^40 bits keeps the sum of two such exponents far
+/// inside an i64, and the extra bits repeated squaring costs (about the
+/// exponent's own length, 40 at most) small beside the answer's.
+const iv_max_bits: i64 = 1 << 40;
 
 /// The largest `r` of `e^r` this works out: `e^100000` is about
 /// 144,000 bits, inside `max_bits`.
@@ -220,6 +236,21 @@ pub fn pow(a: Allocator, x: Num, y: Num) Error!Num {
     // A power of a fraction in lowest terms is in lowest terms.
     if (inverse) return reduced(a, d, n);
     return .{ .n = n, .d = d };
+}
+
+/// `x^k` for a fraction `x` and a whole `k`: exact, or, when the exact
+/// answer would be larger than `max_bits`, kept as the power to be
+/// worked out in digits. `(1 + 1/1e9)^1e9` is a fraction of billions of
+/// digits; its first thirty are still there to be had.
+fn powWhole(a: Allocator, x: Num, k: Num) Error!Val {
+    if (pow(a, x, k)) |q| return rational(q) else |err| if (err != Error.TooLarge) return err;
+    return powTree(a, rational(x), k);
+}
+
+/// `x^k` kept as a whole power, `k` a whole number that fits an i64.
+fn powTree(a: Allocator, x: Val, k: Num) Error!Val {
+    const n = k.n.toConst().toInt(i64) catch return Error.TooLarge;
+    return treeVal(a, .{ .powi = .{ .x = try toNode(a, x), .n = n } });
 }
 
 /// `n = out² × rest`, with the squares of small factors taken out of
@@ -551,16 +582,24 @@ pub fn vDiv(a: Allocator, x: Val, y: Val) Error!Val {
 
 /// `x^k` for a whole `k`.
 fn vPowWhole(a: Allocator, x: Val, k_num: Num) Error!Val {
-    if (x.irr == .one) return rational(try pow(a, x.q, k_num));
+    if (x.irr == .one) return powWhole(a, x.q, k_num);
     if (k_num.isZero()) return rational(try Num.fromInt(a, 1));
     const k = k_num.n.toConst().toInt(i64) catch return Error.TooLarge;
     if (k < 0) return vDiv(a, rational(try Num.fromInt(a, 1)), try vPowWhole(a, x, try neg(a, k_num)));
-    const q = try pow(a, x.q, k_num);
+    // A power of e is e to a multiple, which has its own bound; any other
+    // power too large to be exact is kept as the power.
+    const q = pow(a, x.q, k_num) catch |err| {
+        if (err == Error.TooLarge and x.irr != .exp) return powTree(a, x, k_num);
+        return err;
+    };
     switch (x.irr) {
         .one => unreachable,
         .sqrt => |n| {
             // (√n)^k = n^(k/2), times √n if k is odd.
-            const half = try pow(a, .{ .n = n, .d = try Int.initSet(a, 1) }, try Num.fromInt(a, @divFloor(k, 2)));
+            const half = pow(a, .{ .n = n, .d = try Int.initSet(a, 1) }, try Num.fromInt(a, @divFloor(k, 2))) catch |err| {
+                if (err == Error.TooLarge) return powTree(a, x, k_num);
+                return err;
+            };
             const v = try vMul(a, rational(q), rational(half));
             if (@mod(k, 2) == 1) return vMul(a, v, .{ .q = try Num.fromInt(a, 1), .irr = x.irr });
             return v;
@@ -577,7 +616,7 @@ fn vPowWhole(a: Allocator, x: Val, k_num: Num) Error!Val {
 
 /// `x^y` for fractions: exact where there is an exact answer.
 fn powRat(a: Allocator, x: Num, y: Num) Error!Val {
-    if (y.isWhole()) return rational(try pow(a, x, y));
+    if (y.isWhole()) return powWhole(a, x, y);
     if (x.isZero()) {
         if (y.negative()) return Error.DivideByZero;
         return rational(x);
@@ -593,7 +632,7 @@ fn powRat(a: Allocator, x: Num, y: Num) Error!Val {
     // x = b^k, so x^y = b^(ky), whose denominator may be smaller.
     const pp = try perfectPower(a, x);
     const ky = try mul(a, y, try Num.fromInt(a, pp.k));
-    if (ky.isWhole()) return rational(try pow(a, pp.base, ky));
+    if (ky.isWhole()) return powWhole(a, pp.base, ky);
     if (ky.d.toConst().orderAgainstScalar(2) == .eq) {
         // b^(m/2) = (√b)^m.
         const m = try reduced(a, try ky.n.cloneWithDifferentAllocator(a), try Int.initSet(a, 1));
@@ -1324,7 +1363,7 @@ const Ev = struct {
     /// end only: the interval is too wide to say.
     fn checkSize(ev: *Ev, x: Iv) EvError!Iv {
         _ = ev;
-        const lim: i64 = max_bits + 64;
+        const lim: i64 = iv_max_bits;
         const lo_big = !x.lo.isZero() and x.lo.top() > lim;
         const hi_big = !x.hi.isZero() and x.hi.top() > lim;
         const lo_small = !x.lo.isZero() and x.lo.top() < -lim;
@@ -1332,6 +1371,17 @@ const Ev = struct {
         if (!(lo_big or hi_big or lo_small or hi_small)) return x;
         if (x.lo.sign() == x.hi.sign() and ((lo_big and hi_big) or (lo_small and hi_small))) return Error.TooLarge;
         return error.NeedPrecision;
+    }
+
+    /// The bits after the point a value of size `2^top` begins with
+    /// zeros, which a function near zero works with on top of its own.
+    /// A value nearer zero than `max_bits` bits (`sin(2^-(10^7))`) is
+    /// refused rather than worked out in millions of bits.
+    fn nearZero(ev: *Ev, top: i64) EvError!usize {
+        _ = ev;
+        if (top >= 0) return 0;
+        if (-top > max_bits) return Error.TooLarge;
+        return @intCast(-top);
     }
 
     // ---- interval arithmetic
@@ -1757,7 +1807,7 @@ const Ev = struct {
         // after the point as y has zeros there.
         var wy = w;
         const ytop = @max(if (y.lo.isZero()) std.math.minInt(i64) else y.lo.top(), if (y.hi.isZero()) std.math.minInt(i64) else y.hi.top());
-        if (ytop != std.math.minInt(i64) and ytop < 0) wy += @intCast(-ytop);
+        if (ytop != std.math.minInt(i64) and ytop < 0) wy += try ev.nearZero(ytop);
         // The series is worked at yf/2^wy <= y.lo; the true y is within
         // y.hi - y.lo + 2^-wy of it.
         const yf = try ev.fix(y.lo, wy, .down);
@@ -1861,7 +1911,7 @@ const Ev = struct {
             return ev.roundIv(r);
         }
         // Near 0, atan d is about d: more bits after the point.
-        const wd = w + @as(usize, @intCast(@max(0, -d.top())));
+        const wd = w + try ev.nearZero(d.top());
         return ev.roundIv(try ev.atanFix(try ev.fix(d, wd, .down), try ev.fix(d, wd, .up), wd));
     }
 
@@ -1873,7 +1923,7 @@ const Ev = struct {
             const w = ev.p + 32;
             // Near 0, atan x is about x: more bits after the point, as
             // many as the larger end has zeros there.
-            const wd = w + @as(usize, @intCast(@max(0, -x.hi.top())));
+            const wd = w + try ev.nearZero(x.hi.top());
             return ev.roundIv(try ev.atanFix(try ev.fix(x.lo, wd, .down), try ev.fix(x.hi, wd, .up), wd));
         }
         if (x.hi.sign() <= 0 and try ev.cmp(x.lo, try ev.dy(-1)) != .lt and !x.lo.isZero()) {
@@ -1891,6 +1941,7 @@ const Ev = struct {
         defer ev.p = saved;
         const one = try ev.dy(1);
         const mag = if (d.sign() < 0) try ev.negD(d) else d;
+        _ = try ev.nearZero(mag.top());
         if (try ev.cmp(mag, one) == .eq) {
             const h = try ev.halfPi(w);
             ev.p = saved;
@@ -1929,6 +1980,25 @@ const Ev = struct {
             return x;
         }
         return error.NeedPrecision;
+    }
+
+    /// `x` (both ends on one side of zero) as `y × 10^shift`, `y` of a
+    /// size whose digits are cheap to find. A value within `max_bits`
+    /// of 1 is its own `y`. One beyond, `2^(10^7)`, would be a whole
+    /// number of ten million bits to write out; it is divided by a power
+    /// of ten worked out as an interval, which widens `y` by a few bits
+    /// (the precision loop asks for more if those cost a digit).
+    fn decScaled(ev: *Ev, x: Iv) EvError!struct { y: Iv, shift: i64 } {
+        const lim: i64 = max_bits + 64;
+        const t = x.lo.top();
+        if (@abs(t) <= lim and @abs(x.hi.top()) <= lim) return .{ .y = x, .shift = 0 };
+        // log10 2 is a little over 0.30103: 10^k is at most |x|.
+        const k: i64 = @divFloor((t - 1) * 30103, 100000);
+        const saved = ev.p;
+        ev.p = saved + 64;
+        defer ev.p = saved;
+        const ten = try ev.powInt(point(try ev.dy(10)), @intCast(@abs(k)));
+        return .{ .y = if (k >= 0) try ev.div(x, ten) else try ev.mul(x, ten), .shift = k };
     }
 
     fn leaf(ev: *Ev, v: Val) EvError!Iv {
@@ -2252,11 +2322,9 @@ fn dyNum(a: Allocator, d: Dy) Error!Num {
     return reduced(a, try d.m.cloneWithDifferentAllocator(a), den);
 }
 
-/// The least decimal of `n` significant figures (at `x`'s place) that
-/// is at least `x`, `x` above zero.
-fn decimalAbove(a: Allocator, x: Num, n: usize) Error!Num {
-    // The place of x's first digit, from n and d.
-    const ten = try Int.initSet(a, 10);
+/// The place of the first digit of `x`, above zero: 10^E <= x < 10^(E+1).
+fn numPlace(a: Allocator, x: Num) Error!i64 {
+    // From the lengths of n and d, then put right by comparing.
     var e: i64 = @as(i64, @intCast((try dec(a, x.n)).len)) - @as(i64, @intCast((try dec(a, x.d)).len));
     while (true) {
         const p = try pow(a, try Num.fromInt(a, 10), try Num.fromInt(a, e));
@@ -2269,8 +2337,53 @@ fn decimalAbove(a: Allocator, x: Num, n: usize) Error!Num {
             e += 1;
             continue;
         }
-        break;
+        return e;
     }
+}
+
+/// A short decimal `c` (above zero, at most `n` figures) times
+/// `10^shift`, written `d.ddd e±E` after `≈ `: the ≈ answer of a value
+/// too large or small to have been written whole.
+fn approxScaled(a: Allocator, negative: bool, c: Num, n: usize, shift: i64) Error![]const u8 {
+    var e = try numPlace(a, c);
+    const ten = try Int.initSet(a, 10);
+    const j: i64 = @as(i64, @intCast(n)) - 1 - e;
+    var s = try Int.init(a);
+    try s.pow(&ten, @intCast(@abs(j)));
+    var g = try Int.init(a);
+    var r = try Int.init(a);
+    if (j >= 0) {
+        var t = try Int.init(a);
+        try t.mul(&c.n, &s);
+        try g.divFloor(&r, &t, &c.d);
+    } else {
+        var t = try Int.init(a);
+        try t.mul(&c.d, &s);
+        try g.divFloor(&r, &c.n, &t);
+    }
+    var digits = try dec(a, g);
+    if (digits.len > n) e += 1; // rounded up to the next power of ten
+    var len = digits.len;
+    while (len > 1 and digits[len - 1] == '0') len -= 1;
+    digits = digits[0..len];
+    const place = e + shift;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "\u{2248} ");
+    if (negative) try out.append(a, '-');
+    try out.append(a, digits[0]);
+    if (digits.len > 1) {
+        try out.append(a, '.');
+        try out.appendSlice(a, digits[1..]);
+    }
+    try out.print(a, "e{s}{d}", .{ if (place < 0) "-" else "+", @abs(place) });
+    return out.items;
+}
+
+/// The least decimal of `n` significant figures (at `x`'s place) that
+/// is at least `x`, `x` above zero.
+fn decimalAbove(a: Allocator, x: Num, n: usize) Error!Num {
+    const ten = try Int.initSet(a, 10);
+    const e = try numPlace(a, x);
     // ceil(x × 10^j) / 10^j.
     const j: i64 = @as(i64, @intCast(n)) - 1 - e;
     var s = try Int.init(a);
@@ -2389,17 +2502,26 @@ fn writeIrrational(a: Allocator, v: Val, figures_in: usize) Error!Written {
     var ev: Ev = .{ .a = a, .p = b.first };
     const exact = try exactForm(a, v);
     var last: ?Iv = null;
+    // The last interval with both ends on one side of zero, as y × 10^shift.
+    var scaled: ?struct { y: Iv, shift: i64 } = null;
     while (true) {
         if (ev.node(node)) |x| {
             last = x;
+            scaled = null;
             if (x.lo.isZero() and x.hi.isZero()) return .{ .text = "0", .whole = true, .fraction = "" };
             if (x.lo.sign() == x.hi.sign() and x.lo.sign() != 0) {
-                // Every value in between begins with the digits both
-                // ends begin with: cutting is monotone.
-                const l = try leadDigits(a, x.lo, figures);
-                const h = try leadDigits(a, x.hi, figures);
-                if (l.e == h.e and std.mem.eql(u8, l.digits, h.digits)) {
-                    return .{ .text = try layout(a, x.lo.sign() < 0, l.digits, l.e, figures), .whole = false, .fraction = "", .exact = exact };
+                if (ev.decScaled(x)) |sc| {
+                    scaled = .{ .y = sc.y, .shift = sc.shift };
+                    // Every value in between begins with the digits both
+                    // ends begin with: cutting is monotone.
+                    const l = try leadDigits(a, sc.y.lo, figures);
+                    const h = try leadDigits(a, sc.y.hi, figures);
+                    if (l.e == h.e and std.mem.eql(u8, l.digits, h.digits)) {
+                        return .{ .text = try layout(a, x.lo.sign() < 0, l.digits, l.e + sc.shift, figures), .whole = false, .fraction = "", .exact = exact };
+                    }
+                } else |err| switch (err) {
+                    error.NeedPrecision => {},
+                    else => |e| return e,
                 }
             }
         } else |err| switch (err) {
@@ -2427,8 +2549,10 @@ fn writeIrrational(a: Allocator, v: Val, figures_in: usize) Error!Written {
         return Error.TooLarge;
     }
     const negative = x.hi.sign() < 0;
-    var lo = try dyNum(a, x.lo);
-    var hi = try dyNum(a, x.hi);
+    // Both ends on one side of zero were scaled at the last try.
+    const sc = scaled orelse return Error.TooLarge;
+    var lo = try dyNum(a, sc.y.lo);
+    var hi = try dyNum(a, sc.y.hi);
     if (negative) {
         const t = try neg(a, hi);
         hi = try neg(a, lo);
@@ -2439,6 +2563,7 @@ fn writeIrrational(a: Allocator, v: Val, figures_in: usize) Error!Written {
         // The least decimal of n figures that is at least lo.
         const c = try decimalAbove(a, lo, n);
         if (try order(a, c, hi) != .gt) {
+            if (sc.shift != 0) return .{ .text = try approxScaled(a, negative, c, n, sc.shift), .whole = false, .fraction = "", .approx = true, .exact = exact };
             const w = try write(a, if (negative) try neg(a, c) else c, figures);
             const text = try std.mem.concat(a, u8, &.{ "\u{2248} ", w.text });
             return .{ .text = text, .whole = false, .fraction = "", .approx = true, .exact = exact };
@@ -2546,7 +2671,9 @@ test "calc: what is refused, and where" {
     try testing.expectError(Error.DivideByZero, eval(a, "1/0", null));
     try testing.expectError(Error.DivideByZero, eval(a, "1/(2-2)", null));
     try testing.expectError(Error.DivideByZero, eval(a, "0^-1", null));
-    try testing.expectError(Error.TooLarge, eval(a, "9^9^9", null));
+    // An exponent past an i64 is refused at once; 9^9^9 is not (it is
+    // worked out in digits).
+    try testing.expectError(Error.TooLarge, eval(a, "2^(2^70)", null));
     try testing.expectError(Error.TooLarge, eval(a, "1e999999999", null));
     try testing.expectError(Error.Syntax, eval(a, "2 +", &at));
     try testing.expectEqual(@as(usize, 3), at);
@@ -2722,8 +2849,8 @@ test "calc: roots, logarithms and angles that are fractions come out as fraction
 
 test "calc: an exact form beside the digits" {
     const cases = [_][2][]const u8{
-        .{ "\u{221a}8", "2\u{221a}2" },    .{ "3*pi/4", "3\u{03c0}/4" },  .{ "-pi/2", "-\u{03c0}/2" },
-        .{ "1/\u{221a}2", "\u{221a}2/2" }, .{ "e^3", "e^3" },               .{ "e^(1/2)", "e^(1/2)" },
+        .{ "\u{221a}8", "2\u{221a}2" },    .{ "3*pi/4", "3\u{03c0}/4" },   .{ "-pi/2", "-\u{03c0}/2" },
+        .{ "1/\u{221a}2", "\u{221a}2/2" }, .{ "e^3", "e^3" },              .{ "e^(1/2)", "e^(1/2)" },
         .{ "2*e", "2\u{00b7}e" },          .{ "ln(8)", "3\u{00b7}ln(2)" }, .{ "asin(\u{221a}3/2)", "\u{03c0}/3" },
         .{ "exp(-1000)", "e^-1000" },      .{ "ln(1/2)", "-ln(2)" },       .{ "2^0.5", "\u{221a}2" },
     };
@@ -2799,9 +2926,13 @@ test "calc: what has no real value, or cannot be told from zero" {
         .{ "exp(-10^9)", Error.TooLarge },
         .{ "e^200000", Error.TooLarge },
         .{ "exp(10^5*pi)", Error.TooLarge },
-        .{ "9^9^9", Error.TooLarge },
-        .{ "pi^(10^9)", Error.TooLarge },
-        .{ "pi^(-10^9)", Error.TooLarge },
+        // Past 2^40 bits either way: 9^9^9 is not, its power is.
+        .{ "9^9^9^9", Error.TooLarge },
+        .{ "2^(2^41)", Error.TooLarge },
+        .{ "pi^(10^12)", Error.TooLarge },
+        .{ "pi^(-10^12)", Error.TooLarge },
+        // Nearer zero than the bits a function would add for it.
+        .{ "sin(2^(-10^7))", Error.TooLarge },
         .{ "sin(10^10000)", Error.TooLarge },
         // Not a digit of it with the bits allowed: 1 against 2^14427.
         .{ "exp(10000)+1-exp(10000)", Error.TooLarge },
@@ -2999,7 +3130,7 @@ test "calc: each function's interval holds its value, and narrows with more bits
 }
 
 test "calc: hard values take a moment, not long" {
-    const cases = [_][]const u8{ "pi^pi", "sin(1e6)", "sin(10^1000)", "sin(10^5000)", "exp(99999.5)", "ln(10^100000)", "atan(pi*10^-1000)", "sin(pi*10^-2000+1/2)", "\u{221a}(10^40+1)" };
+    const cases = [_][]const u8{ "(1+1/1e9)^1e9", "9^9^9", "pi^(10^9)", "pi^pi", "sin(1e6)", "sin(10^1000)", "sin(10^5000)", "exp(99999.5)", "ln(10^100000)", "atan(pi*10^-1000)", "sin(pi*10^-2000+1/2)", "\u{221a}(10^40+1)" };
     for (cases) |src| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -3008,4 +3139,52 @@ test "calc: hard values take a moment, not long" {
         try testing.expect(!w.approx);
         try testing.expect(millisSince(t0) < 20_000);
     }
+}
+
+test "calc: a power too large to be exact is written in digits, and small ones stay exact" {
+    // The exact answer of each of these is a whole number or a fraction
+    // of millions or billions of digits. Their first figures, from
+    // Python's decimal (prec 100, Emax 10^15):
+    const cases = [_][2][]const u8{
+        // 2.71828182709990432237664402386033286282501316408961859406939
+        .{ "(1+1/1e9)^1e9", "2.71828182709990432237664402386\u{2026}" },
+        // 9.0498173063608003013964026677087073562487623880180026759109E+3010299
+        .{ "2^(10^7)", "9.04981730636080030139640266770\u{2026}e+3010299" },
+        // 1.1049946823756706658932674578316163700301430567311046967026E-3010300
+        .{ "(1/2)^(10^7)", "1.10499468237567066589326745783\u{2026}e-3010300" },
+        // 4.2812477317574704803698711593056352133905548224144351417475E+369693099
+        .{ "9^9^9", "4.28124773175747048036987115930\u{2026}e+369693099" },
+        // -2.7182818298181861494765483462369768866853460269146317581590
+        .{ "(-(1+1/1e9))^(1e9+1)", "-2.71828182981818614947654834623\u{2026}" },
+        // -1.8099634612721600602792805335417414712497524776036005351821E+3010300
+        .{ "(-2)^(10^7+1)", "-1.80996346127216006027928053354\u{2026}e+3010300" },
+        // 4.9446306247541824510736123110817839674699636593640396753011E+497149872
+        .{ "pi^(10^9)", "4.94463062475418245107361231108\u{2026}e+497149872" },
+        // 1.3453488251275800851362856972868577651386790040122234086528E+1505150
+        .{ "\u{221a}2^(10^7+1)", "1.34534882512758008513628569728\u{2026}e+1505150" },
+        // A power of ten on a digit's edge: never seen to be exactly it.
+        .{ "10^(10^6)", "\u{2248} 1e+1000000" },
+    };
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const w = try calculate(arena.allocator(), c[0], 30, null);
+        testing.expectEqualStrings(c[1], w.text) catch |err| {
+            std.debug.print("calc: {s}\n", .{c[0]});
+            return err;
+        };
+        try testing.expect(!w.whole);
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = try calculate(a, "2^10", 30, null);
+    try testing.expectEqualStrings("1024", k.text);
+    try testing.expect(k.whole);
+    const f = try calculate(a, "(2/3)^3", 30, null);
+    try testing.expectEqualStrings("0.(296)", f.text);
+    try testing.expectEqualStrings("8/27", f.fraction);
+    // Under the bound, a power is still a fraction: 2^100000 is exact.
+    try testing.expect((try eval(a, "2^100000", null)).isRational());
+    try testing.expect(!(try eval(a, "2^(10^7)", null)).isRational());
 }

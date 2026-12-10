@@ -8,7 +8,7 @@ const Canvas = @import("canvas.zig").Canvas;
 
 /// A text role: the system font's sizes. Values match the wire's
 /// FontRole, which the frame maps at its boundary.
-pub const Role = enum(u8) { ui = 0, title = 1, mono = 2 };
+pub const Role = enum(u8) { ui = 0, title = 1, mono = 2, display = 3 };
 
 pub const Metrics = struct {
     /// Row-to-row advance.
@@ -88,7 +88,11 @@ pub const Fixed = struct {
         return n;
     }
     fn cellH(self: *const Fixed, role: Role) usize {
-        return if (role == .title) self.cell_h + self.cell_h / 2 else self.cell_h;
+        return switch (role) {
+            .title => self.cell_h + self.cell_h / 2,
+            .display => 2 * self.cell_h,
+            else => self.cell_h,
+        };
     }
     fn measure(ctx: *anyopaque, role: Role, s: []const u8) usize {
         const self: *Fixed = @ptrCast(@alignCast(ctx));

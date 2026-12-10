@@ -147,6 +147,7 @@ var scale: f32 = 1.0;
 var ui_base: f32 = 16;
 var title_base: f32 = 22;
 var mono_base: f32 = 15;
+var display_base: f32 = 36;
 // The appearance axes (theme + accessibility), from the same settings
 // layer; a GUI client queries these to resolve its colour palette.
 var theme: shared.Theme = .dark;
@@ -176,7 +177,7 @@ var mono_fam: NameBuf = .{};
 
 fn roleFamilyName(role: u64) []const u8 {
     return switch (role) {
-        @intFromEnum(shared.FontRole.title) => title_fam.get(),
+        @intFromEnum(shared.FontRole.title), @intFromEnum(shared.FontRole.display) => title_fam.get(),
         @intFromEnum(shared.FontRole.mono) => mono_fam.get(),
         else => ui_fam.get(),
     };
@@ -185,6 +186,7 @@ fn roleBase(role: u64) f32 {
     return switch (role) {
         @intFromEnum(shared.FontRole.title) => title_base,
         @intFromEnum(shared.FontRole.mono) => mono_base,
+        @intFromEnum(shared.FontRole.display) => display_base,
         else => ui_base,
     };
 }
@@ -281,6 +283,7 @@ fn applyLayers(user_text: []const u8) void {
     ui_base = 16;
     title_base = 22;
     mono_base = 15;
+    display_base = 36;
     if (eff.get("scale")) |x| if (numF(x)) |f| {
         if (f >= 0.5 and f <= 6.0) scale = f;
     };
@@ -292,6 +295,9 @@ fn applyLayers(user_text: []const u8) void {
     };
     if (eff.get("mono")) |x| if (numF(x)) |f| {
         mono_base = f;
+    };
+    if (eff.get("display")) |x| if (numF(x)) |f| {
+        display_base = f;
     };
     if (eff.get("ui_family")) |x| if (strOf(x)) |s| ui_fam.set(s);
     if (eff.get("title_family")) |x| if (strOf(x)) |s| title_fam.set(s);

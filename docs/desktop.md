@@ -94,22 +94,36 @@ by the system's description of it.
 **Calculator** works sums out exactly. It keeps every number as a
 fraction of whole numbers, so `0.1 + 0.2` is `0.3`, and a third
 multiplied by three is `1`. Type the sum or press its keys, and
-**=** or Enter.
+**=** or Enter. Typing and keys mix: a key adds to what is typed.
 
-An answer that repeats is shown with the repeating part in brackets
-(`0.(3)`), and under it the fraction it is exactly (`1/3`). One too
-long to show ends in `…`: the digits shown are all right, and the
-last is not rounded. After **=**, an operator carries on from the
-answer itself and not from the digits that were shown.
+At the top is the display: the last sum, the sum being written, the
+answer in large figures, and under it how exact the answer is. A long
+answer is drawn smaller rather than cut. An answer that repeats is
+shown with the repeating part in brackets (`0.(3)`), and under it the
+fraction it is exactly (`1/3`). One too long to show ends in `…`: the
+digits shown are all right, and the last is not rounded. After **=**,
+an operator carries on from the answer itself and not from the digits
+that were shown, and **ans** puts the last answer into a sum.
 
-It adds, subtracts, multiplies, divides, takes powers (`^`) and
-percentages, and typed into the field it takes roots (`sqrt(2)` or
-`√2`), `pi` and `e`, `ln`, `log`, `exp`, `sin`, `cos`, `tan` and
-their inverses, in radians or with `°` after a number. These are kept
-exactly where they can be: `√2 × √2` is `2`, `sin(30°)` is `0.5`,
-and under a root's digits it says what it is exactly (`2√2`). Where
-the answer is not a fraction its digits are worked out to be certain,
-and the ones shown are all right and end in `…`.
+It adds, subtracts, multiplies, divides, takes powers (`^`, `x²`) and
+percentages, and takes roots (`√`), `π` and `e`, `ln`, `log`, `sin`,
+`cos` and `tan`, in radians or with `°` after a number. **inv** turns
+the trigonometry keys into `asin`, `acos` and `atan`, and `ln` and
+`log` into `exp` and `10^x`. A function key writes its name and a
+bracket, `sin(`; close it with `)`. Pressed after a number, a
+function or a constant is multiplied by it: `2` then `π` is `2×π`.
+These are kept exactly where they can be: `√2 × √2` is `2`,
+`sin(30°)` is `0.5`, and under a root's digits it says what it is
+exactly (`2√2`). Where the answer is not a fraction its digits are
+worked out to be certain, and the ones shown are all right and end in
+`…`. A power too large to write out whole, `2^(10^7)`, is shown as its
+first digits and where the point goes.
+
+Beside the keys is the history: the last eight sums and what they
+came to. Press one to bring its sum back into the field, to work on
+or to work out again. It is the window's own, and goes when the
+window closes. Made larger, the window gives the keys and the history
+the room.
 
 One kind of answer is not certain. A sum that is really a short
 number, such as `sin(1)^2 + cos(1)^2`, which is 1, can be worked to

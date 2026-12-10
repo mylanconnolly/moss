@@ -55,6 +55,14 @@ pub const ButtonStyle = struct {
     primary: bool = false,
     /// The destructive fill: a button that deletes or discards.
     danger: bool = false,
+    /// A quiet button: flat, in the surface colour a step below a raised
+    /// one, with no highlight — the secondary keys of a keypad, which
+    /// should read as a group apart from the main ones.
+    quiet: bool = false,
+    /// An accented button: raised, its label in the primary colour — a
+    /// keypad's operators, set apart from its digits without the weight
+    /// of a primary fill.
+    accent: bool = false,
     disabled: bool = false,
     /// The pointer is over it (the fill lifts) / it is held down over it
     /// (the fill sinks) — the feedback a hand expects before the release
@@ -74,8 +82,8 @@ pub const ButtonStyle = struct {
 /// says what it is; hover lifts the fill and a press sinks it.
 pub fn button(b: Brush, r: Rect, label: []const u8, icon: ?icons.Icon, style: ButtonStyle) void {
     const p = b.pal;
-    var bg = if (style.disabled) (if (style.pill) p.surface_hi else p.surface) else if (style.primary) p.primary else if (style.danger) p.danger else p.surface_hi;
-    const ink = if (style.disabled) p.text_muted else if (style.primary and !style.disabled) p.primary_ink else if (style.danger) p.danger_ink else p.text;
+    var bg = if (style.disabled) (if (style.pill) p.surface_hi else p.surface) else if (style.primary) p.primary else if (style.danger) p.danger else if (style.quiet) p.surface else p.surface_hi;
+    const ink = if (style.disabled) p.text_muted else if (style.primary and !style.disabled) p.primary_ink else if (style.danger) p.danger_ink else if (style.accent) p.focus else p.text;
     if (!style.disabled and style.hovered) bg = palette.shade(bg, 9, 8);
     if (!style.disabled and style.pressed and style.hovered) bg = palette.shade(bg, 4, 5);
     const radius = if (style.pill) r.h / 2 else control.radius;
@@ -88,7 +96,7 @@ pub fn button(b: Brush, r: Rect, label: []const u8, icon: ?icons.Icon, style: Bu
     b.canvas.panel(r.x, r.y, r.w, r.h, radius, bg, ring, ring_w);
     // A soft top highlight inside the rounded fill — a hint of depth, not
     // a hard bar (kept clear of the corners so it never pokes past them).
-    if (!style.pill) b.canvas.fillRect(r.x + radius, r.y + ring_w, r.w -| (2 * radius), 1, palette.shade(bg, 6, 5));
+    if (!style.pill and !style.quiet) b.canvas.fillRect(r.x + radius, r.y + ring_w, r.w -| (2 * radius), 1, palette.shade(bg, 6, 5));
     const size = b.icon_px;
     const has_icon = icon != null and r.w >= size + 16 + (if (label.len > 0) b.width(label) + @as(usize, 8) else 0);
     const inset: usize = if (has_icon) size + 8 else 0;
@@ -102,7 +110,17 @@ pub const FieldStyle = struct {
     focused: bool = false,
     /// A password: every character shows as a dot.
     secret: bool = false,
+    /// Text that fits sits at the field's right end, as a calculator's
+    /// figures do; text that does not scrolls as usual.
+    end: bool = false,
 };
+/// How far right a field's text is moved: by the room left over when
+/// `end` and everything shown fits. The click that places the caret
+/// subtracts the same.
+pub fn fieldShift(b: Brush, w: usize, shown: []const u8, end: bool) usize {
+    if (!end) return 0;
+    return fieldRoom(w) -| b.width(shown);
+}
 /// Where a field's text starts inside its box, and the room it has: the
 /// hit test that places a caret from a click uses the same two numbers.
 pub const field_inset: usize = 8;
@@ -128,7 +146,7 @@ pub fn field(b: Brush, r: Rect, ed: *text.Editor, style: FieldStyle) void {
         if (b.width(shown[ed.first..next]) > room) break;
         last = next;
     }
-    const x = r.x + field_inset;
+    const x = r.x + field_inset + (if (ed.first == 0 and last == ed.len) fieldShift(b, r.w, shown, style.end) else 0);
     const y = r.y + (r.h -| b.line()) / 2;
     const lo = @max(ed.first, ed.low());
     const hi = @min(last, ed.high());
@@ -749,6 +767,26 @@ fn countColor(c: *const Canvas, r: Rect, color: u32) usize {
     return n;
 }
 
+test "a quiet button is flat in the surface colour, and an accented one has accent ink" {
+    var bench: Bench = .{};
+    const b = bench.brush();
+    const p = b.pal;
+    const r: Rect = .{ .x = 10, .y = 10, .w = 120, .h = controlHeight(b) };
+    button(b, r, "sin", null, .{ .quiet = true });
+    try std.testing.expectEqual(p.surface, bench.canvas.at(20, r.y + 4));
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, r, p.surface_hi));
+    try std.testing.expectEqual(p.border, bench.canvas.at(r.x + r.w / 2, r.y)); // still outlined
+    try std.testing.expect(countColor(&bench.canvas, r, p.text) > 0); // the label in body ink
+    // The primary fill wins over quiet, as it does over the default.
+    button(b, r, "=", null, .{ .quiet = true, .primary = true });
+    try std.testing.expectEqual(p.primary, bench.canvas.at(20, r.y + 4));
+    // Accented: the raised fill, the label in the accent colour.
+    button(b, r, "+", null, .{ .accent = true });
+    try std.testing.expectEqual(p.surface_hi, bench.canvas.at(20, r.y + 4));
+    try std.testing.expect(countColor(&bench.canvas, r, p.focus) > 0);
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, r, p.text));
+}
+
 test "a button is a panel in its fill with a legible label, muted when disabled" {
     var bench: Bench = .{};
     const b = bench.brush();
@@ -810,6 +848,26 @@ test "a field paints its text, its selection inverted, and a caret only when foc
     ed.seed("*******");
     field(b, r, &ed, .{});
     try std.testing.expectEqual(dots_ink, countColor(&bench.canvas, r, b.pal.text));
+}
+
+test "a field whose text sits at its end moves it right while it fits, and scrolls as usual when not" {
+    var bench: Bench = .{};
+    const b = bench.brush();
+    var ed: text.Editor = .{};
+    ed.seed("12");
+    const r: Rect = .{ .x = 0, .y = 0, .w = 120, .h = 24 };
+    field(b, r, &ed, .{ .end = true });
+    // Two 8-pixel cells end at the room's edge: 8 + (100 - 16) .. 8 + 100.
+    const room = fieldRoom(r.w);
+    try std.testing.expectEqual(room - 16, fieldShift(b, r.w, "12", true));
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, .{ .x = field_inset, .y = 4, .w = room - 16, .h = 16 }, b.pal.text));
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = field_inset + room - 16, .y = 4, .w = 16, .h = 16 }, b.pal.text) > 0);
+    try std.testing.expectEqual(@as(usize, 0), fieldShift(b, r.w, "12", false));
+    // Too long to fit: no shift, the first cell at the inset.
+    ed.seed("0123456789012345678901234567890123456789");
+    ed.move(0, false);
+    field(b, r, &ed, .{ .end = true });
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = field_inset, .y = 4, .w = 8, .h = 16 }, b.pal.text) > 0);
 }
 
 test "the tab strip lifts and underlines the selected tab and hits its close target" {

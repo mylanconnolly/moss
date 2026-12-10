@@ -7592,7 +7592,9 @@ one answer whose digits are not promised. A division by an interval
 that holds zero, or a root or logarithm of one that reaches below it,
 is retried the same way and, still undecided at the end, refused as
 `cannot_tell` rather than guessed. Bounds: `e^r` with `|r|` past
-100,000 is `too_large`, as is any end past `max_bits` either way, and
+100,000 is `too_large`, as is any end past `iv_max_bits` (2^40 bits)
+either way, a value nearer zero than `max_bits` bits where a function
+would work in that many more (`sin(2^-(10^7))`), and
 an interval that at the last try is still too wide for one digit
 (`e^10000 + 1 - e^10000`: the 1 is 14,000 bits below the rest);
 trigonometry of angles past 2^20000; trees deeper than 400. A
@@ -7624,10 +7626,79 @@ digits; 320 single function values must lie inside the interval at
 sums that must come out as exact fractions, the `≈` cases, every
 refusal, and the hard values' time.
 
+**Whole powers too large to be exact** (third pass, the same day).
+`(1 + 1/1e9)^1e9` was refused as `too_large`: a fraction to a whole
+power is worked out exactly, and that one has billions of digits. Its
+first thirty are no harder to have than `e`'s. A whole power whose
+exact answer would pass `max_bits` (or whose exponent does not fit a
+u32) is now kept as the power, a `.powi` node, when the exponent fits
+an i64, and worked out as an interval by repeated squaring, outward
+rounding at each step (about log2 n bits more than the answer, which
+the doubling loop supplies). A negative base takes its sign from the
+squaring; a negative exponent is one over the power. The same holds
+for `(q·√n)^k` and `(q·π)^k`; powers of e keep their own bound.
+Small powers stay exact fractions (`2^10 = 1024`, `(2/3)^3 = 8/27`).
+The interval engine's magnitude bound is its own, `iv_max_bits` =
+2^40 bits either way (two exponents' sum stays far inside an i64),
+not `max_bits`; so `9^9^9` is `4.28124773175747048036987115930…e+369693099`
+in 2 ms, and `2^(10^7)` is `9.04981730636080030139640266770…e+3010299`,
+both against Python's `decimal`. Writing such a value never builds
+its integer: an interval past `max_bits` is divided by an interval
+power of ten (`decScaled`) and the shift added to the exponent; the
+`≈` path does the same. Still refused: an exponent past an i64
+(`2^(2^70)`), a magnitude past 2^40 bits (`9^9^9^9`, `pi^(10^12)`).
+`10^(10^6)` is exactly on a digit's edge and comes out `≈ 1e+1000000`,
+honest but not the `1e+1000000` it is.
+
 **The window** keeps the sum as text and asks `calc` for its value.
 An answer is carried forward as the sum that made it, in brackets,
 never as the digits it was shown with: a third carried forward and
 multiplied by three is 1. `guishell` presses that out on the keys.
+
+Rebuilt the same day (the user: "We should also improve the
+calculator display"). At the top, one panel, every line at its
+right: the last sum, small and muted; the field the sum is written
+in; the answer in the new `display` text role (36 logical pixels, the
+title family); and a line on how exact it is (`exactly 1/3`, `exactly
+π`, "It goes on: every digit shown is right.", or why a sum is
+refused). The answer `shrink`s: too wide for one line of the display
+role it is drawn in the title role, then in body text, wrapped, and it
+keeps the height of one display line either way, so the keys never
+move as it changes; a 30-figure answer is two body lines at most,
+which fit. Below, a 5-column grid of keys that fill their cells:
+three rows of functions (`inv` turns `sin cos tan ln log` into `asin
+acos atan exp 10^x`; `π √ x² ^ ( ) ° e`, and `ans`, the last answer
+as its sum), then digits raised, operators accented, `C`, `Del` and
+`Copy` quiet, `=` the primary fill. A function key writes its name and
+a bracket (`sin(`); a key that begins a value (a function, `√`, `π`,
+`e`, `(`, `ans`) pressed after one (a digit, `)`, `π`, `e`, `%`, `°`)
+writes a `×` first, so 2 then π is `2×π`: `calc` itself takes no
+multiplication by juxtaposition, deliberately. Beside the keys, the
+history: the last eight sums and answers, newest first, a `list`; a
+row pressed brings its *sum* back into the field. Maximized, the grid
+grows (every row taller, every key filling it) and the history takes
+the height beside it. `guishell` presses `0.1+0.2`, `1÷3` then `×3`,
+`1÷0`, `√2×√2 = 2` and `π`, takes the screenshot with π cut to 30
+figures and five sums in the history, presses the fourth row and `=`
+(`1÷3 = 0.(3)` again), maximizes and checks `=` moved down with the
+grid, then types `sqrt(8)/sqrt(2)`.
+
+What the toolkit gained for it, each a general option documented in
+`gui.md`: a **`display` font role** (a fourth `FontRole`, served by
+fontsvc at `display` in `font.msh`, so the accessibility scale and a
+user's layer apply to it like the others); a label's **`shrink`**
+(above) and, wrapped, its lines aligned by its `align`; a button's
+**`fill`** (as wide as its place and as tall as any height offered
+beyond its own) and two **variants**, `quiet` (flat, the surface
+colour) and `accent` (raised, the label in the accent colour); a
+field's **`align: "end"`** (text that fits sits at the right end; the
+click that places the caret subtracts the same shift, `paint.fieldShift`);
+and a **grid that grows**: with `grow` on the grid it takes the height
+it is offered and shares the extra evenly among its rows, offering each
+cell its row's height. A grid without `grow` is never offered height,
+so every existing grid lays out as it did (host test in `layout.zig`).
+The shared glyph atlas has no eviction; the display role at 1.5× (54
+pixels) took the guishell session's shelves to row 178 of 512.
 
 Lessons: (1) msh strings have no `\u{…}` escape; a key labelled
 `u{00f7}` was the result, found by the drill not finding the key.
@@ -7653,11 +7724,21 @@ the interval (every term rises with the argument) halved the tests'
 time. (7) The symbolic layer is products of one kind: `ln 2 + ln 3`
 is a tree, so `e^(ln 2 + ln 3)` is `≈ 6`, not 6.
 
+Lessons from the window: (8) a list's `w` is a width in pixels unless
+the list `fit`s; the history's `w: 3` and `w: 2` were three and two
+pixels, and every cell was an ellipsis. (9) A list's selection is an
+index: with each new sum at the top, the band stayed on the row that
+had been pressed and marked a different sum. The history's `key`
+changes with every sum, which puts the selection back on the newest.
+
 Not done: a sum of different kinds is a tree, so `ln 2 + ln 3` is not
 `ln 6` and `(√2 + √3)^2 - 2√6` is `≈ 5`; no degree mode (`°` after a
-number instead); no keys for the functions; a history of sums; the
-keys do not fill their cells; an answer's decimal mark and the
-keypad's are a full stop in every locale, and a comma is refused.
+number instead); the history is the window's alone and goes when it
+closes; the display's exactness line can wrap to two lines at a
+large text scale with a long fraction, and a third line would scroll
+the window (none of the drills run the Calculator at 1.0× or 2×); an
+answer's decimal mark and the keypad's are a full stop in every
+locale, and a comma is refused.
 
 ### Users: the accounts, in a window (as built, 2026-12-10)
 
