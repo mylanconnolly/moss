@@ -177,6 +177,7 @@ Starting and talking to other programs, the system's units, installing and updat
 | [`log-limits`](log-limits.md) | How much of the machine's log is kept on the disk, and by what limits. |
 | [`log-limits-set`](log-limits-set.md) | Change how much of the machine's log is kept. |
 | [`log-rows`](log-rows.md) | The machine's log, as rows for a list widget. |
+| [`log-save`](log-save.md) | Save a boot's log where the user chooses, however large it is. |
 | [`log-text`](log-text.md) | The newest lines of a boot's log, as one text. |
 | [`lookup`](lookup.md) | Get a handle to a service a node has published. |
 | [`machine-launch`](machine-launch.md) | Start one of the machine's units through the machine's init. |

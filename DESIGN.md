@@ -7537,6 +7537,68 @@ limit; a seventeenth made the unit invalid and the desktop never came
 up (`max_gives` is 20 now). Every application written in msh logs as
 `mshrun`, so the source picker does not tell one from another.
 
+### The kept log: trouble at once, whole boots saved, names, zones (as built, 2026-12-10)
+
+The finishing round on the kept log, agreed with the user.
+
+**Trouble is written at once.** A line was on the disk up to three
+seconds after it was logged: up to a second for the keeper's batch,
+then up to two for the filesystem's commit bell. The keeper now reads
+the ring four times a second (a read that finds it where it was is one
+call and nothing else), still writes once a second, and when it reads
+a line that says something went wrong it writes at once and asks the
+filesystem to commit (`sync` on its own view: what `shutdown()` and a
+saved document already use; any view may ask). "Something went wrong"
+is only what the system already says reliably (`logkeep.isTrouble`,
+tested against lines from the drills' logs): the kernel's `[warn ]`
+and `[error]` (a fault and the killing, its frames, an SMMU refusal),
+the kernel's `spawn by X refused:`, init's `unit died`, `essential
+unit exited`, `drill step failed`, `step failed`, a program's `: out
+of memory`, and `gui: update crashed`. A unit that is closed exits 0
+and ran out of restarts the same way as one that failed, so init now
+says which: `init: unit failed (exit N) and has no restarts left` for a
+non-zero exit (trouble), the old line for exit 0 (not). Programs'
+own warnings carry no level in the ring and are not matched. `Pace`
+bounds it: one forced commit each 250 ms, eight in ten seconds, then
+the usual pace until the window has passed, said once.
+
+No kernel change: the ring has a doorbell only for the console's
+owner (the UART driver claims it), and a second claimant is not what
+it is for. The windows are therefore: a trouble line about 250 ms
+plus a write and a commit; any other line up to about three seconds
+and a quarter. Measured, not just argued: `gboom` kills the machine
+one second after its window's update crashes, and its second boot
+reads the crash back from the first's kept log; with the forced commit
+turned off (`burst = 0`) the same drill read "no".
+
+**A whole boot saved.** The Save dialog's 256 KB is the file picker's
+buffer (`shared/filepicker.zig`, `max_bytes`), the size of one
+document moved through it. The picker now also takes `append` (the
+same client, the document it saved last, its end; `last` commits):
+`log-save` saves an 8 KB first part through the dialog, then the rest
+256 KB at a time, so a boot of any size is never held whole by the
+app or the picker. The app still holds no view of the home and the
+session none writable of `state/log`; the picker still writes only
+the file the user chose. Parts after the first are not one
+replacement: a stop in the middle leaves what was written. A line cut
+short in the middle of a character is written with `?`, as the
+picker saves UTF-8 only. Saved text is UTC, and its first line says
+so.
+
+**Names.** A domain's name is the image header's, which the kernel
+reads from the stage its spawner hands it. The stage is the spawner's
+to fill, so init now writes a script unit's own name there
+(`nameDomain`): the parent names the child as it chose its image, and
+a program cannot name itself. The log's sources are `console`,
+`topbar`, `calculator` rather than `mshrun`; workers a script spawns
+are still `mshrun`. Nothing in the drills read the old source.
+
+**Zones.** The locale service answers `at` (an instant's offset and
+abbreviation in the session's zone, the `now` reply for another
+time); Logs is handed the locale channel and shows each time on the
+session's clock, asking once per hour of log, and names the zone in
+the column's title. Records and saved files stay UTC.
+
 ### How full a home is (as built, 2026-12-10)
 
 Asked for by the user: "display home usage as a percentage. maybe a

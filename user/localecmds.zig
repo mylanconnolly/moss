@@ -53,6 +53,30 @@ pub fn on() bool {
     return chan != 0 and buf_ok;
 }
 
+/// The session's zone at an instant, for a program that shows recorded
+/// times (the log's): seconds east of UTC, and what the zone called it
+/// (`CST`), at most 15 bytes. Null without the locale service.
+pub const ZoneAt = struct { offset: i64, abbrev: [16]u8 = undefined, abbrev_len: usize = 0 };
+
+pub fn zoneAt(unix: i64) ?ZoneAt {
+    if (!on() or unix < 0) return null;
+    const rep = switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, chan, .{ .at = .{ .unix = @bitCast(unix) } }, 0)) {
+        .ok => |rep| switch (rep) {
+            .now => |n| n,
+            else => return null,
+        },
+        .err => return null,
+    };
+    var z: ZoneAt = .{ .offset = @bitCast(rep.offset) };
+    const text = buf[0..@intCast(@min(rep.flags >> 1, buf_len))];
+    var parts = std.mem.splitScalar(u8, text, '\n');
+    _ = parts.first();
+    const ab = parts.next() orelse "";
+    z.abbrev_len = @min(ab.len, z.abbrev.len);
+    @memcpy(z.abbrev[0..z.abbrev_len], ab[0..z.abbrev_len]);
+    return z;
+}
+
 // -------------------------------------------------------------- arguments
 
 fn numOf(v: Value) ?f64 {

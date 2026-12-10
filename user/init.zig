@@ -783,6 +783,20 @@ fn applicable(u: *const Unit, depth: u32) bool {
     return true;
 }
 
+/// A unit that runs a script is named after the unit, not the script
+/// runner: its lines in the log are `[calculator]`, not `[mshrun]`. The
+/// kernel takes a domain's name from the image header in the stage the
+/// spawner hands it, and the stage is init's: the parent names the
+/// child, as it chose its image. A program cannot name itself.
+fn nameDomain(u: *const Unit) void {
+    if (u.script.len == 0 or u.name.len == 0) return;
+    const off = @offsetOf(shared.UserImageHeader, "name");
+    const field = stage.slice(off + 16)[off..][0..16];
+    @memset(field, 0);
+    const n = @min(u.name.len, 16);
+    @memcpy(field[0..n], u.name[0..n]);
+}
+
 /// Spawn a unit and wire it: stage the image, spawn with its grants and
 /// budget, hand it every `give` over its boot channel, go, then the
 /// post-boot steps (certification, the store install).
@@ -794,6 +808,7 @@ fn activate(u: *Unit) bool {
         warnLine("init:   the image is ", loader.Stage.last_refusal);
         return false;
     }
+    nameDomain(u);
     const ch = usys.chanCreate();
     if (ch.err != .ok) return false;
     const r = usys.spawnCpu(spawner, stage.handle, u.arg, ch.data[0], u.flags | shared.SpawnFlags.chan_side_a, usys.kbLimits(u.kobj_kb, u.user_kb), usys.cpuBudget(u.cpu_permille, u.cores));
@@ -1449,7 +1464,14 @@ fn superviseDeaths() void {
             continue;
         }
         if (u.restarts >= u.max_restarts) {
-            warnLine("init: unit exceeded its restart budget; leaving it down: ", u.name);
+            // An application that is closed exits 0 and has no restarts:
+            // that is not trouble. One that failed says how, so the log
+            // keeper (which writes trouble to the disk at once) and a
+            // reader can tell the two apart.
+            if (u.last_exit != 0) {
+                var why: [96]u8 = undefined;
+                warnLine(std.fmt.bufPrint(&why, "init: unit failed (exit {d}) and has no restarts left; leaving it down: ", .{u.last_exit}) catch "init: unit failed and has no restarts left; leaving it down: ", u.name);
+            } else warnLine("init: unit exceeded its restart budget; leaving it down: ", u.name);
             letGo(u);
             continue;
         }
@@ -2182,9 +2204,10 @@ fn logLine(prefix: []const u8, name: []const u8) void {
 
 /// The same line, said whatever the level: something failed or was refused.
 fn warnLine(prefix: []const u8, name: []const u8) void {
-    var line: [96]u8 = undefined;
-    const n = @min(prefix.len + name.len, line.len);
-    @memcpy(line[0..prefix.len], prefix);
-    @memcpy(line[prefix.len..n], name[0 .. n - prefix.len]);
+    var line: [160]u8 = undefined;
+    const pl = @min(prefix.len, line.len);
+    const n = @min(pl + name.len, line.len);
+    @memcpy(line[0..pl], prefix[0..pl]);
+    @memcpy(line[pl..n], name[0 .. n - pl]);
     _ = usys.warn(glog, line[0..n]);
 }

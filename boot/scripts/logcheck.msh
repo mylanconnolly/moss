@@ -1,0 +1,14 @@
+# The kept-log check of the `gboom` drill. The drill's first boot is
+# stopped hard (the runner kills the machine a second after the
+# window's update crashes); the log keeper writes such a line, and has
+# it committed, at once. On the second boot this step reads the first as an
+# administrator's Logs would (`log-boots`, `log-text`, through a
+# read-only view of state/log) and says whether the crash is in it. On
+# the first boot it says no: the crash has not happened yet.
+match (log-boots | where boot == 1 | first) {
+  nothing => (log "logcheck: boot 1 is not kept")
+  $b => {
+    let t = (log-text $b.id "gui: update crashed" "" 4096)
+    log ("logcheck: boot 1 has its crash kept: " + (match ($t.matched > 0) { true => "yes"; _ => "no" }))
+  }
+}

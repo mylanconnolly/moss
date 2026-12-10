@@ -36,13 +36,21 @@ source is matched against a line's source exactly.
 
 ## Answers
 
-A record `{ rows, available, total, shown, summary, sources, boot }`.
+A record `{ rows, available, total, shown, summary, sources, boot,
+zone }`.
 `rows` is a list of `{ id, cells, text }`: `id` is the line's position
 in the log (in a kept boot, its record's number) as a string, which
 stays the same as new lines arrive;
 `cells` is the line's time, its source and its message, the message cut
 at 200 bytes; `text` is the whole line. The kernel's own lines have the
-source `kernel`.
+source `kernel`; a program that runs a script has its unit's name.
+
+The time in `cells` is the session's own clock, in the zone the
+locale service holds for the session, when the program was handed it
+and the line's wall-clock time is known; `zone` says which (`CST`,
+`UTC`). Otherwise it is the line's own stamp: UTC, or the time since
+boot (`+12.345`) for a line written before the clock was known. `text`
+is the line as written, in UTC.
 
 `total` is how many lines there are, `shown` how many rows are
 answered, and `summary` is a line of text saying both, and saying so

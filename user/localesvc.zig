@@ -408,9 +408,12 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                 _ = usys.log(glog, std.fmt.bufPrint(&b, "locale: zone {s}", .{zoneName()}) catch "locale: zone set");
                 _ = usys.replyTyped(shared.LocaleResp, chan_h, .ok, 0);
             },
-            .now => {
+            .now, .at => {
                 const c = clientFor(r.badge);
-                const ms = usys.wallMs();
+                const ms: ?u64 = switch (req) {
+                    .at => |a| if (@as(i64, @bitCast(a.unix)) >= 0) a.unix * 1000 else null,
+                    else => usys.wallMs(),
+                };
                 if (c == null or c.?.req_va == 0 or ms == null) {
                     _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .loc_err = .{ .code = 19 } }, 0);
                     continue;

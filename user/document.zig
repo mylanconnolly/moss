@@ -146,6 +146,22 @@ pub const Client = struct {
     pub fn open(self: *Client) !?[]const u8 {
         return self.request(.open);
     }
+    /// A later part of a large save, after `save`: added to the end of
+    /// the document; `last` commits it.
+    pub fn append(self: *Client, text: []const u8, last: bool) !void {
+        if (text.len > p.max_bytes) return error.FileTooLarge;
+        if (self.chan == 0 or self.va == 0) return error.DocumentUnavailable;
+        const bytes: [*]u8 = @ptrFromInt(self.va);
+        @memcpy(bytes[0..text.len], text);
+        switch (usys.callTyped(p.Req, p.Resp, self.chan, .{ .append = .{ .len = text.len, .last = @intFromBool(last) } }, 0)) {
+            .ok => |v| switch (v) {
+                .ok => {},
+                .failed => |f| return fail(f.code),
+                else => return error.InvalidReply,
+            },
+            .err => return error.Unavailable,
+        }
+    }
     pub fn save(self: *Client, text: []const u8, save_as: bool) !bool {
         if (text.len > p.max_bytes) return error.FileTooLarge;
         const bytes: [*]u8 = @ptrFromInt(self.va);

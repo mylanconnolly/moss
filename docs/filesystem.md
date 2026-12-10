@@ -228,11 +228,18 @@ volume: encrypted when the volume is.
 A boot's log goes through these steps:
 
 1. **Written.** The keeper reads the ring from its first byte when it
-   starts and then once a second, and appends what it read. The
-   filesystem commits within two seconds. On a restart or shut down
-   from the menu, init asks the keeper to write what it has read before
-   the filesystem commits for the last time, so nothing up to that
-   request is lost.
+   starts and then four times a second, and writes what it read once a
+   second; the filesystem commits within two seconds of that. A line
+   that says something went wrong is written at once and committed: the
+   kernel's warnings and errors (a domain's fault, its killing), init's
+   word that a unit died, failed or an essential one exited, a spawn
+   refused for want of room, a program out of memory, a window whose
+   update crashed (`isTrouble` in `lib/logkeep.zig`). At most one such
+   commit each 250 ms, and eight in ten seconds: past that, a service
+   crashing in a loop is written at the usual pace and the keeper says
+   so once. On a restart or shut down from the menu, init asks the
+   keeper to write what it has read before the filesystem commits for
+   the last time, so nothing up to that request is lost.
 2. **Trimmed.** A boot keeps at most `max_boot` (2 MB): its first half,
    then the newest two quarters. The middle of a boot that wrote more
    is dropped, and the reader says so where it was.
@@ -253,9 +260,13 @@ are not in `conf/app` with the other system settings because a view of
 `conf/app` would let the keeper read the rest of it, the saved
 wireless networks' keys among them.
 
-What is not kept: a kernel panic or a hang stops the keeper with
-everything else, so the last second or two before one, and the
-panic's own lines, are not on the disk. A boot with no system volume
+How long a line can be lost for: a line that says something went
+wrong is on the disk about a quarter of a second after it is logged
+(the next look at the ring, a write and a commit); any other line
+within about three seconds (a second to be written, two to be
+committed). What is not kept: a kernel panic or a hang stops the
+keeper with everything else, so the lines in those windows before one,
+and the panic's own lines, are not on the disk. A boot with no system volume
 keeps nothing, and the keeper says so once.
 
 The files, in `state/log`, sort by name:
@@ -284,7 +295,10 @@ build and board (from `conf/build.msh`), and when the boot began
 boot (from 1, one more a line), the time since the boot began, the
 wall clock's time (`-` while it was not known), and the line as the
 kernel wrote it without its own stamp: the source in brackets, then
-the message. The kernel's own lines have their level as the source.
+the message. The kernel's own lines have their level as the source;
+a program's source is its domain's name, which for a program that
+runs a script is its unit's name (`calculator`, `console`), given by
+the init that started it.
 A boot's number and a record's number together are a place to resume
 reading from, for a program that one day sends the log to another
 machine. There is no level beyond the kernel's: a program's line has

@@ -12,14 +12,15 @@
 # on the way down. A panic or a hang stops it with everything else: the
 # last second or so before one is not kept.
 # Only where there is a system volume to keep it on: the machine's own
-# profiles (the Raspberry Pi's `serial`, the desktop's `guishell`). The
+# profiles (the Raspberry Pi's `serial`, the desktop's `guishell`), and
+# the `gboom` drill's, which stops the machine hard after a fault. The
 # view is optional so that a boot whose volume does not come up starts
 # the keeper anyway, and it says once that nothing is kept.
 {
   image:    logkeep
   grant:    [log, introspect]
   budget:   { user: 4mb }
-  profiles: [serial, guishell]
+  profiles: [serial, guishell, gboom]
   give: [
     { tag: view, fs: state/log, ro: false, mkdir: true, optional: true }
     # What build this is, for each file's header.

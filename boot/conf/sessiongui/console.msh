@@ -7,7 +7,8 @@
 # session init honours the grant only for an administrator's session,
 # and the session manager hands the kept log (and `logctl`, the keeper's
 # endpoint to forget a boot or set the limits) only to one; for anyone
-# else the table says so and shows nothing. The picker is for Save: the
+# else the table says so and shows nothing. The locale service shows the
+# times in the session's zone. The picker is for Save: the
 # app writes nothing itself and holds no view of the home. The file is
 # still `console` (the unit's name, which drills and a user's own
 # conf/units/ may name). Non-essential.
@@ -23,6 +24,7 @@
     { tag: display, session: true }
     { tag: display_control, session: true }
     { tag: font, session: true }
+    { tag: locale, session: true, optional: true }
     { tag: logs, session: true, optional: true }
     { tag: logctl, session: true, optional: true }
     { tag: picker, unit: filepicker }

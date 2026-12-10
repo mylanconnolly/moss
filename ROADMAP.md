@@ -281,6 +281,25 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Logs: trouble at once, a whole boot saved (2026-12-10, the finishing
+round agreed with the user).** A line that says something went wrong
+(the kernel's warnings and errors, init's word of a death or a
+failure, a refused spawn, out of memory, a crashed window update) is
+written and committed at once, at most every 250 ms and eight times
+in ten seconds; other lines within about three seconds. The keeper
+looks at the ring four times a second (there is no doorbell but the
+console owner's). `gboom` now stops its first boot hard a second after
+the crash and reads it back on the second. Save shown… and Save
+boot… write any amount through the picker's new `append`, the app
+still holding no view of the home (`log-save`). Each script unit's
+domain is named after its unit by init, so the log's sources are
+`console`, `calculator`, not `mshrun`. Logs shows the session's zone
+(the locale service's new `at`); saved files stay UTC and say so.
+Init says `unit failed (exit N)` apart from a clean close (DESIGN:
+The kept log: trouble at once). Open: a program's own warnings carry
+no level and are not trouble; a saved file is not one replacement
+past its first part; the panic's tail (stage two, below).
+
 **Logs, and a kept log (2026-12-10, asked for by the user: there is no
 console channel from the dev machine to the Pi, so when something goes
 wrong there is nothing to show; then "a complete logging lifecycle").**
@@ -318,14 +337,12 @@ decide); the last second or two before a panic or a hang, and the
 panic's own lines, are not kept (a userspace keeper stops with the
 machine; the kernel stays out of the disk's path); the kept log is as
 private as the system volume (encrypted when it is); a program's line
-has no level, only the kernel's do; every msh application logs as
-`mshrun`, so a source cannot tell them apart; a boot's start is
+has no level, only the kernel's do; a boot's start is
 recorded only once the clock is known, and the times are UTC; the
 current boot is taken to be the newest kept one (it is unless the
 keeper did not start); the limits are not in `conf/app` (the keeper
 would see the saved networks' keys there) and `apply` does not set
-them; Copy shown takes 4 KB and Save 256 KB, so a whole 2 MB boot is
-saved only in parts by filter or source.
+them; Copy shown takes 4 KB.
 
 **Permissions (2026-12-10; the sixth and last of the applications
 the user chose on 2026-12-09).** A window that says in words what

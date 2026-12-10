@@ -14,10 +14,13 @@
 //! The lifecycle of a boot's log:
 //!   - written: one record a line, numbered, timed since boot and by
 //!     the wall clock when known, each segment opening with a header
-//!     that says which boot and build it is. Read and written at most
-//!     once a second (sooner when a second's lines fill the buffer), so
-//!     a busy log is not a write per line; the filesystem commits
-//!     within two seconds. At start the ring is read from its first
+//!     that says which boot and build it is. The ring is read four
+//!     times a second; what was read is written once a second (sooner
+//!     when the buffer fills), so a busy log is not a write per line,
+//!     and the filesystem commits within two seconds. A line that says
+//!     something went wrong (`logkeep.isTrouble`: the kernel's warnings,
+//!     a unit's death, a refusal, out of memory) is written at once and
+//!     committed, at most every 250 ms and eight times in ten seconds. At start the ring is read from its first
 //!     byte, so the boot's first lines are kept; if the ring had
 //!     already dropped some, a line says how many bytes.
 //!   - trimmed: a boot holds at most `max_boot` (its first half, then
@@ -102,6 +105,10 @@ var tails: u32 = 0;
 var keeping = false;
 var start_written = false;
 var tidied_ms: u64 = 0;
+/// A line read since the last forced commit says something went wrong.
+var trouble = false;
+var pace: keep.Pace = .{};
+var written_ms: u64 = 0;
 
 /// The keeper's two threads (the timer and requests) take turns.
 var busy = std.atomic.Value(u32).init(0);
@@ -214,6 +221,7 @@ fn record(line: []const u8, epoch_ms: u64, read_wall_ms: u64, read_up_ms: u64) v
     pend[npend] = '\n';
     npend += 1;
     seq += 1;
+    if (keep.isTrouble(line)) trouble = true;
 }
 
 /// Read what the ring has past `from` into records, writing the batch
@@ -544,17 +552,41 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
         unlock();
     }
     if (usys.threadCreate(serve, 0, &serve_stack) != .ok) usys.exit(186);
+    // The ring is looked at four times a second (a read that finds it
+    // where it was costs one call); what was read is written once a
+    // second, or at once when it says something went wrong, and then
+    // committed: the filesystem's own commit would come up to two
+    // seconds later, and trouble is what is most often followed by
+    // the machine stopping.
     while (true) {
         if (keeping) {
             lock();
             pull();
-            writeOut();
-            noteStart();
-            // Age is a matter of days: the limits are applied again every
-            // ten minutes, and on each new segment.
-            if (usys.nowMs() -% tidied_ms > 600_000 or tidied_ms == 0) tidy();
+            const now = usys.nowMs();
+            if (trouble) switch (pace.trouble(now)) {
+                .force => {
+                    trouble = false;
+                    writeOut();
+                    written_ms = now;
+                    if (keeping and !fsc.fsSync(view)) warnf("logkeep: the filesystem did not commit when asked", .{});
+                },
+                .wait_gap => {},
+                .quiet => {
+                    trouble = false;
+                    warnf("logkeep: trouble keeps coming; it is written once a second until it stops", .{});
+                },
+                .later => trouble = false,
+            };
+            if (now -% written_ms >= 1000) {
+                writeOut();
+                written_ms = now;
+                noteStart();
+                // Age is a matter of days: the limits are applied again
+                // every ten minutes, and on each new segment.
+                if (now -% tidied_ms > 600_000 or tidied_ms == 0) tidy();
+            }
             unlock();
         }
-        usys.sleepMs(1000);
+        usys.sleepMs(250);
     }
 }

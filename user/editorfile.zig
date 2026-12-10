@@ -203,6 +203,37 @@ pub fn save(chan: u64, buf: [*]u8, path: []const u8, data: []const u8) Error!voi
     }
 }
 
+/// Add text to the end of an existing document (a large save's later
+/// parts), and commit when `last`. The file must be a file already.
+pub fn append(chan: u64, buf: [*]u8, path: []const u8, data: []const u8, last: bool) Error!void {
+    try validatePath(path);
+    try validateText(data);
+    if (chan == 0) return error.Unavailable;
+    const st = switch (fs.fsStatR(chan, buf, path)) {
+        .ok => |st| st,
+        .err => |err| return convert(err),
+    };
+    if (st.typ != @intFromEnum(shared.FsType.file)) return error.NotFile;
+    const fd = switch (fs.fsOpen(chan, buf, path, 0)) {
+        .fd => |value| value,
+        .err => |err| return convert(err),
+    };
+    defer fs.fsClose(chan, fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const end = @min(data.len, off + shared.fs_max_io);
+        switch (fs.fsWriteAtR(chan, buf, fd, st.size + off, data[off..end])) {
+            .ok => {},
+            .err => |err| return convert(err),
+        }
+        off = end;
+    }
+    if (last) switch (fs.fsSyncR(chan)) {
+        .ok => {},
+        .err => return error.CommitUncertain,
+    };
+}
+
 test "editor file paths stay relative and text stays valid" {
     try validatePath("notes/hello world.txt");
     try validatePath("日記.txt");

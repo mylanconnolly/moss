@@ -13,7 +13,8 @@ const Document = @import("document.zig").Client;
 
 pub const command_names = [_][]const u8{"save-as"};
 
-var picker: u64 = 0;
+/// The session's file picker (`picker`); 0 = none. `log-save` uses it too.
+pub var picker: u64 = 0;
 var log_h: u64 = 0;
 
 pub fn setup(picker_cap: u64, log: u64) void {

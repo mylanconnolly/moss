@@ -12,9 +12,11 @@
 # below the table.
 #
 # Copy line puts the selected line on the clipboard; Copy shown the
-# newest lines shown that fit on it (4 KB). Save… writes the lines
-# shown, the newest 256 KB of them, where the user chooses in the Save
-# dialog: this app holds no view of the home and writes nothing itself.
+# newest lines shown that fit on it (4 KB). Save shown… writes every
+# line that passes the filters, Save boot… the whole boot, where the
+# user chooses in the Save dialog, a part at a time (`log-save`): this
+# app holds no view of the home and writes nothing itself. Saved text
+# is in UTC and says so; the table shows the session's own zone.
 #
 # The log is the whole machine's, so the session's init grants the
 # introspect it needs only to an administrator, and the session manager
@@ -34,6 +36,32 @@
 # one source. boots and lim are read when the window opens and again
 # after a change made here: the earlier boots do not change otherwise.
 # asking is "", "forget" or "limits": the sheet that is open.
+
+# Which boot "Save boot…" saves: an earlier one as it is; for this
+# boot, the log keeper's copy of it (all of it) when there is one, else
+# what the ring holds.
+def whole-boot [state] {
+  match $state.boot {
+    "live" => (match ($state.boots | where current == true | first) { nothing => "live"; $b => $b.id })
+    $b => $b
+  }
+}
+
+# Save a boot's lines (all, or those that pass the filters) where the
+# user chooses, a part at a time: a boot of any size, never held whole.
+def save-lines [state, boot, filter, source] {
+  match (log-save $boot $filter $source (save-name ($state | merge { boot: $boot }))) {
+    ok $s => {
+      log ("console: saved " + $s.name + " lines=" + (str $s.lines) + " bytes=" + (str $s.bytes))
+      $state | merge { note: ("Saved " + (str $s.lines) + " lines as " + $s.name + " (" + (fmt-size $s.bytes) + ").") }
+    }
+    err cancelled => $state
+    err $e => {
+      log ("console: not saved: " + $e)
+      $state | merge { note: $e }
+    }
+  }
+}
 
 # The source to filter by: "" for all of them.
 def chosen-source [state] {
@@ -153,7 +181,7 @@ let final = (gui {
                     tail:     ($live and (not $state.paused))
                     selected: $state.sel
                     empty:    (match $l.available { true => "No line here matches."; _ => "The machine log needs an administrator's session." })
-                    cols:     [{ title: "Time", w: 3 } { title: "Source", w: 2 } { title: "Message", w: 11 }]
+                    cols:     [{ title: ("Time (" + $l.zone + ")"), w: 3 } { title: "Source", w: 2 } { title: "Message", w: 11 }]
                     rows:     $l.rows
                   }
                   { kind: "label", muted: true, wrap: true, text: (match $state.line { "" => $l.summary; $t => $t }) }
@@ -162,7 +190,8 @@ let final = (gui {
             { kind: "row", gap: 8, children: [
                 { kind: "button", id: "copy-line", label: "Copy line", disabled: ($state.line == "") }
                 { kind: "button", id: "copy-shown", label: "Copy shown", disabled: (($l.rows | len) == 0) }
-                { kind: "button", id: "save", label: "Save…", disabled: (($l.rows | len) == 0) }
+                { kind: "button", id: "save", label: "Save shown…", disabled: (($l.rows | len) == 0) }
+                { kind: "button", id: "save-all", label: "Save boot…", disabled: (not $l.available) }
                 { kind: "label", muted: true, flex: 1, text: $state.note }
               ] }
           ]
@@ -255,23 +284,8 @@ let final = (gui {
               _ => ($state | merge { note: "The lines could not be copied." })
             }
           }
-          "save" => {
-            let t = (log-text $state.boot $state.filter (chosen-source $state) 262144)
-            match (save-as (save-name $state) $t.text) {
-              ok $s => {
-                log ("console: saved " + $s.name + " lines=" + (str $t.lines))
-                $state | merge { note: (match ($t.lines < $t.matched) {
-                      true => ("Saved the newest " + (str $t.lines) + " of " + (str $t.matched) + " lines as " + $s.name + " (256 KB at most).")
-                      _ => ("Saved " + (str $t.lines) + " lines as " + $s.name + ".")
-                    }) }
-              }
-              err cancelled => $state
-              err $e => {
-                log ("console: not saved: " + $e)
-                $state | merge { note: $e }
-              }
-            }
-          }
+          "save" => (save-lines $state $state.boot $state.filter (chosen-source $state))
+          "save-all" => (save-lines $state (whole-boot $state) "" "")
           _ => $state
         }
       })

@@ -251,6 +251,9 @@ fn scanKept(b: *const Boot, v: anytype) bool {
         if ((i == 0 and sg != 0) or (i > 0 and b.afters[i] != b.segs[i - 1])) {
             v.line(0, "0 +0.000 - [logkeep] Lines are missing here: this boot's log passed its limit (max_boot), and its start and its newest lines were kept.");
         }
+        if (@hasField(@TypeOf(v.*), "stop")) {
+            if (v.stop) return true;
+        }
         var nb: [40]u8 = undefined;
         const fd = switch (fsc.fsOpen(kept_chan, kept_buf, keep.segName(&nb, b.n, sg), 0)) {
             .fd => |f| f,
@@ -378,7 +381,7 @@ const Rows = struct {
             const text = try a.dupe(u8, r.text[k][0..r.lens[k]]);
             const p = keep.parseLine(text);
             const cells = try a.alloc(Value, 3);
-            cells[0] = .{ .str = p.time };
+            cells[0] = .{ .str = try localTime(a, p) };
             cells[1] = .{ .str = p.source };
             cells[2] = .{ .str = p.message[0..@min(p.message.len, cell_max)] };
             rows[i] = try mshl.toValue(a, .{
@@ -390,6 +393,66 @@ const Rows = struct {
         return .{ .list = rows };
     }
 };
+
+// ------------------------------------------------------------ local time
+/// What the table shows of a line's time: the session's own clock (the
+/// locale service says the zone's offset at each instant, asked once an
+/// hour of log), the time since boot when the wall clock was not known.
+/// The kept records and saved files stay in UTC.
+const OffsetAt = struct { hour: i64, offset: i64 };
+var offsets: [8]OffsetAt = @splat(.{ .hour = std.math.minInt(i64), .offset = 0 });
+var offsets_next: usize = 0;
+var zone_abbrev: [16]u8 = undefined;
+var zone_abbrev_len: usize = 0;
+
+fn offsetAt(unix: i64) ?i64 {
+    const hour = @divFloor(unix, 3600);
+    for (offsets) |o| if (o.hour == hour) return o.offset;
+    const z = localecmds.zoneAt(unix) orelse return null;
+    offsets[offsets_next] = .{ .hour = hour, .offset = z.offset };
+    offsets_next = (offsets_next + 1) % offsets.len;
+    zone_abbrev_len = z.abbrev_len;
+    @memcpy(zone_abbrev[0..z.abbrev_len], z.abbrev[0..z.abbrev_len]);
+    return z.offset;
+}
+
+fn localTime(a: std.mem.Allocator, p: keep.Parts) mshl.Error![]const u8 {
+    var wall_ms: ?i64 = null;
+    if (p.wall.len >= 23 and p.wall[10] == 'T') {
+        var ib: [20]u8 = undefined;
+        @memcpy(ib[0..19], p.wall[0..19]);
+        ib[19] = 'Z';
+        if (shared.civil.parseIso(&ib)) |secs| {
+            const ms = std.fmt.parseInt(i64, p.wall[20..23], 10) catch 0;
+            wall_ms = secs * 1000 + ms;
+        }
+    } else if (p.seq == null) {
+        // A live line: its stamp is the time of day, UTC, of today or
+        // just before it.
+        switch (keep.parseStamp(p.time).stamp) {
+            .day_ms => |d| if (usys.wallMs()) |now| {
+                const day: u64 = 86_400_000;
+                var w = (now / day) * day + d;
+                if (w > now + 60_000) w -|= day;
+                wall_ms = @intCast(w);
+            },
+            else => {},
+        }
+    }
+    const w = wall_ms orelse return p.time;
+    const off = offsetAt(@divFloor(w, 1000)) orelse return p.time;
+    var b: [16]u8 = undefined;
+    return try a.dupe(u8, shared.civil.clockText(&b, @intCast(@max(w + off * 1000, 0))));
+}
+
+/// The zone the times are shown in: what the locale service last called
+/// it, or UTC without one.
+fn zoneShown() []const u8 {
+    if (!localecmds.on() or zone_abbrev_len == 0) return "UTC";
+    return zone_abbrev[0..zone_abbrev_len];
+}
+
+const localecmds = @import("localecmds.zig");
 
 /// The scans' memory, made on first use in the one program that reads
 /// the log (the Logs app) rather than in every script runner's .bss,
@@ -452,7 +515,7 @@ pub fn logRows(it: *mshl.Interp, introspect: u64, log_h: u64, filter_in: []const
     const a = it.arena;
     const filter = filter_in[0..@min(filter_in.len, 64)];
     const source = source_in[0..@min(source_in.len, 32)];
-    const empty = try mshl.toValue(a, .{ .rows = Value{ .list = &.{} }, .available = false, .total = @as(i64, 0), .shown = @as(i64, 0), .summary = "", .sources = Value{ .list = &.{} }, .boot = boot });
+    const empty = try mshl.toValue(a, .{ .rows = Value{ .list = &.{} }, .available = false, .total = @as(i64, 0), .shown = @as(i64, 0), .summary = "", .sources = Value{ .list = &.{} }, .boot = boot, .zone = "UTC" });
     if (introspect == 0) {
         if (!started and log_h != 0) _ = usys.warn(log_h, "console: unavailable (no introspect grant)");
         started = true;
@@ -478,7 +541,7 @@ pub fn logRows(it: *mshl.Interp, introspect: u64, log_h: u64, filter_in: []const
         }
         const b = findBoot(boot) orelse {
             if (log_h != 0 and changed(&last_boot, &last_boot_len, boot)) logf(log_h, "console: no kept boot {s}", .{boot});
-            return try mshl.toValue(a, .{ .rows = Value{ .list = &.{} }, .available = true, .total = @as(i64, 0), .shown = @as(i64, 0), .summary = "That boot's log is no longer kept.", .sources = Value{ .list = &.{} }, .boot = boot });
+            return try mshl.toValue(a, .{ .rows = Value{ .list = &.{} }, .available = true, .total = @as(i64, 0), .shown = @as(i64, 0), .summary = "That boot's log is no longer kept.", .sources = Value{ .list = &.{} }, .boot = boot, .zone = "UTC" });
         };
         r = &(region() orelse return it.fail("log-rows: no memory for the log", .{})).kept;
         var kb: [160]u8 = undefined;
@@ -492,7 +555,7 @@ pub fn logRows(it: *mshl.Interp, introspect: u64, log_h: u64, filter_in: []const
             r.reset(kept_filter[0..filter.len], kept_source[0..source.len]);
             if (!scanKept(b, r)) {
                 kept_key_len = 0;
-                return try mshl.toValue(a, .{ .rows = Value{ .list = &.{} }, .available = true, .total = @as(i64, 0), .shown = @as(i64, 0), .summary = "That boot's log could not be read.", .sources = Value{ .list = &.{} }, .boot = boot });
+                return try mshl.toValue(a, .{ .rows = Value{ .list = &.{} }, .available = true, .total = @as(i64, 0), .shown = @as(i64, 0), .summary = "That boot's log could not be read.", .sources = Value{ .list = &.{} }, .boot = boot, .zone = "UTC" });
             }
         }
         summary = std.fmt.bufPrint(&summary_buf, "{d} of {d} lines of boot {d}{s}{s}", .{ r.n, r.total, b.n, if (r.matched > r.n) " (the oldest matches are past the window)" else "", if (b.gap) "; lines in the middle were not kept (it passed its limit)" else "" }) catch "";
@@ -520,6 +583,7 @@ pub fn logRows(it: *mshl.Interp, introspect: u64, log_h: u64, filter_in: []const
         .summary = try a.dupe(u8, summary),
         .sources = try r.sources.value(a),
         .boot = try a.dupe(u8, boot),
+        .zone = try a.dupe(u8, zoneShown()),
     });
 }
 
@@ -738,4 +802,119 @@ pub fn logText(it: *mshl.Interp, introspect: u64, boot: []const u8, filter: []co
     const body = out[head.len + @intFromBool(head.len > 0) ..];
     for (0..t.len) |i| body[i] = t.buf[(t.start + i) % t.buf.len];
     return try mshl.toValue(a, .{ .text = out, .lines = @as(i64, @intCast(t.lines)), .matched = @as(i64, @intCast(t.matched)), .available = true });
+}
+
+// ------------------------------------------------------------ saving
+/// A boot's lines (all, or those that pass the filters) through the
+/// Save dialog, a part at a time: the first part is the dialog's save,
+/// the rest are added to it, so a boot of any size is saved without
+/// being held. The text is what is kept (UTC), with a first line that
+/// says so.
+const Saver = struct {
+    doc: *Document,
+    buf: []u8,
+    len: usize = 0,
+    started: bool = false,
+    stop: bool = false,
+    cancelled: bool = false,
+    failed: ?anyerror = null,
+    lines: u64 = 0,
+    bytes: u64 = 0,
+    filter: []const u8,
+    source: []const u8,
+
+    fn flush(sv: *Saver, last: bool) void {
+        if (sv.stop) return;
+        if (!sv.started) {
+            const ok = sv.doc.save(sv.buf[0..sv.len], true) catch |e| {
+                sv.failed = e;
+                sv.stop = true;
+                return;
+            };
+            sv.started = true;
+            if (!ok) {
+                sv.cancelled = true;
+                sv.stop = true;
+                return;
+            }
+        } else if (sv.len > 0 or last) {
+            sv.doc.append(sv.buf[0..sv.len], last) catch |e| {
+                sv.failed = e;
+                sv.stop = true;
+                return;
+            };
+        }
+        sv.bytes += sv.len;
+        sv.len = 0;
+    }
+
+    /// The first part is small, so the dialog comes up at once and a
+    /// boot of any size is saved in more than one part (which is what
+    /// the drills then test); the rest are as large as the buffer.
+    const first_part = 8 << 10;
+
+    fn put(sv: *Saver, text: []const u8) void {
+        if (sv.stop) return;
+        const room = if (sv.started) sv.buf.len else first_part;
+        if (sv.len > 0 and sv.len + text.len + 1 > room) sv.flush(false);
+        if (sv.stop) return;
+        const n = @min(text.len, sv.buf.len - 1);
+        @memcpy(sv.buf[sv.len .. sv.len + n], text[0..n]);
+        // A line cut short may end inside a character, and the picker
+        // saves text: what is not UTF-8 is written as `?`.
+        if (!std.unicode.utf8ValidateSlice(sv.buf[sv.len .. sv.len + n])) {
+            for (sv.buf[sv.len .. sv.len + n]) |*c| if (c.* >= 0x80 or c.* == 0) {
+                c.* = '?';
+            };
+        }
+        sv.len += n;
+        sv.buf[sv.len] = '\n';
+        sv.len += 1;
+    }
+
+    pub fn header(sv: *Saver, text: []const u8) void {
+        if (!sv.started and sv.lines == 0) sv.put(text);
+    }
+
+    pub fn line(sv: *Saver, _: u64, text: []const u8) void {
+        if (!keep.matches(text, sv.filter, sv.source)) return;
+        sv.put(text);
+        sv.lines += 1;
+    }
+};
+
+const Document = @import("document.zig").Client;
+
+/// `log-save BOOT FILTER SOURCE NAME`.
+pub fn save(it: *mshl.Interp, introspect: u64, picker: u64, boot: []const u8, filter: []const u8, source: []const u8, name: []const u8) mshl.Error!Value {
+    if (picker == 0) return try it.mkResult(false, .{ .str = "log-save: this program has no Save dialog" });
+    if (introspect == 0 and isLive(boot)) return try it.mkResult(false, .{ .str = "log-save: the machine log needs an administrator's session" });
+    var b: ?*const Boot = null;
+    if (!isLive(boot)) {
+        listBoots();
+        b = findBoot(boot) orelse return try it.mkResult(false, .{ .str = "log-save: that boot's log is no longer kept" });
+    }
+    const reg = region() orelse return it.fail("log-save: no memory for the log", .{});
+    var doc = Document.init(picker) catch return try it.mkResult(false, .{ .str = "log-save: the picker did not answer" });
+    defer doc.deinit();
+    doc.name_len = @min(name.len, doc.name.len);
+    @memcpy(doc.name[0..doc.name_len], name[0..doc.name_len]);
+    var sv: Saver = .{ .doc = &doc, .buf = &reg.text, .filter = filter, .source = source };
+    var first: [200]u8 = undefined;
+    const what: []const u8 = if (filter.len > 0 or source.len > 0) "the lines that matched" else "every line kept";
+    if (b) |kb| {
+        sv.put(std.fmt.bufPrint(&first, "# moss log: boot {d}, {s}. Times are UTC, and since the boot began.", .{ kb.n, what }) catch "# moss log. Times are UTC.");
+        if (!scanKept(kb, &sv)) return try it.mkResult(false, .{ .str = "log-save: the kept log could not be read" });
+    } else {
+        sv.put(std.fmt.bufPrint(&first, "# moss log: this boot as the ring held it (64 KB at most), {s}. Times are UTC, or since the boot began (+).", .{what}) catch "# moss log. Times are UTC.");
+        scanLive(&sv);
+    }
+    sv.flush(true);
+    if (sv.cancelled) return try it.mkResult(false, .{ .str = "cancelled" });
+    if (sv.failed) |e| return try it.mkResult(false, .{ .str = try std.fmt.allocPrint(it.arena, "log-save: the save failed ({s}); what was written before it stays", .{@errorName(e)}) });
+    return try it.mkResult(true, try mshl.toValue(it.arena, .{
+        .name = try it.arena.dupe(u8, doc.title()),
+        .lines = @as(i64, @intCast(sv.lines)),
+        .bytes = @as(i64, @intCast(sv.bytes)),
+    }));
 }

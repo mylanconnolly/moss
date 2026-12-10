@@ -28,6 +28,14 @@ pub const Req = union(enum(u64)) {
     read_at: struct { off: u64, max: u64 },
     save: struct { len: u64 },
     save_as: struct { len: u64 },
+    /// Add `len` bytes (in the buffer's data area, UTF-8 text) to the end
+    /// of the document this client saved last: how a document larger
+    /// than one buffer is saved, its first part with `save_as` (the
+    /// dialog) and the rest a part at a time, never held whole. `last`
+    /// non-zero has the filesystem commit after it. The parts after the
+    /// first are not one replacement: a stop in the middle leaves the
+    /// file with the parts written so far.
+    append: struct { len: u64, last: u64 },
     /// Chooser only (the badge the broker minted for it in `hello`): wait
     /// for a dialog job. The reply is `job` once an application asks to
     /// open or save; the broker parks this call meanwhile.

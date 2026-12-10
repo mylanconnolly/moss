@@ -138,7 +138,10 @@ const specs = [_]Spec{
     .{ .name = "gsession", .kind = .gsession, .pass = "gsession-test: PASS", .extra = "gui: session ok who=alice", .append = "profile=gsession", .timeout_s = 120 },
     .{ .name = "lconsole", .kind = .lconsole, .pass = "lconsole-test: PASS", .extra = "login: session ok who=alice", .append = "profile=lconsole", .timeout_s = 120 },
     .{ .name = "gisession", .kind = .gisession, .pass = "gisession-test: PASS", .extra = "gui: session ok who=alice", .append = "profile=gisession", .timeout_s = 120 },
-    .{ .name = "gboom", .kind = .gboom, .pass = "gboom-test: PASS", .extra = "gui: session survived count=1", .append = "profile=gboom", .timeout_s = 120 },
+    // Two boots of one disk: the first is stopped hard a second after
+    // the update crashes (no shutdown, no flush), and the second reads the
+    // crash back from the log keeper's copy of the first.
+    .{ .name = "gboom", .kind = .gboom, .pass = "gboom-test: PASS", .extra = "gui: session survived count=1", .second_run_extra = "logcheck: boot 1 has its crash kept: yes", .append = "profile=gboom", .timeout_s = 120 },
     .{ .name = "guishell", .kind = .guishell, .pass = "guishell-test: PASS", .extra = "dock: activate settings", .always_extra = "settings: admin=true", .extra2 = "topbar: exit note=logging out", .extra3 = "netroute: leased path echoed", .append = "profile=guishell", .timeout_s = 240 },
     .{ .name = "guishellro", .kind = .guishellro, .pass = "guishellro-test: PASS", .extra = "settings: admin=false", .always_extra = "settings: system read-only", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "display", .kind = .display, .pass = "display-test: PASS", .extra = "gpu: output 1920x1080", .always_extra = "display: mode confirmed", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
@@ -1096,7 +1099,14 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         if (!try gisessionDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .gboom) {
-        if (!try gboomDrive(spec, log_path, polls)) return false;
+        if (!try gboomDrive(spec, log_path, polls, run_no)) return false;
+        // The first boot ends here, hard: the machine is killed with the
+        // fault a second old, as a crash or a pulled plug would end it.
+        if (run_no == 1) {
+            if (countOccurrences(readLog(log_path), "logkeep: keeping this boot's log as boot 1") != 1) return sfail(spec, log_path, "have the log keeper keep the first boot");
+            return true; // `child.kill` above, as the function returns
+
+        }
     }
     if (spec.kind == .cascade) {
         if (!try cascadeDrive(spec, log_path, polls)) return false;
@@ -3944,6 +3954,16 @@ fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !boo
     if (!q.chord("meta_l", "a") or !q.typeText("boot-1-log.txt") or !q.sendKey("ret")) return sfail(spec, log_path, "name the saved log");
     if (!try waitLogN(log_path, "console: saved boot-1-log.txt lines=", 1, "the first boot's line was not saved through the picker", spec, polls)) return false;
     sleepMs(800); // the Save dialog is closing; Logs must have the focus
+    // And the whole boot, which is saved a part at a time (its first
+    // part is 8 KB, so this boot's is more than one).
+    const save_all = widgetCenter(readLog(log_path), "save-all") orelse return sfail(spec, log_path, "find Save boot");
+    if (!clickScanout(&q, save_all[0], save_all[1])) return sfail(spec, log_path, "click Save boot");
+    if (!try waitLogN(log_path, "chooser: save dialog", 2, "the Save dialog did not open for the whole boot", spec, polls)) return false;
+    sleepMs(300);
+    if (!q.chord("meta_l", "a") or !q.typeText("boot-1-all.txt") or !q.sendKey("ret")) return sfail(spec, log_path, "name the saved boot");
+    if (!try waitLogN(log_path, "console: saved boot-1-all.txt lines=", 1, "the whole first boot was not saved", spec, polls)) return false;
+    if ((parseAfter(readLog(log_path), "console: saved boot-1-all.txt lines=") orelse 0) < 100) return sfail(spec, log_path, "save every line of the first boot");
+    sleepMs(800);
     // Forget it: the sheet opens on Cancel, Tab reaches "Forget boot 1",
     // and the keeper, asked through its control endpoint, deletes it.
     const forget = widgetCenter(readLog(log_path), "forget") orelse return sfail(spec, log_path, "find Forget");
@@ -4546,13 +4566,20 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(800);
     _ = q.screendump(check_dir ++ "/console-alice.ppm");
     if (!clickScanout(&q, log_lines[0], log_lines[1] + log_lines[2] / 2)) return sfail(spec, log_path, "select a line in Logs");
-    sleepMs(600);
+    // Copy line is there once the selected line is read: wait for it.
+    var copy_wait: u32 = 0;
+    while (widgetCenter(readLog(log_path), "copy-line") == null and copy_wait < 30_000) : (copy_wait += poll_ms) sleepMs(poll_ms);
+    sleepMs(300);
     const copy_line = widgetCenter(readLog(log_path), "copy-line") orelse return sfail(spec, log_path, "find Copy line");
     if (!clickScanout(&q, copy_line[0], copy_line[1])) return sfail(spec, log_path, "click Copy line");
     if (!try waitLogN(log_path, "console: copied 1 line", 1, "Copy line did not copy the selected line", spec, polls)) return false;
     const closed_before_console = countOccurrences(readLog(log_path), "gui: closed");
+    const six_before_logs = countOccurrences(readLog(log_path), "dock: ready n=6");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Logs");
     if (!try waitLogN(log_path, "gui: closed", closed_before_console + 1, "Logs did not close", spec, polls)) return false;
+    // Logs had a pill of its own while it ran; the next step counts on
+    // the dock having taken it away again.
+    if (!try waitLogN(log_path, "dock: ready n=6", six_before_logs + 1, "the dock did not take Logs' pill away", spec, polls)) return false;
 
     // An app that is not on the dock gets a pill while it runs: Activity
     // from the launcher adds a seventh pill, which toggles its window like
@@ -5270,7 +5297,7 @@ fn gisessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 /// the runtime survived and update still works), then Tab to "quit". The
 /// app's final value (`count=1`) confirms the increment landed after the
 /// crash; the kernel's leak bar confirms the crashed domain was reclaimed.
-fn gboomDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+fn gboomDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool {
     var n: u64 = 0;
     while (true) {
         sleepMs(poll_ms);
@@ -5313,6 +5340,13 @@ fn gboomDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the runtime never reported recovering from the update crash", log_path);
             return false;
         }
+    }
+    if (run_no == 1) {
+        // The runtime's line for the crash (seen above), then a second:
+        // what the log keeper has to get it onto the disk before the
+        // machine stops.
+        sleepMs(1000);
+        return true;
     }
     sleepMs(200);
     const ppm_path = try std.fmt.allocPrint(gpa, "{s}/{s}.ppm", .{ check_dir, spec.name });

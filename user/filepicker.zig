@@ -598,6 +598,23 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             _ = usys.replyTypedTo(p.Resp, chan_h, .{ .bytes = .{ .len = got, .total = total, .name_len = c.len } }, 0, r.token);
             continue;
         }
+        if (req == .append and !pictures) {
+            // A later part of a large save: the document this client
+            // saved last, at its end. Nothing else is reachable this way.
+            const n: usize = @intCast(@min(req.append.len, p.max_bytes + 1));
+            if (n > p.max_bytes or c.len == 0) {
+                _ = usys.replyTypedTo(p.Resp, chan_h, failure(if (n > p.max_bytes) error.TooLarge else error.Unavailable), 0, r.token);
+                continue;
+            }
+            const data: [*]u8 = @ptrFromInt(c.va);
+            @memcpy(scratch[0..n], data[0..n]);
+            file.append(documentView(c), documentBuffer(c), c.path[0..c.len], scratch[0..n], req.append.last != 0) catch |err| {
+                _ = usys.replyTypedTo(p.Resp, chan_h, failure(err), 0, r.token);
+                continue;
+            };
+            _ = usys.replyTypedTo(p.Resp, chan_h, .ok, 0, r.token);
+            continue;
+        }
         if (pictures or (req != .open and req != .load and req != .save and req != .save_as)) {
             _ = usys.replyTypedTo(p.Resp, chan_h, failure(error.Unavailable), 0, r.token);
             continue;

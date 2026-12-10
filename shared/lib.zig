@@ -2023,6 +2023,11 @@ pub const LocaleReq = union(enum(u64)) {
     /// zone's name and then what it calls this time of year (`CDT`),
     /// newline-joined, in the buffer.
     now: void,
+    /// The same for another instant (Unix seconds, an i64's bits): its
+    /// offset in the session's zone then, and what the zone called that
+    /// time of year. Reply `now`. For showing a recorded time (the kept
+    /// log's) the way the session reads its clock.
+    at: struct { unix: u64 },
 };
 pub const LocaleResp = union(enum(u64)) {
     ok: void,

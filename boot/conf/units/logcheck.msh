@@ -1,0 +1,14 @@
+# The gboom drill's look at the kept log (scripts/logcheck.msh): one
+# step, with a read-only view of the log keeper's folder and nothing
+# else of the filesystem.
+{
+  image:    mshrun
+  script:   scripts/logcheck.msh
+  grant:    [log, bootfs]
+  budget:   { user: 16mb }
+  profiles: [gboom]
+  oneshot:  true
+  give: [
+    { tag: logs, fs: state/log, ro: true, mkdir: true }
+  ]
+}

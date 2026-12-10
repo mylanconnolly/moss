@@ -75,15 +75,18 @@ it is written, the newest line at the bottom; **Pause** holds it still
 to read, **Resume** catches up. Below it are the boots before, kept on
 the disk, newest first: after a crash, a hang or a restart, the boot
 that went wrong is there to read. Pick a source to see only the lines
-one program wrote (the applications written in msh all write as
-`mshrun`), or type a phrase and press **Filter** for the lines
+one program wrote, or type a phrase and press **Filter** for the lines
 that say it. Select a line to read the whole of it under the table.
 
+Times are shown in your time zone, which the column's title names.
+
 **Copy line** puts the selected line on the clipboard, and **Copy
-shown** the newest lines shown that fit on it (4 KB). **Save…** asks
-where to save the lines shown, the newest 256 KB of them, as a text
-file: that is how a boot's log is taken off the machine, to send to
-someone.
+shown** the newest lines shown that fit on it (4 KB). **Save shown…**
+asks where to save every line that passes the filters, and **Save
+boot…** the whole boot (for this boot, everything kept of it so far),
+as a text file of any size: that is how a boot's log is taken off the
+machine, to send to someone. A saved file's times are UTC, and its
+first line says so.
 
 Under the boots, how much is kept: "1.2 MB of 16 MB, 3 of 8 boots, 30
 days". **Forget…** deletes the boot you are looking at, or every
@@ -93,10 +96,13 @@ any is reached the oldest boot goes; this boot's never does.
 
 What is kept: by default the last eight boots and thirty days, at most
 2 MB a boot (its start and its newest lines) and 16 MB in all. The log
-is written once a second, and everything is written when the machine
-is restarted or shut down from the menu. A crash stops the keeping
-with everything else, so the last second or two before one, and a
-kernel panic's own lines, are not kept. See [Filesystems and
+is written once a second, and a line that says something went wrong
+(a program crashed, a service died) at once; everything is written
+when the machine is restarted or shut down from the menu. A crash of
+the whole machine stops the keeping with everything else, so the last
+lines before one (a quarter of a second for one that says something
+went wrong, up to three for any other), and a kernel panic's own
+lines, are not kept. See [Filesystems and
 views](filesystem.md#the-kept-log) for where it is kept and the
 format of a saved file.
 

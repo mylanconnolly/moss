@@ -1088,7 +1088,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/rng200-dump.msh",       "conf/units/rp1-pins.msh",
         "conf/units/pcie-rp1.msh",          "conf/units/net-rp1.msh",
         "conf/net-rp1.msh",                 "conf/units/clock-rp1.msh",
-        "conf/clock-rp1.msh",               "conf/units/thermal.msh", "conf/units/logkeep.msh",
+        "conf/clock-rp1.msh",               "conf/units/thermal.msh", "conf/units/logkeep.msh", "conf/units/logcheck.msh", "scripts/logcheck.msh",
         "conf/units/rp1-clocks.msh",        "conf/units/firmware.msh",
         "conf/units/blk-parts.msh",         "conf/units/part-make.msh",
         "conf/units/part-check.msh",        "conf/units/sd.msh",

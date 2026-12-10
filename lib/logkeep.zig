@@ -280,6 +280,81 @@ pub fn upMs(stamp: Stamp, epoch_ms: u64, read_wall_ms: u64, read_up_ms: u64) u64
     };
 }
 
+// ------------------------------------------------------------ trouble
+/// A line that says something went wrong, as the ring holds it (its
+/// stamp first): what the keeper writes and has committed at once
+/// rather than within the second and the filesystem's two. Only what
+/// the system already says reliably, no level invented:
+///   - the kernel's own warnings and errors (`[warn ]`, `[error]`): a
+///     domain's fault and its killing, its frames, a refusal;
+///   - init's word that a unit died and was restarted, ran out of
+///     restarts after failing, an essential one exited, a step failed;
+///   - a spawn refused for want of room (the kernel's `info` line);
+///   - a program out of memory, and a window whose update crashed.
+pub fn isTrouble(line: []const u8) bool {
+    const p = parseLine(line);
+    if (p.message.len == 0 and p.source.len == 0) return false;
+    // The kernel's level is the bracketed word itself, before it reads
+    // as `kernel`.
+    const lb = std.mem.indexOfScalar(u8, line, '[') orelse return false;
+    const tag = line[lb..];
+    if (std.mem.startsWith(u8, tag, "[warn ]") or std.mem.startsWith(u8, tag, "[error]")) return true;
+    if (std.mem.startsWith(u8, tag, "[info ]")) {
+        return std.mem.startsWith(u8, p.message, "spawn by ") and std.mem.indexOf(u8, p.message, " refused: ") != null;
+    }
+    if (std.mem.eql(u8, p.source, "init")) {
+        for ([_][]const u8{
+            "init: unit died;",
+            "init: unit failed (exit",
+            "init: essential unit exited",
+            "init: drill step failed",
+            "init: step failed",
+        }) |w| if (std.mem.startsWith(u8, p.message, w)) return true;
+        return false;
+    }
+    if (std.mem.indexOf(u8, p.message, ": out of memory") != null) return true;
+    if (std.mem.startsWith(u8, p.message, "gui: update crashed")) return true;
+    return false;
+}
+
+/// When trouble is read, how soon it goes to the disk: at once, but at
+/// most one forced commit each `gap_ms`, and no more than `burst` in a
+/// `window_ms`; past that (a service crashing in a loop) the keeper
+/// keeps its usual pace until the window has passed, and says so once.
+pub const Pace = struct {
+    pub const gap_ms: u64 = 250;
+    pub const window_ms: u64 = 10_000;
+    pub const burst: u32 = 8;
+
+    last_ms: ?u64 = null,
+    window_start: u64 = 0,
+    in_window: u32 = 0,
+    told: bool = false,
+
+    pub const Now = enum { force, later, wait_gap, quiet };
+
+    /// Trouble was read at `now`: force a commit, wait for the gap to
+    /// pass (the next round forces it), or stay at the usual pace —
+    /// `quiet` the first time that happens in a window (say so), then
+    /// `later`.
+    pub fn trouble(p: *Pace, now: u64) Now {
+        if (now -| p.window_start >= window_ms) {
+            p.window_start = now;
+            p.in_window = 0;
+            p.told = false;
+        }
+        if (p.in_window >= burst) {
+            if (p.told) return .later;
+            p.told = true;
+            return .quiet;
+        }
+        if (p.last_ms) |l| if (now -| l < gap_ms) return .wait_gap;
+        p.last_ms = now;
+        p.in_window += 1;
+        return .force;
+    }
+};
+
 /// Does a line pass the filters: `text` anywhere in it (capitals
 /// matter) and, unless `source` is empty, from that source exactly.
 pub fn matches(line: []const u8, text: []const u8, source: []const u8) bool {
@@ -477,4 +552,61 @@ test "a header's fields, and the build's" {
     try std.testing.expect(headerField("1 +0.1 - x", "boot") == null);
     try std.testing.expectEqualStrings("dev", buildField("{ board: \"virt\", version: \"dev\", build: 1 }\n", "version"));
     try std.testing.expectEqualStrings("-", buildField("{ }", "version"));
+}
+
+test "trouble: the lines that say something went wrong, taken from the drills' logs" {
+    const yes = [_][]const u8{
+        "21:30:28.147 [warn ] domain services: fault at EL0 — data abort, lower EL (esr=0x92000046 far=0x10 elr=0x400218); killing it",
+        "23:30:26.108 [warn ] domain fontsvc: fault in user mode — SIMD exception (vector=19 error=0x0 addr=0x0 rip=0x402a36); killing it",
+        "21:30:28.148 [warn ]   user frames (2): 400080 ffffff80400a87b4",
+        "+0.430 [warn ] smmu: DMA refused — C_BAD_STE sid=24 addr=0x0",
+        "+1.000 [error] something the kernel calls an error",
+        "21:30:28.258 [init] init: unit died; restarted it (one-for-one): logsvc",
+        "21:27:40.802 [init] init: essential unit exited; shutting down: gui-nodevm",
+        "21:27:41.000 [init] init: unit failed (exit 1) and has no restarts left; leaving it down: calculator",
+        "21:27:41.000 [init] init: drill step failed (exit 3): apply",
+        "21:28:11.538 [webpage] webpage: out of memory while parsing the document",
+        "21:28:11.538 [console] mshrun: scripts/console.msh: out of memory (line heap 414/1024 KB)",
+        "21:29:09.385 [mshrun] gui: update crashed — recovering",
+        "21:29:09.385 [info ] spawn by users refused: QuotaExceeded",
+        // A kept record reads the same way.
+        "17 +2.318 2026-12-10T18:04:07.431Z [warn ] domain services: fault at EL0; killing it",
+    };
+    for (yes) |l| std.testing.expect(isTrouble(l)) catch |e| {
+        std.debug.print("not trouble: {s}\n", .{l});
+        return e;
+    };
+    const no = [_][]const u8{
+        "21:27:44.735 [init] init: unit exceeded its restart budget; leaving it down: win-demo",
+        "21:00:25.406 [init] init: power request: restart",
+        "+0.057 [info ] tables: 64 domains, 256 threads",
+        "21:28:14.210 [mshrun] mshrun: install: refused: not confirmed",
+        "21:00:46.452 [logkeep] logkeep: keeping this boot's log as boot 2",
+        "21:00:50.219 [mshrun] console: filter 'out of memory' matched=0",
+        "",
+        "no stamp or source",
+    };
+    for (no) |l| std.testing.expect(!isTrouble(l)) catch |e| {
+        std.debug.print("trouble: {s}\n", .{l});
+        return e;
+    };
+}
+
+test "trouble is forced to the disk at most every 250 ms, and a storm is not" {
+    var p: Pace = .{};
+    try std.testing.expectEqual(Pace.Now.force, p.trouble(1000));
+    try std.testing.expectEqual(Pace.Now.wait_gap, p.trouble(1100));
+    try std.testing.expectEqual(Pace.Now.force, p.trouble(1250));
+    // Six more, a gap apart: eight in the window.
+    var t: u64 = 1250;
+    for (0..6) |_| {
+        t += 250;
+        try std.testing.expectEqual(Pace.Now.force, p.trouble(t));
+    }
+    t += 250;
+    try std.testing.expectEqual(Pace.Now.quiet, p.trouble(t));
+    t += 250;
+    try std.testing.expectEqual(Pace.Now.later, p.trouble(t));
+    // A new window: forced again.
+    try std.testing.expectEqual(Pace.Now.force, p.trouble(1000 + Pace.window_ms));
 }

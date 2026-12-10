@@ -1636,6 +1636,9 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     // keeper through its control endpoint (an administrator's).
     if (std.mem.eql(u8, name, "log-limits-set")) return .{ .params = &.{.{ .name = "limits", .shape = .record }}, .ret = .result };
     if (std.mem.eql(u8, name, "log-forget")) return .{ .params = &.{.{ .name = "boot", .shape = .string }}, .ret = .result };
+    // `log-save BOOT FILTER SOURCE NAME`: a boot's lines, all of them or
+    // the matching ones, through the Save dialog a part at a time.
+    if (std.mem.eql(u8, name, "log-save")) return .{ .params = &.{ .{ .name = "boot", .shape = .string }, .{ .name = "filter", .shape = .string }, .{ .name = "source", .shape = .string }, .{ .name = "name", .shape = .string } }, .ret = .result };
     // `log-text BOOT FILTER SOURCE LIMIT`: the newest matching lines of
     // a boot's log that fit in LIMIT bytes, as one text, to copy or save.
     if (std.mem.eql(u8, name, "log-text")) return .{ .params = &.{ .{ .name = "boot", .shape = .string }, .{ .name = "filter", .shape = .string }, .{ .name = "source", .shape = .string }, .{ .name = "limit", .shape = .int } }, .ret = .record };
@@ -1849,6 +1852,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     if (is(u8, name, "log-forget")) {
         if (args.len < 1 or args[0] != .str) return it.fail("log-forget: a boot's id or all expected", .{});
         return try logread.forget(it, args[0].str);
+    }
+    if (is(u8, name, "log-save")) {
+        if (args.len < 4 or args[0] != .str or args[1] != .str or args[2] != .str or args[3] != .str) return it.fail("log-save: a boot, a filter, a source and a name expected", .{});
+        return try logread.save(it, introspect, @import("pickcmds.zig").picker, args[0].str, args[1].str, args[2].str, args[3].str);
     }
     if (is(u8, name, "log-limits-set")) {
         if (args.len < 1 or args[0] != .record) return it.fail("log-limits-set: a record of limits expected", .{});
@@ -2200,4 +2207,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "unit-grants", "disks", "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "log-boots", "log-text", "log-limits", "log-limits-set", "log-forget", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };
+pub const command_names = [_][]const u8{ "unit-grants", "disks", "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "log-boots", "log-text", "log-limits", "log-limits-set", "log-forget", "log-save", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };
