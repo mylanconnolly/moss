@@ -9,7 +9,7 @@ frontier — every unstarted arc and every residual, kept current; the
 ## Commands
 
 - `zig build check` — THE gate: every drill in build.zig's `variants`
-  list under QEMU (85 today, `noticeprefs`, `noticehub`, `noticefab` and `noticetime` on the notices kernel, `gfx` on the guishell kernel, `flipfake` on the gui kernel and `trial` on the update kernel), 6 of them again under a ReleaseSafe kernel
+  list under QEMU (86 today, `noticeprefs`, `noticehub`, `noticefab` and `noticetime` on the notices kernel, `gfx` on the guishell kernel, `flipfake` and `flipbare` on the gui kernel and `trial` on the update kernel), 6 of them again under a ReleaseSafe kernel
   (`+rs` rows), 7 with 6 GB of RAM (`+6g` rows) and, on aarch64, 6 on
   a GICv2 machine (`+gicv2` rows), + host unit tests; drills run 3 at a time on the M3
   (`-Djobs=N`, default cores/4), ~2 min; the net drill needs `openssl`
@@ -49,7 +49,7 @@ frontier — every unstarted arc and every residual, kept current; the
   closing the window or the app's exit ends it. Kernel log:
   `zig-out/gui-run-kernel.log`. M3.
 - `zig build -Darch=x86_64 check` — the x86_64 port's gate: the same
-  rows less `+gicv2` and `serial` (109 to aarch64's 117) on OVMF + Limine with VT-d and nested AMD-V under KVM, ~4 min;
+  rows less `+gicv2` and `serial` (110 to aarch64's 118) on OVMF + Limine with VT-d and nested AMD-V under KVM, ~4 min;
   `-Dtcg` runs it without KVM (how it runs on the Mac; also passes,
   ~6 min). Run it too when kernel/, user/, shared/ or the runner
   change. `-Darch=x86_64 run` boots the port interactively.
