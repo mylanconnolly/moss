@@ -267,6 +267,71 @@ pub fn sheet(b: Brush, r: Rect) void {
     b.canvas.panel(r.x, r.y, r.w, r.h, sheet_radius, p.surface, p.window_border, @max(1, p.border_w));
 }
 
+// ------------------------------------------------------------- question
+
+/// A question answered from the keyboard alone, on a sheet of its own:
+/// a title, lines of text (a muted one for what is secondary, a
+/// countdown), and the keys that answer it, each a small control with
+/// the key's name (the default answer's in the primary fill) and what it
+/// does beside it. The dialog's look — the sheet, its inset, the title
+/// role and the medium gap under it — sized to its text, so a program
+/// with no view tree (the compositor) can ask one. The keys are drawn as
+/// keys, not buttons: nothing here takes a click.
+pub const QuestionLine = struct { text: []const u8, muted: bool = false };
+pub const QuestionKey = struct { key: []const u8, action: []const u8, primary: bool = false };
+pub const Question = struct {
+    title: []const u8,
+    lines: []const QuestionLine,
+    keys: []const QuestionKey,
+};
+
+fn questionKeyW(b: Brush, k: QuestionKey) usize {
+    return buttonSize(b, k.key, null).w + geometry.space.small + b.width(k.action);
+}
+
+/// The sheet a question wants: its widest row plus the inset each side,
+/// and its rows stacked with the dialog's gaps.
+pub fn questionSize(b: Brush, q: Question) geometry.Size {
+    var w = b.face.measure(.title, q.title);
+    for (q.lines) |l| w = @max(w, b.width(l.text));
+    var keys_w: usize = 0;
+    for (q.keys, 0..) |k, i| keys_w += questionKeyW(b, k) + (if (i > 0) @as(usize, geometry.space.large) else 0);
+    w = @max(w, keys_w);
+    var h = b.face.line(.title) + geometry.space.medium;
+    h += q.lines.len * b.line() + (q.lines.len -| 1) * geometry.space.small;
+    if (q.keys.len > 0) h += geometry.space.large + controlHeight(b);
+    return .{ .w = w + 2 * sheet_inset, .h = h + 2 * sheet_inset };
+}
+
+/// Paint `q` on a sheet filling `r` (from `questionSize`, or clamped
+/// smaller: text is cut to the sheet, never spilled past it).
+pub fn question(b: Brush, r: Rect, q: Question) void {
+    const p = b.pal;
+    sheet(b, r);
+    const inner = r.w -| 2 * sheet_inset;
+    const x0 = r.x + sheet_inset;
+    var y = r.y + sheet_inset;
+    b.face.drawTrunc(b.canvas, x0, y, .title, q.title, inner, p.title, p.surface);
+    y += b.face.line(.title) + geometry.space.medium;
+    for (q.lines, 0..) |l, i| {
+        if (i > 0) y += geometry.space.small;
+        b.face.drawTrunc(b.canvas, x0, y, .ui, l.text, inner, if (l.muted) p.text_muted else p.text, p.surface);
+        y += b.line();
+    }
+    if (q.keys.len == 0) return;
+    y += geometry.space.large;
+    const ch = controlHeight(b);
+    var x = x0;
+    for (q.keys, 0..) |k, i| {
+        if (i > 0) x += geometry.space.large;
+        const kw = buttonSize(b, k.key, null).w;
+        button(b, .{ .x = x, .y = y, .w = kw, .h = ch }, k.key, null, .{ .primary = k.primary, .quiet = !k.primary });
+        x += kw + geometry.space.small;
+        b.face.drawTrunc(b.canvas, x, y + (ch -| b.line()) / 2, .ui, k.action, (r.x + r.w) -| (x + sheet_inset), p.text, p.surface);
+        x += b.width(k.action);
+    }
+}
+
 // ------------------------------------------------------------ menu rows
 
 pub const MenuItemStyle = struct {
@@ -954,6 +1019,44 @@ test "a sheet floats on a scrim that dims what is behind it" {
     try std.testing.expectEqual(b.pal.surface, bench.canvas.at(100, 30));
     try std.testing.expectEqual(b.pal.window_border, bench.canvas.at(100, 10));
     try std.testing.expectEqual(dimmed, bench.canvas.at(5, 5)); // the scrim outside the sheet stays
+}
+
+test "a question sits on the theme's sheet, sized to its text, with the default key in the primary fill" {
+    var buf: [400 * 200]u32 = @splat(0x010101);
+    var canvas = Canvas.init(&buf, 400, 200);
+    var fixed: typeface.Fixed = .{};
+    var cache: icons.Cache = .{};
+    inline for (.{ palette.Theme.dark, palette.Theme.light }) |theme| {
+        inline for (.{ palette.Contrast.normal, palette.Contrast.high }) |contrast| {
+            const pal = palette.resolve(theme, contrast, .default);
+            const b: Brush = .{ .canvas = &canvas, .face = fixed.face(), .pal = &pal, .icons = &cache, .icon_px = 20 };
+            canvas.fillAll(0x010101);
+            const q: Question = .{
+                .title = "Keep?",
+                .lines = &.{ .{ .text = "A line of text" }, .{ .text = "Muted", .muted = true } },
+                .keys = &.{ .{ .key = "Enter", .action = "Keep", .primary = true }, .{ .key = "Esc", .action = "Back" } },
+            };
+            const size = questionSize(b, q);
+            // Wide enough for the key row (the widest), tall enough for
+            // title, two lines and the keys, with the sheet's inset.
+            try std.testing.expect(size.w >= 2 * sheet_inset + questionKeyW(b, q.keys[0]) + geometry.space.large + questionKeyW(b, q.keys[1]));
+            try std.testing.expectEqual(2 * sheet_inset + 24 + geometry.space.medium + 2 * 16 + geometry.space.small + geometry.space.large + controlHeight(b), size.h);
+            const r: Rect = .{ .x = 10, .y = 10, .w = size.w, .h = size.h };
+            question(b, r, q);
+            // The sheet: the theme's surface inside, its window outline at
+            // the edge, the ground untouched outside it.
+            try std.testing.expectEqual(pal.surface, canvas.at(r.x + r.w / 2, r.y + 6));
+            try std.testing.expectEqual(pal.window_border, canvas.at(r.x + r.w / 2, r.y));
+            try std.testing.expectEqual(@as(u32, 0x010101), canvas.at(r.x + r.w + 1, r.y + 6));
+            try std.testing.expectEqual(@as(usize, 0), countColor(&canvas, .{ .x = 0, .y = r.y + r.h, .w = 400, .h = 200 - r.y - r.h }, pal.title));
+            // Ink in the title, body and muted colours, and the default key's fill.
+            const box: Rect = r;
+            try std.testing.expect(countColor(&canvas, box, pal.title) > 0);
+            try std.testing.expect(countColor(&canvas, box, pal.text) > 0);
+            try std.testing.expect(countColor(&canvas, box, pal.text_muted) > 0);
+            try std.testing.expect(countColor(&canvas, box, pal.primary) > 0);
+        }
+    }
 }
 
 test "a button's hover lifts and its press sinks the fill; danger and pills have their own look" {

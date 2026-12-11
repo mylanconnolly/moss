@@ -19,6 +19,11 @@
     { tag: ptr, unit: usb-mouse }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }
+    # The font service, for the one thing this program writes itself:
+    # the keep question at a display trial, in the system's text and
+    # theme. Optional: without it (or if it does not answer within a
+    # quarter of a second) the question is the built-in 8x16 box.
+    { tag: font, unit: fontsvc, optional: true }
     # The display controller's driver, at a boot that tries it (try=hvs,
     # try=hvs565 or try=hvsown; hvs.msh): handed over once the system is up, since
     # it waits on the system volume this screen asks the passphrase for.

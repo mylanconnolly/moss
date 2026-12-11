@@ -198,6 +198,10 @@ const specs = [_]Spec{
     // buffer on the screen against the composed picture after each
     // burst: no stale pixel across flips.
     .{ .name = "flipfake", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gfx: verify flip clean", .extra3 = "gpu: back on the screen as before (the driver put the firmware's picture back", .extra4 = "gpu: 32 bits a pixel through the flips", .extra5 = "hvs: repair at 2048, each word written again alone, read after 0 ms, 3 ms, a frame, 3 ms: word 2068: stuck on try 1;", .extra6 = "changed since it was written: 1 word(s): +20 (2260) read 20000000 wrote b0b0b0b0; written again: verified", .extra7 = "re-reads; not changes): ", .extra8 = "hvs: watch during the trial: the first ", .extra9 = "hvs: trial summary (at keep): misreads (a read wrong, then right; not changes): ", .absent = "gfx: verify flip STALE", .append = "profile=flipfake debug=gfx", .timeout_s = 240 },
+    // The same drill with the compositor given no font service: the keep
+    // question is the built-in box, and the log says why (flipfakeDrive
+    // checks which box by the drill's name, and its pixels).
+    .{ .name = "flipbare", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gpu: the keep question in the built-in box (no font service was given to the compositor)", .absent = "gfx: verify flip STALE", .append = "profile=flipbare debug=gfx", .timeout_s = 240 },
     // The one-boot trial (`try=NAME`, `trial: NAME`), three boots of one
     // disk with the runner as the firmware: each boot's arguments are
     // the boot partition's cmdline.txt. See runTrial.
@@ -4087,6 +4091,7 @@ fn flipfakeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(500);
     const ppm_path = try std.fmt.allocPrint(gpa, "{s}/{s}-keep.ppm", .{ check_dir, spec.name });
     _ = q.screendump(ppm_path);
+    if (!keepBoxShown(spec, log_path, ppm_path)) return false;
     if (!q.sendKey("ret")) return sfail(spec, log_path, "press Enter at the keep question");
     if (!try waitLogN(log_path, "hvs: KEPT", 1, "the keep answer did not reach the driver", spec, polls)) return false;
     if (!try waitLogN(log_path, "hvs: trial summary (at keep): ", 1, "the driver gave no account of the try at keep", spec, polls)) return false;
@@ -4098,6 +4103,69 @@ fn flipfakeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     sleepMs(300);
     if (!q.sendKey("ret")) return sfail(spec, log_path, "press the button the last time");
+    return true;
+}
+
+/// The keep question on the screen, as the compositor said it drew it:
+/// `flipfake` gives it the font service, so the question must be the
+/// system's look (the toolkit's sheet in the dark theme the drill's
+/// settings serve: its surface inside, its window outline at the top
+/// edge, the primary fill of the Enter key, ink in the title and body
+/// colours); `flipbare` gives none, so it must be the built-in box (its
+/// ground, the trusted path's border). The box's place comes from the
+/// compositor's line; the colours are checked against the palette here.
+fn keepBoxShown(spec: Spec, log_path: []const u8, ppm_path: []const u8) bool {
+    const styled = std.mem.eql(u8, spec.name, "flipfake");
+    const content = readLog(log_path);
+    const head = if (styled) "gpu: the keep question in the system's look: " else "gpu: the keep question in the built-in box (";
+    const at = std.mem.indexOf(u8, content, head) orelse return sfail(spec, log_path, if (styled) "the keep question was not drawn in the system's look" else "the keep question was not the built-in box");
+    const line_end = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse content.len;
+    const line = content[at..line_end];
+    const box_at = std.mem.indexOf(u8, line, "a box ") orelse return sfail(spec, log_path, "the keep question's line gives no box");
+    var it = std.mem.tokenizeAny(u8, line[box_at + "a box ".len ..], "x ,");
+    var v: [4]usize = undefined;
+    for (&v, 0..) |*d, i| {
+        if (i == 2) _ = it.next(); // "at"
+        d.* = std.fmt.parseInt(usize, it.next() orelse "", 10) catch return sfail(spec, log_path, "the keep question's box did not parse");
+    }
+    const bw = v[0];
+    const bh = v[1];
+    const bx = v[2];
+    const by = v[3];
+    const img = readPpm(ppm_path) orelse return sfail(spec, log_path, "read the keep question's screendump");
+    if (bx + bw > img.w or by + bh > img.h or bw < 40 or bh < 40) return sfail(spec, log_path, "the keep question's box is off the screen");
+    const Rgb = struct {
+        fn of(c: u32) [3]u8 {
+            return .{ @truncate(c >> 16), @truncate(c >> 8), @truncate(c) };
+        }
+        fn count(im: Ppm, x0: usize, y0: usize, w: usize, h: usize, c: u32) usize {
+            var n: usize = 0;
+            for (y0..y0 + h) |y| for (x0..x0 + w) |x| {
+                if (std.mem.eql(u8, &pixelAt(im, x, y), &of(c))) n += 1;
+            };
+            return n;
+        }
+    };
+    const inside = pixelAt(img, bx + bw / 2, by + 6);
+    const edge = pixelAt(img, bx + bw / 2, by);
+    if (styled) {
+        // ui.palette's dark theme, normal contrast, default colours.
+        const surface: u32 = 0x22252a;
+        const window_border: u32 = 0x565c66;
+        const primary: u32 = 0x3d7dff;
+        const title: u32 = 0xf0f3fa;
+        const text: u32 = 0xe6e9f0;
+        if (!std.mem.eql(u8, &inside, &Rgb.of(surface))) {
+            std.debug.print("[FAIL] {s}: the sheet is {any}, wanted the theme's surface\n", .{ spec.name, inside });
+            return sfail(spec, log_path, "the keep question's sheet is not the theme's surface");
+        }
+        if (!std.mem.eql(u8, &edge, &Rgb.of(window_border))) return sfail(spec, log_path, "the keep question's sheet has not the theme's outline");
+        if (Rgb.count(img, bx, by, bw, bh, primary) < 100) return sfail(spec, log_path, "the keep question's Enter key is not in the primary fill");
+        if (Rgb.count(img, bx, by, bw, bh, title) == 0 or Rgb.count(img, bx, by, bw, bh, text) == 0) return sfail(spec, log_path, "the keep question has no ink in the theme's title and text colours");
+    } else {
+        if (!std.mem.eql(u8, &inside, &Rgb.of(0x101820))) return sfail(spec, log_path, "the built-in box's ground is not shown");
+        if (!std.mem.eql(u8, &edge, &Rgb.of(0x0066cc))) return sfail(spec, log_path, "the built-in box has not the trusted path's border");
+    }
     return true;
 }
 

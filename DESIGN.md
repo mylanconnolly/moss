@@ -10123,7 +10123,7 @@ firmware's clock report says the HVS's clock is off; every read worked.
 |---|---|---|
 | The HVS's registers and display list memory, read-write | `hvsdrv` (unit `hvs` or `hvs565`), alone | the `hvs` device cap; init never has the probe (`hvsprobe`, read-only) up beside it (`not_with`, checked both ways) |
 | The two scanout buffers | the driver allocates them (`dma_shm` on the `hvs` device) and hands each to the compositor as an shm cap | the device cap is the authority to ask; the kernel picks the frames |
-| Composition, the backing, the keep question, the keys while it is up | gpusvc (unit `screen`) | as before; the driver's channel arrives as a late give |
+| Composition, the backing, the keep question, the keys while it is up | gpusvc (unit `screen`) | as before; the driver's channel arrives as a late give; the question's text and theme from fontsvc by an optional `font` give |
 | The trying marker | the driver, in its view of `state/display` | `{ tag: view, fs: state/display, ro: false, mkdir: true }` |
 | The one-boot flag | `sysupdate` writes it, init decides | `try=NAME`, `trial: NAME` |
 
@@ -10240,11 +10240,15 @@ task.
   marker found at start: nothing touched, said in the log and as a
   machine notice to the administrators ("The display trial was not
   finished"). To try again: `rm state/display/trying.msh`.
-- *The keep question*, drawn by the compositor (8x16 glyphs at 2x, in a
-  box with the trusted path's border) over everything, through the new
-  path only (it is composed after the first flip, so it is seen only if
-  the flips show), every key its own while it is up: Enter or Y keeps,
-  Escape or N goes back, and 15 s without an answer goes back. Going
+- *The keep question*, drawn by the compositor over everything, through
+  the new path only (it is composed after the first flip, so it is seen
+  only if the flips show), every key its own while it is up: Enter or Y
+  keeps, Escape or N goes back, and 15 s without an answer goes back.
+  It wears the system's look (the toolkit's question sheet in the
+  served theme and UI font, "The keep question in the system's look"
+  below) when the font service answers within 250 ms of the asking, and
+  is otherwise the built-in box (8x16 glyphs at 2x, the trusted path's
+  border), the log saying which and why. Going
   back is live: the picture is copied to the firmware's buffer, then the
   driver writes the firmware's `lptrs` back, and the compositor carries
   on in plain mode on the same boot.
@@ -10746,6 +10750,77 @@ strays (bit 16, still repaired) and the lost burst word (bit 4, now
 also `A WRITE DID NOT LAND`), and requires the trial watch's early
 line, its transient-read line and the summary's misread line, and
 still reaches Keep.
+
+**The keep question in the system's look (as built, 2026-12-11).** The
+board's owner saw the first question as "a super low resolution scaled
+up": 8x16 bitmap glyphs doubled, in a box nothing else on the screen
+looks like. The question stays the compositor's (a question about the
+display path itself: no client may draw or answer it) and must still
+be able to ask when nothing else works; what changed is where its text
+and colours come from when something does.
+- *The capability:* `screen` (and the drill's `compositor-flip`) give
+  gpusvc `{ tag: font, unit: fontsvc, optional: true }`, the one font
+  service every GUI program holds. It serves glyph runs over its shared
+  atlas and the effective appearance (theme, contrast, colours) from
+  the system layer and a session's pushed user layer, so the question
+  follows the same text size and theme as the windows under it. The
+  compositor still starts without it.
+- *The font worker:* a thread of gpusvc's own is the only one that
+  calls fontsvc. It connects at start (a badged client, a request
+  buffer, the atlas mapped read-only), and on each job asks for the
+  appearance, the `ui` and `title` metrics, and lays out every string
+  the question can show, each countdown second included. It also does
+  that once when it starts, to warm fontsvc's glyph cache: the asking
+  measured 43 ms cold and 1 ms warm in the drill (aarch64 under TCG);
+  the job at the asking still lays everything out again, at the size
+  and theme of that moment, and only its result is used. The asking
+  (`keepGather`) posts a job and waits on a notification the worker
+  signals, with a timer on it: **at most 250 ms**. A worker that is
+  stuck in a call to a hung service only makes every later question
+  fall back; it never holds the serve loop.
+- *Recorded, then drawn from memory:* the runs come back into a
+  `ui.typeface.Recorded` (lib/ui/typeface.zig): a face over glyph runs
+  laid out ahead of time, each glyph checked to lie inside the atlas
+  before it is kept. fontsvc's atlas is append-only (glyphs are packed
+  by shelves and never moved or evicted), and the mapping holds its
+  memory, so once recorded the question asks nothing of anyone: a font
+  service that dies or hangs mid-question cannot take it down or change
+  a pixel of it.
+- *The toolkit's painter, not a copy:* `ui.paint.question` (lib/ui/
+  paint.zig) is the dialog's look for a program with no view tree: the
+  sheet (`paint.sheet`: surface fill, window outline, radius 10), the
+  sheet inset, the title role with the medium gap under it, body text,
+  a muted line (the countdown), and the keys that answer it as small
+  controls (`paint.button`, the default key in the primary fill, the
+  other quiet) with the action beside each. Keys, not buttons: the
+  question takes no click (its input is unchanged), so it should not
+  look as if it did.
+- *Painting into the backing:* the backing is scatter-gather chunks, a
+  `Canvas` one run, so the box is painted into a scratch buffer (an shm
+  the size of the box, made when the question is asked and given back
+  when it ends): the backing under the clip is read in (the sheet's
+  rounded corners blend over it), the painter runs clipped to it, and
+  the rows go back. It is composed in the backing like everything else,
+  so `payOwed`, the owed rectangles and both buffers' damage are as
+  before, and a countdown second is a recomposed box in the buffer off
+  the screen, flipped to whole: no flicker at 5-6-5 or 32 bits.
+- *The fallback, never silent:* no font service given, the worker not
+  started, no answer within the bound, an odd answer (metrics out of
+  range, a glyph outside the atlas, a run too long), or no memory for
+  the scratch: the built-in box, as before, and a warning
+  `gpu: the keep question in the built-in box (WHY): a box WxH at X,Y
+  filled 101820`. The styled one says `gpu: the keep question in the
+  system's look: ui 16 px, title 22 px, dark theme, normal contrast,
+  laid out in N ms; a box ...`.
+- *Tested:* host tests for the recorded face (ink where it was laid
+  out, nothing for a string that was not, a glyph outside the atlas
+  refused) and the question painter (sized to its text, the theme's
+  sheet and ink in every theme and contrast). Drilled: `flipfake` gives
+  the compositor the font service and checks the screendump inside the
+  box the line names (the dark theme's surface and outline, the
+  primary fill of the Enter key, title and text ink); `flipbare` is the
+  same drill with the give taken away (`except: [flipbare]`), and
+  checks the fallback's line and its ground and border.
 
 *Lessons.* A diagnostic for a machine without a console must survive
 the very thing it is looking for: the watch was built for a few stray

@@ -56,6 +56,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     }
     keys_chan = setup.cap(.keys);
     late_chan = setup.cap(.late);
+    // The font service (optional): the keep question's text and theme.
+    font_chan = setup.cap(.font);
     ptr_chan = setup.cap(.ptr);
     // The trusted-path token: the seat gives it to the compositor and to
     // the login greeter alike. A client that presents it over
@@ -750,7 +752,10 @@ fn leaveFlips(why: []const u8) void {
     flip_on = false;
     const asked = keep_state == .asking;
     keep_state = if (keep_state == .kept) .kept else .gone;
-    if (asked) recompose(keepRect(), .top);
+    if (asked) {
+        recompose(keepRect(), .top);
+        keepRelease();
+    }
     if (plain) copyOut(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
     _ = flipCall(.revert);
     var l: [200]u8 = undefined;
@@ -761,21 +766,133 @@ fn leaveFlips(why: []const u8) void {
 // The keep question: drawn by the compositor over everything (no client
 // can draw above it or take its keys), through the new path only, so a
 // yes means the new path shows a picture someone saw.
+//
+// It wears the system's look when it can: the font service (the
+// optional `font` give) is asked, at the moment the question is asked,
+// for the theme and for the question's every string laid out (each
+// countdown second too) — by the font worker, a thread of its own, so
+// the asking waits at most `keep_font_bound_ms` for it. What comes back
+// is recorded (ui.typeface.Recorded: glyph runs over the atlas, which
+// fontsvc only ever appends to) and the toolkit's question sheet
+// (ui.paint.question) is painted over it in the served palette. From
+// then on the question asks nothing of anyone: a font service that dies
+// or hangs mid-question cannot take it down. When the font service is
+// not given, not reached in time, or answers oddly, the built-in box
+// (8x16 glyphs at 2x) asks instead, and the log says which and why.
 const KeepState = enum { none, asking, kept, gone };
 var keep_state: KeepState = .none;
 var keep_deadline_ms: u64 = 0;
 var keep_drawn_secs: u64 = 0;
 const keep_ms = 15_000;
+const keep_secs = keep_ms / 1000;
 const keep_scale = 2;
 const keep_lines = [_][]const u8{ "Keep this display?", "Enter or Y keeps it. Escape or N goes back.", "" };
+/// How long the asking waits for the font service before the built-in
+/// box asks instead.
+const keep_font_bound_ms = 250;
+var keep_styled = false;
+var keep_box: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+var keep_face: ui.typeface.Recorded = undefined;
+var keep_pal: ui.Palette = undefined;
+var keep_icons: ui.icons.Cache = undefined; // a brush's; the question draws no icon
+// The styled box is painted into this, over what is under it, then
+// written back: the backing is scatter-gather chunks, a canvas one run.
+var keep_scratch: [*]u32 = undefined;
+var keep_scratch_va: u64 = 0;
+var keep_scratch_shm: u64 = 0;
+
+// The question's words, in the system's look. Every string here is laid
+// out when it is asked, so painting needs nothing more.
+const keep_title = "Keep this display?";
+const keep_body = "This picture comes through the new display driver.";
+const keep_keys = [_]ui.paint.QuestionKey{
+    .{ .key = "Enter", .action = "Keep", .primary = true },
+    .{ .key = "Esc", .action = "Go back" },
+};
+fn keepCountdown(buf: *[24]u8, secs: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "Going back in {d} s.", .{@min(secs, keep_secs)}) catch "";
+}
+var keep_countdown: [24]u8 = undefined;
+var keep_qlines: [2]ui.paint.QuestionLine = undefined;
+fn keepQuestion(secs: u64) ui.paint.Question {
+    keep_qlines = .{ .{ .text = keep_body }, .{ .text = keepCountdown(&keep_countdown, secs), .muted = true } };
+    return .{ .title = keep_title, .lines = &keep_qlines, .keys = &keep_keys };
+}
 
 fn keepAsk() void {
+    var l: [200]u8 = undefined;
+    const t0 = usys.nowMs();
+    if (keepGather()) |why| {
+        keep_styled = false;
+        const w = @min(fb_w, 46 * shared.font8x16.width * keep_scale + 64);
+        const h = @min(fb_h, keep_lines.len * shared.font8x16.height * keep_scale + 48);
+        keep_box = .{ .x = (fb_w - w) / 2, .y = (fb_h - h) / 3, .w = w, .h = h };
+        _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: the keep question in the built-in box ({s}): a box {d}x{d} at {d},{d} filled {x:0>6}", .{ why, keep_box.w, keep_box.h, keep_box.x, keep_box.y, keep_ground }) catch "gpu: the keep question in the built-in box");
+    } else {
+        keep_styled = true;
+        _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: the keep question in the system's look: ui {d} px, title {d} px, {s} theme, {s} contrast, laid out in {d} ms; a box {d}x{d} at {d},{d} filled {x:0>6}", .{
+            font_work_px[0],                           font_work_px[1],
+            @tagName(shared.apTheme(font_work_flags)), @tagName(shared.apContrast(font_work_flags)),
+            usys.nowMs() -| t0,                        keep_box.w,
+            keep_box.h,                                keep_box.x,
+            keep_box.y,                                keep_pal.surface,
+        }) catch "gpu: the keep question in the system's look");
+    }
     keep_state = .asking;
     keep_deadline_ms = usys.nowMs() + keep_ms;
-    keep_drawn_secs = keep_ms / 1000;
+    keep_drawn_secs = keep_secs;
     _ = usys.warn(comp_log, "gpu: keep this display? asked on the screen; reverting in 15 s unless Enter or Y");
     recompose(keepRect(), .top);
     refreshTicks();
+}
+
+/// The system's look for the question, or why not (the built-in box
+/// asks then). Waits for the font worker at most `keep_font_bound_ms`.
+fn keepGather() ?[]const u8 {
+    if (font_chan == 0) return "no font service was given to the compositor";
+    if (font_wait == 0) return "the font worker did not start";
+    const job = @atomicLoad(u64, &font_job, .acquire) + 1;
+    @atomicStore(u64, &font_job, job, .release);
+    _ = usys.notifySignal(font_bell, 1);
+    const t0 = usys.nowMs();
+    if (usys.timerArm(font_wait, usys.msToTicks(keep_font_bound_ms), 2) != .ok) return "no timer to bound the wait for the font service";
+    defer _ = usys.timerArm(font_wait, 0, 0);
+    while (@atomicLoad(u64, &font_done, .acquire) != job) {
+        if (usys.nowMs() -| t0 >= keep_font_bound_ms) return "the font service did not lay the question out within 250 ms";
+        _ = usys.notifyWait(font_wait);
+    }
+    if (font_work_why.len != 0) return font_work_why;
+    keep_face = font_work;
+    keep_pal = ui.palette.resolve(@enumFromInt(@intFromEnum(shared.apTheme(font_work_flags))), @enumFromInt(@intFromEnum(shared.apContrast(font_work_flags))), @enumFromInt(@intFromEnum(shared.apColors(font_work_flags))));
+    const b = keepBrush(&ui.Canvas.empty);
+    const size = ui.paint.questionSize(b, keepQuestion(keep_secs));
+    const w = @min(fb_w, size.w);
+    const h = @min(fb_h, size.h);
+    keep_box = .{ .x = (fb_w - w) / 2, .y = (fb_h - h) / 3, .w = w, .h = h };
+    const sh = usys.shmCreate((w * h * 4 + 4095) / 4096);
+    if (sh.err != .ok) return "no memory to paint the question in";
+    const m = usys.shmMap(sh.data[0]);
+    if (m.err != .ok) {
+        _ = usys.capDrop(sh.data[0]);
+        return "no memory to paint the question in";
+    }
+    keep_scratch_shm = sh.data[0];
+    keep_scratch_va = m.data[0];
+    keep_scratch = @ptrFromInt(m.data[0]);
+    return null;
+}
+
+fn keepBrush(c: *const ui.Canvas) ui.Brush {
+    return .{ .canvas = c, .face = keep_face.face(), .pal = &keep_pal, .icons = &keep_icons, .icon_px = 20 };
+}
+
+/// The question is over: its paint memory goes back.
+fn keepRelease() void {
+    if (keep_scratch_va != 0) _ = usys.shmUnmap(keep_scratch_va);
+    if (keep_scratch_shm != 0) _ = usys.capDrop(keep_scratch_shm);
+    keep_scratch_va = 0;
+    keep_scratch_shm = 0;
+    keep_styled = false;
 }
 
 fn keepSecondsLeft() u64 {
@@ -784,18 +901,20 @@ fn keepSecondsLeft() u64 {
 }
 
 fn keepRect() Rect {
-    const w = @min(fb_w, 46 * shared.font8x16.width * keep_scale + 64);
-    const h = @min(fb_h, keep_lines.len * shared.font8x16.height * keep_scale + 48);
-    return .{ .x = (fb_w - w) / 2, .y = (fb_h - h) / 3, .w = w, .h = h };
+    return keep_box;
 }
+
+/// The built-in box's ground.
+const keep_ground: u32 = 0x0010_1820;
 
 /// Paint the keep question where it meets `clip` (the last thing
 /// composed but the arrow).
 fn drawKeep(clip: Rect) void {
     if (keep_state != .asking) return;
+    if (keep_styled) return drawKeepStyled(clip);
     const box = keepRect();
     const ir = intersect(box, clip) orelse return;
-    fillRect(ir, 0x0010_1820);
+    fillRect(ir, keep_ground);
     // A border in the trusted path's colour.
     for ([_]Rect{
         .{ .x = box.x, .y = box.y, .w = box.w, .h = 3 },
@@ -826,6 +945,210 @@ fn drawKeep(clip: Rect) void {
     }
 }
 
+/// The styled question where it meets `clip`: what is under the box
+/// there is read into the scratch canvas (the sheet's rounded corners
+/// blend over it), the toolkit paints the whole sheet clipped to that,
+/// and the rows go back. Composed in the backing like everything else,
+/// so the flips carry it whole: a countdown second is a recomposed box
+/// in the buffer off the screen, never a half-drawn one on it.
+fn drawKeepStyled(clip: Rect) void {
+    const box = keep_box;
+    const ir = intersect(box, clip) orelse return;
+    const px = keep_scratch;
+    for (ir.y..ir.y + ir.h) |y| fbRead(y * fb_stride + ir.x * fb_bpp, @ptrCast(px + (y - box.y) * box.w + (ir.x - box.x)), ir.w * fb_bpp);
+    var c = ui.Canvas.init(px, box.w, box.h);
+    c.clip_x0 = ir.x - box.x;
+    c.clip_y0 = ir.y - box.y;
+    c.clip_x1 = c.clip_x0 + ir.w;
+    c.clip_y1 = c.clip_y0 + ir.h;
+    ui.paint.question(keepBrush(&c), .{ .x = 0, .y = 0, .w = box.w, .h = box.h }, keepQuestion(keep_drawn_secs));
+    for (ir.y..ir.y + ir.h) |y| fbWrite(y * fb_stride + ir.x * fb_bpp, @ptrCast(px + (y - box.y) * box.w + (ir.x - box.x)), ir.w * fb_bpp);
+}
+
+// ------------------------------------------------------ the font worker
+//
+// The one thread that talks to the font service, so a font service that
+// is slow, hung or gone never holds the compositor: the asking waits on
+// it with a bound (`keepGather`). It connects when it starts (a badged
+// channel, a request buffer, the atlas mapped), and lays the question
+// out for each job: the theme, the roles' metrics, every string.
+var font_chan: u64 = 0; // the `font` give: fontsvc (0 = not given)
+var font_bell: u64 = 0; // the worker waits here for a job
+var font_wait: u64 = 0; // the asking waits here: bit 1 the worker's answer, bit 2 the bound
+var font_stack: [32 << 10]u8 align(16) = undefined;
+var font_job: u64 = 0; // the newest job asked for
+var font_done: u64 = 0; // the last job the worker finished
+// What the worker made for the job it finished last (read by the asking
+// only once `font_done` says that job is done, and before it asks again).
+var font_work: ui.typeface.Recorded = undefined;
+var font_work_flags: u64 = 0;
+var font_work_px: [2]u64 = .{ 0, 0 };
+var font_work_why: []const u8 = "";
+// The worker's own connection.
+var fw_chan: u64 = 0;
+var fw_buf: [*]u8 = undefined;
+var fw_buf_len: usize = 0;
+var fw_atlas: [*]const u8 = undefined;
+var fw_atlas_w: usize = 0;
+var fw_atlas_h: usize = 0;
+
+fn fontStart() void {
+    if (font_chan == 0) return;
+    const a = usys.notifyCreate();
+    if (a.err != .ok) return;
+    const b = usys.notifyCreate();
+    if (b.err != .ok) return;
+    font_bell = a.data[0];
+    if (usys.threadCreate(fontWorker, 0, &font_stack) != .ok) {
+        _ = usys.warn(comp_log, "gpu: no thread for the font worker; the keep question will be the built-in box");
+        return;
+    }
+    font_wait = b.data[0];
+}
+
+fn fontWorker(_: u64) callconv(.c) void {
+    // Warm the font service's glyph cache with the question's strings
+    // at the size of the moment, so the asking (bounded) seldom waits on
+    // rasterizing; the job at the asking lays them out again, as they are
+    // then, and its result is the one used.
+    if (fontConnect()) _ = fontPrepare();
+    while (true) {
+        _ = usys.notifyWait(font_bell);
+        const job = @atomicLoad(u64, &font_job, .acquire);
+        if (job == @atomicLoad(u64, &font_done, .acquire)) continue;
+        font_work_why = fontPrepare();
+        @atomicStore(u64, &font_done, job, .release);
+        _ = usys.notifySignal(font_wait, 1);
+    }
+}
+
+var fw_why: []const u8 = "";
+fn fontConnect() bool {
+    if (fw_atlas_w != 0) return true;
+    if (fw_chan == 0) {
+        const reg = switch (usys.callTypedCap(shared.FontReq, shared.FontResp, font_chan, .register, 0)) {
+            .ok => |ok| ok,
+            .err => {
+                fw_why = "the font service did not answer";
+                return false;
+            },
+        };
+        if (reg.rep != .registered or reg.cap == 0) {
+            if (reg.cap != 0) _ = usys.capDrop(reg.cap);
+            fw_why = "the font service refused a client";
+            return false;
+        }
+        fw_chan = reg.cap;
+    }
+    if (fw_buf_len == 0) {
+        const sh = usys.shmCreate(2);
+        if (sh.err != .ok) {
+            fw_why = "no memory for the font service's buffer";
+            return false;
+        }
+        const m = usys.shmMap(sh.data[0]);
+        if (m.err != .ok) {
+            _ = usys.capDrop(sh.data[0]);
+            fw_why = "no memory for the font service's buffer";
+            return false;
+        }
+        const ok = switch (usys.callTyped(shared.FontReq, shared.FontResp, fw_chan, .attach_buf, sh.data[0])) {
+            .ok => |rep| rep == .ok,
+            .err => false,
+        };
+        _ = usys.capDrop(sh.data[0]);
+        if (!ok) {
+            _ = usys.shmUnmap(m.data[0]);
+            fw_why = "the font service did not take a buffer";
+            return false;
+        }
+        fw_buf = @ptrFromInt(m.data[0]);
+        fw_buf_len = m.data[1] * 4096;
+    }
+    const at = switch (usys.callTypedCap(shared.FontReq, shared.FontResp, fw_chan, .atlas, 0)) {
+        .ok => |ok| ok,
+        .err => {
+            fw_why = "the font service did not hand its atlas over";
+            return false;
+        },
+    };
+    const wh: u64 = switch (at.rep) {
+        .atlas => |a| a.wh,
+        else => 0,
+    };
+    if (at.cap == 0 or wh == 0) {
+        if (at.cap != 0) _ = usys.capDrop(at.cap);
+        fw_why = "the font service did not hand its atlas over";
+        return false;
+    }
+    const am = usys.shmMap(at.cap);
+    _ = usys.capDrop(at.cap);
+    const aw: usize = shared.unpackHi(wh);
+    const ah: usize = shared.unpackLo(wh);
+    if (am.err != .ok or aw * ah > am.data[1] * 4096) {
+        if (am.err == .ok) _ = usys.shmUnmap(am.data[0]);
+        fw_why = "the font service's atlas could not be mapped";
+        return false;
+    }
+    fw_atlas = @ptrFromInt(am.data[0]);
+    fw_atlas_h = ah;
+    fw_atlas_w = aw;
+    return true;
+}
+
+/// Lay the question out into `font_work`: "" when it all came back.
+fn fontPrepare() []const u8 {
+    if (!fontConnect()) return fw_why;
+    font_work_flags = switch (usys.callTyped(shared.FontReq, shared.FontResp, fw_chan, .appearance, 0)) {
+        .ok => |rep| switch (rep) {
+            .appearance => |a| a.flags,
+            else => return "the font service did not give the theme",
+        },
+        .err => return "the font service did not give the theme",
+    };
+    font_work = ui.typeface.Recorded.init(fw_atlas, fw_atlas_w, fw_atlas_h);
+    for ([_]ui.typeface.Role{ .ui, .title }, 0..) |role, i| {
+        switch (usys.callTyped(shared.FontReq, shared.FontResp, fw_chan, .{ .metrics = .{ .role = @intFromEnum(role) } }, 0)) {
+            .ok => |rep| switch (rep) {
+                .metrics => |mm| {
+                    if (mm.line == 0 or mm.line > 512 or mm.ascent > mm.line) return "the font service gave odd metrics";
+                    font_work.setMetrics(role, .{ .line = @intCast(mm.line), .ascent = @intCast(mm.ascent) });
+                    font_work_px[i] = mm.px;
+                },
+                else => return "the font service did not give its metrics",
+            },
+            .err => return "the font service did not give its metrics",
+        }
+    }
+    if (!fontLay(.title, keep_title)) return "the font service did not lay the question out";
+    if (!fontLay(.ui, keep_body)) return "the font service did not lay the question out";
+    for (keep_keys) |k| {
+        if (!fontLay(.ui, k.key) or !fontLay(.ui, k.action)) return "the font service did not lay the question out";
+    }
+    var cb: [24]u8 = undefined;
+    for (0..keep_secs + 1) |s| {
+        if (!fontLay(.ui, keepCountdown(&cb, s))) return "the font service did not lay the question out";
+    }
+    return "";
+}
+
+fn fontLay(role: ui.typeface.Role, s: []const u8) bool {
+    if (s.len > fw_buf_len) return false;
+    @memcpy(fw_buf[0..s.len], s);
+    const laid = switch (usys.callTyped(shared.FontReq, shared.FontResp, fw_chan, .{ .layout = .{ .role = @intFromEnum(role), .px = 0, .len = s.len } }, 0)) {
+        .ok => |rep| switch (rep) {
+            .laid => |l| l,
+            else => return false,
+        },
+        .err => return false,
+    };
+    var run: [96]ui.typeface.Glyph = undefined;
+    if (laid.count > run.len or laid.count * @sizeOf(shared.FontGlyph) > fw_buf_len) return false;
+    const src: [*]const shared.FontGlyph = @ptrCast(@alignCast(fw_buf));
+    for (run[0..laid.count], src[0..laid.count]) |*d, g| d.* = .{ .pen_x = g.pen_x, .atlas_x = g.atlas_x, .atlas_y = g.atlas_y, .w = g.w, .h = g.h, .left = g.left, .top = g.top };
+    return font_work.add(role, s, run[0..laid.count], shared.unpackHi(laid.pen));
+}
+
 /// A key while the question is up: the compositor's alone. True when
 /// it was taken.
 fn keepKey(c: u8) bool {
@@ -834,6 +1157,7 @@ fn keepKey(c: u8) bool {
         '\r', '\n', 'y', 'Y' => {
             keep_state = .kept;
             recompose(keepRect(), .top);
+            keepRelease();
             refreshTicks();
             const ok = if (flipCall(.keep)) |r| r == .ok else false;
             _ = usys.warn(comp_log, if (ok) "gpu: kept: the person said keep; the flips stay for this boot" else "gpu: keep was answered, and the driver did not take it");
@@ -3277,6 +3601,10 @@ fn afterScanout(chan_h: u64) noreturn {
             if (usys.threadCreate(lateReader, 0, &late_reader_stack) != .ok) usys.exit(191);
         }
     }
+
+    // The font worker, when the font service was given: the keep
+    // question asks it, with a bound, for the system's look.
+    fontStart();
 
     // Now serve the surface protocol: clients create a surface, commit
     // damage rects (we composite), and read input for the focused surface.

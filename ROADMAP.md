@@ -6164,6 +6164,22 @@ What medit has that the Editor does not, after the editing core
 
 ### Landed (the story, with the bugs each piece found)
 
+- ✅ **The keep question in the system's look (2026-12-11; drilled,
+  not yet seen on the board).** The owner saw "Keep this display?" as
+  a scaled-up bitmap that followed nothing else on the screen. It stays
+  the compositor's own question; gpusvc now holds the font service by
+  an optional `font` give (`screen`, `compositor-flip`), and a font
+  worker thread lays the question's every string out when it is asked
+  (the theme too), the asking waiting at most 250 ms. The runs are
+  recorded over fontsvc's append-only atlas (`ui.typeface.Recorded`) and
+  painted with a new toolkit painter (`ui.paint.question`: the dialog's
+  sheet, title, a muted countdown, the answering keys as keys), so a
+  font service that dies mid-question cannot reach it. Without the give
+  or an answer in time: the built-in box, said in the log with the
+  reason. Drills `flipfake` (styled, pixels checked against the dark
+  theme) and the new `flipbare` (no font service: the built-in box).
+  DESIGN, "The keep question in the system's look".
+
 - ✅ **Display stage 2: the HVS driver, page flips, a one-boot trial
   (2026-12-11; built and drilled, NOT YET RUN ON THE BOARD).** `hvsdrv`
   (units `hvs`, `hvs565`) adopts the pipeline the firmware leaves

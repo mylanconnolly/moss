@@ -117,6 +117,133 @@ pub const Fixed = struct {
     }
 };
 
+/// One glyph of a run laid out ahead of time: where its coverage sits in
+/// an 8-bit atlas, and where it lands from the pen origin and the
+/// baseline (`top` negative above it). The font service's run in the
+/// toolkit's own terms; the frame converts at its boundary.
+pub const Glyph = struct { pen_x: i32, atlas_x: u16, atlas_y: u16, w: u16, h: u16, left: i16, top: i16 };
+
+/// A face over runs laid out ahead of time: each string a painter will
+/// ask for is recorded once (its glyphs, its width), with the metrics of
+/// the roles they are in and a coverage atlas that does not change under
+/// them. Painting then needs nothing but memory — the compositor's keep
+/// question is drawn this way, so a font service that stops answering
+/// after the question was laid out cannot take the question down. A
+/// string that was not recorded measures 0 and paints nothing; the
+/// painter is run over what was recorded, and nothing else.
+pub const Recorded = struct {
+    pub const max_runs = 32;
+    pub const max_glyphs = 1024;
+    pub const max_text = 1024;
+
+    atlas: [*]const u8 = undefined,
+    atlas_w: usize = 0,
+    atlas_h: usize = 0,
+    metrics: [4]Metrics = @splat(.{ .line = 0, .ascent = 0 }),
+    runs: [max_runs]Run = undefined,
+    nruns: usize = 0,
+    glyphs: [max_glyphs]Glyph = undefined,
+    nglyphs: usize = 0,
+    text: [max_text]u8 = undefined,
+    ntext: usize = 0,
+
+    const Run = struct { role: Role, text_off: usize, text_len: usize, glyph_off: usize, glyph_len: usize, width: usize };
+
+    pub fn init(atlas: [*]const u8, atlas_w: usize, atlas_h: usize) Recorded {
+        return .{ .atlas = atlas, .atlas_w = atlas_w, .atlas_h = atlas_h };
+    }
+
+    pub fn face(self: *Recorded) Typeface {
+        return .{ .ctx = @ptrCast(self), .vtable = &vtable };
+    }
+    const vtable: Typeface.VTable = .{ .measure = measure, .metrics = metricsOf, .draw = draw };
+
+    pub fn setMetrics(self: *Recorded, role: Role, m: Metrics) void {
+        self.metrics[@intFromEnum(role)] = m;
+    }
+
+    /// Record `s` in `role` as laid out (`glyphs`, `width`). False when
+    /// it does not fit or a glyph reaches outside the atlas: a run from
+    /// another program is checked here, before anything blits it.
+    pub fn add(self: *Recorded, role: Role, s: []const u8, glyphs: []const Glyph, width: usize) bool {
+        if (self.nruns == max_runs or self.ntext + s.len > max_text or self.nglyphs + glyphs.len > max_glyphs) return false;
+        for (glyphs) |g| {
+            if (@as(usize, g.atlas_x) + g.w > self.atlas_w or @as(usize, g.atlas_y) + g.h > self.atlas_h) return false;
+        }
+        @memcpy(self.text[self.ntext..][0..s.len], s);
+        @memcpy(self.glyphs[self.nglyphs..][0..glyphs.len], glyphs);
+        self.runs[self.nruns] = .{ .role = role, .text_off = self.ntext, .text_len = s.len, .glyph_off = self.nglyphs, .glyph_len = glyphs.len, .width = width };
+        self.nruns += 1;
+        self.ntext += s.len;
+        self.nglyphs += glyphs.len;
+        return true;
+    }
+
+    fn find(self: *const Recorded, role: Role, s: []const u8) ?*const Run {
+        for (self.runs[0..self.nruns]) |*r| {
+            if (r.role == role and std.mem.eql(u8, self.text[r.text_off..][0..r.text_len], s)) return r;
+        }
+        return null;
+    }
+    fn measure(ctx: *anyopaque, role: Role, s: []const u8) usize {
+        const self: *const Recorded = @ptrCast(@alignCast(ctx));
+        return if (self.find(role, s)) |r| r.width else 0;
+    }
+    fn metricsOf(ctx: *anyopaque, role: Role) Metrics {
+        const self: *const Recorded = @ptrCast(@alignCast(ctx));
+        return self.metrics[@intFromEnum(role)];
+    }
+    fn draw(ctx: *anyopaque, canvas: *const Canvas, x: usize, y_top: usize, role: Role, s: []const u8, fg: u32, bg: u32) void {
+        _ = bg;
+        const self: *const Recorded = @ptrCast(@alignCast(ctx));
+        const run = self.find(role, s) orelse return;
+        const by: i64 = @intCast(y_top + self.metrics[@intFromEnum(role)].ascent);
+        for (self.glyphs[run.glyph_off..][0..run.glyph_len]) |g| {
+            for (0..g.h) |r| {
+                const arow = (@as(usize, g.atlas_y) + r) * self.atlas_w + g.atlas_x;
+                for (0..g.w) |c| {
+                    const cov = self.atlas[arow + c];
+                    if (cov == 0) continue;
+                    const dx = @as(i64, @intCast(x)) + g.pen_x + g.left + @as(i64, @intCast(c));
+                    const dy = by + g.top + @as(i64, @intCast(r));
+                    if (dx < 0 or dy < 0) continue;
+                    canvas.blend(@intCast(dx), @intCast(dy), fg, cov);
+                }
+            }
+        }
+    }
+};
+
+test "a recorded face paints what was laid out and nothing else" {
+    // A 4x2 atlas: one 2x2 glyph of full coverage at (1, 0).
+    const atlas = [_]u8{ 0, 255, 255, 0, 0, 255, 255, 0 };
+    var rec = Recorded.init(&atlas, 4, 2);
+    rec.setMetrics(.ui, .{ .line = 10, .ascent = 6 });
+    const run = [_]Glyph{
+        .{ .pen_x = 0, .atlas_x = 1, .atlas_y = 0, .w = 2, .h = 2, .left = 0, .top = -2 },
+        .{ .pen_x = 5, .atlas_x = 1, .atlas_y = 0, .w = 2, .h = 2, .left = 1, .top = -2 },
+    };
+    try std.testing.expect(rec.add(.ui, "ab", &run, 9));
+    // A glyph reaching past the atlas is refused, not blitted later.
+    try std.testing.expect(!rec.add(.ui, "x", &[_]Glyph{.{ .pen_x = 0, .atlas_x = 3, .atlas_y = 0, .w = 2, .h = 1, .left = 0, .top = 0 }}, 4));
+    const face = rec.face();
+    try std.testing.expectEqual(@as(usize, 9), face.measure(.ui, "ab"));
+    try std.testing.expectEqual(@as(usize, 0), face.measure(.ui, "abc")); // never laid out
+    try std.testing.expectEqual(@as(usize, 0), face.measure(.title, "ab")); // another role
+    try std.testing.expectEqual(@as(usize, 10), face.line(.ui));
+    var buf: [16 * 12]u32 = @splat(0);
+    const c = Canvas.init(&buf, 16, 12);
+    face.draw(&c, 2, 1, .ui, "ab", 0xff, 0);
+    // Baseline at 1 + 6 = 7; each glyph's rows are 5 and 6.
+    try std.testing.expectEqual(@as(u32, 0xff), c.at(2, 5));
+    try std.testing.expectEqual(@as(u32, 0xff), c.at(3, 6));
+    try std.testing.expectEqual(@as(u32, 0), c.at(4, 5));
+    try std.testing.expectEqual(@as(u32, 0xff), c.at(8, 5)); // 2 + 5 + 1
+    try std.testing.expectEqual(@as(u32, 0), c.at(2, 7));
+    face.draw(&c, 0, 0, .ui, "zz", 0xee, 0); // unknown: nothing
+    for (buf) |p| try std.testing.expect(p != 0xee);
+}
+
 test "the fixed face measures code points, not bytes, and paints ink per glyph" {
     var fixed: Fixed = .{};
     const face = fixed.face();

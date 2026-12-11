@@ -2,13 +2,14 @@
 # runner presses a dozen times, each press a frame presented through
 # the display driver's flips (the driver on its software model). The
 # runner first answers the compositor's keep question. Its exit ends
-# the boot.
+# the boot. Under `flipbare` the same, with the compositor given no
+# font service (compositor-flip.msh): the question is the built-in box.
 {
   image:     mshrun
   script:    scripts/flip-drill.msh
   grant:     [log, bootfs]
   budget:    { user: 24mb }
-  profiles:  [flipfake]
+  profiles:  [flipfake, flipbare]
   essential: true
   give: [
     { tag: clip, unit: clipsvc }
