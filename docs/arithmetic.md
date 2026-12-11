@@ -264,8 +264,9 @@ error: exact: not a number: "2π" (it stops making sense at byte 1)
 | `^` | A power. Powers group from the right (`2^3^2` is `2^9`) and come before a minus in front (`-2^2` is `-4`). |
 | `( )` | Brackets. |
 | `15%` | A hundredth of the number: `0.15`. |
-| `30°` | Degrees: `π/6`. Angles are otherwise radians. |
+| `30°`, `30deg` | Degrees: `π/6`. Angles are otherwise radians. |
 | `pi`, `π`, `e` | The constants. |
+| `ans` | The last answer, exactly as it was (a third stays a third), where there is one: the Calculator's, or the `ans` given to [`calc`](commands/calc.md). Elsewhere it is refused (`no_answer`). |
 | `sqrt`, `√` | Square root. `√2^2` is `(√2)^2`. |
 | `sin cos tan` | Trigonometry, in radians. |
 | `asin acos atan` | Their inverses, in radians. |

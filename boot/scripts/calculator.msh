@@ -7,11 +7,19 @@
 # as the text the person typed and asks for its value again whenever it
 # is shown.
 #
-# An answer is carried forward as the sum that made it, in brackets,
-# and never as the digits it was shown with: 1/3 carried forward and
-# multiplied by 3 is 1, where 0.3333333333 multiplied by 3 is not. The
-# history keeps sums for the same reason: a row pressed brings its sum
-# back, not its digits.
+# The last answer is `ans`, and is carried as the value itself, never
+# as the digits it was shown with: 1/3, then × 3, is 1, where
+# 0.3333333333 × 3 is not. After `=` an operator, pressed or typed,
+# goes on from the answer (the field becomes `ans×`); a digit or a
+# function begins a new sum. `ans` may be written anywhere in a sum. A
+# sum that fails leaves `ans` as it was. A row of the history pressed
+# brings its answer back as `ans`, shown as if just worked out.
+#
+# The field keeps the keyboard (`focus: true`): a key clicked writes
+# where the caret is and leaves the caret there, so a hand can go from
+# the keys to the keyboard and back. Every edit typed reaches `update`
+# (`live: true`), which is how an operator typed after `=` goes on from
+# the answer. Enter works the sum out, Escape clears it.
 #
 # The window: a display (the last sum, the sum being written, what it
 # comes to in large figures, and a line on how exact that is), the
@@ -19,13 +27,16 @@
 # id `k:` and the text they write; a function key writes its name and
 # a bracket (`sin(`), as a digit key writes its digit.
 #
-# State: { expr, gen, last, held, inv, hist, n }. `expr` is the sum
-# being written; `gen` renews the field's id, which is how a button
-# changes what the field holds; `last` is the sum before `=` and what
-# it came to; `held` is that sum in brackets, for the next one to begin
-# with; `inv` turns the trigonometry and logarithm keys into their
-# inverses; `hist` is the sums worked out, newest first, at most
-# eight; `n` numbers them, for the history's row ids.
+# State: { expr, gen, caret, last, ans, fresh, inv, hist, n }. `expr`
+# is the sum being written; `gen` renews the field's id, which is how a
+# key changes what the field holds, and `caret` is where its caret goes
+# then (in characters; -1 the end); `last` is the sum before `=` and
+# what it came to; `ans` is that answer's exact value (nothing before
+# the first); `fresh` says the field is empty because `=` was just
+# pressed, so an operator goes on from `ans`; `inv` turns the
+# trigonometry and logarithm keys into their inverses; `hist` is the
+# sums worked out, newest first, at most eight; `n` numbers them, for
+# the history's row ids.
 
 def said [r] {
   match $r.why {
@@ -33,6 +44,7 @@ def said [r] {
     "not_real" => "That has no value among the real numbers."
     "cannot_tell" => "Too near zero to tell whether it is zero."
     "too_large" => "That is too large to work out."
+    "no_answer" => "There is no answer yet for ans to be."
     _ => "That is not a sum yet."
   }
 }
@@ -48,17 +60,35 @@ def about [a] {
   }
 }
 
+def field-id [state] {
+  "expr-" + (str $state.gen)
+}
+
 # The sum as the field has it now, or as the state does when the
 # event carries no fields.
 def typed [state, ev] {
-  match ($ev.fields | get ("expr-" + (str $state.gen))) {
+  match (($ev | get "fields") | get (field-id $state)) {
     nothing => $state.expr
     $t => $t
   }
 }
 
-def put [state, text] {
-  $state | merge { expr: $text, gen: ($state.gen + 1) }
+# The field's text cut at its caret: { before, selected, after }. With
+# no fields in the event, the caret is at the end.
+def cut [state, ev] {
+  match ($ev | get "carets") {
+    nothing => { before: $state.expr, selected: "", after: "" }
+    $cs => (match ($cs | get (field-id $state)) {
+        nothing => { before: $state.expr, selected: "", after: "" }
+        $c => $c
+      })
+  }
+}
+
+# The field renewed with `text`, its caret after `caret` characters
+# (-1: at the end).
+def put [state, text, caret] {
+  $state | merge { expr: $text, gen: ($state.gen + 1), caret: $caret, fresh: false }
 }
 
 def last-byte [t] {
@@ -69,7 +99,8 @@ def last-byte [t] {
 }
 
 # Whether a sum ends in a value (a digit, a bracket closed, π, e, a
-# percent or a degree), so that what begins a value is multiplied by it.
+# percent, a degree or `ans`), so that what begins a value is
+# multiplied by it.
 def ends-value [t] {
   let b = (last-byte $t)
   match $b {
@@ -79,44 +110,74 @@ def ends-value [t] {
     101 => true
     128 => true
     176 => true
+    115 => (($t | split "ans" | last) == "")
     _ => false
   }
 }
 
 # Whether a key's text begins a value: a function, a root, a constant,
-# a bracket opened.
+# `ans`, a bracket opened.
 def opens [key] {
   match $key {
     "π" => true
     "e" => true
     "√" => true
+    "ans" => true
     _ => (last-byte $key) == 40
   }
 }
 
-# A key pressed after an answer: an operator goes on from the answer,
-# anything else begins a new sum. Otherwise the key's text is added,
-# with a × first when it begins a value and the sum ends in one: 2 then
-# π is 2×π, as a calculator has it.
-def press [state, ev, key] {
-  let now = (typed $state $ev)
-  match (($now == "") and ($state.held != "")) {
-    true => (match $key {
-        "+" => (put $state ($state.held + "+"))
-        "−" => (put $state ($state.held + "−"))
-        "×" => (put $state ($state.held + "×"))
-        "÷" => (put $state ($state.held + "÷"))
-        "^" => (put $state ($state.held + "^"))
-        "^2" => (put $state ($state.held + "^2"))
-        "%" => (put $state ($state.held + "%"))
-        "°" => (put $state ($state.held + "°"))
-        _ => (put ($state | merge { held: "" }) $key)
-      })
-    _ => (match ((opens $key) and (ends-value $now)) {
-        true => (put $state ($now + "×" + $key))
-        _ => (put $state ($now + $key))
-      })
+# An operator: what goes on from a value, so after `=` from `ans`.
+# Typed ones too (`*` for ×, `/` for ÷, `-` for −).
+def operator [t] {
+  match $t {
+    "+" => true; "−" => true; "-" => true
+    "×" => true; "*" => true; "÷" => true; "/" => true
+    "^" => true; "^2" => true; "%" => true; "°" => true
+    _ => false
   }
+}
+
+# Whether what is written now goes on from the last answer: `=` was
+# just pressed, the field was empty, and this is an operator.
+def goes-on [state, t] {
+  $state.fresh and ($state.expr == "") and ($state.ans != nothing) and (operator $t)
+}
+
+# A key pressed: after an answer an operator goes on from it (`ans×`).
+# Otherwise the key's text goes where the caret is, over any
+# selection, with a × first when it begins a value and what is before
+# the caret ends in one (2 then π is 2×π, as a calculator has it).
+def press [state, ev, key] {
+  let c = (cut $state $ev)
+  match (goes-on $state $key) {
+    true => (put $state ("ans" + $key) -1)
+    _ => {
+      let pre = (match ((opens $key) and (ends-value $c.before)) {
+          true => ($c.before + "×" + $key)
+          _ => ($c.before + $key)
+        })
+      put $state ($pre + $c.after) (len $pre)
+    }
+  }
+}
+
+# The field edited by the keyboard: an operator typed into the empty
+# field after `=` goes on from the answer; anything else is kept as
+# typed (the runtime has the text and the caret already).
+def edited [state, ev] {
+  let t = (typed $state $ev)
+  match (goes-on $state $t) {
+    true => (put $state ("ans" + $t) -1)
+    _ => ($state | merge { expr: $t, fresh: false })
+  }
+}
+
+# Delete: the selection, or the character before the caret.
+def back [state, ev] {
+  let c = (cut $state $ev)
+  let pre = (match $c.selected { "" => (calc-back $c.before); _ => $c.before })
+  put $state ($pre + $c.after) (len $pre)
 }
 
 # The keys: digits raised, operators accented, the rest quiet, `=` the
@@ -144,7 +205,7 @@ def keypad [inv] {
     (match $inv { true => (quiet "exp" "exp("); _ => (quiet "ln" "ln(") })
     (match $inv { true => (quiet "10^x" "10^"); _ => (quiet "log" "log(") })
     (quiet "√" "√") (quiet "x²" "^2") (quiet "^" "^")
-    (quiet "(" "(") (quiet ")" ")") (quiet "°" "°") (quiet "e" "e") (act "ans" "ans")
+    (quiet "(" "(") (quiet ")" ")") (quiet "°" "°") (quiet "e" "e") (quiet "ans" "ans")
     (key "7") (key "8") (key "9") (op "÷") (act "clear" "C")
     (key "4") (key "5") (key "6") (op "×") (act "back" "Del")
     (key "1") (key "2") (key "3") (op "−") (act "copy" "Copy")
@@ -153,13 +214,13 @@ def keypad [inv] {
 }
 
 let final = (gui {
-    init:  { expr: "", gen: 0, last: nothing, held: "", inv: false, hist: [], n: 0 }
+    init:  { expr: "", gen: 0, caret: -1, last: nothing, ans: nothing, fresh: false, inv: false, hist: [], n: 0 }
     title: "Calculator"
     width: 760
     view: (fn [state] {
         let shown = (match $state.expr {
             "" => (match $state.last { nothing => nothing; $l => $l.answer })
-            _ => (match (calc $state.expr 30) { ok $a => $a; err _ => nothing })
+            _ => (match (calc $state.expr 30 $state.ans) { ok $a => $a; err _ => nothing })
           })
         {
           kind: "column"
@@ -173,10 +234,10 @@ let final = (gui {
               gap:  6
               children: [
                 { kind: "label", muted: true, align: "end", text: (match $state.last { nothing => " "; $l => ($l.sum + " =") }) }
-                { kind: "field", id: ("expr-" + (str $state.gen)), value: $state.expr, submit: "equals", align: "end" }
+                { kind: "field", id: (field-id $state), value: $state.expr, caret: $state.caret, submit: "equals", cancel: "clear", focus: true, live: true, align: "end" }
                 { kind: "label", role: "display", shrink: true, wrap: true, align: "end", text: (match $shown { nothing => " "; $a => $a.text }) }
                 { kind: "label", muted: true, wrap: true, align: "end", text: (match $shown {
-                      nothing => (match $state.expr { "" => " "; _ => (match (calc $state.expr) { err $r => (said $r); _ => " " }) })
+                      nothing => (match $state.expr { "" => " "; _ => (match (calc $state.expr 30 $state.ans) { err $r => (said $r); _ => " " }) })
                       $a => (about $a)
                     }) }
               ]
@@ -201,7 +262,7 @@ let final = (gui {
                       fit:   true
                       empty: "Sums worked out are kept here."
                       cols:  [{ title: "Sum", w: 1 } { title: "Answer", w: 1, right: true }]
-                      rows:  ($state.hist | map { { id: (str $it.n), cells: [$it.sum, $it.text] } })
+                      rows:  ($state.hist | map { { id: (str $it.n), cells: [$it.sum, $it.answer.text] } })
                     }
                   ] }
               ]
@@ -213,29 +274,22 @@ let final = (gui {
         match $ev.id {
           "equals" => {
             let sum = (typed $state $ev)
-            match (calc $sum 30) {
+            match (calc $sum 30 $state.ans) {
               ok $a => {
                 note ("calculator: " + $sum + " = " + $a.text)
-                let hist = (([{ n: $state.n, sum: $sum, text: $a.text }] + $state.hist) | first 8)
-                put ($state | merge { last: { sum: $sum, answer: $a }, held: ("(" + $sum + ")"), hist: $hist, n: ($state.n + 1) }) ""
+                let hist = (([{ n: $state.n, sum: $sum, answer: $a }] + $state.hist) | first 8)
+                (put ($state | merge { last: { sum: $sum, answer: $a }, ans: $a.value, hist: $hist, n: ($state.n + 1) }) "" -1) | merge { fresh: true }
               }
+              # A sum that fails stays to be mended, and `ans` is kept.
               err $r => {
                 note ("calculator: " + $sum + ": " + $r.why)
-                put $state $sum
+                $state | merge { expr: $sum, fresh: false }
               }
             }
           }
-          "clear" => (put ($state | merge { last: nothing, held: "" }) "")
-          "back" => (put $state (calc-back (typed $state $ev)))
+          "clear" => (put ($state | merge { last: nothing }) "" -1)
+          "back" => (back $state $ev)
           "inv" => ($state | merge { inv: (not $state.inv) })
-          # The last answer, as the sum that made it.
-          "ans" => (match $state.held {
-              "" => $state
-              $h => (match (ends-value (typed $state $ev)) {
-                  true => (put $state ((typed $state $ev) + "×" + $h))
-                  _ => (put $state ((typed $state $ev) + $h))
-                })
-            })
           "copy" => {
             match $state.last {
               nothing => $state
@@ -245,17 +299,21 @@ let final = (gui {
               }
             }
           }
-          # A sum from the history, back in the field to be worked on.
+          # An answer from the history, back as `ans`, shown as if it
+          # had just been worked out.
           "history" => (match ($state.hist | find { (str $it.n) == $ev.row }) {
               nothing => $state
               $h => {
-                note ("calculator: back to " + $h.sum)
-                put ($state | merge { held: "" }) $h.sum
+                note ("calculator: back to " + $h.sum + " = " + $h.answer.text)
+                (put ($state | merge { last: { sum: $h.sum, answer: $h.answer }, ans: $h.answer.value }) "" -1) | merge { fresh: true }
               }
             })
           $other => (match ($other | split ":" | first) {
               "k" => (press $state $ev ($other | split ":" | last))
-              _ => $state
+              _ => (match ($other == (field-id $state)) {
+                  true => (edited $state $ev)
+                  _ => $state
+                })
             })
         }
       })

@@ -64,6 +64,9 @@ pub const Error = error{
     /// past `exp_limit` (`exp(10^9)`), or a number written with more
     /// than `max_bits` bits (`1e999999999`).
     TooLarge,
+    /// The sum says `ans`, and there is no answer before it for `ans`
+    /// to be (`evalWith` was given none).
+    NoAnswer,
     OutOfMemory,
 };
 
@@ -925,14 +928,15 @@ fn apply(a: Allocator, f: Func, x: Val) Error!Val {
 // comma is refused: it is a decimal mark to half the world and a
 // separator to the other half.
 
-const Name = union(enum) { func: Func, pi, e };
+const Name = union(enum) { func: Func, pi, e, ans };
 
 const names = [_]struct { []const u8, Name }{
     .{ "asin", .{ .func = .asin } }, .{ "acos", .{ .func = .acos } }, .{ "atan", .{ .func = .atan } },
     .{ "sqrt", .{ .func = .sqrt } }, .{ "sin", .{ .func = .sin } },   .{ "cos", .{ .func = .cos } },
     .{ "tan", .{ .func = .tan } },   .{ "exp", .{ .func = .exp } },   .{ "abs", .{ .func = .abs } },
     .{ "log", .{ .func = .log } },   .{ "ln", .{ .func = .ln } },     .{ "pi", .pi },
-    .{ "\u{03c0}", .pi },            .{ "e", .e },
+    .{ "\u{03c0}", .pi },            .{ "ans", .ans },
+    .{ "e", .e },
 };
 
 pub const Parser = struct {
@@ -941,6 +945,10 @@ pub const Parser = struct {
     /// Where the parser is; after `Error.Syntax`, where it could not go on.
     at: usize = 0,
     depth: usize = 0,
+    /// What `ans` is: the answer before this sum, exactly as it was
+    /// (a fraction stays a fraction). Null: there is none, and a sum
+    /// that says `ans` is refused with `Error.NoAnswer`.
+    ans: ?Val = null,
 
     const max_depth = 200;
 
@@ -1038,7 +1046,7 @@ pub const Parser = struct {
         while (true) {
             if (p.take(&.{"%"})) {
                 v = try vDiv(p.a, v, rational(try Num.fromInt(p.a, 100)));
-            } else if (p.take(&.{"\u{00b0}"})) {
+            } else if (p.take(&.{ "\u{00b0}", "deg" })) {
                 v = try vMul(p.a, v, .{ .q = try ratio(p.a, 1, 180), .irr = .pi });
             } else return v;
         }
@@ -1058,6 +1066,7 @@ pub const Parser = struct {
             switch (n.what) {
                 .pi => return .{ .q = try Num.fromInt(p.a, 1), .irr = .pi },
                 .e => return expRat(p.a, try Num.fromInt(p.a, 1)),
+                .ans => return p.ans orelse Error.NoAnswer,
                 .func => |f| {
                     _ = p.take(&.{"("});
                     try p.deeper();
@@ -1128,7 +1137,14 @@ pub const Parser = struct {
 /// The value of an expression. On `Error.Syntax`, `at.*` is the byte
 /// where it stopped making sense.
 pub fn eval(a: Allocator, src: []const u8, at: ?*usize) Error!Val {
-    var p: Parser = .{ .a = a, .src = src };
+    return evalWith(a, src, null, at);
+}
+
+/// The value of an expression in which `ans` is `ans`: a calculator's
+/// last answer, carried exactly from one sum to the next. With `ans`
+/// null a sum that says `ans` is `Error.NoAnswer`.
+pub fn evalWith(a: Allocator, src: []const u8, ans: ?Val, at: ?*usize) Error!Val {
+    var p: Parser = .{ .a = a, .src = src, .ans = ans };
     errdefer if (at) |x| {
         x.* = p.at;
     };
@@ -3147,6 +3163,37 @@ test "calc: what is refused, and where" {
     try testing.expectError(Error.Syntax, eval(a, "(1+2", null));
     try testing.expectError(Error.Syntax, eval(a, "", null));
     try testing.expectError(Error.Syntax, eval(a, "2e", null));
+}
+
+test "calc: ans is the last answer, exactly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Before there is an answer, a sum that says `ans` is refused, and
+    // says why: it is not a syntax error.
+    try testing.expectError(Error.NoAnswer, evalWith(a, "ans*2", null, null));
+    try testing.expectError(Error.NoAnswer, eval(a, "ans", null));
+    // A third, carried as a third: times 3 it is 1, which its digits
+    // (0.3333333333) times 3 would not be.
+    const third = try eval(a, "1/3", null);
+    const one = try evalWith(a, "ans*3", third, null);
+    try testing.expect(one.isRational());
+    try testing.expect(one.q.isOne());
+    try testing.expectEqualStrings("1", (try writeVal(a, try evalWith(a, "ans\u{00d7}3", third, null), 30)).text);
+    // Anywhere in a sum, more than once, and inside a function.
+    try testing.expectEqualStrings("2/3", (try writeVal(a, try evalWith(a, "ans + ans", third, null), 30)).fraction);
+    try testing.expectEqualStrings("4", (try writeVal(a, try evalWith(a, "sqrt(ans)*sqrt(ans)", try eval(a, "4", null), null), 30)).text);
+    // An irrational answer stays exact: √2 carried and squared is 2.
+    const root2 = try eval(a, "sqrt(2)", null);
+    try testing.expectEqualStrings("2", (try writeVal(a, try evalWith(a, "ans^2", root2, null), 30)).text);
+    // A sum that fails leaves nothing to carry: the caller keeps the
+    // answer it had (the Calculator does), and the next sum still sees it.
+    try testing.expectError(Error.DivideByZero, evalWith(a, "ans/0", third, null));
+    try testing.expectEqualStrings("1", (try writeVal(a, try evalWith(a, "3*ans", third, null), 30)).text);
+    // `ans` is a value: a number may not be put beside it.
+    try testing.expectError(Error.Syntax, evalWith(a, "2ans", third, null));
+    // The degree sign has a typed name too.
+    try testing.expectEqualStrings("1/2", (try writeVal(a, try eval(a, "sin(30deg)", null), 30)).fraction);
 }
 
 test "calc: every answer is the one Python's fractions give" {

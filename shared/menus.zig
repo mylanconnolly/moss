@@ -84,6 +84,9 @@ pub const refresh: u8 = k.refresh;
 pub const home: u8 = k.home_folder;
 pub const readonly_view: u8 = k.readonly_view;
 pub const leave_view: u8 = k.leave_view;
+pub const new_folder: u8 = k.new_folder;
+pub const rename_item: u8 = k.rename_item;
+pub const delete_item: u8 = k.delete;
 pub const Item = struct { label: []const u8, shortcut: []const u8 = "", key: u8 = 0 };
 pub const Menu = struct { title: []const u8, items: []const Item };
 const close: Item = .{ .label = "Close Window", .shortcut = "Cmd W", .key = k.close_window };
@@ -132,7 +135,15 @@ const term_edit = [_]Item{
     .{ .label = "Copy", .shortcut = "Cmd C", .key = k.copy },
     .{ .label = "Paste", .shortcut = "Cmd V", .key = k.paste },
 };
-const files_file = [_]Item{ .{ .label = "Open", .shortcut = "Cmd O", .key = k.open_document }, close };
+const files_file = [_]Item{
+    .{ .label = "Open", .shortcut = "Cmd O", .key = k.open_document },
+    .{ .label = "New Folder", .shortcut = "Shift Cmd N", .key = new_folder },
+    sep,
+    .{ .label = "Rename…", .shortcut = "F2", .key = rename_item },
+    .{ .label = "Delete…", .shortcut = "Delete", .key = delete_item },
+    sep,
+    close,
+};
 const files_go = [_]Item{ .{ .label = "Enclosing Folder", .key = up }, .{ .label = "Home", .key = home }, .{ .label = "Refresh", .key = refresh }, sep, .{ .label = "Read-only View", .shortcut = "Shift Cmd L", .key = readonly_view }, .{ .label = "Leave View", .shortcut = "Alt Cmd L", .key = leave_view } };
 const generic = [_]Menu{.{ .title = "Window", .items = &window }};
 const editor = [_]Menu{ .{ .title = "File", .items = &editor_file }, .{ .title = "Edit", .items = &editor_edit }, .{ .title = "Window", .items = &editor_window } };
@@ -158,7 +169,7 @@ const catalog_actions = [_]u8{
     k.find,           k.close_window, k.minimize,       k.enclosing_folder, k.refresh,
     k.home_folder,    k.next_tab,     k.previous_tab,   k.close_all,        k.readonly_view,
     k.leave_view,     k.replace,      k.toggle_comment, k.move_line_up,     k.move_line_down,
-    k.duplicate_line, k.delete_line,
+    k.duplicate_line, k.delete_line,  k.new_folder,     k.rename_item,      k.delete,
 };
 /// The catalog's keys, then the application keys, in bit order.
 const actions = catalog_actions ++ blk: {

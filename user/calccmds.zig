@@ -18,17 +18,37 @@ pub const command_names = [_][]const u8{ "calc", "calc-back" } ++ exact.command_
 /// is not the value's digits but the nearest short decimal, `≈ 1`, for
 /// a value that could not be told from it. `exact`: a short exact form
 /// of a value that is not a fraction (`2√2`, `3π/4`), or empty.
-pub const Answer = struct { text: []const u8, whole: bool, fraction: []const u8, approx: bool, exact: []const u8 };
+/// `value`: the answer itself, an exact number, for a script to carry
+/// to its next sum as that sum's `ans` (a third stays a third).
+pub const Answer = struct { text: []const u8, whole: bool, fraction: []const u8, approx: bool, exact: []const u8, value: Value };
 /// Why not. `at` is the character where an expression stopped making
 /// sense, for `syntax`; 0 otherwise.
-pub const Refusal = struct { why: enum { syntax, divide_by_zero, not_real, cannot_tell, too_large }, at: i64 };
+pub const Refusal = struct { why: enum { syntax, divide_by_zero, not_real, cannot_tell, too_large, no_answer }, at: i64 };
 const result = mshl.resultShape(mshl.shapeOf(Answer), mshl.shapeOf(Refusal));
+/// What `ans` may be: an exact number (a last answer's `value`), an
+/// int, or nothing (there is no answer yet).
+const ans_shape: mshl.Shape = .{ .one_of = &.{ .exact, .int, .nothing } };
+
+/// A sum's value and that value written.
+fn worked(a: std.mem.Allocator, src: []const u8, ans: ?calc.Val, figures: usize, at: *usize) calc.Error!struct { v: calc.Val, w: calc.Written } {
+    const v = try calc.evalWith(a, src, ans, at);
+    return .{ .v = v, .w = try calc.writeVal(a, v, figures) };
+}
+
+/// The answer as an exact number a script can keep, or nothing for one
+/// too large to keep (written in digits, as `9^9^9` is): then there is
+/// no `ans` to carry, and a sum that says `ans` is refused for it.
+fn kept(it: *mshl.Interp, a: std.mem.Allocator, v: calc.Val) mshl.Error!Value {
+    calc.check(a, v) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .nothing;
+    const flat = calc.flatten(a, v) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .nothing;
+    return .{ .exact = try it.arena.dupe(u8, flat) };
+}
 
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (exact.signature(name)) |sig| return sig;
     if (std.mem.eql(u8, name, "calc-back")) return .{ .params = &.{.{ .name = "expression", .shape = .string }}, .ret = .string };
     if (!std.mem.eql(u8, name, "calc")) return null;
-    return .{ .params = &.{ .{ .name = "expression", .shape = .string }, .{ .name = "figures", .shape = .int, .optional = true } }, .ret = result };
+    return .{ .params = &.{ .{ .name = "expression", .shape = .string }, .{ .name = "figures", .shape = .int, .optional = true }, .{ .name = "ans", .shape = ans_shape, .optional = true } }, .ret = result };
 }
 
 pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Value) mshl.Error!?Value {
@@ -50,7 +70,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     var scratch = std.heap.ArenaAllocator.init(it.heap);
     defer scratch.deinit();
     var at: usize = 0;
-    const w = calc.calculate(scratch.allocator(), args[0].str, figures, &at) catch |err| {
+    const sa = scratch.allocator();
+    const ans: ?calc.Val = if (args.len > 2 and args[2] != .nothing) try it.exactOf(sa, args[2], "calc", false) else null;
+    const vw = worked(sa, args[0].str, ans, figures, &at);
+    const done = vw catch |err| {
         const why: @FieldType(Refusal, "why") = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Syntax => .syntax,
@@ -58,10 +81,13 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             error.NotReal => .not_real,
             error.Undecidable => .cannot_tell,
             error.TooLarge => .too_large,
+            error.NoAnswer => .no_answer,
         };
         return try it.mkResult(false, try mshl.toValue(it.arena, Refusal{ .why = why, .at = if (err == error.Syntax) @intCast(at) else 0 }));
     };
+    const w = done.w;
     const answer: Answer = .{
+        .value = try kept(it, sa, done.v),
         .text = try it.arena.dupe(u8, w.text),
         .whole = w.whole,
         .fraction = try it.arena.dupe(u8, w.fraction),

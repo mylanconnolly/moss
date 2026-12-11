@@ -1,17 +1,36 @@
-# A two-pane file explorer. The left pane has two sections: Places (Home,
-# the local view) and Network (the live fabric peers, from `net-rows`).
-# The right pane lists the current directory — the local view when we are
-# Home, or a remote node's files over the fabric when a peer is selected.
-# A folder is entered by opening it (double-click or Enter); "Up" goes to
-# the parent. The footer shows the volume's capability facts (encrypted vs
-# plain, read-only vs read-write) when local, or which node we are browsing
-# when remote. Rows come from `fs-rows` (local) or `browse-rows` (remote),
-# both arena-stable so the list can hold them across renders; a `map`-built
-# list would not survive the interpreter's per-render reclaim.
+# Files: a two-pane file manager. The left pane has two sections:
+# Places (Home, the local view) and Network (the live fabric peers, from
+# `net-rows`). The right pane lists the current folder: the local view
+# when we are Home, or a remote node's files over the fabric when a peer
+# is selected. A folder is entered by opening it (double-click or
+# Enter); Up, Backspace or Alt+Up goes to the folder above. The footer
+# shows the volume's capability facts (encrypted or plain, read-only or
+# read-write) when local, or which node we are browsing when remote.
 #
-# State: { path, depth, node }. node 0 = the local view (Home); node N>0 =
-# browsing peer N over the fabric. Capability-scoped views (Read-only view)
-# apply to the local view only — a remote node enforces read-only itself.
+# On the local view the toolbar makes a folder (New Folder, Shift Cmd
+# N), renames the selected entry (Rename, F2) and deletes it (Delete,
+# the Delete key). Each asks first, on a sheet: the name, or for a
+# delete what goes (a folder's contents counted at every depth, since
+# they go with it). A name the filesystem will not take is refused on
+# the sheet with the filesystem's reason, and the sheet stays. All of
+# it is done with the view this program was given (`view` in its unit):
+# nothing here reaches past it. A remote node, or a read-only view,
+# offers none of it.
+#
+# The local listing is `ls`, ordered here: folders first, then the rest,
+# each by the column chosen (a click on a column's header; a second
+# click turns the order round). A remote listing is `browse-rows`, in
+# its own order.
+#
+# State: { path, depth, node, note, sel, sort, desc, ask, gen }. node 0
+# = the local view (Home); node N>0 = browsing peer N over the fabric.
+# Capability-scoped views (Read-only view) apply to the local view only;
+# a remote node enforces read-only itself. `sel` is the selected row's
+# name ("" for the first row); `sort` the column ordered by (name, kind,
+# size, date) and `desc` whether it is turned round; `ask` the sheet up
+# (nothing, or { what: new | rename | delete, name, why, folders,
+# files }); `gen` renews the sheet's field, so each sheet starts from
+# the name it offers.
 
 # Join a directory path and a child name (no leading slash at the root).
 def join-path [base, name] {
@@ -21,27 +40,11 @@ def join-path [base, name] {
   }
 }
 
-# The current directory's local rows, or an empty list on error.
-def dir-rows [path] {
-  match (fs-rows $path) {
-    ok $r => $r
-    _ => []
-  }
-}
-
 # A remote node's rows over the fabric, or an empty list if unreachable.
 def remote-rows [node, path] {
   match (browse-rows $node $path) {
     ok $r => $r
     _ => []
-  }
-}
-
-# The right pane's rows for the current state: local or remote.
-def rows-for [state] {
-  match ($state | get "node") {
-    0 => (dir-rows ($state | get "path"))
-    _ => (remote-rows ($state | get "node") ($state | get "path"))
   }
 }
 
@@ -97,17 +100,354 @@ def is-picture [name] {
   }
 }
 
+# When an entry was last changed, said against now: the listing has the
+# instant and no locale to write a date in, so it says how long ago.
+def ago [mtime, now] {
+  let d = ($now - $mtime)
+  match (($mtime == 0) or ($now == 0)) {
+    true => "—"
+    _ => (match $d {
+        $s if $s < 60 => "Just now"
+        $s if $s < 3600 => ((str ($s / 60)) + " min ago")
+        $s if $s < 86400 => ((str ($s / 3600)) + " h ago")
+        $s if $s < 172800 => "Yesterday"
+        $s if $s < 2592000 => ((str ($s / 86400)) + " days ago")
+        $s if $s < 31536000 => ((str ($s / 2592000)) + " months ago")
+        $s => ((str ($s / 31536000)) + " years ago")
+      })
+  }
+}
+
+def kind-of [t] {
+  match $t {
+    "dir" => "Folder"
+    "file" => "File"
+    _ => "Link"
+  }
+}
+
+# The column `sort` names, in `ls`'s rows.
+def sort-key [sort] {
+  match $sort {
+    "kind" => "type"
+    "size" => "size"
+    "date" => "mtime"
+    _ => "name"
+  }
+}
+
+def sort-col [sort] {
+  match $sort {
+    "kind" => 1
+    "size" => 2
+    "date" => 3
+    _ => 0
+  }
+}
+
+def col-sort [col] {
+  match $col {
+    1 => "kind"
+    2 => "size"
+    3 => "date"
+    _ => "name"
+  }
+}
+
+# A list by one column; `sort-by` refuses an empty one.
+def sorted [l, key] {
+  match (len $l) {
+    0 => []
+    _ => ($l | sort-by $key | eager)
+  }
+}
+
+# A folder's entries in order: folders first, then the rest, each by
+# the sort column, turned round when `desc`.
+def ordered [es, sort, desc] {
+  let key = (sort-key $sort)
+  let all = ($es | eager)
+  let dirs = (sorted ($all | filter { $it.type == "dir" } | eager) $key)
+  let rest = (sorted ($all | filter { $it.type != "dir" } | eager) $key)
+  match $desc {
+    true => (($dirs | reverse) + ($rest | reverse))
+    _ => ($dirs + $rest)
+  }
+}
+
+# The local folder as the list's rows, or the filesystem's refusal.
+# Made now (`eager`): the view's tree outlives this call, and a list
+# still to be made would be made after the names it reads are gone.
+def local-rows [state] {
+  let now = (match (date) { ok $d => $d.unix; _ => 0 })
+  match (ls $state.path) {
+    ok $es => (ok ((ordered $es $state.sort $state.desc) | map {
+          {
+            id:    $it.name
+            icon:  (match $it.type { "dir" => "folder"; _ => "file" })
+            cells: [$it.name, (kind-of $it.type), (match $it.type { "dir" => "—"; _ => (fmt-size $it.size) }), (ago $it.mtime $now)]
+          }
+        } | eager))
+    err $e => (err $e)
+  }
+}
+
+# The entry the toolbar acts on: the selected row while it is listed,
+# else the first.
+def target [state, rows] {
+  match ($rows | find { $it.id == $state.sel }) {
+    nothing => (match ($rows | first) { nothing => ""; $r => $r.id })
+    $r => $r.id
+  }
+}
+
+# Whether this listing may be changed: the local view, writable.
+def writable [state] {
+  ($state.node == 0) and (not ((df) | get "read_only"))
+}
+
+# How much a folder holds, at every depth.
+def tally [path] {
+  match (ls $path) {
+    ok $es => ($es | reduce { folders: 0, files: 0 } {
+        match $it.type {
+          "dir" => {
+            let sub = (tally (join-path $path $it.name))
+            { folders: ($acc.folders + 1 + $sub.folders), files: ($acc.files + $sub.files) }
+          }
+          _ => { folders: $acc.folders, files: ($acc.files + 1) }
+        }
+      })
+    _ => { folders: 0, files: 0 }
+  }
+}
+
+# Remove a folder and everything in it, deepest first. The first
+# refusal stops it and is the answer.
+def remove-all [path] {
+  match (ls $path) {
+    ok $es => {
+      let failed = ($es | reduce "" {
+          match $acc {
+            "" => (match $it.type {
+                "dir" => (match (remove-all (join-path $path $it.name)) { ok _ => ""; err $e => $e })
+                _ => (match (rm (join-path $path $it.name)) { ok _ => ""; err $e => $e })
+              })
+            $e => $e
+          }
+        })
+      match $failed {
+        "" => (rm $path)
+        $e => (err $e)
+      }
+    }
+    err $e => (err $e)
+  }
+}
+
+# A name refused before the filesystem is asked: "" when it may be
+# tried.
+def bad-name [name] {
+  match $name {
+    "" => "A name cannot be empty."
+    "." => "That name is the folder itself."
+    ".." => "That name is the folder above."
+    _ => (match ((len ($name | split "/")) > 1) {
+        true => "A name cannot hold a /."
+        _ => (match (($name | split "@" | first) == "") {
+            true => "A name cannot begin with @: that is how a share is named."
+            _ => ""
+          })
+      })
+  }
+}
+
+# The filesystem's refusal, in words, with its own word after.
+def fs-said [word] {
+  let why = (match $word {
+      "denied" => "This folder cannot be changed here."
+      "exists" => "Something here already has that name."
+      "io" => "Something here already has that name."
+      "not_empty" => "A folder with that name is here, and holds things."
+      "bad_path" => "The filesystem does not take that name: at most 56 bytes, and no /."
+      "no_space" => "There is no room left on the disk."
+      "not_found" => "It is not there any more."
+      _ => "The filesystem refused it."
+    })
+  $why + " (" + $word + ")"
+}
+
+# A name for a new folder that nothing here has yet.
+def free-name [path, n] {
+  let name = (match $n { 1 => "New folder"; _ => ("New folder " + (str $n)) })
+  match (stat (join-path $path $name)) {
+    ok _ => (free-name $path ($n + 1))
+    _ => $name
+  }
+}
+
+# What a folder holds, said for the delete sheet.
+def holds [t] {
+  let f = (match $t.folders { 0 => ""; 1 => "1 folder"; $n => ((str $n) + " folders") })
+  let g = (match $t.files { 0 => ""; 1 => "1 file"; $n => ((str $n) + " files") })
+  let what = (match (($f != "") and ($g != "")) {
+      true => ($f + " and " + $g)
+      _ => ($f + $g)
+    })
+  match $what {
+    "" => "It is empty."
+    _ => ("It holds " + $what + ", counted at every depth, and they are deleted with it.")
+  }
+}
+
+def field-of [ev, id] {
+  match (($ev | get "fields") | get $id) {
+    nothing => ""
+    $t => $t
+  }
+}
+
+# The sheet up, if one is.
+def sheet [state] {
+  match $state.ask {
+    nothing => nothing
+    $a => (match $a.what {
+        "delete" => {
+          id:     "ask"
+          title:  ("Delete “" + $a.name + "”?")
+          cancel: "no"
+          w:      560
+          gap:    16
+          children: [
+            { kind: "label", wrap: true, text: (match $a.dir {
+                  true => (holds $a)
+                  _ => "The file is deleted from this folder."
+                }) }
+            { kind: "label", wrap: true, muted: true, text: (match $a.why { "" => "This cannot be undone: there is no bin to take it back from."; $w => $w }) }
+            { kind: "row", gap: 12, align: "end", children: [
+                { kind: "button", id: "no", label: "Cancel" }
+                { kind: "button", id: "yes", variant: "danger", label: (match ($a.dir and (($a.folders + $a.files) > 0)) {
+                      true => ("Delete " + (str ($a.folders + $a.files + 1)) + " items")
+                      _ => "Delete"
+                    }) }
+              ] }
+          ]
+        }
+        _ => {
+          id:     "ask"
+          title:  (match $a.what { "new" => "New Folder"; _ => ("Rename “" + $a.name + "”") })
+          cancel: "no"
+          w:      560
+          gap:    16
+          children: [
+            { kind: "field", id: ("name-" + (str $state.gen)), label: "Name", value: $a.name, select: true, focus: true, submit: "yes" }
+            { kind: "label", wrap: true, muted: true, text: (match $a.why { "" => " "; $w => $w }) }
+            { kind: "row", gap: 12, align: "end", children: [
+                { kind: "button", id: "no", label: "Cancel" }
+                { kind: "button", id: "yes", variant: "primary", label: (match $a.what { "new" => "Create"; _ => "Rename" }) }
+              ] }
+          ]
+        }
+      })
+  }
+}
+
+# The state with a new place; the sheet and the note go.
+def go [state, path, depth, node] {
+  $state | merge { path: $path, depth: $depth, node: $node, note: "", sel: "", ask: nothing }
+}
+
+# A sheet's answer: make the folder, rename the entry, or delete it.
+def answer [state, ev] {
+  let a = $state.ask
+  match $a.what {
+    "delete" => {
+      let p = (join-path $state.path $a.name)
+      match (match $a.dir { true => (remove-all $p); _ => (rm $p) }) {
+        ok _ => {
+          note ("files: deleted " + $p + (match $a.dir { true => (" with " + (str ($a.folders + $a.files)) + " items in it"); _ => "" }))
+          $state | merge { ask: nothing, sel: "", note: ("Deleted “" + $a.name + "”.") }
+        }
+        err $w => {
+          note ("files: delete " + $p + " refused: " + $w)
+          $state | merge { ask: ($a | merge { why: (fs-said $w) }) }
+        }
+      }
+    }
+    _ => {
+      let name = (field-of $ev ("name-" + (str $state.gen)))
+      let refuse = (fn [why] {
+          note ("files: name refused: " + $why)
+          $state | merge { ask: ($a | merge { why: $why }) }
+        })
+      match (bad-name $name) {
+        "" => (match (($a.what == "rename") and ($name == $a.name)) {
+            true => ($state | merge { ask: nothing })
+            _ => (match (stat (join-path $state.path $name)) {
+                ok $st => ($refuse ("There is already " + (match $st.type { "dir" => "a folder"; _ => "a file" }) + " called “" + $name + "” here."))
+                _ => (match $a.what {
+                    "new" => (match (mkdir (join-path $state.path $name)) {
+                        ok _ => {
+                          note ("files: made folder " + (join-path $state.path $name))
+                          $state | merge { ask: nothing, sel: $name, note: ("Made “" + $name + "”.") }
+                        }
+                        err $w => ($refuse (fs-said $w))
+                      })
+                    _ => (match (mv (join-path $state.path $a.name) (join-path $state.path $name)) {
+                        ok _ => {
+                          note ("files: renamed " + (join-path $state.path $a.name) + " to " + $name)
+                          $state | merge { ask: nothing, sel: $name, note: ("Renamed to “" + $name + "”.") }
+                        }
+                        err $w => ($refuse (fs-said $w))
+                      })
+                  })
+              })
+          })
+        $why => ($refuse $why)
+      }
+    }
+  }
+}
+
+# Open a sheet, if this listing may be changed and (but for a new
+# folder) there is an entry to act on.
+def ask [state, what] {
+  match (writable $state) {
+    false => ($state | merge { note: (match $state.node { 0 => "This view is read-only."; _ => "A node's files are read-only from here." }) })
+    _ => {
+      let rows = (match (local-rows $state) { ok $r => $r; _ => [] })
+      let name = (target $state $rows)
+      let gen = ($state.gen + 1)
+      match $what {
+        "new" => ($state | merge { gen: $gen, ask: { what: "new", name: (free-name $state.path 1), why: "", dir: true, folders: 0, files: 0 } })
+        _ => (match $name {
+            "" => ($state | merge { note: "There is nothing here to act on." })
+            _ => {
+              let dir = (match (stat (join-path $state.path $name)) { ok $st => ($st.type == "dir"); _ => false })
+              let t = (match ($dir and ($what == "delete")) { true => (tally (join-path $state.path $name)); _ => { folders: 0, files: 0 } })
+              match ($what == "delete") {
+                true => note ("files: asked to delete " + $name + (match $dir { true => (": " + (str $t.folders) + " folders, " + (str $t.files) + " files in it"); _ => "" }))
+                _ => nothing
+              }
+              $state | merge { gen: $gen, sel: $name, ask: { what: $what, name: $name, why: "", dir: $dir, folders: $t.folders, files: $t.files } }
+            }
+          })
+      }
+    }
+  }
+}
+
 let final = (gui {
-    init:  { path: "", depth: 0, node: 0, note: "" }
+    init:  { path: "", depth: 0, node: 0, note: "", sel: "", sort: "name", desc: false, ask: nothing, gen: 0 }
     title: "Files"
     menus: "files"
     # What the Files menu profile's items mean here: the events this update
     # handles and the widgets the view lays out. Unbound items are disabled.
-    bindings: { up: "up", lock: "lock", leave: "leave", refresh: "refresh", home: "places", open: "files", location: "location" }
+    bindings: { up: "up", lock: "lock", leave: "leave", refresh: "refresh", home: "places", open: "files", location: "location", new_folder: "new", rename: "rename", delete: "delete" }
     width:    960
     view: (fn [state] {
         let listing = (match $state.node {
-            0 => (fs-rows $state.path)
+            0 => (local-rows $state)
             _ => (browse-rows $state.node $state.path)
           })
         let rows = (match $listing { ok $r => $r; _ => [] })
@@ -115,12 +455,21 @@ let final = (gui {
             ok _ => "This folder is empty."
             _ => "Unable to read this folder. Try Refresh."
           })
+        let can = (writable $state)
         {
-          kind: "column"
-          gap:  16
+          kind:   "column"
+          gap:    16
+          dialog: (sheet $state)
           children: [
             { kind: "breadcrumbs", id: "location", root: (crumb $state), path: $state.path,
               can_lock: ($state.node == 0), can_leave: ($state.depth > 0) }
+            { kind: "row", gap: 8, children: [
+                { kind: "button", id: "up", icon: "up", label: "Up", variant: "quiet", disabled: ($state.path == "") }
+                { kind: "button", id: "new", icon: "add", label: "New Folder", variant: "quiet", disabled: (not $can) }
+                { kind: "button", id: "rename", icon: "edit", label: "Rename", variant: "quiet", disabled: ((not $can) or ((len $rows) == 0)) }
+                { kind: "button", id: "delete", icon: "close", label: "Delete", variant: "quiet", disabled: ((not $can) or ((len $rows) == 0)) }
+                { kind: "button", id: "refresh", icon: "refresh", label: "Refresh", variant: "quiet" }
+              ] }
             {
               kind:   "split"
               left_w: 200
@@ -133,28 +482,41 @@ let final = (gui {
                 children: [
                   { kind: "label", muted: true, text: "Locations" }
                   {
-                    kind: "list", id: "places", key: "places", h: 56
+                    kind: "list", id: "places", key: "places", lines: 1
                     active: ($state.node == 0)
                     rows:   [{ id: "", icon: "home", cells: [(match $state.depth { 0 => "Home"; _ => "This view" })] }]
                   }
                   { kind: "label", muted: true, text: "Network" }
                   {
-                    kind: "list", id: "network", key: "net", h: 120
+                    kind: "list", id: "network", key: "net", lines: 3
                     active: ($state.node != 0)
                     empty:  "No peers"
                     rows:   (net-rows)
                   }
                 ]
               }
-              right: {
-                kind: "list", id: "files"
-                key:   ((str $state.node) + ":" + (str $state.depth) + ":" + $state.path)
-                h:     420
-                fit:   true
-                empty: $empty
-                cols:  [{ title: "Name", w: 5 } { title: "Kind", w: 2 } { title: "Size", w: 2, right: true }]
-                rows:  $rows
-              }
+              right: (match $state.node {
+                  0 => {
+                    kind: "list", id: "files"
+                    key:      ((str $state.node) + ":" + (str $state.depth) + ":" + $state.path)
+                    lines:    10
+                    fit:      true
+                    empty:    $empty
+                    selected: $state.sel
+                    sort:     (sort-col $state.sort)
+                    cols:     [{ title: "Name", w: 5 } { title: "Kind", w: 2 } { title: "Size", w: 2, right: true } { title: "Modified", w: 3 }]
+                    rows:     $rows
+                  }
+                  _ => {
+                    kind: "list", id: "files"
+                    key:   ((str $state.node) + ":" + (str $state.depth) + ":" + $state.path)
+                    lines: 10
+                    fit:   true
+                    empty: $empty
+                    cols:  [{ title: "Name", w: 5 } { title: "Kind", w: 2 } { title: "Size", w: 2, right: true }]
+                    rows:  $rows
+                  }
+                })
             }
             { kind: "label", muted: true, text: (match $state.note { "" => ((str (len $rows)) + " items · " + (footer $state)); _ => $state.note }) }
             # How full the home is, as a bar: what it holds against
@@ -168,55 +530,76 @@ let final = (gui {
       })
     update: (fn [state, ev] {
         match $ev.id {
-          "refresh" => { { path: $state.path, depth: $state.depth, node: $state.node, note: "" } }
-          "location" => { { path: $ev.row, depth: $state.depth, node: $state.node, note: "" } }
-          "up" => { { path: (fs-parent $state.path), depth: $state.depth, node: $state.node, note: "" } }
-          "close" => { { path: $state.path, depth: $state.depth, node: $state.node, note: "", done: true } }
-          "places" => { { path: "", depth: $state.depth, node: 0, note: "" } }
+          "refresh" => ($state | merge { note: "" })
+          "location" => (go $state $ev.row $state.depth $state.node)
+          "up" => (match $state.path {
+              "" => $state
+              _ => (go $state (fs-parent $state.path) $state.depth $state.node)
+            })
+          "close" => ($state | merge { done: true })
+          "places" => (go $state "" $state.depth 0)
           "network" => (match (int $ev.row) {
-              ok $n => { { path: "", depth: $state.depth, node: $n, note: "" } }
+              ok $n => (go $state "" $state.depth $n)
               _ => $state
             })
           "lock" => (match (fs-derive $state.path true) {
-              true => { { path: "", depth: ($state.depth + 1), node: 0, note: "" } }
+              true => (go $state "" ($state.depth + 1) 0)
               _ => $state
             })
           "leave" => (match (fs-leave) {
-              true => { { path: "", depth: ($state.depth - 1), node: 0, note: "" } }
+              true => (go $state "" ($state.depth - 1) 0)
               _ => $state
             })
-          "files" => (match $ev.activated {
-              true => (match $state.node {
-                  0 => (match (fs-rows (join-path $state.path $ev.row)) {
-                      ok _ => { { path: (join-path $state.path $ev.row), depth: $state.depth, node: 0, note: "" } }
-                      _ => (match (is-picture $ev.row) {
-                          true => (match (view-file (join-path $state.path $ev.row)) {
-                              ok _ => {
-                                echo ("files: sent to pictures " + (join-path $state.path $ev.row))
-                                { path: $state.path, depth: $state.depth, node: $state.node, note: "Sent to Pictures" }
-                              }
-                              err $why => { { path: $state.path, depth: $state.depth, node: $state.node, note: $why } }
-                            })
-                          _ => (match (edit-file (join-path $state.path $ev.row)) {
-                              ok _ => {
-                                echo ("files: sent to editor " + (join-path $state.path $ev.row))
-                                { path: $state.path, depth: $state.depth, node: $state.node, note: "Sent to Editor" }
-                              }
-                              err $why => { { path: $state.path, depth: $state.depth, node: $state.node, note: $why } }
+          "new" => (ask $state "new")
+          "rename" => (ask $state "rename")
+          "delete" => (ask $state "delete")
+          "no" => ($state | merge { ask: nothing })
+          "yes" => (match $state.ask {
+              nothing => $state
+              _ => (answer $state $ev)
+            })
+          "files" => (match $ev.row {
+              # A column's header: order by it, or turn the order round.
+              "" => (match (col-sort $ev.col) {
+                  $s if $s == $state.sort => ($state | merge { desc: (not $state.desc) })
+                  $s => ($state | merge { sort: $s, desc: false })
+                })
+              _ => (match $ev.activated {
+                  false => ($state | merge { sel: $ev.row })
+                  true => (match $state.node {
+                      0 => (match (stat (join-path $state.path $ev.row)) {
+                          ok $st if $st.type == "dir" => (go $state (join-path $state.path $ev.row) $state.depth 0)
+                          _ => (match (is-picture $ev.row) {
+                              true => (match (view-file (join-path $state.path $ev.row)) {
+                                  ok _ => {
+                                    note ("files: sent to pictures " + (join-path $state.path $ev.row))
+                                    $state | merge { sel: $ev.row, note: "Sent to Pictures" }
+                                  }
+                                  err $why => ($state | merge { sel: $ev.row, note: $why })
+                                })
+                              _ => (match (edit-file (join-path $state.path $ev.row)) {
+                                  ok _ => {
+                                    note ("files: sent to editor " + (join-path $state.path $ev.row))
+                                    $state | merge { sel: $ev.row, note: "Sent to Editor" }
+                                  }
+                                  err $why => ($state | merge { sel: $ev.row, note: $why })
+                                })
                             })
                         })
-                    })
-                  _ => (match (browse-rows $state.node (join-path $state.path $ev.row)) {
-                      ok _ => { { path: (join-path $state.path $ev.row), depth: $state.depth, node: $state.node, note: "" } }
-                      _ => { { path: $state.path, depth: $state.depth, node: $state.node, note: "Opening remote files in Editor is not available yet." } }
+                      _ => (match (browse-rows $state.node (join-path $state.path $ev.row)) {
+                          ok _ => (go $state (join-path $state.path $ev.row) $state.depth $state.node)
+                          _ => ($state | merge { note: "Opening remote files in Editor is not available yet." })
+                        })
                     })
                 })
-              _ => $state
             })
           _ => $state
         }
       })
   })
 let ro = (match ((df) | get "read_only") { true => "yes"; _ => "no" })
-let rows = (rows-for $final)
+let rows = (match $final.node {
+    0 => (match (ls $final.path) { ok $r => $r; _ => [] })
+    _ => (remote-rows $final.node $final.path)
+  })
 echo ("explorer: closed at /" + $final.path + " depth=" + (str $final.depth) + " ro=" + $ro + " node=" + (str $final.node) + " rows=" + (str (len $rows)))

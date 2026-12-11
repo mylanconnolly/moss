@@ -2080,6 +2080,7 @@ fn explorerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     fail_qmp = &q;
     defer fail_qmp = null;
     _ = q.screendump(check_dir ++ "/explorer-polish.ppm");
+    if (!try filesBasicsDrive(spec, log_path, polls, &q)) return false;
     // Click the first row (a directory), then Enter to open it.
     if (!clickScanout(&q, cx, rows_top + row_h / 2)) {
         reportFailure(spec.name, "QMP could not click a folder", log_path);
@@ -2123,6 +2124,116 @@ fn explorerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, "the derived sub-view was not read-only", log_path);
         return false;
     }
+    return true;
+}
+
+/// Files' basics, at the top of a writable view: New Folder by its
+/// button and by Shift Cmd N, a name refused (one already there, one
+/// with a /, and one the filesystem will not take, with its own word),
+/// the folder listed (the listing is `ls`, so it is on the disk), a
+/// rename by F2, a folder made inside it, Backspace back up, and a
+/// delete by the Delete key whose sheet counts what goes with it;
+/// Escape on a second delete keeps the folder.
+fn filesBasicsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const Sheet = struct {
+        fn wait(sp: Spec, lp: []const u8, pl: *u64, before: usize, what: []const u8) !bool {
+            if (!try waitLogN(lp, "gui: widget yes at", before + 1, what, sp, pl)) return false;
+            sleepMs(300);
+            return true;
+        }
+        fn sheets(lp: []const u8) usize {
+            return countOccurrences(readLog(lp), "gui: widget yes at");
+        }
+        fn name(sp: Spec, lp: []const u8, pl: *u64, qq: *Qmp, text: []const u8, says: []const u8, n: usize) !bool {
+            if (!qq.chord("meta_l", "a") or !qq.typeText(text) or !qq.sendKey("ret")) return sfail(sp, lp, "type a name into a Files sheet");
+            return waitLogN(lp, says, n, "a Files sheet did not answer a name as it should", sp, pl);
+        }
+    };
+    // The top of the disk takes no new entries (the filesystem says
+    // `denied`, and Files says so): the work is done in `data`, the
+    // fourth folder (assets, boot, conf, data, ...: `boot` is the
+    // archive's overlay).
+    {
+        const g0 = parseListGeom(readLog(log_path), "files") orelse return sfail(spec, log_path, "the file list was logged short");
+        if (!clickScanout(q, g0[0], g0[1] + 3 * g0[2] + g0[2] / 2)) return sfail(spec, log_path, "click data");
+        sleepMs(300);
+        if (!q.sendKey("ret")) return false;
+        if (!try waitLogN(log_path, "gui: breadcrumb location index=0", 1, "Enter did not open data", spec, polls)) return false;
+        sleepMs(400);
+    }
+    const rows_before = listCount(readLog(log_path), "files");
+    // The button.
+    var before = Sheet.sheets(log_path);
+    const new_btn = widgetCenter(readLog(log_path), "new") orelse return sfail(spec, log_path, "no New Folder button was logged");
+    if (!clickScanout(q, new_btn[0], new_btn[1])) return sfail(spec, log_path, "click New Folder");
+    if (!try Sheet.wait(spec, log_path, polls, before, "New Folder did not open its sheet")) return false;
+    _ = q.screendump(check_dir ++ "/files-new.ppm");
+    if (!try Sheet.name(spec, log_path, polls, q, "Projects", "files: made folder data/Projects", 1)) return false;
+    if (!try waitLogN(log_path, "gui: list files ", 1, "Files did not list its folder", spec, polls)) return false;
+    sleepMs(400);
+    if (listCount(readLog(log_path), "files") != rows_before + 1) return sfail(spec, log_path, "the new folder was not listed");
+    // The key, and names refused: the sheet stays and says why.
+    before = Sheet.sheets(log_path);
+    if (!q.chord2("shift", "meta_l", "n")) return sfail(spec, log_path, "press Shift Cmd N");
+    if (!try Sheet.wait(spec, log_path, polls, before, "Shift Cmd N did not open New Folder")) return false;
+    if (!try Sheet.name(spec, log_path, polls, q, "Projects", "files: name refused: There is already a folder called \u{201c}Projects\u{201d} here.", 1)) return false;
+    if (!try Sheet.name(spec, log_path, polls, q, "a/b", "files: name refused: A name cannot hold a /.", 1)) return false;
+    if (!try Sheet.name(spec, log_path, polls, q, "a-name-far-too-long-for-the-filesystem-to-take-1234567890", "(bad_path)", 1)) return false;
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/files-refused.ppm");
+    if (!try Sheet.name(spec, log_path, polls, q, "Drafts", "files: made folder data/Drafts", 1)) return false;
+    sleepMs(400);
+    if (listCount(readLog(log_path), "files") != rows_before + 2) return sfail(spec, log_path, "the second folder was not listed");
+    // F2 renames the folder just made (it is selected).
+    before = Sheet.sheets(log_path);
+    if (!q.sendKey("f2")) return sfail(spec, log_path, "press F2");
+    if (!try Sheet.wait(spec, log_path, polls, before, "F2 did not open Rename")) return false;
+    if (!q.chord("meta_l", "a") or !q.typeText("Notes")) return sfail(spec, log_path, "type a new name");
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/files-rename.ppm");
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "files: renamed data/Drafts to Notes", 1, "F2 did not rename the folder", spec, polls)) return false;
+    sleepMs(400);
+    // Into Notes (the first row: capitals sort first), a folder made
+    // there, and Backspace back up.
+    const g = parseListGeom(readLog(log_path), "files") orelse return sfail(spec, log_path, "the file list was logged short");
+    if (!clickScanout(q, g[0], g[1] + g[2] / 2)) return sfail(spec, log_path, "click Notes");
+    sleepMs(300);
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "gui: breadcrumb location index=1", 1, "Enter did not open Notes", spec, polls)) return false;
+    before = Sheet.sheets(log_path);
+    if (!q.chord2("shift", "meta_l", "n")) return false;
+    if (!try Sheet.wait(spec, log_path, polls, before, "New Folder did not open inside Notes")) return false;
+    if (!try Sheet.name(spec, log_path, polls, q, "inner", "files: made folder data/Notes/inner", 1)) return false;
+    sleepMs(300);
+    const ups = countOccurrences(readLog(log_path), "gui: action up");
+    if (!q.sendKey("backspace")) return false;
+    if (!try waitLogN(log_path, "gui: action up", ups + 1, "Backspace did not go up", spec, polls)) return false;
+    sleepMs(400);
+    // Delete: the sheet names the folder and counts what goes with it.
+    if (!clickScanout(q, g[0], g[1] + g[2] / 2)) return sfail(spec, log_path, "select Notes");
+    sleepMs(300);
+    before = Sheet.sheets(log_path);
+    if (!q.sendKey("delete")) return false;
+    if (!try Sheet.wait(spec, log_path, polls, before, "Delete did not ask first")) return false;
+    if (!try waitLogN(log_path, "files: asked to delete Notes: 1 folders, 0 files in it", 1, "the delete sheet did not count the folder's contents", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/files-delete.ppm");
+    const yes = widgetCenter(readLog(log_path), "yes") orelse return false;
+    if (!clickScanout(q, yes[0], yes[1])) return sfail(spec, log_path, "click Delete on the sheet");
+    if (!try waitLogN(log_path, "files: deleted data/Notes with 1 items in it", 1, "the folder was not deleted", spec, polls)) return false;
+    sleepMs(400);
+    if (listCount(readLog(log_path), "files") != rows_before + 1) return sfail(spec, log_path, "the deleted folder was still listed");
+    // A second delete, put away with Escape: nothing goes.
+    if (!clickScanout(q, g[0], g[1] + g[2] / 2)) return false;
+    sleepMs(300);
+    before = Sheet.sheets(log_path);
+    if (!q.sendKey("delete")) return false;
+    if (!try Sheet.wait(spec, log_path, polls, before, "Delete did not ask first the second time")) return false;
+    const nos = countOccurrences(readLog(log_path), "gui: action no");
+    if (!q.sendKey("esc")) return false;
+    if (!try waitLogN(log_path, "gui: action no", nos + 1, "Escape did not put the delete sheet away", spec, polls)) return false;
+    sleepMs(400);
+    if (countOccurrences(readLog(log_path), "files: deleted data/Projects") != 0) return sfail(spec, log_path, "Escape deleted the folder");
     return true;
 }
 
@@ -5590,6 +5701,20 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(500);
     _ = q.screendump(check_dir ++ "/files-after-terminal-exit.ppm");
     if (!try waitLogN(log_path, "topbar: active Files token=", 1, "Files menus did not become active", spec, polls)) return false;
+    // New Folder's sheet at the session's 1.5x, for the screenshot:
+    // Shift Cmd N opens it, Escape puts it away and makes nothing.
+    {
+        const sheets = countOccurrences(readLog(log_path), "gui: widget yes at");
+        if (!q.chord2("shift", "meta_l", "n")) return sfail(spec, log_path, "press Shift Cmd N in Files");
+        if (!try waitLogN(log_path, "gui: widget yes at", sheets + 1, "Shift Cmd N did not open New Folder in Files", spec, polls)) return false;
+        sleepMs(400);
+        _ = q.screendump(check_dir ++ "/files-new-15x.ppm");
+        const actions = countOccurrences(readLog(log_path), "gui: action no");
+        if (!q.sendKey("esc")) return false;
+        if (!try waitLogN(log_path, "gui: action no", actions + 1, "Escape did not put New Folder away", spec, polls)) return false;
+        sleepMs(300);
+        _ = q.screendump(check_dir ++ "/files-15x.ppm");
+    }
     if (!try openAppMenu(spec, log_path, polls, &q, "File", 1280, 1024)) return false;
     if (!q.sendKey("ret")) return false; // Open the selected first folder.
     if (!try waitLogN(log_path, "gui: action files", 1, "File Open did not navigate Files", spec, polls)) return false;
@@ -6004,8 +6129,9 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 
     // Calculator: sums a binary fraction gets wrong, pressed on its
     // keys. 0.1 + 0.2 is 0.3. A third is written with its repeat
-    // marked, and carried forward as the sum that made it: times 3 it
-    // is 1, which the digits it was shown with would not be. A function
+    // marked, and an operator after = goes on from it as `ans`, its
+    // exact value: times 3 it is 1, which the digits it was shown with
+    // would not be. A function
     // key writes its sign: √2 × √2 is 2, not 2.0000000000000004. π is
     // cut, never rounded, and the screenshot is taken with it showing
     // and five sums in the history.
@@ -6018,7 +6144,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const sums = [_]struct { keys: []const []const u8, says: []const u8 }{
         .{ .keys = &.{ "k:0", "k:.", "k:1", "k:+", "k:0", "k:.", "k:2", "equals" }, .says = "calculator: 0.1+0.2 = 0.3" },
         .{ .keys = &.{ "clear", "k:1", "k:\u{00f7}", "k:3", "equals" }, .says = "calculator: 1\u{00f7}3 = 0.(3)" },
-        .{ .keys = &.{ "k:\u{00d7}", "k:3", "equals" }, .says = "calculator: (1\u{00f7}3)\u{00d7}3 = 1" },
+        .{ .keys = &.{ "k:\u{00d7}", "k:3", "equals" }, .says = "calculator: ans\u{00d7}3 = 1" },
         .{ .keys = &.{ "clear", "k:1", "k:\u{00f7}", "k:0", "equals" }, .says = "calculator: 1\u{00f7}0: divide_by_zero" },
         .{ .keys = &.{ "clear", "k:\u{221a}", "k:2", "k:\u{00d7}", "k:\u{221a}", "k:2", "equals" }, .says = "calculator: \u{221a}2\u{00d7}\u{221a}2 = 2" },
         .{ .keys = &.{ "k:\u{03c0}", "equals" }, .says = "calculator: \u{03c0} = 3.14159265358979323846264338327\u{2026}" },
@@ -6038,21 +6164,24 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             _ = q.screendump(check_dir ++ "/calculator.ppm");
         }
     }
-    // A sum from the history, newest first: π, √2×√2, (1÷3)×3, 1÷3,
-    // 0.1+0.2. The fourth row's sum comes back into the field, and is
-    // worked out again from the sum, not from its digits.
+    // A sum from the history, newest first: π, √2×√2, ans×3, 1÷3,
+    // 0.1+0.2. The fourth row's answer comes back as `ans`, and an
+    // operator goes on from its exact value: a third times 3 is 1.
     {
         const content = readLog(log_path);
         if (listCount(content, "history") != 5) return sfail(spec, log_path, "the calculator's history did not hold five sums");
         const g = parseListGeom(content, "history") orelse return sfail(spec, log_path, "the calculator's history was logged short");
         if (!clickScanout(&q, g[0], g[1] + 3 * g[2] + g[2] / 2)) return sfail(spec, log_path, "press a row of the calculator's history");
-        if (!try waitLogN(log_path, "calculator: back to 1\u{00f7}3", 1, "a row of the calculator's history did not bring its sum back", spec, polls)) return false;
+        if (!try waitLogN(log_path, "calculator: back to 1\u{00f7}3 = 0.(3)", 1, "a row of the calculator's history did not bring its answer back", spec, polls)) return false;
         sleepMs(200);
-        const actions = countOccurrences(readLog(log_path), "gui: action ");
-        const eq = widgetCenter(readLog(log_path), "equals") orelse return sfail(spec, log_path, "the calculator's = was not logged");
-        if (!clickScanout(&q, eq[0], eq[1])) return sfail(spec, log_path, "press the calculator's =");
-        if (!try waitLogN(log_path, "gui: action ", actions + 1, "the calculator's = did nothing", spec, polls)) return false;
-        if (!try waitLogN(log_path, "calculator: 1\u{00f7}3 = 0.(3)", 2, "a sum from the history did not come to what it did", spec, polls)) return false;
+        for ([_][]const u8{ "k:\u{00d7}", "k:3", "equals" }) |k| {
+            const actions = countOccurrences(readLog(log_path), "gui: action ");
+            const at = widgetCenter(readLog(log_path), k) orelse return sfail(spec, log_path, "a key of the calculator's was not logged");
+            if (!clickScanout(&q, at[0], at[1])) return sfail(spec, log_path, "press a key of the calculator's");
+            if (!try waitLogN(log_path, "gui: action ", actions + 1, "a key of the calculator's did nothing", spec, polls)) return false;
+            sleepMs(120);
+        }
+        if (!try waitLogN(log_path, "calculator: ans\u{00d7}3 = 1", 2, "an answer from the history did not go on from its exact value", spec, polls)) return false;
     }
     // Made as large as the screen, the keys grow into the room (the
     // grid grows and every key fills its cell) and the history takes
@@ -6068,25 +6197,40 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const eq_after = widgetCenter(readLog(log_path), "equals") orelse return sfail(spec, log_path, "find = in the larger calculator");
         if (eq_after[1] <= eq_before[1] + 50) return sfail(spec, log_path, "the larger calculator left its keys where the smaller one had them");
     }
-    // A root, typed into the field and not pressed: √8/√2 is 2 exactly,
-    // where a calculator that rounds says 2.0000000000000004. Clear
-    // renews the field's id; the new one is the last logged.
+    // The field keeps the keyboard: Clear and a key are clicked, and
+    // the rest is typed with no click on the field. After = an
+    // operator typed goes on from the answer (`ans*2`), and a third
+    // carried that way times 3 is 1. A root typed is worked out
+    // exactly: √8/√2 is 2, where a calculator that rounds says
+    // 2.0000000000000004. Escape clears the sum and keeps `ans`.
     {
-        const fields_before = countOccurrences(readLog(log_path), "gui: widget expr-");
-        const actions = countOccurrences(readLog(log_path), "gui: action ");
-        const clear = widgetCenter(readLog(log_path), "clear") orelse return sfail(spec, log_path, "the calculator's Clear was not logged");
-        if (!clickScanout(&q, clear[0], clear[1])) return sfail(spec, log_path, "press the calculator's Clear");
-        if (!try waitLogN(log_path, "gui: action ", actions + 1, "the calculator's Clear did nothing", spec, polls)) return false;
-        if (!try waitLogN(log_path, "gui: widget expr-", fields_before + 1, "the calculator's field was not renewed", spec, polls)) return false;
-        const content = readLog(log_path);
-        const i = std.mem.lastIndexOf(u8, content, "gui: widget expr-").?;
-        const id_start = i + "gui: widget ".len;
-        const id_end = std.mem.indexOfScalarPos(u8, content, id_start, ' ') orelse return sfail(spec, log_path, "the calculator's field was logged short");
-        const calc_field = widgetCenter(content, content[id_start..id_end]) orelse return sfail(spec, log_path, "the calculator's field was not logged");
-        if (!clickScanout(&q, calc_field[0], calc_field[1])) return sfail(spec, log_path, "click the calculator's field");
-        sleepMs(200);
-        if (!q.typeText("sqrt(8)/sqrt(2)") or !q.sendKey("ret")) return sfail(spec, log_path, "type a root into the calculator");
-        if (!try waitLogN(log_path, "calculator: sqrt(8)/sqrt(2) = 2", 1, "the calculator did not work a root out exactly", spec, polls)) return false;
+        for ([_][]const u8{ "clear", "k:7" }) |k| {
+            const actions = countOccurrences(readLog(log_path), "gui: action ");
+            const at = widgetCenter(readLog(log_path), k) orelse return sfail(spec, log_path, "a key of the calculator's was not logged");
+            if (!clickScanout(&q, at[0], at[1])) return sfail(spec, log_path, "press a key of the calculator's");
+            if (!try waitLogN(log_path, "gui: action ", actions + 1, "a key of the calculator's did nothing", spec, polls)) return false;
+            sleepMs(150);
+        }
+        const typed = [_]struct { keys: []const u8, says: []const u8 }{
+            .{ .keys = "+5", .says = "calculator: 7+5 = 12" },
+            .{ .keys = "*2", .says = "calculator: ans*2 = 24" },
+            .{ .keys = "1/3", .says = "calculator: 1/3 = 0.(3)" },
+            .{ .keys = "*3", .says = "calculator: ans*3 = 1" },
+            .{ .keys = "sqrt(8)/sqrt(2)", .says = "calculator: sqrt(8)/sqrt(2) = 2" },
+        };
+        for (typed, 0..) |t, ti| {
+            if (!q.typeText(t.keys) or !q.sendKey("ret")) return sfail(spec, log_path, "type a sum into the calculator");
+            if (!try waitLogN(log_path, t.says, 1, "a sum typed after a click on a key was not worked out as it should be", spec, polls)) return false;
+            if (ti == 1) {
+                sleepMs(400);
+                _ = q.screendump(check_dir ++ "/calculator-chain.ppm");
+            }
+            sleepMs(150);
+        }
+        if (!q.typeText("9") or !q.sendKey("esc")) return sfail(spec, log_path, "type and clear in the calculator");
+        sleepMs(300);
+        if (!q.typeText("ans+1") or !q.sendKey("ret")) return sfail(spec, log_path, "type ans into the calculator");
+        if (!try waitLogN(log_path, "calculator: ans+1 = 3", 1, "Escape did not clear the sum, or did not keep ans", spec, polls)) return false;
     }
     const closed_before_calc = countOccurrences(readLog(log_path), "gui: closed");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Calculator");
@@ -8743,6 +8887,9 @@ const Qmp = struct {
                 '&' => "7",
                 '$' => "4",
                 '+' => "equal",
+                '*' => "8",
+                '^' => "6",
+                '%' => "5",
                 else => null,
             };
             if (shifted) |key| {

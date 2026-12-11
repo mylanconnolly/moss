@@ -63,6 +63,10 @@ pub const replace = 212;
 pub const replace_all = 213;
 /// Alt-D: the word after the caret (Emacs M-d).
 pub const delete_word_right = 214;
+/// Shift Cmd N: a new folder (a file manager's; Cmd N stays New).
+pub const new_folder = 215;
+/// F2: rename the selection (a file manager's).
+pub const rename_item = 216;
 pub const readonly_view = 176;
 pub const leave_view = 177;
 // 180..211 are the application keys of a custom menu (shared/menus.zig:
@@ -103,7 +107,7 @@ pub const Decoder = struct {
             45 => return cut,
             47 => return paste,
             44 => return if (shift) redo else undo,
-            49 => return new_document,
+            49 => return if (shift) new_folder else new_document,
             24 => return open_document,
             31 => return if (shift) save_as else save_document,
             33 => return if (alt) replace else find,
@@ -136,6 +140,7 @@ pub const Decoder = struct {
             32 => return delete_word_right,
             else => {},
         };
+        if (code == 60 and !ctrl and !alt and !meta and !shift) return rename_item;
         var ch = base(code);
         if (ctrl and ch >= 'a' and ch <= 'z') return ch - 'a' + 1;
         if (alt or meta) return 0; // unsupported shortcuts must not insert text
@@ -302,6 +307,22 @@ test "document shortcuts and vertical selection remain window actions" {
     _ = d.feed(125, 0);
     try std.testing.expectEqual(@as(u8, select_down), d.feed(108, 1));
     try std.testing.expectEqualStrings("", terminal(save_document));
+}
+
+test "a file manager's keys: Shift Cmd N, F2 and Delete" {
+    var d: Decoder = .{};
+    _ = d.feed(125, 1);
+    try std.testing.expectEqual(@as(u8, new_document), d.feed(49, 1));
+    _ = d.feed(42, 1);
+    try std.testing.expectEqual(@as(u8, new_folder), d.feed(49, 1));
+    _ = d.feed(42, 0);
+    _ = d.feed(125, 0);
+    try std.testing.expectEqual(@as(u8, rename_item), d.feed(60, 1));
+    try std.testing.expectEqual(@as(u8, delete), d.feed(111, 1));
+    // Ctrl F2 is still the menus' keyboard entry.
+    _ = d.feed(29, 1);
+    try std.testing.expectEqual(@as(u8, menu_focus), d.feed(60, 1));
+    try std.testing.expectEqualStrings("", terminal(new_folder));
 }
 
 test "global menu keyboard entry is reserved and ignores release" {

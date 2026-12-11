@@ -34,7 +34,7 @@ On the dock:
 | Application | What it is for |
 |---|---|
 | Settings | Appearance (text size, light or dark, contrast), language, display resolution, the network's interfaces, and the time zone. |
-| Files | Browse your files, and open a text document in Editor or a picture in Pictures. |
+| Files | Browse your files, make folders, rename and delete; open a text document in Editor or a picture in Pictures. |
 | Terminal | The `msh` shell in a window. |
 | Editor | Text documents, in tabs. |
 | Web | A browser whose pages are each a sandboxed program. |
@@ -144,16 +144,25 @@ by the system's description of it.
 fraction of whole numbers, so `0.1 + 0.2` is `0.3`, and a third
 multiplied by three is `1`. [Exact arithmetic](arithmetic.md) says
 how, and how to read its answers. Type the sum or press its keys, and
-**=** or Enter. Typing and keys mix: a key adds to what is typed.
+**=** or Enter; Escape clears it. Typing and keys mix: the field keeps
+the keyboard whatever was clicked, and a key writes where the caret
+is. Everything on the keys can be typed: `*` for `×`, `/` for `÷`,
+`sqrt` for `√`, `pi` for `π`, `deg` for `°`.
 
 At the top is the display: the last sum, the sum being written, the
 answer in large figures, and under it how exact the answer is: the
 fraction it is (`exactly 1/3`), its exact form (`exactly 2√2`), or that
 it goes on. A long answer is drawn smaller rather than cut. Answers
 are written as [Exact arithmetic](arithmetic.md#reading-an-answer)
-describes: `0.(3)` repeats, `…` is cut and never rounded. After **=**,
-an operator carries on from the answer itself and not from the digits
-that were shown, and **ans** puts the last answer into a sum.
+describes: `0.(3)` repeats, `…` is cut and never rounded.
+
+The last answer is `ans`. After **=**, an operator, pressed or typed,
+carries on from it: the field becomes `ans×`, and `ans` is the answer
+itself and not the digits that were shown, so `1/3` then `× 3` is `1`.
+A digit or a function begins a new sum. `ans` can be written, or
+pressed, anywhere in a sum. A sum that fails leaves `ans` as it was;
+before the first answer there is none, and a sum that uses it says
+so.
 
 It adds, subtracts, multiplies, divides, takes powers (`^`, `x²`) and
 percentages, and takes roots (`√`), `π` and `e`, `ln`, `log`, `sin`,
@@ -166,8 +175,8 @@ These are kept exactly where they can be: `√2 × √2` is `2`,
 `sin(30°)` is `0.5`.
 
 Beside the keys is the history: the last eight sums and what they
-came to. Press one to bring its sum back into the field, to work on
-or to work out again. It is the window's own, and goes when the
+came to. Press one to bring its answer back as `ans`, shown as if it
+had just been worked out, to carry on from. It is the window's own, and goes when the
 window closes. Made larger, the window gives the keys and the history
 the room.
 
@@ -175,6 +184,39 @@ One kind of answer is not certain, and is marked `≈`
 (`sin(1)^2 + cos(1)^2` is `≈ 1`); a sum that divides by such a value is
 refused. [Exact arithmetic](arithmetic.md#what-is-refused-and-why) says
 why, and what else is refused.
+
+### Files
+
+**Files** shows your home: places on the left (your home, other moss
+machines on the network), the folder you are in on the right, and
+the path above it, each part of it a way back. Open a folder with a
+double-click or Enter; **Up**, Backspace or `Alt`+`Up` goes to the
+folder above. Click a column's header to order by it (name, kind,
+size, when it was changed); a second click turns the order round.
+Folders always come first.
+
+| Keys | What they do |
+|---|---|
+| `Shift`+`Cmd`+`N` | A new folder: name it and press Enter. |
+| `F2` | Rename the selected file or folder. |
+| `Delete` | Delete the selected file or folder, after asking. |
+| `Enter`, `Cmd`+`O` | Open the selection. |
+| `Backspace`, `Alt`+`Up` | The folder above. |
+| `Up`, `Down` | Move the selection. |
+
+**New Folder**, **Rename** and **Delete** are on the toolbar and in
+the File menu too. Each asks first, on a sheet over the window. A
+name that is already taken, empty, or one the disk will not have (a
+`/`, or longer than 56 bytes) is refused there, saying why, and the
+sheet stays for another. Deleting asks every time, and names what
+goes: a folder's contents are counted at every depth (`It holds 3
+folders and 12 files`), and go with it. There is no bin: a deleted
+file is gone.
+
+None of this reaches past the view Files was given: a read-only view,
+or another machine's files, offer no New Folder, Rename or Delete.
+Moving, copying, a bin, choosing several files at once, dragging and
+searching are not there yet.
 
 ### How full your home is
 
@@ -337,7 +379,7 @@ to the window that has the keyboard, and change as you switch.
 | `Cmd`+`C`, `X`, `V` | Copy, cut, paste. |
 | `Cmd`+`A` | Select all. |
 | `Cmd`+`Z`, `Shift`+`Cmd`+`Z` | Undo, redo. |
-| `Cmd`+`N`, `O`, `S` | New, open, save a document. `Shift`+`Cmd`+`S` saves under a new name. |
+| `Cmd`+`N`, `O`, `S` | New, open, save a document. `Shift`+`Cmd`+`S` saves under a new name. In Files, `Shift`+`Cmd`+`N` is a new folder. |
 | `Cmd`+`F` | Find. `Alt`+`Cmd`+`F` replaces. |
 | `Ctrl`+`Tab`, `Shift`+`Ctrl`+`Tab` | The next and previous tab. |
 | `Tab`, `Shift`+`Tab` | The next and previous control in a window. |

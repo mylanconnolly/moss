@@ -261,7 +261,7 @@ var content_h: usize = 0;
 // A focusable widget: its id, whether it is a text field (which eats
 // typing) or a button (which fires on Enter), and its clickable box on
 // the surface (so a pointer press can hit-test which widget it landed on).
-const Focus = struct { crumb: ?*Crumb = null, sy: isize = 0, cy0: usize = 0, cy1: usize = 0, cx0: usize = 0, cx1: usize = 0, owner: usize = 0, id: []const u8, is_field: bool, submit: []const u8 = "", is_list: bool = false, is_page: bool = false, is_button: bool = false, is_toggle: bool = false, page_slot: usize = 0, bx: usize = 0, by: usize = 0, bw: usize = 0, bh: usize = 0 };
+const Focus = struct { crumb: ?*Crumb = null, sy: isize = 0, cy0: usize = 0, cy1: usize = 0, cx0: usize = 0, cx1: usize = 0, owner: usize = 0, id: []const u8, is_field: bool, submit: []const u8 = "", is_list: bool = false, is_page: bool = false, is_button: bool = false, is_toggle: bool = false, page_slot: usize = 0, bx: usize = 0, by: usize = 0, bw: usize = 0, bh: usize = 0, holds: bool = false, live: bool = false, cancel: []const u8 = "" };
 var focusables: [64]Focus = undefined;
 
 // Every window has an implicit viewport; explicit `scroll` nodes can nest.
@@ -369,6 +369,13 @@ fn recordFocus(f: Focus) void {
     out.owner = scroll_owner;
     nfoc += 1;
 }
+/// The focusable that holds the keyboard (`focus: true`), if this
+/// render has one: the first.
+fn holderIndex(n: usize) ?usize {
+    for (focusables[0..@min(n, nfoc)], 0..) |f, i| if (f.holds) return i;
+    return null;
+}
+
 fn revealWidget(index: usize) bool {
     if (index >= nfoc) return false;
     const f = focusables[index];
@@ -542,6 +549,9 @@ const FieldBuf = struct {
     secret: bool = false,
     /// `align: "end"`: the text sits at the right end (`paint.fieldShift`).
     end: bool = false,
+    /// Made this render: the view's `caret` and `select` place the
+    /// caret once, on the field's first sight, and never again.
+    fresh: bool = true,
 };
 var field_bufs: [max_fields]FieldBuf = @splat(.{});
 
@@ -1611,7 +1621,7 @@ const Binding = struct {
         return self.len > 0 and std.mem.eql(u8, self.get(), id);
     }
 };
-const FilesBindings = struct { up: Binding = .{}, lock: Binding = .{}, leave: Binding = .{}, refresh: Binding = .{}, home: Binding = .{}, open: Binding = .{}, location: Binding = .{} };
+const FilesBindings = struct { up: Binding = .{}, lock: Binding = .{}, leave: Binding = .{}, refresh: Binding = .{}, home: Binding = .{}, open: Binding = .{}, location: Binding = .{}, new_folder: Binding = .{}, rename: Binding = .{}, delete: Binding = .{} };
 var files_bindings: FilesBindings = .{};
 fn loadBindings(spec: mshl.Record) void {
     files_bindings = .{};
@@ -1777,12 +1787,35 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
     const bh = lineOf(R_UI) + 2 * fpy;
     fb.secret = boolField(rec, "secret", false);
     fb.end = std.mem.eql(u8, strField(rec, "align"), "end");
+    if (fb.fresh) {
+        fb.fresh = false;
+        seedCaret(&fb.edit, rec);
+    }
     ui.paint.field(wf.brush(), .{ .x = x, .y = yy, .w = avail_w, .h = bh }, &fb.edit, .{ .focused = focused, .secret = fb.secret, .end = fb.end });
     if (nfoc < focusables.len) {
-        // `submit: "go"`: Enter in the field presses that button.
-        recordFocus(.{ .id = id, .is_field = true, .submit = strField(rec, "submit"), .bx = x, .by = yy, .bw = avail_w, .bh = bh });
+        // `submit: "go"`: Enter in the field presses that button;
+        // `cancel: "clear"`: Escape fires that id. `focus: true`: the
+        // keyboard lives here (see `holder`). `live: true`: every edit
+        // fires the field's own id.
+        recordFocus(.{ .id = id, .is_field = true, .submit = strField(rec, "submit"), .cancel = strField(rec, "cancel"), .holds = boolField(rec, "focus", false), .live = boolField(rec, "live", false), .bx = x, .by = yy, .bw = avail_w, .bh = bh });
     }
     return .{ .w = avail_w, .h = (yy - y) + bh };
+}
+
+/// A new field's caret: `select: true` selects its first content (so
+/// typing replaces it), `caret: N` puts the caret after its Nth
+/// character; otherwise it is at the end, as `seed` left it.
+fn seedCaret(ed: *ui.text.Editor, rec: mshl.Record) void {
+    if (boolField(rec, "select", false)) {
+        ed.selectLine();
+        return;
+    }
+    const want = intField(rec, "caret", -1);
+    if (want < 0) return;
+    var pos: usize = 0;
+    var n: i64 = 0;
+    while (n < want and pos < ed.len) : (n += 1) pos = ed.next(pos);
+    ed.move(pos, false);
 }
 
 fn intField(rec: mshl.Record, key: []const u8, dflt: i64) i64 {
@@ -1860,14 +1893,21 @@ fn cellAt(cellsv: Value, ci: usize) []const u8 {
 /// show every row, whatever the text scale, with no scrollbar hiding the
 /// second one. Measure and paint share it, so the layout reserves what
 /// is drawn.
+/// `lines: N` in place of `h`: room for N rows (and the header) at the
+/// text scale in force, as a `scroll` has it: pixels do not grow with
+/// the text, rows do.
 fn listBoxHeight(rec: mshl.Record, avail_h: usize) usize {
-    const h_field: usize = @intCast(@max(intField(rec, "h", 240), 40));
-    const auto = boolField(rec, "auto", false);
-    if (!auto) return @max(h_field, avail_h);
     const line = lineOf(R_UI);
     const row_h = line + 2 * list_row_vpad;
     const has_cols = if (rec.get("cols")) |cv| cv == .list and cv.list.len > 0 else false;
     const header_h: usize = if (has_cols) row_h else 0;
+    const lines = intField(rec, "lines", 0);
+    const h_field: usize = if (lines > 0)
+        header_h + @as(usize, @intCast(@min(lines, 200))) * row_h + pal.border_w
+    else
+        @intCast(@max(intField(rec, "h", 240), 40));
+    const auto = boolField(rec, "auto", false);
+    if (!auto) return @max(h_field, avail_h);
     const nrows = rowsLen(rec.get("rows") orelse Value.nothing);
     return @max(@min(header_h + @max(nrows, 1) * row_h + pal.border_w, h_field), avail_h);
 }
@@ -2092,9 +2132,13 @@ fn listClick(id: []const u8, x: usize, screen_y: usize) ListClick {
 
 // ------------------------------------------------------------ the app
 
-/// The event for a fired button: `{ id, fields: { <field id>: <text> } }`.
-/// The field values are the runtime's live buffers — this is where the
-/// text a user typed reaches the app, and the only place it does.
+/// The event for a fired button: `{ id, fields: { <field id>: <text> },
+/// carets: { <field id>: { before, selected, after } } }`. The field
+/// values are the runtime's live buffers — this is where the text a
+/// user typed reaches the app, and the only place it does. `carets`
+/// is each field's text cut where its caret is (and around its
+/// selection), so a key pressed on a keypad can go where the caret is
+/// without the script counting bytes.
 fn mkEvent(it: *mshl.Interp, id: []const u8) mshl.Error!Value {
     var nf: usize = 0;
     for (field_bufs) |f| {
@@ -2102,21 +2146,37 @@ fn mkEvent(it: *mshl.Interp, id: []const u8) mshl.Error!Value {
     }
     const fkeys = try it.arena.alloc([]const u8, nf);
     const fvals = try it.arena.alloc(Value, nf);
+    const cvals = try it.arena.alloc(Value, nf);
     var i: usize = 0;
     for (field_bufs) |f| {
         if (!f.used) continue;
+        const ed = &f.edit;
+        const text = ed.buf[0..ed.len];
         fkeys[i] = try it.arena.dupe(u8, f.id[0..f.id_len]);
-        fvals[i] = .{ .str = try it.arena.dupe(u8, f.edit.buf[0..f.edit.len]) };
+        fvals[i] = .{ .str = try it.arena.dupe(u8, text) };
+        const ck = try it.arena.dupe([]const u8, &.{ "before", "selected", "after" });
+        const cv = try it.arena.alloc(Value, 3);
+        // A secret field's text is in `fields` already; its cut adds
+        // nothing, and is left empty.
+        const lo = if (f.secret) 0 else @min(ed.low(), ed.len);
+        const hi = if (f.secret) 0 else @min(ed.high(), ed.len);
+        cv[0] = .{ .str = try it.arena.dupe(u8, text[0..lo]) };
+        cv[1] = .{ .str = try it.arena.dupe(u8, text[lo..hi]) };
+        cv[2] = .{ .str = if (f.secret) "" else try it.arena.dupe(u8, text[hi..]) };
+        cvals[i] = .{ .record = .{ .keys = ck, .vals = cv } };
         i += 1;
     }
     const fields = Value{ .record = .{ .keys = fkeys, .vals = fvals } };
+    const carets = Value{ .record = .{ .keys = fkeys, .vals = cvals } };
 
-    const keys = try it.arena.alloc([]const u8, 2);
+    const keys = try it.arena.alloc([]const u8, 3);
     keys[0] = "id";
     keys[1] = "fields";
-    const vals = try it.arena.alloc(Value, 2);
+    keys[2] = "carets";
+    const vals = try it.arena.alloc(Value, 3);
     vals[0] = .{ .str = try it.arena.dupe(u8, id) };
     vals[1] = fields;
+    vals[2] = carets;
     return .{ .record = .{ .keys = keys, .vals = vals } };
 }
 
@@ -2647,6 +2707,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     var dialog_was = false;
     var dialog_return: [64]u8 = undefined;
     var dialog_return_len: usize = 0;
+    // A widget with `focus: true` holds the keyboard: the window opens
+    // with it focused, and every event (and the window coming back to
+    // the front) hands the focus back to it. Set when that is due.
+    var want_hold = true;
     while (true) {
         if (evaluated) {
             // Snapshot live state before discarding callback scratch allocations.
@@ -2687,6 +2751,9 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 if (fb.home.len == 0) enabled &= ~shared.menus.bit(shared.menus.home);
                 const list = if (fb.open.len > 0) listStateById(fb.open.get()) else null;
                 if (list == null or list.?.nrows == 0) enabled &= ~shared.menus.bit(shared.keyboard.open_document);
+                if (fb.new_folder.len == 0) enabled &= ~shared.menus.bit(shared.menus.new_folder);
+                if (fb.rename.len == 0 or list == null or list.?.nrows == 0) enabled &= ~shared.menus.bit(shared.menus.rename_item);
+                if (fb.delete.len == 0 or list == null or list.?.nrows == 0) enabled &= ~shared.menus.bit(shared.menus.delete_item);
             }
             if (menu_profile == .custom) {
                 followViewMenus(tree);
@@ -2702,6 +2769,13 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                     nfocus = renderTree(tree, title, focus);
                 }
                 break;
+            };
+        }
+        if (want_hold) {
+            want_hold = false;
+            if (holderIndex(nfocus)) |h| if (focus != h) {
+                focus = h;
+                nfocus = renderTree(tree, title, focus);
             };
         }
         if (reveal_focus) {
@@ -2837,6 +2911,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 const now = ev.ch != 0;
                 if (now == wf.win_focused) continue :input;
                 wf.win_focused = now;
+                if (now) want_hold = true;
                 if (!now) {
                     field_drag = null;
                     pressed = null;
@@ -2972,7 +3047,11 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                             break :input;
                         }
                         if (hitWidget(nfocus, cev.x, cev.y)) |wi| {
-                            focus = wi;
+                            // A button or a switch clicked while a widget
+                            // holds the keyboard fires without taking it:
+                            // a keypad's key leaves the caret in its field.
+                            const keeps = holderIndex(nfocus) != null and (focusables[wi].is_button or focusables[wi].is_toggle);
+                            if (!keeps) focus = wi;
                             if (focusables[wi].crumb) |c| {
                                 if (crumbHit(focusables[wi], cev.x, cev.y)) |index| {
                                     c.selected = index;
@@ -3088,7 +3167,32 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 }
             };
             if (menu_profile == .files) {
+                // The keys that act on the listing (and not on text) are
+                // the listing's only while no field or page has the
+                // keyboard and no sheet is up: Delete and Backspace in a
+                // field edit it.
+                const on_listing = !dialog_shown and !(nfocus > 0 and (focusables[focus].is_field or focusables[focus].is_page));
+                const fb = &files_bindings;
+                const listed = if (fb.open.len > 0) (if (listStateById(fb.open.get())) |st| st.nrows > 0 else false) else false;
                 switch (ch) {
+                    shared.menus.new_folder => {
+                        if (fb.new_folder.len > 0 and !dialog_shown) fired = fb.new_folder.get();
+                        break :input;
+                    },
+                    shared.menus.rename_item => {
+                        if (fb.rename.len > 0 and on_listing and listed) fired = fb.rename.get();
+                        break :input;
+                    },
+                    shared.menus.delete_item => if (on_listing) {
+                        if (fb.delete.len > 0 and listed) fired = fb.delete.get();
+                        break :input;
+                    },
+                    // Backspace and Alt Up: the folder above, as Go's
+                    // Enclosing Folder.
+                    8, 0x7f, shared.keyboard.move_line_up => if (on_listing) {
+                        if (fb.up.len > 0) fired = fb.up.get();
+                        break :input;
+                    },
                     shared.menus.up => {
                         if (files_bindings.up.len > 0) fired = files_bindings.up.get();
                         break :input;
@@ -3160,9 +3264,19 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 }
             };
             if (cur) |c| if (c.is_field) {
+                // `cancel: ID`: Escape in the field fires it.
+                if (ch == 27 and c.cancel.len > 0) {
+                    fired = c.cancel;
+                    break :input;
+                }
                 const f = fieldFor(c.id, "");
+                const was = f.edit.buf;
+                const was_len = f.edit.len;
                 if (widgets.fieldKeyOpts(&f.edit, ch, .{ .secret = f.secret })) {
                     reveal_focus = true;
+                    // `live: true`: an edit that changed the text fires
+                    // the field's own id, with the fields and carets.
+                    if (c.live and (was_len != f.edit.len or !std.mem.eql(u8, was[0..was_len], f.edit.buf[0..f.edit.len]))) fired = c.id;
                     break :input;
                 }
             };
@@ -3291,6 +3405,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         if (fired) |id| {
             evaluated = true;
             reveal_focus = true;
+            want_hold = true;
             action_len = @min(id.len, action_id.len);
             @memcpy(action_id[0..action_len], id[0..action_len]);
             const ev = if (fired_page) |pe| try mkPageEvent(it, pe) else if (fired_list) try mkListEvent(it, id, fired_row, fired_activated, fired_col) else try mkEvent(it, id);

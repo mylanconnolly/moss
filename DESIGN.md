@@ -11126,6 +11126,127 @@ command"), which lets the *same* explorer script run local-only — where
 `net-rows` simply returns no peers — or networked, rather than forking into
 two scripts.
 
+### A field that keeps the keyboard, and the Calculator's `ans` (as built, 2026-12-11)
+
+Asked for in the user's words: "usually calculators have the input
+implicitly focused even if you click on buttons", and "let you chain
+operations (typing a statement, pressing enter, then be able to
+operate on that last value; right now it starts from scratch)".
+
+**The toolkit, not the app.** Nothing in the runtime could say "this
+field is where typing goes": a click on a key moved the focus to the
+key, and the runtime kept no notion of a preferred widget. Five small,
+general field keys, each in `user/guicmds.zig` and documented in
+`docs/commands/gui.md`:
+
+- `focus: true` holds the keyboard. The runtime hands the focus back
+  to the first such widget when the window opens, after every fired
+  event, and when the window regains the keyboard; a click on a button
+  or a switch fires it without moving the focus (so the button never
+  even paints focused). Tab still moves the focus away until the next
+  event. A dialog's holder wins while the dialog is up, since the
+  body's widgets are not recorded then.
+- `live: true` fires the field's own id on every edit that changes the
+  text (compared against a copy of the 64-byte buffer, so arrows and
+  selection do not fire). This is what lets a script react to typing,
+  which `update` deliberately never saw before ("coarse events, not
+  keystrokes"); it is opt-in, one field at a time.
+- `cancel: ID`: Escape in the field fires ID (as `submit` is Enter's).
+- `caret: N` / `select: true` place the caret of a field the first
+  time it is seen (a new id), so a script that renews a field (the
+  only way it can change a field's text) can also say where the caret
+  goes, or select a proposed name so typing replaces it.
+- Every button event carries `carets: { <field>: { before, selected,
+  after } }`, the field's text cut at the caret. msh has no
+  positional string access by design, so the cut is made where the
+  byte offsets are known.
+
+A focus change repaints through the ordinary path (the whole tree is
+re-rendered, and `ui.damage` commits only the tiles that changed), so
+nothing special was needed for the damage tracking.
+
+**`ans` is the value, not text.** `lib/calc.zig` gained `evalWith(src,
+ans)`: the name `ans` in a sum is the given value, exactly (a fraction
+stays a fraction, `√2` stays `√2`), and a sum that says `ans` with none
+given is `error.NoAnswer`, not a syntax error. `calc` takes it as an
+optional third argument (an exact number) and answers the result's own
+exact `value` beside its digits, so the Calculator carries
+`$a.value` from one sum to the next: `1/3`, then `× 3`, is `1`. Before
+this the app carried the previous *sum* in brackets, which was exact
+but grew with every chained step and would have overflowed the field's
+64 bytes after a few. A sum that fails leaves `ans` as it was. An
+answer too large to keep (written in digits only, `9^9^9`) has no
+`value`, and `ans` after it is refused rather than approximated. `deg`
+was added as the typed name of `°`, so every key can be typed.
+
+The Calculator itself: after `=` the field is empty and `fresh`; an
+operator pressed, or typed (seen through `live`), makes the field
+`ans` followed by it, and anything else begins a new sum. A key writes
+at the caret (with the `×` it already inserted before a value that
+follows a value). A history row now brings its answer back as `ans`
+(shown as if just worked out) rather than its sum, since a sum that
+says `ans` is not self-contained.
+
+Lesson: the runner's `typeText` silently refused `*` (it returned
+false on any character it had no key for), which read in the first
+run as the window ignoring the key; it now types `*`, `^` and `%`.
+
+### Files: New Folder, Rename, Delete (as built, 2026-12-11)
+
+"We cannot create new folders in the files app." Files had browse,
+open, a read-only sub-view and Refresh. It now has New Folder, Rename
+and Delete, a sortable Modified column and the keys a file manager is
+expected to have; ROADMAP Open "Files, after the basics" lists the
+rest (move/copy first).
+
+**Authority.** All of it is done with the `view` the Files unit
+already held (`fs: ""`, read-write), through the existing `mkdir`,
+`mv`, `rm`, `stat` and `ls`. Nothing was widened and no command was
+added: a recursive delete is a script function over `ls` and `rm`
+(deepest first; the first refusal stops it and is shown), because a
+folder's contents are only ever removed after the sheet has counted
+them at every depth and the person has said yes. A remote node's
+listing and a read-only view offer none of it (the buttons are
+disabled and the keys say why).
+
+**The filesystem's own reasons, and where they are not enough.**
+`mkdir` of an existing folder answers `ok`, and of an existing file
+`io`; `mv` replaces an existing target. So the script asks `stat`
+first and refuses a taken name itself ("There is already a folder
+called ..."), and refuses empty names, `/`, `.`/`..` and a leading
+`@` (a share's prefix) before asking. Everything else is the
+filesystem's word, shown with it (`(bad_path)` for a name past 56
+bytes). A refused name keeps the sheet up with the typed text.
+
+**Keys.** Shift Cmd N (a new keyboard code, `new_folder`; Cmd N stays
+New) and F2 (`rename_item`) are new seat bytes; Delete was already a
+key. The `files` menu profile's File menu carries New Folder, Rename…
+and Delete… with those shortcuts (appended to the catalog's action
+bits, as the table asks), and `bindings` names the ids they fire.
+F2, Delete and Backspace/Alt Up act on the listing only while no field
+or page has the keyboard and no sheet is up, so they still edit text
+in the sheet's name field.
+
+**Sorting** is the script's: rows are built from `ls` (folders first,
+each group by the chosen column, a second header click turns it
+round). The Modified column says how long ago, because Files holds no
+locale service to write a date and `date` takes no instant.
+
+`lines:` now sizes a list as it did a `scroll`: N rows and the header
+at the text scale in force, so the panes fit at 1.0x and 1.5x alike.
+
+Lessons. `ls`'s listing, read twice in one function (once for the
+folders, once for the rest) from inside a window's `view`, stopped the
+window at its first render with "unknown variable $es" (the
+function's own argument); making it a list first (`$es | eager`) and
+the built rows too cured it. The host tests, with a literal list in
+place of `ls`, never saw it, and the root of it in the interpreter
+was not chased (ROADMAP Open, "Files, after the basics"). `sort-by`
+refuses an empty list ("not records of one shape"), so a folder with
+no files needs a guard. And `echo` from inside a window is not seen
+until the window closes (mshrun prints it at exit); `note` reaches the
+log at once, which is what a drill can wait on.
+
 ## The web
 
 The browser arc (ROADMAP, "A web browser") begins here; each stage adds

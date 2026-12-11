@@ -68,6 +68,23 @@ def wait-closed [] {
   }
 }
 
+# Launch the Clock and wait until it is up. A launch in the moment
+# after the last one closed can land while init is still letting the
+# old one go, and come to nothing (the gate, under load, 2026-12-11):
+# it is asked again, once a second, for up to ten.
+def open-clock [] {
+  launch clockapp
+  let n = 0
+  while (not (unit-up "clockapp")) and ($n < 50) {
+    sleep 200
+    let n = $n + 1
+    match (($n % 5) == 0) {
+      true => (launch clockapp)
+      _ => nothing
+    }
+  }
+}
+
 def first-session [] {
   log "timecheck: first session"
   ok-of "the marker" (notice-send "Session one" "The first session was here")
@@ -113,7 +130,7 @@ def first-session [] {
   # The Clock's timer, with do not disturb on: the runner sets six
   # seconds by clicks and closes the window.
   notice-quiet on
-  launch clockapp
+  open-clock
   log "timecheck: clock open for the timer"
   match (wait-row "Timer" 180) {
     nothing => (log "timecheck: FAIL the Clock's timer never came")
@@ -134,7 +151,7 @@ def first-session [] {
   notice-quiet off
 
   # The Clock's alarm: the runner adds one at 07:00.
-  launch clockapp
+  open-clock
   log "timecheck: clock open for an alarm"
   let k = 0
   while (no-alarm) and ($k < 600) {
@@ -149,7 +166,7 @@ def first-session [] {
 
   # The Clock at 1.0: the runner looks at the Timer and Alarms tabs.
   sessionfont "{ scale: 1.0 }"
-  launch clockapp
+  open-clock
   log "timecheck: clock open at 1.0"
   sleep 1000
   wait-closed

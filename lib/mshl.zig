@@ -3868,6 +3868,7 @@ pub const Interp = struct {
             error.Undecidable => self.fail("{s}: cannot tell: a value could not be told apart from zero, or from the edge it was being taken to, with as many digits as this works to", .{what}),
             error.TooLarge => self.fail("{s}: too large to work with exactly (a fraction past {d} bits, an expression past {d} steps or 400 deep, or a step past 2^40 bits); write it out with exact-write and start again from its digits", .{ what, calc.max_bits, calc.max_flat_nodes }),
             error.Syntax => self.fail("{s}: not an exact number", .{what}),
+            error.NoAnswer => self.fail("{s}: `ans` has no value here", .{what}),
         };
     }
 

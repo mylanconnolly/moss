@@ -29,7 +29,15 @@ again.
 Tab moves the focus between widgets and Enter fires the focused one.
 A click focuses the widget under it and fires it. Text typed into a
 field stays with the runtime and reaches the script in the `fields`
-of the next button event. The runtime keeps fixed tables for widget
+of the next button event, with `carets`: each field's text cut where
+its caret is, `{ before, selected, after }`, so a key on a keypad can
+write where the caret is (`before + key + after`).
+
+A field with `focus: true` holds the keyboard. The window opens with
+it focused, and every event, and the window coming back to the front,
+gives the focus back to it; a button or a switch clicked fires
+without taking the focus from it. A calculator's display is the one
+place typing goes, whatever key was clicked last. The runtime keeps fixed tables for widget
 state (fields, lists, scroll areas, tab strips); when a view needs
 more than a table holds, `gui` stops with an error and the log names
 the table.
@@ -51,7 +59,7 @@ Only `view` and `update` are required.
 | `isolate` | `true` runs `update` in a worker domain, so a fault in it does not end the window. It needs a spawner; without one `update` runs in this program as usual. |
 | `node` | A fabric node's number: run `view` and `update` there, with this program only drawing. It needs the fabric; if the node cannot be reached the app runs here. |
 | `menus` | The window's menus in the top bar: a record whose keys are menu titles and whose values are lists of items `{ text, id }`, with `"-"` for a rule and `items` for a nested menu. An item may carry `disabled` and `shortcut`. Choosing one fires `{ id }`. The string `"files"` asks for the file manager's menus instead. |
-| `bindings` | For the `"files"` menus: a record naming the event or widget id behind each item, from `up`, `lock`, `leave`, `refresh`, `home`, `open` and `location`. An item with no binding is disabled. |
+| `bindings` | For the `"files"` menus: a record naming the event or widget id behind each item, from `up`, `lock`, `leave`, `refresh`, `home`, `open`, `location`, `new_folder`, `rename` and `delete`. An item with no binding is disabled. Their keys fire the same ids: Shift Cmd N (`new_folder`); and, while no field has the keyboard and no `dialog` is up, F2 (`rename`), Delete (`delete`), and Backspace or Alt Up (`up`). |
 | `bar` | `true` runs the resident top bar instead of a window. Its view answers `{ left, right }`, each a list of `{ kind: "menu", id, title, items }`, `{ kind: "label", text }` and `{ kind: "button", id, text }`. A chosen menu item fires `{ menu, item }`; a pressed button fires the same with its `id` as both. |
 | `dock` | `true` runs the resident dock instead of a window. Its view answers `{ items: [{ title, unit, running }] }` and a click fires `{ item, unit, title }`. |
 | `dismissible` | Read with `dock`. |
@@ -76,8 +84,8 @@ nothing.
 | `icon` | `name`, `size` | A named icon. `size` is from 12 to 64. |
 | `button` | `id`, `label`, `icon`, `icon_only`, `variant`, `disabled`, `fill` | Fires `{ id, fields }`. `variant` is `"primary"` (the accent fill), `"danger"`, `"quiet"` (flat, a step below a raised button: secondary keys) or `"accent"` (raised, its label in the accent colour: a keypad's operators). `fill: true` makes it as wide as its place (a grid cell, a row's `flex` share, a column's width) and as tall as any height it is offered beyond its own. |
 | `toggle`, `checkbox` | `id`, `label`, `on`, `disabled` | A switch or a box. Fires `{ id, fields }`; the script flips `on` in its state. |
-| `field` | `id`, `label`, `value`, `secret`, `submit` | A line of text to edit. `value` is its first content. `secret: true` shows dots. `submit` names a button that Enter presses. A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
-| `list` | `id`, `key`, `rows`, `cols`, `h`, `auto`, `selected`, `sort`, `tail`, `fit`, `empty`, `active` | A scrolling table. Each row is `{ id, cells }`, with an optional `icon`. Each of `cols` is `{ title, w, right }`. Fires `{ id, row, activated, col }`. |
+| `field` | `id`, `label`, `value`, `secret`, `submit`, `cancel`, `focus`, `live`, `caret`, `select` | A line of text to edit. `value` is its first content. `secret: true` shows dots. `submit` names a button that Enter presses, and `cancel` an id that Escape fires. `focus: true` holds the keyboard (above). `live: true` fires `{ id, fields, carets }` with the field's own id at every edit that changes its text. `caret: N` puts the caret after the Nth character of the first content, and `select: true` selects all of it, so typing replaces it; either only when the field first appears (a new `id` is a new field). A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
+| `list` | `id`, `key`, `rows`, `cols`, `h`, `lines`, `auto`, `selected`, `sort`, `tail`, `fit`, `empty`, `active` | A scrolling table. Each row is `{ id, cells }`, with an optional `icon`. Each of `cols` is `{ title, w, right }`. Fires `{ id, row, activated, col }`. `lines: N` in place of `h` makes it N rows tall (and its header) at the text scale in force. |
 | `tabs` | `id`, `items`, `selected`, `bar` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. |
 | `chart` | `title`, `caption`, `values`, `h` | A history graph. `values` is a list of numbers from 0 to 1000, the newest last. |
 | `meter` | `label`, `value`, or `labels`, `values` | One bar, or a bar for each of `values`, each from 0 to 1000. |

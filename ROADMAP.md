@@ -196,11 +196,15 @@ rounds (4 to 6, below: 4 the machine hub with the network, unit-failed, home-ful
 drawing path in the compositor, then a userspace driver for the Pi's
 display controller for hardware layers, real modes and a hardware pointer;
 no 3D GPU work yet):
-1. Calculator: the display keeps the keyboard focus when a key is clicked;
+1. ~~Calculator: the display keeps the keyboard focus when a key is clicked;
    after Enter an operator continues from the last result (the exact value,
-   not the text shown), a digit starts afresh, and `ans` names it.
-2. Files: New Folder, and a pass over the other expected basics (rename,
-   move, copy, delete) against what is there.
+   not the text shown), a digit starts afresh, and `ans` names it.~~ Done
+   2026-12-11 (Landed: "The Calculator keeps the keyboard and goes on
+   from `ans`").
+2. ~~Files: New Folder, and a pass over the other expected basics (rename,
+   move, copy, delete) against what is there.~~ Done 2026-12-11 for New
+   Folder, rename, delete, sort and keys (Landed: "Files: New Folder,
+   Rename, Delete"); what is left is "Files, after the basics" below.
 3. Editor: syntax highlighting for msh, from mshl's own lexer and the
    buffer's change log.
 4. Editor: diagnostics and completion. A plan first: the lint and language
@@ -209,6 +213,43 @@ no 3D GPU work yet):
    by hypothesis); real modes come with the display-controller driver.
 6. Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
    the drills 1.5× at 1920×1200, and windows have been wrong only there.
+7. Window headers an application can fill (asked 2026-12-11, not urgent):
+   tabs, a path bar or a search field in the row that is the title bar
+   today, beside the window dots, so applications are more compact while
+   the top menu bar keeps the full set of actions. The frame is already
+   drawn on the application's side (the window-frame library), so this is
+   that library and the toolkit: a header area, dragging and double-click
+   on its empty parts, the title folded in or dropped. Trusted surfaces
+   (sign-in, passphrase) keep a plain frame nothing can draw into.
+   Settings, Files, Clock and the Editor first.
+
+**Files, after the basics (2026-12-11).** Files makes, renames and
+deletes (with a counted confirmation), sorts by column and has the
+keys (Shift Cmd N, F2, Delete, Backspace/Alt Up, arrows, Enter). Not
+there, in the order recommended: (1) **move and copy** (cut/copy/paste
+in the File menu, or "Move to…" through the folder picker): `mv`
+moves a file between folders of one filesystem but renames a folder
+only in place, and there is no copy command at all, so a `cp` (and a
+recursive one, counted like delete) comes first, inside the view
+Files holds; (2) **a bin** (delete into a per-home `.bin` with Put
+Back; today a delete is final and the sheet says so); (3)
+**multi-select** (the list widget has one selection; shift/cmd-click
+and a set of row ids in the event); (4) **refresh on external change**
+(the filesystem has no change notification; Files re-reads only on an
+event: a watch protocol on the fs service, or a tick); (5) **back and
+forward** history (cheap, in the script); (6) **show hidden** (no
+names are hidden yet: a `.`-name convention would need deciding
+first); (7) **properties** (size, kind, changed, a folder's total;
+`stat` and the tally are there); (8) **free space** per folder is the
+volume's already, in the footer; (9) **drag and drop** (no drag
+protocol between surfaces); (10) **search** (a recursive name filter
+in the script is cheap for a home; content search is not). Also
+the interpreter's side of "unknown variable $es": `ls`'s answer read
+twice in a def called from a window's `view` lost the def's argument
+until made a list (`eager`); find why, or say in msh-pipelines when a
+listing must be made first. The
+Modified column says how long ago (`3 h ago`): Files holds no locale
+service for a written date, and `date` takes no instant.
 
 **The drawing path, after part 1 (2026-12-11).** What is still slow
 and why (DESIGN: The drawing path, measured and made cheaper). The
@@ -6007,6 +6048,39 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The Calculator keeps the keyboard and goes on from `ans`
+  (2026-12-11).** Queued item 1. Five general field keys in the GUI
+  runtime: `focus: true` (the field holds the keyboard: on open, after
+  every event, on coming to the front; a clicked button fires without
+  taking it), `live: true` (every edit fires the field's id),
+  `cancel:` (Escape's id), `caret:`/`select:` (where a renewed field's
+  caret goes), and every button event's `carets` (each field's text
+  cut at its caret). `calc` takes `ans` (an exact number) and answers
+  each result's exact `value`; `lib/calc.zig` reads `ans` (refused as
+  `no_answer` with none) and `deg`. The Calculator: a key writes at the
+  caret and leaves it there; after `=` an operator, pressed or typed,
+  becomes `ans` and the operator, a digit starts afresh; a failure
+  keeps `ans`; a history row brings its answer back as `ans`. Found:
+  the runner's `typeText` refused `*` silently. DESIGN, "A field that
+  keeps the keyboard, and the Calculator's `ans`".
+
+- ✅ **Files: New Folder, Rename, Delete (2026-12-11).** Queued item
+  2. A toolbar (Up, New Folder, Rename, Delete, Refresh), sheets that
+  ask for a name or confirm a delete (a folder's contents counted at
+  every depth, `Delete N items`), refusals with the filesystem's own
+  word (`bad_path`) or the script's (a taken name: `mkdir` says `ok`
+  to an existing folder and `mv` replaces), Shift Cmd N / F2 / Delete
+  / Backspace / Alt Up (new seat codes `new_folder`, `rename_item`;
+  new File menu items in the `files` profile), rows from `ls` sorted
+  by a header click, a Modified column (how long ago), `lines:` for
+  lists. All within the `view` Files already held; a recursive delete
+  is the script's, over `rm`. Found: `ls`'s listing read twice in a def
+  inside a window's view failed with "unknown variable $es" until made
+  a list first (`eager`; the interpreter's side of it not chased);
+  `sort-by` refuses an empty list; `echo` from inside a window
+  is not seen until it closes (`note` is). The rest: Open, "Files,
+  after the basics". DESIGN, "Files: New Folder, Rename, Delete".
 
 - ✅ **The drawing path, measured and made cheaper (2026-12-11).** Part
   1 of the display work. `debug=gfx` makes the compositor and every
