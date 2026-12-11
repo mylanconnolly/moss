@@ -1,0 +1,27 @@
+# The session manager for the notices-set-for-later drill (profile
+# noticetime): usersvc-notices's manager. `arg: 5121` is serve mode (1)
+# with 0x1400: its sessions are drill set 5, and their init keeps the
+# session template's `drill: 5` units (timecheck, timepost) and no other
+# set's.
+{
+  image:    users
+  arg:      5121
+  budget:   { kobj: 8mb, user: 360mb }
+  grant:    [log, spawner, bootfs]
+  profiles: [noticetime]
+  after:    apply
+  give: [
+    { tag: view, fs: conf/users, ro: false, mkdir: true }
+    { tag: home, fs: home, ro: false }
+    { tag: shares, fs: conf/shares, ro: false, mkdir: true }
+    { tag: conf, fs: conf/app, ro: false, mkdir: true }
+    { tag: store, fs: img, ro: true }
+    { tag: docs, fs: boot/docs, ro: true, optional: true }
+    { tag: display, unit: compositor-ptr }
+    { tag: display_control, unit: compositor-ptr, control: true }
+    { tag: font, unit: fontsvc }
+    { tag: locale, unit: localesvc }
+    { tag: assets, fs: assets, ro: true }
+    { tag: init, self: true }
+  ]
+}

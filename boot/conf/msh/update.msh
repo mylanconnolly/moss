@@ -88,8 +88,16 @@ def update-server [url] {
   if $scheme != "http" and $scheme != "https" { (err ("an update server is given as http://HOST:PORT, bare or in double quotes; this is not one: " + $url))? }
   (("{ server: \"" + $url + "\" }\n") | save conf/update.msh)?
   # And where the desktop's Software Update looks. On a system with no
-  # desktop there is no such folder, and nothing reads it.
-  match (("{ server: \"" + $url + "\" }\n") | save conf/app/update.msh) {
+  # desktop there is no such folder, and nothing reads it. Its switch
+  # for automatic checks (`auto`) is kept as it was.
+  let auto = (match (open conf/app/update.msh) {
+      ok $text => (match (try { $text | from-data }) {
+          ok $r => ((($r | keys | filter { $it == "auto" } | len) > 0) and ($r.auto == true))
+          _ => false
+        })
+      err _ => false
+    })
+  match (("{ server: \"" + $url + "\", auto: " + (str $auto) + " }\n") | save conf/app/update.msh) {
     _ => ""
   }
   ok $url

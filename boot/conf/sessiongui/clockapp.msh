@@ -1,0 +1,27 @@
+# Clock: the time where you are, a timer, and alarms. Opened from
+# Applications. A timer and an alarm are notices set for a later time in
+# the session's notice service, which shows them whether this window is
+# open or not; the window keeps none of them itself.
+#
+# `alarms: true` on its notice service: init introduces it to the
+# service as a poster that may set alarms, so its timers and alarms
+# (`alarm: true`) break through do not disturb, as an alarm clock does.
+# No other unit's notices can; a program asks for it and is refused
+# unless its unit file says so here. It holds the locale service (the
+# time and zone it shows) and the display, its own init (to open
+# Settings for the zone), and nothing else: no files, no network.
+{
+  app:       { name: "Clock", description: "The time where you are, a timer, and alarms", icon: alarm, window: "Clock", dock: false, order: 42 }
+  image:     mshrun
+  script:    scripts/clock.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  give: [
+    { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: font, session: true }
+    { tag: locale, session: true }
+    { tag: notices, unit: noticesvc, alarms: true }
+  ]
+}

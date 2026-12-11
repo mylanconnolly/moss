@@ -201,6 +201,7 @@ Starting and talking to other programs, the system's units, installing and updat
 | [`unit-up`](unit-up.md) | Say whether init has a unit up. |
 | [`update-apply`](update-apply.md) | Have the update service apply the update in a folder. |
 | [`update-digest`](update-digest.md) | The size and SHA-256 of a file, as the update service reads it. |
+| [`update-due`](update-due.md) | Whether an automatic update check is due: at most one a day. |
 | [`update-verify`](update-verify.md) | Ask the update service whether it would take an update. |
 | [`wait`](wait.md) | Block until a signal is rung. |
 
@@ -386,11 +387,11 @@ Numbers, dates and money written the way a locale writes them.
 
 | Command | What it does |
 |---|---|
-| [`fmt-date`](fmt-date.md) | Write today's date the way a locale writes it. |
+| [`fmt-date`](fmt-date.md) | Write a date, today's or an instant's, the way a locale writes it. |
 | [`fmt-int`](fmt-int.md) | Write a whole number the way a locale writes it. |
 | [`fmt-money`](fmt-money.md) | Write an amount of money the way a locale writes it. |
 | [`fmt-number`](fmt-number.md) | Write a number the way a locale writes it. |
-| [`fmt-time`](fmt-time.md) | Write the time now the way a locale writes it. |
+| [`fmt-time`](fmt-time.md) | Write the time of day, now or at an instant, the way a locale writes it. |
 | [`locale-default`](locale-default.md) | Tell the session's current locale. |
 | [`locales`](locales.md) | List the locales the system has data for. |
 | [`month-of`](month-of.md) | Lay a month out the way a calendar shows it. |
@@ -413,16 +414,21 @@ Notices to the user, through the session's notice service: posting and waiting f
 | [`hub-unfollow`](hub-unfollow.md) | Follow a node's machine notices no more. |
 | [`hub-withdraw`](hub-withdraw.md) | Take back a machine notice: the condition it told of has ended. |
 | [`notice-ask`](notice-ask.md) | Show the user a notice with buttons, and wait for one to be pressed. |
+| [`notice-at`](notice-at.md) | Set a notice to appear at a time of day, once or again and again. |
+| [`notice-cancel`](notice-cancel.md) | Take back a notice set for later, before it appears. |
 | [`notice-changes`](notice-changes.md) | How many notices there are and are unread, and whether anything changed. |
 | [`notice-clear`](notice-clear.md) | Take this program's notices out of the list. |
 | [`notice-dismiss`](notice-dismiss.md) | Close a notice without answering it. |
 | [`notice-dismiss-all`](notice-dismiss-all.md) | Clear every notice in the session's list. |
+| [`notice-enable`](notice-enable.md) | Switch a notice set for later on or off, keeping it. |
+| [`notice-in`](notice-in.md) | Set a notice to appear after a wait, even if this program has exited by then. |
 | [`notice-list`](notice-list.md) | The notices this program posted that are still in the list. |
 | [`notice-mute`](notice-mute.md) | Keep one source's notices quiet. |
 | [`notice-prefs`](notice-prefs.md) | The notice service's preferences: do not disturb, and the muted sources. |
 | [`notice-press`](notice-press.md) | Press a button on a notice, as the user does. |
 | [`notice-quiet`](notice-quiet.md) | Turn do not disturb on or off. |
 | [`notice-rows`](notice-rows.md) | Every notice in the session's list: what the top bar draws. |
+| [`notice-scheduled`](notice-scheduled.md) | The notices waiting for their time. |
 | [`notice-seen`](notice-seen.md) | Mark notices read. |
 | [`notice-send`](notice-send.md) | Show the user a notice: a title, a body, and what else it carries. |
 | [`notice-sources`](notice-sources.md) | The programs the notice service knows, and how many notices each has. |

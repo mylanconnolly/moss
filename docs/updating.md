@@ -74,6 +74,27 @@ session is handed it, and the update service is handed it to read.
 Before fetching, the window compares the update's size with the
 space free there and says so when it does not fit.
 
+### Checking on its own
+
+Under the server's address, **Check automatically once a day, and say
+when there is an update** is off until an administrator turns it on. It
+is a system setting, beside the address (`auto` in the `update`
+setting; the console's `update-server` keeps it as it is). While it is
+on, each administrator's session runs a small checker (`updcheck`) that
+asks the server at most once a day, the same way **Check for updates**
+does (the manifest and its signature, judged by the update service),
+and when there is something newer posts a notice, **Update available:
+VERSION**, whose button opens Software Update. It installs nothing.
+When it last checked is kept beside the fetched files
+(`state/update/auto/checked.msh`), so signing in again does not check
+again the same day.
+
+The checker holds only what Software Update holds to ask the server,
+and nothing that writes: no new program has a way to the network
+because of it. In a session that is not an administrator's, or with
+the setting off, it ends as soon as it has looked; turning the setting
+on starts it.
+
 ## The commands
 
 | Command | What it does |
@@ -103,7 +124,10 @@ version published.
 - On the desktop, **Software Update** is an administrator's: for
   anyone else it shows what is running and no more. While a file is
   being fetched its window does not answer, and it shows no progress
-  through the file. It does not check on its own; it checks when asked.
+  through the file. It checks on its own only once a day, and only when
+  an administrator turned that on; a signed-in administrator's session
+  is where the check runs, so a machine nobody is signed in to is not
+  checked.
 - A system built before its key existed takes unsigned updates, and
   says so at every step. It starts taking signed ones only from the
   first version built with the key, which it must take once unsigned.

@@ -17,15 +17,33 @@
 # the window has said what it is about to do before it does it.
 #
 # The server's address is a system setting (`update`), which the serial
-# console's `update-server` writes too, so the two agree.
+# console's `update-server` writes too, so the two agree. Beside it,
+# `auto`: whether the session's update checker (`updcheck`) asks the
+# server once a day and says when there is something newer. Off unless
+# an administrator turns it on here.
 #
-# State: { phase, mine, server, dir, offer, at, note, gen, again }.
+# State: { phase, mine, server, auto, dir, offer, at, note, gen, again }.
+
+def update-conf {
+  match (sysconf-read "update") {
+    ok $text => (match (try { $text | from-data }) { ok $r => $r; _ => { server: "", auto: false } })
+    err _ => { server: "", auto: false }
+  }
+}
 
 def server-now {
-  match (sysconf-read "update") {
-    ok $text => (from-data $text | get server)
-    err _ => ""
-  }
+  let c = (update-conf)
+  if (($c | keys | filter { $it == "server" } | len) > 0) { $c.server } else { "" }
+}
+
+def auto-now {
+  let c = (update-conf)
+  (($c | keys | filter { $it == "auto" } | len) > 0) and ($c.auto == true)
+}
+
+# The setting written whole: the server and the switch.
+def conf-text [server, auto] {
+  "{ server: \"" + $server + "\", auto: " + (str $auto) + " }\n"
 }
 
 # Where the fetched files are kept, to be handed to the update service:
@@ -115,7 +133,7 @@ def headline [state] {
 }
 
 let final = (gui {
-    init:  { phase: "idle", mine: (running), server: (server-now), dir: (files-dir), offer: nothing, at: 0, note: "", gen: 0, again: false }
+    init:  { phase: "idle", mine: (running), server: (server-now), auto: (auto-now), dir: (files-dir), offer: nothing, at: 0, note: "", gen: 0, again: false }
     title: "Software Update"
     width: 720
     view: (fn [state] {
@@ -177,6 +195,7 @@ let final = (gui {
                     { kind: "button", id: "save", label: "Save", disabled: ($busy or (not $admin)) }
                   ]
                 }
+                { kind: "toggle", id: "auto", label: "Check automatically once a day, and say when there is an update", on: $state.auto, disabled: (not $admin) }
               ]
             }
           ]
@@ -190,13 +209,25 @@ let final = (gui {
             power restart
             $state
           }
+          "auto" => {
+            let on = (not $state.auto)
+            match (sysconf-write "update" (conf-text $state.server $on)) {
+              ok _ => {
+                # The checker runs while the switch is on, and ends when
+                # it finds it off: turned on, it is started.
+                if $on { launch "updcheck" }
+                said ("automatic checks " + (match $on { true => "on"; _ => "off" })) ($state | merge { auto: $on, note: "" })
+              }
+              err $why => ($state | merge { note: ("The setting was not saved: " + $why) })
+            }
+          }
           "save" => {
             let url = ($ev.fields | get ("server-" + (str $state.gen)))
             let scheme = ($url | split "://" | first)
             if $scheme != "http" and $scheme != "https" {
               $state | merge { note: "An update server is written as http://HOST:PORT or https://HOST." }
             } else {
-              match (sysconf-write "update" ("{ server: \"" + $url + "\" }\n")) {
+              match (sysconf-write "update" (conf-text $url $state.auto)) {
                 ok _ => (said "server saved" ($state | merge { server: $url, phase: "idle", offer: nothing, note: "Saved." }))
                 err $why => ($state | merge { note: ("The server was not saved: " + $why) })
               }

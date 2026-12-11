@@ -1,0 +1,15 @@
+# The notices-set-for-later drill's script that sets a notice for three
+# seconds on and exits (scripts/timepost.msh): lazy (timecheck starts
+# it), in drill set 5's sessions only. It posts as itself; its file does
+# not let it set alarms.
+{
+  image:     mshrun
+  script:    scripts/timepost.msh
+  budget:    { user: 16mb }
+  grant:     [log, bootfs]
+  essential: false
+  drill:     5
+  give: [
+    { tag: notices, unit: noticesvc }
+  ]
+}

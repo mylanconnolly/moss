@@ -1,0 +1,13 @@
+# The notices-set-for-later drill's front door (profile noticetime):
+# alice twice, each a graphical session whose drill unit (timecheck)
+# ends it. What the first leaves waiting comes in the second.
+def session [who, pass] {
+  match (login $who $pass) {
+    ok $s => (log ("noticetime-door: session ended for " + $s.who))
+    err $e => (log ("noticetime-door: FAIL could not sign in " + $who + ": " + $e))
+  }
+}
+
+session "alice" "alice-pass"
+session "alice" "alice-pass"
+log "noticetime-door: done"

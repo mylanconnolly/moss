@@ -317,6 +317,50 @@ scroll now, and Software Update uses it, but Disks, Logs, Users,
 Permissions, Settings, Calendar and Calculator were not audited at each
 scale.
 
+**Notices, round 6 of 6: notices set for later, the Clock, update
+checks (2026-12-11).** Agreed with the user: the time lives in the
+notice service, not the app; the service is eager and keeps what is
+waiting in the home; a time that passed while the session was down
+comes late and says so; repeats daily, weekdays, weekly; automatic
+update checks a setting, off by default (DESIGN: Notices set for later,
+the Clock, and update checks). A poster sets a notice `at` a time of
+day in the user's zone (following the wall clock and the zone, which
+the locale service owns) or `in` a wait (monotonic), and may exit; the
+service shows it as that poster's, held to 50 waiting a sender; a
+poster lists, cancels and switches its own, the control end every one.
+A notice set for later has the service's own buttons (Snooze N min,
+Dismiss), carried out by the service with the poster gone. `alarms:
+true` on a unit's notice give lets its notices break through do not
+disturb (the Clock's; any other is refused). The Clock (`clockapp`):
+clock, timer, alarms, each a notice in the service, nothing kept by
+the app. `updcheck`, a session unit holding exactly what Software
+Update holds to ask the server, checks once a day when an
+administrator turned it on in Software Update and posts "Update
+available: VERSION" with a button that opens it. Commands `notice-at`,
+`notice-in`, `notice-scheduled`, `notice-cancel`, `notice-enable`,
+`update-due`; `fmt-time`/`fmt-date` take an instant. New row
+`noticetime`. Open in round 6: **Calendar reminders** (Calendar has no
+events; when it has, a reminder is a notice set for later keyed by the
+event, replaced when the event moves and cancelled when it goes, at
+the time or 5, 15 or 60 minutes before); no stopwatch (the window ticks
+once a second and msh has no monotonic milliseconds); a paused timer
+lives only in the Clock's window; a running timer's notice has no
+progress; a zone change makes a time of day that is then past come at
+once, late, rather than skip to its next; a wait whose session ended is
+kept by its wall time, so a clock set while signed out moves it; no
+quiet hours, and no repeat finer than weekly; the automatic update
+check runs only in a signed-in administrator's session (a machine
+nobody signs in to is never checked), and a clock set back can bring a
+second check in a day; the update-available notice and the snooze are
+host-tested and not drilled (the drill machine has no update server in
+a session, and a snooze is ten minutes); the late wording ("was due
+7:00 AM") is drilled only through its host test (a drill would wait a
+minute). Seen once in this round's gates and not explained: a kernel
+panic `unrefShm: no ref to drop (0 pages, created by )` as a `guishell`
+session was torn down (after the notice service and the dock exited);
+the row passed four times alone and in the next gate, and the log was
+overwritten before its trace was read.
+
 **Notices, round 5 of 6: notices across the fabric (2026-12-11).**
 Asked for by the user ("if some device's battery is low, or finished
 some command"); agreed: subscribe, not push; a resumable cursor; the
@@ -5860,6 +5904,23 @@ What medit has that the Editor does not, after the editing core
 (`lines:`), so it fits at every scale and state. Open ("The Terminal, the prompt and window
   switching"); DESIGN, "The Terminal's drawing, the prompt's keys,
   scripts by path".
+
+- ✅ **Notices, round 6: notices set for later, the Clock, update checks
+  (2026-12-11).** The notice service keeps a plan of notices set for a
+  time of day or after a wait, from any poster that may then exit, in
+  the home across sign-out, late ones marked; the service's own Snooze
+  and Dismiss; alarms through do not disturb for a unit whose file says
+  `alarms: true`; the Clock app (clock, timer, alarms); a daily update
+  check an administrator may turn on, in a session unit holding only
+  what Software Update already held; five commands and the
+  `noticetime` row. Found on the way: a notice set just before the
+  session ended was lost (the plan was written on the next tick; now
+  before the answer); the x86_64 `nodevm` row's 512 MB no longer held
+  the guest's 128 MB of contiguous frames once the archive grew (768 MB
+  now, and the monitor names the error). Calendar reminders not built
+  (no events). Open
+  ("Notices, round 6 of 6"); DESIGN, "Notices set for later, the Clock,
+  and update checks".
 
 - ✅ **Notices, round 5: notices across the fabric (2026-12-11).** A
   link service per machine that follows the nodes its administrator

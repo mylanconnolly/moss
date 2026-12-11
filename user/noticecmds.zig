@@ -17,6 +17,11 @@
 //! service refuses them: what that end may do is the service's rule
 //! (`notice.endMay`), said once, there, and not guessed at here.
 //!
+//! Notices set for a later time (lib/noticetime.zig), on a poster's end:
+//! `notice-at`, `notice-in`; and `notice-scheduled`, `notice-cancel`,
+//! `notice-enable`, which on the control end (where held) reach every
+//! one, else this poster's own.
+//!
 //! The machine's notice hub (user/noticehub.zig), for a system unit
 //! given it: `hub-send` and `hub-withdraw` on a source's end
 //! (`hubpost`), `hub-rows` on the issuer's (`hubwatch`, every row) or
@@ -36,12 +41,13 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const mosslib = @import("mosslib");
 const notice = mosslib.notice;
+const nt = mosslib.noticetime;
 const hub = mosslib.hub;
 const mshl = mosslib.mshl;
 const hubclient = @import("hubclient.zig");
 const Value = mshl.Value;
 
-pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes", "notice-prefs", "notice-quiet", "notice-mute", "notice-unmute", "notice-sources", "notice-dismiss-all", "hub-send", "hub-withdraw", "hub-rows", "hub-follow", "hub-unfollow", "hub-follows", "hub-export" };
+pub const command_names = [_][]const u8{ "notice-at", "notice-in", "notice-scheduled", "notice-cancel", "notice-enable", "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes", "notice-prefs", "notice-quiet", "notice-mute", "notice-unmute", "notice-sources", "notice-dismiss-all", "hub-send", "hub-withdraw", "hub-rows", "hub-follow", "hub-unfollow", "hub-follows", "hub-export" };
 
 const End = struct {
     chan: u64 = 0,
@@ -121,6 +127,10 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "notice-send")) return .{ .params = &.{ .{ .name = "title", .shape = .string }, .{ .name = "body", .shape = .string }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = sent_result };
     if (is(u8, name, "notice-ask")) return .{ .params = &.{ .{ .name = "title", .shape = .string }, .{ .name = "body", .shape = .string }, .{ .name = "buttons", .shape = .list }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = word_result };
     if (is(u8, name, "notice-list")) return .{ .ret = .list };
+    if (is(u8, name, "notice-at") or is(u8, name, "notice-in")) return .{ .params = &.{ .{ .name = "when", .shape = .{ .one_of = &.{ .int, .string } } }, .{ .name = "title", .shape = .string }, .{ .name = "body", .shape = .{ .one_of = &.{ .string, .record } }, .optional = true }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = sent_result };
+    if (is(u8, name, "notice-scheduled")) return .{ .ret = .list };
+    if (is(u8, name, "notice-cancel")) return .{ .params = &.{.{ .name = "which", .shape = .{ .one_of = &.{ .int, .string } } }}, .ret = .int };
+    if (is(u8, name, "notice-enable")) return .{ .params = &.{ .{ .name = "id", .shape = .int }, .{ .name = "state", .shape = .{ .one_of = &.{ .bool, .string } }, .optional = true } }, .ret = bool_result };
     if (is(u8, name, "notice-clear")) return .{ .params = &.{.{ .name = "which", .shape = .{ .one_of = &.{ .int, .string } }, .optional = true }}, .ret = .int };
     if (is(u8, name, "notice-rows")) return .{ .ret = .list };
     if (is(u8, name, "notice-press")) return .{ .params = &.{ .{ .name = "id", .shape = .int }, .{ .name = "button", .shape = .string } }, .ret = sent_result };
@@ -287,8 +297,131 @@ fn dataValue(it: *mshl.Interp, e: *End, rep: shared.NoticeResp, name: []const u8
     };
 }
 
+/// A schedule's options, into `spec`, `when` and `opts`; the text of
+/// what is wrong, or null.
+fn schedOptions(spec: *notice.Spec, when: *nt.When, opts: *nt.Options, o: Value) ?[]const u8 {
+    if (o != .record) return "options are a record";
+    const is = std.mem.eql;
+    for (o.record.keys, o.record.vals) |k, v| {
+        if (is(u8, k, "icon") or is(u8, k, "key") or is(u8, k, "urgency") or is(u8, k, "expires")) {
+            var one = [_][]const u8{k};
+            var vals = [_]Value{v};
+            if (options(spec, .{ .record = .{ .keys = &one, .vals = &vals } }, false)) |why| return why;
+        } else if (is(u8, k, "repeat")) {
+            if (v != .str) return "repeat is none, daily, weekdays or weekly";
+            when.repeat = std.meta.stringToEnum(nt.Repeat, v.str) orelse return "repeat is none, daily, weekdays or weekly";
+        } else if (is(u8, k, "snooze")) {
+            if (v != .int or v.int < 0 or v.int > nt.max_snooze_min) return notice.Refusal.snooze_range.text();
+            opts.snooze_min = @intCast(v.int);
+        } else if (is(u8, k, "dismiss")) {
+            if (v != .bool) return "dismiss is true or false";
+            opts.dismiss = v.bool;
+        } else if (is(u8, k, "alarm")) {
+            if (v != .bool) return "alarm is true or false";
+            opts.alarm = v.bool;
+        } else if (is(u8, k, "enabled")) {
+            if (v != .bool) return "enabled is true or false";
+            opts.enabled = v.bool;
+        } else return "an option this command does not know (icon, urgency, key, expires, repeat, snooze, dismiss, alarm, enabled)";
+    }
+    return null;
+}
+
+/// The end the plan's questions go on: the control end where held (every
+/// one), else the poster's (its own).
+fn planEnd() ?*End {
+    if (ctl.chan != 0) return &ctl;
+    if (post.chan != 0) return &post;
+    return null;
+}
+
+fn noPlan(it: *mshl.Interp, name: []const u8) mshl.Error {
+    return it.fail("{s}: this program holds neither `notices` nor `noticectl`: its unit file does not give it the session's notice service", .{name});
+}
+
 pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) mshl.Error!?Value {
     const is = std.mem.eql;
+    if (is(u8, name, "notice-at") or is(u8, name, "notice-in")) {
+        if (post.chan == 0) return noPoster(it, name);
+        var when: nt.When = .{};
+        const at = is(u8, name, "notice-at");
+        switch (args[0]) {
+            .str => |t| if (at) {
+                if (!nt.parseAt(t, &when)) return try errText(it, "a time is HH:MM or HH:MM:SS, after a date YYYY-MM-DD if not the next one");
+            } else {
+                when = .{ .how = .in, .in_s = nt.parseWait(t) orelse return try errText(it, "a wait is seconds, or 90s, 10m, 1h30m, 2h, 1d: from 1 second to a week") };
+            },
+            .int => |n| {
+                if (at) return try errText(it, "a time is HH:MM or HH:MM:SS, after a date YYYY-MM-DD if not the next one");
+                if (n < 1 or n > nt.max_in_s) return try errText(it, "a wait is seconds, or 90s, 10m, 1h30m, 2h, 1d: from 1 second to a week");
+                when = .{ .how = .in, .in_s = @intCast(n) };
+            },
+            else => unreachable,
+        }
+        var spec: notice.Spec = .{ .title = args[1].str };
+        var opts: nt.Options = .{};
+        var o: ?Value = if (args.len > 3) args[3] else null;
+        if (args.len > 2) switch (args[2]) {
+            .str => |b| spec.body = b,
+            .record => {
+                if (o != null) return try errText(it, "options come once, after the body");
+                o = args[2];
+            },
+            else => {},
+        };
+        if (o) |ov| if (schedOptions(&spec, &when, &opts, ov)) |why| return try errText(it, why);
+        if (when.how == .in and when.repeat != .none) return try errText(it, notice.Refusal.when_bad.text());
+        const buf = bufOf(&post) orelse return try errText(it, gone_text);
+        const len = nt.encode(spec, when, opts, buf) orelse return try errText(it, "the notice is larger than this program's buffer for it");
+        const rep = ask(&post, .{ .schedule = .{ .len = len } }) orelse return try errText(it, gone_text);
+        return switch (rep) {
+            .posted => |p| try it.mkResult(true, .{ .int = @intCast(p.id) }),
+            else => try refused(it, rep),
+        };
+    }
+    if (is(u8, name, "notice-scheduled")) {
+        const e = planEnd() orelse return noPlan(it, name);
+        _ = bufOf(e) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        const rep = ask(e, .scheduled) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return try dataValue(it, e, rep, name);
+    }
+    if (is(u8, name, "notice-cancel")) {
+        const e = planEnd() orelse return noPlan(it, name);
+        const buf = bufOf(e) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        var req: shared.NoticeReq = .{ .cancel = .{ .id = 0, .key_len = 0 } };
+        switch (args[0]) {
+            .int => |n| {
+                if (n < 1) return .{ .int = 0 };
+                req.cancel.id = @intCast(n);
+            },
+            .str => |k| {
+                if (k.len == 0 or k.len > notice.max_key) return .{ .int = 0 };
+                @memcpy(buf[0..k.len], k);
+                req.cancel.key_len = k.len;
+            },
+            else => {},
+        }
+        const rep = ask(e, req) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return switch (rep) {
+            .done => |d| .{ .int = @intCast(d.n) },
+            .refused => |r| it.fail("{s}: {s}", .{ name, whyText(r.why) }),
+            else => it.fail("{s}: the notice service gave an answer this program does not know", .{name}),
+        };
+    }
+    if (is(u8, name, "notice-enable")) {
+        const e = planEnd() orelse return noPlan(it, name);
+        if (args[0].int < 1) return try errText(it, notice.Refusal.no_such.text());
+        const on: bool = if (args.len > 1) switch (args[1]) {
+            .bool => |b| b,
+            .str => |w| if (is(u8, w, "on")) true else if (is(u8, w, "off")) false else return try errText(it, "notice-enable takes on or off"),
+            else => return try errText(it, "notice-enable takes on or off"),
+        } else true;
+        const rep = ask(e, .{ .enable = .{ .id = @intCast(args[0].int), .on = @intFromBool(on) } }) orelse return try errText(it, gone_text);
+        return switch (rep) {
+            .done => try it.mkResult(true, .{ .bool = on }),
+            else => try refused(it, rep),
+        };
+    }
     if (is(u8, name, "notice-send") or is(u8, name, "notice-ask")) {
         if (post.chan == 0) return noPoster(it, name);
         const asking = is(u8, name, "notice-ask");

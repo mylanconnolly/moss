@@ -1,0 +1,32 @@
+# The session's update checker (scripts/updcheck.msh): eager, so that an
+# administrator who turned automatic update checks on (off by default,
+# Software Update's switch) is told of a newer system at most once a day,
+# with a notice whose button opens Software Update. It ends at once in a
+# session that is not an administrator's, or when the switch is off (a
+# step that is done: `oneshot`, run once more if it fails, never the
+# session's end); Software Update starts it again when the switch is
+# turned on.
+#
+# Its gives are the ones Software Update asks the server with, and no
+# more: no display, nothing that installs (the update service is asked
+# only whether a manifest is one it would take). Not a domain with any
+# network access the update path did not already have.
+{
+  image:     mshrun
+  script:    scripts/updcheck.msh
+  budget:    { user: 16mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: false
+  oneshot:   true
+  restart:   { max: 1 }
+  give: [
+    { tag: init, self: true }
+    { tag: sysinit, session: true, optional: true }
+    { tag: net, session: true, optional: true }
+    { tag: assets, session: true }
+    { tag: conf, session: true, optional: true }
+    { tag: view, session: staging, optional: true }
+    { tag: notices, unit: noticesvc }
+  ]
+}

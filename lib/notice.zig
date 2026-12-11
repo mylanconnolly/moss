@@ -115,6 +115,16 @@ pub const Refusal = enum(u64) {
     /// other hub this hub has not been told of.
     not_exported,
     stale,
+    /// A notice set for a later time (lib/noticetime.zig, round 6).
+    sched_shape,
+    sched_many,
+    sched_full,
+    when_bad,
+    when_past,
+    no_clock,
+    not_alarm,
+    snooze_range,
+    no_zone,
 
     pub fn text(r: Refusal) []const u8 {
         return switch (r) {
@@ -148,6 +158,15 @@ pub const Refusal = enum(u64) {
             .muted_full => "64 sources are muted already: unmute one first",
             .not_exported => "that node does not share its notices",
             .stale => "the rows are from a start of that node's hub this hub was not told of",
+            .sched_shape => "a notice set for a later time has no buttons or progress of its program's (its program may not be there to hear them; snooze and dismiss are the service's)",
+            .sched_many => "this program has 50 notices waiting for their time: cancel one",
+            .sched_full => "the service holds 200 notices waiting for their time",
+            .when_bad => "that is not a time: a time of day is HH:MM or HH:MM:SS, a date YYYY-MM-DD, a wait from 1 second to a week, and only a time of day repeats",
+            .when_past => "that time has passed",
+            .no_clock => "this machine does not know the time yet",
+            .not_alarm => "only a program whose unit file lets it set alarms may make a notice break through do not disturb",
+            .snooze_range => "snooze is a whole number of minutes from 1 to 60",
+            .no_zone => "the notice service has no way to the session's time zone, so it cannot set a time of day (a wait still works)",
         };
     }
 };
@@ -210,6 +229,18 @@ pub const Notice = struct {
     /// A machine notice's sequence number at the hub (lib/hub.zig), in
     /// the hub's start the store's `hub_nonce` names; 0 for every other.
     hub: u64 = 0,
+    /// A notice set for a later time (lib/noticetime.zig) when it came
+    /// due: its buttons are the service's own (`snooze`, `dismiss`),
+    /// which the service carries out itself, so they work with nobody
+    /// listening. `snooze_min` is the snooze's minutes (0: no snooze).
+    owned: bool = false,
+    snooze_min: u8 = 0,
+    /// It may break through do not disturb: an alarm or timer from a
+    /// unit whose file lets it set alarms (`alarms: true`).
+    alarm: bool = false,
+    /// When it was due (wall ms), for one that came due late (the
+    /// session was down, the clock was set past it); 0 when on time.
+    late: u64 = 0,
 
     pub fn live(n: *const Notice) bool {
         return n.state == .live;
@@ -456,11 +487,16 @@ pub const Prefs = struct {
 /// do not disturb and a mute: it is the system's alone); `low` never
 /// does; `normal` may unless do not disturb is on or its source is
 /// muted.
-pub fn mayBanner(p: *const Prefs, urgency: Urgency, sender: []const u8) bool {
+///
+/// An alarm (a notice set for a later time by a unit whose file lets it
+/// set alarms, `alarm: true`) of urgency `normal` breaks through do not
+/// disturb, as an alarm clock does; a mute still holds it, since the
+/// user named that application.
+pub fn mayBanner(p: *const Prefs, urgency: Urgency, sender: []const u8, alarm: bool) bool {
     return switch (urgency) {
         .critical => true,
         .low => false,
-        .normal => !p.quiet and !p.isMuted(sender),
+        .normal => (!p.quiet or alarm) and !p.isMuted(sender),
     };
 }
 
@@ -472,7 +508,7 @@ pub fn mayBanner(p: *const Prefs, urgency: Urgency, sender: []const u8) bool {
 pub const EndKind = enum { poster, control, prefs };
 
 /// What an end may ask (shared.NoticeReq, by the same names).
-pub const Op = enum { attach_buf, send, list, clear, wait, rows, seen, dismiss, press, changes, prefs, set_quiet, mute, sources, dismiss_all };
+pub const Op = enum { attach_buf, send, list, clear, wait, rows, seen, dismiss, press, changes, prefs, set_quiet, mute, sources, dismiss_all, schedule, scheduled, cancel, enable };
 
 /// Whether an end of this kind may ask this: the service's one rule of
 /// who may do what. A poster posts and sees its own. The control end
@@ -487,6 +523,10 @@ pub fn endMay(kind: EndKind, op: Op) bool {
         .send, .list, .clear, .wait => kind == .poster,
         .rows, .seen, .dismiss, .press, .changes => kind == .control,
         .prefs, .set_quiet, .mute, .sources, .dismiss_all => kind != .poster,
+        // Notices set for a later time: a poster sets its own, and lists,
+        // cancels and switches its own; the control end every one.
+        .schedule => kind == .poster,
+        .scheduled, .cancel, .enable => kind != .prefs,
     };
 }
 
@@ -586,6 +626,25 @@ const Sender = struct {
 };
 
 pub const Posted = struct { id: u64, replaced: bool };
+
+/// How a notice set for a later time is put in the list when it comes
+/// due (`Store.putScheduled`).
+pub const Owned = struct {
+    snooze_min: u8 = 0,
+    dismiss: bool = false,
+    alarm: bool = false,
+    late_ms: u64 = 0,
+};
+
+/// "Snooze 10 min", for a snooze of 1 to 60 minutes.
+pub fn snoozeLabel(min: u8) []const u8 {
+    const labels = comptime blk: {
+        var l: [61][]const u8 = undefined;
+        for (&l, 0..) |*x, i| x.* = std.fmt.comptimePrint("Snooze {d} min", .{i});
+        break :blk l;
+    };
+    return labels[@min(min, 60)];
+}
 
 pub const Store = struct {
     notices: [max_notices]Notice = undefined,
@@ -740,6 +799,10 @@ pub const Store = struct {
         n.read = false;
         n.state = .live;
         n.answer = 0;
+        n.owned = false;
+        n.snooze_min = 0;
+        n.alarm = false;
+        n.late = 0;
     }
 
     /// Post from `sender` (the unit init introduced this end as), on
@@ -808,13 +871,18 @@ pub const Store = struct {
     /// The user pressed `button` (its id) on `id`: answered, and out of
     /// the list. Refused when the poster has gone: a button nobody can
     /// hear is not offered, and pressing one is not pretended.
+    /// A notice whose buttons are the service's own (`owned`, a notice
+    /// set for a later time) can be pressed with its poster gone: the
+    /// service carries the button out. Its `dismiss` dismisses it; its
+    /// `snooze` answers it, and the service sets it again
+    /// (lib/noticetime.zig `Plan.snooze`).
     pub fn press(s: *Store, id: u64, button: []const u8) Err!u8 {
         const n = s.find(id) orelse return error.no_such;
         if (!n.live()) return error.no_such;
-        if (n.conn == 0) return error.sender_gone;
+        if (n.conn == 0 and !n.owned) return error.sender_gone;
         for (n.buttons[0..n.nbuttons], 0..) |*b, i| {
             if (!b.id.eql(button)) continue;
-            n.state = .answered;
+            n.state = if (n.owned and b.id.eql("dismiss")) .dismissed else .answered;
             n.answer = @intCast(i);
             n.read = true;
             s.serial += 1;
@@ -966,6 +1034,54 @@ pub const Store = struct {
         return true;
     }
 
+    /// A notice set for a later time came due (lib/noticetime.zig): it
+    /// is listed as `sender`'s, origin `app`, as if that program had
+    /// posted it now, whether or not it is running. Not rate-limited
+    /// and not held to the 20 live a program may post (what may be set
+    /// for later is held to its own limit when it is set). A key the
+    /// sender has a live notice under replaces it in place. Its buttons
+    /// are the service's own: `Snooze N min` and `Dismiss` with a
+    /// snooze, `Dismiss` alone when asked for. `late_ms` is when it was
+    /// due, for one that came due late (0: on time). The id, or null
+    /// when the list is full of live notices.
+    pub fn putScheduled(s: *Store, sender: []const u8, spec: Spec, wall_ms: u64, o: Owned) ?u64 {
+        var plain = spec;
+        plain.progress = null;
+        plain.nbuttons = 0;
+        if (o.snooze_min > 0) {
+            plain.buttons[0] = .{ .id = "snooze", .label = snoozeLabel(o.snooze_min) };
+            plain.buttons[1] = .{ .id = "dismiss", .label = "Dismiss" };
+            plain.nbuttons = 2;
+        } else if (o.dismiss) {
+            plain.buttons[0] = .{ .id = "dismiss", .label = "Dismiss" };
+            plain.nbuttons = 1;
+        }
+        if (validate(plain, .app) != null) return null;
+        var target: ?*Notice = null;
+        if (spec.key.len > 0) for (s.notices[0..s.n]) |*n| {
+            if (!n.live() or n.origin != .app or n.hub != 0 or !n.sender.eql(sender) or !n.key.eql(spec.key)) continue;
+            target = n;
+            break;
+        };
+        if (target == null) {
+            if (!s.room()) return null;
+            target = &s.notices[s.n];
+            target.?.* = .{ .id = s.next_id, .origin = .app };
+            target.?.sender.set(sender);
+            s.n += 1;
+            s.next_id += 1;
+        }
+        const n = target.?;
+        fill(n, plain, wall_ms);
+        n.conn = 0;
+        n.owned = plain.nbuttons > 0;
+        n.snooze_min = o.snooze_min;
+        n.alarm = o.alarm;
+        n.late = o.late_ms;
+        s.serial += 1;
+        return n.id;
+    }
+
     /// The service's own notice under `key` is no longer so. How many.
     pub fn clearSystem(s: *Store, source: []const u8, key: []const u8) usize {
         var k: usize = 0;
@@ -1079,6 +1195,15 @@ pub const Err = error{
     muted_full,
     not_exported,
     stale,
+    sched_shape,
+    sched_many,
+    sched_full,
+    when_bad,
+    when_past,
+    no_clock,
+    not_alarm,
+    snooze_range,
+    no_zone,
 };
 
 pub fn errOf(r: Refusal) Err {
@@ -1107,7 +1232,7 @@ fn str(a: std.mem.Allocator, t: []const u8) mshl.Error!mshl.Value {
 }
 
 fn buttonsValue(a: std.mem.Allocator, n: *const Notice, alive_only: bool) mshl.Error!mshl.Value {
-    const shown: usize = if (alive_only and n.conn == 0) 0 else n.nbuttons;
+    const shown: usize = if (alive_only and n.conn == 0 and !n.owned) 0 else n.nbuttons;
     const items = try a.alloc(mshl.Value, shown);
     for (items, 0..) |*it, i| {
         it.* = try rec(a, &.{ "id", "label" }, &.{ try str(a, n.buttons[i].id.get()), try str(a, n.buttons[i].label.get()) });
@@ -1124,7 +1249,7 @@ fn originValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
 fn rowValue(a: std.mem.Allocator, n: *const Notice, prefs: ?*const Prefs) mshl.Error!mshl.Value {
     const progress: mshl.Value = if (n.progress) |p| .{ .float = @as(f64, @floatFromInt(p)) / 1000.0 } else .nothing;
     var sb: [max_source]u8 = undefined;
-    if (prefs) |pp| return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin", "banner", "muted" }, &.{
+    if (prefs) |pp| return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin", "banner", "muted", "late" }, &.{
         .{ .int = @intCast(n.id) },
         try str(a, n.title.get()),
         try str(a, n.body.get()),
@@ -1137,10 +1262,11 @@ fn rowValue(a: std.mem.Allocator, n: *const Notice, prefs: ?*const Prefs) mshl.E
         .{ .int = @intCast(n.expires) },
         .{ .bool = n.read },
         try originValue(a, n),
-        .{ .bool = mayBanner(pp, n.urgency, n.source(&sb)) },
+        .{ .bool = mayBanner(pp, n.urgency, n.source(&sb), n.alarm) },
         .{ .bool = pp.isMuted(n.source(&sb)) },
+        .{ .int = @intCast(n.late) },
     });
-    return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin" }, &.{
+    return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin", "late" }, &.{
         .{ .int = @intCast(n.id) },
         try str(a, n.title.get()),
         try str(a, n.body.get()),
@@ -1153,13 +1279,14 @@ fn rowValue(a: std.mem.Allocator, n: *const Notice, prefs: ?*const Prefs) mshl.E
         .{ .int = @intCast(n.expires) },
         .{ .bool = n.read },
         try originValue(a, n),
+        .{ .int = @intCast(n.late) },
     });
 }
 
 /// A notice as the history keeps it (every field, the buttons whether
 /// alive or not, the state and the answer).
 fn keptValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
-    return rec(a, &.{ "id", "kind", "sender", "node", "title", "body", "icon", "key", "urgency", "progress", "buttons", "at", "expires", "read", "state", "answer", "hub" }, &.{
+    return rec(a, &.{ "id", "kind", "sender", "node", "title", "body", "icon", "key", "urgency", "progress", "buttons", "at", "expires", "read", "state", "answer", "hub", "owned", "snooze", "alarm", "late" }, &.{
         .{ .int = @intCast(n.id) },
         try str(a, @tagName(n.origin)),
         try str(a, n.sender.get()),
@@ -1177,6 +1304,10 @@ fn keptValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
         try str(a, @tagName(n.state)),
         .{ .int = n.answer },
         .{ .int = @intCast(n.hub) },
+        .{ .bool = n.owned },
+        .{ .int = n.snooze_min },
+        .{ .bool = n.alarm },
+        .{ .int = @intCast(n.late) },
     });
 }
 
@@ -1242,6 +1373,17 @@ fn readKept(v: mshl.Value, n: *Notice) error{Invalid}!void {
         const hub = intOf(hv) orelse return error.Invalid;
         if (hub < 0 or (hub > 0 and kind != .system and kind != .node)) return error.Invalid;
         n.hub = @intCast(hub);
+    }
+    // A notice set for a later time (since round 6: absent is none).
+    if (r.get("owned")) |ov| {
+        n.owned = if (ov == .bool) ov.bool else return error.Invalid;
+        const sn = intOf(r.get("snooze")) orelse return error.Invalid;
+        const late = intOf(r.get("late")) orelse return error.Invalid;
+        if (sn < 0 or sn > 60 or late < 0) return error.Invalid;
+        n.snooze_min = @intCast(sn);
+        n.alarm = boolOf(r.get("alarm")) orelse return error.Invalid;
+        n.late = @intCast(late);
+        if (n.owned and (kind != .app or n.nbuttons == 0)) return error.Invalid;
     }
 }
 
@@ -1492,9 +1634,9 @@ test "the banner stamp: quiet, urgency and a muted source" {
     for (cases) |c| {
         p = .{ .quiet = c.quiet };
         if (c.muted) _ = try p.mute("calendar", true);
-        try testing.expectEqual(c.want, mayBanner(&p, c.u, "calendar"));
+        try testing.expectEqual(c.want, mayBanner(&p, c.u, "calendar", false));
         // Another source is not muted by calendar's mute.
-        if (c.muted and !c.quiet and c.u == .normal) try testing.expect(mayBanner(&p, c.u, "terminal"));
+        if (c.muted and !c.quiet and c.u == .normal) try testing.expect(mayBanner(&p, c.u, "terminal", false));
     }
     // A muted source's notices are kept and listed, stamped, and leave
     // the bell's unread count; a critical one still counts.
@@ -1659,8 +1801,8 @@ test "machine notices: taken once, replaced by key, cleared when withdrawn, drop
     // A critical one from the system: banners through do not disturb.
     p.quiet = true;
     try testing.expect(st.putMachine(5, "thermal", 0, .{ .title = "Hot", .urgency = .critical }, 200, 0));
-    try testing.expect(mayBanner(&p, .critical, "thermal"));
-    try testing.expect(!mayBanner(&p, .normal, "net"));
+    try testing.expect(mayBanner(&p, .critical, "thermal", false));
+    try testing.expect(!mayBanner(&p, .normal, "net", false));
     // Replaced by key: the same notice, a new number, unread again.
     _ = st.seen(0);
     try testing.expect(st.putMachine(7, "net", 0, .{ .title = "Network lost", .key = "net" }, 300, 0));
@@ -1727,8 +1869,8 @@ test "another node's machine notices: origin node, their own source to mute, kep
     try testing.expectEqual(@as(usize, 2), st.unread(&p));
     try testing.expect(try p.mute("net@node2", true));
     try testing.expectEqual(@as(usize, 1), st.unread(&p));
-    try testing.expect(!mayBanner(&p, .normal, st.find(id).?.source(&sb)));
-    try testing.expect(mayBanner(&p, .normal, st.find(1).?.source(&sb)));
+    try testing.expect(!mayBanner(&p, .normal, st.find(id).?.source(&sb), false));
+    try testing.expect(mayBanner(&p, .normal, st.find(1).?.source(&sb), false));
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

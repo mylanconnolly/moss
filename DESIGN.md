@@ -9049,6 +9049,189 @@ node 2" without a table of nodes' unit names. Measured: the whole drill
 takes about 35 s on either port; a followed row is in the session's
 list within a second of its post.
 
+### Notices set for later, the Clock, and update checks (as built, 2026-12-11)
+
+Round 6, the last of the notice rounds: a notice can be set for a later
+time; a Clock app's timers and alarms are such notices; and an
+administrator may have the machine say, once a day, that an update is
+available. Agreed with the user: the time lives in the notice service,
+not in the app that asked; the service is eager and keeps what is
+waiting in the home; a notice whose time passed while the session was
+down comes late and says so; the same identity and limits discipline
+as every other notice; repeats only daily, weekdays and weekly;
+automatic update checks a setting, off by default.
+
+**Who owns what.** The session's notice service owns the plan
+(lib/noticetime.zig `Plan`, host-tested): what is waiting, from whom,
+when. A poster's end may `schedule` (a notice in lib/notice.zig's wire
+form after a 16-byte header: how, the repeat, the flags, the snooze, a
+date and time or a wait), and list, cancel and switch its own
+(`scheduled`, `cancel`, `enable`); the control end lists, cancels and
+switches every one (`notice.endMay`). The sender is the end's name, as
+for every notice: a script cannot set one as another program. When one
+is due the service puts it in the list as that sender's
+(`Store.putScheduled`: origin `app`, not rate-limited and not held to
+the 20 live, since what may be set is held to 50 waiting a sender and
+200 in all when it is set). The sender may have exited long before.
+
+**Two clocks.** A wait (`notice-in`) is monotonic: `due_mono`, against
+which the tick compares, so setting the wall clock does not move it.
+It also carries the wall time it is due, which is what the file keeps
+(worked out again from the monotonic clock at each write), since a
+monotonic clock does not outlive the session. A time of day
+(`notice-at`) is kept as a local time (`local`: the Unix second the
+same date and time would be in UTC) and its instant (`due`), which
+`localToUnix` works out in the user's zone: the offset fourteen hours
+either side of the local time gives two candidates, the one that maps
+back is it; in the hour a change of offset repeats, the earlier; in the
+hour it skips, the instant by the offset before (02:30 that never was
+comes at 03:30). The tick compares `due` with the wall clock, so a
+clock set forward past it brings it (late), one set back leaves it
+waiting, and a repeat that came is set for its next local time after
+now (`advance`), so setting the clock back after an alarm does not
+bring it twice. A repeat missed several times comes once.
+
+**The zone is the locale service's.** The notice service is given the
+session's `locale` end (optional: without it a time of day is refused
+with the reason, `no_zone`, and a wait still works). It asks the zone's
+offset at an instant (`LocaleReq.at`, which existed for the log
+viewer) when it works an instant out, and once a second what the zone
+is (`now`); when the name changes, every time of day is worked out
+again (`rezone`), and one that is then past comes at once, as with a
+clock set forward. The service is not handed a time zone database of
+its own: one domain decides what the session's zone is.
+
+**Late.** A notice that comes more than a minute after its time
+(signed out, the clock set past it) carries when it was due
+(`Notice.late`, in the history and on the control end's rows). The bar
+draws "was due 7:00 AM" where "5 min" would be (`noticeview.dueText`),
+the time as the session's locale and zone write it: `LocaleReq.fmt`
+for a date or time now takes an instant (`arg`, 0 for now), and so do
+`fmt-time` and `fmt-date`. A notice that comes at the session's start
+is held until the bar has read the rows once (or ten seconds), so it
+banners rather than being taken for one that was already there.
+
+**The service's own buttons.** A notice set for later has no buttons
+of its program's (refused, `sched_shape`): nobody may be there to hear
+them, and the agreed rule is that a button answers a live sender. It
+may instead ask for the service's own (`Notice.owned`): `Snooze N min`
+and `Dismiss` (`snooze: N`, 1 to 60), or `Dismiss` alone. A press on
+one is carried out by the service, the poster gone or not: `dismiss`
+dismisses (`Store.press` makes an owned `dismiss` a dismissal, not an
+answer), `snooze` answers it and sets a one-off copy N minutes on, from
+the same sender, held to its limit (`Plan.snooze`). The rows offer
+owned buttons whatever the poster's end is doing; they survive the
+history (`owned`, `snooze`, `alarm`, `late` in each kept notice, absent
+in older files).
+
+**Alarms and do not disturb.** An alarm breaks through do not disturb,
+as on other systems; whether a notice is one is not the poster's word.
+A give `{ tag: notices, unit: noticesvc, alarms: true }` makes init
+introduce the unit with `IntroReq.introduce_alarms`, and the service
+files that end as a poster that may set alarms; `alarm: true` from any
+other end is refused (`not_alarm`). The banner stamp (`mayBanner`)
+lets a normal alarm through quiet, not through a mute: the user named
+that application. Today only the Clock's file says it.
+
+**Persistence.** `state/notices/scheduled.msh`, beside the history and
+written the same way (a temporary, then renamed; one the service
+cannot read is kept as `scheduled.bad` and nothing is waiting). It is
+written before the answer to `schedule`, `cancel` and `enable`, not on
+the next tick: the drill's first run lost a notice set just before the
+session ended, which the tick would have written a quarter of a second
+later. The service is eager now (`profiles: [session]`): it was started
+by the top bar's give before, which was eager in practice, but a notice
+set for later must not depend on another unit's file to come.
+
+**The Clock** (`clockapp`, boot/scripts/clock.msh): three tabs, each a
+region of the same height in lines, so the window that is sized around
+the first is right for each at every scale. Clock: the time, the date,
+the zone. Timer: minutes and seconds or a preset; a running timer is
+the notice keyed `timer` (`notice-in`, `dismiss`, `alarm`), and the
+time left is the service's (`left` in `notice-scheduled`), so the
+window shows what will happen and not its own count. Pause cancels it
+and keeps the time left in the window's state; Resume sets it again.
+Alarms: each is a notice keyed `alarm-N` (`notice-at`, a repeat,
+`snooze: 10`, `alarm`), listed from the service, with a switch
+(`notice-enable`) and a delete (`notice-cancel`). One source of truth:
+the Clock keeps no file. Its unit holds the display, the locale, its
+init (to open Settings for the zone) and the notice service with
+`alarms: true`, and nothing else. Its icon is drawn for the project
+(`branding/clock.svg`): the Phosphor subset has no clock and nothing is
+fetched.
+
+**Update checks.** The capability to ask the update server is what
+Software Update's unit holds: the session's network, the assets (an
+https server's roots), the system settings, the staging folder and the
+machine's init (the update service judges the manifest's signature).
+A background check needed a domain that runs while the window is
+closed, so the smallest honest shape is a session unit, `updcheck`
+(boot/scripts/updcheck.msh), holding exactly those gives and the notice
+service, and no display: no domain was given network access it did not
+have, and nothing that installs. It is eager and `oneshot` (run once
+more if it fails, never the session's end): in a session that is not
+an administrator's, or with the setting off, it says so and ends; with
+it on, it wakes hourly, and when `update-due` says a check is due (none
+yet, or a day since; a last check later than now is not waited out:
+lib/update.zig `autoCheckDue`, host-tested) fetches the manifest and
+its signature into `state/update/auto`, asks the update service whether
+it would take it, and when it is newer asks "Update available:
+VERSION" with a button, Open Software Update, which it waits for an
+hour at a time (the same key, so the banner is not shown again), and
+launches Software Update on a press. When it last checked is kept
+beside (`auto/checked.msh`). The switch is Software Update's (the
+setting `update` gains `auto`, an administrator's to write, and the
+console's `update-server` keeps it); turning it on launches the
+checker. Drills never set it: every session's checker says "automatic
+checks are off" and ends, which the `noticetime` row reads.
+
+**Calendar reminders were not built.** Calendar shows a month and has
+no events; building events to hang reminders on would be building a
+calendar. The reminders' shape is ready (a notice set for later keyed
+by the event, replaced when the event moves, cancelled when it goes);
+they are recorded in ROADMAP Open.
+
+**The drill** (`noticetime`, the notices kernel, drill set 5, both
+architectures): a script sets a notice three seconds on and ends, and
+it comes as the script's, with a banner; one set and cancelled never
+comes; a poster sees only its own and cannot cancel another's; one set
+for a time of day six seconds on comes on time; a weekday alarm is
+listed by the control end; an alarm from a unit without `alarms: true`
+and a wait or time that is not one are refused with their reasons; with
+do not disturb on, the Clock's Timer tab is clicked, six seconds typed
+and started, the window closed, and the timer's notice comes with a
+banner through quiet and its Dismiss, the service's, works with the
+Clock gone; the Clock's alarm is added and listed; the Clock is looked
+at at 1.5 and 1.0; and what the first session left comes in the second,
+with the alarms still waiting. The late marking, repeats, zones (a
+summer-time change, a zone moved), the clock set either way, the
+limits, own-only cancel, the file and its refusals, and snooze are the
+host tests'; nothing in a drill waits real minutes.
+
+Lessons:
+- A state change that a client may end the session right after must be
+  on the disk before the client is answered. The tick-and-dirty-flag
+  writer the history uses was fine for a list that is also on the
+  screen; for a promise to do something later it lost the promise.
+- "Eager because someone else's file pulls it up" is an accident, not
+  a property. A service whose job includes acting with nobody asking
+  says `profiles: [session]` itself.
+- The x86_64 `nodevm` row asks for 128 MB of contiguous frames for its
+  guest in a 512 MB machine whose one large region also holds the
+  kernel and its 73 MB archive (with the guest's archive inside). This
+  round's megabyte of scripts and pages tipped it: `vm_create` answered
+  `no_space` (the guest's monitor now says which error, it said only
+  "refused"). The row has 768 MB now; the margin was never measured.
+- The `notices` row clicked a banner's button at the first place the
+  bar logged it; a notice posted just as the text scale changed is laid
+  out at the old scale and again at the new one tens of milliseconds
+  later, so the click missed (twice in this round's gates). The runner
+  now waits a moment and clicks where the bar last said.
+- A notice's buttons and its sender's liveness were one rule; an owned
+  button (the service's) is a second, small one, and it is the service
+  that carries it out. Letting a gone sender's buttons stay "pressable"
+  would have pretended an answer nobody heard.
+
 ### The Terminal's drawing, the prompt's keys, scripts by path (as built, 2026-12-10)
 
 A round of fixes from using the desktop on the Pi: the Terminal drew

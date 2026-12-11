@@ -209,9 +209,15 @@ token (it holds waits). A unit that should exist only in a drill's
 session says `drill: true` (set 1) or `drill: N` (1 to 7) and is kept
 only in a session whose manager's `arg` bits 10-12 name that set
 (0x400 `usersvc-notices`, 0x800 `usersvc-noticeprefs`, 0xC00
-`usersvc-noticehub`, 0x1000 `usersvc-noticefab`). A give with
+`usersvc-noticehub`, 0x1000 `usersvc-noticefab`, 0x1400
+`usersvc-noticetime`). A give with
 `prefs: true` asks a named service for its preferences end
-(`introduce_prefs`), as `control: true` asks for its control end. A
+(`introduce_prefs`), as `control: true` asks for its control end, and
+`alarms: true` for a poster's end that may set alarms
+(`introduce_alarms`: the notice service's, for the Clock). A drill unit
+may be lazy (no `profiles`) and started by the drill's eager one with
+`launch` (`timepost`, `noticepress`). A new profile also needs its
+name in `shared.BootProfile`. A
 drill row may reuse another variant's kernel with its own profile
 (`noticeprefs` on `notices`, in build.zig beside the `+gicv2` rows);
 its profile must also be in `apply`'s and `rngd`'s `profiles:`. A

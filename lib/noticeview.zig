@@ -259,6 +259,22 @@ pub fn ago(buf: []u8, now_ms: u64, at_ms: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d} d", .{s / 86400}) catch "";
 }
 
+/// What is drawn in place of how long ago for a notice set for a later
+/// time that came due late (the session was down at its time, or the
+/// clock was set past it): "was due 7:00 AM", the time as the session's
+/// locale and zone write it; "was due earlier" without one.
+pub fn dueText(buf: []u8, clock: ?[]const u8) []const u8 {
+    const c = clock orelse return "was due earlier";
+    if (c.len == 0) return "was due earlier";
+    return std.fmt.bufPrint(buf, "was due {s}", .{c}) catch "was due earlier";
+}
+
+test "a late notice says when it was due" {
+    var b: [40]u8 = undefined;
+    try std.testing.expectEqualStrings("was due 7:00 AM", dueText(&b, "7:00 AM"));
+    try std.testing.expectEqualStrings("was due earlier", dueText(&b, null));
+}
+
 // ------------------------------------------------------------ tests
 
 const testing = std.testing;

@@ -1593,6 +1593,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "update-digest")) return .{ .params = &.{ .{ .name = "dir", .shape = .string }, .{ .name = "file", .shape = .string } }, .ret = install_result };
     if (std.mem.eql(u8, name, "update-apply")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
     if (std.mem.eql(u8, name, "update-verify")) return .{ .params = &.{.{ .name = "dir", .shape = .string }}, .ret = install_result };
+    if (std.mem.eql(u8, name, "update-due")) return .{ .params = &.{.{ .name = "last", .shape = .int }}, .ret = .bool };
     if (std.mem.eql(u8, name, "boot-flags")) return .{ .ret = install_result };
     if (std.mem.eql(u8, name, "boot-flags-set") or std.mem.eql(u8, name, "boot-flags-next")) return .{ .params = &.{.{ .name = "flags", .shape = .string }}, .ret = install_result };
     if (std.mem.eql(u8, name, "sysinstall")) return .{ .params = &.{.{ .name = "confirm", .shape = .int, .optional = true }}, .ret = install_result };
@@ -1818,6 +1819,12 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     if (is(u8, name, "update-digest")) return try sysUpdate(it, args[0].str, .{ .digest = args[1].str });
     if (is(u8, name, "update-apply")) return try sysUpdate(it, args[0].str, .apply);
     if (is(u8, name, "update-verify")) return try sysUpdate(it, args[0].str, .check);
+    if (is(u8, name, "update-due")) {
+        // Not without the day: a machine that does not know the time
+        // makes no automatic check.
+        const ms = usys.wallMs() orelse return .{ .bool = false };
+        return .{ .bool = mosslib.update.autoCheckDue(args[0].int, @intCast(ms / 1000)) };
+    }
     if (is(u8, name, "boot-flags")) return try bootFlags(it, "flags", "");
     if (is(u8, name, "boot-flags-set")) return try bootFlags(it, "flags-set", args[0].str);
     if (is(u8, name, "boot-flags-next")) return try bootFlags(it, "flags-next", args[0].str);
@@ -2207,4 +2214,4 @@ fn raceWorkers(it: *mshl.Interp, items: []const Value) mshl.Error!Value {
     return try errResult(it, "race: no worker became ready");
 }
 
-pub const command_names = [_][]const u8{ "unit-grants", "disks", "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "log-boots", "log-text", "log-limits", "log-limits-set", "log-forget", "log-save", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };
+pub const command_names = [_][]const u8{ "unit-grants", "disks", "build-info", "spawn", "serve", "call", "dispatch", "await", "race", "publish", "lookup", "dial", "launch", "signal", "wait", "notify", "unit-up", "unit-rows", "unit-stop", "sys-stats", "domain-rows", "log-rows", "log-boots", "log-text", "log-limits", "log-limits-set", "log-forget", "log-save", "node-rows", "net-rows", "browse-rows", "machine-launch", "machine-unit-up", "machine-unit-stop", "sysinstall", "update-digest", "update-apply", "update-verify", "update-due", "boot-flags", "boot-flags-set", "boot-flags-next", "confirm", "note" };

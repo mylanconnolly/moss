@@ -1,0 +1,15 @@
+# The notices-set-for-later drill: a script sets a notice three seconds
+# on and ends. The service shows it when it is due, as this unit's,
+# with this program gone. It cannot set an alarm (its unit file does not
+# say `alarms: true`), sees only its own waiting, and cannot cancel
+# another's.
+match (notice-in 3 "Tea is ready" "Three seconds after a script set it" { icon: "bell" }) {
+  ok $n => (log ("timepost: set #" + (str $n)))
+  err $e => (log ("timepost: FAIL " + $e))
+}
+match (notice-in 5 "Loud" { alarm: true }) {
+  ok _ => (log "timepost: FAIL an alarm was taken")
+  err $e => (log ("timepost: refused an alarm: " + $e))
+}
+log ("timepost: sees " + (str (len (notice-scheduled))) + " waiting of its own; cancelled another's: " + (str (notice-cancel "others")))
+log "timepost: done"

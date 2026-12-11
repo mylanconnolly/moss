@@ -1,0 +1,185 @@
+# The notices-set-for-later drill's unit (profile noticetime): a unit of
+# drill set 5's sessions only. It posts as itself, holds the control end,
+# and says what it found in lines the runner reads; a line with ": FAIL"
+# fails the drill.
+#
+# The first session (no "Session one" in the list): a script sets a
+# notice and exits, and it comes as that script's; one set and cancelled
+# never comes; one set for a time of day comes; the Clock's timer comes
+# with the Clock closed and do not disturb on, and its own Dismiss works;
+# the Clock's alarm is waiting; then one is left to come in the next
+# session. The second: it came, and the alarm is still waiting.
+
+def ok-of [what, r] {
+  match $r {
+    ok $v => $v
+    err $e => {
+      log ("timecheck: FAIL " + $what + ": " + $e)
+      0
+    }
+  }
+}
+
+def says [what, r] {
+  match $r {
+    ok $v => (log ("timecheck: FAIL " + $what + " was taken"))
+    err $e => (log ("timecheck: refused " + $what + ": " + $e))
+  }
+}
+
+def two [n] { if $n < 10 { "0" + (str $n) } else { str $n } }
+
+def row-titled [title] { notice-rows | where title == $title | first }
+
+def absent [title] {
+  match (row-titled $title) {
+    nothing => true
+    _ => false
+  }
+}
+
+# Until a notice of this title is in the list (or `secs`): its row.
+def wait-row [title, secs] {
+  let n = 0
+  while (absent $title) and ($n < ($secs * 5)) {
+    sleep 200
+    let n = $n + 1
+  }
+  row-titled $title
+}
+
+def waiting-key [key] { notice-scheduled | find (fn [x] { $x.key == $key }) }
+
+def clock-alarm { notice-scheduled | find (fn [x] { ($x.sender == "clockapp") and (($x.key | split "-" | first) == "alarm") }) }
+
+def no-alarm {
+  match (clock-alarm) {
+    nothing => true
+    _ => false
+  }
+}
+
+# Until the Clock's window is closed (the runner closes it), or two minutes.
+def wait-closed [] {
+  let n = 0
+  while (unit-up "clockapp") and ($n < 600) {
+    sleep 200
+    let n = $n + 1
+  }
+}
+
+def first-session [] {
+  log "timecheck: first session"
+  ok-of "the marker" (notice-send "Session one" "The first session was here")
+
+  # One of another's for timepost to fail to cancel.
+  ok-of "one for later" (notice-in 60 "Others" { key: "others" })
+  # A script sets one for three seconds and exits: it comes as its own.
+  launch timepost
+  let tea = (wait-row "Tea is ready" 40)
+  match $tea {
+    nothing => (log "timecheck: FAIL the script's notice never came")
+    $t => (log ("timecheck: Tea is ready came from " + $t.origin.name + " (banner " + (str $t.banner) + ", timepost running " + (str (unit-up "timepost")) + ")"))
+  }
+  log ("timecheck: cancelled the other's " + (str (notice-cancel "others")))
+
+  # Set and cancelled: never comes.
+  ok-of "one to cancel" (notice-in 2 "Never" { key: "never" })
+  log ("timecheck: cancelled " + (str (notice-cancel "never")))
+  sleep 4000
+  match (absent "Never") {
+    true => (log "timecheck: the cancelled one never came")
+    _ => (log "timecheck: FAIL the cancelled one came")
+  }
+
+  # A time of day, six seconds on, where the session is.
+  let n = (time-now)?
+  let s = ((($n.hour * 3600) + ($n.minute * 60) + $n.second + 6) % 86400)
+  let t = ((two ($s / 3600)) + ":" + (two (($s % 3600) / 60)) + ":" + (two ($s % 60)))
+  ok-of "a time of day" (notice-at $t "At a time" ("Set for " + $t))
+  match (wait-row "At a time" 40) {
+    nothing => (log "timecheck: FAIL the time of day never came")
+    $r => (log ("timecheck: the time of day came from " + $r.origin.name + " (late " + (str ($r.late > 0)) + ")"))
+  }
+  ok-of "a weekday alarm" (notice-at 07:00 "Wake" { repeat: weekdays, key: "wake" })
+  match (waiting-key "wake") {
+    nothing => (log "timecheck: FAIL Wake is not listed")
+    $w => (log ("timecheck: listed Wake at " + $w.time + " " + $w.repeat + " from " + $w.sender))
+  }
+  says "an alarm" (notice-in 5 "Loud" { alarm: true })
+  says "a wait that is not one" (notice-in "soon" "x")
+  says "a time that is not one" (notice-at "25:00" "x")
+
+  # The Clock's timer, with do not disturb on: the runner sets six
+  # seconds by clicks and closes the window.
+  notice-quiet on
+  launch clockapp
+  log "timecheck: clock open for the timer"
+  match (wait-row "Timer" 180) {
+    nothing => (log "timecheck: FAIL the Clock's timer never came")
+    $r => {
+      log ("timecheck: Timer #" + (str $r.id) + " came from " + $r.origin.name + " with do not disturb on (banner " + (str $r.banner) + ", buttons " + (str (len $r.buttons)) + ", clock running " + (str (unit-up "clockapp")) + ")")
+      # The runner presses its Dismiss, which the service carries out.
+      let k = 0
+      while (not (absent "Timer")) and ($k < 300) {
+        sleep 200
+        let k = $k + 1
+      }
+      match (absent "Timer") {
+        true => (log "timecheck: the timer's Dismiss worked with the Clock closed")
+        _ => (log "timecheck: FAIL the timer's Dismiss did nothing")
+      }
+    }
+  }
+  notice-quiet off
+
+  # The Clock's alarm: the runner adds one at 07:00.
+  launch clockapp
+  log "timecheck: clock open for an alarm"
+  let k = 0
+  while (no-alarm) and ($k < 600) {
+    sleep 200
+    let k = $k + 1
+  }
+  match (clock-alarm) {
+    nothing => (log "timecheck: FAIL the Clock's alarm is not waiting")
+    $a => (log ("timecheck: clockapp's alarm is waiting: " + $a.time + " " + $a.repeat + " (alarm " + (str $a.alarm) + ", snooze " + (str $a.snooze) + ")"))
+  }
+  wait-closed
+
+  # The Clock at 1.0: the runner looks at the Timer and Alarms tabs.
+  sessionfont "{ scale: 1.0 }"
+  launch clockapp
+  log "timecheck: clock open at 1.0"
+  sleep 1000
+  wait-closed
+  sessionfont "{ scale: 1.5 }"
+
+  # One to come in the next session.
+  ok-of "one to survive" (notice-in 15 "Survives" "Set in the first session" { key: "survive" })
+  log "timecheck: first session done"
+}
+
+def second-session [] {
+  log "timecheck: second session"
+  match (wait-row "Survives" 60) {
+    nothing => (log "timecheck: FAIL what the first session left never came")
+    $r => (log ("timecheck: Survives came in the second session from " + $r.origin.name + " (late " + (str ($r.late > 0)) + ")"))
+  }
+  match (clock-alarm) {
+    nothing => (log "timecheck: FAIL the Clock's alarm did not survive")
+    $a => (log ("timecheck: clockapp's alarm survived: " + $a.time))
+  }
+  match (waiting-key "wake") {
+    nothing => (log "timecheck: FAIL Wake did not survive")
+    $w => (log ("timecheck: Wake survived: " + $w.time + " " + $w.repeat))
+  }
+  let a = (match (clock-alarm) { nothing => 0; $x => (notice-cancel $x.id) })
+  log ("timecheck: cancelled " + (str ($a + (notice-cancel "wake"))) + "; " + (str (len (notice-scheduled))) + " waiting")
+  log "timecheck: second session done"
+}
+
+match (absent "Session one") {
+  true => (first-session)
+  _ => (second-session)
+}

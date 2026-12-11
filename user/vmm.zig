@@ -13,6 +13,7 @@
 //!      virtual ones. Its console lines are relayed as `guest| ...`.
 //! Either way the VMM exits 0 only when the guest powered itself off.
 
+const std = @import("std");
 const shared = @import("shared");
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
@@ -117,7 +118,8 @@ export fn umain(log_handle: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: 
     const ram_pages: u64 = if (moss_guest) 32768 else 2048; // 128M / 8M
     const c = usys.vmCreate(hyp_h, ram_pages, if (moss_guest) g_vcpus else 1);
     if (c.err != .ok) {
-        _ = usys.warn(log_h, "vmm: vm_create refused");
+        var wb: [64]u8 = undefined;
+        _ = usys.warn(log_h, std.fmt.bufPrint(&wb, "vmm: vm_create refused ({s})", .{@tagName(c.err)}) catch "vmm: vm_create refused");
         usys.exit(131);
     }
     const vm_h = c.data[0];

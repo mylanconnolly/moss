@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -163,6 +163,11 @@ const specs = [_]Spec{
     // and alice's session on node 1 sees them named by the node.
     .{ .name = "noticefab", .kind = .noticefab, .pass = "notices-test: PASS", .extra = "noticefab-door: done", .always_extra = "noticefab-door: session ended for alice", .extra2 = "fabcheck: done", .append = "profile=noticefab", .timeout_s = 300 },
     .{ .name = "noticeprefs", .kind = .noticeprefs, .pass = "notices-test: PASS", .extra = "noticeprefs-door: done", .always_extra = "prefcheck: found quiet=true muted=prefcheck", .append = "profile=noticeprefs", .timeout_s = 240 },
+    // Notices set for a later time (round 6): alice twice; a script's
+    // notice comes after it exits, the Clock's timer comes with the Clock
+    // closed and do not disturb on, and what the first session left comes
+    // in the second.
+    .{ .name = "noticetime", .kind = .noticetime, .pass = "notices-test: PASS", .extra = "noticetime-door: done", .always_extra = "noticetime-door: session ended for alice", .extra2 = "timecheck: second session done", .append = "profile=noticetime", .timeout_s = 300 },
     .{ .name = "notices", .kind = .notices, .pass = "notices-test: PASS", .extra = "notices-door: done", .always_extra = "notices-door: session ended for bob", .append = "profile=notices", .timeout_s = 240 },
     .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180, .warm = true },
     .{ .name = "largetext", .kind = .largetext, .pass = "largetext-test: PASS", .extra = "ui 48px, scale 3.00", .always_extra = "editor: exit", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
@@ -722,7 +727,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .noticefab) return runNoticeFab(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -967,7 +972,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs, .noticehub => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs, .noticehub, .noticetime => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1179,6 +1184,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .noticehub) {
         if (!try noticeHubDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .noticetime) {
+        if (!try noticeTimeDrive(spec, log_path, polls)) return false;
     }
     const verdict = watch(log_path, spec, extra, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
@@ -4312,8 +4320,15 @@ fn noticesBarPass(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, pass: 
     // The question's banner: its Go button, where the bar said it is,
     // clicked at once (a screendump first could outlast the banner on a
     // loaded machine: the picture waits until after).
-    const go = try noticesWaitFrom(spec, log_path, polls, base, "button go ", "the question's banner showed no button") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, base, "button go ", "the question's banner showed no button") orelse return false;
+    // Where the bar last said it is: a notice posted just as the text
+    // scale changed is laid out at the old scale and, a few tens of
+    // milliseconds later, again at the new one (2026-12-11, the second
+    // session's pass at 1.0: the first place was clicked, and missed).
+    sleepMs(300);
     content = readLog(log_path);
+    const go = std.mem.lastIndexOf(u8, content, "button go ").?;
+    if (go < base) return sfail(spec, log_path, "find the banner's button");
     const go_at = noticesPairAfter(content, go, "button go ") orelse return sfail(spec, log_path, "parse the banner's button");
     if (!clickScanout(q, go_at[0], go_at[1])) return sfail(spec, log_path, "click the banner's button");
     _ = try noticesWaitFrom(spec, log_path, polls, base, "noticecheck: banner answered: pressed go", "notice-ask did not answer the button clicked on its banner") orelse return false;
@@ -4843,6 +4858,163 @@ fn idAfter(content: []const u8, key: []const u8) ?u64 {
     var end = at + key.len;
     while (end < content.len and content[end] >= '0' and content[end] <= '9') end += 1;
     return std.fmt.parseInt(u64, content[at + key.len .. end], 10) catch null;
+}
+
+/// Notices set for a later time (`noticetime`, the notices kernel with a
+/// profile of its own): alice signs in twice. In the first session
+/// timecheck starts timepost, which sets a notice three seconds on and
+/// exits; it comes as timepost's. One set and cancelled never comes; one
+/// set for a time of day six seconds on comes. With do not disturb on,
+/// the Clock is opened here: its Timer tab, six seconds typed and
+/// started, the window closed; the timer's notice comes as the Clock's
+/// with a banner, and its Dismiss (the service's own button) is clicked
+/// here and works. The Clock again: an alarm added at 07:00, which the
+/// control end lists. The Clock at 1.0: its tabs looked at. What the
+/// first session leaves comes in the second, and the alarm is still
+/// waiting there. Pictures of every tab at 1.5 and of Timer and Alarms
+/// at 1.0, and of the timer's banner.
+fn noticeTimeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    var q = qmpConnect(qmpPort()) catch return sfail(spec, log_path, "could not reach QEMU's QMP port");
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    const first = [_]NStep{
+        .{ .line = "noticesvc: timecheck introduced (poster)", .why = "init did not introduce timecheck to post" },
+        .{ .line = "timecheck: first session", .why = "alice's first session did not start as the first" },
+        .{ .line = "timepost: set #", .why = "the script did not set its notice" },
+        .{ .line = "timepost: refused an alarm: only a program whose unit file lets it set alarms", .why = "a unit without `alarms: true` was not refused an alarm" },
+        .{ .line = "timepost: sees 1 waiting of its own; cancelled another's: 0", .why = "a poster saw another's waiting, or cancelled it" },
+        .{ .line = "timepost: done", .why = "the script did not end" },
+        .{ .line = "timecheck: Tea is ready came from timepost (banner true, timepost running false)", .why = "the script's notice did not come as its own, with a banner, after it ended" },
+        .{ .line = "timecheck: cancelled the other's 1", .why = "the control end could not cancel another's" },
+        .{ .line = "timecheck: cancelled 1", .why = "a notice set for later could not be cancelled" },
+        .{ .line = "timecheck: the cancelled one never came", .why = "a cancelled notice came" },
+        .{ .line = "timecheck: the time of day came from timecheck (late false)", .why = "a notice set for a time of day did not come on time" },
+        .{ .line = "timecheck: listed Wake at 07:00 weekdays from timecheck", .why = "the control end did not list the weekday alarm" },
+        .{ .line = "timecheck: refused an alarm: only a program whose unit file lets it set alarms", .why = "timecheck was not refused an alarm" },
+        .{ .line = "timecheck: refused a wait that is not one", .why = "a wait that is not one was taken" },
+        .{ .line = "timecheck: refused a time that is not one", .why = "a time that is not one was taken" },
+        .{ .line = "noticesvc: do not disturb on (by timecheck)", .why = "do not disturb did not go on" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &first)) return false;
+    var content = readLog(log_path);
+    // The script ended before its notice came, and the notice came as its.
+    {
+        const done_at = std.mem.indexOf(u8, content, "timepost: done").?;
+        const due_at = std.mem.indexOf(u8, content, "from timepost came due as #") orelse return sfail(spec, log_path, "the service did not say timepost's notice came due");
+        if (due_at < done_at) return sfail(spec, log_path, "timepost's notice came before the script ended");
+        const id = idAfter(content, "from timepost came due as #") orelse return sfail(spec, log_path, "parse the notice's id");
+        var kb: [48]u8 = undefined;
+        _ = try noticesWaitFrom(spec, log_path, polls, 0, std.fmt.bufPrint(&kb, "topbar: banner #{d} at", .{id}) catch unreachable, "the script's notice showed no banner") orelse return false;
+    }
+
+    // The Clock, for the timer, at 1.5.
+    const timer_from = try noticesWaitFrom(spec, log_path, polls, 0, "timecheck: clock open for the timer", "the Clock was not opened for the timer") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, timer_from, "gui: tab tabs 2 at", "the Clock did not lay out its tabs") orelse return false;
+    sleepMs(900);
+    _ = q.screendump(check_dir ++ "/noticetime-clock-1.5x.ppm");
+    content = readLog(log_path);
+    const timer_tab = tabCenter(content, "tabs", 1) orelse return sfail(spec, log_path, "find the Timer tab");
+    if (!clickScanout(&q, timer_tab[0], timer_tab[1])) return sfail(spec, log_path, "click the Timer tab");
+    _ = try noticesWaitFrom(spec, log_path, polls, timer_from, "gui: widget tsec-0 at", "the Timer tab showed no seconds field") orelse return false;
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/noticetime-timer-1.5x.ppm");
+    content = readLog(log_path);
+    const secs = widgetCenter(content, "tsec-0") orelse return sfail(spec, log_path, "parse the seconds field");
+    if (!clickScanout(&q, secs[0], secs[1])) return sfail(spec, log_path, "click the seconds field");
+    sleepMs(300);
+    if (!q.typeText("6")) return sfail(spec, log_path, "type the seconds");
+    sleepMs(300);
+    const start = widgetCenter(readLog(log_path), "start") orelse return sfail(spec, log_path, "parse Start");
+    if (!clickScanout(&q, start[0], start[1])) return sfail(spec, log_path, "click Start");
+    _ = try noticesWaitFrom(spec, log_path, polls, timer_from, "clockapp: timer started for 6 s", "Start did not set the timer") orelse return false;
+    sleepMs(900);
+    _ = q.screendump(check_dir ++ "/noticetime-timer-running-1.5x.ppm");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close the Clock");
+    _ = try noticesWaitFrom(spec, log_path, polls, timer_from, "clockapp: closed", "the Clock did not close") orelse return false;
+    // Its notice comes with the window gone, through do not disturb.
+    const timer_at = try noticesWaitFrom(spec, log_path, polls, timer_from, "timecheck: Timer #", "the timer's notice never came") orelse return false;
+    content = readLog(log_path);
+    const timer_id = idAfter(content[timer_at..], "timecheck: Timer #") orelse return sfail(spec, log_path, "parse the timer's id");
+    if (std.mem.indexOfPos(u8, content, timer_at, "came from clockapp with do not disturb on (banner true, buttons 1, clock running false)") == null) return sfail(spec, log_path, "the timer's notice was not the Clock's, with a banner through do not disturb and its Dismiss, after the Clock closed");
+    var kb: [64]u8 = undefined;
+    const banner_at = try noticesWaitFrom(spec, log_path, polls, timer_from, std.fmt.bufPrint(&kb, "topbar: banner #{d} at", .{timer_id}) catch unreachable, "the timer's notice showed no banner with do not disturb on") orelse return false;
+    var bb: [64]u8 = undefined;
+    const btn_at = try noticesWaitFrom(spec, log_path, polls, banner_at, std.fmt.bufPrint(&bb, "topbar: banner #{d} button dismiss ", .{timer_id}) catch unreachable, "the timer's banner showed no Dismiss") orelse return false;
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/noticetime-timer-banner.ppm");
+    content = readLog(log_path);
+    const dismiss = noticesPairAfter(content, btn_at, "button dismiss ") orelse return sfail(spec, log_path, "parse the banner's Dismiss");
+    if (!clickScanout(&q, dismiss[0], dismiss[1])) return sfail(spec, log_path, "click Dismiss");
+    const dismissed = [_]NStep{
+        .{ .line = "timecheck: the timer's Dismiss worked with the Clock closed", .why = "the service's Dismiss did not dismiss the timer's notice" },
+        .{ .line = "noticesvc: do not disturb off (by timecheck)", .why = "do not disturb did not go off" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &dismissed)) return false;
+
+    // The Clock, for an alarm: 07:00, as the field has it.
+    const alarm_from = try noticesWaitFrom(spec, log_path, polls, 0, "timecheck: clock open for an alarm", "the Clock was not opened for an alarm") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, alarm_from, "gui: tab tabs 2 at", "the Clock did not lay out its tabs again") orelse return false;
+    sleepMs(700);
+    content = readLog(log_path);
+    const alarms_tab = tabCenter(content, "tabs", 2) orelse return sfail(spec, log_path, "find the Alarms tab");
+    if (!clickScanout(&q, alarms_tab[0], alarms_tab[1])) return sfail(spec, log_path, "click the Alarms tab");
+    _ = try noticesWaitFrom(spec, log_path, polls, alarm_from, "gui: widget add at", "the Alarms tab showed no Add alarm") orelse return false;
+    sleepMs(500);
+    const add = widgetCenter(readLog(log_path), "add") orelse return sfail(spec, log_path, "parse Add alarm");
+    if (!clickScanout(&q, add[0], add[1])) return sfail(spec, log_path, "click Add alarm");
+    _ = try noticesWaitFrom(spec, log_path, polls, alarm_from, "clockapp: alarm 07:00 none set as #", "Add alarm did not set the alarm") orelse return false;
+    sleepMs(1500);
+    _ = q.screendump(check_dir ++ "/noticetime-alarms-1.5x.ppm");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close the Clock again");
+    _ = try noticesWaitFrom(spec, log_path, polls, alarm_from, "clockapp: closed", "the Clock did not close again") orelse return false;
+    const listed = [_]NStep{
+        .{ .line = "timecheck: clockapp's alarm is waiting: 07:00 none (alarm true, snooze 10)", .why = "the control end did not list the Clock's alarm" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &listed)) return false;
+
+    // The Clock at 1.0: Timer and Alarms.
+    const small_from = try noticesWaitFrom(spec, log_path, polls, 0, "timecheck: clock open at 1.0", "the Clock was not opened at 1.0") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, small_from, "gui: tab tabs 2 at", "the Clock did not lay out its tabs at 1.0") orelse return false;
+    sleepMs(900);
+    _ = q.screendump(check_dir ++ "/noticetime-clock-1.0x.ppm");
+    content = readLog(log_path);
+    const t1 = tabCenter(content, "tabs", 1) orelse return sfail(spec, log_path, "find the Timer tab at 1.0");
+    if (!clickScanout(&q, t1[0], t1[1])) return sfail(spec, log_path, "click the Timer tab at 1.0");
+    _ = try noticesWaitFrom(spec, log_path, polls, small_from, "gui: widget tsec-0 at", "the Timer tab at 1.0 showed no seconds field") orelse return false;
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/noticetime-timer-1.0x.ppm");
+    const t2 = tabCenter(readLog(log_path), "tabs", 2) orelse return sfail(spec, log_path, "find the Alarms tab at 1.0");
+    if (!clickScanout(&q, t2[0], t2[1])) return sfail(spec, log_path, "click the Alarms tab at 1.0");
+    _ = try noticesWaitFrom(spec, log_path, polls, small_from, "gui: widget add at", "the Alarms tab at 1.0 showed no Add alarm") orelse return false;
+    sleepMs(700);
+    _ = q.screendump(check_dir ++ "/noticetime-alarms-1.0x.ppm");
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close the Clock at 1.0");
+    _ = try noticesWaitFrom(spec, log_path, polls, small_from, "clockapp: closed", "the Clock did not close at 1.0") orelse return false;
+
+    const last = [_]NStep{
+        .{ .line = "timecheck: first session done", .why = "the first session did not leave its notice for the next" },
+        .{ .line = "noticetime-door: session ended for alice", .why = "alice's first session did not end" },
+        .{ .line = "timecheck: second session", .why = "alice's second session did not start as the second" },
+        .{ .line = " notices set for later read", .why = "the second session did not read what the first left waiting" },
+        .{ .line = "timecheck: Survives came in the second session from timecheck", .why = "what the first session left did not come in the second" },
+        .{ .line = "timecheck: clockapp's alarm survived: 07:00", .why = "the Clock's alarm did not survive sign-out" },
+        .{ .line = "timecheck: Wake survived: 07:00 weekdays", .why = "the weekday alarm did not survive sign-out" },
+        .{ .line = "timecheck: cancelled 2; 0 waiting", .why = "the control end could not cancel what survived" },
+        .{ .line = "noticetime-door: session ended for alice", .n = 2, .why = "alice's second session did not end" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &last)) return false;
+    content = readLog(log_path);
+    // What the first session left came in the second, not before it ended.
+    {
+        const ended = std.mem.indexOf(u8, content, "noticetime-door: session ended for alice").?;
+        const came = std.mem.lastIndexOf(u8, content, "from timecheck came due as #") orelse return sfail(spec, log_path, "the service did not say the kept notice came due");
+        if (came < ended) return sfail(spec, log_path, "the notice left for the second session came in the first");
+    }
+    // The update checker never asked a server here: its switch is off.
+    if (std.mem.indexOf(u8, content, "updcheck: automatic checks are off") == null and std.mem.indexOf(u8, content, "updcheck: not an administrator's session") == null) return sfail(spec, log_path, "the update checker did not say why it does not check");
+    if (std.mem.indexOf(u8, content, "updcheck: checked") != null) return sfail(spec, log_path, "the update checker checked on a drill machine");
+    return true;
 }
 
 /// Settings, opened by prefcheck at `scale`: its Notifications tab
@@ -8621,8 +8793,13 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         "4",
         "-m",
         // A `+6g` row: RAM that reaches past 4 GB, which the frame
-        // allocator hands out first.
-        if (std.mem.endsWith(u8, label, "+6g")) "6G" else "512M",
+        // allocator hands out first. The guest node's row (`nodevm`)
+        // asks the kernel for 128 MB of contiguous frames for the guest;
+        // in 512 MB its one large region holds the kernel and its
+        // archive (73 MB, the guest's archive inside), and a megabyte
+        // more of archive (2026-12-11, the notices round 6) left less
+        // than 128 MB of it free: `vm_create` said `no_space`.
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm")) "768M" else "512M",
         "-display",
         "none",
         "-monitor",

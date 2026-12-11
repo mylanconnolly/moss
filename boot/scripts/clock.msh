@@ -1,0 +1,266 @@
+# Clock: the time where you are, a timer, and alarms.
+#
+# A timer and an alarm are notices set for a later time in the session's
+# notice service (`notice-in`, `notice-at`): the service shows them when
+# they are due, whether this window is open or not, and keeps them in
+# your home across sign-out. Nothing of them is kept here: the window
+# lists what the service holds (`notice-scheduled`), so there is one
+# account of what is set. The unit file says `alarms: true`: this
+# program's notices may break through do not disturb, as an alarm clock
+# does, and no other program's can.
+#
+# A running timer is the notice keyed `timer`. Paused, it is only here
+# (the time left, in this window's state): closing the window forgets a
+# paused timer. An alarm is a notice keyed `alarm-N`, at a time of day,
+# once, every day or every weekday, with the service's own Snooze and
+# Dismiss buttons (the service carries them out with this window shut).
+#
+# State: { tab, paused, rep, gen, note }.
+
+def two [n] { if $n < 10 { "0" + (str $n) } else { str $n } }
+
+# Seconds as "4:05", or "1:02:03" past an hour.
+def clock-of [secs] {
+  let h = ($secs / 3600)
+  let m = (($secs % 3600) / 60)
+  let s = ($secs % 60)
+  if $h > 0 { (str $h) + ":" + (two $m) + ":" + (two $s) } else { (str $m) + ":" + (two $s) }
+}
+
+def now-rec {
+  match (time-now) {
+    ok $n => $n
+    _ => nothing
+  }
+}
+
+def waiting {
+  match (try { notice-scheduled }) {
+    ok $l => $l
+    _ => []
+  }
+}
+
+def timer-of { waiting | find (fn [x] { $x.key == "timer" }) }
+
+def alarms-of { waiting | filter { ($it.key | split "-" | first) == "alarm" } }
+
+def repeat-word [r] {
+  match $r {
+    "daily" => "Every day"
+    "weekdays" => "Weekdays"
+    "weekly" => "Every week"
+    _ => "Once"
+  }
+}
+
+def rep-index [r] { match $r { "daily" => 1; "weekdays" => 2; _ => 0 } }
+def rep-of [i] { match $i { 1 => "daily"; 2 => "weekdays"; _ => "none" } }
+
+# A number a person typed, or 0.
+def num [text] {
+  match (try { int $text }) {
+    ok $n => $n
+    _ => 0
+  }
+}
+
+def start-timer [secs, state] {
+  if $secs < 1 {
+    $state | merge { note: "Set some minutes or seconds first." }
+  } else {
+    let words = (if ($secs % 60) == 0 { (str ($secs / 60)) + " min" } else { if $secs < 60 { (str $secs) + " s" } else { clock-of $secs } })
+    match (notice-in $secs "Timer" ($words + " is up") { key: "timer", icon: "alarm", dismiss: true, alarm: true }) {
+      ok $id => {
+        log ("clockapp: timer started for " + (str $secs) + " s as #" + (str $id))
+        $state | merge { paused: 0, note: "" }
+      }
+      err $why => ($state | merge { note: $why })
+    }
+  }
+}
+
+# --- the pages: each the same height (`lines`), so the window that is
+# sized around the first is right for every one, at every text scale.
+
+def clock-page [state] {
+  match (now-rec) {
+    nothing => [{ kind: "label", wrap: true, text: "This machine does not know the time yet." }]
+    $n => [
+      { kind: "label", role: "display", shrink: true, text: (match (fmt-time) { ok $t => $t; _ => ((two $n.hour) + ":" + (two $n.minute)) }) }
+      { kind: "label", role: "title", wrap: true, text: (match (fmt-date "" "long") { ok $d => $d; _ => "" }) }
+      { kind: "label", muted: true, wrap: true, text: ("Time zone: " + $n.zone + (if $n.abbrev == $n.zone { "" } else { " (" + $n.abbrev + ")" })) }
+      { kind: "row", gap: 8, children: [{ kind: "button", id: "zone", label: "Change time zone…" }] }
+    ]
+  }
+}
+
+def timer-page [state] {
+  let t = (timer-of)
+  match $t {
+    nothing => (match $state.paused {
+        0 => [
+          { kind: "row", gap: 8, children: [
+              { kind: "field", id: ("tmin-" + (str $state.gen)), label: "Minutes", flex: 1, value: "", submit: "start" }
+              { kind: "field", id: ("tsec-" + (str $state.gen)), label: "Seconds", flex: 1, value: "", submit: "start" }
+            ] }
+          { kind: "row", gap: 8, children: [
+              { kind: "button", id: "p1", label: "1 min" }
+              { kind: "button", id: "p5", label: "5 min" }
+              { kind: "button", id: "p10", label: "10 min" }
+              { kind: "button", id: "p25", label: "25 min" }
+            ] }
+          { kind: "row", gap: 8, children: [{ kind: "button", id: "start", label: "Start", variant: "primary" }] }
+          { kind: "label", muted: true, wrap: true, text: (match $state.note { "" => "When it is up a notice says so, whether Clock is open or not."; $x => $x }) }
+        ]
+        $left => [
+          { kind: "label", role: "display", text: (clock-of $left) }
+          { kind: "label", muted: true, text: "Paused" }
+          { kind: "row", gap: 8, children: [
+              { kind: "button", id: "resume", label: "Resume", variant: "primary" }
+              { kind: "button", id: "cancel", label: "Cancel" }
+            ] }
+          { kind: "label", muted: true, wrap: true, text: "A paused timer is kept only while Clock is open." }
+        ]
+      })
+    $x => [
+      { kind: "label", role: "display", text: (clock-of $x.left) }
+      { kind: "label", muted: true, text: ("Until " + (match (fmt-time "" $x.due) { ok $w => $w; _ => "" })) }
+      { kind: "row", gap: 8, children: [
+          { kind: "button", id: "pause", label: "Pause" }
+          { kind: "button", id: "cancel", label: "Cancel" }
+        ] }
+      { kind: "label", muted: true, wrap: true, text: "You can close Clock: the notice comes anyway." }
+    ]
+  }
+}
+
+def alarm-row [a] {
+  { kind: "row", gap: 8, children: [
+      { kind: "label", role: "title", text: $a.time }
+      { kind: "label", muted: true, flex: 1, text: (repeat-word $a.repeat) }
+      { kind: "toggle", id: ("on-" + (str $a.id)), label: "On", on: $a.enabled }
+      { kind: "button", id: ("del-" + (str $a.id)), icon: "x", icon_only: true, label: "Delete alarm" }
+    ] }
+}
+
+def alarms-page [state] {
+  let l = (alarms-of)
+  [
+    {
+      kind:  "scroll"
+      id:    "alarms"
+      lines: 5
+      child: { kind: "column", gap: 4, children: (match (len $l) {
+            0 => [{ kind: "label", muted: true, text: "No alarms." }]
+            _ => ($l | sort-by time | map { alarm-row $it })
+          }) }
+    }
+    { kind: "row", gap: 8, children: [
+        { kind: "field", id: ("atime-" + (str $state.gen)), flex: 1, value: "07:00", submit: "add" }
+        { kind: "button", id: "add", label: "Add alarm", variant: "primary" }
+      ] }
+    { kind: "tabs", id: "rep", items: ["Once", "Every day", "Weekdays"], selected: (rep-index $state.rep) }
+    { kind: "label", muted: true, wrap: true, text: (match $state.note { "" => "An alarm comes even with do not disturb on, and with Clock closed."; $x => $x }) }
+  ]
+}
+
+def add-alarm [state, ev] {
+  let t = ($ev.fields | get ("atime-" + (str $state.gen)))
+  let stamp = (match (date) { ok $d => $d.ms; _ => 0 })
+  match (notice-at $t "Alarm" ($t + " · " + (repeat-word $state.rep)) { key: ("alarm-" + (str $stamp)), icon: "alarm", repeat: $state.rep, snooze: 10, alarm: true }) {
+    ok $id => {
+      log ("clockapp: alarm " + $t + " " + $state.rep + " set as #" + (str $id))
+      $state | merge { note: "", gen: ($state.gen + 1) }
+    }
+    err $why => ($state | merge { note: $why })
+  }
+}
+
+def id-after [id] { num ($id | split "-" | last) }
+
+let final = (gui {
+    init:  { tab: 0, paused: 0, rep: "none", gen: 0, note: "" }
+    title: "Clock"
+    width: 560
+    tick:  1000
+    view: (fn [state] {
+        {
+          kind: "column"
+          gap:  12
+          children: [
+            { kind: "tabs", id: "tabs", items: ["Clock", "Timer", "Alarms"], selected: $state.tab }
+            {
+              kind:  "scroll"
+              id:    "page"
+              lines: 12
+              grow:  true
+              child: { kind: "column", gap: 12, children: (match $state.tab {
+                    1 => (timer-page $state)
+                    2 => (alarms-page $state)
+                    _ => (clock-page $state)
+                  }) }
+            }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "tabs" => (match ($ev.col >= 0) {
+              true => ($state | merge { tab: $ev.col, note: "" })
+              _ => $state
+            })
+          "zone" => {
+            launch "settings"
+            $state
+          }
+          "start" => (start-timer (((num ($ev.fields | get ("tmin-" + (str $state.gen)))) * 60) + (num ($ev.fields | get ("tsec-" + (str $state.gen))))) $state)
+          "p1" => (start-timer 60 $state)
+          "p5" => (start-timer 300 $state)
+          "p10" => (start-timer 600 $state)
+          "p25" => (start-timer 1500 $state)
+          "pause" => (match (timer-of) {
+              nothing => $state
+              $t => {
+                notice-cancel "timer"
+                log ("clockapp: timer paused with " + (str $t.left) + " s left")
+                $state | merge { paused: (if $t.left < 1 { 1 } else { $t.left }) }
+              }
+            })
+          "resume" => (start-timer $state.paused $state)
+          "cancel" => {
+            notice-cancel "timer"
+            log "clockapp: timer cancelled"
+            $state | merge { paused: 0, note: "", gen: ($state.gen + 1) }
+          }
+          "add" => (add-alarm $state $ev)
+          "rep" => (match ($ev.col >= 0) {
+              true => ($state | merge { rep: (rep-of $ev.col) })
+              _ => $state
+            })
+          _ => {
+            let head = ($ev.id | split "-" | first)
+            match $head {
+              "del" => {
+                let n = (notice-cancel (id-after $ev.id))
+                log ("clockapp: alarm #" + (str (id-after $ev.id)) + " deleted (" + (str $n) + ")")
+                $state
+              }
+              "on" => {
+                let a = ((alarms-of) | find (fn [x] { $x.id == (id-after $ev.id) }))
+                match $a {
+                  nothing => $state
+                  $r => {
+                    notice-enable $r.id (not $r.enabled)
+                    log ("clockapp: alarm #" + (str $r.id) + " " + (match $r.enabled { true => "off"; _ => "on" }))
+                    $state
+                  }
+                }
+              }
+              _ => $state
+            }
+          }
+        }
+      })
+  })
+"clockapp: closed"

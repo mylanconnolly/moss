@@ -1,0 +1,25 @@
+# The notices-set-for-later drill's unit (scripts/timecheck.msh): a unit
+# of the session template only in a session of drill set 5 (profile
+# noticetime), eager and essential, so its end is the session's. It
+# posts as itself, holds the control end (to see every notice and every
+# one waiting, and to turn do not disturb on), and its init, to start
+# timepost and the Clock. And the display, font and display control, to
+# set the session's text scale to 1.0 for the Clock's second look.
+{
+  image:     mshrun
+  script:    scripts/timecheck.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: true
+  drill:     5
+  give: [
+    { tag: notices, unit: noticesvc }
+    { tag: noticectl, unit: noticesvc, control: true }
+    { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: display_control, session: true }
+    { tag: font, session: true }
+    { tag: locale, session: true }
+  ]
+}

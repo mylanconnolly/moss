@@ -1,22 +1,24 @@
 # fmt-time
 
-Write the time now the way a locale writes it.
+Write the time of day, now or at an instant, the way a locale writes it.
 
 ```sig
-fmt-time [locale?: string]
+fmt-time [locale?: string, at?: int]
     -> ok string | err string
 ```
 
-`fmt-time` asks the locale service for the time of day now, written
-in a locale's medium pattern: twelve hours with a day period or
-twenty-four, as the locale does. It takes no time: it always formats
-the present moment, read from the system's clock in UTC.
+`fmt-time` asks the locale service for the time of day, written in a
+locale's medium pattern: twelve hours with a day period or
+twenty-four, as the locale does, in the session's time zone. Without
+`at` it is the present moment, read from the system's clock; with it,
+that instant (a time a notice is set for, a time kept in a file).
 
 ## Arguments
 
 | Argument | |
 |---|---|
-| `locale` | Optional. A locale tag such as `de-DE`. Left out, the session's locale. A tag the system has no data for uses the first locale of the same language. |
+| `locale` | Optional. A locale tag such as `de-DE`. Left out (or `""`), the session's locale. A tag the system has no data for uses the first locale of the same language. |
+| `at` | Optional. An instant in Unix seconds (`(time-now).unix`, a scheduled notice's `due`). Left out, now. |
 
 ## Answers
 
@@ -32,6 +34,7 @@ or the service did not answer.
 (fmt-time)?
 match (fmt-time "en-US") { ok $t => $t; err _ => "" }
 match (fmt-time) { ok $t => echo ("time: " + $t); err $e => echo ("time: (" + $e + ")") }
+(notice-scheduled) | map { (fmt-time "" $it.due)? }
 ```
 
 ## Needs

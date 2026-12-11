@@ -1,15 +1,15 @@
 # fmt-date
 
-Write today's date the way a locale writes it.
+Write a date, today's or an instant's, the way a locale writes it.
 
 ```sig
-fmt-date [locale?: string, width?: string]
+fmt-date [locale?: string, width?: string, at?: int]
     -> ok string | err string
 ```
 
-`fmt-date` asks the locale service for the date now, written in a
-locale's pattern. It takes no date: it always formats the present
-moment, read from the system's clock in UTC.
+`fmt-date` asks the locale service for a date, written in a locale's
+pattern, in the session's time zone. Without `at` it is today, read
+from the system's clock; with it, the date of that instant.
 
 ## Arguments
 
@@ -17,6 +17,7 @@ moment, read from the system's clock in UTC.
 |---|---|
 | `locale` | Optional. A locale tag such as `de-DE`. Left out, the session's locale. A tag the system has no data for uses the first locale of the same language. |
 | `width` | Optional. `long` for the locale's long pattern. Left out, or any other word, the medium pattern. |
+| `at` | Optional. An instant in Unix seconds. Left out, now. |
 
 ## Answers
 

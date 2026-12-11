@@ -43,7 +43,7 @@ On the dock:
 From **Applications…** only: **Activity** (what is running, what it
 costs, and a way to stop an application), **Logs** (the machine's
 log, this boot's and the ones before; an administrator's only), **Nodes** (other moss machines
-pooled with this one), **Pictures**, **Help**, **Calendar**, **Calculator**,
+pooled with this one), **Pictures**, **Help**, **Calendar**, **Clock**, **Calculator**,
 **Users**, **Disks**, **Permissions** and **Software Update** (an administrator's; see [Updating](updating.md)).
 
 ### Help
@@ -241,6 +241,34 @@ where your language's region is.
 
 It shows the month and nothing more: there are no events or
 reminders, and nothing to pick a date for.
+
+### The Clock
+
+**Clock**, under Applications, has three tabs.
+
+- **Clock**: the time in large figures, the date, and your time zone,
+  with **Change time zone…**, which opens Settings.
+- **Timer**: type minutes and seconds and press **Start**, or press 1,
+  5, 10 or 25 min to start at once. While it runs it shows the time
+  left and when it will be up, with **Pause** and **Cancel**. When it is
+  up a notice says so ("Timer: 5 min is up") with a **Dismiss** button.
+- **Alarms**: each alarm's time, how often (**Once**, **Every day**,
+  **Weekdays**), a switch to turn it off without deleting it, and a
+  cross that deletes it. Type a time (`07:00`, 24 hours), choose how
+  often, and press **Add alarm**. When an alarm comes its notice has
+  **Snooze 10 min** and **Dismiss**.
+
+A timer and an alarm are notices set for later in your session's
+notice service (see [Notices](notices.md)), so they come with the
+Clock closed, and after you sign out and in again; one that came while
+you were signed out comes at your next sign-in, saying when it was
+due. The Clock keeps no list of its own: it shows what the service
+holds. Its timers and alarms come even with do not disturb on, as an
+alarm clock does: its unit file lets it, and no other application's
+does. Muting the Clock in Settings keeps them quiet.
+
+A paused timer is kept only while the Clock's window is open. There is
+no stopwatch.
 
 ### The time zone
 

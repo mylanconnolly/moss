@@ -1,7 +1,8 @@
 # The session's notice service: the user's list of notices, who posted
-# each, the answers waited for, and the history kept in the home. One
-# per graphical session, started by the first unit file that gives it
-# (lazy), and gone with the session.
+# each, the answers waited for, the notices set for a later time, and
+# the history kept in the home. One per graphical session, started with
+# it (eager: a notice set for later must come when it is due, whoever
+# else is running), and gone with the session.
 #
 # `named: true`: this init holds the service's channel alone. A unit
 # whose file gives `{ tag: notices, unit: noticesvc }` is introduced to
@@ -12,14 +13,18 @@
 #
 # Its view is one folder of the home, made if it is not there, and
 # nothing else of the user's files. The home's fullness it reads from
-# that view (`statfs`, the home filesystem's own figures).
+# that view (`statfs`, the home filesystem's own figures). The locale
+# service is how it knows the user's time zone, for a notice set for a
+# time of day ("07:00" where the user is).
 {
-  image:  noticesvc
-  named:  true
-  grant:  [log]
-  budget: { user: 8mb }
+  image:    noticesvc
+  named:    true
+  grant:    [log]
+  budget:   { user: 8mb }
+  profiles: [session]
   give: [
     { tag: view, fs: "state/notices", ro: false, mkdir: true }
+    { tag: locale, session: true, optional: true }
     # The way to the machine's notices: the session manager's end that
     # gives a subscription to the hub for this user's audience. Not in
     # a session whose manager holds no hub.

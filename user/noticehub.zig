@@ -173,8 +173,8 @@ fn serve(r: usys.IpcResult) void {
         switch (req) {
             .introduce => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .poster),
             .introduce_control => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .issuer),
-            // There is no preferences end here.
-            .introduce_prefs => introReply(.refused, 0),
+            // There is no preferences end here, and no alarms.
+            .introduce_prefs, .introduce_alarms => introReply(.refused, 0),
         }
         return;
     }

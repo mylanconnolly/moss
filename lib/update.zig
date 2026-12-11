@@ -186,6 +186,30 @@ const good =
     \\}
 ;
 
+/// Automatic update checks (an administrator's setting, off by
+/// default): whether one is due now, `last` the Unix second the last
+/// one was made (0: never). At most once a day; a last check later than
+/// now (the clock was set back, or was wrong then) is not waited out.
+pub const auto_every_s: i64 = 24 * 3600;
+
+pub fn autoCheckDue(last: i64, now: i64) bool {
+    if (last <= 0) return true;
+    if (now < last) return true;
+    return now - last >= auto_every_s;
+}
+
+test "an automatic check comes at most once a day" {
+    const t: i64 = 1_796_000_000;
+    try std.testing.expect(autoCheckDue(0, t));
+    try std.testing.expect(!autoCheckDue(t, t));
+    try std.testing.expect(!autoCheckDue(t, t + 3600));
+    try std.testing.expect(!autoCheckDue(t, t + auto_every_s - 1));
+    try std.testing.expect(autoCheckDue(t, t + auto_every_s));
+    try std.testing.expect(autoCheckDue(t, t + 3 * auto_every_s));
+    // The clock set back past the last check: not waited out.
+    try std.testing.expect(autoCheckDue(t, t - 60));
+}
+
 test "a manifest reads" {
     var scratch: [32 << 10]u8 = undefined;
     const m = parse(good, &scratch).ok;

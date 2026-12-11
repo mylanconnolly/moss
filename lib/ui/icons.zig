@@ -5,7 +5,7 @@
 const std = @import("std");
 const path = @import("iconpath.zig");
 const Segment = path.Segment;
-pub const Icon = enum { folder, file, home, settings, terminal, grid, up, refresh, lock, back, network, close, activity, console, moss, forward, go, add, bookmark, bookmarks, find, zoom_out, zoom_in, info, caret_back, calendar, calculator, users, disks, shield, image, help, globe, edit, bell, bell_slash };
+pub const Icon = enum { folder, file, home, settings, terminal, grid, up, refresh, lock, back, network, close, activity, console, moss, forward, go, add, bookmark, bookmarks, find, zoom_out, zoom_in, info, caret_back, calendar, calculator, users, disks, shield, image, help, globe, edit, bell, bell_slash, clock };
 pub fn parse(name: []const u8) ?Icon {
     if (std.mem.eql(u8, name, "file-text")) return .file;
     if (std.mem.eql(u8, name, "house")) return .home;
@@ -37,6 +37,8 @@ pub fn parse(name: []const u8) ?Icon {
     if (std.mem.eql(u8, name, "note-pencil")) return .edit;
     // The bar's bell while do not disturb is on (notices, round 3).
     if (std.mem.eql(u8, name, "bell-slash")) return .bell_slash;
+    // The Clock (notices, round 6): an alarm clock, drawn here.
+    if (std.mem.eql(u8, name, "alarm")) return .clock;
     return std.meta.stringToEnum(Icon, name);
 }
 fn segments(icon: Icon) []const Segment {
@@ -58,6 +60,7 @@ fn segments(icon: Icon) []const Segment {
         .moss => path.fromSvg(@embedFile("branding/moss.svg")),
         .bell => path.fromSvg(@embedFile("branding/bell.svg")),
         .bell_slash => path.fromSvg(@embedFile("branding/bell-slash.svg")),
+        .clock => path.fromSvg(@embedFile("branding/clock.svg")),
         .caret_back => path.fromSvg(@embedFile("phosphor/regular/caret-left.svg")),
         .forward => path.fromSvg(@embedFile("phosphor/regular/caret-right.svg")),
         .go => path.fromSvg(@embedFile("phosphor/regular/arrow-right.svg")),

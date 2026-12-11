@@ -37,6 +37,7 @@ const ui = mosslib.ui;
 const nv = mosslib.noticeview;
 const wf = @import("windowframe.zig");
 const nc = @import("noticecmds.zig");
+const localecmds = @import("localecmds.zig");
 const apps = @import("appsclient.zig");
 
 const R_UI = wf.R_UI;
@@ -92,6 +93,9 @@ const Entry = struct {
     read: bool = false,
     /// The service's stamp: may it show as a banner.
     banner: bool = false,
+    /// A notice set for a later time that came due late: "was due 7:00
+    /// AM", drawn where how long ago would be (`noticeview.dueText`).
+    late: Str(40) = .{},
 };
 const max_entries = 200;
 
@@ -265,6 +269,12 @@ fn readRows() bool {
             else => {},
         };
         e.at = @intCast(@max(int(r, "at"), 0));
+        const late = int(r, "late");
+        if (late > 0) {
+            var tb: [24]u8 = undefined;
+            var lb: [40]u8 = undefined;
+            e.late.set(nv.dueText(&lb, localecmds.timeAt(&tb, @divFloor(late, 1000))));
+        }
         e.read = if (r.get("read")) |rv| rv == .bool and rv.bool else false;
         // No stamp is no banner: the bar never decides one for itself.
         e.banner = if (r.get("banner")) |bv| bv == .bool and bv.bool else false;
@@ -402,7 +412,7 @@ fn drawEntry(e: *const Entry, x: usize, y: usize, w: usize, banner: bool, bg: u3
     // close control at the right.
     wf.drawIcon(x + P, y + P + (head -| icon) / 2, icon, o.icon, p.text_muted);
     var ab: [16]u8 = undefined;
-    const ago = nv.ago(&ab, wallNow(), e.at);
+    const ago = if (e.late.len > 0) e.late.get() else nv.ago(&ab, wallNow(), e.at);
     const close_x = x + w -| (P + icon);
     const ago_w = wf.strW(R_UI, ago);
     const name_x = x + P + icon + P / 2;

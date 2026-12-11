@@ -1,6 +1,6 @@
 //! noticesvc — the session's notice service: one per signed-in
-//! graphical session, started by the session's init the first time a
-//! unit file gives it, and gone with the session.
+//! graphical session, started with it (eager: what is set for later
+//! must come with nobody asking), and gone with the session.
 //!
 //! It owns the user's list of notices (lib/notice.zig is the list and
 //! its limits), says which program posted each, holds a poster's wait
@@ -46,6 +46,21 @@
 //! the home's own figures (`statfs` on this service's view of it, which
 //! the home's filesystem service answers), as origin `system`, `home`.
 //!
+//! Notices set for a later time (lib/noticetime.zig, round 6): a poster
+//! hands the service a notice and a time ("at" a wall time in the
+//! user's zone, or "in" a wait on the monotonic clock) and may exit; the
+//! service shows it, as that poster's, when it is due. The plan is kept
+//! beside the history (`state/notices/scheduled.msh`), so it survives
+//! sign-out; one whose time passed while the session was down comes due
+//! at the next start, marked late. The user's zone is the locale
+//! service's (the session's `locale` end): the service asks it what the
+//! offset is at an instant, and every second what the zone is, and
+//! works every "at" out again when it changes. A notice that came due
+//! carries the service's own buttons (`Snooze N min`, `Dismiss`), which
+//! the service carries out itself, its poster gone or not. A poster
+//! introduced with `alarms: true` (the Clock) may make one break through
+//! do not disturb; no other end can.
+//!
 //! What it logs: ids, who posted, sizes. Never a title or a body: a
 //! notice may hold private text.
 
@@ -56,6 +71,7 @@ const boot = @import("boot.zig");
 const fsc = @import("fsclient.zig");
 const mosslib = @import("mosslib");
 const notice = mosslib.notice;
+const nt = mosslib.noticetime;
 const hub = mosslib.hub;
 const mshl = mosslib.mshl;
 const hubclient = @import("hubclient.zig");
@@ -96,6 +112,9 @@ const Conn = struct {
     badge: u64 = 0,
     name: notice.Str(notice.max_name) = .{},
     kind: notice.EndKind = .poster,
+    /// Introduced with `alarms: true`: its notices set for later may
+    /// break through do not disturb.
+    alarms: bool = false,
     buf_va: u64 = 0,
     buf_len: usize = 0,
 };
@@ -116,7 +135,7 @@ fn connOf(badge: u64) ?*Conn {
 /// file it under the name, and hand init the end. Our copy is dropped
 /// at once: the client's is then the only one, and its death is the
 /// badge's (`client_dead`).
-fn introduce(name: []const u8, kind: notice.EndKind) void {
+fn introduce(name: []const u8, kind: notice.EndKind, alarms: bool) void {
     const slot = for (&conns) |*c| {
         if (!c.used) break c;
     } else {
@@ -134,11 +153,11 @@ fn introduce(name: []const u8, kind: notice.EndKind) void {
         introReply(.refused, 0);
         return;
     }
-    slot.* = .{ .used = true, .badge = next_badge, .kind = kind };
+    slot.* = .{ .used = true, .badge = next_badge, .kind = kind, .alarms = alarms };
     slot.name.set(name);
     introReply(.introduced, minted.data[1]);
     _ = usys.capDrop(minted.data[1]);
-    logf("noticesvc: {s} introduced ({s})", .{ name, @tagName(kind) });
+    logf("noticesvc: {s} introduced ({s}{s})", .{ name, @tagName(kind), if (alarms) ", may set alarms" else "" });
 }
 
 fn connGone(badge: u64) void {
@@ -479,9 +498,10 @@ fn serve(r: usys.IpcResult) void {
         };
         var nb: [24]u8 = undefined;
         switch (req) {
-            .introduce => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .poster),
-            .introduce_control => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .control),
-            .introduce_prefs => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .prefs),
+            .introduce => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .poster, false),
+            .introduce_control => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .control, false),
+            .introduce_prefs => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .prefs, false),
+            .introduce_alarms => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .poster, true),
         }
         return;
     }
@@ -555,7 +575,12 @@ fn serve(r: usys.IpcResult) void {
             const deadline: u64 = if (q.timeout_ms == 0) 0 else usys.nowMs() + @min(q.timeout_ms, 24 * 3600 * 1000);
             hold(c, r.token, .{ .kind = .answer, .id = q.id, .deadline = deadline });
         },
-        .rows => answerData(c, store.listValue(arena.allocator(), null, &prefs) catch return refuse(.too_big)),
+        .rows => {
+            // The bar has read the list once: what comes due now is new
+            // to it, and banners.
+            bar_primed = true;
+            answerData(c, store.listValue(arena.allocator(), null, &prefs) catch return refuse(.too_big));
+        },
         .seen => |q| {
             const n = store.seen(q.id);
             reply(.{ .done = .{ .n = n } });
@@ -573,6 +598,7 @@ fn serve(r: usys.IpcResult) void {
             const i = store.press(q.id, buf[0..q.len]) catch |e| return refuse(notice.refusalOf(e));
             reply(.{ .done = .{ .n = 1 } });
             logf("noticesvc: #{d} answered with its button {d}", .{ q.id, i });
+            if (store.find(q.id)) |n| if (n.owned) ownedButton(n, i);
             changed();
         },
         .changes => |q| {
@@ -617,7 +643,224 @@ fn serve(r: usys.IpcResult) void {
             logf("noticesvc: all {d} dismissed (by {s})", .{ n, c.name.get() });
             changed();
         },
+        .schedule => |q| {
+            const buf = bufOf(c) orelse return refuse(.no_buffer);
+            if (q.len > buf.len) return refuse(.malformed);
+            const d = nt.decode(buf[0..q.len]) catch |e| return refuse(notice.refusalOf(e));
+            if (d.when.how == .at and !zoneKnown()) {
+                // The first look at the zone may not have come yet.
+                zone_next_ms = 0;
+                zonePoll();
+                if (!zoneKnown()) return refuse(if (loc_ok) .no_clock else .no_zone);
+            }
+            const added = plan.add(c.name.get(), c.alarms, d.spec, d.when, d.opts, nowPair(), theZone()) catch |e| {
+                const why = notice.refusalOf(e);
+                logf("noticesvc: refused a schedule from {s}: {s}", .{ c.name.get(), @tagName(why) });
+                return refuse(why);
+            };
+            // On the home before the answer: a program that sets one and
+            // ends the session at once (signs out) must find it there.
+            writePlan();
+            reply(.{ .posted = .{ .id = added.id, .replaced = @intFromBool(added.replaced) } });
+            const it = plan.find(added.id).?;
+            logf("noticesvc: scheduled #{d} for {s} ({s} {s}, in {d} s{s}; title {d} bytes){s}", .{ added.id, c.name.get(), @tagName(d.when.how), @tagName(d.when.repeat), it.left(nowPair()), if (d.opts.alarm) ", an alarm" else "", d.spec.title.len, if (added.replaced) " replacing" else "" });
+        },
+        .scheduled => answerData(c, plan.listValue(arena.allocator(), if (c.kind == .control) null else c.name.get(), nowPair()) catch return refuse(.too_big)),
+        .cancel => |q| {
+            var key: []const u8 = "";
+            if (q.id == 0) {
+                const buf = bufOf(c) orelse return refuse(.no_buffer);
+                if (q.key_len == 0 or q.key_len > @min(buf.len, notice.max_key)) return refuse(.key_long);
+                key = buf[0..q.key_len];
+            }
+            const n = plan.cancel(if (c.kind == .control) null else c.name.get(), q.id, key);
+            if (n > 0) writePlan();
+            reply(.{ .done = .{ .n = n } });
+            if (n > 0) logf("noticesvc: {s} cancelled {d} scheduled", .{ c.name.get(), n });
+        },
+        .enable => |q| {
+            const did = plan.enable(if (c.kind == .control) null else c.name.get(), q.id, q.on != 0, nowPair(), theZone()) catch |e| return refuse(notice.refusalOf(e));
+            if (did) writePlan();
+            reply(.{ .done = .{ .n = @intFromBool(did) } });
+            if (did) logf("noticesvc: scheduled #{d} switched {s} (by {s})", .{ q.id, if (q.on != 0) "on" else "off", c.name.get() });
+        },
     }
+}
+
+// ------------------------------------------------------------ later
+
+var plan: nt.Plan = .{};
+var plan_serial: u64 = 1;
+const plan_name = "scheduled.msh";
+const plan_tmp = "scheduled.tmp";
+const plan_bad = "scheduled.bad";
+var plan_failed = false;
+/// The bar has read the rows once (or long enough has passed): a notice
+/// that comes due at the session's start would otherwise be in the
+/// list before the bar first looked, and get no banner.
+var bar_primed = false;
+var started_ms: u64 = 0;
+const prime_wait_ms = 10_000;
+
+fn nowPair() nt.Now {
+    const w = usys.wallMs();
+    return .{ .wall = if (w) |x| @intCast(x / 1000) else null, .mono_ms = usys.nowMs() };
+}
+
+/// The user's zone, from the locale service: its own end, registered
+/// for a badge and a buffer of its own.
+var loc_chan: u64 = 0;
+var loc_buf: [*]u8 = undefined;
+var loc_ok = false;
+var zone_name: [48]u8 = undefined;
+var zone_len: usize = 0;
+var zone_seen = false;
+var zone_next_ms: u64 = 0;
+var zone_failed_said = false;
+
+fn localeSetup(ch: u64) void {
+    if (ch == 0) return;
+    loc_chan = ch;
+    switch (usys.callTypedCap(shared.LocaleReq, shared.LocaleResp, ch, .register, 0)) {
+        .ok => |ok| if (ok.rep == .registered and ok.cap != 0) {
+            loc_chan = ok.cap;
+        },
+        .err => return,
+    }
+    const sh = usys.shmCreate(1);
+    if (sh.err != .ok) return;
+    const m = usys.shmMap(sh.data[0]);
+    if (m.err != .ok) return;
+    loc_buf = @ptrFromInt(m.data[0]);
+    switch (usys.callTypedCap(shared.LocaleReq, shared.LocaleResp, loc_chan, .attach_buf, sh.data[0])) {
+        .ok => |ok| loc_ok = ok.rep == .ok,
+        .err => {},
+    }
+}
+
+fn zoneKnown() bool {
+    return loc_ok and zone_seen;
+}
+
+fn offsetAt(_: *anyopaque, unix: i64) i64 {
+    if (!loc_ok) return 0;
+    return switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, loc_chan, .{ .at = .{ .unix = @bitCast(unix) } }, 0)) {
+        .ok => |r| switch (r) {
+            .now => |n| @bitCast(n.offset),
+            else => 0,
+        },
+        .err => 0,
+    };
+}
+
+var zone_ctx: u8 = 0;
+fn theZone() nt.Zone {
+    return .{ .ctx = &zone_ctx, .offsetAt = offsetAt };
+}
+
+/// Once a second: which zone the session is in. A change (Settings, a
+/// first look at the start) works every "at" out again.
+fn zonePoll() void {
+    if (!loc_ok) return;
+    const now = usys.nowMs();
+    if (now < zone_next_ms) return;
+    zone_next_ms = now + 1000;
+    const r = switch (usys.callTyped(shared.LocaleReq, shared.LocaleResp, loc_chan, .now, 0)) {
+        .ok => |rep| switch (rep) {
+            .now => |n| n,
+            else => {
+                // The machine does not know the time yet.
+                return;
+            },
+        },
+        .err => {
+            if (!zone_failed_said) warnf("noticesvc: the locale service has gone; times of day stay as they were set", .{});
+            zone_failed_said = true;
+            loc_ok = false;
+            return;
+        },
+    };
+    const text = loc_buf[0..@min(@as(usize, @intCast(r.flags >> 1)), 4096)];
+    const name = std.mem.sliceTo(text, '\n');
+    if (zone_seen and std.mem.eql(u8, name, zone_name[0..zone_len])) return;
+    const first = !zone_seen;
+    zone_len = @min(name.len, zone_name.len);
+    @memcpy(zone_name[0..zone_len], name[0..zone_len]);
+    zone_seen = true;
+    if (plan.rezone(theZone()) or !first) logf("noticesvc: the zone is {s}; times of day follow it", .{zone_name[0..zone_len]});
+}
+
+/// What is due now comes into the list, as its sender's. Held until the
+/// zone is known (an "at" read back from the file is worked out in it
+/// first) and the bar has looked once.
+fn fireDue() void {
+    if (plan.n == 0) return;
+    // (A machine that does not know the time has no zone to wait for:
+    // its waits still come.)
+    if (loc_ok and !zone_seen and usys.wallMs() != null) return;
+    if (!bar_primed and usys.nowMs() < started_ms + prime_wait_ms) return;
+    var f: nt.Fire = undefined;
+    var k: usize = 0;
+    while (k < 16 and plan.takeDue(nowPair(), theZone(), &f)) : (k += 1) {
+        const late_ms: u64 = if (f.late > 0) @as(u64, @intCast(f.late)) * 1000 else 0;
+        const id = store.putScheduled(f.item.sender.get(), f.item.spec(), wallMs(), .{ .snooze_min = f.item.snooze_min, .dismiss = f.item.dismiss, .alarm = f.item.alarm, .late_ms = late_ms }) orelse {
+            warnf("noticesvc: scheduled #{d} from {s} came due and the list is full of live notices; it is dropped", .{ f.item.id, f.item.sender.get() });
+            continue;
+        };
+        logf("noticesvc: scheduled #{d} from {s} came due as #{d}{s}{s}", .{ f.item.id, f.item.sender.get(), id, if (f.late > 0) " (late)" else "", if (f.item.alarm) " (an alarm)" else "" });
+    }
+    if (k > 0) changed();
+}
+
+/// A button of the service's own was pressed on a notice that came due:
+/// `snooze` sets it again (`dismiss` was carried out by the press).
+fn ownedButton(n: *const notice.Notice, i: u8) void {
+    if (i >= n.nbuttons or !n.buttons[i].id.eql("snooze") or n.snooze_min == 0) return;
+    const s = plan.snooze(n.sender.get(), n, n.snooze_min, nowPair(), theZone()) catch |e| {
+        warnf("noticesvc: #{d} could not be snoozed: {s}", .{ n.id, @tagName(notice.refusalOf(e)) });
+        return;
+    };
+    logf("noticesvc: #{d} snoozed {d} min as scheduled #{d}", .{ n.id, n.snooze_min, s.id });
+}
+
+fn loadPlan() void {
+    settleTmp(plan_tmp, plan_name);
+    const text = fsc.readWhole(view, vbuf, plan_name, &text_mem) orelse {
+        if (fsc.fsStat(view, vbuf, plan_name) != null) {
+            warnf("noticesvc: the notices set for later in state/notices are too large to be this service's; none are kept (kept as {s})", .{plan_bad});
+            putAsideAs(plan_name, plan_bad);
+        }
+        return;
+    };
+    arena.reset();
+    var it = mshl.Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = undefined, .call = noHost });
+    const v = it.parseData(text) catch {
+        warnf("noticesvc: the notices set for later in state/notices are not data this service wrote; none are kept (kept as {s})", .{plan_bad});
+        putAsideAs(plan_name, plan_bad);
+        return;
+    };
+    plan.load(v) catch {
+        warnf("noticesvc: the notices set for later in state/notices are not as this service keeps them; none are kept (kept as {s})", .{plan_bad});
+        putAsideAs(plan_name, plan_bad);
+        return;
+    };
+    plan_serial = plan.serial;
+    logf("noticesvc: {d} notices set for later read", .{plan.n});
+}
+
+fn writePlan() void {
+    plan_serial = plan.serial;
+    if (view == 0) return;
+    arena.reset();
+    const v = plan.fileValue(arena.allocator(), nowPair()) catch return;
+    if (writeValue(v, plan_tmp, plan_name)) |why| {
+        if (!plan_failed) warnf("noticesvc: the notices set for later could not be written ({s}); they hold until sign-out, and are tried again at the next change", .{why});
+        plan_failed = true;
+        return;
+    }
+    if (plan_failed) logf("noticesvc: the notices set for later are written again", .{});
+    plan_failed = false;
+    debugf("noticesvc: {d} notices set for later written", .{plan.n});
 }
 
 // ------------------------------------------------------------ machine notices
@@ -760,7 +1003,11 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
         vbuf = @ptrFromInt(fsc.attachBuf(view).va);
         loadPrefs();
         loadHistory();
+        loadPlan();
     } else warnf("noticesvc: no folder for the history; the list lasts until sign-out", .{});
+    started_ms = usys.nowMs();
+    localeSetup(setup.cap(.locale));
+    if (!loc_ok) warnf("noticesvc: no way to the session's time zone; a notice set for a time of day is refused (a wait still works)", .{});
     feed_chan = setup.cap(.hubfeed);
     if (feed_chan == 0) logf("noticesvc: no way to the machine's notices in this session (the session manager holds no hub)", .{});
     // Nobody pumps us: a timer interrupts the recv.
@@ -778,15 +1025,20 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
                 const expired = store.expire(wallMs());
                 if (expired > 0) logf("noticesvc: {d} expired", .{expired});
                 changed();
+                zonePoll();
+                fireDue();
                 hubSync();
                 homeCheck();
                 settle();
                 if (dirty) writeHistory();
                 if (prefs_dirty) writePrefs();
+                if (plan.serial != plan_serial) writePlan();
             },
             .peer_dead => {
                 if (dirty) writeHistory();
                 if (prefs_dirty) writePrefs();
+                // Each wait written by the wall time it is due now.
+                if (plan.n > 0 or plan.serial != plan_serial) writePlan();
                 usys.exit(0);
             },
             .client_dead => connGone(r.badge),

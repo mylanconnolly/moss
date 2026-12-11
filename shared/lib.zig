@@ -1518,11 +1518,17 @@ pub const cap_tag_count = 55;
 /// true` give as `introduce_prefs`: its preferences end, narrower than
 /// control. The tags' values are far from any service's own requests,
 /// which arrive on the same channel from others' badges.
-pub const IntroTag = enum(u64) { introduce = 0x6e_6f_74_69_63_65, introduce_control = 0x6e_6f_74_69_63_66, introduce_prefs = 0x6e_6f_74_69_63_67 };
+///
+/// An `alarms: true` give is introduced as `introduce_alarms`: a
+/// poster's end that may also set alarms (the notice service lets that
+/// end's notices set for a later time break through do not disturb).
+/// A service with no such thing treats it as a poster's, or refuses.
+pub const IntroTag = enum(u64) { introduce = 0x6e_6f_74_69_63_65, introduce_control = 0x6e_6f_74_69_63_66, introduce_prefs = 0x6e_6f_74_69_63_67, introduce_alarms = 0x6e_6f_74_69_63_68 };
 pub const IntroReq = union(IntroTag) {
     introduce: struct { a: u64, b: u64, c: u64 },
     introduce_control: struct { a: u64, b: u64, c: u64 },
     introduce_prefs: struct { a: u64, b: u64, c: u64 },
+    introduce_alarms: struct { a: u64, b: u64, c: u64 },
 };
 pub const IntroResp = union(enum(u64)) {
     /// The end for that unit is attached.
@@ -1586,6 +1592,21 @@ pub const NoticeReq = union(enum(u64)) {
     sources: void,
     /// Dismiss every live notice. -> done { n }.
     dismiss_all: void,
+    // Notices set for a later time (lib/noticetime.zig, round 6).
+    /// A poster's: set the notice in buf[0..len] (noticetime's wire
+    /// form: when, how it repeats, its options, then the notice) to
+    /// appear later, as this poster's; the poster may exit. A key it
+    /// used on one waiting replaces that one. -> posted { id }.
+    schedule: struct { len: u64 },
+    /// What is waiting: a poster's own, the control end's every one
+    /// (with its sender), as mshl data in buf. -> data.
+    scheduled: void,
+    /// Cancel one waiting: `id`, or (id 0) the one with the key in
+    /// buf[0..key_len]; a poster its own only. -> done { n }.
+    cancel: struct { id: u64, key_len: u64 },
+    /// Switch one waiting on (1) or off (0); a poster its own only.
+    /// -> done { n }: 1 when it changed.
+    enable: struct { id: u64, on: u64 },
 };
 pub const NoticeResp = union(enum(u64)) {
     /// The notice's id; `replaced` 1 when a key updated one in place.
@@ -2281,8 +2302,8 @@ pub const LocaleReq = union(enum(u64)) {
     /// The client's request/response buffer (a shm cap). Attached once.
     attach_buf: void,
     /// Format a value and write the result back into the buffer. `arg` is
-    /// the value — f64 bits (number/money) or an i64 (int); ignored for
-    /// date/time. `meta` packs the rest (a typed message holds only its tag
+    /// the value — f64 bits (number/money) or an i64 (int); for date/time
+    /// an instant to format (Unix seconds as an i64), 0 for now. `meta` packs the rest (a typed message holds only its tag
     /// plus three payload words, so the small fields share one):
     /// `kind` in bits 0..7 (0 number, 1 int, 2 money, 3 date, 4 time),
     /// `taglen` in bits 8..31 (the locale tag is `buf[0..taglen]`, empty =
@@ -3665,7 +3686,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

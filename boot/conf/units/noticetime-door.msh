@@ -1,0 +1,16 @@
+# The notices-set-for-later drill's front door (profile noticetime): no
+# form, no person. It signs alice in twice: the first session sets
+# notices for later (and leaves one waiting), the second finds it come.
+# Essential: when it is done, the boot is.
+{
+  image:     mshrun
+  script:    scripts/noticetime-door.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [noticetime]
+  essential: true
+  after:     apply
+  give: [
+    { tag: sess, unit: usersvc-noticetime }
+  ]
+}

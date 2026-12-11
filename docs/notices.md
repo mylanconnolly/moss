@@ -33,6 +33,14 @@ about ("Network", "System", "Temperature", "Storage"), and obey do not
 disturb and muting the same way, except that a critical one still
 shows.
 
+A notice can also be set for later: "Tea is ready" in ten minutes, "Wake
+up" at 07:00 every weekday. The program that sets it may close; the
+notice comes when it is due, as that program's, and waits in your home
+across sign-out. The **Clock** sets its timers and alarms this way, and
+an alarm of the Clock's comes even with do not disturb on. If an
+administrator turns automatic update checks on, a notice says when
+there is a newer system.
+
 Other machines can tell you things too, if this machine's administrator
 chose to follow them: the machine notices of another node (its network,
 its failures, a battery running low there, a job that finished) come
@@ -50,13 +58,15 @@ followed until someone asks, and each machine decides what it shares.
                                  │    └─────────── Settings
                                  │          noticeprefs: do not disturb,
                                  ▼          muting, sources, clear all
-            your home: state/notices/history.msh, prefs.msh
+            your home: state/notices/history.msh, prefs.msh,
+                       scheduled.msh (what is set for later)
 ```
 
 **Who may post.** A program's unit file lists what it is handed. A
 program whose file says `{ tag: notices, unit: noticesvc }` can post;
 any other cannot. Today that is the Terminal (and so any script you
-run at its prompt), Calendar and Software Update. Software Update posts
+run at its prompt), Calendar, the Clock, Software Update and the
+session's update checker. Software Update posts
 when a check finds a newer system, and again (the same notice, updated)
 when one is installed and needs a restart; the restart is the window's
 own button.
@@ -290,6 +300,70 @@ nothing is posted.
 - A shell on the serial console has no notice service and no window:
   it posts nothing and says nothing about it.
 
+## Notices set for later
+
+```
+  a script ── notice-in 10m "Tea is ready" ──►  noticesvc  ──(10 min on)──► the list,
+  (may end at once)                             keeps it in                  as the
+  Clock ───── notice-at 07:00 "Alarm" ────────► scheduled.msh                script's
+              { repeat: weekdays, alarm: true }      ▲
+                                                     │ the zone, from the
+                                                     │ locale service
+```
+
+**Two kinds of time.** `notice-in` is a wait ("10m", "1h30m"), on the
+machine's steady clock: setting the wall clock does not move it.
+`notice-at` is a time of day where you are ("07:00", or a date and a
+time), and follows the clock: set the clock forward past it and it
+comes, set it back and it waits, change your time zone and 07:00 is
+still 07:00 where you are. A time of day may repeat: every day, every
+weekday (Monday to Friday) or every week.
+
+**Who sets it.** Any program that may post may set one, and it comes
+as that program's, whether the program is still running or not. Each
+program may have 50 waiting at once; one more is refused with the
+reason. A program lists, cancels and switches off only its own; the top
+bar's control end sees and cancels every one.
+
+**When the session is down.** What is waiting is kept in your home
+(`state/notices/scheduled.msh`, beside the history, written the same
+way). One whose time came while you were signed out comes at your next
+sign-in, once (a daily alarm missed three times comes once, and goes on
+from its next time), and where the notice says how long ago it came,
+it says when it was due instead: "was due 7:00 AM". The same is said of
+one that came because the clock was set past it.
+
+**Its buttons.** A notice set for later has no buttons of its
+program's, since the program may not be there to hear them. It may
+have the service's own instead, which the service carries out itself:
+**Snooze 10 min** (it comes again ten minutes on; the minutes are the
+program's choice, 1 to 60) and **Dismiss**, or Dismiss alone.
+
+**Alarms and do not disturb.** A notice marked `alarm` breaks through
+do not disturb, as an alarm clock does, and shows as a banner. Only a
+program whose unit file says so may mark one (`alarms: true` beside its
+notice service: today the Clock's); any other is refused, with the
+reason. Muting the Clock still keeps its alarms quiet: you named it.
+
+**The Clock.** Its timer and its alarms are notices set for later, so
+they come with the Clock closed, and the Clock keeps no list of its
+own: it shows what the service holds. See [The desktop](desktop.md).
+
+**Update available.** When an administrator turns on "Check
+automatically once a day" in Software Update (off unless they do), the
+session's update checker asks the update server once a day and, when
+there is something newer, posts "Update available: VERSION" with a
+button that opens Software Update. It is a notice like any other (from
+`updcheck`), and it installs nothing. See [Updating](updating.md).
+
+```msh
+notice-in 10m "Tea is ready"
+notice-at 07:00 "Wake up" { repeat: daily }
+notice-in 25m "Break" { key: "pomodoro", dismiss: true }
+notice-scheduled | map { $it.time + " " + $it.title + " in " + (str $it.left) + " s" }
+notice-cancel "pomodoro"
+```
+
 ## The commands
 
 For a program that posts:
@@ -300,6 +374,11 @@ For a program that posts:
 | [`notice-ask TITLE BODY BUTTONS [OPTIONS]`](commands/notice-ask.md) | Post one and wait: `ok BUTTON-ID`, or `err` with `dismissed`, `expired`, `timed-out`, `cleared` or `gone`. |
 | [`notice-list`](commands/notice-list.md) | This program's own, still in the list. |
 | [`notice-clear [ID or KEY]`](commands/notice-clear.md) | Clear one, or all of this program's. |
+| [`notice-in WAIT TITLE [BODY] [OPTIONS]`](commands/notice-in.md) | Set one for after a wait; answers `ok ID`. |
+| [`notice-at TIME TITLE [BODY] [OPTIONS]`](commands/notice-at.md) | Set one for a time of day (options: `repeat`, and as `notice-in`). |
+| [`notice-scheduled`](commands/notice-scheduled.md) | What is waiting: this program's own (every one, on the control end). |
+| [`notice-cancel ID or KEY`](commands/notice-cancel.md) | Take one back before it comes. |
+| [`notice-enable ID [on or off]`](commands/notice-enable.md) | Switch one off, keeping it, or on again. |
 
 At the Terminal's prompt:
 
@@ -390,6 +469,7 @@ capability. Nothing is printed or logged in the notice's place.
 | Rate | 10 at once, then 2 a second, a program; an update by key counts |
 | Critical | the system's only |
 | The list | 200 notices kept in all, live or not; the oldest no longer live goes first |
+| Set for later | 50 waiting a program, 200 in all; a wait from 1 second to a week; a snooze 1 to 60 minutes; no buttons or progress of the program's |
 
 **The control end.** `notice-changes` answers `{ serial, unread, live, quiet }`
 and can wait for the serial to move, so a reader learns of a new notice
@@ -412,6 +492,12 @@ second after a change. A file the service cannot read means do not
 disturb off and nothing muted, one line in the log, and the file kept
 as `prefs.bad`.
 
+**Set for later.** `state/notices/scheduled.msh` beside the history,
+written the same way when what is waiting changes, and at sign-out
+(each wait by the wall time it is then due). A file the service cannot
+read means nothing waiting, one line in the log, and the file kept as
+`scheduled.bad`.
+
 **What is logged.** A notice's id, who posted it and its sizes. Never a
 title or a body. Do not disturb going on or off, and a source muted or
 unmuted, with who asked.
@@ -424,8 +510,18 @@ unmuted, with who asked.
   the session is started again: the bar cannot get a new end to it
   (the top bar's line in the log says so).
 - Notices from your sessions on other machines are not followed: a
-  user has one session in the whole fabric at a time. A notice set for
-  a later time is a later part.
+  user has one session in the whole fabric at a time.
+- A notice set for later comes within a quarter of a second of its
+  time while the session is up. A wait whose session ended comes by the
+  wall time it was due then: a clock set while you were signed out
+  moves it.
+- A time zone change makes a time of day that is then past come at
+  once, late, rather than skip to its next day.
+- The Clock's paused timer lives in the Clock's window only: closing
+  the window forgets it. A running timer's notice has no progress.
+- Calendar has no events yet, so it has no reminders.
+- There are no quiet hours, and no repeat finer than weekly (no
+  "every second Tuesday").
 - A machine follows at most 8 nodes and keeps at most 16 notices of
   each; one past that is refused here (the link service's log says
   so) until one goes there.
@@ -463,8 +559,8 @@ unmuted, with who asked.
 ## Dig deeper
 
 - DESIGN.md, "Notices: the service, and how it knows who is posting",
-  "Notices: the machine's hub, and its sources" and "Notices across the
-  fabric".
+  "Notices: the machine's hub, and its sources", "Notices across the
+  fabric" and "Notices set for later, the Clock, and update checks".
 - `lib/notice.zig`: the list, its limits and its history, host-tested.
 - `lib/hub.zig`, the machine's hub: its set, audiences, the cursor, and
   the sources' rules (`Presence`, `homeGauge`, `heatGauge`), and across
@@ -473,6 +569,10 @@ unmuted, with who asked.
   `relayUrgency`) and the link's settings (`LinkConf`);
   `user/noticehub.zig`, the hub; `user/hubclient.zig`, a source's end;
   `user/hublink.zig`, the link to other nodes.
+- `lib/noticetime.zig`, what is set for later: the times (`localToUnix`
+  for a zone's skipped and repeated hours, `nextLocal`), the plan's
+  limits, `takeDue` (late marking, repeats), `rezone`, `snooze` and the
+  file, host-tested.
 - `user/noticesvc.zig`, the service; `user/noticecmds.zig`, the commands;
   `user/init.zig`'s `giveIntroduced`, the introduction.
 - `lib/notice.zig`'s `mayBanner` (the banner stamp), `endMay` (which end

@@ -189,7 +189,10 @@ script there in the view the unit gives it — a script as a unit, see
 init introduce each unit given it by the unit's name, and hand out its
 channel to nobody else: a `dial` or `launch` of it by name is refused
 (see [Notices](notices.md), its first user); `prefs: true` beside such
-a give asks for its preferences end instead of a poster's. The
+a give asks for its preferences end instead of a poster's, and `alarms:
+true` for a poster's end that may also set alarms (the notice service
+lets that end's notices set for later break through do not disturb:
+the Clock's). The
 machine's notice hub (`noticehub`) is the second such service: its
 `hubpost` give is a source's end, and `control: true` its issuer.
 `drill: true` (or `drill: N`, a drill set from 1 to 7) keeps a unit of

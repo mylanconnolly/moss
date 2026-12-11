@@ -136,7 +136,11 @@ fn zoneAt(unix: i64) tz.Info {
 
 fn nowDt() ?locale.DateTime {
     const ms = usys.wallMs() orelse return null;
-    const unix: i64 = @intCast(ms / 1000);
+    return dtAt(@intCast(ms / 1000));
+}
+
+/// An instant as the session's zone has it.
+fn dtAt(unix: i64) locale.DateTime {
     const c = civil.fromUnix(unix + zoneAt(unix).offset);
     return .{
         .year = c.year,
@@ -282,7 +286,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                     1 => s = loc.formatInt(&scratch, @as(i64, @bitCast(q.arg))),
                     2 => s = loc.formatMoney(&scratch, f64Of(q.arg), cbuf[taglen .. taglen + extra]),
                     3, 4 => {
-                        const dt = nowDt() orelse {
+                        // `arg`: an instant (Unix seconds) to format; 0 is now.
+                        const at: i64 = @bitCast(q.arg);
+                        const dt = (if (at > 0) dtAt(at) else nowDt()) orelse {
                             _ = usys.replyTyped(shared.LocaleResp, chan_h, .{ .loc_err = .{ .code = 10 } }, 0);
                             continue;
                         };

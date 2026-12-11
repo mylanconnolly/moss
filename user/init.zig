@@ -71,6 +71,10 @@ const Give = struct {
     /// than control (`IntroReq.introduce_prefs`). Only a `named: true`
     /// service mints one; for any other unit the give is not made.
     prefs: bool = false,
+    /// `alarms: true` beside a named unit: a poster's end that may also
+    /// set alarms (`IntroReq.introduce_alarms`: the notice service lets
+    /// that end's notices set for later break through do not disturb).
+    alarms: bool = false,
     pages: u64 = 1,
     ro: bool = true,
     allow: u32 = 0, // netview: a one-destination allowlist (v4), 0 = none
@@ -484,7 +488,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 continue;
             }
             const tag = std.meta.stringToEnum(shared.CapTag, str(gr.get("tag")) orelse continue) orelse continue;
-            var give: Give = .{ .tag = tag, .kind = .unit, .control = if (gr.get("control")) |cv| cv.asBool() else false, .prefs = if (gr.get("prefs")) |pv| pv.asBool() else false };
+            var give: Give = .{ .tag = tag, .kind = .unit, .control = if (gr.get("control")) |cv| cv.asBool() else false, .prefs = if (gr.get("prefs")) |pv| pv.asBool() else false, .alarms = if (gr.get("alarms")) |av| av.asBool() else false };
             if (gr.get("unit")) |x| {
                 give.name = poolDup(str(x) orelse continue);
                 // `pin: N` beside a unit: one pin of that pin driver.
@@ -908,8 +912,8 @@ fn giveOne(u: *Unit, g: Give) bool {
             if (!applicable(dep, 0)) return false;
             if (!ensureUp(dep)) return false;
             if (dep.named) return giveIntroduced(u, g, dep);
-            if (g.prefs) {
-                warnLine("init: a `prefs: true` give names a service that does not introduce its clients: ", g.name);
+            if (g.prefs or g.alarms) {
+                warnLine("init: a `prefs: true` or `alarms: true` give names a service that does not introduce its clients: ", g.name);
                 return false;
             }
             const endpoint = if (g.control) dep.control_cap else dep.chan_b;
@@ -1185,6 +1189,8 @@ fn introduce(name: []const u8, g: Give, dep: *Unit) ?u64 {
         .{ .introduce_control = .{ .a = w[0], .b = w[1], .c = w[2] } }
     else if (g.prefs)
         .{ .introduce_prefs = .{ .a = w[0], .b = w[1], .c = w[2] } }
+    else if (g.alarms)
+        .{ .introduce_alarms = .{ .a = w[0], .b = w[1], .c = w[2] } }
     else
         .{ .introduce = .{ .a = w[0], .b = w[1], .c = w[2] } };
     switch (usys.callTypedCap(shared.IntroReq, shared.IntroResp, dep.chan_b, req, 0)) {

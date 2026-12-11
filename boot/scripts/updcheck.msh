@@ -1,0 +1,129 @@
+# The session's update checker: when an administrator has turned
+# automatic checks on (Software Update's switch, the system setting
+# `update`'s `auto`), it asks the update server at most once a day
+# whether there is a newer system, and if there is it says so with a
+# notice, "Update available: VERSION", whose button opens Software
+# Update. It installs nothing: that is the window's, on a person's word.
+#
+# It holds what Software Update holds to ask, and no more: the session's
+# network, the assets (an https server's roots), the system settings (to
+# read the server and the switch), the staging folder of the system
+# volume (where the manifest is fetched to be read), the machine's init
+# (the update service, which checks the manifest's signature) and the
+# notice service. Only an administrator's session is handed the last
+# three; in anyone else's this ends at once, as it does when the switch
+# is off. Software Update starts it again when the switch is turned on.
+#
+# When it last checked is kept beside the fetched manifest, in the
+# staging folder (`auto/checked.msh`), so a restart does not check again
+# the same day. The rule (once a day; a check later than now is not
+# waited out) is `update-due`, host-tested in lib/update.zig.
+
+def setting {
+  match (try { sysconf-read "update" }) {
+    ok $text => (match (try { $text | from-data }) { ok $r => $r; _ => { server: "", auto: false } })
+    _ => { server: "", auto: false }
+  }
+}
+
+def has [r, k] { ($r | keys | filter { $it == $k } | len) > 0 }
+
+def auto-on [c] { (has $c "auto") and ($c.auto == true) }
+
+def server-of [c] { if (has $c "server") { $c.server } else { "" } }
+
+def admin {
+  match (try { sysconf-admin }) {
+    ok $b => $b
+    _ => false
+  }
+}
+
+def running {
+  match (build-info) {
+    ok $text => (from-data $text)
+    err _ => { board: "", version: "unknown", build: 0 }
+  }
+}
+
+def dir { "auto" }
+
+def last-check {
+  match (open ((dir) + "/checked.msh")) {
+    ok $t => (match (try { $t | from-data }) { ok $r => (if (has $r "at") { $r.at } else { 0 }); _ => 0 })
+    err _ => 0
+  }
+}
+
+def mark-checked {
+  let at = (match (date) { ok $d => $d.unix; _ => 0 })
+  match (try { write ((dir) + "/checked.msh") ("{ at: " + (str $at) + " }\n") }) {
+    _ => ""
+  }
+}
+
+# Ask the server what it has, and the update service whether it is what
+# it says it is: the newer version's name, or "" when there is none.
+def ask-server [server, mine] {
+  match (mkdir (dir)) {
+    ok _ => ""
+    err $why => (if $why != "exists" { (err ("no folder to fetch into (" + $why + ")"))? })
+  }
+  let base = ($server + "/" + $mine.board + "/")
+  let got = (fetch ($base + "manifest.msh") { to: ((dir) + "/manifest.msh") })?
+  if $got.status != 200 { (err ("the server answered " + (str $got.status)))? }
+  let sig = (fetch ($base + "manifest.sig") { to: ((dir) + "/manifest.sig") })?
+  if $sig.status != 200 {
+    match (rm ((dir) + "/manifest.sig")) {
+      _ => ""
+    }
+  }
+  let seen = (update-verify (dir))?
+  if $seen.build > $mine.build { ok $seen.version } else { ok "" }
+}
+
+let mine = (running)
+let go = (admin)
+if (not $go) { log "updcheck: not an administrator's session: no automatic checks" }
+let offered = ""
+while $go {
+  let c = (setting)
+  if (not (auto-on $c)) {
+    log "updcheck: automatic checks are off"
+    let go = false
+  } else {
+    let server = (server-of $c)
+    if $server != "" and (update-due (last-check)) {
+      mark-checked
+      match (ask-server $server $mine) {
+        ok "" => {
+          log ("updcheck: checked; nothing newer than " + $mine.version)
+          let offered = ""
+        }
+        ok $v => {
+          log ("updcheck: checked; " + $v + " is available")
+          let offered = $v
+        }
+        err $why => (log ("updcheck: not checked: " + $why))
+      }
+    }
+    if $offered != "" {
+      # Asked again each hour while it is not answered: the same notice,
+      # by its key, so it does not show as a banner again.
+      match (notice-ask ("Update available: " + $offered) "Software Update can install it." [{ id: "open", label: "Open Software Update" }] { key: "update", icon: "arrow-clockwise", timeout: 3600 }) {
+        ok "open" => {
+          launch "softupdate"
+          let offered = ""
+        }
+        ok _ => ""
+        err "timed-out" => ""
+        err _ => {
+          let offered = ""
+        }
+      }
+    } else {
+      sleep 3600000
+    }
+  }
+}
+"updcheck: done"

@@ -77,6 +77,20 @@ pub fn zoneAt(unix: i64) ?ZoneAt {
     return z;
 }
 
+/// An instant's time of day as the session's locale and zone write it
+/// (`7:00 AM`), into `out`; null without the locale service.
+pub fn timeAt(out: []u8, unix: i64) ?[]const u8 {
+    if (unix <= 0) return null;
+    return switch (fmtCall(4, @bitCast(unix), "", "", 0)) {
+        .s => |t| blk: {
+            const n = @min(t.len, out.len);
+            @memcpy(out[0..n], t[0..n]);
+            break :blk out[0..n];
+        },
+        .err => null,
+    };
+}
+
 // -------------------------------------------------------------- arguments
 
 fn numOf(v: Value) ?f64 {
@@ -148,8 +162,13 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
     if (std.mem.eql(u8, name, "fmt-date") or std.mem.eql(u8, name, "fmt-time")) {
         const is_time = name[4] == 't';
         const tag = strAt(args, 0) orelse "";
-        const width: u64 = if (strAt(args, 1)) |w| (if (std.mem.eql(u8, w, "long")) 1 else 0) else 0;
-        return switch (fmtCall(if (is_time) 4 else 3, 0, tag, "", width)) {
+        const width: u64 = if (!is_time) (if (strAt(args, 1)) |w| (if (std.mem.eql(u8, w, "long")) 1 else 0) else 0) else 0;
+        // An instant to format (Unix seconds), after the locale (and the
+        // width, for a date); none is now.
+        const at_i: usize = if (is_time) 1 else 2;
+        const at: i64 = if (at_i < args.len and args[at_i] == .int) args[at_i].int else 0;
+        if (at < 0) return it.fail("{s}: an instant is Unix seconds, from 1970", .{name});
+        return switch (fmtCall(if (is_time) 4 else 3, @bitCast(at), tag, "", width)) {
             .s => |s| try it.mkResult(true, try strValue(it, s)),
             .err => |code| try it.mkResult(false, .{ .str = if (code == 10) "no_clock" else "no_locale" }),
         };
@@ -338,9 +357,9 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "fmt-money"))
         return .{ .params = &.{ .{ .name = "value", .shape = num_or_int }, .{ .name = "currency", .shape = .string }, loc_param }, .ret = .string };
     if (std.mem.eql(u8, name, "fmt-date"))
-        return .{ .params = &.{ loc_param, .{ .name = "width", .shape = .string, .optional = true } }, .ret = dt_result };
+        return .{ .params = &.{ loc_param, .{ .name = "width", .shape = .string, .optional = true }, .{ .name = "at", .shape = .int, .optional = true } }, .ret = dt_result };
     if (std.mem.eql(u8, name, "fmt-time"))
-        return .{ .params = &.{loc_param}, .ret = dt_result };
+        return .{ .params = &.{ loc_param, .{ .name = "at", .shape = .int, .optional = true } }, .ret = dt_result };
     if (std.mem.eql(u8, name, "locales"))
         return .{ .ret = .record };
     if (std.mem.eql(u8, name, "sessionlocale"))
