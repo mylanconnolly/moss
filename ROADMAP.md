@@ -205,8 +205,12 @@ no 3D GPU work yet):
    move, copy, delete) against what is there.~~ Done 2026-12-11 for New
    Folder, rename, delete, sort and keys (Landed: "Files: New Folder,
    Rename, Delete"); what is left is "Files, after the basics" below.
-3. Editor: syntax highlighting for msh, from mshl's own lexer and the
-   buffer's change log.
+3. ~~Editor: syntax highlighting for msh, from mshl's own lexer and the
+   buffer's change log.~~ Done 2026-12-11 (Landed: "The Editor colours
+   msh"). Left: Zig and the other languages; a multi-line list's
+   lines after the first read as commands (the start state carries
+   only "inside a string"); comments are not italic (the mono face has
+   no italic yet).
 4. Editor: diagnostics and completion. A plan first: the lint and language
    server run on the host over tree-sitter, which does not run inside moss.
 5. The Pi shows only 1920×1080 on a 4K monitor (the firmware's framebuffer,
@@ -6092,10 +6096,12 @@ What medit has that the Editor does not, after the editing core
 
 - **Syntax highlighting.** medit parses with the tree-sitter C runtime and
   grammars it downloads and compiles; Moss has no C in userspace and no
-  compiler on the machine. A native highlighter per language (mshl and Zig
-  first), fed by the buffer's change log (`takeChanges`, already kept and
-  not yet read) so only edited lines re-lex, drawing with medit's theme
-  capture names. Comments in italics come with it.
+  compiler on the machine. A native highlighter per language, fed by the
+  buffer's change log so only edited lines re-lex. msh is done
+  (2026-12-11, `lib/syntax.zig`); Zig next, as a second `Syntax` with
+  its own line tokenizer (Zig carries nothing across a line break: a
+  multi-line string is `\\` on every line).
+  Comments in italics wait for an italic mono face.
 - **Document lifecycle.** External-change detection (clean buffers reload,
   dirty ones warn once), session restore of the open tabs, scratch files,
   the jump list, `file:line:col` on open. The first two are already in
@@ -6183,6 +6189,23 @@ What medit has that the Editor does not, after the editing core
   `hvsprobe`'s clock-off advice was one line past the log's 256 bytes;
   now three. Open: the card-detect pin, and the gate's coverage (Open,
   "From the Pi's boot at 390b197").
+
+- ✅ **The Editor colours msh (2026-12-11).** Queued item 3. A
+  document named `*.msh` is drawn in syntax colours from the
+  interpreter's own lexer: `mshl.LineTokens` walks one line from the
+  state it starts in (in code, or inside a string a line above
+  opened) and names each span (comment, string, `${ }`, number,
+  keyword, variable, operator, punctuation, command, record key);
+  `lib/syntax.zig` keeps each line's start state from the buffer's
+  change log (`takeChanges`, first read here), walking down from an
+  edit only as far as the screen asks and stopping as soon as a start
+  state comes out as it was. Seven theme tokens (`syn_*`), each AA on
+  the ground (AAA at high contrast), host-tested. Paint only, in the
+  Editor's own domain: no key, service or capability. Measured: a
+  keystroke in a 5,000-line file re-lexes its own line (49 bytes),
+  one that opens a string the lines down to the view's bottom (1.4
+  KB). The `editor` drill checks a `.txt` draws in one ink and the
+  reopened `.msh` in several. DESIGN, "The Editor colours msh".
 
 - ✅ **The Calculator keeps the keyboard and goes on from `ans`
   (2026-12-11).** Queued item 1. Five general field keys in the GUI

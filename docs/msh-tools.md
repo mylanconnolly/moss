@@ -286,6 +286,14 @@ Editor configuration for Helix and Neovim is in `tools/README.md`:
 the server's command, `mshfmt --stdin` as the formatter, and where
 the grammar and its highlight queries go.
 
+Inside moss there is no tree-sitter: the Editor application colours a
+`.msh` document from the interpreter's own lexer (`mshl.LineTokens`,
+see [the desktop guide](desktop.md#editor)), so what it shows as a
+string, a comment or a variable is what `msh` will read as one. Its
+classes are coarser than the grammar's highlight queries (a word is a
+command by where it stands, not by a parse), and it has no
+diagnostics or completion yet.
+
 ## In detail
 
 - **Files.** `tools/tree-sitter-mshl/grammar.js` is the grammar;

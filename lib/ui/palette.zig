@@ -27,6 +27,17 @@ pub const Palette = struct {
     danger: u32, // a destructive action's fill
     danger_ink: u32, // text on `danger`
     field_bg: u32, // an inset text field
+    // Source text, by what each stretch is (lib/syntax.zig names the
+    // classes): each is body text on `bg`, so each meets the body-text
+    // bar there (the test below), and none is `primary`'s, so a
+    // selection (primary_ink on primary) reads over any of them.
+    syn_comment: u32,
+    syn_string: u32, // strings and their text
+    syn_number: u32,
+    syn_keyword: u32,
+    syn_variable: u32, // `$name`, and a name a `let` binds
+    syn_operator: u32, // operators, brackets, `${ }`
+    syn_name: u32, // a command, a function a `def` names, a record key
     border_w: usize, // outline thickness (thicker at high contrast)
     focus_w: usize, // focus-ring thickness
 };
@@ -64,6 +75,13 @@ pub fn resolve(theme: Theme, contrast: Contrast, cmode: ColorMode) Palette {
             .danger = if (cb) 0xd55e00 else 0xe5484d,
             .danger_ink = 0xffffff,
             .field_bg = 0x1b1e23,
+            .syn_comment = 0x8b94a3,
+            .syn_string = 0x98c379,
+            .syn_number = 0xe0a370,
+            .syn_keyword = 0xc993f0,
+            .syn_variable = 0xe5c07b,
+            .syn_operator = 0x56c1cc,
+            .syn_name = 0x6cb6ff,
             .border_w = 1,
             .focus_w = 3,
         },
@@ -83,6 +101,13 @@ pub fn resolve(theme: Theme, contrast: Contrast, cmode: ColorMode) Palette {
             .danger = if (cb) 0xd55e00 else 0xdc2626,
             .danger_ink = 0xffffff,
             .field_bg = 0xffffff,
+            .syn_comment = 0x5f6878,
+            .syn_string = 0x2f6f1f,
+            .syn_number = 0x9a4a00,
+            .syn_keyword = 0x7a2fa8,
+            .syn_variable = 0x8a5a00,
+            .syn_operator = 0x0f6f78,
+            .syn_name = 0x1d4fc4,
             .border_w = 1,
             .focus_w = 3,
         },
@@ -106,6 +131,14 @@ pub fn resolve(theme: Theme, contrast: Contrast, cmode: ColorMode) Palette {
         p.primary_ink = if (dark) 0x000000 else 0xffffff;
         p.danger = if (cb) 0xd55e00 else (if (dark) 0xff5b5b else 0xcc0000);
         p.danger_ink = if (dark) 0x000000 else 0xffffff;
+        // Source colours at the extremes too: AAA (7:1) on the ground.
+        p.syn_comment = if (dark) 0xc8c8c8 else 0x3c3c3c;
+        p.syn_string = if (dark) 0x7dff7d else 0x005a00;
+        p.syn_number = if (dark) 0xffb070 else 0x7a3300;
+        p.syn_keyword = if (dark) 0xff8cff else 0x6a00a0;
+        p.syn_variable = if (dark) 0xffff66 else 0x5c4400;
+        p.syn_operator = if (dark) 0x66ffff else 0x005560;
+        p.syn_name = if (dark) 0x8cc8ff else 0x0000c0;
         p.border_w = 2;
         p.focus_w = 5;
     }
@@ -138,6 +171,44 @@ test "every palette keeps ink legible on its grounds and high contrast at the ex
             }
         }
     }
+}
+
+/// WCAG 2's contrast ratio, ×100 (450 is AA body text, 700 AAA), from
+/// the sRGB relative luminance.
+pub fn contrast100(a: u32, b: u32) u32 {
+    const la = relLum(a);
+    const lb = relLum(b);
+    return @intFromFloat((@max(la, lb) + 0.05) / (@min(la, lb) + 0.05) * 100.0);
+}
+
+fn relLum(c: u32) f64 {
+    var sum: f64 = 0;
+    for ([_]u5{ 16, 8, 0 }, [_]f64{ 0.2126, 0.7152, 0.0722 }) |shift, weight| {
+        const v = @as(f64, @floatFromInt((c >> shift) & 0xff)) / 255.0;
+        sum += weight * (if (v <= 0.03928) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4));
+    }
+    return sum;
+}
+
+test "source colours are body text: legible on the ground, apart from each other and the selection" {
+    inline for (.{ Theme.dark, Theme.light }) |theme| {
+        inline for (.{ Contrast.normal, Contrast.high }) |contrast| {
+            inline for (.{ ColorMode.default, ColorMode.cb_safe }) |cmode| {
+                const p = resolve(theme, contrast, cmode);
+                const inks = [_]u32{ p.text, p.syn_comment, p.syn_string, p.syn_number, p.syn_keyword, p.syn_variable, p.syn_operator, p.syn_name };
+                for (inks, 0..) |ink, i| {
+                    // AA (4.5:1) at normal contrast, AAA (7:1) at high;
+                    // and the luma step the palette holds a label to.
+                    try std.testing.expect(contrast100(ink, p.bg) >= if (contrast == .high) @as(u32, 700) else 450);
+                    const d = @max(luma(ink), luma(p.bg)) - @min(luma(ink), luma(p.bg));
+                    try std.testing.expect(d >= if (contrast == .high) @as(u32, 150) else 120);
+                    for (inks[i + 1 ..]) |other| try std.testing.expect(other != ink);
+                    try std.testing.expect(ink != p.primary);
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 2100), contrast100(0x000000, 0xffffff));
 }
 
 test "colourblind-safe accents avoid a red/green cue and shade clamps" {

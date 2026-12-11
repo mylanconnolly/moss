@@ -2702,6 +2702,8 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const digest_log = try std.fmt.allocPrint(gpa, "editor: digest {s}", .{std.fmt.bytesToHex(digest, .lower)});
     defer gpa.free(digest_log);
     if (!try waitLogN(log_path, digest_log, 1, "saved document bytes differed after reopening", spec, polls)) return false;
+    // A `.txt` is drawn in the body ink alone: no syntax colouring.
+    if (!try waitEditorInk(log_path, "plain", "editor-test.txt", 1, 1, "a .txt document was drawn in more than the body ink", spec, polls)) return false;
     // Search selects the actual matching text; Escape returns to editing.
     if (!q.chord("meta_l", "f") or !q.typeText("second") or !q.sendKey("ret")) return false;
     sleepMs(150);
@@ -2817,12 +2819,44 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const lines_log = try std.fmt.allocPrint(gpa, "editor: digest {s}", .{std.fmt.bytesToHex(lines_digest, .lower)});
     defer gpa.free(lines_log);
     if (!try waitLogN(log_path, lines_log, 1, "move, duplicate, replace, pair or comment produced other bytes", spec, polls)) return false;
+    // The reopened `.msh` is coloured by msh's own lexer: `x(y` is a
+    // command, a bracket and a command, `# one(a)` a comment.
+    if (!try waitEditorInk(log_path, "msh", "editor-lines.msh", 2, 12, "a .msh document was not drawn in syntax colours", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-syntax.ppm");
     // Cmd-W closes one document; the remaining clean tabs stay in the same
     // process until Shift-Cmd-W explicitly closes the complete window.
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
     if (!q.chord("meta_l", "w")) return false;
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
     return try waitLogN(log_path, "editor: exit", 1, "Close Window left the editor's other tabs running", spec, polls);
+}
+
+/// Poll until the Editor's latest `editor: ink syntax=S colours=N TITLE`
+/// line (logged when a frame's set of text inks changes) names `syntax`
+/// and `title` with N in `lo..hi`: how many colours the document's text
+/// was drawn in, outside any selection.
+fn waitEditorInk(log_path: []const u8, syntax: []const u8, title: []const u8, lo: usize, hi: usize, why: []const u8, spec: Spec, polls: *u64) !bool {
+    const prefix = "editor: ink syntax=";
+    var n: u64 = 0;
+    while (true) {
+        sleepMs(poll_ms);
+        n += 1;
+        polls.* += 1;
+        const content = readLog(log_path);
+        if (std.mem.lastIndexOf(u8, content, prefix)) |at| {
+            const rest = content[at + prefix.len ..];
+            const line = rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len];
+            var words = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, line, "\r"), ' ');
+            const s = words.next() orelse "";
+            const colours = if (words.next()) |w| (if (std.mem.startsWith(u8, w, "colours=")) std.fmt.parseInt(usize, w["colours=".len..], 10) catch null else null) else null;
+            const t = words.rest();
+            if (std.mem.eql(u8, s, syntax) and std.mem.eql(u8, t, title)) if (colours) |c| if (c >= lo and c <= hi) return true;
+        }
+        if ((spec.panic_is_failure and std.mem.indexOf(u8, content, "KERNEL PANIC") != null) or n * poll_ms / 1000 > spec.timeout_s) {
+            reportFailure(spec.name, why, log_path);
+            return false;
+        }
+    }
 }
 
 /// What one workload of the gfx drill cost: the compositor's `gfx: burst`

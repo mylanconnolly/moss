@@ -11465,6 +11465,94 @@ does (its default build is ReleaseFast, where the write is skipped). The
 first host test that folded the taken log found it. Hand out a list the callee no
 longer writes (here: swap two lists).
 
+**The Editor colours msh (as built, 2026-12-11).** A document whose
+name ends in `.msh` is drawn in syntax colours; any other, and an
+unsaved one, is plain. Owner: the Editor's own domain, in the code that
+draws its text — no service, no capability, nothing in the compositor.
+Paint only: saving, copying and the undo history never see a colour.
+
+*One lexer.* `mshl.LineTokens` runs the interpreter's own `Lexer` over
+one line and names what each token is (`TokenClass`: plain, comment,
+string, interp, number, keyword, variable, operator, punct, command,
+key); every boundary is the lexer's, so a line is coloured the way
+`msh` reads it. Two facts the lexer does not hand back are recovered
+without changing what the tools see: `next` steps over a comment
+silently, so a token that comes back as end-of-line from a `#` where it
+would have started was a comment to the line's end; and a string runs
+across line breaks, so the string-scanning loop became
+`Lexer.stringRest` (which reports whether the closing quote was found)
+and a line that starts inside a string resumes there. `${name}` inside
+a string is split by `stringNode`'s own rule (braces always, a
+backslash escapes the next byte). A word is a command where a stage
+starts (line start, `|`, `;`, `(`, `{`, `=>`, `else`, `try`), the name
+after `def` is one, the name after `let`/`for` is a variable, `word:`
+is a record key. Nothing fails: a half-typed string runs to the end
+(and the next line starts in it, as the interpreter would read it), a
+`${` without its `}` is marked and the rest is string, a stray brace is
+punctuation, `$a*2` is variable, operator, number.
+
+*Line starts, from the change log.* All msh carries across a line break
+is "inside a string", so `syntax.Lines` keeps one byte per line (the
+state it starts in) in fixed storage beside the tab: following an edit
+never allocates and never fails. Each frame the Editor calls `sync`,
+which reads the buffer's change log (`takeChanges`, kept since the
+December import and read here for the first time): each splice shifts
+the stored starts below it, pulls `clean` (how many starts are known)
+back to the edited line, and widens `changed_to` (the last line whose
+text changed). Drawing a line asks `ensure` for its start, which walks
+down from `clean` only that far, and stops early once it is past
+`changed_to` and a start comes out equal to the one stored before the
+edit: everything below is then as it was. The starts past `clean` are
+always one consistent old set (a walk writes only the next one), which
+is what makes that comparison sound. A load moves the log's epoch and
+marks every line changed, and a changed syntax (Save As under a `.msh`
+name) starts over too.
+
+*Cost* (host, `lib/syntax.zig`'s test, a 5,000-line 236 KB file, the
+view 40 lines at line 3,000): the first look walks 139 KB once; until
+the walk has once reached the end a keystroke re-lexes from its line to
+the view's bottom (1.4 KB); after that an ordinary keystroke re-lexes
+its own line (49 bytes), and one that opens or closes a string the
+lines down to the view's bottom (1.4 KB), never the rest of the file.
+Drawing lexes the visible lines again (1.9 KB, 48 µs in a debug host
+build). The walk from the view to the end costs 92 KB once, 6 ms in a
+debug host build.
+
+*Colours* are seven palette tokens (`syn_comment`, `syn_string`,
+`syn_number`, `syn_keyword`, `syn_variable`, `syn_operator`,
+`syn_name`), with values for dark, light and both high contrasts. Each
+is body text on the window ground, so the palette test holds each to
+WCAG AA (4.5:1) at normal contrast and AAA (7:1) at high, plus the luma
+step the palette already uses (120, and 150 at high contrast); each is
+distinct from the others, from `text`, and from `primary`. A selected
+run is `primary_ink` on `primary` whatever its class, so a selection
+reads the same over any colour, and the caret is the focus bar it was.
+The lowest figures: dark comment 5.7:1, light comment 5.1:1, high
+contrast light string/operator 8.5:1.
+
+*The drill.* Under its test flag the Editor logs `editor: ink
+syntax=S colours=N TITLE` when the set of text inks a frame drew
+(outside the selection) changes; the `editor` drill checks the
+reopened `editor-test.txt` drew in one and the reopened
+`editor-lines.msh` (`x(y`, `# one(a)`) in more than one, and keeps a
+screendump of it.
+
+Not done: the start state carries only "inside a string", so the lines
+of a multi-line list after the first read as commands; Zig and the
+other languages; italics. Diagnostics and completion (ROADMAP's next
+item) can stand on the same pieces: `LineTokens` already knows the
+tokens the parser will refuse (a `tight` operator, a `${` without its
+`}`), and a per-line error list kept beside `Lines.starts` follows
+edits by the same change log.
+
+Lesson: an early stop is only as good as the value it stops against.
+The cost test was first written expecting a keystroke just after
+opening to re-lex one line; it re-lexed the view, because the stored
+starts below the screen were never computed, and stopping on a match
+with a placeholder would have been luck, not knowledge. So the cost
+claim is two-part (the view until the walk has seen the end, a line
+after), and the test now says so.
+
 The editor has **no filesystem view**. The session's `filepicker` unit owns
 its home view and draws Open/Save dialogs with folder browsing and filename
 entry. `shared/filepicker.zig` exposes a register/attach/open/save/save-as

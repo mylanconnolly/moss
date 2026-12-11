@@ -4,6 +4,7 @@
 //! matters, a capability service holds the secret instead.
 
 pub const editor = @import("editor.zig");
+pub const syntax = @import("syntax.zig");
 pub const edid = @import("edid.zig");
 pub const hvs = @import("hvs.zig");
 pub const ui = @import("ui.zig");
@@ -59,6 +60,7 @@ test {
     _ = noticetime;
     _ = hub;
     _ = editor;
+    _ = syntax;
     _ = edid;
     _ = hvs;
     _ = ui;

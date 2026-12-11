@@ -49,6 +49,9 @@ const Tab = struct {
     untitled: [32]u8 = undefined,
     untitled_len: usize = 0,
     initial_placeholder: bool = false,
+    /// Syntax colouring's line starts, kept from the buffer's change log
+    /// (lib/syntax.zig): paint only, never the text.
+    lines: ml.syntax.Lines = .{},
     fn title(self: *const Tab) []const u8 {
         if (self.doc) |*d| {
             const path = d.title();
@@ -137,10 +140,24 @@ fn reveal() void {
     if (c < active.left) active.left = c;
     if (c >= active.left + cols()) active.left = c - cols() + 1;
 }
-fn drawRun(x: usize, y: usize, text: []const u8, selected: bool, width: usize) void {
+/// The text inks one frame drew, outside the selection: the drill's
+/// proof that a `.msh` document is coloured and a `.txt` is not.
+var frame_inks: [12]u32 = undefined;
+var frame_ink_count: usize = 0;
+var logged_inks: struct { tab: ?*Tab, syntax: ml.syntax.Syntax, count: usize } = .{ .tab = null, .syntax = .plain, .count = 0 };
+fn noteInk(ink: u32) void {
+    for (frame_inks[0..frame_ink_count]) |seen| if (seen == ink) return;
+    if (frame_ink_count < frame_inks.len) {
+        frame_inks[frame_ink_count] = ink;
+        frame_ink_count += 1;
+    }
+}
+/// A selected run is primary_ink on primary whatever its syntax: the
+/// selection reads the same over any colour.
+fn drawRun(x: usize, y: usize, text: []const u8, selected: bool, width: usize, ink: u32) void {
     const bg = if (selected) wf.pal.primary else wf.pal.bg;
-    if (selected) wf.fillRect(x, y, width, line_h, bg);
-    wf.drawStr(x, y, mono, text, if (selected) wf.pal.primary_ink else wf.pal.text, bg);
+    if (selected) wf.fillRect(x, y, width, line_h, bg) else noteInk(ink);
+    wf.drawStr(x, y, mono, text, if (selected) wf.pal.primary_ink else ink, bg);
 }
 fn drawLine(index: usize, y: usize) void {
     const s = active.ed.buffer.lineSlice(index);
@@ -149,24 +166,37 @@ fn drawLine(index: usize, y: usize) void {
     var run_start: usize = 0;
     var col: usize = 0;
     var selected = false;
+    var ink: u32 = wf.pal.text;
     var started = false;
     const selection = active.ed.selection();
+    // The line's tokens, walked alongside its bytes: the span that
+    // covers byte `i`, if any, gives its colour.
+    const coloured = active.lines.syntax != .plain;
+    var tokens = ml.syntax.tokens(s, if (coloured) active.lines.ensure(&active.ed.buffer, index) else .code);
+    var span: ?ml.syntax.Span = if (coloured) tokens.next() else null;
     var i: usize = 0;
     while (i < s.len) {
         const step = core.Editor.cellStep(s, i, col);
         const end = step.next;
         const nc = step.col;
         if (col >= active.left + cols()) break;
+        while (span) |sp| {
+            if (sp.end > i) break;
+            span = tokens.next();
+        }
         if (col >= active.left and nc <= active.left + cols()) {
             const yes = if (selection) |r| !core.Pos.lessThan(.{ .line = index, .col = i }, r.start) and core.Pos.lessThan(.{ .line = index, .col = i }, r.end) else false;
-            if (started and yes != selected) {
-                drawRun(area.x + gutter + (run_start - active.left) * cell, y, b[0..n], selected, (col - run_start) * cell);
+            const class: ml.syntax.Class = if (span) |sp| (if (sp.start <= i) sp.class else .plain) else .plain;
+            const want = ml.syntax.ink(&wf.pal, class);
+            if (started and (yes != selected or (!yes and want != ink))) {
+                drawRun(area.x + gutter + (run_start - active.left) * cell, y, b[0..n], selected, (col - run_start) * cell, ink);
                 n = 0;
                 started = false;
             }
             if (!started) {
                 run_start = col;
                 selected = yes;
+                ink = want;
                 started = true;
             }
             if (s[i] == '\t') {
@@ -183,7 +213,7 @@ fn drawLine(index: usize, y: usize) void {
         col = nc;
         i = end;
     }
-    if (started) drawRun(area.x + gutter + (run_start - active.left) * cell, y, b[0..n], selected, (col - run_start) * cell);
+    if (started) drawRun(area.x + gutter + (run_start - active.left) * cell, y, b[0..n], selected, (col - run_start) * cell, ink);
     if (selection) |r| if (index >= r.start.line and index < r.end.line and col >= active.left and col < active.left + cols()) {
         wf.fillRect(area.x + gutter + (col - active.left) * cell, y, cell, line_h, wf.pal.primary);
     };
@@ -269,6 +299,10 @@ fn render() void {
         active.needs_reveal = false;
     }
     active.top = @min(active.top, active.ed.buffer.lineCount() - 1);
+    // Colour by the document's name, as the comment syntax goes: a
+    // document saved under a `.msh` name is coloured from then on.
+    active.lines.sync(&active.ed.buffer, ml.syntax.forName(active.title()));
+    frame_ink_count = 0;
     wf.fillRect(area.x, area.y, gutter - 8, area.h, wf.pal.surface);
     wf.clip_x0 = area.x;
     wf.clip_y0 = area.y;
@@ -286,6 +320,10 @@ fn render() void {
         if (col >= active.left and col < active.left + cols()) wf.fillRect(area.x + gutter + (col - active.left) * cell, area.y + (active.ed.cursor.line - active.top) * line_h, 2, line_h, wf.pal.focus);
     }
     wf.clipReset();
+    if (test_mode and (logged_inks.tab != active or logged_inks.syntax != active.lines.syntax or logged_inks.count != frame_ink_count)) {
+        logged_inks = .{ .tab = active, .syntax = active.lines.syntax, .count = frame_ink_count };
+        log("editor: ink syntax={s} colours={d} {s}", .{ @tagName(active.lines.syntax), frame_ink_count, active.title() });
+    }
     if (active.ed.buffer.lineCount() > rows() and area.h > 0) {
         const thumb = @max(16, area.h * rows() / active.ed.buffer.lineCount());
         const off = (area.h -| thumb) * active.top / @max(1, active.ed.buffer.lineCount() - 1);
@@ -456,6 +494,7 @@ fn pollHandoff() bool {
 
 fn removeActive() void {
     const old = active;
+    logged_inks.tab = null; // its address may come back as another tab's
     _ = tabs.orderedRemove(active_index);
     _ = tab_items.orderedRemove(active_index);
     if (old.doc) |*d| d.deinit();

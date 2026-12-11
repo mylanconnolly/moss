@@ -218,6 +218,26 @@ or another machine's files, offer no New Folder, Rename or Delete.
 Moving, copying, a bin, choosing several files at once, dragging and
 searching are not there yet.
 
+### Editor
+
+**Editor** edits text documents, each in a tab. Open and Save go
+through the dialog below; the Editor sees only the documents you
+choose.
+
+A document whose name ends in `.msh` (a script, a unit file, a
+setting: everything the system itself is written in) is coloured as
+msh: comments, strings and the `${name}` inside them, numbers,
+keywords, `$variables`, operators and brackets, and the names of
+commands, functions and record keys each in their own colour. The
+colours follow the theme, light, dark and high contrast, and each
+reads as body text on the page; a selection is the same over any of
+them. A document named anything else, or not saved yet, is plain.
+Saving an untitled document under a `.msh` name colours it from then
+on. The colours are the interpreter's own reading of the text, so a
+string left open colours what follows it as string, as `msh` would
+read it, until its closing quote. Colouring is only on the screen:
+what is saved or copied is the text.
+
 ### How full your home is
 
 The bottom of **Files** says how much your home holds and how much

@@ -6665,15 +6665,7 @@ const Lexer = struct {
                 }
                 return .{ .word = "!" };
             },
-            '"' => {
-                const start = l.pos;
-                while (l.pos < l.src.len and l.src[l.pos] != '"') : (l.pos += 1) {
-                    if (l.src[l.pos] == '\\' and l.pos + 1 < l.src.len) l.pos += 1;
-                }
-                const s = l.src[start..l.pos];
-                if (l.pos < l.src.len) l.pos += 1;
-                return .{ .string = s };
-            },
+            '"' => return .{ .string = l.stringRest().body },
             '$' => {
                 // A name is letters, digits and `_`, and may have a
                 // `-` inside it, as a command's and a field's may:
@@ -6741,6 +6733,21 @@ const Lexer = struct {
         return .{ .word = w };
     }
 
+    /// The rest of a string whose opening quote is behind `pos`: its raw
+    /// contents (escapes unprocessed) and whether its closing quote was
+    /// found, which `pos` is then past. A string runs across line
+    /// breaks, so the highlighter resumes one here at a line's start.
+    fn stringRest(l: *Lexer) struct { body: []const u8, closed: bool } {
+        const start = l.pos;
+        while (l.pos < l.src.len and l.src[l.pos] != '"') : (l.pos += 1) {
+            if (l.src[l.pos] == '\\' and l.pos + 1 < l.src.len) l.pos += 1;
+        }
+        const s = l.src[start..l.pos];
+        const closed = l.pos < l.src.len;
+        if (closed) l.pos += 1;
+        return .{ .body = s, .closed = closed };
+    }
+
     /// Where a variable's name that starts at `from` ends.
     fn nameEnd(src: []const u8, from: usize) usize {
         var i = from;
@@ -6788,6 +6795,290 @@ const Lexer = struct {
         return .{ .int = std.math.mul(i64, v, mult) catch return null };
     }
 };
+
+// ------------------------------------------------------------ highlight
+
+/// What a stretch of msh source is, for an editor to colour it. The
+/// interpreter's own `Lexer` decides every boundary: the highlighter only
+/// names what it hands back, so a line is coloured the way it is read.
+pub const TokenClass = enum(u8) {
+    plain, // a bare word, an argument, a path
+    comment,
+    string, // a string's quotes and text
+    interp, // `${` and `}` inside a string
+    number,
+    keyword, // `let`, `if`, `and`, `true`, ...
+    variable, // `$name`, and the name inside `${...}`
+    operator, // `|`, `==`, `=>`, `->`, `?`, an operator word standing free
+    punct, // brackets, braces, `,` and `;`
+    command, // the word a stage starts with, and the name a `def` binds
+    key, // a record's `key:`
+};
+
+/// One classified stretch of a line, by byte offsets into it. What lies
+/// between spans (spaces) is plain.
+pub const TokenSpan = struct { start: usize, end: usize, class: TokenClass };
+
+/// How a line begins, which is all msh carries across a line break: in
+/// code, or inside a string a line above opened (a string runs on to its
+/// closing quote, as the interpreter reads it).
+pub const LineState = enum(u8) { code, string };
+
+const keywords = [_][]const u8{
+    "let",     "def",     "fn",         "if",          "else", "for",  "in",    "while", "match",   "try",     "shape",
+    "ok",      "err",     "not",        "and",         "or",   "true", "false", "null",  "nothing", "bit-and", "bit-or",
+    "bit-xor", "bit-not", "shift-left", "shift-right",
+};
+
+pub fn isKeyword(w: []const u8) bool {
+    for (keywords) |k| if (std.mem.eql(u8, w, k)) return true;
+    return false;
+}
+
+/// The spans of one line of msh source, in order, from the state the line
+/// starts in. It never fails: a half-typed string runs to the line's end
+/// (and `endState` says the next line starts inside it), a stray brace is
+/// punctuation, an operator glued to a value is still an operator.
+/// `line` holds no line break.
+pub const LineTokens = struct {
+    lex: Lexer,
+    state: LineState,
+    /// The next word is a stage's first: a command.
+    command_pos: bool = true,
+    /// The last word was `def` (the next names a function) or `let` or
+    /// `for` (the next names a variable).
+    after: enum { none, def, bind } = .none,
+    /// A string's text still to be split around its `${...}`s: from
+    /// `str_at` to `str_end`, then `str_close` (its quote) if it has one.
+    str_at: usize = 0,
+    str_end: usize = 0,
+    str_close: bool = false,
+    in_str: bool = false,
+    queue: [3]TokenSpan = undefined,
+    queued: usize = 0,
+    taken: usize = 0,
+
+    pub fn init(line: []const u8, start: LineState) LineTokens {
+        var t: LineTokens = .{ .lex = .{ .src = line }, .state = .code };
+        if (start == .string) t.openString(0);
+        return t;
+    }
+
+    /// Where the next line starts: valid once `next` has returned null.
+    pub fn endState(t: *const LineTokens) LineState {
+        return t.state;
+    }
+
+    /// The rest of a string from `body_start`, its opening quote (if on
+    /// this line) already behind.
+    fn openString(t: *LineTokens, body_start: usize) void {
+        t.lex.pos = body_start;
+        const s = t.lex.stringRest();
+        t.str_at = body_start;
+        t.str_end = body_start + s.body.len;
+        t.str_close = s.closed;
+        t.in_str = true;
+        t.state = if (s.closed) .code else .string;
+    }
+
+    fn push(t: *LineTokens, start: usize, end: usize, class: TokenClass) void {
+        if (end <= start) return;
+        t.queue[t.queued] = .{ .start = start, .end = end, .class = class };
+        t.queued += 1;
+    }
+
+    /// The string's next piece: text up to a `${`, then the `${`, the
+    /// name and the `}` (the interpreter's rule in `stringNode`: braces
+    /// always, a backslash escapes the next byte).
+    fn stringPiece(t: *LineTokens) void {
+        const src = t.lex.src;
+        var i = t.str_at;
+        while (i < t.str_end) : (i += 1) {
+            if (src[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            if (src[i] == '$' and i + 1 < t.str_end and src[i + 1] == '{') break;
+        }
+        i = @min(i, t.str_end);
+        if (i > t.str_at) {
+            t.push(t.str_at, i, .string);
+            t.str_at = i;
+            return;
+        }
+        if (i < t.str_end) {
+            // A `${` with its `}` on this line: three spans. Without one
+            // the interpreter refuses the string; its `${` is still marked
+            // and what follows is string.
+            const close = std.mem.indexOfScalarPos(u8, src[0..t.str_end], i + 2, '}');
+            t.push(i, i + 2, .interp);
+            if (close) |c| {
+                t.push(i + 2, c, .variable);
+                t.push(c, c + 1, .interp);
+                t.str_at = c + 1;
+            } else t.str_at = i + 2;
+            return;
+        }
+        // The text is done: the closing quote, and code again.
+        t.in_str = false;
+        if (t.str_close) t.push(t.str_end, t.str_end + 1, .string);
+        t.lex.pos = t.str_end + @intFromBool(t.str_close);
+    }
+
+    fn word(t: *LineTokens, w: []const u8) TokenClass {
+        if (w.len > 1 and w[w.len - 1] == ':') return .key;
+        if (isKeyword(w)) return .keyword;
+        if (w.len == 1 and std.mem.indexOfScalar(u8, "+-*/%!", w[0]) != null) return .operator;
+        return switch (t.after) {
+            .def => .command,
+            .bind => .variable,
+            .none => if (t.command_pos) .command else .plain,
+        };
+    }
+
+    fn token(t: *LineTokens) bool {
+        Parser.skipSpace(&t.lex);
+        const start = t.lex.pos;
+        const tok = t.lex.next();
+        const end = t.lex.pos;
+        const src = t.lex.src;
+        var opens_stage = false;
+        var after: @TypeOf(t.after) = .none;
+        const class: TokenClass = switch (tok) {
+            .eof => {
+                // `next` steps over a comment silently: it is the rest
+                // of the line from where the token would have started.
+                if (start < src.len and src[start] == '#') {
+                    t.push(start, src.len, .comment);
+                    return true;
+                }
+                return false;
+            },
+            .newline => return true,
+            .string => {
+                t.push(start, start + 1, .string);
+                t.openString(start + 1);
+                t.command_pos = false;
+                t.after = .none;
+                return true;
+            },
+            .number => .number,
+            .var_ => .variable,
+            .word => |w| blk: {
+                const c = t.word(w);
+                if (std.mem.eql(u8, w, "def")) after = .def;
+                if (std.mem.eql(u8, w, "let") or std.mem.eql(u8, w, "for")) after = .bind;
+                opens_stage = c == .keyword and (std.mem.eql(u8, w, "else") or std.mem.eql(u8, w, "try"));
+                break :blk c;
+            },
+            .pipe, .arrow => blk: {
+                opens_stage = true;
+                break :blk .operator;
+            },
+            .lparen, .lbrace, .semi => blk: {
+                opens_stage = true;
+                break :blk .punct;
+            },
+            .rparen, .rbrace, .lbracket, .rbracket, .comma => .punct,
+            .ret_arrow, .redirect, .question, .op, .neg, .tight => .operator,
+        };
+        t.push(start, end, class);
+        t.command_pos = opens_stage;
+        t.after = after;
+        return true;
+    }
+
+    pub fn next(t: *LineTokens) ?TokenSpan {
+        while (true) {
+            if (t.taken < t.queued) {
+                t.taken += 1;
+                return t.queue[t.taken - 1];
+            }
+            t.queued = 0;
+            t.taken = 0;
+            if (t.in_str) {
+                t.stringPiece();
+                continue;
+            }
+            if (!t.token()) return null;
+        }
+    }
+};
+
+/// `class:text` per span, space-separated, and the state after the line.
+fn spansText(line: []const u8, start: LineState, buf: []u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var t = LineTokens.init(line, start);
+    var last: usize = 0;
+    while (t.next()) |s| {
+        try std.testing.expect(s.start >= last and s.end > s.start and s.end <= line.len);
+        last = s.end;
+        try w.print("{s}:{s} ", .{ @tagName(s.class), line[s.start..s.end] });
+    }
+    try w.print("-> {s}", .{@tagName(t.endState())});
+    return w.buffered();
+}
+
+fn expectSpans(line: []const u8, start: LineState, want: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(want, try spansText(line, start, &buf));
+}
+
+test "highlight: the classes of a line of msh" {
+    try expectSpans("ls /bin | where size > 4kb # big ones", .code, "command:ls plain:/bin operator:| command:where plain:size operator:> number:4kb comment:# big ones -> code");
+    try expectSpans("let n = $a + 2", .code, "keyword:let variable:n operator:= variable:$a operator:+ number:2 -> code");
+    try expectSpans("def greet [who] { echo \"hi ${who}!\" }", .code, "keyword:def command:greet punct:[ plain:who punct:] punct:{ command:echo string:\" string:hi  interp:${ variable:who interp:} string:! string:\" punct:} -> code");
+    try expectSpans("{ name: \"Editor\", dock: true, order: 50 }", .code, "punct:{ key:name: string:\" string:Editor string:\" punct:, key:dock: keyword:true punct:, key:order: number:50 punct:} -> code");
+    try expectSpans("if $x == 1 { a } else { b }", .code, "keyword:if variable:$x operator:== number:1 punct:{ command:a punct:} keyword:else punct:{ command:b punct:} -> code");
+    try expectSpans("match $r { ok $v => echo $v, err _ => fail }", .code, "keyword:match variable:$r punct:{ keyword:ok variable:$v operator:=> command:echo variable:$v punct:, keyword:err plain:_ operator:=> command:fail punct:} -> code");
+    // `#` begins a comment only where a token would; inside a word or a
+    // string it is text.
+    try expectSpans("echo a#b \"#x\"", .code, "command:echo plain:a#b string:\" string:#x string:\" -> code");
+    try expectSpans("   # only a comment", .code, "comment:# only a comment -> code");
+    try expectSpans("", .code, "-> code");
+    try expectSpans("echo \"a\\\"b\\${c}\"", .code, "command:echo string:\" string:a\\\"b\\${c} string:\" -> code");
+}
+
+test "highlight: broken input still colours the rest" {
+    // A half-typed string runs to the end and the next line starts in it.
+    try expectSpans("echo \"unfinished ${x} text", .code, "command:echo string:\" string:unfinished  interp:${ variable:x interp:} string: text -> string");
+    try expectSpans("still in it\" | count", .string, "string:still in it string:\" operator:| command:count -> code");
+    try expectSpans("all string", .string, "string:all string -> string");
+    // A `${` without its `}` is marked; what follows is the string's.
+    try expectSpans("\"a ${b c\"", .code, "string:\" string:a  interp:${ string:b c string:\" -> code");
+    // Unbalanced brackets and glued operators are only punctuation and
+    // operators: nothing fails, nothing is skipped.
+    try expectSpans("} ) ] { (", .code, "punct:} punct:) punct:] punct:{ punct:( -> code");
+    try expectSpans("$a*2", .code, "variable:$a operator:* number:2 -> code");
+    try expectSpans("echo $", .code, "command:echo variable:$ -> code");
+    try expectSpans("a\\", .string, "string:a\\ -> string");
+}
+
+test "highlight: line by line agrees with the whole text across a multi-line string" {
+    const src = "let s = \"one\ntwo ${x}\nthree\" | lines\n# done\necho \"a\" \"b\n\"";
+    var state: LineState = .code;
+    var states: [8]LineState = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |line| : (n += 1) {
+        states[n] = state;
+        var t = LineTokens.init(line, state);
+        while (t.next()) |_| {}
+        state = t.endState();
+    }
+    try std.testing.expectEqualSlices(LineState, &.{ .code, .string, .string, .code, .code, .string }, states[0..n]);
+    try std.testing.expectEqual(LineState.code, state);
+    // The interpreter reads the same text the same way: two strings
+    // running across lines are each one value.
+    var lx: Lexer = .{ .src = src };
+    var strings: usize = 0;
+    while (true) {
+        const tok = lx.next();
+        if (tok == .eof) break;
+        if (tok == .string) strings += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), strings);
+}
 
 // ------------------------------------------------------------------ AST
 

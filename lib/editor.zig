@@ -8,6 +8,7 @@ pub const Buffer = buffer_mod.Buffer;
 pub const Pos = buffer_mod.Pos;
 pub const Range = buffer_mod.Range;
 pub const Eol = buffer_mod.Eol;
+pub const Change = buffer_mod.Change;
 pub const uwidth = @import("medit/uwidth.zig");
 pub const max_bytes = 256 * 1024;
 pub const max_lines = 8192;
