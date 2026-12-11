@@ -39,6 +39,10 @@ const Spec = struct {
     extra5: ?[]const u8 = null,
     /// A seventh.
     extra6: ?[]const u8 = null,
+    /// An eighth, a ninth and a tenth.
+    extra7: ?[]const u8 = null,
+    extra8: ?[]const u8 = null,
+    extra9: ?[]const u8 = null,
     /// A line the log must NOT carry (a program told to keep quiet).
     absent: ?[]const u8 = null,
     /// For panic-path tests, "KERNEL PANIC" is the point, not a failure.
@@ -193,7 +197,7 @@ const specs = [_]Spec{
     // to drawing as before, on the same boot. `debug=gfx` checks the
     // buffer on the screen against the composed picture after each
     // burst: no stale pixel across flips.
-    .{ .name = "flipfake", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gfx: verify flip clean", .extra3 = "gpu: back on the screen as before (the driver put the firmware's picture back", .extra4 = "gpu: 32 bits a pixel through the flips", .extra5 = "hvs: repair at 2048, each word written again alone, read after 0 ms, 3 ms, a frame, 3 ms: word 2068: stuck on try 1;", .extra6 = "changed since it was written: 1 word(s): +20 (2260) read 20000000 wrote b0b0b0b0; written again: verified", .absent = "gfx: verify flip STALE", .append = "profile=flipfake debug=gfx", .timeout_s = 240 },
+    .{ .name = "flipfake", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gfx: verify flip clean", .extra3 = "gpu: back on the screen as before (the driver put the firmware's picture back", .extra4 = "gpu: 32 bits a pixel through the flips", .extra5 = "hvs: repair at 2048, each word written again alone, read after 0 ms, 3 ms, a frame, 3 ms: word 2068: stuck on try 1;", .extra6 = "changed since it was written: 1 word(s): +20 (2260) read 20000000 wrote b0b0b0b0; written again: verified", .extra7 = "re-reads; not changes): ", .extra8 = "hvs: watch during the trial: the first ", .extra9 = "hvs: trial summary (at keep): misreads (a read wrong, then right; not changes): ", .absent = "gfx: verify flip STALE", .append = "profile=flipfake debug=gfx", .timeout_s = 240 },
     // The one-boot trial (`try=NAME`, `trial: NAME`), three boots of one
     // disk with the runner as the firmware: each boot's arguments are
     // the boot partition's cmdline.txt. See runTrial.
@@ -9246,7 +9250,13 @@ fn watch(log_path: []const u8, spec: Spec, extra: ?[]const u8, polls: *u64) Verd
             std.mem.indexOf(u8, content, spec.extra5.?) != null;
         const have_extra6 = spec.extra6 == null or
             std.mem.indexOf(u8, content, spec.extra6.?) != null;
-        if (have_pass and have_extra and have_always and have_extra2 and have_extra3 and have_extra4 and have_extra5 and have_extra6) return .{ .ok = true };
+        const have_extra7 = spec.extra7 == null or
+            std.mem.indexOf(u8, content, spec.extra7.?) != null;
+        const have_extra8 = spec.extra8 == null or
+            std.mem.indexOf(u8, content, spec.extra8.?) != null;
+        const have_extra9 = spec.extra9 == null or
+            std.mem.indexOf(u8, content, spec.extra9.?) != null;
+        if (have_pass and have_extra and have_always and have_extra2 and have_extra3 and have_extra4 and have_extra5 and have_extra6 and have_extra7 and have_extra8 and have_extra9) return .{ .ok = true };
 
         if (n * poll_ms / 1000 > spec.timeout_s) {
             return .{ .ok = false, .why = "timeout" };

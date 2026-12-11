@@ -633,36 +633,106 @@ pub fn contextWord(p: Plane) u32 {
 /// position 2), and what the firmware's spare list holds there.
 pub const context_placeholder: u32 = 0xc0c0c0c0;
 
-/// A watch of the display list memory: whole samples fed one after
-/// another, each word that changed between two samples recorded (word,
-/// old, new, ms since the start), the first `full_max` changes kept
-/// whole and every changed word counted with its values and the
-/// intervals between its changes. "Quiet" words (the context words of
-/// the lists being run, which the HVS rewrites every frame) are counted
-/// but kept out of the list of changes and of the timing of the rest.
-/// Pure: the probe (and the driver, during a trial) reads the memory
-/// and feeds it here; `report` writes the lines.
+/// A watch of the display list memory: whole samples taken one after
+/// another, each word that differs from the sample before it recorded
+/// (word, old, new, ms since the start) and, when the watch reads the
+/// memory itself (`sample`), read twice more at once (`retry_gap_reads`
+/// apart) and classified
+/// (`Kind`): a read that came back different once and then as before
+/// (a transient read), a change that stayed (a write), or a word still
+/// moving as it was read. The first `full_max` differences outside the
+/// quiet words (`full_per_word` at most of one word) are kept whole,
+/// sample 1's first `first_max` against sample 0 too, and every word
+/// that differed is counted with its values by kind and the intervals
+/// between its differences (the first `per_max` words; the rest
+/// counted). "Quiet" words (the context words
+/// of the lists being run, which the HVS rewrites every frame) are
+/// counted but kept out of the list of differences and of the timing of
+/// the rest. Every counter saturates and every table is bounded: a
+/// memory that reads differently everywhere at every sample is counted,
+/// not a crash (the board's first watch, 2026-12-11, died of a 16-bit
+/// counter at its 65536th sample). The driver (during a trial) and the
+/// probe (`watchLoop`) read the memory through a bus and feed it here;
+/// `sayEarly` and `report` write the lines.
 pub const Watch = struct {
     pub const full_max = 40;
-    pub const per_max = 48;
+    pub const full_per_word = 3;
+    pub const per_max = 64;
+    pub const per_lines_max = 48;
     pub const quiet_max = 16;
+    pub const first_max = 16;
     /// Intervals between samples with a change, by the millisecond, up
     /// to a second (the last bucket is "longer").
     pub const hist_len = 1001;
+    /// The first lines are said this far in (`earlyDue`).
+    pub const early_ms = 1000;
+    /// The most a line of the report holds after its prefix: a log line
+    /// is 256 bytes.
+    pub const line_max = 250;
 
-    pub const Change = struct { word: u32, old: u32, new: u32, ms: u32 };
+    /// How a word that read differently read on the two reads made at
+    /// once after it.
+    pub const Kind = enum(u2) {
+        /// Both as before: that one read was off.
+        transient,
+        /// Both as the new value: written, and it stayed.
+        lasting,
+        /// Anything else: still changing as it was read.
+        moving,
+
+        pub fn word(k: Kind) []const u8 {
+            return switch (k) {
+                .transient => "once",
+                .lasting => "stayed",
+                .moving => "moving",
+            };
+        }
+    };
+
+    pub fn classify(old: u32, new: u32, again: [2]u32) Kind {
+        if (again[0] == old and again[1] == old) return .transient;
+        if (again[0] == new and again[1] == new) return .lasting;
+        return .moving;
+    }
+
+    pub const Change = struct { word: u32, old: u32, new: u32, ms: u32, kind: Kind = .lasting, again: [2]u32 = .{ 0, 0 } };
+
+    /// Up to four distinct values.
+    pub const Vals = struct {
+        v: [4]u32 = undefined,
+        n: u8 = 0,
+        more: bool = false,
+
+        fn add(s: *Vals, x: u32) void {
+            for (s.v[0..s.n]) |y| if (y == x) return;
+            if (s.n == s.v.len) {
+                s.more = true;
+                return;
+            }
+            s.v[s.n] = x;
+            s.n += 1;
+        }
+
+        fn write(s: *const Vals, out: *std.Io.Writer) void {
+            for (s.v[0..s.n]) |x| out.print(" {x:0>8}", .{x}) catch {};
+            if (s.more) out.writeAll(" ...") catch {};
+        }
+    };
+
     pub const Per = struct {
         word: u32,
         quiet: bool,
+        /// The value before its first difference.
+        old: u32,
         count: u32 = 0,
+        by: [3]u32 = .{ 0, 0, 0 },
         first_ms: u32 = 0,
         last_ms: u32 = 0,
         min_iv: u32 = std.math.maxInt(u32),
         max_iv: u32 = 0,
-        vals: [4]u32 = undefined,
-        nv: u8 = 0,
-        /// More distinct values than `vals` holds were seen.
-        more_vals: bool = false,
+        /// By kind: the value read once (transient), the value it
+        /// changed to (lasting), the value read first (moving).
+        vals: [3]Vals = .{ .{}, .{}, .{} },
     };
 
     start_ms: u64,
@@ -675,17 +745,35 @@ pub const Watch = struct {
     nfull: usize = 0,
     per: [per_max]Per = undefined,
     nper: usize = 0,
-    /// Changes to words that did not fit in `per`.
+    /// Differences in words that did not fit in `per`.
     unlisted: u32 = 0,
-    changes: u32 = 0,
-    quiet_changes: u32 = 0,
-    /// Every word that changed, as a bit.
+    /// Every difference seen, and those in the quiet words.
+    diffs: u32 = 0,
+    quiet_diffs: u32 = 0,
+    /// By kind, outside the quiet words and in them.
+    kinds: [3]u32 = .{ 0, 0, 0 },
+    quiet_kinds: [3]u32 = .{ 0, 0, 0 },
+    /// Every word that differed, as a bit.
     seen: [max_mem_words / 64]u64 = @splat(0),
-    /// Samples with a change outside the quiet words, and the intervals
-    /// between them.
+    /// Sample 1 against sample 0: how many words, by kind, the first
+    /// `first_max` whole, and when.
+    first: [first_max]Change = undefined,
+    nfirst: usize = 0,
+    first_words: u32 = 0,
+    first_kinds: [3]u32 = .{ 0, 0, 0 },
+    first_gap_ms: u32 = 0,
+    early_said: bool = false,
+    /// Samples with a change outside the quiet words that was not a
+    /// transient read, and the intervals between them.
     events: u32 = 0,
     last_event_ms: ?u32 = null,
-    hist: [hist_len]u16 = @splat(0),
+    hist: [hist_len]u32 = @splat(0),
+    /// The transient reads by value, and every read made (the rate).
+    mis: Misreads = .{},
+    /// The sample being taken.
+    now_ms: u32 = 0,
+    index: u32 = 0,
+    loud_here: bool = false,
 
     pub fn init(start_ms: u64) Watch {
         return .{ .start_ms = start_ms };
@@ -703,10 +791,15 @@ pub const Watch = struct {
         return false;
     }
 
-    /// The changes outside the quiet words so far: what the hand-over
-    /// compares before and after.
+    /// The changes outside the quiet words that were not transient
+    /// reads: what the hand-over compares before and after.
     pub fn loud(w: *const Watch) u32 {
-        return w.changes - w.quiet_changes;
+        return w.kinds[@intFromEnum(Kind.lasting)] +| w.kinds[@intFromEnum(Kind.moving)];
+    }
+
+    /// The reads outside the quiet words that came back different once.
+    pub fn transients(w: *const Watch) u32 {
+        return w.kinds[@intFromEnum(Kind.transient)];
     }
 
     pub fn distinct(w: *const Watch) u32 {
@@ -715,61 +808,227 @@ pub const Watch = struct {
         return n;
     }
 
-    /// One sample, `cur`, against the one before it, `prev` (word 0 of
-    /// both is list memory word 0), taken at `now_ms`.
-    pub fn feed(w: *Watch, prev: []const u32, cur: []const u32, now_ms: u64) void {
-        const ms: u32 = @intCast(@min(now_ms -| w.start_ms, std.math.maxInt(u32)));
+    fn msOf(w: *const Watch, now_ms: u64) u32 {
+        return @intCast(@min(now_ms -| w.start_ms, std.math.maxInt(u32)));
+    }
+
+    fn begin(w: *Watch, now_ms: u64) void {
+        const ms = w.msOf(now_ms);
+        w.index = w.samples;
         if (w.samples > 0) w.max_gap_ms = @max(w.max_gap_ms, ms -| w.last_sample_ms);
-        w.samples += 1;
+        if (w.samples == 1) w.first_gap_ms = ms -| w.last_sample_ms;
+        w.samples +|= 1;
         w.last_sample_ms = ms;
-        var loud_here = false;
-        const n = @min(prev.len, cur.len, max_mem_words);
-        for (0..n) |i| {
-            if (prev[i] == cur[i]) continue;
-            const word: u32 = @intCast(i);
-            const quiet = w.isQuiet(word);
-            w.changes += 1;
-            w.seen[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-            if (quiet) w.quiet_changes += 1 else {
-                loud_here = true;
-                if (w.nfull < full_max) {
-                    w.full[w.nfull] = .{ .word = word, .old = prev[i], .new = cur[i], .ms = ms };
-                    w.nfull += 1;
-                }
-            }
-            const p = w.perFor(word, quiet) orelse {
-                w.unlisted += 1;
-                continue;
-            };
-            if (p.count == 0) p.first_ms = ms else {
-                const iv = ms - p.last_ms;
-                p.min_iv = @min(p.min_iv, iv);
-                p.max_iv = @max(p.max_iv, iv);
-            }
-            p.count += 1;
-            p.last_ms = ms;
-            var known = false;
-            for (p.vals[0..p.nv]) |v| known = known or v == cur[i];
-            if (!known) {
-                if (p.nv < p.vals.len) {
-                    p.vals[p.nv] = cur[i];
-                    p.nv += 1;
-                } else p.more_vals = true;
+        w.now_ms = ms;
+        w.loud_here = false;
+    }
+
+    fn end(w: *Watch) void {
+        if (!w.loud_here) return;
+        const ms = w.now_ms;
+        if (w.last_event_ms) |le| {
+            const b = &w.hist[@min(ms -| le, hist_len - 1)];
+            b.* +|= 1;
+        }
+        w.last_event_ms = ms;
+        w.events +|= 1;
+    }
+
+    /// Word `i` read `new` where the sample before had `old`, and then
+    /// `again` on the two reads made at once after.
+    fn note(w: *Watch, i: usize, old: u32, new: u32, again: [2]u32) void {
+        if (i >= max_mem_words) return;
+        const word: u32 = @intCast(i);
+        const ms = w.now_ms;
+        const kind = classify(old, new, again);
+        const k = @intFromEnum(kind);
+        const quiet = w.isQuiet(word);
+        w.diffs +|= 1;
+        w.seen[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        const c: Change = .{ .word = word, .old = old, .new = new, .ms = ms, .kind = kind, .again = again };
+        if (w.index == 1) {
+            w.first_words +|= 1;
+            w.first_kinds[k] +|= 1;
+            if (w.nfirst < first_max) {
+                w.first[w.nfirst] = c;
+                w.nfirst += 1;
             }
         }
-        if (loud_here) {
-            if (w.last_event_ms) |le| w.hist[@min(ms - le, hist_len - 1)] += 1;
-            w.last_event_ms = ms;
-            w.events += 1;
+        const per = w.perFor(word, quiet, old);
+        if (quiet) {
+            w.quiet_diffs +|= 1;
+            w.quiet_kinds[k] +|= 1;
+        } else {
+            w.kinds[k] +|= 1;
+            if (kind != .transient) w.loud_here = true;
+            // At most `full_per_word` of one word, so a word that moves
+            // at every sample does not fill the list alone.
+            const few = if (per) |p| p.count < full_per_word else false;
+            if (few and w.nfull < full_max) {
+                w.full[w.nfull] = c;
+                w.nfull += 1;
+            }
+        }
+        if (kind == .transient) w.mis.add(new);
+        const p = per orelse {
+            w.unlisted +|= 1;
+            return;
+        };
+        if (p.count == 0) p.first_ms = ms else {
+            const iv = ms -| p.last_ms;
+            p.min_iv = @min(p.min_iv, iv);
+            p.max_iv = @max(p.max_iv, iv);
+        }
+        p.count +|= 1;
+        p.by[k] +|= 1;
+        p.last_ms = ms;
+        p.vals[k].add(new);
+    }
+
+    fn perFor(w: *Watch, word: u32, quiet: bool, old: u32) ?*Per {
+        for (w.per[0..w.nper]) |*p| if (p.word == word) return p;
+        if (w.nper == per_max) return null;
+        w.per[w.nper] = .{ .word = word, .quiet = quiet, .old = old };
+        w.nper += 1;
+        return &w.per[w.nper - 1];
+    }
+
+    /// One sample, `cur`, against the one before it, `prev` (word 0 of
+    /// both is list memory word 0), taken at `now_ms`, both already
+    /// read: nothing is read again, so every difference counts as one
+    /// that stayed.
+    pub fn feed(w: *Watch, prev: []const u32, cur: []const u32, now_ms: u64) void {
+        w.begin(now_ms);
+        const n = @min(prev.len, cur.len, max_mem_words);
+        w.mis.reads +|= n;
+        for (0..n) |i| {
+            if (prev[i] != cur[i]) w.note(i, prev[i], cur[i], .{ cur[i], cur[i] });
+        }
+        w.end();
+    }
+
+    /// Sample 0: the memory read into `buf` through `bus` (`rd(off)`),
+    /// each word until two reads agree (`readSettled`), so a misread is
+    /// not taken as the baseline.
+    pub fn baseline(w: *Watch, bus: anytype, buf: []u32, now_ms: u64) void {
+        w.begin(now_ms);
+        for (buf, 0..) |*x, i| {
+            const r = readSettled(bus, memOffOf(i));
+            w.mis.reads +|= r.reads;
+            x.* = r.value;
         }
     }
 
-    fn perFor(w: *Watch, word: u32, quiet: bool) ?*Per {
-        for (w.per[0..w.nper]) |*p| if (p.word == word) return p;
-        if (w.nper == per_max) return null;
-        w.per[w.nper] = .{ .word = word, .quiet = quiet };
-        w.nper += 1;
-        return &w.per[w.nper - 1];
+    /// One sample read through `bus` into `cur` and set against `prev`.
+    /// A word that reads differently is read twice more at once and
+    /// classified; `cur` keeps the re-reads' value when they agree (and
+    /// else the word read until two reads agree), so a transient read
+    /// is not counted again as a change back.
+    pub fn sample(w: *Watch, bus: anytype, prev: []const u32, cur: []u32, now_ms: u64) void {
+        w.begin(now_ms);
+        const n = @min(prev.len, cur.len, max_mem_words);
+        w.mis.reads +|= n;
+        for (0..n) |i| {
+            const off = memOffOf(i);
+            const v = bus.rd(off);
+            if (v == prev[i]) {
+                cur[i] = v;
+                continue;
+            }
+            retryGap(bus);
+            const a = bus.rd(off);
+            retryGap(bus);
+            const b = bus.rd(off);
+            w.mis.reads +|= 2;
+            w.note(i, prev[i], v, .{ a, b });
+            if (a == b) cur[i] = b else {
+                const r = readSettled(bus, off);
+                w.mis.reads +|= r.reads;
+                cur[i] = r.value;
+            }
+        }
+        w.end();
+    }
+
+    /// Time for the first lines (once, `early_ms` in).
+    pub fn earlyDue(w: *const Watch, now_ms: u64) bool {
+        return !w.early_said and w.samples >= 2 and now_ms -| w.start_ms >= early_ms;
+    }
+
+    fn rate(w: *const Watch) u64 {
+        const span = w.last_sample_ms;
+        return if (span == 0) 0 else @as(u64, w.samples) * 1000 / span;
+    }
+
+    /// A line of at most `line_max` bytes after the prefix, said.
+    fn emit(sayer: anytype, comptime prefix: []const u8, out: *std.Io.Writer) void {
+        sayer.say(prefix ++ "{s}", .{out.buffered()});
+    }
+
+    /// Pieces packed into lines, a head on the first.
+    fn Packer(comptime prefix: []const u8) type {
+        return struct {
+            const cap = line_max -| prefix.len;
+            buf: [line_max]u8 = undefined,
+            out: std.Io.Writer = undefined,
+            started: bool = false,
+
+            const P = @This();
+            fn start(p: *P, sayer: anytype, comptime fmt: []const u8, args: anytype) void {
+                _ = sayer;
+                p.out = .fixed(p.buf[0..cap]);
+                p.out.print(fmt, args) catch {};
+                p.started = true;
+            }
+            fn add(p: *P, sayer: anytype, text: []const u8) void {
+                if (p.out.end + text.len > cap) {
+                    emit(sayer, prefix, &p.out);
+                    p.out = .fixed(p.buf[0..cap]);
+                    p.out.writeAll(":  ") catch {};
+                }
+                p.out.writeAll(text) catch {};
+            }
+            fn done(p: *P, sayer: anytype) void {
+                if (p.started) emit(sayer, prefix, &p.out);
+                p.started = false;
+            }
+        };
+    }
+
+    fn piece(buf: []u8, c: Change, quiet: bool) []const u8 {
+        var out: std.Io.Writer = .fixed(buf);
+        out.print(" {d}{s} {x:0>8}->{x:0>8} @{d} {s}", .{ c.word, if (quiet) "(ctx)" else "", c.old, c.new, c.ms, c.kind.word() }) catch {};
+        if (c.kind == .moving) out.print(" ({x:0>8} {x:0>8})", .{ c.again[0], c.again[1] }) catch {};
+        out.writeAll(";") catch {};
+        return out.buffered();
+    }
+
+    /// The first lines, a second in: how fast it samples, how sample 1
+    /// differed from sample 0 and its first differences whole, and the
+    /// counts so far. Said once; `report` says them if they were not.
+    pub fn sayEarly(w: *Watch, sayer: anytype, comptime prefix: []const u8) void {
+        w.early_said = true;
+        const t = @intFromEnum(Kind.transient);
+        const l = @intFromEnum(Kind.lasting);
+        const m = @intFromEnum(Kind.moving);
+        if (w.samples < 2) {
+            sayer.say(prefix ++ ": the first lines: only sample 0 was taken", .{});
+            return;
+        }
+        if (w.first_words == 0) {
+            sayer.say(prefix ++ ": the first {d} ms: {d} samples ({d} a second); sample 1 ({d} ms after sample 0) did not differ from it", .{ w.last_sample_ms, w.samples, w.rate(), w.first_gap_ms });
+        } else {
+            sayer.say(prefix ++ ": the first {d} ms: {d} samples ({d} a second); sample 1 ({d} ms after sample 0) differed from it in {d} words: {d} read once, {d} stayed, {d} moving", .{ w.last_sample_ms, w.samples, w.rate(), w.first_gap_ms, w.first_words, w.first_kinds[t], w.first_kinds[l], w.first_kinds[m] });
+        }
+        sayer.say(prefix ++ ": so far {d} differences in {d} words; outside the context words {d} read differently once, {d} changed and stayed, {d} still moving", .{ w.diffs, w.distinct(), w.kinds[t], w.kinds[l], w.kinds[m] });
+        if (w.nfirst == 0) return;
+        var p: Packer(prefix) = .{};
+        p.start(sayer, ": sample 1's first {d} differing words (word old->new @ms, then on two reads at once: once, stayed, or moving):", .{w.nfirst});
+        for (w.first[0..w.nfirst]) |c| {
+            var tmp: [80]u8 = undefined;
+            p.add(sayer, piece(&tmp, c, w.isQuiet(c.word)));
+        }
+        p.done(sayer);
     }
 
     /// Intervals between samples with a change that lie within `tol_ms`
@@ -780,63 +1039,88 @@ pub const Watch = struct {
         var all: u32 = 0;
         for (w.hist, 0..) |c, ms| {
             if (c == 0) continue;
-            all += c;
+            all +|= c;
             if (frame_us == 0 or ms == hist_len - 1) continue;
             const us: u64 = @as(u64, ms) * 1000;
             const k = (us + frame_us / 2) / frame_us;
             if (k == 0) continue;
             const off = if (us > k * frame_us) us - k * frame_us else k * frame_us - us;
-            if (off <= tol_ms * 1000) near += c;
+            if (off <= tol_ms * 1000) near +|= c;
         }
         return .{ .near = near, .all = all };
+    }
+
+    fn perLine(p: *const Per, sayer: anytype, comptime prefix: []const u8) void {
+        var buf: [line_max]u8 = undefined;
+        var out: std.Io.Writer = .fixed(buf[0..line_max -| prefix.len]);
+        const t = p.by[@intFromEnum(Kind.transient)];
+        const l = p.by[@intFromEnum(Kind.lasting)];
+        const m = p.by[@intFromEnum(Kind.moving)];
+        const verdict = if (t == p.count) "transient reads only" else if (l == p.count) "lasting changes only" else if (m == p.count) "still moving" else "mixed";
+        out.print(": word {d}{s}: was {x:0>8}; {s}:", .{ p.word, if (p.quiet) " (context)" else "", p.old, verdict }) catch {};
+        if (t != 0) {
+            out.print(" {d} read once as", .{t}) catch {};
+            p.vals[@intFromEnum(Kind.transient)].write(&out);
+            out.writeAll(", then as before;") catch {};
+        }
+        if (l != 0) {
+            out.print(" {d} changed and stayed, to", .{l}) catch {};
+            p.vals[@intFromEnum(Kind.lasting)].write(&out);
+            out.writeAll(";") catch {};
+        }
+        if (m != 0) {
+            out.print(" {d} still moving, read as", .{m}) catch {};
+            p.vals[@intFromEnum(Kind.moving)].write(&out);
+            out.writeAll(";") catch {};
+        }
+        if (p.count > 1) {
+            out.print(" @{d}..@{d}, {d}..{d} ms apart", .{ p.first_ms, p.last_ms, p.min_iv, p.max_iv }) catch {};
+        } else out.print(" @{d}", .{p.first_ms}) catch {};
+        emit(sayer, prefix, &out);
     }
 
     /// The report, as `hvs: watch...` lines through `sayer.say`.
     /// `frame_us`: the channel's frame time as counted during the watch
     /// (0 if not known).
-    pub fn report(w: *const Watch, sayer: anytype, comptime prefix: []const u8, frame_us: u64) void {
-        const span = w.last_sample_ms;
-        const rate = if (span == 0) 0 else @as(u64, w.samples) * 1000 / span;
-        sayer.say(prefix ++ ": {d} samples in {d} ms ({d} a second, the longest gap {d} ms); {d} changes to {d} words, {d} of them to the {d} context words (left out of the changes listed)", .{ w.samples, span, rate, w.max_gap_ms, w.changes, w.distinct(), w.quiet_changes, w.nquiet });
-        if (w.loud() == 0) {
+    pub fn report(w: *Watch, sayer: anytype, comptime prefix: []const u8, frame_us: u64) void {
+        if (!w.early_said) w.sayEarly(sayer, prefix);
+        const t = @intFromEnum(Kind.transient);
+        const l = @intFromEnum(Kind.lasting);
+        const m = @intFromEnum(Kind.moving);
+        sayer.say(prefix ++ ": {d} samples in {d} ms ({d} a second, the longest gap {d} ms); {d} differences in {d} words, {d} of them in the {d} context words", .{ w.samples, w.last_sample_ms, w.rate(), w.max_gap_ms, w.diffs, w.distinct(), w.quiet_diffs, w.nquiet });
+        sayer.say(prefix ++ ": each difference read twice more at once; outside the context words {d} read differently once (transient reads), {d} changed and stayed, {d} still moving; in them {d}/{d}/{d}", .{ w.kinds[t], w.kinds[l], w.kinds[m], w.quiet_kinds[t], w.quiet_kinds[l], w.quiet_kinds[m] });
+        {
+            var buf: [line_max]u8 = undefined;
+            var out: std.Io.Writer = .fixed(buf[0..line_max -| prefix.len]);
+            out.print(": transient reads (a read wrong, then right on both re-reads; not changes): {d} in {d} reads, {d} per million", .{ w.mis.total, w.mis.reads, w.mis.perMillion() }) catch {};
+            if (w.mis.total != 0) {
+                out.writeAll("; read as") catch {};
+                w.mis.write(&out);
+            }
+            emit(sayer, prefix, &out);
+        }
+        const outside = w.diffs -| w.quiet_diffs;
+        if (outside == 0) {
             sayer.say(prefix ++ ": no word changed outside the context words", .{});
         } else {
-            var line: [200]u8 = undefined;
-            var len: usize = 0;
-            var lines: u32 = 0;
-            for (w.full[0..w.nfull], 0..) |c, k| {
-                var tmp: [48]u8 = undefined;
-                const piece = std.fmt.bufPrint(&tmp, " {d} {x:0>8}->{x:0>8} @{d};", .{ c.word, c.old, c.new, c.ms }) catch continue;
-                if (len + piece.len > 170 or k == 0) {
-                    if (len != 0) {
-                        sayer.say(prefix ++ "{s}", .{line[0..len]});
-                        lines += 1;
-                    }
-                    const head = if (k == 0) std.fmt.bufPrint(&line, ": the first {d} changes (word old->new @ms):", .{w.nfull}) catch "" else std.fmt.bufPrint(&line, ":  ", .{}) catch "";
-                    len = head.len;
-                }
-                @memcpy(line[len..][0..piece.len], piece);
-                len += piece.len;
+            if (w.loud() == 0) sayer.say(prefix ++ ": no word changed and stayed outside the context words: every difference there was a read that came back as before", .{});
+            var p: Packer(prefix) = .{};
+            p.start(sayer, ": the first {d} differences outside the context words (word old->new @ms how):", .{w.nfull});
+            for (w.full[0..w.nfull]) |c| {
+                var tmp: [80]u8 = undefined;
+                p.add(sayer, piece(&tmp, c, false));
             }
-            if (len != 0) sayer.say(prefix ++ "{s}", .{line[0..len]});
-            if (w.loud() > w.nfull) sayer.say(prefix ++ ": ({d} more changes outside the context words, not listed one by one)", .{w.loud() - w.nfull});
+            p.done(sayer);
+            if (outside > w.nfull) sayer.say(prefix ++ ": ({d} more differences outside the context words, not listed one by one)", .{outside - w.nfull});
         }
         // Each word, the context words included (they are the control:
         // the HVS's own writes, at the frame rate).
-        const per_lines_max = 32;
-        for (w.per[0..@min(w.nper, per_lines_max)]) |p| {
-            var vbuf: [48]u8 = undefined;
-            var vw: std.Io.Writer = .fixed(&vbuf);
-            for (p.vals[0..p.nv]) |v| vw.print(" {x:0>8}", .{v}) catch {};
-            if (p.more_vals) vw.writeAll(" ...") catch {};
-            if (p.count > 1) {
-                sayer.say(prefix ++ ": word {d}{s}: {d} changes, @{d}..@{d}, {d}..{d} ms apart; values{s}", .{ p.word, if (p.quiet) " (context)" else "", p.count, p.first_ms, p.last_ms, p.min_iv, p.max_iv, vw.buffered() });
-            } else sayer.say(prefix ++ ": word {d}{s}: 1 change, @{d}; to{s}", .{ p.word, if (p.quiet) " (context)" else "", p.first_ms, vw.buffered() });
-        }
-        if (w.nper > per_lines_max or w.unlisted != 0) {
+        const shown = @min(w.nper, per_lines_max);
+        for (w.per[0..shown]) |*p| perLine(p, sayer, prefix);
+        if (w.nper > shown or w.unlisted != 0) {
             var more: u32 = w.unlisted;
-            for (w.per[@min(w.nper, per_lines_max)..w.nper]) |p| more += p.count;
-            sayer.say(prefix ++ ": ({d} more words changed, {d} changes, not listed one by one)", .{ w.distinct() -| @as(u32, @intCast(@min(w.nper, per_lines_max))), more });
+            for (w.per[shown..w.nper]) |p| more +|= p.count;
+            sayer.say(prefix ++ ": (and {d} more words, {d} differences, not listed one by one)", .{ w.distinct() -| @as(u32, @intCast(shown)), more });
         }
         if (w.events >= 2) {
             const fr = w.atFrameRate(frame_us, 2);
@@ -846,10 +1130,60 @@ pub const Watch = struct {
                 lo = @min(lo, ms);
                 hi = @max(hi, ms);
             };
-            sayer.say(prefix ++ ": the changes outside the context words came in {d} samples, {d}..{d}{s} ms apart; {d} of the {d} intervals within 2 ms of a whole number of frames ({d}.{d:0>2} ms a frame{s})", .{ w.events, lo, hi, if (hi == hist_len - 1) "+" else "", fr.near, fr.all, frame_us / 1000, (frame_us % 1000) / 10, if (frame_us == 0) ", not counted" else "" });
-        } else if (w.events == 1) sayer.say(prefix ++ ": the changes outside the context words came in one sample", .{});
+            sayer.say(prefix ++ ": the changes outside the context words (not transient) came in {d} samples, {d}..{d}{s} ms apart; {d} of the {d} intervals within 2 ms of a whole number of frames ({d}.{d:0>2} ms a frame{s})", .{ w.events, lo, hi, if (hi == hist_len - 1) "+" else "", fr.near, fr.all, frame_us / 1000, (frame_us % 1000) / 10, if (frame_us == 0) ", not counted" else "" });
+        } else if (w.events == 1) sayer.say(prefix ++ ": the changes outside the context words (not transient) came in one sample", .{});
     }
 };
+
+/// A channel's frame counter, through `bus`.
+fn frameCountOf(bus: anytype, g: Gen, ch: u32) u32 {
+    return channel(0, 0, bus.rd(chanReg(g, ch, .status)), 0, 0).frame_count;
+}
+
+/// The probe's watch (`hvsprobe { force: true, watch: SECONDS }`): the
+/// first `words` of the list memory sampled through `bus` (`rd`,
+/// `nowMs`, `pause`, `say`; read-only, nothing is written) for `ms`, as
+/// fast as it reads (a `pause` between samples), into `bufs` two at a
+/// time; the channels' `lptrs`, `dl` and status and the counts once a
+/// second, the first lines a second in, and the report at the end,
+/// timed against channel `ch`'s frame counter. `w` is set up already
+/// (`init`, the quiet words). Bounded whatever the memory reads.
+pub fn watchLoop(bus: anytype, w: *Watch, bufs: *[2][max_mem_words]u32, words: u32, ms: u64, g: Gen, ch: u32, comptime prefix: []const u8) void {
+    const n = @min(words, max_mem_words);
+    const t0 = w.start_ms;
+    var prev: []u32 = bufs[0][0..n];
+    var cur: []u32 = bufs[1][0..n];
+    w.baseline(bus, prev, t0);
+    var last_count = frameCountOf(bus, g, ch);
+    var frames: u64 = 0;
+    var next_line = t0;
+    while (true) {
+        const now = bus.nowMs();
+        if (now -| t0 >= ms) break;
+        if (now >= next_line) {
+            next_line +|= 1000;
+            var regs: [2][3]u32 = undefined;
+            for (0..2) |ci| {
+                const c: u32 = @intCast(ci);
+                regs[ci] = .{ bus.rd(chanReg(g, c, .lptrs)), bus.rd(chanReg(g, c, .dl)), bus.rd(chanReg(g, c, .status)) };
+            }
+            bus.say(prefix ++ " @{d}: ch0 lptrs={x} dl={x} status={x:0>8}; ch1 lptrs={x} dl={x} status={x:0>8}; {d} samples, {d} differences ({d} once, {d} stayed, {d} moving outside the context words)", .{ now -| t0, regs[0][0], regs[0][1], regs[0][2], regs[1][0], regs[1][1], regs[1][2], w.samples, w.diffs, w.kinds[0], w.kinds[1], w.kinds[2] });
+        }
+        if (w.earlyDue(now)) w.sayEarly(bus, prefix);
+        w.sample(bus, prev, cur, now);
+        const c = frameCountOf(bus, g, ch);
+        frames +|= framesBetween(last_count, c);
+        last_count = c;
+        const tmp = prev;
+        prev = cur;
+        cur = tmp;
+        bus.pause();
+    }
+    const span_us = (bus.nowMs() -| t0) *| 1000;
+    const frame_us = if (frames == 0) 0 else span_us / frames;
+    bus.say(prefix ++ ": channel {d} counted {d} frames ({d}.{d:0>2} ms a frame)", .{ ch, frames, frame_us / 1000, (frame_us % 1000) / 10 });
+    w.report(bus, prefix, frame_us);
+}
 
 test "the watch: changes listed, words counted, context words kept apart, timing against the frame" {
     var prev: [64]u32 = @splat(0xb0b0b0b0);
@@ -857,7 +1191,7 @@ test "the watch: changes listed, words counted, context words kept apart, timing
     var w = Watch.init(1000);
     w.addQuiet(4);
     w.feed(&prev, &cur, 1000);
-    try T.expectEqual(@as(u32, 0), w.changes);
+    try T.expectEqual(@as(u32, 0), w.diffs);
     // The context word moves at every frame; word 20 is written at
     // frames 3, 4 and 6 (a list of the firmware's appearing).
     var t: u64 = 1000;
@@ -875,11 +1209,12 @@ test "the watch: changes listed, words counted, context words kept apart, timing
         w.feed(&prev, &cur, t);
     }
     try T.expectEqual(@as(u32, 11), w.samples);
-    try T.expectEqual(@as(u32, 10), w.quiet_changes);
+    try T.expectEqual(@as(u32, 10), w.quiet_diffs);
     try T.expectEqual(@as(u32, 4), w.loud());
+    try T.expectEqual(@as(u32, 0), w.transients());
     try T.expectEqual(@as(u32, 3), w.distinct());
     try T.expectEqual(@as(usize, 4), w.nfull);
-    try T.expectEqual(Watch.Change{ .word = 20, .old = 0xb0b0b0b0, .new = 0x20000000, .ms = 68 }, w.full[0]);
+    try T.expectEqual(Watch.Change{ .word = 20, .old = 0xb0b0b0b0, .new = 0x20000000, .ms = 68, .kind = .lasting, .again = .{ 0x20000000, 0x20000000 } }, w.full[0]);
     try T.expectEqual(@as(u32, 3), w.events);
     // Intervals: 17 and 34 ms, both whole frames of 17 ms.
     const fr = w.atFrameRate(17_000, 2);
@@ -890,17 +1225,21 @@ test "the watch: changes listed, words counted, context words kept apart, timing
     defer l.deinit();
     l.attach();
     w.report(&l.m, "hvs: watch", 16_700);
-    try l.expect("hvs: watch: 11 samples in 170 ms (64 a second, the longest gap 17 ms); 14 changes to 3 words, 10 of them to the 1 context words");
-    try l.expect("hvs: watch: the first 4 changes (word old->new @ms): 20 b0b0b0b0->20000000 @68; 20 20000000->80000000 @85;");
-    try l.expect("hvs: watch: word 4 (context): 10 changes, @17..@170, 17..17 ms apart; values 80000000 80000001 80000002 80000003 ...");
-    try l.expect("hvs: watch: word 20: 3 changes, @68..@119, 17..34 ms apart; values 20000000 80000000");
-    try l.expect("hvs: watch: word 21: 1 change, @119; to 20000000");
-    try l.expect("hvs: watch: the changes outside the context words came in 3 samples, 17..34 ms apart; 2 of the 2 intervals within 2 ms of a whole number of frames (16.70 ms a frame)");
+    try l.expect("hvs: watch: the first 170 ms: 11 samples (64 a second); sample 1 (17 ms after sample 0) differed from it in 1 words: 0 read once, 1 stayed, 0 moving");
+    try l.expect("hvs: watch: sample 1's first 1 differing words (word old->new @ms, then on two reads at once: once, stayed, or moving): 4(ctx) b0b0b0b0->80000000 @17 stayed;");
+    try l.expect("hvs: watch: 11 samples in 170 ms (64 a second, the longest gap 17 ms); 14 differences in 3 words, 10 of them in the 1 context words");
+    try l.expect("hvs: watch: each difference read twice more at once; outside the context words 0 read differently once (transient reads), 4 changed and stayed, 0 still moving; in them 0/10/0");
+    try l.expect("hvs: watch: the first 4 differences outside the context words (word old->new @ms how): 20 b0b0b0b0->20000000 @68 stayed; 20 20000000->80000000 @85 stayed;");
+    try l.expect("hvs: watch: word 4 (context): was b0b0b0b0; lasting changes only: 10 changed and stayed, to 80000000 80000001 80000002 80000003 ...; @17..@170, 17..17 ms apart");
+    try l.expect("hvs: watch: word 20: was b0b0b0b0; lasting changes only: 3 changed and stayed, to 20000000 80000000; @68..@119, 17..34 ms apart");
+    try l.expect("hvs: watch: word 21: was b0b0b0b0; lasting changes only: 1 changed and stayed, to 20000000; @119");
+    try l.expect("hvs: watch: the changes outside the context words (not transient) came in 3 samples, 17..34 ms apart; 2 of the 2 intervals within 2 ms of a whole number of frames (16.70 ms a frame)");
     // Nothing but the context word: said so.
     var q = Watch.init(0);
     q.addQuiet(4);
     prev = cur;
     cur[4] +%= 1;
+    q.feed(&prev, &prev, 0);
     q.feed(&prev, &cur, 17);
     var l2 = Logged.init(Model.fromBoard());
     defer l2.deinit();
@@ -909,32 +1248,166 @@ test "the watch: changes listed, words counted, context words kept apart, timing
     try l2.expect("hvs: watch: no word changed outside the context words");
 }
 
-test "the watch is capped: a storm of changes is counted, not listed" {
+test "the watch is capped: a storm of changes is counted, not listed, and lines stay short" {
     var prev: [max_mem_words]u32 = @splat(0);
     var cur = prev;
     var w = Watch.init(0);
     var t: u64 = 0;
+    w.feed(&prev, &prev, 0);
     for (0..5) |s| {
         prev = cur;
         for (0..200) |i| cur[1000 + i] = @intCast(s + 1);
         t += 2;
         w.feed(&prev, &cur, t);
     }
-    try T.expectEqual(@as(u32, 1000), w.changes);
+    try T.expectEqual(@as(u32, 1000), w.diffs);
     try T.expectEqual(@as(usize, Watch.full_max), w.nfull);
     try T.expectEqual(@as(usize, Watch.per_max), w.nper);
     try T.expectEqual(@as(u32, (200 - Watch.per_max) * 5), w.unlisted);
     try T.expectEqual(@as(u32, 200), w.distinct());
+    try T.expectEqual(@as(u32, 200), w.first_words);
+    try T.expectEqual(@as(usize, Watch.first_max), w.nfirst);
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.attach();
+    const prefix = "hvs: watch during the trial (cut short by the revert)";
+    w.report(&l.m, prefix, 16_700);
+    try l.expect(prefix ++ ": (960 more differences outside the context words, not listed one by one)");
+    try l.expect(prefix ++ ": (and 152 more words, 760 differences, not listed one by one)");
+    try T.expectEqual(@as(usize, Watch.per_lines_max), std.mem.count(u8, l.lines.items, prefix ++ ": word "));
+    var it = std.mem.splitScalar(u8, l.lines.items, '\n');
+    while (it.next()) |ln| try T.expect(ln.len <= 256);
+}
+
+test "the watch survives a memory that differs at every sample, many samples a millisecond (the board's first watch died of it)" {
+    // The board, 2026-12-11: about 1.17 million differences a second,
+    // and the probe dead 2.6 s in. Every word that differs at every
+    // sample, samples 25 a millisecond: the 16-bit interval bucket for
+    // 0 ms overflowed at its 65536th sample.
+    var a: [64]u32 = @splat(0xb0b0b0b0);
+    var b = a;
+    var w = Watch.init(0);
+    w.feed(&a, &a, 0);
+    var s: u32 = 1;
+    while (s < 70_000) : (s += 1) {
+        for (0..45) |k| b[10 + k] = a[10 + k] +% 1;
+        w.feed(&a, &b, s / 25);
+        a = b;
+    }
+    try T.expectEqual(@as(u32, 70_000), w.samples);
+    try T.expectEqual(@as(u32, 69_999 * 45), w.diffs);
+    try T.expectEqual(@as(u32, 69_999), w.events);
+    try T.expect(w.hist[0] > 65_535);
+    // Counters saturate rather than overflow.
+    w.diffs = std.math.maxInt(u32);
+    w.kinds[1] = std.math.maxInt(u32);
+    w.hist[0] = std.math.maxInt(u32);
+    for (0..45) |k| b[10 + k] = a[10 + k] +% 1;
+    w.feed(&a, &b, 3000);
+    try T.expectEqual(@as(u32, std.math.maxInt(u32)), w.diffs);
+    try T.expectEqual(@as(u32, std.math.maxInt(u32)), w.loud());
     var l = Logged.init(Model.fromBoard());
     defer l.deinit();
     l.attach();
     w.report(&l.m, "hvs: watch", 16_700);
-    try l.expect("hvs: watch: (960 more changes outside the context words, not listed one by one)");
-    try l.expect("hvs: watch: (168 more words changed, 840 changes, not listed one by one)");
-    // At most 32 word lines, and the log lines stay short.
-    try T.expectEqual(@as(usize, 32), std.mem.count(u8, l.lines.items, "hvs: watch: word "));
+    try l.expect("hvs: watch: word 10: was b0b0b0b0; lasting changes only: 70000 changed and stayed, to b0b0b0b1 b0b0b0b2 b0b0b0b3 b0b0b0b4 ...; @0..@3000, 0..");
+}
+
+/// The model's memory as the probe reads it, with time passing as it
+/// reads: `per_ms` reads a millisecond.
+const Timed = struct {
+    m: *Model,
+    per_ms: u32,
+    reads: u32 = 0,
+
+    pub fn rd(t: *Timed, off: u32) u32 {
+        t.reads += 1;
+        if (t.reads % t.per_ms == 0) t.m.advance(1);
+        return t.m.rd(off);
+    }
+    pub fn nowMs(t: *Timed) u64 {
+        return t.m.now;
+    }
+    pub fn pause(_: *Timed) void {}
+    pub fn say(t: *Timed, comptime fmt: []const u8, args: anytype) void {
+        t.m.say(fmt, args);
+    }
+};
+
+/// The probe's watch set up as the probe sets it up: the context word
+/// of each plane of each running channel's list quiet.
+fn probeWatch(m: *Model, mem: []const u32) Watch {
+    var w = Watch.init(m.now);
+    for (0..channels) |ci| {
+        const c = channel(m.regs[chanReg(.c, @intCast(ci), .ctrl0) / 4], 0, m.regs[chanReg(.c, @intCast(ci), .status) / 4], 0, m.regs[chanReg(.c, @intCast(ci), .dl) / 4]);
+        if (!c.enabled) continue;
+        const wk = walk(mem, c.active);
+        for (wk.planes[0..wk.n]) |p| w.addQuiet(contextWord(p));
+    }
+    return w;
+}
+
+test "the probe's watch over the board's memory: only the context word moves, and only it is reported" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.attach();
+    l.m.fault.live_context = true;
+    const n: u32 = 1024;
+    var w = probeWatch(&l.m, &l.m.mem);
+    try T.expectEqual(@as(usize, 1), w.nquiet);
+    try T.expectEqual(board.list1_at + 4, w.quiet[0]);
+    var bus: Timed = .{ .m = &l.m, .per_ms = n * 10 };
+    var bufs: [2][max_mem_words]u32 = undefined;
+    watchLoop(&bus, &w, &bufs, n, 1500, .c, 1, "hvs: watch");
+    // About ten samples a millisecond (each a little more than 1024
+    // reads), every one compared against the one before.
+    try T.expect(w.samples > 14_000 and w.samples < 15_100);
+    try T.expectEqual(@as(u32, 1), w.distinct());
+    try T.expectEqual(@as(u32, 0), w.diffs - w.quiet_diffs);
+    try T.expectEqual(w.quiet_diffs, w.quiet_kinds[@intFromEnum(Watch.Kind.lasting)]);
+    // One difference a frame (16 ms in the model).
+    try T.expect(w.quiet_diffs >= 92 and w.quiet_diffs <= 94);
+    try l.expect("hvs: watch @0: ch0 lptrs=20 dl=20 status=");
+    try l.expect("hvs: watch @1000: ");
+    try l.expect("hvs: watch: the first ");
+    try l.expect("did not differ from it");
+    try l.expect("hvs: watch: so far 62 differences in 1 words; outside the context words 0 read differently once, 0 changed and stayed, 0 still moving");
+    try l.expect("hvs: watch: no word changed outside the context words");
+    try l.expect("hvs: watch: word 356 (context): was ");
+    try T.expectEqual(@as(usize, 1), std.mem.count(u8, l.lines.items, "hvs: watch: word "));
+}
+
+test "the probe's watch tells a read that came back different once from a change that stayed and a word still moving" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.attach();
+    // Word 45 reads 20000000 once in every 3000 reads of it (the board's
+    // second trial saw 45 b0b0b0b0->20000000); word 3000 is written
+    // 20000000 at frame 10 and stays; word 700 reads differently every
+    // time (a counter, as a word the HVS rewrote every line would).
+    l.m.fault.flaky = .{ .word = 45, .value = 0x20000000, .every = 3000 };
+    l.m.addStray(.{ .word = 3000, .value = 0x20000000, .at_frame = 10 });
+    l.m.fault.counting_word = 700;
+    const n: u32 = 4096;
+    var w = probeWatch(&l.m, &l.m.mem);
+    var bus: Timed = .{ .m = &l.m, .per_ms = n * 4 };
+    var bufs: [2][max_mem_words]u32 = undefined;
+    watchLoop(&bus, &w, &bufs, n, 2000, .c, 1, "hvs: watch");
+    const t = @intFromEnum(Watch.Kind.transient);
+    const ls = @intFromEnum(Watch.Kind.lasting);
+    const mv = @intFromEnum(Watch.Kind.moving);
+    try T.expectEqual(@as(u32, 3), w.distinct());
+    try T.expect(w.kinds[t] >= 2);
+    try T.expectEqual(@as(u32, 1), w.kinds[ls]);
+    try T.expectEqual(w.samples - 1, w.kinds[mv]);
+    try l.expect("sample 1 (0 ms after sample 0) differed from it in 1 words: 0 read once, 0 stayed, 1 moving");
+    try l.expect(": 700 00000007->00000008 @0 moving (00000009 0000000a);");
+    try l.expect("hvs: watch: word 45: was b0b0b0b0; transient reads only: ");
+    try l.expect(" read once as 20000000, then as before;");
+    try l.expect("hvs: watch: word 3000: was b0b0b0b0; lasting changes only: 1 changed and stayed, to 20000000; @");
+    try l.expect("hvs: watch: word 700: was 00000007; still moving: ");
     var it = std.mem.splitScalar(u8, l.lines.items, '\n');
-    while (it.next()) |ln| try T.expect(ln.len < 240);
+    while (it.next()) |ln| try T.expect(ln.len <= 256);
 }
 
 pub const Summary = struct {
@@ -1219,6 +1692,164 @@ pub fn readErrors(bus: anytype, g: Gen) Errors {
 
 pub const ChanWords = struct { ctrl0: u32 = 0, ctrl1: u32 = 0, lptrs: u32 = 0, status: u32 = 0, dl: u32 = 0 };
 
+// ------------------------------------------------- reading list memory
+//
+// A single CPU read of the list memory is not to be trusted while the
+// HVS runs. The board's kept trial (2026-12-11, build a9bed61) watched
+// the whole memory at 92 samples a second for 20 s and saw words read,
+// for one sample, as the vocabulary of the list the HVS was walking
+// (20000000, 80000000, 6000c004, 6000c007; runs of seven 20000000 and
+// an 80000000 at consecutive addresses, the firmware list's tail) and
+// read right again at the next: about 2 reads in 1000. The reading
+// (an inference): a read that coincides with the HVS's own fetch of
+// list words returns the word it fetches. So a word is verified by up
+// to `verify_reads` reads (right on any is right; only a word wrong on
+// every read has changed), and a word read with nothing to hold it to
+// is read until two reads in a row agree (`readSettled`). The reads
+// that came back wrong and then right are counted (`Misreads`), by the
+// value seen, and said apart from real changes.
+
+/// Reads of a word held to an expected value: right on any of these is
+/// right. At the board's 2 misreads in 1000, if independent, a word is
+/// wrongly found changed once in (1/0.002)^4 = 6e10 checks.
+pub const verify_reads = 4;
+/// Reads of a word with no expected value, until two in a row agree.
+pub const settle_max = 8;
+/// Between a read that disagreed and the next read of the same word:
+/// this many reads of the version register. The board's misreads came
+/// in runs of up to eight consecutive addresses (one HVS fetch spanning
+/// several CPU reads, by the inference above), so a re-read at once
+/// could land in the same fetch; these move it past one.
+pub const retry_gap_reads = 16;
+
+fn retryGap(bus: anytype) void {
+    for (0..retry_gap_reads) |_| _ = bus.rd(r_version);
+}
+
+pub fn memOffOf(i: usize) u32 {
+    return @intCast(dlist_start + i * 4);
+}
+
+pub const Verified = struct {
+    ok: bool,
+    /// The first read and the last.
+    first: u32,
+    last: u32,
+    reads: u32,
+    /// The reads that were wrong before one was right (misreads, when
+    /// `ok`).
+    wrong: [verify_reads]u32 = undefined,
+    nwrong: u32 = 0,
+};
+
+/// Read the list word at `off` until it reads `want`, at most
+/// `verify_reads` times.
+pub fn readVerify(bus: anytype, off: u32, want: u32) Verified {
+    var v: Verified = .{ .ok = false, .first = 0, .last = 0, .reads = 0 };
+    while (v.reads < verify_reads) {
+        const x = bus.rd(off);
+        if (v.reads == 0) v.first = x;
+        v.reads += 1;
+        v.last = x;
+        if (x == want) {
+            v.ok = true;
+            return v;
+        }
+        v.wrong[v.nwrong] = x;
+        v.nwrong += 1;
+        if (v.reads < verify_reads) retryGap(bus);
+    }
+    return v;
+}
+
+pub const Settled = struct { value: u32, reads: u32, agreed: bool };
+
+/// Read the list word at `off` until two reads in a row agree, at most
+/// `settle_max` reads; `agreed` false when they never did (the last read
+/// is the value then). Two reads when nothing is wrong.
+pub fn readSettled(bus: anytype, off: u32) Settled {
+    var prev = bus.rd(off);
+    var reads: u32 = 1;
+    while (reads < settle_max) {
+        if (reads > 1) retryGap(bus);
+        const x = bus.rd(off);
+        reads += 1;
+        if (x == prev) return .{ .value = x, .reads = reads, .agreed = true };
+        prev = x;
+    }
+    return .{ .value = prev, .reads = reads, .agreed = false };
+}
+
+/// Reads that came back wrong and then right: how many, in how many
+/// reads, and by the value seen (the first `vals_max`; the rest
+/// counted as `other`). Saturating.
+pub const Misreads = struct {
+    pub const vals_max = 8;
+    total: u32 = 0,
+    reads: u64 = 0,
+    vals: [vals_max]u32 = undefined,
+    counts: [vals_max]u32 = undefined,
+    n: usize = 0,
+    other: u32 = 0,
+
+    pub fn add(m: *Misreads, v: u32) void {
+        m.total +|= 1;
+        for (m.vals[0..m.n], 0..) |x, i| if (x == v) {
+            m.counts[i] +|= 1;
+            return;
+        };
+        if (m.n == vals_max) {
+            m.other +|= 1;
+            return;
+        }
+        m.vals[m.n] = v;
+        m.counts[m.n] = 1;
+        m.n += 1;
+    }
+
+    pub fn perMillion(m: *const Misreads) u64 {
+        return if (m.reads == 0) 0 else @as(u64, m.total) * 1_000_000 / m.reads;
+    }
+
+    /// " 20000000 x12, 80000000 x3, ..." for a log line.
+    pub fn write(m: *const Misreads, out: *std.Io.Writer) void {
+        for (m.vals[0..m.n], m.counts[0..m.n], 0..) |v, c, i| out.print("{s} {x:0>8} x{d}", .{ if (i == 0) "" else ",", v, c }) catch {};
+        if (m.other != 0) out.print(", {d} other", .{m.other}) catch {};
+    }
+};
+
+test "a word is right if any of its reads is; a word with nothing to hold it to, when two reads agree" {
+    var m = Model.fromBoard();
+    m.fault.glitch = .{ .every = 2 };
+    // Every second list memory read is wrong: the first read here is
+    // the glitch's first (read 2 of the count, so read 1 is right).
+    const v = readVerify(&m, memOffOf(2048), 0xb0b0b0b0);
+    try T.expect(v.ok and v.reads == 1);
+    const w = readVerify(&m, memOffOf(2048), 0xb0b0b0b0);
+    try T.expect(w.ok and w.reads == 2 and w.nwrong == 1);
+    try T.expectEqual(@as(u32, 0x20000000), w.wrong[0]);
+    // Never right: a real change.
+    const x = readVerify(&m, memOffOf(2048), 0x12345678);
+    try T.expect(!x.ok and x.reads == verify_reads);
+    // Settled: with every second read wrong two never agree.
+    m.fault.glitch = .{ .every = 2 };
+    const st = readSettled(&m, memOffOf(352));
+    try T.expect(!st.agreed and st.reads == settle_max);
+    m.fault.glitch = .{ .every = 3 };
+    const s2 = readSettled(&m, memOffOf(352));
+    try T.expect(s2.agreed and s2.value == 0x6000c004 and s2.reads == 2);
+    const s3 = readSettled(&m, memOffOf(352));
+    try T.expect(s3.agreed and s3.value == 0x6000c004 and s3.reads == 3);
+    var mr: Misreads = .{};
+    for ([_]u32{ 1, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10 }) |k| mr.add(k);
+    mr.reads = 1_000_000;
+    try T.expectEqual(@as(u64, 11), mr.perMillion());
+    var buf: [200]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    mr.write(&out);
+    try T.expectEqualStrings(" 00000001 x2, 00000002 x1, 00000003 x1, 00000004 x1, 00000005 x1, 00000006 x1, 00000007 x1, 00000008 x1, 2 other", out.buffered());
+}
+
 /// What adoption is decided from: the registers that matter and the
 /// display list memory, read once, nothing written.
 pub const Snapshot = struct {
@@ -1226,11 +1857,18 @@ pub const Snapshot = struct {
     cxm: u32 = 0,
     errors: Errors = .{},
     ch: [channels]ChanWords = @splat(.{}),
+    /// List memory words whose first two reads did not agree (settled
+    /// on a later read), and words whose reads never agreed in
+    /// `settle_max` (the first of them in `unsettled_at`).
+    late: u32 = 0,
+    unsettled: u32 = 0,
+    unsettled_at: u32 = 0,
 };
 
 /// Read a snapshot through `bus`, the list memory into `mem` (its first
-/// `min(cxm_size, mem.len)` words). Null when the stepping is unknown:
-/// then no per-channel register is read at all.
+/// `min(cxm_size, mem.len)` words, each read until two reads agree,
+/// `readSettled`). Null when the stepping is unknown: then no
+/// per-channel register is read at all.
 pub fn snapshot(bus: anytype, mem: []u32) ?Snapshot {
     var s: Snapshot = .{ .version = bus.rd(r_version) };
     const g = gen(s.version) orelse return null;
@@ -1247,8 +1885,29 @@ pub fn snapshot(bus: anytype, mem: []u32) ?Snapshot {
         };
     }
     const n = @min(memWords(s), mem.len);
-    for (0..n) |i| mem[i] = bus.rd(@intCast(dlist_start + i * 4));
+    for (0..n) |i| {
+        const r = readSettled(bus, memOffOf(i));
+        mem[i] = r.value;
+        if (!r.agreed) {
+            if (s.unsettled == 0) s.unsettled_at = @intCast(i);
+            s.unsettled += 1;
+        } else if (r.reads > 2) s.late += 1;
+    }
     return s;
+}
+
+/// The adopted list read again against the snapshot it was adopted
+/// from, every word from its head to its END but the context word
+/// (`readVerify`): null when it holds, else the first word that read
+/// otherwise on every read. A misread in the snapshot that two reads
+/// agreed on is not adopted.
+pub fn confirmAdopted(bus: anytype, a: Adopted, mem: []const u32) ?u32 {
+    var i = a.head;
+    while (i <= a.list_end and i < mem.len) : (i += 1) {
+        if (i == a.head + a.ctx_at) continue;
+        if (!readVerify(bus, memOffOf(i), mem[i]).ok) return i;
+    }
+    return null;
 }
 
 pub fn memWords(s: Snapshot) u32 {
@@ -1512,6 +2171,8 @@ pub const repair_presents_max: u32 = 3;
 pub const repair_bound_text = "more than 8 words repaired in any 10 s, or 3 presents in a row needing a repair";
 /// Repairs said word for word; after these, a count every tenth.
 pub const repair_said_max: u32 = 8;
+/// The misreads are said at the first, then at most this often.
+pub const misread_say_ms: u64 = 30_000;
 
 /// How a list is written. `burst`: every word, then every word read
 /// back. `paced`: each word read back as soon as it is written. After a
@@ -1572,6 +2233,15 @@ pub fn Flipper(comptime Bus: type) type {
         by_word: [max_elem + 1]WordSeen = @splat(.{}),
         ctx_differed: u32 = 0,
         ctx_last: u32 = 0,
+        /// Reads of our lists and the guarded memory that came back
+        /// wrong and then right (`verify_reads`): not changes, counted
+        /// by value and said apart, at most every `misread_say_ms`.
+        mis: Misreads = .{},
+        mis_said: u32 = 0,
+        mis_said_ms: u64 = 0,
+        /// Words wrong on every read just after they were written (the
+        /// list's own write, or a repair's): a write that did not land.
+        lost_writes: u32 = 0,
 
         pub const State = enum { adopted, flipped, reverted };
         pub const Showing = struct { buf: u1, px: Pixels };
@@ -1624,14 +2294,67 @@ pub fn Flipper(comptime Bus: type) type {
         }
 
         /// Read the slot at `at` into `got`; the words that differ from
-        /// `want`, the context word left out.
+        /// `want` on every one of `verify_reads` reads (a read wrong and
+        /// then right is a misread, counted, and the word is right),
+        /// the context word (read once, the HVS's) left out.
         fn readBack(f: *Self, at: u32, want: []const u32, got: []u32) Mask {
             var m: Mask = 0;
             for (want, 0..) |w, i| {
-                got[i] = f.bus.rd(memOff(at + @as(u32, @intCast(i))));
-                if (got[i] != w) m |= @as(Mask, 1) << @intCast(i);
+                const off = memOff(at + @as(u32, @intCast(i)));
+                if (i == f.a.ctx_at) {
+                    got[i] = f.bus.rd(off);
+                    f.mis.reads +|= 1;
+                    continue;
+                }
+                const v = f.verify(off, w);
+                got[i] = if (v.ok) w else v.first;
+                if (!v.ok) m |= @as(Mask, 1) << @intCast(i);
             }
             return m & f.care(want.len);
+        }
+
+        /// `readVerify`, its misreads counted.
+        fn verify(f: *Self, off: u32, want: u32) Verified {
+            const v = readVerify(f.bus, off, want);
+            f.mis.reads +|= v.reads;
+            if (v.ok) for (v.wrong[0..v.nwrong]) |x| f.mis.add(x);
+            return v;
+        }
+
+        /// `readSettled`, counted.
+        fn settled(f: *Self, off: u32) Settled {
+            const r = readSettled(f.bus, off);
+            f.mis.reads +|= r.reads;
+            return r;
+        }
+
+        /// Words just written that read wrong on every read: said as
+        /// writes that did not land, and counted.
+        fn sayLost(f: *Self, comptime what: []const u8, at: u32, want: []const u32, got: []const u32, m: Mask) void {
+            if (m == 0) return;
+            f.lost_writes +|= @popCount(m);
+            var l: Lines = .{};
+            l.add(f, "A WRITE DID NOT LAND (" ++ what ++ "): {d} word(s) of the list at {d} wrong on all {d} reads:", .{ @popCount(m), at, verify_reads });
+            for (want, 0..) |w, i| {
+                if (m & (@as(Mask, 1) << @intCast(i)) == 0) continue;
+                l.add(f, " +{d} ({d}) read {x:0>8} wrote {x:0>8};", .{ i, at + i, got[i], w });
+            }
+            l.add(f, " {d} lost so far", .{f.lost_writes});
+            l.done(f);
+        }
+
+        /// The misreads so far, if there are new ones: the first at
+        /// once, then at most every `misread_say_ms`.
+        pub fn sayMisreads(f: *Self, force: bool) void {
+            if (f.mis.total == f.mis_said) return;
+            const now = f.bus.nowMs();
+            if (!force and f.mis_said != 0 and now -| f.mis_said_ms < misread_say_ms) return;
+            f.mis_said = f.mis.total;
+            f.mis_said_ms = now;
+            var buf: [160]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buf);
+            f.mis.write(&out);
+            f.bus.say("hvs: list memory reads that came back wrong and then right (misreads, not changes): {d} in {d} reads ({d} per million); read as{s}", .{ f.mis.total, f.mis.reads, f.mis.perMillion(), out.buffered() });
         }
 
         /// Log lines built a piece at a time, each under the log's 256
@@ -1721,12 +2444,12 @@ pub fn Flipper(comptime Bus: type) type {
             while (i < guard_low) : (i += 1) if (i < at or i >= at + n) g.add(i);
             i = f.a.head;
             while (i <= f.a.head + f.a.n) : (i += 1) if (i < at or i >= at + n) g.add(i);
-            for (g.idx[0..g.len], 0..) |w, k| g.val[k] = f.bus.rd(memOff(w));
+            for (g.idx[0..g.len], 0..) |w, k| g.val[k] = f.settled(memOff(w)).value;
             f.waitMs(frame_wait_ms);
             var moved: u32 = 0;
             var l: Lines = .{};
             for (g.idx[0..g.len], 0..) |w, k| {
-                const v = f.bus.rd(memOff(w));
+                const v = f.settled(memOff(w)).value;
                 g.moving[k] = v != g.val[k];
                 if (g.moving[k]) {
                     if (moved == 0) l.add(f, "words that changed by themselves in a frame (left out of the aliasing check):", .{});
@@ -1746,8 +2469,9 @@ pub fn Flipper(comptime Bus: type) type {
             var count: u32 = 0;
             for (g.idx[0..g.len], 0..) |w, k| {
                 if (g.moving[k]) continue;
-                now[k] = f.bus.rd(memOff(w));
-                if (now[k] != g.val[k]) {
+                const v = f.verify(memOff(w), g.val[k]);
+                now[k] = v.first;
+                if (!v.ok) {
                     changed[k] = true;
                     count += 1;
                 }
@@ -1767,7 +2491,7 @@ pub fn Flipper(comptime Bus: type) type {
             for (g.idx[0..g.len], 0..) |w, k| {
                 if (!changed[k]) continue;
                 f.bus.wr(memOff(w), g.val[k]);
-                if (f.bus.rd(memOff(w)) == g.val[k]) back += 1;
+                if (f.verify(memOff(w), g.val[k]).ok) back += 1;
             }
             f.bus.urgent("hvs: put back: {d} of {d} read as they were; the trying marker stays", .{ back, count });
             return true;
@@ -1786,8 +2510,9 @@ pub fn Flipper(comptime Bus: type) type {
                 for (repair_waits, 0..) |ms, t| {
                     f.bus.wr(off, w);
                     f.waitMs(ms);
-                    last = f.bus.rd(off);
-                    if (last == w) {
+                    const v = f.verify(off, w);
+                    last = v.last;
+                    if (v.ok) {
                         stuck = t + 1;
                         break;
                     }
@@ -1822,7 +2547,7 @@ pub fn Flipper(comptime Bus: type) type {
             const disc: Discipline = if (f.paced) .paced else .burst;
             f.last_discipline = disc;
             var got: [slot_max]u32 = undefined;
-            for (0..n) |i| got[i] = f.bus.rd(memOff(at + @as(u32, @intCast(i))));
+            for (0..n) |i| got[i] = f.settled(memOff(at + @as(u32, @intCast(i)))).value;
             // The first write to the controller: said, and kept on the
             // disk, before it is made. The later lists are only said.
             if (first) {
@@ -1838,8 +2563,10 @@ pub fn Flipper(comptime Bus: type) type {
                 .paced => for (want, 0..) |w, i| {
                     const off = memOff(at + @as(u32, @intCast(i)));
                     f.bus.wr(off, w);
-                    got[i] = f.bus.rd(off);
-                    if (got[i] != w) at_once |= @as(Mask, 1) << @intCast(i);
+                    if (i == f.a.ctx_at) continue;
+                    const v = f.verify(off, w);
+                    got[i] = if (v.ok) w else v.first;
+                    if (!v.ok) at_once |= @as(Mask, 1) << @intCast(i);
                 },
             }
             at_once &= f.care(n);
@@ -1848,6 +2575,7 @@ pub fn Flipper(comptime Bus: type) type {
             }
             const m1 = f.readBack(at, want, got[0..n]);
             f.sayMisses("read-back 1", at, want, got[0..n], m1);
+            f.sayLost("the list's own write", at, want, got[0..n], m1 | at_once);
             f.waitMs(second_read_ms);
             const m2 = f.readBack(at, want, got[0..n]);
             f.sayMisses("read-back 2, 20 ms later,", at, want, got[0..n], m2);
@@ -1933,6 +2661,7 @@ pub fn Flipper(comptime Bus: type) type {
                 f.repair_presents += 1;
                 f.in_a_row += 1;
             } else f.in_a_row = 0;
+            f.sayMisreads(false);
             if (f.pastBound()) |why| {
                 f.bus.urgent("hvs: repairs past the bound ({s}): {s}", .{ why, repair_bound_text });
                 return f.fallBack(.storm);
@@ -1989,6 +2718,7 @@ pub fn Flipper(comptime Bus: type) type {
             }
             var again: [slot_max]u32 = undefined;
             const m2 = f.readBack(at, want, again[0..n]);
+            f.sayLost("a repair at a present", at, want, again[0..n], m2);
             if (f.repair_said < repair_said_max or m2 != 0) {
                 f.repair_said += 1;
                 var l: Lines = .{};
@@ -2044,6 +2774,12 @@ pub fn Flipper(comptime Bus: type) type {
         /// timed out): flips, checks, repairs by word offset with the
         /// values found there, the context word's readings.
         pub fn summary(f: *Self, comptime when: []const u8) void {
+            {
+                var buf: [160]u8 = undefined;
+                var out: std.Io.Writer = .fixed(&buf);
+                f.mis.write(&out);
+                f.bus.say("hvs: trial summary (" ++ when ++ "): misreads (a read wrong, then right; not changes): {d} in {d} reads ({d} per million){s}{s}; writes that did not land: {d}", .{ f.mis.total, f.mis.reads, f.mis.perMillion(), if (f.mis.total != 0) ", read as" else "", out.buffered(), f.lost_writes });
+            }
             if (f.ctx_differed == 0) {
                 f.bus.say("hvs: trial summary (" ++ when ++ "): {d} flips, {d} list checks, {d} words repaired in {d} presents; the context word (+{d}, the HVS's, not verified) always read as written", .{ f.flips, f.checks, f.repairs, f.repair_presents, f.a.ctx_at });
             } else f.bus.say("hvs: trial summary (" ++ when ++ "): {d} flips, {d} list checks, {d} words repaired in {d} presents; the context word (+{d}, the HVS's, not verified) read other than written {d} times, last {x:0>8}", .{ f.flips, f.checks, f.repairs, f.repair_presents, f.a.ctx_at, f.ctx_differed, f.ctx_last });
@@ -2222,6 +2958,20 @@ pub const Model = struct {
         /// memory (the board's second trial, 2026-12-11, saw them):
         /// each lands at a frame's start, see `Stray`.
         strays: [4]?Stray = @splat(null),
+        /// A word that reads `value` once in every `every` reads of it
+        /// and as it holds otherwise: a read that comes back wrong and
+        /// then right again (the watch's transient read).
+        flaky: ?Flaky = null,
+        /// A word that reads differently at every read, a count of its
+        /// reads (as a word the HVS rewrote every line would).
+        counting_word: ?u32 = null,
+        /// Every `every`-th read of list memory (whatever word) comes
+        /// back wrong, as the board's reads did while the HVS ran:
+        /// alternately a word of the list vocabulary (20000000,
+        /// 80000000, 6000c007, 6000c004 in turn) and the word 8 on
+        /// from the one addressed. Reads only; writes land.
+        glitch: ?Glitch = null,
+        counted: u32 = 0,
         frames: u64 = 0,
         /// The frame channel 1 first ran a list other than the
         /// firmware's (a stray's `after_flip` counts from it).
@@ -2241,6 +2991,10 @@ pub const Model = struct {
         every: u64 = 0,
         landed: u32 = 0,
     };
+
+    pub const Flaky = struct { word: u32, value: u32, every: u32, reads: u32 = 0 };
+    pub const Glitch = struct { every: u32, reads: u32 = 0, hits: u32 = 0 };
+    pub const glitch_vocab = [_]u32{ 0x20000000, 0x80000000, 0x6000c007, 0x6000c004 };
 
     pub fn addStray(m: *Model, st: Stray) void {
         for (&m.fault.strays) |*slot| if (slot.* == null) {
@@ -2317,6 +3071,22 @@ pub const Model = struct {
             if (i >= m.mem.len) return 0;
             if (m.fault.alias_words) |a| i %= a;
             if (m.fault.bad_word) |b| if (i >= b) return m.mem[i] ^ 1;
+            if (m.fault.glitch) |*g| {
+                g.reads +%= 1;
+                if (g.every != 0 and g.reads % g.every == 0) {
+                    g.hits +%= 1;
+                    return if (g.hits % 2 == 1) glitch_vocab[(g.hits / 2) % glitch_vocab.len] else m.mem[(i + 8) % m.mem.len];
+                }
+            }
+            if (m.fault.flaky) |*f| if (i == f.word) {
+                f.reads +%= 1;
+                if (f.every != 0 and f.reads % f.every == 0) return f.value;
+            };
+            if (m.fault.counting_word) |cw| if (i == cw) {
+                const v = m.fault.counted;
+                m.fault.counted +%= 1;
+                return v;
+            };
             return m.mem[i];
         }
         if (off / 4 >= m.regs.len) return 0;
@@ -2804,6 +3574,7 @@ test "the board's readback: a lost burst word is repaired and the list used; the
     try l.expect("hvs: read-back 1 of the list at 2048: 1 of 33 words differ: +20 (2068) read 20000000 wrote b0b0b0b0;");
     try l.expect("hvs: read-back 2, 20 ms later, of the list at 2048: 1 of 33 words differ: +20 (2068)");
     try l.expect("unchanged");
+    try l.expect("hvs: A WRITE DID NOT LAND (the list's own write): 1 word(s) of the list at 2048 wrong on all 4 reads: +20 (2068) read 20000000 wrote b0b0b0b0; 1 lost so far");
     try l.expect(" word 2068: stuck on try 1;");
     try l.expect("hvs: final check of the list at 2048: read back whole twice, a frame apart");
     try l.expect("hvs: the next list is written a word at a time, each word read back at once, to compare with this burst");
@@ -3049,6 +3820,8 @@ test "a word written again that does not stick: that list is never shown" {
     try T.expectEqual(Out.reverted, f.flip(1, .rgb565));
     try l.expect("+20 (2196) read 20000000 wrote b0b0b0b0; written again: STILL WRONG");
     try l.expect(" +20 reads 20000000 (wrote b0b0b0b0);");
+    try l.expect("hvs: A WRITE DID NOT LAND (a repair at a present): 1 word(s) of the list at 2176 wrong on all 4 reads: +20 (2196) read 20000000 wrote b0b0b0b0;");
+    try T.expectEqual(@as(u32, 1), f.lost_writes);
     try l.expect("hvs: the list at 2176 is not shown: a word written again in it did not read back");
     try T.expectEqual(@as(u32, 0x160), l.m.regs[chanReg(.c, 1, .lptrs) / 4]);
     try T.expect(!f.untouched());
@@ -3072,4 +3845,77 @@ test "repairs now and then: said word for word eight times, then counted" {
     f.summary("reverted");
     try l.expect("hvs: trial summary (reverted): 25 flips, ");
     try l.expect("12 words repaired in 12 presents");
+}
+
+test "misreads: a trial whose reads come back wrong now and then repairs nothing, reverts nothing, and counts them" {
+    // The board's kept trial (2026-12-11): about 2 reads in 1000 came
+    // back as the list vocabulary or another word. Here one in 37.
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.m.fault.glitch = .{ .every = 37 };
+    l.m.fault.live_context = true;
+    var f = try twoLists(&l);
+    try T.expect(f.install(0, .xrgb8888, buf_a, 7680));
+    try T.expect(f.install(1, .xrgb8888, buf_b, 7680));
+    try T.expect(!f.foreign_changed);
+    var k: u32 = 0;
+    while (k < 300) : (k += 1) {
+        try T.expectEqual(Out.shown, f.flip(@intCast(k % 2), if (k % 3 == 0) .rgb565 else .xrgb8888));
+        l.m.advance(17);
+    }
+    try T.expectEqual(Flipper(Model).State.flipped, f.state);
+    try T.expectEqual(@as(u32, 0), f.repairs);
+    try T.expectEqual(@as(u32, 0), f.lost_writes);
+    try T.expect(f.mis.total > 100);
+    try T.expect(!l.has("changed since it was written"));
+    try T.expect(!l.has("DID NOT LAND"));
+    try l.expect("hvs: list memory reads that came back wrong and then right (misreads, not changes): ");
+    // Said at the first and then at most every 30 s: 300 presents of
+    // 17 ms are 5 s, so once.
+    try T.expectEqual(@as(usize, 1), std.mem.count(u8, l.lines.items, "(misreads, not changes)"));
+    f.summary("kept");
+    try l.expect("hvs: trial summary (kept): misreads (a read wrong, then right; not changes): ");
+    try l.expect(" per million), read as 20000000 x");
+    try l.expect("; writes that did not land: 0");
+    try l.expect("hvs: trial summary: no list word needed a repair");
+}
+
+test "misreads and a real change together: the change is repaired and said, the misreads counted apart" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.m.fault.glitch = .{ .every = 41 };
+    var f = try twoLists(&l);
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    l.m.mem[2176 + 20] = 0x20000000;
+    try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+    try l.expect("hvs: the next list at 2176 (buffer 1, rgb565) changed since it was written: 1 word(s): +20 (2196) read 20000000 wrote b0b0b0b0; written again: verified");
+    try T.expectEqual(@as(u32, 1), f.repairs);
+    try T.expectEqual(@as(u32, 0xb0b0b0b0), l.m.mem[2196]);
+    try T.expect(f.mis.total > 0);
+    try T.expectEqual(@as(u32, 0), f.lost_writes);
+}
+
+test "adoption survives misreads: the snapshot reads until two reads agree, and the list adopted is read again" {
+    var clean = Model.fromBoard();
+    var cmem: [max_mem_words]u32 = undefined;
+    const ca = adopt(snapshot(&clean, &cmem).?, &cmem, board.screen).ok;
+    var m = Model.fromBoard();
+    m.fault.glitch = .{ .every = 5 };
+    var mem: [max_mem_words]u32 = undefined;
+    const s = snapshot(&m, &mem).?;
+    try T.expectEqualSlices(u32, &cmem, &mem);
+    try T.expect(s.late > 0 and s.unsettled == 0);
+    const a = adopt(s, &mem, board.screen).ok;
+    try T.expectEqualSlices(u32, &ca.words, &a.words);
+    try T.expectEqual(@as(?u32, null), confirmAdopted(&m, a, &mem));
+    // A misread two reads agreed on (here put into the copy by hand) is
+    // caught by the reading again: the word, not adopted.
+    mem[352 + 20] = 0x20000000;
+    const b = adopt(s, &mem, board.screen).ok;
+    try T.expectEqual(@as(?u32, 372), confirmAdopted(&m, b, &mem));
+    // Reads that never agree are counted.
+    var w = Model.fromBoard();
+    w.fault.glitch = .{ .every = 2 };
+    const s2 = snapshot(&w, &mem).?;
+    try T.expect(s2.unsettled > 0);
 }

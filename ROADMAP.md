@@ -376,61 +376,55 @@ design below is part of each stage, not an extra).
   (today `update` writes only the kernel and the flags); turned on by
   tryboot first. If stage 2 lands soon this is moot: the driver's own
   buffers are 32-bit.
-- *Stage 2: adopt the HVS, page flip. BUILT, drilled, and THE FLIP IS
-  PROVEN ON THE BOARD (second trial, 2026-12-11, build cc6e443)*
-  (DESIGN, "The Pi's display controller, stage 2"; layers (1) and (2)
-  above are built, the marker used from the first trial, and the
-  driver reaches the screen by a late give because the marker's volume
-  asks its passphrase on that screen). The first trial declined at its
-  first write (word 2068 read `20000000`). The second wrote all four
-  lists clean, and `lptrs` latched and `dl` followed: channel 1 ran our
-  list. It reverted 27 ms after the keep question, because word +4 of
-  the not-yet-shown list at 2240 read `00008000`. The vc4 source
-  explained that one: our lists ended with the firmware's `20000000`,
-  which is a disabled 32-word slot, not END, so the list at 2048 ran on
-  through all four of our planes, and the HVS wrote the context word of
-  the last. The lists now end with END, the context word is the HVS's
-  (vc4's placeholder written, never verified), and a changed word at a
-  present is repaired, said and counted within a bound, no longer
-  an instant revert. Other writes into list memory remain unexplained:
-  2068 on the first trial, word 45 within one frame, and runs of
-  `20000000` ending in END at 2362 and 2630 on a normal boot
-  (DESIGN, "What explains the writes"). The best guess is the firmware's
-  display driver, still running. The probe's watch and the driver's
-  20 s watch from the first flip are built to show who writes them, and
-  when. **For the next round, at the serial shell:**
-  (1) on a normal boot, `call (dial hvsprobe)? { force: true, watch: 20 }`;
-  send every `hvs: watch` line. (2) `boot-flags-next "try=hvs"`, then
-  `power restart`. Say what the screen showed after the switch (the
-  picture, then the box "Keep this display?", or black), press Enter
-  if the box shows, and send every `hvs:` and `gpu:` line from
-  `FIRST WRITE` on, the `hvs: trial summary` and the `hvs: watch during
-  the trial` lines included. (3) Only if the watch shows writes still
-  landing in or near 2048..2304, or the trial needs repairs:
-  `boot-flags-next "try=hvsown"`, the firmware hand-over trial
-  (NOTIFY_DISPLAY_DONE first, as vc4 does; it may leave the screen
-  black until a power cycle). Send the `hvs: hand-over` lines, both
-  one-second watches and the line that compares them.
+- *Stage 2: adopt the HVS, page flip. BUILT, drilled, and THE FLIPS
+  RAN 12 MINUTES ON THE BOARD (third trial, 2026-12-11, build a9bed61:
+  816 flips at 32 bits a pixel, the picture good)* (DESIGN, "The Pi's
+  display controller, stage 2"; layers (1) and (2) above are built, the
+  marker used from the first trial, and the driver reaches the screen
+  by a late give because the marker's volume asks its passphrase on
+  that screen). The first trial declined at its first write (word 2068
+  read `20000000`); the second proved the flip and reverted on our
+  lists' run-on (they now end with END); the third ran 12 minutes,
+  "repaired" 89 words and reverted on a repair's `STILL WRONG`. Its
+  watch showed what the "stray writes" of all three were: misreads.
+  About one read in 480 of the list memory, while the HVS runs, comes
+  back as a word of the list the HVS is walking (`20000000`,
+  `80000000`, `6000c00x`) and reads right at the next (DESIGN, "The
+  third trial", the inference labelled as one). Nothing else writes
+  the list memory. The reads are now verified (a word is right if any
+  of 4 reads is; a word with nothing to hold it to is read until two
+  reads agree; adoption reads its list again), the misreads counted
+  apart from repairs, the bound counts only real repairs, and a word
+  wrong after its own write is said as `A WRITE DID NOT LAND`. The
+  probe's first watch died 2.6 s in (a 16-bit counter); the watch now
+  survives anything, classifies each difference (read once, stayed,
+  moving) and says its first lines a second in (DESIGN, "The probe's
+  first watch on the board"). `hvsown` (the firmware hand-over) stays
+  in the tree, NOT RECOMMENDED: its motive was a second writer.
+  **For the next round, at the serial shell:** (1) on a normal boot,
+  `call (dial hvsprobe)? { force: true, watch: 20 }`; send every `hvs:`
+  line from `hvs: list memory read word by word` on (the `hvs: watch:
+  the first ... ms`, `sample 1's first ... differing words`, `transient
+  reads`, and the `word N:` lines are the key ones). (2)
+  `boot-flags-next "try=hvs"`, then `power restart`; press Enter at
+  "Keep this display?" and use the machine a few minutes; send the
+  `hvs: step 1` lines, every `hvs: A WRITE DID NOT LAND`, `changed since
+  it was written`, `list memory reads that came back wrong` and `REVERT`
+  line, the `hvs: trial summary` lines (at keep, and at the end if
+  reverted), and every `hvs: watch during the trial` line.
   The driver `hvsdrv` holds `hvs` alone (no pixel valve, and no
   `NOTIFY_DISPLAY_DONE` except in `hvsown`: the adopted pipeline is the
-  firmware's own); two `dma_shm` buffers; lists at words 2048..2304; one `lptrs` write a
-  present, confirmed by `dl`; 5-6-5 then 32 bits; the frame counter
-  polled (100 ms watch, and per flip). **The user's trial, at the
-  serial shell:** `boot-flags-next "try=hvs"`, then `power restart`
-  (`try=hvs565` holds at 5-6-5). What to look for: the picture as
-  before, then a box "Keep this display?" (it is drawn only through
-  the flips, so seeing it means they work); Enter keeps it for that
-  boot. What to send back: every `hvs:` line and the `gpu:` lines from
-  `gpu: presenting by page flips` on (Logs, that boot), and whether
-  the box was seen; if the screen went black, power off and on and
-  send the previous boot's `hvs:` lines from Logs (the last one says
-  which write it was). A try not kept leaves `state/display/trying.msh`;
-  remove it to try again. Open from this stage:
-  - **Who else writes the list memory** (above): the watch's lines,
-    then `hvsown` if needed. If the firmware is the writer and
-    DISPLAY_DONE stops it without taking the picture down, `hvsown`'s
-    hand-over becomes the default; if it takes the picture down, the
-    driver must own the pixel valve and HDMI too (stage 5's work, sooner).
+  firmware's own); two `dma_shm` buffers; lists at words 2048..2304;
+  one `lptrs` write a present, confirmed by `dl`; 5-6-5 then 32 bits;
+  the frame counter polled (100 ms watch, and per flip). A try not
+  kept leaves `state/display/trying.msh`; remove it to try again. Next,
+  in order: **confine the HVS by `iommu@5200`**, the hardware pointer,
+  vblank by interrupt, the standing-use switch, mode setting. Open from
+  this stage:
+  - **Whether writes are lost like reads**: vc4 writes lists while the
+    HVS runs and never reads back; the driver now says any word wrong
+    on every read after its own write (`A WRITE DID NOT LAND`, counted
+    in the summary). The next trial's summary answers it.
   - **The display's firmware requests share the control endpoint**
     with `set_cpu` (`thermal` holds it too): a separate badge for the
     display hand-over would narrow that.

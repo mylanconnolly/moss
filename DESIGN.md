@@ -10509,7 +10509,8 @@ starts from this memory (`board.fillMem`).
   runs on" plays it on the model. So on the second trial the screen
   most likely showed buffer 1's black, not the keep question: an
   open question for the owner. The lists now end with END.
-- *Something else, not known: `20000000` at 2068 (first trial, before
+- (Since the third trial: misreads, not writes; see "The third trial"
+  below.) *Something else, not known: `20000000` at 2068 (first trial, before
   any flip), word 45 changing within a frame (second trial), the runs
   at 2362 and 2630 (a normal boot).* The values are the firmware's list
   vocabulary (disabled slot, END), and the runs have the shape of an
@@ -10553,7 +10554,9 @@ starts from this memory (`board.fillMem`).
   list memory fed one after another; each changed word recorded (the
   first 40 changes whole, word old->new @ms; then each word, up to 32
   lines, with its count, first and last time, the least and most time
-  between its changes and up to four values; then the rest counted),
+  between its changes and up to four values; then the rest counted;
+  since the probe's first watch on the board, each difference read
+  twice more and classified, see "The probe's first watch" below),
   the context words of the running lists kept apart as the control
   (the HVS's own writes, at the frame rate), and the time between
   samples with a change set against the channel's counted frame time
@@ -10565,7 +10568,9 @@ starts from this memory (`board.fillMem`).
   first flip shown, 20 s (the keep question's 15 and after), a sample
   a tick (10 ms, the kernel's tick), its own lists' context words
   quiet; the report is `hvs: watch during the trial: ...`.
-- *The firmware hand-over, as its own trial* (`try=hvsown`, unit
+- *The firmware hand-over, as its own trial* (NOT RECOMMENDED since the
+  third trial: the second writer it was to stop was misreads; see
+  "Misreads" below) (`try=hvsown`, unit
   `hvsown`, `hvsdrv` arg bit 3). After the marker and before the first
   list: a one-second watch; then, each said and committed first, the
   display's clocks marked as this system's through the firmware's
@@ -10606,6 +10611,152 @@ list), requires the repair line and the summary at keep, and still
 reaches Keep. Not drilled: the hand-over (no firmware under QEMU; its
 watch, clock and comparison code is the driver's own, run only on the
 board), and the probe's watch loop (its `Watch` is host-tested).
+
+**The probe's first watch on the board (2026-12-11, build a9bed61):
+it died, and what its numbers say.** `{ force: true, watch: 20 }`
+logged `@1000: ... 1173471 changes so far`, `@2000: ... 2348931`, then
+"the service vanished": exit 255, the probe's panic handler, about
+2.6 s in, before a single change line. The crash, reproduced on the
+host: `Watch.hist`, the intervals between samples with a change, was
+`u16`, and its 0 ms bucket overflowed at the 65536th sample with a
+change outside the context words (`w.hist[...] += 1`, the old
+lib/hvs.zig:761). The count was not a watcher bug: the two buffers
+swapped correctly, sample 0 was the baseline, and the loop, now
+factored out and run against the board's model, reports only the
+context word. The arithmetic: if every one of the 4096 words differed
+at every sample, 1.17 M a second is 286 samples a second (850 ns a
+read), and at that rate nothing in the loop could overflow in 2.6 s
+(about 750 samples). The overflow needs at least 65536 samples in at
+most 2.6 s, so at least 25 000 a second (a sample in 40 µs, a read in
+about 10 ns), and then 1.17 M a second is about 45 words a sample
+(36..54 for a crash anywhere between 2 and 3 s). Read as misreads (the
+third trial, below: a misread is two differences, away and back), 45
+differences a sample is about 22 misreads in 4096 reads, 0.55 %: under
+three times the trial's 0.2 %, at about 270 times its read rate (100 M
+reads a second against 377 000). Misreads that grow somewhat with the
+rate of reading would explain it; the probe's next watch says, by its
+own counts.
+
+**The third trial: the flips work, and the "writer" was misreads
+(2026-12-11, build a9bed61, kept).** It ran 12 minutes on page flips at
+32 bits a pixel: 816 flips, the picture good (the owner's report). It
+"repaired" 89 words along the way and then reverted, at a present, on
+`written again: STILL WRONG`. Its 20 s watch (a sample a tick, 92 a
+second) saw 31156 changes to 3980 of the 4096 words: every word flips
+between its value (mostly `b0b0b0b0`) and one of `20000000`,
+`80000000`, `6000c007` or `6000c004`, and is back by the next sample,
+8..10 ms on. The first changes: `1204..1210 b0b0b0b0->20000000 @1;
+1211 b0b0b0b0->80000000 @1; ... 1204..1211 ->b0b0b0b0 @9; 1362..1368
+->20000000, 1369 ->80000000 @9; 2335 ->6000c004 @9`. Seven
+`20000000` and an `80000000` at consecutive addresses is the firmware
+list's tail exactly as the HVS walks it (seven disabled slots, END),
+and `6000c007`/`6000c004` is control word 0 of the list being run. The
+repairs showed the same vocabulary at every offset (`+0 read
+20000000, +1 read 20000000, +2 read 20000000, +3 read 80000000`). Only
+27 of 1841 intervals between changes were whole frames.
+
+The arithmetic: 92 samples a second for 20 s is 1840 samples of 4096
+words, 7.54 M reads; a word read wrong once and right at the next
+sample is two changes, so 31156 changes are about 15 600 misreads:
+2070 a million, one read in about 480. At that rate the old single
+read-back expected about 0.002 x 33 words x 2 lists x 816 presents =
+108 false "changed" words in the trial; it repaired 89. And a repair's
+own read-back of 33 words hits a misread with chance 1 - 0.998^33 =
+6.6 %, so one of the 89 ending in STILL WRONG is what to expect.
+
+*The inference* (not proven; nothing in vc4 contradicts it, and vc4
+never reads a list back, so it would never see it): a CPU read of the
+list memory that coincides with the HVS's own fetch of list words
+returns the word the HVS is fetching, not the one addressed. So a
+single read is unreliable, about 2 in 1000 while a channel runs; the
+"stray writer" was never a writer; trial 1's word 2068, the second
+trial's word 45 and the `20000000` runs in the normal boot's dump were
+misreads. Whether a CPU write can be lost or misdirected the same way
+is not known: vc4 writes lists while the HVS runs and never reads
+back. The driver now finds out (below). And `hvsown`, built to stop a
+second writer by NOTIFY_DISPLAY_DONE, has no motive left: it stays in
+the tree and is not recommended.
+
+**Misreads: the reading discipline (lib/hvs.zig, "reading list
+memory").**
+- *A word held to a value* (every read-back: install, the repair, the
+  checks at a present, the aliasing guard's comparison, the adopted
+  list read again) is right if any of up to `verify_reads` (4) reads
+  is; only a word wrong on every read has changed. At one misread in
+  480, if independent, a word is wrongly found changed once in
+  480^4 = 5e10 checks (3 reads: once in 1e8, about 5e-4 false repairs
+  in a trial like the third). The misreads came in runs of up to eight
+  consecutive addresses, so they are not independent within a fetch:
+  between a read that disagreed and the next read of the same word go
+  `retry_gap_reads` (16) reads of the version register.
+- *A word with nothing to hold it to* (the snapshot adoption decides
+  from, the guard's first take, the probe's look and dump, the watch's
+  baseline) is read until two reads in a row agree, at most
+  `settle_max` (8); the snapshot counts the words that did not agree at
+  once and those that never did, and the driver says both. Adoption
+  then reads its list again against the snapshot (`confirmAdopted`):
+  a word two reads agreed on wrongly is caught there and nothing is
+  adopted.
+- *Counted apart.* The misreads are counted by the value seen
+  (`Misreads`), said at the first and then at most every 30 s, with the
+  rate a million reads, and in the trial summary; the repairs and
+  their storm bound count only words wrong on every read, and a real
+  repair is as loud as before.
+- *Writes.* A word wrong on every read just after it was written (the
+  list's own write, a repair's) is `A WRITE DID NOT LAND`, said and
+  counted in the summary: the evidence on whether writes are lost too.
+
+**The watch, made to survive and to tell a misread from a write.**
+Every word that reads differently is read twice more (each
+`retry_gap_reads` on) and classified: both re-reads as before, "read
+once" (a transient read); both as the new value, "stayed" (a write);
+anything else, "moving". The sample keeps the re-reads' value (or the
+word read until two reads agree), so a transient is not counted again
+as a change back. The report gives the counts by kind, outside the
+context words and in them, the transient reads a million reads and by
+value, and per word its old value, a verdict (`transient reads only`,
+`lasting changes only`, `still moving`, `mixed`) and the values of each
+kind. A second in, the first lines are said (`sayEarly`): samples and
+their rate, how many words sample 1 differed from sample 0 in, by kind,
+and its first 16 differing words whole, so a watch that dies still
+leaves its evidence. Every counter saturates, every table is bounded
+(64 words tracked, 48 said, then "and N more words"; 40 differences
+listed, at most 3 of one word), lines are built to fit the log's 256
+bytes and cut rather than lost, and the probe's loop is
+`hvs.watchLoop`, generic over its bus. The driver's watches use the
+same `Watch.sample`; its trial watch takes a sample a tick (at most
+2000 in 20 s) and its hand-over watches a second each, so neither
+could reach the overflow: the third trial's watch lines are honest
+counts of differences between whole reads 10 ms apart, and the
+classification they lacked is what the numbers above supply.
+
+Drilled: the host tests run the watch loop against the model with time
+passing as it reads (the board's memory with only the context word
+moving: only it reported; a word misread once in 3000 reads, a stray
+that stays, a word that counts: one of each kind, said so; 70000
+samples at 25 a millisecond, the old crash), and the flips on a model
+whose every 37th list read is wrong (300 presents: nothing repaired,
+nothing reverted, the misreads counted and said once), with a real
+change among the misreads (repaired), a lost write (said), and
+adoption through misreads (the same list adopted; a misread agreed on
+is caught by `confirmAdopted`). The model's `glitch` fault returns, on
+every Nth list read, the list vocabulary or the word 8 on. `flipfake`
+runs the driver with it (bit 32, one read in 500) beside the real
+strays (bit 16, still repaired) and the lost burst word (bit 4, now
+also `A WRITE DID NOT LAND`), and requires the trial watch's early
+line, its transient-read line and the summary's misread line, and
+still reaches Keep.
+
+*Lessons.* A diagnostic for a machine without a console must survive
+the very thing it is looking for: the watch was built for a few stray
+writes, its histogram sized for them, and the board answered with a
+storm and the tool died with its evidence unprinted. And twice we took
+misreads for a writer: at word 2068 on the first trial, and in the
+`20000000` runs of the normal boot's dump. A value read once from
+memory another master is busy with is a sample, not a fact; a reading
+that can be told from a write by reading again should be, at the
+moment it is seen, and the first trial's single read-back was the
+design that kept the question hidden for three rounds.
 
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver

@@ -2,18 +2,22 @@
 # (arg bit 0; lib/hvs.zig's Model, reshaped to the virtual screen): the
 # `flipfake` drill's flip target. The whole driver runs (adopt, the
 # marker, the lists, the flips, the watch) against the model, and the
-# compositor presents through it exactly as on the board. Arg 3093 is
-# 1 + 4 + 16 + (12 << 8): 4, the model loses the 21st word of a burst
-# into free memory holding 20000000, as the board's first write did
+# compositor presents through it exactly as on the board. Arg 3125 is
+# 1 + 4 + 16 + 32 + (12 << 8): 4, the model loses the 21st word of a
+# burst into free memory holding 20000000, as the board's first write did
 # (2026-12-11), so the install's repair is drilled; 16, after the first
 # flip something else writes our lists, as the board's second trial
 # saw (20000000 into the next list, 00008000 into its context word, an
 # END into the shown list), so the repair before a flip is drilled;
-# and the model's frame counter stops after twelve flips, so the
-# watch's revert is drilled too. Not a trial: it touches no hardware.
+# 32, one list memory read in 500 comes back wrong (the list
+# vocabulary or another word), as the board's reads did while the HVS
+# ran, so the misreads are drilled (verified reads repair nothing for
+# them; the watch counts them as transient reads); and the model's
+# frame counter stops after twelve flips, so the watch's revert is
+# drilled too. Not a trial: it touches no hardware.
 {
   image:  hvsdrv
-  arg:    3093
+  arg:    3125
   budget: { user: 4mb }
   give: [
     { tag: view, fs: state/display, ro: false, mkdir: true }

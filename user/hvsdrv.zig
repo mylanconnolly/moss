@@ -38,20 +38,35 @@
 //! written into our lists by someone else after the first flip, as the
 //! board's second trial saw (a b0b0b0b0 word of the next list made
 //! 20000000, its context word 00008000, an END into the shown list), so
-//! the repair before a flip is drilled. Bits 8 and up (the model only):
+//! the repair before a flip is drilled. Bit 5 (the model only): one
+//! list memory read in 500 comes back wrong (the list vocabulary or
+//! another word), as the board's reads did while the HVS ran, so the
+//! misreads are drilled: verified reads, nothing repaired for them, the
+//! watch's transient reads. Bits 8 and up (the model only):
 //! the frame counter stops after that many flips, to drill the watch's
 //! revert.
 //!
 //! Every list is checked again at each present (the one shown and the
 //! one to show, the context word left out as the HVS's own): a word
-//! found changed is said, written again and verified, and the try ends
+//! found changed (wrong on every read) is said, written again and
+//! verified, and the try ends
 //! as any doubt does if one does not stick or the repairs pass
 //! `hvs.repair_bound_text`. From the first flip shown the whole list
 //! memory is watched for `trial_watch_ms` (`hvs.Watch`, a sample a
 //! tick), and the try's account (flips, repairs by word, the watch) is
 //! said when it is kept or reverted.
 //!
-//! The `hvsown` trial (arg bit 3) first does what vc4 does before it
+//! Every read of the list memory is verified, not taken once: a read
+//! while the HVS runs can come back as the word the HVS is fetching
+//! (the board's kept trial, 2026-12-11), so a word is right if any of
+//! `hvs.verify_reads` reads is, a word read with nothing to hold it to
+//! is read until two reads agree, the misreads are counted by value and
+//! said apart from repairs, and a word wrong on every read just after
+//! it was written is said as a write that did not land.
+//!
+//! The `hvsown` trial (arg bit 3; NOT RECOMMENDED since that trial: its
+//! motive, a second writer of the list memory, turned out to be
+//! misreads) first does what vc4 does before it
 //! takes the display: through the firmware's driver (its control
 //! endpoint, the unit's `control: true`) it marks the display's clocks
 //! as an operating system's and sends NOTIFY_DISPLAY_DONE, each step
@@ -186,6 +201,7 @@ var deep_allowed = true;
 var stall_after_flips: u64 = 0;
 var model_readback = false;
 var model_strays = false;
+var model_glitch = false;
 /// The `hvsown` trial: the firmware hand-over before the first write.
 var handover = false;
 /// NOTIFY_DISPLAY_DONE was sent: the marker stays, whatever follows.
@@ -213,6 +229,7 @@ var mem: [hvs.max_mem_words]u32 = undefined;
 /// How long the list memory is watched from the first flip shown: the
 /// keep question's 15 s and a little after.
 const trial_watch_ms: u64 = 20_000;
+const trial_watch_prefix = "hvs: watch during the trial";
 /// The watch's samples: the whole list memory, two at a time.
 var wbuf: [2][hvs.max_mem_words]u32 = undefined;
 var wcur: u1 = 0;
@@ -226,21 +243,15 @@ var watch_count: u32 = 0;
 var watch_t0: u64 = 0;
 
 /// Lines from `hvs.Watch.report`, to the log.
+/// Cut at the log line's length rather than lost.
 const Sayer = struct {
     pub fn say(_: Sayer, comptime fmt: []const u8, args: anytype) void {
-        sayf(fmt, args);
+        var line: [usys.log_line_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        w.print(fmt, args) catch {};
+        _ = usys.log(glog, w.buffered());
     }
 };
-
-/// The whole list memory into `out`, read-only.
-fn sample(out: []u32) void {
-    if (fake_mode) {
-        fake.sync();
-        for (out, 0..) |*w, i| w.* = fake.m.rd(@intCast(hvs.dlist_start + i * 4));
-    } else {
-        for (out, 0..) |*w, i| w.* = mmio.rd(@intCast(hvs.dlist_start + i * 4));
-    }
-}
 
 fn busRd(off: u32) u32 {
     return if (fake_mode) fake.rd(off) else mmio.rd(off);
@@ -260,37 +271,48 @@ fn watchBegin(a: hvs.Adopted, base: u32) void {
     dwatch.addQuiet(a.head + a.ctx_at);
     for (0..4) |k| dwatch.addQuiet(base + @as(u32, @intCast(k)) * hvs.list_slot + a.ctx_at);
     wcur = 0;
-    sample(wbuf[0][0..wwords]);
-    dwatch.feed(wbuf[0][0..wwords], wbuf[0][0..wwords], watch_t0);
+    if (fake_mode) {
+        fake.sync();
+        dwatch.baseline(&fake.m, wbuf[0][0..wwords], watch_t0);
+    } else dwatch.baseline(&mmio, wbuf[0][0..wwords], watch_t0);
     watch_frames = 0;
     watch_count = frameCount(a);
 }
 
-fn watchStep(a: hvs.Adopted) void {
+/// A sample of the whole list memory, read-only: a word that reads
+/// differently is read twice more at once and classified
+/// (`hvs.Watch.sample`); the first lines a second in.
+fn watchStep(a: hvs.Adopted, comptime prefix: []const u8) void {
     const next: u1 = wcur ^ 1;
-    sample(wbuf[next][0..wwords]);
-    dwatch.feed(wbuf[wcur][0..wwords], wbuf[next][0..wwords], usys.nowMs());
+    const now = usys.nowMs();
+    if (dwatch.earlyDue(now)) dwatch.sayEarly(Sayer{}, prefix);
+    if (fake_mode) {
+        fake.sync();
+        dwatch.sample(&fake.m, wbuf[wcur][0..wwords], wbuf[next][0..wwords], now);
+    } else dwatch.sample(&mmio, wbuf[wcur][0..wwords], wbuf[next][0..wwords], now);
     wcur = next;
     const c = frameCount(a);
-    watch_frames += hvs.framesBetween(watch_count, c);
+    watch_frames +|= hvs.framesBetween(watch_count, c);
     watch_count = c;
 }
 
 fn watchReport(comptime prefix: []const u8) void {
-    const span_us = (usys.nowMs() - watch_t0) * 1000;
+    const span_us = (usys.nowMs() -| watch_t0) *| 1000;
     const frame_us = if (watch_frames == 0) 0 else span_us / watch_frames;
     dwatch.report(Sayer{}, prefix, frame_us);
 }
 
 /// A blocking watch of `ms`, sampling as fast as it can (the hand-over's
-/// second before and after). The changes outside the context words.
-fn watchFor(a: hvs.Adopted, base: u32, ms: u64, comptime prefix: []const u8) u32 {
+/// second before and after). The changes outside the context words
+/// that were not transient reads; the transient reads into `transient`.
+fn watchFor(a: hvs.Adopted, base: u32, ms: u64, comptime prefix: []const u8, transient: *u32) u32 {
     watchBegin(a, base);
-    while (usys.nowMs() - watch_t0 < ms) {
-        watchStep(a);
+    while (usys.nowMs() -| watch_t0 < ms) {
+        watchStep(a, prefix);
         usys.yield();
     }
     watchReport(prefix);
+    transient.* = dwatch.transients();
     return dwatch.loud();
 }
 
@@ -370,6 +392,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
             fake.m.boardReadback();
             sayf("hvs: (model) free list memory holds 20000000 and the 21st word of a burst is lost, as the board's first write was", .{});
         }
+        if (model_glitch) {
+            fake.m.fault.glitch = .{ .every = 500 };
+            sayf("hvs: (model) one list memory read in 500 comes back wrong (20000000, 80000000, 6000c007, 6000c004 or another word), as the board's did", .{});
+        }
     }
     const snap = (if (fake_mode) hvs.snapshot(&fake, &mem) else hvs.snapshot(&mmio, &mem)) orelse {
         const v = if (fake_mode) fake.m.rd(hvs.r_version) else mmio.rd(hvs.r_version);
@@ -377,6 +403,9 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
     };
     sayf("hvs: step 1, adopt: version {x:0>8} cxm {d} handle_error {x} bad {x}/{x}/{x}/{x}", .{ snap.version, snap.cxm, snap.errors.handle_error, snap.errors.bad[0], snap.errors.bad[1], snap.errors.bad[2], snap.errors.bad[3] });
+    // Each list memory word was read until two reads agreed: a misread
+    // is not adopted.
+    if (snap.late != 0 or snap.unsettled != 0) sayf("hvs: step 1: list memory read until two reads in a row agreed: {d} words not at once (misreads), {d} never in {d} reads (the first at word {d})", .{ snap.late, snap.unsettled, hvs.settle_max, snap.unsettled_at });
     for (0..hvs.channels) |ci| {
         const cw = snap.ch[ci];
         sayf("hvs: channel {d}: ctrl0={x:0>8} ctrl1={x:0>8} lptrs={x:0>8} status={x:0>8} dl={x:0>8}", .{ ci, cw.ctrl0, cw.ctrl1, cw.lptrs, cw.status, cw.dl });
@@ -388,6 +417,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
             return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
         },
     };
+    if (if (fake_mode) hvs.confirmAdopted(&fake.m, a, &mem) else hvs.confirmAdopted(&mmio, a, &mem)) |w| {
+        warnf("hvs: NOT ADOPTED: word {d} of the firmware's list read {x:0>8} at adoption and otherwise on all {d} reads since (a misread adopted, or a list that moves); nothing was written", .{ w, mem[w], hvs.verify_reads });
+        return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
+    }
     sayf("hvs: adopted channel {d}: list at word {d} (a {d}-word plane, then {d} disabled slots, END at word {d}), plane {s} {d}x{d} at {x}, {d} bytes a row; pointer 0 {x:0>8}; our lists end with END, as vc4's do", .{ a.channel, a.head, a.n, a.skipped, a.list_end, hvs.formatName(a.plane.format), a.plane.src_w, a.plane.src_h, a.plane.addr, a.plane.pitch, a.words[a.ptr_at] });
     const base = hvs.freeSpace(snap, &mem, 4 * hvs.list_slot) orelse {
         warnf("hvs: NOT ADOPTED: the list memory from word {d} is in use; nothing was written", .{hvs.lists_from});
@@ -453,8 +486,8 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     // that one was a burst: the next is written a word at a time, and
     // its outcome says whether the way of writing is what failed.
     const slots = [_]struct { buf: u1, px: hvs.Pixels }{
-        .{ .buf = 0, .px = .rgb565 },  .{ .buf = 0, .px = .xrgb8888 },
-        .{ .buf = 1, .px = .rgb565 },  .{ .buf = 1, .px = .xrgb8888 },
+        .{ .buf = 0, .px = .rgb565 }, .{ .buf = 0, .px = .xrgb8888 },
+        .{ .buf = 1, .px = .rgb565 }, .{ .buf = 1, .px = .xrgb8888 },
     };
     var failed = false;
     for (slots) |sl| {
@@ -531,7 +564,9 @@ fn handOver(a: hvs.Adopted, base: u32, first: hvs.Snapshot) bool {
         warnf("hvs: HAND-OVER not made: not given the firmware's driver's control endpoint (the unit's {{ tag: firmware, control: true }}); nothing was written", .{});
         return false;
     }
-    const before = watchFor(a, base, 1000, "hvs: hand-over, the second before: watch");
+    var before_once: u32 = 0;
+    var after_once: u32 = 0;
+    const before = watchFor(a, base, 1000, "hvs: hand-over, the second before: watch", &before_once);
     for (hand_clocks) |c| {
         const now: u64 = if (fwCall(.{ .clock = .{ .id = c.id } })) |r| switch (r) {
             .clock => |k| k.state,
@@ -553,8 +588,9 @@ fn handOver(a: hvs.Adopted, base: u32, first: hvs.Snapshot) bool {
         .done => |x| warnf("hvs: NOTIFY_DISPLAY_DONE sent: the firmware answered status {x:0>8}, tag {x:0>8}", .{ x.status, x.tag }),
         else => warnf("hvs: NOTIFY_DISPLAY_DONE: not answered or refused (said by the firmware's driver); counted as sent, the marker stays", .{}),
     }
-    const after = watchFor(a, base, 1000, "hvs: hand-over, the second after: watch");
+    const after = watchFor(a, base, 1000, "hvs: hand-over, the second after: watch", &after_once);
     sayf("hvs: hand-over: list memory written outside the context words: {d} changes in the second before DISPLAY_DONE, {d} in the second after: {s}", .{ before, after, if (before == 0 and after == 0) "none in either (a second may be too short to see them; the trial's watch follows the first flip)" else if (after == 0) "they stopped" else "they did not stop" });
+    sayf("hvs: hand-over: besides, reads that came back different once and then as before (transient reads, not writes): {d} in the second before, {d} in the second after", .{ before_once, after_once });
     // The pipeline still the one adopted?
     const snap = hvs.snapshot(&mmio, &wbuf[0]) orelse return false;
     const was = first.ch[a.channel];
@@ -648,7 +684,7 @@ fn watchEnd(comptime why: []const u8) void {
     if (!watching) return;
     watching = false;
     watch_done = true;
-    watchReport("hvs: watch during the trial" ++ why);
+    watchReport(trial_watch_prefix ++ why);
     _ = usys.timerArm(bell, usys.msToTicks(100), 1);
 }
 
@@ -693,6 +729,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     model_readback = arg & 4 != 0;
     handover = arg & 8 != 0;
     model_strays = arg & 16 != 0;
+    model_glitch = arg & 32 != 0;
     if (fake_mode) mark_ms = 100;
     const setup = boot.take(chan_h);
     view = setup.cap(.view);
@@ -737,7 +774,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             .interrupted => {
                 _ = usys.notifyWait(bell);
                 if (watching) {
-                    watchStep(adopted_a);
+                    watchStep(adopted_a, trial_watch_prefix);
                     if (usys.nowMs() >= watch_until) watchEnd("");
                 }
                 watch();

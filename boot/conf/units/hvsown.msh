@@ -14,6 +14,10 @@
 # needs a power cycle, and the boot after is the firmware's. The trying
 # marker stays once DISPLAY_DONE is sent, whatever follows.
 # `boot-flags-next "try=hvsown"` at the serial shell, then a restart.
+# NOT RECOMMENDED (2026-12-11): it was built to stop a second writer of
+# the list memory, and there is none. The "stray writes" were misreads:
+# a CPU read of list memory while the HVS runs can return the word the
+# HVS is fetching (DESIGN, "Misreads"). It stays in the tree, unused.
 {
   image:    hvsdrv
   arg:      8
