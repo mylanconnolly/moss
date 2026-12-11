@@ -698,3 +698,941 @@ test "the probe's answer reads back as a record" {
     try T.expect(v.record.get("edid").?.asBool());
     try T.expectEqual(@as(usize, 0), s.write(buf[0..16]));
 }
+
+// ================================================================ adoption
+//
+// Stage 2 of the display work (DESIGN, "The Pi's display controller,
+// stage 2"): take over the pipeline the firmware left running instead
+// of setting a mode. Everything below is pure: the driver
+// (user/hvsdrv.zig) reads and writes the hardware through a `Bus`, and
+// the same code runs against `Model` (a software HVS) in the host tests
+// and in the QEMU drill's fake driver.
+//
+// A Bus is any type with
+//   rd(off: u32) u32, wr(off: u32, v: u32) void   registers, and the
+//                                                 display list memory
+//                                                 from `dlist_start`
+//   nowMs() u64, pause() void                     time, and a short wait
+//   say(comptime fmt, args) void                  a line for the log
+//   mark(comptime fmt, args) void                 a line the log keeper
+//                                                 writes to disk before
+//                                                 the next write is made
+
+/// The display list memory's words this reads (the HVS's `cxm_size`
+/// on the Pi 5 is 4096; vc4 sizes its allocator by that register).
+pub const max_mem_words = 4096;
+/// A plane element is copied whole; the firmware's is 32 words.
+pub const max_elem = 48;
+/// Where this driver writes its lists unless something runs there: past
+/// the firmware's (channel 0 at word 32, channel 1 at 352 on the board,
+/// a 320-word stride), well inside the 4096.
+pub const lists_from: u32 = 2048;
+/// One list's slot: an element and its end word, rounded up.
+pub const list_slot: u32 = 64;
+/// The unified pixel memory's size, in its 256-byte units (vc4's
+/// `drm_mm_init(&hvs->upm_mm, 0, 1024 * HVS_UBM_WORD_SIZE)`).
+pub const upm_units: u32 = 1024;
+/// The HVS takes 40-bit addresses (pointer word 0's upper 8 bits).
+pub const addr_limit: u64 = 1 << 40;
+
+pub const fmt_rgb565: u32 = 4;
+pub const fmt_rgba8888: u32 = 7;
+/// vc4's `pixel_order_hvs5` for both DRM_FORMAT_RGB565 (XRGB) and
+/// XRGB8888 (ARGB): 2.
+pub const order_argb: u32 = 2;
+
+/// The error registers, read as one: zero when the firmware handed over.
+pub const Errors = struct {
+    handle_error: u32 = 0,
+    /// Stepping C's bad_cob, bad_lbm, bad_upm, bad_axi; zero on D.
+    bad: [4]u32 = .{ 0, 0, 0, 0 },
+
+    pub fn any(e: Errors) bool {
+        return e.handle_error != 0 or e.bad[0] != 0 or e.bad[1] != 0 or e.bad[2] != 0 or e.bad[3] != 0;
+    }
+    pub fn eql(a: Errors, b: Errors) bool {
+        return a.handle_error == b.handle_error and std.mem.eql(u32, &a.bad, &b.bad);
+    }
+};
+
+pub fn readErrors(bus: anytype, g: Gen) Errors {
+    var e: Errors = .{ .handle_error = bus.rd(r_handle_error) };
+    if (g == .c) {
+        for (0..4) |i| e.bad[i] = bus.rd(0x224 + @as(u32, @intCast(i)) * 4);
+    }
+    return e;
+}
+
+pub const ChanWords = struct { ctrl0: u32 = 0, ctrl1: u32 = 0, lptrs: u32 = 0, status: u32 = 0, dl: u32 = 0 };
+
+/// What adoption is decided from: the registers that matter and the
+/// display list memory, read once, nothing written.
+pub const Snapshot = struct {
+    version: u32 = 0,
+    cxm: u32 = 0,
+    errors: Errors = .{},
+    ch: [channels]ChanWords = @splat(.{}),
+};
+
+/// Read a snapshot through `bus`, the list memory into `mem` (its first
+/// `min(cxm_size, mem.len)` words). Null when the stepping is unknown:
+/// then no per-channel register is read at all.
+pub fn snapshot(bus: anytype, mem: []u32) ?Snapshot {
+    var s: Snapshot = .{ .version = bus.rd(r_version) };
+    const g = gen(s.version) orelse return null;
+    s.cxm = bus.rd(r_cxm_size);
+    s.errors = readErrors(bus, g);
+    for (0..channels) |ci| {
+        const c: u32 = @intCast(ci);
+        s.ch[ci] = .{
+            .ctrl0 = bus.rd(chanReg(g, c, .ctrl0)),
+            .ctrl1 = bus.rd(chanReg(g, c, .ctrl1)),
+            .lptrs = bus.rd(chanReg(g, c, .lptrs)),
+            .status = bus.rd(chanReg(g, c, .status)),
+            .dl = bus.rd(chanReg(g, c, .dl)),
+        };
+    }
+    const n = @min(memWords(s), mem.len);
+    for (0..n) |i| mem[i] = bus.rd(@intCast(dlist_start + i * 4));
+    return s;
+}
+
+pub fn memWords(s: Snapshot) u32 {
+    return if (s.cxm == 0 or s.cxm > max_mem_words) max_mem_words else s.cxm;
+}
+
+/// The firmware's frame buffer, as its driver (the mailbox) reports it.
+pub const Screen = struct { addr: u64, w: u32, h: u32, pitch: u32 };
+
+/// The firmware's pipeline, taken as found.
+pub const Adopted = struct {
+    gen: Gen,
+    channel: u32,
+    /// The list's first word and the channel's `lptrs` as read: what a
+    /// revert writes back.
+    head: u32,
+    fw_lptrs: u32,
+    plane: Plane,
+    /// The plane element, word for word, and the word that ended the
+    /// list after it (the board's is 0x20000000: not valid, not END).
+    words: [max_elem]u32 = @splat(0),
+    n: u32,
+    term: u32,
+    /// Pointer word 0's index within the element.
+    ptr_at: u32,
+    /// The error registers at hand-over: a later change is a fault.
+    errors: Errors,
+    cxm: u32,
+};
+
+pub const Why = struct {
+    buf: [200]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(w: *const Why) []const u8 {
+        return w.buf[0..w.len];
+    }
+    fn of(comptime fmt: []const u8, args: anytype) Why {
+        var w: Why = .{};
+        const s: []const u8 = std.fmt.bufPrint(&w.buf, fmt, args) catch "";
+        w.len = s.len;
+        return w;
+    }
+};
+
+pub const Adoption = union(enum) { ok: Adopted, no: Why };
+
+/// Decide whether the pipeline in `s` is exactly the one the board
+/// showed (DESIGN, "What the board said"): a known stepping, no error
+/// bits, one running channel whose list holds one plane, that plane the
+/// firmware's frame buffer at its own size and place, linear, 5-6-5 (or
+/// 8888 when the firmware was told 32 bits), and the channel running
+/// the list it points at. Anything else is declined and said why: the
+/// driver then touches nothing.
+pub fn adopt(s: Snapshot, mem: []const u32, scr: Screen) Adoption {
+    const g = gen(s.version) orelse return .{ .no = Why.of("version {x:0>8} is not a stepping this knows (0x53 C, 0x54 D)", .{s.version}) };
+    if (s.errors.any()) return .{ .no = Why.of("error registers already set: handle_error={x} bad={x}/{x}/{x}/{x}", .{ s.errors.handle_error, s.errors.bad[0], s.errors.bad[1], s.errors.bad[2], s.errors.bad[3] }) };
+    const words = @min(memWords(s), mem.len);
+    var found: ?u32 = null;
+    var others: u32 = 0;
+    // Channels 0 and 1 feed the pixel valves; 2 the writeback blocks.
+    for (0..2) |ci| {
+        const c = channel(s.ch[ci].ctrl0, s.ch[ci].ctrl1, s.ch[ci].status, s.ch[ci].lptrs, s.ch[ci].dl);
+        if (!c.enabled or !c.running()) continue;
+        const wk = walk(mem[0..words], c.head);
+        for (wk.planes[0..wk.n]) |p| {
+            if (p.addr == scr.addr) {
+                if (found != null) others += 1 else found = @intCast(ci);
+                break;
+            }
+        }
+    }
+    if (others != 0) return .{ .no = Why.of("more than one channel shows the frame buffer at {x}", .{scr.addr}) };
+    const ci = found orelse return .{ .no = Why.of("no running channel shows the firmware's frame buffer at {x}", .{scr.addr}) };
+    const cw = s.ch[ci];
+    const c = channel(cw.ctrl0, cw.ctrl1, cw.status, cw.lptrs, cw.dl);
+    if (c.active != c.head) return .{ .no = Why.of("channel {d} runs the list at word {d}, but points at word {d}", .{ ci, c.active, c.head }) };
+    if (c.width + 1 != scr.w or c.lines + 1 != scr.h) return .{ .no = Why.of("channel {d} composes {d}x{d}, the frame buffer is {d}x{d}", .{ ci, c.width + 1, c.lines + 1, scr.w, scr.h }) };
+    if (c.interlaced) return .{ .no = Why.of("channel {d} is interlaced", .{ci}) };
+    const wk = walk(mem[0..words], c.head);
+    if (wk.n != 1) return .{ .no = Why.of("channel {d}'s list has {d} planes; one was expected", .{ ci, wk.n }) };
+    if (wk.stop != .end and wk.stop != .invalid) return .{ .no = Why.of("channel {d}'s list does not end cleanly ({s})", .{ ci, @tagName(wk.stop) }) };
+    const p = wk.planes[0];
+    if (wk.stopped_at != c.head + p.next) return .{ .no = Why.of("channel {d}'s list ends at word {d}, not after its plane", .{ ci, wk.stopped_at }) };
+    if (!p.unity) return .{ .no = Why.of("the plane is scaled ({d}x{d} shown {d}x{d})", .{ p.src_w, p.src_h, p.shown_w, p.shown_h }) };
+    if (p.x != 0 or p.y != 0 or p.src_w != scr.w or p.src_h != scr.h) return .{ .no = Why.of("the plane is {d}x{d} at {d},{d}, not the whole {d}x{d} screen", .{ p.src_w, p.src_h, p.x, p.y, scr.w, scr.h }) };
+    if (p.hflip or p.vflip) return .{ .no = Why.of("the plane is flipped", .{}) };
+    if (p.addr_mode != 0) return .{ .no = Why.of("the plane's addressing mode is {d}, not linear", .{p.addr_mode}) };
+    if (p.pitch != scr.pitch) return .{ .no = Why.of("the plane has {d} bytes a row, the frame buffer {d}", .{ p.pitch, scr.pitch }) };
+    const want_fmt: u32 = if (scr.pitch == scr.w * 2) fmt_rgb565 else if (scr.pitch == scr.w * 4) fmt_rgba8888 else 0xff;
+    if (p.format != want_fmt) return .{ .no = Why.of("the plane's format is {s}, the frame buffer's is {d} bytes a pixel", .{ formatName(p.format), scr.pitch / @max(scr.w, 1) }) };
+    if (p.order != order_argb) return .{ .no = Why.of("the plane's pixel order is {s}", .{order_names[p.order]}) };
+    if (p.next > max_elem or p.next < 8) return .{ .no = Why.of("the plane element is {d} words long", .{p.next}) };
+    var a: Adopted = .{
+        .gen = g,
+        .channel = ci,
+        .head = c.head,
+        .fw_lptrs = cw.lptrs,
+        .plane = p,
+        .n = p.next,
+        .term = mem[c.head + p.next],
+        .ptr_at = 5, // control 0, position 0, control 2, position 2, position 3
+        .errors = s.errors,
+        .cxm = memWords(s),
+    };
+    @memcpy(a.words[0..a.n], mem[c.head..][0..a.n]);
+    return .{ .ok = a };
+}
+
+/// Where this driver's lists may go: `need` words from `lists_from`,
+/// clear of every running channel's list (its head, the word it runs,
+/// and the extent of its walk) and inside the list memory. Null when
+/// that place is taken.
+pub fn freeSpace(s: Snapshot, mem: []const u32, need: u32) ?u32 {
+    const words = @min(memWords(s), mem.len);
+    const at = lists_from;
+    if (at + need > words) return null;
+    for (0..channels) |ci| {
+        const c = channel(s.ch[ci].ctrl0, s.ch[ci].ctrl1, s.ch[ci].status, s.ch[ci].lptrs, s.ch[ci].dl);
+        if (!c.enabled) continue;
+        const wk = walk(mem[0..words], c.head);
+        const lo = @min(c.head, c.active);
+        const hi = @max(wk.stopped_at, @max(c.head, c.active)) + 1;
+        if (lo < at + need and hi > at) return null;
+    }
+    return at;
+}
+
+pub const Pixels = enum(u1) {
+    rgb565 = 0,
+    xrgb8888 = 1,
+
+    pub fn bytes(p: Pixels) u32 {
+        return if (p == .rgb565) 2 else 4;
+    }
+    pub fn format(p: Pixels) u32 {
+        return if (p == .rgb565) fmt_rgb565 else fmt_rgba8888;
+    }
+};
+
+/// The unified pixel memory a linear plane of `pitch` bytes a row needs,
+/// in 256-byte units, for pointer word 0's buffer-size field `lines`
+/// (0: 2 lines, 1: 4, 2: 8, 3: 16): vc4's `vc6_upm_size`.
+pub fn upmSize(pitch: u32, lines: u32) u32 {
+    const words_per_line = (pitch + 62) / 32;
+    const region = words_per_line * 32;
+    const size = region * (@as(u32, 2) << @intCast(lines));
+    return (size + 255) / 256;
+}
+
+/// The adopted element as a list for another buffer: identical but for
+/// the pointer (upper bits in pointer word 0, lower in word 1), and for
+/// `xrgb8888` the format in control word 0 and the pitch in pointer word
+/// 2, and pointer word 0's pixel memory base moved down if 32 bits a
+/// pixel would run past the end of that memory. Written to `out`
+/// followed by the firmware's own end word; the words written, or null
+/// when the address is past the HVS's reach or `out` too short.
+pub fn buildList(a: Adopted, out: []u32, addr: u64, px: Pixels, pitch: u32) ?u32 {
+    if (addr >= addr_limit or a.n + 1 > out.len) return null;
+    if (pitch == 0 or pitch > 0x1ffff) return null;
+    @memcpy(out[0..a.n], a.words[0..a.n]);
+    // Control word 0: the format (bits 4..0) and order (14..13).
+    out[0] = (out[0] & ~@as(u32, 0x1f | (3 << 13))) | px.format() | (order_argb << 13);
+    // Pointer word 0: the upper 8 bits of the address; the pixel memory
+    // fields (base 28..16, handle 14..10, lines 9..8) as the firmware
+    // set them, the base moved only if the 32-bit rows need more room
+    // than is left after it.
+    var p0 = (out[a.ptr_at] & ~@as(u32, 0xff)) | @as(u32, @intCast((addr >> 32) & 0xff));
+    const base = field(p0, 28, 16);
+    const need = upmSize(pitch, field(p0, 9, 8));
+    if (base + need > upm_units) {
+        const moved = upm_units - need;
+        p0 = (p0 & ~@as(u32, 0x1fff << 16)) | (moved << 16);
+    }
+    out[a.ptr_at] = p0;
+    out[a.ptr_at + 1] = @truncate(addr);
+    out[a.ptr_at + 2] = (out[a.ptr_at + 2] & ~@as(u32, 0x1ffff)) | pitch;
+    out[a.n] = a.term;
+    return a.n + 1;
+}
+
+// ------------------------------------------------------------ the flips
+
+pub const Doubt = enum {
+    none,
+    errors,
+    stalled,
+    lptrs_moved,
+    not_taken,
+    readback,
+    asked,
+    client_gone,
+
+    pub fn text(d: Doubt) []const u8 {
+        return switch (d) {
+            .none => "nothing",
+            .errors => "an error register changed after a write",
+            .stalled => "the channel's frame counter stopped for half a second",
+            .lptrs_moved => "the channel's list pointer is not the one this wrote (someone else wrote it)",
+            .not_taken => "the channel did not take the new list within two frames",
+            .readback => "the list memory did not read back as written",
+            .asked => "the compositor asked (the keep question was not answered yes, or it left the flips)",
+            .client_gone => "the compositor went away while our list was shown",
+        };
+    }
+};
+
+/// A frame takes at most this long at the slowest rate this adopts (24
+/// Hz); the frame counter not moving for `stall_ms` is a fault.
+pub const frame_ms_max: u64 = 42;
+pub const stall_ms: u64 = 500;
+
+/// The driver's state machine: lists for two buffers in two formats,
+/// written to free list memory, then a flip per present by one register
+/// write (`lptrs`, which the HVS reads at the start of each frame:
+/// vc4's `vc4_hvs_install_dlist`), confirmed by the channel's running
+/// word (`dl`) moving into the new list within two frames, and undone
+/// by writing the firmware's `lptrs` back. Every write is said first.
+pub fn Flipper(comptime Bus: type) type {
+    return struct {
+        const Self = @This();
+
+        bus: *Bus,
+        a: Adopted,
+        base: u32,
+        /// The list for (buffer, format): its first word, 0 when not
+        /// written.
+        lists: [2][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+        lens: [2][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+        state: State = .adopted,
+        /// What the channel was last confirmed to show.
+        showing: ?Showing = null,
+        last_count: u32 = 0,
+        last_moved_ms: u64 = 0,
+        flips: u64 = 0,
+
+        pub const State = enum { adopted, flipped, reverted };
+        pub const Showing = struct { buf: u1, px: Pixels };
+        pub const Outcome = enum { shown, refused, reverted };
+
+        pub fn init(bus: *Bus, a: Adopted, base: u32) Self {
+            return .{ .bus = bus, .a = a, .base = base };
+        }
+
+        fn reg(f: *Self, r: ChanReg) u32 {
+            return chanReg(f.a.gen, f.a.channel, r);
+        }
+
+        fn status(f: *Self) Channel {
+            return channel(0, 0, f.bus.rd(f.reg(.status)), f.bus.rd(f.reg(.lptrs)), f.bus.rd(f.reg(.dl)));
+        }
+
+        /// Write the list for (`buf`, `px`) at its slot and read it back.
+        /// The list memory there is used by no channel, so this changes
+        /// nothing on the screen.
+        pub fn install(f: *Self, buf: u1, px: Pixels, addr: u64, pitch: u32) bool {
+            if (f.state == .reverted) return false;
+            var words: [max_elem + 1]u32 = undefined;
+            const n = buildList(f.a, &words, addr, px, pitch) orelse {
+                f.bus.say("hvs: no list for buffer {d} ({s}) at {x}: past the HVS's 40-bit reach or a bad row length", .{ buf, @tagName(px), addr });
+                return false;
+            };
+            const at = f.base + (@as(u32, buf) * 2 + @intFromEnum(px)) * list_slot;
+            f.bus.mark("hvs: writing the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words, not yet shown", .{ buf, @tagName(px), addr, pitch, at, n });
+            for (0..n) |i| f.bus.wr(@intCast(dlist_start + (at + i) * 4), words[i]);
+            for (0..n) |i| {
+                const back = f.bus.rd(@intCast(dlist_start + (at + i) * 4));
+                if (back != words[i]) {
+                    f.bus.say("hvs: list word {d} reads back {x:0>8}, {x:0>8} was written; that list is not used", .{ at + i, back, words[i] });
+                    return false;
+                }
+            }
+            f.lists[buf][@intFromEnum(px)] = at;
+            f.lens[buf][@intFromEnum(px)] = n;
+            f.bus.say("hvs: list {d}/{s} at word {d}: {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} ... end {x:0>8}", .{ buf, @tagName(px), at, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[n - 1] });
+            return true;
+        }
+
+        /// Wait for the channel to run the list at `head` (`len` words):
+        /// the frame counter moved and `dl` within the list. False after
+        /// three frames, or `frame_ms_max * 3` with the counter still.
+        fn taken(f: *Self, head: u32, len: u32) bool {
+            const t0 = f.bus.nowMs();
+            const c0 = f.status().frame_count;
+            while (true) {
+                const c = f.status();
+                const frames = framesBetween(c0, c.frame_count);
+                if (frames >= 1 and c.active >= head and c.active <= head + len) {
+                    f.last_count = c.frame_count;
+                    f.last_moved_ms = f.bus.nowMs();
+                    return true;
+                }
+                if (frames >= 3 or f.bus.nowMs() - t0 > frame_ms_max * 3) return false;
+                f.bus.pause();
+            }
+        }
+
+        /// Show `buf` in `px`: one write of `lptrs`, then confirm. A
+        /// list not taken, or an error register changed, puts back what
+        /// was shown before (the other buffer, or the firmware's list).
+        pub fn flip(f: *Self, buf: u1, px: Pixels) Outcome {
+            if (f.state == .reverted) return .reverted;
+            const head = f.lists[buf][@intFromEnum(px)];
+            if (head == 0) return .refused;
+            const len = f.lens[buf][@intFromEnum(px)];
+            const value = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
+            if (f.flips == 0) {
+                f.bus.mark("hvs: FIRST FLIP: channel {d} lptrs {x:0>8} -> {x:0>8} (buffer {d}, {s}); if the screen goes black here, power off and on: the next boot is the firmware's", .{ f.a.channel, f.a.fw_lptrs, value, buf, @tagName(px) });
+            } else if (f.showing != null and f.showing.?.px != px) {
+                f.bus.mark("hvs: the pixel format changes: {s} -> {s} (buffer {d}); lptrs -> {x:0>8}", .{ @tagName(f.showing.?.px), @tagName(px), buf, value });
+            }
+            f.bus.wr(f.reg(.lptrs), value);
+            f.flips += 1;
+            if (!f.taken(head, len)) {
+                f.bus.say("hvs: channel {d} did not run the list at word {d} within two frames (dl={x}, status={x})", .{ f.a.channel, head, f.bus.rd(f.reg(.dl)), f.bus.rd(f.reg(.status)) });
+                return f.fallBack(.not_taken);
+            }
+            const e = readErrors(f.bus, f.a.gen);
+            if (!e.eql(f.a.errors)) {
+                f.bus.say("hvs: after the flip the error registers read handle_error={x} bad={x}/{x}/{x}/{x}", .{ e.handle_error, e.bad[0], e.bad[1], e.bad[2], e.bad[3] });
+                return f.fallBack(.errors);
+            }
+            const was = f.showing;
+            f.showing = .{ .buf = buf, .px = px };
+            f.state = .flipped;
+            if (f.flips == 1) f.bus.say("hvs: the first flip took: channel {d} runs our list at word {d} (buffer {d}, {s})", .{ f.a.channel, head, buf, @tagName(px) });
+            if (was != null and was.?.px != px) f.bus.say("hvs: the {s} list runs with no error bits", .{@tagName(px)});
+            return .shown;
+        }
+
+        /// A flip went wrong. A change of format that set an error bit
+        /// goes back to the list that was shown (it still holds its
+        /// picture), if the registers read clean again; anything else
+        /// to the firmware's.
+        fn fallBack(f: *Self, why: Doubt) Outcome {
+            if (f.showing) |was| {
+                const head = f.lists[was.buf][@intFromEnum(was.px)];
+                if (head != 0 and why == .errors) {
+                    f.bus.mark("hvs: back to buffer {d} ({s}) after: {s}", .{ was.buf, @tagName(was.px), why.text() });
+                    f.bus.wr(f.reg(.lptrs), (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head);
+                    if (f.taken(head, f.lens[was.buf][@intFromEnum(was.px)]) and readErrors(f.bus, f.a.gen).eql(f.a.errors)) return .refused;
+                }
+            }
+            _ = f.revert(why);
+            return .reverted;
+        }
+
+        /// The firmware's list back: its `lptrs` as read at adoption.
+        /// After this nothing is written again on this boot. True when
+        /// the channel is seen running it.
+        pub fn revert(f: *Self, why: Doubt) bool {
+            if (f.state == .reverted) return true;
+            const was = f.state;
+            f.state = .reverted;
+            f.showing = null;
+            if (was == .adopted and f.flips == 0) {
+                f.bus.say("hvs: reverted before any flip ({s}): lptrs was never written; nothing more is written on this boot", .{why.text()});
+                return true;
+            }
+            f.bus.mark("hvs: REVERT ({s}): channel {d} lptrs -> {x:0>8}, the firmware's list at word {d}", .{ why.text(), f.a.channel, f.a.fw_lptrs, f.a.head });
+            f.bus.wr(f.reg(.lptrs), f.a.fw_lptrs);
+            const ok = f.taken(f.a.head, f.a.n);
+            f.bus.say("hvs: {s}", .{if (ok) "the firmware's list runs again; nothing more is written on this boot" else "the channel was not seen taking the firmware's list back; nothing more is written on this boot"});
+            return ok;
+        }
+
+        /// The watch between flips: the frame counter still moving, no
+        /// new error bits, `lptrs` still ours. `.none` when all is well.
+        pub fn watch(f: *Self) Doubt {
+            if (f.state != .flipped) return .none;
+            const c = f.status();
+            const now = f.bus.nowMs();
+            if (c.frame_count != f.last_count) {
+                f.last_count = c.frame_count;
+                f.last_moved_ms = now;
+            } else if (now - f.last_moved_ms >= stall_ms) return .stalled;
+            if (!readErrors(f.bus, f.a.gen).eql(f.a.errors)) return .errors;
+            const s = f.showing orelse return .none;
+            if (c.head != f.lists[s.buf][@intFromEnum(s.px)]) return .lptrs_moved;
+            return .none;
+        }
+    };
+}
+
+// ---------------------------------------------------- a software HVS
+
+/// The board's dump of 2026-12-11 (build 390b197, forced probe): what
+/// the firmware leaves running on a Pi 5 with a monitor on HDMI1.
+pub const board = struct {
+    pub const version: u32 = 0x0000_2453;
+    pub const cxm: u32 = 0x1000;
+    pub const ch0 = ChanWords{ .ctrl0 = 0x827f01df, .ctrl1 = 0x00000100, .lptrs = 0x00000020, .status = 0x00964110, .dl = 0x00000020 };
+    pub const ch1 = ChanWords{ .ctrl0 = 0x877f0437, .ctrl1 = 0x00000100, .lptrs = 0x00000160, .status = 0x009641c8, .dl = 0x00000160 };
+    pub const list0_at: u32 = 32;
+    pub const list0 = [_]u32{0x20000000};
+    pub const list1_at: u32 = 352;
+    pub const list1 = [_]u32{ 0x6000c004, 0x00000000, 0x4000fff0, 0x0437077f, 0x800001c2, 0x03332000, 0x3f800000, 0x00000f00 } ++ [_]u32{0xb0b0b0b0} ** 24 ++ [_]u32{0x20000000};
+    pub const screen = Screen{ .addr = 0x3f80_0000, .w = 1920, .h = 1080, .pitch = 3840 };
+};
+
+/// A software HVS (stepping C's register layout): registers and list
+/// memory as words, channels that take `lptrs` at each frame's start
+/// and count frames, and faults to inject. What `scanout` answers is
+/// the plane the channel shows: which buffer the screen holds. The
+/// host tests run the driver's state machine on it, and the QEMU
+/// drill's fake driver runs the whole driver on it.
+pub const Model = struct {
+    regs: [0x400 / 4]u32 = @splat(0),
+    mem: [max_mem_words]u32 = @splat(0),
+    now: u64 = 0,
+    /// The time the next frame starts.
+    next_frame: u64 = 16,
+    frame_ms: u64 = 16,
+    writes: u32 = 0,
+    fault: Fault = .{},
+    /// For the tests: every line said, kept.
+    log: ?*std.ArrayList(u8) = null,
+    log_gpa: std.mem.Allocator = undefined,
+
+    pub const Fault = struct {
+        /// The frame counter stops (from this many frames on).
+        stall_after: ?u64 = null,
+        /// `lptrs` is never taken.
+        ignore_lptrs: bool = false,
+        /// A list with a 32-bit plane sets an error bit.
+        error_on_8888: bool = false,
+        /// ... and clears once a frame runs without one.
+        error_clears: bool = false,
+        /// List memory from this word reads back wrong.
+        bad_word: ?u32 = null,
+        frames: u64 = 0,
+    };
+
+    pub fn fromBoard() Model {
+        var m: Model = .{};
+        m.regs[r_version / 4] = board.version;
+        m.regs[r_cxm_size / 4] = board.cxm;
+        m.regs[r_control / 4] = 0x802000f0;
+        inline for (.{ board.ch0, board.ch1 }, 0..) |cw, ci| {
+            m.regs[chanReg(.c, ci, .ctrl0) / 4] = cw.ctrl0;
+            m.regs[chanReg(.c, ci, .ctrl1) / 4] = cw.ctrl1;
+            m.regs[chanReg(.c, ci, .lptrs) / 4] = cw.lptrs;
+            m.regs[chanReg(.c, ci, .status) / 4] = cw.status;
+            m.regs[chanReg(.c, ci, .dl) / 4] = cw.dl;
+        }
+        @memcpy(m.mem[board.list0_at..][0..board.list0.len], &board.list0);
+        @memcpy(m.mem[board.list1_at..][0..board.list1.len], &board.list1);
+        return m;
+    }
+
+    pub fn rd(m: *Model, off: u32) u32 {
+        if (off >= dlist_start) {
+            const i = (off - dlist_start) / 4;
+            if (i >= m.mem.len) return 0;
+            if (m.fault.bad_word) |b| if (i >= b) return m.mem[i] ^ 1;
+            return m.mem[i];
+        }
+        if (off / 4 >= m.regs.len) return 0;
+        return m.regs[off / 4];
+    }
+
+    pub fn wr(m: *Model, off: u32, v: u32) void {
+        m.writes += 1;
+        if (off >= dlist_start) {
+            const i = (off - dlist_start) / 4;
+            if (i < m.mem.len) m.mem[i] = v;
+            return;
+        }
+        if (off / 4 < m.regs.len) m.regs[off / 4] = v;
+    }
+
+    pub fn nowMs(m: *Model) u64 {
+        return m.now;
+    }
+
+    /// Time passes: a millisecond, and every frame that starts in it.
+    pub fn pause(m: *Model) void {
+        m.advance(1);
+    }
+
+    pub fn advance(m: *Model, ms: u64) void {
+        m.now += ms;
+        while (m.now >= m.next_frame) {
+            m.next_frame += m.frame_ms;
+            m.frameStart();
+        }
+    }
+
+    /// Bring the model's clock to `ms` (the fake driver's wall clock).
+    pub fn advanceTo(m: *Model, ms: u64) void {
+        if (ms > m.now) m.advance(ms - m.now);
+    }
+
+    fn frameStart(m: *Model) void {
+        m.fault.frames += 1;
+        const stalled = if (m.fault.stall_after) |n| m.fault.frames > n else false;
+        if (stalled) return;
+        for (0..2) |ci| {
+            const c: u32 = @intCast(ci);
+            const st = chanReg(.c, c, .status) / 4;
+            if (m.regs[chanReg(.c, c, .ctrl0) / 4] & (1 << 31) == 0) continue;
+            const count = (field(m.regs[st], 21, 16) + 1) & 0x3f;
+            m.regs[st] = (m.regs[st] & ~@as(u32, 0x3f << 16)) | (count << 16);
+            if (m.fault.ignore_lptrs) continue;
+            const head = m.regs[chanReg(.c, c, .lptrs) / 4] & 0xfff;
+            m.regs[chanReg(.c, c, .dl) / 4] = head;
+            if (m.fault.error_on_8888) {
+                const wk = walk(&m.mem, head);
+                var deep = false;
+                for (wk.planes[0..wk.n]) |p| deep = deep or p.format == fmt_rgba8888;
+                if (deep) m.regs[r_handle_error / 4] |= 1 else if (m.fault.error_clears) m.regs[r_handle_error / 4] = 0;
+            }
+        }
+    }
+
+    /// The plane channel `ch` shows now, if any.
+    pub fn scanout(m: *Model, ch: u32) ?Plane {
+        const head = m.regs[chanReg(.c, ch, .dl) / 4] & 0xfff;
+        const wk = walk(&m.mem, head);
+        return if (wk.n == 0) null else wk.planes[0];
+    }
+
+    pub fn say(m: *Model, comptime fmt: []const u8, args: anytype) void {
+        const l = m.log orelse return;
+        var line: [400]u8 = undefined;
+        const s = std.fmt.bufPrint(&line, fmt ++ "\n", args) catch return;
+        l.appendSlice(m.log_gpa, s) catch {};
+    }
+
+    pub fn mark(m: *Model, comptime fmt: []const u8, args: anytype) void {
+        m.say(fmt, args);
+    }
+};
+
+// ------------------------------------------------------- stage-2 tests
+
+test "the board's pipeline is adopted, word for word" {
+    var m = Model.fromBoard();
+    var mem: [max_mem_words]u32 = undefined;
+    const s = snapshot(&m, &mem).?;
+    try T.expectEqual(@as(u32, 0), m.writes);
+    const a = switch (adopt(s, &mem, board.screen)) {
+        .ok => |a| a,
+        .no => |w| {
+            std.debug.print("declined: {s}\n", .{w.text()});
+            return error.Declined;
+        },
+    };
+    try T.expectEqual(Gen.c, a.gen);
+    try T.expectEqual(@as(u32, 1), a.channel);
+    try T.expectEqual(@as(u32, 352), a.head);
+    try T.expectEqual(@as(u32, 0x160), a.fw_lptrs);
+    try T.expectEqual(@as(u32, 32), a.n);
+    try T.expectEqual(@as(u32, 0x20000000), a.term);
+    try T.expectEqualSlices(u32, board.list1[0..32], a.words[0..32]);
+    try T.expectEqual(@as(u64, 0x3f80_0000), a.plane.addr);
+    try T.expectEqual(@as(u32, 3840), a.plane.pitch);
+    try T.expectEqual(@as(u32, 0x03332000), a.words[a.ptr_at]);
+    try T.expectEqual(@as(u32, 0x3f800000), a.words[a.ptr_at + 1]);
+    try T.expectEqual(@as(u32, 0xf00), a.words[a.ptr_at + 2]);
+    try T.expectEqual(@as(?u32, lists_from), freeSpace(s, &mem, 4 * list_slot));
+}
+
+fn declined(m: *Model, scr: Screen, want: []const u8) !void {
+    var mem: [max_mem_words]u32 = undefined;
+    const s = snapshot(m, &mem) orelse {
+        try T.expectEqualStrings(want, "unknown stepping");
+        return;
+    };
+    switch (adopt(s, &mem, scr)) {
+        .ok => return error.Adopted,
+        .no => |w| if (std.mem.indexOf(u8, w.text(), want) == null) {
+            std.debug.print("said: {s}\n", .{w.text()});
+            return error.WrongReason;
+        },
+    }
+}
+
+test "near misses are declined, each said why" {
+    // An unknown stepping: nothing per channel is even read.
+    {
+        var m = Model.fromBoard();
+        m.regs[0] = 0x2452;
+        try declined(&m, board.screen, "unknown stepping");
+    }
+    // A scaled plane: control 0's unity bit clear, a position 1 word.
+    {
+        var m = Model.fromBoard();
+        const at = board.list1_at;
+        const n = putPlane(&m.mem, at, .{ .format = 4, .order = 2, .w = 1920, .h = 1080, .shown_w = 3840, .shown_h = 2160, .addr = 0x3f80_0000, .pitch = 3840 });
+        m.mem[at + n] = 0x20000000;
+        try declined(&m, board.screen, "scaled");
+    }
+    // Two planes.
+    {
+        var m = Model.fromBoard();
+        var at: u32 = board.list1_at;
+        at += putPlane(&m.mem, at, .{ .format = 4, .order = 2, .w = 1920, .h = 1080, .addr = 0x3f80_0000, .pitch = 3840 });
+        at += putPlane(&m.mem, at, .{ .format = 7, .order = 2, .x = 10, .y = 10, .w = 64, .h = 64, .addr = 0x2000_0000, .pitch = 256 });
+        m.mem[at] = 0x20000000;
+        try declined(&m, board.screen, "2 planes");
+    }
+    // Error bits at hand-over.
+    {
+        var m = Model.fromBoard();
+        m.regs[0x22c / 4] = 4; // bad_upm
+        try declined(&m, board.screen, "error registers");
+    }
+    // The plane points somewhere other than the frame buffer reported.
+    {
+        var m = Model.fromBoard();
+        try declined(&m, .{ .addr = 0x3e80_0000, .w = 1920, .h = 1080, .pitch = 3840 }, "no running channel");
+    }
+    // The frame buffer is another size than the channel.
+    {
+        var m = Model.fromBoard();
+        try declined(&m, .{ .addr = 0x3f80_0000, .w = 1280, .h = 720, .pitch = 2560 }, "composes 1920x1080");
+    }
+    // The channel runs another list than the one it points at.
+    {
+        var m = Model.fromBoard();
+        m.regs[chanReg(.c, 1, .dl) / 4] = 0x170;
+        try declined(&m, board.screen, "runs the list at word 368");
+    }
+    // A stopped channel shows nothing to adopt.
+    {
+        var m = Model.fromBoard();
+        m.regs[chanReg(.c, 1, .status) / 4] &= ~@as(u32, 3 << 13);
+        try declined(&m, board.screen, "no running channel");
+    }
+}
+
+test "the copies of the list: 5-6-5 changes only the pointer, 8888 as vc4 builds it" {
+    var m = Model.fromBoard();
+    var mem: [max_mem_words]u32 = undefined;
+    const a = adopt(snapshot(&m, &mem).?, &mem, board.screen).ok;
+    var out: [max_elem + 1]u32 = undefined;
+    // 5-6-5 at a buffer below 4 GB: every word as the firmware's but
+    // pointer word 1, and the firmware's end word after.
+    const n = buildList(a, &out, 0x2a00_0000, .rgb565, 3840).?;
+    try T.expectEqual(@as(u32, 33), n);
+    for (0..32) |i| {
+        if (i == a.ptr_at + 1) continue;
+        try T.expectEqual(board.list1[i], out[i]);
+    }
+    try T.expectEqual(@as(u32, 0x2a00_0000), out[a.ptr_at + 1]);
+    try T.expectEqual(@as(u32, 0x20000000), out[32]);
+    // Above 4 GB: the upper bits in pointer word 0's low byte.
+    _ = buildList(a, &out, 0x1_2345_6000, .rgb565, 3840).?;
+    try T.expectEqual(@as(u32, 0x03332001), out[a.ptr_at]);
+    try T.expectEqual(@as(u32, 0x2345_6000), out[a.ptr_at + 1]);
+    try T.expect(buildList(a, &out, addr_limit, .rgb565, 3840) == null);
+    // XRGB8888: vc6_plane_mode_set's words for a linear unscaled RGB
+    // plane: control 0 = VALID | UNITY | ORDER(ARGB=2) | FORMAT(RGBA8888=7)
+    // | NEXT, control 2 the fixed opaque alpha (alpha mode 1, 0xfff), and
+    // pointer 2 the 7680-byte pitch; the walker decodes it so.
+    const n8 = buildList(a, &out, 0x2a00_0000, .xrgb8888, 7680).?;
+    try T.expectEqual(@as(u32, 33), n8);
+    try T.expectEqual(ctl0_valid | (32 << 24) | (1 << 15) | (order_argb << 13) | fmt_rgba8888, out[0]);
+    try T.expectEqual(@as(u32, 0x4000fff0), out[2]);
+    try T.expectEqual(@as(u32, 7680), out[a.ptr_at + 2]);
+    var lm: [64]u32 = @splat(0);
+    @memcpy(lm[0..n8], out[0..n8]);
+    const wk = walk(&lm, 0);
+    try T.expectEqual(@as(usize, 1), wk.n);
+    try T.expectEqualStrings("rgba8888", formatName(wk.planes[0].format));
+    try T.expectEqual(@as(u32, 7680), wk.planes[0].pitch);
+    try T.expectEqual(@as(u32, 1920), wk.planes[0].src_w);
+    // The pixel memory: 31 units for 3840-byte rows at the firmware's
+    // base 0x333, 61 for 7680 (still fits under 1024, so the base stays).
+    try T.expectEqual(@as(u32, 31), upmSize(3840, 0));
+    try T.expectEqual(@as(u32, 61), upmSize(7680, 0));
+    try T.expectEqual(@as(u32, 0x0333), field(out[a.ptr_at], 28, 16));
+    // A base too near the end moves down to fit.
+    var high = a;
+    high.words[a.ptr_at] = (1000 << 16) | (8 << 10);
+    _ = buildList(high, &out, 0x2a00_0000, .xrgb8888, 7680).?;
+    try T.expectEqual(@as(u32, upm_units - 61), field(out[a.ptr_at], 28, 16));
+    try T.expectEqual(@as(u32, 8), field(out[a.ptr_at], 14, 10));
+}
+
+const buf_a: u64 = 0x2a00_0000;
+const buf_b: u64 = 0x2b00_0000;
+
+fn flipperOn(m: *Model) !Flipper(Model) {
+    var mem: [max_mem_words]u32 = undefined;
+    const s = snapshot(m, &mem).?;
+    const a = adopt(s, &mem, board.screen).ok;
+    var f = Flipper(Model).init(m, a, freeSpace(s, &mem, 4 * list_slot).?);
+    try T.expect(f.install(0, .rgb565, buf_a, 3840));
+    try T.expect(f.install(1, .rgb565, buf_b, 3840));
+    return f;
+}
+
+const Out = Flipper(Model).Outcome;
+
+test "flips: the screen shows the buffer asked for, at the next frame" {
+    var m = Model.fromBoard();
+    var f = try flipperOn(&m);
+    // Installing lists writes list memory only: the firmware's plane
+    // is still what the channel shows.
+    try T.expectEqual(@as(u64, 0x3f80_0000), m.scanout(1).?.addr);
+    try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    try T.expectEqual(buf_a, m.scanout(1).?.addr);
+    try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+    try T.expectEqual(buf_b, m.scanout(1).?.addr);
+    // Channel 0 never changed.
+    try T.expectEqual(@as(u32, 0x20), m.regs[chanReg(.c, 0, .lptrs) / 4]);
+    // The watch: all well while frames go by.
+    for (0..40) |_| {
+        m.advance(10);
+        try T.expectEqual(Doubt.none, f.watch());
+    }
+    // Revert: the firmware's list, and nothing more is written.
+    try T.expect(f.revert(.asked));
+    try T.expectEqual(@as(u64, 0x3f80_0000), m.scanout(1).?.addr);
+    const w = m.writes;
+    try T.expectEqual(Out.reverted, f.flip(0, .rgb565));
+    try T.expect(!f.install(0, .rgb565, buf_a, 3840));
+    try T.expectEqual(w, m.writes);
+}
+
+test "flips: each failure puts the firmware's list back" {
+    // The list never taken.
+    {
+        var m = Model.fromBoard();
+        var f = try flipperOn(&m);
+        m.fault.ignore_lptrs = true;
+        try T.expectEqual(Out.reverted, f.flip(0, .rgb565));
+        try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+        try T.expectEqual(Flipper(Model).State.reverted, f.state);
+    }
+    // The frame counter stops: the flip is not confirmed and goes back.
+    {
+        var m = Model.fromBoard();
+        var f = try flipperOn(&m);
+        m.fault.stall_after = 0;
+        try T.expectEqual(Out.reverted, f.flip(0, .rgb565));
+        try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+    }
+    // Once flipped, the watch says so after half a second.
+    {
+        var m = Model.fromBoard();
+        var f = try flipperOn(&m);
+        try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+        m.fault.stall_after = m.fault.frames;
+        var doubt = Doubt.none;
+        var waited: u64 = 0;
+        while (doubt == .none and waited < 2000) : (waited += 50) {
+            m.advance(50);
+            doubt = f.watch();
+        }
+        try T.expectEqual(Doubt.stalled, doubt);
+        try T.expect(waited >= stall_ms - 100 and waited <= stall_ms + 50);
+        _ = f.revert(doubt);
+        try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+    }
+    // Someone else writes lptrs.
+    {
+        var m = Model.fromBoard();
+        var f = try flipperOn(&m);
+        try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+        m.regs[chanReg(.c, 1, .lptrs) / 4] = 0x160;
+        m.advance(20);
+        try T.expectEqual(Doubt.lptrs_moved, f.watch());
+    }
+    // An error bit after a flip.
+    {
+        var m = Model.fromBoard();
+        var f = try flipperOn(&m);
+        try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+        m.regs[r_handle_error / 4] = 2;
+        m.advance(20);
+        try T.expectEqual(Doubt.errors, f.watch());
+    }
+    // List memory that does not read back: the list is not installed,
+    // nothing is flipped, lptrs never written.
+    {
+        var m = Model.fromBoard();
+        var mem: [max_mem_words]u32 = undefined;
+        const s = snapshot(&m, &mem).?;
+        var f = Flipper(Model).init(&m, adopt(s, &mem, board.screen).ok, lists_from);
+        m.fault.bad_word = lists_from + 5;
+        try T.expect(!f.install(0, .rgb565, buf_a, 3840));
+        try T.expectEqual(Out.refused, f.flip(0, .rgb565));
+        try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+        try T.expect(f.revert(.readback));
+        try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+    }
+}
+
+test "the 32-bit step: an error bit goes back to the 5-6-5 buffer when it reads clean" {
+    var m = Model.fromBoard();
+    var f = try flipperOn(&m);
+    try T.expect(f.install(1, .xrgb8888, buf_b, 7680));
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    m.fault.error_on_8888 = true;
+    // The model's error bit is sticky, as a latched hardware bit would
+    // be: the fallback reads it again, finds it set, and goes to the
+    // firmware's list.
+    try T.expectEqual(Out.reverted, f.flip(1, .xrgb8888));
+    try T.expectEqual(@as(u64, 0x3f80_0000), m.scanout(1).?.addr);
+    // A bit that clears once the 32-bit list is gone: back on buffer A.
+    var m1 = Model.fromBoard();
+    var f1 = try flipperOn(&m1);
+    try T.expect(f1.install(1, .xrgb8888, buf_b, 7680));
+    try T.expectEqual(Out.shown, f1.flip(0, .rgb565));
+    m1.fault.error_on_8888 = true;
+    m1.fault.error_clears = true;
+    try T.expectEqual(Out.refused, f1.flip(1, .xrgb8888));
+    try T.expectEqual(buf_a, m1.scanout(1).?.addr);
+    try T.expectEqual(fmt_rgb565, m1.scanout(1).?.format);
+    try T.expectEqual(Flipper(Model).State.flipped, f1.state);
+    try T.expectEqual(Pixels.rgb565, f1.showing.?.px);
+    // Without the fault the format change runs.
+    var m2 = Model.fromBoard();
+    var f2 = try flipperOn(&m2);
+    try T.expect(f2.install(1, .xrgb8888, buf_b, 7680));
+    try T.expectEqual(Out.shown, f2.flip(0, .rgb565));
+    try T.expectEqual(Out.shown, f2.flip(1, .xrgb8888));
+    try T.expectEqual(fmt_rgba8888, m2.scanout(1).?.format);
+    try T.expectEqual(@as(u32, 7680), m2.scanout(1).?.pitch);
+    try T.expectEqual(buf_b, m2.scanout(1).?.addr);
+}
+
+test "every write is said before it is made" {
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(T.allocator);
+    var m = Model.fromBoard();
+    m.log = &lines;
+    m.log_gpa = T.allocator;
+    var f = try flipperOn(&m);
+    _ = f.flip(0, .rgb565);
+    _ = f.revert(.asked);
+    const text = lines.items;
+    const first = std.mem.indexOf(u8, text, "hvs: writing the list for buffer 0").?;
+    const flip_at = std.mem.indexOf(u8, text, "hvs: FIRST FLIP: channel 1 lptrs 00000160 -> 00000800").?;
+    const revert_at = std.mem.indexOf(u8, text, "hvs: REVERT").?;
+    try T.expect(first < flip_at and flip_at < revert_at);
+}

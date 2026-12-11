@@ -144,6 +144,136 @@ test "a pixel in sixteen bits" {
     try std.testing.expectEqual(@as(u16, 0x001f), rgb565(0xff00_00ff));
     try std.testing.expectEqual(@as(u16, 0x34d9), rgb565(0x0033_99cc));
 }
+/// What each of a page flip's buffers is owed: every rectangle changed
+/// since that buffer last had its picture brought up to date. A frame's
+/// damage is owed to every buffer; bringing one up to date (`take`)
+/// pays what it is owed and nothing else. With two buffers the one
+/// about to be drawn holds the picture of two frames ago, so it is owed
+/// this frame's damage and the last one's: the rule falls out, and a
+/// third buffer would need no other code. A buffer that holds nothing
+/// yet, or holds another pixel format, is owed the whole screen.
+pub fn Owed(comptime nbuf: usize) type {
+    return struct {
+        const Self = @This();
+        pub const max_rects = 8;
+
+        rects: [nbuf][max_rects]Rect = undefined,
+        n: [nbuf]usize = @splat(0),
+        whole: [nbuf]bool = @splat(true),
+
+        /// A rectangle changed on the screen.
+        pub fn damage(o: *Self, r: Rect) void {
+            if (r.w == 0 or r.h == 0) return;
+            for (0..nbuf) |b| {
+                if (o.whole[b]) continue;
+                // Inside one already owed: nothing more.
+                var inside = false;
+                for (o.rects[b][0..o.n[b]]) |q| {
+                    if (r.x >= q.x and r.y >= q.y and r.x + r.w <= q.x + q.w and r.y + r.h <= q.y + q.h) inside = true;
+                }
+                if (inside) continue;
+                if (o.n[b] == max_rects) {
+                    // Full: everything owed becomes its bounding box.
+                    var box = r;
+                    for (o.rects[b][0..o.n[b]]) |q| box = unite(box, q);
+                    o.rects[b][0] = box;
+                    o.n[b] = 1;
+                    continue;
+                }
+                o.rects[b][o.n[b]] = r;
+                o.n[b] += 1;
+            }
+        }
+
+        /// Buffer `b` holds nothing usable: the whole screen is owed.
+        pub fn forget(o: *Self, b: usize) void {
+            o.whole[b] = true;
+            o.n[b] = 0;
+        }
+
+        pub const Debt = union(enum) { whole, rects: []const Rect };
+
+        /// What `b` is owed, now to be paid: the caller copies it, and
+        /// from here `b` owes nothing until the next damage. The slice
+        /// lives until the next call on `b`.
+        pub fn take(o: *Self, b: usize) Debt {
+            defer {
+                o.whole[b] = false;
+                o.n[b] = 0;
+            }
+            if (o.whole[b]) return .whole;
+            return .{ .rects = o.rects[b][0..o.n[b]] };
+        }
+    };
+}
+
+fn unite(a: Rect, b: Rect) Rect {
+    const x0 = @min(a.x, b.x);
+    const y0 = @min(a.y, b.y);
+    const x1 = @max(a.x + a.w, b.x + b.w);
+    const y1 = @max(a.y + a.h, b.y + b.h);
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+test "a page flip's buffers: no stale pixel across flips, whatever the damage" {
+    // The model: a "backing" (the composed picture) and two buffers; each
+    // frame some rectangles of the backing change (owed to both), then
+    // the back buffer is paid what it is owed and becomes the front. The
+    // front must equal the backing after every flip. Also with a buffer
+    // forgotten (a format change) now and then.
+    const w = 97;
+    const h = 61;
+    var backing: [w * h]u32 = @splat(0);
+    var bufs: [2][w * h]u32 = .{ @splat(0xdead), @splat(0xbeef) };
+    var o: Owed(2) = .{};
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    var front: usize = 1;
+    var frame: u32 = 1;
+    while (frame < 4000) : (frame += 1) {
+        const k = rnd.uintLessThan(usize, 12); // sometimes more than max_rects
+        for (0..k) |_| {
+            const x = rnd.uintLessThan(usize, w);
+            const y = rnd.uintLessThan(usize, h);
+            const r: Rect = .{ .x = x, .y = y, .w = 1 + rnd.uintLessThan(usize, w - x), .h = 1 + rnd.uintLessThan(usize, h - y) };
+            for (r.y..r.y + r.h) |yy| for (r.x..r.x + r.w) |xx| {
+                backing[yy * w + xx] = frame;
+            };
+            o.damage(r);
+        }
+        if (rnd.uintLessThan(u32, 97) == 0) o.forget(rnd.uintLessThan(usize, 2));
+        const back = 1 - front;
+        switch (o.take(back)) {
+            .whole => @memcpy(&bufs[back], &backing),
+            .rects => |rs| for (rs) |r| {
+                for (r.y..r.y + r.h) |yy| @memcpy(bufs[back][yy * w + r.x ..][0..r.w], backing[yy * w + r.x ..][0..r.w]);
+            },
+        }
+        front = back;
+        try std.testing.expectEqualSlices(u32, &backing, &bufs[front]);
+    }
+}
+
+test "what a buffer is owed: whole at first, then this frame's and the last" {
+    var o: Owed(2) = .{};
+    try std.testing.expect(o.take(0) == .whole);
+    try std.testing.expect(o.take(1) == .whole);
+    o.damage(.{ .x = 1, .y = 1, .w = 2, .h = 2 });
+    try std.testing.expectEqual(@as(usize, 1), o.take(0).rects.len);
+    o.damage(.{ .x = 10, .y = 10, .w = 2, .h = 2 });
+    // Buffer 1 is owed both frames' rectangles; buffer 0 only the second.
+    try std.testing.expectEqual(@as(usize, 2), o.take(1).rects.len);
+    try std.testing.expectEqual(@as(usize, 1), o.take(0).rects.len);
+    // A rectangle inside one owed is not owed again; past eight, the box.
+    o.damage(.{ .x = 0, .y = 0, .w = 50, .h = 50 });
+    o.damage(.{ .x = 5, .y = 5, .w = 5, .h = 5 });
+    try std.testing.expectEqual(@as(usize, 1), o.take(1).rects.len);
+    for (0..9) |i| o.damage(.{ .x = i * 10, .y = 0, .w = 3, .h = 3 });
+    const d = o.take(1).rects;
+    try std.testing.expectEqual(@as(usize, 1), d.len);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 83, .h = 3 }, d[0]);
+}
+
 pub fn offered(w: u32, h: u32, preferred: Mode) bool {
     if (!valid(w, h)) return false;
     if (w == preferred.w and h == preferred.h) return true;
