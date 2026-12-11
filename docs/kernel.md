@@ -294,7 +294,11 @@ itself does is still ticks and cycles: the clock is for programs and
 their records, not for scheduling. Every log line — the kernel's and a
 unit's alike — starts with a stamp: the wall clock (`03:14:22.123`,
 UTC; the date is on the boot line that reads the RTC) once it is
-known, `+12.345` seconds since boot before that.
+known, `+12.345` seconds since boot before that. The kernel knows no
+time zone. Whoever shows a stamp to a person converts it: the serial
+console's driver writes it marked `Z` until the serial shell tells it
+the system's default zone, then in that zone after a line that says
+so; the Logs app in the session's zone.
 
 ### Security posture, honestly
 

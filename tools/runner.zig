@@ -5674,6 +5674,12 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     defer q.close();
     fail_qmp = &q;
     defer fail_qmp = null;
+    // Before anyone signs in the form's clock is the system's: its
+    // default zone and locale, put in force on the locale service by
+    // the form itself. On the Pi it showed UTC, asking for "en-US" and
+    // no zone at all (2026-12-11); a form that does that again fails here.
+    if (!try waitLogN(log_path, "gui: zone America/Chicago (the system default); 1797000138 is 8:42:18", 1, "the sign-in form did not take the system's default time zone", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: locale en-US (the system default)", 1, "the sign-in form did not take the system's default locale", spec, polls)) return false;
     if (!try desktopSignIn(spec, log_path, polls, &q, "alice", "alice-pass")) return false;
     // The desktop comes up: top bar + dock (eager), and the bar applies the
     // user's saved scale (1.5, seeded on first login) to the whole session.
@@ -5684,7 +5690,8 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // the Pi the bar showed UTC: its read of the system's settings went
     // through the update checker's buffer on a shared view (2026-12-11).
     if (!try waitLogN(log_path, "topbar: zone America/Chicago (the system default); 1797000138 is 8:42:18", 1, "the session did not take the system's default time zone", spec, polls)) return false;
-    if (!try waitLogN(log_path, "locale: zone America/Chicago", 1, "the system's default zone did not reach the locale service", spec, polls)) return false;
+    // Twice: the sign-in form's, then the session's.
+    if (!try waitLogN(log_path, "locale: zone America/Chicago", 2, "the system's default zone did not reach the locale service", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
     if (!try waitLogN(log_path, "fontsvc: reconfigured (ui 24px, scale 1.50)", 1, "the top bar did not apply the user's scale at login", spec, polls)) return false;
     sleepMs(500);
@@ -7784,6 +7791,23 @@ fn runSerialOnce(spec: Spec, bin: []const u8, polls: *u64, run_no: u32, append: 
     };
     const verdict = watch(log_path, spec, want, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
+    // The log's times on the serial line: the kernel stamps UTC, and the
+    // console's driver writes them marked Z until the shell tells it the
+    // system's default zone (the drills': America/Chicago), then in that
+    // zone, after a line that says so. Before 2026-12-11 they were UTC
+    // and unmarked on a machine set to Chicago.
+    if (verdict.ok) {
+        const text = cwd.readFileAlloc(io, log_path, gpa, .limited(64 << 20)) catch "";
+        for ([_][2][]const u8{
+            .{ "the log's times are UTC (marked Z) until", "the console's driver did not say its times start in UTC" },
+            .{ "Z [", "no time on the console was marked as UTC before the zone was known" },
+            .{ "msh: the console's log times are America/Chicago (the system default)", "the serial shell did not tell the console the system's zone" },
+            .{ "[log times are America/Chicago (UTC-0", "the console never said it writes the log's times in the system's zone" },
+        }) |w| if (std.mem.indexOf(u8, text, w[0]) == null) {
+            reportFailure(spec.name, w[1], log_path);
+            return false;
+        };
+    }
     // Never the archive's passphrase on a boot that did not ask for it.
     if (verdict.ok) {
         const text = cwd.readFileAlloc(io, log_path, gpa, .limited(64 << 20)) catch "";
@@ -9251,6 +9275,7 @@ test "stripLine removes the host's and the guest's stamps" {
         .{ "+0.035 [info ] smmu: up", "[info ] smmu: up" },
         .{ "19:27:50.469 [vmm] guest| +0.502 [info ] smp: 4 cores online", "[vmm] guest| [info ] smp: 4 cores online" },
         .{ "guest| 03:14:22.123 [init] init: system up", "guest| [init] init: system up" },
+        .{ "03:14:22.123Z [init] init: system up", "[init] init: system up" },
         .{ "guest> ok", "guest> ok" },
         .{ "no stamp here", "no stamp here" },
         .{ "", "" },
@@ -9259,10 +9284,12 @@ test "stripLine removes the host's and the guest's stamps" {
 }
 
 /// The length of a clock stamp at the start of a line, with its space.
+/// A time of day may be marked `Z` (UTC): the serial console's driver
+/// marks the kernel's stamps so until it knows the system's zone.
 fn stampLen(line: []const u8) usize {
-    if (line.len >= 13 and line[2] == ':' and line[5] == ':' and line[8] == '.' and line[12] == ' ') {
+    if (line.len >= 13 and line[2] == ':' and line[5] == ':' and line[8] == '.' and (line[12] == ' ' or (line[12] == 'Z' and line.len >= 14 and line[13] == ' '))) {
         for ([_]usize{ 0, 1, 3, 4, 6, 7, 9, 10, 11 }) |i| if (!std.ascii.isDigit(line[i])) return 0;
-        return 13;
+        return if (line[12] == 'Z') 14 else 13;
     }
     if (line.len > 6 and line[0] == '+' and std.ascii.isDigit(line[1])) {
         if (std.mem.indexOfScalar(u8, line, ' ')) |sp| {

@@ -1210,6 +1210,11 @@ fn serveConsole(log_h: u64, chan_h: u64, windowed_mode: bool) noreturn {
             },
             // The window is the shell's as much as this caller's: it stays.
             .done => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .ok, 0, r.token),
+            // The terminal shows no log of its own: no times to write.
+            .zone => {
+                if (r.cap != 0) _ = usys.capDrop(r.cap);
+                _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0, r.token);
+            },
             // Whether the person is looking at this window: the shell
             // asks when a long command ends, to post a notice only if
             // not. A fact about this console's own window, told to the

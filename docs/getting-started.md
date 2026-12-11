@@ -146,7 +146,10 @@ anything.
   there shuts the machine down.
 - **1920×1080 only**, whatever the monitor: the screen is the one the
   Pi's firmware set up, and the monitor's own modes are not read.
-- **Times are UTC.** There are no time zones yet.
+- **Times are in the system's time zone** (an administrator sets it
+  in Settings, Date & Time) on the sign-in screen and in the serial
+  console's log, and in your own once you choose one; the serial
+  shell's `date` and file dates are UTC.
 - **Wi-Fi is WPA2 with a passphrase, or open.** WPA3 and enterprise
   networks are not joined.
 - **USB hubs and USB storage are not driven**, and neither are the

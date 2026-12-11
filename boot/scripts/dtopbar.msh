@@ -11,13 +11,9 @@
 # which localesvc holds — so changing the locale in settings changes the
 # clock too, live, session-wide.
 
-# Apply the user's saved appearance + locale for the session first.
+# Apply the user's saved appearance for the session first.
 match (cat "conf/font.msh") {
   ok $l => { sessionfont $l }
-  _ => null
-}
-match (cat "conf/locale.msh") {
-  ok $l => { sessionlocale ($l | from-data | get "locale") }
   _ => null
 }
 # And the time zone: this user's, else the system's, else UTC. Every
@@ -43,6 +39,22 @@ let syszone = (match (try { sysconf-read "timezone" }) {
     ok $t => (zone-of $t "default")
     _ => ""
   })
+# The locale the same way: this user's, else the system's default, else
+# the service's built-in (en-US). Before 2026-12-11 a user with no
+# locale of their own got the built-in, whatever the system said.
+let myloc = (match (cat "conf/locale.msh") {
+    ok $l => (zone-of $l "locale")
+    _ => ""
+  })
+let sysloc = (match (try { sysconf-read "locale" }) {
+    ok $t => (zone-of $t "default")
+    _ => ""
+  })
+let loc = (if $myloc != "" { $myloc } else { $sysloc })
+match (sessionlocale $loc) {
+  ok $l => (log ("topbar: locale " + $l + " (" + (if $myloc != "" { "mine" } else if $sysloc != "" { "the system default" } else { "none chosen: the built-in" }) + ")"))
+  err $e => (log ("topbar: locale " + $loc + " refused: " + $e))
+}
 let zfrom = (if $myzone != "" { "mine" } else if $syszone != "" { "the system default" } else { "none chosen: UTC" })
 let zone = (if $myzone != "" { $myzone } else { $syszone })
 match (sessionzone $zone) {

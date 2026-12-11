@@ -177,6 +177,16 @@ pub const Zone = struct {
         return kind(p, p.changes[(lo - 1) * 9 + 8]);
     }
 
+    /// The zone with its data cut to its own bytes (`data` as found
+    /// runs on to the file's end): what can be copied out of the file
+    /// and read again alone, as the serial console's driver does. Null
+    /// for data that does not read.
+    pub fn own(z: Zone) ?Zone {
+        const p = z.checked() catch return null;
+        const end = (@intFromPtr(p.rule.ptr) - @intFromPtr(z.data.ptr)) + p.rule.len;
+        return .{ .name = z.name, .data = z.data[0..end] };
+    }
+
     /// The rule for the years after the last recorded change.
     pub fn rule(z: Zone) []const u8 {
         const p = z.checked() catch return "";
@@ -375,10 +385,12 @@ test "tz: the database answers as the IANA database does, for every zone" {
         const dst = f.next().?[0] == '1';
         const abbrev = f.next().?;
         if (!std.mem.eql(u8, name, zone_name)) {
-            zone = db.find(name) orelse {
+            // Cut to its own bytes (`own`), as the serial console's
+            // driver is sent it: the fixture proves the cut loses nothing.
+            zone = (db.find(name) orelse {
                 std.debug.print("tz: the database has no {s}\n", .{name});
                 return error.TestUnexpectedResult;
-            };
+            }).own().?;
             zone_name = name;
         }
         const got = zone.at(unix);
@@ -391,6 +403,19 @@ test "tz: the database answers as the IANA database does, for every zone" {
     try std.testing.expect(checked > 10_000);
     try std.testing.expect(db.count > 300);
     try std.testing.expect(db.find("Nowhere/Atall") == null);
+}
+
+test "tz: every zone's own data fits the page the console is sent" {
+    // user/uart.zig keeps a zone in 8 KB; the shell sends it in a page.
+    const db = try Db.parse(@embedFile("testdata/tz.db"));
+    var it = db.zones();
+    var n: usize = 0;
+    while (it.next()) |z| : (n += 1) {
+        const o = z.own() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(o.data.len <= 8192 - 64);
+        try std.testing.expectEqual(z.at(1797000138).offset, o.at(1797000138).offset);
+    }
+    try std.testing.expect(n > 300);
 }
 
 test "tz: a file that is cut short or is something else is refused, not read" {

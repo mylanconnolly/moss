@@ -6164,6 +6164,27 @@ What medit has that the Editor does not, after the editing core
 
 ### Landed (the story, with the bugs each piece found)
 
+- ✅ **The time before anyone signs in, and the console's
+  (2026-12-11; drilled, not yet seen on the board).** On the Pi, set to
+  America/Chicago, the sign-in screen and the serial console's log
+  times were UTC. The form asked for `fmt-time "en-US"` and no zone, so
+  it showed what the machine's one locale service held: UTC at boot and
+  after every sign-out. It now reads the system's `timezone` and
+  `locale` defaults through a read-only `conf` give and puts them in
+  force before it is drawn, logging the zone and a known instant as the
+  bar does; with no zone the clock says `UTC`. The bar takes the
+  system's default locale too for a user who has none. The kernel still
+  stamps UTC and knows no zone; the serial console's driver converts,
+  told the system's zone by the serial shell (`ConsReq.zone`: the zone's
+  data from tz.db). Times go out marked `Z` until then, unmarked after a
+  `[log times are America/Chicago (UTC-06:00, CST) from here]` line,
+  said again at each change of offset; the kernel says its times are
+  UTC when it takes the console back. Stored records stay UTC. Drills:
+  `guishell` (the form's zone and locale), `serial` (the `Z`, the
+  shell's word, the switch line). Open: the console takes a new system
+  zone at the next boot; a console the kernel prints (the virtio drills)
+  stays UTC and unmarked; file dates in a listing are UTC (DESIGN: The
+  time before anyone signs in, and the console's).
 - ✅ **The keep question in the system's look (2026-12-11; drilled,
   not yet seen on the board).** The owner saw "Keep this display?" as
   a scaled-up bitmap that followed nothing else on the screen. It stays

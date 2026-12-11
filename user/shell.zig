@@ -191,11 +191,13 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
         // With the system's settings writable too, the networks it
         // joins are saved there.
         if (setup.has(.conf)) {
-            conf_chan = setup.cap(.conf);
-            conf_buf = @ptrFromInt(fsc.attachBuf(conf_chan).va);
+            attachConf(setup.cap(.conf));
             n.wifi_store = .{ .read = wifiFileRead, .write = wifiFileWrite };
         }
     };
+    // The system's settings, on the serial line's shell: the default
+    // time zone, which the console writes the log's times in.
+    if (front_door and setup.has(.conf)) attachConf(setup.cap(.conf));
     tlscmds.setIdentity(setup.file(.cert) orelse "", setup.secret());
     // The session's notice service, as this unit (a script typed or
     // sourced here posts as the terminal), when the unit file gives it.
@@ -280,7 +282,10 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
     // A script sourced here has no words after its path; `$args` is
     // empty, as in one run with none (user/mshrun.zig).
     interp.setVar("args", .{ .list = &.{} }) catch {};
-    if (front_door) signIn();
+    if (front_door) {
+        consoleZone();
+        signIn();
+    }
     _ = usys.log(log_h, "msh: up, serving the console");
     tty.out("\r\nmoss shell — 'help' lists commands; tab completes; pipelines carry tables\r\n");
     startup();
@@ -710,6 +715,119 @@ fn askHidden(prompt: []const u8, out: []u8) usize {
 /// `conf` view: conf/app on the system volume).
 var conf_chan: u64 = 0;
 var conf_buf: [*]u8 = undefined;
+
+fn attachConf(cap: u64) void {
+    if (conf_chan != 0) return;
+    const ab = fsc.attachBuf(cap);
+    if (ab.va == 0) return;
+    conf_chan = cap;
+    conf_buf = @ptrFromInt(ab.va);
+}
+
+/// The serial line's log times: tell the console the system's default
+/// time zone (the `timezone` setting's `default`), with the zone's data
+/// from the time zone database the locale service reads
+/// (assets/locale/tz.db, through this shell's view), so the console
+/// driver writes the kernel's UTC stamps in it. The console belongs to
+/// no user, so it is the system's zone, never a session's. Said in the
+/// log either way: which zone, or why the times stay UTC.
+fn consoleZone() void {
+    var why: []const u8 = "";
+    defer if (why.len > 0) {
+        var b: [160]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&b, "msh: the console's log times stay UTC: {s}", .{why}) catch "msh: the console's log times stay UTC");
+    };
+    if (conf_chan == 0) {
+        why = "this shell was given no system settings";
+        return;
+    }
+    var tb: [512]u8 = undefined;
+    const text = fsc.readWhole(conf_chan, conf_buf, "timezone.msh", &tb) orelse {
+        why = "the system has no time zone setting";
+        return;
+    };
+    line_fba.reset();
+    const v = interp.parseData(text) catch {
+        why = "the time zone setting does not read";
+        return;
+    };
+    const name: []const u8 = switch (v) {
+        .record => |r| if (r.get("default")) |d| (if (d == .str) d.str else "") else "",
+        else => "",
+    };
+    if (name.len == 0 or name.len > 48) {
+        why = "the time zone setting names no default";
+        return;
+    }
+    if (std.mem.eql(u8, name, "UTC")) {
+        why = "the system's default zone is UTC";
+        return;
+    }
+    // The database, read into pages of its own for the moment it is
+    // wanted (194 KB: no shell keeps it).
+    const db_pages = 64;
+    const dbs = usys.shmCreate(db_pages);
+    if (dbs.err != .ok) {
+        why = "no memory to read the time zone database";
+        return;
+    }
+    defer _ = usys.capDrop(dbs.data[0]);
+    const dbm = usys.shmMap(dbs.data[0]);
+    if (dbm.err != .ok) {
+        why = "no memory to read the time zone database";
+        return;
+    }
+    defer _ = usys.shmUnmap(dbm.data[0]);
+    const dbuf: [*]u8 = @ptrFromInt(dbm.data[0]);
+    const bytes = fsc.readWhole(fs_chan, fs_buf, "assets/locale/tz.db", dbuf[0 .. db_pages * 4096]) orelse {
+        why = "the time zone database (assets/locale/tz.db) could not be read";
+        return;
+    };
+    const db = shared.tz.Db.parse(bytes) catch {
+        why = "the time zone database does not read";
+        return;
+    };
+    const found = db.find(name) orelse {
+        why = "the system's default zone is not in the time zone database";
+        return;
+    };
+    // Its own bytes only (a zone's data runs on to the file's end).
+    const zone = found.own() orelse {
+        why = "the zone's data in the time zone database does not read";
+        return;
+    };
+    const need = 2 + zone.name.len + 4 + zone.data.len;
+    const pages = (need + 4095) / 4096;
+    const zs = usys.shmCreate(pages);
+    if (zs.err != .ok) {
+        why = "no memory to send the zone";
+        return;
+    }
+    // A cap sent is copied: ours goes when the console has its own.
+    defer _ = usys.capDrop(zs.data[0]);
+    const zm = usys.shmMap(zs.data[0]);
+    if (zm.err != .ok) {
+        why = "no memory to send the zone";
+        return;
+    }
+    const page: [*]u8 = @ptrFromInt(zm.data[0]);
+    std.mem.writeInt(u16, page[0..2], @intCast(zone.name.len), .little);
+    @memcpy(page[2 .. 2 + zone.name.len], zone.name);
+    std.mem.writeInt(u32, page[2 + zone.name.len ..][0..4], @intCast(zone.data.len), .little);
+    @memcpy(page[2 + zone.name.len + 4 ..][0..zone.data.len], zone.data);
+    _ = usys.shmUnmap(zm.data[0]);
+    // The page goes with the message: the console maps it, copies, lets go.
+    switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cons_chan, .{ .zone = .{ .len = need } }, zs.data[0])) {
+        .ok => |rep| switch (rep) {
+            .ok => {
+                var b: [128]u8 = undefined;
+                _ = usys.log(glog, std.fmt.bufPrint(&b, "msh: the console's log times are {s} (the system default)", .{name}) catch "msh: the console's log times are the system default");
+            },
+            else => why = "the console refused the zone",
+        },
+        .err => why = "the console did not answer",
+    }
+}
 const wifi_file = "wifi.msh";
 
 fn wifiFileRead(out: []u8) ?[]const u8 {

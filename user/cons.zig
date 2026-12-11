@@ -124,6 +124,11 @@ fn consdrv(log_h: u64, chan_h: u64) noreturn {
             },
             // Nothing was put up for the caller; and no window to be focused.
             .done, .focused => _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0),
+            // The kernel writes no log here: no times to write in a zone.
+            .zone => {
+                if (r.cap != 0) _ = usys.capDrop(r.cap);
+                _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0);
+            },
             .setup => {
                 if (r.cap != 0) {
                     const m = usys.shmMap(r.cap);

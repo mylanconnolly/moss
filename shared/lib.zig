@@ -2639,6 +2639,15 @@ pub const ConsReq = union(enum(u64)) {
     /// a long command ends, and posts a notice only when the person is
     /// not looking at the window.
     focused: void,
+    /// + shm cap: the time zone the console writes the log's times in.
+    /// The page holds, little-endian: u16 name length, the name,
+    /// u32 data length, then the zone's data exactly as the time zone
+    /// database holds it (shared/tz.zig's `Zone.data`), so the console
+    /// asks `Zone.at` for each instant as the locale service does. A
+    /// console that writes no log refuses. The sender is whoever holds
+    /// the console; the serial line's shell sends the system's default
+    /// zone (it belongs to no user).
+    zone: struct { len: u64 },
 };
 
 pub const ConsResp = union(enum(u64)) {

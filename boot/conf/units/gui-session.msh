@@ -17,6 +17,9 @@
     { tag: sess, unit: usersvc-gui }
     { tag: buf, shm: 1 }
     { tag: locale, unit: localesvc }
+    # The system's settings, read-only: its default zone and locale,
+    # for the clock shown before anyone signs in.
+    { tag: conf, fs: conf/app, ro: true, mkdir: true }
     { secret: conf/trust.token }
   ]
 }

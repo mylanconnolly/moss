@@ -151,8 +151,10 @@ pub fn takeover() void {
 
 fn reclaimLocked() void {
     owner = null;
-    // The terminal may be mid-line (a prompt): start clean.
-    arch.console.write("\n");
+    // The terminal may be mid-line (a prompt): start clean. The driver
+    // may have been writing the times in the system's zone; the kernel
+    // knows no zone, so it says what its own are before it writes them.
+    arch.console.write("\n[the kernel writes this console again; its times are UTC]\n");
     const oldest = if (ring_head > ring_size) ring_head - ring_size else 0;
     var at = @max(acked, oldest);
     while (at < ring_head) : (at += 1) arch.console.write(&.{ring[at % ring_size]});

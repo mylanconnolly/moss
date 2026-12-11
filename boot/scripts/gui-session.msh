@@ -7,26 +7,70 @@
 # completion and is torn down; we report who signed in.
 #
 # `tick: 1000` makes the runtime re-render every second even with no
-# input, so the clock the `view` reads from `(date)` stays live. The time
-# is read fresh on each render; a system with no wall clock shows dashes.
+# input, so the clock the `view` reads stays live. The time is read
+# fresh on each render; a system with no wall clock shows dashes.
 
-# The clock and date come from the CLDR locale layer (fmt-time/fmt-date),
-# so the month names, the 12/24-hour choice, and the ordering all follow
-# the locale — no hardcoded tables here. Dashes when there is no clock yet.
-def clock-now [] {
-  match (fmt-time "en-US") {
-    ok $t => $t
+# The time shown before anyone signs in is the SYSTEM's: there is no
+# user yet, so the zone and the locale are the system's defaults (the
+# `timezone` and `locale` settings, boot/conf/system.msh), read through
+# the read-only settings view the unit gives, as the top bar reads them
+# for a user who has chosen none (scripts/dtopbar.msh; an archive
+# script has no module path to share them through). They are put in
+# force on the locale service here, before the form, because the
+# service is the machine's: a session's top bar puts its user's in and
+# takes them out at sign-out, which leaves UTC and en-US. Said in the
+# log with a known instant (2026-12-11 14:42:18 UTC), so a drill sees
+# what the clock will show. With no zone to be had the clock is UTC,
+# says so on the screen, and the log says why.
+# (On the Pi, 2026-12-11, this form showed UTC under a system default
+# of America/Chicago: it asked for "en-US" and never for a zone.)
+def setting-of [name, key] {
+  # (`try`: a unit that was handed no settings has no such command.)
+  match (try { sysconf-read $name }) {
+    ok $t => (match (try { $t | from-data | get $key }) { ok $v => (str $v); _ => "" })
+    _ => ""
+  }
+}
+def system-time [who] {
+  let sysloc = (setting-of "locale" "default")
+  match (sessionlocale $sysloc) {
+    ok $l => (log ($who + ": locale " + $l + (if $sysloc != "" { " (the system default)" } else { " (none chosen: the built-in)" })))
+    err $e => (log ($who + ": locale " + $sysloc + " (the system default) refused: " + $e))
+  }
+  let syszone = (setting-of "timezone" "default")
+  let from = (if $syszone != "" { "the system default" } else { "none chosen: UTC" })
+  match (sessionzone $syszone) {
+    ok $z => {
+      log ($who + ": zone " + $z + " (" + $from + "); 1797000138 is " + (match (fmt-time "" 1797000138) { ok $t => $t; err $e => $e }))
+      $z
+    }
+    err $e => {
+      log ($who + ": zone " + $syszone + " (" + $from + ") refused: " + $e + "; the clock is UTC")
+      sessionzone
+      "UTC"
+    }
+  }
+}
+
+# The clock and date: bare fmt-time/fmt-date, the locale and zone just
+# put in force. A clock with no zone but UTC says so. Re-read at every
+# tick, so it is live from the moment the time is known (the Pi sets
+# its clock from the network after this is up; dashes until then).
+def clock-now [zone] {
+  match (fmt-time) {
+    ok $t => (if $zone == "UTC" { $t + " UTC" } else { $t })
     err _ => "--:--:--"
   }
 }
 
 def date-now [] {
-  match (fmt-date "en-US" "medium") {
+  match (fmt-date "" "medium") {
     ok $d => $d
     err _ => ""
   }
 }
 
+let zone = (system-time "gui")
 let creds = (gui {
     init:    { user: "", pass: "", done: false }
     title:   "moss"
@@ -36,7 +80,7 @@ let creds = (gui {
         {
           kind: "column"
           children: [
-            { kind: "label", role: "title", text: (clock-now) }
+            { kind: "label", role: "title", text: (clock-now $zone) }
             { kind: "label", muted: true, text: (date-now) }
             { kind: "label", text: "sign in to moss" }
             { kind: "field", id: "user", label: "user" }

@@ -10895,7 +10895,8 @@ sign-out. Settings has a Date & Time tab: a search over the names, the
 zone for oneself, and for an administrator the system's default.
 
 Not done: what does not go through the locale service is still UTC
-(file dates in a listing, the machine's log, the serial console). The
+(file dates in a listing; the serial console's log times were too,
+until 2026-12-11, below). The
 zone is the service's, and the service is one for the machine, as the
 session's locale already was: two sessions at once would share it.
 
@@ -10906,6 +10907,99 @@ with other rows in it. The count of each list's rows is part of what
 is announced now. (2) Paging: the names are more than the client's
 one-page buffer holds, so the service answers from the nth zone on
 and the command asks until it gets none.
+
+### The time before anyone signs in, and the console's (as built, 2026-12-11)
+
+On the Pi, set to America/Chicago, the sign-in screen showed UTC and
+the serial console's log times were UTC, unmarked; after signing in
+the bar was right. The second time this class of bug has landed (the
+bar had it in the morning, through a shared view): a clock that does
+not say which zone it is in reads as local time, so UTC by accident
+looks like a right answer at the wrong hour.
+
+**Who resolves "the system default".** The locale service holds one
+locale and one zone for the machine and is told them; it knows nothing
+of settings. A session's top bar tells it the user's, else the
+system's, and takes them out at sign-out, which leaves the service's
+built-ins (en-US, UTC). The sign-in form
+(`scripts/screen-login.msh` on the Pi's monitor, `scripts/gui-session.msh`
+in the drills) asked for `fmt-time "en-US"` and never for a zone, so it
+showed whatever the service held: UTC at boot and after every
+sign-out. It now reads the system's `timezone` and `locale` defaults
+through a read-only `conf` view (a new give in `gui-screen` and the
+drills' form units: the capability that says what the system's
+settings are, read-only because the form changes none) and puts them
+in force at every round, before the form is drawn, logging `gui: zone
+America/Chicago (the system default); 1797000138 is 8:42:18 AM` as the
+bar does. With no zone to be had the clock is labelled `UTC` and the
+log says why. The two scripts carry the same few lines: a script read
+from the archive has no module path to share them through (`use`
+wants a store, `source` a view), and neither unit should get one for
+that. The top bar also takes the system's default locale now for a
+user who has none (it took the built-in en-US, whatever `locale`
+said). The clock is re-read at every tick (`tick: 1000`): dashes until
+the time is known, the time from the first tick after the network
+sets it, the new minute within a second.
+
+**The console's log times.** The kernel stamps a line with the time of
+day in UTC (`03:14:22.123`) and knows no zone; it should not. The serial
+console's driver (`uart`) is what writes a stamp for a person, so it is
+what converts it. The serial line's shell, the system's and no user's,
+holds the system's settings and the whole filesystem; at start it reads
+the `timezone` default and that zone's data from `assets/locale/tz.db`
+(read into pages of its own for the moment, 194 KB) and sends the zone
+to the console with a new `ConsReq.zone` (a page: the name and the
+zone's data exactly as the database has it, so the driver asks
+`tz.Zone.at` for each instant, history and rule, as the locale service
+does). A zone as the database finds it runs on to the file's end; the
+first run sent Chicago's 170 KB "data", the driver refused it, and the
+shell's log said `the console's log times stay UTC: the console refused
+the zone`, which is the no-silent-fallback rule doing its job.
+`tz.Zone.own` cuts a zone to its own bytes (the largest is under 8 KB),
+and the IANA fixture test now runs over cut zones, so the cut is
+checked against every one of its 14,544 answers. The driver copies it
+and lets the page go; every other console
+refuses the request. The driver never asks anyone: it comes up before
+the filesystem (the volume's passphrase is typed on it) and stays up
+without the shell.
+
+The marking: until it has a zone, a time of day goes out marked `Z`
+(`23:11:16.154Z [init] ...`), and the driver's first line says so
+(`uart: PL011 console up; the log's times are UTC (marked Z) until the
+system's time zone is told`). With one, times go out unmarked in the
+zone, and a line of the driver's own comes first, `[log times are
+America/Chicago (UTC-06:00, CST) from here]`, and again whenever the
+offset changes (summer time), so the times never run back without a
+word. A time since boot (`+12.345`) is written as it is. When the
+kernel takes the console back (the driver died, a panic) it prints
+`[the kernel writes this console again; its times are UTC]` before
+the lines it reprints. A stamp is a time of day; the driver takes it
+as today's, or yesterday's when today's would be ahead of now, as the
+Logs app does. The lines the kernel printed itself before the driver
+claimed the line are UTC and unmarked: they come before the driver's
+first line, which says what follows.
+
+Nothing stored changes. The ring, the kept log (`state/log`, ISO
+instants with `Z`) and the files Logs saves (UTC, first line says so)
+stay UTC; only what is shown is converted. Logs shows the session's
+zone (the bar's resolution: the user's, else the system's) and names
+it in the column's title. The drill runner reads stamps with or
+without the `Z`. The `serial` drill asserts the start in `Z`, the
+shell's `msh: the console's log times are America/Chicago (the system
+default)` and the driver's switch line; `guishell` asserts the form's
+zone and locale.
+
+Left: the console takes the system's zone at the shell's start, so a
+change of the default in Settings reaches it at the next boot; the
+NTP step of the clock itself moves every stamp, UTC or not, and is said
+by the time service, not by the console; a machine whose console is the
+virtio console (the drills but `serial`) has the kernel printing it,
+UTC and unmarked, as before.
+
+**Lesson:** a time shown to a person says, or is in, a zone someone
+chose; the zone is resolved by whoever owns the surface (the bar for a
+session, the form before one, the serial shell for the console), and a
+default left to whatever a shared service last held is UTC by accident.
 
 ### GUIs in mshl
 

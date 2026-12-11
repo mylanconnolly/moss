@@ -349,9 +349,11 @@ zone database, the one every other system uses.
 
 Not there yet: the list is by zone name only, so a town that is not
 a zone's own name is not found by typing it; file dates in the
-shell and the machine's log are in UTC, as is everything at the
-serial console; and newer zone data arrives with a newer system,
-not on its own.
+shell are in UTC, as is what the serial shell shows (its `date`),
+though the log's times on the serial console are in the system's
+zone; and newer zone data arrives with a newer system, not on its
+own. Before anyone signs in, the sign-in screen's clock is in the
+system's zone and language.
 
 ### Pictures
 
