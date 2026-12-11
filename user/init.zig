@@ -277,8 +277,19 @@ fn levelOf(u: *const Unit) shared.LogLevel {
     for (debug_units[0..n_debug_units]) |*d| {
         const name = std.mem.sliceTo(d, 0);
         if (std.mem.eql(u8, name, "all") or std.mem.eql(u8, name, u.name) or std.mem.eql(u8, name, @tagName(u.image))) return .debug;
+        if (std.mem.eql(u8, name, "gfx") and drawsPixels(u)) return .debug;
     }
     return if (quiet) .warn else .info;
+}
+
+/// `debug=gfx` names every unit that draws: the display server (whatever
+/// unit runs it: `compositor`, `screen`, …) and each unit given a display
+/// channel. They tally what a frame cost and say it (DESIGN, "The
+/// drawing path"); everything else stays at its level.
+fn drawsPixels(u: *const Unit) bool {
+    if (u.image == .gpusvc) return true;
+    for (u.gives[0..u.ngives]) |g| if (g.tag == .display) return true;
+    return false;
 }
 /// ... and say `unattended`.
 var unattended = false;
@@ -876,6 +887,15 @@ fn activate(u: *Unit) bool {
     }
     if (ok and levelOf(u) != .info) {
         ok = boot.give(u.chan_b, .{ .log_level = .{ .level = @intFromEnum(levelOf(u)) } }, 0);
+    }
+    // The user manager hands the boot's `debug=` names on to each
+    // session's init, so a name reaches the units a session starts too
+    // (`debug=gfx` names the session's windows).
+    if (ok and u.image == .users) {
+        for (debug_units[0..n_debug_units]) |*d| {
+            const w = shared.strToWords(std.mem.sliceTo(d, 0));
+            ok = ok and boot.give(u.chan_b, .{ .debug_unit = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
+        }
     }
     if (ok) {
         if (u.control_cap != 0) _ = usys.capDrop(u.control_cap);

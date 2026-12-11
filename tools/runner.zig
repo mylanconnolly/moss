@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -177,6 +177,10 @@ const specs = [_]Spec{
     .{ .name = "netbrowse", .kind = .netbrowse, .pass = "netbrowse-test: PASS", .extra = "node=1 rows=", .append = "profile=netbrowse", .timeout_s = 180 },
     .{ .name = "cascade", .kind = .cascade, .pass = "cascade-test: PASS", .extra = "win-mid: closed", .append = "profile=cascade", .timeout_s = 120 },
     .{ .name = "editor", .kind = .editor, .pass = "editor-test: PASS", .extra = "editor: exit", .append = "profile=editor", .timeout_s = 120 },
+    // The drawing path's costs, counted (`debug=gfx`): alice's desktop,
+    // a workload at a time, and the compositor's own check after each
+    // burst that partial updates left no stale pixel. The guishell kernel.
+    .{ .name = "gfx", .kind = .gfx, .pass = "guishell-test: PASS", .extra = "gfx: verify clean", .always_extra = "gfx: burst frames=", .extra2 = "topbar: exit note=logging out", .absent = "gfx: verify STALE", .append = "profile=guishell debug=gfx", .timeout_s = 300 },
     .{ .name = "terminal", .kind = .terminal, .pass = "terminal-test: PASS", .extra = "term: console up", .append = "profile=terminal debug=term", .timeout_s = 150 },
     .{ .name = "locale", .kind = .blk, .pass = "locale-test: PASS", .extra = "loc de-DE: 1.234,56", .always_extra = "loc en-US: 1,234.56", .extra2 = "locale: CLDR 48.2.0 formatted", .extra3 = "zones: tzdata 2026f, 313 zones; Kolkata 19800 IST", .append = "profile=locale", .timeout_s = 120 },
     .{ .name = "localeupd", .kind = .localeupd, .pass = "localeupd-test: PASS", .extra = "localeupd: installed CLDR 48.2.0-upd", .append = "profile=localeupd", .timeout_s = 120 },
@@ -727,7 +731,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .noticefab) return runNoticeFab(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -972,7 +976,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs, .noticehub, .noticetime => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs, .noticehub, .noticetime, .gfx => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1151,6 +1155,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .browser) {
         if (!try browserDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .gfx) {
+        if (!try gfxDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .terminal) {
         if (!try terminalDrive(spec, log_path, polls)) return false;
@@ -2673,6 +2680,287 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "w")) return false;
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
     return try waitLogN(log_path, "editor: exit", 1, "Close Window left the editor's other tabs running", spec, polls);
+}
+
+/// What one workload of the gfx drill cost: the compositor's `gfx: burst`
+/// lines and the windows' `wf: frame` lines (and the Terminal's `term:
+/// burst`) logged after `mark`, summed.
+const GfxCost = struct {
+    bursts: u64 = 0,
+    frames: u64 = 0,
+    full: u64 = 0,
+    composed: u64 = 0,
+    ground: u64 = 0,
+    blitted: u64 = 0,
+    shipped: u64 = 0,
+    commits_rect: u64 = 0,
+    commits_whole: u64 = 0,
+    compose_us: u64 = 0,
+    ship_us: u64 = 0,
+    wf_frames: u64 = 0,
+    wf_changed: u64 = 0,
+    wf_render_us: u64 = 0,
+    term_cells: u64 = 0,
+    term_rows: u64 = 0,
+};
+
+fn gfxField(line: []const u8, key: []const u8) u64 {
+    const at = std.mem.indexOf(u8, line, key) orelse return 0;
+    var i = at + key.len;
+    var v: u64 = 0;
+    while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) v = v * 10 + (line[i] - '0');
+    return v;
+}
+
+fn gfxCost(log_path: []const u8, mark: usize) GfxCost {
+    const content = readLog(log_path);
+    var c: GfxCost = .{};
+    var lines = std.mem.splitScalar(u8, content[@min(mark, content.len)..], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "gfx: burst frames=")) |at| {
+            const l = line[at..];
+            c.bursts += 1;
+            c.frames += gfxField(l, "frames=");
+            c.full += gfxField(l, "full=");
+            c.composed += gfxField(l, "composed=");
+            c.ground += gfxField(l, "ground=");
+            c.blitted += gfxField(l, "blitted=");
+            c.shipped += gfxField(l, "shipped=");
+            c.commits_rect += gfxField(l, "commits=");
+            if (std.mem.indexOf(u8, l, "commits=")) |ci| {
+                if (std.mem.indexOfScalarPos(u8, l, ci, '/')) |slash| c.commits_whole += gfxField(l[slash..], "/");
+            }
+            c.compose_us += gfxField(l, "compose_us=");
+            c.ship_us += gfxField(l, "ship_us=");
+        } else if (std.mem.indexOf(u8, line, "wf: frame surface=")) |at| {
+            const l = line[at..];
+            c.wf_frames += 1;
+            c.wf_changed += gfxField(l, "changed=");
+            c.wf_render_us += gfxField(l, "render_us=");
+        } else if (std.mem.indexOf(u8, line, "term: burst ")) |at| {
+            const l = line[at..];
+            // "... {rows} rows {cells} cells drawn ..."
+            if (std.mem.indexOf(u8, l, " rows ")) |ri| {
+                var j = ri;
+                while (j > 0 and l[j - 1] >= '0' and l[j - 1] <= '9') j -= 1;
+                c.term_rows += gfxField(l[j..], "");
+                c.term_cells += gfxField(l[ri..], " rows ");
+            }
+        }
+    }
+    return c;
+}
+
+/// A workload's cost against its bounds: no whole-screen recompose, and
+/// no more pixels composed than `max_composed` (a drill's 1280x1024
+/// screen; the bar's clock may tick inside any of them).
+fn gfxBound(spec: Spec, log_path: []const u8, name: []const u8, c: GfxCost, max_composed: u64) bool {
+    if (c.full == 0 and c.composed <= max_composed) return true;
+    var buf: [200]u8 = undefined;
+    const why = std.fmt.bufPrint(&buf, "{s} cost more than it should: {d} whole-screen recomposes, {d} px composed (at most {d})", .{ name, c.full, c.composed, max_composed }) catch "a workload cost more than it should";
+    reportFailure(spec.name, why, log_path);
+    return false;
+}
+
+/// Wait for the drawing a workload set off to finish: a burst ends 300 ms
+/// after its last frame, and is then said.
+fn gfxSettle() void {
+    sleepMs(1200);
+}
+
+fn gfxReport(name: []const u8, c: GfxCost) void {
+    var line: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&line, "gfx-table: {s}: frames={d} full={d} composed={d} ground={d} blitted={d} shipped={d} commits={d}/{d} compose_us={d} ship_us={d} wf_frames={d} wf_changed={d} wf_render_us={d} term_rows={d} term_cells={d}\n", .{
+        name,           c.frames,      c.full,         c.composed,        c.ground,     c.blitted,    c.shipped, c.commits_rect, c.commits_whole,
+        c.compose_us,   c.ship_us,     c.wf_frames,    c.wf_changed,      c.wf_render_us, c.term_rows, c.term_cells,
+    }) catch return;
+    const f = cwd.createFile(io, check_dir ++ "/gfx-table.txt", .{ .truncate = false }) catch return;
+    defer f.close(io);
+    const end = f.length(io) catch 0;
+    f.writePositionalAll(io, s, end) catch {};
+}
+
+/// The drawing drill (`gfx`): alice's desktop with every drawing unit
+/// tallying (`debug=gfx`). One workload at a time — the desktop idle with
+/// its clock, the pointer swept across it, keys typed into the Terminal
+/// and the Editor, the Terminal scrolling, a notice's banner, a window
+/// dragged, Alt-Tab, a Settings tab, a list scrolled in Files, the bell's
+/// list — each followed by the compositor's own check that partial
+/// updates left no stale pixel (the spec's `absent`). What each cost is
+/// written to zig-out/check/gfx-table.txt, and the counts that must stay
+/// small are asserted.
+fn gfxDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    cwd.deleteFile(io, check_dir ++ "/gfx-table.txt") catch {};
+    if (!try desktopSignIn(spec, log_path, polls, &q, "alice", "alice-pass")) return false;
+    if (!try waitLogN(log_path, "topbar: ready", 1, "the desktop top bar never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "dock: item 5 cx=", 1, "the dock never logged its pills", spec, polls)) return false;
+    // Park the pointer in a corner of the empty desktop, and let the
+    // session's first frames settle.
+    _ = moveScanout(&q, 1200, 500);
+    sleepMs(2500);
+
+    // 1. Idle: the bar's clock, three seconds.
+    var mark = readLog(log_path).len;
+    sleepMs(3000);
+    const idle = gfxCost(log_path, mark);
+    gfxReport("idle-3s", idle);
+    // Three ticks of the clock: what changed in the bar, not the bar.
+    if (!gfxBound(spec, log_path, "the idle desktop", idle, 100_000)) return false;
+
+    // 2. The pointer swept across the empty desktop: sixteen moves.
+    mark = readLog(log_path).len;
+    for (0..16) |i| {
+        _ = moveScanout(&q, @intCast(300 + i * 50), @intCast(300 + i * 20));
+        sleepMs(60);
+    }
+    gfxSettle();
+    const sweep = gfxCost(log_path, mark);
+    gfxReport("pointer-16-moves", sweep);
+    // Each move: where the arrow was and where it is (11x16 each).
+    if (!gfxBound(spec, log_path, "the pointer's moves", sweep, 80_000)) return false;
+
+    // 3. Settings open (the dock), then a tab changed.
+    const set = parseDockItem(readLog(log_path), 0) orelse return sfail(spec, log_path, "parse the Settings pill");
+    if (!clickScanout(&q, set[0], set[1])) return sfail(spec, log_path, "click the Settings pill");
+    if (!try waitLogN(log_path, "settings: admin=true", 1, "Settings did not open", spec, polls)) return false;
+    sleepMs(2000);
+    {
+        // The second tab, by the last "gui: tab ID 1 at X,Y" said.
+        var tab: ?[]const u8 = null;
+        var tl = std.mem.splitScalar(u8, readLog(log_path), '\n');
+        while (tl.next()) |l| {
+            if (std.mem.indexOf(u8, l, "gui: tab ") != null and std.mem.indexOf(u8, l, " 1 at ") != null) tab = l;
+        }
+        const tline = tab orelse return sfail(spec, log_path, "find the second Settings tab");
+        const after = tline[std.mem.indexOf(u8, tline, " 1 at ").? ..];
+        const tx = parseAfter(after, " 1 at ") orelse return sfail(spec, log_path, "parse the tab");
+        const ty = parseAfter(after, ",") orelse return sfail(spec, log_path, "parse the tab");
+        mark = readLog(log_path).len;
+        if (!clickScanout(&q, tx, ty)) return sfail(spec, log_path, "click a Settings tab");
+        gfxSettle();
+        const tab_cost = gfxCost(log_path, mark);
+        gfxReport("settings-tab", tab_cost);
+        if (!gfxBound(spec, log_path, "a Settings tab", tab_cost, 1_200_000)) return false;
+    }
+
+    // 4. The Terminal: keys typed, then output that scrolls.
+    const terminal = parseDockItem(readLog(log_path), 3) orelse return sfail(spec, log_path, "parse the Terminal pill");
+    if (!clickScanout(&q, terminal[0], terminal[1])) return sfail(spec, log_path, "launch the Terminal");
+    if (!try waitLogN(log_path, "term: console up", 1, "the Terminal did not open", spec, polls)) return false;
+    if (!try waitLogN(log_path, "dock: running terminal=true", 1, "the Terminal's shell did not start", spec, polls)) return false;
+    sleepMs(1500);
+    mark = readLog(log_path).len;
+    if (!q.typeText("echo hello")) return sfail(spec, log_path, "type into the Terminal");
+    gfxSettle();
+    const term_keys = gfxCost(log_path, mark);
+    gfxReport("terminal-10-keys", term_keys);
+    // A key echoed is one row of the grid.
+    if (!gfxBound(spec, log_path, "keys typed into the Terminal", term_keys, 500_000)) return false;
+    mark = readLog(log_path).len;
+    if (!q.sendKey("ret")) return sfail(spec, log_path, "press Enter in the Terminal");
+    gfxSettle();
+    mark = readLog(log_path).len;
+    if (!q.typeText("range 0 80\n")) return sfail(spec, log_path, "type a long listing");
+    sleepMs(1500);
+    gfxSettle();
+    const scrolled = gfxCost(log_path, mark);
+    gfxReport("terminal-scroll-80-lines", scrolled);
+    if (!gfxBound(spec, log_path, "the Terminal scrolling", scrolled, 1_500_000)) return false;
+
+    // 5. A notice's banner (posted from the Terminal's prompt).
+    mark = readLog(log_path).len;
+    if (!q.typeText("notice-send \"Drill\" \"A banner\"\n")) return sfail(spec, log_path, "post a notice");
+    sleepMs(1500);
+    gfxSettle();
+    const banner = gfxCost(log_path, mark);
+    gfxReport("banner", banner);
+    if (!gfxBound(spec, log_path, "a notice's banner", banner, 3_000_000)) return false;
+    sleepMs(6000); // the banner goes
+
+    // 6. A window dragged by its title bar (the Terminal's, right of its dots).
+    {
+        const close = parseDot(readLog(log_path), "close=") orelse return sfail(spec, log_path, "parse the Terminal's dots");
+        const fx = close[0] + 200;
+        const fy = close[1];
+        mark = readLog(log_path).len;
+        if (!dragScanout(&q, fx, fy, fx + 120, fy + 60)) return sfail(spec, log_path, "drag the Terminal");
+        gfxSettle();
+        const drag = gfxCost(log_path, mark);
+        gfxReport("drag-6-steps", drag);
+        if (!gfxBound(spec, log_path, "the drag", drag, 4_000_000)) return false;
+        // And back, so its dots are where it said they were.
+        if (!dragScanout(&q, fx + 120, fy + 60, fx, fy)) return sfail(spec, log_path, "drag the Terminal back");
+        gfxSettle();
+    }
+
+    // 7. Alt-Tab, twice (Settings to the front, then the Terminal).
+    mark = readLog(log_path).len;
+    if (!q.chord("alt", "tab")) return sfail(spec, log_path, "Alt-Tab");
+    gfxSettle();
+    const tab = gfxCost(log_path, mark);
+    gfxReport("alt-tab", tab);
+    // The window raised and the two windows' chrome, never the screen.
+    if (!gfxBound(spec, log_path, "Alt-Tab", tab, 2_600_000)) return false;
+    if (!q.chord("alt", "tab")) return sfail(spec, log_path, "Alt-Tab back");
+    gfxSettle();
+
+    // 8. The pointer swept over a window (hover).
+    mark = readLog(log_path).len;
+    for (0..16) |i| {
+        _ = moveScanout(&q, @intCast(400 + i * 20), @intCast(400 + i * 10));
+        sleepMs(60);
+    }
+    gfxSettle();
+    const hover = gfxCost(log_path, mark);
+    gfxReport("pointer-16-moves-over-windows", hover);
+    if (!gfxBound(spec, log_path, "the pointer's moves over the windows", hover, 80_000)) return false;
+
+    // 9. Close the Terminal (its shell first), then the Editor typed into.
+    if (!q.typeText("exit\n")) return sfail(spec, log_path, "exit the Terminal's shell");
+    if (!try waitLogN(log_path, "dock: running terminal=false", 1, "the Terminal's shell did not exit", spec, polls)) return false;
+    {
+        const close = parseDot(readLog(log_path), "close=") orelse return sfail(spec, log_path, "parse the Terminal's close dot");
+        if (!clickScanout(&q, close[0], close[1])) return sfail(spec, log_path, "close the Terminal");
+        if (!try waitLogN(log_path, "term: window closed", 1, "the Terminal did not close", spec, polls)) return false;
+    }
+    sleepMs(800);
+    const editor = parseDockItem(readLog(log_path), 4) orelse return sfail(spec, log_path, "parse the Editor pill");
+    if (!clickScanout(&q, editor[0], editor[1])) return sfail(spec, log_path, "launch the Editor");
+    if (!try waitLogN(log_path, "editor: ready", 1, "the Editor did not open", spec, polls)) return false;
+    sleepMs(2000);
+    mark = readLog(log_path).len;
+    if (!q.typeText("hello world")) return sfail(spec, log_path, "type into the Editor");
+    gfxSettle();
+    const ed = gfxCost(log_path, mark);
+    gfxReport("editor-11-keys", ed);
+    if (!gfxBound(spec, log_path, "keys typed into the Editor", ed, 500_000)) return false;
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close the Editor's document");
+    sleepMs(800);
+
+    // 10. The bell's list, opened and closed.
+    if (std.mem.lastIndexOf(u8, readLog(log_path), "topbar: button bell cx=")) |bell| {
+        const content = readLog(log_path);
+        const bx = parseAfter(content[bell..], "cx=") orelse return sfail(spec, log_path, "parse the bell");
+        const by = parseAfter(content[bell..], "cy=") orelse return sfail(spec, log_path, "parse the bell");
+        mark = readLog(log_path).len;
+        if (!clickScanout(&q, bx, by)) return sfail(spec, log_path, "click the bell");
+        gfxSettle();
+        const bell_cost = gfxCost(log_path, mark);
+        gfxReport("bell-list-open", bell_cost);
+        if (!gfxBound(spec, log_path, "the bell's list", bell_cost, 2_000_000)) return false;
+        _ = q.sendKey("esc");
+        sleepMs(600);
+    }
+
+    return desktopLogout(spec, log_path, polls, &q);
 }
 
 /// The desktop-terminal drill: a windowed terminal (term in the shared

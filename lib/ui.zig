@@ -46,6 +46,7 @@ pub const Palette = palette.Palette;
 pub const paint = @import("ui/paint.zig");
 pub const Brush = paint.Brush;
 pub const layout = @import("ui/layout.zig");
+pub const damage = @import("ui/damage.zig");
 
 test {
     _ = geometry;
@@ -63,4 +64,5 @@ test {
     _ = palette;
     _ = paint;
     _ = layout;
+    _ = damage;
 }

@@ -405,6 +405,12 @@ Settings → Notifications.
 - A mouse that reports only movement and buttons in its simplest mode
   has no wheel here.
 - On a Raspberry Pi the screen is 1920×1080 whatever the monitor.
+- Everything is drawn by the processor; there is no graphics card
+  driver. Booting with `debug=gfx` on the command line makes the
+  compositor and every window say what each burst of drawing cost
+  (`gfx: burst` and `wf: frame` lines in Logs), and the compositor check
+  after each burst that nothing on the screen was left stale
+  (`gfx: verify clean`).
 
 ## Dig deeper
 

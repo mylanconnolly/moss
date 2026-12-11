@@ -374,6 +374,8 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     disp_cap = setup.cap(.display);
     output_cap = setup.cap(.display_control);
     init_chan = setup.cap(.init);
+    debug_units = setup.debug_units;
+    n_debug_units = setup.n_debug_units;
     font_cap = setup.cap(.font);
     locale_cap = setup.cap(.locale);
     net_cap = setup.cap(.net);
@@ -1481,6 +1483,12 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
     // (a guest node) — the session's own `init` is only the session's.
     if (ok and gui_sessions and fabric_cap != 0) ok = boot.giveCap(b, .fabric, fabric_cap);
     if (ok and gui_sessions and budget.admin and init_chan != 0) ok = boot.giveCap(b, .sysinit, init_chan);
+    // The boot's `debug=` names, for the session's init to apply to its
+    // units as the system's init does to the system's.
+    if (ok and image == .init) for (debug_units[0..n_debug_units]) |*d| {
+        const dw = shared.strToWords(std.mem.sliceTo(d, 0));
+        ok = ok and boot.give(b, .{ .debug_unit = .{ .a = dw[0], .b = dw[1], .c = dw[2] } }, 0);
+    };
     if (ok) ok = boot.give(b, .{ .arg = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0) and boot.give(b, .go, 0);
     if (!ok) {
         _ = usys.domainDestroy(s.ctl);
@@ -1756,6 +1764,9 @@ fn waitThread(_: u64) callconv(.c) void {
 /// session's power request up: the session init exits with the power
 /// code, and we ask ours to do the same.
 var init_chan: u64 = 0;
+/// The boot's `debug=` names (from init), passed to each session's init.
+var debug_units: [boot.max_debug_units][24]u8 = @splat(@splat(0));
+var n_debug_units: usize = 0;
 var console_done: [max_consoles]bool = @splat(false);
 var ncons: usize = 0;
 var login_drill = false;

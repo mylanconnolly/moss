@@ -746,6 +746,7 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                 break :input;
             }
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
+            wf.frame_began = usys.cycles();
             if (ev.kind == 2 or ev.kind == 7) {
                 clock_ticks += 1;
                 // The appearance tick: re-resolve the palette, repaint, and

@@ -513,6 +513,17 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   painted, font calls, milliseconds. Counts transfer between QEMU and
   the Pi; milliseconds do not. The same shape (count at the boundary,
   say it under `debug=`) is how to find what a client pays per message.
+  For the whole drawing path, `debug=gfx` (every unit that draws: the
+  compositor and each unit given a display; the user manager hands the
+  name on to sessions): the compositor's `gfx: burst` (frames, whole-
+  screen recomposes, pixels composed / ground / blitted / shipped,
+  commits, microseconds per stage) and `gfx: causes`, each window's
+  `wf: frame` (render time, changed pixels), and `gfx: verify` — after
+  each burst the compositor recomposes the whole screen into a scratch
+  and counts pixels that differ from what partial updates left. A
+  partial-redraw bug shows as `gfx: verify STALE N px, the first at
+  X,Y`. The `gfx` row runs a workload at a time, writes
+  `zig-out/check/gfx-table.txt` and asserts the bounds.
 
 - One OS test by hand, without the whole gate: `zig build -D<name>-test`
   then `zig-out/bin/moss-check <name> zig-out/bin/moss-kernel.bin`

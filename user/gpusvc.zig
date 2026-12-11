@@ -155,6 +155,10 @@ const Surface = struct {
     top: bool = false,
     dialog_for: u64 = 0, // the surface focused when the dialog was created
     hidden: bool = false, // minimized: retained but not composited, not focusable
+    /// Shown only once its owner has committed it: before that its
+    /// buffer is blank or half drawn (a window used to flash black, and
+    /// the compositor's self-check read it as stale pixels).
+    committed: bool = false,
     /// A restore (3) or a dock hide (5) the owner has not heard yet: it
     /// had no reader parked when it happened, so pumpFocus delivers it
     /// when one is — an event to an unparked owner used to be lost.
@@ -390,11 +394,14 @@ fn fbWrite(off: usize, src: [*]const u8, len: usize) void {
     var o = off;
     var s: usize = 0;
     var rem = len;
-    var c: usize = 0;
     while (rem > 0) {
-        while (c < n_chunks and o >= fb_chunk_start[c] + fb_chunk_pages[c] * 4096) c += 1;
+        // Every chunk but the last is chunk_pages long: the one holding
+        // `o` is found by division, not by walking from the first (a scan
+        // of ~36 chunks for every row of every blit).
+        const c = o / (chunk_pages * 4096);
         if (c >= n_chunks) return; // past the framebuffer: drop the rest
         const chunk_end = fb_chunk_start[c] + fb_chunk_pages[c] * 4096;
+        if (o >= chunk_end) return;
         const within = o - fb_chunk_start[c];
         const n = @min(rem, chunk_end - o);
         const dst: [*]u8 = @ptrFromInt(fb_va[c] + within);
@@ -495,12 +502,26 @@ fn copyOut(r: Rect) void {
             const within = off - c * chunk_bytes;
             const n = @min(left, (chunk_bytes - within) / 4);
             const src: [*]const u32 = @ptrFromInt(fb_va[c] + within);
+            // The screen is memory mapped uncached but gathering (the
+            // kernel's `framebuffer` mapping), never read back here: a row
+            // is written front to back in the widest stores the copy
+            // makes. It was a volatile 32-bit store a pixel, which the
+            // compiler may neither widen nor merge.
             if (plain_bytes == 4) {
-                const dst: [*]volatile u32 = @ptrFromInt(d);
-                for (0..n) |i| dst[i] = src[i];
+                const dst: [*]u32 = @ptrFromInt(d);
+                @memcpy(dst[0..n], src[0..n]);
             } else {
-                const dst: [*]volatile u16 = @ptrFromInt(d);
-                for (0..n) |i| dst[i] = shared.display.rgb565(src[i]);
+                // Packed a row piece at a time in ordinary memory, then
+                // copied out the same way.
+                var packed16: [256]u16 = undefined;
+                var done: usize = 0;
+                while (done < n) {
+                    const take: usize = @min(n - done, packed16.len);
+                    for (0..take) |i| packed16[i] = shared.display.rgb565(src[done + i]);
+                    const dst: [*]u16 = @ptrFromInt(d + done * 2);
+                    @memcpy(dst[0..take], packed16[0..take]);
+                    done += take;
+                }
             }
             off += n * 4;
             d += n * plain_bytes;
@@ -556,15 +577,16 @@ fn showWindow(chan_h: u64, id: u64) void {
     const sf = findSurface(id) orelse return;
     const was_hidden = sf.hidden;
     sf.hidden = false;
-    raiseSurface(id);
+    raiseSurface(id); // recomposes its footprint if the stacking changed
     focusSurface(id);
+    if (was_hidden) recompose(surfaceRect(sf), .show);
     if (dialogFor(id)) |d| {
         d.hidden = false;
         const did = surfaceId(d);
         raiseSurface(did);
         focusSurface(did);
+        if (was_hidden) recompose(surfaceRect(d), .show);
     }
-    _ = composite();
     if (was_hidden) wakeReader(chan_h, sf.owner, id, 3);
 }
 
@@ -642,7 +664,7 @@ fn layerZ(sf: *const Surface) u64 {
 /// layer while a login surface is up (a banner must never sit over or
 /// beside the trusted prompt looking like part of it).
 fn shown(sf: *const Surface) bool {
-    if (!sf.used or sf.hidden) return false;
+    if (!sf.used or sf.hidden or !sf.committed) return false;
     if (sf.top and anyTrusted()) return false;
     return true;
 }
@@ -710,10 +732,10 @@ fn createSurface(owner: u64, x_req: u32, y_req: u32, w: u32, h: u32, cascade: bo
     // keyboard away from a trusted prompt (a small secure-attention rule).
     const trusted_has_focus = if (findSurface(focused)) |f| f.trusted else false;
     if (activate and (!trusted_has_focus or owner == trusted_badge)) focused = idx + 1;
-    // Focus moved to the new window: its first commit must lay the whole
-    // ground again, so a previously-focused window's stale focus border is
-    // cleared instead of lingering (per-rect commits never touch it).
-    laid_ground = false;
+    // Nothing is composed yet: the new surface's first commit shows it
+    // (its damage is the whole surface). The compositor draws no focus
+    // cue of its own, so a focus change here moves no other pixel; the
+    // secure strip, which does follow focus, is `syncTrust`'s.
     return .{ .id = idx + 1, .shm = s.data[0], .x = x, .y = y };
 }
 
@@ -748,9 +770,15 @@ fn destroySurface(sf: *Surface) void {
 fn reapClient(chan_h: u64, badge: u64) void {
     dropReader(badge);
     var reaped = false;
+    var gone: [max_surfaces]Rect = undefined;
+    var ngone: usize = 0;
     for (&surfaces, 0..) |*sf, i| {
         if (!sf.used or sf.owner != badge) continue;
         const was_focused = focused == i + 1;
+        if (shown(sf)) {
+            gone[ngone] = surfaceRect(sf);
+            ngone += 1;
+        }
         destroySurface(sf);
         if (was_focused) focusTopmost();
         reaped = true;
@@ -763,7 +791,7 @@ fn reapClient(chan_h: u64, badge: u64) void {
         if (findSurface(focused)) |sf| {
             if (sf.title_len == 0 and !sf.trusted) focusTopmost();
         }
-        _ = composite();
+        for (gone[0..ngone]) |r| recompose(r, .destroy); // what was under them
         pumpFocus(chan_h); // a surviving window may have just gained focus
     }
 }
@@ -893,20 +921,74 @@ fn fbSpan(off: usize, n: usize, word: u32) void {
 /// (translated, clipped) damage rect so only what changed is repainted
 /// and transferred. Every step is clipped to `clip`, so pixels outside it
 /// keep the value the host already holds.
-fn compositeRect(clip: Rect) bool {
-    // Ground.
-    fillRect(clip, bg_word);
-    // Surfaces, painters' order (lowest z first), each clipped to `clip`.
-    var painted: u64 = 0;
-    while (true) {
-        var next: ?*Surface = null;
-        for (&surfaces) |*sf| {
-            if (!shown(sf) or layerZ(sf) <= painted) continue;
-            if (next == null or layerZ(sf) < layerZ(next.?)) next = sf;
+fn compositeRect(clip: Rect, cause: Cause) bool {
+    const t0 = usys.cycles();
+    composeRect(clip);
+    const t1 = usys.cycles();
+    const ok = transferFlushRect(clip);
+    tallyFrame(clip, cause, t1 - t0, usys.cycles() - t1);
+    return ok;
+}
+
+/// Paint one scanout rectangle of the backing from the ground, the
+/// surfaces, the secure strip and the cursor — without shipping it.
+fn composeRect(clip: Rect) void {
+    // The surfaces that reach into `clip`, bottom to top.
+    var list: [max_surfaces]*Surface = undefined;
+    var n: usize = 0;
+    for (&surfaces) |*sf| {
+        if (!shown(sf) or intersect(surfaceRect(sf), clip) == null) continue;
+        var i = n;
+        while (i > 0 and layerZ(list[i - 1]) > layerZ(sf)) : (i -= 1) list[i] = list[i - 1];
+        list[i] = sf;
+        n += 1;
+    }
+    // Occlusion: cut `clip` into cells along every surface's edges (and
+    // a rounded surface's corner lines), so each cell lies wholly inside
+    // or wholly outside each surface and its opaque middle. A cell is
+    // painted from the topmost surface that covers it opaquely upward;
+    // what is under that is never painted (the ground included). A run
+    // of cells with the same plan is painted as one rectangle.
+    var xs: [2 + 4 * max_surfaces]usize = undefined;
+    var ys: [2 + 4 * max_surfaces]usize = undefined;
+    var nx: usize = 0;
+    var ny: usize = 0;
+    addCut(&xs, &nx, clip.x, clip.x, clip.x + clip.w);
+    addCut(&xs, &nx, clip.x + clip.w, clip.x, clip.x + clip.w);
+    addCut(&ys, &ny, clip.y, clip.y, clip.y + clip.h);
+    addCut(&ys, &ny, clip.y + clip.h, clip.y, clip.y + clip.h);
+    for (list[0..n]) |sf| {
+        const r = surfaceRect(sf);
+        const rad = if (sf.rounded) ui.shape.radius(sf.w, sf.h) else 0;
+        addCut(&xs, &nx, r.x, clip.x, clip.x + clip.w);
+        addCut(&xs, &nx, r.x + r.w, clip.x, clip.x + clip.w);
+        addCut(&ys, &ny, r.y, clip.y, clip.y + clip.h);
+        addCut(&ys, &ny, r.y + r.h, clip.y, clip.y + clip.h);
+        if (rad != 0) {
+            addCut(&xs, &nx, @as(usize, sf.x) + rad, clip.x, clip.x + clip.w);
+            addCut(&xs, &nx, @as(usize, sf.x) + sf.w -| rad, clip.x, clip.x + clip.w);
+            addCut(&ys, &ny, @as(usize, sf.y) + rad, clip.y, clip.y + clip.h);
+            addCut(&ys, &ny, @as(usize, sf.y) + sf.h -| rad, clip.y, clip.y + clip.h);
         }
-        const sf = next orelse break;
-        if (intersect(surfaceRect(sf), clip)) |ir| blitRect(sf, ir);
-        painted = layerZ(sf);
+    }
+    std.sort.insertion(usize, xs[0..nx], {}, std.sort.asc(usize));
+    std.sort.insertion(usize, ys[0..ny], {}, std.sort.asc(usize));
+    for (0..ny - 1) |j| {
+        const y0 = ys[j];
+        const h = ys[j + 1] - y0;
+        var run_x: usize = xs[0];
+        var run_plan: ?Plan = null;
+        for (0..nx - 1) |i| {
+            const cell: Rect = .{ .x = xs[i], .y = y0, .w = xs[i + 1] - xs[i], .h = h };
+            const plan = planCell(list[0..n], cell);
+            if (run_plan) |rp| {
+                if (rp.start == plan.start and rp.mask == plan.mask) continue;
+                paintCells(list[0..n], .{ .x = run_x, .y = y0, .w = cell.x - run_x, .h = h }, rp);
+            }
+            run_x = cell.x;
+            run_plan = plan;
+        }
+        if (run_plan) |rp| paintCells(list[0..n], .{ .x = run_x, .y = y0, .w = xs[nx - 1] - run_x, .h = h }, rp);
     }
     // Focus is shown by the client dimming its own chrome (titlebar +
     // traffic lights) when it is not focused — see `pumpFocus`, which tells
@@ -925,7 +1007,100 @@ fn compositeRect(clip: Rect) bool {
     // The pointer cursor, last of all — the compositor draws it (trusted),
     // so it may sit over any surface and even the secure strip.
     drawCursor(clip);
-    return transferFlushRect(clip);
+}
+
+/// Recompose and ship one rectangle (clipped to the scanout), unless the
+/// ground has never been laid: then the first composite lays it all.
+fn recompose(r: Rect, cause: Cause) void {
+    if (!laid_ground) {
+        _ = composite(cause);
+        return;
+    }
+    if (intersect(r, .{ .x = 0, .y = 0, .w = fb_w, .h = fb_h })) |c| _ = compositeRect(c, cause);
+}
+
+/// What the screen shows of the trusted path, kept in step with the
+/// surfaces: the secure strip's colour (none, ground, secure) and
+/// whether the top layer is hidden because a login surface is up. Run
+/// after every request and input batch; recomposes only the strip, or
+/// the top layer's surfaces, when what they should show changed.
+var strip_drawn: u2 = 0;
+var trust_drawn = false;
+fn stripState() u2 {
+    if (trust_token == 0 or !anyTrusted()) return 0;
+    const secure = if (findSurface(focused)) |sf| sf.trusted else false;
+    return if (secure) 2 else 1;
+}
+fn syncTrust() void {
+    const up = anyTrusted();
+    if (up != trust_drawn) {
+        trust_drawn = up;
+        for (&surfaces) |*sf| if (sf.used and sf.top and !sf.hidden) recompose(surfaceRect(sf), .show);
+    }
+    const st = stripState();
+    if (st != strip_drawn) {
+        strip_drawn = st;
+        recompose(.{ .x = 0, .y = 0, .w = fb_w, .h = trust_strip }, .focus);
+    }
+}
+
+/// A cut at `v`, kept when it falls inside [lo, hi] and is not there yet.
+fn addCut(cuts: []usize, n: *usize, v: usize, lo: usize, hi: usize) void {
+    if (v < lo or v > hi) return;
+    for (cuts[0..n.*]) |c| if (c == v) return;
+    cuts[n.*] = v;
+    n.* += 1;
+}
+
+/// How a cell is painted: from surface `start` up (null: the ground and
+/// every surface), and which of the surfaces from there reach into it.
+const Plan = struct { start: ?usize, mask: u32 };
+
+fn planCell(list: []const *Surface, cell: Rect) Plan {
+    var start: ?usize = null;
+    var k = list.len;
+    while (k > 0) {
+        k -= 1;
+        if (coversOpaquely(list[k], cell)) {
+            start = k;
+            break;
+        }
+    }
+    var mask: u32 = 0;
+    for (list, 0..) |sf, i| {
+        if (start != null and i < start.?) continue;
+        if (intersect(surfaceRect(sf), cell) != null) mask |= @as(u32, 1) << @intCast(i);
+    }
+    return .{ .start = start, .mask = mask };
+}
+
+/// The cell lies inside the surface's pixels that hide what is under
+/// them: all of it, or for a rounded one all but its corner squares.
+fn coversOpaquely(sf: *const Surface, cell: Rect) bool {
+    const r = surfaceRect(sf);
+    if (cell.x < r.x or cell.y < r.y or cell.x + cell.w > r.x + r.w or cell.y + cell.h > r.y + r.h) return false;
+    if (!sf.rounded) return true;
+    const rad = ui.shape.radius(sf.w, sf.h);
+    const sx: usize = sf.x;
+    const sy: usize = sf.y;
+    const rows_ok = cell.y >= sy + rad and cell.y + cell.h <= sy + sf.h -| rad;
+    const cols_ok = cell.x >= sx + rad and cell.x + cell.w <= sx + sf.w -| rad;
+    return rows_ok or cols_ok;
+}
+
+fn paintCells(list: []const *Surface, r: Rect, plan: Plan) void {
+    if (r.w == 0 or r.h == 0) return;
+    if (plan.start == null) {
+        fillRect(r, bg_word);
+        gfx.ground_px += r.w * r.h;
+    }
+    for (list, 0..) |sf, i| {
+        if (plan.mask & (@as(u32, 1) << @intCast(i)) == 0) continue;
+        if (intersect(surfaceRect(sf), r)) |ir| {
+            blitRect(sf, ir);
+            gfx.blit_px += ir.w * ir.h;
+        }
+    }
 }
 
 /// Recompose and ship the whole scanout. Used at bring-up and whenever a
@@ -933,11 +1108,199 @@ fn compositeRect(clip: Rect) bool {
 /// cue and can flip the secure strip; a destroy uncovers whatever was
 /// beneath). It also lays the ground across the scanout, which the
 /// per-rect commits below then preserve outside their own rects.
-fn composite() bool {
+fn composite(cause: Cause) bool {
     laid_ground = true;
-    return compositeRect(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
+    cursor_on_screen = cursorOnScanout();
+    strip_drawn = stripState();
+    trust_drawn = anyTrusted();
+    gfx.full += 1;
+    return compositeRect(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h }, cause);
 }
 var laid_ground: bool = false;
+
+// ------------------------------------------------- the drawing tally
+//
+// What drawing costs, counted always (a handful of adds a frame) and
+// said only when the boot says `debug=gfx` (or names this unit): one
+// `gfx: burst` line per burst of frames — from the first frame after a
+// quiet spell to 300 ms without one — with what was composed (the
+// rectangles recomposed), how much of it was ground and how much was
+// copied from surfaces (overdraw: more than composed means pixels
+// painted twice), what was shipped to the scanout, the commits that
+// asked for it, and the time each stage took. Then the compositor checks
+// itself: it recomposes the whole scanout band by band into a scratch
+// and counts the pixels that differ from what partial updates left
+// (`gfx: verify clean` or `gfx: verify STALE …`). A drill reads both.
+
+const Cause = enum { commit, cursor, move, focus, raise, create, destroy, show, ground, mode, top, other };
+
+const Tally = struct {
+    frames: u64 = 0,
+    full: u64 = 0,
+    composed_px: u64 = 0,
+    ground_px: u64 = 0,
+    blit_px: u64 = 0,
+    shipped_px: u64 = 0,
+    commits_whole: u64 = 0,
+    commits_rect: u64 = 0,
+    commit_px: u64 = 0,
+    cause_px: [@typeInfo(Cause).@"enum".fields.len]u64 = @splat(0),
+    compose_cycles: u64 = 0,
+    ship_cycles: u64 = 0,
+    began_ms: u64 = 0,
+    last_ms: u64 = 0,
+};
+var gfx: Tally = .{};
+var gfx_open = false;
+/// A burst ends after this long without a frame.
+const gfx_quiet_ms = 300;
+
+fn tallyFrame(clip: Rect, cause: Cause, compose: u64, ship: u64) void {
+    const now = usys.nowMs();
+    if (!gfx_open) {
+        // What was counted since the last burst closed (this frame's
+        // ground and blits, the commit that asked for it) is this burst's.
+        gfx.began_ms = now;
+        gfx_open = true;
+        if (usys.debugOn()) refreshTicks();
+    }
+    gfx.last_ms = now;
+    gfx.frames += 1;
+    const px = clip.w * clip.h;
+    gfx.composed_px += px;
+    gfx.shipped_px += px;
+    gfx.cause_px[@intFromEnum(cause)] += px;
+    gfx.compose_cycles += compose;
+    gfx.ship_cycles += ship;
+}
+
+fn cyclesToUs(c: u64) u64 {
+    return c * 1_000_000 / @max(usys.cycleHz(), 1);
+}
+
+/// Close a burst that has gone quiet: say it, check the screen, start
+/// afresh. Called on every wake of the serve loop and on the timer the
+/// open burst keeps armed.
+fn gfxIdleCheck() void {
+    if (!gfx_open) {
+        if (gfx_recheck_at != 0 and usys.nowMs() >= gfx_recheck_at and usys.debugOn()) gfxVerify();
+        return;
+    }
+    if (usys.nowMs() -| gfx.last_ms < gfx_quiet_ms) return;
+    gfx_open = false;
+    const t = gfx;
+    gfx = .{};
+    refreshTicks();
+    if (!usys.debugOn()) return;
+    var l: [256]u8 = undefined;
+    _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gfx: burst frames={d} full={d} composed={d} ground={d} blitted={d} shipped={d} commits={d}/{d} commit_px={d} ms={d} compose_us={d} ship_us={d}", .{
+        t.frames,      t.full,         t.composed_px,  t.ground_px,                 t.blit_px,                 t.shipped_px,
+        t.commits_rect, t.commits_whole, t.commit_px, t.last_ms -| t.began_ms, cyclesToUs(t.compose_cycles), cyclesToUs(t.ship_cycles),
+    }) catch "gfx: burst");
+    var c: [256]u8 = undefined;
+    var n: usize = 0;
+    const head = "gfx: causes";
+    @memcpy(c[0..head.len], head);
+    n = head.len;
+    inline for (@typeInfo(Cause).@"enum".fields, 0..) |f, i| {
+        if (t.cause_px[i] != 0) {
+            const part = std.fmt.bufPrint(c[n..], " {s}={d}", .{ f.name, t.cause_px[i] }) catch c[n..n];
+            n += part.len;
+        }
+    }
+    _ = usys.log(comp_log, c[0..n]);
+    gfxVerify();
+}
+
+/// When a check found pixels that differ, it is made once more after
+/// this many quiet milliseconds before they are called stale: a client
+/// may have been drawing into its buffer, not yet committed, as the
+/// first one looked (its commit then comes, and is composed, between
+/// the two). Pixels nobody recomposed are still wrong at the second.
+var gfx_recheck_at: u64 = 0;
+
+fn gfxVerify() void {
+    const final = gfx_recheck_at != 0;
+    const v = verifyScreen(final);
+    if (v.stale != 0 and !final) {
+        gfx_recheck_at = usys.nowMs() + gfx_quiet_ms;
+        refreshTicks();
+        return;
+    }
+    gfx_recheck_at = 0;
+    refreshTicks();
+    if (v.stale == 0) {
+        _ = usys.log(comp_log, "gfx: verify clean");
+    } else {
+        var l: [96]u8 = undefined;
+        _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gfx: verify STALE {d} px, the first at {d},{d}", .{ v.stale, v.x, v.y }) catch "gfx: verify STALE");
+    }
+}
+
+const verify_rows = 16;
+var verify_saved: [verify_rows * shared.display.max_w]u32 = undefined;
+var verify_row: [shared.display.max_w]u32 = undefined;
+
+/// Recompose the whole scanout a band at a time over what partial
+/// updates left there, and count the pixels that come out different: a
+/// rectangle someone forgot to recompose (or a client that drew and did
+/// not commit) is a stale pixel here. A band that differed is shipped,
+/// so the screen is right afterwards either way. Not counted in the tally.
+fn verifyScreen(fix: bool) struct { stale: usize, x: usize, y: usize } {
+    const saved = gfx;
+    defer gfx = saved;
+    var stale: usize = 0;
+    var fx: usize = 0;
+    var fy: usize = 0;
+    var y: usize = 0;
+    while (y < fb_h) : (y += verify_rows) {
+        const h = @min(verify_rows, fb_h - y);
+        for (0..h) |r| fbRead((y + r) * fb_stride, @ptrCast(verify_saved[r * fb_w ..].ptr), fb_w * fb_bpp);
+        const band: Rect = .{ .x = 0, .y = y, .w = fb_w, .h = h };
+        composeRect(band);
+        var bad = false;
+        for (0..h) |r| {
+            fbRead((y + r) * fb_stride, @ptrCast(&verify_row), fb_w * fb_bpp);
+            for (verify_row[0..fb_w], verify_saved[r * fb_w ..][0..fb_w], 0..) |now, was, x| {
+                if (now == was) continue;
+                if (stale == 0) {
+                    fx = x;
+                    fy = y + r;
+                }
+                stale += 1;
+                bad = true;
+            }
+        }
+        // A band that differed: shipped as recomposed when this is the
+        // last look, else put back as it was until the second.
+        if (bad) {
+            if (fix) {
+                _ = transferFlushRect(band);
+            } else for (0..h) |r| fbWrite((y + r) * fb_stride, @ptrCast(verify_saved[r * fb_w ..].ptr), fb_w * fb_bpp);
+        }
+    }
+    return .{ .stale = stale, .x = fx, .y = fy };
+}
+
+/// Read `len` bytes of the backing at linear offset `off` (fbWrite's
+/// mirror, across the scatter-gather chunks).
+fn fbRead(off: usize, dst: [*]u8, len: usize) void {
+    var o = off;
+    var d: usize = 0;
+    var rem = len;
+    while (rem > 0) {
+        const c = o / (chunk_pages * 4096);
+        if (c >= n_chunks) return;
+        const chunk_end = fb_chunk_start[c] + fb_chunk_pages[c] * 4096;
+        if (o >= chunk_end) return;
+        const n = @min(rem, chunk_end - o);
+        const src: [*]const u8 = @ptrFromInt(fb_va[c] + (o - fb_chunk_start[c]));
+        @memcpy(dst[d .. d + n], src[0..n]);
+        o += n;
+        d += n;
+        rem -= n;
+    }
+}
 
 // ------------------------------------------------------------- focus
 
@@ -1091,10 +1454,16 @@ fn parkReader(badge: u64, token: u64, tick_ticks: u64) void {
 /// it when none do — so an idle compositor (no ticking client) never wakes.
 fn refreshTicks() void {
     var want: u64 = if (preview_deadline != 0) 1 else 0;
+    // An open drawing burst, when it is to be said, needs a wake to see
+    // it end.
+    if ((gfx_open or gfx_recheck_at != 0) and usys.debugOn()) {
+        const t = usys.msToTicks(100);
+        if (want == 0 or t < want) want = t;
+    }
     for (&readers) |*rd| if (rd.used and rd.tick_ticks != 0) {
         if (want == 0 or rd.tick_ticks < want) want = rd.tick_ticks;
     };
-    if (want != tick_armed) {
+    if (want != tick_armed and key_bell != 0) {
         _ = usys.timerArm(key_bell, want, tick_bit); // want == 0 disarms
         tick_armed = want;
     }
@@ -1108,6 +1477,7 @@ fn refreshTicks() void {
 /// Activity app read 18% of a core while idle, all of it its own paint.
 fn dispatchTicks(chan_h: u64) void {
     expirePreview();
+    gfxIdleCheck();
     for (&readers) |*rd| if (rd.used and rd.tick_ticks != 0) {
         rd.tick_elapsed += @max(tick_armed, 1);
         if (rd.tick_elapsed >= rd.tick_ticks) {
@@ -1364,17 +1734,43 @@ fn unionRect(a: Rect, b: Rect) Rect {
     return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
 }
 
-/// Move the cursor to (nx, ny): recomposite just the rectangle it leaves
-/// and the one it enters (the cursor is redrawn in compositeRect's tail).
+/// Move the cursor to (nx, ny). Nothing is drawn yet: a batch of pointer
+/// frames moves it many times and `flushCursor`, once the batch is
+/// handled, recomposes where it was shown and where it is now — one small
+/// rectangle when they are close, two when they are not (their bounding
+/// box was a band across the screen whenever the pointer jumped).
 fn moveCursor(nx: usize, ny: usize) void {
-    if (cursor_shown and nx == cursor_x and ny == cursor_y) return;
-    const old = cursorRect();
     cursor_x = nx;
     cursor_y = ny;
-    const shown_before = cursor_shown;
     cursor_shown = true;
-    const dirty = if (shown_before) unionRect(old, cursorRect()) else cursorRect();
-    _ = compositeRect(if (intersect(dirty, .{ .x = 0, .y = 0, .w = fb_w, .h = fb_h })) |r| r else return);
+}
+
+/// Where the cursor was last drawn on the scanout, if it was.
+var cursor_on_screen: ?Rect = null;
+
+fn cursorOnScanout() ?Rect {
+    if (!cursor_shown) return null;
+    return intersect(cursorRect(), .{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
+}
+
+fn flushCursor() void {
+    const now = cursorOnScanout() orelse return;
+    if (cursor_on_screen) |old| {
+        if (std.meta.eql(old, now)) return;
+        cursor_on_screen = now;
+        // Near each other, one rectangle: a ship to the scanout costs
+        // more than a few thousand pixels recomposed.
+        const both = unionRect(old, now);
+        if (intersect(old, now) != null or both.w * both.h <= 4096) {
+            recompose(both, .cursor);
+        } else {
+            recompose(old, .cursor);
+            recompose(now, .cursor);
+        }
+        return;
+    }
+    cursor_on_screen = now;
+    recompose(now, .cursor);
 }
 
 /// One pixel into the framebuffer backing (the cursor draws these).
@@ -1426,7 +1822,9 @@ fn focusSurface(id: u64) void {
     const trusted_has_focus = if (findSurface(focused)) |f| f.trusted else false;
     if (trusted_has_focus and !target.trusted) return;
     focused = id;
-    _ = composite(); // the focus cue (and maybe the secure strip) moved
+    // No pixel of the compositor's follows focus but the secure strip,
+    // which `syncTrust` redraws when it changes (a whole-screen
+    // recompose here cost every click on another window 1.3M pixels).
 }
 
 /// Bring a surface to the front (a click raises the window it lands on,
@@ -1448,9 +1846,11 @@ fn raiseSurface(id: u64) void {
         if (dialogFor(id)) |d| {
             d.z = next_z;
             next_z += 1;
+            recompose(surfaceRect(d), .raise);
         }
     }
-    _ = composite();
+    // A restack changes pixels only where the raised surface lies.
+    if (shown(sf)) recompose(surfaceRect(sf), .raise);
     _ = usys.log(comp_log, "comp: surface raised");
 }
 
@@ -1583,6 +1983,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
     while (true) {
         const r = usys.recvMsg(chan_h);
         expirePreview();
+        gfxIdleCheck();
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err == .interrupted) {
             // The input doorbell: buffered keys and/or pointer frames are
@@ -1594,6 +1995,8 @@ fn serveSurfaces(chan_h: u64) noreturn {
             dispatchPointer(chan_h);
             if (bits & tick_bit != 0) dispatchTicks(chan_h);
             pumpFocus(chan_h); // a click may have moved focus between windows
+            syncTrust();
+            flushCursor();
             continue;
         }
         if (r.err == .client_dead) {
@@ -1774,7 +2177,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 const ok = badge == control_badge and q.word <= 0xffffff;
                 if (ok and bg_word != @as(u32, @intCast(q.word))) {
                     bg_word = @intCast(q.word);
-                    _ = composite();
+                    _ = composite(.ground);
                     var l: [40]u8 = undefined;
                     _ = usys.log(comp_log, std.fmt.bufPrint(&l, "comp: ground {x:0>6}", .{bg_word}) catch "comp: ground");
                 }
@@ -1809,7 +2212,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 sf.?.top = true;
                 sf.?.no_focus = true;
                 if (focused == q.surface) focusTopmost();
-                _ = composite();
+                if (shown(sf.?)) recompose(surfaceRect(sf.?), .top);
                 _ = usys.log(comp_log, std.fmt.bufPrint(&l, "comp: top layer surface={d}", .{q.surface}) catch "comp: top layer");
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
             },
@@ -1938,7 +2341,14 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 // surface). The very first commit lays the ground across
                 // the whole scanout; later ones stay bounded to their
                 // damage, which is the point.
-                const ok = if (laid_ground) compositeRect(damageRect(sf, q.xy, q.wh)) else composite();
+                // The first commit shows the surface: all of it.
+                const first = !sf.committed;
+                sf.committed = true;
+                const dmg = if (first) surfaceRect(sf) else damageRect(sf, q.xy, q.wh);
+                const sr = surfaceRect(sf);
+                if (dmg.w * dmg.h == sr.w * sr.h) gfx.commits_whole += 1 else gfx.commits_rect += 1;
+                gfx.commit_px += dmg.w * dmg.h;
+                const ok = if (laid_ground) compositeRect(dmg, .commit) else composite(.create);
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, if (ok) .ok else .{ .gpu_err = .{ .code = 5 } }, 0, token);
             },
             .destroy_surface => |q| {
@@ -1947,9 +2357,10 @@ fn serveSurfaces(chan_h: u64) noreturn {
                         _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = 8 } }, 0, token);
                         continue;
                     }
+                    const was: ?Rect = if (shown(sf)) surfaceRect(sf) else null;
                     destroySurface(sf);
                     if (focused == q.surface) focusTopmost();
-                    _ = composite(); // its space returns to the ground
+                    if (was) |gone| recompose(gone, .destroy); // its space returns to what is under it
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
             },
@@ -1975,7 +2386,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 const by0 = @min(old.y, nu.y);
                 const bx1 = @max(old.x + old.w, nu.x + nu.w);
                 const by1 = @max(old.y + old.h, nu.y + nu.h);
-                _ = compositeRect(.{ .x = bx0, .y = by0, .w = bx1 - bx0, .h = by1 - by0 });
+                _ = compositeRect(.{ .x = bx0, .y = by0, .w = bx1 - bx0, .h = by1 - by0 }, .move);
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
             },
             .set_title => |q| {
@@ -2011,7 +2422,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                         raiseSurface(q.surface);
                         focusSurface(q.surface);
                     } else if (focused == q.surface) focusTopmost();
-                    _ = composite(); // its area returns to the ground, or reappears
+                    recompose(surfaceRect(sf), .show); // its area returns to what is under it, or reappears
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
             },
@@ -2064,9 +2475,12 @@ fn serveSurfaces(chan_h: u64) noreturn {
                     sf.hidden = true;
                     // Its dialog goes with it: a panel left floating for a
                     // window that is not there would be a puzzle.
-                    if (dialogFor(hit)) |d| d.hidden = true;
+                    if (dialogFor(hit)) |d| {
+                        d.hidden = true;
+                        recompose(surfaceRect(d), .show);
+                    }
                     focusTopmost();
-                    _ = composite();
+                    recompose(surfaceRect(sf), .show);
                     wakeReader(chan_h, sf.owner, hit, 5);
                 } else showWindow(chan_h, hit);
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
@@ -2179,6 +2593,8 @@ fn serveSurfaces(chan_h: u64) noreturn {
         // a destroy/minimize hands it on, a restore claims it) to a window
         // waiting to hear it — and to a client that just re-parked.
         pumpFocus(chan_h);
+        syncTrust();
+        flushCursor();
     }
 }
 
@@ -2376,7 +2792,7 @@ fn switchMode(w: u32, h: u32) bool {
     hover_surface = 0;
     cursor_x = @min(cursor_x, fb_w - 1);
     cursor_y = @min(cursor_y, fb_h - 1);
-    _ = composite();
+    _ = composite(.mode);
     var message: [80]u8 = undefined;
     _ = usys.log(comp_log, std.fmt.bufPrint(&message, "gpu: output {d}x{d}", .{ w, h }) catch "gpu: output changed");
     return true;

@@ -709,6 +709,9 @@ pub fn openSurface(cascade: bool) bool {
 pub fn openSurfaceFocused(cascade: bool, activate: bool) bool {
     menu_surface = 0;
     menu_items_surface = 0; // the new surface may reuse the old id: publish again
+    // And its id, buffer address and size may all be the old one's: what
+    // was committed to that one says nothing about this one.
+    damage.forget();
     surface_visible = true;
     const flags: u64 = (if (rounded and !maximized) shared.gpu_rounded else @as(u64, 0)) | (if (cascade) shared.gpu_place_cascade else @as(u64, 0)) | (if (pointer_tracking) shared.gpu_pointer_tracking else @as(u64, 0)) | (if (activate) @as(u64, 0) else shared.gpu_no_activate) | (if (dialog) shared.gpu_dialog else @as(u64, 0));
     const cs = switch (usys.callTypedCap(shared.GpuReq, shared.GpuResp, chan, .{ .create_surface = .{ .xy = shared.packPair(@intCast(win_x), @intCast(win_y)), .wh = shared.packPair(@intCast(win_w), @intCast(win_h)), .flags = flags } }, 0)) {
@@ -781,19 +784,65 @@ fn drawWindowBorder() void {
     }
 }
 
+/// Commit what this frame changed. The program has painted its whole
+/// window (the widget runtime, the bar and the dock draw everything
+/// every time); the compositor is told only about the parts that came
+/// out different from the last commit, found by comparing a hash of each
+/// tile with the one it had then (`ui.damage`). A frame that changed
+/// nothing commits nothing; a new surface, a new size or a swapped
+/// buffer commits the whole window.
 pub fn commitSurface() bool {
     drawWindowBorder();
-    return switch (usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .commit = .{ .surface = surf, .xy = 0, .wh = shared.packPair(@intCast(win_w), @intCast(win_h)) } }, 0)) {
-        .ok => true,
-        .err => false,
-    };
+    const t0 = usys.cycles();
+    const key: ui.damage.Key = .{ .surface = surf, .buffer = @intFromPtr(px), .w = win_w, .h = win_h };
+    var rects: [ui.damage.max_rects]ui.damage.Rect = undefined;
+    const pxs: [*]const u32 = @ptrCast(@volatileCast(px));
+    const n = damage.diff(key, pxs, &rects);
+    const diff_cycles = usys.cycles() - t0;
+    var changed: usize = 0;
+    var ok = true;
+    var shown = true;
+    for (rects[0..n]) |r| {
+        changed += r.w * r.h;
+        switch (usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .commit = .{ .surface = surf, .xy = shared.packPair(@intCast(r.x), @intCast(r.y)), .wh = shared.packPair(@intCast(r.w), @intCast(r.h)) } }, 0)) {
+            .ok => |rep| if (rep != .ok) {
+                shown = false;
+            },
+            .err => ok = false,
+        }
+    }
+    // A refused commit leaves the compositor showing something else:
+    // the next frame commits the whole window again.
+    if (!ok or !shown) damage.forget();
+    if (usys.debugOn()) {
+        const hz = @max(usys.cycleHz() / 1_000_000, 1);
+        const render_us = if (frame_began != 0) (t0 -| frame_began) / hz else 0;
+        frame_began = 0;
+        var l: [160]u8 = undefined;
+        _ = usys.log(log_h, std.fmt.bufPrint(&l, "wf: frame surface={d} {d}x{d} render_us={d} diff_us={d} changed={d} rects={d}", .{ surf, win_w, win_h, render_us, diff_cycles / hz, changed, n }) catch "wf: frame");
+    }
+    return ok;
 }
+
+/// The tile hashes of the last commit (see commitSurface).
+var damage: ui.damage.Tracker = .{};
+comptime {
+    std.debug.assert(ui.damage.max_w >= shared.display.max_w and ui.damage.max_h >= shared.display.max_h);
+}
+/// When the frame now being committed began to be drawn (the cycle
+/// counter), set by a program that wants its render time in the
+/// `wf: frame` line (`debug=gfx`); 0 = not said.
+pub var frame_began: u64 = 0;
 
 /// Ship only part of the surface (surface-local pixels) — what a client
 /// changed inside its content area. The border is drawn again first: a
 /// client's content area runs under it (the terminal's rows do).
 pub fn commitRect(x: usize, y: usize, w: usize, h: usize) bool {
     drawWindowBorder();
+    // The tile hashes no longer say what the compositor shows: a row
+    // committed here and later put back as it was would hash as the old
+    // commit did and never be committed again.
+    damage.forget();
     return switch (usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .commit = .{ .surface = surf, .xy = shared.packPair(@intCast(x), @intCast(y)), .wh = shared.packPair(@intCast(w), @intCast(h)) } }, 0)) {
         .ok => true,
         .err => false,

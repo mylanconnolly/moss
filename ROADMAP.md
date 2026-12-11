@@ -210,6 +210,25 @@ no 3D GPU work yet):
 6. Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
    the drills 1.5× at 1920×1200, and windows have been wrong only there.
 
+**The drawing path, after part 1 (2026-12-11).** What is still slow
+and why (DESIGN: The drawing path, measured and made cheaper). The
+widget runtime re-renders its whole window on every event (script,
+layout and raster: a Settings tab ~100 ms under TCG); only the commit
+is now bounded by what changed. A window dragged recomposes the union
+of where it was and is per step (2.5M px for six steps at 1280x1024).
+The dock re-renders once a second to find nothing changed. Commits
+from several clients in one moment are composed one by one (no
+per-frame coalescing in the compositor). Under QEMU every shipped
+rectangle is two synchronous virtio commands. On the Pi every frame
+is two copies (surface to the compositor's backing, backing to the
+firmware's buffer) and the arrow is software. What part 2, the
+display controller's userspace driver, should take over: a hardware
+cursor plane (a move then costs no composition), planes or a scanout
+the compositor can compose into directly (one copy, and a flip
+instead of tearing), real modes. Not verified on the Pi: the
+`memcpy` scanout copy and the counts (ask the user to boot once with
+`debug=gfx` and read the `gfx: burst` and `wf: frame` lines in Logs).
+
 **Near-term priorities (2026-09-12).** Complete the shared GUI foundations
 and text interaction first: the "Unified GUI framework and polish" and
 "GUI editing residuals" work below, plus the existing terminal-tabs arc.
@@ -359,7 +378,11 @@ minute). Seen once in this round's gates and not explained: a kernel
 panic `unrefShm: no ref to drop (0 pages, created by )` as a `guishell`
 session was torn down (after the notice service and the dock exited);
 the row passed four times alone and in the next gate, and the log was
-overwritten before its trace was read.
+overwritten before its trace was read. Hunted once more on 2026-12-11 with the
+compositor's surface changes in (`-Donly=guishell -Dsoak=10 -Dcopies=4`,
+forty runs): it did not come back. What it says is that a reference
+was dropped on a shared buffer already freed and cleared (0 pages, no
+creator): a second release of one shm cap or mapping.
 
 **Notices, round 5 of 6: notices across the fabric (2026-12-11).**
 Asked for by the user ("if some device's battery is low, or finished
@@ -5884,6 +5907,28 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The drawing path, measured and made cheaper (2026-12-11).** Part
+  1 of the display work. `debug=gfx` makes the compositor and every
+  window tally each burst (frames, whole-screen recomposes, pixels
+  composed, blitted, shipped, commits, time) and the compositor verify
+  after each burst, by recomposing everything into a scratch, that no
+  pixel was left stale; the new `gfx` row asserts bounds workload by
+  workload. Fixed what the numbers named: focus changes and restacks
+  recomposed the whole screen (now the raised footprint; the secure
+  strip and the top layer follow `syncTrust`), a new surface made the
+  next commit a whole screen, layers were painted under opaque windows
+  (cells now start at the topmost opaque surface), windows recommitted
+  unchanged pixels (tile hashes, `ui.damage`), the pointer recomposed
+  its old and new places' bounding box per frame (now per batch, apart
+  when far), and the Pi's scanout copy was a volatile store a pixel
+  (`memcpy`). Alt-Tab 5.2M px to 1.8M, the Editor's eleven keys 8.4M
+  to 0.11M, the idle desktop 430k px in 3 s to 10k. Found on the way:
+  a session's units never saw the boot's `debug=` names (the user
+  manager now hands them on); a created surface was composed before its
+  first commit (a black flash; the self-check's first catch), now shown
+  only from it. Open ("The drawing path, after part 1");
+  DESIGN, "The drawing path, measured and made cheaper".
 
 - ✅ **The Terminal draws what changed, the prompt has its word keys,
   windows come forward (2026-12-10).** From the Pi's desktop. The

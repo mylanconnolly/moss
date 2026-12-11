@@ -9368,6 +9368,146 @@ not follow the text scale); the other apps' fixed `h:` heights (lists
 in Disks, Logs, Users, Permissions, Settings, Calendar, Calculator) were
 not converted or looked at scale by scale in this round.
 
+### The drawing path, measured and made cheaper (as built, 2026-12-11)
+
+Part 1 of the display work the user asked for after the Pi's desktop
+felt slow (part 2, a userspace driver for the Pi's display controller,
+is a later round; no 3D GPU work). Everything here is the software
+path, on every machine: what the windows draw, what the compositor
+recomposes, and what reaches the screen.
+
+**Measured first.** `debug=gfx` (init: every unit that draws, the
+compositor and each unit given a display; the user manager now hands
+the boot's `debug=` names to each session's init, which before saw
+none) turns on three tallies, counted always and said only then:
+
+- the compositor's `gfx: burst` line per burst (first frame after a
+  quiet spell to 300 ms without one): frames, whole-screen recomposes,
+  pixels composed, of which ground and copied from surfaces (more
+  blitted than composed is overdraw), pixels shipped to the scanout,
+  commits (rectangle / whole surface), microseconds composing and
+  shipping; and `gfx: causes`, the pixels per reason (commit, cursor,
+  move, focus, raise, create, destroy, show, top, ground, mode);
+- each window's `wf: frame` line: render time from the event, the
+  diff's time, pixels committed and in how many rectangles;
+- the Terminal's existing `term: burst`.
+
+The new `gfx` row (alice's desktop on the guishell kernel) drives one
+workload at a time, sums the lines each left, writes
+`zig-out/check/gfx-table.txt` and asserts bounds on every workload: no
+whole-screen recompose, and at most a set number of pixels composed.
+Its scanout is 1280x1024 at 1.5x; under TCG the counts carry to the Pi
+and the microseconds do not.
+
+| Workload | Before: frames, full, px composed (blitted) | After |
+|---|---|---|
+| idle desktop, 3 s | 6, 0, 430,080 (430,080) | 3, 0, 10,240 |
+| pointer, 16 moves over the desktop | 20, 0, 516,436 | 19, 0, 39,436 |
+| pointer, 16 moves over windows | 20, 0, 311,581 | 19, 0, 16,538 |
+| Settings: a tab | 5, 0, 1,651,827 | 5, 0, 578,144 |
+| Terminal: 10 keys | 12, 0, 371,360 (599,360) | 12, 0, 236,192 |
+| Terminal: 80 lines of output | 18, 0, 1,022,880 (1,615,680) | 15, 0, 598,944 |
+| a notice's banner (and the command typed) | 45, 1, 3,481,792 (4,819,066) | 39, 0, 1,495,008 |
+| a window dragged, 6 steps | 17, 0, 2,949,322 (5,220,100) | 22, 0, 2,486,960 |
+| Alt-Tab | 8, 3, 5,213,120 (5,729,920) | 5, 0, 1,774,528 |
+| Editor: 11 keys | 16, 0, 8,373,760 (14,727,360) | 24, 0, 109,568 |
+| the bell's list | 10, 3, 5,417,184 (7,056,303) | 9, 0, 1,083,488 |
+
+Pixels shipped equal pixels composed in every row (each recomposed
+rectangle is shipped). Every burst of the run was followed by
+`gfx: verify clean`.
+
+**What the numbers said, and what changed.**
+
+- *Whole-screen recomposes for things that change no pixel.* A focus
+  change recomposed the whole screen (the compositor has drawn no
+  focus cue since windows dim their own chrome), and a raise did again:
+  a click on another window, Alt-Tab and the bell's list were 3 full
+  screens each. A new surface reset `laid_ground`, so its first commit
+  (from whatever client came next) recomposed the screen; destroy,
+  hide, show, a dock toggle and the top layer did too. Now a restack
+  recomposes the raised surface's footprint (and its dialog's), a
+  destroy or hide what it covered, a show what it now covers; the one
+  compositor pixel that follows focus, the secure strip, and the top
+  layer that hides while a login surface is up, are kept in step by
+  `syncTrust` after every request and input batch, which recomposes the
+  strip (or the top-layer surfaces) only when what they should show
+  changed. Whole-screen recomposes are left for the first frame, a
+  ground change and a mode change.
+- *Overdraw.* Each rectangle painted the ground and then every surface
+  under it bottom to top (the Editor's keys: 14.7M pixels copied to
+  compose 8.4M). `composeRect` now cuts the rectangle along every
+  surface's edges (and a rounded window's corner lines) into cells that
+  lie wholly inside or outside each surface, paints each cell from the
+  topmost surface that hides everything under it, and paints runs of
+  cells with the same plan as one rectangle. Rounded corners still
+  blend over what is under them (those cells start lower). Blitted now
+  equals composed but for those corners.
+- *Windows committed what they had not changed.* The widget runtime,
+  the bar and the dock paint their whole window each turn and committed
+  it whole: the bar and the dock 1280x64 every second while idle, the
+  Editor its whole window per key. `wf.commitSurface` now hashes the
+  surface in 64x16 tiles (`ui.damage`, host-tested: sixteen 32-bit
+  lanes of `(lane ^ px) * K`, so a change to one pixel cannot hash the
+  same) and commits only the rectangles whose tiles changed, band by
+  band, at most four, else their box; nothing when nothing changed. A
+  new surface, size or buffer commits whole; a refused commit or a
+  `commitRect` (the Terminal's rows) forgets the hashes. Painting is
+  unchanged: the saving is the compositor's and the screen's.
+- *The pointer.* Each pointer frame recomposed the bounding box of the
+  arrow's old and new place, a band across the screen when the pointer
+  jumped, and a batch of frames did it once per frame. Now moves only
+  move the position; once the batch (or the request) is handled
+  `flushCursor` recomposes where the arrow was shown and where it is:
+  one rectangle when they are near (their box under 4,096 px: a ship
+  costs more than that many pixels recomposed), two when they are not.
+  The 516k pixels of the before column were the bar's and dock's
+  whole-surface ticks plus those bounding boxes.
+- *The scanout copy on a plain frame buffer (the Pi).* `copyOut`
+  wrote one volatile 32-bit store a pixel, which the compiler may
+  neither widen nor merge, into memory the kernel maps uncached but
+  gathering. It is a `memcpy` a row now (16-bit screens pack a piece
+  of a row in ordinary memory, then copy). Never read back. And the
+  backing's chunk for an offset is found by division, not by walking
+  ~36 chunks per row of every blit.
+
+*Found by the self-check.* In the first gate the check said 81,920
+stale pixels at the dock's place: the dock had created its surface and
+not yet committed it, and the check composed its blank buffer where the
+screen showed the ground. Any partial recompose there did the same (a
+new window flashed black for a frame). A surface is now shown only from
+its first commit, which composes it whole. And because a client may be
+drawing into its buffer as the check looks, a check that finds a
+difference looks again after another 300 ms quiet (the client's commit
+is composed in between) and only then calls it stale; the first look
+puts the bands back as they were.
+
+**Measured and left alone.** Userspace already builds ReleaseSafe with
+NEON (FP state is saved per thread), so no vector unit was to be
+turned on. The window drag is the largest workload left (2.5M pixels
+for six steps: each step recomposes the union of where the window was
+and is; inherent to software composition of an opaque moving window).
+The Terminal's scrolling paints few rows per frame thanks to the 16 ms
+pacing (26 rows for 80 lines of output), so scrolling by moving pixel
+rows was not done. A Settings tab is a new page: its 580k pixels are
+real. The widget runtime still re-renders its whole window on every
+event (Settings' tab: ~100 ms under TCG, almost all script and layout);
+only the commit got smaller. The dock re-renders every second to find
+nothing changed. Under QEMU each shipped rectangle is two synchronous
+virtio commands, now the larger part of a small frame's time.
+
+**Pi-specific, reasoned and not run.** The firmware's frame buffer is
+mapped Normal non-cacheable (`UserPerms.framebuffer`), so wide
+sequential stores gather; the `memcpy` gives the compiler those
+stores. How the buffer is obtained and its mode are unchanged.
+
+**Lesson.** The expensive thing was rarely the pixel work asked for;
+it was work nobody asked for: whole screens recomposed for a focus
+change that moves no pixel, windows recommitted unchanged, layers
+painted under opaque ones. A self-check that recomposes everything and
+compares is what makes cutting work safe: every partial-update change
+here was run against it.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

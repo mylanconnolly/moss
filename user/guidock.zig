@@ -204,6 +204,7 @@ pub fn runDock(it: *mshl.Interp, view: Value, update: Value, init_state: Value, 
         var quit = false;
         input: while (true) {
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
+            wf.frame_began = usys.cycles();
             if (ev.kind == 2 or ev.kind == 7) {
                 // The appearance tick: the next render wears the new palette.
                 if (wf.refreshAppearance()) appearance_changed = true;

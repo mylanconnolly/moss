@@ -2821,6 +2821,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         if (once_more) fired = "again";
         input: while (!once_more) {
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
+            wf.frame_began = usys.cycles(); // what the next frame costs, from its event (debug=gfx)
             if (ev.kind == 7) {
                 if (!wf.outputChanged(ev, title, minimized)) _ = usys.warn(log_h, "gui: output resize failed; keeping the window");
                 hovered = null;
