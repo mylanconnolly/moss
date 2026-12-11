@@ -317,6 +317,66 @@ scroll now, and Software Update uses it, but Disks, Logs, Users,
 Permissions, Settings, Calendar and Calculator were not audited at each
 scale.
 
+**Notices, round 5 of 6: notices across the fabric (2026-12-11).**
+Asked for by the user ("if some device's battery is low, or finished
+some command"); agreed: subscribe, not push; a resumable cursor; the
+node named by the receiving side; no buttons across; critical lowered
+unless trusted (DESIGN: Notices across the fabric). A system unit per
+machine, the hub's link service (`hublink`), owns what this machine
+follows (no node by default) and what it exports (its notices for
+everyone by default; for administrators too; or nothing), as its own
+settings in `state/hublink`, changed only by asking it. For each
+followed node it holds a relay, an end of this hub the issuer mints for
+that one node (the hub stamps the node on every row put on it: the node
+the link looked up through the fabric, never the row's word), and an end
+of that node's hub opened at the door it published to the pool (one end
+per follower, so no two share a buffer; a row the exporter took from a
+third node is never offered). The cursor (that hub's nonce and serial)
+is kept by this hub beside the node's rows: a dropped link or a restart
+of the link goes on with nothing twice; a new start of that hub drops
+its rows and reads afresh; an exporter that stops sharing takes its rows
+away. Sessions need nothing new: a row of another node's is a notice of
+origin `node` ("Network on node 2"), muted as `net@node2`. Commands
+`hub-follow`, `hub-unfollow`, `hub-follows`, `hub-export`, through the
+machine's init (an administrator's authority). Drill sets are three bits
+now (the session template's `drill: 4` is the new drill's). New row
+`noticefab` (two nodes, node 1 with a screen). Not built, and why: **a
+user's own sessions on other nodes.** The fabric has the primitive (a
+session manager signs a challenge with the user's identity key and
+another verifies it under the record's public key: the home lease); what
+is missing is the second session. A user has one home, served by one
+session, so at most one session in the whole fabric (the locked "Homes
+across the fabric": a lease refuses a local login and a local session
+refuses a lease). Building it needs a decision first: a session without
+its home (a "satellite" holding no lease: no Terminal history, no
+settings of its own), or a home two sessions may serve (the coherence
+the lease exists to avoid). With a second session, the design: the
+session's notice service mints a read-only, per-user feed end (its
+app notices, no buttons, progress kept) and hands it to its session
+manager on its `hubfeed` channel; a manager asked for a user's feed by
+another node's manager answers a challenge signed with that user's key
+(a new label, not `home_lease_label`), proves its own side by signing
+the asker's nonce with the same key (so both ends hold the key), and
+hands the feed across the fabric; the asking session's notice service
+pulls it with a `Feed` exactly as the hub's, listing rows as origin
+`node` with the node stamped by its manager from the fabric session.
+Open in round 5: the link starts at boot only under a profile that lists
+it (the drill's; elsewhere on the first `hub-follow`, `hub-follows` or
+`hub-export` after each start), so a machine's follows resume after a
+restart only once someone asks; the export is the same for every node
+that follows (the fabric does not tell a service which node calls, so a
+per-node list would need that first); at most 8 followed nodes and 16
+live rows of each here (one past is refused, and said in the link's log
+once a look); the remote end's buffer is the fabric's 32 KB, so a node
+exporting more than about fifty long notices at once is refused
+`too_big` until some go; a followed node's state is read by the
+command only (Settings has no page for it); the link pulls every node
+every half second, one after another, so a node whose fabric call
+times out delays the others' looks by that long; the drill pulls no
+link (the link-drop path is the host test's, with a sink that drops
+before the sync), and its two nodes' teardown is not checked (node 2
+is stopped by the runner).
+
 **Notices, round 4 of 6: the machine's hub and its sources
 (2026-12-11).** A machine notice hub (`noticehub`, a system unit,
 `named: true`) holds up to 64 machine notices, each for everyone or for
@@ -457,9 +517,10 @@ the Terminal posts when a long command ends, and Settings gets a
 Notifications tab (mutes, do-not-disturb); **4** (landed, above) a notice hub per machine, to which system services post the facts
 they own (a network joined or lost, a unit that failed, a home nearly
 full, heat), with `critical` notices that stay and pierce
-do-not-disturb, and each session's service subscribing; **5** delivery
-across the fabric: the user's own sessions on other nodes, and
-subscriptions to other nodes' hubs (origin `node`); **6** notices at a
+do-not-disturb, and each session's service subscribing; **5** (landed, above)
+delivery across the fabric: subscriptions to other nodes' hubs (origin
+`node`); the user's own sessions on other nodes waits on a second
+session (above); **6** notices at a
 time (deliver-at), the Clock's timers and alarms, Calendar's reminders,
 and Software Update's update-available; the service then starts with
 the session rather than lazily. Open in round 1: a program with the
@@ -5799,6 +5860,15 @@ What medit has that the Editor does not, after the editing core
 (`lines:`), so it fits at every scale and state. Open ("The Terminal, the prompt and window
   switching"); DESIGN, "The Terminal's drawing, the prompt's keys,
   scripts by path".
+
+- ✅ **Notices, round 5: notices across the fabric (2026-12-11).** A
+  link service per machine that follows the nodes its administrator
+  chose and exports what it said, a relay per node on which the hub
+  stamps the node, a door that hands each follower its own end, the
+  cursor kept by the hub beside the rows, four commands and the
+  `noticefab` row; a user's own sessions on other nodes designed and not
+  built (one session per user in the fabric). Open ("Notices, round 5
+  of 6"); DESIGN, "Notices across the fabric".
 
 - ✅ **Notices, round 4: the machine's hub and its sources (2026-12-11).**
   A hub per machine with audiences and a per-start nonce, sessions that

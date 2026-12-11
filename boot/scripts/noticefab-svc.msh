@@ -1,0 +1,20 @@
+# The notices-across-the-fabric drill's hand on node 2 (serve mode):
+# node 1's door asks, this machine does it, and says what came of it as
+# data (a result value cannot cross the fabric). `$in` is the request:
+# `{ op, ... }`.
+
+def said [r] {
+  match $r {
+    ok $v => { ok: true, value: (str $v) }
+    err $e => { ok: false, value: $e }
+  }
+}
+
+match $in.op {
+  send => (said (hub-send $in.title $in.body $in.options))
+  withdraw => (said (hub-withdraw $in.key))
+  export => (said (hub-export $in.mode))
+  exported => (said (hub-export))
+  stop-hub => { ok: (unit-stop noticehub), value: "" }
+  _ => { ok: false, value: ("no such request: " + $in.op) }
+}

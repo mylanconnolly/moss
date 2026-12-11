@@ -22,6 +22,12 @@
 //! (`hubpost`), `hub-rows` on the issuer's (`hubwatch`, every row) or
 //! else a source's (its own rows). A session's programs hold neither.
 //!
+//! The hub's link to other nodes (user/hublink.zig), for whoever holds
+//! the machine's init (an administrator's session, the serial console, a
+//! system unit given its init): `hub-follow`, `hub-unfollow`,
+//! `hub-follows` and `hub-export`. The link service is reached by name
+//! through that init, and is the one to say what it will do.
+//!
 //! Nothing a script passes says who it is: the service knows the end.
 //! An option this does not know is refused, not passed along.
 
@@ -35,7 +41,7 @@ const mshl = mosslib.mshl;
 const hubclient = @import("hubclient.zig");
 const Value = mshl.Value;
 
-pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes", "notice-prefs", "notice-quiet", "notice-mute", "notice-unmute", "notice-sources", "notice-dismiss-all", "hub-send", "hub-withdraw", "hub-rows" };
+pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes", "notice-prefs", "notice-quiet", "notice-mute", "notice-unmute", "notice-sources", "notice-dismiss-all", "hub-send", "hub-withdraw", "hub-rows", "hub-follow", "hub-unfollow", "hub-follows", "hub-export" };
 
 const End = struct {
     chan: u64 = 0,
@@ -52,6 +58,10 @@ var hub_watch: hubclient.End = .{ .pages = 16 };
 /// started again (`InitRequest.reintroduce`: init knows the program by
 /// the badge of this end, and gives only what its unit file gives).
 var init_chan: u64 = 0;
+/// The machine's init, through which the hub's link service is reached
+/// by name: an administrator's session's `sysinit`, else this program's
+/// own init (the machine's, for a system unit or the serial console).
+var link_init: u64 = 0;
 
 /// The ends this program was handed (0: not handed).
 pub fn setup(notices_cap: u64, control_cap: u64, prefs_cap: u64) void {
@@ -62,10 +72,11 @@ pub fn setup(notices_cap: u64, control_cap: u64, prefs_cap: u64) void {
 
 /// The machine's notice hub's ends this program was handed (a system
 /// unit's: a source's `hubpost`, the issuer's `hubwatch`).
-pub fn setupHub(post_cap: u64, watch_cap: u64, init_cap: u64) void {
+pub fn setupHub(post_cap: u64, watch_cap: u64, init_cap: u64, machine_init: u64) void {
     hub_post.chan = post_cap;
     hub_watch.chan = watch_cap;
     init_chan = init_cap;
+    link_init = if (machine_init != 0) machine_init else init_cap;
 }
 
 /// The hub has gone (started again, or stopped): ask init for this
@@ -124,6 +135,10 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "hub-send")) return .{ .params = &.{ .{ .name = "title", .shape = .string }, .{ .name = "body", .shape = .string }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = sent_result };
     if (is(u8, name, "hub-withdraw")) return .{ .params = &.{.{ .name = "key", .shape = .string }}, .ret = sent_result };
     if (is(u8, name, "hub-rows")) return .{ .params = &.{.{ .name = "since", .shape = .int, .optional = true }}, .ret = .list };
+    if (is(u8, name, "hub-follow")) return .{ .params = &.{ .{ .name = "node", .shape = .int }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = bool_result };
+    if (is(u8, name, "hub-unfollow")) return .{ .params = &.{.{ .name = "node", .shape = .int }}, .ret = bool_result };
+    if (is(u8, name, "hub-follows")) return .{ .ret = .record };
+    if (is(u8, name, "hub-export")) return .{ .params = &.{.{ .name = "mode", .shape = .string, .optional = true }}, .ret = word_result };
     return null;
 }
 
@@ -408,7 +423,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
         const e = prefsEnd() orelse return noPrefs(it, name);
         const buf = bufOf(e) orelse return try errText(it, gone_text);
         const src = args[0].str;
-        if (!notice.nameOk(src)) return try errText(it, notice.Refusal.name_bad.text());
+        if (!notice.sourceOk(src)) return try errText(it, notice.Refusal.name_bad.text());
         @memcpy(buf[0..src.len], src);
         const rep = ask(e, .{ .mute = .{ .len = src.len, .on = @intFromBool(is(u8, name, "notice-mute")) } }) orelse return try errText(it, gone_text);
         return switch (rep) {
@@ -466,10 +481,124 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
         if (v != .record) return it.fail("{s}: the hub's answer is not data", .{name});
         return v.record.get("rows") orelse it.fail("{s}: the hub's answer is not data", .{name});
     }
+    if (is(u8, name, "hub-follow") or is(u8, name, "hub-unfollow") or is(u8, name, "hub-follows") or is(u8, name, "hub-export")) return linkCall(it, name, args);
     return null;
 }
 
 const hub_gone_text = "the machine's notice hub has gone (it stopped, or is starting again)";
+
+/// The hub's link service, reached by name through the machine's init
+/// (init starts it if it is not running). The channel is the caller's
+/// to drop.
+fn linkChan(it: *mshl.Interp) mshl.Error!union(enum) { chan: u64, err: Value } {
+    if (link_init == 0) return .{ .err = try errText(it, "this program holds no init to reach the hub's link service through") };
+    const w = shared.strToWords("hublink");
+    return switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, link_init, .{ .connect_named = .{ .a = w[0], .b = w[1] } }, 0)) {
+        .ok => |ok| if (ok.rep == .connected and ok.cap != 0) .{ .chan = ok.cap } else blk: {
+            if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+            break :blk .{ .err = try errText(it, "no link service here: this init has no hublink unit, or would not start it") };
+        },
+        .err => |e| .{ .err = try errText(it, if (e == .denied) "this init will not hand out the hub's link service" else "no link service here: this init has no hublink unit, or would not start it") },
+    };
+}
+
+fn linkAsk(chan: u64, req: shared.HubLinkReq, cap: u64) ?shared.HubLinkResp {
+    return switch (usys.callTyped(shared.HubLinkReq, shared.HubLinkResp, chan, req, cap)) {
+        .ok => |r| r,
+        .err => null,
+    };
+}
+
+const link_gone_text = "the hub's link service did not answer";
+
+fn linkWhy(why: u64) []const u8 {
+    const r: hub.LinkRefusal = std.enums.fromInt(hub.LinkRefusal, why) orelse .malformed;
+    return r.text();
+}
+
+fn linkRefused(it: *mshl.Interp, rep: shared.HubLinkResp) mshl.Error!Value {
+    return switch (rep) {
+        .refused => |r| try errText(it, linkWhy(r.why)),
+        else => try errText(it, "the hub's link service gave an answer this program does not know"),
+    };
+}
+
+fn linkCall(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!?Value {
+    const is = std.mem.eql;
+    const lc = switch (try linkChan(it)) {
+        .chan => |c| c,
+        .err => |v| return v,
+    };
+    defer _ = usys.capDrop(lc);
+    if (is(u8, name, "hub-follow") or is(u8, name, "hub-unfollow")) {
+        if (args[0].int < 1 or args[0].int > 0xffff) return try errText(it, hub.LinkRefusal.node_bad.text());
+        const node: u64 = @intCast(args[0].int);
+        if (is(u8, name, "hub-unfollow")) {
+            const rep = linkAsk(lc, .{ .unfollow = .{ .node = node } }, 0) orelse return try errText(it, link_gone_text);
+            return switch (rep) {
+                .done => try it.mkResult(true, .{ .bool = true }),
+                else => try linkRefused(it, rep),
+            };
+        }
+        var flags: u64 = 0;
+        if (args.len > 1) {
+            if (args[1] != .record) return try errText(it, "options are a record");
+            for (args[1].record.keys, args[1].record.vals) |k, v| {
+                if (is(u8, k, "audience")) {
+                    if (v != .str) return try errText(it, "audience is everyone or admins");
+                    const aud = std.meta.stringToEnum(hub.Audience, v.str) orelse return try errText(it, "audience is everyone or admins");
+                    if (aud == .everyone) flags |= 1;
+                } else if (is(u8, k, "critical")) {
+                    if (v != .bool) return try errText(it, "critical is true or false");
+                    if (v.bool) flags |= 2;
+                } else return try errText(it, "an option this command does not know (audience, critical)");
+            }
+        }
+        const rep = linkAsk(lc, .{ .follow = .{ .node = node, .flags = flags } }, 0) orelse return try errText(it, link_gone_text);
+        return switch (rep) {
+            .done => |d| try it.mkResult(true, .{ .bool = d.n != 0 }),
+            else => try linkRefused(it, rep),
+        };
+    }
+    if (is(u8, name, "hub-export")) {
+        var mode: u64 = 3;
+        if (args.len > 0) mode = @intFromEnum(std.meta.stringToEnum(hub.Export, args[0].str) orelse return try errText(it, "export is off, everyone or admins"));
+        const rep = linkAsk(lc, .{ .set_export = .{ .mode = mode } }, 0) orelse return try errText(it, link_gone_text);
+        return switch (rep) {
+            .done => |d| try it.mkResult(true, .{ .str = @tagName(std.enums.fromInt(hub.Export, d.n) orelse .off) }),
+            else => try linkRefused(it, rep),
+        };
+    }
+    if (is(u8, name, "hub-follows")) {
+        const pages = 4;
+        const sh = usys.shmCreate(pages);
+        if (sh.err != .ok) return it.fail("{s}: no memory for the answer", .{name});
+        const m = usys.shmMap(sh.data[0]);
+        if (m.err != .ok) {
+            _ = usys.capDrop(sh.data[0]);
+            return it.fail("{s}: no memory for the answer", .{name});
+        }
+        defer {
+            _ = usys.shmUnmap(m.data[0]);
+            _ = usys.capDrop(sh.data[0]);
+        }
+        // The buffer goes with the request (a copy of the cap: ours stays,
+        // to read the answer with).
+        const rep = linkAsk(lc, .list, sh.data[0]) orelse return it.fail("{s}: {s}", .{ name, link_gone_text });
+        const buf = @as([*]const u8, @ptrFromInt(m.data[0]))[0 .. pages * 4096];
+        return switch (rep) {
+            .data => |d| blk: {
+                if (d.len > buf.len) return it.fail("{s}: the answer is larger than its buffer", .{name});
+                const text = try it.arena.dupe(u8, buf[0..d.len]);
+                const v = it.parseData(text) catch return it.fail("{s}: the link service's answer is not data", .{name});
+                break :blk v;
+            },
+            .refused => |r| it.fail("{s}: {s}", .{ name, linkWhy(r.why) }),
+            else => it.fail("{s}: the link service gave an answer this program does not know", .{name}),
+        };
+    }
+    return null;
+}
 
 fn noHubPost(it: *mshl.Interp, name: []const u8) mshl.Error {
     return it.fail("{s}: this program holds no `hubpost` capability: its unit file does not give it the machine's notice hub", .{name});

@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -159,6 +159,9 @@ const specs = [_]Spec{
     // both back from the kept log.
     .{ .name = "keptring", .kind = .keptring, .pass = "keptring-test: PASS", .extra = "keptcheck: done", .panic_is_failure = false, .append = "profile=keptring panic=reset", .timeout_s = 240 },
     .{ .name = "noticehub", .kind = .noticehub, .pass = "notices-test: PASS", .extra = "noticehub-door: done", .always_extra = "noticehub-door: session ended for bob", .absent = "hubcheck: FAIL", .append = "profile=noticehub", .timeout_s = 240 },
+    // Two nodes: node 2 exports its machine notices, node 1 follows it,
+    // and alice's session on node 1 sees them named by the node.
+    .{ .name = "noticefab", .kind = .noticefab, .pass = "notices-test: PASS", .extra = "noticefab-door: done", .always_extra = "noticefab-door: session ended for alice", .extra2 = "fabcheck: done", .append = "profile=noticefab", .timeout_s = 300 },
     .{ .name = "noticeprefs", .kind = .noticeprefs, .pass = "notices-test: PASS", .extra = "noticeprefs-door: done", .always_extra = "prefcheck: found quiet=true muted=prefcheck", .append = "profile=noticeprefs", .timeout_s = 240 },
     .{ .name = "notices", .kind = .notices, .pass = "notices-test: PASS", .extra = "notices-door: done", .always_extra = "notices-door: session ended for bob", .append = "profile=notices", .timeout_s = 240 },
     .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180, .warm = true },
@@ -716,6 +719,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .nodes) return runNodes(spec, bin, polls);
     if (spec.kind == .fabsignal) return runFabSignal(spec, bin, polls);
     if (spec.kind == .browse) return runBrowse(spec, bin, polls);
+    if (spec.kind == .noticefab) return runNoticeFab(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
     if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub) try makeDisk(disk);
@@ -4694,6 +4698,144 @@ fn noticeHubDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         .{ .line = "noticehub-door: session ended for bob", .why = "bob's session did not end" },
     };
     return try noticesSteps(spec, log_path, polls, &rest);
+}
+
+/// Notices across the fabric (`noticefab`, the notices kernel with two
+/// profiles of its own). Node 2 (no screen) exports its machine notices
+/// for everyone; its hand in the drill, a durable script node 1 reaches
+/// by name through the fabric, posts a battery running low (the stand-in
+/// for a power source), one for its administrators and a critical one.
+/// Node 1 follows nothing at first and gets nothing; follows node 3,
+/// which is not there, and says why; follows node 2 and gets its rows
+/// for everyone stamped with node 2 (its critical one normal, its
+/// administrators' not at all); alice's session lists them by the node,
+/// and a job finishing on node 2 while she is signed in shows a banner
+/// naming it (pictures of the banner and the list). Then: a withdrawal
+/// there removes the row here; trusted for critical, it is critical;
+/// the link service stopped and started again goes on from the hub's
+/// cursor, renumbering nothing; node 2's hub started again drops its
+/// rows here and reads afresh, once; node 2 exporting nothing takes its
+/// rows away and sharing again brings them back; unfollowed, nothing
+/// more comes.
+fn runNoticeFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const disk1 = try std.fmt.allocPrint(gpa, "{s}/{s}-node1.img", .{ check_dir, spec.name });
+    const disk2 = try std.fmt.allocPrint(gpa, "{s}/{s}-node2.img", .{ check_dir, spec.name });
+    const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-node1.log", .{ check_dir, spec.name });
+    const log2 = try std.fmt.allocPrint(gpa, "{s}/{s}-node2.log", .{ check_dir, spec.name });
+    for ([_][]const u8{ disk1, disk2, log1, log2 }) |f| cwd.deleteFile(io, f) catch {};
+    try makeDisk(disk1);
+    try makeDisk(disk2);
+
+    // Node 1: the fabric seed, with a screen (the session, its bar).
+    var args1: std.ArrayList([]const u8) = .empty;
+    try appendBase(&args1, log1, bin, "noticefab-node1", "profile=noticefab node=1");
+    try appendDisk(&args1, disk1);
+    try args1.appendSlice(gpa, &.{
+        "-device",  gpu_device,
+        "-device",  "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
+        "-device",  "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
+        "-qmp",     try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
+        "-netdev",  "hubport,id=h1,hubid=0",
+        "-device",  "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=h1",
+        "-netdev",  try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
+        "-netdev",  "hubport,id=h2,hubid=0,netdev=s2",
+    });
+    var c1 = try spawnQemu(args1.items);
+    defer c1.kill(io);
+    sleepMs(1000);
+
+    // Node 2: joins through node 1 and exports its notices.
+    var args2: std.ArrayList([]const u8) = .empty;
+    try appendBase(&args2, log2, bin, "noticefab-node2", "profile=noticefabtx node=2");
+    try appendDisk(&args2, disk2);
+    try args2.appendSlice(gpa, &.{
+        "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
+        "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
+    });
+    var c2 = try spawnQemu(args2.items);
+    defer c2.kill(io);
+
+    var q = qmpConnect(qmpPort()) catch return sfail(spec, log1, "could not reach node 1's QMP port");
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    const first = [_]NStep{
+        .{ .line = "hublink: up (node 1; exporting everyone; following 0)", .why = "node 1's link service did not start" },
+        .{ .line = "hublink: the hub's door published to the pool (exporting everyone)", .why = "node 1's link service did not publish its hub's door" },
+        .{ .line = "noticefab-door: node 2 reached", .why = "node 2's hand was never reached through the fabric" },
+        .{ .line = "noticefab-door: exported by node 2: everyone", .why = "node 2 does not export its notices for everyone" },
+        .{ .line = "noticefab-door: a node not followed delivers nothing", .why = "a node not followed delivered notices" },
+        .{ .line = "hublink: node 3: unreachable: the fabric could not reach its hub", .why = "following an absent node did not say why it had nothing" },
+        .{ .line = "noticefab-door: following node 3: unreachable, audience admins, critical false", .why = "the follow list did not show node 3 unreachable" },
+        .{ .line = "noticefab-door: unfollow node 3: true", .why = "node 3 could not be unfollowed" },
+        .{ .line = "noticefab-door: follow node 2: true", .why = "node 2 could not be followed" },
+        .{ .line = "noticehub: a relay for node 2 issued (by hublink; rows for administrators; cursor 0)", .why = "the hub issued no relay for node 2" },
+        .{ .line = "hublink: node 2: connected", .why = "the link to node 2 never connected" },
+        .{ .line = "noticefab-door: from node 2: Battery low (source noticefab-svc, node 2, audience admins, urgency normal)", .why = "node 2's battery notice did not arrive stamped with node 2" },
+        .{ .line = "noticefab-door: from node 2: Connected to the network (source net-cluster, node 2, audience admins, urgency normal)", .why = "node 2's network notice did not arrive" },
+        .{ .line = "noticefab-door: from node 2: Overheating (source noticefab-svc, node 2, audience admins, urgency normal)", .why = "node 2's critical notice was not lowered to normal" },
+        .{ .line = "noticefab-door: node 2's notice for its administrators did not cross", .why = "node 2's administrators' notice crossed" },
+        .{ .line = "noticefab-door: following node 2: connected, audience admins, critical false", .why = "the follow list did not show node 2 connected" },
+        .{ .line = "fabcheck: alice sees Battery low from noticefab-svc on node 2 (normal, banner true)", .why = "alice's session did not list node 2's battery notice by its node" },
+        .{ .line = "fabcheck: alice sees Connected to the network from net-cluster on node 2", .why = "alice's session did not list node 2's network notice" },
+        .{ .line = "fabcheck: every notice from another node names node 2", .why = "a notice named the wrong node" },
+        .{ .line = "fabcheck: node 2's notice for its administrators is not here", .why = "node 2's administrators' notice reached alice" },
+        .{ .line = "fabcheck: a job on node 2: Finished: nightly copy", .why = "no job from node 2 reached alice's session" },
+    };
+    if (!try noticesSteps(spec, log1, polls, &first)) return false;
+    // The job's banner, named by the node, with the pointer over it so
+    // it stays for its picture.
+    const shown = try noticesWaitFrom(spec, log1, polls, 0, " from node 2: backupjob on node 2", "the job's banner did not show naming node 2") orelse return false;
+    var content = readLog(log1);
+    const line_start = (std.mem.lastIndexOfScalar(u8, content[0..shown], '\n') orelse 0);
+    const bid = idAfter(content[line_start..], "topbar: banner #") orelse return sfail(spec, log1, "parse the job banner's id");
+    var ab: [48]u8 = undefined;
+    const at_line = std.mem.lastIndexOf(u8, content[0..shown], std.fmt.bufPrint(&ab, "topbar: banner #{d} at ", .{bid}) catch unreachable) orelse return sfail(spec, log1, "find the job's banner");
+    const at = noticesPairAfter(content, at_line, " at ") orelse return sfail(spec, log1, "parse the job banner's place");
+    if (!moveScanout(&q, at[0] + 40, at[1] + 20)) return sfail(spec, log1, "move over the banner");
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/noticefab-banner.ppm");
+    if (!moveScanout(&q, 20, 600)) return sfail(spec, log1, "move off the banner");
+    // The list under the bell: node 2's notices by their node.
+    if (!try waitLogN(log1, "fabcheck: list please", 1, "the drill did not ask for the list", spec, polls)) return false;
+    sleepMs(500);
+    content = readLog(log1);
+    const bell = std.mem.lastIndexOf(u8, content, "topbar: button bell cx=") orelse return sfail(spec, log1, "find the bell");
+    const bx = parseAfter(content[bell..], "cx=") orelse return sfail(spec, log1, "parse the bell");
+    const by = parseAfter(content[bell..], "cy=") orelse return sfail(spec, log1, "parse the bell");
+    if (!clickScanout(&q, bx, by)) return sfail(spec, log1, "click the bell");
+    if (!try waitLogN(log1, "topbar: list open", 1, "the bell did not open the list", spec, polls)) return false;
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/noticefab-list.ppm");
+    if (!q.sendKey("esc")) return sfail(spec, log1, "send Escape");
+    if (!try waitLogN(log1, "topbar: list closed", 1, "Escape did not close the list", spec, polls)) return false;
+    const rest = [_]NStep{
+        .{ .line = "noticefab-door: session ended for alice", .why = "alice's session did not end" },
+        .{ .line = "noticefab-door: a withdrawal on node 2 removed its row here", .why = "a withdrawal on node 2 did not reach node 1" },
+        .{ .line = "noticefab-door: trusted: Overheating (source noticefab-svc, node 2, audience admins, urgency critical)", .why = "trusted for critical, node 2's critical notice was not critical" },
+        .{ .line = "noticefab-door: stopped the link service: true", .why = "the link service was not stopped" },
+        .{ .line = "hublink: up (node 1; exporting everyone; following 1)", .why = "the link service did not start again with its follow" },
+        .{ .line = "noticefab-door: the link service started again; nothing came twice: 1 rows", .why = "a row came twice after the link service started again" },
+        .{ .line = "noticefab-door: nothing was renumbered", .why = "a row was renumbered after the link service started again" },
+        .{ .line = "hublink: node 2: its hub started again; its rows here dropped, reading afresh", .why = "node 1 did not see node 2's hub start again" },
+        .{ .line = "noticefab-door: from node 2 again: After a restart (source noticefab-svc, node 2", .why = "nothing came from node 2's hub started again" },
+        .{ .line = "noticefab-door: the last start's rows went", .why = "rows of node 2's hub's last start stayed" },
+        .{ .line = "noticefab-door: nothing came twice after node 2's hub started again: 1", .why = "a row came twice after node 2's hub started again" },
+        .{ .line = "noticefab-door: node 2 exports: off", .why = "node 2 could not stop exporting" },
+        .{ .line = "noticefab-door: node 2 shares nothing now; its rows here went", .why = "node 2's rows stayed when it stopped sharing" },
+        .{ .line = "noticefab-door: following node 2: refused, audience admins, critical true, cursor 0, error that node does not share its notices", .why = "the follow list did not say node 2 shares nothing" },
+        .{ .line = "noticefab-door: shared again: After a restart", .why = "node 2's rows did not come back when it shared them again" },
+        .{ .line = "noticefab-door: unfollow node 2: true", .why = "node 2 could not be unfollowed" },
+        .{ .line = "noticefab-door: unfollowed, node 2's rows went", .why = "node 2's rows stayed after unfollowing" },
+        .{ .line = "noticefab-door: unfollowed, node 2 delivers nothing", .why = "node 2 delivered after unfollowing" },
+    };
+    if (!try noticesSteps(spec, log1, polls, &rest)) return false;
+    const verdict = watch(log1, spec, spec.extra, polls);
+    if (!verdict.ok) {
+        reportFailure(spec.name, verdict.why, log1);
+        return false;
+    }
+    return true;
 }
 
 fn idAfter(content: []const u8, key: []const u8) ?u64 {

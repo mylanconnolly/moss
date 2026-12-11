@@ -386,7 +386,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     fabric_cap = setup.cap(.fabric);
     hub_issuer = setup.cap(.hubwatch);
     gui_sessions = disp_cap != 0;
-    drill_sessions = (flags >> 10) & 3;
+    drill_sessions = (flags >> 10) & 7;
     if (users_view == 0 or home_view == 0 or app_view == 0) usys.exit(180);
     users_buf = @ptrFromInt(fsc.attachBuf(users_view).va);
     home_buf = @ptrFromInt(fsc.attachBuf(home_view).va);
@@ -1369,7 +1369,7 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
     const image: shared.ImageId = if (interactive) .init else .users;
     // arg: mode 3; bit 8 = a GUI session; bit 9 = an administrator's,
     // which is what lets its init hand a unit the machine's ledger;
-    // bits 10-11 = a drill's session and its set, whose init keeps
+    // bits 10-12 = a drill's session and its set, whose init keeps
     // that drill's units.
     var arg: u64 = if (gui_sessions) (3 | (1 << 8)) else 3;
     if (budget.admin) arg |= 1 << 9;

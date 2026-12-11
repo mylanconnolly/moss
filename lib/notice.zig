@@ -32,6 +32,10 @@ pub const max_icon = 32;
 pub const max_key = 32;
 /// A unit's name, as init introduced it.
 pub const max_name = 24;
+/// A source as muting names it: a unit's name, and for a notice from
+/// another node `@node` and its number after it (`net@node2`), which no
+/// unit's name can be (`sourceId`).
+pub const max_source = max_name + 10;
 pub const max_live_per_sender = 20;
 /// Every notice the list keeps, live or not.
 pub const max_notices = 200;
@@ -106,6 +110,11 @@ pub const Refusal = enum(u64) {
     too_big,
     name_bad,
     muted_full,
+    /// The hub's own (lib/hub.zig): an end of another node's hub when
+    /// that node shares nothing, and a relayed row of a start of the
+    /// other hub this hub has not been told of.
+    not_exported,
+    stale,
 
     pub fn text(r: Refusal) []const u8 {
         return switch (r) {
@@ -135,8 +144,10 @@ pub const Refusal = enum(u64) {
             .no_button => "that notice has no such button",
             .not_named => "this end was not introduced by init",
             .too_big => "the answer is larger than the program's buffer",
-            .name_bad => "a source's name is 1 to 24 bytes of text",
+            .name_bad => "a source's name is 1 to 24 bytes of text (and `@node` and a number after it, for another node's)",
             .muted_full => "64 sources are muted already: unmute one first",
+            .not_exported => "that node does not share its notices",
+            .stale => "the rows are from a start of that node's hub this hub was not told of",
         };
     }
 };
@@ -202,6 +213,12 @@ pub const Notice = struct {
 
     pub fn live(n: *const Notice) bool {
         return n.state == .live;
+    }
+
+    /// The name it is muted and counted by (`sourceId`): its sender, and
+    /// the node after it when it came from another node.
+    pub fn source(n: *const Notice, buf: *[max_source]u8) []const u8 {
+        return sourceId(buf, n.sender.get(), n.node);
     }
 };
 
@@ -336,6 +353,24 @@ pub fn nameOk(name: []const u8) bool {
     return name.len > 0 and name.len <= max_name and textOk(name) == null;
 }
 
+/// Whether `name` may name a source to mute: a unit's name, or one with
+/// a node after it (`sourceId`).
+pub fn sourceOk(name: []const u8) bool {
+    return name.len > 0 and name.len <= max_source and textOk(name) == null;
+}
+
+/// The name a source is muted and counted by: the unit's name for a
+/// notice of this machine, and `NAME@nodeN` for one another node's hub
+/// posted (a unit `net` there is not this machine's `net`). Into `buf`.
+pub fn sourceId(buf: *[max_source]u8, name: []const u8, node: u64) []const u8 {
+    if (node == 0) {
+        const k = @min(name.len, max_source);
+        @memcpy(buf[0..k], name[0..k]);
+        return buf[0..k];
+    }
+    return std.fmt.bufPrint(buf, "{s}@node{d}", .{ name[0..@min(name.len, max_name)], node }) catch buf[0..0];
+}
+
 /// What the user chose about what is shown, owned by the service and
 /// kept in its own folder (`state/notices/prefs.msh`): do not disturb,
 /// and the sources whose notices are kept quiet. Changed only by a
@@ -344,7 +379,7 @@ pub const Prefs = struct {
     /// Do not disturb: no banner but a critical one. Notices are still
     /// listed and counted.
     quiet: bool = false,
-    muted: [max_muted]Str(max_name) = undefined,
+    muted: [max_muted]Str(max_source) = undefined,
     nmuted: usize = 0,
 
     pub fn isMuted(p: *const Prefs, name: []const u8) bool {
@@ -354,11 +389,11 @@ pub const Prefs = struct {
 
     /// Mute (`on`) or unmute `name`: whether that changed anything.
     pub fn mute(p: *Prefs, name: []const u8, on: bool) Err!bool {
-        if (!nameOk(name)) return error.name_bad;
+        if (!sourceOk(name)) return error.name_bad;
         for (p.muted[0..p.nmuted], 0..) |*m, i| {
             if (!m.eql(name)) continue;
             if (on) return false;
-            std.mem.copyForwards(Str(max_name), p.muted[i .. p.nmuted - 1], p.muted[i + 1 .. p.nmuted]);
+            std.mem.copyForwards(Str(max_source), p.muted[i .. p.nmuted - 1], p.muted[i + 1 .. p.nmuted]);
             p.nmuted -= 1;
             return true;
         }
@@ -583,7 +618,8 @@ pub const Store = struct {
     pub fn unread(s: *const Store, p: *const Prefs) usize {
         var k: usize = 0;
         for (s.notices[0..s.n]) |*n| {
-            if (n.live() and !n.read and p.counts(n.urgency, n.sender.get())) k += 1;
+            var sb: [max_source]u8 = undefined;
+            if (n.live() and !n.read and p.counts(n.urgency, n.source(&sb))) k += 1;
         }
         return k;
     }
@@ -616,14 +652,18 @@ pub const Store = struct {
             }
         }.f;
         for (introduced) |n| try add(&names, a, n);
-        for (s.notices[0..s.n]) |*n| try add(&names, a, n.sender.get());
+        for (s.notices[0..s.n]) |*n| {
+            var sb: [max_source]u8 = undefined;
+            try add(&names, a, try a.dupe(u8, n.source(&sb)));
+        }
         for (p.muted[0..p.nmuted]) |*m| try add(&names, a, m.get());
         const items = try a.alloc(mshl.Value, names.items.len);
         for (names.items, items) |name, *it| {
             var live: i64 = 0;
             var unseen: i64 = 0;
             for (s.notices[0..s.n]) |*n| {
-                if (!n.live() or !n.sender.eql(name)) continue;
+                var sb: [max_source]u8 = undefined;
+                if (!n.live() or !std.mem.eql(u8, n.source(&sb), name)) continue;
                 live += 1;
                 if (!n.read) unseen += 1;
             }
@@ -834,14 +874,18 @@ pub const Store = struct {
     // -------------------------------------------------------- machine notices
 
     /// A machine notice read from the hub (lib/hub.zig), sequence number
-    /// `seq`, from system unit `source`: listed as a notice of origin
-    /// `system`, counted, bannered, quieted and muted like any other.
+    /// `seq`, from system unit `source` of node `node` (0: this machine;
+    /// else the node the hub's relay stamped, never the poster's word):
+    /// listed as a notice of origin `system`, or `node` for another
+    /// node's, counted, bannered, quieted and muted like any other (one
+    /// from another node by `sourceId`, so muting this machine's `net`
+    /// does not mute node 2's).
     /// One this store already holds by that number, in any state (the
     /// user dismissed it, it expired), is not taken again: a dismissal
     /// holds. A key the same source has a live machine notice under
     /// replaces that one in place (its id kept, unread again). Whether
     /// anything changed.
-    pub fn putMachine(s: *Store, seq: u64, source: []const u8, spec: Spec, at_wall: u64, expires_wall: u64) bool {
+    pub fn putMachine(s: *Store, seq: u64, source: []const u8, node: u64, spec: Spec, at_wall: u64, expires_wall: u64) bool {
         if (seq == 0 or validate(spec, .system) != null or !nameOk(source)) return false;
         for (s.notices[0..s.n]) |*n| if (n.hub == seq) return false;
         var plain = spec;
@@ -849,7 +893,7 @@ pub const Store = struct {
         plain.progress = null;
         plain.expires_s = 0;
         if (spec.key.len > 0) for (s.notices[0..s.n]) |*n| {
-            if (!n.live() or n.hub == 0 or !n.sender.eql(source) or !n.key.eql(spec.key)) continue;
+            if (!n.live() or n.hub == 0 or n.node != node or !n.sender.eql(source) or !n.key.eql(spec.key)) continue;
             fill(n, plain, at_wall);
             n.expires = expires_wall;
             n.hub = seq;
@@ -858,7 +902,7 @@ pub const Store = struct {
         };
         if (!s.room()) return false;
         const n = &s.notices[s.n];
-        n.* = .{ .id = s.next_id, .origin = .system, .hub = seq };
+        n.* = .{ .id = s.next_id, .origin = if (node == 0) .system else .node, .node = node, .hub = seq };
         n.sender.set(source);
         fill(n, plain, at_wall);
         n.expires = expires_wall;
@@ -1033,6 +1077,8 @@ pub const Err = error{
     too_big,
     name_bad,
     muted_full,
+    not_exported,
+    stale,
 };
 
 pub fn errOf(r: Refusal) Err {
@@ -1077,6 +1123,7 @@ fn originValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
 /// with whether it may banner and whether its source is muted.
 fn rowValue(a: std.mem.Allocator, n: *const Notice, prefs: ?*const Prefs) mshl.Error!mshl.Value {
     const progress: mshl.Value = if (n.progress) |p| .{ .float = @as(f64, @floatFromInt(p)) / 1000.0 } else .nothing;
+    var sb: [max_source]u8 = undefined;
     if (prefs) |pp| return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin", "banner", "muted" }, &.{
         .{ .int = @intCast(n.id) },
         try str(a, n.title.get()),
@@ -1090,8 +1137,8 @@ fn rowValue(a: std.mem.Allocator, n: *const Notice, prefs: ?*const Prefs) mshl.E
         .{ .int = @intCast(n.expires) },
         .{ .bool = n.read },
         try originValue(a, n),
-        .{ .bool = mayBanner(pp, n.urgency, n.sender.get()) },
-        .{ .bool = pp.isMuted(n.sender.get()) },
+        .{ .bool = mayBanner(pp, n.urgency, n.source(&sb)) },
+        .{ .bool = pp.isMuted(n.source(&sb)) },
     });
     return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin" }, &.{
         .{ .int = @intCast(n.id) },
@@ -1193,7 +1240,7 @@ fn readKept(v: mshl.Value, n: *Notice) error{Invalid}!void {
     // A machine notice's number at the hub (since round 4: absent is 0).
     if (r.get("hub")) |hv| {
         const hub = intOf(hv) orelse return error.Invalid;
-        if (hub < 0 or (hub > 0 and kind != .system)) return error.Invalid;
+        if (hub < 0 or (hub > 0 and kind != .system and kind != .node)) return error.Invalid;
         n.hub = @intCast(hub);
     }
 }
@@ -1493,7 +1540,7 @@ test "preferences: bounded, written and read back strictly" {
     try testing.expect(try p.mute("terminal", false));
     try testing.expect(!try p.mute("terminal", false));
     try testing.expectError(error.name_bad, p.mute("", true));
-    try testing.expectError(error.name_bad, p.mute("x" ** 25, true));
+    try testing.expectError(error.name_bad, p.mute("x" ** (max_source + 1), true));
     try testing.expectError(error.name_bad, p.mute("a\nb", true));
     var name: [8]u8 = undefined;
     for (0..max_muted) |i| _ = try p.mute(std.fmt.bufPrint(&name, "app{d}", .{i}) catch unreachable, true);
@@ -1598,8 +1645,8 @@ test "machine notices: taken once, replaced by key, cleared when withdrawn, drop
     var p: Prefs = .{};
     // An application named like a system source cannot touch them.
     _ = try st.send(.app, "net", 1, .{ .title = "an app", .key = "net" }, 0, 10);
-    try testing.expect(st.putMachine(3, "net", .{ .title = "Connected", .key = "net" }, 100, 0));
-    try testing.expect(!st.putMachine(3, "net", .{ .title = "Connected", .key = "net" }, 100, 0));
+    try testing.expect(st.putMachine(3, "net", 0, .{ .title = "Connected", .key = "net" }, 100, 0));
+    try testing.expect(!st.putMachine(3, "net", 0, .{ .title = "Connected", .key = "net" }, 100, 0));
     try testing.expectEqual(@as(usize, 2), st.liveTotal());
     try testing.expectEqual(@as(usize, 1), st.liveOf("net"));
     try testing.expectEqual(@as(usize, 1), st.clearMine("net", 0, "net"));
@@ -1611,18 +1658,18 @@ test "machine notices: taken once, replaced by key, cleared when withdrawn, drop
     const id = m.id;
     // A critical one from the system: banners through do not disturb.
     p.quiet = true;
-    try testing.expect(st.putMachine(5, "thermal", .{ .title = "Hot", .urgency = .critical }, 200, 0));
+    try testing.expect(st.putMachine(5, "thermal", 0, .{ .title = "Hot", .urgency = .critical }, 200, 0));
     try testing.expect(mayBanner(&p, .critical, "thermal"));
     try testing.expect(!mayBanner(&p, .normal, "net"));
     // Replaced by key: the same notice, a new number, unread again.
     _ = st.seen(0);
-    try testing.expect(st.putMachine(7, "net", .{ .title = "Network lost", .key = "net" }, 300, 0));
+    try testing.expect(st.putMachine(7, "net", 0, .{ .title = "Network lost", .key = "net" }, 300, 0));
     try testing.expectEqual(@as(u64, 7), st.find(id).?.hub);
     try testing.expectEqualStrings("Network lost", st.find(id).?.title.get());
     try testing.expect(!st.find(id).?.read);
     // Dismissed stays dismissed: the same number is not taken again.
     try st.dismiss(id);
-    try testing.expect(!st.putMachine(7, "net", .{ .title = "Network lost", .key = "net" }, 300, 0));
+    try testing.expect(!st.putMachine(7, "net", 0, .{ .title = "Network lost", .key = "net" }, 300, 0));
     try testing.expectEqual(State.dismissed, st.find(id).?.state);
     // Withdrawn at the hub: 5 is no longer live there.
     try testing.expectEqual(@as(usize, 1), st.clearMachine(&.{7}));
@@ -1652,6 +1699,70 @@ test "machine notices: taken once, replaced by key, cleared when withdrawn, drop
     try testing.expect(st.putSystem("home", .{ .title = "Your home is full", .key = "home-full", .urgency = .critical }, 2));
     try testing.expectEqual(@as(usize, 1), st.liveTotal());
     try testing.expectEqual(@as(usize, 1), st.clearSystem("home", "home-full"));
+}
+
+test "another node's machine notices: origin node, their own source to mute, kept in the history" {
+    var st: Store = .{};
+    var p: Prefs = .{};
+    // This machine's `net` and node 2's `net` are two sources.
+    try testing.expect(st.putMachine(3, "net", 0, .{ .title = "Connected", .key = "net" }, 100, 0));
+    try testing.expect(st.putMachine(4, "net", 2, .{ .title = "Connected", .key = "net" }, 100, 0));
+    try testing.expectEqual(@as(usize, 2), st.liveTotal());
+    const remote = for (st.notices[0..st.n]) |*n| {
+        if (n.hub == 4) break n;
+    } else unreachable;
+    try testing.expectEqual(Kind.node, remote.origin);
+    try testing.expectEqual(@as(u64, 2), remote.node);
+    var sb: [max_source]u8 = undefined;
+    try testing.expectEqualStrings("net@node2", remote.source(&sb));
+    try testing.expectEqualStrings("net", sourceId(&sb, "net", 0));
+    try testing.expectEqualStrings("a-unit-name-of-24-bytes!@node65535", sourceId(&sb, "a-unit-name-of-24-bytes!", 65535));
+    // A key replaces only the same node's: node 2's update leaves ours.
+    const id = remote.id;
+    try testing.expect(st.putMachine(9, "net", 2, .{ .title = "Network lost", .key = "net" }, 200, 0));
+    try testing.expectEqual(@as(usize, 2), st.liveTotal());
+    try testing.expectEqualStrings("Network lost", st.find(id).?.title.get());
+    try testing.expectEqualStrings("Connected", st.find(1).?.title.get());
+    // Muting node 2's leaves this machine's counted, and the other way.
+    try testing.expectEqual(@as(usize, 2), st.unread(&p));
+    try testing.expect(try p.mute("net@node2", true));
+    try testing.expectEqual(@as(usize, 1), st.unread(&p));
+    try testing.expect(!mayBanner(&p, .normal, st.find(id).?.source(&sb)));
+    try testing.expect(mayBanner(&p, .normal, st.find(1).?.source(&sb)));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try st.listValue(a, null, &p);
+    var muted_rows: usize = 0;
+    for (rows.list) |r| {
+        const o = r.record.get("origin").?.record;
+        if (r.record.get("muted").?.bool) {
+            muted_rows += 1;
+            try testing.expectEqualStrings("node", o.get("kind").?.str);
+            try testing.expectEqual(@as(i64, 2), o.get("node").?.int);
+            try testing.expectEqualStrings("net", o.get("name").?.str);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), muted_rows);
+    // The sources name both.
+    const srcs = try st.sourcesValue(a, &p, &.{});
+    try testing.expectEqual(@as(usize, 2), srcs.list.len);
+    // A name too long for a source is refused; one with a node fits.
+    try testing.expectError(error.name_bad, p.mute("x" ** (max_source + 1), true));
+    try testing.expect(try p.mute("a-unit-name-of-24-bytes!@node65535", true));
+    // Kept in the history as a node's, and read back so.
+    var out: std.ArrayList(u8) = .empty;
+    try mshl.writeData(try st.historyValue(a), a, &out);
+    var it = mshl.Interp.init(a, a, .{ .ctx = undefined, .call = noHost });
+    var back: Store = .{};
+    try back.load(try it.parseData(out.items));
+    try testing.expectEqual(Kind.node, back.find(id).?.origin);
+    try testing.expectEqual(@as(u64, 2), back.find(id).?.node);
+    var pout: std.ArrayList(u8) = .empty;
+    try mshl.writeData(try p.fileValue(a), a, &pout);
+    var pback: Prefs = .{};
+    try pback.load(try it.parseData(pout.items));
+    try testing.expect(pback.isMuted("net@node2"));
 }
 
 fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, _: ?mshl.Value) mshl.Error!?mshl.Value {

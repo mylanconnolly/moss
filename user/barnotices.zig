@@ -79,6 +79,11 @@ const Entry = struct {
     /// service), named by what it is (`noticeview.systemOrigin`), never
     /// looked up among the session's applications.
     system: bool = false,
+    /// Of origin `node`: the node another machine's notice came from (as
+    /// this machine's hub stamped it), and the name drawn for it ("Network
+    /// on node 2", `noticeview.originLabel`).
+    node: u64 = 0,
+    label: Str(64) = .{},
     urgency: u8 = 1,
     progress: ?u16 = null,
     buttons: [3]Button = @splat(.{}),
@@ -265,7 +270,13 @@ fn readRows() bool {
         e.banner = if (r.get("banner")) |bv| bv == .bool and bv.bool else false;
         if (r.get("origin")) |ov| if (ov == .record) {
             e.origin.set(str(ov.record, "name"));
-            e.system = std.mem.eql(u8, str(ov.record, "kind"), "system");
+            const kind = str(ov.record, "kind");
+            e.system = std.mem.eql(u8, kind, "system") or std.mem.eql(u8, kind, "node");
+            if (std.mem.eql(u8, kind, "node")) {
+                e.node = @intCast(@max(int(ov.record, "node"), 0));
+                var lb: [64]u8 = undefined;
+                e.label.set(nv.originLabel(&lb, e.origin.get(), e.node));
+            }
         };
         if (r.get("buttons")) |bv| if (bv == .list) for (bv.list) |b| {
             if (b != .record or e.nbuttons == 3) continue;
@@ -330,7 +341,7 @@ fn originOf(e: *const Entry) struct { name: []const u8, icon: []const u8 } {
     const unit = e.origin.get();
     if (e.system) {
         const o = nv.systemOrigin(unit);
-        return .{ .name = o.label, .icon = o.icon };
+        return .{ .name = if (e.node != 0) e.label.get() else o.label, .icon = o.icon };
     }
     for (0..2) |attempt| {
         for (catalog.records[0..catalog.len]) |*r| {
@@ -617,7 +628,9 @@ fn logBanner(b: *const Banner) void {
     const e = entryOf(b.id) orelse return;
     for (h.buttons[0..h.nbuttons], 0..) |r, i| logf("topbar: banner #{d} button {s} {d},{d}", .{ b.id, e.buttons[i].id.get(), sx + r.x + r.w / 2, sy + r.y + r.h / 2 });
     // Who it says it came from, as drawn: a system source by what it is.
-    if (e.system) logf("topbar: banner #{d} from the system: {s}", .{ b.id, originOf(e).name });
+    if (e.node != 0) {
+        logf("topbar: banner #{d} from node {d}: {s}", .{ b.id, e.node, originOf(e).name });
+    } else if (e.system) logf("topbar: banner #{d} from the system: {s}", .{ b.id, originOf(e).name });
 }
 
 // ------------------------------------------------------------ the list

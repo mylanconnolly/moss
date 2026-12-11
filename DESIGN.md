@@ -8900,6 +8900,155 @@ both the side's keeper and a caller, and a call is not interruptible, so
 a hub dying with init's post in hand would hold init, and with it the
 machine, for good.
 
+### Notices across the fabric (as built, 2026-12-11)
+
+Round 5: another machine's facts reach this machine's sessions, and
+only when this machine asked. Agreed with the user: subscribe, not
+push; a resumable cursor; the node named by the receiving side; no
+buttons across; critical lowered unless trusted.
+
+**Who owns what.** The machine's hub still owns its set, now with
+another node's rows in it beside its own (`Row.node`, `Row.rseq`: the
+node it came from and its number at that node's hub). A new system unit,
+the hub's link service (`hublink`, user/hublink.zig), owns the decision
+of which nodes this machine follows and what it exports, as its own
+settings (`state/hublink/links.msh`, lib/hub.zig `LinkConf`, written
+beside and renamed as the notice service writes its preferences),
+changed only by asking it. It is the one domain that speaks to other
+machines about notices, and it holds what that needs and no more: the
+hub's issuer end (`hubwatch`, `control: true`), the fabric, its folder,
+and its init (to be introduced to the hub again after the hub restarts).
+The hub was not made the owner: it would have needed the fabric (a
+channel that can spawn remotely), it would have blocked its own posters
+on a slow peer, and it would have parsed another machine's text in the
+domain that holds every session's notices. A domain that a malformed
+peer can crash is the link, which restarts and resumes.
+
+**The relay, and the node's name.** The issuer mints a *relay* end per
+followed node (`issue_relay {node, admins}`): the node and the audience
+here are fixed in the end, and the hub stamps that node on every row
+put on it (`relay_post`). The link service mints it for the node it
+looked up through the fabric (`lookup {node, "noticehub"}`), whose
+session the fabric bound by node id after checking that node's
+certificate. So the node a notice names comes from the fabric's
+authenticated peer, by way of a capability, and never from anything the
+other machine wrote; a row read from another node's door carries no node
+at all (the door never hands out a row the exporter took from a third
+node: `Hub.sees(.remote)` is `node == 0`, drilled in the host tests),
+because a third node's name could only be the exporter's word. Relay
+puts are not rate-limited (the other hub held its sources to its rate)
+but are held to 16 live rows per node, and to 8 nodes.
+
+**The door, and what is exported.** The link service mints the hub's
+*door* (`issue_door`) and publishes it to the pool as `noticehub`. A
+follower opens it (`open`) and is handed a `remote` end of its own: two
+followers never share an attached buffer (an export is one channel, and
+a hub end keeps one buffer; a door that hands out ends is the fix for
+the shared-buffer lesson of the session manager's views). The hub keeps
+one export mode (`set_export`, the issuer's: `off`, `everyone`,
+`admins`; `off` until the link service says otherwise, `everyone` by
+the link's default), and every remote end reads what it says *now*:
+turning it off refuses every follower at its next look
+(`not_exported`), whatever ends they hold, which unpublishing could not
+have done (the fabric has no unpublish, and a remote holder's copy of an
+export would outlive one).
+
+**The cursor beside the rows.** The follower's cursor (`Follow`: that
+hub's nonce and the change count read up to) is kept by this machine's
+hub, per node, beside the rows it describes, and handed back with every
+relay minted for that node. That is the one place where it is true: if
+the link service restarts, the rows and cursor are both still there and
+it goes on, renumbering nothing; if this machine's hub restarts, both
+are gone together and the link reads from 0. The link's steps are pure
+(lib/hub.zig `relayBegin`, `relayRows`) over a two-call sink (`put`,
+`sync`), host-tested against a real `Hub` with a sink that drops the
+link before the sync: `relay_post` is idempotent by `(node, rseq)`, so
+rows put before a lost sync are not put twice; `relay_sync {nonce,
+serial, live}` removes what is no longer live there (withdrawn, or gone
+by that hub's clock, which is not this one's: a relayed row has no
+expiry here) and moves the cursor; a sync under another nonce drops the
+node's rows first, and the link sends one with nothing live as soon as
+it sees a new nonce, so no row of the old start outlives it and a put
+under a nonce the hub was not told of is refused (`stale`). A follower
+refused by an exporter that stopped sharing syncs with nothing live and
+a cursor of 0: the rows go, and sharing again brings them back whole.
+
+**Critical, buttons, clocks.** `relayUrgency`: critical from another
+node is normal here unless the follow says `critical: true` (default
+no). Machine notices carry no buttons or progress, so nothing else is
+lost; a session notice would lose its buttons (not built: below).
+Expiry stays with the exporting hub (no shared clock).
+
+**Sessions need nothing new.** They read this machine's hub as before;
+`readRows` takes `node` (absent: 0, an older hub), and the notice
+service lists such a row with origin `{ kind: node, name, node }`
+(`Store.putMachine` takes the node, and a key replaces only the same
+node's). Muting goes by `sourceId`: `net@node2`, which no unit's name can
+be, so muting node 2's network leaves this machine's (`max_source`, 34
+bytes, for the muted list). The bar names a node's row "Network on node
+2" (`noticeview.originLabel`) and logs `from node 2: ...`.
+
+**Commands.** `hub-follow NODE {audience, critical}`, `hub-unfollow`,
+`hub-follows` (each node's state: connecting, connected, unreachable,
+refused; its cursor, its live count, the last error in words) and
+`hub-export [MODE]`, in the notice family, reaching the link service by
+name through the machine's init (`sysinit` in an administrator's
+session, else the program's own init): holding the machine's init is
+the administrator's authority, as for the update commands. Every client
+holds the same channel (init hands out one), so the link keeps no
+buffer per client: the list is written into the buffer that comes with
+the request.
+
+**The drill** (`noticefab`, the notices kernel, two nodes; node 1 with a
+screen). Node 2's hand is a durable script node 1's door reaches by name
+through the fabric. Node 2 posts a battery running low (the stand-in for
+a power source: there is no battery driver, and one would post through
+`hubpost` the same way), one for its administrators and a critical one;
+node 1, following nothing, gets nothing; follows node 3, which is not
+there, and `hub-follows` says unreachable and why; follows node 2 and
+gets its rows for everyone stamped node 2, the critical one normal, the
+administrators' not at all, and node 2's own network notice. alice's
+session lists them by node, and a job that finishes on node 2 while she
+is signed in (`backupjob`, a new notice every five seconds once the door
+says go) shows a banner "backupjob on node 2" (pictured, with the list).
+Then: a withdrawal there removes the row here; trusted, the critical one
+is critical; the link service stopped and started again finds its
+follow in its folder and the cursor in the hub, and renumbers nothing;
+node 2's hub stopped and started drops its rows here and reads afresh,
+once; node 2 exporting nothing takes them away and sharing again brings
+them back; unfollowed, what node 2 posts does not come.
+
+**A user's own sessions on other nodes: not built.** The fabric has the
+authentication primitive (a session manager signs a challenge with the
+user's identity key, which it holds while that user is signed in, and
+another verifies it under the record's public key: the home lease,
+`home_lease_label`), so a per-user feed could be offered with proof on
+both ends. What is missing is the second session: one home per user,
+served by one session (the locked "Homes across the fabric" decision: a
+lease refuses a local login and a local session refuses a lease), so a
+user has at most one session in the whole fabric and there is nobody on
+another node to hear from. The design for when there can be is in
+ROADMAP Open ("Notices, round 5").
+
+Lessons: the fabric carries a session buffer of at most
+`fab_bulk_pages` (8 pages, 32 KB): the first cut attached 16, the peer
+refused the call as a failed one, and the link reported it as "the link
+dropped while reading" and reconnected every two seconds, forever. The
+link now attaches before it reads and says which failed, and its remote
+buffer is the fabric's size (so an export of more than about fifty long
+notices at once is refused `too_big`: Open). The drill's first check
+that a restart of the link brought nothing twice counted every row of
+node 2's and failed: node 2's job withdrew its last notice meanwhile,
+and its network notice goes after two minutes; a count of a node's rows
+is not a fact about duplicates, a count per title is. The session
+template's drill sets were two bits, all three used (notices,
+noticeprefs, noticehub): they are three now (`usersvc` arg bits
+10-12). The cluster's network unit posts as `net-cluster`, named
+"Network" by `systemOrigin`'s prefix rule, so the bar says "Network on
+node 2" without a table of nodes' unit names. Measured: the whole drill
+takes about 35 s on either port; a followed row is in the session's
+list within a second of its post.
+
 ### The Terminal's drawing, the prompt's keys, scripts by path (as built, 2026-12-10)
 
 A round of fixes from using the desktop on the Pi: the Terminal drew

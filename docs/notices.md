@@ -33,6 +33,12 @@ about ("Network", "System", "Temperature", "Storage"), and obey do not
 disturb and muting the same way, except that a critical one still
 shows.
 
+Other machines can tell you things too, if this machine's administrator
+chose to follow them: the machine notices of another node (its network,
+its failures, a battery running low there, a job that finished) come
+into your list named by the node ("Network on node 2"). Nothing is
+followed until someone asks, and each machine decides what it shares.
+
 ## How it works
 
 ```
@@ -199,6 +205,68 @@ so this one is your notice service's, not the hub's: at 90% "Your home
 is nearly full", at 97% "Your home is full" (critical), and gone once
 it is under 88% again.
 
+## Other machines' notices
+
+```
+  node 2                                 node 1, which follows node 2
+  net, a job ─► noticehub                 noticehub ─► every session here
+                 │    ▲                     ▲          (reads this hub,
+   export:       │    │ its door,           │           as before)
+   everyone      │    │ in the pool         │ a relay for node 2: the hub
+                 │    └── open ──────┐      │ stamps "node 2" on each row
+                 └── changes, rows ──┴─► hublink (a cursor per node)
+```
+
+**Subscribe, not push.** A machine never receives a notice it did not
+ask for. This machine's administrator chooses which nodes to follow
+([`hub-follow`](commands/hub-follow.md)); nothing is followed by
+default. The hub's link service (`hublink`, one per machine) then asks
+each followed node's hub what changed, twice a second, and puts what is
+new into this machine's hub. Your session needs nothing new: it reads
+this machine's hub as it always has, and a notice from node 2 is in
+your list like any machine notice, named "Network on node 2" or
+"backupjob on node 2".
+
+**Which node.** The node a notice names is the one this machine looked
+up through the fabric, whose certificate the fabric checked when the
+two machines met. The other machine cannot name another: this
+machine's hub stamps the node from the end the notice came on, minted
+for that one node.
+
+**What crosses.** A notice's title, body, icon, urgency and key. A
+machine notice has no buttons or progress, so none are lost. A notice
+the other machine calls critical is normal here, unless this machine's
+administrator said that node may be critical (`critical: true` when
+following it). The other machine's clock is not this one's: a notice
+that goes by itself there leaves here when that machine says it went.
+
+**What is shared.** Each machine decides with
+[`hub-export`](commands/hub-export.md): its notices for everyone (the
+default), for administrators too, or nothing. A notice a machine took
+from a third node is never passed on. Whose sessions here see a
+followed node's notices is this machine's choice: administrators only
+by default, everyone if `audience: "everyone"`.
+
+**Muting.** A notice from another node is a source of its own: muting
+node 2's network (`notice-mute "net@node2"`) leaves this machine's
+network notices as they are, and the other way round.
+
+**When something goes wrong.** If the link to a node drops, or either
+machine's link service is started again, it goes on from where it was:
+this machine's hub keeps, beside that node's notices, how far it has
+read. Nothing comes twice and nothing withdrawn there stays here. If
+that node's hub is started again, its notices here go and are read
+afresh. If it stops sharing, its notices here go, and
+[`hub-follows`](commands/hub-follows.md) says "refused" and why; when
+it shares again they come back. Unfollowing a node takes its notices
+away at once.
+
+**Your own sessions on other machines** are not followed. A user has
+one session at a time in the whole fabric today (one home, served by
+one session: see [Users](users.md)), so there is no second session of
+yours to hear from. When there can be, the design is ready (ROADMAP,
+"Notices, round 5").
+
 ## When a Terminal command finishes
 
 A command you type at the Terminal's prompt that takes 10 seconds or
@@ -271,6 +339,23 @@ ask them too):
 preferences end the control end's commands are refused by the service:
 "that is not this end's to ask".
 
+For whoever holds the machine's init (an administrator's session, the
+serial console, a system unit given its init), the hub's link to other
+nodes:
+[`hub-follow NODE [OPTIONS]`](commands/hub-follow.md) (options:
+`audience`, `critical`),
+[`hub-unfollow NODE`](commands/hub-unfollow.md),
+[`hub-follows`](commands/hub-follows.md) and
+[`hub-export [MODE]`](commands/hub-export.md) (`off`, `everyone`,
+`admins`).
+
+```msh
+hub-follow 2
+hub-follow 3 { audience: "everyone", critical: true }
+(hub-follows).follows | map { $it.node + ": " + $it.state }
+hub-export admins
+```
+
 For a system unit given the machine's hub (no application of a
 session is):
 [`hub-send TITLE BODY [OPTIONS]`](commands/hub-send.md) (options:
@@ -338,9 +423,23 @@ unmuted, with who asked.
 - If the notice service stops, the bell stays without a number until
   the session is started again: the bar cannot get a new end to it
   (the top bar's line in the log says so).
-- Notices from your sessions on other machines, and from other
-  machines' hubs, are a later part. So is a notice set for a later
-  time.
+- Notices from your sessions on other machines are not followed: a
+  user has one session in the whole fabric at a time. A notice set for
+  a later time is a later part.
+- A machine follows at most 8 nodes and keeps at most 16 notices of
+  each; one past that is refused here (the link service's log says
+  so) until one goes there.
+- What a machine exports is for every node that follows it alike:
+  there is no list of which nodes may.
+- What one look at a followed node reads crosses in one buffer of the
+  fabric's (32 KB): a node exporting more than about fifty long notices
+  at once cannot be read until some go (`hub-follows` says so).
+- The link service starts at boot only on a machine whose profile
+  lists it (the drills'); elsewhere it starts on the first
+  `hub-follow`, `hub-follows` or `hub-export` after each start.
+- A followed node's notice arrives within half a second of the look
+  that finds it; a node that is unreachable is looked for again every
+  two seconds.
 - If the machine's hub is started again, what was in it is gone: the
   network service and the thermal service do not post again until they
   are themselves started again (a script given the hub, and init, ask
@@ -364,11 +463,16 @@ unmuted, with who asked.
 ## Dig deeper
 
 - DESIGN.md, "Notices: the service, and how it knows who is posting",
-  and "Notices: the machine's hub, and its sources".
+  "Notices: the machine's hub, and its sources" and "Notices across the
+  fabric".
 - `lib/notice.zig`: the list, its limits and its history, host-tested.
 - `lib/hub.zig`, the machine's hub: its set, audiences, the cursor, and
-  the sources' rules (`Presence`, `homeGauge`, `heatGauge`);
-  `user/noticehub.zig`, the hub; `user/hubclient.zig`, a source's end.
+  the sources' rules (`Presence`, `homeGauge`, `heatGauge`), and across
+  the fabric the export, the relay's rows and cursor (`relayPost`,
+  `relaySync`), the follower's steps (`relayBegin`, `relayRows`,
+  `relayUrgency`) and the link's settings (`LinkConf`);
+  `user/noticehub.zig`, the hub; `user/hubclient.zig`, a source's end;
+  `user/hublink.zig`, the link to other nodes.
 - `user/noticesvc.zig`, the service; `user/noticecmds.zig`, the commands;
   `user/init.zig`'s `giveIntroduced`, the introduction.
 - `lib/notice.zig`'s `mayBanner` (the banner stamp), `endMay` (which end

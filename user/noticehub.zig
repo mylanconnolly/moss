@@ -27,6 +27,15 @@
 //! manager for a new subscription, and the manager asks init for its
 //! issuer end again (`InitRequest.reintroduce`).
 //!
+//! Across the fabric (round 5): the issuer also mints a relay per node
+//! this machine follows (the link service's, `hublink`), on which every
+//! row put is stamped with that node, never the row's word; and the door
+//! the link service publishes to the pool, which opens a `remote` end
+//! per node that follows this one, reading what the export says (set by
+//! the issuer: nothing until it says) and never a row taken from another
+//! node. The cursor of each followed node is kept here, beside its rows,
+//! so a link service started again goes on where it was.
+//!
 //! What it logs: sequence numbers, who posted, the audience, sizes.
 //! Never a title or a body.
 
@@ -70,6 +79,9 @@ const Conn = struct {
     /// a subscription, the issuer's name, for the log.
     name: notice.Str(notice.max_name) = .{},
     kind: hub.EndKind = .poster,
+    /// A relay's node and whether its rows are for administrators.
+    node: u64 = 0,
+    admins: bool = false,
     buf_va: u64 = 0,
     buf_len: usize = 0,
 };
@@ -142,6 +154,10 @@ fn refuse(r: notice.Refusal) void {
     reply(.{ .refused = .{ .why = @intFromEnum(r) } });
 }
 
+fn viewer(c: *const Conn) hub.Viewer {
+    return .{ .kind = c.kind, .name = c.name.get(), .node = c.node };
+}
+
 fn bufOf(c: *const Conn) ?[]u8 {
     if (c.buf_va == 0) return null;
     return @as([*]u8, @ptrFromInt(c.buf_va))[0..c.buf_len];
@@ -176,6 +192,9 @@ fn serve(r: usys.IpcResult) void {
         logf("noticehub: {s}'s {s} end asked for {s}: refused", .{ c.name.get(), @tagName(c.kind), @tagName(req) });
         return refuse(.not_yours);
     }
+    // A node that follows this one reads nothing while nothing is
+    // exported: the door opens no end, and an end it opened answers so.
+    if ((c.kind == .remote or c.kind == .door) and state.exported == .off and req != .attach_buf) return refuse(.not_exported);
     arena.reset();
     switch (req) {
         .attach_buf => {
@@ -215,10 +234,10 @@ fn serve(r: usys.IpcResult) void {
             reply(.{ .done = .{ .n = n } });
             if (n > 0) logf("noticehub: {s} withdrew its {s} notice", .{ c.name.get(), kb[0..q.key_len] });
         },
-        .changes => reply(.{ .state = .{ .nonce = state.nonce, .serial = state.serial, .live = state.visible(c.kind, c.name.get()) } }),
+        .changes => reply(.{ .state = .{ .nonce = state.nonce, .serial = state.serial, .live = state.visible(viewer(c)) } }),
         .rows => |q| {
             const buf = bufOf(c) orelse return refuse(.no_buffer);
-            const v = state.rowsValue(arena.allocator(), c.kind, c.name.get(), q.since) catch return refuse(.too_big);
+            const v = state.rowsValue(arena.allocator(), viewer(c), q.since) catch return refuse(.too_big);
             var out: std.ArrayList(u8) = .empty;
             mshl.writeData(v, arena.allocator(), &out) catch return refuse(.too_big);
             if (out.items.len > buf.len) return refuse(.too_big);
@@ -232,7 +251,70 @@ fn serve(r: usys.IpcResult) void {
             _ = usys.capDrop(cap);
             logf("noticehub: a subscription for {s} issued (by {s})", .{ if (q.admins != 0) "administrators" else "everyone", c.name.get() });
         },
+        .issue_relay => |q| {
+            if (q.node == 0 or q.node > 0xffff) return refuse(.malformed);
+            const cur = state.follow(q.node) orelse return refuse(.full);
+            const cap = mint(c.name.get(), .relay) orelse return refuse(.busy);
+            const slot = connOfCap(cap);
+            if (slot) |x| {
+                x.node = q.node;
+                x.admins = q.admins != 0;
+            }
+            _ = usys.replyTypedTo(shared.HubResp, chan, .{ .relay = .{ .nonce = cur.nonce, .serial = cur.serial } }, cap, cur_token);
+            _ = usys.capDrop(cap);
+            logf("noticehub: a relay for node {d} issued (by {s}; rows for {s}; cursor {d})", .{ q.node, c.name.get(), if (q.admins != 0) "administrators" else "everyone", cur.serial });
+        },
+        .relay_post => |q| {
+            const buf = bufOf(c) orelse return refuse(.no_buffer);
+            if (q.len > buf.len) return refuse(.malformed);
+            const put = hub.decodePut(buf[0..q.len]) catch |e| return refuse(notice.refusalOf(e));
+            const took = state.relayPost(c.node, q.nonce, q.rseq, put.source, put.spec, if (c.admins) .admins else .everyone, wallMs()) catch |e| {
+                const why = notice.refusalOf(e);
+                logf("noticehub: refused a row of node {d} from {s}: {s}", .{ c.node, put.source, @tagName(why) });
+                return refuse(why);
+            };
+            reply(.{ .posted = .{ .seq = state.serial, .replaced = @intFromBool(took) } });
+            if (took) logf("noticehub: #{d} from {s} on node {d} ({s}; its #{d} there; title {d} bytes, body {d})", .{ state.serial, put.source, c.node, @tagName(put.spec.urgency), q.rseq, put.spec.title.len, put.spec.body.len });
+        },
+        .relay_sync => |q| {
+            const buf = bufOf(c) orelse return refuse(.no_buffer);
+            if (q.n > hub.max_rows or q.n * 8 > buf.len) return refuse(.malformed);
+            var live: [hub.max_rows]u64 = undefined;
+            for (0..q.n) |i| live[i] = std.mem.readInt(u64, buf[i * 8 ..][0..8], .little);
+            const gone = state.relaySync(c.node, q.nonce, q.serial, live[0..q.n]);
+            reply(.{ .done = .{ .n = gone } });
+            if (gone > 0) logf("noticehub: {d} rows of node {d} went (withdrawn there, or a new start of its hub)", .{ gone, c.node });
+        },
+        .relay_forget => {
+            const gone = state.relayForget(c.node);
+            reply(.{ .done = .{ .n = gone } });
+            logf("noticehub: node {d} is followed no more; {d} of its rows went", .{ c.node, gone });
+        },
+        .issue_door => {
+            const cap = mint(c.name.get(), .door) orelse return refuse(.busy);
+            _ = usys.replyTypedTo(shared.HubResp, chan, .issued, cap, cur_token);
+            _ = usys.capDrop(cap);
+            logf("noticehub: a door for other nodes issued (by {s})", .{c.name.get()});
+        },
+        .open => {
+            const cap = mint("remote", .remote) orelse return refuse(.busy);
+            _ = usys.replyTypedTo(shared.HubResp, chan, .issued, cap, cur_token);
+            _ = usys.capDrop(cap);
+            logf("noticehub: a node that follows this one opened the door ({s} exported)", .{@tagName(state.exported)});
+        },
+        .set_export => |q| {
+            const mode = std.enums.fromInt(hub.Export, q.mode) orelse return refuse(.malformed);
+            const was = state.exported;
+            state.setExport(mode);
+            reply(.{ .done = .{ .n = @intFromEnum(mode) } });
+            if (was != mode) logf("noticehub: exported to the nodes that follow this one: {s} (by {s})", .{ @tagName(mode), c.name.get() });
+        },
     }
+}
+
+/// The end `mint` just made for the cap it returned: the newest badge.
+fn connOfCap(_: u64) ?*Conn {
+    return connOf(next_badge);
 }
 
 // ------------------------------------------------------------ main

@@ -405,8 +405,12 @@ Notices to the user, through the session's notice service: posting and waiting f
 
 | Command | What it does |
 |---|---|
+| [`hub-export`](hub-export.md) | What this machine shares with the nodes that follow it. |
+| [`hub-follow`](hub-follow.md) | Follow another node's machine notices, or change how they are followed. |
+| [`hub-follows`](hub-follows.md) | The nodes this machine follows, how each is doing, and what it exports. |
 | [`hub-rows`](hub-rows.md) | The machine notices this program's end of the hub sees. |
 | [`hub-send`](hub-send.md) | Post a machine notice: a fact a system unit owns, for the people |
+| [`hub-unfollow`](hub-unfollow.md) | Follow a node's machine notices no more. |
 | [`hub-withdraw`](hub-withdraw.md) | Take back a machine notice: the condition it told of has ended. |
 | [`notice-ask`](notice-ask.md) | Show the user a notice with buttons, and wait for one to be pressed. |
 | [`notice-changes`](notice-changes.md) | How many notices there are and are unread, and whether anything changed. |

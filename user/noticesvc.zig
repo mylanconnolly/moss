@@ -591,8 +591,8 @@ fn serve(r: usys.IpcResult) void {
         },
         .mute => |q| {
             const buf = bufOf(c) orelse return refuse(.no_buffer);
-            if (q.len > @min(buf.len, notice.max_name)) return refuse(.name_bad);
-            var nb: [notice.max_name]u8 = undefined;
+            if (q.len > @min(buf.len, notice.max_source)) return refuse(.name_bad);
+            var nb: [notice.max_source]u8 = undefined;
             @memcpy(nb[0..q.len], buf[0..q.len]);
             const name = nb[0..q.len];
             const did = prefs.mute(name, q.on != 0) catch |e| return refuse(notice.refusalOf(e));
@@ -696,7 +696,7 @@ fn hubSync() void {
     if (got.nonce != store.hub_nonce) return; // started again between the two questions: the next tick resets
     var added: usize = 0;
     for (incoming[0..got.nrows]) |*m| {
-        if (store.putMachine(m.seq, m.source, m.spec, m.at, m.expires)) {
+        if (store.putMachine(m.seq, m.source, m.node, m.spec, m.at, m.expires)) {
             added += 1;
             debugf("noticesvc: machine notice {d} from {s} ({s})", .{ m.seq, m.source, @tagName(m.spec.urgency) });
         }

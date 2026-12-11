@@ -1,0 +1,20 @@
+# The notices-across-the-fabric drill's job on node 2 (profile
+# noticefabtx, scripts/backupjob.msh): a command that finishes over and
+# over. Once node 1's door says so (a row for administrators here, with
+# the key "go", which no other node is shown), it posts "Finished:
+# nightly copy N" every five seconds, the last withdrawn, until the door
+# says "stop": so a notice new to node 1's hub comes while alice's
+# session there is up, and its banner says which node it is from. It
+# holds this hub as a source and as its issuer (to see the door's word).
+{
+  image:    mshrun
+  script:   scripts/backupjob.msh
+  grant:    [log, bootfs]
+  budget:   { user: 16mb }
+  profiles: [noticefabtx]
+  oneshot:  true
+  give: [
+    { tag: hubpost, unit: noticehub }
+    { tag: hubwatch, unit: noticehub, control: true }
+  ]
+}

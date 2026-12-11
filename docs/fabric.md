@@ -269,7 +269,11 @@ authority boundary, and it sees the caller by badge. The fabric drill
 has node 1 publish its calc service and node 3 — which holds no spawn
 authority at all — reach it and get 42 back; the session manager uses
 the same path to fetch a user's record from the node that has it
-(see [Users and sessions](users.md)).
+(see [Users and sessions](users.md)). The machine notice hub's link service
+publishes the hub's *door* as `noticehub`: a node that follows this
+one looks it up and opens it, and is handed an end of its own, so two
+followers never share the one buffer an export would give them (see
+[Notices](notices.md), "Other machines' notices").
 
 ### Revocation, not rekeying
 

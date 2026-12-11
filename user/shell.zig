@@ -200,7 +200,7 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
     // The session's notice service, as this unit (a script typed or
     // sourced here posts as the terminal), when the unit file gives it.
     noticecmds.setup(setup.cap(.notices), setup.cap(.noticectl), setup.cap(.noticeprefs));
-    noticecmds.setupHub(setup.cap(.hubpost), setup.cap(.hubwatch), setup.cap(.init));
+    noticecmds.setupHub(setup.cap(.hubpost), setup.cap(.hubwatch), setup.cap(.init), if (setup.has(.sysinit)) setup.cap(.sysinit) else 0);
     // The fabric is optional: a user session has none.
     if (cons_chan == 0 or fs_chan == 0 or init_chan == 0) usys.exit(140);
 

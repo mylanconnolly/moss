@@ -1,0 +1,22 @@
+# The notices-across-the-fabric drill's front door, node 1 (profile
+# noticefab, scripts/noticefab-door.msh). It holds this machine's hub as
+# its issuer (to read every row, with the node each came from), this
+# init (to reach the hub's link service by name, as an administrator
+# does, and to stop it), the fabric (to reach node 2's hand in the
+# drill, `noticefab-svc`, by name), and the session manager, through
+# which it signs alice in once. Essential: when it is done, the boot is.
+{
+  image:     mshrun
+  script:    scripts/noticefab-door.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [noticefab]
+  essential: true
+  after:     apply
+  give: [
+    { tag: sess, unit: usersvc-noticefab }
+    { tag: hubwatch, unit: noticehub, control: true }
+    { tag: fabric, unit: fabsvc }
+    { tag: init, self: true }
+  ]
+}

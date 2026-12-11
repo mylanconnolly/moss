@@ -192,7 +192,7 @@ channel to nobody else: a `dial` or `launch` of it by name is refused
 a give asks for its preferences end instead of a poster's. The
 machine's notice hub (`noticehub`) is the second such service: its
 `hubpost` give is a source's end, and `control: true` its issuer.
-`drill: true` (or `drill: N`, a drill set from 1 to 3) keeps a unit of
+`drill: true` (or `drill: N`, a drill set from 1 to 7) keeps a unit of
 the session template out of every session but that drill's.
 
 A unit that spawns children (the fabric service, for remote stages)

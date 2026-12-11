@@ -282,6 +282,22 @@ pub fn systemOrigin(name: []const u8) struct { label: []const u8, icon: []const 
     return .{ .label = name, .icon = "shield" };
 }
 
+/// The name drawn for a machine notice: what posted it, by what it is
+/// (`systemOrigin`), and for one from another node, which node, as this
+/// machine's hub stamped it ("Network on node 2"). Into `buf`.
+pub fn originLabel(buf: []u8, name: []const u8, node: u64) []const u8 {
+    const o = systemOrigin(name);
+    if (node == 0) return o.label;
+    return std.fmt.bufPrint(buf, "{s} on node {d}", .{ o.label, node }) catch o.label;
+}
+
+test "another node's machine notice names the node" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("Network on node 2", originLabel(&b, "net", 2));
+    try std.testing.expectEqualStrings("Network", originLabel(&b, "net", 0));
+    try std.testing.expectEqualStrings("battery on node 12", originLabel(&b, "battery", 12));
+}
+
 test "a showing banner that becomes critical stays" {
     var b: Banners = .{};
     b.observe(&.{}, 0, false);

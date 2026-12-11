@@ -206,14 +206,20 @@ holds); the service mints an end, files the badge under that name,
 and init hands the end on. Such a service reads badge 0 as init and
 serves only badges it minted, and replies to everything by its recv
 token (it holds waits). A unit that should exist only in a drill's
-session says `drill: true` (set 1) or `drill: N` (1 to 3) and is kept
-only in a session whose manager's `arg` bits 10-11 name that set
-(0x400 `usersvc-notices`, 0x800 `usersvc-noticeprefs`). A give with
+session says `drill: true` (set 1) or `drill: N` (1 to 7) and is kept
+only in a session whose manager's `arg` bits 10-12 name that set
+(0x400 `usersvc-notices`, 0x800 `usersvc-noticeprefs`, 0xC00
+`usersvc-noticehub`, 0x1000 `usersvc-noticefab`). A give with
 `prefs: true` asks a named service for its preferences end
 (`introduce_prefs`), as `control: true` asks for its control end. A
 drill row may reuse another variant's kernel with its own profile
 (`noticeprefs` on `notices`, in build.zig beside the `+gicv2` rows);
-its profile must also be in `apply`'s and `rngd`'s `profiles:`.
+its profile must also be in `apply`'s and `rngd`'s `profiles:`. A
+two-node drill (`noticefab`, `browse`, `fabsignal`) has a runner
+function of its own that boots both QEMUs on one segment (node 1
+listens, node 2 connects) and reads node 1's log; node 2's script is
+reached from node 1 by name through the fabric (`dial 2 NAME`), which
+is how one script sequences both machines.
 The compositor's top layer (`GpuReq.top_layer`) is granted only on the
 seat's control endpoint, to a titleless surface the caller made on its
 ordinary channel; it is never focused and is not shown while a trusted

@@ -1,0 +1,232 @@
+# The notices-across-the-fabric drill's front door, node 1 (profile
+# noticefab). Node 2 (profile noticefabtx) exports its machine notices
+# for everyone; this node follows it with `hub-follow`, as an
+# administrator would, and reads this hub through its issuer end, where
+# each row says which node it came from. Node 2's hand (`noticefab-svc`)
+# is reached through the fabric and asked to post, withdraw, stop its
+# hub and stop exporting. Lines the runner reads; ": FAIL" fails it.
+
+def expect [what, ok] {
+  match $ok {
+    true => (log ("noticefab-door: " + $what))
+    _ => (log ("noticefab-door: FAIL " + $what))
+  }
+}
+
+# A command's result, said: its value, or FAIL and why.
+def done [what, r] {
+  match $r {
+    ok $v => (log ("noticefab-door: " + $what + ": " + (str $v)))
+    err $e => (log ("noticefab-door: FAIL " + $what + ": " + $e))
+  }
+}
+
+# Node 2's hand, through the fabric: retried until node 2 has joined.
+def reach [n] {
+  match (dial 2 "noticefab-svc") {
+    ok $s => $s
+    err $e => (match ($n > 0) {
+        true => {
+          sleep 500
+          reach ($n - 1)
+        }
+        _ => {
+          log ("noticefab-door: FAIL node 2 is unreachable: " + $e)
+          nothing
+        }
+      })
+  }
+}
+
+let b = (reach 240)
+log "noticefab-door: node 2 reached"
+
+def on-b [req] {
+  match (call $b $req) {
+    ok $v => (match $v.ok {
+        true => $v.value
+        _ => {
+          log ("noticefab-door: FAIL node 2 refused " + $req.op + ": " + $v.value)
+          ""
+        }
+      })
+    err $e => {
+      log ("noticefab-door: FAIL node 2 did not do " + $req.op + ": " + $e)
+      ""
+    }
+  }
+}
+
+def b-send [title, body, options] {
+  let seq = (on-b { op: send, title: $title, body: $body, options: $options })
+  log ("noticefab-door: node 2 posted " + $title + ": #" + $seq)
+}
+
+# This hub's rows from node 2, as the hub stamped them.
+def from2 [] {
+  hub-rows | where node == 2
+}
+
+def titled2 [title] {
+  from2 | where title == $title | first
+}
+
+def count2 [title] {
+  from2 | where title == $title | len
+}
+
+# Until a row of node 2's with this title is here (or `secs` seconds).
+def wait2 [title, secs] {
+  let n = 0
+  while ((count2 $title) == 0) and ($n < ($secs * 5)) {
+    sleep 200
+    let n = $n + 1
+  }
+  titled2 $title
+}
+
+# Until no row of node 2's with this title is here; whether so.
+def gone2 [title, secs] {
+  let n = 0
+  while ((count2 $title) > 0) and ($n < ($secs * 5)) {
+    sleep 200
+    let n = $n + 1
+  }
+  (count2 $title) == 0
+}
+
+def line [r] {
+  match $r {
+    nothing => "nothing"
+    _ => ($r.title + " (source " + $r.source + ", node " + (str $r.node) + ", audience " + $r.audience + ", urgency " + $r.urgency + ")")
+  }
+}
+
+# The urgency of node 2's row with this title ("" while there is none).
+def urgency2 [title] {
+  match (titled2 $title) {
+    nothing => ""
+    $r => $r.urgency
+  }
+}
+
+def seq2 [title] {
+  match (titled2 $title) {
+    nothing => 0
+    $r => $r.seq
+  }
+}
+
+# How node `n` is followed now ("" when it is not).
+def state-of [n] {
+  match ((hub-follows).follows | where node == $n | first) {
+    nothing => ""
+    $f => $f.state
+  }
+}
+
+def follow-line [] {
+  for f in ((hub-follows).follows) {
+    log ("noticefab-door: following node " + (str $f.node) + ": " + $f.state + ", audience " + $f.audience + ", critical " + (str $f.critical) + ", cursor " + (str $f.serial) + ", error " + $f.error)
+  }
+}
+
+# Node 2 posts: for everyone (a battery running low there, the stand-in
+# for a power source), for its administrators, and a critical one.
+b-send "Battery low" "12% left" { key: "battery", icon: "battery" }
+b-send "Admins only" "Not for other nodes" { key: "adm", audience: "admins" }
+b-send "Overheating" "Node 2 is hot" { key: "hot", urgency: "critical" }
+log ("noticefab-door: exported by node 2: " + (on-b { op: exported }))
+
+# Not followed: nothing of node 2's is here.
+sleep 3000
+expect "a node not followed delivers nothing" ((from2 | len) == 0)
+
+# A node that is not there: followed, it says why it has nothing.
+done "follow node 3" (hub-follow 3)
+let n3 = 0
+while ((state-of 3) != "unreachable") and ($n3 < 50) {
+  sleep 200
+  let n3 = $n3 + 1
+}
+follow-line
+done "unfollow node 3" (hub-unfollow 3)
+
+# Followed: node 2's rows for everyone come, stamped with node 2 here;
+# its critical one is normal here; its administrators' does not cross.
+done "follow node 2" (hub-follow 2)
+match (wait2 "Battery low" 60) {
+  nothing => (log "noticefab-door: FAIL node 2's battery notice never came")
+  $r => (log ("noticefab-door: from node 2: " + (line $r)))
+}
+match (wait2 "Connected to the network" 20) {
+  nothing => (log "noticefab-door: FAIL node 2's network notice never came")
+  $r => (log ("noticefab-door: from node 2: " + (line $r)))
+}
+log ("noticefab-door: from node 2: " + (line (titled2 "Overheating")))
+expect "node 2's notice for its administrators did not cross" ((count2 "Admins only") == 0)
+follow-line
+
+# alice's session: node 2's notices are in her list, named by the node,
+# and a job that finishes there while she is signed in shows a banner.
+b-send "go" "the drill's word" { key: "go", audience: "admins" }
+match (login "alice" "alice-pass") {
+  ok $s => (log ("noticefab-door: session ended for " + $s.who))
+  err $e => (log ("noticefab-door: FAIL could not sign in alice: " + $e))
+}
+b-send "stop" "the drill's word" { key: "stop", audience: "admins" }
+
+# Withdrawn there: gone here.
+log ("noticefab-door: node 2 withdrew the battery notice: " + (on-b { op: withdraw, key: "battery" }))
+expect "a withdrawal on node 2 removed its row here" (gone2 "Battery low" 20)
+
+# Trusted for critical: its critical notice is critical here.
+done "follow node 2, critical kept" (hub-follow 2 { critical: true })
+let c = 0
+while ((urgency2 "Overheating") != "critical") and ($c < 100) {
+  sleep 200
+  let c = $c + 1
+}
+log ("noticefab-door: trusted: " + (line (titled2 "Overheating")))
+
+# The link service started again: it goes on from the cursor the hub
+# kept, so nothing comes twice and nothing is renumbered.
+let before = (seq2 "Overheating")
+log ("noticefab-door: stopped the link service: " + (str (unit-stop hublink)))
+sleep 1000
+follow-line
+sleep 3000
+let after = (seq2 "Overheating")
+# (Node 2's job withdraws its last notice about now, and its network
+# notice goes after two minutes: a count of all of them would move.)
+expect ("the link service started again; nothing came twice: " + (str (count2 "Overheating")) + " rows") (((count2 "Overheating") == 1) and ((count2 "Connected to the network") <= 1))
+expect ("nothing was renumbered: #" + (str $after)) (($after == $before) and ($after > 0))
+
+# Node 2's hub started again: its rows here are dropped and read afresh.
+log ("noticefab-door: node 2 stopped its hub: " + (on-b { op: stop-hub }))
+b-send "After a restart" "Node 2's hub started again" { key: "again" }
+match (wait2 "After a restart" 60) {
+  nothing => (log "noticefab-door: FAIL nothing came from node 2's hub started again")
+  $r => (log ("noticefab-door: from node 2 again: " + (line $r)))
+}
+expect "the last start's rows went" (gone2 "Overheating" 20)
+sleep 2000
+expect ("nothing came twice after node 2's hub started again: " + (str (count2 "After a restart"))) ((count2 "After a restart") == 1)
+
+# Node 2 shares nothing: its rows leave this hub, and the follow says why.
+log ("noticefab-door: node 2 exports: " + (on-b { op: export, mode: "off" }))
+expect "node 2 shares nothing now; its rows here went" (gone2 "After a restart" 30)
+follow-line
+log ("noticefab-door: node 2 exports: " + (on-b { op: export, mode: "everyone" }))
+match (wait2 "After a restart" 30) {
+  nothing => (log "noticefab-door: FAIL node 2's rows did not come back when it shared them again")
+  $r => (log ("noticefab-door: shared again: " + (line $r)))
+}
+
+# Unfollowed: its rows go, and what it posts after does not come.
+done "unfollow node 2" (hub-unfollow 2)
+expect "unfollowed, node 2's rows went" (gone2 "After a restart" 20)
+b-send "After unfollowing" "Not for node 1" { key: "late" }
+sleep 3000
+expect "unfollowed, node 2 delivers nothing" ((from2 | len) == 0)
+log "noticefab-door: done"

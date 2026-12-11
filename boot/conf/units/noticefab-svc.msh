@@ -1,0 +1,23 @@
+# The notices-across-the-fabric drill's hand on node 2 (profile
+# noticefabtx, scripts/noticefab-svc.msh): a durable mshl service (arg
+# 3) node 1's door reaches by name through the fabric (`dial 2
+# noticefab-svc`), which posts to this machine's hub as itself (a
+# battery running low is the stand-in for a power source: there is no
+# battery driver, and a real one would post through `hubpost` the same
+# way), withdraws, stops the hub, and sets what this machine exports,
+# through this init and the link service, as an administrator here
+# would. Essential, and it never ends: node 2 stays up and joined until
+# the runner stops it.
+{
+  image:     mshrun
+  arg:       3
+  script:    scripts/noticefab-svc.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [noticefabtx]
+  essential: true
+  give: [
+    { tag: hubpost, unit: noticehub }
+    { tag: init, self: true }
+  ]
+}

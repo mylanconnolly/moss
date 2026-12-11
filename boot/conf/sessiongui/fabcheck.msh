@@ -1,0 +1,17 @@
+# The notices-across-the-fabric drill's unit in alice's session on node
+# 1 (scripts/fabcheck.msh): a unit of the session template only in a
+# session of drill set 4, eager, and essential, so its end is the
+# session's. It holds the notice service's control end, as the top bar
+# does, and reads the notices that came from node 2, with their origin.
+{
+  image:     mshrun
+  script:    scripts/fabcheck.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: true
+  drill:     4
+  give: [
+    { tag: noticectl, unit: noticesvc, control: true }
+  ]
+}

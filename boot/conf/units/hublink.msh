@@ -1,0 +1,29 @@
+# The machine notice hub's link to other nodes (user/hublink.zig). It
+# follows the nodes this machine's administrator chose (none by
+# default): for each, a relay into this hub, minted by the issuer for
+# that one node (the hub stamps the node on every row put on it), and,
+# through the fabric, an end of that node's hub opened at its door. And
+# it publishes this hub's door to the pool, exporting what the
+# administrator said (the notices for everyone, by default; for
+# administrators too; or nothing). Its settings are its own, in
+# state/hublink, changed only by asking it (`hub-follow`,
+# `hub-unfollow`, `hub-follows`, `hub-export`), which the holders of
+# the machine's init may: it is reached by name through init.
+#
+# Eager under the profiles listed (the notices-across-the-fabric drill);
+# anywhere else it starts on the first ask. A machine that should follow
+# its nodes from every start lists its profile here.
+{
+  image:    hublink
+  node:     boot
+  grant:    [log]
+  budget:   { user: 8mb }
+  profiles: [noticefab, noticefabtx]
+  restart:  { max: 3 }
+  give: [
+    { tag: hubwatch, unit: noticehub, control: true }
+    { tag: fabric, unit: fabsvc, optional: true }
+    { tag: view, fs: state/hublink, ro: false, mkdir: true, optional: true }
+    { tag: init, self: true }
+  ]
+}

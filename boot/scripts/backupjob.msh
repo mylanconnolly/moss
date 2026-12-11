@@ -1,0 +1,22 @@
+# The notices-across-the-fabric drill's job on node 2: once the door's
+# "go" is at this hub, a command finishes every five seconds (each a
+# new notice, the last withdrawn), until its "stop" (or forty of them).
+
+def said [k] {
+  (hub-rows | where key == $k | len) > 0
+}
+
+let w = 0
+while (not (said "go")) and ($w < 1200) {
+  sleep 500
+  let w = $w + 1
+}
+let n = 1
+while (not (said "stop")) and ($n <= 40) {
+  hub-send ("Finished: nightly copy " + (str $n)) "Took 41 min" { key: ("job" + (str $n)) }
+  hub-withdraw ("job" + (str ($n - 1)))
+  sleep 5000
+  let n = $n + 1
+}
+hub-withdraw ("job" + (str ($n - 1)))
+log ("backupjob: done after " + (str ($n - 1)))

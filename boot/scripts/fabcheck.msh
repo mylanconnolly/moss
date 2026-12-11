@@ -1,0 +1,58 @@
+# The notices-across-the-fabric drill's unit in alice's session on node
+# 1: it reads the session's notices through the control end, as the top
+# bar does, and says which came from node 2, from whom, and whether each
+# may show as a banner. Lines the runner reads; ": FAIL" fails the drill.
+
+def remote [] {
+  notice-rows | filter { $it.origin.kind == "node" }
+}
+
+def line [r] {
+  ($r.title + " from " + $r.origin.name + " on node " + (str $r.origin.node) + " (" + $r.urgency + ", banner " + (str $r.banner) + ")")
+}
+
+def job [] {
+  remote | filter { $it.origin.name == "backupjob" } | first
+}
+
+def has-job [] {
+  match (job) {
+    nothing => false
+    $r => true
+  }
+}
+
+# What node 2 had when the session began: listed at once, as any
+# machine notice already at the hub is.
+let w = 0
+while ((len (remote)) < 2) and ($w < 150) {
+  sleep 200
+  let w = $w + 1
+}
+for r in (remote) {
+  log ("fabcheck: alice sees " + (line $r))
+}
+match (remote | filter { $it.origin.node != 2 } | len) {
+  0 => (log "fabcheck: every notice from another node names node 2")
+  _ => (log "fabcheck: FAIL a notice from another node names another node")
+}
+match (notice-rows | filter { $it.title == "Admins only" } | len) {
+  0 => (log "fabcheck: node 2's notice for its administrators is not here")
+  _ => (log "fabcheck: FAIL node 2's notice for its administrators reached alice")
+}
+# A command finishes on node 2 while this session is up: a new notice,
+# so the bar shows its banner, naming the node.
+let n = 0
+while (not (has-job)) and ($n < 300) {
+  sleep 200
+  let n = $n + 1
+}
+match (job) {
+  nothing => (log "fabcheck: FAIL no job from node 2 reached the session")
+  $r => (log ("fabcheck: a job on node 2: " + (line $r)))
+}
+# Time for its banner and its picture; then the list under the bell.
+sleep 6000
+log "fabcheck: list please"
+sleep 5000
+log "fabcheck: done"
