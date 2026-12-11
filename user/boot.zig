@@ -8,6 +8,9 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 
 pub const max_secret = 256;
+/// The most argument text a program is handed (`arg_text`): a path and
+/// the words after it.
+pub const max_arg = 1024;
 pub const max_data = 2048;
 /// Device caps are filed by DeviceKind value, which is sparse (gpu=16,
 /// input=18), so the array is indexed up to the highest kind.
@@ -28,7 +31,9 @@ pub const Setup = struct {
     secret_len: usize = 0,
     data_buf: [max_data]u8 = @splat(0),
     data_len: usize = 0,
-    arg_buf: [24]u8 = @splat(0),
+    arg_buf: [max_arg]u8 = @splat(0),
+    /// The argument path is one a user named in the caller's view.
+    arg_in_view: bool = false,
     /// The partition the boot named as the system's, if it named one.
     root_part: ?[16]u8 = null,
     /// ... and that the boot is unattended.
@@ -77,8 +82,17 @@ pub const Setup = struct {
         return if (i < max_index) s.devices[@intFromEnum(kind)][i] else 0;
     }
 
+    /// The path argument: the first word of the argument text.
     pub fn arg(s: *const Setup) []const u8 {
-        return s.arg_buf[0..s.arg_len];
+        const all = s.arg_buf[0..s.arg_len];
+        return all[0 .. std.mem.indexOfScalar(u8, all, 0) orelse all.len];
+    }
+
+    /// The words after the path, NUL-separated (empty for none).
+    pub fn argWords(s: *const Setup) []const u8 {
+        const all = s.arg_buf[0..s.arg_len];
+        const at = std.mem.indexOfScalar(u8, all, 0) orelse return "";
+        return all[at + 1 ..];
     }
 
     pub fn secret(s: *const Setup) []const u8 {
@@ -157,8 +171,27 @@ pub fn takeExport(chan_h: u64, exported: u64) Setup {
                 }
             },
             .arg => |a| {
-                const text = shared.wordsToStr(&s.arg_buf, .{ a.a, a.b, a.c });
+                const text = shared.wordsToStr(s.arg_buf[0..24], .{ a.a, a.b, a.c });
                 s.arg_len = text.len;
+            },
+            .arg_text => |a| {
+                ok = false;
+                if (r.cap != 0) {
+                    if (a.len <= max_arg) {
+                        const m = usys.shmMap(r.cap);
+                        if (m.err == .ok) {
+                            if (a.len <= m.data[1] * 4096) {
+                                const src: [*]const volatile u8 = @ptrFromInt(m.data[0]);
+                                for (0..a.len) |i| s.arg_buf[i] = src[i];
+                                s.arg_len = a.len;
+                                s.arg_in_view = a.flags & 1 != 0;
+                                ok = true;
+                            }
+                            _ = usys.shmUnmap(m.data[0]);
+                        }
+                    }
+                    _ = usys.capDrop(r.cap);
+                }
             },
             .go => {
                 _ = usys.replyTyped(shared.BootResp, chan_h, .ok, exported);
@@ -195,6 +228,27 @@ pub fn give(boot_chan: u64, req: shared.BootReq, cap: u64) bool {
         .ok => |rep| rep == .ok,
         .err => false,
     };
+}
+
+/// Hand over argument text: in the `arg` message when it fits (24 bytes,
+/// one word, not a user's path), else in a buffer of its own
+/// (`arg_text`). False when it is longer than max_arg — the caller says
+/// so; nothing is cut short.
+pub fn giveArg(boot_chan: u64, text: []const u8, in_view: bool) bool {
+    if (text.len <= 24 and !in_view and std.mem.indexOfScalar(u8, text, 0) == null) {
+        const w = shared.strToWords(text);
+        return give(boot_chan, .{ .arg = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
+    }
+    if (text.len > max_arg) return false;
+    const sh = usys.shmCreate(1);
+    if (sh.err != .ok) return false;
+    defer _ = usys.capDrop(sh.data[0]);
+    const m = usys.shmMap(sh.data[0]);
+    if (m.err != .ok) return false;
+    const dst: [*]u8 = @ptrFromInt(m.data[0]);
+    @memcpy(dst[0..text.len], text);
+    _ = usys.shmUnmap(m.data[0]);
+    return give(boot_chan, .{ .arg_text = .{ .len = text.len, .flags = @intFromBool(in_view) } }, sh.data[0]);
 }
 
 pub fn giveCap(boot_chan: u64, tag: shared.CapTag, cap: u64) bool {

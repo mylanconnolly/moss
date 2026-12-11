@@ -126,22 +126,31 @@ let final = (gui {
           kind: "column"
           gap:  14
           children: [
-            { kind: "label", role: "title", wrap: true, text: (headline $state) }
-            # A place of one height for what is said about the offer:
-            # the window is sized when it opens, and a list of changes
-            # that arrived later pushed the headline out of it.
+            # What is happening, and what is said about it, in one region
+            # of one height: the window is sized when it opens, and what
+            # comes later (a version that wraps the headline onto a second
+            # line, a list of changes, an error) must not push the buttons
+            # and the server out of it. The height is in lines, so it is
+            # the same room at every text scale; more than fits scrolls
+            # here, never the window. It takes what a larger window has to
+            # give, so the buttons and the server stay at the bottom.
             {
-              kind: "scroll"
-              id:   "about"
-              h:    150
-              # It takes what a larger window has to give, so the
-              # buttons and the server stay at the bottom of the window.
-              grow: true
-              child: { kind: "label", muted: true, wrap: true, text: (match $state.phase {
-                    "offer" => ((vouched $state.offer.signed) + "\n" + (changes $state.offer))
-                    "installed" => "The running system is unchanged until the restart."
-                    _ => $state.note
-                  }) }
+              kind:  "scroll"
+              id:    "about"
+              lines: 5
+              grow:  true
+              child: {
+                kind: "column"
+                gap:  6
+                children: [
+                  { kind: "label", role: "title", wrap: true, text: (headline $state) }
+                  { kind: "label", muted: true, wrap: true, text: (match $state.phase {
+                        "offer" => ((vouched $state.offer.signed) + "\n" + (changes $state.offer))
+                        "installed" => "The running system is unchanged until the restart."
+                        _ => $state.note
+                      }) }
+                ]
+              }
             }
             {
               kind: "row"

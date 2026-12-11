@@ -275,6 +275,9 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
     interp.limits.stack_room = stack_room;
     interp.host.stack = .{ .ctx = usys.deep_stack.ctx, .take = usys.deep_stack.take, .give = usys.deep_stack.give };
 
+    // A script sourced here has no words after its path; `$args` is
+    // empty, as in one run with none (user/mshrun.zig).
+    interp.setVar("args", .{ .list = &.{} }) catch {};
     if (front_door) signIn();
     _ = usys.log(log_h, "msh: up, serving the console");
     tty.out("\r\nmoss shell — 'help' lists commands; tab completes; pipelines carry tables\r\n");
@@ -377,15 +380,7 @@ fn repl() noreturn {
 
 /// Console output: '\n' becomes "\r\n".
 fn printText(text: []const u8) void {
-    var start: usize = 0;
-    for (text, 0..) |c, i| {
-        if (c == '\n') {
-            tty.out(text[start..i]);
-            tty.out("\r\n");
-            start = i + 1;
-        }
-    }
-    if (start < text.len) tty.out(text[start..]);
+    tty.text(text);
 }
 
 // ------------------------------------------------------------ editor io
@@ -682,7 +677,9 @@ const command_names = [_][]const u8{
 /// trailing '/').
 fn edComplete(_: *anyopaque, word: []const u8, first: bool, out: *[lineedit.max_candidates][lineedit.candidate_len]u8, lens: *[lineedit.max_candidates]usize) usize {
     var n: usize = 0;
-    if (first) {
+    // In command position a word with a `/` (or one starting `./`) is a
+    // script's path: complete it as a path.
+    if (first and std.mem.indexOfScalar(u8, word, '/') == null) {
         for (command_names) |c| n = addCandidate(out, lens, n, c, word, "", false);
         for (mshl.builtin_names) |c| n = addCandidate(out, lens, n, c, word, "", false);
         return n;
@@ -691,9 +688,12 @@ fn edComplete(_: *anyopaque, word: []const u8, first: bool, out: *[lineedit.max_
     for (word, 0..) |c, i| {
         if (c == '/') slash = i;
     }
-    const dir = if (slash) |i| word[0..i] else "";
+    var dir = if (slash) |i| word[0..i] else "";
     const prefix = if (slash) |i| word[i + 1 ..] else word;
     const dir_prefix = if (slash) |i| word[0 .. i + 1] else "";
+    // `./` is where the view starts: list it as "".
+    if (is(dir, ".")) dir = "";
+    while (std.mem.startsWith(u8, dir, "./")) dir = dir[2..];
     const t = targetOf(dir) orelse return 0;
     const count = fsc.fsList(t.chan, t.buf, t.path) orelse return 0;
     var names: [4096]u8 = undefined;
@@ -840,14 +840,46 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
         }
         return .{ .str = try a.dupe(u8, &hex) };
     }
-    if (is(name, "run")) return try cmdRun(it, args[0].str, if (args.len > 1) args[1].str else "");
+    if (is(name, "run")) return try cmdRun(it, args[0].str, if (args.len > 1) args[1].str else "", if (args.len > 2) args[2..] else &.{});
     if (is(name, "install")) return try cmdInstall(it, args[0].str);
     if (is(name, "share")) return try cmdShare(it, args[0].str, args[1].str, args[2].str, args.len > 3);
     if (is(name, "unshare")) return try cmdUnshare(it, args[0].str);
     if (try acctcmds.call(it, name, args)) |v| return v;
     if (is(name, "shares")) return try cmdShares(it);
     if (is(name, "accept-share")) return try cmdAccept(it, args[0].str);
+    if (isScriptPath(name)) return try runScriptPath(it, name, args);
     return null;
+}
+
+/// A command name that is not a command but a path to a script: it holds
+/// a `/` (`data/test.msh`, `./x.msh`) or ends in `.msh`. The language
+/// reads such a word as a name like any other; only here, when nothing
+/// else answered to it, is it taken for a file.
+pub fn isScriptPath(name: []const u8) bool {
+    return std.mem.indexOfScalar(u8, name, '/') != null or std.mem.endsWith(u8, name, ".msh");
+}
+
+/// `PATH ARGS…` typed as a command: the script at PATH in this shell's
+/// view, run as its own program — `run mshrun PATH ARGS…`, its own domain
+/// and budget, `$args` the words after it. (`source PATH` is the other
+/// way: in this shell, its definitions kept.)
+fn runScriptPath(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!Value {
+    var path = name;
+    while (std.mem.startsWith(u8, path, "./")) path = path[2..];
+    while (path.len > 0 and path[0] == '/') path = path[1..];
+    if (path.len > 0 and path[0] == '@') return it.fail("{s}: a script is run from your own files; copy it from the share first", .{name});
+    const t = try target(it, path);
+    const st = fsc.fsStat(t.chan, t.buf, t.path) orelse return it.fail("{s}: no such script in your files (a command name with a / or ending in .msh is a script's path)", .{name});
+    if (st.typ == @intFromEnum(shared.FsType.dir)) return it.fail("{s}: a directory, not a script", .{name});
+    const words = try it.arena.alloc(Value, args.len);
+    for (args, words) |a, *w| w.* = .{ .str = switch (a) {
+        .str => |x| x,
+        .int => |x| try std.fmt.allocPrint(it.arena, "{d}", .{x}),
+        .float => |x| try std.fmt.allocPrint(it.arena, "{d}", .{x}),
+        .bool => |x| if (x) "true" else "false",
+        else => return it.fail("{s}: a script is handed words; this argument is a {s}", .{ name, a.typeName() }),
+    } };
+    return try cmdRun(it, "mshrun", path, words);
 }
 
 /// `help`: the commands, and the documentation's pages by name.
@@ -913,7 +945,8 @@ const help_text =
     \\  ls [p] | tree [p] [--depth n] | stat p | cat p | write p text | save p
     \\  mkdir p | rm p | mv a b | ln p target | readlink p | df | sync
     \\  ps | mem | svc | start N | stop N | nodes | rspawn N I | rand
-    \\  run NAME [path]        a program from your store (img/) or the system's, in its own domain; its result is a value
+    \\  run NAME [path] [w..]  a program from your store (img/) or the system's, in its own domain; its result is a value
+    \\  dir/s.msh [w..]       a script of yours run as a program (run mshrun dir/s.msh w..; $args is [w..])
     \\  install NAME           copy a program (or a module) from the system store into your own (img/)
     \\  share PATH NAME USER [rw]  offer a view of PATH in your home to USER as NAME
     \\  unshare NAME | shares  withdraw an offer (holders lose it) | list offers to and by you
@@ -939,7 +972,8 @@ const help_text =
     \\  str v | int text | float text | type v | to-bytes | from-bytes   (strong types: nothing coerces)
     \\  let x: { name: string } = ..; def f [n: int] -> int { .. }; match v: dir | file { .. }   (shapes, checked where they run)
     \\  x | check $Shape; shape { k: int }; signature CMD   (a shape is a value; every command declares one)
-    \\  ctrl-a/e, arrows, tab completes commands and paths
+    \\  ctrl-a/e, arrows, ctrl/alt-left/right and alt-b/f by words; ctrl-w, alt-backspace,
+    \\  alt-d cut a word; ctrl-u/k to the start/end; ctrl-y puts it back; tab completes
     \\  history is kept between sessions (state/msh.history; a line that
     \\  begins with a space is not); ctrl-r searches it as you type
     \\  clear (or ctrl-l) | help | exit
@@ -1233,8 +1267,21 @@ fn loadWorkerStage(it: *mshl.Interp) ?u64 {
 /// `run NAME [path]`: what the store and the spawner decide is a result
 /// (`err not_found`, `err bad_digest` …); the program's own value is the
 /// `ok`.
-fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8) mshl.Error!Value {
-    const prog = (try progload.find(it, name, &stores)) orelse return try errWord(it, "not_found");
+fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const Value) mshl.Error!Value {
+    // The path and the words after it, NUL-separated, as the program is
+    // handed them: all of it or none — never cut short.
+    var arg_text: std.ArrayList(u8) = .empty;
+    try arg_text.appendSlice(it.arena, path);
+    for (words) |w| {
+        if (std.mem.indexOfScalar(u8, w.str, 0) != null) return it.fail("run: an argument cannot hold a NUL byte", .{});
+        try arg_text.append(it.arena, 0);
+        try arg_text.appendSlice(it.arena, w.str);
+    }
+    if (arg_text.items.len > boot.max_arg) return it.fail("run: the path and arguments are {d} bytes; a program is handed at most {d}", .{ arg_text.items.len, boot.max_arg });
+    const prog = (try progload.find(it, name, &stores)) orelse {
+        notInStores(name);
+        return try errWord(it, "not_found");
+    };
     const len = progload.stageInto(&prog, &run_stage) orelse return try errWord(it, "unreadable");
     if (!run_stage.verify(len, &prog.digest)) return try errWord(it, "bad_digest");
 
@@ -1330,10 +1377,9 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8) mshl.Error!Value
     if (ok and give_store) {
         if (sys_store) |st| ok = boot.giveCap(bch, .store, st.chan);
     }
-    if (ok) {
-        const w = shared.strToWords(path);
-        ok = boot.give(bch, .{ .arg = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
-    }
+    // The argument is a path in this shell's view, named by whoever typed
+    // it (a program reads it there, not in the boot archive).
+    if (ok and arg_text.items.len > 0) ok = boot.giveArg(bch, arg_text.items, true);
     if (ok) ok = boot.give(bch, .go, 0);
     if (!ok) tty.out("run: the program did not take its setup\r\n");
 
@@ -1359,6 +1405,22 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8) mshl.Error!Value
     if (n == 0) return try okv(it, .nothing);
     const text = try it.arena.dupe(u8, out_bytes[0..n]);
     return try okv(it, try mshl.tableize(it.arena, try it.parseData(text)));
+}
+
+/// Why `run NAME` found nothing, for the person at the console: which
+/// stores were looked in, and the one this shell was not given. The
+/// result stays `err not_found` for a script to match on.
+fn notInStores(name: []const u8) void {
+    var l: tty.Line = .{};
+    _ = l.str("run: no program called ").str(name).str(" in ");
+    if (own_store != null and sys_store != null) {
+        _ = l.str("your store (img/) or the system's");
+    } else if (own_store != null) {
+        _ = l.str("your store (img/); this shell was not given the system's (its unit has no `{ tag: store }`)");
+    } else if (sys_store != null) {
+        _ = l.str("the system's store");
+    } else _ = l.str("any store: this shell was given none");
+    l.flush();
 }
 
 /// `install NAME`: the program's image (or a module's source) and its

@@ -167,7 +167,7 @@ const specs = [_]Spec{
     .{ .name = "netbrowse", .kind = .netbrowse, .pass = "netbrowse-test: PASS", .extra = "node=1 rows=", .append = "profile=netbrowse", .timeout_s = 180 },
     .{ .name = "cascade", .kind = .cascade, .pass = "cascade-test: PASS", .extra = "win-mid: closed", .append = "profile=cascade", .timeout_s = 120 },
     .{ .name = "editor", .kind = .editor, .pass = "editor-test: PASS", .extra = "editor: exit", .append = "profile=editor", .timeout_s = 120 },
-    .{ .name = "terminal", .kind = .terminal, .pass = "terminal-test: PASS", .extra = "term: console up", .append = "profile=terminal", .timeout_s = 120 },
+    .{ .name = "terminal", .kind = .terminal, .pass = "terminal-test: PASS", .extra = "term: console up", .append = "profile=terminal debug=term", .timeout_s = 150 },
     .{ .name = "locale", .kind = .blk, .pass = "locale-test: PASS", .extra = "loc de-DE: 1.234,56", .always_extra = "loc en-US: 1,234.56", .extra2 = "locale: CLDR 48.2.0 formatted", .extra3 = "zones: tzdata 2026f, 313 zones; Kolkata 19800 IST", .append = "profile=locale", .timeout_s = 120 },
     .{ .name = "localeupd", .kind = .localeupd, .pass = "localeupd-test: PASS", .extra = "localeupd: installed CLDR 48.2.0-upd", .append = "profile=localeupd", .timeout_s = 120 },
     .{ .name = "fontrescan", .kind = .blk, .pass = "fontrescan-test: PASS", .extra = "IBM Plex Serif' (fs)", .always_extra = "Source Code Pro' (fs)", .extra2 = "Source Code Pro ExtraLight' (fs)", .append = "profile=fontrescan", .timeout_s = 120 },
@@ -2687,6 +2687,33 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("ctrl", "g")) return sfail(spec, log_path, "QMP could not press Ctrl-G");
     sleepMs(200);
     _ = q.screendump(check_dir ++ "/terminal-history-gone.ppm");
+    // The drawing workloads whose cost the terminal tallies (one
+    // `term: burst` line a burst, the boot saying debug=term): a table of
+    // forty rows, then the history search over fifty lines with five
+    // letters typed into it. The lines are read by whoever measures; the
+    // drill asks only that each burst ended (the shell asked for a key).
+    {
+        if (!q.typeText("range 0 40 | map { { n: $it, name: \"row-entry\" } }\n")) return sfail(spec, log_path, "QMP could not type the table");
+        sleepMs(2500);
+        _ = q.screendump(check_dir ++ "/terminal-table.ppm");
+    }
+    {
+        var n: usize = 1;
+        var line: [32]u8 = undefined;
+        while (n <= 50) : (n += 1) {
+            const s = std.fmt.bufPrint(&line, "\"item {d}\"\n", .{n}) catch unreachable;
+            if (!q.typeText(s)) return sfail(spec, log_path, "QMP could not type a history line");
+            sleepMs(30);
+        }
+        sleepMs(300);
+        if (!q.chord("ctrl", "r")) return sfail(spec, log_path, "QMP could not press Ctrl-R");
+        sleepMs(300);
+        if (!q.typeText("item1")) return sfail(spec, log_path, "QMP could not type into the search");
+        sleepMs(600);
+        _ = q.screendump(check_dir ++ "/terminal-history-50.ppm");
+        if (!q.chord("ctrl", "g")) return sfail(spec, log_path, "QMP could not press Ctrl-G");
+        sleepMs(300);
+    }
     // Scrollback: fill well past the viewport with empty prompt lines, then
     // page up to the very top and page back down to following. The terminal
     // logs the view state on each scroll, so the markers prove it.
@@ -2697,13 +2724,13 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     sleepMs(200);
     var up: usize = 0;
-    while (up < 8) : (up += 1) {
+    while (up < 24) : (up += 1) {
         _ = q.sendKey("pgup");
         sleepMs(60);
     }
     if (!try waitLogN(log_path, "term: scroll at-top", 1, "page up did not reach the top of the scrollback", spec, polls)) return false;
     var dn: usize = 0;
-    while (dn < 8) : (dn += 1) {
+    while (dn < 24) : (dn += 1) {
         _ = q.sendKey("pgdn");
         sleepMs(60);
     }
@@ -2722,7 +2749,7 @@ fn terminalDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "term: reflow", 1, "maximizing did not reflow the grid", spec, polls)) return false;
     sleepMs(200);
     var up2: usize = 0;
-    while (up2 < 8) : (up2 += 1) {
+    while (up2 < 24) : (up2 += 1) {
         _ = q.sendKey("pgup");
         sleepMs(60);
     }
@@ -2823,6 +2850,17 @@ fn desktopDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     if (!try waitLogN(log_path, "gui: Alpha moved to", 1, "dragging the titlebar did not move the window", spec, polls)) return false;
     sleepMs(300);
+    // Alt-Tab: focus goes to Beta (now partly under Alpha) and Beta comes
+    // to the front — a switch that only moved the keys left the window
+    // typed into hidden behind the one in front.
+    {
+        const raised = countOccurrences(readLog(log_path), "comp: surface raised");
+        if (!q.chord("alt", "tab")) return sfail(spec, log_path, "QMP could not press Alt-Tab");
+        if (!try waitLogN(log_path, "comp: switch to Beta", 1, "Alt-Tab did not switch to Beta", spec, polls)) return false;
+        if (!try waitLogN(log_path, "comp: surface raised", raised + 1, "Alt-Tab switched to Beta but did not bring it to the front", spec, polls)) return false;
+        sleepMs(300);
+        _ = q.screendump(check_dir ++ "/desktop-alt-tab.ppm");
+    }
     // Window snapping: fling Alpha's titlebar to each screen edge and
     // confirm it tiles — left half, right half, and (the top) maximized.
     // After each snap the runtime re-logs the dots, so the next grab reads
@@ -4345,6 +4383,19 @@ fn noticesDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // The bar, at the session's scale and at 1.0: the pictures are kept.
     if (!try noticesBarPass(spec, log_path, polls, &q, 1, true)) return false;
     if (!try noticesBarPass(spec, log_path, polls, &q, 2, true)) return false;
+    // Software Update as it first opens at each text scale (pictures for
+    // a person to look at: nothing cut off, no scrollbar on the window).
+    {
+        const looks = [_][]const u8{ "1.0", "1.25", "1.5", "2.0" };
+        for (looks) |sc| {
+            var mark: [64]u8 = undefined;
+            const m = std.fmt.bufPrint(&mark, "noticecheck: software update at {s}", .{sc}) catch unreachable;
+            if (!try waitLogN(log_path, m, 1, "the drill did not open Software Update at each scale", spec, polls)) return false;
+            sleepMs(2500);
+            var path: [96]u8 = undefined;
+            _ = q.screendump(std.fmt.bufPrint(&path, check_dir ++ "/softupdate-{s}.ppm", .{sc}) catch unreachable);
+        }
+    }
     const middle = [_]NStep{
         .{ .line = "notices-door: session ended for alice", .why = "alice's first session did not end" },
         .{ .line = "noticecheck: kept from before: Kept across sessions; from noticecheck; buttons 0", .why = "alice's second session did not find the notice her first kept, without its buttons" },
@@ -4555,6 +4606,32 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "term: console up", 1, "terminal did not open", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: running terminal=true", 1, "shell did not start", spec, polls)) return false;
     sleepMs(500);
+    // A running app's pill brings its window to the front: Settings is
+    // behind the Terminal now, so its pill raises it, and the Terminal's
+    // raises the Terminal again (whose window must have a title for the
+    // dock to find it, or the click is a launch that raises nothing).
+    {
+        const raised = countOccurrences(readLog(log_path), "comp: surface raised");
+        if (!clickScanout(&q, set[0], set[1])) return sfail(spec, log_path, "click the Settings pill");
+        if (!try waitLogN(log_path, "comp: toggle Settings: raise", 1, "the Settings pill did not raise its window from behind the Terminal", spec, polls)) return false;
+        if (!try waitLogN(log_path, "comp: surface raised", raised + 1, "the Settings pill's toggle did not restack", spec, polls)) return false;
+        sleepMs(300);
+        if (!clickScanout(&q, terminal[0], terminal[1])) return sfail(spec, log_path, "click the Terminal pill");
+        if (!try waitLogN(log_path, "comp: toggle Terminal: raise", 1, "the Terminal pill did not raise its window", spec, polls)) return false;
+        if (!try waitLogN(log_path, "comp: surface raised", raised + 2, "the Terminal pill's toggle did not restack", spec, polls)) return false;
+        sleepMs(300);
+    }
+    // A script's path typed as a command runs it as a program (`run mshrun`
+    // found in the system store, which this shell was not given before),
+    // its path past the 24 bytes a boot message carries, and the words
+    // after it its `$args`.
+    if (!q.typeText("mkdir state; write state/zz-a-script-with-a-long-name.msh \"log (\\$args | join \\$args.0)\"") or !q.sendKey("ret")) return sfail(spec, log_path, "write a script");
+    sleepMs(500);
+    if (!q.typeText("state/zz-a-script-with-a-long-name.msh x drill ok") or !q.sendKey("ret")) return sfail(spec, log_path, "run a script by its path");
+    sleepMs(1500);
+    _ = q.screendump(check_dir ++ "/guishell-script-path.ppm");
+    if (!try waitLogN(log_path, "xxdrillxok", 1, "a script typed as a command did not run with its arguments", spec, polls)) return false;
+    sleepMs(300);
     if (!q.typeText("write zz-one.txt \"First Files document\"; write zz-two.txt \"Second Files document\"") or !q.sendKey("ret")) return sfail(spec, log_path, "seed Files handoff documents");
     sleepMs(700);
     // A picture: a 6 by 4 PNG whose every pixel has 200 of blue, written
@@ -6151,8 +6228,9 @@ const shell_script = [_]Step{
     .{ .send = "let w = (spawn { (int $in)? * 2 })?; (\"21\" | call $w)?", .expect = "42" },
     .{ .send = "let w = (spawn { (stat $in)?.size })?; (\"data/smoke/hi.txt\" | call $w)?", .expect = "26" },
     // A script (not the interactive shell) spawns workers too: run mshrun
-    // on a script that offloads compute and a file stat to workers.
-    .{ .send = "run mshrun scripts/worker-demo.msh?", .expect = "42 26" },
+    // on a script that offloads compute and a file stat to workers. A path
+    // typed is read in the shell's view, where the archive is boot/.
+    .{ .send = "run mshrun boot/scripts/worker-demo.msh?", .expect = "42 26" },
     // Async: start dispatches without blocking, await joins for the result.
     .{ .send = "let w = (spawn { (int $in)? * 2 })?; (21 | dispatch $w)?; (await $w)?", .expect = "42" },
     // Two workers started before either is awaited run in parallel.
@@ -7776,6 +7854,7 @@ const Qmp = struct {
                     ',' => "comma",
                     '[' => "bracket_left",
                     ']' => "bracket_right",
+                    '\\' => "backslash",
                     else => return false,
                 };
                 if (!q.sendKey(qcode)) return false;

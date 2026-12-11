@@ -789,6 +789,17 @@ pub fn commitSurface() bool {
     };
 }
 
+/// Ship only part of the surface (surface-local pixels) — what a client
+/// changed inside its content area. The border is drawn again first: a
+/// client's content area runs under it (the terminal's rows do).
+pub fn commitRect(x: usize, y: usize, w: usize, h: usize) bool {
+    drawWindowBorder();
+    return switch (usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .commit = .{ .surface = surf, .xy = shared.packPair(@intCast(x), @intCast(y)), .wh = shared.packPair(@intCast(w), @intCast(h)) } }, 0)) {
+        .ok => true,
+        .err => false,
+    };
+}
+
 pub fn closeSurface() void {
     menu_surface = 0;
     menu_items_surface = 0; // the next surface may reuse this id; publish again

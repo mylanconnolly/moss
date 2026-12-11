@@ -31,7 +31,7 @@ list, followed by the story of what has **Landed** since.
 | Namespaces | Per-process, Plan 9 style: a process's filesystem *is* the directory caps it was handed; its network *is* the network-service cap it was handed (or a filtered proxy, or nothing). | The empty sandbox is the zero value. |
 | Init | Two layers: a tiny, near-finished **root task** (dispenses boot resources, supervises only init) and a replaceable, restartable **init service** with no special kernel status. Init = capability wiring + supervision + lazy start. | Init crashing must not take the resource ledger with it; no PID-1 mystique. |
 | Filesystem hierarchy | Organized by **lifecycle and ownership**, never file type: `boot/` (immutable boot image), `img/` (immutable images, future), `conf/` (admin-written config), `state/<service>/` (private mutable state), `data/` (shared-by-grant payload), `volatile/<service>/` (cleared each boot). The hierarchy is the default view-grant policy: a service gets `state/X` + `volatile/X` rw and `conf/X` ro as separate derived views — isolation by construction, not discipline. No shared /tmp, ever. | FHS's failure modes are lifecycle confusion; capability views make the clean split enforceable for free. |
-| GUI input | Plain Tab belongs to the focused window (widget traversal, terminal completion); Alt-Tab is the compositor's and cycles windows, restoring a minimized one. (Landed 2026-09-11; recorded here 2026-09-16.) | A key the compositor steals is a key no application can rely on; one reserved chord keeps every other one predictable. |
+| GUI input | Plain Tab belongs to the focused window (widget traversal, terminal completion); Alt-Tab is the compositor's and cycles windows, bringing the one it switches to forward (2026-12-10) and restoring a minimized one. (Landed 2026-09-11; recorded here 2026-09-16.) | A key the compositor steals is a key no application can rely on; one reserved chord keeps every other one predictable. |
 | Service model | The sandbox manifest **is** the unit file (one typed Zig value: budgets + caps + restart policy). Dependencies are capability wiring, never ordering — no `After=`-style graph; the channel is the synchronization point. **Channel activation** by default: init retains server ends and spawns services on first message. | Boot-ordering bugs become unrepresentable; boot time = time to first useful service; systemd's good ideas without its ambient-authority sprawl. |
 | Supervision | OTP-style supervision trees: crash-only services, restart strategies (one-for-one / all-for-one), restart budgets with backoff and escalation. Restart = domain revoke + respawn from manifest; dependents observe channel death and re-wire through init. Supervisors nest with domains. | Domain teardown makes restarts provably leak-free; crash-only means no separate graceful-shutdown protocol to get wrong. |
 | Orchestration | A unit file, a sandbox manifest, and a remote-spawn request are the **same artifact**. Node-local init and the multi-node fabric are the same operation at different radii (fabric adds placement + cap proxying). | Cluster orchestration becomes an extension of init, not a k8s-shaped bolt-on. |
@@ -191,6 +191,25 @@ is a plan.
 
 ### Open
 
+**Asked for and queued (2026-12-11), in this order.** After the notice
+rounds (3 to 6, below) and the display work (measure and fix the software
+drawing path in the compositor, then a userspace driver for the Pi's
+display controller for hardware layers, real modes and a hardware pointer;
+no 3D GPU work yet):
+1. Calculator: the display keeps the keyboard focus when a key is clicked;
+   after Enter an operator continues from the last result (the exact value,
+   not the text shown), a digit starts afresh, and `ans` names it.
+2. Files: New Folder, and a pass over the other expected basics (rename,
+   move, copy, delete) against what is there.
+3. Editor: syntax highlighting for msh, from mshl's own lexer and the
+   buffer's change log.
+4. Editor: diagnostics and completion. A plan first: the lint and language
+   server run on the host over tree-sitter, which does not run inside moss.
+5. The Pi shows only 1920×1080 on a 4K monitor (the firmware's framebuffer,
+   by hypothesis); real modes come with the display-controller driver.
+6. Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
+   the drills 1.5× at 1920×1200, and windows have been wrong only there.
+
 **Near-term priorities (2026-09-12).** Complete the shared GUI foundations
 and text interaction first: the "Unified GUI framework and polish" and
 "GUI editing residuals" work below, plus the existing terminal-tabs arc.
@@ -280,6 +299,23 @@ Update's message take a larger window's height. Open: every other
 window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
+
+**The Terminal, the prompt and window switching: what the round of
+2026-12-10 left.** (DESIGN, "The Terminal's drawing, the prompt's
+keys, scripts by path".) Open: Alt-Tab walks windows in the order they
+opened, not the order last used — the compositor is handed keys, never
+the Alt key's release, so a most-recently-used walk has no moment to
+commit; it needs the seat to say when a modifier is let go. A scroll
+repaints every row of the Terminal (a blit within the surface, or a
+compositor scroll, would make it one row). The full-screen console seat
+(term mode 0) draws each write without the 16 ms frame pacing. The
+Terminal's shell still has no line to the session manager (`share`,
+`passwd`). The counts that showed the cost were taken under QEMU; the
+Pi has not been timed. Other apps' list and scroll heights are still in
+pixels (`h:`), which do not follow the text scale; `lines:` exists for a
+scroll now, and Software Update uses it, but Disks, Logs, Users,
+Permissions, Settings, Calendar and Calculator were not audited at each
+scale.
 
 **Notices, round 2 of 6: the bell, banners and the list (2026-12-10).**
 The top bar draws the session's notices: a bell by the clock with the
@@ -5668,6 +5704,26 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The Terminal draws what changed, the prompt has its word keys,
+  windows come forward (2026-12-10).** From the Pi's desktop. The
+  Terminal repainted every cell and committed the whole window for each
+  write, and its writers wrote in pieces (a search keystroke was 31
+  frames and 48 MB of damage; a 40-row table 86; `mshrun` and `ls` one
+  message a byte): now writes are batched at the writer, the terminal
+  paints and commits only changed rows, and frames are paced at 16 ms
+  (the search keystroke is one frame, one row). The prompt gained
+  Ctrl-W, Alt-Backspace, Alt-D, Ctrl-Y, word movement, Ctrl-D and
+  Ctrl-P/N, and Ctrl-U cuts to the start. A script's path typed as a
+  command runs it as a program, with `$args`; long paths and arguments
+  travel whole (`arg_text`), never cut at 24 bytes. The Terminal's
+  shell was given no system store (`run` found nothing); mshlint now
+  refuses such a unit. Alt-Tab raises the window it switches to; the
+  dock's pill did not raise the Terminal because the Terminal never
+  named its window. Software Update's status region is sized in lines
+(`lines:`), so it fits at every scale and state. Open ("The Terminal, the prompt and window
+  switching"); DESIGN, "The Terminal's drawing, the prompt's keys,
+  scripts by path".
 
 - ✅ **Notices, round 2: the bell, banners, the list and a top layer
   (2026-12-10).** The top bar is the notice service's display client;

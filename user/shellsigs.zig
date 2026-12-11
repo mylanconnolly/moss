@@ -46,7 +46,7 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(name, "nodes")) return .{ .ret = nodes_shape };
     if (is(name, "rspawn")) return .{ .params = &.{ .{ .name = "node", .shape = .int }, .{ .name = "image", .shape = .int } }, .ret = rspawn_result };
     if (is(name, "rand")) return .{ .ret = .string };
-    if (is(name, "run")) return .{ .params = &.{ .{ .name = "program", .shape = .string }, .{ .name = "path", .shape = .string, .optional = true } }, .ret = run_result };
+    if (is(name, "run")) return .{ .params = &.{ .{ .name = "program", .shape = .string }, .{ .name = "path", .shape = .string, .optional = true } }, .rest = .string, .ret = run_result };
     if (is(name, "install")) return .{ .params = &.{.{ .name = "program", .shape = .string }}, .ret = install_result };
     if (is(name, "share")) return .{ .params = &.{ .{ .name = "path", .shape = .string }, .{ .name = "name", .shape = .string }, .{ .name = "user", .shape = .string }, .{ .name = "mode", .shape = .{ .word = "rw" }, .optional = true } }, .ret = sess_result };
     if (is(name, "unshare") or is(name, "accept-share")) return .{ .params = &.{.{ .name = "name", .shape = .string }}, .ret = sess_result };

@@ -852,8 +852,9 @@ fn activate(u: *Unit) bool {
         if (!ok) warnLine("init: certify secret failed for unit ", u.name);
     }
     if (ok and u.script.len > 0) {
-        const w = shared.strToWords(u.script);
-        ok = boot.give(u.chan_b, .{ .arg = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
+        // Whole, however long (a path past 24 bytes goes in a buffer).
+        ok = boot.giveArg(u.chan_b, u.script, false);
+        if (!ok) warnLine("init: could not hand over the script path of unit ", u.name);
     }
     if (ok and levelOf(u) != .info) {
         ok = boot.give(u.chan_b, .{ .log_level = .{ .level = @intFromEnum(levelOf(u)) } }, 0);

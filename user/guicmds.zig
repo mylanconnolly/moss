@@ -1240,7 +1240,16 @@ const MshlTree = struct {
             else => return buf[0..0],
         }
     }
+    /// `h: PIXELS`, or `lines: N`: room for N lines of body text at the
+    /// text scale in force. Pixels do not grow with the text: a region
+    /// of 150 px was six lines at 1.0x and three at 2.0x, and a window
+    /// sized around it was too tall at one scale and cut short at the
+    /// other (Software Update, 2026-12-10).
     pub fn scrollHeight(_: *MshlTree, n: Node) usize {
+        if (n.record.get("lines")) |l| if (l == .int) {
+            const lines: usize = @intCast(std.math.clamp(l.int, 1, 200));
+            return std.math.clamp(lines * lineOf(R_UI), 40, 4096);
+        };
         return @intCast(std.math.clamp(intField(n.record, "h", 240), 40, 4096));
     }
     pub fn scrollChild(_: *MshlTree, n: Node) ?Node {

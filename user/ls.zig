@@ -62,9 +62,7 @@ export fn umain(_: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     if (!res.deliver(&setup, table)) {
         var text: std.ArrayList(u8) = .empty;
         mshl.render(table, a, &text) catch usys.exit(2);
-        for (text.items) |c| {
-            if (c == '\n') tty.out("\r\n") else tty.out(&[_]u8{c});
-        }
+        tty.text(text.items);
     }
     usys.exit(0);
 }

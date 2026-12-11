@@ -306,7 +306,10 @@ failed.
 - **The boot protocol** (`shared.BootReq`, `user/boot.zig`): `cap`
   (attaching a capability, with its tag and, for devices, the kind),
   `secret` and `data` (bytes at an offset in the receiver's `buf`),
-  `arg` (up to 24 bytes of text), `go`. A receiver files up to 4 caps
+  `arg` (up to 24 bytes of text), `arg_text` (longer argument text,
+  NUL-separated words, in a buffer handed with the message; at most
+  1024 bytes, and a flag saying the path is one a person named in the
+  caller's view), `go`. A receiver files up to 4 caps
   per tag and 4 devices per kind; a secret is at most 256 bytes and the
   receiver copies it out and wipes the buffer. Every program takes the
   handshake with `boot.take`, even one handed nothing — init says `go`
@@ -353,8 +356,8 @@ failed.
 - There is no `start:` key: a unit is eager under the profiles it lists
   and lazy otherwise. Older prose in DESIGN.md and HACKING.md still says
   `start: eager`.
-- A `run` argument reaches a program only as the path of a view; up to
-  24 bytes of text.
+- A `run` argument reaches a program as the path of a view and as
+  text, at most 1024 bytes with the words after it.
 - Restart budgets are per boot and never replenish; a unit past its
   budget is revived only by an explicit `connect`.
 - `after` steps start only under a profile they list — a step without

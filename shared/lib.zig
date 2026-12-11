@@ -1687,6 +1687,13 @@ pub const BootReq = union(enum(u64)) {
     /// `debug=a,b` (up to 24 bytes of its name; "all" for every one),
     /// once per name.
     debug_unit: struct { a: u64, b: u64, c: u64 },
+    /// + cap: a shared buffer holding argument text that `arg` cannot
+    /// carry (longer than 24 bytes, or more than one word): `len` bytes,
+    /// words separated by NUL, the first the program's path argument.
+    /// Never more than boot.max_arg. `flags` bit 0: the path is one a
+    /// user named, in the caller's view (`run NAME PATH`), not a path in
+    /// the boot archive (a unit's `script:`).
+    arg_text: struct { len: u64, flags: u64 },
 };
 
 /// How much a program says in the log. It is told when it starts (the

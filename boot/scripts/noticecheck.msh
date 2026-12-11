@@ -127,6 +127,19 @@ def exercise [] {
   show-bar "1.5"
   sessionfont "{ scale: 1.0 }"
   show-bar "1.0"
+
+  # Software Update opened at each text scale, for its picture: what it
+  # first shows must fit its window with nothing cut off (the Pi, at 1.0,
+  # had a gap above and the server's box cut short). The runner takes the
+  # pictures; the window is stopped after each.
+  for s in ["1.0", "1.25", "1.5", "2.0"] {
+    sessionfont ("{ scale: " + $s + " }")
+    launch softupdate
+    log ("noticecheck: software update at " + $s)
+    sleep 3500
+    unit-stop softupdate
+    sleep 800
+  }
   sessionfont "{ scale: 1.5 }"
 
   # One kept for the next session: it is in the home when this ends.

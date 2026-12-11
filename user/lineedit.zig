@@ -1,7 +1,24 @@
 //! A line editor for the console byte pipe: cursor movement, history,
-//! kill/yank-free editing keys, and tab completion through a host
-//! callback. Terminal-agnostic beyond the basics every terminal speaks
-//! (CR, backspace, CSI arrows/home/end/delete, clear-to-EOL).
+//! the Emacs editing keys (with one kill buffer), and tab completion
+//! through a host callback. Terminal-agnostic beyond the basics every
+//! terminal speaks (CR, backspace, CSI arrows/home/end/delete,
+//! clear-to-EOL, and Alt as Esc before the key).
+//!
+//! The keys (docs/msh-shell.md lists them for users):
+//!   Ctrl-A / Home, Ctrl-E / End      start, end of the line
+//!   Ctrl-B / Left, Ctrl-F / Right    a character
+//!   Alt-B / Ctrl-Left / Alt-Left     a word back
+//!   Alt-F / Ctrl-Right / Alt-Right   a word on
+//!   Backspace, Ctrl-D / Delete       the character before, under the cursor
+//!   Ctrl-W / Alt-Backspace           cut the word before the cursor
+//!   Alt-D                            cut the word after it
+//!   Ctrl-U, Ctrl-K                   cut to the start, to the end
+//!   Ctrl-Y                           put back what was cut last
+//!   Up / Ctrl-P, Down / Ctrl-N       history; Ctrl-R searches it
+//!   Ctrl-L                           clear the screen; Tab completes
+//!   Ctrl-C                           abandon the line
+//! Words are runs of anything but a space, as in the desktop's fields.
+//! Output is written once for each batch of keys read (`put`/`flush`).
 //!
 //! History is text: the lines, oldest first, each ended by a newline,
 //! in a fixed buffer whose oldest lines make room for new ones. That
@@ -69,6 +86,12 @@ pub const Editor = struct {
     /// The terminal's width, once it has answered; 0: it has not, and
     /// nothing is drawn below the prompt's line.
     cols: usize = 0,
+    /// What was last cut (Ctrl-W, Ctrl-U, Ctrl-K, Alt-D), for Ctrl-Y.
+    kill: [max_line]u8 = undefined,
+    kill_len: usize = 0,
+    /// Output not yet written (see `put`).
+    out: [4096]u8 = undefined,
+    out_len: usize = 0,
 
     /// Edit one line. Returns the line (empty on ctrl-c). The prompt is
     /// printed here so redraws can reproduce it.
@@ -78,27 +101,48 @@ pub const Editor = struct {
         e.hist_pos = e.hist_len;
         e.esc = .none;
         e.searching = false;
-        e.io.write(e.io.ctx, e.prompt);
+        e.put(e.prompt);
         var chunk: [64]u8 = undefined;
         while (true) {
+            // What the keys so far drew goes out before waiting for more:
+            // one write a batch of keys, not one a piece of a redraw.
+            e.flush();
             const n = e.io.read(e.io.ctx, &chunk);
             for (chunk[0..n]) |c| {
                 switch (e.key(c)) {
                     .none => {},
                     .done => {
-                        e.io.write(e.io.ctx, "\r\n");
+                        e.put("\r\n");
+                        e.flush();
                         e.remember();
                         const k = @min(e.len, out.len);
                         @memcpy(out[0..k], e.buf[0..k]);
                         return k;
                     },
                     .cancel => {
-                        e.io.write(e.io.ctx, "^C\r\n");
+                        e.put("^C\r\n");
+                        e.flush();
                         return 0;
                     },
                 }
             }
         }
+    }
+
+    /// Output, held until the keys in hand are handled (`flush`): the
+    /// terminal draws once for what one key changed, however many pieces
+    /// the change is written in (the search list is dozens).
+    fn put(e: *Editor, bytes: []const u8) void {
+        if (e.out_len + bytes.len > e.out.len) e.flush();
+        if (bytes.len > e.out.len) return e.io.write(e.io.ctx, bytes);
+        @memcpy(e.out[e.out_len..][0..bytes.len], bytes);
+        e.out_len += bytes.len;
+    }
+
+    fn flush(e: *Editor) void {
+        if (e.out_len == 0) return;
+        e.io.write(e.io.ctx, e.out[0..e.out_len]);
+        e.out_len = 0;
     }
 
     const Outcome = enum { none, done, cancel };
@@ -110,9 +154,20 @@ pub const Editor = struct {
                     e.esc = .csi;
                     e.csi_arg = 0;
                     e.csi_first = 0;
-                } else {
-                    e.esc = .none;
-                    if (e.searching) e.searchEnd(false);
+                    return .none;
+                }
+                e.esc = .none;
+                if (e.searching) {
+                    e.searchEnd(false);
+                    return .none;
+                }
+                // Alt chords, as terminals send them (Esc, then the key).
+                switch (c) {
+                    'b', 'B' => e.moveTo(wordLeft(e.buf[0..e.len], e.cursor)),
+                    'f', 'F' => e.moveTo(wordRight(e.buf[0..e.len], e.cursor)),
+                    'd', 'D' => e.cut(e.cursor, killRight(e.buf[0..e.len], e.cursor)),
+                    0x7f, 0x08 => e.cut(wordLeft(e.buf[0..e.len], e.cursor), e.cursor),
+                    else => {},
                 }
                 return .none;
             },
@@ -147,13 +202,18 @@ pub const Editor = struct {
                 switch (c) {
                     'A' => e.histMove(true),
                     'B' => e.histMove(false),
-                    'C' => if (e.cursor < e.len) {
+                    // `CSI 1;5C` is Ctrl-Right, `CSI 1;3C` Alt-Right: a word.
+                    'C' => if (e.csi_arg == 5 or e.csi_arg == 3) {
+                        e.moveTo(wordRight(e.buf[0..e.len], e.cursor));
+                    } else if (e.cursor < e.len) {
                         e.cursor += 1;
-                        e.io.write(e.io.ctx, "\x1b[C");
+                        e.put("\x1b[C");
                     },
-                    'D' => if (e.cursor > 0) {
+                    'D' => if (e.csi_arg == 5 or e.csi_arg == 3) {
+                        e.moveTo(wordLeft(e.buf[0..e.len], e.cursor));
+                    } else if (e.cursor > 0) {
                         e.cursor -= 1;
-                        e.io.write(e.io.ctx, "\x1b[D");
+                        e.put("\x1b[D");
                     },
                     'H' => e.home(),
                     'F' => e.end(),
@@ -207,23 +267,23 @@ pub const Editor = struct {
             0x05 => e.end(),
             0x02 => if (e.cursor > 0) {
                 e.cursor -= 1;
-                e.io.write(e.io.ctx, "\x1b[D");
+                e.put("\x1b[D");
             },
             0x06 => if (e.cursor < e.len) {
                 e.cursor += 1;
-                e.io.write(e.io.ctx, "\x1b[C");
+                e.put("\x1b[C");
             },
-            0x0b => { // ctrl-k: kill to end
-                e.len = e.cursor;
-                e.redraw();
-            },
-            0x15 => { // ctrl-u: kill line
-                e.len = 0;
-                e.cursor = 0;
-                e.redraw();
-            },
+            0x0b => e.cut(e.cursor, e.len), // ctrl-k: to the end
+            0x15 => e.cut(0, e.cursor), // ctrl-u: to the start
+            0x17 => e.cut(wordLeft(e.buf[0..e.len], e.cursor), e.cursor), // ctrl-w: the word before
+            0x19 => e.yank(), // ctrl-y: what was cut
+            // ctrl-d: the character under the cursor; on an empty line,
+            // nothing (it does not end the shell: `exit` does).
+            0x04 => e.deleteAt(),
+            0x10 => e.histMove(true), // ctrl-p
+            0x0e => e.histMove(false), // ctrl-n
             0x0c => { // ctrl-l: clear screen
-                e.io.write(e.io.ctx, "\x1b[2J\x1b[H");
+                e.put("\x1b[2J\x1b[H");
                 e.redraw();
             },
             0x09 => e.complete(),
@@ -241,7 +301,7 @@ pub const Editor = struct {
         e.len += 1;
         e.cursor += 1;
         if (e.cursor == e.len) {
-            e.io.write(e.io.ctx, &[_]u8{c});
+            e.put(&[_]u8{c});
         } else e.redraw();
     }
 
@@ -249,6 +309,32 @@ pub const Editor = struct {
         if (e.cursor >= e.len) return;
         for (e.cursor..e.len - 1) |i| e.buf[i] = e.buf[i + 1];
         e.len -= 1;
+        e.redraw();
+    }
+
+    /// Cut [lo, hi) into the kill buffer and redraw.
+    fn cut(e: *Editor, lo: usize, hi: usize) void {
+        if (hi <= lo) return;
+        e.kill_len = hi - lo;
+        @memcpy(e.kill[0..e.kill_len], e.buf[lo..hi]);
+        std.mem.copyForwards(u8, e.buf[lo..], e.buf[hi..e.len]);
+        e.len -= hi - lo;
+        e.cursor = lo;
+        e.redraw();
+    }
+
+    fn yank(e: *Editor) void {
+        if (e.kill_len == 0 or e.len + e.kill_len > max_line) return;
+        std.mem.copyBackwards(u8, e.buf[e.cursor + e.kill_len .. e.len + e.kill_len], e.buf[e.cursor..e.len]);
+        @memcpy(e.buf[e.cursor..][0..e.kill_len], e.kill[0..e.kill_len]);
+        e.len += e.kill_len;
+        e.cursor += e.kill_len;
+        e.redraw();
+    }
+
+    fn moveTo(e: *Editor, at: usize) void {
+        if (at == e.cursor) return;
+        e.cursor = at;
         e.redraw();
     }
 
@@ -264,14 +350,14 @@ pub const Editor = struct {
 
     /// Repaint the prompt + line and put the cursor back.
     fn redraw(e: *Editor) void {
-        e.io.write(e.io.ctx, "\r");
-        e.io.write(e.io.ctx, e.prompt);
-        e.io.write(e.io.ctx, e.buf[0..e.len]);
-        e.io.write(e.io.ctx, "\x1b[K");
+        e.put("\r");
+        e.put(e.prompt);
+        e.put(e.buf[0..e.len]);
+        e.put("\x1b[K");
         if (e.cursor < e.len) {
             var seq: [16]u8 = undefined;
             const n = fmtCsi(&seq, e.len - e.cursor, 'D');
-            e.io.write(e.io.ctx, seq[0..n]);
+            e.put(seq[0..n]);
         }
     }
 
@@ -399,7 +485,7 @@ pub const Editor = struct {
         // that answers (`CSI row ; col R`, read like any key) has a
         // width and can be drawn below the prompt; one that does not
         // never says so, and nothing waits for it.
-        e.io.write(e.io.ctx, "\x1b[999C\x1b[6n");
+        e.put("\x1b[999C\x1b[6n");
         e.searchFind();
     }
 
@@ -456,47 +542,46 @@ pub const Editor = struct {
         }
         e.cursor = e.len;
         e.hist_pos = e.hist_len;
-        e.io.write(e.io.ctx, "\r");
-        if (e.cols != 0) e.io.write(e.io.ctx, "\x1b[J");
+        e.put("\r");
+        if (e.cols != 0) e.put("\x1b[J");
         e.redraw();
     }
 
     const search_prompt = "search> ";
 
     fn searchDraw(e: *Editor) void {
-        const w = e.io.write;
         const q = e.query[0..e.query_len];
-        w(e.io.ctx, "\r");
-        w(e.io.ctx, search_prompt);
-        w(e.io.ctx, q);
+        e.put("\r");
+        e.put(search_prompt);
+        e.put(q);
         if (e.cols == 0) {
             // One line: the chosen match after the words.
             if (e.n_shown > 0) {
-                w(e.io.ctx, "  ->  ");
-                w(e.io.ctx, e.entry(e.shown[e.sel]));
-            } else if (e.query_len > 0) w(e.io.ctx, "  (nothing)");
-            w(e.io.ctx, "\x1b[K");
+                e.put("  ->  ");
+                e.put(e.entry(e.shown[e.sel]));
+            } else if (e.query_len > 0) e.put("  (nothing)");
+            e.put("\x1b[K");
             return;
         }
-        w(e.io.ctx, "\x1b[K");
+        e.put("\x1b[K");
         // The matches under it, each cut to the width so that none
         // wraps and the way back up is a known number of lines.
-        w(e.io.ctx, "\r\n\x1b[J");
+        e.put("\r\n\x1b[J");
         var lines: usize = 1;
         if (e.n_shown == 0) {
-            w(e.io.ctx, "  (nothing)");
+            e.put("  (nothing)");
         } else for (e.shown[0..e.n_shown], 0..) |s, i| {
             if (i != 0) {
-                w(e.io.ctx, "\r\n");
+                e.put("\r\n");
                 lines += 1;
             }
-            w(e.io.ctx, if (i == e.sel) "> " else "  ");
-            w(e.io.ctx, cutTo(e.entry(s), e.cols - 3));
+            e.put(if (i == e.sel) "> " else "  ");
+            e.put(cutTo(e.entry(s), e.cols - 3));
         }
         var seq: [16]u8 = undefined;
-        w(e.io.ctx, seq[0..fmtCsi(&seq, lines, 'A')]);
-        w(e.io.ctx, "\r");
-        w(e.io.ctx, seq[0..fmtCsi(&seq, search_prompt.len + chars(q), 'C')]);
+        e.put(seq[0..fmtCsi(&seq, lines, 'A')]);
+        e.put("\r");
+        e.put(seq[0..fmtCsi(&seq, search_prompt.len + chars(q), 'C')]);
     }
 
     // --------------------------------------------------------- completion
@@ -535,12 +620,12 @@ pub const Editor = struct {
             return;
         }
         // Ambiguous: show the candidates, then repaint the line.
-        e.io.write(e.io.ctx, "\r\n");
+        e.put("\r\n");
         for (cands[0..n], lens[0..n]) |c, l| {
-            e.io.write(e.io.ctx, c[0..l]);
-            e.io.write(e.io.ctx, "  ");
+            e.put(c[0..l]);
+            e.put("  ");
         }
-        e.io.write(e.io.ctx, "\r\n");
+        e.put("\r\n");
         e.redraw();
     }
 
@@ -556,6 +641,34 @@ pub const Editor = struct {
         e.redraw();
     }
 };
+
+// Words are what the desktop's text fields take them to be
+// (lib/ui/text.zig): runs of anything but a space.
+
+/// The start of the word before `at` (spaces before it skipped first).
+pub fn wordLeft(text: []const u8, at: usize) usize {
+    var p = at;
+    while (p > 0 and text[p - 1] == ' ') p -= 1;
+    while (p > 0 and text[p - 1] != ' ') p -= 1;
+    return p;
+}
+
+/// The start of the word after the one `at` is in.
+pub fn wordRight(text: []const u8, at: usize) usize {
+    var p = at;
+    while (p < text.len and text[p] != ' ') p += 1;
+    while (p < text.len and text[p] == ' ') p += 1;
+    return p;
+}
+
+/// The end of the next word (spaces before it skipped first): what
+/// Alt-D cuts.
+pub fn killRight(text: []const u8, at: usize) usize {
+    var p = at;
+    while (p < text.len and text[p] == ' ') p += 1;
+    while (p < text.len and text[p] != ' ') p += 1;
+    return p;
+}
 
 /// Characters in UTF-8 text (what a terminal's cursor moves by).
 fn chars(text: []const u8) usize {
@@ -779,4 +892,55 @@ test "the same line many times in history is listed once" {
     var b: [max_line]u8 = undefined;
     _ = f.line(&e, "\x12\x07\r", &b);
     try std.testing.expectEqual(@as(usize, 2), e.n_shown);
+}
+
+test "word keys: Ctrl-W, Alt-Backspace, Alt-D, and moving by words" {
+    var f: Fake = .{};
+    var e = f.editor();
+    var b: [max_line]u8 = undefined;
+    // Ctrl-W cuts the word before the cursor and the spaces after it.
+    try std.testing.expectEqualStrings("ls ", f.line(&e, "ls some/path  \x17\r", &b));
+    // Alt-Backspace (Esc DEL) is the same.
+    try std.testing.expectEqualStrings("cat ", f.line(&e, "cat a.txt\x1b\x7f\r", &b));
+    // Alt-B twice, then Alt-D: the word under the cursor goes.
+    try std.testing.expectEqualStrings("one  three", f.line(&e, "one two three\x1bb\x1bb\x1bd\r", &b));
+    // Ctrl-Left (CSI 1;5D) to "two", Ctrl-Right (CSI 1;5C) to "three", insert.
+    try std.testing.expectEqualStrings("one two Xthree", f.line(&e, "one two three\x1b[1;5D\x1b[1;5D\x1b[1;5CX\r", &b));
+    // Alt-F from the start lands on the next word's start.
+    try std.testing.expectEqualStrings("a Xb", f.line(&e, "a b\x01\x1bfX\r", &b));
+}
+
+test "cut to start and end, put back, delete under the cursor" {
+    var f: Fake = .{};
+    var e = f.editor();
+    var b: [max_line]u8 = undefined;
+    // Ctrl-U cuts only what is before the cursor.
+    try std.testing.expectEqualStrings("world", f.line(&e, "hello world\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x15\r", &b));
+    // Ctrl-K cuts to the end; Ctrl-Y puts it back at the start.
+    try std.testing.expectEqualStrings("worldhello ", f.line(&e, "hello world\x1bb\x0b\x01\x19\r", &b));
+    // Ctrl-D deletes under the cursor; on an empty line it does nothing.
+    try std.testing.expectEqualStrings("ab", f.line(&e, "axb\x1b[D\x1b[D\x04\r", &b));
+    try std.testing.expectEqualStrings("", f.line(&e, "\x04\r", &b));
+    // Ctrl-P / Ctrl-N walk the history.
+    try std.testing.expectEqualStrings("ab", f.line(&e, "\x10\x10\x0e\r", &b));
+}
+
+test "a key's drawing is one write: the search list is not dozens" {
+    const Count = struct {
+        var writes: usize = 0;
+        fn write(_: *anyopaque, _: []const u8) void {
+            writes += 1;
+        }
+    };
+    var f: Fake = .{};
+    var e = f.editor();
+    e.io.write = Count.write;
+    e.loadHistory("fetch a\nfetch b\nfetch c\nfetch d\nfetch e\nfetch f\nfetch g\nfetch h\n");
+    var b: [max_line]u8 = undefined;
+    f.keys = "\x12\x1b[24;80Rf\r\r";
+    f.at = 0;
+    Count.writes = 0;
+    _ = e.readLine(&b);
+    // A write per key read (Fake gives one byte a read), never more.
+    try std.testing.expect(Count.writes <= f.keys.len + 1);
 }

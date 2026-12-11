@@ -29,6 +29,28 @@ pub fn out(s: []const u8) void {
     }
 }
 
+/// Text for a terminal: each '\n' written as "\r\n", in pieces as large
+/// as the console takes, never a line (or a byte) at a time. Every write
+/// is a message, and a terminal window draws for each: a forty-row table
+/// was 86 of them from msh, and a script's output one a byte (2026-12-10).
+pub fn text(s: []const u8) void {
+    var buf: [2048]u8 = undefined;
+    var n: usize = 0;
+    for (s) |c| {
+        if (n + 2 > buf.len) {
+            out(buf[0..n]);
+            n = 0;
+        }
+        if (c == '\n') {
+            buf[n] = '\r';
+            n += 1;
+        }
+        buf[n] = c;
+        n += 1;
+    }
+    if (n > 0) out(buf[0..n]);
+}
+
 pub const Line = struct {
     buf: [256]u8 = undefined,
     n: usize = 0,

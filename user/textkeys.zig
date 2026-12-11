@@ -28,6 +28,7 @@ pub fn textCommand(ch: u8) ?ui.text.Command {
         11 => .kill_to_end,
         21 => .kill_to_start,
         23, k.delete_word => .kill_word,
+        k.delete_word_right => .kill_word_right,
         25 => .yank,
         26, k.undo => .undo,
         k.redo => .redo,

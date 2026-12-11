@@ -6372,7 +6372,9 @@ Run `zig build run-gui -Dgui-profile=gui` for the gallery.
 
 **Adaptive viewports (2026-09-12).** Every ordinary GUI tree is enclosed in an
 implicit vertical viewport below the chrome, bounded by the actual window
-height. Explicit `{ kind: "scroll", id, h, child }` viewports nest inside it.
+height. Explicit `{ kind: "scroll", id, h, child }` viewports nest inside it
+(`lines: N` in place of `h`: room for N lines of body text at the scale in
+force, 2026-12-10).
 Their pixel offsets belong to the runtime and persist by ID across redraws;
 measurement remains side-effect-free. Scroll extents are recomputed and
 clamped after layout changes. The raster boundary translates logical Y
@@ -8581,6 +8583,142 @@ runner's `readLog` kept two copies of the whole log per poll and never
 let either go, and the notices drill's long log, polled beside it, ran
 the runner short until a read came back empty. The raw copy is freed
 now, and the notices drill's polling reads free their own.
+
+### The Terminal's drawing, the prompt's keys, scripts by path (as built, 2026-12-10)
+
+A round of fixes from using the desktop on the Pi: the Terminal drew
+slowly enough to watch, Alt-Tab and the dock did not bring a window
+forward, `run` found nothing in the Terminal, and the prompt lacked the
+word keys.
+
+**What the Terminal's drawing cost, measured.** `term` keeps a tally
+of each burst of output (from the first write after the shell last
+asked for a key to the next time it asks): writes, renders, frames
+committed, damage committed, rows and cells painted, font-service
+calls. It is always counted; one line a burst is logged when the boot
+says `debug=term` (the `terminal` drill does). The drill's workloads,
+aarch64 under TCG on the dev machine (counts transfer to the Pi; the
+milliseconds do not):
+
+| Workload | Before | After |
+|---|---|---|
+| a 40-row table (`range 0 40 \| map {…}`) | 86 writes, 86 renders, 86 frames, 132.8 MB damage, 28,112 cells, 338 ms | 3 writes, 2 renders, 2 frames, 1.5 MB, 346 cells, 15 ms |
+| one key typed into the Ctrl-R search over 50 lines | 31 writes, 31 frames, 47.9 MB damage, ~7,400 cells, ~116 ms | 1 write, 1 frame, 59 KB (one row), ~10 cells, 1 ms |
+| five keys into that search | 155 frames, 239 MB, 36,900 cells, 581 ms | 5 frames, 0.8 MB, 143 cells, 7 ms |
+| one key echoed at the prompt | 1 frame, 1.5 MB, ~240 cells, 6 ms | 1 frame, 59 KB, ~6 cells, 1 ms |
+
+Glyphs were never the problem: the cache keyed by byte served every
+glyph after the first boot of each (0 font calls a burst). What
+dominated was that **every write repainted every cell and committed the
+whole window**, and that the writers wrote in small pieces: the shell's
+line editor wrote each piece of a redraw separately (the search list:
+31 writes a key), msh's `printText` wrote each line and then its
+`\r\n` separately, and `mshrun` and `ls` wrote their text **one byte a
+message**. Three fixes, each where the cost was:
+
+- *The writers.* The line editor gathers what one batch of keys draws
+  and writes it once (`put`/`flush`, user/lineedit.zig; a host test
+  pins it); `tty.text` writes text in pieces as large as the console
+  takes, and msh, `mshrun` and `ls` use it.
+- *The terminal paints only what changed.* It remembers each row as
+  painted (its text, the selected cells, the cursor) and a render works
+  every visible row out from the model and paints only those that
+  differ; the commit names those rows (the compositor already
+  recomposed only a commit's damage). A glyph is clipped to its own
+  row, since a row is now painted alone. Anything that makes the screen
+  unknown (a new surface, a resize, the chrome redrawn) paints it all.
+  Scrolling still repaints every row: a scroll is a change to every
+  row, and a blit would need the compositor's help.
+- *A frame at most every 16 ms.* The first write after a quiet spell
+  is drawn at once (a key's echo waits for nothing); writes within the
+  next 16 ms are folded into one frame, drawn when the timer (the
+  kernel's 10 ms tick, on the notification the input reader already
+  rings) fires or the shell asks for a key, whichever is first. The
+  full-screen console seat (mode 0) has no timer and draws each write;
+  it is a drill's seat, not the desktop's.
+
+**Lesson.** A message is the unit of cost across a domain boundary, and
+a drawing client pays for each one with a frame. Batch at the writer,
+damage at the painter, pace at the frame: any one alone would have left
+the other two visible on the Pi.
+
+**The prompt's keys** (user/lineedit.zig, host-tested): Ctrl-W and
+Alt-Backspace cut the word before the cursor, Alt-D the word after,
+Ctrl-U to the start (it emptied the whole line), Ctrl-K to the end,
+Ctrl-Y puts the last cut back; Ctrl-Left/Right and Alt-B/F move by
+words; Ctrl-D deletes under the cursor and does nothing on an empty
+line; Ctrl-P/N walk the history. A word is a run of non-spaces, the
+desktop fields' rule. On a serial console the user's terminal sends
+these as `Esc b`, `Esc [1;5D` and the like; in the Terminal window the
+seat's private word keys (`word_left`, `delete_word`, and a new
+`delete_word_right`, which the decoder now makes of Alt-B/F/D and
+Ctrl-Left/Right too) become the same bytes at the terminal boundary
+(`shared.keyboard.terminal`). The desktop's fields take Alt-D as
+`kill_word_right`.
+
+| Key | Before | After |
+|---|---|---|
+| Ctrl-W, Alt-Backspace | nothing (Alt-Backspace dropped by the Terminal) | cut word before |
+| Alt-D | nothing | cut word after |
+| Ctrl-U | emptied the whole line | cut to the start |
+| Ctrl-K, Ctrl-A/E, Home/End, Ctrl-L, Ctrl-R, Up/Down | as now | unchanged |
+| Ctrl-Y | nothing | put back the last cut |
+| Ctrl-Left/Right, Alt-B/F, Alt-Left/Right | one character, or nothing | a word |
+| Ctrl-D | nothing | delete under the cursor; nothing on an empty line (as before) |
+| Ctrl-P/N | only inside the search | history, as Up/Down |
+
+**Scripts by path.** A command name that holds a `/` or ends in `.msh`,
+when no command or function answers to it, is taken by msh for a script
+in its view and run as `run mshrun PATH WORDS…` (its own domain and
+budget); `source` stays the in-shell form. The language and grammar
+already read such a word as a name; nothing in them changed, and the
+lint does not flag it (it does not judge command names). The words
+after the path reach the script as `$args`, a list of strings (empty in
+a unit's script and a sourced one). They travel in a new boot message,
+`arg_text` (a buffer handed with the message, at most 1024 bytes,
+NUL-separated words), which also carries any path longer than the 24
+bytes `arg` holds: `run` used to cut a path at 24 bytes without a word,
+and a unit's `script:` likewise. Its `in_view` flag says the path is
+one a person named in the caller's view, and `mshrun` then reads it
+there only; a unit's `script:` keeps archive-first.
+
+**`run` in the Terminal.** The Terminal's unit gave its shell no
+system store, so `run`, `use NAME`, `install` and now a typed script
+found nothing and answered a bare `err not_found`. The unit has the
+store; `mshlint` refuses a session's shell unit without one; and a
+`run` that finds nothing still answers `err not_found` but says on the
+console which stores were looked in and whether the system's was given.
+
+**Alt-Tab and the dock.** Alt-Tab moved the keyboard to the next window
+and left it where it was in the stack: a covered window took the keys
+unseen. It now brings it forward (`showWindow`: raise, focus, its dialog
+in front), skipping surfaces that take no keys and the top layer, and
+logs `comp: switch to TITLE`. The order is still the slots': the
+compositor is handed keys, never the Alt key's release, so there is no
+moment to commit a most-recently-used walk. The dock's pill did nothing
+for the Terminal because **the Terminal never named its window**: the
+pill's `toggle-window Terminal` found no window titled so, and the dock
+fell back to `launch`, which for a running app raises nothing. It names
+itself now (which also lets Alt-Tab reach it and its menus take the
+bar). A toggle logs which branch it took and why (`in front: …,
+focused: …`), and a toggle naming no window says so.
+
+**Software Update's window (2026-12-10).** On the Pi (1.0x, 1920x1080)
+it opened with a gap of empty space in the middle and, after a check,
+the server's box cut off at the bottom with a scrollbar on the window.
+The window is sized by its first content; the headline then grew a line
+(a real version, `2026.12.10.0455-4fd5629`, wraps "… is running. The
+server has nothing newer." at 720 px) above a status region of a fixed
+150 px. The region was in pixels, so it was six lines of dead space at
+1.0x and three at 2.0x. Now the headline and what is said under it share
+one scroll region sized in lines (`lines: 5`, a new key on `scroll`:
+N lines of body text at the scale in force), so the window's height no
+longer depends on the state: the drills' window at 1.0x is 402 px where
+it was 490, and a long change list or error scrolls inside the region.
+The cause was the app's layout plus a general one (pixel heights do
+not follow the text scale); the other apps' fixed `h:` heights (lists
+in Disks, Logs, Users, Permissions, Settings, Calendar, Calculator) were
+not converted or looked at scale by scale in this round.
 
 ### Time zones (as built, 2026-12-09)
 

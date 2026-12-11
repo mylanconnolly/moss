@@ -963,7 +963,12 @@ fn readKey() u8 {
     };
 }
 
-/// Move focus to the next surface (by id, wrapping) — Alt-Tab's job.
+/// Move focus to the next window (by id, wrapping) — Alt-Tab's job — and
+/// bring it to the front: a window that has the keys and is covered is
+/// a window typed into blind (2026-12-10: focus moved, z did not). The
+/// order is the slots', not the most recently used: the keyboard service
+/// hands this compositor keys, never the Alt key's release, so there is
+/// no "Alt let go" to end a walk through a recency list on.
 fn cycleFocus(chan_h: u64) void {
     // Focus never leaves a login surface: a trusted prompt keeps the
     // keyboard (secure attention), and its Tab is its own (field
@@ -985,17 +990,18 @@ fn cycleFocus(chan_h: u64) void {
         id = (id % max_surfaces) + 1; // 1..max_surfaces, wrapping
         const sf = findSurface(id) orelse continue;
         if (any_window and sf.title_len == 0 and !sf.trusted) continue;
-        if (sf.no_focus) continue;
-        if (sf.hidden) {
-            // Switching to a minimized window restores it — the dock
-            // pill's restore, by keyboard: unhide, raise, and wake the
-            // owner to repaint (kind 3), exactly as restore_titled does.
-            sf.hidden = false;
-            raiseSurface(id);
-            wakeReader(chan_h, sf.owner, id, 3);
-            _ = usys.log(comp_log, "comp: switch restored");
-        }
-        focused = id;
+        // Never a surface that takes no keys, nor one in the top layer
+        // (a notice banner): those are not windows to switch to.
+        if (sf.no_focus or sf.top) continue;
+        if (id == focused) return;
+        const was_hidden = sf.hidden;
+        // Switching to a minimized window restores it — the dock pill's
+        // restore, by keyboard: unhide, raise, focus, and wake the owner
+        // to repaint (kind 3). A covered one is raised and focused.
+        showWindow(chan_h, id);
+        var lb: [64]u8 = undefined;
+        _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: switch to {s}{s}", .{ sf.title[0..sf.title_len], if (was_hidden) " (restored)" else "" }) catch "comp: switch");
+        if (was_hidden) _ = usys.log(comp_log, "comp: switch restored");
         return;
     }
 }
@@ -1232,10 +1238,8 @@ fn dispatchKeys(chan_h: u64) void {
             // wakes only its owner, never the previously focused application.
         }
         if (c == key_switch_focus) {
-            const before = focused;
-            cycleFocus(chan_h);
+            cycleFocus(chan_h); // composites what it changed (showWindow)
             keyRingPop();
-            if (focused != before) _ = composite();
             continue; // reserved even with only one window
         }
         const sf = findSurface(focused) orelse {
@@ -2031,14 +2035,31 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 // The desktop's control badge only — unlike a restore,
                 // this can hide a window, which no client may do to another.
                 const hit = surfaceByTitle(q.a, q.b);
+                if (badge == control_badge and hit == 0) {
+                    // Said, since the dock then launches instead, and a
+                    // launch of what is running raises nothing: a window
+                    // that never named itself was this (the Terminal's).
+                    var nb: [24]u8 = undefined;
+                    var lb: [80]u8 = undefined;
+                    _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: toggle {s}: no window has that title", .{shared.wordsToStr(&nb, .{ q.a, q.b, 0 })}) catch "comp: toggle: no such window");
+                }
                 if (badge != control_badge or hit == 0) {
                     _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = if (hit == 0) 14 else 25 } }, 0, token);
                     continue;
                 }
                 const sf = findSurface(hit).?;
-                const hide = !sf.hidden and topmostWindow() == hit;
-                var lb: [64]u8 = undefined;
-                _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: toggle {s}: {s}", .{ sf.title[0..sf.title_len], if (hide) "hide" else if (sf.hidden) "show" else "raise" }) catch "comp: toggle");
+                const front = topmostWindow();
+                const hide = !sf.hidden and front == hit;
+                // Which branch, and why: the window in front by z (not by
+                // focus) decides between hiding and raising.
+                var lb: [112]u8 = undefined;
+                const front_title = if (findSurface(front)) |f| f.title[0..f.title_len] else "";
+                _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "comp: toggle {s}: {s} (in front: {s}, focused: {s})", .{
+                    sf.title[0..sf.title_len],
+                    if (hide) "hide" else if (sf.hidden) "show" else "raise",
+                    if (front_title.len > 0) front_title else "an untitled surface",
+                    if (focused == hit) "it" else "another",
+                }) catch "comp: toggle");
                 if (hide) {
                     sf.hidden = true;
                     // Its dialog goes with it: a panel left floating for a

@@ -8075,6 +8075,11 @@ test "errors carry messages" {
     try std.testing.expectError(Error.Syntax, it.run("if true { echo x"));
     try expectRuntime(it, "1 / 0", "division by zero");
     try expectRuntime(it, "$nope", "unknown variable $nope");
+    // A script's path is a command name like any other: it reaches the
+    // host whole, which may take it for a file (the shell does).
+    try expectRuntime(it, "./x.msh a b", "unknown command './x.msh'");
+    try expectRuntime(it, "data/test.msh", "unknown command 'data/test.msh'");
+    try expectRuntime(it, "[1] | scripts/f.msh 1", "unknown command 'scripts/f.msh'");
 }
 
 test "strong typing: nothing coerces" {

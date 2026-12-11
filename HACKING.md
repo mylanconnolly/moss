@@ -489,6 +489,13 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   beside the UCD. `zig build test262 -- test/language test/built-ins
   test/annexB` asserts the floors in `tools/test262.zig`.
 
+- A slow window, measured: boot with `debug=term` (the `terminal` row
+  does) and the Terminal logs one `term: burst` line for each burst of
+  output — writes, renders, frames, KB of damage, rows and cells
+  painted, font calls, milliseconds. Counts transfer between QEMU and
+  the Pi; milliseconds do not. The same shape (count at the boundary,
+  say it under `debug=`) is how to find what a client pays per message.
+
 - One OS test by hand, without the whole gate: `zig build -D<name>-test`
   then `zig-out/bin/moss-check <name> zig-out/bin/moss-kernel.bin`
   (the runner is installed alongside the kernel). Logs land in

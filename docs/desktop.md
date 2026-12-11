@@ -268,7 +268,8 @@ its first frame; a picture of more than about twelve megapixels, or a
 file over 48 MB, is refused with a sentence saying so.
 
 An application that is running has a lit pill on the dock; clicking
-the pill brings its window forward, or back from minimized.
+the pill brings its window forward, or back from minimized. Clicking
+it while the window is already in front minimizes it.
 
 ## Windows
 
@@ -284,7 +285,7 @@ to the window that has the keyboard, and change as you switch.
 
 | Keys | What they do |
 |---|---|
-| `Alt`+`Tab` | The next window; brings back a minimized one. |
+| `Alt`+`Tab` | The next window, brought to the front; brings back a minimized one. Windows are taken in the order they opened, not the order last used. |
 | `Cmd`+`Space` | The list of applications. |
 | `F10` | Move to the menu bar; arrows and `Enter` from there. |
 | `Cmd`+`W` | Close the window. |
@@ -295,6 +296,8 @@ to the window that has the keyboard, and change as you switch.
 | `Cmd`+`F` | Find. `Alt`+`Cmd`+`F` replaces. |
 | `Ctrl`+`Tab`, `Shift`+`Ctrl`+`Tab` | The next and previous tab. |
 | `Tab`, `Shift`+`Tab` | The next and previous control in a window. |
+| `Alt`+`Left`, `Alt`+`Right` (or `Ctrl`+) | In a text field, a word back, a word on. |
+| `Ctrl`+`W`, `Alt`+`Backspace`, `Alt`+`D` | In a text field, cut the word before, the word after. |
 
 A key held down repeats after a moment.
 
@@ -322,6 +325,13 @@ pages; `help desktop` is this one.
 | Middle-click | Paste. |
 | `Ctrl`+`R` | Search the commands you have typed before. Type to narrow, arrows to choose, `Enter` to take one, `Ctrl`+`G` to cancel. |
 | `Tab` | Complete a command or a file's name. |
+| `Ctrl`+`W`, `Alt`+`Backspace`; `Alt`+`D` | Cut the word before the cursor; the word after. |
+| `Ctrl`+`Left`/`Right`, `Alt`+`B`/`F` | Move by words. `Ctrl`+`A`/`E`, `Home`/`End`: the start, the end. |
+| `Ctrl`+`U`, `Ctrl`+`K`, `Ctrl`+`Y` | Cut to the start, to the end; put back what was cut. |
+| `data/test.msh`, `./x.msh WORDS` | Run a script of yours as a program (as `run mshrun`). |
+
+The prompt's editing keys are listed in full under [msh at the
+prompt](msh-shell.md#the-line-editor).
 
 See [the shell](shell.md) for the language.
 

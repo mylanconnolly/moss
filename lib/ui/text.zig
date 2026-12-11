@@ -32,6 +32,8 @@ pub const Command = union(enum) {
     kill_to_start,
     /// Emacs C-w: the word before the caret, into the kill buffer.
     kill_word,
+    /// Emacs M-d: the word after the caret (to its end), into the kill buffer.
+    kill_word_right,
     /// Emacs C-y: insert the kill buffer.
     yank,
     undo,
@@ -198,6 +200,13 @@ pub fn EditorOf(comptime capacity_: usize) type {
             }
             return p;
         }
+        /// The end of the next word, spaces before it skipped (M-d).
+        fn wordEnd(self: *const Self) usize {
+            var p = self.cursor;
+            while (p < self.len and self.buf[p] == ' ') p = self.next(p);
+            while (p < self.len and self.buf[p] != ' ') p = self.next(p);
+            return p;
+        }
         fn erase(self: *Self, lo: usize, hi: usize, save: bool) void {
             if (save and hi > lo) {
                 self.kill_len = hi - lo;
@@ -253,6 +262,7 @@ pub fn EditorOf(comptime capacity_: usize) type {
                 .kill_to_end => self.erase(if (selected) self.low() else self.cursor, if (selected) self.high() else self.len, true),
                 .kill_to_start => self.erase(if (selected) self.low() else 0, self.high(), true),
                 .kill_word => self.erase(if (selected) self.low() else self.word(true), self.high(), true),
+                .kill_word_right => self.erase(self.low(), if (selected) self.high() else self.wordEnd(), true),
                 .yank => self.insert(self.kill[0..self.kill_len]),
                 .undo, .redo => unreachable,
             }
@@ -369,4 +379,15 @@ test "a larger editor keeps the rules; a multi-line one keeps its line breaks" {
     try std.testing.expectEqualStrings("one\ntwo three", e.buf[0..e.len]);
     e.paste("\n");
     try std.testing.expectEqualStrings("one\ntwo three\n", e.buf[0..e.len]);
+}
+
+test "Alt-D cuts the word after the caret, as the shell's prompt does" {
+    var e: Editor = .{};
+    e.seed("one two three");
+    e.apply(.home);
+    e.apply(.word_right);
+    e.apply(.kill_word_right);
+    try std.testing.expectEqualStrings("one  three", e.buf[0..e.len]);
+    e.apply(.yank);
+    try std.testing.expectEqualStrings("one two three", e.buf[0..e.len]);
 }

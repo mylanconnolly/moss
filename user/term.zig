@@ -191,6 +191,47 @@ fn sayCursor() void {
 var said_log: u64 = 0;
 var said_once = false;
 
+// ---------------------------------------------------------------- the tally
+//
+// What a burst of output costs: from the first write after the shell last
+// asked for a key to the next time it asks. Always counted (a few adds);
+// said in the log, one line a burst, only when this program was told to
+// say everything (`debug=term`), the way the fs service says its tallies.
+const Tally = struct {
+    writes: u64 = 0, // ConsReq.write calls from the client
+    bytes: u64 = 0,
+    renders: u64 = 0, // passes over the model
+    frames: u64 = 0, // commits to the compositor
+    damage_px: u64 = 0, // pixels those commits named as changed
+    rows_drawn: u64 = 0, // grid rows painted
+    cells: u64 = 0, // glyph cells painted
+    font_calls: u64 = 0, // layout requests to the font service (cache misses)
+    began_ms: u64 = 0,
+};
+var tally: Tally = .{};
+var tally_open = false;
+
+fn tallyWrite(n: usize) void {
+    if (!tally_open) {
+        tally = .{ .began_ms = usys.nowMs() };
+        tally_open = true;
+    }
+    tally.writes += 1;
+    tally.bytes += n;
+}
+
+/// The client asked for a key: the burst is over. Said when debugging.
+fn tallyEnd() void {
+    if (!tally_open) return;
+    tally_open = false;
+    if (!usys.debugOn()) return;
+    var l: [200]u8 = undefined;
+    _ = usys.log(said_log, std.fmt.bufPrint(&l, "term: burst {d} writes {d} bytes, {d} renders, {d} frames, {d} KB damage, {d} rows {d} cells drawn, {d} font calls, {d} ms", .{
+        tally.writes,      tally.bytes,      tally.renders, tally.frames, tally.damage_px * 4 / 1024,
+        tally.rows_drawn, tally.cells, tally.font_calls, usys.nowMs() -| tally.began_ms,
+    }) catch "term: burst");
+}
+
 fn lenAt(li: usize) usize {
     return line_len[li % scrollback];
 }
@@ -509,6 +550,7 @@ fn fontReady() void {
 /// return its advance (the pen width of a one-glyph run).
 fn layoutOne(b: u8) usize {
     if (font_buf_len == 0) return 0;
+    tally.font_calls += 1;
     font_buf[0] = b;
     return switch (usys.callTyped(shared.FontReq, shared.FontResp, font_chan, .{ .layout = .{ .role = mono_role, .px = mono_px, .len = 1 } }, 0)) {
         .ok => |rep| switch (rep) {
@@ -547,25 +589,32 @@ fn clearRect() void {
     }
 }
 
-/// Blit one glyph into cell (col, row). The rectangle is assumed already
-/// cleared, so this only lays down coverage.
+/// Blit one glyph into cell (col, row). The cell's row is assumed already
+/// cleared, so this only lays down coverage, and nothing is drawn outside
+/// that row: a row is repainted alone, and must not leave marks in the
+/// rows beside it.
 fn drawGlyphAt(col: usize, row: usize, b: u8) void {
+    tally.cells += 1;
+    const row_top = goy + row * cellh;
+    const row_end = @min(row_top + cellh, goy + grid_h);
     if (font_ok) {
         const g = glyphOf(b) orelse return;
-        const baseline = goy + row * cellh + ascent;
+        const baseline = row_top + ascent;
         var r: usize = 0;
         while (r < g.h) : (r += 1) {
+            const dy = @as(i64, @intCast(baseline)) + g.top + @as(i64, @intCast(r));
+            if (dy < @as(i64, @intCast(row_top))) continue;
+            const uy: usize = @intCast(dy);
+            if (uy >= row_end) break;
             const arow = (@as(usize, g.ay) + r) * fatlas_w + g.ax;
             var c: usize = 0;
             while (c < g.w) : (c += 1) {
                 const cov: u32 = fatlas[arow + c];
                 if (cov == 0) continue;
                 const dx = @as(i64, @intCast(gox + col * cellw)) + g.left + @as(i64, @intCast(c));
-                const dy = @as(i64, @intCast(baseline)) + g.top + @as(i64, @intCast(r));
-                if (dx < @as(i64, @intCast(gox)) or dy < @as(i64, @intCast(goy))) continue;
+                if (dx < @as(i64, @intCast(gox))) continue;
                 const ux: usize = @intCast(dx);
-                const uy: usize = @intCast(dy);
-                if (ux >= gox + grid_w or uy >= goy + grid_h) continue;
+                if (ux >= gox + grid_w) continue;
                 px[uy * stride + ux] = cov << 16 | cov << 8 | cov;
             }
         }
@@ -593,38 +642,94 @@ fn fillCell(col: usize, row: usize, word: u32) void {
     }
 }
 
-/// A solid block where the cursor rests.
-fn drawCursorAt(col: usize, row: usize) void {
-    fillCell(col, row, fg);
+/// The background across one whole row of the grid.
+fn clearRow(row: usize) void {
+    var y: usize = 0;
+    while (y < cellh and row * cellh + y < grid_h) : (y += 1) {
+        const base = (goy + row * cellh + y) * stride + gox;
+        @memset(@as([*]u32, @volatileCast(px))[base .. base + grid_w], bg);
+    }
 }
 
-/// Draw the sub-rows of logical line `li` (bytes `b`) that fall inside the
-/// viewport [top, top+rows), washing selected cells first; returns the
-/// display row after this line.
-fn drawLogical(dr0: usize, top: usize, li: usize, b: []const u8) usize {
-    const nsub = wrapRows(b.len);
-    var s: usize = 0;
-    while (s < nsub) : (s += 1) {
-        const dr = dr0 + s;
-        if (dr >= top and dr < top + rows) {
-            const vr = dr - top;
-            const from = s * cols;
-            const to = @min(from + cols, b.len);
-            var c: usize = from;
-            while (c < to) : (c += 1) {
-                if (inSel(li, c)) fillCell(c - from, vr, sel_bg);
-                drawGlyphAt(c - from, vr, b[c]);
-            }
+// ----------------------------------------------------- what is on screen
+//
+// Each row of the grid as it was last painted: its text, the selected
+// cells, the cursor. A render works out each row anew from the model and
+// paints only those that differ, and the commit names only the rows it
+// painted. Before this (2026-12-10) every write repainted every cell and
+// shipped the whole window: a keystroke in the history search was 31 of
+// those, 48 MB of damage. A row too wide to remember is always painted.
+
+const max_rows = 256;
+const max_cols = 512;
+const no_col: u16 = 0xffff;
+const Shown = struct {
+    len: u16 = 0,
+    sel_lo: u16 = 0, // selected cells [sel_lo, sel_hi)
+    sel_hi: u16 = 0,
+    cursor: u16 = no_col,
+    text: [max_cols]u8 = undefined,
+
+    fn same(a: *const Shown, b: *const Shown) bool {
+        return a.len == b.len and a.sel_lo == b.sel_lo and a.sel_hi == b.sel_hi and a.cursor == b.cursor and
+            std.mem.eql(u8, a.text[0..a.len], b.text[0..b.len]);
+    }
+};
+var shown: [max_rows]Shown = @splat(.{});
+/// False: what is on screen is not known (a new surface, a resize, the
+/// chrome redrawn), and the next render paints every row.
+var shown_ok = false;
+/// The rows the last render painted, [damage_lo, damage_hi); and whether
+/// it cleared the whole grid (its margins too).
+var damage_lo: usize = 0;
+var damage_hi: usize = 0;
+var damage_all = false;
+
+fn forgetShown() void {
+    shown_ok = false;
+}
+
+/// Row `vr` as it should look: text b[from..to] of logical line `li`.
+fn wantRow(want: *Shown, li: usize, b: []const u8, from: usize, to: usize) void {
+    const n = @min(to - from, max_cols);
+    want.len = @intCast(n);
+    @memcpy(want.text[0..n], b[from .. from + n]);
+    want.sel_lo = 0;
+    want.sel_hi = 0;
+    if (sel_on) {
+        var c: usize = 0;
+        while (c < n and !inSel(li, from + c)) c += 1;
+        if (c < n) {
+            var e = c;
+            while (e < n and inSel(li, from + e)) e += 1;
+            want.sel_lo = @intCast(c);
+            want.sel_hi = @intCast(e);
         }
     }
-    return dr0 + nsub;
+}
+
+/// Paint row `vr` as `want` says, unless it already looks so.
+fn paintRow(vr: usize, want: *const Shown) void {
+    if (shown_ok and vr < max_rows and shown[vr].same(want)) return;
+    tally.rows_drawn += 1;
+    if (!damage_all) clearRow(vr);
+    var c: usize = want.sel_lo;
+    while (c < want.sel_hi) : (c += 1) fillCell(c, vr, sel_bg);
+    for (want.text[0..want.len], 0..) |ch, i| drawGlyphAt(i, vr, ch);
+    if (want.cursor != no_col) fillCell(want.cursor, vr, fg);
+    if (vr < max_rows) shown[vr] = want.*;
+    if (damage_hi == damage_lo) {
+        damage_lo = vr;
+        damage_hi = vr + 1;
+    } else {
+        damage_lo = @min(damage_lo, vr);
+        damage_hi = @max(damage_hi, vr + 1);
+    }
 }
 
 var last_top: usize = 0; // for logging
 var last_w: usize = 0;
 
-/// Repaint the visible viewport from the model. Does not touch the chrome
-/// (that lives outside the grid rectangle).
 fn publishMenu() void {
     if (!windowed) return;
     const menu = shared.menus;
@@ -666,10 +771,21 @@ fn menuKey(ch: u8, log_h: u64) bool {
     return true;
 }
 
+/// Bring the grid up to date with the model: work out each visible row
+/// and paint those that changed (all of them when what is on screen is
+/// not known). Does not touch the chrome (that lives outside the grid
+/// rectangle). `push` then ships what was painted.
 fn render() void {
+    tally.renders += 1;
     publishMenu();
-    clearRect();
-    if (cols == 0 or rows == 0) return;
+    damage_lo = 0;
+    damage_hi = 0;
+    damage_all = !shown_ok or cols > max_cols or rows > max_rows;
+    if (damage_all) clearRect();
+    if (cols == 0 or rows == 0) {
+        shown_ok = false;
+        return;
+    }
 
     // Pass 1: total display rows and the display row the last clear framed.
     var w: usize = 0;
@@ -696,24 +812,93 @@ fn render() void {
     last_top = top;
     last_w = w;
 
-    // Pass 2: draw the committed lines, then the active line, then the cursor.
+    // Pass 2: each visible row from the model — the committed lines, then
+    // the active line (with the cursor), then the rows under it — and an
+    // empty row for any the model does not reach.
+    var want: Shown = .{};
+    var vr: usize = 0;
     var dr: usize = 0;
     li = vis0;
-    while (li < total) : (li += 1) dr = drawLogical(dr, top, li, bytesAt(li));
-    _ = drawLogical(committed_dr, top, total, act[0..act_len]);
-    var under = committed_dr + act_rows;
-    for (0..below_n) |k| under = drawLogical(under, top, total + 1 + k, below[k][0..below_len[k]]);
-
+    // Skip the lines wholly above the view without looking at their text.
+    while (li < total) : (li += 1) {
+        const n = wrapRows(lenAt(li));
+        if (dr + n > top) break;
+        dr += n;
+    }
     const cursor_dr = committed_dr + cursor_sub;
-    if (cursor_dr >= top and cursor_dr < top + rows) {
-        drawCursorAt(if (cols == 0) 0 else act_cur % cols, cursor_dr - top);
+    while (li <= total + below_n and vr < rows) : (li += 1) {
+        const b = if (li < total) bytesAt(li) else if (li == total) act[0..act_len] else below[li - total - 1][0..below_len[li - total - 1]];
+        const nsub = if (li == total) act_rows else wrapRows(b.len);
+        var sub: usize = 0;
+        while (sub < nsub and vr < rows) : (sub += 1) {
+            const at = dr + sub;
+            if (at < top) continue;
+            const from = @min(sub * cols, b.len);
+            const to = @min(from + cols, b.len);
+            wantRow(&want, li, b, from, to);
+            want.cursor = if (at == cursor_dr) @intCast(@min(act_cur % cols, max_cols - 1)) else no_col;
+            paintRow(vr, &want);
+            vr += 1;
+        }
+        dr += nsub;
+    }
+    want = .{};
+    while (vr < rows) : (vr += 1) paintRow(vr, &want);
+    shown_ok = !(cols > max_cols or rows > max_rows);
+}
+
+/// Ship what the last render painted (through the frame when windowed,
+/// else the raw surface commit): the rows it changed, or nothing at all
+/// when it changed none.
+fn push() void {
+    dirty = false;
+    last_frame_ms = usys.nowMs();
+    if (damage_all) {
+        damage_all = false;
+        if (windowed) winCommit() else _ = commit(pxw, pxh);
+        return;
+    }
+    if (damage_hi == damage_lo) return;
+    const y0 = goy + damage_lo * cellh;
+    const y1 = @min(goy + damage_hi * cellh, goy + grid_h);
+    damage_lo = 0;
+    damage_hi = 0;
+    tally.frames += 1;
+    tally.damage_px += grid_w * (y1 - y0);
+    if (windowed) {
+        _ = wf.commitRect(gox, y0, grid_w, y1 - y0);
+    } else _ = commitRect(gox, y0, grid_w, y1 - y0);
+}
+
+// Output arrives in pieces; the window is drawn at most once a frame.
+// The first piece after a quiet spell is drawn at once (a key's echo is
+// not delayed); the pieces that follow within a frame are folded into
+// the next, which the timer or the client's next read brings.
+const frame_ms: u64 = 16;
+var dirty = false;
+var last_frame_ms: u64 = 0;
+var timer_armed = false;
+const timer_bit: u64 = 2;
+
+/// Output came: draw now if a frame's time has passed, else soon.
+fn outputArrived() void {
+    dirty = true;
+    if (usys.nowMs() -% last_frame_ms >= frame_ms or input_bell == 0) return drawPending();
+    if (!timer_armed) {
+        timer_armed = usys.timerArm(input_bell, usys.msToTicks(frame_ms), timer_bit) == .ok;
+        if (!timer_armed) drawPending();
     }
 }
 
-/// Push the rendered surface to the compositor (through the frame when
-/// windowed, else the raw surface commit).
-fn push() void {
-    if (windowed) _ = wf.commitSurface() else _ = commit(pxw, pxh);
+/// Draw what is waiting, if anything is.
+fn drawPending() void {
+    if (timer_armed) {
+        _ = usys.timerArm(input_bell, 0, timer_bit);
+        timer_armed = false;
+    }
+    if (!dirty) return;
+    render();
+    push();
 }
 
 /// Scroll the viewport a page. Returns true (the caller re-renders).
@@ -895,7 +1080,7 @@ fn pumpWindow(log_h: u64) void {
             if (scroll_off != 0) {
                 scroll_off = 0;
                 render();
-                _ = wf.commitSurface();
+                push();
             }
             if (console_keys.feed(ev.ch, false)) |first| {
                 const needed = 1 + console_keys.pending.len;
@@ -973,6 +1158,7 @@ fn serveConsole(log_h: u64, chan_h: u64, windowed_mode: bool) noreturn {
     _ = usys.log(log_h, "term: console up");
     while (true) {
         if (windowed_mode) {
+            if (dirty and usys.nowMs() -% last_frame_ms >= frame_ms) drawPending();
             drainPaste();
             pumpWindow(log_h);
             if (pending_read != 0 and key_head != key_tail) {
@@ -1014,14 +1200,15 @@ fn serveConsole(log_h: u64, chan_h: u64, windowed_mode: bool) noreturn {
                     continue;
                 }
                 const src: [*]const u8 = @ptrFromInt(out_va);
+                tallyWrite(w.len);
                 writeText(src[0..w.len]);
-                render();
-                push();
+                outputArrived();
                 _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = w.len } }, 0, r.token);
             },
             // The window is the shell's as much as this caller's: it stays.
             .done => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .ok, 0, r.token),
             .take => |q| {
+                if (dirty and usys.nowMs() -% last_frame_ms >= frame_ms) drawPending();
                 // What is typed, without waiting: a window's keys only
                 // (the full-screen console's come from a read that waits).
                 if (!windowed_mode or out_va == 0 or out_len == 0 or q.max == 0) {
@@ -1038,6 +1225,9 @@ fn serveConsole(log_h: u64, chan_h: u64, windowed_mode: bool) noreturn {
                 _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = n } }, 0, r.token);
             },
             .read => |q| {
+                // The client waits for a key: what it wrote is drawn now.
+                drawPending();
+                tallyEnd();
                 // One keystroke, handed to the client's buffer. A shell
                 // reads a character at a time, so one per read is its rhythm.
                 if (out_va == 0 or out_len == 0 or q.max == 0) {
@@ -1100,7 +1290,28 @@ fn readSeatKey(log_h: u64) u8 {
     }
 }
 
+/// The window to the compositor, counted.
+fn winCommit() void {
+    tally.frames += 1;
+    tally.damage_px += pxw * pxh;
+    _ = wf.commitSurface();
+}
+
+/// Part of the full-screen surface to the compositor: the rows painted.
+fn commitRect(x: usize, y: usize, w: usize, h: usize) bool {
+    return switch (usys.callTyped(shared.GpuReq, shared.GpuResp, disp, .{ .commit = .{
+        .surface = surface,
+        .xy = shared.packPair(@intCast(x), @intCast(y)),
+        .wh = shared.packPair(@intCast(w), @intCast(h)),
+    } }, 0)) {
+        .ok => |rep| rep == .ok,
+        .err => false,
+    };
+}
+
 fn commit(w: usize, h: usize) bool {
+    tally.frames += 1;
+    tally.damage_px += w * h;
     return switch (usys.callTyped(shared.GpuReq, shared.GpuResp, disp, .{ .commit = .{
         .surface = surface,
         .xy = shared.packPair(0, 0),
@@ -1120,6 +1331,7 @@ fn commit(w: usize, h: usize) bool {
 
 /// Fit the grid to the frame's content area (below the titlebar).
 fn layoutGrid() void {
+    forgetShown();
     const cr = wf.contentRect();
     gox = cr.x;
     goy = cr.y;
@@ -1150,9 +1362,12 @@ fn logGrid(log_h: u64) void {
 
 /// Repaint the titlebar + the grid and push the whole window.
 fn repaintWin() void {
+    forgetShown();
     wf.drawChrome("Terminal");
     render();
-    _ = wf.commitSurface();
+    damage_all = false;
+    dirty = false;
+    winCommit();
 }
 
 fn windowedMain(log_h: u64, chan_h: u64) noreturn {
@@ -1170,6 +1385,11 @@ fn windowedMain(log_h: u64, chan_h: u64) noreturn {
     wf.win_x = (wf.scanout_w - wf.win_w) / 2;
     wf.win_y = (wf.scanout_h - wf.win_h) / 2;
     if (!wf.openSurface(true)) usys.exit(185);
+    // Named, as every window is: the dock finds a running app's window by
+    // its title (a pill click raises it) and Alt-Tab switches only to
+    // named windows. Untitled, a click on the Terminal's pill launched it
+    // again, which raised nothing (2026-12-10).
+    wf.setSurfaceTitle("Terminal");
     px = wf.px;
     stride = wf.win_w;
     pxw = wf.win_w;
@@ -1241,16 +1461,16 @@ fn onContent(ev: wf.Event, log_h: u64, press: bool, left: bool) void {
         sel_b = sel_a;
         sel_on = true;
         render();
-        _ = wf.commitSurface();
+        push();
     } else if (left) { // dragging
         sel_b = posAt(ev.x, ev.y);
         render();
-        _ = wf.commitSurface();
+        push();
     } else if (content_gesture) { // release
         sel_b = posAt(ev.x, ev.y);
         const n = copySelection();
         render();
-        _ = wf.commitSurface();
+        push();
         var l: [40]u8 = undefined;
         _ = usys.log(log_h, std.fmt.bufPrint(&l, "term: copied {d} bytes", .{n}) catch "term: copied");
     }

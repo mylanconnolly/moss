@@ -255,12 +255,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
 /// Rendered text goes to the console when there is one, else to the
 /// log a line at a time.
 fn emit(text: []const u8) void {
-    if (has_console) {
-        for (text) |c| {
-            if (c == '\n') tty.out("\r\n") else tty.out(&[_]u8{c});
-        }
-        return;
-    }
+    if (has_console) return tty.text(text);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         if (line.len == 0) continue;
@@ -447,15 +442,32 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     interp.limits.stack_reserve = stack_reserve;
     interp.limits.stack_room = stack_room;
     interp.host.stack = .{ .ctx = usys.deep_stack.ctx, .take = usys.deep_stack.take, .give = usys.deep_stack.give };
-    // The script: from the boot archive when it is granted and holds the
-    // path (a drill's script is an archive path, even when the unit also
+    // The script. A path a user named (`run mshrun PATH`, or a script
+    // typed as a command) is in the caller's view and only there: a file
+    // in the boot archive with the same name is not the one they meant.
+    // A unit's `script:` is an archive path, read from the archive when
+    // the unit is granted it (a drill's script, even when the unit also
     // has a filesystem view for its data), else from the view.
-    const text = if (blob.len != 0 and shared.marcFind(blob, path) != null)
+    const text = if (setup.arg_in_view)
+        (if (view_chan != 0) fscmds.readFile(&fs_ctx, &interp, path) catch fail(path, interp.err_msg) else fail(path, "no filesystem view was given to read it from"))
+    else if (blob.len != 0 and shared.marcFind(blob, path) != null)
         shared.marcFind(blob, path).?
     else if (view_chan != 0)
         fscmds.readFile(&fs_ctx, &interp, path) catch fail(path, interp.err_msg)
     else
         shared.marcFind(blob, path) orelse fail(path, "not in the boot archive (and no view was given)");
+
+    // The words after the path, as `$args` (a list of strings; empty when
+    // there are none), so a script can be given what to work on.
+    {
+        var words: std.ArrayList(Value) = .empty;
+        const rest = setup.argWords();
+        if (rest.len > 0) {
+            var wit = std.mem.splitScalar(u8, rest, 0);
+            while (wit.next()) |w| words.append(line_fba.allocator(), .{ .str = w }) catch fail(path, "out of memory for its arguments");
+        }
+        interp.setVar("args", .{ .list = words.items }) catch fail(path, "out of memory for its arguments");
+    }
 
     // A durable service (arg 3): the script IS the handler, and mshrun
     // serves WorkReq on its boot channel until init stops or restarts it.

@@ -28,7 +28,7 @@ says what it may touch.
 | How | Where it runs | What is shown | What it leaves |
 |---|---|---|---|
 | `source PATH` | Inside the shell that typed it, with that shell's commands. | The value of every top-level statement, as at the prompt. | Its `let`s and `def`s stay in the session. |
-| `run mshrun PATH` | In a new domain, as `mshrun`, with what `mshrun`'s manifest gives. | Nothing on the way. | The value of the *last* statement is `run`'s answer. |
+| `run mshrun PATH [WORDS…]`, or `PATH [WORDS…]` typed as a command | In a new domain, as `mshrun`, with what `mshrun`'s manifest gives; `$args` is the words. | Nothing on the way. | The value of the *last* statement is `run`'s answer. |
 | A unit: `{ image: mshrun, script: PATH, … }` | In a new domain started by init, with what the unit file gives. | The value of every top-level statement, a line each in the system log, prefixed `mshrun: `. | An exit code. |
 
 `source` is the quick way to try something, and it is not a program:
@@ -38,6 +38,8 @@ variables. The other two start `mshrun` in a domain of its own.
 ```msh
 source notes/report.msh
 run mshrun notes/report.msh
+notes/report.msh                     # the same, typed as a command
+./notes/report.msh december 2026     # $args is ["december", "2026"]
 (run mshrun notes/report.msh)? | where size > 1kb
 ```
 
@@ -109,7 +111,7 @@ The keys that matter for a script:
 | Key | What it says |
 |---|---|
 | `image: mshrun` | The program that runs scripts. |
-| `script: PATH` | The script, as a path in the view the unit gives. At most 24 bytes. With `grant: [bootfs]`, a path found in the boot archive is read from there first, so a system script needs no view at all. |
+| `script: PATH` | The script, as a path in the view the unit gives, handed whole however long (up to 1024 bytes). With `grant: [bootfs]`, a path found in the boot archive is read from there first, so a system script needs no view at all. |
 | `give: [ … ]` | The capabilities, each with its tag. See the table above, and [unit files](boot.md#unit-files) for where init gets each one. `optional: true` on a line lets the unit start without it. |
 | `grant: [ … ]` | Kernel grants: `log` (always wanted), `spawner`, `bootfs`, `introspect`. |
 | `budget: { user: 16mb }` | The memory the script's domain may use. The default is 8 MB; a windowed program in the tree asks for 16 MB to 24 MB. |
@@ -331,15 +333,23 @@ See [testing](testing.md).
 
 ## In detail
 
-- **Where the script is read from.** If the unit grants `bootfs` and
-  the boot archive holds the path, from the archive, even when the
-  unit also has a view. Otherwise from the view. With neither,
-  `mshrun` exits 1: `not in the boot archive (and no view was given)`.
-- **The argument.** A unit's `script:` and the `PATH` of `run mshrun
-  PATH` both arrive as the program's one argument: 24 bytes of text.
-  That is the only thing passed in. A script has no argument list and
-  no environment; what it needs to know it reads from a file in its
-  view or is told through `$in` as a worker or service.
+- **Where the script is read from.** A path a person named (`run
+  mshrun PATH`, or a path typed as a command) is in the caller's view
+  and is read only there: a file of the same name in the boot archive
+  is not the one they meant. A unit's `script:` is an archive path: if
+  the unit grants `bootfs` and the archive holds it, from the archive,
+  even when the unit also has a view; otherwise from the view. With
+  neither, `mshrun` exits 1: `not in the boot archive (and no view was
+  given)`. The shell says which it is when it starts `mshrun` (the
+  boot message `arg_text`, flag `in_view`).
+- **The arguments.** The path, and for `run mshrun PATH WORDS…` the
+  words after it, arrive whole: up to 24 bytes in the boot message
+  itself, more (at most 1024) in a buffer handed with it. Nothing is
+  cut short; a longer line fails at the prompt with a message. The
+  words are `$args`, a list of strings (empty for none, for a unit's
+  script, and in a sourced script). There is no environment; what a
+  script needs to know besides it reads from a file in its view or is
+  told through `$in` as a worker or service.
 - **`run mshrun`.** The manifest (`boot/conf/units/mshrun.msh`) gives
   the script the shell's whole filesystem as a writable view, the
   system store, a spawner and the boot archive. `run` adds the console

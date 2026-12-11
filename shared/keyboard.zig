@@ -61,6 +61,8 @@ pub const move_line_up = 178;
 pub const move_line_down = 179;
 pub const replace = 212;
 pub const replace_all = 213;
+/// Alt-D: the word after the caret (Emacs M-d).
+pub const delete_word_right = 214;
 pub const readonly_view = 176;
 pub const leave_view = 177;
 // 180..211 are the application keys of a custom menu (shared/menus.zig:
@@ -116,7 +118,7 @@ pub const Decoder = struct {
         if (code == 105 or code == 106 or code == 102 or code == 107) {
             const to_left = code == 105 or code == 102;
             if (meta or code == 102 or code == 107) return if (shift) (if (to_left) select_home else select_end) else (if (to_left) home else end);
-            if (alt) return if (shift) (if (to_left) select_word_left else select_word_right) else (if (to_left) word_left else word_right);
+            if (alt or ctrl) return if (shift) (if (to_left) select_word_left else select_word_right) else (if (to_left) word_left else word_right);
             return if (shift) (if (to_left) select_left else select_right) else (if (to_left) left else right);
         }
         if (code == 103 or code == 108) {
@@ -127,6 +129,13 @@ pub const Decoder = struct {
         }
         if (code == 111) return delete;
         if (alt and code == 14) return delete_word;
+        // The Emacs word keys: Alt-B, Alt-F, Alt-D.
+        if (alt and !ctrl and !meta and !shift) switch (code) {
+            48 => return word_left,
+            33 => return word_right,
+            32 => return delete_word_right,
+            else => {},
+        };
         var ch = base(code);
         if (ctrl and ch >= 'a' and ch <= 'z') return ch - 'a' + 1;
         if (alt or meta) return 0; // unsupported shortcuts must not insert text
@@ -150,6 +159,11 @@ pub fn terminal(ch: u8) []const u8 {
         end => "\x1b[F",
         delete => "\x1b[3~",
         back_tab => "\x1b[Z",
+        // The word keys as a terminal's Alt sends them: Esc, then the key.
+        word_left => "\x1bb",
+        word_right => "\x1bf",
+        delete_word => "\x1b\x7f",
+        delete_word_right => "\x1bd",
         else => "",
     };
 }
@@ -318,6 +332,24 @@ test "application launcher is a seat shortcut and not text" {
     try std.testing.expectEqual(@as(u8, 0), d.feed(57, 0));
     var console: ConsoleKeys = .{};
     try std.testing.expectEqual(@as(?u8, null), console.feed(launcher, false));
+}
+
+test "the word keys reach a terminal as Alt sequences" {
+    var d: Decoder = .{};
+    _ = d.feed(56, 1); // Alt
+    try std.testing.expectEqual(@as(u8, word_left), d.feed(48, 1));
+    try std.testing.expectEqual(@as(u8, word_right), d.feed(33, 1));
+    try std.testing.expectEqual(@as(u8, delete_word_right), d.feed(32, 1));
+    try std.testing.expectEqual(@as(u8, delete_word), d.feed(14, 1));
+    _ = d.feed(56, 0);
+    _ = d.feed(29, 1); // Ctrl
+    try std.testing.expectEqual(@as(u8, word_left), d.feed(105, 1));
+    try std.testing.expectEqual(@as(u8, word_right), d.feed(106, 1));
+    try std.testing.expectEqual(@as(u8, 23), d.feed(17, 1)); // Ctrl-W
+    try std.testing.expectEqualStrings("\x1bb", terminal(word_left));
+    try std.testing.expectEqualStrings("\x1bf", terminal(word_right));
+    try std.testing.expectEqualStrings("\x1b\x7f", terminal(delete_word));
+    try std.testing.expectEqualStrings("\x1bd", terminal(delete_word_right));
 }
 
 test "the editor's line chords" {

@@ -144,7 +144,8 @@ channel*. Whoever spawned it — init, the session manager, msh, a kernel
 driver — then calls it with `BootReq` messages: `cap` (one capability,
 with a tag saying what it is for: console, view, device, buffer, store
 …), `secret` and `data` (bytes staged in the buffer cap), `arg` (up to
-24 bytes of text), and finally `go`. The program's `boot.take` serves
+24 bytes of text) or `arg_text` (more, in a buffer of its own handed
+with the message), and finally `go`. The program's `boot.take` serves
 that channel until `go` and returns a `Setup` with every cap filed by
 tag. The spawner decides what the program gets; the program learns only
 what each thing is for. There is no other way to start, and no ambient
@@ -244,7 +245,8 @@ would stop being guarantees and become special cases.
   by tag (up to 4 of one tag; devices by `DeviceKind`, in arrival
   order), a `buf` cap is mapped as it arrives; `secret` bytes are copied
   out and zeroed in the buffer (at most 256); `data` likewise, unzeroed;
-  `arg` is 24 bytes; `go` ends the handshake. A malformed request is
+  `arg` is 24 bytes, `arg_text` up to 1024 in a buffer handed with
+  it (mapped, copied, dropped); `go` ends the handshake. A malformed request is
   answered `refused`; a program that cannot be handed its world exits.
 - **Faults.** A supervised domain's fault (ESR, FAR, ELR) is delivered
   as a `FaultMsg` call on its supervisor's channel; the supervisor

@@ -9,7 +9,7 @@ source [path: string]
 
 `source` reads a file and runs it as msh, statement by statement, in
 the session that called it. What the script defines with `let` and
-`def` stays afterwards. The value of each top-level statement is
+`def` stays afterwards. `$args` is the empty list in a sourced script. The value of each top-level statement is
 shown as it would be at a prompt, with the output of the line that
 called `source`.
 
@@ -51,6 +51,9 @@ commands this program has and no others.
 
 ## See also
 
+- A script's path typed as a command (`./greet.msh`) runs it as a
+  program of its own instead: its own domain and memory, nothing it
+  defines left behind ([`run`](run.md) `mshrun`).
 - [`use`](use.md) to load a file's definitions as a record and keep
   them out of the session's names.
 - [`cat`](cat.md) to read a script without running it.

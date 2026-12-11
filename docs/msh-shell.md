@@ -173,18 +173,27 @@ A script run as a program has no bound on its loops.
 | `Enter` | Run the line. |
 | `Ctrl`+`C` | Abandon the line (`^C` is shown) and start a new one. It does not stop a command that is already running. |
 | `Left`, `Right`, or `Ctrl`+`B`, `Ctrl`+`F` | Move the cursor. |
+| `Ctrl`+`Left`, `Ctrl`+`Right`, or `Alt`+`B`, `Alt`+`F` | Move a word back, a word on. |
 | `Home`, `End`, or `Ctrl`+`A`, `Ctrl`+`E` | The start and the end of the line. |
 | `Backspace` | Delete before the cursor. |
-| `Delete` | Delete under the cursor. |
-| `Ctrl`+`K` | Delete from the cursor to the end. |
-| `Ctrl`+`U` | Delete the whole line. |
+| `Delete`, `Ctrl`+`D` | Delete under the cursor. On an empty line `Ctrl`+`D` does nothing: `exit` leaves. |
+| `Ctrl`+`W`, `Alt`+`Backspace` | Cut the word before the cursor. |
+| `Alt`+`D` | Cut the word after the cursor. |
+| `Ctrl`+`U` | Cut from the start of the line to the cursor. |
+| `Ctrl`+`K` | Cut from the cursor to the end. |
+| `Ctrl`+`Y` | Put back what was cut last. |
 | `Ctrl`+`L` | Clear the screen and show the line again. The `clear` command does the same. |
-| `Up`, `Down` | Walk the history, older and newer. The line you were typing comes back when you walk past the newest. |
+| `Up`, `Down`, or `Ctrl`+`P`, `Ctrl`+`N` | Walk the history, older and newer. The line you were typing comes back when you walk past the newest. |
 | `Ctrl`+`R` | Search the history. |
 | `Tab` | Complete the word under the cursor. |
 
-There is no word-at-a-time movement, no undo, and what `Ctrl`+`K`
-deletes cannot be pasted back.
+A word is a run of anything but a space, as in the desktop's text
+fields. The keys are the same in the Terminal window and on a serial
+console: a terminal program sends `Alt`+`B` as `Esc` then `b`, and
+`Ctrl`+`Left` as `Esc [1;5D`, and the editor reads both; the Terminal
+window turns the desktop's word keys into the same bytes. On a Mac
+keyboard `Alt` is `Option`. There is no undo, and one thing is kept
+to put back: the last cut.
 
 ### History
 
@@ -252,7 +261,9 @@ http://example.test/other`.
 
 - **At the start of a statement** (the start of the line, or after
   `|`, `(`, `;` or `{`) the word is completed as a name: the
-  language's built-ins and a fixed list of the shell's commands.
+  language's built-ins and a fixed list of the shell's commands. A
+  word there with a `/` in it (`./`, `scripts/`) is a script's path,
+  and is completed as a path.
 - **Anywhere else** it is completed as a path: the names in the
   folder the word names so far, through the shell's view. A folder
   gets a `/` after it. Paths into an accepted share (`@NAME/...`)
@@ -342,7 +353,16 @@ each top-level statement's value is shown as if you had typed it, and
 what it defines stays defined. It answers a result, `err not_found`
 for a file that is not there.
 
-`run NAME [path]` starts a **program** from a store, in a domain of
+A script's **path typed as a command** runs it as a program of its
+own: `data/test.msh`, `./report.msh 2026 december`. A command name
+that holds a `/` or ends in `.msh`, and is no command or function,
+is taken for a script in your files, and the line is `run mshrun
+PATH WORDS...`: its own domain and memory, the words after the path
+as `$args` (a list of strings), and nothing it defines left behind.
+A file that is not there says so (`no such script in your files`).
+Use `source` to run one inside the shell instead.
+
+`run NAME [path] [words...]` starts a **program** from a store, in a domain of
 its own, and answers a result holding the value the program made:
 `run ps? | where state == alive`. The shell looks in its own store
 first (`img/` in its view) and then in the system's, if it was given
@@ -434,10 +454,11 @@ what the shell was:
   once do not merge: the one that wrote last is what the next shell
   starts from.
 - **The Terminal's shell is given less than a session's console.**
-  Its unit gives it no system store and no line to the session
-  manager, so there `run` and `use NAME` find only what is in the
-  home's own `img/`, `install` answers `err no_store`, and `share`,
-  `shares`, `accept-share`, `unshare` and `passwd` are not available.
+  Its unit gives it no line to the session manager, so `share`,
+  `shares`, `accept-share`, `unshare` and `passwd` are not available
+  there. (It was given no system store either until 2026-12-10, so
+  `run`, `use NAME` and `install` found nothing; `mshlint` now says so
+  of any session shell unit without one.)
 - **A session's shell starts silent.** There is no system default
   startup script for a home, so `alive` and the updating commands
   exist only at the system's console.

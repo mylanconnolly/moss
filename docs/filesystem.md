@@ -390,7 +390,8 @@ make of it on the disk; the sizes above are of the text.
   of the run argument from the shell's own filesystem, `ro` defaulting
   to true. A program is staged into a 1 MB buffer, verified, and
   spawned with a 512 KB kernel-object and 2 MB user-memory budget. The
-  run argument is 24 bytes of text.
+  run argument (the path and any words after it) is handed whole, up
+  to 1024 bytes.
 - **Settings.** `lib/settings.zig` merges the system layer
   (`conf/app/<name>.msh`, handed to a session as the `conf` view) under
   the user layer (`conf/<name>.msh` in the home); keys the schema marks
@@ -422,8 +423,8 @@ make of it on the disk; the sizes above are of the text.
   one file may appear under two views. Cross-parent rename is refused.
 - A directory holds at most 512 hash buckets (about 32 K entries).
 - `save` writes rendered text; use `to-data` for a data file.
-- The run argument is 24 bytes; longer paths cannot be passed to a
-  program.
+- The run argument is at most 1024 bytes (a path and its words);
+  a longer one is refused with a message, never cut.
 - Rollback of up to eight transaction groups by superblock-slot zeroing
   is possible for someone with the disk (no external anti-rollback
   state); MAC tags are 64-bit by format.

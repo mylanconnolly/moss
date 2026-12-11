@@ -215,7 +215,7 @@ sequenceDiagram
   M->>T: cap console_buf — the console's byte buffer
   M->>T: cap out — an 8-page result buffer
   M->>T: cap view — a read-only view of data/smoke (the manifest said fs: arg)
-  M->>T: arg "data/smoke" (24 bytes of text)
+  M->>T: arg "data/smoke" (the path, whole: in a buffer of its own past 24 bytes)
   M->>T: go
   T->>T: does its work, writes its result into out as a data literal
   T-->>K: exit
@@ -242,7 +242,7 @@ manifest grants it a spawner. `run apply` makes the volume match `conf/system.ms
 ### Scripts as programs
 
 A script is a program when `mshrun` runs it: from the shell (`run
-mshrun data/s.msh`), as a unit at boot, or as a worker another script
+mshrun data/s.msh`, or the path typed as a command: `data/s.msh`), as a unit at boot, or as a worker another script
 started. That, the capabilities a script is given and the commands
 each turns on, graphical applications, and workers (`spawn`, `call`,
 `dispatch`, `await`, `race`, `publish`) are on [Scripts and

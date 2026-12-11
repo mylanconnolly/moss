@@ -48,6 +48,9 @@ pub const Diag = struct {
 
 /// Names a block argument or a function gets without declaring them.
 const implicit_names = [_][]const u8{ "it", "in", "acc", "req" };
+/// Bound for a whole script by whatever runs it: `$args`, the words after
+/// the script's path (user/mshrun.zig; empty at a prompt's `source`).
+const script_names = [_][]const u8{"args"};
 
 /// The keys the unit loader (user/init.zig, `parseUnit`) reads.
 const unit_keys = [_][]const u8{ "image", "arg", "node", "cores", "budget", "grant", "give", "restart", "profiles", "after", "essential", "oneshot", "script", "certify", "run", "install", "partitions", "early", "once", "app", "named", "drill" };
@@ -634,6 +637,30 @@ const Linter = struct {
             if (!known) try l.warn(f, "unit: `{s}` is not a key the unit loader reads", .{key});
             if (std.mem.eql(u8, bare, "app")) try l.appKeys(f);
         }
+        try l.sessionShellStore(rec);
+    }
+
+    /// A shell in a session holds the home as its whole filesystem, so the
+    /// home's img/ is its only store unless it is handed the system's:
+    /// without `{ tag: store, session: true }` it cannot `run` a program,
+    /// `use` a module or `install` one (the Terminal, 2026-12-10). A
+    /// system shell holds the volume, whose img/ is the system store.
+    fn sessionShellStore(l: *Linter, rec: c.TSNode) Error!void {
+        if (std.mem.indexOf(u8, l.path, "conf/session/") == null and std.mem.indexOf(u8, l.path, "conf/sessiongui/") == null) return;
+        var image: ?c.TSNode = null;
+        var give: ?c.TSNode = null;
+        var i: u32 = 0;
+        while (i < ts.childCount(rec)) : (i += 1) {
+            const f = ts.child(rec, i);
+            if (!ts.is(f, "record_field")) continue;
+            const key = ts.text(l.src, ts.field(f, "key").?);
+            if (std.mem.eql(u8, key, "image:")) image = ts.field(f, "value");
+            if (std.mem.eql(u8, key, "give:")) give = ts.field(f, "value");
+        }
+        const img = image orelse return;
+        if (!std.mem.eql(u8, ts.text(l.src, img), "shell")) return;
+        if (give) |g| if (givesTag(l.src, g, "store")) return;
+        try l.warn(img, "unit: a session's shell without the system store cannot run programs: give it `{{ tag: store, session: true }}`", .{});
     }
 
     fn appKeys(l: *Linter, field: c.TSNode) Error!void {
@@ -657,6 +684,21 @@ const Linter = struct {
         for (seen, 0..) |present, index| if (!present) {
             try l.warn(value, "unit app: missing `{s}`", .{allowed[index]});
         };
+    }
+
+    /// Whether a give list holds a record whose `tag:` is `tag`.
+    fn givesTag(src: []const u8, node: c.TSNode, tag: []const u8) bool {
+        if (ts.is(node, "record_field")) {
+            const key = ts.text(src, ts.field(node, "key").?);
+            if (std.mem.eql(u8, key, "tag:")) {
+                if (ts.field(node, "value")) |v| return std.mem.eql(u8, ts.text(src, v), tag);
+            }
+        }
+        var i: u32 = 0;
+        while (i < ts.childCount(node)) : (i += 1) {
+            if (givesTag(src, ts.child(node, i), tag)) return true;
+        }
+        return false;
     }
 
     fn firstRecord(node: c.TSNode) ?c.TSNode {
@@ -982,6 +1024,7 @@ pub fn analyze(a: std.mem.Allocator, path: []const u8, src: []const u8) Error!An
         try l.syntax(root);
     } else {
         for (implicit_names) |n| try top.add(a, n, .implicit, null, null);
+        for (script_names) |n| try top.add(a, n, .implicit, null, null);
         try l.collect(root, top);
         try l.check(root, top);
         if (isUnitPath(path)) try l.unitKeys(root);
@@ -1199,6 +1242,19 @@ test "unit files: the loader's keys" {
     try std.testing.expectEqualStrings("unit: `args:` is not a key the unit loader reads", diags[0].msg);
     const none = try lint(arena.allocator(), "boot/scripts/x.msh", "{ image: fs, args: 1 }\n");
     try std.testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "a session's shell unit is handed the system store" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const bad = try lint(arena.allocator(), "boot/conf/sessiongui/terminal.msh", "{ image: shell, give: [{ tag: console, unit: sterm }, { tag: view, fs: \"\" }] }\n");
+    try std.testing.expectEqual(@as(usize, 1), bad.len);
+    try std.testing.expect(std.mem.indexOf(u8, bad[0].msg, "without the system store") != null);
+    const good = try lint(arena.allocator(), "boot/conf/session/msh.msh", "{ image: shell, give: [{ tag: view, fs: \"\" }, { tag: store, session: true }] }\n");
+    try std.testing.expectEqual(@as(usize, 0), good.len);
+    // A system shell holds the volume, whose img/ is the system's store.
+    const system = try lint(arena.allocator(), "boot/conf/units/msh.msh", "{ image: shell, give: [{ tag: view, fs: \"\" }] }\n");
+    try std.testing.expectEqual(@as(usize, 0), system.len);
 }
 
 test "application metadata unit keys are explicit and required" {
