@@ -10086,7 +10086,7 @@ bit was assumed to gate RP1's DMA, and the log shows it did not.
 (3) Report a repeating hardware event once and count it: 92 identical
 lines buried the two that mattered (the first and the last).
 
-### The Pi's display controller, stage 2: adopt, flip, and a one-boot trial (as built, 2026-12-11; first trial on the board declined at its first write)
+### The Pi's display controller, stage 2: adopt, flip, and a one-boot trial (as built, 2026-12-11; the second trial on the board flipped)
 
 Display stage 2 (ROADMAP, "The Pi's display controller, part 2"): a
 userspace driver for the Pi 5's HVS that takes over the pipeline the
@@ -10095,7 +10095,8 @@ at a time with a way back that needs no console. No mode is set; no
 clock, pixel valve or HDMI block is touched; the firmware is told
 nothing (no `NOTIFY_DISPLAY_DONE`: Linux sends it because it then
 reprograms everything, and the pipeline adopted here is the firmware's
-own). No 3D.
+own; the `hvsown` trial, built after the second trial, is the one
+place it does, see below). No 3D.
 
 **What the board said (2026-12-11, forced probe, build 390b197),
 recorded as a fact and as the model's seed (`lib/hvs.zig` `board`).**
@@ -10107,8 +10108,11 @@ at word 32), on HDMI0 with nothing plugged. Channel 1 runs 1920x1080
 `b0b0b0b0`, then `20000000` at 384. That is a 32-word element, unity,
 rgb565 in order argb (XRGB), linear, at 0x3f800000, 3840 bytes a row,
 pointer word 0 carrying the unified pixel memory's base 0x333 and
-handle 8; the list ends with a word that is neither END nor VALID (vc4
-writes `CTL0_END`; the firmware does not). 59.88 Hz on both channels.
+handle 8. 59.88 Hz on both channels. (Read wrongly at first: the
+`20000000` after the element was taken for the list's end, "neither
+END nor VALID". It is a disabled 32-word slot, and the list runs on
+through seven of them to an END at word 608: see "The board's second
+trial" below.)
 Pixel valve 1: CEA 1080p60 (2200x1125, two pixels a clock). The HVS's
 IOMMU (`iommu@5200`) is bypassed as the firmware left it. The
 firmware's clock report says the HVS's clock is off; every read worked.
@@ -10146,10 +10150,12 @@ firmware's clock report says the HVS's clock is off; every read worked.
    the firmware's buffer first, and they are freed only with the driver.
 3. *The marker*, then *the first write*: the element copied word for
    word for each buffer (`hvs.buildList`: pointer words 0 and 1 patched;
-   for 32 bits control word 0's format to RGBA8888 and order ARGB, the
-   pitch in pointer word 2, as `vc6_plane_mode_set` builds them), each
-   followed by the firmware's own end word, written at 2048 + 64·(2·buffer
-   + format) and verified whole (since the board's first trial: see
+   the context word set to vc4's placeholder `c0c0c0c0`; for 32 bits
+   control word 0's format to RGBA8888 and order ARGB, the pitch in
+   pointer word 2, as `vc6_plane_mode_set` builds them), each followed
+   by END (`80000000`, as vc4 ends its lists; until the second trial
+   the firmware's following word, which does not end a list), written
+   at 2048 + 64·(2·buffer + format) and verified whole (since the board's first trial: see
    "The board's first trial" below): the slot read and logged before
    the write, every word read back twice 20 ms apart, the memory
    outside our slots watched around the first list, a bounded repair
@@ -10160,7 +10166,10 @@ firmware's clock report says the HVS's clock is off; every read worked.
    (vc4's `vc4_hvs_install_dlist` writes it the same way); confirmed by
    the frame counter moving and `dl` landing inside the new list within
    two frames, else a fall back. Error registers read after each flip
-   against the hand-over values. The compositor presents at most once a
+   against the hand-over values. Before the `lptrs` write the list to
+   show and the list shown are read again (the context word left out)
+   and any changed word written again and verified (since the second
+   trial; below). The compositor presents at most once a
    frame (16 ms), and the call returns once the HVS runs the new list,
    so the buffer drawn into next is never the one on the screen.
 5. *32 bits*, a separate step after the first 5-6-5 flip runs: the next
@@ -10186,7 +10195,12 @@ the board). Nothing else: no control, background, COB, UPM, LBM or
 pixel valve register. One exception, and only after a fault: if words
 0..63 or the adopted channel's list changed when the first list was
 written (aliasing), those words are written back as they were read
-just before, said loudly, and nothing more is written.
+just before, said loudly, and nothing more is written. Since the second
+trial, a word of one of our own lists found changed at a present is
+written again (inside our slots only, said, counted, bounded); and in
+the `hvsown` trial only, the firmware is asked, through `vcfw`, to
+mark five clocks on and is sent NOTIFY_DISPLAY_DONE before the first
+list.
 
 **DMA, decided and said.** The HVS reads its planes by physical address
 through `iommu@5200`, which the kernel leaves bypassed as the firmware
@@ -10387,6 +10401,212 @@ plain memory to the CPU on stepping C. (vc4's `drm_mm_init(start 32,
 size cxm)` covers words 32..4127, 32 past the end, a quirk of vc4's,
 not ours.)
 
+**The board's second trial (2026-12-11, build cc6e443): the flip
+works.** The lists went in clean (the slot read `b0b0b0b0 x33` before
+the write, and every list read back as written twice, 20 ms apart; the
+aliasing guard saw words 0..63 and the live list unchanged but for two
+words that moved by themselves in a frame: 45 `b0b0b0b0->20000000` and
+356, the live context word, `800002a7->8000028f`). Then:
+
+```
+hvs: FIRST FLIP: channel 1 lptrs 00000160 -> 00000800 (buffer 0, rgb565); ...
+hvs: the first flip took: channel 1 runs our list at word 2048 (buffer 0, rgb565)
+gpu: the first flip is shown
+gpu: keep this display? asked on the screen; reverting in 15 s unless Enter or Y
+hvs: before the flip, a read of the list at 2240: 1 of 33 words differ: +4 (2244) read 00008000 wrote 80000076;
+hvs: the list at 2240 changed after it was verified; it is not shown
+hvs: REVERT (the list memory did not read back as written): channel 1 lptrs -> 00000160, ...
+gpu: back on the firmware's frame buffer (...)
+```
+
+So `lptrs` latches at a frame and `dl` follows it, as `vc4_hvs_install_dlist`
+says: the page flip is proven on the hardware. The try then reverted
+27 ms after asking, at the next present (the 32-bit list for buffer 1,
+at 2240), because that list's word +4, the context word copied from
+the firmware's live list, read `00008000`.
+
+The read-only dump of the whole list memory on a normal boot
+(`hvsprobe { force: true, mem: true }`), decoded: word 0 an END; words
+1..11 `07ebfc00 07e3edf8 004805fd 01dca432 0355769b 0001c6e3 0355769b
+...`, which is vc4's own scaling filter (`mitchell_netravali_1_3_1_3_kernel`,
+packed by `VC4_PPF_FILTER_WORD` and mirrored as
+`vc4_hvs_upload_linear_kernel` writes it; computed and compared word
+for word); four lists of 257 words at a 320-word stride, 32 and 672
+(channel 0's two: eight disabled slots `20000000` 32 words apart, then
+END `80000000` at 288 and 928) and 352 and 992 (channel 1's two: the
+plane, seven disabled slots, END at 608 and 1248; the spare at 992
+holds `c0c0c0c0`, vc4's placeholder, in its context word); `b0b0b0b0`
+everywhere else but two runs, `20000000 x8` then END at 2362..2370 and
+`20000000 x6` then END at 2630..2636. `dl_status` read `c0040260`: its
+low twelve bits are 608, channel 1's END (vc4 lists the register and
+decodes nothing of it; the reading is ours). `lib/hvs.zig`'s model now
+starts from this memory (`board.fillMem`).
+
+**What vc4 (Linux 7.3) says, by line.**
+- A list ends only at END. `vc6_hvs_debugfs_dlist` (vc4_hvs.c
+  284..331) walks from `DISPX_DL`'s `LACT` field (the list the channel
+  runs) and, at each control word, stops if `SCALER_CTL0_END` (bit 31)
+  is set and otherwise steps by `SCALER_CTL0_SIZE` (bits 29..24);
+  `vc4_hvs_atomic_flush` (vc4_hvs.c:993) writes `SCALER_CTL0_END`
+  after the last plane. `0x20000000` is a control word of size 32, not
+  valid: a disabled slot the walk steps over. `0xb0b0b0b0` has bit 31
+  set, so as a control word it is an END.
+- A gen 6 element: control 0, position 0, control 2, position 1 only
+  when scaled, position 2, the context word, three pointer words a
+  pixel plane, any scaling words, then `SCALER6_CTL0_END` inside the
+  element's own size (`vc6_plane_mode_set`, vc4_plane.c 1734..2087; the element's END at
+  2084).
+  The context word is written as `0xc0c0c0c0` (vc4_plane.c 1987..1988; the
+  gen 4/5 comment at the same word, 1518 and 1572: "Position Word 3: Context.
+  Written by the HVS."). Nothing else in a gen 6 element is marked as
+  the HVS's. The firmware's element is 32 words: its 24 `b0b0b0b0`
+  trailing words are not in vc4's element at all (the first of them
+  sits where vc4 puts the element's END, and has END's bit); the dumps
+  show them unchanged in the live list.
+- vc4 never reads a list back: it writes and trusts (vc4_plane_write_dlist,
+  vc4_plane_async_set_fb, which flips by rewriting the pointer words of
+  the live list in place rather than by `lptrs`).
+- `SCALER6_CXM_SIZE` sizes vc4's list allocator, from word 32
+  (`__vc4_hvs_alloc`); vc4 uploads its filter kernel into that memory
+  at bind. `SCALER6_DISPX_DL` is decoded only as `LACT` (bits 11..0);
+  `SCALER6_DL_STATUS` only listed.
+- The firmware: `vc4_drm_bind` (vc4_drv.c 322..347) removes the
+  conflicting frame buffer drivers, then sends
+  `RPI_FIRMWARE_NOTIFY_DISPLAY_DONE` (tag 0x00030066, no data;
+  warning "Couldn't stop firmware display driver"), then binds the
+  components. The HVS's bind (vc4_hvs.c 1676..1724) enables two
+  firmware clocks, "core" (4) and "disp" (16) by the tree
+  (bcm2712-rpi-5-b-base.dtsi `&hvs`), then `vc6_hvs_hw_init` rewrites
+  `SCALER6_CONTROL` and the colour tables; each HDMI encoder holds
+  m2mc (13) and pixel-bvb (14); and after binding,
+  `vc4_crtc_disable_at_boot` turns off the pipeline the firmware left
+  running before a fresh mode set. A clock "enable" is the firmware's
+  `SET_CLOCK_STATE` on (clk-raspberrypi.c `raspberrypi_fw_prepare`),
+  and core, pixel (9) and pixel-bvb are `CLK_IS_CRITICAL`, held from
+  that clock driver's start, so before vc4 sends DISPLAY_DONE; disp
+  and m2mc come after it. Its unprepare notes that `SET_CLOCK_STATE`
+  off "doesn't actually power off the clock on current firmware
+  versions": which is why our probe sees disp and pixel-bvb "off" on a
+  pipeline that runs.
+- What the source does not say: what the firmware does on
+  DISPLAY_DONE beyond stopping "the firmware display driver" (whether
+  it keeps the pixel valve, HDMI and its frame buffer, which Linux never
+  needs since it tears them down and sets them up again); whether the
+  firmware writes list memory while it runs; and how the HVS treats an
+  invalid element in hardware (the firmware's own running lists rely
+  on its being stepped over).
+
+**What explains the writes, and how sure.**
+- *Our own lists, not an outside writer: `00008000` at 2244* (high
+  confidence). Each list ended with the word after the firmware's
+  element, `20000000`, which does not end a list but skips 32 words:
+  the list at 2048 ran on into the list at 2112, that into 2176, that
+  into 2240, then into free memory's `b0b0b0b0`, an END. Channel 1,
+  "running our list at 2048", was composing all four of our planes,
+  the last on top (buffer 1 read as 32 bits, which held nothing yet),
+  and the HVS wrote the context word of the 2240 element as it
+  composed it. The host test "a list ended by the firmware's 20000000
+  runs on" plays it on the model. So on the second trial the screen
+  most likely showed buffer 1's black, not the keep question: an
+  open question for the owner. The lists now end with END.
+- *Something else, not known: `20000000` at 2068 (first trial, before
+  any flip), word 45 changing within a frame (second trial), the runs
+  at 2362 and 2630 (a normal boot).* The values are the firmware's list
+  vocabulary (disabled slot, END), and the runs have the shape of an
+  empty channel list (eight disabled slots and END, as at 32) written
+  without the 32-word stride. Readings: the firmware's display driver,
+  still running (it is told nothing, and channel 0 shows an empty
+  640x480 list for an HDMI0 with nothing plugged in), writing list
+  memory it believes is its own (medium confidence); leftovers of an
+  earlier writer (the bootloader's own display) rather than live writes,
+  for the runs (possible; the watch says); the HVS itself (low: vc4
+  marks no such word as the HVS's, and none of these is a context
+  word). Not ours: nothing of ours ran on the normal boot.
+
+**What was built after it.**
+- *The lists end with END* (`buildList`), and `walk` steps over
+  disabled slots by their size and stops at END alone, as vc4's walker
+  does; adoption now requires the firmware's list to end with END, and
+  `freeSpace` sees each firmware list's whole 257 words. The model's
+  `scanout` answers the plane on top (the list's last) and
+  `planesShown` how many.
+- *The context word is the HVS's*: written as vc4's placeholder
+  `c0c0c0c0` rather than the moving value copied from the live list,
+  and left out of every read-back (install, the checks below); its
+  readings are counted for the summary.
+- *A changed word is repaired, counted and said, not an instant
+  revert.* At each present the driver reads the list shown and the list
+  to show (33 reads each); each changed word is said (`hvs: the next
+  list at 2240 (buffer 1, xrgb8888) changed since it was written: 1
+  word(s): +20 (2260) read 20000000 wrote b0b0b0b0; written again:
+  verified`), written again, and the list read once more; a list is
+  flipped to only whole. The try ends as any doubt does when a word
+  written again does not read back, or past the bound "more than 8
+  words repaired in any 10 s, or 3 presents in a row needing a repair"
+  (`Doubt.storm`). Eight repairs are said word for word, then a count
+  every tenth. The error-bit, frame-counter and `lptrs` checks are as
+  before. At keep and at a revert (the 15 s timeout is the
+  compositor's revert) one account: `hvs: trial summary (at keep): N
+  flips, N list checks, N words repaired in N presents; the context
+  word (+4, ...) ...` and the repairs by offset with the values found.
+- *The watch* (`hvs.Watch`, pure, host-tested): whole samples of the
+  list memory fed one after another; each changed word recorded (the
+  first 40 changes whole, word old->new @ms; then each word, up to 32
+  lines, with its count, first and last time, the least and most time
+  between its changes and up to four values; then the rest counted),
+  the context words of the running lists kept apart as the control
+  (the HVS's own writes, at the frame rate), and the time between
+  samples with a change set against the channel's counted frame time
+  ("N of M intervals within 2 ms of a whole number of frames").
+  `hvsprobe { force: true, watch: SECONDS }` (at most 30) samples as
+  fast as it reads, read-only, and logs the channels' `lptrs`, `dl` and
+  status once a second (`hvs: watch @ms: ...`). The probe is never up
+  beside a trial (`not_with`), so the driver watches too: from the
+  first flip shown, 20 s (the keep question's 15 and after), a sample
+  a tick (10 ms, the kernel's tick), its own lists' context words
+  quiet; the report is `hvs: watch during the trial: ...`.
+- *The firmware hand-over, as its own trial* (`try=hvsown`, unit
+  `hvsown`, `hvsdrv` arg bit 3). After the marker and before the first
+  list: a one-second watch; then, each said and committed first, the
+  display's clocks marked as this system's through the firmware's
+  driver (core 4, pixel 9, pixel-bvb 14, m2mc 13, disp 16; each state
+  read before and after), then NOTIFY_DISPLAY_DONE; a one-second watch
+  after, and a line comparing the writes outside the context words
+  before and after; then the pipeline read again and held to what was
+  adopted (channel `ctrl0`, `lptrs`, running word, the list's words but
+  the context word, the error registers), else nothing more is written.
+  The order differs from Linux's for disp and m2mc (claimed before
+  DISPLAY_DONE, not after it): vc4 sets the pipeline up again after
+  the message and this driver does not, so every clock the running
+  pipeline uses is claimed before the firmware is told it may stop. The
+  mailbox stays `vcfw`'s: two new `FwReq`s, `display_clock_on` (only
+  those five clocks) and `display_done`, only on its control endpoint
+  (a unit's `control: true`, as `set_cpu` is: `hvsown` and `thermal`
+  hold it; a separate endpoint for the display is a residual). `hvs`
+  and `hvs565` are given no firmware cap and cannot send it. At stake,
+  said in the unit and the log: the firmware may stop keeping the
+  pixel valve, HDMI or its list; a revert points `lptrs` back at the
+  firmware's list as it then stands; a black screen needs a power
+  cycle; the marker stays once DISPLAY_DONE is sent.
+
+Unit tests added: options `watch:`; the watch (changes listed, words
+counted, context words apart, timing against the frame; capped under a
+storm, short lines); the board's memory walked as vc4 walks it; the
+run-on of a list ended by `20000000` and the one plane of a list ended
+by END; a stray word in the next list repaired and the flip made (and
+the summary); a stray END in the shown list repaired at the next
+present; the context word of a list not yet shown not counted; storms
+of both kinds reverting (and before any flip, `untouched`); a word that
+does not stick never shown; eight repairs said then counted. The
+model's `Stray` (a word written at a frame, or a frame after the first
+flip, once or every N frames) plays the outside writer. `flipfake` now
+runs with the model's strays (arg bit 16: 20000000 into the 32-bit list
+for buffer 1, 00008000 into its context word, an END into the shown
+list), requires the repair line and the summary at keep, and still
+reaches Keep. Not drilled: the hand-over (no firmware under QEMU; its
+watch, clock and comparison code is the driver's own, run only on the
+board), and the probe's watch loop (its `Watch` is host-tested).
+
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver
 a dependency of the screen that asks for that volume's passphrase; it
@@ -10405,6 +10625,12 @@ decline was correct and taught one word; the same safety with the
 evidence gathered whole (before, both read-backs, the memory around,
 a bounded repair, the next slot written another way) costs a few
 lines and would have told the readings apart in that one boot.
+And from the second: a reading of someone else's data structure is a
+claim about its grammar, and ours was one word wrong. "Neither END nor
+VALID, so the end" was a guess where vc4's walker said, in ten lines,
+that only END ends a list; the guess put three extra planes on the
+screen and made the HVS's own context write look like an intruder.
+Read the walker, not only the writer.
 
 ### Time zones (as built, 2026-12-09)
 

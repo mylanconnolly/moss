@@ -23,7 +23,7 @@
   image:    hvsdrv
   arg:      0
   trial:    hvs
-  not_with: [hvsprobe, hvs565]
+  not_with: [hvsprobe, hvs565, hvsown]
   budget:   { user: 4mb }
   give: [
     { tag: device, device: hvs }

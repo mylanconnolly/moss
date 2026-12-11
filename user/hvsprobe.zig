@@ -22,7 +22,14 @@
 //! `{ force: true, pixelvalve: true }` reads the pixel valves last too.
 //! `mem: true` beside `force` logs the whole display list memory as it
 //! is read (`hvs: mem` lines, runs of equal words as one line, at most
-//! 96 lines), to show what free list memory holds on a normal boot. It
+//! 96 lines), to show what free list memory holds on a normal boot.
+//! `watch: SECONDS` beside `force` (at most 30) then samples the whole
+//! list memory over and over for that long, as fast as it reads, and
+//! logs every word that changed between two samples (`hvs: watch`
+//! lines: the first changes whole, then each word with its count,
+//! values and the time between its changes, and whether the changes
+//! come at the frame rate), with the channels' `lptrs`, `dl` and status
+//! once a second: who writes the list memory, and when, read-only. It
 //! stays up after (exiting would read as a failure to init) and looks
 //! again on every call.
 //!
@@ -62,6 +69,20 @@ var hvs_len: u64 = 0;
 var pv_va: [2]u64 = .{ 0, 0 };
 /// The display list memory, copied out word by word for each look.
 var mem: [8192]u32 = undefined;
+/// The watch's second sample.
+var mem2: [hvs.max_mem_words]u32 = undefined;
+var watch: hvs.Watch = undefined;
+
+/// Lines from `hvs.Watch.report`, to the log.
+const Sayer = struct {
+    pub fn say(_: Sayer, comptime fmt: []const u8, args: anytype) void {
+        sayf(fmt, args);
+    }
+};
+
+fn sayf(comptime fmt: []const u8, args: anytype) void {
+    say(fmt, args);
+}
 
 fn say(comptime fmt: []const u8, args: anytype) void {
     var line: [usys.log_line_max]u8 = undefined;
@@ -214,15 +235,17 @@ fn look(o: hvs.Options) Summary {
         const start = c.active;
         const wk = hvs.walk(mem[0..nmem], start);
         const last = @min(wk.stopped_at + 1, nmem);
-        var at = start;
-        while (at < last) : (at += 8) {
-            var lw: std.Io.Writer = .fixed(&line);
-            lw.print("hvs: channel {d} list [{d}]", .{ ch, at }) catch {};
-            var k = at;
-            while (k < @min(at + 8, last)) : (k += 1) lw.print(" {x:0>8}", .{mem[k]}) catch {};
-            _ = usys.log(glog, lw.buffered());
+        var r: hvs.Rle = .{ .words = mem[@min(start, last)..last], .base = start };
+        var rl: [96]u8 = undefined;
+        var shown: u32 = 0;
+        while (r.next(&rl)) |t| : (shown += 1) {
+            if (shown == 40) {
+                say("hvs: channel {d} list: ({d} more lines not shown)", .{ ch, r.remaining() + 1 });
+                break;
+            }
+            say("hvs: channel {d} list {s}", .{ ch, t });
         }
-        say("hvs: channel {d}: {d} plane(s); the walk stopped at word {d} ({s})", .{ ch, wk.n, wk.stopped_at, @tagName(wk.stop) });
+        say("hvs: channel {d}: {d} plane(s), {d} disabled slots passed over; the walk stopped at word {d} ({s})", .{ ch, wk.n, wk.skipped, wk.stopped_at, @tagName(wk.stop) });
         for (wk.planes[0..wk.n], 0..) |p, pi| {
             say("hvs: channel {d} plane {d}: {s} order {s}, {d}x{d} read, shown {d}x{d} at {d},{d}{s}", .{ ch, pi, hvs.formatName(p.format), hvs.order_names[p.order], p.src_w, p.src_h, p.shown_w, p.shown_h, p.x, p.y, if (p.unity) " (unscaled)" else " (scaled)" });
             say("hvs: channel {d} plane {d}: address {x} (as the HVS sees it), {d} bytes a row, addressing mode {d}, alpha mask {d}, ctl2 {x:0>8}{s}", .{ ch, pi, p.addr, p.pitch, p.addr_mode, p.alpha_mask, p.ctl2, if (p.vflip or p.hflip) ", flipped" else "" });
@@ -292,8 +315,64 @@ fn look(o: hvs.Options) Summary {
             s.mode_h = t.vactive;
         }
     }
+    if (o.watch != 0) watchMem(o.watch, g, nmem, &ch_info);
     say("hvs: done; nothing was written", .{});
     return s;
+}
+
+/// Sample the whole list memory for `secs` seconds and log what
+/// changed (`hvs.Watch`). The context words of the lists the channels
+/// run are the quiet ones (the HVS's own, at every frame: the report's
+/// control). Read-only like the rest.
+fn watchMem(secs: u32, g: hvs.Gen, n_in: u32, ch_info: *const [hvs.channels]hvs.Channel) void {
+    const n = @min(n_in, hvs.max_mem_words);
+    warnf("hvs: watch: sampling the whole list memory ({d} words) for {d} s, as fast as it reads, read-only; each change is a word, old->new and @ms since the start", .{ n, secs });
+    const t0 = usys.nowMs();
+    watch = hvs.Watch.init(t0);
+    var running: ?u32 = null;
+    for (0..hvs.channels) |ci| {
+        if (!ch_info[ci].running()) continue;
+        if (running == null) running = @intCast(ci);
+        const wk = hvs.walk(mem[0..n], ch_info[ci].active);
+        for (wk.planes[0..wk.n]) |p| watch.addQuiet(hvs.contextWord(p));
+    }
+    var prev: []u32 = mem[0..n];
+    var cur: []u32 = mem2[0..n];
+    for (prev, 0..) |*w, i| w.* = rd(hvs_va, hvs.dlist_start + i * 4);
+    watch.feed(prev, prev, t0);
+    const ch = running orelse 1;
+    var last_count = hvs.channel(0, 0, rd(hvs_va, hvs.chanReg(g, ch, .status)), 0, 0).frame_count;
+    var frames: u64 = 0;
+    var next_line: u64 = t0;
+    while (true) {
+        const now = usys.nowMs();
+        if (now - t0 >= @as(u64, secs) * 1000) break;
+        if (now >= next_line) {
+            next_line += 1000;
+            var line: [usys.log_line_max]u8 = undefined;
+            var lw: std.Io.Writer = .fixed(&line);
+            lw.print("hvs: watch @{d}:", .{now - t0}) catch {};
+            for (0..2) |ci| {
+                const c: u32 = @intCast(ci);
+                lw.print(" ch{d} lptrs={x} dl={x} status={x:0>8};", .{ c, rd(hvs_va, hvs.chanReg(g, c, .lptrs)), rd(hvs_va, hvs.chanReg(g, c, .dl)), rd(hvs_va, hvs.chanReg(g, c, .status)) }) catch {};
+            }
+            lw.print(" {d} changes so far", .{watch.changes}) catch {};
+            _ = usys.log(glog, lw.buffered());
+        }
+        for (cur, 0..) |*w, i| w.* = rd(hvs_va, hvs.dlist_start + i * 4);
+        watch.feed(prev, cur, usys.nowMs());
+        const c = hvs.channel(0, 0, rd(hvs_va, hvs.chanReg(g, ch, .status)), 0, 0).frame_count;
+        frames += hvs.framesBetween(last_count, c);
+        last_count = c;
+        const t = prev;
+        prev = cur;
+        cur = t;
+        usys.yield();
+    }
+    const span_us = (usys.nowMs() - t0) * 1000;
+    const frame_us = if (frames == 0) 0 else span_us / frames;
+    say("hvs: watch: channel {d} counted {d} frames ({d}.{d:0>2} ms a frame)", .{ ch, frames, frame_us / 1000, (frame_us % 1000) / 10 });
+    watch.report(Sayer{}, "hvs: watch", frame_us);
 }
 
 /// The most lines `mem: true` writes: the whole memory is 4096 words,

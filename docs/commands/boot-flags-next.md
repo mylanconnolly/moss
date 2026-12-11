@@ -35,6 +35,7 @@ included. The trials there are:
 |---|---|
 | `try=hvs` | The Raspberry Pi 5's display driver: it takes over the picture the firmware shows and flips between two buffers of its own, at 5-6-5 and then at 32 bits a pixel. The screen asks "Keep this display?"; Enter or Y keeps it for that boot, Escape, N or 15 s without an answer puts the firmware's picture back on that boot. |
 | `try=hvs565` | The same, held at 5-6-5. |
+| `try=hvsown` | The same as `try=hvs`, but first it does what Linux does before it takes the display: it marks the display's clocks as the system's and tells the firmware to stop its display driver (NOTIFY_DISPLAY_DONE). The firmware may then stop keeping the picture, so the screen can go black until the machine is switched off and on; the boot after is the firmware's picture again. Its log compares the writes into the display's list memory before and after. |
 
 A try that did not end with Keep leaves `state/display/trying.msh`
 behind, and the next try touches nothing until that file is removed

@@ -376,32 +376,44 @@ design below is part of each stage, not an extra).
   (today `update` writes only the kernel and the flags); turned on by
   tryboot first. If stage 2 lands soon this is moot: the driver's own
   buffers are 32-bit.
-- *Stage 2: adopt the HVS, page flip. BUILT and drilled (2026-12-11);
-  the first trial on the board DECLINED at its first write* (DESIGN,
-  "The Pi's display controller, stage 2"; layers (1) and (2) above are
-  built, the marker used from the first trial, and the driver reaches
-  the screen by a late give because the marker's volume asks its
-  passphrase on that screen). The board's first trial (2026-12-11)
-  adopted channel 1 exactly as the probe said, then the first list
-  (33 words at 2048) read back whole but for word 2068 (offset 20:
-  `20000000` where `b0b0b0b0` was written); declined, picture
-  unharmed, cause NOT KNOWN (DESIGN, "The board's first trial", has
-  the four readings). The driver now gathers the evidence instead of
-  stopping: the slot before the write, two read-backs with every
-  mismatch, an aliasing guard on words 0..63 and the live list (put
-  back and the marker kept if they changed), a repair of up to four
-  single writes a word, a final check twice a frame apart (the list
-  used only then), the next slot written a word at a time for the
-  comparison, and every list read back again before its flip. A
-  decline before `lptrs` was written removes the marker itself. **For
-  the next trial**, the same `boot-flags-next "try=hvs"` (and, on a
-  normal boot first if wanted, `call (dial hvsprobe)? { force: true,
-  mem: true }` for the whole list memory as `hvs: mem` lines); send
-  every `hvs:` line from `FIRST WRITE` to `ready`/`reverted`, and the
-  `gpu:` lines after.
-  The driver `hvsdrv` holds `hvs` alone (no pixel valve, no
-  `NOTIFY_DISPLAY_DONE`: the adopted pipeline is the firmware's own);
-  two `dma_shm` buffers; lists at words 2048..2304; one `lptrs` write a
+- *Stage 2: adopt the HVS, page flip. BUILT, drilled, and THE FLIP IS
+  PROVEN ON THE BOARD (second trial, 2026-12-11, build cc6e443)*
+  (DESIGN, "The Pi's display controller, stage 2"; layers (1) and (2)
+  above are built, the marker used from the first trial, and the
+  driver reaches the screen by a late give because the marker's volume
+  asks its passphrase on that screen). The first trial declined at its
+  first write (word 2068 read `20000000`). The second wrote all four
+  lists clean, and `lptrs` latched and `dl` followed: channel 1 ran our
+  list. It reverted 27 ms after the keep question, because word +4 of
+  the not-yet-shown list at 2240 read `00008000`. The vc4 source
+  explained that one: our lists ended with the firmware's `20000000`,
+  which is a disabled 32-word slot, not END, so the list at 2048 ran on
+  through all four of our planes, and the HVS wrote the context word of
+  the last. The lists now end with END, the context word is the HVS's
+  (vc4's placeholder written, never verified), and a changed word at a
+  present is repaired, said and counted within a bound, no longer
+  an instant revert. Other writes into list memory remain unexplained:
+  2068 on the first trial, word 45 within one frame, and runs of
+  `20000000` ending in END at 2362 and 2630 on a normal boot
+  (DESIGN, "What explains the writes"). The best guess is the firmware's
+  display driver, still running. The probe's watch and the driver's
+  20 s watch from the first flip are built to show who writes them, and
+  when. **For the next round, at the serial shell:**
+  (1) on a normal boot, `call (dial hvsprobe)? { force: true, watch: 20 }`;
+  send every `hvs: watch` line. (2) `boot-flags-next "try=hvs"`, then
+  `power restart`. Say what the screen showed after the switch (the
+  picture, then the box "Keep this display?", or black), press Enter
+  if the box shows, and send every `hvs:` and `gpu:` line from
+  `FIRST WRITE` on, the `hvs: trial summary` and the `hvs: watch during
+  the trial` lines included. (3) Only if the watch shows writes still
+  landing in or near 2048..2304, or the trial needs repairs:
+  `boot-flags-next "try=hvsown"`, the firmware hand-over trial
+  (NOTIFY_DISPLAY_DONE first, as vc4 does; it may leave the screen
+  black until a power cycle). Send the `hvs: hand-over` lines, both
+  one-second watches and the line that compares them.
+  The driver `hvsdrv` holds `hvs` alone (no pixel valve, and no
+  `NOTIFY_DISPLAY_DONE` except in `hvsown`: the adopted pipeline is the
+  firmware's own); two `dma_shm` buffers; lists at words 2048..2304; one `lptrs` write a
   present, confirmed by `dl`; 5-6-5 then 32 bits; the frame counter
   polled (100 ms watch, and per flip). **The user's trial, at the
   serial shell:** `boot-flags-next "try=hvs"`, then `power restart`
@@ -414,6 +426,14 @@ design below is part of each stage, not an extra).
   send the previous boot's `hvs:` lines from Logs (the last one says
   which write it was). A try not kept leaves `state/display/trying.msh`;
   remove it to try again. Open from this stage:
+  - **Who else writes the list memory** (above): the watch's lines,
+    then `hvsown` if needed. If the firmware is the writer and
+    DISPLAY_DONE stops it without taking the picture down, `hvsown`'s
+    hand-over becomes the default; if it takes the picture down, the
+    driver must own the pixel valve and HDMI too (stage 5's work, sooner).
+  - **The display's firmware requests share the control endpoint**
+    with `set_cpu` (`thermal` holds it too): a separate badge for the
+    display hand-over would narrow that.
   - **Confine the HVS by `iommu@5200`** (the next stage's first task):
     the kernel programs its table with the firmware's buffer and the
     driver's grants (as for RP1); today nothing but the driver's list

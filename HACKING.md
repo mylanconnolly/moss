@@ -235,7 +235,11 @@ from being up beside those (either way round); and a give marked
 `late: true` is made not at the receiver's start but once the system is
 up (and at each start after), over a channel only init can call
 (`CapTag.late`, read by a thread of the receiver's): for a dependency
-that must not hold up the receiver's own start.
+that must not hold up the receiver's own start. Each display trial
+unit (`hvs`, `hvs565`, `hvsown`) needs its own optional late `flip`
+give in screen.msh, its name in the others' `not_with`, and its file in
+build.zig's unit list; a trial that may send the firmware anything is
+given `{ tag: firmware, control: true }` and the others are not.
 The compositor's top layer (`GpuReq.top_layer`) is granted only on the
 seat's control endpoint, to a titleless surface the caller made on its
 ordinary channel; it is never focused and is not shown while a trusted

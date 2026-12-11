@@ -61,6 +61,11 @@ const channel_property: u32 = 8;
 
 const tag_firmware_revision = 0x0000_0001;
 const tag_clock_state = 0x0003_0001;
+const tag_set_clock_state = 0x0003_8001;
+/// raspberrypi-firmware.h's RPI_FIRMWARE_NOTIFY_DISPLAY_DONE, sent by
+/// vc4_drv.c with no data ("Couldn't stop firmware display driver" is
+/// its warning when refused).
+const tag_notify_display_done = 0x0003_0066;
 const tag_clock_rate = 0x0003_0002;
 const tag_voltage = 0x0003_0003;
 const tag_max_clock_rate = 0x0003_0004;
@@ -397,6 +402,52 @@ fn edidBytes(block: u64, at: u64) shared.FwResp {
     } };
 }
 
+/// The clocks the display pipeline runs on, by the firmware's numbers:
+/// core (the HVS's "core" in the tree), pixel, m2mc (the HDMI
+/// encoders' "hdmi"), pixel-bvb (their "bvb"), disp (the HVS's "disp").
+fn displayClock(id: u64) bool {
+    return id == 4 or id == 9 or id == 13 or id == 14 or id == 16;
+}
+
+/// SET_CLOCK_STATE on for a display clock, its state read before and
+/// after. Linux's raspberrypi_fw_prepare sends exactly this (state =
+/// RPI_FIRMWARE_STATE_ENABLE_BIT); its unprepare notes that the
+/// firmware does not actually stop a clock set off, so this is the
+/// firmware's record of who holds the clock more than a switch.
+fn displayClockOn(id: u64) shared.FwResp {
+    const i: u32 = @intCast(id);
+    var before = [_]u32{ i, 0 };
+    const b = ask(tag_clock_state, &before);
+    warnf("vcfw: the display hand-over: clock {d} on (SET_CLOCK_STATE), for the display driver; its state before: {s}{x}", .{ id, if (b) "" else "not answered ", before[1] });
+    // Clock, state, and the third word Linux's raspberrypi_firmware_prop
+    // carries for every clock tag (disable_turbo, 0).
+    var set = [_]u32{ i, 1, 0 };
+    const s = ask(tag_set_clock_state, &set);
+    var after = [_]u32{ i, 0 };
+    const a = ask(tag_clock_state, &after);
+    if (!s) return .failed;
+    return .{ .switched = .{ .before = if (b) before[1] else 0xff, .after = if (a) after[1] else 0xff, .answer = set[1] } };
+}
+
+/// NOTIFY_DISPLAY_DONE: a tag with no data. The answer is taken from
+/// the message's status word; the tag's own response word is passed
+/// back as written (vc4 looks only at the call's result).
+fn displayDone() shared.FwResp {
+    warnf("vcfw: the display hand-over: NOTIFY_DISPLAY_DONE (the firmware's display driver is to stop), for the display driver", .{});
+    msg[0] = 6 * 4;
+    msg[1] = code_request;
+    msg[2] = tag_notify_display_done;
+    msg[3] = 0;
+    msg[4] = 0;
+    msg[5] = 0;
+    if (!exchange()) return .failed;
+    const status = msg[1];
+    const tag = msg[4];
+    warnf("vcfw: NOTIFY_DISPLAY_DONE answered: status {x:0>8}, tag {x:0>8}", .{ status, tag });
+    if (status != code_done) return .failed;
+    return .{ .done = .{ .status = status, .tag = tag } };
+}
+
 fn coreMicrovolts() u64 {
     var v = [_]u32{ voltage_core, 0 };
     return if (ask(tag_voltage, &v)) v[1] else 0;
@@ -472,6 +523,11 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 break :blk .{ .screen = .{ .size = s.w | @as(u64, s.h) << 32, .format = s.pitch | @as(u64, s.depth) << 32, .where = s.addr | @as(u64, s.bytes) << 32 } };
             },
             .clock => |q| anyClock(q.id),
+            // The display hand-over: the control endpoint's, as setting
+            // the processor's clock is (a unit file's `control: true`:
+            // the `hvsown` trial and the thermal service hold it).
+            .display_clock_on => |q| if (r.badge != control_badge or !displayClock(q.id)) .failed else displayClockOn(q.id),
+            .display_done => if (r.badge != control_badge) .failed else displayDone(),
             .edid => |q| edidBytes(q.block, q.at),
             .set_cpu => |q| blk: {
                 if (r.badge != control_badge) break :blk .failed;

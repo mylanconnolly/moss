@@ -1,0 +1,29 @@
+# The display driver's trial with the firmware hand-over first (arg 8;
+# user/hvsdrv.zig, DESIGN "The Pi's display controller, stage 2"). It
+# does everything the `hvs` trial does, but before its first list is
+# written it does what Linux's vc4 does before it takes the display:
+# through the firmware's driver (its control endpoint: `control: true`
+# below; the mailbox stays that driver's) it marks the display's clocks
+# as this system's (core, pixel, pixel-bvb, m2mc, disp) and sends
+# NOTIFY_DISPLAY_DONE, each step said and written to the disk first,
+# with the list memory watched a second either side of it.
+# WHAT IS AT STAKE: after DISPLAY_DONE the firmware's display driver
+# may no longer keep its list, the pixel valve or the HDMI encoder, and
+# this driver sets none of them up (vc4 does, after it). A revert points
+# lptrs back at the firmware's list as it then stands; a black screen
+# needs a power cycle, and the boot after is the firmware's. The trying
+# marker stays once DISPLAY_DONE is sent, whatever follows.
+# `boot-flags-next "try=hvsown"` at the serial shell, then a restart.
+{
+  image:    hvsdrv
+  arg:      8
+  trial:    hvsown
+  not_with: [hvsprobe, hvs, hvs565]
+  budget:   { user: 4mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: firmware, unit: firmware, control: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

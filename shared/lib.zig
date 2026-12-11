@@ -637,6 +637,19 @@ pub const FwReq = union(enum(u64)) {
     /// `block` from byte `at`. Block 0 is asked of the firmware when
     /// `at` is 0 and kept for the rest. -> bytes
     edid: struct { block: u64, at: u64 },
+    /// The display hand-over (the `hvsown` trial, DESIGN "The Pi's
+    /// display controller, stage 2"): mark one of the display's clocks
+    /// as an operating system's (the firmware's SET_CLOCK_STATE, on),
+    /// as Linux's clk-raspberrypi does when vc4 enables it. Only the
+    /// display's clocks (4 core, 9 pixel, 13 the HDMI encoders', 14 the
+    /// pixel valves', 16 the compositor's), and only on the control
+    /// endpoint; refused (`failed`) otherwise. -> switched
+    display_clock_on: struct { id: u64 },
+    /// Tell the firmware its display driver is to stop
+    /// (NOTIFY_DISPLAY_DONE, what vc4 sends before it takes the
+    /// display). Not undone on this boot. Only on the control endpoint.
+    /// -> done
+    display_done: void,
 };
 
 pub const FwResp = union(enum(u64)) {
@@ -661,6 +674,12 @@ pub const FwResp = union(enum(u64)) {
     /// 24 bytes, little-endian in three words. Asked past the end of
     /// a block, the rest are zero.
     bytes: struct { a: u64, b: u64, c: u64 },
+    /// A clock's state (bit 0 on, bit 1 no such clock) before the
+    /// request and after it, and what the firmware answered to it.
+    switched: struct { before: u64, after: u64, answer: u64 },
+    /// The firmware took the message: its status word and the tag's
+    /// response word, as it wrote them.
+    done: struct { status: u64, tag: u64 },
     /// The firmware did not answer.
     failed: void,
 };

@@ -6,7 +6,8 @@
 //! and shows whichever the compositor asks for by one register write
 //! per frame (`lptrs`), so the compositor draws the next picture while
 //! the last is shown and nothing tears. It sets no mode, touches no
-//! clock, pixel valve or HDMI block, and tells the firmware nothing.
+//! clock, pixel valve or HDMI block, and tells the firmware nothing
+//! (but in the `hvsown` trial: below).
 //!
 //! Tried for one boot at a time (init's `trial: hvs`: only a boot whose
 //! arguments say `try=hvs` and `once` starts it, after the update
@@ -32,9 +33,36 @@
 //! 1: hold at 5-6-5 (the 32-bit step off: the `hvs565` trial). Bit 2
 //! (the model only): the board's readback of 2026-12-11 as the model
 //! plays it (free memory holding 20000000, the 21st word of a burst
-//! lost), so the repair is drilled. Bits 8 and up (the model only): the
-//! frame counter stops after that many flips, to drill the watch's
+//! lost), so the repair is drilled. Bit 3: the firmware hand-over
+//! first (the `hvsown` trial, below). Bit 4 (the model only): words
+//! written into our lists by someone else after the first flip, as the
+//! board's second trial saw (a b0b0b0b0 word of the next list made
+//! 20000000, its context word 00008000, an END into the shown list), so
+//! the repair before a flip is drilled. Bits 8 and up (the model only):
+//! the frame counter stops after that many flips, to drill the watch's
 //! revert.
+//!
+//! Every list is checked again at each present (the one shown and the
+//! one to show, the context word left out as the HVS's own): a word
+//! found changed is said, written again and verified, and the try ends
+//! as any doubt does if one does not stick or the repairs pass
+//! `hvs.repair_bound_text`. From the first flip shown the whole list
+//! memory is watched for `trial_watch_ms` (`hvs.Watch`, a sample a
+//! tick), and the try's account (flips, repairs by word, the watch) is
+//! said when it is kept or reverted.
+//!
+//! The `hvsown` trial (arg bit 3) first does what vc4 does before it
+//! takes the display: through the firmware's driver (its control
+//! endpoint, the unit's `control: true`) it marks the display's clocks
+//! as an operating system's and sends NOTIFY_DISPLAY_DONE, each step
+//! said and committed to the disk first. What is at stake: after it
+//! the firmware's display driver may no longer keep its list, the
+//! pixel valve or the HDMI encoder (vc4 sets those up itself; this
+//! does not), so a revert points `lptrs` back at the firmware's list
+//! as it then stands, and a black screen needs a power cycle. The
+//! marker stays once DISPLAY_DONE is sent, whatever follows. The list
+//! memory is watched for a second before and after it, to say whether
+//! the stray writes stopped.
 //!
 //! A try that ends before anything shown changed (no `lptrs` write,
 //! and no list memory outside its own slots touched) removes its
@@ -157,12 +185,20 @@ var fake_mode = false;
 var deep_allowed = true;
 var stall_after_flips: u64 = 0;
 var model_readback = false;
+var model_strays = false;
+/// The `hvsown` trial: the firmware hand-over before the first write.
+var handover = false;
+/// NOTIFY_DISPLAY_DONE was sent: the marker stays, whatever follows.
+var handed_over = false;
+var fw: u64 = 0;
 
 var mmio: Mmio = .{ .va = 0 };
 var fake: Fake = undefined;
 var flip_real: hvs.Flipper(Mmio) = undefined;
 var flip_fake: hvs.Flipper(Fake) = undefined;
 var adopted = false;
+var adopted_a: hvs.Adopted = undefined;
+var adopted_base: u32 = 0;
 
 var hvs_dev: u64 = 0;
 var view: u64 = 0;
@@ -171,6 +207,92 @@ var hub_end: hubclient.End = .{ .pages = 2 };
 
 /// The list memory as read, once.
 var mem: [hvs.max_mem_words]u32 = undefined;
+
+// ------------------------------------------------------------ watching
+
+/// How long the list memory is watched from the first flip shown: the
+/// keep question's 15 s and a little after.
+const trial_watch_ms: u64 = 20_000;
+/// The watch's samples: the whole list memory, two at a time.
+var wbuf: [2][hvs.max_mem_words]u32 = undefined;
+var wcur: u1 = 0;
+var wwords: u32 = 0;
+var dwatch: hvs.Watch = undefined;
+var watching = false;
+var watch_done = false;
+var watch_until: u64 = 0;
+var watch_frames: u64 = 0;
+var watch_count: u32 = 0;
+var watch_t0: u64 = 0;
+
+/// Lines from `hvs.Watch.report`, to the log.
+const Sayer = struct {
+    pub fn say(_: Sayer, comptime fmt: []const u8, args: anytype) void {
+        sayf(fmt, args);
+    }
+};
+
+/// The whole list memory into `out`, read-only.
+fn sample(out: []u32) void {
+    if (fake_mode) {
+        fake.sync();
+        for (out, 0..) |*w, i| w.* = fake.m.rd(@intCast(hvs.dlist_start + i * 4));
+    } else {
+        for (out, 0..) |*w, i| w.* = mmio.rd(@intCast(hvs.dlist_start + i * 4));
+    }
+}
+
+fn busRd(off: u32) u32 {
+    return if (fake_mode) fake.rd(off) else mmio.rd(off);
+}
+
+/// The adopted channel's frame counter.
+fn frameCount(a: hvs.Adopted) u32 {
+    return hvs.channel(0, 0, busRd(hvs.chanReg(a.gen, a.channel, .status)), 0, 0).frame_count;
+}
+
+/// Begin a watch: the context words of the firmware's list and of ours
+/// are the quiet ones (the HVS's; the report counts them apart).
+fn watchBegin(a: hvs.Adopted, base: u32) void {
+    wwords = @min(a.cxm, hvs.max_mem_words);
+    watch_t0 = usys.nowMs();
+    dwatch = hvs.Watch.init(watch_t0);
+    dwatch.addQuiet(a.head + a.ctx_at);
+    for (0..4) |k| dwatch.addQuiet(base + @as(u32, @intCast(k)) * hvs.list_slot + a.ctx_at);
+    wcur = 0;
+    sample(wbuf[0][0..wwords]);
+    dwatch.feed(wbuf[0][0..wwords], wbuf[0][0..wwords], watch_t0);
+    watch_frames = 0;
+    watch_count = frameCount(a);
+}
+
+fn watchStep(a: hvs.Adopted) void {
+    const next: u1 = wcur ^ 1;
+    sample(wbuf[next][0..wwords]);
+    dwatch.feed(wbuf[wcur][0..wwords], wbuf[next][0..wwords], usys.nowMs());
+    wcur = next;
+    const c = frameCount(a);
+    watch_frames += hvs.framesBetween(watch_count, c);
+    watch_count = c;
+}
+
+fn watchReport(comptime prefix: []const u8) void {
+    const span_us = (usys.nowMs() - watch_t0) * 1000;
+    const frame_us = if (watch_frames == 0) 0 else span_us / watch_frames;
+    dwatch.report(Sayer{}, prefix, frame_us);
+}
+
+/// A blocking watch of `ms`, sampling as fast as it can (the hand-over's
+/// second before and after). The changes outside the context words.
+fn watchFor(a: hvs.Adopted, base: u32, ms: u64, comptime prefix: []const u8) u32 {
+    watchBegin(a, base);
+    while (usys.nowMs() - watch_t0 < ms) {
+        watchStep(a);
+        usys.yield();
+    }
+    watchReport(prefix);
+    return dwatch.loud();
+}
 
 const Buffer = struct { shm: u64 = 0, dev: u64 = 0, pages: u64 = 0 };
 var bufs: [2]Buffer = .{ .{}, .{} };
@@ -266,7 +388,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
             return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
         },
     };
-    sayf("hvs: adopted channel {d}: list at word {d} ({d} words, ended by {x:0>8}), plane {s} {d}x{d} at {x}, {d} bytes a row; pointer 0 {x:0>8}", .{ a.channel, a.head, a.n, a.term, hvs.formatName(a.plane.format), a.plane.src_w, a.plane.src_h, a.plane.addr, a.plane.pitch, a.words[a.ptr_at] });
+    sayf("hvs: adopted channel {d}: list at word {d} (a {d}-word plane, then {d} disabled slots, END at word {d}), plane {s} {d}x{d} at {x}, {d} bytes a row; pointer 0 {x:0>8}; our lists end with END, as vc4's do", .{ a.channel, a.head, a.n, a.skipped, a.list_end, hvs.formatName(a.plane.format), a.plane.src_w, a.plane.src_h, a.plane.addr, a.plane.pitch, a.words[a.ptr_at] });
     const base = hvs.freeSpace(snap, &mem, 4 * hvs.list_slot) orelse {
         warnf("hvs: NOT ADOPTED: the list memory from word {d} is in use; nothing was written", .{hvs.lists_from});
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
@@ -304,12 +426,28 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     // Step 3's first half: our lists, in free list memory.
     if (fake_mode) {
         flip_fake = hvs.Flipper(Fake).init(&fake, a, base);
+        if (model_strays) {
+            // As the board's second trial saw: after the first flip, a
+            // b0b0b0b0 word of the list shown next made 20000000 and its
+            // context word 00008000, and an END into the shown list.
+            const next_slot: u32 = if (deep_allowed) 3 else 2;
+            fake.m.addStray(.{ .word = base + next_slot * hvs.list_slot + 20, .value = 0x20000000, .after_flip = 0 });
+            fake.m.addStray(.{ .word = base + next_slot * hvs.list_slot + a.ctx_at, .value = 0x00008000, .after_flip = 0 });
+            fake.m.addStray(.{ .word = base + 30, .value = hvs.ctl0_end, .after_flip = 0 });
+            sayf("hvs: (model) after the first flip something else writes words {d}, {d} (a context word) and {d} (the shown list)", .{ base + next_slot * hvs.list_slot + 20, base + next_slot * hvs.list_slot + a.ctx_at, base + 30 });
+        }
     } else {
         flip_real = hvs.Flipper(Mmio).init(&mmio, a, base);
     }
     adopted = true;
+    adopted_a = a;
+    adopted_base = base;
     scr_w = scr.w;
     scr_h = scr.h;
+    if (handover and !handOver(a, base, snap)) {
+        revert(.handover);
+        return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
+    }
     // Every list is verified whole (lib/hvs.zig, `install`). One that
     // is not usable ends the try, but not before one more list, when
     // that one was a burst: the next is written a word at a time, and
@@ -350,6 +488,93 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     return .{ .adopted = .{ .w = scr.w, .h = scr.h, .deep = @intFromBool(deep_allowed) } };
 }
 
+// ------------------------------------------------------------ the hand-over
+
+const HandClock = struct { id: u64, name: []const u8 };
+/// The display's clocks, by the firmware's numbers (raspberrypi-
+/// firmware.h; the tree gives the HVS core and disp, each HDMI encoder
+/// m2mc as "hdmi" and pixel-bvb as "bvb"). Linux holds core, pixel and
+/// pixel-bvb from the firmware clock driver's start (CLK_IS_CRITICAL),
+/// so before vc4 sends DISPLAY_DONE; disp comes with the HVS's bind and
+/// m2mc with the encoder's, both after it. Here all five come first:
+/// vc4 sets the whole pipeline up again after DISPLAY_DONE and this
+/// driver does not, so every clock the running pipeline uses is claimed
+/// before the firmware is told it may stop.
+const hand_clocks = [_]HandClock{
+    .{ .id = 4, .name = "core" },
+    .{ .id = 9, .name = "pixel" },
+    .{ .id = 14, .name = "pixel-bvb" },
+    .{ .id = 13, .name = "m2mc" },
+    .{ .id = 16, .name = "disp" },
+};
+
+fn fwCall(req: shared.FwReq) ?shared.FwResp {
+    return switch (usys.callTyped(shared.FwReq, shared.FwResp, fw, req, 0)) {
+        .ok => |r| r,
+        .err => null,
+    };
+}
+
+/// The `hvsown` trial's first step, before any list is written: the
+/// clocks, then NOTIFY_DISPLAY_DONE, each said and committed first; the
+/// list memory watched a second either side; then the pipeline read
+/// again and held to what was adopted. False: stop (said why).
+fn handOver(a: hvs.Adopted, base: u32, first: hvs.Snapshot) bool {
+    warnf("hvs: HAND-OVER (the hvsown trial): before any list is written, the display's clocks are marked as this system's and the firmware is told NOTIFY_DISPLAY_DONE, as Linux's vc4 does before it takes the display", .{});
+    warnf("hvs: what is at stake: after DISPLAY_DONE the firmware's display driver may no longer keep its list, the pixel valve or the HDMI encoder, and this driver sets none of them up; a revert points lptrs back at the firmware's list as it then stands", .{});
+    warnf("hvs: if the screen goes black from here on, power off and on: the next boot is the firmware's. Once DISPLAY_DONE is sent the trying marker stays, whatever follows", .{});
+    if (fake_mode) {
+        sayf("hvs: (model) there is no firmware here; the hand-over is not made", .{});
+        return true;
+    }
+    if (fw == 0) {
+        warnf("hvs: HAND-OVER not made: not given the firmware's driver's control endpoint (the unit's {{ tag: firmware, control: true }}); nothing was written", .{});
+        return false;
+    }
+    const before = watchFor(a, base, 1000, "hvs: hand-over, the second before: watch");
+    for (hand_clocks) |c| {
+        const now: u64 = if (fwCall(.{ .clock = .{ .id = c.id } })) |r| switch (r) {
+            .clock => |k| k.state,
+            else => 0xff,
+        } else 0xff;
+        mmio.mark("hvs: hand-over step: clock {d} ({s}) on, through the firmware's driver; its state now {x} (bit 0 on; ff not answered)", .{ c.id, c.name, now });
+        const r = fwCall(.{ .display_clock_on = .{ .id = c.id } }) orelse shared.FwResp.failed;
+        switch (r) {
+            .switched => |x| sayf("hvs: clock {d} ({s}): state {x} -> {x}, the firmware answered {x}", .{ c.id, c.name, x.before, x.after, x.answer }),
+            else => {
+                warnf("hvs: HAND-OVER stopped: the firmware's driver did not set clock {d} ({s}); DISPLAY_DONE is not sent and no list is written", .{ c.id, c.name });
+                return false;
+            },
+        }
+    }
+    mmio.mark("hvs: HAND-OVER: NOTIFY_DISPLAY_DONE next. From here the trying marker stays whatever happens; if the screen goes black, power off and on", .{});
+    handed_over = true;
+    switch (fwCall(.display_done) orelse shared.FwResp.failed) {
+        .done => |x| warnf("hvs: NOTIFY_DISPLAY_DONE sent: the firmware answered status {x:0>8}, tag {x:0>8}", .{ x.status, x.tag }),
+        else => warnf("hvs: NOTIFY_DISPLAY_DONE: not answered or refused (said by the firmware's driver); counted as sent, the marker stays", .{}),
+    }
+    const after = watchFor(a, base, 1000, "hvs: hand-over, the second after: watch");
+    sayf("hvs: hand-over: list memory written outside the context words: {d} changes in the second before DISPLAY_DONE, {d} in the second after: {s}", .{ before, after, if (before == 0 and after == 0) "none in either (a second may be too short to see them; the trial's watch follows the first flip)" else if (after == 0) "they stopped" else "they did not stop" });
+    // The pipeline still the one adopted?
+    const snap = hvs.snapshot(&mmio, &wbuf[0]) orelse return false;
+    const was = first.ch[a.channel];
+    const now = snap.ch[a.channel];
+    const ch = hvs.channel(now.ctrl0, now.ctrl1, now.status, now.lptrs, now.dl);
+    var differ: u32 = 0;
+    for (0..a.n + 1) |i| {
+        if (i == a.ctx_at) continue;
+        const want = if (i == a.n) a.term else a.words[i];
+        if (wbuf[0][a.head + i] != want) differ += 1;
+    }
+    sayf("hvs: after the hand-over: channel {d} ctrl0={x:0>8} lptrs={x:0>8} status={x:0>8} dl={x:0>8}; {d} words of the firmware's list differ from adoption (the context word left out); handle_error {x}", .{ a.channel, now.ctrl0, now.lptrs, now.status, now.dl, differ, snap.errors.handle_error });
+    if (now.ctrl0 != was.ctrl0 or now.lptrs != was.lptrs or !ch.running() or ch.active != a.head or differ != 0 or !snap.errors.eql(a.errors)) {
+        warnf("hvs: the pipeline is not the one adopted after DISPLAY_DONE; no list is written on this boot", .{});
+        return false;
+    }
+    sayf("hvs: hand-over done: channel {d} still runs the firmware's list at word {d} as adopted, no error bits; the lists are written next", .{ a.channel, a.head });
+    return true;
+}
+
 fn noBuffers(pages: u64) shared.FlipResp {
     warnf("hvs: NOT TRIED: two buffers of {d} pages each could not be had; nothing was written", .{pages});
     return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_buffers) } };
@@ -376,6 +601,9 @@ fn state() hvs.Flipper(Mmio).State {
 }
 
 var flips_done: u64 = 0;
+/// The tick's notification: the watch every 100 ms, a sample every tick
+/// while the list memory is watched.
+var bell: u64 = 0;
 
 fn flip(index: u64, px_word: u64) shared.FlipResp {
     if (!adopted or index > 1 or px_word > 1) return .refused;
@@ -391,6 +619,13 @@ fn flip(index: u64, px_word: u64) shared.FlipResp {
         fake.m.fault.stall_after = fake.m.fault.frames;
         sayf("hvs: (model) the frame counter stops now", .{});
     }
+    if (out == .shown and !watching and !watch_done) {
+        watchBegin(adopted_a, adopted_base);
+        watching = true;
+        watch_until = usys.nowMs() + trial_watch_ms;
+        _ = usys.timerArm(bell, 1, 1);
+        sayf("hvs: watching the whole list memory ({d} words) for {d} s from the first flip shown, a sample every tick ({d} ms), read-only", .{ wwords, trial_watch_ms / 1000, usys.tick_ms });
+    }
     return switch (out) {
         .shown => blk: {
             const r = if (fake_mode) flip_fake.running() else if (flip_real.running()) |s| hvs.Flipper(Fake).Showing{ .buf = s.buf, .px = s.px } else null;
@@ -403,6 +638,19 @@ fn flip(index: u64, px_word: u64) shared.FlipResp {
 }
 
 var marker_settled = false;
+var summary_said = false;
+
+fn summary(comptime when: []const u8) void {
+    if (fake_mode) flip_fake.summary(when) else flip_real.summary(when);
+}
+
+fn watchEnd(comptime why: []const u8) void {
+    if (!watching) return;
+    watching = false;
+    watch_done = true;
+    watchReport("hvs: watch during the trial" ++ why);
+    _ = usys.timerArm(bell, usys.msToTicks(100), 1);
+}
 
 /// The firmware's list back (lib/hvs.zig, `revert`), and the marker
 /// settled once: removed when nothing shown was changed (no `lptrs`
@@ -410,10 +658,16 @@ var marker_settled = false;
 fn revert(why: hvs.Doubt) void {
     if (!adopted) return;
     _ = if (fake_mode) flip_fake.revert(why) else flip_real.revert(why);
+    if (!summary_said) {
+        summary_said = true;
+        summary("reverted");
+        watchEnd(" (cut short by the revert)");
+    }
     if (marker_settled) return;
     marker_settled = true;
-    if (!untouched()) {
+    if (!untouched() or handed_over) {
         if (foreign()) warnf("hvs: the trying marker stays: list memory this driver does not own was changed (and put back); the next try touches nothing until state/display/trying.msh is removed", .{});
+        if (handed_over) warnf("hvs: the trying marker stays: NOTIFY_DISPLAY_DONE was sent on this boot", .{});
         return;
     }
     if (clearMarker()) {
@@ -437,13 +691,16 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     deep_allowed = arg & 2 == 0;
     stall_after_flips = arg >> 8;
     model_readback = arg & 4 != 0;
+    handover = arg & 8 != 0;
+    model_strays = arg & 16 != 0;
     if (fake_mode) mark_ms = 100;
     const setup = boot.take(chan_h);
     view = setup.cap(.view);
     hub_end.chan = setup.cap(.hubpost);
     if (view != 0) view_buf = @ptrFromInt(fsc.attachBuf(view).va);
 
-    sayf("hvs: the display driver, {s}; the 32-bit step {s}", .{ if (fake_mode) "on the software model (no hardware)" else "for this boot only (a trial)", if (deep_allowed) "on" else "off (5-6-5 only)" });
+    fw = setup.cap(.firmware);
+    sayf("hvs: the display driver, {s}; the 32-bit step {s}{s}", .{ if (fake_mode) "on the software model (no hardware)" else "for this boot only (a trial)", if (deep_allowed) "on" else "off (5-6-5 only)", if (handover) "; the firmware hand-over first (hvsown)" else "" });
     if (!fake_mode) {
         hvs_dev = setup.device(.hvs);
         if (hvs_dev == 0) {
@@ -467,17 +724,22 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     }
 
     // The watch's clock: a tenth of a second, bound to recv.
-    const bell = usys.notifyCreate();
-    if (bell.err != .ok) usys.exit(3);
-    if (usys.notifyBind(bell.data[0]) != .ok) usys.exit(4);
-    _ = usys.timerArm(bell.data[0], usys.msToTicks(100), 1);
+    const nb = usys.notifyCreate();
+    if (nb.err != .ok) usys.exit(3);
+    bell = nb.data[0];
+    if (usys.notifyBind(bell) != .ok) usys.exit(4);
+    _ = usys.timerArm(bell, usys.msToTicks(100), 1);
 
     while (true) {
         const r = usys.recvMsg(chan_h);
         switch (r.err) {
             .ok => {},
             .interrupted => {
-                _ = usys.notifyWait(bell.data[0]);
+                _ = usys.notifyWait(bell);
+                if (watching) {
+                    watchStep(adopted_a);
+                    if (usys.nowMs() >= watch_until) watchEnd("");
+                }
                 watch();
                 continue;
             },
@@ -533,6 +795,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 if (clearMarker()) {
                     warnf("hvs: KEPT: the person said keep; the trying marker is removed. This boot keeps the flips; the next boot is the firmware's again (no standing switch yet)", .{});
                 } else warnf("hvs: KEPT, but the trying marker could not be removed; the next try will touch nothing until state/display/trying.msh is removed", .{});
+                summary("at keep");
                 _ = usys.replyTypedTo(shared.FlipResp, chan_h, .ok, 0, r.token);
             },
             .revert => {
