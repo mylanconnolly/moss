@@ -226,6 +226,16 @@ function of its own that boots both QEMUs on one segment (node 1
 listens, node 2 connects) and reads node 1's log; node 2's script is
 reached from node 1 by name through the fabric (`dial 2 NAME`), which
 is how one script sequences both machines.
+Three keys for hardware that is tried before it is trusted (the Pi's
+display driver, DESIGN "The Pi's display controller, stage 2"):
+`trial: NAME` starts a unit only at a boot whose arguments say
+`try=NAME` and `once`, after the `once` unit (sysupdate) answers that
+the standing line is back on the disk; `not_with: [A, B]` keeps a unit
+from being up beside those (either way round); and a give marked
+`late: true` is made not at the receiver's start but once the system is
+up (and at each start after), over a channel only init can call
+(`CapTag.late`, read by a thread of the receiver's): for a dependency
+that must not hold up the receiver's own start.
 The compositor's top layer (`GpuReq.top_layer`) is granted only on the
 seat's control endpoint, to a titleless surface the caller made on its
 ordinary channel; it is never focused and is not shown while a trusted

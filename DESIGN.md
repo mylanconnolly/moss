@@ -10015,6 +10015,208 @@ clock says "since the last look", and the first look's "since" is the
 moment the flag was armed, not a second ago; the previous round read
 the line's stamp as the time of the access.
 
+### The Pi's display controller, stage 2: adopt, flip, and a one-boot trial (as built, 2026-12-11; NOT YET RUN ON THE BOARD)
+
+Display stage 2 (ROADMAP, "The Pi's display controller, part 2"): a
+userspace driver for the Pi 5's HVS that takes over the pipeline the
+firmware leaves running and presents by page flip, tried for one boot
+at a time with a way back that needs no console. No mode is set; no
+clock, pixel valve or HDMI block is touched; the firmware is told
+nothing (no `NOTIFY_DISPLAY_DONE`: Linux sends it because it then
+reprograms everything, and the pipeline adopted here is the firmware's
+own). No 3D.
+
+**What the board said (2026-12-11, forced probe, build 390b197),
+recorded as a fact and as the model's seed (`lib/hvs.zig` `board`).**
+Stepping C (`version 00002453`), `cxm_size 0x1000` words, every error
+register zero. Channel 0 runs 640x480 with an empty list (`20000000`
+at word 32), on HDMI0 with nothing plugged. Channel 1 runs 1920x1080
+(`ctrl0 877f0437`) with one plane at word 352: `6000c004 00000000
+4000fff0 0437077f 800001c2 03332000 3f800000 00000f00`, 24 words of
+`b0b0b0b0`, then `20000000` at 384. That is a 32-word element, unity,
+rgb565 in order argb (XRGB), linear, at 0x3f800000, 3840 bytes a row,
+pointer word 0 carrying the unified pixel memory's base 0x333 and
+handle 8; the list ends with a word that is neither END nor VALID (vc4
+writes `CTL0_END`; the firmware does not). 59.88 Hz on both channels.
+Pixel valve 1: CEA 1080p60 (2200x1125, two pixels a clock). The HVS's
+IOMMU (`iommu@5200`) is bypassed as the firmware left it. The
+firmware's clock report says the HVS's clock is off; every read worked.
+
+**Ownership, each piece by the capability that gives it.**
+
+| Piece | Owner | By |
+|---|---|---|
+| The HVS's registers and display list memory, read-write | `hvsdrv` (unit `hvs` or `hvs565`), alone | the `hvs` device cap; init never has the probe (`hvsprobe`, read-only) up beside it (`not_with`, checked both ways) |
+| The two scanout buffers | the driver allocates them (`dma_shm` on the `hvs` device) and hands each to the compositor as an shm cap | the device cap is the authority to ask; the kernel picks the frames |
+| Composition, the backing, the keep question, the keys while it is up | gpusvc (unit `screen`) | as before; the driver's channel arrives as a late give |
+| The trying marker | the driver, in its view of `state/display` | `{ tag: view, fs: state/display, ro: false, mkdir: true }` |
+| The one-boot flag | `sysupdate` writes it, init decides | `try=NAME`, `trial: NAME` |
+
+**The driver, step by step (each step said in the log first).**
+1. *Adopt, write nothing.* A snapshot through a `Bus` (the version, the
+   error registers, each channel's five words, the list memory), then
+   `hvs.adopt`: a known stepping; no error bits; the one channel of 0
+   and 1 whose list shows the frame buffer the compositor reports
+   (found, not assumed to be 1); running the list it points at; its
+   size the screen's; one plane, unity, at 0,0, the screen's size,
+   linear, unflipped, the frame buffer's row length, 5-6-5 for a 16-bit
+   buffer (8888 for 32), order argb, an element of 8 to 48 words.
+   Anything else: `NOT ADOPTED: <why>` and nothing is written.
+   `hvs.freeSpace` then checks words 2048..2304 are clear of every
+   running channel's list (the firmware's are at 32 and 352, a 320-word
+   stride, of 4096).
+2. *Buffers.* Two, each the screen at 32 bits (8.3 MB, 2025 pages at
+   1080p) unless the 32-bit step is off (`hvs565`: 4.1 MB). They come
+   from `dma_shm(device, pages)`: physically contiguous, zeroed, cleaned
+   and invalidated out of the caches, charged to the shared buffers'
+   account, and mapped uncached (Normal non-cacheable, gathering)
+   wherever mapped, so the compositor's stores are what the HVS reads.
+   Held for the driver's life; on any revert the list is pointed back at
+   the firmware's buffer first, and they are freed only with the driver.
+3. *The marker*, then *the first write*: the element copied word for
+   word for each buffer (`hvs.buildList`: pointer words 0 and 1 patched;
+   for 32 bits control word 0's format to RGBA8888 and order ARGB, the
+   pitch in pointer word 2, as `vc6_plane_mode_set` builds them), each
+   followed by the firmware's own end word, written at 2048 + 64·(2·buffer
+   + format) and read back word for word. A mismatch: not used, revert.
+4. *Flips.* One write of the channel's `lptrs` (the firmware's value with
+   the head changed), which the HVS takes at the start of a frame
+   (vc4's `vc4_hvs_install_dlist` writes it the same way); confirmed by
+   the frame counter moving and `dl` landing inside the new list within
+   two frames, else a fall back. Error registers read after each flip
+   against the hand-over values. The compositor presents at most once a
+   frame (16 ms), and the call returns once the HVS runs the new list,
+   so the buffer drawn into next is never the one on the screen.
+5. *32 bits*, a separate step after the first 5-6-5 flip runs: the next
+   present fills the other buffer in XRGB8888 (the backing's own layout:
+   a straight copy, no packing) and flips to its 32-bit list. The pixel
+   memory a 7680-byte row needs is 61 units of 256 bytes against 5-6-5's
+   31; the firmware's base 0x333 (819) plus 61 fits under vc4's 1024, so
+   the base stays (it moves down only when it would not fit). An error
+   bit after that flip: back to the 5-6-5 buffer (if the registers then
+   read clean) and the compositor stays at 5-6-5 (`hvs565` never tries).
+6. *The watch*, every 100 ms while flipped: the frame counter not moving
+   for 500 ms, an error register changed, or `lptrs` not ours (someone
+   else wrote it) is a revert.
+
+Every register the driver writes, in order: list memory words
+2048..2080 (buffer 0, 5-6-5), 2112.. (buffer 0, 32-bit), 2176..
+(buffer 1, 5-6-5), 2240.. (buffer 1, 32-bit), each 33 words, before any
+flip and with nothing running there; then only `SCALER6_DISP1_LPTRS`
+(0x5c on stepping C, 0x150 on D, for channel 1), once per present, and
+on a revert its value as found (`00000160` on the board). Nothing else:
+no control, background, COB, UPM, LBM or pixel valve register.
+
+**DMA, decided and said.** The HVS reads its planes by physical address
+through `iommu@5200`, which the kernel leaves bypassed as the firmware
+left it (`bcmiommu` switches on only RP1's). Turning it on for the HVS
+in this stage would put a table under the very plane the firmware is
+showing (a wrong entry is a black screen with no console), so this
+stage runs with the HVS confined by nothing but its display list, and
+the driver says so at every try (`hvs: DMA not confined by an IOMMU on
+this boot`). The list's only writer is the driver, and it names the
+firmware's buffer and its own two, nothing else. The HVS only reads
+planes here: channel 2 (the writeback path to the transposer) is off
+and is not touched, so a wrong address shows a wrong picture and
+writes no memory. `dma_shm` is gated so this cannot spread: only a
+device the platform registered (no configuration space, no requester
+id), and none whose DMA the kernel already confines (behind
+`iommu@5280`, or the external link's kept block); a PCI function's
+DMA is still bound to its holder's tables. Confining the HVS through
+`iommu@5200` (the kernel programming its table with the firmware's
+buffer and the driver's grants, as for RP1) is the next stage's first
+task.
+
+**Recovery.** Three layers were designed (ROADMAP); two are built.
+- *Layer 1, one boot only.* `try=NAME` is a flag of its own in
+  `lib/bootflags`: settable for the next boot only (`boot-flags-next
+  "try=hvs"`), refused as standing (`OneBootOnly`), and dropped by any
+  rewrite that settles or sets standing flags. Root passes `try=` names
+  to init (`BootReq.try_unit`). Init starts a unit marked `trial: NAME`
+  only when the boot names it, the boot says `once`, and the `once`
+  unit (`sysupdate`) answers `flags` with `pending: false`: it settles
+  before it serves, so that answer means the standing line was written
+  and read back. Any other boot says `init: a trial, not started` (or
+  why) and the trial unit's gives are skipped as optional. So the boot
+  after a trial is the firmware's picture however the trial ends.
+- *Layer 2, the marker*, used from the first trial rather than only for
+  standing use as designed: `state/display/trying.msh`, written and
+  committed before the first register write, removed only by Keep. A
+  marker found at start: nothing touched, said in the log and as a
+  machine notice to the administrators ("The display trial was not
+  finished"). To try again: `rm state/display/trying.msh`.
+- *The keep question*, drawn by the compositor (8x16 glyphs at 2x, in a
+  box with the trusted path's border) over everything, through the new
+  path only (it is composed after the first flip, so it is seen only if
+  the flips show), every key its own while it is up: Enter or Y keeps,
+  Escape or N goes back, and 15 s without an answer goes back. Going
+  back is live: the picture is copied to the firmware's buffer, then the
+  driver writes the firmware's `lptrs` back, and the compositor carries
+  on in plain mode on the same boot.
+- *Every doubt is the same revert*: an adopt refusal (nothing written),
+  a list that does not read back, a flip not taken, an error bit, the
+  counter stalled, `lptrs` moved, the compositor's end gone (a badged
+  end the driver minted at attach: if the compositor dies or is started
+  again the kernel says so), or the compositor asking. After a revert
+  nothing more is written on that boot.
+- *Layer 3, the watchdog*, is not built (ROADMAP).
+
+**What changed from the ROADMAP's design, and why.** The marker lives
+on the system volume, whose passphrase the Pi asks for on this very
+screen: a driver the screen depended on at its start would wait on the
+volume, which waits on the passphrase form, which waits on the screen.
+So the driver's channel reaches the screen as a *late give* (`late:
+true`): init hands it over a channel only init holds the other end of
+(`CapTag.late`, a `BootReq.cap` a reader thread in gpusvc takes), once
+the system is up and at each start after. The screen therefore comes
+up in plain mode (the passphrase form draws there) and switches to
+flips when the driver arrives. The marker is used from the first trial
+(the task asked for it) rather than only for standing use. Two
+`trial:` units, `hvs` and `hvs565`, are the "disabled by an argument"
+of the 32-bit step: `try=hvs565`.
+
+**Testing.** Host (`zig build test`): `adopt` accepts the board's dump
+word for word and declines near misses each with its reason (a scaled
+plane, two planes, an unknown stepping, error bits, a pointer elsewhere,
+another size, a channel running another list, a stopped channel);
+`buildList` against the board's words for 5-6-5 (only the pointer
+changes; above 4 GB in pointer word 0) and against vc6_plane_mode_set's
+construction for 8888, the pixel memory sizing and moving; `Flipper`
+on `Model` (a software HVS that latches `lptrs` at each frame and
+counts frames) through flips, a revert, and a fault at every step
+(never taken, counter stopped before and after, `lptrs` moved, an error
+bit, list memory that reads back wrong, an 8888 error that clears and
+one that stays); every write said before it is made; `Owed` against a
+pixel model over 4000 random frames with buffers forgotten now and
+then; `try=` in bootflags. Drilled (both ports): `flipfake` runs the
+whole driver on the model reshaped to the virtual screen, the
+compositor presenting through it, the runner answering the keep
+question, 32 bits after 5-6-5, then the model's counter stopping after
+twelve flips and the compositor going back on the same boot, with
+`debug=gfx` comparing the buffer the driver says is shown against the
+composed picture after every burst (`gfx: verify flip clean`, never
+`STALE`); `trial` runs three boots of one disk with the runner as the
+firmware (each boot's arguments are the partition's cmdline.txt) and
+checks that the trial starts on the one boot only and after the line
+is settled. Unverified until the user's trial boot: everything that
+touches the board's registers and memory (whether `lptrs` latches at
+the frame and `dl` reads as the model assumes, the 32-bit list and its
+pixel memory, `dma_shm`'s frames as the HVS reads them, the uncached
+copy's speed).
+
+**Lessons.** A recovery design can put its own safety net behind the
+thing it protects: the marker on the encrypted volume made the driver
+a dependency of the screen that asks for that volume's passphrase; it
+showed only when the unit files were written out, and the fix was a
+new kind of give, not a different marker. And two numbers, both found
+here: the unit tables' readers (`unit-up`, `unit-rows`, `svc`) took
+128 (`svc` 64) of init's units in buffers of fixed pages while init
+held 192, so every unit past the 128th always read as down (four pages
+now, and init holds 256); and a marker that "could not be written"
+was the driver's own 160-byte format buffer, too small for the line:
+a formatting failure returned as an I/O failure, the log naming the
+wrong suspect.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

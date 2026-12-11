@@ -328,7 +328,12 @@ design below is part of each stage, not an extra).
   it. Risk: a read of an unclocked block stops the machine (only the
   pixel valve read is exposed, and only behind a running channel);
   nothing persists, so a power cycle is a normal boot.
-- *Recovery design (needed from stage 2 on, built with it).* Three
+- *Recovery design (needed from stage 2 on, built with it).* (Layers
+  (1) and (2) BUILT with stage 2, 2026-12-11: the trials are `try=hvs`
+  and `try=hvs565`; the marker is used from the first trial, not only
+  for standing use; the "alternative the unit file names" is the
+  screen's plain mode, which it never leaves until the driver's
+  optional late give arrives, so no `fallback:` key was needed.) Three
   layers, each sufficient alone for a black screen. (1) **One boot
   only.** A new settable boot flag, `try=NAME` (lib/bootflags'
   `settable`), set with `boot-flags-next "try=hvsflip"` at the serial
@@ -366,28 +371,50 @@ design below is part of each stage, not an extra).
   (today `update` writes only the kernel and the flags); turned on by
   tryboot first. If stage 2 lands soon this is moot: the driver's own
   buffers are 32-bit.
-- *Stage 2: adopt the HVS, page flip.* A driver domain (gpusvc's plain
-  mode grows a third output, or a `hvsdrv` it talks to) holds `hvs`
-  read-write and the running channel's `pixelvalve`; tells the
-  firmware to let go (`NOTIFY_DISPLAY_DONE`, through vcfw); writes a
-  new display list past word 32 with one plane on its own buffer and
-  flips by writing the channel's `lptrs` in the pixel valve's
-  vertical blank (its GIC line, SPI 101 or 110, or the frame counter
-  polled). The compositor composes into the back buffer and flips:
-  one copy (surface to buffer) instead of two, and no tearing. Needs:
-  two 1920x1080x4 buffers the HVS can read as one linear range each,
-  which means either 8.3 MB physically contiguous (dma_alloc gives 64
-  pages a call) or the kernel mapping the driver's scattered grants
-  into `iommu@5200` contiguously (the DMA trust design: the kernel
-  owns that IOMMU, and would then confine the HVS to the driver's
-  pages; switching it on must keep the firmware plane's pages mapped
-  until the first flip). From the user: one trial boot, then one
-  standing boot with the keep dialog. Risk: a wrong list is a black
-  or garbled screen for that boot; layer (1) brings the next back.
+- *Stage 2: adopt the HVS, page flip. BUILT and drilled (2026-12-11),
+  NOT YET RUN ON THE BOARD* (DESIGN, "The Pi's display controller,
+  stage 2"; layers (1) and (2) above are built, the marker used from
+  the first trial, and the driver reaches the screen by a late give
+  because the marker's volume asks its passphrase on that screen).
+  The driver `hvsdrv` holds `hvs` alone (no pixel valve, no
+  `NOTIFY_DISPLAY_DONE`: the adopted pipeline is the firmware's own);
+  two `dma_shm` buffers; lists at words 2048..2304; one `lptrs` write a
+  present, confirmed by `dl`; 5-6-5 then 32 bits; the frame counter
+  polled (100 ms watch, and per flip). **The user's trial, at the
+  serial shell:** `boot-flags-next "try=hvs"`, then `power restart`
+  (`try=hvs565` holds at 5-6-5). What to look for: the picture as
+  before, then a box "Keep this display?" (it is drawn only through
+  the flips, so seeing it means they work); Enter keeps it for that
+  boot. What to send back: every `hvs:` line and the `gpu:` lines from
+  `gpu: presenting by page flips` on (Logs, that boot), and whether
+  the box was seen; if the screen went black, power off and on and
+  send the previous boot's `hvs:` lines from Logs (the last one says
+  which write it was). A try not kept leaves `state/display/trying.msh`;
+  remove it to try again. Open from this stage:
+  - **Confine the HVS by `iommu@5200`** (the next stage's first task):
+    the kernel programs its table with the firmware's buffer and the
+    driver's grants (as for RP1); today nothing but the driver's list
+    directs the HVS's reads, said in the log at each try.
+  - **Vblank by interrupt**: the three end-of-frame lines are behind the
+    L2 controller at 0x7c502000 (the pixel valves' SPI 101/110 are the
+    other way); the driver polls the frame counter today.
+  - **The standing-use switch** (a setting, and the keep question on a
+    standing boot): not built; every boot but a trial is the firmware's.
+  - **A driver-side revert reaches the screen only at the next present**:
+    the firmware's buffer shows the last picture copied there until
+    the compositor next draws (it learns of the revert by its next
+    flip). A notification from the driver would close that.
+  - The keep question's timeout and Escape paths are drilled only by
+    reasoning (the drill presses Enter); the revert path itself is
+    drilled through the model's stalled counter.
 - *Stage 3: the hardware pointer.* A second plane in the same list
   (64x64 ARGB at the pointer); a move rewrites that plane's position
   word in the live list (vc4's async update does the same), so moving
-  the pointer costs no composition at all. Small once stage 2 runs.
+  the pointer costs no composition at all. Small once stage 2 runs:
+  `hvs.buildList` copies the adopted element and its end word; a second
+  element goes before the end word (vc6_plane_mode_set's unity ARGB
+  plane, its own pixel memory range and handle), and the 64-word list
+  slots grow to hold both (the firmware's element is 32 words).
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
   already at 3840x2160 with the HVS scaling.* Then the plane goes
   3840x2160 unscaled and nothing below the HVS changes. Needs the
@@ -404,8 +431,12 @@ design below is part of each stage, not an extra).
   stage 5. The panel is 3840x2160 native by the bootloader's EDID log;
   the mailbox's `GET_EDID_BLOCK` is refused. The firmware reports the
   HVS's clock off while it runs, so the probe reads past that only when
-  asked (`call (dial hvsprobe)? { force: true }`); its first forced run
-  on the board is the next step here.
+  asked (`call (dial hvsprobe)? { force: true }`). Its first forced run
+  (build 390b197; nothing froze): stepping C, channel 1 running one
+  unscaled 5-6-5 plane at 0x3f800000 (a 32-word element), 59.88 Hz,
+  pixel valve 1 at CEA 1080p60, `iommu@5200` bypassed: the shape stage
+  2 adopts, recorded word for word in DESIGN and in `lib/hvs.zig`'s
+  `board`.
 - *Stage 5: real mode setting.* Pixel valve timings, the HDMI encoder
   and PHY (vc4_hdmi.c and vc4_hdmi_phy.c's vc6 parts), the two HDMI
   clocks set through the firmware's clock interface, hot-plug, EDID
@@ -6091,6 +6122,24 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Display stage 2: the HVS driver, page flips, a one-boot trial
+  (2026-12-11; built and drilled, NOT YET RUN ON THE BOARD).** `hvsdrv`
+  (units `hvs`, `hvs565`) adopts the pipeline the firmware leaves
+  running, exactly as the forced probe found it, gives the screen two
+  `dma_shm` buffers and flips between them by one `lptrs` write a frame;
+  gpusvc presents through it (damage owed to both buffers, 5-6-5 then 32
+  bits) and asks "Keep this display?" through the new path. Recovery:
+  `try=NAME` for one boot only and `trial: NAME` units started only once
+  the standing line is back on the disk; a trying marker in
+  state/display that only Keep removes; a live revert on any doubt, on
+  the same boot. A design flaw found writing the units: the marker's
+  volume asks its passphrase on the screen, so the driver reaches the
+  screen as a new late give. Found on the way: `unit-up`, `unit-rows`
+  and `svc` never saw init's units past the 128th. Drills `flipfake`
+  and `trial`. DESIGN, "The Pi's display controller, stage 2". The
+  user's trial: at the serial shell `boot-flags-next "try=hvs"`, then
+  `power restart`.
 
 - ✅ **A second fix round from the Pi (2026-12-11).** Three things
   in the Pi's boot log at 390b197 (DESIGN, "A second fix round from
