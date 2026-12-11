@@ -35,6 +35,7 @@ const acctcmds = @import("acctcmds.zig");
 const calccmds = @import("calccmds.zig");
 const noticecmds = @import("noticecmds.zig");
 const mshl = mosslib.mshl;
+const notice = mosslib.notice;
 const Value = mshl.Value;
 const Target = fscmds.Target;
 const pathArg = fscmds.pathArg;
@@ -198,7 +199,7 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
     tlscmds.setIdentity(setup.file(.cert) orelse "", setup.secret());
     // The session's notice service, as this unit (a script typed or
     // sourced here posts as the terminal), when the unit file gives it.
-    noticecmds.setup(setup.cap(.notices), setup.cap(.noticectl));
+    noticecmds.setup(setup.cap(.notices), setup.cap(.noticectl), setup.cap(.noticeprefs));
     // The fabric is optional: a user session has none.
     if (cons_chan == 0 or fs_chan == 0 or init_chan == 0) usys.exit(140);
 
@@ -361,20 +362,112 @@ fn repl() noreturn {
         const src = trim(line[0..n]);
         if (src.len == 0) continue;
         line_fba.reset();
-        if (interp.run(src)) |_| {
+        const began = usys.nowMs();
+        var failed: ?[]const u8 = null;
+        if (interp.run(src)) |v| {
             printText(interp.out.items);
+            // A command that answered `err WHY` failed, as one that
+            // stopped with an error line did.
+            if (v == .result and !v.result.ok) failed = if (v.result.val == .str) v.result.val.str else "it answered err";
         } else |e| switch (e) {
             error.Exit => {
                 tty.out("bye\r\n");
                 usys.exit(0);
             },
-            error.OutOfMemory => tty.out("error: out of memory: the line's values did not fit in what one line may use (2 MB)\r\n"),
+            error.OutOfMemory => {
+                tty.out("error: out of memory: the line's values did not fit in what one line may use (2 MB)\r\n");
+                failed = "out of memory";
+            },
             error.Syntax, error.Runtime => {
                 tty.out("error: ");
                 tty.out(interp.err_msg);
                 tty.out("\r\n");
+                failed = interp.err_msg;
             },
         }
+        longCommandDone(src, usys.nowMs() -| began, failed);
+    }
+}
+
+// ------------------------------------------------------------ long commands
+//
+// The Terminal says when a long command typed at its prompt finishes and
+// the person is not looking: a notice, posted on the `notices` end this
+// shell's unit was given (so it is the Terminal's, stamped `terminal` by
+// the service). The shell knows the command, how long it took and how it
+// ended; the window, and so the focus, is the terminal emulator's, a
+// separate domain behind the console channel, and the shell asks it
+// there (`ConsReq.focused`). Only lines typed here: a sourced script's
+// inner commands and a unit's script never come through this loop. No
+// `notices` end (a serial console's shell), or a console that cannot say
+// (no window): nothing, and nothing said, since nobody asked for it.
+
+/// How long a command must take, in seconds, before its end is told
+/// (0: never). The Terminal's own setting: `notify_after` in
+/// `conf/terminal.msh` of this shell's view (a session's: the home),
+/// over the schema's default. Read when a long command ends, so a
+/// change in Settings holds from the next command.
+const terminal_conf = "conf/terminal.msh";
+const terminal_schema = "{ notify_after: 10 }";
+var conf_warned = false;
+var refusal_logged = false;
+var finished_count: u64 = 0;
+
+fn notifyAfter() u64 {
+    const sys = interp.parseData(terminal_schema) catch return 10;
+    var user: ?mshl.Record = null;
+    switch (fscmds.readFileViaR(&interp, fs_chan, fs_buf, terminal_conf) catch return 10) {
+        .text => |t| {
+            const v = interp.parseData(t) catch null;
+            if (v != null and v.? == .record) user = v.?.record else if (!conf_warned) {
+                conf_warned = true;
+                _ = usys.warn(glog, "msh: " ++ terminal_conf ++ " is not a record of settings; its defaults hold");
+            }
+        },
+        .err => {},
+    }
+    const eff = mosslib.settings.merge(interp.arena, sys.record, user, &.{}) catch return 10;
+    const v = eff.get("notify_after") orelse return 10;
+    return switch (v) {
+        .int => |n| @intCast(std.math.clamp(n, 0, 7 * 24 * 3600)),
+        else => 10,
+    };
+}
+
+/// Whether the console's window has the focus: null when the console
+/// cannot say (it has no window).
+fn consoleFocused() ?bool {
+    return switch (usys.callTyped(shared.ConsReq, shared.ConsResp, cons_chan, .focused, 0)) {
+        .ok => |rep| switch (rep) {
+            .n => |x| x.n != 0,
+            else => null,
+        },
+        .err => null,
+    };
+}
+
+fn longCommandDone(src: []const u8, elapsed_ms: u64, failed: ?[]const u8) void {
+    if (!noticecmds.posterHeld() or elapsed_ms < 1000) return;
+    const threshold = notifyAfter();
+    if (threshold == 0 or elapsed_ms < threshold * 1000) return;
+    const focused = consoleFocused();
+    var lb: [160]u8 = undefined;
+    if (!notice.longCommandPosts(elapsed_ms, threshold, focused)) {
+        if (focused != null) _ = usys.log(glog, std.fmt.bufPrint(&lb, "msh: a long command ended in the focused window ({d} ms); no notice", .{elapsed_ms}) catch "msh: a long command ended in the focused window");
+        return;
+    }
+    var tb: [notice.max_title]u8 = undefined;
+    var bb: [notice.max_body]u8 = undefined;
+    const text = notice.longCommandText(&tb, &bb, src, elapsed_ms, failed);
+    finished_count += 1;
+    var kb: [24]u8 = undefined;
+    const key = std.fmt.bufPrint(&kb, "finished-{d}", .{finished_count}) catch "";
+    switch (noticecmds.hostPost(.{ .title = text.title, .body = text.body, .key = key })) {
+        .id => |id| _ = usys.log(glog, std.fmt.bufPrint(&lb, "msh: a long command ended unwatched ({d} ms, {s}); notice #{d}", .{ elapsed_ms, if (failed != null) "failed" else "ok", id }) catch "msh: a long command ended unwatched"),
+        .refused => |why| if (!refusal_logged) {
+            refusal_logged = true;
+            _ = usys.warn(glog, std.fmt.bufPrint(&lb, "msh: the notice service refused a long command's notice ({s}); not said again", .{why}) catch "msh: the notice service refused a long command's notice");
+        },
     }
 }
 

@@ -1,0 +1,12 @@
+# The notice preferences drill's front door (profile noticeprefs): alice
+# twice, each a graphical session whose drill unit (prefcheck) ends it.
+def session [who, pass] {
+  match (login $who $pass) {
+    ok $s => (log ("noticeprefs-door: session ended for " + $s.who))
+    err $e => (log ("noticeprefs-door: FAIL could not sign in " + $who + ": " + $e))
+  }
+}
+
+session "alice" "alice-pass"
+session "alice" "alice-pass"
+log "noticeprefs-door: done"

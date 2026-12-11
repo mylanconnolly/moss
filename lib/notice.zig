@@ -43,6 +43,9 @@ pub const max_expires_s: u32 = 7 * 24 * 3600;
 pub const max_senders = 32;
 /// The history file's format.
 pub const history_version = 1;
+/// The preferences file's format, and how many sources may be muted.
+pub const prefs_version = 1;
+pub const max_muted = 64;
 
 pub const Urgency = enum(u8) { low = 0, normal = 1, critical = 2 };
 pub const Kind = enum(u8) { app = 0, system = 1, node = 2 };
@@ -101,6 +104,8 @@ pub const Refusal = enum(u64) {
     no_button,
     not_named,
     too_big,
+    name_bad,
+    muted_full,
 
     pub fn text(r: Refusal) []const u8 {
         return switch (r) {
@@ -130,6 +135,8 @@ pub const Refusal = enum(u64) {
             .no_button => "that notice has no such button",
             .not_named => "this end was not introduced by init",
             .too_big => "the answer is larger than the program's buffer",
+            .name_bad => "a source's name is 1 to 24 bytes of text",
+            .muted_full => "64 sources are muted already: unmute one first",
         };
     }
 };
@@ -318,6 +325,218 @@ pub fn validate(spec: Spec, kind: Kind) ?Refusal {
     return null;
 }
 
+// ------------------------------------------------------------ preferences
+
+/// Whether `name` may name a source: what init could have introduced (a
+/// unit's name, 1 to 24 bytes of text without controls).
+pub fn nameOk(name: []const u8) bool {
+    return name.len > 0 and name.len <= max_name and textOk(name) == null;
+}
+
+/// What the user chose about what is shown, owned by the service and
+/// kept in its own folder (`state/notices/prefs.msh`): do not disturb,
+/// and the sources whose notices are kept quiet. Changed only by a
+/// request on a preferences or control end.
+pub const Prefs = struct {
+    /// Do not disturb: no banner but a critical one. Notices are still
+    /// listed and counted.
+    quiet: bool = false,
+    muted: [max_muted]Str(max_name) = undefined,
+    nmuted: usize = 0,
+
+    pub fn isMuted(p: *const Prefs, name: []const u8) bool {
+        for (p.muted[0..p.nmuted]) |*m| if (m.eql(name)) return true;
+        return false;
+    }
+
+    /// Mute (`on`) or unmute `name`: whether that changed anything.
+    pub fn mute(p: *Prefs, name: []const u8, on: bool) Err!bool {
+        if (!nameOk(name)) return error.name_bad;
+        for (p.muted[0..p.nmuted], 0..) |*m, i| {
+            if (!m.eql(name)) continue;
+            if (on) return false;
+            std.mem.copyForwards(Str(max_name), p.muted[i .. p.nmuted - 1], p.muted[i + 1 .. p.nmuted]);
+            p.nmuted -= 1;
+            return true;
+        }
+        if (!on) return false;
+        if (p.nmuted == max_muted) return error.muted_full;
+        p.muted[p.nmuted] = .{};
+        p.muted[p.nmuted].set(name);
+        p.nmuted += 1;
+        return true;
+    }
+
+    /// Whether a notice of this urgency from this source counts as
+    /// unread for the bell: a muted source's do not, unless critical.
+    pub fn counts(p: *const Prefs, urgency: Urgency, sender: []const u8) bool {
+        return urgency == .critical or !p.isMuted(sender);
+    }
+
+    /// The muted names as an mshl list.
+    fn mutedValue(p: *const Prefs, a: std.mem.Allocator) mshl.Error!mshl.Value {
+        const items = try a.alloc(mshl.Value, p.nmuted);
+        for (p.muted[0..p.nmuted], items) |*m, *it| it.* = try str(a, m.get());
+        return .{ .list = items };
+    }
+
+    /// What a preferences end reads: `{ quiet, muted }`.
+    pub fn value(p: *const Prefs, a: std.mem.Allocator) mshl.Error!mshl.Value {
+        return rec(a, &.{ "quiet", "muted" }, &.{ .{ .bool = p.quiet }, try p.mutedValue(a) });
+    }
+
+    /// The file: `{ version, quiet, muted }`.
+    pub fn fileValue(p: *const Prefs, a: std.mem.Allocator) mshl.Error!mshl.Value {
+        return rec(a, &.{ "version", "quiet", "muted" }, &.{ .{ .int = prefs_version }, .{ .bool = p.quiet }, try p.mutedValue(a) });
+    }
+
+    /// Read the file back, strictly: anything not as this service wrote
+    /// it (another version, a key missing, a name that is not one, the
+    /// same name twice, more than 64) is refused whole, and the
+    /// preferences are the defaults.
+    pub fn load(p: *Prefs, v: mshl.Value) error{Invalid}!void {
+        p.* = .{};
+        errdefer p.* = .{};
+        if (v != .record) return error.Invalid;
+        if (intOf(v.record.get("version")) != prefs_version) return error.Invalid;
+        if (v.record.keys.len != 3) return error.Invalid;
+        p.quiet = boolOf(v.record.get("quiet")) orelse return error.Invalid;
+        const l = v.record.get("muted") orelse return error.Invalid;
+        if (l != .list or l.list.len > max_muted) return error.Invalid;
+        for (l.list) |item| {
+            const name = if (item == .str) item.str else return error.Invalid;
+            if (p.isMuted(name)) return error.Invalid;
+            if (!(p.mute(name, true) catch return error.Invalid)) return error.Invalid;
+        }
+    }
+};
+
+/// The banner stamp: whether a notice may show as a banner, decided
+/// here once, from the urgency, do not disturb and the muted sources.
+/// The service stamps every row it answers with it; the bar obeys the
+/// stamp and does not decide again. `critical` always may (it pierces
+/// do not disturb and a mute: it is the system's alone); `low` never
+/// does; `normal` may unless do not disturb is on or its source is
+/// muted.
+pub fn mayBanner(p: *const Prefs, urgency: Urgency, sender: []const u8) bool {
+    return switch (urgency) {
+        .critical => true,
+        .low => false,
+        .normal => !p.quiet and !p.isMuted(sender),
+    };
+}
+
+// ------------------------------------------------------------ the ends
+
+/// The three kinds of end init introduces: a poster's (`notices`), the
+/// control end (`noticectl`, the top bar's) and the preferences end
+/// (`noticeprefs`, Settings').
+pub const EndKind = enum { poster, control, prefs };
+
+/// What an end may ask (shared.NoticeReq, by the same names).
+pub const Op = enum { attach_buf, send, list, clear, wait, rows, seen, dismiss, press, changes, prefs, set_quiet, mute, sources, dismiss_all };
+
+/// Whether an end of this kind may ask this: the service's one rule of
+/// who may do what. A poster posts and sees its own. The control end
+/// reads every notice and answers for the user, and sets the
+/// preferences (the bar's do-not-disturb switch). The preferences end
+/// sets the preferences, names the sources and their counts, and
+/// clears the whole list, and no more: it reads no notice's text and
+/// presses no button.
+pub fn endMay(kind: EndKind, op: Op) bool {
+    return switch (op) {
+        .attach_buf => true,
+        .send, .list, .clear, .wait => kind == .poster,
+        .rows, .seen, .dismiss, .press, .changes => kind == .control,
+        .prefs, .set_quiet, .mute, .sources, .dismiss_all => kind != .poster,
+    };
+}
+
+// ------------------------------------------------------------ for posters
+
+/// `text` made fit for a notice of at most `max` bytes, into `out`:
+/// control characters (C0, DEL, C1) become spaces, bytes that are not
+/// UTF-8 become `?`, and a text too long is cut on a character boundary
+/// and ends with an ellipsis. What a poster that shows the user's own
+/// words (a command line, an error) does before it sends, since the
+/// service refuses rather than cuts. `out` must hold `max` bytes.
+pub fn fitText(out: []u8, text: []const u8, max: usize) []const u8 {
+    const ell = "\u{2026}";
+    const cap = @min(max, out.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    var cut = false;
+    while (i < text.len) {
+        // One character of the input, made safe, in `ch`.
+        var ch: [4]u8 = undefined;
+        var cl: usize = 1;
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+        if (len == 0 or i + len > text.len or !std.unicode.utf8ValidateSlice(text[i .. i + len])) {
+            ch[0] = '?';
+            i += 1;
+        } else {
+            const cp = std.unicode.utf8Decode(text[i .. i + len]) catch '?';
+            if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) {
+                ch[0] = ' ';
+            } else {
+                @memcpy(ch[0..len], text[i .. i + len]);
+                cl = len;
+            }
+            i += len;
+        }
+        if (n + cl > cap) {
+            cut = true;
+            break;
+        }
+        @memcpy(out[n .. n + cl], ch[0..cl]);
+        n += cl;
+    }
+    if (!cut) return out[0..n];
+    // Make room for the ellipsis: back off whole characters.
+    if (cap < ell.len) return out[0..0];
+    while (n + ell.len > cap) {
+        n -= 1;
+        while (n > 0 and out[n] & 0xc0 == 0x80) n -= 1;
+    }
+    @memcpy(out[n .. n + ell.len], ell);
+    return out[0 .. n + ell.len];
+}
+
+/// The Terminal's notice for a long command: whether to post one. A
+/// command that took at least `threshold_s` seconds (0: never) and
+/// ended while the window was not focused. `focused` null is a console
+/// that could not say (a serial line, no window): nothing is posted.
+pub fn longCommandPosts(elapsed_ms: u64, threshold_s: u64, focused: ?bool) bool {
+    if (threshold_s == 0) return false;
+    if (elapsed_ms < threshold_s * 1000) return false;
+    const f = focused orelse return false;
+    return !f;
+}
+
+/// The long command's notice, written into `title_buf` (80 bytes) and
+/// `body_buf` (400): "Finished: COMMAND" and "Took 12 s." or "Took 2
+/// min 5 s. It failed: ERROR", each cut to fit.
+pub fn longCommandText(title_buf: *[max_title]u8, body_buf: *[max_body]u8, command: []const u8, elapsed_ms: u64, failed: ?[]const u8) struct { title: []const u8, body: []const u8 } {
+    const head = "Finished: ";
+    @memcpy(title_buf[0..head.len], head);
+    const cmd = fitText(title_buf[head.len..], command, max_title - head.len);
+    var took: [48]u8 = undefined;
+    const t = tookText(&took, elapsed_ms);
+    var raw: [max_body + 64]u8 = undefined;
+    const joined = if (failed) |why|
+        std.fmt.bufPrint(&raw, "Took {s}. It failed: {s}", .{ t, why[0..@min(why.len, max_body)] }) catch raw[0..0]
+    else
+        std.fmt.bufPrint(&raw, "Took {s}.", .{t}) catch raw[0..0];
+    return .{ .title = title_buf[0 .. head.len + cmd.len], .body = fitText(body_buf, joined, max_body) };
+}
+
+fn tookText(buf: []u8, ms: u64) []const u8 {
+    const s = ms / 1000;
+    if (s < 60) return std.fmt.bufPrint(buf, "{d} s", .{s}) catch "";
+    if (s < 3600) return std.fmt.bufPrint(buf, "{d} min {d} s", .{ s / 60, s % 60 }) catch "";
+    return std.fmt.bufPrint(buf, "{d} h {d} min", .{ s / 3600, (s % 3600) / 60 }) catch "";
+}
+
 // ------------------------------------------------------------ the list
 
 const Sender = struct {
@@ -351,12 +570,58 @@ pub const Store = struct {
         return k;
     }
 
-    pub fn unread(s: *const Store) usize {
+    /// Live notices not yet seen, for the bell: a muted source's are
+    /// left out (`Prefs.counts`).
+    pub fn unread(s: *const Store, p: *const Prefs) usize {
         var k: usize = 0;
         for (s.notices[0..s.n]) |*n| {
-            if (n.live() and !n.read) k += 1;
+            if (n.live() and !n.read and p.counts(n.urgency, n.sender.get())) k += 1;
         }
         return k;
+    }
+
+    /// Dismiss every live notice (the user's "Clear all"). How many.
+    pub fn dismissAll(s: *Store) usize {
+        var k: usize = 0;
+        for (s.notices[0..s.n]) |*n| {
+            if (!n.live()) continue;
+            n.state = .dismissed;
+            n.read = true;
+            k += 1;
+        }
+        if (k > 0) s.serial += 1;
+        return k;
+    }
+
+    /// The sources the service knows, each once: the names in
+    /// `introduced` (every unit init introduced to post), every sender
+    /// in the list (live or kept), and every muted name; each with
+    /// whether it is muted and its live and unread notices. Names only
+    /// and counts: no notice's text.
+    pub fn sourcesValue(s: *const Store, a: std.mem.Allocator, p: *const Prefs, introduced: []const []const u8) mshl.Error!mshl.Value {
+        var names: std.ArrayList([]const u8) = .empty;
+        const add = struct {
+            fn f(l: *std.ArrayList([]const u8), al: std.mem.Allocator, name: []const u8) mshl.Error!void {
+                if (name.len == 0) return;
+                for (l.items) |x| if (std.mem.eql(u8, x, name)) return;
+                try l.append(al, name);
+            }
+        }.f;
+        for (introduced) |n| try add(&names, a, n);
+        for (s.notices[0..s.n]) |*n| try add(&names, a, n.sender.get());
+        for (p.muted[0..p.nmuted]) |*m| try add(&names, a, m.get());
+        const items = try a.alloc(mshl.Value, names.items.len);
+        for (names.items, items) |name, *it| {
+            var live: i64 = 0;
+            var unseen: i64 = 0;
+            for (s.notices[0..s.n]) |*n| {
+                if (!n.live() or !n.sender.eql(name)) continue;
+                live += 1;
+                if (!n.read) unseen += 1;
+            }
+            it.* = try rec(a, &.{ "name", "muted", "live", "unread" }, &.{ try str(a, name), .{ .bool = p.isMuted(name) }, .{ .int = live }, .{ .int = unseen } });
+        }
+        return .{ .list = items };
     }
 
     pub fn liveTotal(s: *const Store) usize {
@@ -562,8 +827,10 @@ pub const Store = struct {
 
     /// The live notices, newest first, as an mshl list: `sender` null
     /// for every one (the control end's rows), else only that
-    /// sender's. Buttons only while the poster can hear them.
-    pub fn listValue(s: *const Store, a: std.mem.Allocator, sender: ?[]const u8) mshl.Error!mshl.Value {
+    /// sender's. Buttons only while the poster can hear them. With
+    /// `prefs` (the control end's rows) each row carries the banner
+    /// stamp (`banner`, `mayBanner`) and whether its source is muted.
+    pub fn listValue(s: *const Store, a: std.mem.Allocator, sender: ?[]const u8, prefs: ?*const Prefs) mshl.Error!mshl.Value {
         var count: usize = 0;
         for (s.notices[0..s.n]) |*n| {
             if (n.live() and (sender == null or n.sender.eql(sender.?))) count += 1;
@@ -575,7 +842,7 @@ pub const Store = struct {
             i -= 1;
             const n = &s.notices[i];
             if (!n.live() or (sender != null and !n.sender.eql(sender.?))) continue;
-            items[k] = try rowValue(a, n);
+            items[k] = try rowValue(a, n, prefs);
             k += 1;
         }
         return .{ .list = items };
@@ -644,6 +911,8 @@ pub const Err = error{
     no_button,
     not_named,
     too_big,
+    name_bad,
+    muted_full,
 };
 
 pub fn errOf(r: Refusal) Err {
@@ -684,9 +953,26 @@ fn originValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
     return rec(a, &.{ "kind", "name", "node" }, &.{ try str(a, @tagName(n.origin)), try str(a, n.sender.get()), .{ .int = @intCast(n.node) } });
 }
 
-/// A live notice as a reader sees it.
-fn rowValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
+/// A live notice as a reader sees it; with the preferences, stamped
+/// with whether it may banner and whether its source is muted.
+fn rowValue(a: std.mem.Allocator, n: *const Notice, prefs: ?*const Prefs) mshl.Error!mshl.Value {
     const progress: mshl.Value = if (n.progress) |p| .{ .float = @as(f64, @floatFromInt(p)) / 1000.0 } else .nothing;
+    if (prefs) |pp| return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin", "banner", "muted" }, &.{
+        .{ .int = @intCast(n.id) },
+        try str(a, n.title.get()),
+        try str(a, n.body.get()),
+        try str(a, n.icon.get()),
+        try str(a, @tagName(n.urgency)),
+        progress,
+        try buttonsValue(a, n, true),
+        try str(a, n.key.get()),
+        .{ .int = @intCast(n.at) },
+        .{ .int = @intCast(n.expires) },
+        .{ .bool = n.read },
+        try originValue(a, n),
+        .{ .bool = mayBanner(pp, n.urgency, n.sender.get()) },
+        .{ .bool = pp.isMuted(n.sender.get()) },
+    });
     return rec(a, &.{ "id", "title", "body", "icon", "urgency", "progress", "buttons", "key", "at", "expires", "read", "origin" }, &.{
         .{ .int = @intCast(n.id) },
         try str(a, n.title.get()),
@@ -916,13 +1202,14 @@ test "press, dismiss, expire and a sender's exit end a wait the right way" {
     // It is still in the list, without its buttons.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const rows = try st.listValue(arena.allocator(), null);
+    const rows = try st.listValue(arena.allocator(), null, null);
     try testing.expectEqual(@as(usize, 1), rows.list.len);
     try testing.expectEqual(@as(usize, 0), rows.list[0].record.get("buttons").?.list.len);
     try testing.expectEqualStrings("app", rows.list[0].record.get("origin").?.record.get("name").?.str);
-    try testing.expectEqual(@as(usize, 1), st.unread());
+    const none: Prefs = .{};
+    try testing.expectEqual(@as(usize, 1), st.unread(&none));
     try testing.expectEqual(@as(usize, 1), st.seen(0));
-    try testing.expectEqual(@as(usize, 0), st.unread());
+    try testing.expectEqual(@as(usize, 0), st.unread(&none));
 }
 
 test "the history is bounded, oldest cleared first" {
@@ -995,6 +1282,188 @@ test "a history read back is the list it was, buttons dead; a bad one is refused
     try testing.expectError(error.Invalid, back.load(try it.parseData(long)));
     const twice = try std.mem.replaceOwned(u8, a, out.items, "id: 2,", "id: 1,");
     try testing.expectError(error.Invalid, back.load(try it.parseData(twice)));
+}
+
+test "which end may ask what" {
+    // The preferences end cannot read the notices or answer for the user.
+    for ([_]Op{ .rows, .press, .dismiss, .seen, .changes, .send, .list, .clear, .wait }) |op| try testing.expect(!endMay(.prefs, op));
+    for ([_]Op{ .prefs, .set_quiet, .mute, .sources, .dismiss_all, .attach_buf }) |op| try testing.expect(endMay(.prefs, op));
+    // The control end does all the preferences end does, and its own.
+    for (std.enums.values(Op)) |op| {
+        if (endMay(.prefs, op)) try testing.expect(endMay(.control, op));
+    }
+    try testing.expect(endMay(.control, .press) and endMay(.control, .rows));
+    // A poster neither reads the list nor sets anything.
+    for ([_]Op{ .rows, .press, .prefs, .set_quiet, .mute, .sources, .dismiss_all }) |op| try testing.expect(!endMay(.poster, op));
+    try testing.expect(endMay(.poster, .send));
+    try testing.expect(!endMay(.control, .send));
+}
+
+test "the banner stamp: quiet, urgency and a muted source" {
+    var p: Prefs = .{};
+    // Every case of the three, written out.
+    const cases = [_]struct { quiet: bool, muted: bool, u: Urgency, want: bool }{
+        .{ .quiet = false, .muted = false, .u = .low, .want = false },
+        .{ .quiet = false, .muted = false, .u = .normal, .want = true },
+        .{ .quiet = false, .muted = false, .u = .critical, .want = true },
+        .{ .quiet = true, .muted = false, .u = .low, .want = false },
+        .{ .quiet = true, .muted = false, .u = .normal, .want = false },
+        .{ .quiet = true, .muted = false, .u = .critical, .want = true },
+        .{ .quiet = false, .muted = true, .u = .low, .want = false },
+        .{ .quiet = false, .muted = true, .u = .normal, .want = false },
+        .{ .quiet = false, .muted = true, .u = .critical, .want = true },
+        .{ .quiet = true, .muted = true, .u = .normal, .want = false },
+        .{ .quiet = true, .muted = true, .u = .critical, .want = true },
+    };
+    for (cases) |c| {
+        p = .{ .quiet = c.quiet };
+        if (c.muted) _ = try p.mute("calendar", true);
+        try testing.expectEqual(c.want, mayBanner(&p, c.u, "calendar"));
+        // Another source is not muted by calendar's mute.
+        if (c.muted and !c.quiet and c.u == .normal) try testing.expect(mayBanner(&p, c.u, "terminal"));
+    }
+    // A muted source's notices are kept and listed, stamped, and leave
+    // the bell's unread count; a critical one still counts.
+    var st: Store = .{};
+    p = .{};
+    _ = try p.mute("calendar", true);
+    _ = try st.send(.app, "calendar", 1, testSpec("muted"), 0, 1);
+    _ = try st.send(.app, "terminal", 2, testSpec("loud"), 0, 2);
+    _ = try st.send(.system, "calendar", 3, .{ .title = "fire", .urgency = .critical }, 0, 3);
+    try testing.expectEqual(@as(usize, 2), st.unread(&p));
+    try testing.expectEqual(@as(usize, 3), st.liveTotal());
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const rows = try st.listValue(arena.allocator(), null, &p);
+    try testing.expectEqual(@as(usize, 3), rows.list.len);
+    // Newest first: the critical, the loud, the muted.
+    try testing.expect(rows.list[0].record.get("banner").?.bool);
+    try testing.expect(rows.list[1].record.get("banner").?.bool);
+    try testing.expect(!rows.list[2].record.get("banner").?.bool);
+    try testing.expect(rows.list[2].record.get("muted").?.bool);
+    // A poster's own list carries no stamp.
+    const mine = try st.listValue(arena.allocator(), "calendar", null);
+    try testing.expect(mine.list[0].record.get("banner") == null);
+    // Sources: the introduced, those in the list, the muted, once each.
+    _ = try p.mute("gone-app", true);
+    const src = try st.sourcesValue(arena.allocator(), &p, &.{ "terminal", "softupdate" });
+    try testing.expectEqual(@as(usize, 4), src.list.len);
+    try testing.expectEqualStrings("terminal", src.list[0].record.get("name").?.str);
+    try testing.expectEqualStrings("softupdate", src.list[1].record.get("name").?.str);
+    try testing.expectEqualStrings("calendar", src.list[2].record.get("name").?.str);
+    try testing.expectEqual(@as(i64, 2), src.list[2].record.get("live").?.int);
+    try testing.expect(src.list[2].record.get("muted").?.bool);
+    try testing.expectEqualStrings("gone-app", src.list[3].record.get("name").?.str);
+    try testing.expect(src.list[3].record.get("title") == null);
+    try testing.expectEqual(@as(usize, 3), st.dismissAll());
+    try testing.expectEqual(@as(usize, 0), st.liveTotal());
+}
+
+test "preferences: bounded, written and read back strictly" {
+    var p: Prefs = .{ .quiet = true };
+    try testing.expect(try p.mute("terminal", true));
+    try testing.expect(!try p.mute("terminal", true));
+    try testing.expect(try p.mute("terminal", false));
+    try testing.expect(!try p.mute("terminal", false));
+    try testing.expectError(error.name_bad, p.mute("", true));
+    try testing.expectError(error.name_bad, p.mute("x" ** 25, true));
+    try testing.expectError(error.name_bad, p.mute("a\nb", true));
+    var name: [8]u8 = undefined;
+    for (0..max_muted) |i| _ = try p.mute(std.fmt.bufPrint(&name, "app{d}", .{i}) catch unreachable, true);
+    try testing.expectError(error.muted_full, p.mute("one-more", true));
+    try testing.expect(p.isMuted("app63"));
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    try mshl.writeData(try p.fileValue(a), a, &out);
+    var it = mshl.Interp.init(a, a, .{ .ctx = undefined, .call = noHost });
+    var back: Prefs = .{};
+    try back.load(try it.parseData(out.items));
+    try testing.expect(back.quiet);
+    try testing.expectEqual(@as(usize, max_muted), back.nmuted);
+    try testing.expect(back.isMuted("app0") and back.isMuted("app63"));
+    const bad = [_][]const u8{
+        "nonsense",
+        "{ version: 2, quiet: false, muted: [] }",
+        "{ version: 1, quiet: 1, muted: [] }",
+        "{ version: 1, quiet: false }",
+        "{ version: 1, quiet: false, muted: [terminal, terminal] }",
+        "{ version: 1, quiet: false, muted: [\"\"] }",
+        "{ version: 1, quiet: false, muted: [3] }",
+        "{ version: 1, quiet: false, muted: [], extra: 1 }",
+        "[1]",
+    };
+    for (bad) |text| {
+        const v = it.parseData(text) catch continue;
+        back.quiet = true;
+        try testing.expectError(error.Invalid, back.load(v));
+        try testing.expect(!back.quiet and back.nmuted == 0);
+    }
+    // Sixty-five names is one too many.
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(a, "{ version: 1, quiet: false, muted: [");
+    for (0..max_muted + 1) |i| try many.print(a, "n{d}, ", .{i});
+    try many.appendSlice(a, "] }");
+    try testing.expectError(error.Invalid, back.load(try it.parseData(many.items)));
+}
+
+test "text is fitted on a character boundary, with an ellipsis" {
+    var buf: [max_title]u8 = undefined;
+    try testing.expectEqualStrings("short", fitText(&buf, "short", 80));
+    // Controls become spaces; bytes that are not UTF-8 become '?'.
+    try testing.expectEqualStrings("a b c?d", fitText(&buf, "a\tb\x1bc\xffd", 80));
+    try testing.expectEqualStrings("x y", fitText(&buf, "x\xc2\x85y", 80));
+    // Exactly the limit is kept whole; one more is cut.
+    const eighty = "x" ** 80;
+    try testing.expectEqualStrings(eighty, fitText(&buf, eighty, 80));
+    const cut = fitText(&buf, eighty ++ "y", 80);
+    try testing.expectEqual(@as(usize, 80), cut.len);
+    try testing.expect(std.mem.endsWith(u8, cut, "\u{2026}"));
+    try testing.expectEqual(@as(?Refusal, null), validate(.{ .title = cut }, .app));
+    // A cut never splits a character: three-byte characters to the end.
+    const wide = "\u{2713}" ** 40; // 120 bytes
+    for (10..81) |max| {
+        const f = fitText(&buf, wide, max);
+        try testing.expect(f.len <= max);
+        try testing.expect(std.unicode.utf8ValidateSlice(f));
+        try testing.expect(std.mem.endsWith(u8, f, "\u{2026}"));
+    }
+    // Too small for even the ellipsis: nothing.
+    try testing.expectEqualStrings("", fitText(&buf, "abcdef", 2));
+    // Whatever goes in, what comes out is a title the service takes.
+    var prng = std.Random.DefaultPrng.init(11);
+    var junk: [200]u8 = undefined;
+    for (0..2000) |_| {
+        prng.random().bytes(&junk);
+        const n = prng.random().uintLessThan(usize, junk.len);
+        const f = fitText(&buf, junk[0..n], max_title);
+        if (f.len == 0) continue;
+        try testing.expectEqual(@as(?Refusal, null), validate(.{ .title = f }, .app));
+    }
+}
+
+test "the long command's notice: the threshold, the focus, and its text" {
+    try testing.expect(longCommandPosts(10_000, 10, false));
+    try testing.expect(!longCommandPosts(9_999, 10, false));
+    try testing.expect(!longCommandPosts(60_000, 10, true));
+    try testing.expect(!longCommandPosts(60_000, 0, false));
+    try testing.expect(!longCommandPosts(60_000, 10, null));
+    var tb: [max_title]u8 = undefined;
+    var bb: [max_body]u8 = undefined;
+    const ok = longCommandText(&tb, &bb, "sleep 12000", 12_400, null);
+    try testing.expectEqualStrings("Finished: sleep 12000", ok.title);
+    try testing.expectEqualStrings("Took 12 s.", ok.body);
+    const long_cmd = "copy " ++ "a/very/long/path/" ** 10;
+    const bad = longCommandText(&tb, &bb, long_cmd, 125_000, "no such file: " ++ "z" ** 500);
+    try testing.expectEqual(@as(usize, max_title), bad.title.len);
+    try testing.expect(std.mem.startsWith(u8, bad.title, "Finished: copy a/very"));
+    try testing.expect(std.mem.startsWith(u8, bad.body, "Took 2 min 5 s. It failed: no such file: zzz"));
+    try testing.expect(bad.body.len <= max_body);
+    try testing.expectEqual(@as(?Refusal, null), validate(.{ .title = bad.title, .body = bad.body }, .app));
+    const hours = longCommandText(&tb, &bb, "x", 3 * 3600_000 + 120_000, null);
+    try testing.expectEqualStrings("Took 3 h 2 min.", hours.body);
 }
 
 fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, _: ?mshl.Value) mshl.Error!?mshl.Value {

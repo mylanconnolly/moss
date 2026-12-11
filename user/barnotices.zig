@@ -17,6 +17,13 @@
 //! from the change count alone (`changes` with no wait), so a banner is
 //! up within a tick of the send. When the count moves the rows are read.
 //!
+//! Which notice may show as a banner is not decided here: the service
+//! stamps each row (`banner`), from the urgency, do not disturb and the
+//! muted sources, and lib/noticeview.zig obeys the stamp. Do not
+//! disturb is the service's preference too; the bar reads it with the
+//! change count, draws the bell struck through while it is on, and has
+//! a switch for it in the list's header, which asks the service.
+//!
 //! What it logs (`topbar:` lines the drills read): the bell's place and
 //! its count when it changes; each banner's place and its controls';
 //! the list's; and what was pressed.
@@ -74,6 +81,8 @@ const Entry = struct {
     nbuttons: u8 = 0,
     at: u64 = 0,
     read: bool = false,
+    /// The service's stamp: may it show as a banner.
+    banner: bool = false,
 };
 const max_entries = 200;
 
@@ -101,6 +110,8 @@ var mode: Mode = .off;
 var serial: u64 = 0;
 var live: u64 = 0;
 var unread: u64 = 0;
+/// Do not disturb, as the service last said.
+var quiet = false;
 var last_poll: u64 = 0;
 var banners: nv.Banners = .{};
 var top_refused = false;
@@ -151,6 +162,8 @@ fn wallNow() u64 {
 var bell_x: usize = 0;
 var bell_w: usize = 0;
 var logged_count: ?u64 = null;
+var logged_unread: u64 = 0;
+var logged_quiet = false;
 
 fn countText(buf: []u8) []const u8 {
     if (mode != .on or live == 0) return "";
@@ -175,7 +188,9 @@ pub fn drawBell(x: usize, h: usize, hpad: usize) void {
     wf.fillRect(x, 0, bell_w, h -| p.border_w, bg);
     const icon = wf.iconSize();
     const ink = if (mode == .on and unread > 0) p.primary else p.text_muted;
-    wf.drawIcon(x + hpad, (h -| icon) / 2, icon, "bell", ink);
+    // Struck through while do not disturb is on: notices still come and
+    // are counted, but only a critical one shows as a banner.
+    wf.drawIcon(x + hpad, (h -| icon) / 2, icon, if (mode == .on and quiet) "bell-slash" else "bell", ink);
     var cb: [8]u8 = undefined;
     const t = countText(&cb);
     if (t.len > 0) wf.drawStrTrunc(x + hpad + icon + 6, (h -| wf.lineOf(R_UI)) / 2, R_UI, t, wf.strW(R_UI, t) + 2, ink, bg);
@@ -191,8 +206,11 @@ pub fn logBell(cy: usize) void {
 }
 
 fn logCount() void {
-    if (logged_count != null and logged_count.? == live and mode == .on) return;
+    if (logged_count != null and logged_count.? == live and logged_unread == unread and logged_quiet == quiet and mode == .on) return;
+    if (logged_quiet != quiet) logf("topbar: bell quiet={s}", .{if (quiet) "on" else "off"});
     logged_count = live;
+    logged_unread = unread;
+    logged_quiet = quiet;
     logf("topbar: notices n={d} unread={d}", .{ live, unread });
 }
 
@@ -239,6 +257,8 @@ fn readRows() bool {
         };
         e.at = @intCast(@max(int(r, "at"), 0));
         e.read = if (r.get("read")) |rv| rv == .bool and rv.bool else false;
+        // No stamp is no banner: the bar never decides one for itself.
+        e.banner = if (r.get("banner")) |bv| bv == .bool and bv.bool else false;
         if (r.get("origin")) |ov| if (ov == .record) e.origin.set(str(ov.record, "name"));
         if (r.get("buttons")) |bv| if (bv == .list) for (bv.list) |b| {
             if (b != .record or e.nbuttons == 3) continue;
@@ -270,12 +290,13 @@ pub fn service() bool {
             return true;
         }
         serial = st.serial;
-        if (st.live != live or st.unread != unread) bell_dirty = true;
+        if (st.live != live or st.unread != unread or st.quiet != quiet) bell_dirty = true;
         live = st.live;
         unread = st.unread;
+        quiet = st.quiet;
         var rows: [max_entries]nv.Row = undefined;
         const m = mem.?;
-        for (m.entries[0..nentries], 0..) |*e, i| rows[i] = .{ .id = e.id, .urgency = e.urgency, .buttons = e.nbuttons };
+        for (m.entries[0..nentries], 0..) |*e, i| rows[i] = .{ .id = e.id, .urgency = e.urgency, .buttons = e.nbuttons, .banner = e.banner };
         banners.observe(rows[0..nentries], now, list.open);
         logCount();
         if (list.open) renderList();
@@ -595,6 +616,8 @@ const List = struct {
     drawn: [16]struct { id: u64, hits: Hits } = undefined,
     ndrawn: usize = 0,
     clear_all: wf.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// The do-not-disturb switch.
+    quiet_sw: wf.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
 };
 var list: List = .{};
 
@@ -602,9 +625,14 @@ pub fn listOpen() bool {
     return list.open;
 }
 
+/// The header: the title and Clear all, and under them the
+/// do-not-disturb switch.
 fn listHeader() usize {
-    return pad() + ui.paint.controlHeight(wf.brush()) + pad() / 2;
+    const ch = ui.paint.controlHeight(wf.brush());
+    return pad() + ch + pad() / 2 + ch + pad() / 2;
 }
+
+const quiet_label = "Do not disturb";
 
 /// Open the list under the bell: a popup that takes the focus, so a
 /// click elsewhere or Escape closes it. Opening it is the user seeing
@@ -663,6 +691,13 @@ fn renderList() void {
         ui.paint.button(b, r, "Clear all", null, .{ .quiet = true });
         list.clear_all = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
     }
+    {
+        // Do not disturb: the service's preference, asked for there.
+        const sw = ui.paint.toggleSize(b, quiet_label, false);
+        const r: ui.Rect = .{ .x = P, .y = P + ch + P / 2, .w = @min(sw.w, w -| 2 * P), .h = sw.h };
+        ui.paint.toggle(b, r, quiet_label, .{ .on = quiet, .ground = p.surface });
+        list.quiet_sw = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+    }
     var y = listHeader();
     list.ndrawn = 0;
     if (nentries == 0) {
@@ -693,6 +728,7 @@ fn logListRows() void {
     const m = mem orelse return;
     _ = m;
     if (list.clear_all.w > 0) logf("topbar: list clear-all {d},{d}", .{ list.s.x + list.clear_all.x + list.clear_all.w / 2, list.s.y + list.clear_all.y + list.clear_all.h / 2 });
+    if (list.quiet_sw.w > 0) logf("topbar: list quiet {d},{d} on={}", .{ list.s.x + list.quiet_sw.x + list.quiet_sw.h, list.s.y + list.quiet_sw.y + list.quiet_sw.h / 2, quiet });
     for (list.drawn[0..list.ndrawn]) |d| {
         const h = d.hits;
         logf("topbar: list #{d} clear {d},{d} body {d},{d}", .{ d.id, list.s.x + h.close.x + h.close.w / 2, list.s.y + h.close.y + h.close.h / 2, list.s.x + h.body.x + h.body.w / 2, list.s.y + h.body.y + h.body.h / 2 });
@@ -768,6 +804,13 @@ fn bannerPress(b: *Banner, x: usize, y: usize) Outcome {
 }
 
 fn listPress(x: usize, y: usize) Outcome {
+    if (inside(list.quiet_sw, x, y)) {
+        const outcome = nc.controlSetQuiet(!quiet);
+        logf("topbar: do not disturb {s} accepted={}", .{ if (!quiet) "on" else "off", outcome == .done });
+        if (outcome == .gone) fail("it did not answer");
+        last_poll = 0;
+        return .bell;
+    }
     if (inside(list.clear_all, x, y)) {
         const m = mem orelse return .none;
         var n: usize = 0;

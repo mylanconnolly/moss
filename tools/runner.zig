@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -158,6 +158,7 @@ const specs = [_]Spec{
     // loop guard; the runner resets it), and a third boot that reads
     // both back from the kept log.
     .{ .name = "keptring", .kind = .keptring, .pass = "keptring-test: PASS", .extra = "keptcheck: done", .panic_is_failure = false, .append = "profile=keptring panic=reset", .timeout_s = 240 },
+    .{ .name = "noticeprefs", .kind = .noticeprefs, .pass = "notices-test: PASS", .extra = "noticeprefs-door: done", .always_extra = "prefcheck: found quiet=true muted=prefcheck", .append = "profile=noticeprefs", .timeout_s = 240 },
     .{ .name = "notices", .kind = .notices, .pass = "notices-test: PASS", .extra = "notices-door: done", .always_extra = "notices-door: session ended for bob", .append = "profile=notices", .timeout_s = 240 },
     .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180, .warm = true },
     .{ .name = "largetext", .kind = .largetext, .pass = "largetext-test: PASS", .extra = "ui 48px, scale 3.00", .always_extra = "editor: exit", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
@@ -716,7 +717,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .browse) return runBrowse(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -961,7 +962,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1161,6 +1162,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .notices) {
         if (!try noticesDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .noticeprefs) {
+        if (!try noticePrefsDrive(spec, log_path, polls)) return false;
     }
     const verdict = watch(log_path, spec, extra, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
@@ -4412,6 +4416,178 @@ fn noticesDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try noticesSteps(spec, log_path, polls, &last)) return false;
     // alice's kept notice is hers: bob's session saw none of it.
     if (countOccurrences(readLog(log_path), "noticecheck: kept from before") != 1) return sfail(spec, log_path, "a session other than alice's second found the kept notice");
+    return true;
+}
+
+/// The notice preferences drill (`noticeprefs`, the notices kernel with
+/// a profile of its own): alice signs in twice. In the first session
+/// `prefcheck` (which holds the preferences end, as Settings does, and
+/// posts as itself) is refused the rows and a press on that end; with do
+/// not disturb on its notice is counted and not shown and the bell is
+/// struck through; muted, its notice is neither shown nor unread; with
+/// neither, one is shown. Settings' Notifications tab is clicked here,
+/// at 1.5 and at 1.0: do not disturb on, prefcheck muted, do not disturb
+/// off, and the bar follows. In the Terminal a long command ends with
+/// the Terminal focused (no notice) and then with Settings focused (a
+/// "Finished:" notice from `terminal`, whose banner raises the Terminal).
+/// The second session finds do not disturb on and prefcheck muted.
+fn noticePrefsDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    var q = qmpConnect(qmpPort()) catch return sfail(spec, log_path, "could not reach QEMU's QMP port");
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    const first = [_]NStep{
+        .{ .line = "noticesvc: prefcheck introduced (poster)", .why = "init did not introduce prefcheck to post" },
+        .{ .line = "noticesvc: prefcheck introduced (prefs)", .why = "init did not introduce prefcheck's preferences end" },
+        .{ .line = "prefcheck: a session, quiet=false muted=", .why = "alice's first session did not start with the default preferences" },
+        .{ .line = "prefcheck: rows on the preferences end: notice-rows: that is not this end's to ask", .why = "the preferences end was not refused the rows" },
+        .{ .line = "noticesvc: prefcheck's preferences end asked for rows: refused", .why = "the service did not say it refused the rows" },
+        .{ .line = "prefcheck: press on the preferences end: that is not this end's to ask", .why = "the preferences end was not refused a press" },
+        .{ .line = "noticesvc: do not disturb on (by prefcheck)", .why = "do not disturb did not go on" },
+        .{ .line = "topbar: bell quiet=on", .why = "the bar did not show do not disturb" },
+        .{ .line = "prefcheck: quiet looked at", .why = "the drill did not post its quiet notice" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &first)) return false;
+    var content = readLog(log_path);
+    // The quiet notice: listed and counted, and no banner.
+    const qid = idAfter(content, "prefcheck: quiet posted #") orelse return sfail(spec, log_path, "parse the quiet notice's id");
+    var kb: [48]u8 = undefined;
+    if (std.mem.indexOf(u8, content, std.fmt.bufPrint(&kb, "topbar: banner #{d} at", .{qid}) catch unreachable) != null) return sfail(spec, log_path, "a normal notice showed a banner while do not disturb was on");
+    if (std.mem.indexOf(u8, content, "topbar: notices n=1 ") == null) return sfail(spec, log_path, "the quiet notice was not counted");
+    _ = q.screendump(check_dir ++ "/noticeprefs-quiet-bell-1.5x.ppm");
+    const muted = [_]NStep{
+        .{ .line = "noticesvc: do not disturb off (by prefcheck)", .why = "do not disturb did not go off" },
+        .{ .line = "noticesvc: prefcheck muted (by prefcheck; 1 muted)", .why = "the mute was not taken" },
+        .{ .line = "prefcheck: muted looked at", .why = "the drill did not post its muted notice" },
+        .{ .line = "prefcheck: loud posted #", .why = "the drill did not post its loud notice" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &muted)) return false;
+    content = readLog(log_path);
+    const mid = idAfter(content, "prefcheck: muted posted #") orelse return sfail(spec, log_path, "parse the muted notice's id");
+    if (std.mem.indexOf(u8, content, std.fmt.bufPrint(&kb, "topbar: banner #{d} at", .{mid}) catch unreachable) != null) return sfail(spec, log_path, "a muted source's notice showed a banner");
+    // Both its notices are prefcheck's: muted, neither is unread.
+    if (std.mem.indexOf(u8, content, "topbar: notices n=2 unread=0") == null) return sfail(spec, log_path, "a muted source's notices were counted unread (or not listed)");
+    const lid = idAfter(content, "prefcheck: loud posted #") orelse return sfail(spec, log_path, "parse the loud notice's id");
+    _ = try noticesWaitFrom(spec, log_path, polls, 0, std.fmt.bufPrint(&kb, "topbar: banner #{d} at", .{lid}) catch unreachable, "a notice with neither do not disturb nor a mute showed no banner") orelse return false;
+
+    // Settings at 1.5: the Notifications tab; do not disturb on there,
+    // and prefcheck muted, and the bar follows.
+    if (!try waitLogN(log_path, "prefcheck: settings at 1.5", 1, "the drill did not open Settings", spec, polls)) return false;
+    const opened = std.mem.indexOf(u8, readLog(log_path), "prefcheck: settings at 1.5").?;
+    if (!try noticePrefsSettings(spec, log_path, polls, &q, "1.5", opened)) return false;
+    const by_settings = [_]NStep{
+        .{ .line = "prefcheck: Settings turned do not disturb on", .why = "Settings' switch did not turn do not disturb on" },
+        .{ .line = "topbar: bell quiet=on", .n = 2, .why = "the bar did not follow Settings' do not disturb" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &by_settings)) return false;
+    content = readLog(log_path);
+    const mute_at = widgetCenter(content, "mute-prefcheck") orelse return sfail(spec, log_path, "no mute switch for prefcheck was logged");
+    if (!clickScanout(&q, mute_at[0], mute_at[1])) return sfail(spec, log_path, "click prefcheck's mute switch");
+    const by_settings2 = [_]NStep{
+        .{ .line = "settings: prefcheck muted accepted", .why = "Settings' mute switch was not taken" },
+        .{ .line = "prefcheck: Settings muted prefcheck", .why = "the service did not have prefcheck muted" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &by_settings2)) return false;
+    sleepMs(400);
+    _ = q.screendump(check_dir ++ "/noticeprefs-settings-muted-1.5x.ppm");
+
+    // Settings at 1.0, made so in its own Personal tab (Smaller twice,
+    // Apply: the window opens again at the new size), the bell struck
+    // through at 1.0 in the picture; do not disturb off there.
+    {
+        content = readLog(log_path);
+        const personal = tabCenter(content, "tabs", 0) orelse return sfail(spec, log_path, "find the Personal tab");
+        const smaller_before = countOccurrences(content, "gui: widget smaller at");
+        if (!clickScanout(&q, personal[0], personal[1])) return sfail(spec, log_path, "click the Personal tab");
+        if (!try waitLogN(log_path, "gui: widget smaller at", smaller_before + 1, "the Personal tab showed no Smaller", spec, polls)) return false;
+        for (0..2) |_| {
+            const sm = widgetCenter(readLog(log_path), "smaller") orelse return sfail(spec, log_path, "parse Smaller");
+            if (!clickScanout(&q, sm[0], sm[1])) return sfail(spec, log_path, "click Smaller");
+            sleepMs(400);
+        }
+        const placed_before = countOccurrences(readLog(log_path), "gui: placed");
+        const ap = widgetCenter(readLog(log_path), "apply") orelse return sfail(spec, log_path, "parse Apply");
+        if (!clickScanout(&q, ap[0], ap[1])) return sfail(spec, log_path, "click Apply");
+        if (!try waitLogN(log_path, "gui: placed", placed_before + 1, "Settings did not open again after Apply", spec, polls)) return false;
+    }
+    const reopened = std.mem.lastIndexOf(u8, readLog(log_path), "gui: placed").?;
+    if (!try noticePrefsSettings(spec, log_path, polls, &q, "1.0", reopened)) return false;
+    const off = [_]NStep{
+        .{ .line = "prefcheck: Settings turned do not disturb off", .why = "Settings' switch did not turn do not disturb off" },
+        .{ .line = "topbar: bell quiet=off", .n = 2, .why = "the bar did not follow do not disturb off" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &off)) return false;
+
+    // The Terminal: a two-second threshold; a long command with it
+    // focused (no notice), another with Settings focused (a notice).
+    const term_up = [_]NStep{
+        .{ .line = "prefcheck: terminal launched", .why = "the drill did not launch the Terminal" },
+        .{ .line = "noticesvc: terminal introduced (poster)", .why = "the Terminal was not introduced to post" },
+        .{ .line = "term: console up", .why = "the Terminal's window did not come up" },
+        .{ .line = "msh: up, serving the console", .why = "the Terminal's shell did not come up" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &term_up)) return false;
+    sleepMs(600); // the banner and first prompt
+    if (!q.typeText("save conf/terminal.msh \"{ notify_after: 2 }\"\n")) return sfail(spec, log_path, "type the threshold");
+    sleepMs(500);
+    if (!q.typeText("sleep 3000\n")) return sfail(spec, log_path, "type the focused command");
+    _ = try noticesWaitFrom(spec, log_path, polls, 0, "msh: a long command ended in the focused window", "a long command in the focused Terminal was not seen as watched") orelse return false;
+    const before = countOccurrences(readLog(log_path), "noticesvc: #");
+    if (!q.typeText("sleep 9000\n")) return sfail(spec, log_path, "type the unwatched command");
+    sleepMs(300);
+    if (!q.chord("alt", "tab")) return sfail(spec, log_path, "press Alt-Tab");
+    _ = try noticesWaitFrom(spec, log_path, polls, 0, "term: window not focused", "Alt-Tab did not take the focus from the Terminal") orelse return false;
+    const fin = try noticesWaitFrom(spec, log_path, polls, 0, "msh: a long command ended unwatched (", "a long command in an unfocused Terminal posted no notice") orelse return false;
+    content = readLog(log_path);
+    const fid = idAfter(content[fin..], "notice #") orelse return sfail(spec, log_path, "parse the Terminal's notice id");
+    if (countOccurrences(content, "noticesvc: #") != before + 1) return sfail(spec, log_path, "the Terminal posted other than one notice for the two commands");
+    if (std.mem.indexOf(u8, content, std.fmt.bufPrint(&kb, "noticesvc: #{d} from terminal (normal", .{fid}) catch unreachable) == null) return sfail(spec, log_path, "the Terminal's notice was not stamped terminal");
+    const banner = try noticesWaitFrom(spec, log_path, polls, 0, std.fmt.bufPrint(&kb, "topbar: banner #{d} close ", .{fid}) catch unreachable, "the Terminal's notice showed no banner") orelse return false;
+    content = readLog(log_path);
+    const body_at = noticesPairAfter(content, banner, " body ") orelse return sfail(spec, log_path, "parse the Terminal banner's body");
+    _ = q.screendump(check_dir ++ "/noticeprefs-terminal-banner.ppm");
+    if (!clickScanout(&q, body_at[0], body_at[1])) return sfail(spec, log_path, "click the Terminal's banner");
+    const raised = [_]NStep{
+        .{ .line = "topbar: notice opened terminal ok=true", .why = "the Terminal's banner did not bring the Terminal up" },
+        .{ .line = "term: window focused", .why = "the Terminal did not take the focus back" },
+        .{ .line = "prefcheck: the terminal posted", .why = "the service did not list the Terminal's notice" },
+        .{ .line = "prefcheck: kept quiet=true muted=prefcheck", .why = "the first session did not keep its preferences" },
+        .{ .line = "noticeprefs-door: session ended for alice", .why = "alice's first session did not end" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &raised)) return false;
+    // The second session: the service reads them back, the bar comes up
+    // with the bell struck through, and prefcheck finds them.
+    const second = std.mem.indexOf(u8, readLog(log_path), "noticeprefs-door: session ended for alice") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, second, "noticesvc: preferences read: quiet=true muted=1", "the second session's service did not read the preferences back") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, second, "prefcheck: found quiet=true muted=prefcheck", "the second session did not find the preferences") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, second, "topbar: bell quiet=on", "the second session's bar did not come up with do not disturb") orelse return false;
+    const last = [_]NStep{
+        .{ .line = "noticeprefs-door: session ended for alice", .n = 2, .why = "alice's second session did not end" },
+    };
+    return try noticesSteps(spec, log_path, polls, &last);
+}
+
+/// The digits right after `key`'s first occurrence.
+fn idAfter(content: []const u8, key: []const u8) ?u64 {
+    const at = std.mem.indexOf(u8, content, key) orelse return null;
+    var end = at + key.len;
+    while (end < content.len and content[end] >= '0' and content[end] <= '9') end += 1;
+    return std.fmt.parseInt(u64, content[at + key.len .. end], 10) catch null;
+}
+
+/// Settings, opened by prefcheck at `scale`: its Notifications tab
+/// clicked, a picture of it, and its do-not-disturb switch clicked.
+fn noticePrefsSettings(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, scale: []const u8, from: usize) !bool {
+    _ = try noticesWaitFrom(spec, log_path, polls, from, "gui: tab tabs 4 at", "Settings did not lay out its Notifications tab") orelse return false;
+    const tab = tabCenter(readLog(log_path), "tabs", 4) orelse return sfail(spec, log_path, "find the Notifications tab");
+    const dnd_before = countOccurrences(readLog(log_path), "gui: widget dnd at");
+    if (!clickScanout(q, tab[0], tab[1])) return sfail(spec, log_path, "click the Notifications tab");
+    if (!try waitLogN(log_path, "gui: widget dnd at", dnd_before + 1, "the Notifications tab showed no do-not-disturb switch", spec, polls)) return false;
+    sleepMs(400);
+    var pb: [80]u8 = undefined;
+    _ = q.screendump(std.fmt.bufPrint(&pb, check_dir ++ "/noticeprefs-settings-{s}x.ppm", .{scale}) catch unreachable);
+    const dnd = widgetCenter(readLog(log_path), "dnd") orelse return sfail(spec, log_path, "parse the do-not-disturb switch");
+    if (!clickScanout(q, dnd[0], dnd[1])) return sfail(spec, log_path, "click the do-not-disturb switch");
     return true;
 }
 
@@ -7915,8 +8091,13 @@ fn ppmUint(data: []const u8, i: *usize) ?usize {
 /// A log as read for matching: every line's clock stamp removed (see
 /// stripLine), so markers name what was said, not when.
 /// A warm drill's second run reads the log from here on (what the first
-/// run's boot wrote is behind it).
-var log_skip: usize = 0;
+/// run's boot wrote is behind it). Per worker thread: drills run several
+/// at a time, and while this was one for the whole runner, a warm
+/// drill's second run (restart, keptring) made every drill beside it read
+/// its own log from that offset, an empty log for most; and keptring's
+/// end set it to 0 under restart's second run (2026-12-10: a gate with
+/// twenty x86_64 rows failed at once, restart hung among them).
+threadlocal var log_skip: usize = 0;
 
 fn readLog(path: []const u8) []const u8 {
     const all = readLogAll(path);

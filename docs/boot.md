@@ -188,8 +188,10 @@ script there in the view the unit gives it — a script as a unit, see
 [Scripts and programs](msh-scripts.md)). A service's `named: true` makes
 init introduce each unit given it by the unit's name, and hand out its
 channel to nobody else: a `dial` or `launch` of it by name is refused
-(see [Notices](notices.md), its first user). `drill: true` keeps a unit
-of the session template out of every session but a drill's.
+(see [Notices](notices.md), its first user); `prefs: true` beside such
+a give asks for its preferences end instead of a poster's.
+`drill: true` (or `drill: N`, a drill set from 1 to 3) keeps a unit of
+the session template out of every session but that drill's.
 
 A unit that spawns children (the fabric service, for remote stages)
 needs a budget that covers them: memory accounts nest, and a child's

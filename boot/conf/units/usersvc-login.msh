@@ -2,10 +2,14 @@
 # prompt on every console (x2 bit 8), and the drill's end condition
 # (bit 9: exit 0 once every console has had a session end and none is
 # open). Started after the admin step wrote the user records.
+# kobj 2 MB: two sessions' page tables and a `run` child's beside them.
+# The default 1 MB left 56 KB, then 48 when a session's init took one
+# more page-table page (2026-12-10), and the x86_64 drill's `run ps`
+# from the home's store, wanting about 50, was refused.
 {
   image:     users
   arg:       769
-  budget:    { user: 40mb }
+  budget:    { user: 40mb, kobj: 2mb }
   grant:     [log, spawner, bootfs]
   profiles:  [login]
   after:     apply

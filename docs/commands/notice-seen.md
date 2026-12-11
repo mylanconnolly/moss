@@ -30,4 +30,5 @@ notice-seen 7
 
 ## Needs
 
-`{ tag: noticectl, unit: noticesvc, control: true }`.
+`{ tag: noticectl, unit: noticesvc, control: true }`. Asked on the
+preferences end (`noticeprefs`) it is refused.

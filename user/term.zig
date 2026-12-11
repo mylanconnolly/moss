@@ -1109,8 +1109,11 @@ fn pumpWindow(log_h: u64) void {
             } else onResized(log_h);
         },
         4 => if (wf.focusIsOurs(ev.surface)) {
+            const was = wf.win_focused;
             wf.win_focused = ev.ch != 0;
             if (!wf.win_focused) resetGestures();
+            // What the shell's question (`ConsReq.focused`) will be told.
+            if (was != wf.win_focused) _ = usys.log(log_h, if (wf.win_focused) "term: window focused" else "term: window not focused");
             repaintWin();
         },
         255 => usys.exit(0),
@@ -1207,6 +1210,18 @@ fn serveConsole(log_h: u64, chan_h: u64, windowed_mode: bool) noreturn {
             },
             // The window is the shell's as much as this caller's: it stays.
             .done => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .ok, 0, r.token),
+            // Whether the person is looking at this window: the shell
+            // asks when a long command ends, to post a notice only if
+            // not. A fact about this console's own window, told to the
+            // one client that already writes to it. The full-screen
+            // seat has no window to be focused or not: refused.
+            .focused => {
+                if (!windowed_mode) {
+                    _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 3 } }, 0, r.token);
+                    continue;
+                }
+                _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .n = .{ .n = @intFromBool(wf.win_focused) } }, 0, r.token);
+            },
             .take => |q| {
                 if (dirty and usys.nowMs() -% last_frame_ms >= frame_ms) drawPending();
                 // What is typed, without waiting: a window's keys only

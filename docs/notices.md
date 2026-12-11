@@ -17,16 +17,26 @@ empty. A new notice also shows for a few seconds as a banner at the top
 right of the screen, and stays in the list after its banner goes. Click
 the bell to see the list.
 
+**Do not disturb** keeps banners away (all but a critical one) while
+notices still collect under the bell, which is drawn struck through.
+You can also **mute** one application: its notices are kept, but never
+shown as a banner and never counted as new. Both are in Settings, under
+Notifications, and do not disturb is also a switch at the top of the
+list. And the Terminal tells you when a command you typed takes a
+while and ends while you are in another window.
+
 ## How it works
 
 ```
   Terminal ──┐  notices (an end minted for "terminal")
-  Calendar ──┼──────────────►  noticesvc  ◄──────── the top bar (next)
+  Calendar ──┼──────────────►  noticesvc  ◄──────── the top bar
   Software   │                 (one per      noticectl: every notice,
   Update   ──┘                  session)      read, dismissed, answered
-                                   │
-                                   ▼
-                    your home: state/notices/history.msh
+                                 │    ▲
+                                 │    └─────────── Settings
+                                 │          noticeprefs: do not disturb,
+                                 ▼          muting, sources, clear all
+            your home: state/notices/history.msh, prefs.msh
 ```
 
 **Who may post.** A program's unit file lists what it is handed. A
@@ -100,6 +110,61 @@ when there are none. Long lists scroll with the wheel. A click on an
 entry brings its application up and closes the list. A notice's
 buttons are there only while the program that posted it is running.
 
+## Do not disturb and muting
+
+The notice service decides what is shown, so these are its settings,
+kept in its own folder of your home (`state/notices/prefs.msh`) and
+changed only by asking it: from Settings, from the switch in the
+list's header, or with the commands below.
+
+| | Kept in the list | Counted by the bell | Shown as a banner |
+|---|---|---|---|
+| A notice, normally | yes | yes | if `normal` or `critical` |
+| While do not disturb is on | yes | yes | only if `critical` |
+| From a muted application | yes | not as new | only if `critical` |
+
+- The service marks each notice with whether it may show as a banner,
+  and the bar does as it is told. Turning do not disturb on, or muting
+  an application, takes down any of its banners that are up; turning it
+  off again does not bring back what came while it was on: that is in
+  the list.
+- A muted application is not told. A question it asks still waits for
+  your answer, and is there in the list.
+- At most 64 applications can be muted. An application you muted stays
+  muted after it is removed, until you unmute it.
+- **The bell** is drawn struck through while do not disturb is on.
+
+**Settings → Notifications** has the do-not-disturb switch; every
+application that has posted or may post (by its name and icon, or the
+name of its unit if it has no application record) with its count and a
+"Muted" switch; the Terminal's setting below; and "Clear all notices".
+Settings is given a narrower end of the service than the top bar: it
+can do exactly this, and cannot read what a notice says, press one of
+its buttons, or dismiss one alone.
+
+## When a Terminal command finishes
+
+A command you type at the Terminal's prompt that takes 10 seconds or
+longer posts a notice when it ends, if the Terminal is not the window
+you are in at that moment: "Finished: " and the command (cut short with
+"…" if long), and how long it took, and the error if it failed. Clicking
+it brings the Terminal back. If you are looking at the Terminal,
+nothing is posted.
+
+- Only what you type at the prompt: not the commands inside a script
+  you `source`, and not scripts run by the system. A command that is
+  itself waiting for you (another shell, an editor) counts like any
+  other.
+- The time is set in Settings → Notifications ("When a Terminal command
+  finishes": off, 5 s, 10 s, 30 s, 1 min), or by hand as `notify_after`
+  (seconds; 0 is off) in `conf/terminal.msh` in your home. A change
+  holds from the next command.
+- The notice is the Terminal's, like any a script posts there. A
+  program you run in the Terminal can already post as `terminal`, and
+  could post one that looks like this; it cannot do more than that.
+- A shell on the serial console has no notice service and no window:
+  it posts nothing and says nothing about it.
+
 ## The commands
 
 For a program that posts:
@@ -138,6 +203,17 @@ For the top bar (the control end, which no application holds):
 [`notice-seen [ID]`](commands/notice-seen.md) and
 [`notice-changes [SINCE] [TIMEOUT]`](commands/notice-changes.md).
 
+For Settings (the preferences end, `noticeprefs`; the control end may
+ask them too):
+[`notice-prefs`](commands/notice-prefs.md),
+[`notice-quiet on|off`](commands/notice-quiet.md),
+[`notice-mute NAME`](commands/notice-mute.md),
+[`notice-unmute NAME`](commands/notice-unmute.md),
+[`notice-sources`](commands/notice-sources.md) and
+[`notice-dismiss-all`](commands/notice-dismiss-all.md). On the
+preferences end the control end's commands are refused by the service:
+"that is not this end's to ask".
+
 A program not given the service, such as a session on the serial
 console, gets a plain error from each: it holds no `notices`
 capability. Nothing is printed or logged in the notice's place.
@@ -160,7 +236,7 @@ capability. Nothing is printed or logged in the notice's place.
 | Critical | the system's only |
 | The list | 200 notices kept in all, live or not; the oldest no longer live goes first |
 
-**The control end.** `notice-changes` answers `{ serial, unread, live }`
+**The control end.** `notice-changes` answers `{ serial, unread, live, quiet }`
 and can wait for the serial to move, so a reader learns of a new notice
 the moment it is posted, or asks once per tick at no cost beyond the
 question. The top bar asks on its tick, every tenth of a second, and
@@ -175,8 +251,15 @@ home the service is given. It is the same notation as every settings
 file. A file it cannot read (edited by hand, cut short) means an empty
 list and one line in the log; the file is kept as `history.bad`.
 
+**Preferences.** `state/notices/prefs.msh` beside the history, written
+the same way (beside the old one, then in its place) a quarter of a
+second after a change. A file the service cannot read means do not
+disturb off and nothing muted, one line in the log, and the file kept
+as `prefs.bad`.
+
 **What is logged.** A notice's id, who posted it and its sizes. Never a
-title or a body.
+title or a body. Do not disturb going on or off, and a source muted or
+unmuted, with who asked.
 
 ## Known limits and bugs
 
@@ -189,6 +272,9 @@ title or a body.
   joined, a unit that failed, a full home) and notices from your
   sessions on other machines are later parts. So is a notice set for a
   later time.
+- Do not disturb is on or off: there are no quiet hours yet.
+- A program with your whole home can also edit `prefs.msh` (as it can
+  the history); the service reads it only when the session starts.
 - A program with your whole home, read and write (the Terminal, Files),
   can edit the history file. Your own programs could always change your
   files; this is accepted for now.
@@ -204,3 +290,6 @@ title or a body.
 - `lib/notice.zig`: the list, its limits and its history, host-tested.
 - `user/noticesvc.zig`, the service; `user/noticecmds.zig`, the commands;
   `user/init.zig`'s `giveIntroduced`, the introduction.
+- `lib/notice.zig`'s `mayBanner` (the banner stamp), `endMay` (which end
+  may ask what), `Prefs`, and the long command's `longCommandPosts` and
+  `fitText`; `user/shell.zig`'s `longCommandDone`.

@@ -1,0 +1,155 @@
+# The notice preferences drill's unit (profile noticeprefs): a unit of a
+# drill session only. It posts as itself (`prefcheck`) and holds the
+# notice service's preferences end, as Settings does. Lines the runner
+# reads say what it did and found; a line with ": FAIL" fails the drill.
+#
+# Preferences as they start (do not disturb off): the whole exercise,
+# ending with do not disturb on and itself muted, for the next session
+# to find. Do not disturb on: the next session, which looks and ends.
+
+def ok-of [what, r] {
+  match $r {
+    ok $v => $v
+    err $e => {
+      log ("prefcheck: FAIL " + $what + ": " + $e)
+      0
+    }
+  }
+}
+
+def prefs-line [] {
+  let p = (notice-prefs)
+  ("quiet=" + (str $p.quiet) + " muted=" + ($p.muted | join ","))
+}
+
+def quiet-now [] {
+  let p = (notice-prefs)
+  $p.quiet
+}
+
+def muted-now [name] {
+  let p = (notice-prefs)
+  ($p.muted | filter { $it == $name } | len) > 0
+}
+
+def unread-of [name] {
+  match ((notice-sources) | find (fn [s] { $s.name == $name })) {
+    nothing => 0
+    $s => $s.unread
+  }
+}
+
+def live-of [name] {
+  match ((notice-sources) | find (fn [s] { $s.name == $name })) {
+    nothing => 0
+    $s => $s.live
+  }
+}
+
+# Until do not disturb is `want` (or two minutes): the runner clicks the
+# switch in Settings, and the service says so here.
+def wait-quiet [what, want] {
+  let n = 0
+  while ((quiet-now) != $want) and ($n < 600) {
+    sleep 200
+    let n = $n + 1
+  }
+  match ((quiet-now) == $want) {
+    true => (log ("prefcheck: " + $what))
+    _ => (log ("prefcheck: FAIL " + $what + " never happened"))
+  }
+}
+
+def wait-muted [what, name, want] {
+  let n = 0
+  while ((muted-now $name) != $want) and ($n < 600) {
+    sleep 200
+    let n = $n + 1
+  }
+  match ((muted-now $name) == $want) {
+    true => (log ("prefcheck: " + $what))
+    _ => (log ("prefcheck: FAIL " + $what + " never happened"))
+  }
+}
+
+def exercise [] {
+  # The preferences end is narrower than the control end: the service
+  # refuses it every notice's text and a button's press.
+  log ("prefcheck: rows on the preferences end: " + (match (try { notice-rows }) { ok $v => "FAIL it answered"; err $e => $e }))
+  log ("prefcheck: press on the preferences end: " + (match (notice-press 1 "x") { ok $v => "FAIL it was taken"; err $e => $e }))
+
+  # Do not disturb: a normal notice is listed and counted, not shown.
+  ok-of "do not disturb on" (notice-quiet on)
+  let q = (ok-of "a quiet notice" (notice-send "Quiet one" "Listed and counted, not shown"))
+  log ("prefcheck: quiet posted #" + (str $q))
+  # What is not there is only seen by looking for a while: the bar
+  # reads the list every tenth of a second.
+  sleep 1500
+  log "prefcheck: quiet looked at"
+  ok-of "do not disturb off" (notice-quiet off)
+
+  # A muted source: listed, not shown, and not unread.
+  log ("prefcheck: mute: " + (str (ok-of "a mute" (notice-mute "prefcheck"))))
+  let m = (ok-of "a muted notice" (notice-send "Muted one" "Listed, not shown, not unread"))
+  log ("prefcheck: muted posted #" + (str $m))
+  sleep 1500
+  log "prefcheck: muted looked at"
+  ok-of "an unmute" (notice-unmute "prefcheck")
+  log ("prefcheck: sources " + ((notice-sources) | map { $it.name + ":" + (str $it.live) + (match $it.muted { true => ":muted"; _ => "" }) } | join " "))
+
+  # And with neither, one is shown: the bar is not merely broken.
+  let l = (ok-of "a loud notice" (notice-send "Loud one" "Shown as a banner"))
+  log ("prefcheck: loud posted #" + (str $l))
+  sleep 1500
+  notice-clear
+
+  # Settings' Notifications tab, at the session's scale: the runner
+  # switches do not disturb on there and mutes this unit; then makes the
+  # text smaller in Settings' own Personal tab (1.0, saved, as a person
+  # does) and switches do not disturb off at that size.
+  log "prefcheck: settings at 1.5"
+  launch settings
+  wait-quiet "Settings turned do not disturb on" true
+  wait-muted "Settings muted prefcheck" "prefcheck" true
+  wait-quiet "Settings turned do not disturb off" false
+
+  # The Terminal: the runner makes its threshold two seconds, runs a
+  # long command in it while it is focused (no notice), and another
+  # while Settings is (a notice, posted as `terminal`).
+  launch terminal
+  log "prefcheck: terminal launched"
+  let n = 0
+  # Until it has posted, and the runner has clicked its banner (which
+  # marks it read and brings the Terminal back).
+  while (((live-of "terminal") == 0) or ((unread-of "terminal") > 0)) and ($n < 900) {
+    sleep 200
+    let n = $n + 1
+  }
+  match ((live-of "terminal") > 0) {
+    true => (log "prefcheck: the terminal posted")
+    _ => (log "prefcheck: FAIL the terminal never posted")
+  }
+  log ("prefcheck: cleared all " + (str (ok-of "clear all" (notice-dismiss-all))))
+  unit-stop settings
+
+  # Kept for the next session: do not disturb on, this unit muted.
+  ok-of "do not disturb on" (notice-quiet on)
+  ok-of "a mute" (notice-mute "prefcheck")
+  log ("prefcheck: kept " + (prefs-line))
+  sleep 2500
+  log "prefcheck: done"
+}
+
+def look-back [] {
+  log ("prefcheck: found " + (prefs-line))
+  # The bar comes up beside this with the bell struck through; let it.
+  sleep 3000
+  log "prefcheck: done"
+}
+
+let start = (prefs-line)
+log ("prefcheck: a session, " + $start)
+match (quiet-now) {
+  false => (exercise)
+  _ => (look-back)
+}

@@ -65,6 +65,10 @@ const Give = struct {
     kind: GiveKind,
     name: []const u8 = "", // unit name, device name, archive path, fs path
     control: bool = false,
+    /// `prefs: true` beside a named unit: its preferences end, narrower
+    /// than control (`IntroReq.introduce_prefs`). Only a `named: true`
+    /// service mints one; for any other unit the give is not made.
+    prefs: bool = false,
     pages: u64 = 1,
     ro: bool = true,
     allow: u32 = 0, // netview: a one-destination allowlist (v4), 0 = none
@@ -210,9 +214,10 @@ const Unit = struct {
     /// end the service mints for that unit when init introduces it by
     /// name (`IntroReq`), and asking for it by name is refused.
     named: bool = false,
-    /// `drill: true`: a unit of the session template that exists only
-    /// in a session the session manager opened for a drill.
-    drill: bool = false,
+    /// `drill: true` (or `drill: N`, 1 to 3): a unit of the session
+    /// template that exists only in a session the session manager
+    /// opened for that drill set (`true` is set 1). 0: an ordinary unit.
+    drill: u2 = 0,
     // The instance.
     ctl: u64 = 0,
     chan_b: u64 = 0,
@@ -275,9 +280,10 @@ var session_mode = false;
 var session_home: u64 = 0;
 var session_gui = false; // the session runs a GUI shell (a display cap was forwarded)
 var session_admin = false; // an administrator's session: `introspect` grants are honoured
-/// A session opened for a drill: its template's `drill: true` units are
-/// kept. In any other session they are not units at all.
-var session_drill = false;
+/// A session opened for a drill, and which set (1 to 3): its template's
+/// units of that `drill:` set are kept. In any other session they are
+/// not units at all.
+var session_drill: u2 = 0;
 var session_home_buf: [*]u8 = undefined;
 var session_caps: [shared.cap_tag_count]u64 = @splat(0);
 /// This init's own buffer on a session's filesystem views (`docs`,
@@ -473,7 +479,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 continue;
             }
             const tag = std.meta.stringToEnum(shared.CapTag, str(gr.get("tag")) orelse continue) orelse continue;
-            var give: Give = .{ .tag = tag, .kind = .unit, .control = if (gr.get("control")) |cv| cv.asBool() else false };
+            var give: Give = .{ .tag = tag, .kind = .unit, .control = if (gr.get("control")) |cv| cv.asBool() else false, .prefs = if (gr.get("prefs")) |pv| pv.asBool() else false };
             if (gr.get("unit")) |x| {
                 give.name = poolDup(str(x) orelse continue);
                 // `pin: N` beside a unit: one pin of that pin driver.
@@ -578,7 +584,10 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (r.get("early")) |e| u.early = e.asBool();
     if (r.get("once")) |e| u.once = e.asBool();
     if (r.get("named")) |e| u.named = e.asBool();
-    if (r.get("drill")) |e| u.drill = e.asBool();
+    if (r.get("drill")) |e| u.drill = switch (e) {
+        .int => |n| @intCast(std.math.clamp(n, 0, 3)),
+        else => @intFromBool(e.asBool()),
+    };
     if (r.get("certify")) |c| {
         if (c == .record) {
             var flags: u64 = 0;
@@ -892,6 +901,10 @@ fn giveOne(u: *Unit, g: Give) bool {
             if (!applicable(dep, 0)) return false;
             if (!ensureUp(dep)) return false;
             if (dep.named) return giveIntroduced(u, g, dep);
+            if (g.prefs) {
+                warnLine("init: a `prefs: true` give names a service that does not introduce its clients: ", g.name);
+                return false;
+            }
             const endpoint = if (g.control) dep.control_cap else dep.chan_b;
             return endpoint != 0 and boot.giveCapAt(u.chan_b, g.tag, g.index, endpoint);
         },
@@ -1141,7 +1154,12 @@ fn giveIntroduced(u: *Unit, g: Give, dep: *Unit) bool {
         return false;
     }
     const w = shared.strToWords(u.name);
-    const req: shared.IntroReq = if (g.control) .{ .introduce_control = .{ .a = w[0], .b = w[1], .c = w[2] } } else .{ .introduce = .{ .a = w[0], .b = w[1], .c = w[2] } };
+    const req: shared.IntroReq = if (g.control)
+        .{ .introduce_control = .{ .a = w[0], .b = w[1], .c = w[2] } }
+    else if (g.prefs)
+        .{ .introduce_prefs = .{ .a = w[0], .b = w[1], .c = w[2] } }
+    else
+        .{ .introduce = .{ .a = w[0], .b = w[1], .c = w[2] } };
     switch (usys.callTypedCap(shared.IntroReq, shared.IntroResp, dep.chan_b, req, 0)) {
         .ok => |ok| {
             if (ok.rep != .introduced or ok.cap == 0) {
@@ -1178,7 +1196,7 @@ fn loadSessionUnits() void {
             continue;
         };
         if (parseUnit(kept_name, v)) |u| {
-            if (u.drill and !session_drill) continue;
+            if (u.drill != session_drill and u.drill != 0) continue;
             units[nunits] = u;
             nunits += 1;
         } else warnLine("init: unit file invalid: ", name);
@@ -1195,7 +1213,7 @@ fn loadSessionUnits() void {
         fba.reset();
         const v = interp.parseData(e.data) catch continue;
         if (parseUnit(name, v)) |u| {
-            if (u.drill and !session_drill) continue;
+            if (u.drill != session_drill and u.drill != 0) continue;
             units[nunits] = u;
             nunits += 1;
         }
@@ -1622,7 +1640,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         session_mode = true;
         session_gui = (arg >> 8) & 1 != 0; // a GUI session (display forwarded)
         session_admin = (arg >> 9) & 1 != 0;
-        session_drill = (arg >> 10) & 1 != 0;
+        session_drill = @intCast((arg >> 10) & 3);
         session_home = setup.cap(.view);
         if (session_home == 0) usys.exit(120);
         session_home_buf = @ptrFromInt(fsc.attachBuf(session_home).va);

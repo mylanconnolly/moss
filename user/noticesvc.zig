@@ -19,7 +19,16 @@
 //!
 //! The control end (`noticectl`) is introduced the same way, as
 //! control: every notice, read, dismissed, pressed, and the change
-//! count a reader (the top bar) watches.
+//! count a reader (the top bar) watches. The preferences end
+//! (`noticeprefs`, a `prefs: true` give: Settings') sets do not disturb
+//! and the muted sources, names the sources, and clears the list; it
+//! reads no notice's text and presses nothing (`notice.endMay`).
+//!
+//! The preferences are this service's, since it decides what is shown:
+//! kept beside the history (`state/notices/prefs.msh`), changed only by
+//! a request on a preferences or control end, and stamped on every row
+//! the control end reads (`banner`: whether it may show as a banner),
+//! so the bar obeys one rule decided here.
 //!
 //! What it logs: ids, who posted, sizes. Never a title or a body: a
 //! notice may hold private text.
@@ -68,7 +77,7 @@ const Conn = struct {
     used: bool = false,
     badge: u64 = 0,
     name: notice.Str(notice.max_name) = .{},
-    control: bool = false,
+    kind: notice.EndKind = .poster,
     buf_va: u64 = 0,
     buf_len: usize = 0,
 };
@@ -89,7 +98,7 @@ fn connOf(badge: u64) ?*Conn {
 /// file it under the name, and hand init the end. Our copy is dropped
 /// at once: the client's is then the only one, and its death is the
 /// badge's (`client_dead`).
-fn introduce(name: []const u8, control: bool) void {
+fn introduce(name: []const u8, kind: notice.EndKind) void {
     const slot = for (&conns) |*c| {
         if (!c.used) break c;
     } else {
@@ -107,11 +116,11 @@ fn introduce(name: []const u8, control: bool) void {
         introReply(.refused, 0);
         return;
     }
-    slot.* = .{ .used = true, .badge = next_badge, .control = control };
+    slot.* = .{ .used = true, .badge = next_badge, .kind = kind };
     slot.name.set(name);
     introReply(.introduced, minted.data[1]);
     _ = usys.capDrop(minted.data[1]);
-    logf("noticesvc: {s} introduced ({s})", .{ name, if (control) "control" else "poster" });
+    logf("noticesvc: {s} introduced ({s})", .{ name, @tagName(kind) });
 }
 
 fn connGone(badge: u64) void {
@@ -121,7 +130,7 @@ fn connGone(badge: u64) void {
     for (&waiters) |*w| {
         if (w.used and w.badge == badge) w.used = false;
     }
-    if (!c.control) {
+    if (c.kind == .poster) {
         const dead = store.connGone(badge);
         if (dead > 0) logf("noticesvc: {s} has gone; {d} of its notices keep no buttons", .{ c.name.get(), dead });
         changed();
@@ -134,9 +143,21 @@ fn connGone(badge: u64) void {
 var store: notice.Store = .{};
 var last_serial: u64 = 0;
 var dirty = false;
+var prefs: notice.Prefs = .{};
+var prefs_dirty = false;
 
 fn wallMs() u64 {
     return usys.wallMs() orelse usys.nowMs();
+}
+
+/// A preference changed: what a reader sees changed with it (the
+/// banner stamps, the unread count), so the change count moves; and
+/// the preferences are to be written.
+fn prefsChanged() void {
+    prefs_dirty = true;
+    store.serial += 1;
+    last_serial = store.serial; // the list itself is as it was: no history to write
+    settle();
 }
 
 /// Whatever changed: held answers that can now be given are given,
@@ -183,7 +204,8 @@ fn freeWaiter() ?*Waiter {
 }
 
 fn stateResp() shared.NoticeResp {
-    return .{ .state = .{ .serial = store.serial, .unread = store.unread(), .live = store.liveTotal() } };
+    const counts = @as(u64, store.unread(&prefs)) | (@as(u64, store.liveTotal()) << 32);
+    return .{ .state = .{ .serial = store.serial, .counts = counts, .flags = @intFromBool(prefs.quiet) } };
 }
 
 /// Answer every held call that has its answer now.
@@ -224,6 +246,10 @@ const history_name = "history.msh";
 const history_tmp = "history.tmp";
 const history_bad = "history.bad";
 var history_failed = false;
+const prefs_name = "prefs.msh";
+const prefs_tmp = "prefs.tmp";
+const prefs_bad = "prefs.bad";
+var prefs_failed = false;
 
 /// The history's text and the values it is made from (and read back
 /// into): a fixed arena, reset for each.
@@ -235,20 +261,20 @@ fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, 
     return null;
 }
 
-/// A replacement cut short by a stop: the temporary is the history
-/// when the history is gone, else it is dropped.
-fn settleTmp() void {
-    if (fsc.fsStat(view, vbuf, history_tmp) == null) return;
-    if (fsc.fsStat(view, vbuf, history_name) == null) {
-        _ = fsc.fsRename(view, vbuf, history_tmp, history_name);
-    } else _ = fsc.fsDelete(view, vbuf, history_tmp);
+/// A replacement cut short by a stop: the temporary is the file when
+/// the file is gone, else it is dropped.
+fn settleTmp(tmp: []const u8, name: []const u8) void {
+    if (fsc.fsStat(view, vbuf, tmp) == null) return;
+    if (fsc.fsStat(view, vbuf, name) == null) {
+        _ = fsc.fsRename(view, vbuf, tmp, name);
+    } else _ = fsc.fsDelete(view, vbuf, tmp);
 }
 
 /// Read the history the last session kept. Anything wrong with it (it
 /// is in the home, where Files could edit it) means an empty list and
 /// one line; the file is put aside as `history.bad`, not lost.
 fn loadHistory() void {
-    settleTmp();
+    settleTmp(history_tmp, history_name);
     const text = fsc.readWhole(view, vbuf, history_name, &text_mem) orelse {
         if (fsc.fsStat(view, vbuf, history_name) != null) {
             warnf("noticesvc: the history in state/notices is larger than {d} KB; starting with an empty list (kept as {s})", .{ text_mem.len >> 10, history_bad });
@@ -273,8 +299,41 @@ fn loadHistory() void {
 }
 
 fn putAside() void {
-    _ = fsc.fsDelete(view, vbuf, history_bad);
-    _ = fsc.fsRename(view, vbuf, history_name, history_bad);
+    putAsideAs(history_name, history_bad);
+}
+
+fn putAsideAs(name: []const u8, bad: []const u8) void {
+    _ = fsc.fsDelete(view, vbuf, bad);
+    _ = fsc.fsRename(view, vbuf, name, bad);
+}
+
+/// Read the preferences the user last set. A file this service did not
+/// write (an edit, a torn write) means the defaults (do not disturb
+/// off, nothing muted), one line, and the file kept as `prefs.bad`:
+/// never a guess at what part of it meant.
+fn loadPrefs() void {
+    settleTmp(prefs_tmp, prefs_name);
+    var small: [8 << 10]u8 = undefined;
+    const text = fsc.readWhole(view, vbuf, prefs_name, &small) orelse {
+        if (fsc.fsStat(view, vbuf, prefs_name) != null) {
+            warnf("noticesvc: the preferences in state/notices are too large to be this service's; the defaults hold (kept as {s})", .{prefs_bad});
+            putAsideAs(prefs_name, prefs_bad);
+        }
+        return;
+    };
+    arena.reset();
+    var it = mshl.Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = undefined, .call = noHost });
+    const v = it.parseData(text) catch {
+        warnf("noticesvc: the preferences in state/notices are not data this service wrote; the defaults hold (kept as {s})", .{prefs_bad});
+        putAsideAs(prefs_name, prefs_bad);
+        return;
+    };
+    prefs.load(v) catch {
+        warnf("noticesvc: the preferences in state/notices are not as this service keeps them; the defaults hold (kept as {s})", .{prefs_bad});
+        putAsideAs(prefs_name, prefs_bad);
+        return;
+    };
+    logf("noticesvc: preferences read: quiet={} muted={d}", .{ prefs.quiet, prefs.nmuted });
 }
 
 /// Write the whole list beside the old one and put it in its place:
@@ -285,15 +344,50 @@ fn writeHistory() void {
     if (view == 0) return;
     arena.reset();
     const a = arena.allocator();
-    var out: std.ArrayList(u8) = .empty;
     const v = store.historyValue(a) catch return failWrite("out of memory");
-    mshl.writeData(v, a, &out) catch return failWrite("out of memory");
-    out.append(a, '\n') catch return failWrite("out of memory");
-    const fd = switch (fsc.fsOpen(view, vbuf, history_tmp, 1)) {
-        .fd => |f| f,
-        .err => |e| return failWrite(@tagName(e)),
+    const why = writeValue(v, history_tmp, history_name) orelse {
+        if (history_failed) logf("noticesvc: the history is written again", .{});
+        history_failed = false;
+        debugf("noticesvc: history written: {d} notices", .{store.n});
+        return;
     };
-    var ok = fsc.fsTruncate(view, fd, 0);
+    failWrite(why);
+}
+
+fn failWrite(why: []const u8) void {
+    if (!history_failed) warnf("noticesvc: the history could not be written ({s}); the list holds until sign-out, and is tried again at the next change", .{why});
+    history_failed = true;
+}
+
+fn writePrefs() void {
+    prefs_dirty = false;
+    if (view == 0) return;
+    arena.reset();
+    const v = prefs.fileValue(arena.allocator()) catch return;
+    if (writeValue(v, prefs_tmp, prefs_name)) |why| {
+        if (!prefs_failed) warnf("noticesvc: the preferences could not be written ({s}); they hold until sign-out, and are tried again at the next change", .{why});
+        prefs_failed = true;
+        return;
+    }
+    if (prefs_failed) logf("noticesvc: the preferences are written again", .{});
+    prefs_failed = false;
+    logf("noticesvc: preferences written: quiet={} muted={d}", .{ prefs.quiet, prefs.nmuted });
+}
+
+/// Write `v` beside `name` as `tmp` and put it in its place: a stop
+/// part way leaves the one or the other, never half. The home's
+/// filesystem commits within two seconds of a write, and at sign-out.
+/// Null when written, else what failed.
+fn writeValue(v: mshl.Value, tmp: []const u8, name: []const u8) ?[]const u8 {
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    mshl.writeData(v, a, &out) catch return "out of memory";
+    out.append(a, '\n') catch return "out of memory";
+    const fd = switch (fsc.fsOpen(view, vbuf, tmp, 1)) {
+        .fd => |f| f,
+        .err => |e| return @tagName(e),
+    };
+    const ok = fsc.fsTruncate(view, fd, 0);
     var off: usize = 0;
     while (ok and off < out.items.len) {
         const n = @min(out.items.len - off, shared.fs_max_io);
@@ -301,23 +395,15 @@ fn writeHistory() void {
             .ok => off += n,
             .err => |e| {
                 fsc.fsClose(view, fd);
-                return failWrite(@tagName(e));
+                return @tagName(e);
             },
         }
     }
     fsc.fsClose(view, fd);
-    if (!ok) return failWrite("truncate");
-    _ = fsc.fsDelete(view, vbuf, history_name);
-    ok = fsc.fsRename(view, vbuf, history_tmp, history_name);
-    if (!ok) return failWrite("rename");
-    if (history_failed) logf("noticesvc: the history is written again", .{});
-    history_failed = false;
-    debugf("noticesvc: history written: {d} notices, {d} bytes", .{ store.n, out.items.len });
-}
-
-fn failWrite(why: []const u8) void {
-    if (!history_failed) warnf("noticesvc: the history could not be written ({s}); the list holds until sign-out, and is tried again at the next change", .{why});
-    history_failed = true;
+    if (!ok) return "truncate";
+    _ = fsc.fsDelete(view, vbuf, name);
+    if (!fsc.fsRename(view, vbuf, tmp, name)) return "rename";
+    return null;
 }
 
 // ------------------------------------------------------------ requests
@@ -356,7 +442,7 @@ fn answerData(c: *const Conn, v: mshl.Value) void {
 }
 
 fn hold(c: *const Conn, token: u64, w: Waiter) void {
-    if ((c.control and heldBy(c.badge) >= 1) or (!c.control and heldBy(c.badge) >= max_waits_each)) return refuse(.busy);
+    if ((c.kind != .poster and heldBy(c.badge) >= 1) or (c.kind == .poster and heldBy(c.badge) >= max_waits_each)) return refuse(.busy);
     const slot = freeWaiter() orelse return refuse(.busy);
     slot.* = w;
     slot.used = true;
@@ -375,8 +461,9 @@ fn serve(r: usys.IpcResult) void {
         };
         var nb: [24]u8 = undefined;
         switch (req) {
-            .introduce => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), false),
-            .introduce_control => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), true),
+            .introduce => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .poster),
+            .introduce_control => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .control),
+            .introduce_prefs => |q| introduce(shared.wordsToStr(&nb, .{ q.a, q.b, q.c }), .prefs),
         }
         return;
     }
@@ -391,15 +478,11 @@ fn serve(r: usys.IpcResult) void {
     };
     if (req != .attach_buf and r.cap != 0) _ = usys.capDrop(r.cap);
     arena.reset();
-    const poster_only = switch (req) {
-        .send, .list, .clear, .wait => true,
-        else => false,
-    };
-    const control_only = switch (req) {
-        .rows, .seen, .dismiss, .press, .changes => true,
-        else => false,
-    };
-    if ((poster_only and c.control) or (control_only and !c.control)) return refuse(.not_yours);
+    const op = std.meta.stringToEnum(notice.Op, @tagName(req)) orelse return refuse(.malformed);
+    if (!notice.endMay(c.kind, op)) {
+        if (c.kind == .prefs) logf("noticesvc: {s}'s preferences end asked for {s}: refused", .{ c.name.get(), @tagName(req) });
+        return refuse(.not_yours);
+    }
     switch (req) {
         .attach_buf => {
             if (r.cap == 0) return refuse(.no_buffer);
@@ -430,7 +513,7 @@ fn serve(r: usys.IpcResult) void {
             } else logf("noticesvc: #{d} from {s} ({s}; title {d} bytes, body {d}, {d} buttons)", .{ p.id, c.name.get(), @tagName(spec.urgency), spec.title.len, spec.body.len, spec.nbuttons });
             changed();
         },
-        .list => answerData(c, store.listValue(arena.allocator(), c.name.get()) catch return refuse(.too_big)),
+        .list => answerData(c, store.listValue(arena.allocator(), c.name.get(), null) catch return refuse(.too_big)),
         .clear => |q| {
             var key: []const u8 = "";
             if (q.id == 0 and q.key_len > 0) {
@@ -454,7 +537,7 @@ fn serve(r: usys.IpcResult) void {
             const deadline: u64 = if (q.timeout_ms == 0) 0 else usys.nowMs() + @min(q.timeout_ms, 24 * 3600 * 1000);
             hold(c, r.token, .{ .kind = .answer, .id = q.id, .deadline = deadline });
         },
-        .rows => answerData(c, store.listValue(arena.allocator(), null) catch return refuse(.too_big)),
+        .rows => answerData(c, store.listValue(arena.allocator(), null, &prefs) catch return refuse(.too_big)),
         .seen => |q| {
             const n = store.seen(q.id);
             reply(.{ .done = .{ .n = n } });
@@ -478,6 +561,44 @@ fn serve(r: usys.IpcResult) void {
             if (store.serial != q.since or q.timeout_ms == 0) return reply(stateResp());
             hold(c, r.token, .{ .kind = .change, .since = q.since, .deadline = usys.nowMs() + @min(q.timeout_ms, 600_000) });
         },
+        .prefs => answerData(c, prefs.value(arena.allocator()) catch return refuse(.too_big)),
+        .set_quiet => |q| {
+            const on = q.on != 0;
+            const was = prefs.quiet;
+            prefs.quiet = on;
+            reply(.{ .done = .{ .n = @intFromBool(was != on) } });
+            if (was == on) return;
+            logf("noticesvc: do not disturb {s} (by {s})", .{ if (on) "on" else "off", c.name.get() });
+            prefsChanged();
+        },
+        .mute => |q| {
+            const buf = bufOf(c) orelse return refuse(.no_buffer);
+            if (q.len > @min(buf.len, notice.max_name)) return refuse(.name_bad);
+            var nb: [notice.max_name]u8 = undefined;
+            @memcpy(nb[0..q.len], buf[0..q.len]);
+            const name = nb[0..q.len];
+            const did = prefs.mute(name, q.on != 0) catch |e| return refuse(notice.refusalOf(e));
+            reply(.{ .done = .{ .n = @intFromBool(did) } });
+            if (!did) return;
+            logf("noticesvc: {s} {s} (by {s}; {d} muted)", .{ name, if (q.on != 0) "muted" else "unmuted", c.name.get(), prefs.nmuted });
+            prefsChanged();
+        },
+        .sources => {
+            var names: [max_conns][]const u8 = undefined;
+            var k: usize = 0;
+            for (&conns) |*x| {
+                if (!x.used or x.kind != .poster) continue;
+                names[k] = x.name.get();
+                k += 1;
+            }
+            answerData(c, store.sourcesValue(arena.allocator(), &prefs, names[0..k]) catch return refuse(.too_big));
+        },
+        .dismiss_all => {
+            const n = store.dismissAll();
+            reply(.{ .done = .{ .n = n } });
+            logf("noticesvc: all {d} dismissed (by {s})", .{ n, c.name.get() });
+            changed();
+        },
     }
 }
 
@@ -496,6 +617,7 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
     if (setup.has(.view)) {
         view = setup.cap(.view);
         vbuf = @ptrFromInt(fsc.attachBuf(view).va);
+        loadPrefs();
         loadHistory();
     } else warnf("noticesvc: no folder for the history; the list lasts until sign-out", .{});
     // Nobody pumps us: a timer interrupts the recv.
@@ -515,9 +637,11 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
                 changed();
                 settle();
                 if (dirty) writeHistory();
+                if (prefs_dirty) writePrefs();
             },
             .peer_dead => {
                 if (dirty) writeHistory();
+                if (prefs_dirty) writePrefs();
                 usys.exit(0);
             },
             .client_dead => connGone(r.badge),

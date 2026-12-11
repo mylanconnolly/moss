@@ -7,7 +7,15 @@
 //! A poster's (`notices`): `notice-send`, `notice-ask`, `notice-list`,
 //! `notice-clear`. The control end's (`noticectl`, the top bar's):
 //! `notice-rows`, `notice-press`, `notice-dismiss`, `notice-seen`,
-//! `notice-changes`.
+//! `notice-changes`. The preferences' (`noticeprefs`, Settings', and
+//! answered on the control end too): `notice-prefs`, `notice-quiet`,
+//! `notice-mute`, `notice-unmute`, `notice-sources`,
+//! `notice-dismiss-all`.
+//!
+//! A program that holds the preferences end and not the control end
+//! asks the control end's questions on the end it holds, and the
+//! service refuses them: what that end may do is the service's rule
+//! (`notice.endMay`), said once, there, and not guessed at here.
 //!
 //! Nothing a script passes says who it is: the service knows the end.
 //! An option this does not know is refused, not passed along.
@@ -20,7 +28,7 @@ const notice = mosslib.notice;
 const mshl = mosslib.mshl;
 const Value = mshl.Value;
 
-pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes" };
+pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes", "notice-prefs", "notice-quiet", "notice-mute", "notice-unmute", "notice-sources", "notice-dismiss-all" };
 
 const End = struct {
     chan: u64 = 0,
@@ -29,15 +37,32 @@ const End = struct {
 };
 var post: End = .{ .pages = 8 };
 var ctl: End = .{ .pages = 64 };
+var pref: End = .{ .pages = 16 };
 
 /// The ends this program was handed (0: not handed).
-pub fn setup(notices_cap: u64, control_cap: u64) void {
+pub fn setup(notices_cap: u64, control_cap: u64, prefs_cap: u64) void {
     post.chan = notices_cap;
     ctl.chan = control_cap;
+    pref.chan = prefs_cap;
+}
+
+/// The end the preferences are asked on: the control end where held
+/// (the bar), else the preferences end (Settings), else none.
+fn prefsEnd() ?*End {
+    if (ctl.chan != 0) return &ctl;
+    if (pref.chan != 0) return &pref;
+    return null;
+}
+
+/// The end the control end's questions go on: the control end, or the
+/// preferences end, where the service refuses them.
+fn controlEnd() ?*End {
+    return prefsEnd();
 }
 
 const sent_result = mshl.resultShape(.int, .string);
 const word_result = mshl.resultShape(.string, .string);
+const bool_result = mshl.resultShape(.bool, .string);
 
 pub fn signature(name: []const u8) ?mshl.Signature {
     const is = std.mem.eql;
@@ -50,6 +75,11 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "notice-dismiss")) return .{ .params = &.{.{ .name = "id", .shape = .int }}, .ret = sent_result };
     if (is(u8, name, "notice-seen")) return .{ .params = &.{.{ .name = "id", .shape = .int, .optional = true }}, .ret = .int };
     if (is(u8, name, "notice-changes")) return .{ .params = &.{ .{ .name = "since", .shape = .int, .optional = true }, .{ .name = "timeout", .shape = .int, .optional = true } }, .ret = .record };
+    if (is(u8, name, "notice-prefs")) return .{ .ret = .record };
+    if (is(u8, name, "notice-quiet")) return .{ .params = &.{.{ .name = "state", .shape = .{ .one_of = &.{ .bool, .string } }, .optional = true }}, .ret = bool_result };
+    if (is(u8, name, "notice-mute") or is(u8, name, "notice-unmute")) return .{ .params = &.{.{ .name = "source", .shape = .string }}, .ret = bool_result };
+    if (is(u8, name, "notice-sources")) return .{ .ret = .list };
+    if (is(u8, name, "notice-dismiss-all")) return .{ .ret = sent_result };
     return null;
 }
 
@@ -110,6 +140,10 @@ fn noPoster(it: *mshl.Interp, name: []const u8) mshl.Error {
 
 fn noControl(it: *mshl.Interp, name: []const u8) mshl.Error {
     return it.fail("{s}: this program holds no `noticectl` capability (the notice service's control end, which the top bar holds)", .{name});
+}
+
+fn noPrefs(it: *mshl.Interp, name: []const u8) mshl.Error {
+    return it.fail("{s}: this program holds neither `noticeprefs` (the notice service's preferences end, which Settings holds) nor `noticectl`", .{name});
 }
 
 /// A send's options, into `spec`; the text of what is wrong, or null.
@@ -259,14 +293,14 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
         };
     }
     if (is(u8, name, "notice-rows")) {
-        if (ctl.chan == 0) return noControl(it, name);
-        _ = bufOf(&ctl) orelse return it.fail("{s}: {s}", .{ name, gone_text });
-        const rep = ask(&ctl, .rows) orelse return it.fail("{s}: {s}", .{ name, gone_text });
-        return try dataValue(it, &ctl, rep, name);
+        const e = controlEnd() orelse return noControl(it, name);
+        _ = bufOf(e) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        const rep = ask(e, .rows) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return try dataValue(it, e, rep, name);
     }
     if (is(u8, name, "notice-press") or is(u8, name, "notice-dismiss")) {
-        if (ctl.chan == 0) return noControl(it, name);
-        const buf = bufOf(&ctl) orelse return try errText(it, gone_text);
+        const e = controlEnd() orelse return noControl(it, name);
+        const buf = bufOf(e) orelse return try errText(it, gone_text);
         if (args[0].int < 1) return try errText(it, notice.Refusal.no_such.text());
         const id: u64 = @intCast(args[0].int);
         const req: shared.NoticeReq = if (is(u8, name, "notice-press")) blk: {
@@ -275,30 +309,75 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
             @memcpy(buf[0..b.len], b);
             break :blk .{ .press = .{ .id = id, .len = b.len } };
         } else .{ .dismiss = .{ .id = id } };
-        const rep = ask(&ctl, req) orelse return try errText(it, gone_text);
+        const rep = ask(e, req) orelse return try errText(it, gone_text);
         return switch (rep) {
             .done => try it.mkResult(true, .{ .int = @intCast(id) }),
             else => try refused(it, rep),
         };
     }
     if (is(u8, name, "notice-seen")) {
-        if (ctl.chan == 0) return noControl(it, name);
+        const e = controlEnd() orelse return noControl(it, name);
         const id: u64 = if (args.len > 0) @intCast(@max(args[0].int, 0)) else 0;
-        const rep = ask(&ctl, .{ .seen = .{ .id = id } }) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        const rep = ask(e, .{ .seen = .{ .id = id } }) orelse return it.fail("{s}: {s}", .{ name, gone_text });
         return switch (rep) {
             .done => |d| .{ .int = @intCast(d.n) },
+            .refused => |r| it.fail("{s}: {s}", .{ name, whyText(r.why) }),
             else => it.fail("{s}: the notice service gave an answer this program does not know", .{name}),
         };
     }
     if (is(u8, name, "notice-changes")) {
-        if (ctl.chan == 0) return noControl(it, name);
+        const e = controlEnd() orelse return noControl(it, name);
         const since: u64 = if (args.len > 0) @intCast(@max(args[0].int, 0)) else 0;
         const timeout: u64 = if (args.len > 1) @intCast(@max(args[1].int, 0)) else 0;
-        const rep = ask(&ctl, .{ .changes = .{ .since = since, .timeout_ms = timeout } }) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        const rep = ask(e, .{ .changes = .{ .since = since, .timeout_ms = timeout } }) orelse return it.fail("{s}: {s}", .{ name, gone_text });
         return switch (rep) {
-            .state => |st| try mshl.toValue(it.arena, .{ .serial = @as(i64, @intCast(st.serial)), .unread = @as(i64, @intCast(st.unread)), .live = @as(i64, @intCast(st.live)) }),
+            .state => |st| try mshl.toValue(it.arena, .{
+                .serial = @as(i64, @intCast(st.serial)),
+                .unread = @as(i64, @intCast(st.counts & 0xffff_ffff)),
+                .live = @as(i64, @intCast(st.counts >> 32)),
+                .quiet = st.flags & 1 != 0,
+            }),
             .refused => |r| it.fail("{s}: {s}", .{ name, whyText(r.why) }),
             else => it.fail("{s}: the notice service gave an answer this program does not know", .{name}),
+        };
+    }
+    if (is(u8, name, "notice-prefs") or is(u8, name, "notice-sources")) {
+        const e = prefsEnd() orelse return noPrefs(it, name);
+        _ = bufOf(e) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        const rep = ask(e, if (is(u8, name, "notice-prefs")) .prefs else .sources) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return try dataValue(it, e, rep, name);
+    }
+    if (is(u8, name, "notice-quiet")) {
+        const e = prefsEnd() orelse return noPrefs(it, name);
+        const on: bool = if (args.len > 0) switch (args[0]) {
+            .bool => |b| b,
+            .str => |w| if (is(u8, w, "on")) true else if (is(u8, w, "off")) false else return try errText(it, "notice-quiet takes on or off"),
+            else => return try errText(it, "notice-quiet takes on or off"),
+        } else true;
+        const rep = ask(e, .{ .set_quiet = .{ .on = @intFromBool(on) } }) orelse return try errText(it, gone_text);
+        return switch (rep) {
+            .done => try it.mkResult(true, .{ .bool = on }),
+            else => try refused(it, rep),
+        };
+    }
+    if (is(u8, name, "notice-mute") or is(u8, name, "notice-unmute")) {
+        const e = prefsEnd() orelse return noPrefs(it, name);
+        const buf = bufOf(e) orelse return try errText(it, gone_text);
+        const src = args[0].str;
+        if (!notice.nameOk(src)) return try errText(it, notice.Refusal.name_bad.text());
+        @memcpy(buf[0..src.len], src);
+        const rep = ask(e, .{ .mute = .{ .len = src.len, .on = @intFromBool(is(u8, name, "notice-mute")) } }) orelse return try errText(it, gone_text);
+        return switch (rep) {
+            .done => |d| try it.mkResult(true, .{ .bool = d.n != 0 }),
+            else => try refused(it, rep),
+        };
+    }
+    if (is(u8, name, "notice-dismiss-all")) {
+        const e = prefsEnd() orelse return noPrefs(it, name);
+        const rep = ask(e, .dismiss_all) orelse return try errText(it, gone_text);
+        return switch (rep) {
+            .done => |d| try it.mkResult(true, .{ .int = @intCast(d.n) }),
+            else => try refused(it, rep),
         };
     }
     return null;
@@ -314,14 +393,19 @@ pub fn controlHeld() bool {
     return ctl.chan != 0;
 }
 
-pub const State = struct { serial: u64, unread: u64, live: u64 };
+pub const State = struct { serial: u64, unread: u64, live: u64, quiet: bool };
 
 pub fn controlChanges(since: u64) ?State {
     if (ctl.chan == 0) return null;
     return switch (ask(&ctl, .{ .changes = .{ .since = since, .timeout_ms = 0 } }) orelse return null) {
-        .state => |st| .{ .serial = st.serial, .unread = st.unread, .live = st.live },
+        .state => |st| .{ .serial = st.serial, .unread = st.counts & 0xffff_ffff, .live = st.counts >> 32, .quiet = st.flags & 1 != 0 },
         else => null,
     };
+}
+
+/// Do not disturb on or off: the bar's switch in the list's header.
+pub fn controlSetQuiet(on: bool) Outcome {
+    return outcomeOf(ask(&ctl, .{ .set_quiet = .{ .on = @intFromBool(on) } }));
 }
 
 /// The rows as the service wrote them (mshl data), valid until the next
@@ -354,4 +438,28 @@ pub fn controlSeen(id: u64) Outcome {
 fn outcomeOf(rep: ?shared.NoticeResp) Outcome {
     const r = rep orelse return .gone;
     return if (r == .done) .done else .refused;
+}
+
+// ------------------------------------------------------------ for a host
+//
+// A program that posts on its own account, not as a script's command
+// (the shell, when a long command ends): the same end, the same buffer.
+
+pub fn posterHeld() bool {
+    return post.chan != 0;
+}
+
+pub const Posted = union(enum) { id: u64, refused: []const u8 };
+
+/// Post `spec` on this program's `notices` end: its id, or the words of
+/// why not (a refusal, or the service gone).
+pub fn hostPost(spec: notice.Spec) Posted {
+    const buf = bufOf(&post) orelse return .{ .refused = gone_text };
+    const len = notice.encode(spec, buf) orelse return .{ .refused = "the notice is larger than this program's buffer for it" };
+    const rep = ask(&post, .{ .send = .{ .len = len } }) orelse return .{ .refused = gone_text };
+    return switch (rep) {
+        .posted => |p| .{ .id = p.id },
+        .refused => |r| .{ .refused = whyText(r.why) },
+        else => .{ .refused = "the notice service gave an answer this program does not know" },
+    };
 }

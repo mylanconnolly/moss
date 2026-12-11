@@ -32,7 +32,8 @@ notice-press 7 "now"
 
 ## Needs
 
-`{ tag: noticectl, unit: noticesvc, control: true }`.
+`{ tag: noticectl, unit: noticesvc, control: true }`. Asked on the
+preferences end (`noticeprefs`) it is refused.
 
 ## See also
 

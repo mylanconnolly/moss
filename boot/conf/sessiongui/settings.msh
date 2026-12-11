@@ -4,8 +4,13 @@
 # to the home and pushed live) and the system pane (the default locale,
 # writable only by an admin — via the read-write conf view the manager grants
 # an admin session). Non-essential: closing its window ends only this app.
+# Its Notifications tab holds the notice service's preferences end
+# (`noticeprefs`, a `prefs: true` give, introduced by name like every end
+# of the service): do not disturb, the muted sources and their names,
+# and clearing every notice. Not the control end: it cannot read what a
+# notice says, press a notice's button or dismiss one alone.
 {
-  app:       { name: "Settings", description: "Personalize appearance, language, displays and the network", icon: gear-six, window: "Settings", dock: true, order: 10 }
+  app:       { name: "Settings", description: "Personalize appearance, language, displays, the network and notifications", icon: gear-six, window: "Settings", dock: true, order: 10 }
   image:     mshrun
   script:    scripts/gui-shell.msh
   budget:    { user: 16mb }
@@ -24,5 +29,6 @@
     { tag: net, session: true, optional: true }
     { tag: net_control, session: true, optional: true }
     { tag: init, self: true }
+    { tag: noticeprefs, unit: noticesvc, prefs: true }
   ]
 }

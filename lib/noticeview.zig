@@ -3,11 +3,16 @@
 //! where the banners stack, and how long ago a notice came.
 //! user/barnotices.zig draws it.
 //!
-//! The banner rules (round 2):
-//! - A notice the bar has not seen before, of urgency `normal` or above,
-//!   gets a banner, unless the list is open (then it is in the list, seen
-//!   there). `low` never does. Notices already there when the bar starts
-//!   (read back from the history) do not.
+//! The banner rules (round 2; the stamp, round 3):
+//! - Whether a notice may banner at all is the service's stamp on its
+//!   row (`banner`: lib/notice.zig `mayBanner`, from its urgency, do not
+//!   disturb and the muted sources), never decided again here.
+//! - A notice the bar has not seen before whose row may banner gets a
+//!   banner, unless the list is open (then it is in the list, seen
+//!   there). Notices already there when the bar starts (read back from
+//!   the history) do not.
+//! - A banner showing or waiting whose row stops being stamped (do not
+//!   disturb turned on, its source muted) goes at once.
 //! - At most `max_shown` banners at once, newest on top; more wait in
 //!   arrival order. A banner hides `banner_ms` after it appears, one
 //!   with buttons `question_ms` after; a `critical` one stays until it
@@ -16,8 +21,8 @@
 //!   `resume_ms` left when the pointer leaves.
 //! - An update to a notice (the same id: a key) whose banner is showing
 //!   changes it in place: no new banner, the time is not restarted. An
-//!   update to one whose banner has gone shows it again only when its
-//!   urgency rose to `normal` or above, or it gained buttons (a question
+//!   update to one whose banner has gone shows it again only when it may
+//!   banner and its urgency rose, or it gained buttons (a question
 //!   should be seen); a progress that moved does not.
 //! - A notice that leaves the list (answered, dismissed, cleared,
 //!   expired) loses its banner, or its place in the queue, at once.
@@ -39,6 +44,8 @@ pub const Row = struct {
     urgency: u8,
     /// Buttons it offers now (none once its poster has gone).
     buttons: u8,
+    /// The service's stamp: whether it may show as a banner now.
+    banner: bool,
 };
 
 const Known = struct { id: u64, urgency: u8, buttons: u8 };
@@ -151,9 +158,12 @@ pub const Banners = struct {
             ri -= 1;
             const r = rows[ri];
             if (b.knownOf(r.id)) |k| {
-                const rose = r.urgency > k.urgency and r.urgency >= 1;
+                const rose = r.urgency > k.urgency;
                 const asks = k.buttons == 0 and r.buttons > 0;
-                if (!b.isShown(r.id) and (rose or asks) and !list_open and b.primed) b.enqueue(r.id, kindOf(r));
+                if (!r.banner) {
+                    // The stamp was withdrawn: its banner goes.
+                    if (b.isShown(r.id) or b.queued(r.id)) b.hide(r.id);
+                } else if (!b.isShown(r.id) and (rose or asks) and !list_open and b.primed) b.enqueue(r.id, kindOf(r));
                 k.urgency = r.urgency;
                 k.buttons = r.buttons;
                 continue;
@@ -161,7 +171,7 @@ pub const Banners = struct {
             if (b.nknown == max_known) continue; // the list holds at most 200
             b.known[b.nknown] = .{ .id = r.id, .urgency = r.urgency, .buttons = r.buttons };
             b.nknown += 1;
-            if (b.primed and !list_open and r.urgency >= 1) b.enqueue(r.id, kindOf(r));
+            if (b.primed and !list_open and r.banner) b.enqueue(r.id, kindOf(r));
         }
         b.primed = true;
         b.promote(now);
@@ -252,9 +262,9 @@ fn ids(b: *const Banners, out: []u64) []u64 {
 
 test "what was there at the start gets no banner; a new normal one does, and hides after its time" {
     var b: Banners = .{};
-    b.observe(&.{.{ .id = 1, .urgency = 1, .buttons = 0 }}, 0, false);
+    b.observe(&.{.{ .id = 1, .urgency = 1, .buttons = 0, .banner = true }}, 0, false);
     try testing.expectEqual(@as(usize, 0), b.nshown);
-    b.observe(&.{ .{ .id = 1, .urgency = 1, .buttons = 0 }, .{ .id = 2, .urgency = 1, .buttons = 0 }, .{ .id = 3, .urgency = 0, .buttons = 0 } }, 100, false);
+    b.observe(&.{ .{ .id = 1, .urgency = 1, .buttons = 0, .banner = true }, .{ .id = 2, .urgency = 1, .buttons = 0, .banner = true }, .{ .id = 3, .urgency = 0, .buttons = 0, .banner = false } }, 100, false);
     var buf: [3]u64 = undefined;
     try testing.expectEqualSlices(u64, &.{2}, ids(&b, &buf));
     try testing.expect(!b.tick(100 + banner_ms - 1));
@@ -266,7 +276,7 @@ test "three at most, newest on top; the rest wait their turn" {
     var b: Banners = .{};
     b.observe(&.{}, 0, false);
     var rows: [5]Row = undefined;
-    for (&rows, 0..) |*r, i| r.* = .{ .id = 5 - i, .urgency = 1, .buttons = 0 };
+    for (&rows, 0..) |*r, i| r.* = .{ .id = 5 - i, .urgency = 1, .buttons = 0, .banner = true };
     b.observe(&rows, 0, false);
     var buf: [3]u64 = undefined;
     try testing.expectEqualSlices(u64, &.{ 3, 2, 1 }, ids(&b, &buf));
@@ -282,7 +292,7 @@ test "three at most, newest on top; the rest wait their turn" {
 test "a critical banner stays; the pointer stops a banner's time" {
     var b: Banners = .{};
     b.observe(&.{}, 0, false);
-    b.observe(&.{ .{ .id = 8, .urgency = 1, .buttons = 0 }, .{ .id = 7, .urgency = 2, .buttons = 0 } }, 0, false);
+    b.observe(&.{ .{ .id = 8, .urgency = 1, .buttons = 0, .banner = true }, .{ .id = 7, .urgency = 2, .buttons = 0, .banner = true } }, 0, false);
     b.hover(8, 1000);
     _ = b.tick(banner_ms * 3);
     var buf: [3]u64 = undefined;
@@ -299,49 +309,74 @@ test "a critical banner stays; the pointer stops a banner's time" {
 test "an update by key: in place while shown; again only when it rose or asks" {
     var b: Banners = .{};
     b.observe(&.{}, 0, false);
-    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 0 }}, 0, false);
+    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 0, .banner = true }}, 0, false);
     // A progress moving: the same row again. No restart.
-    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 0 }}, 4000, false);
+    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 0, .banner = true }}, 4000, false);
     _ = b.tick(banner_ms);
     try testing.expect(!b.isShown(4));
     // Gone; another progress step does not bring it back.
-    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 0 }}, 6000, false);
+    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 0, .banner = true }}, 6000, false);
     try testing.expect(!b.isShown(4));
     // It became a question: it does, for a question's time.
-    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 2 }}, 7000, false);
+    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 2, .banner = true }}, 7000, false);
     try testing.expect(b.isShown(4));
     _ = b.tick(7000 + banner_ms);
     try testing.expect(b.isShown(4));
     _ = b.tick(7000 + question_ms);
     try testing.expect(!b.isShown(4));
-    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 2 }}, 21000, false);
+    b.observe(&.{.{ .id = 4, .urgency = 1, .buttons = 2, .banner = true }}, 21000, false);
     b.hide(4);
     // A low one that turns critical comes up too.
-    b.observe(&.{ .{ .id = 4, .urgency = 1, .buttons = 2 }, .{ .id = 5, .urgency = 0, .buttons = 0 } }, 8000, false);
+    b.observe(&.{ .{ .id = 4, .urgency = 1, .buttons = 2, .banner = true }, .{ .id = 5, .urgency = 0, .buttons = 0, .banner = false } }, 8000, false);
     try testing.expect(!b.isShown(5));
-    b.observe(&.{ .{ .id = 4, .urgency = 1, .buttons = 2 }, .{ .id = 5, .urgency = 2, .buttons = 0 } }, 9000, false);
+    b.observe(&.{ .{ .id = 4, .urgency = 1, .buttons = 2, .banner = true }, .{ .id = 5, .urgency = 2, .buttons = 0, .banner = true } }, 9000, false);
     try testing.expect(b.isShown(5));
 }
 
 test "a notice that leaves the list takes its banner; with the list open nothing banners" {
     var b: Banners = .{};
     b.observe(&.{}, 0, false);
-    b.observe(&.{ .{ .id = 1, .urgency = 1, .buttons = 0 }, .{ .id = 2, .urgency = 1, .buttons = 0 } }, 0, false);
-    b.observe(&.{.{ .id = 2, .urgency = 1, .buttons = 0 }}, 10, false);
+    b.observe(&.{ .{ .id = 1, .urgency = 1, .buttons = 0, .banner = true }, .{ .id = 2, .urgency = 1, .buttons = 0, .banner = true } }, 0, false);
+    b.observe(&.{.{ .id = 2, .urgency = 1, .buttons = 0, .banner = true }}, 10, false);
     var buf: [3]u64 = undefined;
     try testing.expectEqualSlices(u64, &.{2}, ids(&b, &buf));
-    b.observe(&.{ .{ .id = 2, .urgency = 1, .buttons = 0 }, .{ .id = 3, .urgency = 1, .buttons = 0 } }, 20, true);
+    b.observe(&.{ .{ .id = 2, .urgency = 1, .buttons = 0, .banner = true }, .{ .id = 3, .urgency = 1, .buttons = 0, .banner = true } }, 20, true);
     try testing.expectEqualSlices(u64, &.{2}, ids(&b, &buf));
     // Seen in the list: closing it does not banner 3 after the fact.
-    b.observe(&.{ .{ .id = 2, .urgency = 1, .buttons = 0 }, .{ .id = 3, .urgency = 1, .buttons = 0 } }, 30, false);
+    b.observe(&.{ .{ .id = 2, .urgency = 1, .buttons = 0, .banner = true }, .{ .id = 3, .urgency = 1, .buttons = 0, .banner = true } }, 30, false);
     try testing.expect(!b.isShown(3));
     // Nothing grows: a thousand notices come and go.
     for (0..1000) |i| {
-        b.observe(&.{.{ .id = 100 + i, .urgency = 1, .buttons = 0 }}, 40 + i, false);
+        b.observe(&.{.{ .id = 100 + i, .urgency = 1, .buttons = 0, .banner = true }}, 40 + i, false);
         _ = b.tick(40 + i);
     }
     try testing.expect(b.nknown <= 1);
     try testing.expect(b.nshown <= max_shown and b.nqueue == 0);
+}
+
+test "the bar obeys the service's stamp: none without it, and gone when it is withdrawn" {
+    var b: Banners = .{};
+    b.observe(&.{}, 0, false);
+    // Do not disturb: a normal notice is listed but not stamped.
+    b.observe(&.{.{ .id = 1, .urgency = 1, .buttons = 0, .banner = false }}, 0, false);
+    try testing.expect(!b.isShown(1));
+    // A critical one is (the service stamps it through quiet).
+    b.observe(&.{ .{ .id = 2, .urgency = 2, .buttons = 0, .banner = true }, .{ .id = 1, .urgency = 1, .buttons = 0, .banner = false } }, 10, false);
+    try testing.expect(b.isShown(2));
+    // The stamp alone decides: a low row stamped would banner.
+    b.observe(&.{ .{ .id = 3, .urgency = 0, .buttons = 0, .banner = true }, .{ .id = 2, .urgency = 2, .buttons = 0, .banner = true }, .{ .id = 1, .urgency = 1, .buttons = 0, .banner = false } }, 20, false);
+    try testing.expect(b.isShown(3));
+    // Quiet turned on (or a source muted) while a banner shows: it goes.
+    b.observe(&.{ .{ .id = 3, .urgency = 0, .buttons = 0, .banner = false }, .{ .id = 2, .urgency = 2, .buttons = 0, .banner = true }, .{ .id = 1, .urgency = 1, .buttons = 0, .banner = false } }, 30, false);
+    try testing.expect(!b.isShown(3));
+    try testing.expect(b.isShown(2));
+    // Turned off again: what was kept quiet does not banner after the fact.
+    b.observe(&.{ .{ .id = 3, .urgency = 0, .buttons = 0, .banner = true }, .{ .id = 2, .urgency = 2, .buttons = 0, .banner = true }, .{ .id = 1, .urgency = 1, .buttons = 0, .banner = true } }, 40, false);
+    try testing.expect(!b.isShown(1) and !b.isShown(3));
+    // A quiet question that gains buttons stays quiet.
+    b.observe(&.{.{ .id = 9, .urgency = 1, .buttons = 0, .banner = false }}, 50, false);
+    b.observe(&.{.{ .id = 9, .urgency = 1, .buttons = 2, .banner = false }}, 60, false);
+    try testing.expect(!b.isShown(9));
 }
 
 test "stacking, and how long ago" {

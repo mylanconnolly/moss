@@ -1106,6 +1106,9 @@ pub fn build(b: *std.Build) void {
         "scripts/noticecheck.msh",          "conf/sessiongui/noticepress.msh",
         "scripts/noticepress.msh",          "conf/units/usersvc-notices.msh",
         "conf/units/notices-door.msh",      "scripts/notices-door.msh",
+        "conf/sessiongui/prefcheck.msh",    "scripts/prefcheck.msh",
+        "conf/units/usersvc-noticeprefs.msh", "conf/units/noticeprefs-door.msh",
+        "scripts/noticeprefs-door.msh",
         "conf/units/rp1-clocks.msh",        "conf/units/firmware.msh",
         "conf/units/blk-parts.msh",         "conf/units/part-make.msh",
         "conf/units/part-check.msh",        "conf/units/sd.msh",
@@ -2030,6 +2033,13 @@ pub fn build(b: *std.Build) void {
         const label = b.fmt("{s}+rs", .{vn});
         if (!check_filter.selected(only, label)) continue;
         _ = Variant.add(b, run_check, vn, label, .ReleaseSafe, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    }
+    // Rows that are another drill's kernel with a profile of their own
+    // (the kernel watches the boot the same way; what runs is the
+    // profile's): the notice preferences drill on the notices kernel.
+    for ([_][2][]const u8{.{ "noticeprefs", "notices" }}) |row| {
+        if (!check_filter.selected(only, row[0])) continue;
+        _ = Variant.add(b, run_check, row[1], row[0], optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
     }
     // And on a GICv2 machine (the `+gicv2` rows, aarch64 only): the
     // interrupt controller real boards without a GICv3 have — the

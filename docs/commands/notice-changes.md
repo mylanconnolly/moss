@@ -7,7 +7,7 @@ notice-changes [since?: int, timeout?: int]
     -> record
 ```
 
-`notice-changes` answers `{ serial, unread, live }`. `serial` counts the
+`notice-changes` answers `{ serial, unread, live, quiet }`. `serial` counts the
 changes to the list: a reader keeps the last one it saw and asks again
 with it. When the service's count is still `since`, the answer waits
 until it is not (a notice posted, updated, read, answered, gone) or
@@ -26,7 +26,9 @@ each time: one small question, answered from the count alone.
 
 ## Answers
 
-A record: `serial`, `unread` and `live`, ints.
+A record: `serial`, `unread` and `live`, ints, and `quiet`, whether do
+not disturb is on. `unread` leaves out a muted source's notices, as the
+bell does.
 
 ## Examples
 
@@ -37,7 +39,8 @@ notice-changes $s.serial 2000
 
 ## Needs
 
-`{ tag: noticectl, unit: noticesvc, control: true }`.
+`{ tag: noticectl, unit: noticesvc, control: true }`. Asked on the
+preferences end (`noticeprefs`) it is refused.
 
 ## See also
 

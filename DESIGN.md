@@ -8429,8 +8429,8 @@ past the line's end and the session's init died of it on the first
 run; it now cuts the prefix as `warnLine` did.
 
 Not built (later rounds): the bar's bell, list and banners, and a
-compositor layer for them; a terminal notice when a long command ends,
-and a Settings tab; the machine's hub (network, a failed unit, a full
+compositor layer for them (round 2); a terminal notice when a long
+command ends, and a Settings tab (round 3); the machine's hub (network, a failed unit, a full
 home, heat) with critical notices; delivery across the fabric; notices
 at a time, with Clock and Calendar reminders. The service starts lazily;
 it will start with the session once timed notices need it awake.
@@ -8583,6 +8583,155 @@ runner's `readLog` kept two copies of the whole log per poll and never
 let either go, and the notices drill's long log, polled beside it, ran
 the runner short until a read came back empty. The raw copy is freed
 now, and the notices drill's polling reads free their own.
+
+### Notices: do not disturb, muting, and the Terminal's long command (as built, 2026-12-10)
+
+Round 3 of the notification system: preferences, and the first notice
+the system posts on its own account for the user, the Terminal's.
+
+**Who owns each preference.** The notice service decides what is shown,
+so do not disturb and the muted sources are its own: kept in its own
+folder beside the history (`state/notices/prefs.msh`, the same strict
+reading and write-by-rename; a file it cannot read is the defaults, one
+line, the file kept as `prefs.bad`), and changed only by a request on
+one of its ends. Not in `conf/`: any application with the home
+read-write could rewrite a file there and the service would not know it
+changed. (The history and prefs files are still editable by such an
+application between sessions; the service reads them only at start.
+Recorded with the history's residual.) The long-command threshold is
+the Terminal's, since the Terminal decides when to post: `notify_after`
+in `conf/terminal.msh` of the shell's view (the home), merged over a
+schema default of 10 s by lib/settings.zig, read when a long command
+ends so a change holds from the next command.
+
+**The banner stamp.** The rule of what may banner is decided once, in
+the service (`notice.mayBanner`): `critical` always (it pierces do not
+disturb and a mute; only the system may post it), `low` never,
+`normal` unless do not disturb is on or its source is muted. Every row
+the control end reads carries `banner` and `muted`; lib/noticeview.zig
+banners a new row only when stamped, takes a banner down when its stamp
+is withdrawn (do not disturb turned on, the source muted), and does not
+banner after the fact when the stamp comes back. The bar no longer
+looks at urgency to decide; it still uses it for how long a banner
+stays. A muted source's notices are left out of the unread count
+(`Prefs.counts`) unless critical, so the bell does not show them as new.
+The poster is not told it is muted: a `notice-ask` from it still waits,
+and its question is in the list.
+
+**A third kind of end.** Settings needs to set preferences, and the
+control end would have given it far more: every notice's text, pressing
+a button for the user, dismissing one alone. The introduction mints
+ends per unit, so the service mints a third kind: a unit give with
+`prefs: true` is `IntroReq.introduce_prefs`, filed as a preferences end
+(`noticeprefs`, CapTag 51). What each kind may ask is one table,
+`notice.endMay`, host-tested: the preferences end gets `prefs`,
+`set_quiet`, `mute`, `sources` (names and counts, no text) and
+`dismiss_all`; the control end gets those and its own; a poster gets
+neither. A `prefs: true` give naming a service that does not introduce
+its clients is not made (a warning; never the raw channel). The
+commands ask the control end's questions on the preferences end when
+that is all a program holds, and the service refuses them (`not_yours`,
+with a line naming the end): the rule is said once, in the service.
+The `changes` answer grew a fourth fact (do not disturb) and a message
+has three words, so unread and live share one (`counts`) and `flags`
+holds quiet. The bar's list header gained the do-not-disturb switch
+(control end, `set_quiet`), and the bell is drawn struck through while
+it is on (`lib/ui/branding/bell-slash.svg`, the bell with a stroke, no
+download). The Permissions app words the new tag.
+
+**Settings' tab.** Notifications: the switch, each source by its app
+record's name and icon (the unit's name without one; the `apps` catalog
+through the init Settings already holds) with its live count and a
+Muted switch, the Terminal's threshold as a five-step strip (off, 5,
+10, 30, 60 s; written to `conf/terminal.msh` with the file's other keys
+kept), and Clear all. The sources list is a `scroll` of five lines, so
+the window, sized by its first tab, has no scrollbar at 1.0x.
+
+**The long command: who knows what.** The shell (user/shell.zig) knows
+the command, when it began and ended and how (an error line, or an
+`err` answer). It holds the `notices` end (the Terminal unit's give).
+The window is the terminal emulator's (`term`, unit `sterm`), a
+separate domain the shell reaches only through its console channel.
+Two paths were open: the shell asks the console, or the shell writes a
+"finished" record in-band (an OSC 133/777 sequence) and the emulator
+posts. The second would give `sterm` the `notices` capability and let
+any program that writes to the terminal forge such a notice by printing
+bytes. The first adds no capability: `ConsReq.focused` asks the
+console whether its window has the focus, answered by `term` in a
+window (from the focus events it already gets) and refused by every
+console without one (uart, virtio-console, usbhid, inputsvc, the
+passphrase form, the full-screen seat). The shell, after a line typed
+at its prompt (only `repl`: a sourced script's inner commands and a
+unit's script never pass there), when it holds `notices`, the line took
+at least the threshold (0: never) and the console answers "not
+focused", posts "Finished: COMMAND" with how long and the error, each
+fitted by `notice.fitText` (controls to spaces, bad bytes to `?`, cut on
+a character boundary with an ellipsis) since the service refuses rather
+than cuts, under a key unique per completion. A refusal is logged once.
+No `notices` (the serial shell) or no answer (no window): nothing, and
+nothing said, since nobody asked. A program run in the Terminal can
+already post as `terminal` with the shell's delegated end, so it could
+post a lookalike; it gains nothing new. Clicking the notice raises the
+Terminal through the bar's existing open-the-origin path.
+
+**Drill sets.** The new row needed session units of its own, and
+`drill: true` units were kept in every drill session. A unit may now
+say `drill: N` (1 to 3; `true` is 1), and the session manager's `arg`
+bits 10-11 name the set its sessions keep (0x400 the notices drill's,
+0x800 this one's), passed down unchanged to the session's init.
+
+**The drill** (`noticeprefs`, the notices kernel with a profile of its
+own: a row that reuses a variant's kernel, as `serial+gicv2` does, so
+the kernel is untouched). alice signs in twice. `prefcheck` holds
+`notices` and `noticeprefs`; it is refused `rows` and `press` on the
+preferences end (the service's line names it); with do not disturb on,
+its notice is counted, the bell logs `quiet=on` and no banner comes;
+muted, its notices are listed with unread 0 and no banner; with
+neither, one banners. Settings is opened, its Notifications tab
+clicked at its logged place, do not disturb turned on and prefcheck
+muted there; its text made 1.0 in its Personal tab (Smaller twice,
+Apply), and do not disturb turned off at that size; the bar follows
+each. The
+Terminal gets a two-second threshold typed at its prompt; `sleep 3000`
+with it focused posts nothing (`msh: a long command ended in the
+focused window`); `sleep 9000` then Alt-Tab to Settings posts one
+notice, stamped `terminal`, whose banner's body is clicked and brings
+the Terminal back. The second session's service reads do not disturb
+and the mute back and its bar comes up struck through. Pictures:
+`zig-out/check/noticeprefs-*.ppm`.
+
+Lessons: the first drill expected one unread of two with the second
+muted; both were the muted source's, and a mute is of a source, not a
+notice, so neither counts. A new profile is not enough for a drill to
+boot: `apply` and `rngd` list the profiles they run under, and a
+profile missing from them boots to "system up" and nothing else. The source rows drew nothing:
+a `map` over widget records whose fields all match makes a *table*, and
+the toolkit took only a list as `children`; it takes a table's rows now
+(`tableChildren` in user/guicmds.zig, a fixed pool refilled per ask), so
+any view built by `map` works. The five tabs did not fit Settings at
+640 px at 1.5x (the fifth was never laid out); it is 760 px wide now.
+A scale set with `sessionfont` does not reach Settings, which puts the
+user's saved scale in force when it starts: the drill makes the text
+smaller in Settings' own Personal tab and applies it, as a person does.
+And a terminal window counts as focused from the start (no focus event
+comes for the first), so the drill does not wait for one.
+
+Found on the way, in the drill runner: the offset a warm drill's
+second run reads its log from (`log_skip`) was one variable for the
+whole runner, and drills run several at a time. While restart's second
+boot ran, every drill beside it read its own log from restart's
+offset, mostly nothing; and keptring's end set it to 0 under restart.
+The first full gate of this round failed twenty x86_64 rows at once,
+restart hung among them, because the new row moved keptring and
+restart side by side. It is per worker thread now. And the x86_64
+`login` row's `run ps` from the home's store was refused: its session
+manager had the default 1 MB of kernel memory, measured with `ps` at
+968 KB used before this round and 976 after (each session's init one
+page-table page more, from the larger tables of tags), and the child
+needs about 50. The manager's unit now says `kobj: 2mb`.
+
+Not built (later rounds): quiet hours on a schedule; a hub for the
+machine's own notices; notices across the fabric; notices at a time.
 
 ### The Terminal's drawing, the prompt's keys, scripts by path (as built, 2026-12-10)
 

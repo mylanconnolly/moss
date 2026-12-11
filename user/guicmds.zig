@@ -1146,7 +1146,46 @@ fn sizeToContent(it: *mshl.Interp, view: Value, state: Value, title: []const u8)
 /// Children remain ordinary mshl data, shared by measurement and painting.
 fn nodeChildren(rec: mshl.Record) []const Value {
     const c = rec.get("children") orelse return &.{};
-    return if (c == .list) c.list else &.{};
+    return switch (c) {
+        .list => |l| l,
+        // A list of widgets made by `map` is a table when every record
+        // has the same fields (Settings' rows of sources, 2026-12-10):
+        // its rows are the children all the same.
+        .table => |t| tableChildren(t),
+        else => &.{},
+    };
+}
+
+/// A table's rows as records, in a fixed pool: a slot per table seen
+/// (by its rows' address), filled again each time it is asked for, so
+/// a slot never holds an older table's rows. Past the pool's room it
+/// starts over, said once.
+var table_kids: [1024]Value = undefined;
+var table_kids_n: usize = 0;
+const TableSlot = struct { rows: usize, n: usize, at: usize };
+var table_slots: [64]TableSlot = undefined;
+var table_slots_n: usize = 0;
+var table_kids_warned = false;
+fn tableChildren(t: mshl.Table) []const Value {
+    const key = @intFromPtr(t.rows.ptr);
+    const slot = for (table_slots[0..table_slots_n]) |*sl| {
+        if (sl.rows == key and sl.n == t.rows.len) break sl;
+    } else blk: {
+        if (t.rows.len > table_kids.len) return &.{};
+        if (table_kids_n + t.rows.len > table_kids.len or table_slots_n == table_slots.len) {
+            if (!table_kids_warned) _ = usys.warn(log_h, "gui: more widgets made by tables than one view keeps; their slots start over");
+            table_kids_warned = true;
+            table_kids_n = 0;
+            table_slots_n = 0;
+        }
+        table_slots[table_slots_n] = .{ .rows = key, .n = t.rows.len, .at = table_kids_n };
+        table_slots_n += 1;
+        table_kids_n += t.rows.len;
+        break :blk &table_slots[table_slots_n - 1];
+    };
+    const out = table_kids[slot.at .. slot.at + slot.n];
+    for (out, 0..) |*v, i| v.* = .{ .record = t.row(i) };
+    return out;
 }
 
 fn nodeGap(rec: mshl.Record) usize {

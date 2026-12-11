@@ -1,0 +1,16 @@
+# The notice preferences drill's front door (profile noticeprefs): no
+# form, no person. It signs alice in twice: the first session sets the
+# preferences (do not disturb, a muted source) and the second finds them.
+# Essential: when it is done, the boot is.
+{
+  image:     mshrun
+  script:    scripts/noticeprefs-door.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [noticeprefs]
+  essential: true
+  after:     apply
+  give: [
+    { tag: sess, unit: usersvc-noticeprefs }
+  ]
+}

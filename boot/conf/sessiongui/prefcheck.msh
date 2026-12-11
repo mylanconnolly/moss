@@ -1,0 +1,25 @@
+# The notice preferences drill's own unit (scripts/prefcheck.msh): a unit
+# of the session template only in a session of drill set 2 (the
+# noticeprefs drill's manager), eager, and essential, so its end is the
+# session's. It posts as itself, and holds the notice service's
+# preferences end (as Settings does): it sets do not disturb and mutes
+# itself, shows that end refused the control end's questions, starts
+# Settings and the Terminal for the runner to drive, and in the next
+# session finds what it set.
+{
+  image:     mshrun
+  script:    scripts/prefcheck.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: true
+  drill:     2
+  give: [
+    { tag: notices, unit: noticesvc }
+    { tag: noticeprefs, unit: noticesvc, prefs: true }
+    { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: display_control, session: true }
+    { tag: font, session: true }
+  ]
+}

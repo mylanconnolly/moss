@@ -213,6 +213,23 @@ cross to clear it; "Clear all" clears every one. A banner's buttons
 answer the program that asked; a click on the rest of a banner or a
 list entry brings that application up. See [Notices](notices.md).
 
+**Do not disturb** is a switch at the top of the list (and in Settings):
+while it is on the bell is drawn struck through, notices still collect
+and are counted, and none shows as a banner unless it is critical.
+
+### Notifications in Settings
+
+**Settings → Notifications** has the do-not-disturb switch; every
+application that has notices for you, or may post them, by its name
+and icon, with how many it has and a **Muted** switch (a muted
+application's notices stay in the list, but never banner and are not
+counted as new); **When a Terminal command finishes**: off, 5 s, 10 s
+(the default), 30 s or 1 min, how long a command typed in the Terminal
+must take before its end is told with a notice when you are in another
+window; and **Clear all notices**. The notice service keeps the first
+two in your home and they hold at your next sign-in; the Terminal's
+time is the Terminal's own setting, `conf/terminal.msh`.
+
 ### The clock and the calendar
 
 Press the clock on the top bar and Calendar opens: the date and time
@@ -338,6 +355,12 @@ See [the shell](shell.md) for the language.
 A script you run here can leave you a notice (`notice-send`), or ask
 you something and wait (`notice-ask`); the notice says it came from
 the Terminal. See [Notices](notices.md).
+
+A command you type that takes ten seconds or more, and ends while you
+are in another window, leaves a notice of its own: "Finished: " and the
+command, how long it took, and the error if it failed. Click it to come
+back. If you are watching the Terminal, there is none. The time is in
+Settings → Notifications.
 
 ## Known limits
 

@@ -122,8 +122,8 @@ fn consdrv(log_h: u64, chan_h: u64) noreturn {
                 drainRx();
                 replyRead(chan_h, q.max);
             },
-            // Nothing was put up for the caller.
-            .done => _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0),
+            // Nothing was put up for the caller; and no window to be focused.
+            .done, .focused => _ = usys.replyTyped(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0),
             .setup => {
                 if (r.cap != 0) {
                     const m = usys.shmMap(r.cap);

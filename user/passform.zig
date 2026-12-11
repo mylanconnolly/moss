@@ -304,6 +304,8 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 }
                 waiting = .{ .token = r.token, .max = q.max };
             },
+            // The passphrase form is not a window anyone runs commands in.
+            .focused => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0, r.token),
             .done => {
                 _ = usys.replyTypedTo(shared.ConsResp, chan_h, .ok, 0, r.token);
                 @memset(std.mem.asBytes(&edit), 0);

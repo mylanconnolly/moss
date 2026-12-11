@@ -192,7 +192,7 @@ is a plan.
 ### Open
 
 **Asked for and queued (2026-12-11), in this order.** After the notice
-rounds (3 to 6, below) and the display work (measure and fix the software
+rounds (4 to 6, below: 4 the machine hub with the network, unit-failed, home-full and heat sources; 5 the fabric; 6 timed notices, Clock, Calendar reminders, update-available) and the display work (measure and fix the software
 drawing path in the compositor, then a userspace driver for the Pi's
 display controller for hardware layers, real modes and a hardware pointer;
 no 3D GPU work yet):
@@ -317,6 +317,39 @@ scroll now, and Software Update uses it, but Disks, Logs, Users,
 Permissions, Settings, Calendar and Calculator were not audited at each
 scale.
 
+**Notices, round 3 of 6: do not disturb, muting, and the Terminal's
+long command (2026-12-10).** The notice service owns the preferences it
+acts on: do not disturb and up to 64 muted sources, in its own folder
+(`state/notices/prefs.msh`), changed only by asking it. It stamps every
+row the bar reads with whether it may banner (`critical` always, `low`
+never, `normal` unless quiet or muted); the bar obeys the stamp. A muted
+source's notices are kept, never banner and are not counted unread; the
+poster is not told. Settings holds a third, narrower end, `noticeprefs`
+(a `prefs: true` give, `introduce_prefs`): preferences, the sources'
+names and counts, Clear all; not a notice's text, a press or a single
+dismissal (the service refuses them; `notice.endMay` is the one table).
+Settings gained a Notifications tab; the bar's list a do-not-disturb
+switch, and a bell struck through while it is on. The Terminal's shell
+posts "Finished: COMMAND" when a line typed at its prompt took at least
+`notify_after` seconds (`conf/terminal.msh`, default 10, 0 off) and the
+console says its window is not focused (`ConsReq.focused`, answered by
+`term`, refused by every console without a window): no new capability,
+no in-band record a program could print. Six commands (`notice-prefs`,
+`-quiet`, `-mute`, `-unmute`, `-sources`, `-dismiss-all`). A unit's
+`drill:` names a set now (`drill: 2`), so a second drill's session units
+stay out of the first's. New row `noticeprefs`. Found on the way: the
+runner's warm-run log offset was shared by every drill running beside
+a warm one (now per thread); the toolkit took a table as `children`
+only as a list (it takes both); the x86_64 `login` manager had 48 KB of
+kernel memory to spare and now has a 2 MB budget. Open in round 3: no
+quiet hours on a schedule (do not disturb is on or off); the preferences
+file is editable by an application holding the home read-write, as the
+history is, and is read only at session start; the long command's
+notice is the Terminal's, so a program run there can post a lookalike
+(as it could post anything as `terminal`); a command that reads input
+for a long time (an inner shell) counts as long; the threshold strip in
+Settings offers five values, and any other is set in the file by hand.
+
 **Notices, round 2 of 6: the bell, banners and the list (2026-12-10).**
 The top bar draws the session's notices: a bell by the clock with the
 count of notices in the list (accent while any are unread, muted when
@@ -377,9 +410,9 @@ prefix, and killed the session's init; and a held wait took a token-0
 reply meant for another caller (the service now always replies by
 token).
 The remaining rounds, in order: **2** (landed, above) the bar's bell,
-banners and list, and the compositor's top layer; **3** the Terminal posts when a long
-command ends, and Settings gets a Notices tab (mutes, do-not-disturb);
-**4** a notice hub per machine, to which system services post the facts
+banners and list, and the compositor's top layer; **3** (landed, above)
+the Terminal posts when a long command ends, and Settings gets a
+Notifications tab (mutes, do-not-disturb); **4** a notice hub per machine, to which system services post the facts
 they own (a network joined or lost, a unit that failed, a home nearly
 full, heat), with `critical` notices that stay and pierce
 do-not-disturb, and each session's service subscribing; **5** delivery
@@ -5724,6 +5757,14 @@ What medit has that the Editor does not, after the editing core
 (`lines:`), so it fits at every scale and state. Open ("The Terminal, the prompt and window
   switching"); DESIGN, "The Terminal's drawing, the prompt's keys,
   scripts by path".
+
+- ✅ **Notices, round 3: do not disturb, muting, and the Terminal's long
+  command (2026-12-10).** Preferences owned by the notice service and a
+  banner stamp the bar obeys; a narrower `noticeprefs` end for Settings'
+  new Notifications tab; the Terminal's shell asks its console whether
+  the window is focused and posts when an unwatched command took long.
+  Open ("Notices, round 3 of 6"); DESIGN, "Notices: do not disturb,
+  muting, and the Terminal's long command".
 
 - ✅ **Notices, round 2: the bell, banners, the list and a top layer
   (2026-12-10).** The top bar is the notice service's display client;

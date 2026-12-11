@@ -23,6 +23,14 @@
 #   applies: the change goes live through the control endpoint and is
 #   saved to conf/app/net.msh, which the service reads at the next boot.
 #
+#   NOTIFICATIONS: do not disturb, a mute switch for each application
+#   that has posted or may post, and "Clear all notices": the notice
+#   service's own preferences, asked for through the preferences end
+#   this app was given (`noticeprefs`), which reads no notice's text and
+#   presses no button. And the Terminal's own setting, kept in the
+#   Terminal's settings file (conf/terminal.msh in the home): how long
+#   a command must take before its end is told.
+#
 # "Close" ends the window; the session lives on.
 
 def loc-sample [tag] {
@@ -135,6 +143,118 @@ def time-page [state] {
         ] }
       { kind: "label", wrap: true, muted: true, text: $state.note }
     ] }
+}
+
+# Notifications. The service owns what it shows: these are requests on
+# its preferences end, and what is drawn is what it answers.
+def notice-prefs-now [] {
+  match (try { notice-prefs }) {
+    ok $p => $p
+    _ => { quiet: false, muted: [], absent: true }
+  }
+}
+def notice-sources-now [] {
+  match (try { notice-sources }) {
+    ok $l => $l
+    _ => []
+  }
+}
+
+# The Terminal's settings file, as a record (its defaults when absent).
+def terminal-conf [] {
+  match (cat "conf/terminal.msh") {
+    ok $t => (match (try { $t | from-data }) { ok $r => $r; _ => { notify_after: 10 } })
+    _ => { notify_after: 10 }
+  }
+}
+def after-index [n] { match $n { 0 => 0; 5 => 1; 10 => 2; 30 => 3; 60 => 4; _ => -1 } }
+def after-words [n] {
+  match $n {
+    0 => "Off: the Terminal never posts a notice when a command ends."
+    _ => ("A command that takes " + (str $n) + " s or longer posts a notice when it ends, if the Terminal is not the window you are in.")
+  }
+}
+
+# One source: the application's icon and name where its unit has an app
+# record (the name the service knows it by otherwise), its count, and
+# its mute switch.
+def source-row [apps, s] {
+  let a = ($apps | find (fn [x] { $x.unit == $s.name }))
+  let name = (match $a { nothing => $s.name; $r => $r.title })
+  let icon = (match $a { nothing => "bell"; $r => $r.icon })
+  { kind: "row", gap: 8, children: [
+      { kind: "icon", name: $icon }
+      { kind: "label", flex: 1, text: (match $s.live { 0 => $name; $n => ($name + " · " + (str $n)) }) }
+      { kind: "toggle", id: ("mute-" + $s.name), label: "Muted", on: $s.muted }
+    ] }
+}
+
+def notify-page [state] {
+  let p = (notice-prefs-now)
+  let srcs = (notice-sources-now)
+  let after = ((terminal-conf) | get "notify_after")
+  { kind: "column", gap: 12, children: [
+      { kind: "toggle", id: "dnd", label: "Do not disturb", on: $p.quiet }
+      { kind: "label", wrap: true, muted: true, text: "While it is on, notices are kept under the bell and not shown as banners, unless one is critical." }
+      { kind: "label", text: "Applications" }
+      {
+        kind:  "scroll"
+        id:    "sources"
+        lines: 5
+        child: { kind: "column", gap: 4, children: (match (len $srcs) {
+              0 => [{ kind: "label", muted: true, text: "No application has notices for you yet." }]
+              _ => ($srcs | map { source-row $state.apps $it })
+            }) }
+      }
+      { kind: "label", text: "When a Terminal command finishes" }
+      { kind: "tabs", id: "notifyafter", items: ["Off", "5 s", "10 s", "30 s", "1 min"], selected: (after-index $after) }
+      { kind: "label", wrap: true, muted: true, text: (after-words $after) }
+      { kind: "row", gap: 8, children: [
+          { kind: "button", id: "clearall", label: "Clear all notices" }
+          { kind: "label", muted: true, flex: 1, text: $state.note }
+        ] }
+    ] }
+}
+
+# A mute switch's source, by the id its switch was given.
+def source-of [id] {
+  (notice-sources-now) | find (fn [x] { ("mute-" + $x.name) == $id })
+}
+
+def notify-event [state, ev] {
+  match $ev.id {
+    "dnd" => {
+      let p = (notice-prefs-now)
+      let on = (not $p.quiet)
+      let r = (notice-quiet $on)
+      log ("settings: do not disturb " + (match $on { true => "on"; _ => "off" }) + " " + (match $r { ok $v => "accepted"; err $e => ("refused: " + $e) }))
+      $state | merge { note: "" }
+    }
+    "clearall" => (match (notice-dismiss-all) {
+        ok $n => {
+          log ("settings: cleared " + (str $n) + " notices")
+          $state | merge { note: ("Cleared " + (str $n) + ".") }
+        }
+        err $e => ($state | merge { note: $e })
+      })
+    "notifyafter" => (match ($ev.col >= 0) {
+        true => {
+          let n = (match $ev.col { 0 => 0; 1 => 5; 2 => 10; 3 => 30; _ => 60 })
+          save "conf/terminal.msh" (to-data ((terminal-conf) | merge { notify_after: $n }))
+          log ("settings: terminal notify_after " + (str $n))
+          $state | merge { note: "" }
+        }
+        _ => $state
+      })
+    _ => (match (source-of $ev.id) {
+        nothing => $state
+        $s => {
+          let r = (match $s.muted { true => (notice-unmute $s.name); _ => (notice-mute $s.name) })
+          log ("settings: " + $s.name + " " + (match $s.muted { true => "unmuted"; _ => "muted" }) + " " + (match $r { ok $v => "accepted"; err $e => ("refused: " + $e) }))
+          $state | merge { note: "" }
+        }
+      })
+  }
 }
 
 def displays-page [state] {
@@ -306,17 +426,24 @@ while $running {
     ok $t => { ($t | from-data | get "default") }
     _ => "UTC"
   }
+  # The applications' names and icons, for the Notifications tab's
+  # sources (a unit with no app record is shown by its name).
+  let applist = match (try { apps }) {
+    ok $l => $l
+    _ => []
+  }
   let r = (gui {
-      init:  { zone: $myzone, syszone: $syszone, zpick: "", zphrase: "", zgen: 0, tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", note: $note, action: "", done: false }
+      init:  { apps: $applist, zone: $myzone, syszone: $syszone, zpick: "", zphrase: "", zgen: 0, tab: $starttab, scale: ($cfg | get "scale"), theme: ($cfg | get "theme"), contrast: ($cfg | get "contrast"), colors: ($cfg | get "colors"), myloc: $myloc, sysloc: $sysloc, admin: $admin, choice: "", sel: "", mode: "dhcp", addr: "", gw: "", dns: "", note: $note, action: "", done: false }
       title: "Settings"
-      width: 640
+      width: 760
       view: (fn [state] {
           { kind: "column", gap: 12, menus: (settings-menus $state), children: [
-              { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network", "Date & Time"], selected: $state.tab }
+              { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network", "Date & Time", "Notifications"], selected: $state.tab }
               (match $state.tab {
                   1 => (displays-page $state)
                   2 => (network-page $state)
                   3 => (time-page $state)
+                  4 => (notify-page $state)
                   _ => (personal-page $state)
                 })
               { kind: "button", id: "logout", label: "Close" }
@@ -374,7 +501,10 @@ while $running {
             "apply" => (act $state "apply")
             "savesys" => (act $state "savesys")
             "logout" => (act $state "logout")
-            _ => $state
+            _ => (match $state.tab {
+                4 => (notify-event $state $ev)
+                _ => $state
+              })
           }
         })
     })

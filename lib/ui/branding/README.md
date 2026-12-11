@@ -30,3 +30,7 @@ this project in the same manner as the Phosphor Regular set (a 256-unit view
 box, rounded 16-unit strokes, `currentColor`), since the subset moss carries
 has no bell and nothing is fetched to add one. A dome with straight sides, a
 rim, a clapper below and a stem above. The project's license.
+
+[`bell-slash.svg`](bell-slash.svg) is the same bell struck through from the
+top left to the bottom right (2026-12-10, round 3 of notices): the bar's bell
+while do not disturb is on. Drawn the same way, the project's license.

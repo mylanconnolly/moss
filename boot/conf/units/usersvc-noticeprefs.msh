@@ -1,0 +1,26 @@
+# The session manager for the notice preferences drill (profile
+# noticeprefs): usersvc-notices' manager, whose sessions are drill set 2
+# (`arg: 2049` is serve mode, 1, with 0x800): their init keeps the
+# session template's `drill: 2` units (prefcheck) and not set 1's.
+{
+  image:    users
+  arg:      2049
+  budget:   { kobj: 8mb, user: 360mb }
+  grant:    [log, spawner, bootfs]
+  profiles: [noticeprefs]
+  after:    apply
+  give: [
+    { tag: view, fs: conf/users, ro: false, mkdir: true }
+    { tag: home, fs: home, ro: false }
+    { tag: shares, fs: conf/shares, ro: false, mkdir: true }
+    { tag: conf, fs: conf/app, ro: false, mkdir: true }
+    { tag: store, fs: img, ro: true }
+    { tag: docs, fs: boot/docs, ro: true, optional: true }
+    { tag: display, unit: compositor-ptr }
+    { tag: display_control, unit: compositor-ptr, control: true }
+    { tag: font, unit: fontsvc }
+    { tag: locale, unit: localesvc }
+    { tag: assets, fs: assets, ro: true }
+    { tag: init, self: true }
+  ]
+}

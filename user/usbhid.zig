@@ -377,7 +377,7 @@ fn serve(chan_h: u64) noreturn {
         };
         switch (req) {
             // Not a console that says what is typed without waiting.
-            .take, .done => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0, r.token),
+            .take, .done, .focused => _ = usys.replyTypedTo(shared.ConsResp, chan_h, .{ .cons_err = .{ .code = 4 } }, 0, r.token),
             .setup => {
                 if (r.cap != 0) {
                     const m = usys.shmMap(r.cap);
