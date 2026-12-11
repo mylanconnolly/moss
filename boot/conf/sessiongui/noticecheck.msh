@@ -1,0 +1,18 @@
+# The notices drill's poster (scripts/noticecheck.msh): a unit of the
+# session template only in a session the drill's session manager opened
+# (`drill: true`), eager, and essential, so its end is the session's.
+# It holds the notice service as itself, and this init, to ask for the
+# service's channel by name and be refused, and to start noticepress.
+{
+  image:     mshrun
+  script:    scripts/noticecheck.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: true
+  drill:     true
+  give: [
+    { tag: notices, unit: noticesvc }
+    { tag: init, self: true }
+  ]
+}

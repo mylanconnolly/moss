@@ -399,6 +399,22 @@ Numbers, dates and money written the way a locale writes them.
 | [`time-now`](time-now.md) | Tell the date and time in the session's time zone. |
 | [`timezones`](timezones.md) | List the time zones the system knows. |
 
+## Notices
+
+Notices to the user, through the session's notice service: posting and waiting for an answer, and the control end the top bar holds. [Notices](../notices.md) is the guide to them.
+
+| Command | What it does |
+|---|---|
+| [`notice-ask`](notice-ask.md) | Show the user a notice with buttons, and wait for one to be pressed. |
+| [`notice-changes`](notice-changes.md) | How many notices there are and are unread, and whether anything changed. |
+| [`notice-clear`](notice-clear.md) | Take this program's notices out of the list. |
+| [`notice-dismiss`](notice-dismiss.md) | Close a notice without answering it. |
+| [`notice-list`](notice-list.md) | The notices this program posted that are still in the list. |
+| [`notice-press`](notice-press.md) | Press a button on a notice, as the user does. |
+| [`notice-rows`](notice-rows.md) | Every notice in the session's list: what the top bar draws. |
+| [`notice-seen`](notice-seen.md) | Mark notices read. |
+| [`notice-send`](notice-send.md) | Show the user a notice: a title, a body, and what else it carries. |
+
 ## Updating and restarting
 
 Functions the system shell defines when it starts (boot/conf/msh/update.msh), built on the commands above.

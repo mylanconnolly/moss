@@ -192,6 +192,10 @@ var home_view: u64 = 0;
 // is a GUI session (a mode-3 init running a GUI shell), and these are
 // forwarded to it.
 var gui_sessions = false;
+/// The sessions this manager opens are a drill's (its unit's `arg` has
+/// 0x400): their init keeps the template's `drill: true` units. A
+/// session manager on a machine never says so.
+var drill_sessions = false;
 var disp_cap: u64 = 0;
 var output_cap: u64 = 0;
 var font_cap: u64 = 0;
@@ -328,6 +332,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     net_control_cap = setup.cap(.net_control);
     fabric_cap = setup.cap(.fabric);
     gui_sessions = disp_cap != 0;
+    drill_sessions = flags & 0x400 != 0;
     if (users_view == 0 or home_view == 0 or app_view == 0) usys.exit(180);
     users_buf = @ptrFromInt(fsc.attachBuf(users_view).va);
     home_buf = @ptrFromInt(fsc.attachBuf(home_view).va);
@@ -1293,9 +1298,11 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
     const interactive = console != 0 or gui_sessions;
     const image: shared.ImageId = if (interactive) .init else .users;
     // arg: mode 3; bit 8 = a GUI session; bit 9 = an administrator's,
-    // which is what lets its init hand a unit the machine's ledger.
+    // which is what lets its init hand a unit the machine's ledger;
+    // bit 10 = a drill's session, whose init keeps the drill's units.
     var arg: u64 = if (gui_sessions) (3 | (1 << 8)) else 3;
     if (budget.admin) arg |= 1 << 9;
+    if (drill_sessions) arg |= 1 << 10;
     var flags: u64 = shared.SpawnFlags.grant_log | shared.SpawnFlags.chan_side_a;
     if (interactive) flags |= shared.SpawnFlags.grant_spawner | shared.SpawnFlags.grant_bootfs;
     if (!stage.load(blob_va, blob_len, image)) return false;

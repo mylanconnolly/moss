@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -158,6 +158,7 @@ const specs = [_]Spec{
     // loop guard; the runner resets it), and a third boot that reads
     // both back from the kept log.
     .{ .name = "keptring", .kind = .keptring, .pass = "keptring-test: PASS", .extra = "keptcheck: done", .panic_is_failure = false, .append = "profile=keptring panic=reset", .timeout_s = 240 },
+    .{ .name = "notices", .kind = .notices, .pass = "notices-test: PASS", .extra = "notices-door: done", .always_extra = "notices-door: session ended for bob", .append = "profile=notices", .timeout_s = 240 },
     .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180, .warm = true },
     .{ .name = "largetext", .kind = .largetext, .pass = "largetext-test: PASS", .extra = "ui 48px, scale 3.00", .always_extra = "editor: exit", .extra2 = "topbar: exit note=logging out", .append = "profile=guishell", .timeout_s = 120 },
     .{ .name = "fabgui", .kind = .fabgui, .pass = "fabgui-test: PASS", .extra = "fabgui: done count=2", .append = "profile=fabgui", .timeout_s = 180 },
@@ -715,7 +716,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .browse) return runBrowse(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -960,7 +961,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1157,6 +1158,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .keptring) {
         if (!try keptringDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .notices) {
+        if (!try noticesDrive(spec, log_path, polls)) return false;
     }
     const verdict = watch(log_path, spec, extra, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
@@ -4138,6 +4142,66 @@ fn desktopSignIn(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, user: [
     return true;
 }
 
+/// The notices drill (`notices`): nothing is pressed from here. The
+/// front door signs in three times (alice, alice again, bob); each
+/// session's drill unit (noticecheck, with noticepress beside it in the
+/// first) says what it found, and the lines are read here in order. The
+/// first session posts and lists (the origin is the unit's name, which
+/// it did not say), updates by key, is refused by every limit with its
+/// reason, asks four questions (pressed, dismissed, expired, timed out)
+/// and keeps one notice; a unit without the capability cannot post, nor
+/// get the service's channel from init by name. alice's second session
+/// finds the kept notice, without its buttons; bob's list is empty.
+fn noticesDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    const NStep = struct { line: []const u8, n: usize = 1, why: []const u8 };
+    const steps = [_]NStep{
+        .{ .line = "noticesvc: noticecheck introduced (poster)", .why = "init did not introduce the drill's unit to the notice service" },
+        .{ .line = "noticecheck: a list of 0 to start", .why = "alice's first session did not start with an empty list" },
+        .{ .line = "noticecheck: posted #1; listed 1; origin app noticecheck", .why = "the first notice did not list with its unit's name as its origin" },
+        .{ .line = "noticecheck: refused an origin of its own: an option this command does not know", .why = "a script's word for its origin was not refused" },
+        .{ .line = "noticecheck: key updated in place: same id true, 1 in the list, now Step 2", .why = "a key did not update its notice in place" },
+        .{ .line = "noticecheck: refused an 81-byte title: the title is longer than 80 bytes", .why = "a long title was not refused with its reason" },
+        .{ .line = "noticecheck: refused a 401-byte body: the body is longer than 400 bytes", .why = "a long body was not refused with its reason" },
+        .{ .line = "noticecheck: refused four buttons: a notice has at most 3 buttons", .why = "four buttons were not refused" },
+        .{ .line = "noticecheck: refused a line break: the text holds a control character", .why = "a control character was not refused" },
+        .{ .line = "noticecheck: refused a critical notice: only the system may post a critical notice", .why = "an application's critical notice was not refused" },
+        .{ .line = "too many notices at once: this program may post 10 at a time, then 2 a second", .why = "a burst was not held to the rate" },
+        .{ .line = "noticecheck: refused one more at 20 live: this program has 20 notices in the list", .why = "the per-program cap did not hold at 20" },
+        .{ .line = "noticecheck: cleared 20", .why = "clearing did not clear the program's twenty" },
+        .{ .line = "noticesvc: noticepress introduced (control)", .why = "the control end was not introduced" },
+        .{ .line = "noticepress: posting without notices: ", .why = "the unit without the capability did not try to post" },
+        .{ .line = "holds no `notices` capability", .why = "posting without the capability did not fail plainly" },
+        .{ .line = "noticepress: dial noticesvc: refused", .why = "init handed the service's channel to a dial by name" },
+        .{ .line = "noticepress: launch noticesvc: refused", .why = "init handed the service's channel to a launch by name" },
+        .{ .line = "init: refused the channel by name; its clients are introduced: noticesvc", .n = 2, .why = "init did not say it refused the channel by name" },
+        .{ .line = "noticepress: Press me from app noticecheck, buttons yes,no", .why = "the control end's rows did not carry the question with its origin and buttons" },
+        .{ .line = "noticecheck: asked: pressed yes", .why = "notice-ask did not answer the button the control end pressed" },
+        .{ .line = "noticecheck: asked again: dismissed", .why = "notice-ask did not answer a dismissal" },
+        .{ .line = "noticecheck: asked a third time: expired", .why = "notice-ask did not answer an expiry" },
+        .{ .line = "noticecheck: asked a fourth time: timed-out", .why = "notice-ask did not time out" },
+        .{ .line = "notices-door: session ended for alice", .why = "alice's first session did not end" },
+        .{ .line = "noticecheck: kept from before: Kept across sessions; from noticecheck; buttons 0", .why = "alice's second session did not find the notice her first kept, without its buttons" },
+        .{ .line = "notices-door: session ended for alice", .n = 2, .why = "alice's second session did not end" },
+        .{ .line = "noticecheck: a list of 0 to start", .n = 2, .why = "bob's session did not start with an empty list" },
+        .{ .line = "notices-door: session ended for bob", .why = "bob's session did not end" },
+    };
+    for (steps) |st| {
+        var n: u64 = 0;
+        while (true) {
+            sleepMs(poll_ms);
+            n += 1;
+            polls.* += 1;
+            const content = readLog(log_path);
+            if (countOccurrences(content, st.line) >= st.n) break;
+            if (std.mem.indexOf(u8, content, ": FAIL") != null) return sfail(spec, log_path, "a drill unit reported FAIL");
+            if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) return sfail(spec, log_path, st.why);
+        }
+    }
+    // alice's kept notice is hers: bob's session saw none of it.
+    if (countOccurrences(readLog(log_path), "noticecheck: kept from before") != 1) return sfail(spec, log_path, "a session other than alice's second found the kept notice");
+    return true;
+}
+
 /// The composed desktop drill (`guishell`) — the full integration test. A
 /// graphical login opens a session that runs, together on one compositor,
 /// the top bar + the dock (both resident) and launches app windows on
@@ -4175,6 +4239,10 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
     if (!try waitLogN(log_path, "fontsvc: reconfigured (ui 24px, scale 1.50)", 1, "the top bar did not apply the user's scale at login", spec, polls)) return false;
     sleepMs(500);
+    // The dock logs its pills just after `ready`; under load the serial
+    // line can land after a fixed pause (x86_64, 2026-12-10), so wait
+    // for the pill this parses rather than for time.
+    if (!try waitLogN(log_path, "dock: item 1 cx=", 1, "the dock never logged its Demo pill", spec, polls)) return false;
     // Launch the demo window FIRST (a small window near the top-left, so the
     // dock stays clear for the next click), from pill 1 ("Demo"); the
     // settings app (pill 0) comes after.

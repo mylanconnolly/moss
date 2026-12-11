@@ -1,0 +1,17 @@
+# The notices drill's stand-in for the top bar (scripts/noticepress.msh):
+# a drill session's unit only, started by noticecheck. It holds the
+# notice service's control end and NOT `notices`, so it also shows that
+# a program the service was not given to cannot post, not even by
+# asking init for the service by name.
+{
+  image:     mshrun
+  script:    scripts/noticepress.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  essential: false
+  drill:     true
+  give: [
+    { tag: noticectl, unit: noticesvc, control: true }
+    { tag: init, self: true }
+  ]
+}

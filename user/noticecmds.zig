@@ -1,0 +1,305 @@
+//! notice — the commands a program uses with its session's notice
+//! service (user/noticesvc.zig; the guide is docs/notices.md). In every
+//! program that runs msh (the shell, mshrun); each says plainly when the
+//! program was not given the end it needs, and does nothing else: there
+//! is no fallback to printing a notice or logging it.
+//!
+//! A poster's (`notices`): `notice-send`, `notice-ask`, `notice-list`,
+//! `notice-clear`. The control end's (`noticectl`, the top bar's):
+//! `notice-rows`, `notice-press`, `notice-dismiss`, `notice-seen`,
+//! `notice-changes`.
+//!
+//! Nothing a script passes says who it is: the service knows the end.
+//! An option this does not know is refused, not passed along.
+
+const std = @import("std");
+const shared = @import("shared");
+const usys = @import("usys.zig");
+const mosslib = @import("mosslib");
+const notice = mosslib.notice;
+const mshl = mosslib.mshl;
+const Value = mshl.Value;
+
+pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes" };
+
+const End = struct {
+    chan: u64 = 0,
+    buf: ?[]u8 = null,
+    pages: u64,
+};
+var post: End = .{ .pages = 8 };
+var ctl: End = .{ .pages = 64 };
+
+/// The ends this program was handed (0: not handed).
+pub fn setup(notices_cap: u64, control_cap: u64) void {
+    post.chan = notices_cap;
+    ctl.chan = control_cap;
+}
+
+const sent_result = mshl.resultShape(.int, .string);
+const word_result = mshl.resultShape(.string, .string);
+
+pub fn signature(name: []const u8) ?mshl.Signature {
+    const is = std.mem.eql;
+    if (is(u8, name, "notice-send")) return .{ .params = &.{ .{ .name = "title", .shape = .string }, .{ .name = "body", .shape = .string }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = sent_result };
+    if (is(u8, name, "notice-ask")) return .{ .params = &.{ .{ .name = "title", .shape = .string }, .{ .name = "body", .shape = .string }, .{ .name = "buttons", .shape = .list }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = word_result };
+    if (is(u8, name, "notice-list")) return .{ .ret = .list };
+    if (is(u8, name, "notice-clear")) return .{ .params = &.{.{ .name = "which", .shape = .{ .one_of = &.{ .int, .string } }, .optional = true }}, .ret = .int };
+    if (is(u8, name, "notice-rows")) return .{ .ret = .list };
+    if (is(u8, name, "notice-press")) return .{ .params = &.{ .{ .name = "id", .shape = .int }, .{ .name = "button", .shape = .string } }, .ret = sent_result };
+    if (is(u8, name, "notice-dismiss")) return .{ .params = &.{.{ .name = "id", .shape = .int }}, .ret = sent_result };
+    if (is(u8, name, "notice-seen")) return .{ .params = &.{.{ .name = "id", .shape = .int, .optional = true }}, .ret = .int };
+    if (is(u8, name, "notice-changes")) return .{ .params = &.{ .{ .name = "since", .shape = .int, .optional = true }, .{ .name = "timeout", .shape = .int, .optional = true } }, .ret = .record };
+    return null;
+}
+
+/// The end's buffer, attached to the service on first use.
+fn bufOf(e: *End) ?[]u8 {
+    if (e.buf) |b| return b;
+    const sh = usys.shmCreate(e.pages);
+    if (sh.err != .ok) return null;
+    const m = usys.shmMap(sh.data[0]);
+    if (m.err != .ok) {
+        _ = usys.capDrop(sh.data[0]);
+        return null;
+    }
+    switch (usys.callTyped(shared.NoticeReq, shared.NoticeResp, e.chan, .attach_buf, sh.data[0])) {
+        .ok => |rep| if (rep != .done) {
+            _ = usys.shmUnmap(m.data[0]);
+            _ = usys.capDrop(sh.data[0]);
+            return null;
+        },
+        .err => {
+            _ = usys.shmUnmap(m.data[0]);
+            _ = usys.capDrop(sh.data[0]);
+            return null;
+        },
+    }
+    e.buf = @as([*]u8, @ptrFromInt(m.data[0]))[0 .. e.pages * 4096];
+    return e.buf;
+}
+
+fn ask(e: *End, req: shared.NoticeReq) ?shared.NoticeResp {
+    return switch (usys.callTyped(shared.NoticeReq, shared.NoticeResp, e.chan, req, 0)) {
+        .ok => |r| r,
+        .err => null,
+    };
+}
+
+fn whyText(code: u64) []const u8 {
+    const r: notice.Refusal = std.enums.fromInt(notice.Refusal, code) orelse .malformed;
+    return r.text();
+}
+
+const gone_text = "the notice service has gone (the session is ending, or it stopped)";
+
+fn errText(it: *mshl.Interp, text: []const u8) mshl.Error!Value {
+    return it.mkResult(false, .{ .str = try it.arena.dupe(u8, text) });
+}
+
+fn refused(it: *mshl.Interp, rep: shared.NoticeResp) mshl.Error!Value {
+    return switch (rep) {
+        .refused => |r| errText(it, whyText(r.why)),
+        else => errText(it, "the notice service gave an answer this program does not know"),
+    };
+}
+
+fn noPoster(it: *mshl.Interp, name: []const u8) mshl.Error {
+    return it.fail("{s}: this program holds no `notices` capability: its unit file does not give it the session's notice service", .{name});
+}
+
+fn noControl(it: *mshl.Interp, name: []const u8) mshl.Error {
+    return it.fail("{s}: this program holds no `noticectl` capability (the notice service's control end, which the top bar holds)", .{name});
+}
+
+/// A send's options, into `spec`; the text of what is wrong, or null.
+fn options(spec: *notice.Spec, opts: ?Value, allow_buttons: bool) ?[]const u8 {
+    const o = opts orelse return null;
+    if (o != .record) return "options are a record";
+    for (o.record.keys, o.record.vals) |k, v| {
+        const is = std.mem.eql;
+        if (is(u8, k, "icon")) {
+            if (v != .str) return "icon is a string (an icon's name)";
+            spec.icon = v.str;
+        } else if (is(u8, k, "key")) {
+            if (v != .str) return "key is a string";
+            spec.key = v.str;
+        } else if (is(u8, k, "urgency")) {
+            if (v != .str) return "urgency is low, normal or critical";
+            spec.urgency = std.meta.stringToEnum(notice.Urgency, v.str) orelse return "urgency is low, normal or critical";
+        } else if (is(u8, k, "progress")) {
+            const f: f64 = switch (v) {
+                .float => |x| x,
+                .int => |x| @floatFromInt(x),
+                .nothing => {
+                    spec.progress = null;
+                    continue;
+                },
+                else => return notice.Refusal.progress_range.text(),
+            };
+            if (!(f >= 0 and f <= 1)) return notice.Refusal.progress_range.text();
+            spec.progress = @intFromFloat(@round(f * 1000));
+        } else if (is(u8, k, "expires")) {
+            if (v != .int or v.int < 1 or v.int > notice.max_expires_s) return notice.Refusal.expires_range.text();
+            spec.expires_s = @intCast(v.int);
+        } else if (is(u8, k, "buttons") and allow_buttons) {
+            if (buttons(spec, v)) |why| return why;
+        } else if (is(u8, k, "timeout") and !allow_buttons) {
+            // notice-ask's, read by it.
+        } else return "an option this command does not know (icon, urgency, progress, key, buttons, expires; and timeout for notice-ask)";
+    }
+    return null;
+}
+
+fn buttons(spec: *notice.Spec, v: Value) ?[]const u8 {
+    if (v != .list) return "buttons are a list: of labels, or of { id, label }";
+    if (v.list.len > notice.max_buttons) return notice.Refusal.buttons_many.text();
+    for (v.list, 0..) |b, i| {
+        switch (b) {
+            .str => |s| spec.buttons[i] = .{ .id = s, .label = s },
+            .record => |r| {
+                const id = r.get("id") orelse return "a button is a label, or { id, label }";
+                const label = r.get("label") orelse return "a button is a label, or { id, label }";
+                if (id != .str or label != .str) return "a button's id and label are strings";
+                spec.buttons[i] = .{ .id = id.str, .label = label.str };
+            },
+            else => return "a button is a label, or { id, label }",
+        }
+    }
+    spec.nbuttons = @intCast(v.list.len);
+    return null;
+}
+
+/// Post `spec`: the notice's id, or the refusal as an `err` value.
+fn postSpec(it: *mshl.Interp, spec: notice.Spec) mshl.Error!union(enum) { id: u64, answer: Value } {
+    const buf = bufOf(&post) orelse return .{ .answer = try errText(it, gone_text) };
+    const len = notice.encode(spec, buf) orelse return .{ .answer = try errText(it, "the notice is larger than this program's buffer for it") };
+    const rep = ask(&post, .{ .send = .{ .len = len } }) orelse return .{ .answer = try errText(it, gone_text) };
+    return switch (rep) {
+        .posted => |p| .{ .id = p.id },
+        else => .{ .answer = try refused(it, rep) },
+    };
+}
+
+fn dataValue(it: *mshl.Interp, e: *End, rep: shared.NoticeResp, name: []const u8) mshl.Error!Value {
+    const buf = e.buf orelse return it.fail("{s}: no buffer", .{name});
+    return switch (rep) {
+        .data => |d| blk: {
+            if (d.len > buf.len) return it.fail("{s}: the service answered past the buffer", .{name});
+            const text = try it.arena.dupe(u8, buf[0..d.len]);
+            break :blk it.parseData(text) catch it.fail("{s}: the service's answer is not data", .{name});
+        },
+        .refused => |r| it.fail("{s}: {s}", .{ name, whyText(r.why) }),
+        else => it.fail("{s}: the notice service gave an answer this program does not know", .{name}),
+    };
+}
+
+pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) mshl.Error!?Value {
+    const is = std.mem.eql;
+    if (is(u8, name, "notice-send") or is(u8, name, "notice-ask")) {
+        if (post.chan == 0) return noPoster(it, name);
+        const asking = is(u8, name, "notice-ask");
+        var spec: notice.Spec = .{ .title = args[0].str, .body = args[1].str };
+        const opts: ?Value = if (asking) (if (args.len > 3) args[3] else null) else (if (args.len > 2) args[2] else null);
+        if (options(&spec, opts, !asking)) |why| return try errText(it, why);
+        var timeout_ms: u64 = 0;
+        if (asking) {
+            if (buttons(&spec, args[2])) |why| return try errText(it, why);
+            if (spec.nbuttons == 0) return try errText(it, "notice-ask needs at least one button");
+            if (opts) |o| if (o.record.get("timeout")) |t| {
+                if (t != .int or t.int < 1 or t.int > 24 * 3600) return try errText(it, "timeout is a whole number of seconds, from 1 to a day");
+                timeout_ms = @as(u64, @intCast(t.int)) * 1000;
+            };
+        }
+        const id = switch (try postSpec(it, spec)) {
+            .id => |id| id,
+            .answer => |v| return v,
+        };
+        if (!asking) return try it.mkResult(true, .{ .int = @intCast(id) });
+        // Held by the service until the notice is answered, dismissed,
+        // cleared or expired, or the timeout passes. If the service
+        // dies, the call ends with it.
+        const rep = ask(&post, .{ .wait = .{ .id = id, .timeout_ms = timeout_ms } }) orelse return try errText(it, notice.Outcome.gone.word());
+        return switch (rep) {
+            .answer => |a| blk: {
+                const how = std.enums.fromInt(notice.Outcome, a.how) orelse .gone;
+                if (how == .pressed and a.button < spec.nbuttons) break :blk try it.mkResult(true, .{ .str = try it.arena.dupe(u8, spec.buttons[a.button].id) });
+                break :blk try errText(it, how.word());
+            },
+            else => try refused(it, rep),
+        };
+    }
+    if (is(u8, name, "notice-list")) {
+        if (post.chan == 0) return noPoster(it, name);
+        _ = bufOf(&post) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        const rep = ask(&post, .list) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return try dataValue(it, &post, rep, name);
+    }
+    if (is(u8, name, "notice-clear")) {
+        if (post.chan == 0) return noPoster(it, name);
+        const buf = bufOf(&post) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        var req: shared.NoticeReq = .{ .clear = .{ .id = 0, .key_len = 0 } };
+        if (args.len > 0) switch (args[0]) {
+            .int => |n| {
+                if (n < 1) return .{ .int = 0 };
+                req.clear.id = @intCast(n);
+            },
+            .str => |k| {
+                if (k.len == 0 or k.len > notice.max_key) return .{ .int = 0 };
+                @memcpy(buf[0..k.len], k);
+                req.clear.key_len = k.len;
+            },
+            else => {},
+        };
+        const rep = ask(&post, req) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return switch (rep) {
+            .done => |d| .{ .int = @intCast(d.n) },
+            .refused => |r| it.fail("{s}: {s}", .{ name, whyText(r.why) }),
+            else => it.fail("{s}: the notice service gave an answer this program does not know", .{name}),
+        };
+    }
+    if (is(u8, name, "notice-rows")) {
+        if (ctl.chan == 0) return noControl(it, name);
+        _ = bufOf(&ctl) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        const rep = ask(&ctl, .rows) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return try dataValue(it, &ctl, rep, name);
+    }
+    if (is(u8, name, "notice-press") or is(u8, name, "notice-dismiss")) {
+        if (ctl.chan == 0) return noControl(it, name);
+        const buf = bufOf(&ctl) orelse return try errText(it, gone_text);
+        if (args[0].int < 1) return try errText(it, notice.Refusal.no_such.text());
+        const id: u64 = @intCast(args[0].int);
+        const req: shared.NoticeReq = if (is(u8, name, "notice-press")) blk: {
+            const b = args[1].str;
+            if (b.len == 0 or b.len > notice.max_button) return try errText(it, notice.Refusal.no_button.text());
+            @memcpy(buf[0..b.len], b);
+            break :blk .{ .press = .{ .id = id, .len = b.len } };
+        } else .{ .dismiss = .{ .id = id } };
+        const rep = ask(&ctl, req) orelse return try errText(it, gone_text);
+        return switch (rep) {
+            .done => try it.mkResult(true, .{ .int = @intCast(id) }),
+            else => try refused(it, rep),
+        };
+    }
+    if (is(u8, name, "notice-seen")) {
+        if (ctl.chan == 0) return noControl(it, name);
+        const id: u64 = if (args.len > 0) @intCast(@max(args[0].int, 0)) else 0;
+        const rep = ask(&ctl, .{ .seen = .{ .id = id } }) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return switch (rep) {
+            .done => |d| .{ .int = @intCast(d.n) },
+            else => it.fail("{s}: the notice service gave an answer this program does not know", .{name}),
+        };
+    }
+    if (is(u8, name, "notice-changes")) {
+        if (ctl.chan == 0) return noControl(it, name);
+        const since: u64 = if (args.len > 0) @intCast(@max(args[0].int, 0)) else 0;
+        const timeout: u64 = if (args.len > 1) @intCast(@max(args[1].int, 0)) else 0;
+        const rep = ask(&ctl, .{ .changes = .{ .since = since, .timeout_ms = timeout } }) orelse return it.fail("{s}: {s}", .{ name, gone_text });
+        return switch (rep) {
+            .state => |st| try mshl.toValue(it.arena, .{ .serial = @as(i64, @intCast(st.serial)), .unread = @as(i64, @intCast(st.unread)), .live = @as(i64, @intCast(st.live)) }),
+            .refused => |r| it.fail("{s}: {s}", .{ name, whyText(r.why) }),
+            else => it.fail("{s}: the notice service gave an answer this program does not know", .{name}),
+        };
+    }
+    return null;
+}

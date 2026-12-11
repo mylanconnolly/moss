@@ -49,6 +49,8 @@ def reach [g] {
     "staging" => "The folder where a system update is kept before it is installed"
     "logs" => "The machine's log as it was kept on the disk, this boot and the ones before (read)"
     "logctl" => "Delete the machine's kept logs, and set how much of them is kept"
+    "notices" => "Show you notices, and ask you a question in one: each says it came from this application"
+    "noticectl" => "Every notice of your session: read them, dismiss them, answer their buttons"
     "console" => "A terminal"
     "buf" => "Memory of its own"
     _ => ("Something named " + $g.tag + ", from " + $g.by + (match $g.of { "" => ""; _ => (" " + $g.of) }))

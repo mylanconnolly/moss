@@ -1,0 +1,116 @@
+# The notices drill's poster: a unit of a drill session only. It posts
+# as itself (the service knows it as `noticecheck` because init
+# introduced it so), and says what it found in lines the runner reads;
+# a line with ": FAIL" fails the drill.
+#
+# A list with the notice its user's last session kept: look at it, and
+# end. An empty one: the whole exercise, then keep one notice for the
+# next session to find.
+
+# A result that should be ok: its value (or 0, and a FAIL line).
+def ok-of [what, r] {
+  match $r {
+    ok $v => $v
+    err $e => {
+      log ("noticecheck: FAIL " + $what + ": " + $e)
+      0
+    }
+  }
+}
+
+# A result that should be a refusal: its words.
+def says [what, r] {
+  match $r {
+    ok $v => (log ("noticecheck: FAIL " + $what + " was taken"))
+    err $e => (log ("noticecheck: refused " + $what + ": " + $e))
+  }
+}
+
+def taken [r] {
+  match $r {
+    ok $v => true
+    err $e => false
+  }
+}
+
+def answer-word [r] {
+  match $r {
+    ok $b => ("pressed " + $b)
+    err $e => $e
+  }
+}
+
+def look-back [k] {
+  log ("noticecheck: kept from before: " + $k.title + "; from " + $k.origin.name + "; buttons " + (str (len $k.buttons)))
+  # The desktop has come up beside this; let it finish before the
+  # session ends under it.
+  sleep 3000
+  log "noticecheck: done"
+}
+
+def exercise [] {
+  # A post, and the list: the origin is the unit's name.
+  let id = (ok-of "a post" (notice-send "Hello" "From the drill" { icon: "bell" }))
+  let mine = (notice-list)
+  let row = ($mine | where id == $id | first)
+  log ("noticecheck: posted #" + (str $id) + "; listed " + (str (len $mine)) + "; origin " + $row.origin.kind + " " + $row.origin.name)
+  # A script cannot say who it is.
+  says "an origin of its own" (notice-send "Fake" "x" { origin: "system" })
+
+  # A key updates in place.
+  let k1 = (ok-of "a keyed post" (notice-send "Step 1" "first" { key: "steps", progress: 0.25 }))
+  let k2 = (ok-of "its update" (notice-send "Step 2" "second" { key: "steps", progress: 0.5 }))
+  let steps = (notice-list | where key == "steps")
+  let s1 = ($steps | first)
+  log ("noticecheck: key updated in place: same id " + (str ($k1 == $k2)) + ", " + (str (len $steps)) + " in the list, now " + $s1.title)
+
+  # The limits, each refused with its reason.
+  says "an 81-byte title" (notice-send (range 0 81 | map { "x" } | join "") "b")
+  says "a 401-byte body" (notice-send "t" (range 0 401 | map { "b" } | join ""))
+  says "four buttons" (notice-send "t" "b" { buttons: [a, b, c, d] })
+  says "a line break" (notice-send "two\nlines" "b")
+  says "a critical notice" (notice-send "t" "b" { urgency: "critical" })
+
+  # The rate: a burst, refused part way.
+  let burst = (range 0 12 | map { notice-send "Burst" "one of many" } | eager)
+  let fast = ($burst | filter { not (taken $it) } | first)
+  match $fast {
+    nothing => (log "noticecheck: FAIL a burst of 12 was taken whole")
+    $f => (says ("the burst after " + (str ($burst | filter { taken $it } | len))) $f)
+  }
+
+  # The cap: twenty live from one program. Paced under the rate.
+  sleep 5500
+  let n = 0
+  let last = (ok 0)
+  while (taken $last) and ($n < 30) {
+    let last = (notice-send "Filling" "up to the cap")
+    let n = $n + 1
+    sleep 550
+  }
+  says ("one more at " + (str (len (notice-list))) + " live") $last
+  log ("noticecheck: cleared " + (str (notice-clear)))
+
+  # Asking: the control end's holder presses, then dismisses; nobody
+  # answers the third before it expires, nor the fourth before its
+  # timeout.
+  launch noticepress
+  log ("noticecheck: asked: " + (answer-word (notice-ask "Press me" "The drill presses yes" [yes, no] { timeout: 60 })))
+  log ("noticecheck: asked again: " + (answer-word (notice-ask "Dismiss me" "The drill dismisses this" [{ id: "go", label: "Go" }] { timeout: 60 })))
+  log ("noticecheck: asked a third time: " + (answer-word (notice-ask "Expire me" "Nobody answers this" [later] { expires: 2, timeout: 60 })))
+  log ("noticecheck: asked a fourth time: " + (answer-word (notice-ask "Time out" "Nobody answers this" [later] { timeout: 1 })))
+  notice-clear
+
+  # One kept for the next session: it is in the home when this ends.
+  ok-of "the kept notice" (notice-send "Kept across sessions" "From the first session" { key: "kept", buttons: [ok] })
+  sleep 3000
+  log "noticecheck: done"
+}
+
+let start = (notice-list)
+let kept = ($start | where key == "kept")
+log ("noticecheck: a list of " + (str (len $start)) + " to start")
+match (len $kept) {
+  0 => (exercise)
+  _ => (look-back ($kept | first))
+}

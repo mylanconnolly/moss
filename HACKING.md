@@ -197,6 +197,17 @@ failing the unit; the program sees the tag absent. A give may also be
 endpoint (the compositor's `display_control`, the network service's
 `net_control`) is minted by the service, handed to init with `ready`,
 and given on with `{ tag: …, unit: …, control: true }`.
+A service that must know WHICH unit is calling says `named: true` in
+its own unit file (the notice service does): init then keeps its
+channel to itself, refuses `connect_named` for it (`dial`, `launch`,
+`start`), and makes each give of it by introducing the receiving unit
+to the service by name (`IntroReq` on badge 0, the one end only init
+holds); the service mints an end, files the badge under that name,
+and init hands the end on. Such a service reads badge 0 as init and
+serves only badges it minted, and replies to everything by its recv
+token (it holds waits). A unit that should exist only in a drill's
+session says `drill: true` and is kept only in a session whose manager
+has `arg` bit 0x400 (`usersvc-notices`).
 Inside a GUI program's `update`, `echo` output is discarded (the runtime
 drops the interpreter's output between events), so a diagnostic there
 says nothing: log from the Zig command the script calls, or `echo`

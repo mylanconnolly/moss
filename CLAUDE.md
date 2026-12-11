@@ -49,7 +49,7 @@ frontier — every unstarted arc and every residual, kept current; the
   closing the window or the app's exit ends it. Kernel log:
   `zig-out/gui-run-kernel.log`. M3.
 - `zig build -Darch=x86_64 check` — the x86_64 port's gate: the same
-  rows less `+gicv2` and `serial` (100 to aarch64's 108) on OVMF + Limine with VT-d and nested AMD-V under KVM, ~4 min;
+  rows less `+gicv2` and `serial` (102 to aarch64's 110) on OVMF + Limine with VT-d and nested AMD-V under KVM, ~4 min;
   `-Dtcg` runs it without KVM (how it runs on the Mac; also passes,
   ~6 min). Run it too when kernel/, user/, shared/ or the runner
   change. `-Darch=x86_64 run` boots the port interactively.

@@ -185,7 +185,11 @@ against a root-of-trust unit), `install` (install the program store
 through this filesystem unit once it is up), and `script` (a path,
 handed over as the 24-byte argument text: the `mshrun` image reads the
 script there in the view the unit gives it — a script as a unit, see
-[Scripts and programs](msh-scripts.md)).
+[Scripts and programs](msh-scripts.md)). A service's `named: true` makes
+init introduce each unit given it by the unit's name, and hand out its
+channel to nobody else: a `dial` or `launch` of it by name is refused
+(see [Notices](notices.md), its first user). `drill: true` keeps a unit
+of the session template out of every session but a drill's.
 
 A unit that spawns children (the fabric service, for remote stages)
 needs a budget that covers them: memory accounts nest, and a child's

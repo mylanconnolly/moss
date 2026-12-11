@@ -8248,6 +8248,191 @@ day from data; the row with today in it is taller than the others
 (today is a button, the rest are labels); the bar's button has no
 hover or pressed look.
 
+### Notices: the service, and how it knows who is posting (as built, 2026-12-10)
+
+The first of six rounds of a notification system (the rest are in
+ROADMAP's Open list). This round is the service, its protocol and its
+commands; nothing draws a notice yet.
+
+**Who owns what.** Each graphical session has one notice service
+(`user/noticesvc.zig`, unit `noticesvc` in the session template): it
+owns the user's list, what is in it, who posted each, the answers
+waited for, and the history in the home. It is a unit of the session's
+init, lazy (the first unit file that gives it starts it), and dies with
+the session. A program posts through the `notices` capability, an end
+of the service's channel; the top bar, from round 2, reads and answers
+through `noticectl`, the control end. No other domain is involved: the
+kernel carries the calls and knows nothing of notices.
+
+**Who posted it: the introduction.** Before this, a service could not
+tell its clients apart. Init handed every client of a unit the same
+unbadged `chan_b`; services minted anonymous badges at a client's
+`register`; and `InitRequest.connect_named` let anything holding the
+session's init (most session units do) fetch any unit's channel by
+name. So a notice could carry only the sender's word for where it came
+from, and a program the user never allowed to post could post anyway.
+
+A unit file may now say `named: true`. Init then never hands that
+unit's own channel to anyone:
+
+- A unit give of it (`{ tag: notices, unit: noticesvc }` in unit X's
+  file) is made by an introduction. Init calls the service, on the
+  service's own channel, `IntroReq.introduce` with X's unit name (24
+  bytes in three words); the service mints a badge of its channel, files
+  it under that name, and replies with the end; init gives X the end and
+  drops its copy. `control: true` is `introduce_control`: a control end,
+  also named. (`giveIntroduced` in user/init.zig.)
+- `connect_named` for it is refused (`denied`), with a line in the log:
+  `dial`, `launch`, `start`, and the dock's launching all ask that way,
+  and the asker cannot be named (init's front channel is one unbadged
+  end shared by every unit that holds it).
+- The root-partition stand-in give, the one other path that handed a
+  unit's raw channel, refuses a named unit.
+
+On the service's side, badge 0 is init's: only init holds the unbadged
+end, so only init can introduce. The service accepts `IntroReq` on
+badge 0 and nothing else there, and serves `NoticeReq` only on badges it
+minted and filed; an unknown badge is refused (`not_named`). The tags
+of `IntroTag` are large constants so a service may also take its own
+requests from init on badge 0 without the two colliding.
+
+Why it cannot be forged: the name is the one init read the unit's file
+under, not anything the unit says; the end is minted per introduction
+and handed to that unit's boot channel only; init keeps no copy; and a
+domain not given the service has no end of it at all and cannot get one
+by name. A program can hand its end to another domain it spawns (a
+`run` program, a worker), which then posts as the same unit: that is
+delegation by the holder, the capability model's own rule, and the
+scripts the Terminal runs post as `terminal` for the same reason.
+
+What else could adopt it, by adding `named: true` to its unit file and
+reading badge 0 as introductions: the clipboard (which today cannot say
+which program pasted), the document and picture brokers (which mint
+per-client badges but cannot say whose), and any service a later
+permission prompt needs to name. Only the notice service is converted
+in this round.
+
+A drill-only unit in a session template needed a way to exist only in a
+drill: a unit may say `drill: true`, and a session init keeps such units
+only when its session manager says the session is a drill's (the
+manager's `arg` 0x400, passed down as the session init's bit 10). Only
+the notices drill's session manager says so.
+
+**The protocol** (`shared.NoticeReq`/`NoticeResp`). Each end first
+attaches a buffer, where text crosses both ways: a send in a compact
+binary form (lib/notice.zig `encode`/`decode`: a version, the urgency,
+the button count, the progress and expiry, then length-prefixed texts),
+and lists answered as mshl data the commands parse. A poster's end:
+`send` (answers the id, and whether a key updated one in place),
+`list` (its own live notices), `clear` (an id, a key, or all its own),
+`wait` (held until the notice is answered, dismissed, cleared or
+expired, or a timeout). The control end: `rows` (every live notice),
+`seen`, `dismiss`, `press` (a button's id, which answers the poster's
+wait), and `changes`. A request on the wrong kind of end is
+`not_yours`; every refusal carries a `Refusal` the commands put in
+words.
+
+**Learning of a change.** The service keeps a change count, bumped by
+anything a reader would see (a post, an update, read, answered, gone,
+a program's buttons dying). `changes { since, timeout_ms }` answers
+`{ serial, unread, live }` at once when the count is not `since` or the
+timeout is 0, else holds the call until it is or the timeout passes.
+The bar's Zig side ticks every 100 ms: asking `changes` with timeout 0
+each tick costs one register-only call and learns of a notice within a
+tick; or a thread of its own can hold the call and wake at the change
+itself. Either puts a banner up well inside 200 ms. The bar then reads
+`rows`. (A shared page with the count in it would cost nothing to read,
+but would be a second, writable channel to the service's state; one
+small call a tick is cheap enough.)
+
+**Held calls.** The kernel keeps at most eight callers of a channel
+unanswered. A service that holds waits must leave room for init's
+introductions and everyone's ordinary requests, so the service holds
+five at most (two waits a poster, one `changes` a control end) and
+refuses the sixth with `busy`. Every reply names its caller's token: the
+first run of the drill sent a token-0 reply to the control end's
+`attach_buf`, which the kernel gave to the oldest pending caller, the
+poster's held wait; the poster read `done` as an answer it did not know
+and the control end saw the service as gone. The rule was in HACKING's
+sharp edges already; it is now kept by a `cur_token` set at every
+`recv`.
+
+**The list** (`lib/notice.zig`, host-tested). Limits are refusals with
+reasons, never cuts: title 1 to 80 bytes, body 400, icon and key 32,
+three buttons of 24-byte labels and ids (distinct), UTF-8 without C0 or
+C1 controls, progress 0 to 1, expiry up to a week, `critical` from an
+application refused (the `system` kind may, for the hub). 20 live
+notices a sender (by unit name, so a restarted program keeps its
+count); a token bucket of 10, refilled at 2 a second on the monotonic
+clock, spent by every send that passes the checks (an update by key
+included); 200 notices kept in all, the oldest no longer live dropped
+first, and a full list of live ones refuses (`full`). A key updates the
+sender's live notice with that key in place, same id, unread again. The
+states: live, cleared (by the poster), dismissed, answered (with the
+button's index), expired. Times are the wall clock when the machine
+knows it (the history outlives the boot), else the boot's.
+
+**A poster that exits.** The end init made for it is its alone, so its
+death is the badge's: the kernel reports `client_dead` with the badge
+(DESIGN, Client identities). The service drops the end, any waits on it
+(the caller is gone), and its notices' buttons: they stay in the list,
+without buttons, since nobody would hear a press, and `press` on one is
+refused (`sender_gone`).
+
+**History.** The session init gives the service `{ tag: view, fs:
+"state/notices", ro: false, mkdir: true }`: a view of that one folder of
+the home, made if missing. (That give form already existed; no new
+derived session view was needed.) The whole list is written, as mshl
+data, to `history.tmp` and renamed over `history.msh` on the service's
+250 ms tick after a change; the home commits within two seconds and at
+sign-out (`usersvc` syncs the home before it lets it go). Read back at
+start through the strict data parser, every field checked as a send is;
+a file that fails anywhere is refused whole (an empty list, one log
+line, the file renamed `history.bad`). A notice read back has no live
+end, so no buttons. A program with the home read-write (Terminal,
+Files) can edit the file; accepted for now (ROADMAP).
+
+**Commands** (`user/noticecmds.zig`, in the shell and mshrun):
+`notice-send`, `notice-ask`, `notice-list`, `notice-clear`;
+`notice-rows`, `notice-press`, `notice-dismiss`, `notice-seen`,
+`notice-changes`. `notice-ask` answers `ok BUTTON-ID`, or `err` with a
+word (`dismissed`, `expired`, `timed-out`, `cleared`, `gone`) or a
+refusal's sentence; its wait ends with `gone` if the service dies,
+since a call to a dead channel returns. An option a command does not
+know is refused, so a script cannot pass an `origin`. Without the
+capability each fails with a sentence naming it; nothing falls back to
+printing or logging.
+
+Given `notices` now: Terminal (whose shell is the host of what a user
+types or sources: those post as `terminal`), Calendar (reminders,
+round 6) and Software Update (an update ready or done). Not to
+everything: Files, the Editor, the browser have nothing to say yet.
+
+**The drill** (`notices`, a profile of its own): a front door with no
+form signs in three times (alice, alice, bob) through a session manager
+that marks its sessions a drill's. In each, `noticecheck` (drill-only,
+eager, essential: its end is the session's) posts and lists (origin
+`app noticecheck`), is refused an `origin` option, updates by key, is
+refused by each limit with its reason, a burst by the rate and the
+21st live notice by the cap, then asks four questions; `noticepress`
+(control end only, no `notices`) fails to post, is refused `dial` and
+`launch` of the service by name, presses the first question's button
+and dismisses the second (waiting on `changes`, not polling); the third
+expires and the fourth times out. One notice is kept; alice's second
+session finds it with no buttons; bob's list is empty. The pass line's
+leak bar covers the three sessions' teardown.
+
+Lessons: init's `logLine` copied a prefix longer than its 96-byte line
+past the line's end and the session's init died of it on the first
+run; it now cuts the prefix as `warnLine` did.
+
+Not built (later rounds): the bar's bell, list and banners, and a
+compositor layer for them; a terminal notice when a long command ends,
+and a Settings tab; the machine's hub (network, a failed unit, a full
+home, heat) with critical notices; delivery across the fabric; notices
+at a time, with Clock and Calendar reminders. The service starts lazily;
+it will start with the session once timed notices need it awake.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

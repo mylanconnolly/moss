@@ -313,6 +313,11 @@ pages; `help desktop` is this one.
 
 See [the shell](shell.md) for the language.
 
+A script you run here can leave you a notice (`notice-send`), or ask
+you something and wait (`notice-ask`); the notice says it came from
+the Terminal. See [Notices](notices.md). Nothing draws them yet: the
+top bar will.
+
 ## Known limits
 
 - The pause before a held key repeats, and its rate, are fixed.

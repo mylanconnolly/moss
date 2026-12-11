@@ -1,0 +1,16 @@
+# The notices drill's front door (profile notices): three graphical
+# sessions in a row, signed in through the session manager with no form.
+# Each session's drill unit (noticecheck) does its part and ends the
+# session; then the next is opened. alice's second session finds what
+# her first kept; bob's finds none of it.
+def session [who, pass] {
+  match (login $who $pass) {
+    ok $s => (log ("notices-door: session ended for " + $s.who))
+    err $e => (log ("notices-door: FAIL could not sign in " + $who + ": " + $e))
+  }
+}
+
+session "alice" "alice-pass"
+session "alice" "alice-pass"
+session "bob" "bob-pass"
+log "notices-door: done"

@@ -45,10 +45,12 @@ pub const usb = @import("usb.zig");
 pub const xts = @import("xts.zig");
 pub const rnghealth = @import("rnghealth.zig");
 pub const logkeep = @import("logkeep.zig");
+pub const notice = @import("notice.zig");
 
 test {
     _ = rnghealth;
     _ = logkeep;
+    _ = notice;
     _ = editor;
     _ = edid;
     _ = ui;

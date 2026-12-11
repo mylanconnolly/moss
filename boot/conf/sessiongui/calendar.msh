@@ -1,7 +1,8 @@
 # Calendar: the month, and the time where the session is. Opened by a
 # press on the top bar's clock, or from Applications. It holds the
 # locale service (the session's zone and the names of months and days)
-# and the display, and nothing else: no files, no network.
+# and the display, and the notice service (for the reminders a later
+# round brings), and nothing else: no files, no network.
 {
   app:       { name: "Calendar", description: "See the month and the time in your time zone", icon: calendar-blank, window: "Calendar", dock: false, order: 40 }
   image:     mshrun
@@ -14,5 +15,6 @@
     { tag: display, session: true }
     { tag: font, session: true }
     { tag: locale, session: true }
+    { tag: notices, unit: noticesvc }
   ]
 }

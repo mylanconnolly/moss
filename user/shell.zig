@@ -33,6 +33,7 @@ const syscmds = @import("syscmds.zig");
 const mosslib = @import("mosslib");
 const acctcmds = @import("acctcmds.zig");
 const calccmds = @import("calccmds.zig");
+const noticecmds = @import("noticecmds.zig");
 const mshl = mosslib.mshl;
 const Value = mshl.Value;
 const Target = fscmds.Target;
@@ -195,6 +196,9 @@ export fn umain(log_h: u64, boot_chan: u64, arg: u64) callconv(.c) noreturn {
         }
     };
     tlscmds.setIdentity(setup.file(.cert) orelse "", setup.secret());
+    // The session's notice service, as this unit (a script typed or
+    // sourced here posts as the terminal), when the unit file gives it.
+    noticecmds.setup(setup.cap(.notices), setup.cap(.noticectl));
     // The fabric is optional: a user session has none.
     if (cons_chan == 0 or fs_chan == 0 or init_chan == 0) usys.exit(140);
 
@@ -671,7 +675,7 @@ const command_names = [_][]const u8{
     "ps",    "mem",     "svc",    "start",        "stop",     "nodes",    "rspawn",
     "rand",  "run",     "help",   "exit",         "clear",    "source",   "install",
     "share", "unshare", "shares", "accept-share",
-} ++ acctcmds.command_names ++ calccmds.command_names;
+} ++ acctcmds.command_names ++ calccmds.command_names ++ noticecmds.command_names;
 
 /// Tab completion: command names in command position, paths elsewhere
 /// (listing the prefix's directory through the view; directories get a
@@ -746,6 +750,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     }
     if (webcmds.signature(name)) |sig| return sig;
     if (calccmds.signature(name)) |sig| return sig;
+    if (noticecmds.signature(name)) |sig| return sig;
     if (syscmds.signature(name)) |sig| return sig;
     return shellsigs.signature(name);
 }
@@ -802,6 +807,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     }
     if (try webcmds.call(it, name, args, input)) |v| return v;
     if (try calccmds.call(it, name, args, input)) |v| return v;
+    if (try noticecmds.call(it, name, args, input)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     if (is(name, "ps")) return try psTable(it);
     if (is(name, "mem")) {

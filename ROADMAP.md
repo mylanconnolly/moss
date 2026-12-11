@@ -281,6 +281,64 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Notices, round 1 of 6 (2026-12-10, agreed with the user: a
+notification system in six rounds).** Each graphical session has a
+notice service (`noticesvc`) that owns the user's list: who posted each
+notice, the answers waited for, the limits, and a history in the home
+(DESIGN: Notices). A program posts through the `notices` capability,
+given in its unit file; the top bar will read and answer through
+`noticectl`, the control end. The sender's identity is the crux, and is
+general: a unit file may say `named: true`, and then init holds that
+service's channel alone, introduces each unit a unit file gives it to by
+the unit's name (`IntroReq`), and hands the unit the end the service
+minted for that name; `connect_named` (so `dial`, `launch`, `start`)
+is refused for it. The origin of a notice is the service's stamp, never
+the sender's word, and a program not given the service cannot reach it.
+Given now to Terminal (what a user types or sources there posts as
+`terminal`), Calendar and Software Update. Commands: `notice-send`,
+`notice-ask` (`ok BUTTON-ID`, or `err` `dismissed`, `expired`,
+`timed-out`, `cleared`, `gone`), `notice-list`, `notice-clear`; for the
+control end `notice-rows`, `notice-press`, `notice-dismiss`,
+`notice-seen` and `notice-changes` (a change count a reader asks each
+tick or waits on). Limits refuse with reasons: 80-byte title, 400-byte
+body, three 24-byte buttons, UTF-8 without controls, 20 live a
+program, 10 at once then 2 a second, `critical` the system's only, 200
+kept in all. A program that exits leaves its notices without buttons.
+A unit may say `drill: true` to exist only in a drill's session. A new
+drill, `notices`, signs in three times without a form (alice, alice,
+bob) and proves the origin, the key, every limit, the four ways an ask
+ends, the refusals by name, the history across sign-in, and that bob
+sees none of it. Found: init's `logLine` wrote past its line for a long
+prefix, and killed the session's init; and a held wait took a token-0
+reply meant for another caller (the service now always replies by
+token).
+The remaining rounds, in order: **2** the top bar draws a bell with the
+unread count, the list and banners (a banner hides after a while; the
+notice stays), as the service's one display client, with a compositor
+top layer for banners over windows; **3** the Terminal posts when a long
+command ends, and Settings gets a Notices tab (mutes, do-not-disturb);
+**4** a notice hub per machine, to which system services post the facts
+they own (a network joined or lost, a unit that failed, a home nearly
+full, heat), with `critical` notices that stay and pierce
+do-not-disturb, and each session's service subscribing; **5** delivery
+across the fabric: the user's own sessions on other nodes, and
+subscriptions to other nodes' hubs (origin `node`); **6** notices at a
+time (deliver-at), the Clock's timers and alarms, Calendar's reminders,
+and Software Update's update-available; the service then starts with
+the session rather than lazily. Open in round 1: a program with the
+home read-write (Terminal, Files) can edit `state/notices/history.msh`,
+accepted by the user for now; a home with its own `conf/units/` skips
+the session template, so it has no notice service unless it lists one;
+the service is not restarted for clients that already had it (their
+ends die with it, and their commands say it has gone until the program
+is started again); a notice written in the 250 ms before a session ends
+is not in the history; only the notice service is converted to
+`named: true` (the clipboard and the document and picture brokers have
+the same gap: they cannot say which program is calling); a control end
+holder shares one buffer per end, so two would each need their own
+introduction (they get one: each `control: true` give is introduced
+separately).
+
 **The kept ring: a boot's end recovered after a reset (2026-12-10,
 agreed with the user).** The kernel also keeps its log, framed, in
 memory a warm reset leaves alone (a range the port provides through
@@ -5584,6 +5642,13 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Notices, round 1: the service, and who is posting (2026-12-10).**
+  A notice service per graphical session, the `notices` and
+  `noticectl` capabilities, nine commands, a history in the home, and
+  `named: true`: init introduces a service's clients by their unit
+  names and hands out its channel to nobody else. The story and what is
+  left are in Open ("Notices, round 1 of 6"); DESIGN, "Notices".
 
 - ✅ **medit's editing core, brought up to date (2026-12-01).** The
   Editor had medit's buffer as of September and a history of whole-document

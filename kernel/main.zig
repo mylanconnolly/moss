@@ -273,6 +273,11 @@ export fn kmain(boot_arg: u64) noreturn {
             std.debug.panic("spawn boot-watch: {t}", .{e});
         };
     }
+    if (build_options.notices_test) {
+        _ = sched.spawn("boot-watch", noticesTestWorker, 0, .{}) catch |e| {
+            std.debug.panic("spawn boot-watch: {t}", .{e});
+        };
+    }
     if (build_options.fabgui_test) {
         _ = sched.spawn("boot-watch", fabguiTestWorker, 0, .{}) catch |e| {
             std.debug.panic("spawn boot-watch: {t}", .{e});
@@ -1051,6 +1056,14 @@ fn guishellTestWorker(_: u64) void {
     // (Four minutes since 2026-12-10: Calendar, Users, Calculator
     // and Disks are opened in it too.)
     systemDrillWithin("guishell", 240);
+}
+/// The notices drill (profile notices): a front door with no form signs
+/// in three times in a row (alice, alice again, bob), each a graphical
+/// session whose drill-only unit posts, waits and is refused, then ends
+/// its session; the next finds (or, for bob, does not find) what the
+/// last one kept. Three desktops come up and go: past the minute.
+fn noticesTestWorker(_: u64) void {
+    systemDrillWithin("notices", 240);
 }
 /// The non-admin settings drill: the same guishell profile (via -append),
 /// but the host signs in as bob (no `admin: true`), so the session's conf

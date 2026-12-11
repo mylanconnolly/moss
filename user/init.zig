@@ -205,6 +205,14 @@ const Unit = struct {
     /// the script at that path in its view).
     script: []const u8 = "",
     certify: ?Certify = null,
+    /// `named: true`: the service is told who each client is. Its own
+    /// channel never leaves this init: a unit file's give of it is an
+    /// end the service mints for that unit when init introduces it by
+    /// name (`IntroReq`), and asking for it by name is refused.
+    named: bool = false,
+    /// `drill: true`: a unit of the session template that exists only
+    /// in a session the session manager opened for a drill.
+    drill: bool = false,
     // The instance.
     ctl: u64 = 0,
     chan_b: u64 = 0,
@@ -267,6 +275,9 @@ var session_mode = false;
 var session_home: u64 = 0;
 var session_gui = false; // the session runs a GUI shell (a display cap was forwarded)
 var session_admin = false; // an administrator's session: `introspect` grants are honoured
+/// A session opened for a drill: its template's `drill: true` units are
+/// kept. In any other session they are not units at all.
+var session_drill = false;
 var session_home_buf: [*]u8 = undefined;
 var session_caps: [shared.cap_tag_count]u64 = @splat(0);
 /// This init's own buffer on a session's filesystem views (`docs`,
@@ -566,6 +577,8 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (r.get("partitions")) |e| u.partitions = e.asBool();
     if (r.get("early")) |e| u.early = e.asBool();
     if (r.get("once")) |e| u.once = e.asBool();
+    if (r.get("named")) |e| u.named = e.asBool();
+    if (r.get("drill")) |e| u.drill = e.asBool();
     if (r.get("certify")) |c| {
         if (c == .record) {
             var flags: u64 = 0;
@@ -877,6 +890,7 @@ fn giveOne(u: *Unit, g: Give) bool {
             // find that out.
             if (!applicable(dep, 0)) return false;
             if (!ensureUp(dep)) return false;
+            if (dep.named) return giveIntroduced(u, g, dep);
             const endpoint = if (g.control) dep.control_cap else dep.chan_b;
             return endpoint != 0 and boot.giveCapAt(u.chan_b, g.tag, g.index, endpoint);
         },
@@ -1017,6 +1031,7 @@ fn giveOne(u: *Unit, g: Give) bool {
             const id = root_part orelse {
                 // No partition named: the unit file's stand-in, said so.
                 const dep = unitByName(g.name) orelse return false;
+                if (dep.named) return false;
                 logLine("init: the boot names no system partition (root=); the system's disk is unit ", g.name);
                 if (!ensureUp(dep)) return false;
                 return dep.chan_b != 0 and boot.giveCapAt(u.chan_b, g.tag, g.index, dep.chan_b);
@@ -1113,6 +1128,34 @@ fn giveOne(u: *Unit, g: Give) bool {
     }
 }
 
+/// A give of a `named` service: init introduces the unit to it by the
+/// unit's name, on the service's own channel (which only this init
+/// holds), and the service mints an end filed under that name. The end
+/// goes to the unit; init keeps no copy, so the end's death is the
+/// unit's. A unit cannot be introduced as another: the name is the one
+/// its unit file was read under, and nothing it sends is consulted.
+fn giveIntroduced(u: *Unit, g: Give, dep: *Unit) bool {
+    if (u.name.len > 24) {
+        warnLine("init: a unit's name is too long to be introduced to a service (24 bytes at most): ", u.name);
+        return false;
+    }
+    const w = shared.strToWords(u.name);
+    const req: shared.IntroReq = if (g.control) .{ .introduce_control = .{ .a = w[0], .b = w[1], .c = w[2] } } else .{ .introduce = .{ .a = w[0], .b = w[1], .c = w[2] } };
+    switch (usys.callTypedCap(shared.IntroReq, shared.IntroResp, dep.chan_b, req, 0)) {
+        .ok => |ok| {
+            if (ok.rep != .introduced or ok.cap == 0) {
+                if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+                warnLine("init: the service would not take this unit as a client: ", u.name);
+                return false;
+            }
+            const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
+            _ = usys.capDrop(ok.cap);
+            return given;
+        },
+        .err => return false,
+    }
+}
+
 /// Session mode: the units are the user's own (`conf/units/` in the
 /// home) when there are any, else the archive's template.
 fn loadSessionUnits() void {
@@ -1134,6 +1177,7 @@ fn loadSessionUnits() void {
             continue;
         };
         if (parseUnit(kept_name, v)) |u| {
+            if (u.drill and !session_drill) continue;
             units[nunits] = u;
             nunits += 1;
         } else warnLine("init: unit file invalid: ", name);
@@ -1150,6 +1194,7 @@ fn loadSessionUnits() void {
         fba.reset();
         const v = interp.parseData(e.data) catch continue;
         if (parseUnit(name, v)) |u| {
+            if (u.drill and !session_drill) continue;
             units[nunits] = u;
             nunits += 1;
         }
@@ -1576,6 +1621,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         session_mode = true;
         session_gui = (arg >> 8) & 1 != 0; // a GUI session (display forwarded)
         session_admin = (arg >> 9) & 1 != 0;
+        session_drill = (arg >> 10) & 1 != 0;
         session_home = setup.cap(.view);
         if (session_home == 0) usys.exit(120);
         session_home_buf = @ptrFromInt(fsc.attachBuf(session_home).va);
@@ -1694,6 +1740,13 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
             var nbuf: [24]u8 = undefined;
             const name = shared.wordsToStr(&nbuf, .{ c.a, c.b, 0 });
             const u = unitByName(name) orelse return failReply(chan, .bad_arg);
+            // A service told who its clients are hands out no channel
+            // by name: whoever asked could not be named to it. Its
+            // clients are the units whose files give it.
+            if (u.named) {
+                logLine("init: refused the channel by name; its clients are introduced: ", u.name);
+                return failReply(chan, .denied);
+            }
             if (!ensureUp(u)) return failReply(chan, .no_space);
             u.stopped = false; // connect doubles as (re)start
             _ = usys.replyTyped(shared.InitReply, chan, .connected, u.chan_b);
@@ -2195,10 +2248,13 @@ fn spawnFlapper() u64 {
 
 fn logLine(prefix: []const u8, name: []const u8) void {
     if (usys.log_level == .warn) return;
-    var line: [96]u8 = undefined;
-    const n = @min(prefix.len + name.len, line.len);
-    @memcpy(line[0..prefix.len], prefix);
-    @memcpy(line[prefix.len..n], name[0 .. n - prefix.len]);
+    // A prefix longer than the line is cut, not copied past it (one
+    // was, 2026-12-10, and the session's init died of it).
+    var line: [160]u8 = undefined;
+    const pl = @min(prefix.len, line.len);
+    const n = @min(pl + name.len, line.len);
+    @memcpy(line[0..pl], prefix[0..pl]);
+    @memcpy(line[pl..n], name[0 .. n - pl]);
     _ = usys.log(glog, line[0..n]);
 }
 

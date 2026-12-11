@@ -1,0 +1,23 @@
+# The session's notice service: the user's list of notices, who posted
+# each, the answers waited for, and the history kept in the home. One
+# per graphical session, started by the first unit file that gives it
+# (lazy), and gone with the session.
+#
+# `named: true`: this init holds the service's channel alone. A unit
+# whose file gives `{ tag: notices, unit: noticesvc }` is introduced to
+# the service by its unit name and handed the end the service minted for
+# it, so a notice says which program posted it and no program can say
+# otherwise. Asking for the service by name (`dial`, `launch`, `start`)
+# is refused: a program not given it has no way to post.
+#
+# Its view is one folder of the home, made if it is not there, and
+# nothing else of the user's files.
+{
+  image:  noticesvc
+  named:  true
+  grant:  [log]
+  budget: { user: 8mb }
+  give: [
+    { tag: view, fs: "state/notices", ro: false, mkdir: true }
+  ]
+}

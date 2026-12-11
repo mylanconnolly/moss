@@ -2,6 +2,9 @@
 # session: its console is a windowed terminal (sterm), its view is the
 # user's home, and it holds init + a spawner so `run`, `svc` and workers
 # work — a real shell in a window. Non-essential: closing it ends only this.
+# It holds the session's notice service, so a script typed or sourced at
+# its prompt can post a notice (as `terminal`: the service is told the
+# unit, and every script run inside it is that unit).
 {
   app:       { name: "Terminal", description: "Run commands and scripts with the msh shell", icon: terminal-window, window: "Terminal", dock: true, order: 40 }
   image:     shell
@@ -13,5 +16,6 @@
     { tag: view, fs: "", ro: false }
     { tag: docs, session: true, optional: true }
     { tag: init, self: true }
+    { tag: notices, unit: noticesvc }
   ]
 }

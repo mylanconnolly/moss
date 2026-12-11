@@ -1,0 +1,44 @@
+# The notices drill's stand-in for the top bar: it holds the notice
+# service's control end and not `notices`. It shows that it cannot post
+# nor reach the service by name, then answers noticecheck's first two
+# questions: presses yes on the first, dismisses the second.
+
+def row-titled [title] {
+  notice-rows | where title == $title | first
+}
+
+def absent [title] {
+  match (row-titled $title) {
+    nothing => true
+    $r => false
+  }
+}
+
+# Until a notice of this title is in the list (or a minute): each turn
+# blocks on the service's change count, not on a timer.
+def wait-for [title] {
+  let n = 0
+  while (absent $title) and ($n < 60) {
+    let s = (notice-changes 0 0)
+    notice-changes $s.serial 1000
+    let n = $n + 1
+  }
+  row-titled $title
+}
+
+log ("noticepress: posting without notices: " + (match (try { notice-send "x" "y" }) { ok $v => "FAIL it was taken"; err $e => $e }))
+log ("noticepress: dial noticesvc: " + (match (dial noticesvc) { ok $h => "FAIL it handed a channel"; err $e => $e }))
+log ("noticepress: launch noticesvc: " + (match (launch noticesvc) { ok $u => "FAIL it started"; err $e => $e }))
+
+match (wait-for "Press me") {
+  nothing => (log "noticepress: FAIL the first question never came")
+  $r => {
+    log ("noticepress: Press me from " + $r.origin.kind + " " + $r.origin.name + ", buttons " + ($r.buttons | map { $it.id } | join ","))
+    log ("noticepress: pressed: " + (match (notice-press $r.id "yes") { ok $i => "yes"; err $e => ("FAIL " + $e) }))
+  }
+}
+match (wait-for "Dismiss me") {
+  nothing => (log "noticepress: FAIL the second question never came")
+  $r => (log ("noticepress: dismissed: " + (match (notice-dismiss $r.id) { ok $i => "yes"; err $e => ("FAIL " + $e) })))
+}
+log "noticepress: done"

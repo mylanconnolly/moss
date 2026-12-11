@@ -16,6 +16,7 @@ const fsc = @import("fsclient.zig");
 const fscmds = @import("fscmds.zig");
 const netcmds = @import("netcmds.zig");
 const localecmds = @import("localecmds.zig");
+const noticecmds = @import("noticecmds.zig");
 const confcmds = @import("confcmds.zig");
 const httpcmds = @import("httpcmds.zig");
 const webcmds = @import("webcmds.zig");
@@ -209,6 +210,7 @@ fn hostSignature(_: *anyopaque, name: []const u8) ?mshl.Signature {
     if (pickcmds.signature(name)) |sig| return sig;
     if (helpcmds.signature(name)) |sig| return sig;
     if (calccmds.signature(name)) |sig| return sig;
+    if (noticecmds.signature(name)) |sig| return sig;
     return syscmds.signature(name);
 }
 
@@ -245,6 +247,7 @@ fn hostCall(_: *anyopaque, it: *mshl.Interp, name: []const u8, args: []const Val
     if (try pickcmds.call(it, name, args, input)) |v| return v;
     if (try helpcmds.call(it, name, args, input)) |v| return v;
     if (try calccmds.call(it, name, args, input)) |v| return v;
+    if (try noticecmds.call(it, name, args, input)) |v| return v;
     if (try syscmds.call(it, name, args)) |v| return v;
     return null;
 }
@@ -398,6 +401,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
         n.control = setup.cap(.net_control);
     };
     if (setup.has(.locale)) localecmds.setup(setup.cap(.locale), log_h);
+    // The session's notice service, as this unit, and its control end:
+    // each command says so when it was not given.
+    noticecmds.setup(setup.cap(.notices), setup.cap(.noticectl));
     if (setup.has(.conf)) confcmds.setup(setup.cap(.conf), log_h);
     // A script that may join a wireless network and holds the system's
     // settings writable keeps the networks it joins, as the serial

@@ -41,6 +41,7 @@ For someone sitting at a machine that runs it.
 | [The desktop](desktop.md) | Signing in and out, the applications, windows, the keys, saving files, the terminal. |
 | [Updating](updating.md) | `update` and what it checks before it installs anything; serving updates from the build computer. |
 | [Wi-Fi](wireless.md) | Joining a wireless network, the commands, what is saved and what is not done. |
+| [Notices](notices.md) | The messages programs leave for you: who may post one, how each says who posted it, the commands, the limits, the history in your home. |
 | [Exact arithmetic](arithmetic.md) | Why `0.1 + 0.2` is `0.3` here: how the Calculator and msh keep numbers exactly, how to read an answer (`0.(3)`, `…`, `≈`), what is refused and why. |
 
 ## msh

@@ -10,7 +10,8 @@
 # running and says who can update. The server's address is a system
 # setting (`conf`), which only an administrator's session can write.
 # Restarting is asked of the session's own init, which refuses anyone
-# but an administrator. Non-essential.
+# but an administrator. It holds the session's notice service, to say
+# when an update is ready or done. Non-essential.
 {
   app:       { name: "Software Update", description: "See what is running and install a newer system", icon: refresh, window: "Software Update", dock: false, order: 15 }
   image:     mshrun
@@ -27,5 +28,6 @@
     { tag: assets, session: true }
     { tag: conf, session: true, optional: true }
     { tag: view, session: staging, optional: true }
+    { tag: notices, unit: noticesvc }
   ]
 }

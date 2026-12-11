@@ -1,0 +1,16 @@
+# The notices drill's front door (profile notices): no form, no person.
+# It signs in three times in a row through the session manager (alice,
+# alice again, bob); each is a graphical session whose drill unit ends
+# it. Essential: when it is done, the boot is.
+{
+  image:     mshrun
+  script:    scripts/notices-door.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [notices]
+  essential: true
+  after:     apply
+  give: [
+    { tag: sess, unit: usersvc-notices }
+  ]
+}
