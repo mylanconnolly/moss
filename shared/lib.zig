@@ -903,6 +903,9 @@ pub const ImageId = enum(u64) {
     /// The notice service: one per graphical session, the list of the
     /// user's notices, who posted each, and what has been answered.
     noticesvc = 69,
+    /// The machine's notice hub: system units post the facts they own;
+    /// each session's notice service subscribes and pulls.
+    noticehub = 70,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1018,6 +1021,15 @@ pub const InitRequest = union(enum(u64)) {
     /// manager shows about the machine itself — memory, cores, load —
     /// reaches a session app this way: coarse facts, through its own init.
     stats: void,
+    /// The asking unit's own end of a `named: true` service again, as
+    /// its unit file gives it under `tag` (the `index`-th of that tag):
+    /// introduced afresh, because the service was started again and the
+    /// end the unit was handed at its start died with the old one. Init
+    /// knows which unit asks from the badge of the end of this channel
+    /// it handed that unit (`{ tag: init, self: true }`), never from
+    /// anything said; a give the unit's file does not make is refused.
+    /// -> `connected` + the new end.
+    reintroduce: struct { tag: u64, index: u64 },
 };
 pub const PowerAction = enum(u64) { off = 1, restart = 2 };
 /// Root exit codes the kernel reads as power requests (drills' own codes
@@ -1255,6 +1267,13 @@ pub const SessReq = union(enum(u64)) {
     /// administrator through to something that is not a session (the
     /// serial console's system shell); the unbadged holder's to ask.
     check: struct { name: u64, pass: u64 },
+    /// A subscription to the machine's notices for this session: a
+    /// read-only end of the hub, minted for the session's audience
+    /// (administrators' notices too when the user is one), which the
+    /// manager decides from the record, never from the asker. Asked on
+    /// the session's `hubfeed` end alone, the one thing it may ask.
+    /// -> ok + the end; sess_err 2: this manager holds no hub.
+    hub_watch: void,
 };
 
 pub const SessResp = union(enum(u64)) {
@@ -1460,9 +1479,28 @@ pub const CapTag = enum(u64) {
     /// what Settings holds. Introduced by name like the others (a
     /// `prefs: true` give).
     noticeprefs = 51,
+    /// The machine's notice hub (`noticehub`), as this system unit: post
+    /// a machine notice about what the unit owns (a network joined, a
+    /// unit that failed), replace it by its key, withdraw it when the
+    /// condition ends. Introduced by name like `notices`: the hub stamps
+    /// the unit's name on what it posts. Given only to system units.
+    hubpost = 52,
+    /// The hub's issuer end (a `control: true` give): mints read-only
+    /// subscriptions, each for one audience (everyone, or
+    /// administrators), and reads the hub as an administrator's would.
+    /// What the session manager holds, to hand each session a
+    /// subscription for its user.
+    hubwatch = 53,
+    /// A session's way to its subscription to the machine's notices: a
+    /// channel to the session manager, badged for the session, that asks
+    /// for one thing only (`SessReq.hub_watch`): a read-only end of the
+    /// hub for this session's audience, which the manager decides from
+    /// the user's record. Asked again whenever the end dies (the hub was
+    /// started again). What the session's notice service holds.
+    hubfeed = 54,
 };
 
-pub const cap_tag_count = 52;
+pub const cap_tag_count = 55;
 
 /// Init's introduction of a client to a service whose unit file says
 /// `named: true`. Such a service's own channel is held by its init
@@ -1559,6 +1597,55 @@ pub const NoticeResp = union(enum(u64)) {
     /// `flags` (bit 0: do not disturb is on).
     state: struct { serial: u64, counts: u64, flags: u64 },
     /// Not done, and why (lib/notice.zig `Refusal`).
+    refused: struct { why: u64 },
+};
+
+/// The machine's notice hub (`noticehub`, lib/hub.zig is its logic).
+/// Every end is badged by the hub: a poster's (`hubpost`, introduced by
+/// the unit's name, so the hub stamps who posted), the issuer
+/// (`hubwatch` with `control: true`: the session manager's), and the
+/// read-only subscriptions the issuer mints, one per session, each for
+/// one audience. The hub holds no capability into anyone: a subscriber
+/// pulls (`changes`, `rows`) with a cursor, the hub's change count. A
+/// cursor belongs to one start of the hub (its `nonce`): a subscriber
+/// that sees another nonce drops what it had and reads afresh. Text
+/// crosses through the end's buffer, as with the notice service.
+pub const HubReq = union(enum(u64)) {
+    /// + shm cap: this end's buffer.
+    attach_buf: void,
+    /// A poster's: post the notice in buf[0..len] (lib/notice.zig's
+    /// wire form) for `audience` (lib/hub.zig `Audience`: 0 everyone,
+    /// 1 administrators). With a key the poster has a live notice
+    /// under, that one is replaced (a new sequence number). -> posted.
+    send: struct { len: u64, audience: u64 },
+    /// A poster's: withdraw its live notice with the key in
+    /// buf[0..key_len] (the condition ended). -> done { n }.
+    withdraw: struct { key_len: u64 },
+    /// What changed since change count `since`: -> state, at once.
+    /// A subscriber's and the issuer's (and a poster's, for its own).
+    changes: struct { since: u64 },
+    /// The rows this end may see whose sequence number is above
+    /// `since`, and the numbers of every live one, as mshl data in buf
+    /// (`{ nonce, serial, rows, live }`). A poster sees its own. -> data.
+    rows: struct { since: u64 },
+    /// The issuer's: mint a subscription for `admins` (0: everyone's
+    /// notices only; 1: an administrator's, everything). -> issued + cap.
+    issue: struct { admins: u64 },
+};
+pub const HubResp = union(enum(u64)) {
+    /// The machine notice's sequence number; `replaced` 1 when a key
+    /// replaced one.
+    posted: struct { seq: u64, replaced: u64 },
+    /// The answer is in buf[0..len].
+    data: struct { len: u64 },
+    done: struct { n: u64 },
+    /// This start's nonce, its change count, and the live rows this
+    /// end may see.
+    state: struct { nonce: u64, serial: u64, live: u64 },
+    /// A subscription is attached.
+    issued: void,
+    /// Not done, and why (lib/notice.zig `Refusal`, or lib/hub.zig's
+    /// own beyond it).
     refused: struct { why: u64 },
 };
 
@@ -3508,7 +3595,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

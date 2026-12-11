@@ -23,7 +23,8 @@
 //!   changes it in place: no new banner, the time is not restarted. An
 //!   update to one whose banner has gone shows it again only when it may
 //!   banner and its urgency rose, or it gained buttons (a question
-//!   should be seen); a progress that moved does not.
+//!   should be seen); a progress that moved does not. One showing that
+//!   becomes critical stays, as a critical one does.
 //! - A notice that leaves the list (answered, dismissed, cleared,
 //!   expired) loses its banner, or its place in the queue, at once.
 
@@ -163,6 +164,13 @@ pub const Banners = struct {
                 if (!r.banner) {
                     // The stamp was withdrawn: its banner goes.
                     if (b.isShown(r.id) or b.queued(r.id)) b.hide(r.id);
+                } else if (b.isShown(r.id) and r.urgency >= 2 and k.urgency < 2) {
+                    // Showing, and now critical: it stays, as a critical
+                    // one does (a machine's failure that became serious).
+                    for (b.shown[0..b.nshown]) |*sl| if (sl.id == r.id) {
+                        sl.deadline = 0;
+                        sl.paused_left = null;
+                    };
                 } else if (!b.isShown(r.id) and (rose or asks) and !list_open and b.primed) b.enqueue(r.id, kindOf(r));
                 k.urgency = r.urgency;
                 k.buttons = r.buttons;
@@ -258,6 +266,42 @@ const testing = std.testing;
 fn ids(b: *const Banners, out: []u64) []u64 {
     for (b.shown[0..b.nshown], 0..) |s, i| out[i] = s.id;
     return out[0..b.nshown];
+}
+
+/// How the bar names a notice of origin `system`: the unit that posted
+/// it (the hub's stamp, or `home` for the session's own) by what it is,
+/// with an icon. Never the notice's own word, and never an application
+/// of the session that happens to share a unit's name (a system unit
+/// is not looked up among the session's applications).
+pub fn systemOrigin(name: []const u8) struct { label: []const u8, icon: []const u8 } {
+    const is = std.mem.eql;
+    if (is(u8, name, "net") or std.mem.startsWith(u8, name, "net-")) return .{ .label = "Network", .icon = "network" };
+    if (is(u8, name, "init")) return .{ .label = "System", .icon = "activity" };
+    if (is(u8, name, "thermal")) return .{ .label = "Temperature", .icon = "activity" };
+    if (is(u8, name, "home")) return .{ .label = "Storage", .icon = "disks" };
+    return .{ .label = name, .icon = "shield" };
+}
+
+test "a showing banner that becomes critical stays" {
+    var b: Banners = .{};
+    b.observe(&.{}, 0, false);
+    b.observe(&.{.{ .id = 7, .urgency = 1, .buttons = 0, .banner = true }}, 1000, false);
+    try std.testing.expect(b.isShown(7));
+    b.observe(&.{.{ .id = 7, .urgency = 2, .buttons = 0, .banner = true }}, 2000, false);
+    _ = b.tick(1000 + banner_ms + 1);
+    try std.testing.expect(b.isShown(7));
+    _ = b.tick(1_000_000);
+    try std.testing.expect(b.isShown(7));
+}
+
+test "a system source is named by what it is" {
+    try std.testing.expectEqualStrings("Network", systemOrigin("net").label);
+    try std.testing.expectEqualStrings("Network", systemOrigin("net-rp1").label);
+    try std.testing.expectEqualStrings("System", systemOrigin("init").label);
+    try std.testing.expectEqualStrings("Storage", systemOrigin("home").label);
+    try std.testing.expectEqualStrings("hubcheck", systemOrigin("hubcheck").label);
+    try std.testing.expectEqualStrings("netx", systemOrigin("netx").label);
+    try std.testing.expectEqualStrings("network", systemOrigin("net").icon);
 }
 
 test "what was there at the start gets no banner; a new normal one does, and hides after its time" {

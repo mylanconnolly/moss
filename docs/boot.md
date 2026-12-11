@@ -141,7 +141,7 @@ use it for — and where init gets it from:
 | `{ tag: view, fs: assets, ro: true }` | a view of the `assets/` tier: how a program reads reference data (trust roots, later tz/locale) that is seeded from the archive and updated in place — see [the filesystem page](filesystem.md) |
 | `{ tag: view, fs: state/fabric, ro: false, mkdir: true }` | deriving a filesystem view from the `fs` unit's root view (a session's from its home), creating the directory first if asked |
 | `{ tag: net, netview: net, allow: 10.0.2.100, port: 9000 }` | asking the named network unit to derive a view, optionally allowing one destination |
-| `{ tag: init, self: true }` | a copy of init's own front channel |
+| `{ tag: init, self: true }` | a copy of init's own front channel; for a unit also given a `named: true` service, an end badged for that unit alone, on which it can ask for its end of that service again (`reintroduce`) after the service was started again |
 | `{ tag: console, session: true }` | one of the session's own caps (session mode only) |
 
 Capability wiring **is** the dependency model. `{ tag: disk, unit: blk }`
@@ -189,7 +189,9 @@ script there in the view the unit gives it — a script as a unit, see
 init introduce each unit given it by the unit's name, and hand out its
 channel to nobody else: a `dial` or `launch` of it by name is refused
 (see [Notices](notices.md), its first user); `prefs: true` beside such
-a give asks for its preferences end instead of a poster's.
+a give asks for its preferences end instead of a poster's. The
+machine's notice hub (`noticehub`) is the second such service: its
+`hubpost` give is a source's end, and `control: true` its issuer.
 `drill: true` (or `drill: N`, a drill set from 1 to 3) keeps a unit of
 the session template out of every session but that drill's.
 

@@ -52,6 +52,9 @@ def reach [g] {
     "notices" => "Show you notices, and ask you a question in one: each says it came from this application"
     "noticectl" => "Every notice of your session: read them, dismiss them, answer their buttons"
     "noticeprefs" => "Your notice settings: do not disturb, which applications are muted, and clearing every notice; not what the notices say"
+    "hubfeed" => "The machine's own notices (a network joined or lost, a failing service, the heat), for your account: read only"
+    "hubpost" => "Post notices about the machine to everyone signed in, as this program"
+    "hubwatch" => "Read every notice about the machine, and hand each session its subscription"
     "console" => "A terminal"
     "buf" => "Memory of its own"
     _ => ("Something named " + $g.tag + ", from " + $g.by + (match $g.of { "" => ""; _ => (" " + $g.of) }))

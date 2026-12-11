@@ -1,0 +1,12 @@
+# The machine notice hub drill's failing unit (scripts/hubcrash.msh):
+# started by the drill's door, it waits a while and fails, is started
+# again once (`restart: { max: 1 }`), and fails again, so init posts
+# "hubcrash stopped unexpectedly" for administrators, updated in place
+# with the second failure. It holds nothing.
+{
+  image:   mshrun
+  script:  scripts/hubcrash.msh
+  grant:   [log, bootfs]
+  budget:  { user: 16mb }
+  restart: { max: 1 }
+}

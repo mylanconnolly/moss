@@ -1,0 +1,80 @@
+# The machine notice hub drill's front door (profile noticehub): a
+# system unit that posts to the hub as itself, reads every row through
+# the issuer end, and signs in three graphical sessions in a row (alice,
+# alice again, bob), each ended by its drill unit (hubcheck). Lines the
+# runner reads say what it did and found; ": FAIL" fails the drill.
+
+def ok-of [what, r] {
+  match $r {
+    ok $v => $v
+    err $e => {
+      log ("noticehub-door: FAIL " + $what + ": " + $e)
+      0
+    }
+  }
+}
+
+def says [what, r] {
+  match $r {
+    ok $v => (log ("noticehub-door: FAIL " + $what + " was taken"))
+    err $e => (log ("noticehub-door: refused " + $what + ": " + $e))
+  }
+}
+
+def session [who, pass] {
+  match (login $who $pass) {
+    ok $s => (log ("noticehub-door: session ended for " + $s.who))
+    err $e => (log ("noticehub-door: FAIL could not sign in " + $who + ": " + $e))
+  }
+}
+
+# Until a row from `source` is at the hub (or a minute).
+def row-from [source] {
+  let n = 0
+  while ((hub-rows | where source == $source | len) == 0) and ($n < 300) {
+    sleep 200
+    let n = $n + 1
+  }
+  hub-rows | where source == $source | first
+}
+
+# A real source: the network service, which this unit's network view
+# started, says it is connected.
+match (row-from "net") {
+  nothing => (log "noticehub-door: FAIL the network service never said it was connected")
+  $r => (log ("noticehub-door: from the network: " + $r.title + " (" + $r.audience + ", key " + $r.key + ")"))
+}
+
+# This unit's own, for everyone and for administrators; a critical one,
+# which shows through do not disturb; one that do not disturb keeps
+# quiet; and one withdrawn before anyone looks.
+let a1 = (ok-of "a notice for everyone" (hub-send "Everyone sees this" "A machine notice for every user" { key: "all" }))
+let a2 = (ok-of "a notice for administrators" (hub-send "Administrators see this" "Not for bob" { key: "admins", audience: "admins" }))
+let a3 = (ok-of "a critical notice" (hub-send "A critical one" "It shows through do not disturb" { key: "crit", urgency: "critical" }))
+let a4 = (ok-of "a quiet notice" (hub-send "A quiet one" "Do not disturb keeps its banner away" { key: "quiet" }))
+let a5 = (ok-of "an early notice" (hub-send "Gone before anyone looks" "Withdrawn at once" { key: "early" }))
+log ("noticehub-door: withdrew early: " + (str (ok-of "a withdrawal" (hub-withdraw "early"))))
+says "an audience of its own" (hub-send "x" "y" { audience: "nobody" })
+says "a button" (hub-send "x" "y" { buttons: [ok] })
+says "an 81-byte title" (hub-send (range 0 81 | map { "x" } | join "") "b")
+log ("noticehub-door: rows at the hub: " + (hub-rows | map { $it.source + "/" + $it.key + "/" + $it.audience } | join " "))
+
+# A real source again: a unit that fails a while after the first
+# session opens, twice, and init says so to administrators.
+log ("noticehub-door: started hubcrash: " + (match (launch hubcrash) { ok $u => "yes"; err $e => ("FAIL " + $e) }))
+session "alice" "alice-pass"
+
+# Withdrawn while alice is signed out: her next session drops it.
+log ("noticehub-door: withdrew all: " + (str (ok-of "a withdrawal" (hub-withdraw "all"))))
+session "alice" "alice-pass"
+
+# The hub stopped and started again: this unit asks init for its end
+# again (init knows it by its badge) and posts to the new hub; bob's
+# session finds its subscription dead, and the session manager asks init
+# for its issuer end again.
+log ("noticehub-door: stopped the hub: " + (str (unit-stop noticehub)))
+let again = (ok-of "a notice after the hub started again" (hub-send "After a restart" "The hub started again" { key: "again" }))
+log ("noticehub-door: posted after the hub started again: #" + (str $again))
+let a6 = (ok-of "a notice for administrators, again" (hub-send "For administrators, again" "Still not for bob" { key: "admins2", audience: "admins" }))
+session "bob" "bob-pass"
+log "noticehub-door: done"

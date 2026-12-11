@@ -317,6 +317,48 @@ scroll now, and Software Update uses it, but Disks, Logs, Users,
 Permissions, Settings, Calendar and Calculator were not audited at each
 scale.
 
+**Notices, round 4 of 6: the machine's hub and its sources
+(2026-12-11).** A machine notice hub (`noticehub`, a system unit,
+`named: true`) holds up to 64 machine notices, each for everyone or for
+administrators, stamped with the unit that posted it (DESIGN: Notices:
+the machine's hub). Three tags: `hubpost` (a source's end, introduced by
+name), `hubwatch` with `control: true` (the issuer, the session
+manager's) and `hubfeed` (a session's way to its subscription: an end
+of the session manager that asks `hub_watch` and nothing else; the
+audience is the record's, and the badge's). The hub holds nothing of
+any session: each session's notice service pulls (`changes`, `rows`)
+with a cursor kept in its history and a per-start nonce, lists machine
+notices as origin `system`, keeps a dismissal, drops what was
+withdrawn. Sources: the network service (connected, two minutes; lost,
+until back; one key), init (a unit that failed, administrators, one
+notice per unit counted in place, critical when left down; queued until
+the hub is up), the thermal service (75 C warm, 85 C critical), and the
+session's own service for the home (90%, 97%, from `statfs`; the home's
+accounting is per session, so not the hub's). Init's front channel is
+badged per unit for units given a named service, and
+`InitRequest.reintroduce` hands such a unit its end again after the
+service restarted: the session manager and the `hub-*` commands use it.
+Commands `hub-send`, `hub-withdraw`, `hub-rows`; the bar names a system
+source by what it is. New row `noticehub`. Found on the way: the
+shell's `ps` read sixteen domains at most and dropped the rest without
+a word (the Pi profile's seventeenth, the hub, pushed `uart` off the
+`serial` row's table; now 128); the drills' 32 MB disk was 92% full, so
+every session's home said it was nearly full and broke every drill that
+counts notices (the disk is 64 MB); a showing banner updated in place to
+critical kept a normal banner's five seconds (it stays now). Open in round 4: the network
+and thermal services hold no init, so after a hub restart they post
+nothing until they are themselves restarted; a session program's failure
+is not told (the session's init has no hub); a machine notice already
+there when the bar starts is listed but gets no banner (the bar's rule
+for whatever is there when it starts); the home check runs every 30 s
+from the session's start, so a home filled while signed out is said at
+most 30 s after sign-in; the heat source is unit-tested only (no sensor
+in QEMU) and unverified on the Pi; network "lost" is unit-tested only
+(the drills cannot pull a link); if a session asks for a subscription
+just as the machine shuts down after the hub restarted, the session
+manager's `reintroduce` call and init's `settle` call could wait on each
+other (not seen; both are short).
+
 **Notices, round 3 of 6: do not disturb, muting, and the Terminal's
 long command (2026-12-10).** The notice service owns the preferences it
 acts on: do not disturb and up to 64 muted sources, in its own folder
@@ -412,7 +454,7 @@ token).
 The remaining rounds, in order: **2** (landed, above) the bar's bell,
 banners and list, and the compositor's top layer; **3** (landed, above)
 the Terminal posts when a long command ends, and Settings gets a
-Notifications tab (mutes, do-not-disturb); **4** a notice hub per machine, to which system services post the facts
+Notifications tab (mutes, do-not-disturb); **4** (landed, above) a notice hub per machine, to which system services post the facts
 they own (a network joined or lost, a unit that failed, a home nearly
 full, heat), with `critical` notices that stay and pierce
 do-not-disturb, and each session's service subscribing; **5** delivery
@@ -5757,6 +5799,14 @@ What medit has that the Editor does not, after the editing core
 (`lines:`), so it fits at every scale and state. Open ("The Terminal, the prompt and window
   switching"); DESIGN, "The Terminal's drawing, the prompt's keys,
   scripts by path".
+
+- ✅ **Notices, round 4: the machine's hub and its sources (2026-12-11).**
+  A hub per machine with audiences and a per-start nonce, sessions that
+  subscribe and pull through the session manager, the network, init's
+  unit failures, heat and the home as sources, init's `reintroduce` by a
+  per-unit badge, three commands and the `noticehub` row. Open
+  ("Notices, round 4 of 6"); DESIGN, "Notices: the machine's hub, and
+  its sources".
 
 - ✅ **Notices, round 3: do not disturb, muting, and the Terminal's long
   command (2026-12-10).** Preferences owned by the notice service and a

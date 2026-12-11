@@ -39,6 +39,8 @@ const loader = @import("loader.zig");
 const fsc = @import("fsclient.zig");
 const boot = @import("boot.zig");
 const mshl = @import("mosslib").mshl;
+const notice = @import("mosslib").notice;
+const hubclient = @import("hubclient.zig");
 
 comptime {
     asm (usys.imageHeader("init"));
@@ -231,6 +233,9 @@ const Unit = struct {
     /// The last death's exit code, for the unit list (a crash loop shows
     /// its code beside its restart count).
     last_exit: u64 = 0,
+    /// How many times it failed (died with a code other than 0) since
+    /// this init started it first: what the machine notice says.
+    failures: u64 = 0,
     /// The previous `list`'s reading of the domain's lifetime CPU cycles
     /// and when it was taken, so the next reports a rate over the gap.
     cpu_total: u64 = 0,
@@ -889,6 +894,8 @@ fn activate(u: *Unit) bool {
     }
     if (u.install) installStore(u);
     if (u.restarts == 0) logLine("init: started unit ", u.name);
+    // The hub is up: what failed before it goes to it now.
+    if (u.image == .noticehub and u.named and !session_mode) flushFailures();
     return true;
 }
 
@@ -1106,7 +1113,19 @@ fn giveOne(u: *Unit, g: Give) bool {
                 .err => return false,
             }
         },
-        .self_init => return boot.giveCap(u.chan_b, g.tag, front_b),
+        .self_init => {
+            // A unit given a service that is told who its clients are
+            // gets an end of this channel badged for it alone, so it can
+            // ask for its end of that service again by `reintroduce`
+            // (the service was started again) and be known by the
+            // badge. Every other unit gets the plain end: a badge is a
+            // kernel table entry, spent only where it is used.
+            if (!introducedTo(u)) return boot.giveCap(u.chan_b, g.tag, front_b);
+            const minted = usys.chanMint(front_a, unitBadge(u));
+            if (minted.err != .ok) return false;
+            defer _ = usys.capDrop(minted.data[1]);
+            return boot.giveCap(u.chan_b, g.tag, minted.data[1]);
+        },
         .session_cap => {
             const from: shared.CapTag = if (g.name.len > 0) (std.meta.stringToEnum(shared.CapTag, g.name) orelse return false) else g.tag;
             const cap = session_caps[@intFromEnum(from)];
@@ -1149,11 +1168,19 @@ fn giveOne(u: *Unit, g: Give) bool {
 /// unit's. A unit cannot be introduced as another: the name is the one
 /// its unit file was read under, and nothing it sends is consulted.
 fn giveIntroduced(u: *Unit, g: Give, dep: *Unit) bool {
-    if (u.name.len > 24) {
-        warnLine("init: a unit's name is too long to be introduced to a service (24 bytes at most): ", u.name);
-        return false;
+    const cap = introduce(u.name, g, dep) orelse return false;
+    defer _ = usys.capDrop(cap);
+    return boot.giveCapAt(u.chan_b, g.tag, g.index, cap);
+}
+
+/// Ask `dep` (a `named: true` service) to mint an end for `name`, of
+/// the kind the give says: the end, or null when it would not.
+fn introduce(name: []const u8, g: Give, dep: *Unit) ?u64 {
+    if (name.len > 24) {
+        warnLine("init: a unit's name is too long to be introduced to a service (24 bytes at most): ", name);
+        return null;
     }
-    const w = shared.strToWords(u.name);
+    const w = shared.strToWords(name);
     const req: shared.IntroReq = if (g.control)
         .{ .introduce_control = .{ .a = w[0], .b = w[1], .c = w[2] } }
     else if (g.prefs)
@@ -1164,14 +1191,125 @@ fn giveIntroduced(u: *Unit, g: Give, dep: *Unit) bool {
         .ok => |ok| {
             if (ok.rep != .introduced or ok.cap == 0) {
                 if (ok.cap != 0) _ = usys.capDrop(ok.cap);
-                warnLine("init: the service would not take this unit as a client: ", u.name);
-                return false;
+                warnLine("init: the service would not take this unit as a client: ", name);
+                return null;
             }
-            const given = boot.giveCapAt(u.chan_b, g.tag, g.index, ok.cap);
-            _ = usys.capDrop(ok.cap);
-            return given;
+            return ok.cap;
         },
-        .err => return false,
+        .err => return null,
+    }
+}
+
+/// The badge of a unit's own end of this init's channel: its place in
+/// the unit table, from 1 (0 is the plain end everyone else holds).
+fn unitBadge(u: *const Unit) u64 {
+    return (@intFromPtr(u) - @intFromPtr(&units[0])) / @sizeOf(Unit) + 1;
+}
+
+/// Does any give of this unit's name a `named: true` service?
+fn introducedTo(u: *const Unit) bool {
+    for (u.gives[0..u.ngives]) |g| {
+        if (g.kind != .unit) continue;
+        const dep = unitByName(g.name) orelse continue;
+        if (dep.named) return true;
+    }
+    return false;
+}
+
+/// Is a give made on this boot (its profile and unattended conditions)?
+fn giveApplies(g: Give) bool {
+    if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) return false;
+    if (g.when_unattended) |want| if (want != unattended) return false;
+    return true;
+}
+
+// ------------------------------------------------------------ machine notices
+//
+// Init knows when a unit fails, and says so to the machine's notice hub
+// (user/noticehub.zig) for administrators: one notice per unit, updated
+// by its key as the failures count up, so a crash loop is one notice and
+// not a flood. Init starts the hub like any unit, so it posts on an end
+// it introduces itself to the hub by (as `init`), once the hub is up;
+// failures before that wait here, eight at most (the newest of a unit's
+// replaces its older one), and go when the hub comes up. A session's
+// init has no hub and posts nothing.
+
+const Failure = struct { unit: *Unit, exit: u64, down: bool };
+var failures_queued: [8]Failure = undefined;
+var n_failures_queued: usize = 0;
+var hub_end: hubclient.End = .{ .pages = 1 };
+
+fn hubUnit() ?*Unit {
+    if (session_mode) return null;
+    for (units[0..nunits]) |*u| {
+        if (u.image == .noticehub and u.named) return u;
+    }
+    return null;
+}
+
+/// Init's own end of the hub, introduced the first time it is wanted
+/// while the hub is up. False while the hub is not up (nothing starts
+/// it for this: what gives it to a unit does).
+fn hubReady() bool {
+    if (hub_end.chan != 0) return true;
+    const h = hubUnit() orelse return false;
+    if (!liveUp(h)) return false;
+    hub_end.chan = introduce("init", .{ .tag = .hubpost, .kind = .unit }, h) orelse return false;
+    return true;
+}
+
+fn tellFailure(u: *Unit, down: bool) void {
+    if (session_mode or u.last_exit == 0) return;
+    u.failures += 1;
+    const f: Failure = .{ .unit = u, .exit = u.last_exit, .down = down };
+    for (failures_queued[0..n_failures_queued]) |*q| {
+        if (q.unit == u) {
+            q.* = f;
+            return flushFailures();
+        }
+    }
+    if (n_failures_queued == failures_queued.len) {
+        std.mem.copyForwards(Failure, failures_queued[0 .. n_failures_queued - 1], failures_queued[1..n_failures_queued]);
+        n_failures_queued -= 1;
+    }
+    failures_queued[n_failures_queued] = f;
+    n_failures_queued += 1;
+    flushFailures();
+}
+
+/// Post what is queued, oldest first. A hub that has gone is asked for
+/// once more (it may have been started again); one that says too fast
+/// keeps the rest for the next failure.
+fn flushFailures() void {
+    var tries: u32 = 0;
+    while (n_failures_queued > 0) {
+        if (!hubReady()) return;
+        const f = failures_queued[0];
+        var title_b: [notice.max_title]u8 = undefined;
+        var body_b: [notice.max_body]u8 = undefined;
+        var key_b: [notice.max_key]u8 = undefined;
+        const title = std.fmt.bufPrint(&title_b, "{s} stopped unexpectedly", .{f.unit.name}) catch "A service stopped unexpectedly";
+        const body = if (f.down)
+            std.fmt.bufPrint(&body_b, "It exited with code {d}. It has failed {d} times and is left stopped.", .{ f.exit, f.unit.failures }) catch ""
+        else
+            std.fmt.bufPrint(&body_b, "It exited with code {d} and was started again. Failures since the machine started: {d}.", .{ f.exit, f.unit.failures }) catch "";
+        const key = std.fmt.bufPrint(&key_b, "fail-{s}", .{f.unit.name}) catch "fail";
+        const spec: notice.Spec = .{ .title = title, .body = body, .icon = "activity", .key = key, .urgency = if (f.down) .critical else .normal };
+        switch (hubclient.post(&hub_end, spec, .admins)) {
+            .seq => {},
+            .gone => {
+                hub_end.reset();
+                tries += 1;
+                if (tries > 1) return;
+                continue;
+            },
+            .refused => |why| {
+                if (why == .too_fast) return;
+                warnLine("init: the notice hub refused a unit's failure notice: ", f.unit.name);
+            },
+        }
+        std.mem.copyForwards(Failure, failures_queued[0 .. n_failures_queued - 1], failures_queued[1..n_failures_queued]);
+        n_failures_queued -= 1;
     }
 }
 
@@ -1537,6 +1675,7 @@ fn superviseDeaths() void {
                 warnLine(std.fmt.bufPrint(&why, "init: unit failed (exit {d}) and has no restarts left; leaving it down: ", .{u.last_exit}) catch "init: unit failed and has no restarts left; leaving it down: ", u.name);
             } else warnLine("init: unit exceeded its restart budget; leaving it down: ", u.name);
             letGo(u);
+            tellFailure(u, true);
             continue;
         }
         u.restarts += 1;
@@ -1544,6 +1683,7 @@ fn superviseDeaths() void {
         if (activate(u)) {
             warnLine("init: unit died; restarted it (one-for-one): ", u.name);
         }
+        tellFailure(u, false);
     }
 }
 
@@ -1692,6 +1832,8 @@ fn system(notif: u64, profile: u64) noreturn {
                 superviseDeaths();
             },
             .ok => handleRequest(front_a, r),
+            // A unit's own end of this channel died with it (`unitBadge`).
+            .client_dead => {},
             else => usys.exit(117),
         }
     }
@@ -1714,6 +1856,7 @@ fn demo(notif: u64) noreturn {
                 if (st.err == .ok and st.data[0] == @intFromEnum(shared.DomainState.dead)) break;
             },
             .ok => handleRequest(front_a, r),
+            .client_dead => {},
             else => usys.exit(114),
         }
     }
@@ -1909,6 +2052,26 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
             const st = usys.sysStats(spawner, words[0 .. m.data[1] * 4096 / 8]);
             _ = usys.shmUnmap(m.data[0]);
             _ = usys.replyTyped(shared.InitReply, chan, .{ .stats = .{ .n = if (st.err == .ok) st.data[0] else 0 } }, 0);
+        },
+        .reintroduce => |q| {
+            // Who asks is the badge of the end this init handed it,
+            // never a word it sent: the plain end (badge 0) is no unit.
+            if (r.cap != 0) _ = usys.capDrop(r.cap);
+            if (r.badge == 0 or r.badge > nunits) return failReply(chan, .denied);
+            const u = &units[@intCast(r.badge - 1)];
+            for (u.gives[0..u.ngives]) |g| {
+                if (g.kind != .unit or @intFromEnum(g.tag) != q.tag or g.index != q.index or !giveApplies(g)) continue;
+                const dep = unitByName(g.name) orelse break;
+                if (!dep.named) break;
+                if (!ensureUp(dep)) return failReply(chan, .no_space);
+                const cap = introduce(u.name, g, dep) orelse return failReply(chan, .denied);
+                _ = usys.replyTyped(shared.InitReply, chan, .connected, cap);
+                _ = usys.capDrop(cap);
+                logLine("init: introduced again to its service: ", u.name);
+                return;
+            }
+            logLine("init: refused to introduce again (its unit file gives no such service): ", u.name);
+            return failReply(chan, .denied);
         },
         .install => {
             if (r.cap == 0) return failReply(chan, .bad_arg);

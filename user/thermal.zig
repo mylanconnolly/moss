@@ -30,6 +30,8 @@ const std = @import("std");
 const shared = @import("shared");
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
+const mosslib = @import("mosslib");
+const hubclient = @import("hubclient.zig");
 
 comptime {
     asm (usys.imageHeader("thermal"));
@@ -291,9 +293,51 @@ fn takeFan(setup: *const boot.Setup) bool {
     return true;
 }
 
+// The heat is this service's to know, so it says so on the machine's
+// notice hub (the `hubpost` end its unit file gives it, optional):
+// "warm" at the fan's last step, and critical where it holds the
+// processor at its least clock, re-armed with the same hysteresis as the
+// clock; withdrawn when the SoC has cooled (lib/hub.zig `heatGauge`).
+var hub_end: hubclient.End = .{ .pages = 1 };
+var heat = mosslib.hub.heatGauge();
+
+fn tellHeat(t: i64) void {
+    if (hub_end.chan == 0) return;
+    const level = heat.update(t) orelse return;
+    var body_b: [160]u8 = undefined;
+    const c = @divTrunc(t, 1000);
+    const outcome: hubclient.Posted = switch (level) {
+        .none => {
+            _ = hubclient.withdraw(&hub_end, "heat");
+            logf("thermal: told the notice hub the SoC has cooled ({d} C)", .{c});
+            return;
+        },
+        .warn => hubclient.post(&hub_end, .{ .title = "The processor is warm", .body = std.fmt.bufPrint(&body_b, "{d} C. The fan is at its highest step.", .{c}) catch "", .icon = "activity", .key = "heat" }, .everyone),
+        .crit => hubclient.post(&hub_end, .{
+            .title = "The processor is hot",
+            .body = if (t >= critical)
+                std.fmt.bufPrint(&body_b, "{d} C, at or above the board's limit of {d} C. It is held at its least clock; let it cool.", .{ c, @divTrunc(critical, 1000) }) catch ""
+            else
+                std.fmt.bufPrint(&body_b, "{d} C. It is held at its least clock until it cools below {d} C.", .{ c, @divTrunc(hot_clear, 1000) }) catch "",
+            .icon = "activity",
+            .key = "heat",
+            .urgency = .critical,
+        }, .everyone),
+    };
+    switch (outcome) {
+        .seq => logf("thermal: told the notice hub the SoC is {s} ({d} C)", .{ @tagName(level), c }),
+        .refused => |why| warnf("thermal: the notice hub refused the heat's notice: {s}", .{why.text()}),
+        .gone => {
+            warnf("thermal: the notice hub has gone; the heat is not posted until this service is started again", .{});
+            hub_end.reset();
+        },
+    }
+}
+
 fn tick(uptime_s: u64) void {
     const t = readTemp() orelse return;
     milli_c = t;
+    tellHeat(t);
     const want = if (t >= critical) duties.len - 1 else stepFor(t, step);
     if (want != step) {
         setFan(want);
@@ -347,6 +391,7 @@ fn answer(req: shared.SensorReq) shared.SensorResp {
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
     glog = log_h;
     const setup = boot.take(chan_h);
+    hub_end.chan = setup.cap(.hubpost);
     const dev = setup.device(.thermal);
     if (dev != 0) {
         const m = usys.mmioMap(dev);

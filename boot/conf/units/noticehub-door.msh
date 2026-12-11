@@ -1,0 +1,24 @@
+# The machine notice hub drill's front door (profile noticehub,
+# scripts/noticehub-door.msh): a system unit, and a source. It holds the
+# hub's source end (it posts as `noticehub-door`) and its issuer end
+# (to read every row), a network view (so the network service starts
+# and says it is connected), this init (to start a unit that fails, and
+# to be introduced to the hub again after stopping it), and the session
+# manager, through which it signs in alice twice and bob once.
+# Essential: when it is done, the boot is.
+{
+  image:     mshrun
+  script:    scripts/noticehub-door.msh
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  profiles:  [noticehub]
+  essential: true
+  after:     apply
+  give: [
+    { tag: sess, unit: usersvc-noticehub }
+    { tag: hubpost, unit: noticehub }
+    { tag: hubwatch, unit: noticehub, control: true }
+    { tag: net, netview: net }
+    { tag: init, self: true }
+  ]
+}

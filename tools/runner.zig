@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -158,6 +158,7 @@ const specs = [_]Spec{
     // loop guard; the runner resets it), and a third boot that reads
     // both back from the kept log.
     .{ .name = "keptring", .kind = .keptring, .pass = "keptring-test: PASS", .extra = "keptcheck: done", .panic_is_failure = false, .append = "profile=keptring panic=reset", .timeout_s = 240 },
+    .{ .name = "noticehub", .kind = .noticehub, .pass = "notices-test: PASS", .extra = "noticehub-door: done", .always_extra = "noticehub-door: session ended for bob", .absent = "hubcheck: FAIL", .append = "profile=noticehub", .timeout_s = 240 },
     .{ .name = "noticeprefs", .kind = .noticeprefs, .pass = "notices-test: PASS", .extra = "noticeprefs-door: done", .always_extra = "prefcheck: found quiet=true muted=prefcheck", .append = "profile=noticeprefs", .timeout_s = 240 },
     .{ .name = "notices", .kind = .notices, .pass = "notices-test: PASS", .extra = "notices-door: done", .always_extra = "notices-door: session ended for bob", .append = "profile=notices", .timeout_s = 240 },
     .{ .name = "restart", .kind = .restart, .pass = "restart-test: restart requested; resetting", .extra = "users: session asked to restart", .always_extra = "root: init ended for a restart", .extra2 = "init: power request: restart", .second_run_extra = "console: saved boot-1-log.txt", .append = "profile=guishell", .timeout_s = 180, .warm = true },
@@ -717,7 +718,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .browse) return runBrowse(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -962,7 +963,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The post-login GUI shell: like the front door, but the shell runs
         // on the pointer-capable compositor, so a tablet (input index 1,
         // after the keyboard) rides along for a working cursor.
-        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs => {
+        .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs, .noticehub => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -978,6 +979,12 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
             // The browser drill: the fixture servers and the session's
             // broker share one network stack on loopback; a slirp NIC for
             // the device and entropy for the TLS handshakes.
+            // The machine notice hub drill: a slirp NIC, so the network
+            // service has a link and an address to say it is connected.
+            if (spec.kind == .noticehub) try args.appendSlice(gpa, &.{
+                "-netdev", "user,id=n0",
+                "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
+            });
             if (spec.kind == .browser) try args.appendSlice(gpa, &.{
                 "-netdev", "user,id=n0",
                 "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
@@ -1165,6 +1172,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .noticeprefs) {
         if (!try noticePrefsDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .noticehub) {
+        if (!try noticeHubDrive(spec, log_path, polls)) return false;
     }
     const verdict = watch(log_path, spec, extra, polls);
     if (!verdict.ok) reportFailure(spec.name, verdict.why, log_path);
@@ -4568,6 +4578,124 @@ fn noticePrefsDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 }
 
 /// The digits right after `key`'s first occurrence.
+/// The machine notice hub drill (`noticehub`, the notices kernel with a
+/// profile of its own): the network service says it is connected; the
+/// drill's door posts for everyone and for administrators, a critical
+/// one, a quiet one, and one withdrawn at once, and is refused what a
+/// machine notice may not carry; a unit fails twice while alice's first
+/// session is up and init says so to administrators. alice's first
+/// session lists them as notices from the system: the failure's banner
+/// shows (named "System"), do not disturb keeps the quiet one's banner
+/// away and not the critical one's, the second failure (critical) shows
+/// again through it, and the list is looked at (pictures at 1.5 and
+/// 1.0). The door withdraws one while she is away; her second session
+/// has dropped it, and the one she dismissed stays dismissed. The hub is
+/// stopped; the door is introduced to it again and posts; bob's session
+/// (not an administrator) subscribes to the new hub through the session
+/// manager, which init introduces again, and sees no notice for
+/// administrators.
+fn noticeHubDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    var q = qmpConnect(qmpPort()) catch return sfail(spec, log_path, "could not reach QEMU's QMP port");
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    const first = [_]NStep{
+        .{ .line = "noticehub: up", .why = "the notice hub did not start" },
+        .{ .line = "noticehub: net introduced (poster)", .why = "init did not introduce the network service to the hub" },
+        .{ .line = "noticehub: noticehub-door introduced (poster)", .why = "init did not introduce the door to the hub" },
+        .{ .line = "noticehub: noticehub-door introduced (issuer)", .why = "init did not introduce the door's issuer end" },
+        .{ .line = "netsvc: told the notice hub the network is connected", .why = "the network service did not say it was connected" },
+        .{ .line = "noticehub-door: from the network: Connected to the network (everyone, key net)", .why = "the hub did not list the network's notice" },
+        .{ .line = "noticehub-door: withdrew early: 1", .why = "a withdrawal did not take" },
+        .{ .line = "noticehub-door: refused an audience of its own: audience is everyone or admins", .why = "an unknown audience was not refused" },
+        .{ .line = "noticehub-door: refused a button: an option this command does not know", .why = "a machine notice with a button was not refused" },
+        .{ .line = "noticehub-door: refused an 81-byte title: the title is longer than 80 bytes", .why = "a long title was not refused with its reason" },
+        .{ .line = "noticehub: usersvc-noticehub introduced (issuer)", .why = "init did not introduce the session manager as the hub's issuer" },
+        .{ .line = "noticehub: a subscription for administrators issued (by usersvc-noticehub)", .why = "alice's session was not given an administrator's subscription" },
+        .{ .line = "noticesvc: subscribed to the machine's notices", .why = "the session's notice service did not subscribe" },
+        .{ .line = "hubcheck: alice sees Administrators see this from system noticehub-door (normal, banner true)", .why = "alice's session did not list the administrators' notice from the system" },
+        .{ .line = "hubcheck: alice sees A critical one from system noticehub-door (critical, banner true)", .why = "alice's session did not list the critical notice" },
+        .{ .line = "hubcheck: alice sees Connected to the network from system net (normal, banner true)", .why = "alice's session did not list the network's notice" },
+        .{ .line = "hubcheck: the withdrawn one is not", .why = "a withdrawn notice reached a session" },
+        .{ .line = "hubcheck: failure seen: hubcrash stopped unexpectedly from system init (normal, banner true) #", .why = "init's notice of a failed unit did not reach alice's session" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &first)) return false;
+    var content = readLog(log_path);
+    const fid = idAfter(content, "hubcheck: failure seen: hubcrash stopped unexpectedly from system init (normal, banner true) #") orelse return sfail(spec, log_path, "parse the failure notice's id");
+    var bb: [64]u8 = undefined;
+    const from_system = std.fmt.bufPrint(&bb, "topbar: banner #{d} from the system: System", .{fid}) catch unreachable;
+    // The failure's banner, named by what posted it, with the pointer
+    // over it so it stays for its picture.
+    const shown = try noticesWaitFrom(spec, log_path, polls, 0, from_system, "the failure's banner did not show, named as the system's") orelse return false;
+    content = readLog(log_path);
+    var ab: [48]u8 = undefined;
+    const at_line = std.mem.lastIndexOf(u8, content[0..shown], std.fmt.bufPrint(&ab, "topbar: banner #{d} at ", .{fid}) catch unreachable) orelse return sfail(spec, log_path, "find the failure's banner");
+    const at = noticesPairAfter(content, at_line, " at ") orelse return sfail(spec, log_path, "parse the failure banner's place");
+    if (!moveScanout(&q, at[0] + 40, at[1] + 20)) return sfail(spec, log_path, "move over the banner");
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/noticehub-banner-1.5x.ppm");
+    if (!moveScanout(&q, 20, 600)) return sfail(spec, log_path, "move off the banner");
+    const quiet = [_]NStep{
+        .{ .line = "hubcheck: quiet: A quiet one from system noticehub-door (normal, banner false)", .why = "do not disturb did not keep a normal machine notice's banner away" },
+        .{ .line = "hubcheck: quiet: A critical one from system noticehub-door (critical, banner true)", .why = "do not disturb kept a critical machine notice's banner away" },
+        .{ .line = "hubcheck: dismissed: yes", .why = "a machine notice could not be dismissed" },
+        .{ .line = "hubcheck: failure now: hubcrash stopped unexpectedly from system init (critical, banner true)", .why = "the second failure did not make init's notice critical" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &quiet)) return false;
+    // The critical update is on the screen through do not disturb:
+    // shown again (its banner had gone), or its showing banner kept
+    // (and made to stay, as a critical one does: lib/noticeview.zig).
+    {
+        content = readLog(log_path);
+        _ = std.mem.indexOf(u8, content, "hubcheck: failure now:") orelse return sfail(spec, log_path, "find the critical failure");
+        sleepMs(1500);
+        content = readLog(log_path);
+        var hb: [48]u8 = undefined;
+        const hidden = std.fmt.bufPrint(&hb, "topbar: banner #{d} hidden", .{fid}) catch unreachable;
+        const last_shown = std.mem.lastIndexOf(u8, content, from_system) orelse 0;
+        const last_hidden = std.mem.lastIndexOf(u8, content, hidden);
+        const up = if (last_hidden) |h| last_shown > h else true;
+        if (!up) return sfail(spec, log_path, "the critical failure was not on the screen through do not disturb");
+    }
+    _ = q.screendump(check_dir ++ "/noticehub-critical-quiet-1.5x.ppm");
+    // The list under the bell, at 1.5 and at 1.0.
+    for ([_][]const u8{ "1.5", "1.0" }, 1..) |scale, i| {
+        var mb: [48]u8 = undefined;
+        if (!try waitLogN(log_path, std.fmt.bufPrint(&mb, "hubcheck: list please at {s}", .{scale}) catch unreachable, 1, "the drill did not ask for the list", spec, polls)) return false;
+        sleepMs(500);
+        content = readLog(log_path);
+        const bell = std.mem.lastIndexOf(u8, content, "topbar: button bell cx=") orelse return sfail(spec, log_path, "find the bell");
+        const bx = parseAfter(content[bell..], "cx=") orelse return sfail(spec, log_path, "parse the bell");
+        const by = parseAfter(content[bell..], "cy=") orelse return sfail(spec, log_path, "parse the bell");
+        if (!clickScanout(&q, bx, by)) return sfail(spec, log_path, "click the bell");
+        if (!try waitLogN(log_path, "topbar: list open", i, "the bell did not open the list", spec, polls)) return false;
+        sleepMs(400);
+        var pb: [72]u8 = undefined;
+        _ = q.screendump(std.fmt.bufPrint(&pb, check_dir ++ "/noticehub-list-{s}x.ppm", .{scale}) catch unreachable);
+        if (!q.sendKey("esc")) return sfail(spec, log_path, "send Escape");
+        if (!try waitLogN(log_path, "topbar: list closed", i, "Escape did not close the list", spec, polls)) return false;
+    }
+    const rest = [_]NStep{
+        .{ .line = "noticehub-door: session ended for alice", .why = "alice's first session did not end" },
+        .{ .line = "noticehub-door: withdrew all: 1", .why = "the door could not withdraw its notice for everyone" },
+        .{ .line = "hubcheck: alice again sees Administrators see this", .why = "alice's second session did not keep the administrators' notice" },
+        .{ .line = "hubcheck: the one withdrawn while she was away is gone", .why = "a notice withdrawn while alice was away came back" },
+        .{ .line = "hubcheck: the one she dismissed stays dismissed", .why = "a dismissed machine notice came back" },
+        .{ .line = "noticehub-door: session ended for alice", .n = 2, .why = "alice's second session did not end" },
+        .{ .line = "noticehub-door: stopped the hub: true", .why = "the hub was not stopped" },
+        .{ .line = "init: introduced again to its service: noticehub-door", .why = "init did not introduce the door to the hub again" },
+        .{ .line = "noticehub-door: posted after the hub started again: #1", .why = "the door could not post to the hub started again" },
+        .{ .line = "init: introduced again to its service: usersvc-noticehub", .why = "init did not introduce the session manager to the hub again" },
+        .{ .line = "usersvc: the notice hub was started again; introduced to it again", .why = "the session manager did not get its issuer end again" },
+        .{ .line = "noticehub: a subscription for everyone issued (by usersvc-noticehub)", .why = "bob's session was not given an everyone's subscription" },
+        .{ .line = "hubcheck: bob sees After a restart from system noticehub-door", .why = "bob's session did not list the new hub's notice" },
+        .{ .line = "hubcheck: bob sees no notice for administrators: 0", .why = "an administrators' notice reached bob" },
+        .{ .line = "hubcheck: bob sees nothing of the hub's last start", .why = "bob's session listed a notice of the hub's last start" },
+        .{ .line = "noticehub-door: session ended for bob", .why = "bob's session did not end" },
+    };
+    return try noticesSteps(spec, log_path, polls, &rest);
+}
+
 fn idAfter(content: []const u8, key: []const u8) ?u64 {
     const at = std.mem.indexOf(u8, content, key) orelse return null;
     var end = at + key.len;
@@ -6874,7 +7002,7 @@ const login_script = [_]LoginStep{
     .{ .con = 1, .send = "install math", .expect = "installed math into your store" },
     .{ .con = 1, .send = "ls img? | where name == math.msh | len", .expect = "1" },
     // Users and the room they have. A home with no limit of its own is
-    // as large as the volume it is on (the drill's disk is 32 MB; every
+    // as large as the volume it is on (the drill's disk is 64 MB; every
     // home was 8 MB whatever the disk until 2026-12-10). An
     // administrator makes a user with a limit, which is the size the
     // home is made at; raises it, and the home grows when it is next
@@ -8679,10 +8807,12 @@ fn makeDisk(path: []const u8) !void {
     }
     const f = try cwd.createFile(io, path, .{ .truncate = true });
     defer f.close(io);
-    // 32 MB: the program store (the page domain's image is 14 MB with the
+    // 64 MB: the program store (the page domain's image is 14 MB with the
     // script engine in it, the shell's 14) plus the web drill's two 4 MB
-    // streamed downloads and the rest of state/.
-    try f.setLength(io, 32 * 1024 * 1024);
+    // streamed downloads and the rest of state/. It was 32 MB until
+    // 2026-12-11, when a session's home (as large as the volume, with no
+    // limit of its own) began saying it was 92% full: so it was.
+    try f.setLength(io, 64 * 1024 * 1024);
 }
 
 /// Exercise live mode changes through the real Settings controls, including

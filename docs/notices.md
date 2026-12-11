@@ -25,6 +25,14 @@ Notifications, and do not disturb is also a switch at the top of the
 list. And the Terminal tells you when a command you typed takes a
 while and ends while you are in another window.
 
+The machine tells you things too: that it joined a network or lost
+it, that one of its services stopped unexpectedly (if you are an
+administrator), that it is running hot, and that your home is nearly
+full. These come in your list like any notice, named by what they are
+about ("Network", "System", "Temperature", "Storage"), and obey do not
+disturb and muting the same way, except that a critical one still
+shows.
+
 ## How it works
 
 ```
@@ -142,6 +150,55 @@ Settings is given a narrower end of the service than the top bar: it
 can do exactly this, and cannot read what a notice says, press one of
 its buttons, or dismiss one alone.
 
+## The machine's notices
+
+```
+  network service ─┐ hubpost (an end minted for "net")
+  init (failures) ─┼──────────────►  noticehub  ◄─────── the session manager
+  thermal service ─┘                 (one per         hubwatch, control: the
+                                      machine)        issuer of subscriptions
+                                         ▲
+                       a subscription    │  asked for on the session's
+                       for the user's    │  `hubfeed` end, and read every
+                       audience          │  quarter second (changes, rows)
+                                         │
+                                    noticesvc (each session)
+```
+
+**Who posts.** A system unit whose file gives `{ tag: hubpost, unit:
+noticehub }`, introduced by its name like a program in a session, so a
+machine notice always says which unit posted it. Today: the network
+service ("Connected to the network", which goes by itself after two
+minutes, and "The network is lost", which stays until it is back; one
+replaces the other), init (a unit that stopped unexpectedly, for
+administrators: one notice per unit, its count of failures updated in
+place, critical once it is left stopped) and the thermal service on the
+Raspberry Pi (warm at 75 C; critical at 85 C, where it slows the
+processor; taken back once cool). A connected notice names the
+interface and its address, and for a wireless network its name (as in
+"Joined the wireless network ExampleNet"); never a passphrase.
+
+**Who sees.** A machine notice is for `everyone` or for `admins`. The
+session manager hands each graphical session a way to ask for a
+subscription, and decides its audience from the user's record when it
+is asked: an administrator's session sees both, anyone else's only the
+notices for everyone. The hub sends a session nothing outside its
+audience; nothing the session says changes that.
+
+**Subscribe, not push.** The hub holds nothing of any session. Your
+session's notice service asks the hub what changed, four times a
+second, and reads what is new. A notice the poster withdraws (the
+network came back) leaves your list. One you dismiss stays dismissed in
+your sessions, and only yours; the next time you sign in, your list
+goes on from where it was. If the hub is started again, the session
+asks for a new subscription, sees that it is a new start, drops the
+machine notices it had and reads afresh.
+
+**Your home filling up.** Your home's own figures are your session's,
+so this one is your notice service's, not the hub's: at 90% "Your home
+is nearly full", at 97% "Your home is full" (critical), and gone once
+it is under 88% again.
+
 ## When a Terminal command finishes
 
 A command you type at the Terminal's prompt that takes 10 seconds or
@@ -214,6 +271,19 @@ ask them too):
 preferences end the control end's commands are refused by the service:
 "that is not this end's to ask".
 
+For a system unit given the machine's hub (no application of a
+session is):
+[`hub-send TITLE BODY [OPTIONS]`](commands/hub-send.md) (options:
+`audience`, `urgency`, `icon`, `key`, `expires`),
+[`hub-withdraw KEY`](commands/hub-withdraw.md) and
+[`hub-rows [SINCE]`](commands/hub-rows.md).
+
+```msh
+hub-send "Backup finished" "The nightly copy is done" { key: "backup", expires: 600 }
+hub-send "Disk failing" "The second disk reports errors" { audience: "admins", urgency: "critical", key: "disk2" }
+hub-withdraw "disk2"
+```
+
 A program not given the service, such as a session on the serial
 console, gets a plain error from each: it holds no `notices`
 capability. Nothing is printed or logged in the notice's place.
@@ -268,10 +338,17 @@ unmuted, with who asked.
 - If the notice service stops, the bell stays without a number until
   the session is started again: the bar cannot get a new end to it
   (the top bar's line in the log says so).
-- There is no machine-wide hub yet: the system's own notices (a network
-  joined, a unit that failed, a full home) and notices from your
-  sessions on other machines are later parts. So is a notice set for a
-  later time.
+- Notices from your sessions on other machines, and from other
+  machines' hubs, are a later part. So is a notice set for a later
+  time.
+- If the machine's hub is started again, what was in it is gone: the
+  network service and the thermal service do not post again until they
+  are themselves started again (a script given the hub, and init, ask
+  for their end again and go on).
+- A failure is told only for the machine's own units: a program of
+  your session that fails is not.
+- A machine notice that was already there when you signed in shows in
+  the list, but as a banner only if it came after the top bar was up.
 - Do not disturb is on or off: there are no quiet hours yet.
 - A program with your whole home can also edit `prefs.msh` (as it can
   the history); the service reads it only when the session starts.
@@ -286,8 +363,12 @@ unmuted, with who asked.
 
 ## Dig deeper
 
-- DESIGN.md, "Notices: the service, and how it knows who is posting".
+- DESIGN.md, "Notices: the service, and how it knows who is posting",
+  and "Notices: the machine's hub, and its sources".
 - `lib/notice.zig`: the list, its limits and its history, host-tested.
+- `lib/hub.zig`, the machine's hub: its set, audiences, the cursor, and
+  the sources' rules (`Presence`, `homeGauge`, `heatGauge`);
+  `user/noticehub.zig`, the hub; `user/hubclient.zig`, a source's end.
 - `user/noticesvc.zig`, the service; `user/noticecmds.zig`, the commands;
   `user/init.zig`'s `giveIntroduced`, the introduction.
 - `lib/notice.zig`'s `mayBanner` (the banner stamp), `endMay` (which end

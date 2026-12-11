@@ -744,6 +744,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "pictures", .src = "user/pictures.zig" },
         .{ .name = "logkeep", .src = "user/logkeep.zig" },
         .{ .name = "noticesvc", .src = "user/noticesvc.zig" },
+        .{ .name = "noticehub", .src = "user/noticehub.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -1109,6 +1110,10 @@ pub fn build(b: *std.Build) void {
         "conf/sessiongui/prefcheck.msh",    "scripts/prefcheck.msh",
         "conf/units/usersvc-noticeprefs.msh", "conf/units/noticeprefs-door.msh",
         "scripts/noticeprefs-door.msh",
+        "conf/units/noticehub.msh",         "conf/units/usersvc-noticehub.msh",
+        "conf/units/noticehub-door.msh",    "scripts/noticehub-door.msh",
+        "conf/units/hubcrash.msh",          "scripts/hubcrash.msh",
+        "conf/sessiongui/hubcheck.msh",     "scripts/hubcheck.msh",
         "conf/units/rp1-clocks.msh",        "conf/units/firmware.msh",
         "conf/units/blk-parts.msh",         "conf/units/part-make.msh",
         "conf/units/part-check.msh",        "conf/units/sd.msh",
@@ -2037,7 +2042,7 @@ pub fn build(b: *std.Build) void {
     // Rows that are another drill's kernel with a profile of their own
     // (the kernel watches the boot the same way; what runs is the
     // profile's): the notice preferences drill on the notices kernel.
-    for ([_][2][]const u8{.{ "noticeprefs", "notices" }}) |row| {
+    for ([_][2][]const u8{ .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" } }) |row| {
         if (!check_filter.selected(only, row[0])) continue;
         _ = Variant.add(b, run_check, row[1], row[0], optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
     }

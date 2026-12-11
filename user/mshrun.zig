@@ -399,6 +399,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     // The session's notice service, as this unit, and its control end:
     // each command says so when it was not given.
     noticecmds.setup(setup.cap(.notices), setup.cap(.noticectl), setup.cap(.noticeprefs));
+    noticecmds.setupHub(setup.cap(.hubpost), setup.cap(.hubwatch), setup.cap(.init));
     if (setup.has(.conf)) confcmds.setup(setup.cap(.conf), log_h);
     // A script that may join a wireless network and holds the system's
     // settings writable keeps the networks it joins, as the serial

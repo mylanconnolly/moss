@@ -10,6 +10,9 @@
     { tag: device, device: net, index: 1, optional: true }
     { tag: buf, shm: 1 }
     { file: conf/net.msh }
+    # The machine's notice hub: "connected" and "lost" are this
+    # service's to say (`hubpost`, introduced by this unit's name).
+    { tag: hubpost, unit: noticehub, optional: true }
     { tag: conf, fs: conf/app, ro: true, optional: true }
   ]
 }

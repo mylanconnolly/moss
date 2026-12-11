@@ -75,6 +75,10 @@ const Entry = struct {
     body: Str(400) = .{},
     icon: Str(32) = .{},
     origin: Str(24) = .{},
+    /// Of origin `system`: a unit of the machine (or the session's own
+    /// service), named by what it is (`noticeview.systemOrigin`), never
+    /// looked up among the session's applications.
+    system: bool = false,
     urgency: u8 = 1,
     progress: ?u16 = null,
     buttons: [3]Button = @splat(.{}),
@@ -259,7 +263,10 @@ fn readRows() bool {
         e.read = if (r.get("read")) |rv| rv == .bool and rv.bool else false;
         // No stamp is no banner: the bar never decides one for itself.
         e.banner = if (r.get("banner")) |bv| bv == .bool and bv.bool else false;
-        if (r.get("origin")) |ov| if (ov == .record) e.origin.set(str(ov.record, "name"));
+        if (r.get("origin")) |ov| if (ov == .record) {
+            e.origin.set(str(ov.record, "name"));
+            e.system = std.mem.eql(u8, str(ov.record, "kind"), "system");
+        };
         if (r.get("buttons")) |bv| if (bv == .list) for (bv.list) |b| {
             if (b != .record or e.nbuttons == 3) continue;
             e.buttons[e.nbuttons].id.set(str(b.record, "id"));
@@ -319,7 +326,12 @@ fn cardWidth() usize {
 
 /// An app's label and icon from its unit's `app {}` record, by the unit
 /// name the service stamped; a unit with none is shown by its name.
-fn originOf(unit: []const u8) struct { name: []const u8, icon: []const u8 } {
+fn originOf(e: *const Entry) struct { name: []const u8, icon: []const u8 } {
+    const unit = e.origin.get();
+    if (e.system) {
+        const o = nv.systemOrigin(unit);
+        return .{ .name = o.label, .icon = o.icon };
+    }
     for (0..2) |attempt| {
         for (catalog.records[0..catalog.len]) |*r| {
             if (std.mem.eql(u8, std.mem.sliceTo(&r.unit, 0), unit)) return .{ .name = std.mem.sliceTo(&r.name, 0), .icon = std.mem.sliceTo(&r.icon, 0) };
@@ -373,7 +385,7 @@ fn drawEntry(e: *const Entry, x: usize, y: usize, w: usize, banner: bool, bg: u3
     const P = pad();
     const icon = wf.iconSize();
     const head = @max(line(), icon);
-    const o = originOf(e.origin.get());
+    const o = originOf(e);
     hits.* = .{};
     // The origin: its application's icon and name, how long ago, and the
     // close control at the right.
@@ -604,6 +616,8 @@ fn logBanner(b: *const Banner) void {
     logf("topbar: banner #{d} close {d},{d} body {d},{d}", .{ b.id, sx + h.close.x + h.close.w / 2, sy + h.close.y + h.close.h / 2, sx + h.body.x + h.body.w / 2, sy + h.body.y + h.body.h / 2 });
     const e = entryOf(b.id) orelse return;
     for (h.buttons[0..h.nbuttons], 0..) |r, i| logf("topbar: banner #{d} button {s} {d},{d}", .{ b.id, e.buttons[i].id.get(), sx + r.x + r.w / 2, sy + r.y + r.h / 2 });
+    // Who it says it came from, as drawn: a system source by what it is.
+    if (e.system) logf("topbar: banner #{d} from the system: {s}", .{ b.id, originOf(e).name });
 }
 
 // ------------------------------------------------------------ the list
@@ -797,7 +811,7 @@ fn bannerPress(b: *Banner, x: usize, y: usize) Outcome {
         banners.hide(id);
         logf("topbar: banner #{d} opened", .{id});
         layoutBanners(false);
-        openApp(e.origin.get());
+        if (!e.system) openApp(e.origin.get());
         return .bell;
     }
     return .none;
@@ -844,8 +858,9 @@ fn listPress(x: usize, y: usize) Outcome {
             var unit: [24]u8 = undefined;
             const name = e.origin.get();
             @memcpy(unit[0..name.len], name);
+            const system = e.system;
             closeList();
-            openApp(unit[0..name.len]);
+            if (!system) openApp(unit[0..name.len]);
             return .bell;
         }
     }

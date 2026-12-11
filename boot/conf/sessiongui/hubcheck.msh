@@ -1,0 +1,22 @@
+# The machine notice hub drill's own unit (scripts/hubcheck.msh): a
+# unit of the session template only in a session of drill set 3 (the
+# noticehub drill's manager), eager, and essential, so its end is the
+# session's. It holds the notice service's control end, as the top bar
+# does: it reads every row with its origin and banner stamp, dismisses
+# one, and sets do not disturb. And the session's display, font and
+# display control, to look at the list at 1.0 too.
+{
+  image:     mshrun
+  script:    scripts/hubcheck.msh
+  budget:    { user: 24mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: true
+  drill:     3
+  give: [
+    { tag: noticectl, unit: noticesvc, control: true }
+    { tag: display, session: true }
+    { tag: display_control, session: true }
+    { tag: font, session: true }
+  ]
+}

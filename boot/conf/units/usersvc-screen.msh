@@ -32,6 +32,9 @@
     # And the keeper's control endpoint: forget a kept boot, set the limits.
     { tag: logctl, unit: logkeep, control: true, optional: true }
     { tag: net_control, unit: net-rp1, control: true, optional: true }
+    # The machine's notice hub, as its issuer: a subscription minted
+    # for each session, for its user's audience (`hubfeed`).
+    { tag: hubwatch, unit: noticehub, control: true, optional: true }
     { tag: init, self: true }
   ]
 }

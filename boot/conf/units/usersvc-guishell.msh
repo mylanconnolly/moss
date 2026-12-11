@@ -46,6 +46,9 @@
     # The fabric, so a session's Nodes (and Files' Network sidebar) see
     # the machines this one is clustered with; pulls the fabric stack up.
     { tag: fabric, unit: fabsvc, optional: true }
+    # The machine's notice hub, as its issuer: a subscription minted
+    # for each session, for its user's audience (`hubfeed`).
+    { tag: hubwatch, unit: noticehub, control: true, optional: true }
     { tag: init, self: true }
   ]
 }

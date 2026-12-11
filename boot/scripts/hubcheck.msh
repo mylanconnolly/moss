@@ -1,0 +1,138 @@
+# The machine notice hub drill's unit in each session (profile
+# noticehub): it reads the session's notices through the control end,
+# as the top bar does, and says which machine notices it sees, from
+# whom, and whether each may show as a banner. Lines the runner reads;
+# ": FAIL" fails the drill.
+#
+# alice's first session (do not disturb off, the administrators' notice
+# there): the whole exercise, ending with do not disturb on. Her second
+# (do not disturb on): what the first left and what changed while she
+# was away. bob's (no administrators' notice may ever reach it): look.
+
+def machine [] {
+  notice-rows | filter { $it.origin.kind == "system" }
+}
+
+def titled [title] {
+  machine | where title == $title | first
+}
+
+def has [title] {
+  match (titled $title) {
+    nothing => false
+    $r => true
+  }
+}
+
+# Until a machine notice of this title is listed (or `secs` seconds).
+def wait-for [title, secs] {
+  let n = 0
+  while (not (has $title)) and ($n < ($secs * 5)) {
+    sleep 200
+    let n = $n + 1
+  }
+  titled $title
+}
+
+def line [r] {
+  ($r.title + " from " + $r.origin.kind + " " + $r.origin.name + " (" + $r.urgency + ", banner " + (str $r.banner) + ")")
+}
+
+def expect [what, ok] {
+  match $ok {
+    true => (log ("hubcheck: " + $what))
+    _ => (log ("hubcheck: FAIL " + $what))
+  }
+}
+
+def exercise [] {
+  for r in (machine) {
+    log ("hubcheck: alice sees " + (line $r))
+  }
+  expect "the administrators' notice is here" (has "Administrators see this")
+  expect "the withdrawn one is not" (not (has "Gone before anyone looks"))
+  expect "the network said it is connected" (has "Connected to the network")
+  # A unit fails while this session is up: its banner, for the runner.
+  match (wait-for "hubcrash stopped unexpectedly" 60) {
+    nothing => (log "hubcheck: FAIL init never said hubcrash failed")
+    $r => (log ("hubcheck: failure seen: " + (line $r) + " #" + (str $r.id)))
+  }
+  # Time for its banner to come up and be pictured (three show at once,
+  # and the critical one stays).
+  sleep 9000
+  # Do not disturb: a normal machine notice may not banner, a critical
+  # one still may.
+  notice-quiet on
+  log ("hubcheck: quiet: " + (line (titled "A quiet one")))
+  log ("hubcheck: quiet: " + (line (titled "A critical one")))
+  # Dismissed here, it stays dismissed in this user's sessions.
+  let q = (titled "A quiet one")
+  log ("hubcheck: dismissed: " + (match (notice-dismiss $q.id) { ok $i => "yes"; err $e => ("FAIL " + $e) }))
+  # The second failure is critical: through do not disturb.
+  let n = 0
+  while ((titled "hubcrash stopped unexpectedly").urgency != "critical") and ($n < 300) {
+    sleep 200
+    let n = $n + 1
+  }
+  log ("hubcheck: failure now: " + (line (titled "hubcrash stopped unexpectedly")))
+  sleep 6000
+  # The list under the bell, for the runner's pictures: at 1.5, then 1.0.
+  log "hubcheck: list please at 1.5"
+  sleep 4000
+  sessionfont "{ scale: 1.0 }"
+  sleep 1500
+  log "hubcheck: list please at 1.0"
+  sleep 4000
+  sessionfont "{ scale: 1.5 }"
+  log ("hubcheck: kept " + (str (len (machine))) + " machine notices, quiet on")
+  sleep 3000
+  log "hubcheck: done"
+}
+
+def look-back [] {
+  # The list as the last session kept it is there at once; what changed
+  # at the hub comes with the first look, a tick later.
+  let n = 0
+  while (has "Everyone sees this") and ($n < 50) {
+    sleep 200
+    let n = $n + 1
+  }
+  for r in (machine) {
+    log ("hubcheck: alice again sees " + (line $r))
+  }
+  expect "the one withdrawn while she was away is gone" (not (has "Everyone sees this"))
+  expect "the one she dismissed stays dismissed" (not (has "A quiet one"))
+  expect "the administrators' notice is still here" (has "Administrators see this")
+  notice-quiet off
+  sleep 3000
+  log "hubcheck: done"
+}
+
+def bob [] {
+  match (wait-for "After a restart" 30) {
+    nothing => (log "hubcheck: FAIL bob's session never heard from the hub started again")
+    $r => (log ("hubcheck: bob sees " + (line $r)))
+  }
+  let admins = (machine | filter { ($it.title == "Administrators see this") or ($it.title == "For administrators, again") or ($it.origin.name == "init") })
+  expect ("bob sees no notice for administrators: " + (str (len $admins))) ((len $admins) == 0)
+  expect "bob sees nothing of the hub's last start" (not (has "A critical one"))
+  sleep 3000
+  log "hubcheck: done"
+}
+
+# The machine notices come within a tick or two of the session's start,
+# all of them at once: wait for the first (or half a minute).
+let w = 0
+while ((len (machine)) == 0) and ($w < 150) {
+  sleep 200
+  let w = $w + 1
+}
+let p = (notice-prefs)
+log ("hubcheck: a session, quiet " + (str $p.quiet) + ", " + (str (len (machine))) + " machine notices")
+match $p.quiet {
+  true => (look-back)
+  _ => (match (has "Administrators see this") {
+      true => (exercise)
+      _ => (bob)
+    })
+}

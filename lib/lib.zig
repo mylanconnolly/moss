@@ -47,12 +47,14 @@ pub const rnghealth = @import("rnghealth.zig");
 pub const logkeep = @import("logkeep.zig");
 pub const notice = @import("notice.zig");
 pub const noticeview = @import("noticeview.zig");
+pub const hub = @import("hub.zig");
 
 test {
     _ = rnghealth;
     _ = logkeep;
     _ = notice;
     _ = noticeview;
+    _ = hub;
     _ = editor;
     _ = edid;
     _ = ui;

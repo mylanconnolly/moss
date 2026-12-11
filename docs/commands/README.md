@@ -405,6 +405,9 @@ Notices to the user, through the session's notice service: posting and waiting f
 
 | Command | What it does |
 |---|---|
+| [`hub-rows`](hub-rows.md) | The machine notices this program's end of the hub sees. |
+| [`hub-send`](hub-send.md) | Post a machine notice: a fact a system unit owns, for the people |
+| [`hub-withdraw`](hub-withdraw.md) | Take back a machine notice: the condition it told of has ended. |
 | [`notice-ask`](notice-ask.md) | Show the user a notice with buttons, and wait for one to be pressed. |
 | [`notice-changes`](notice-changes.md) | How many notices there are and are unread, and whether anything changed. |
 | [`notice-clear`](notice-clear.md) | Take this program's notices out of the list. |

@@ -25,5 +25,7 @@
     { tag: pin, unit: rp1-pins, pin: 45, optional: true }
     { tag: devclock, unit: rp1-clocks, clock: 18, optional: true }
     { tag: firmware, unit: firmware, control: true, optional: true }
+    # The machine's notice hub: the heat is this service's to say.
+    { tag: hubpost, unit: noticehub, optional: true }
   ]
 }

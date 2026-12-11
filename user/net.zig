@@ -71,6 +71,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             if (blob_va != 0) iface.nic_aux.archive = @as([*]const u8, @ptrFromInt(blob_va))[0..blob_len];
             conf.readSettings(setup.data());
             conf.readPersisted(&setup);
+            serve.hub_end.chan = setup.cap(.hubpost);
             serve.netsvc(log_h, chan_h, (arg >> 8) & 0xff);
         },
         2 => clients.echosrv(log_h, boot.take(chan_h).cap(.net)),

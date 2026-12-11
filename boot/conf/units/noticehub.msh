@@ -1,0 +1,21 @@
+# The machine's notice hub (user/noticehub.zig): system services post
+# the facts they own (a network joined or lost, a unit that failed, the
+# processor's heat) as machine notices, each for everyone or for
+# administrators; every graphical session's notice service subscribes
+# and pulls them into its user's list. It holds no capability into any
+# session: a session asks.
+#
+# `named: true`: init holds its channel alone. A unit whose file gives
+# `{ tag: hubpost, unit: noticehub }` is introduced by its unit name, so
+# a machine notice says which unit posted it and nothing can say
+# otherwise; `{ tag: hubwatch, unit: noticehub, control: true }` is the
+# issuer, which mints a read-only subscription per session for that
+# session's audience (the session manager's). Init posts a unit's
+# failure as `init`. Lazy: the first give starts it.
+{
+  image:   noticehub
+  named:   true
+  grant:   [log]
+  budget:  { user: 4mb }
+  restart: { max: 3 }
+}

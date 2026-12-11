@@ -15,6 +15,8 @@ const tcp = @import("tcp.zig");
 const nic = @import("../nic.zig");
 const udp = @import("udp.zig");
 const util = @import("util.zig");
+const hubclient = @import("../hubclient.zig");
+const mosslib = @import("mosslib");
 
 const max_views = 16;
 pub const NetView = struct {
@@ -34,6 +36,62 @@ pub const control_badge: u64 = max_views - 1;
 
 pub var views: [max_views]NetView = @splat(.{});
 var serve_a: u64 = 0;
+
+// ------------------------------------------------------------ machine notices
+//
+// Whether the machine is connected is this service's to know, so it is
+// this service that says so on the machine's notice hub, through the
+// end its unit file gives it (`hubpost`): "Connected" when some
+// interface has its link and an address (for everyone, going by itself
+// after two minutes) and "The network is lost" when none has any more
+// (staying until it is back), one notice by its key, `net`, the second
+// replacing the first and the first the second. A change is said once it
+// has held two seconds (lib/hub.zig `Presence`). Never a passphrase or
+// a key: the network's name, the interface and its address.
+
+pub var hub_end: hubclient.End = .{ .pages = 1 };
+var presence: mosslib.hub.Presence = .{};
+
+fn connectedIface() ?*iface.Iface {
+    for (iface.ifaces[0..iface.n_ifaces]) |*f| {
+        if (f.up and f.ip4 != 0 and f.nic.link()) return f;
+    }
+    return null;
+}
+
+fn tellPresence() void {
+    if (hub_end.chan == 0) return;
+    const f = connectedIface();
+    const say = presence.update(f != null, usys.nowMs());
+    if (say == .nothing) return;
+    var body_b: [mosslib.notice.max_body]u8 = undefined;
+    var nb: [8]u8 = undefined;
+    var ab: [40]u8 = undefined;
+    var fit: [mosslib.notice.max_body]u8 = undefined;
+    const spec: mosslib.notice.Spec = switch (say) {
+        .nothing => unreachable,
+        .connected => blk: {
+            const c = f.?;
+            const ip = shared.formatAddr(&ab, conf.addrWords(addr.v4Addr(c.ip4)));
+            const wireless = c.kind == .sdio and nic.wifi.sta.state == .joined;
+            const body = if (wireless)
+                std.fmt.bufPrint(&body_b, "Joined the wireless network {s}; {s} has the address {s}.", .{ nic.wifi.sta.ssid[0..nic.wifi.sta.ssid_len], c.name(&nb), ip }) catch ""
+            else
+                std.fmt.bufPrint(&body_b, "{s} has the address {s}.", .{ c.name(&nb), ip }) catch "";
+            // A network's name is what its owner called it: anything.
+            break :blk .{ .title = "Connected to the network", .body = mosslib.notice.fitText(&fit, body, mosslib.notice.max_body), .icon = "network", .key = "net", .expires_s = 120 };
+        },
+        .lost => .{ .title = "The network is lost", .body = "No interface has a link and an address. What needs the network waits until it is back.", .icon = "network", .key = "net" },
+    };
+    switch (hubclient.post(&hub_end, spec, .everyone)) {
+        .seq => |q| util.logf("netsvc: told the notice hub the network is {s} (#{d})", .{ if (say == .connected) "connected" else "lost", q }),
+        .refused => |why| util.warnf("netsvc: the notice hub refused the network's notice: {s}", .{why.text()}),
+        .gone => {
+            util.warnf("netsvc: the notice hub has gone; the network's changes are not posted until this service is started again", .{});
+            hub_end.reset();
+        },
+    }
+}
 
 pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
     iface.cluster_node = node;
@@ -96,7 +154,10 @@ pub fn netsvc(_: u64, chan_h: u64, node: u64) noreturn {
         if (r.err == .interrupted) {
             const w = usys.notifyWait(iface.irq_notif);
             const irq = w.err == .ok and w.data[0] & iface.bit_irq != 0;
-            if (irq) iface.irqDrain() else iface.netTick();
+            if (irq) iface.irqDrain() else {
+                iface.netTick();
+                tellPresence();
+            }
             settleCheck();
             if (timed) tallyAfter(began, if (irq) .irq else .tick);
             continue;

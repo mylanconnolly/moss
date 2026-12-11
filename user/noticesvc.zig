@@ -30,6 +30,22 @@
 //! the control end reads (`banner`: whether it may show as a banner),
 //! so the bar obeys one rule decided here.
 //!
+//! The machine's notices (lib/hub.zig, user/noticehub.zig) come in
+//! too: the session manager hands this service the session's `hubfeed`
+//! end, and on it this service asks for a subscription to the hub, for
+//! this user's audience (the manager decides it from the record). Each
+//! tick it asks the hub what changed and reads the rows above its
+//! cursor; each is a notice of origin `system` from the unit that posted
+//! it, listed, counted, bannered, quieted and muted like any other. One
+//! the user dismisses stays dismissed here (and nowhere else); one the
+//! hub withdraws goes. A subscription that dies (the hub was started
+//! again) is asked for anew; another start's nonce drops every machine
+//! notice and reads afresh. The hub never reaches in: this service asks.
+//!
+//! And one notice of its own: the home filling up (90%, then 97%), from
+//! the home's own figures (`statfs` on this service's view of it, which
+//! the home's filesystem service answers), as origin `system`, `home`.
+//!
 //! What it logs: ids, who posted, sizes. Never a title or a body: a
 //! notice may hold private text.
 
@@ -40,7 +56,9 @@ const boot = @import("boot.zig");
 const fsc = @import("fsclient.zig");
 const mosslib = @import("mosslib");
 const notice = mosslib.notice;
+const hub = mosslib.hub;
 const mshl = mosslib.mshl;
+const hubclient = @import("hubclient.zig");
 
 comptime {
     asm (usys.imageHeader("noticesvc"));
@@ -602,6 +620,129 @@ fn serve(r: usys.IpcResult) void {
     }
 }
 
+// ------------------------------------------------------------ machine notices
+
+/// The session's `hubfeed` end (the session manager's), and the
+/// subscription it gave (an end of the hub). 0: this session has no way
+/// to the machine's notices (a manager given no hub, a console session).
+var feed_chan: u64 = 0;
+var sub: hubclient.End = .{ .pages = 16 };
+/// When to ask for a subscription again after one was not had.
+var sub_retry_ms: u64 = 0;
+var sub_refused_said = false;
+var incoming: [hub.max_rows]hub.Incoming = undefined;
+var live_seqs: [hub.max_rows]u64 = undefined;
+
+/// One look at the hub: what changed since the cursor, and the rows
+/// above it when something did. Never waits on the hub for more than
+/// the question: the hub answers at once.
+fn hubSync() void {
+    if (feed_chan == 0) return;
+    const now = usys.nowMs();
+    if (sub.chan == 0) {
+        if (now < sub_retry_ms) return;
+        switch (usys.callTypedCap(shared.SessReq, shared.SessResp, feed_chan, .hub_watch, 0)) {
+            .ok => |ok| {
+                if (ok.rep != .ok or ok.cap == 0) {
+                    if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+                    if (!sub_refused_said) warnf("noticesvc: the session manager gave no subscription to the machine's notices; asking again every 5 s", .{});
+                    sub_refused_said = true;
+                    sub_retry_ms = now + 5000;
+                    return;
+                }
+                sub.chan = ok.cap;
+                sub_refused_said = false;
+                logf("noticesvc: subscribed to the machine's notices", .{});
+            },
+            .err => {
+                // The session manager has gone: so has the session.
+                feed_chan = 0;
+                return;
+            },
+        }
+    }
+    const st = switch (sub.ask(.{ .changes = .{ .since = store.hub_serial } }) orelse {
+        sub.reset();
+        sub_retry_ms = now + 1000;
+        logf("noticesvc: the machine's notice hub has gone; asking for a new subscription", .{});
+        return;
+    }) {
+        .state => |x| x,
+        else => return,
+    };
+    var feed: hub.Feed = .{ .nonce = store.hub_nonce, .serial = store.hub_serial };
+    switch (feed.observe(st.nonce, st.serial)) {
+        .none => return,
+        .reset => {
+            const k = store.dropMachine();
+            if (store.hub_nonce != 0) logf("noticesvc: the machine's notice hub started again; {d} machine notices dropped, reading afresh", .{k});
+            store.hub_nonce = feed.nonce;
+            store.hub_serial = 0;
+            dirty = true;
+        },
+        .read => {},
+    }
+    const text = hubclient.rows(&sub, feed.serial) orelse {
+        // A new hub's subscription has no buffer yet, or it has gone:
+        // the next tick asks again.
+        sub.reset();
+        sub_retry_ms = now + 1000;
+        return;
+    };
+    arena.reset();
+    var it = mshl.Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = undefined, .call = noHost });
+    const v = it.parseData(text) catch return;
+    const got = hub.readRows(v, &incoming, &live_seqs) orelse return;
+    if (got.nonce != store.hub_nonce) return; // started again between the two questions: the next tick resets
+    var added: usize = 0;
+    for (incoming[0..got.nrows]) |*m| {
+        if (store.putMachine(m.seq, m.source, m.spec, m.at, m.expires)) {
+            added += 1;
+            debugf("noticesvc: machine notice {d} from {s} ({s})", .{ m.seq, m.source, @tagName(m.spec.urgency) });
+        }
+    }
+    const gone = store.clearMachine(live_seqs[0..got.nlive]);
+    store.hub_serial = got.serial;
+    dirty = true;
+    if (added > 0 or gone > 0) logf("noticesvc: machine notices: {d} new, {d} withdrawn, {d} live at the hub", .{ added, gone, got.nlive });
+    changed();
+}
+
+/// The home's fullness, as its filesystem service says through this
+/// service's view, at most once every 30 s.
+var home_gauge = hub.homeGauge();
+var home_next_ms: u64 = 0;
+const home_every_ms = 30_000;
+
+fn homeCheck() void {
+    if (view == 0) return;
+    const now = usys.nowMs();
+    if (now < home_next_ms) return;
+    home_next_ms = now + home_every_ms;
+    const st = fsc.fsStatfs(view) orelse return;
+    const pct = hub.percentUsed(st.free_blocks, st.total_blocks) orelse return;
+    const level = home_gauge.update(pct) orelse return;
+    var body_b: [notice.max_body]u8 = undefined;
+    switch (level) {
+        .none => {
+            if (store.clearSystem("home", "home-full") > 0) logf("noticesvc: the home has room again ({d}%)", .{pct});
+        },
+        .warn, .crit => {
+            const crit = level == .crit;
+            const body = std.fmt.bufPrint(&body_b, "Only {d}% of its room is left. Delete what you no longer need, or ask an administrator for more room.", .{100 - pct}) catch "";
+            _ = store.putSystem("home", .{
+                .title = if (crit) "Your home is full" else "Your home is nearly full",
+                .body = body,
+                .icon = "disks",
+                .key = "home-full",
+                .urgency = if (crit) .critical else .normal,
+            }, wallMs());
+            logf("noticesvc: the home is {d}% full", .{pct});
+        },
+    }
+    changed();
+}
+
 // ------------------------------------------------------------ main
 
 const bit_tick: u64 = 1;
@@ -620,6 +761,8 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
         loadPrefs();
         loadHistory();
     } else warnf("noticesvc: no folder for the history; the list lasts until sign-out", .{});
+    feed_chan = setup.cap(.hubfeed);
+    if (feed_chan == 0) logf("noticesvc: no way to the machine's notices in this session (the session manager holds no hub)", .{});
     // Nobody pumps us: a timer interrupts the recv.
     const n = usys.notifyCreate();
     if (n.err != .ok) usys.exit(190);
@@ -635,6 +778,8 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
                 const expired = store.expire(wallMs());
                 if (expired > 0) logf("noticesvc: {d} expired", .{expired});
                 changed();
+                hubSync();
+                homeCheck();
                 settle();
                 if (dirty) writeHistory();
                 if (prefs_dirty) writePrefs();

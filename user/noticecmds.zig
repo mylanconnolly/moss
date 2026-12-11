@@ -17,6 +17,11 @@
 //! service refuses them: what that end may do is the service's rule
 //! (`notice.endMay`), said once, there, and not guessed at here.
 //!
+//! The machine's notice hub (user/noticehub.zig), for a system unit
+//! given it: `hub-send` and `hub-withdraw` on a source's end
+//! (`hubpost`), `hub-rows` on the issuer's (`hubwatch`, every row) or
+//! else a source's (its own rows). A session's programs hold neither.
+//!
 //! Nothing a script passes says who it is: the service knows the end.
 //! An option this does not know is refused, not passed along.
 
@@ -25,10 +30,12 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const mosslib = @import("mosslib");
 const notice = mosslib.notice;
+const hub = mosslib.hub;
 const mshl = mosslib.mshl;
+const hubclient = @import("hubclient.zig");
 const Value = mshl.Value;
 
-pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes", "notice-prefs", "notice-quiet", "notice-mute", "notice-unmute", "notice-sources", "notice-dismiss-all" };
+pub const command_names = [_][]const u8{ "notice-send", "notice-ask", "notice-list", "notice-clear", "notice-rows", "notice-press", "notice-dismiss", "notice-seen", "notice-changes", "notice-prefs", "notice-quiet", "notice-mute", "notice-unmute", "notice-sources", "notice-dismiss-all", "hub-send", "hub-withdraw", "hub-rows" };
 
 const End = struct {
     chan: u64 = 0,
@@ -39,11 +46,45 @@ var post: End = .{ .pages = 8 };
 var ctl: End = .{ .pages = 64 };
 var pref: End = .{ .pages = 16 };
 
+var hub_post: hubclient.End = .{ .pages = 4 };
+var hub_watch: hubclient.End = .{ .pages = 16 };
+/// This program's init, to be introduced to the hub again when it was
+/// started again (`InitRequest.reintroduce`: init knows the program by
+/// the badge of this end, and gives only what its unit file gives).
+var init_chan: u64 = 0;
+
 /// The ends this program was handed (0: not handed).
 pub fn setup(notices_cap: u64, control_cap: u64, prefs_cap: u64) void {
     post.chan = notices_cap;
     ctl.chan = control_cap;
     pref.chan = prefs_cap;
+}
+
+/// The machine's notice hub's ends this program was handed (a system
+/// unit's: a source's `hubpost`, the issuer's `hubwatch`).
+pub fn setupHub(post_cap: u64, watch_cap: u64, init_cap: u64) void {
+    hub_post.chan = post_cap;
+    hub_watch.chan = watch_cap;
+    init_chan = init_cap;
+}
+
+/// The hub has gone (started again, or stopped): ask init for this
+/// program's end of it again, as its unit file gives it under `tag`.
+/// Init starts the hub if it is stopped. Whether there is a new end.
+fn hubAgain(e: *hubclient.End, tag: shared.CapTag) bool {
+    if (init_chan == 0) return false;
+    switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, init_chan, .{ .reintroduce = .{ .tag = @intFromEnum(tag), .index = 0 } }, 0)) {
+        .ok => |ok| {
+            if (ok.rep != .connected or ok.cap == 0) {
+                if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+                return false;
+            }
+            e.reset();
+            e.chan = ok.cap;
+            return true;
+        },
+        .err => return false,
+    }
 }
 
 /// The end the preferences are asked on: the control end where held
@@ -80,6 +121,9 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (is(u8, name, "notice-mute") or is(u8, name, "notice-unmute")) return .{ .params = &.{.{ .name = "source", .shape = .string }}, .ret = bool_result };
     if (is(u8, name, "notice-sources")) return .{ .ret = .list };
     if (is(u8, name, "notice-dismiss-all")) return .{ .ret = sent_result };
+    if (is(u8, name, "hub-send")) return .{ .params = &.{ .{ .name = "title", .shape = .string }, .{ .name = "body", .shape = .string }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = sent_result };
+    if (is(u8, name, "hub-withdraw")) return .{ .params = &.{.{ .name = "key", .shape = .string }}, .ret = sent_result };
+    if (is(u8, name, "hub-rows")) return .{ .params = &.{.{ .name = "since", .shape = .int, .optional = true }}, .ret = .list };
     return null;
 }
 
@@ -380,7 +424,55 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
             else => try refused(it, rep),
         };
     }
+    if (is(u8, name, "hub-send")) {
+        if (hub_post.chan == 0) return noHubPost(it, name);
+        var spec: notice.Spec = .{ .title = args[0].str, .body = args[1].str };
+        var audience: hub.Audience = .everyone;
+        if (args.len > 2) {
+            if (args[2] != .record) return try errText(it, "options are a record");
+            for (args[2].record.keys, args[2].record.vals) |k, v| {
+                if (is(u8, k, "audience")) {
+                    if (v != .str) return try errText(it, "audience is everyone or admins");
+                    audience = std.meta.stringToEnum(hub.Audience, v.str) orelse return try errText(it, "audience is everyone or admins");
+                } else if (is(u8, k, "icon") or is(u8, k, "key") or is(u8, k, "urgency") or is(u8, k, "expires")) {
+                    var one = [_][]const u8{k};
+                    var vals = [_]Value{v};
+                    if (options(&spec, .{ .record = .{ .keys = &one, .vals = &vals } }, false)) |why| return try errText(it, why);
+                } else return try errText(it, "an option this command does not know (audience, icon, urgency, key, expires)");
+            }
+        }
+        var outcome = hubclient.post(&hub_post, spec, audience);
+        if (outcome == .gone and hubAgain(&hub_post, .hubpost)) outcome = hubclient.post(&hub_post, spec, audience);
+        return switch (outcome) {
+            .seq => |q| try it.mkResult(true, .{ .int = @intCast(q) }),
+            .refused => |r| try errText(it, r.text()),
+            .gone => try errText(it, hub_gone_text),
+        };
+    }
+    if (is(u8, name, "hub-withdraw")) {
+        if (hub_post.chan == 0) return noHubPost(it, name);
+        const key = args[0].str;
+        if (key.len == 0 or key.len > notice.max_key) return try errText(it, notice.Refusal.key_long.text());
+        const n = hubclient.withdraw(&hub_post, key) orelse (if (hubAgain(&hub_post, .hubpost)) hubclient.withdraw(&hub_post, key) else null) orelse return try errText(it, hub_gone_text);
+        return try it.mkResult(true, .{ .int = @intCast(n) });
+    }
+    if (is(u8, name, "hub-rows")) {
+        const e = if (hub_watch.chan != 0) &hub_watch else if (hub_post.chan != 0) &hub_post else return it.fail("{s}: this program holds neither `hubwatch` nor `hubpost` (the machine's notice hub, which system units are given)", .{name});
+        const since: u64 = if (args.len > 0) @intCast(@max(args[0].int, 0)) else 0;
+        const tag: shared.CapTag = if (e == &hub_watch) .hubwatch else .hubpost;
+        const text = hubclient.rows(e, since) orelse (if (hubAgain(e, tag)) hubclient.rows(e, since) else null) orelse return it.fail("{s}: {s}", .{ name, hub_gone_text });
+        const dup = try it.arena.dupe(u8, text);
+        const v = it.parseData(dup) catch return it.fail("{s}: the hub's answer is not data", .{name});
+        if (v != .record) return it.fail("{s}: the hub's answer is not data", .{name});
+        return v.record.get("rows") orelse it.fail("{s}: the hub's answer is not data", .{name});
+    }
     return null;
+}
+
+const hub_gone_text = "the machine's notice hub has gone (it stopped, or is starting again)";
+
+fn noHubPost(it: *mshl.Interp, name: []const u8) mshl.Error {
+    return it.fail("{s}: this program holds no `hubpost` capability: its unit file does not give it the machine's notice hub", .{name});
 }
 
 // ------------------------------------------------------------ for the bar

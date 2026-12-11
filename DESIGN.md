@@ -8731,7 +8731,174 @@ page-table page more, from the larger tables of tags), and the child
 needs about 50. The manager's unit now says `kobj: 2mb`.
 
 Not built (later rounds): quiet hours on a schedule; a hub for the
-machine's own notices; notices across the fabric; notices at a time.
+machine's own notices (round 4, below); notices across the fabric;
+notices at a time.
+
+### Notices: the machine's hub, and its sources (as built, 2026-12-11)
+
+Round 4: the facts the system owns reach the signed-in user's list,
+and no system service holds a capability into anyone's session.
+
+**Who owns what.** A machine notice is owned by the unit that knows the
+fact: the network service knows whether the machine is connected, init
+knows that a unit failed, the thermal service knows the heat. The hub
+(`noticehub`, user/noticehub.zig; lib/hub.zig is its logic,
+host-tested) owns only the set: at most 64 machine notices, each a
+notice (lib/notice.zig's `Spec`, the same limits and wire) with an
+audience (`everyone` or `admins`), a sequence number (the hub's change
+count when it was posted or replaced) and an origin the hub stamps.
+A key replaces the source's row under it with a new number (sessions
+read a new fact); `withdraw` by key removes it; an expiry removes it by
+itself. Per source: ten at once then two a second, twenty live. No
+buttons and no progress: nobody in a session is listening to the hub.
+
+**Three capabilities.** `hubpost` (52): a source's end, introduced by
+the unit's name exactly as a session's `notices` is (the hub is
+`named: true`, so init holds its channel alone and `dial noticehub` is
+refused). `hubwatch` (53) with `control: true`: the issuer, which mints
+read-only subscriptions, each for one audience, and reads every row; the
+session manager holds it. `hubfeed` (54): a session's way to its
+subscription, an end of the session manager's own channel badged
+`hubfeed_badge0 + slot`, which may ask `SessReq.hub_watch` and nothing
+else; the manager answers with a subscription minted for the user's
+audience from the record it read at sign-in. The audience is the
+subscription's badge: nothing a session says can widen it, and the hub
+never sends an `admins` row to an `everyone` subscription (`hub.sees`,
+one rule; drilled with bob). A third tag rather than handing the
+session the subscription directly: the session must be able to ask for
+another when the hub is started again, and only the manager knows the
+audience.
+
+**Subscribe, not push.** The session's notice service asks `changes
+{since}` on its 250 ms tick (answered at once with nonce, serial and the
+live count it sees) and `rows {since}` when it moved: the rows it sees
+above the cursor, and the sequence numbers of every live one, so a
+withdrawn or expired notice is learnt by its absence. Each new row
+becomes a notice of origin `system` named by its source
+(`Store.putMachine`): listed, counted, bannered, quieted and muted by
+the same stamp as any. A number the store already holds in any state
+is not taken again, so a dismissal holds; a key replaces the source's
+live machine notice in place; a live one whose number is no longer live
+at the hub is cleared (`clearMachine`). The cursor and each notice's
+number are kept in the history (`hub_nonce`, `hub_serial`, `hub`;
+absent in an older file is 0), so alice's next session on the same
+start of the hub goes on where the last left off: what was withdrawn
+while she was away is gone, what she dismissed stays dismissed, and a
+row at or below the cursor that the bounded list has since dropped is
+not brought back. An application named like a system source cannot
+clear, replace or wait on a machine notice (`origin` and `hub` are part
+of every sender match now).
+
+**A start of the hub.** Each start draws a nonce (random bytes when the
+pool is seeded, mixed with the clocks; it need only differ). A session
+that sees another nonce drops every machine notice it holds
+(`dropMachine`) and reads from 0: a number reused by a later start is
+never taken for one already seen. When the hub is started again every
+end of the old one is dead, and two paths bring them back, both through
+init, which alone may introduce:
+
+- `InitRequest.reintroduce {tag, index}`: init answers a unit with its
+  own end of a named service again, as its unit file gives it. Init
+  knows who asks by the badge of the end of its channel it handed that
+  unit: a unit given any named service now gets an end of init's channel
+  badged with its place in the unit table (`unitBadge`); every other unit
+  keeps the plain end (badge 0, which `reintroduce` refuses), so no
+  kernel badge is spent where it is not used. This is the round-2
+  residual's "front channel badged per unit", built for the units that
+  need it. Init's receive loops now take `client_dead` for those badges.
+- The session manager, finding its issuer end dead on a `hub_watch`,
+  asks init `reintroduce` and issues again; the session's service,
+  finding its subscription dead, asks the manager again. The `hub-*`
+  commands do the same for a script's `hubpost` (when the program holds
+  its init). A Zig source (the network or thermal service) holds no
+  init: it says once that the hub has gone and posts nothing more until
+  it is itself started again (recorded in Open).
+
+`reintroduce` also starts a stopped hub (it is an ordinary `ensureUp`),
+which is how the drill restarts it: `unit-stop noticehub`, then the
+door's next `hub-send`.
+
+**The sources.** Network (user/net/serve.zig): after each tick, whether
+some interface has its link and an address, through lib/hub.zig's
+`Presence` (said once it has held two seconds; no "lost" before a first
+connection): "Connected to the network" (`net0 has the address
+10.0.2.15.`, or for the wireless card the network's name, fitted, never
+a passphrase), everyone, key `net`, gone after two minutes; and "The
+network is lost", no expiry, key `net`, each replacing the other.
+Unit failed (init): every death with a code other than 0 (restarted, or
+out of restarts and left down), administrators, key `fail-UNIT`, the
+count of failures in the body, critical once it is left stopped. Init
+starts the hub like any unit, so it introduces *itself* (`init`) the
+first time it has something to say while the hub is up; until then up
+to eight failures wait (a unit's newest replaces its older), and go when
+the hub comes up (`activate` flushes). Init calls the hub, a leaf that
+calls nobody, and the hub cannot hold it: a dead hub answers
+`peer_dead`. A crash loop is one notice updated by key; one refused as
+too fast leaves the rest for the next failure. A session's init has no
+hub and posts nothing. Heat (user/thermal.zig, the Pi's): `heatGauge`,
+warm at the fan's last step (75 C, normal) and critical where the
+service holds the processor at its least clock (85 C, until 80), the
+warning re-armed under 70; withdrawn when cool. Home nearly full: the
+home's accounting is per session (each session's home filesystem
+service), so this is the session's own notice service's, not the hub's:
+it asks `statfs` on its own view of the home every 30 s and posts a
+`system` notice from `home` at 90% (normal) and 97% (critical), re-armed
+two points under each (`homeGauge`), cleared when there is room. The
+home filesystem service could not post itself: it is started by the
+session manager before the session's init exists, and only that init
+introduces a poster to the session's notice service.
+
+**The bar.** A row whose origin is `system` is named by what posted it
+(`noticeview.systemOrigin`: Network, System, Temperature, Storage, else
+the unit's name) and never looked up among the session's applications,
+where a unit of the same name could be found; a click on it opens
+nothing. The banner's log line says `from the system: NAME`.
+
+**Commands.** `hub-send`, `hub-withdraw`, `hub-rows` (in the notice
+family, user/noticecmds.zig), for a system unit given the hub. The
+Permissions app words the three tags.
+
+**The drill** (`noticehub`, the notices kernel with a profile of its
+own, a slirp NIC). The door (a system unit: `hubpost`, `hubwatch`
+control, a network view, init) waits for the network service's
+"Connected"; posts for everyone, for administrators, a critical one, a
+quiet one and one withdrawn at once; is refused an unknown audience, a
+button and an 81-byte title; starts `hubcrash`, which fails fifteen
+seconds later and once more after its one restart. alice's first
+session lists them as `system` notices with their sources; init's
+failure banners as "System" (pictured); with do not disturb on the quiet
+one's stamp is off and the critical one's on; it dismisses the quiet one;
+the second failure makes init's notice critical and its banner shows
+again through do not disturb, or, still showing, now stays (pictured); the list is pictured at 1.5 and
+1.0. The door withdraws "Everyone sees this"; alice's second session has
+it gone and the dismissed one still dismissed. The door stops the hub,
+is introduced again and posts "After a restart" as #1 of the new start;
+bob's session subscribes through the manager, which init introduces
+again, and sees that and no notice for administrators. Pictures:
+`zig-out/check/noticehub-*.ppm`.
+
+Lessons: a machine notice that is already there when a session starts
+gets no banner, by the bar's rule for whatever is there when it starts
+(round 2): the session's service reads the hub within a tick and the
+bar's first read is a race with it, so the drill's banners come from a
+unit that fails after the desktop is up, not from the rows posted before
+sign-in. A showing banner whose notice was updated in place to critical
+kept its normal five seconds (round 2's "in place, the time not
+restarted"): it stays now, as a critical one does (lib/noticeview.zig,
+host-tested); found when the drill's second failure landed while the
+first's banner was up. And the home's notice fired in the first
+run of every graphical drill: a home with no limit of its own is as
+large as the volume it is on, and the drills' 32 MB disk was 92% full
+(the program store); it said so truthfully, and broke every drill that
+counts notices. The drills' disk is 64 MB now. The home's figure is the
+room left to it (free over total), not what it holds: what a user can
+still write is what "nearly full" is about. And the `serial` row lost
+`uart` from `ps`: the shell read sixteen domains at most, and the hub
+was the seventeenth; it reads 128. A durable channel (init keeping the hub's serving side across
+restarts so its ends survive) was considered and refused: init would be
+both the side's keeper and a caller, and a call is not interruptible, so
+a hub dying with init's post in hand would hold init, and with it the
+machine, for good.
 
 ### The Terminal's drawing, the prompt's keys, scripts by path (as built, 2026-12-10)
 

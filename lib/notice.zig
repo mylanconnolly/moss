@@ -196,6 +196,9 @@ pub const Notice = struct {
     /// be pressed only then. 0 once it has died, and for a notice read
     /// back from the history.
     conn: u64 = 0,
+    /// A machine notice's sequence number at the hub (lib/hub.zig), in
+    /// the hub's start the store's `hub_nonce` names; 0 for every other.
+    hub: u64 = 0,
 
     pub fn live(n: *const Notice) bool {
         return n.state == .live;
@@ -556,6 +559,11 @@ pub const Store = struct {
     /// Bumped by every change a reader of the list would see.
     serial: u64 = 1,
     senders: [max_senders]Sender = @splat(.{}),
+    /// The machine notices' cursor: which start of the hub they are from
+    /// and the change count read up to (lib/hub.zig `Feed`'s two words,
+    /// kept here so the history keeps them).
+    hub_nonce: u64 = 0,
+    hub_serial: u64 = 0,
 
     pub fn find(s: *Store, id: u64) ?*Notice {
         for (s.notices[0..s.n]) |*n| if (n.id == id) return n;
@@ -565,7 +573,7 @@ pub const Store = struct {
     pub fn liveOf(s: *const Store, sender: []const u8) usize {
         var k: usize = 0;
         for (s.notices[0..s.n]) |*n| {
-            if (n.live() and n.sender.eql(sender)) k += 1;
+            if (n.live() and n.hub == 0 and n.origin == .app and n.sender.eql(sender)) k += 1;
         }
         return k;
     }
@@ -702,7 +710,7 @@ pub const Store = struct {
         if (!s.spend(sender, mono_ms)) return error.too_fast;
         if (spec.key.len > 0) {
             for (s.notices[0..s.n]) |*n| {
-                if (!n.live() or !n.sender.eql(sender) or !n.key.eql(spec.key)) continue;
+                if (!n.live() or n.origin != kind or n.hub != 0 or !n.sender.eql(sender) or !n.key.eql(spec.key)) continue;
                 fill(n, spec, wall_ms);
                 n.conn = conn;
                 s.serial += 1;
@@ -726,7 +734,7 @@ pub const Store = struct {
     pub fn clearMine(s: *Store, sender: []const u8, id: u64, key: []const u8) usize {
         var k: usize = 0;
         for (s.notices[0..s.n]) |*n| {
-            if (!n.live() or !n.sender.eql(sender)) continue;
+            if (!n.live() or n.origin != .app or !n.sender.eql(sender)) continue;
             if (id != 0 and n.id != id) continue;
             if (id == 0 and key.len > 0 and !n.key.eql(key)) continue;
             n.state = .cleared;
@@ -813,7 +821,7 @@ pub const Store = struct {
     /// still live.
     pub fn outcome(s: *Store, sender: []const u8, id: u64) ?struct { how: Outcome, button: u8 } {
         const n = s.find(id) orelse return .{ .how = .gone, .button = 0 };
-        if (!n.sender.eql(sender)) return .{ .how = .gone, .button = 0 };
+        if (n.origin != .app or !n.sender.eql(sender)) return .{ .how = .gone, .button = 0 };
         return switch (n.state) {
             .live => null,
             .answered => .{ .how = .pressed, .button = n.answer },
@@ -821,6 +829,109 @@ pub const Store = struct {
             .expired => .{ .how = .expired, .button = 0 },
             .cleared => .{ .how = .cleared, .button = 0 },
         };
+    }
+
+    // -------------------------------------------------------- machine notices
+
+    /// A machine notice read from the hub (lib/hub.zig), sequence number
+    /// `seq`, from system unit `source`: listed as a notice of origin
+    /// `system`, counted, bannered, quieted and muted like any other.
+    /// One this store already holds by that number, in any state (the
+    /// user dismissed it, it expired), is not taken again: a dismissal
+    /// holds. A key the same source has a live machine notice under
+    /// replaces that one in place (its id kept, unread again). Whether
+    /// anything changed.
+    pub fn putMachine(s: *Store, seq: u64, source: []const u8, spec: Spec, at_wall: u64, expires_wall: u64) bool {
+        if (seq == 0 or validate(spec, .system) != null or !nameOk(source)) return false;
+        for (s.notices[0..s.n]) |*n| if (n.hub == seq) return false;
+        var plain = spec;
+        plain.nbuttons = 0;
+        plain.progress = null;
+        plain.expires_s = 0;
+        if (spec.key.len > 0) for (s.notices[0..s.n]) |*n| {
+            if (!n.live() or n.hub == 0 or !n.sender.eql(source) or !n.key.eql(spec.key)) continue;
+            fill(n, plain, at_wall);
+            n.expires = expires_wall;
+            n.hub = seq;
+            s.serial += 1;
+            return true;
+        };
+        if (!s.room()) return false;
+        const n = &s.notices[s.n];
+        n.* = .{ .id = s.next_id, .origin = .system, .hub = seq };
+        n.sender.set(source);
+        fill(n, plain, at_wall);
+        n.expires = expires_wall;
+        s.n += 1;
+        s.next_id += 1;
+        s.serial += 1;
+        return true;
+    }
+
+    /// The hub's live numbers: a live machine notice not among them was
+    /// withdrawn (or went by its time) there, and is cleared here. How
+    /// many.
+    pub fn clearMachine(s: *Store, live: []const u64) usize {
+        var k: usize = 0;
+        for (s.notices[0..s.n]) |*n| {
+            if (!n.live() or n.hub == 0) continue;
+            if (std.mem.indexOfScalar(u64, live, n.hub) != null) continue;
+            n.state = .cleared;
+            k += 1;
+        }
+        if (k > 0) s.serial += 1;
+        return k;
+    }
+
+    /// Another start of the hub: every machine notice goes, in any
+    /// state, since its number means nothing to the new one. How many.
+    pub fn dropMachine(s: *Store) usize {
+        var k: usize = 0;
+        var i: usize = 0;
+        while (i < s.n) {
+            if (s.notices[i].hub != 0) {
+                std.mem.copyForwards(Notice, s.notices[i .. s.n - 1], s.notices[i + 1 .. s.n]);
+                s.n -= 1;
+                k += 1;
+            } else i += 1;
+        }
+        if (k > 0) s.serial += 1;
+        return k;
+    }
+
+    /// The service's own notice about the session (the home filling):
+    /// origin `system`, from `source`, which no unit names; a key
+    /// replaces its live one. Not from the hub, and not rate-limited:
+    /// the service posts only when a level changes.
+    pub fn putSystem(s: *Store, source: []const u8, spec: Spec, wall_ms: u64) bool {
+        if (validate(spec, .system) != null) return false;
+        if (spec.key.len > 0) for (s.notices[0..s.n]) |*n| {
+            if (!n.live() or n.origin != .system or n.hub != 0 or !n.sender.eql(source) or !n.key.eql(spec.key)) continue;
+            fill(n, spec, wall_ms);
+            s.serial += 1;
+            return true;
+        };
+        if (!s.room()) return false;
+        const n = &s.notices[s.n];
+        n.* = .{ .id = s.next_id, .origin = .system };
+        n.sender.set(source);
+        fill(n, spec, wall_ms);
+        s.n += 1;
+        s.next_id += 1;
+        s.serial += 1;
+        return true;
+    }
+
+    /// The service's own notice under `key` is no longer so. How many.
+    pub fn clearSystem(s: *Store, source: []const u8, key: []const u8) usize {
+        var k: usize = 0;
+        for (s.notices[0..s.n]) |*n| {
+            if (!n.live() or n.origin != .system or n.hub != 0 or !n.sender.eql(source) or !n.key.eql(key)) continue;
+            n.state = .cleared;
+            k += 1;
+        }
+        if (k > 0) s.serial += 1;
+        return k;
     }
 
     // -------------------------------------------------------- texts
@@ -833,7 +944,7 @@ pub const Store = struct {
     pub fn listValue(s: *const Store, a: std.mem.Allocator, sender: ?[]const u8, prefs: ?*const Prefs) mshl.Error!mshl.Value {
         var count: usize = 0;
         for (s.notices[0..s.n]) |*n| {
-            if (n.live() and (sender == null or n.sender.eql(sender.?))) count += 1;
+            if (n.live() and (sender == null or (n.origin == .app and n.sender.eql(sender.?)))) count += 1;
         }
         const items = try a.alloc(mshl.Value, count);
         var k: usize = 0;
@@ -841,7 +952,7 @@ pub const Store = struct {
         while (i > 0) {
             i -= 1;
             const n = &s.notices[i];
-            if (!n.live() or (sender != null and !n.sender.eql(sender.?))) continue;
+            if (!n.live() or (sender != null and (n.origin != .app or !n.sender.eql(sender.?)))) continue;
             items[k] = try rowValue(a, n, prefs);
             k += 1;
         }
@@ -853,7 +964,7 @@ pub const Store = struct {
     pub fn historyValue(s: *const Store, a: std.mem.Allocator) mshl.Error!mshl.Value {
         const items = try a.alloc(mshl.Value, s.n);
         for (s.notices[0..s.n], 0..) |*n, i| items[i] = try keptValue(a, n);
-        return try rec(a, &.{ "version", "next", "notices" }, &.{ .{ .int = history_version }, .{ .int = @intCast(s.next_id) }, .{ .list = items } });
+        return try rec(a, &.{ "version", "next", "notices", "hub_nonce", "hub_serial" }, &.{ .{ .int = history_version }, .{ .int = @intCast(s.next_id) }, .{ .list = items }, .{ .int = @intCast(s.hub_nonce) }, .{ .int = @intCast(s.hub_serial) } });
     }
 
     /// Read a history back, replacing what is held. Everything in it is
@@ -879,6 +990,15 @@ pub const Store = struct {
         }
         if (next < 1 or @as(u64, @intCast(next)) <= top) return error.Invalid;
         s.next_id = @intCast(next);
+        // The machine notices' cursor (since round 4; a history without
+        // it has none, and reads the hub afresh).
+        if (v.record.get("hub_nonce")) |hn| {
+            const nonce = intOf(hn) orelse return error.Invalid;
+            const serial = intOf(v.record.get("hub_serial")) orelse return error.Invalid;
+            if (nonce < 0 or serial < 0) return error.Invalid;
+            s.hub_nonce = @intCast(nonce);
+            s.hub_serial = @intCast(serial);
+        }
     }
 };
 
@@ -992,7 +1112,7 @@ fn rowValue(a: std.mem.Allocator, n: *const Notice, prefs: ?*const Prefs) mshl.E
 /// A notice as the history keeps it (every field, the buttons whether
 /// alive or not, the state and the answer).
 fn keptValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
-    return rec(a, &.{ "id", "kind", "sender", "node", "title", "body", "icon", "key", "urgency", "progress", "buttons", "at", "expires", "read", "state", "answer" }, &.{
+    return rec(a, &.{ "id", "kind", "sender", "node", "title", "body", "icon", "key", "urgency", "progress", "buttons", "at", "expires", "read", "state", "answer", "hub" }, &.{
         .{ .int = @intCast(n.id) },
         try str(a, @tagName(n.origin)),
         try str(a, n.sender.get()),
@@ -1009,6 +1129,7 @@ fn keptValue(a: std.mem.Allocator, n: *const Notice) mshl.Error!mshl.Value {
         .{ .bool = n.read },
         try str(a, @tagName(n.state)),
         .{ .int = n.answer },
+        .{ .int = @intCast(n.hub) },
     });
 }
 
@@ -1069,6 +1190,12 @@ fn readKept(v: mshl.Value, n: *Notice) error{Invalid}!void {
     n.state = state;
     n.answer = @intCast(answer);
     n.conn = 0;
+    // A machine notice's number at the hub (since round 4: absent is 0).
+    if (r.get("hub")) |hv| {
+        const hub = intOf(hv) orelse return error.Invalid;
+        if (hub < 0 or (hub > 0 and kind != .system)) return error.Invalid;
+        n.hub = @intCast(hub);
+    }
 }
 
 // ------------------------------------------------------------ tests
@@ -1464,6 +1591,67 @@ test "the long command's notice: the threshold, the focus, and its text" {
     try testing.expectEqual(@as(?Refusal, null), validate(.{ .title = bad.title, .body = bad.body }, .app));
     const hours = longCommandText(&tb, &bb, "x", 3 * 3600_000 + 120_000, null);
     try testing.expectEqualStrings("Took 3 h 2 min.", hours.body);
+}
+
+test "machine notices: taken once, replaced by key, cleared when withdrawn, dropped for a new hub" {
+    var st: Store = .{};
+    var p: Prefs = .{};
+    // An application named like a system source cannot touch them.
+    _ = try st.send(.app, "net", 1, .{ .title = "an app", .key = "net" }, 0, 10);
+    try testing.expect(st.putMachine(3, "net", .{ .title = "Connected", .key = "net" }, 100, 0));
+    try testing.expect(!st.putMachine(3, "net", .{ .title = "Connected", .key = "net" }, 100, 0));
+    try testing.expectEqual(@as(usize, 2), st.liveTotal());
+    try testing.expectEqual(@as(usize, 1), st.liveOf("net"));
+    try testing.expectEqual(@as(usize, 1), st.clearMine("net", 0, "net"));
+    try testing.expectEqual(@as(usize, 1), st.liveTotal());
+    const m = for (st.notices[0..st.n]) |*n| {
+        if (n.hub == 3) break n;
+    } else unreachable;
+    try testing.expectEqual(Kind.system, m.origin);
+    const id = m.id;
+    // A critical one from the system: banners through do not disturb.
+    p.quiet = true;
+    try testing.expect(st.putMachine(5, "thermal", .{ .title = "Hot", .urgency = .critical }, 200, 0));
+    try testing.expect(mayBanner(&p, .critical, "thermal"));
+    try testing.expect(!mayBanner(&p, .normal, "net"));
+    // Replaced by key: the same notice, a new number, unread again.
+    _ = st.seen(0);
+    try testing.expect(st.putMachine(7, "net", .{ .title = "Network lost", .key = "net" }, 300, 0));
+    try testing.expectEqual(@as(u64, 7), st.find(id).?.hub);
+    try testing.expectEqualStrings("Network lost", st.find(id).?.title.get());
+    try testing.expect(!st.find(id).?.read);
+    // Dismissed stays dismissed: the same number is not taken again.
+    try st.dismiss(id);
+    try testing.expect(!st.putMachine(7, "net", .{ .title = "Network lost", .key = "net" }, 300, 0));
+    try testing.expectEqual(State.dismissed, st.find(id).?.state);
+    // Withdrawn at the hub: 5 is no longer live there.
+    try testing.expectEqual(@as(usize, 1), st.clearMachine(&.{7}));
+    try testing.expectEqual(@as(usize, 0), st.liveTotal());
+    // The history keeps the numbers and the cursor.
+    st.hub_nonce = 99;
+    st.hub_serial = 7;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    try mshl.writeData(try st.historyValue(a), a, &out);
+    var it = mshl.Interp.init(a, a, .{ .ctx = undefined, .call = noHost });
+    var back: Store = .{};
+    try back.load(try it.parseData(out.items));
+    try testing.expectEqual(@as(u64, 99), back.hub_nonce);
+    try testing.expectEqual(@as(u64, 7), back.hub_serial);
+    try testing.expectEqual(@as(u64, 7), back.find(id).?.hub);
+    // A new start of the hub: every machine notice goes, the app's stays.
+    try testing.expectEqual(@as(usize, 2), back.dropMachine());
+    try testing.expectEqual(@as(usize, 1), back.n);
+    // An app's notice cannot claim a hub number in a file.
+    const forged = try std.mem.replaceOwned(u8, a, out.items, "hub: 0", "hub: 4");
+    try testing.expectError(error.Invalid, back.load(try it.parseData(forged)));
+    // The service's own: replaced by key, cleared.
+    try testing.expect(st.putSystem("home", .{ .title = "Your home is nearly full", .key = "home-full" }, 1));
+    try testing.expect(st.putSystem("home", .{ .title = "Your home is full", .key = "home-full", .urgency = .critical }, 2));
+    try testing.expectEqual(@as(usize, 1), st.liveTotal());
+    try testing.expectEqual(@as(usize, 1), st.clearSystem("home", "home-full"));
 }
 
 fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, _: ?mshl.Value) mshl.Error!?mshl.Value {

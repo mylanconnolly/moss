@@ -30,6 +30,9 @@
     { tag: pin, unit: soc-pins, pin: 35, index: 7, optional: true }
     { tag: buf, shm: 1 }
     { file: conf/net-rp1.msh }
+    # The machine's notice hub: "connected" and "lost" are this
+    # service's to say (`hubpost`, introduced by this unit's name).
+    { tag: hubpost, unit: noticehub, optional: true }
     { tag: conf, fs: conf/app, ro: true, mkdir: true, optional: true }
   ]
 }

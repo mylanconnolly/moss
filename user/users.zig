@@ -236,6 +236,58 @@ const remote_badge: u64 = max_sessions + 1;
 const usersvc_name = shared.strToWords("usersvc");
 /// Lease caps: badge = lease_badge0 + slot.
 const lease_badge0: u64 = max_sessions + 2;
+/// A session's way to its subscription to the machine's notices (its
+/// `hubfeed` end): badge = hubfeed_badge0 + its slot. It may ask
+/// `hub_watch` and nothing else.
+const hubfeed_badge0: u64 = 1 << 20;
+/// The machine's notice hub, as its issuer (`{ tag: hubwatch, unit:
+/// noticehub, control: true }`): what each session's subscription is
+/// minted from. 0: this manager was given none, and its sessions get
+/// no machine notices.
+var hub_issuer: u64 = 0;
+
+fn hubFeedOf(badge: u64) ?*Session {
+    if (badge < hubfeed_badge0 or badge - hubfeed_badge0 >= max_sessions) return null;
+    const s = &sessions[badge - hubfeed_badge0];
+    return if (s.used) s else null;
+}
+
+/// A subscription to the hub for an administrator's session (`admin`)
+/// or anyone's. If the hub was started again, the issuer end died with
+/// the old one: init is asked for it again (`reintroduce`, by the badge
+/// of the end of init's channel this manager holds), once.
+fn issueHub(admin: bool) ?u64 {
+    var tries: u32 = 0;
+    while (tries < 2) : (tries += 1) {
+        if (hub_issuer == 0) return null;
+        switch (usys.callTypedCap(shared.HubReq, shared.HubResp, hub_issuer, .{ .issue = .{ .admins = @intFromBool(admin) } }, 0)) {
+            .ok => |ok| {
+                if (ok.rep == .issued and ok.cap != 0) return ok.cap;
+                if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+                _ = usys.warn(glog, "usersvc: the notice hub would not issue a subscription");
+                return null;
+            },
+            .err => {
+                _ = usys.capDrop(hub_issuer);
+                hub_issuer = 0;
+                if (init_chan == 0) return null;
+                switch (usys.callTypedCap(shared.InitRequest, shared.InitReply, init_chan, .{ .reintroduce = .{ .tag = @intFromEnum(shared.CapTag.hubwatch), .index = 0 } }, 0)) {
+                    .ok => |ok| {
+                        if (ok.rep != .connected or ok.cap == 0) {
+                            if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+                            _ = usys.warn(glog, "usersvc: the notice hub has gone, and init would not introduce this manager to it again");
+                            return null;
+                        }
+                        hub_issuer = ok.cap;
+                        _ = usys.log(glog, "usersvc: the notice hub was started again; introduced to it again");
+                    },
+                    .err => return null,
+                }
+            },
+        }
+    }
+    return null;
+}
 
 fn leaseOf(badge: u64) ?*Lease {
     if (badge < lease_badge0 or badge - lease_badge0 >= max_leases) return null;
@@ -332,6 +384,7 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
     logctl_cap = setup.cap(.logctl);
     net_control_cap = setup.cap(.net_control);
     fabric_cap = setup.cap(.fabric);
+    hub_issuer = setup.cap(.hubwatch);
     gui_sessions = disp_cap != 0;
     drill_sessions = (flags >> 10) & 3;
     if (users_view == 0 or home_view == 0 or app_view == 0) usys.exit(180);
@@ -399,7 +452,9 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
         };
         const remote_ok = req == .record or req == .home_challenge;
         const lease_ok = req == .attach_buf or req == .home_lease;
-        const allowed = if (badge == remote_badge) remote_ok else if (leaseOf(badge) != null) lease_ok else if (badge == 0) (admin_only or req == .attach_buf or req == .record or req == .add_user) else (!admin_only and req != .record and req != .home_challenge and req != .home_lease);
+        // A session's `hubfeed` end asks for its subscription and for
+        // nothing else; nothing else asks for one.
+        const allowed = if (hubFeedOf(badge) != null) req == .hub_watch else if (req == .hub_watch) false else if (badge == remote_badge) remote_ok else if (leaseOf(badge) != null) lease_ok else if (badge == 0) (admin_only or req == .attach_buf or req == .record or req == .add_user) else (!admin_only and req != .record and req != .home_challenge and req != .home_lease);
         if (!allowed) {
             if (r.cap != 0) _ = usys.capDrop(r.cap);
             reply(.{ .sess_err = .{ .code = 5 } });
@@ -533,6 +588,20 @@ fn usersvc(chan_h: u64, va: u64, len: u64, flags: u64) noreturn {
                 wait_token = r.token;
                 @atomicStore(bool, &wait_active, true, .release);
                 _ = usys.notifySignal(wait_bell, 1);
+            },
+            .hub_watch => {
+                // The audience is the record's, as read at sign-in: an
+                // administrator's session sees the notices for
+                // administrators too. Asked of the hub outside the lock.
+                lock();
+                const admin = if (hubFeedOf(badge)) |sess| sess.admin else false;
+                unlock();
+                const cap = issueHub(admin) orelse {
+                    reply(.{ .sess_err = .{ .code = 2 } });
+                    continue;
+                };
+                _ = usys.replyTypedTo(shared.SessResp, svc_chan, .ok, cap, cur_token);
+                _ = usys.capDrop(cap);
             },
             .logout => |lo| {
                 lock();
@@ -1346,6 +1415,15 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
         const sid = (@intFromPtr(s) - @intFromPtr(&sessions[0])) / @sizeOf(Session);
         const minted = usys.chanMint(svc_chan, sid + 1);
         ok = minted.err == .ok and boot.giveCap(b, .sess, minted.data[1]);
+        if (minted.err == .ok) _ = usys.capDrop(minted.data[1]);
+    }
+    // The session's way to the machine's notices: an end of ours badged
+    // for it that asks for a subscription, minted for its user's
+    // audience when asked (and again if the hub is started again).
+    if (ok and gui_sessions and hub_issuer != 0) {
+        const sid = (@intFromPtr(s) - @intFromPtr(&sessions[0])) / @sizeOf(Session);
+        const minted = usys.chanMint(svc_chan, hubfeed_badge0 + sid);
+        ok = minted.err == .ok and boot.giveCap(b, .hubfeed, minted.data[1]);
         if (minted.err == .ok) _ = usys.capDrop(minted.data[1]);
     }
     if (ok and console != 0) ok = boot.giveCap(b, .console, console);

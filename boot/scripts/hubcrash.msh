@@ -1,0 +1,8 @@
+# The machine notice hub drill's failing unit: it waits long enough for
+# the first session's desktop to be up, says so, and fails. Init starts
+# it again once, and it fails again; init tells administrators.
+log "hubcrash: up; failing in 25 s"
+sleep 25000
+log "hubcrash: failing on purpose"
+let zero = 0
+log (str (1 / $zero))
