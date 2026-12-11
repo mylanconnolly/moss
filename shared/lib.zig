@@ -1932,6 +1932,13 @@ pub const GpuReq = union(enum(u64)) {
     set_menu_item: struct { meta: u64, a: u64, b: u64 },
     menu_slot: struct { meta: u64 },
     menu_item: struct { meta: u64 },
+    /// Control-capability only: put the caller's titleless chrome
+    /// surface in the TOP LAYER, above every window whatever is raised,
+    /// never focused (a notice's banner). From an ordinary client it is
+    /// refused (code 25), not quietly made an ordinary surface. While a
+    /// trusted surface (the login form) is up, the top layer is not shown
+    /// at all: nothing may cover or imitate it.
+    top_layer: struct { surface: u64 },
 };
 pub const GpuResp = union(enum(u64)) {
     menu: struct { token: u64, profile: u64, enabled: u64 },

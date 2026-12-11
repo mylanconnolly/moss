@@ -303,3 +303,55 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, _: ?Value) 
     }
     return null;
 }
+
+// ------------------------------------------------------------ for the bar
+//
+// The top bar's Zig side (user/barnotices.zig) drives the control end
+// directly, on its 100 ms tick: the same end and buffer the control
+// commands use. `null` is a call that failed: the service has gone.
+
+pub fn controlHeld() bool {
+    return ctl.chan != 0;
+}
+
+pub const State = struct { serial: u64, unread: u64, live: u64 };
+
+pub fn controlChanges(since: u64) ?State {
+    if (ctl.chan == 0) return null;
+    return switch (ask(&ctl, .{ .changes = .{ .since = since, .timeout_ms = 0 } }) orelse return null) {
+        .state => |st| .{ .serial = st.serial, .unread = st.unread, .live = st.live },
+        else => null,
+    };
+}
+
+/// The rows as the service wrote them (mshl data), valid until the next
+/// call on the control end.
+pub fn controlRows() ?[]const u8 {
+    const buf = bufOf(&ctl) orelse return null;
+    return switch (ask(&ctl, .rows) orelse return null) {
+        .data => |d| if (d.len <= buf.len) buf[0..d.len] else null,
+        else => null,
+    };
+}
+
+pub const Outcome = enum { done, refused, gone };
+
+pub fn controlPress(id: u64, button: []const u8) Outcome {
+    const buf = bufOf(&ctl) orelse return .gone;
+    if (button.len == 0 or button.len > notice.max_button) return .refused;
+    @memcpy(buf[0..button.len], button);
+    return outcomeOf(ask(&ctl, .{ .press = .{ .id = id, .len = button.len } }));
+}
+
+pub fn controlDismiss(id: u64) Outcome {
+    return outcomeOf(ask(&ctl, .{ .dismiss = .{ .id = id } }));
+}
+
+pub fn controlSeen(id: u64) Outcome {
+    return outcomeOf(ask(&ctl, .{ .seen = .{ .id = id } }));
+}
+
+fn outcomeOf(rep: ?shared.NoticeResp) Outcome {
+    const r = rep orelse return .gone;
+    return if (r == .done) .done else .refused;
+}

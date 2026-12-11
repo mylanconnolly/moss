@@ -149,6 +149,10 @@ const Surface = struct {
     rounded: bool = false,
     dialog: bool = false, // a panel for `dialog_for` (gpu_dialog)
     no_focus: bool = false, // never focused, not even by a press (gpu_no_focus)
+    /// The top layer (`top_layer`, the control endpoint's to grant):
+    /// stacked above every window, never focused, and not shown at all
+    /// while a trusted surface is up.
+    top: bool = false,
     dialog_for: u64 = 0, // the surface focused when the dialog was created
     hidden: bool = false, // minimized: retained but not composited, not focusable
     /// A restore (3) or a dock hide (5) the owner has not heard yet: it
@@ -516,7 +520,7 @@ fn topmostWindow() u64 {
     var best_id: u64 = 0;
     var best_z: u32 = 0;
     for (&surfaces, 0..) |*sf, i| {
-        if (!sf.used or sf.hidden or sf.dialog) continue;
+        if (!sf.used or sf.hidden or sf.dialog or sf.top) continue;
         if (i + 1 == strut_top.surface or i + 1 == strut_bottom.surface) continue;
         if (best_id == 0 or sf.z >= best_z) {
             best_id = i + 1;
@@ -569,7 +573,7 @@ fn focusTopmost() void {
     var best_z: u32 = 0;
     var best_window = false;
     for (&surfaces, 0..) |*sf, i| {
-        if (!sf.used or sf.hidden) continue;
+        if (!sf.used or sf.hidden or sf.top) continue;
         // A menu temporarily raises titleless resident chrome. When its
         // target closes, keyboard focus belongs to the surviving application,
         // matching the active menu profile. Keep titleless console-only boots
@@ -626,6 +630,21 @@ fn anyTrusted() bool {
         if (sf.used and sf.trusted) return true;
     }
     return false;
+}
+
+/// Stacking key: the top layer above every ordinary surface, each layer
+/// in its own z order.
+fn layerZ(sf: *const Surface) u64 {
+    return (@as(u64, @intFromBool(sf.top)) << 32) | sf.z;
+}
+
+/// Composited and hit by the pointer: not minimized, and not the top
+/// layer while a login surface is up (a banner must never sit over or
+/// beside the trusted prompt looking like part of it).
+fn shown(sf: *const Surface) bool {
+    if (!sf.used or sf.hidden) return false;
+    if (sf.top and anyTrusted()) return false;
+    return true;
 }
 
 fn findSurface(id: u64) ?*Surface {
@@ -878,16 +897,16 @@ fn compositeRect(clip: Rect) bool {
     // Ground.
     fillRect(clip, bg_word);
     // Surfaces, painters' order (lowest z first), each clipped to `clip`.
-    var painted: u32 = 0;
+    var painted: u64 = 0;
     while (true) {
         var next: ?*Surface = null;
         for (&surfaces) |*sf| {
-            if (!sf.used or sf.hidden or sf.z <= painted) continue;
-            if (next == null or sf.z < next.?.z) next = sf;
+            if (!shown(sf) or layerZ(sf) <= painted) continue;
+            if (next == null or layerZ(sf) < layerZ(next.?)) next = sf;
         }
         const sf = next orelse break;
         if (intersect(surfaceRect(sf), clip)) |ir| blitRect(sf, ir);
-        painted = sf.z;
+        painted = layerZ(sf);
     }
     // Focus is shown by the client dimming its own chrome (titlebar +
     // traffic lights) when it is not focused — see `pumpFocus`, which tells
@@ -1379,15 +1398,15 @@ fn drawCursor(clip: Rect) void {
 /// The id (1-based) of the topmost live surface under the cursor, or 0.
 fn surfaceUnderCursor() u64 {
     var best_id: u64 = 0;
-    var best_z: u32 = 0;
+    var best_z: u64 = 0;
     for (&surfaces, 0..) |*sf, i| {
-        if (!sf.used or sf.hidden) continue;
+        if (!shown(sf)) continue;
         if (cursor_x < sf.x or cursor_x >= sf.x + sf.w) continue;
         if (cursor_y < sf.y or cursor_y >= sf.y + sf.h) continue;
         if (sf.rounded and ui.shape.coverage(cursor_x - sf.x, cursor_y - sf.y, sf.w, sf.h, ui.shape.radius(sf.w, sf.h)) == 0) continue;
-        if (best_id == 0 or sf.z > best_z) {
+        if (best_id == 0 or layerZ(sf) > best_z) {
             best_id = i + 1;
-            best_z = sf.z;
+            best_z = layerZ(sf);
         }
     }
     return best_id;
@@ -1413,7 +1432,7 @@ fn raiseSurface(id: u64) void {
     const sf = findSurface(id) orelse return;
     var top: u32 = 0;
     for (&surfaces) |*o| {
-        if (o.used and o.z > top) top = o.z;
+        if (o.used and o.top == sf.top and o.z > top) top = o.z;
     }
     if (sf.z == top) return;
     sf.z = next_z;
@@ -1769,6 +1788,26 @@ fn serveSurfaces(chan_h: u64) noreturn {
                     menu_bar_incarnation = sf.?.incarnation;
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, if (ok) .ok else .{ .gpu_err = .{ .code = 22 } }, 0, token);
+            },
+            .top_layer => |q| {
+                // The seat's chrome only: a titleless surface that is no
+                // dialog and not the login surface. An ordinary client is
+                // refused, and said so: a banner-like surface it could keep
+                // above everything would be a way to imitate the system.
+                const sf = findSurface(q.surface);
+                const code: u64 = if (badge != control_badge) 25 else if (sf == null) 14 else if (sf.?.trusted or sf.?.dialog or sf.?.title_len != 0) 22 else 0;
+                var l: [64]u8 = undefined;
+                if (code != 0) {
+                    _ = usys.log(comp_log, std.fmt.bufPrint(&l, "comp: top layer refused surface={d} code={d}", .{ q.surface, code }) catch "comp: top layer refused");
+                    _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = code } }, 0, token);
+                    continue;
+                }
+                sf.?.top = true;
+                sf.?.no_focus = true;
+                if (focused == q.surface) focusTopmost();
+                _ = composite();
+                _ = usys.log(comp_log, std.fmt.bufPrint(&l, "comp: top layer surface={d}", .{q.surface}) catch "comp: top layer");
+                _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
             },
             .menu_info => {
                 if (badge != control_badge) {

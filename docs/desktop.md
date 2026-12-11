@@ -201,6 +201,18 @@ A machine keeps at least one administrator, nobody removes
 themselves, and a user who is signed in is not removed. A change to
 someone's limit or role is in force the next time they sign in.
 
+### The bell: notices
+
+At the right of the top bar, by the clock, a bell counts the notices
+programs have left you. The number is in the accent colour while any
+are new, muted once you have seen them, and absent when there are
+none. A new notice also shows for a few seconds as a banner at the top
+right; it stays in the list after the banner goes. Click the bell for
+the list: each notice says which application it came from, and has a
+cross to clear it; "Clear all" clears every one. A banner's buttons
+answer the program that asked; a click on the rest of a banner or a
+list entry brings that application up. See [Notices](notices.md).
+
 ### The clock and the calendar
 
 Press the clock on the top bar and Calendar opens: the date and time
@@ -315,8 +327,7 @@ See [the shell](shell.md) for the language.
 
 A script you run here can leave you a notice (`notice-send`), or ask
 you something and wait (`notice-ask`); the notice says it came from
-the Terminal. See [Notices](notices.md). Nothing draws them yet: the
-top bar will.
+the Terminal. See [Notices](notices.md).
 
 ## Known limits
 

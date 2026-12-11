@@ -8433,6 +8433,155 @@ home, heat) with critical notices; delivery across the fabric; notices
 at a time, with Clock and Calendar reminders. The service starts lazily;
 it will start with the session once timed notices need it awake.
 
+### Notices on the screen: the bell, banners, and the top layer (as built, 2026-12-10)
+
+Round 2 of the notification system: what the user sees. The user's
+words: a banner "should be hidden after the timeout and allow us to see
+them", and "an indicator for how many notifications there are".
+
+**Who owns what.** The top bar process is the notice service's one
+display client. Its unit file gives it `{ tag: noticectl, unit:
+noticesvc, control: true }` (introduced by name, like every end of the
+service), and nothing else new; it already held the seat's control
+endpoint (`display_control`). The bell, the banners and the list are
+drawn by the bar's Zig side (`user/barnotices.zig`), not by an msh
+`gui {}` app: a script's `update` runs on events, not ticks, and a
+banner must appear within a tick and time out by itself. The rules of
+which banner shows and for how long are `lib/noticeview.zig`,
+host-tested. The bar's give pulls the service up with the session, so
+it is in effect eager now.
+
+**The compositor's top layer.** gpusvc had one z order: any later or
+raised window covered any surface. A surface may now be put in the top
+layer by `GpuReq.top_layer { surface }`, and only through the control
+endpoint. An ordinary client asking is refused (code 25, with a log
+line), as is a request for a titled window, a dialog or the login
+surface (22): never quietly made an ordinary surface. (A flag on
+`create_surface` could not carry this: the control endpoint is
+call/reply only and owns no surfaces, so the bar creates the surface on
+its ordinary channel and then asks for the layer through the control
+endpoint, naming it, as `set_strut` and `menu_bar` do.) A top-layer
+surface:
+
+- stacks above every ordinary surface whatever is raised (the stacking
+  key is the layer, then z), and among its layer by z;
+- is never focused (`top_layer` sets `no_focus`, and focus fallbacks and
+  the window list skip it);
+- takes pointer input on its own area only: the hit test is the same,
+  so a click beside a banner reaches the window under it;
+- is **not shown at all while a trusted surface is up** (the login
+  form): not composited and not hit. A banner can never cover the
+  trusted prompt or sit beside it looking like part of it; the secure
+  strip is unchanged.
+
+Dialogs, struts, dragging and resizing windows, the dock and the menus
+are untouched: none of them is in the layer. The bar's dropdowns and the
+launcher stay ordinary surfaces: they take the focus (a dropdown closes
+when it loses it, the launcher is typed into), and the layer never
+focuses. They can still be covered by a window that opens while they
+are up, which closes them by taking the focus; noted, not moved.
+
+**The bell.** The rightmost item of the bar, by the clock: an icon
+drawn for moss in the Phosphor manner (`lib/ui/branding/bell.svg`; the
+subset carried has no bell, and nothing is fetched) and the number of
+live notices, in the accent colour while any are unread, muted when all
+are seen, none when the list is empty. Its place is logged as
+`topbar: button bell cx= cy=` and its count as `topbar: notices n= unread=`
+when it changes.
+
+**Learning of a change.** On each of the bar's 100 ms ticks (and at
+most once per 90 ms otherwise) it asks `changes(serial, 0)`: one call
+answered from the count. When the serial moved it reads `rows`, parses
+them into fixed entries (200 at most; a scratch arena reset per read),
+hands the rows to the banner rules and redraws. A banner is up within
+a tick of the send. Nothing grows per notice: the entries, the three
+banner slots and the list are fixed, and the bar's notice memory (the
+entries and the arena, about 1.2 MB) is a shared buffer it makes when it
+first has a service, not static memory, which every program built from
+the script runner would have been charged for at spawn.
+
+**Banners** (`lib/noticeview.zig`). A notice the bar has not seen, of
+urgency `normal` or above, gets a banner unless the list is open; `low`
+never does, and what is already in the list when the bar starts (the
+history) does not. Three at most, newest on top, the rest queued in
+arrival order. Five seconds each, fifteen for a banner with buttons
+(a question wants an answer; the first gate run also showed five was
+less than a loaded machine took to deliver a click); `critical` stays. The pointer over a
+banner stops its time, and it has at least 1.5 s left when the pointer
+leaves. The chosen update rules: a notice updated in place by its key
+whose banner is showing is redrawn where it is and its time is not
+restarted; one whose banner has gone is shown again only if its urgency
+rose to `normal` or above or it gained buttons (a question should be
+seen), not for a progress that moved. A notice that leaves the list
+loses its banner at once. A banner is a top-layer surface, made
+`no_focus` and `no_activate`; when the stack shifts, banners of the same
+size are moved, not made again. Its parts: the origin's name and icon
+(from the unit's `app {}` record by the name the service stamped; a unit
+with none shows its unit name and the bell), how long ago, a close
+cross, the notice's icon and title, two lines of body cut with an
+ellipsis, a progress bar, and the buttons while the poster lives. The
+cross hides the banner only (the notice stays, unread); a button is
+`press` (answering the asker) and hides it; a click elsewhere on it
+opens or raises the application as the dock does (`restore_titled`,
+else a start through the session's init), marks the notice read and
+hides the banner. If the compositor refuses the layer, banners are not
+shown at all and the log says so once: a banner any window can cover is
+not a banner.
+
+**The list.** A popup under the bell, like the menus: it takes the
+focus, so Escape or a click elsewhere (its focus lost) closes it, and
+opening a menu closes it. As tall as its entries, up to the work area,
+then the wheel scrolls. Newest first, each entry as a banner shows it
+with three lines of body and a cross that dismisses the notice; "Clear
+all" dismisses each one through the service; "No notices" when empty.
+Opening it marks everything seen (`seen 0`) and takes every banner down;
+notices that arrive while it is open appear in it and do not banner.
+A click on an entry opens its application and closes the list.
+
+**When the service is not there.** A bar not given `noticectl` (the
+drills' own top bars) has no bell, said once. If a call fails, the bar
+says once that the service has gone, takes its banners and list down,
+shows a muted bell with no number, and stops asking: no spin, no crash.
+The bar cannot get a new end: an end is made by init's introduction,
+and init cannot tell which unit is asking on its front channel (one
+unbadged end shared by every unit). A front channel badged per unit
+would let init re-introduce a unit to a restarted service on request,
+authorised by its unit file; that is the clean fix and is left open
+(ROADMAP).
+
+**Something real posts.** Software Update posts (key `update`) when a
+check finds a newer version and when one is installed and needs a
+restart. No button: a notice's button answers a program waiting in
+`notice-ask`, and the window waits for nobody; its own Restart button
+is the way.
+
+**Drill.** The `notices` row now has the real bar: in alice's first
+session and bob's, `noticecheck` posts a notice and the runner sees the
+banner's line and geometry, then the banner's hide line with the count
+unchanged; a `notice-ask`'s banner button is clicked at its logged
+place and the asker gets `ok go`; the bell is clicked, the list has the
+three notices, one is cleared by its cross and the rest by Clear all,
+the count goes, Escape closes the list. Each is done at the session's
+scale (1.5) and at 1.0 (`sessionfont`, as Settings does); pictures of
+the banners and the list at both are kept as
+`zig-out/check/notices-{banner,list}-{1.5,1.0}x.ppm`. The `comp` row
+checks that an ordinary client and a titled window are refused the top
+layer and chrome is granted it.
+
+Lessons: the first drill's "the count stays" check read from before
+the bar had caught up with an earlier clear, and a later one raced the
+script's next post; the drill waits for the banner itself and the
+script lets a tick pass. Granting the layer to a probe surface the
+`comp` client reused for later focus checks broke those checks: the
+probe is its own now. Under a loaded gate a banner's button was
+clicked after a screenshot, and the click came after the banner's time:
+the drill clicks first now, and a question's banner stays fifteen
+seconds. And `guishell` failed to parse a dock pill it had logged: the
+runner's `readLog` kept two copies of the whole log per poll and never
+let either go, and the notices drill's long log, polled beside it, ran
+the runner short until a read came back empty. The raw copy is freed
+now, and the notices drill's polling reads free their own.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

@@ -48,6 +48,28 @@ def look-back [k] {
   log "noticecheck: done"
 }
 
+# The bar: a banner shows and hides by itself, its button is pressed
+# by the runner's pointer, and the list under the bell is opened and
+# cleared, one notice and then all of them. `scale` is what this pass
+# is drawn at; the runner names its pictures by it.
+def show-bar [scale] {
+  let d = (ok-of "the display check" (notice-send "Display check" ("A banner, drawn at " + $scale) { key: "disp", icon: "info" }))
+  log ("noticecheck: display posted #" + (str $d) + " at scale " + $scale)
+  log ("noticecheck: banner answered: " + (answer-word (notice-ask "Click me" "The drill clicks the button" [{ id: "go", label: "Go" }, { id: "no", label: "Not now" }] { timeout: 120 })))
+  ok-of "a notice for the list" (notice-send "List one" "The first of two more" { progress: 0.4 })
+  ok-of "a notice for the list" (notice-send "List two" "The second, with a body long enough to wrap onto a second line in the list under the bell")
+  log ("noticecheck: display: " + (str (len (notice-list))) + " in the list")
+  # The runner clears them from the list: one, then all.
+  let n = 0
+  while ((len (notice-list)) > 0) and ($n < 600) {
+    sleep 200
+    let n = $n + 1
+  }
+  # A second for the bar to see the list empty before this posts again.
+  sleep 1000
+  log ("noticecheck: display cleared at scale " + $scale + ": " + (str (len (notice-list))) + " left")
+}
+
 def exercise [] {
   # A post, and the list: the origin is the unit's name.
   let id = (ok-of "a post" (notice-send "Hello" "From the drill" { icon: "bell" }))
@@ -100,6 +122,12 @@ def exercise [] {
   log ("noticecheck: asked a third time: " + (answer-word (notice-ask "Expire me" "Nobody answers this" [later] { expires: 2, timeout: 60 })))
   log ("noticecheck: asked a fourth time: " + (answer-word (notice-ask "Time out" "Nobody answers this" [later] { timeout: 1 })))
   notice-clear
+
+  # What the bar makes of it, at the session's scale and at 1.0.
+  show-bar "1.5"
+  sessionfont "{ scale: 1.0 }"
+  show-bar "1.0"
+  sessionfont "{ scale: 1.5 }"
 
   # One kept for the next session: it is in the home when this ends.
   ok-of "the kept notice" (notice-send "Kept across sessions" "From the first session" { key: "kept", buttons: [ok] })

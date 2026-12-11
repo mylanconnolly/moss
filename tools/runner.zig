@@ -128,7 +128,7 @@ const specs = [_]Spec{
     .{ .name = "fontscale", .pass = "fontscale-test: PASS", .extra = "fontpush: login ui=24px", .always_extra = "fontsvc: reconfigured (ui 24px, scale 1.50)", .extra2 = "fontpush: logout ui=16px", .append = "profile=fontscale", .timeout_s = 120 },
     .{ .name = "seat", .kind = .seat, .pass = "seat-test: PASS", .extra = "gsh: line hi", .append = "profile=seat" },
     .{ .name = "gseat", .kind = .gseat, .pass = "gseat-test: PASS", .extra = "msh: up, serving the console", .append = "profile=gseat", .timeout_s = 120 },
-    .{ .name = "comp", .kind = .comp, .pass = "comp-test: PASS", .extra = "comp: surfaces up", .append = "profile=comp" },
+    .{ .name = "comp", .kind = .comp, .pass = "comp-test: PASS", .extra = "comp: surfaces up", .extra2 = "compcli: top layer refused to a client, granted to chrome", .append = "profile=comp" },
     .{ .name = "focus", .kind = .focus, .pass = "focus-test: PASS", .extra = "focus: ok", .append = "profile=focus" },
     .{ .name = "trust", .kind = .trust, .pass = "trust-test: PASS", .extra = "trust: ok", .append = "profile=trust" },
     .{ .name = "readers", .kind = .readers, .pass = "readers-test: PASS", .extra = "mover: done", .extra2 = "mover: deferred tick retained", .append = "profile=readers" },
@@ -4152,9 +4152,169 @@ fn desktopSignIn(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, user: [
 /// and keeps one notice; a unit without the capability cannot post, nor
 /// get the service's channel from init by name. alice's second session
 /// finds the kept notice, without its buttons; bob's list is empty.
+const NStep = struct { line: []const u8, n: usize = 1, why: []const u8 };
+fn noticesSteps(spec: Spec, log_path: []const u8, polls: *u64, steps: []const NStep) !bool {
+    for (steps) |st| {
+        var n: u64 = 0;
+        while (true) {
+            sleepMs(poll_ms);
+            n += 1;
+            polls.* += 1;
+            const content = readLogOwned(log_path) orelse continue;
+            defer gpa.free(content);
+            if (countOccurrences(content, st.line) >= st.n) break;
+            if (std.mem.indexOf(u8, content, ": FAIL") != null) return sfail(spec, log_path, "a drill unit reported FAIL");
+            if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) return sfail(spec, log_path, st.why);
+        }
+    }
+    return true;
+}
+
+/// The log as `readLog` gives it, owned: the caller frees it with
+/// `gpa.free`. The notices drill polls a long log many times a second.
+fn readLogOwned(path: []const u8) ?[]u8 {
+    const raw = cwd.readFileAlloc(io, path, gpa, .limited(4 << 20)) catch return null;
+    var n: usize = 0;
+    var start: usize = 0;
+    var first = true;
+    while (start <= raw.len) {
+        const end = std.mem.indexOfScalarPos(u8, raw, start, '\n') orelse raw.len;
+        if (!first) {
+            raw[n] = '\n';
+            n += 1;
+        }
+        first = false;
+        // stripLine copies forward within the buffer: its output never
+        // passes the input it has yet to read.
+        var tmp: [4096]u8 = undefined;
+        const line = raw[start..end];
+        const m = stripLine(tmp[0..@min(tmp.len, line.len)], line[0..@min(tmp.len, line.len)]);
+        @memcpy(raw[n .. n + m], tmp[0..m]);
+        n += m;
+        start = end + 1;
+    }
+    const skip = @min(log_skip, n);
+    std.mem.copyForwards(u8, raw[0 .. n - skip], raw[skip..n]);
+    return raw[0 .. n - skip];
+}
+
+/// The index of `needle` at or after `from`, waited for.
+fn noticesWaitFrom(spec: Spec, log_path: []const u8, polls: *u64, from: usize, needle: []const u8, why: []const u8) !?usize {
+    var n: u64 = 0;
+    while (true) {
+        sleepMs(poll_ms);
+        n += 1;
+        polls.* += 1;
+        const content = readLogOwned(log_path) orelse continue;
+        defer gpa.free(content);
+        if (from <= content.len) if (std.mem.indexOfPos(u8, content, from, needle)) |at| return at;
+        if (std.mem.indexOf(u8, content, ": FAIL") != null) {
+            _ = sfail(spec, log_path, "a drill unit reported FAIL");
+            return null;
+        }
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+            _ = sfail(spec, log_path, why);
+            return null;
+        }
+    }
+}
+
+/// "X,Y" right after `key` in the line at `at`.
+fn noticesPairAfter(content: []const u8, at: usize, key: []const u8) ?[2]u32 {
+    const eol = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse content.len;
+    const line = content[at..eol];
+    const k = std.mem.indexOf(u8, line, key) orelse return null;
+    var rest = line[k + key.len ..];
+    const comma = std.mem.indexOfScalar(u8, rest, ',') orelse return null;
+    const x = std.fmt.parseInt(u32, rest[0..comma], 10) catch return null;
+    rest = rest[comma + 1 ..];
+    var end: usize = 0;
+    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
+    const y = std.fmt.parseInt(u32, rest[0..end], 10) catch return null;
+    return .{ x, y };
+}
+
+/// One look at the bar's notices (the `pass`-th): a banner shows and
+/// hides by itself and the count stays; a question's button on its
+/// banner is clicked and the asker gets that button; the list under
+/// the bell is opened, one notice cleared, then all, and the count goes.
+fn noticesBarPass(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, pass: usize, shoot: bool) !bool {
+    const posted = "noticecheck: display posted #";
+    if (!try waitLogN(log_path, posted, pass, "the drill did not post its display check", spec, polls)) return false;
+    var content = readLog(log_path);
+    var base: usize = 0;
+    for (0..pass) |i| base = std.mem.indexOfPos(u8, content, if (i == 0) 0 else base + 1, posted).?;
+    const id_start = base + posted.len;
+    var id_end = id_start;
+    while (id_end < content.len and content[id_end] >= '0' and content[id_end] <= '9') id_end += 1;
+    var idb: [32]u8 = undefined;
+    const banner_at = std.fmt.bufPrint(&idb, "topbar: banner #{s} at ", .{content[id_start..id_end]}) catch return false;
+    var hb: [40]u8 = undefined;
+    const banner_hidden = std.fmt.bufPrint(&hb, "topbar: banner #{s} hidden", .{content[id_start..id_end]}) catch return false;
+    const scale = if (std.mem.indexOfPos(u8, content, id_end, "at scale 1.0") == id_end + 1) "1.0" else "1.5";
+    const shown_at = try noticesWaitFrom(spec, log_path, polls, base, banner_at, "the bar showed no banner for a new notice") orelse return false;
+    // The question's banner: its Go button, where the bar said it is,
+    // clicked at once (a screendump first could outlast the banner on a
+    // loaded machine: the picture waits until after).
+    const go = try noticesWaitFrom(spec, log_path, polls, base, "button go ", "the question's banner showed no button") orelse return false;
+    content = readLog(log_path);
+    const go_at = noticesPairAfter(content, go, "button go ") orelse return sfail(spec, log_path, "parse the banner's button");
+    if (!clickScanout(q, go_at[0], go_at[1])) return sfail(spec, log_path, "click the banner's button");
+    _ = try noticesWaitFrom(spec, log_path, polls, base, "noticecheck: banner answered: pressed go", "notice-ask did not answer the button clicked on its banner") orelse return false;
+    // The pointer over the first banner stops its time: its picture is
+    // taken with it surely there, then the pointer leaves and it goes.
+    content = readLog(log_path);
+    const first_line = std.mem.lastIndexOf(u8, content, banner_at) orelse return false;
+    const first_at = noticesPairAfter(content, first_line, " at ") orelse return sfail(spec, log_path, "parse the banner's place");
+    if (!moveScanout(q, first_at[0] + 40, first_at[1] + 20)) return sfail(spec, log_path, "move over the banner");
+    if (shoot) {
+        sleepMs(500);
+        var pb: [64]u8 = undefined;
+        _ = q.screendump(std.fmt.bufPrint(&pb, check_dir ++ "/notices-banner-{s}x.ppm", .{scale}) catch return false);
+    }
+    if (!moveScanout(q, 20, 600)) return sfail(spec, log_path, "move off the banner");
+    // The first banner goes by itself; the notice stays counted.
+    _ = try noticesWaitFrom(spec, log_path, polls, base, banner_hidden, "the banner did not hide after its time") orelse return false;
+    if (std.mem.indexOfPos(u8, readLog(log_path), shown_at, "topbar: notices n=0") != null) return sfail(spec, log_path, "the count went to nothing when a banner hid");
+    _ = try noticesWaitFrom(spec, log_path, polls, base, "noticecheck: display: 3 in the list", "the drill did not post its notices for the list") orelse return false;
+    // The bell, where the bar last said it is.
+    content = readLog(log_path);
+    const bell = std.mem.lastIndexOf(u8, content, "topbar: button bell cx=") orelse return sfail(spec, log_path, "find the bell");
+    const bx = parseAfter(content[bell..], "cx=") orelse return sfail(spec, log_path, "parse the bell");
+    const by = parseAfter(content[bell..], "cy=") orelse return sfail(spec, log_path, "parse the bell");
+    if (!clickScanout(q, bx, by)) return sfail(spec, log_path, "click the bell");
+    const open = try noticesWaitFrom(spec, log_path, polls, base, "topbar: list open n=3", "the bell did not open the list with the three notices") orelse return false;
+    if (shoot) {
+        sleepMs(300);
+        var pb: [64]u8 = undefined;
+        _ = q.screendump(std.fmt.bufPrint(&pb, check_dir ++ "/notices-list-{s}x.ppm", .{scale}) catch return false);
+    }
+    content = readLog(log_path);
+    const row = std.mem.indexOfPos(u8, content, open, "topbar: list #") orelse return sfail(spec, log_path, "find a row of the list");
+    const row_id_end = std.mem.indexOfScalarPos(u8, content, row + "topbar: list #".len, ' ') orelse return false;
+    const clear_at = noticesPairAfter(content, row, " clear ") orelse return sfail(spec, log_path, "parse a row's clear control");
+    if (!clickScanout(q, clear_at[0], clear_at[1])) return sfail(spec, log_path, "click a row's clear control");
+    var cb: [48]u8 = undefined;
+    const cleared = std.fmt.bufPrint(&cb, "topbar: list cleared #{s} accepted=true", .{content[row + "topbar: list #".len .. row_id_end]}) catch return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, base, cleared, "a row's clear control did not clear it") orelse return false;
+    const all = std.mem.indexOfPos(u8, content, open, "topbar: list clear-all ") orelse return sfail(spec, log_path, "find Clear all");
+    const all_at = noticesPairAfter(content, all, "clear-all ") orelse return sfail(spec, log_path, "parse Clear all");
+    if (!clickScanout(q, all_at[0], all_at[1])) return sfail(spec, log_path, "click Clear all");
+    _ = try noticesWaitFrom(spec, log_path, polls, base, "topbar: list cleared all (2)", "Clear all did not clear the rest") orelse return false;
+    _ = try noticesWaitFrom(spec, log_path, polls, base, "topbar: notices n=0", "the count did not go when the list was cleared") orelse return false;
+    if (!q.sendKey("esc")) return sfail(spec, log_path, "send Escape");
+    _ = try noticesWaitFrom(spec, log_path, polls, base, "topbar: list closed", "Escape did not close the list") orelse return false;
+    var db: [64]u8 = undefined;
+    _ = try noticesWaitFrom(spec, log_path, polls, base, std.fmt.bufPrint(&db, "noticecheck: display cleared at scale {s}: 0 left", .{scale}) catch return false, "the drill did not see its notices cleared") orelse return false;
+    return true;
+}
+
 fn noticesDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
-    const NStep = struct { line: []const u8, n: usize = 1, why: []const u8 };
-    const steps = [_]NStep{
+    var q = qmpConnect(qmpPort()) catch return sfail(spec, log_path, "could not reach QEMU's QMP port");
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    const first = [_]NStep{
         .{ .line = "noticesvc: noticecheck introduced (poster)", .why = "init did not introduce the drill's unit to the notice service" },
         .{ .line = "noticecheck: a list of 0 to start", .why = "alice's first session did not start with an empty list" },
         .{ .line = "noticecheck: posted #1; listed 1; origin app noticecheck", .why = "the first notice did not list with its unit's name as its origin" },
@@ -4179,24 +4339,26 @@ fn noticesDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         .{ .line = "noticecheck: asked again: dismissed", .why = "notice-ask did not answer a dismissal" },
         .{ .line = "noticecheck: asked a third time: expired", .why = "notice-ask did not answer an expiry" },
         .{ .line = "noticecheck: asked a fourth time: timed-out", .why = "notice-ask did not time out" },
+        .{ .line = "topbar: button bell cx=", .why = "the bar has no bell" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &first)) return false;
+    // The bar, at the session's scale and at 1.0: the pictures are kept.
+    if (!try noticesBarPass(spec, log_path, polls, &q, 1, true)) return false;
+    if (!try noticesBarPass(spec, log_path, polls, &q, 2, true)) return false;
+    const middle = [_]NStep{
         .{ .line = "notices-door: session ended for alice", .why = "alice's first session did not end" },
         .{ .line = "noticecheck: kept from before: Kept across sessions; from noticecheck; buttons 0", .why = "alice's second session did not find the notice her first kept, without its buttons" },
         .{ .line = "notices-door: session ended for alice", .n = 2, .why = "alice's second session did not end" },
         .{ .line = "noticecheck: a list of 0 to start", .n = 2, .why = "bob's session did not start with an empty list" },
+    };
+    if (!try noticesSteps(spec, log_path, polls, &middle)) return false;
+    // bob's bar does the same.
+    if (!try noticesBarPass(spec, log_path, polls, &q, 3, false)) return false;
+    if (!try noticesBarPass(spec, log_path, polls, &q, 4, false)) return false;
+    const last = [_]NStep{
         .{ .line = "notices-door: session ended for bob", .why = "bob's session did not end" },
     };
-    for (steps) |st| {
-        var n: u64 = 0;
-        while (true) {
-            sleepMs(poll_ms);
-            n += 1;
-            polls.* += 1;
-            const content = readLog(log_path);
-            if (countOccurrences(content, st.line) >= st.n) break;
-            if (std.mem.indexOf(u8, content, ": FAIL") != null) return sfail(spec, log_path, "a drill unit reported FAIL");
-            if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) return sfail(spec, log_path, st.why);
-        }
-    }
+    if (!try noticesSteps(spec, log_path, polls, &last)) return false;
     // alice's kept notice is hers: bob's session saw none of it.
     if (countOccurrences(readLog(log_path), "noticecheck: kept from before") != 1) return sfail(spec, log_path, "a session other than alice's second found the kept notice");
     return true;
@@ -7685,6 +7847,12 @@ fn readLog(path: []const u8) []const u8 {
 fn readLogAll(path: []const u8) []const u8 {
     const raw = cwd.readFileAlloc(io, path, gpa, .limited(4 << 20)) catch return "";
     var out = gpa.alloc(u8, raw.len) catch return raw;
+    // The raw text is copied, stamps stripped, into `out`: it goes. (The
+    // answer is still never freed: callers hold it across reads. Every
+    // poll kept two copies of the whole log until 2026-12-10, and a long
+    // drill's polls beside the others ran the runner out of memory, and
+    // a read came back empty: "could not parse the dock's pill".)
+    defer gpa.free(raw);
     var n: usize = 0;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     var first = true;

@@ -10,9 +10,12 @@ says which program posted it, because the system says so, not the
 program. Your list is kept in your home, so it is there the next time
 you sign in.
 
-Not built yet: nothing draws the list. The top bar's bell, the list and
-the banners come next; until then the list is reached with the commands
-below.
+A bell at the right of the top bar, by the clock, counts the notices in
+your list: the number is in the accent colour while any are new to you,
+and muted once you have seen them; there is no number when the list is
+empty. A new notice also shows for a few seconds as a banner at the top
+right of the screen, and stays in the list after its banner goes. Click
+the bell to see the list.
 
 ## How it works
 
@@ -29,7 +32,10 @@ below.
 **Who may post.** A program's unit file lists what it is handed. A
 program whose file says `{ tag: notices, unit: noticesvc }` can post;
 any other cannot. Today that is the Terminal (and so any script you
-run at its prompt), Calendar and Software Update.
+run at its prompt), Calendar and Software Update. Software Update posts
+when a check finds a newer system, and again (the same notice, updated)
+when one is installed and needs a restart; the restart is the window's
+own button.
 
 **Who posted it.** The service never takes a program's word for its
 name. When the session starts a program whose file gives it the notice
@@ -53,6 +59,46 @@ program can wait for the answer: it gets the button's id, or the word
 for what happened instead. When the program that posted a notice exits,
 the notice stays in your list without its buttons, since nobody would
 hear the answer.
+
+## What you see
+
+**The bell.** Click it to open the list; opening it marks every notice
+as seen. Click it again, click anywhere else, or press Escape to close
+it.
+
+**Banners.** A notice of urgency `normal` shows as a banner under the
+top bar at the right: which application it came from (its name and
+icon from the application's description, never from the notice), how
+long ago, the title, the first two lines of the body, a progress bar if
+it has one, and its buttons.
+
+- It hides after about five seconds, or fifteen when it asks a
+  question (it has buttons). While the pointer is over it, it waits. A `critical` notice's banner stays until you close it.
+- At most three show at once, the newest on top; more wait their turn.
+- The cross hides the banner; the notice stays in the list, unread.
+- A button answers the program that asked, and the banner goes.
+- A click on the rest of the banner brings its application up (as the
+  dock does), marks the notice read, and hides the banner.
+- A `low` notice never has a banner: it is in the list only. Nor does a
+  notice that arrives while the list is open: you see it there.
+- A notice updated in place by its key (a progress moving) changes its
+  banner where it is, without starting its time again. One whose
+  banner has gone does not show again, unless it became a question (it
+  gained buttons) or more urgent.
+- A notice that is answered, dismissed, cleared or expired loses its
+  banner at once.
+
+Banners float above every window, and never take the keyboard: typing
+goes on in the window you were typing in, and a click beside a banner
+reaches the window under it. While the sign-in form is on the screen
+no banner is shown at all, so nothing can sit over it or look like part
+of it.
+
+**The list.** The newest first, each with the same parts as a banner
+and a cross that clears it, and "Clear all" at the top. "No notices"
+when there are none. Long lists scroll with the wheel. A click on an
+entry brings its application up and closes the list. A notice's
+buttons are there only while the program that posted it is running.
 
 ## The commands
 
@@ -117,7 +163,9 @@ capability. Nothing is printed or logged in the notice's place.
 **The control end.** `notice-changes` answers `{ serial, unread, live }`
 and can wait for the serial to move, so a reader learns of a new notice
 the moment it is posted, or asks once per tick at no cost beyond the
-question.
+question. The top bar asks on its tick, every tenth of a second, and
+reads the list only when the serial moved: a banner is up within a
+tick of the send.
 
 **History.** The service writes the whole list to
 `state/notices/history.msh` in your home a quarter of a second after a
@@ -132,8 +180,11 @@ title or a body.
 
 ## Known limits and bugs
 
-- Nothing draws the list yet: the bell, the list and banners in the top
-  bar are the next part.
+- The list is moved through with the wheel; there is no scroll bar to
+  drag and no keyboard movement inside it yet.
+- If the notice service stops, the bell stays without a number until
+  the session is started again: the bar cannot get a new end to it
+  (the top bar's line in the log says so).
 - There is no machine-wide hub yet: the system's own notices (a network
   joined, a unit that failed, a full home) and notices from your
   sessions on other machines are later parts. So is a notice set for a

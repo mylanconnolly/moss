@@ -14,6 +14,7 @@ const ui = @import("mosslib").ui;
 const wf = @import("windowframe.zig");
 const menuctl = @import("menuctl.zig");
 const core = @import("guicmds.zig");
+const notices = @import("barnotices.zig");
 const R_UI = core.R_UI;
 const Value = core.Value;
 const declareStrut = core.declareStrut;
@@ -272,8 +273,16 @@ fn renderBar(tree: Value) void {
     }
     // Drop the date first, then the clock, instead of overlapping menus
     // when large text or a narrow display leaves insufficient space.
+    // The notices' bell, rightmost, by the clock (when the bar was given
+    // the notice service's control end).
+    var right_edge = wf.win_w -| menu_hpad;
+    if (notices.active()) {
+        const bw = notices.bellWidth(menu_hpad);
+        right_edge -|= bw;
+        notices.drawBell(right_edge, wf.win_h, menu_hpad);
+    }
     if (rec.get("right")) |rv| if (rv == .list) {
-        var rx = wf.win_w -| menu_hpad;
+        var rx = right_edge;
         var i = rv.list.len;
         while (i > 0) {
             i -= 1;
@@ -538,6 +547,7 @@ fn logPopup(p: *const Popup, level: usize) void {
 
 /// Open a bar menu's dropdown under its title.
 fn openPopup(m: MenuHit) void {
+    notices.closeList();
     closeLevelsFrom(0);
     const p = &pops[0];
     pop_item_h = ui.paint.menuRowHeight(wf.brush());
@@ -667,6 +677,8 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
     declareGround();
     defer wf.closeSurface();
     defer closeLevelsFrom(0);
+    notices.setup(core.log_h, core.output_control);
+    defer notices.closeAll();
 
     var state = init_state;
     var tree = try it.callValue(view, &.{state}, null, null);
@@ -683,6 +695,8 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
             wf.win_h = barHeight();
             if (!wf.replaceStrutSurface(core.output_control, shared.strut_top)) return it.fail("gui: cannot resize desktop chrome", .{});
             _ = usys.callTyped(shared.GpuReq, shared.GpuResp, core.output_control, .{ .menu_bar = .{ .surface = wf.surf } }, 0);
+            notices.closeList();
+            notices.relayout();
             announced = false;
             bar_dirty = true;
         }
@@ -719,11 +733,18 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                 var mb: [64]u8 = undefined;
                 _ = usys.log(core.log_h, std.fmt.bufPrint(&mb, "topbar: menu {s} cx={d} cy={d}", .{ m.id, m.bx + m.bw / 2, wf.win_h / 2 }) catch "topbar: menu");
             }
+            notices.logBell(wf.win_h / 2);
             announced = true;
         }
         var selected: ?Selected = null;
         var pressed: ?[]const u8 = null;
         input: while (true) {
+            // The notice service, asked at most once a tick (one call
+            // when nothing changed): banners come and go on its answer.
+            if (notices.service()) {
+                bar_dirty = true;
+                break :input;
+            }
             const ev = wf.nextInput() orelse return it.fail("gui: the display channel closed", .{});
             if (ev.kind == 2 or ev.kind == 7) {
                 clock_ticks += 1;
@@ -744,6 +765,10 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                 break :input;
             }
             if (ev.kind == 4) {
+                if (ev.ch == 0 and notices.focusLost(ev.surface)) {
+                    bar_dirty = true;
+                    break :input;
+                }
                 if (ev.ch == 0) {
                     wf.ptr_down = false;
                     // The dropdown losing the focus is a click elsewhere: the
@@ -763,6 +788,14 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                 const press = down and !wf.ptr_down;
                 wf.ptr_down = down;
                 const wheel = shared.ptrWheel(ev.btn);
+                if (notices.owns(ev.surface)) {
+                    wf.ptr_down = false;
+                    if (notices.pointer(ev.surface, ev.screen_x, ev.screen_y, ev.x, ev.y, ev.btn) == .bell) {
+                        bar_dirty = true;
+                        break :input;
+                    }
+                    continue;
+                }
                 if (popupOf(ev.surface)) |p| {
                     const local_y = if (ev.screen_y) |sy| sy -| p.y else ev.y;
                     if (wheel != 0) {
@@ -789,6 +822,12 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                         .none => {},
                     }
                 } else if (ev.surface == wf.surf and (press or (anyOpen() and !down))) {
+                    if (press and notices.bellHit(ev.x)) {
+                        if (anyOpen()) dismissPopup(false);
+                        notices.toggleList();
+                        bar_dirty = true;
+                        break :input;
+                    }
                     if (press and !anyOpen() and buttonAt(ev.x) != null) {
                         pressed = buttonAt(ev.x);
                         break :input;
@@ -803,6 +842,10 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
                     break :input;
                 }
                 continue;
+            }
+            if (ev.kind == 0 and notices.key(ev.ch)) {
+                bar_dirty = true;
+                break :input;
             }
             if (ev.kind == 0 and ev.ch == shared.keyboard.launcher) {
                 if (anyOpen()) dismissPopup(false);

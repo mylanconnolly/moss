@@ -22,3 +22,11 @@ in project documentation and other branding materials.
 Native callers use `shared.gui.icons.Icon.moss`, or parse the name `"moss"` with
 `shared.gui.icons.parse`. Both the GUI and exported SVG use this one asset; there
 is no separately maintained bitmap or path copy.
+
+## The bell
+
+[`bell.svg`](bell.svg) is the top bar's notice bell (2026-12-10): drawn for
+this project in the same manner as the Phosphor Regular set (a 256-unit view
+box, rounded 16-unit strokes, `currentColor`), since the subset moss carries
+has no bell and nothing is fetched to add one. A dome with straight sides, a
+rim, a clapper below and a stem above. The project's license.

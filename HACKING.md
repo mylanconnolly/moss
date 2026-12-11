@@ -208,6 +208,10 @@ serves only badges it minted, and replies to everything by its recv
 token (it holds waits). A unit that should exist only in a drill's
 session says `drill: true` and is kept only in a session whose manager
 has `arg` bit 0x400 (`usersvc-notices`).
+The compositor's top layer (`GpuReq.top_layer`) is granted only on the
+seat's control endpoint, to a titleless surface the caller made on its
+ordinary channel; it is never focused and is not shown while a trusted
+surface is up. The bar's banners are its only users.
 Inside a GUI program's `update`, `echo` output is discarded (the runtime
 drops the interpreter's output between events), so a diagnostic there
 says nothing: log from the Zig command the script calls, or `echo`

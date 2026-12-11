@@ -1063,7 +1063,7 @@ fn guishellTestWorker(_: u64) void {
 /// its session; the next finds (or, for bob, does not find) what the
 /// last one kept. Three desktops come up and go: past the minute.
 fn noticesTestWorker(_: u64) void {
-    systemDrillWithin("notices", 240);
+    systemDrillWithin("notices", 360);
 }
 /// The non-admin settings drill: the same guishell profile (via -append),
 /// but the host signs in as bob (no `admin: true`), so the session's conf

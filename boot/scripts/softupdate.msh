@@ -84,6 +84,15 @@ def said [text, state] {
   $state
 }
 
+# A notice, as this unit (one notice, updated in place by its key). No
+# button: a notice's button answers a program waiting for it, and this
+# window waits for nobody; its own Restart is the way. A session that
+# gave this unit no notice service gets none, and the window says it
+# anyway.
+def tell [title, body] {
+  try { notice-send $title $body { key: "update", icon: "arrow-clockwise" } }
+}
+
 def vouched [signed] {
   if $signed { "Signed by this system's update key." } else { "NOT signed: this system takes unsigned updates, and nobody vouches for this one." }
 }
@@ -189,6 +198,7 @@ let final = (gui {
                   ok $o => (if $o.manifest.build <= $state.mine.build {
                       said ("nothing newer than " + $state.mine.version) ($state | merge { phase: "current", offer: $o, again: false })
                     } else {
+                      tell ("moss " + $o.manifest.version + " is available") "Software Update can install it."
                       said ("offered " + $o.manifest.version) ($state | merge { phase: "offer", offer: $o, again: false })
                     })
                   err $why => (said ("not checked: " + $why) ($state | merge { phase: "idle", note: $why, again: false }))
@@ -205,7 +215,10 @@ let final = (gui {
                 }
               }
               "applying" => (match (update-apply $state.dir) {
-                  ok _ => (said ("installed " + $state.offer.manifest.version) ($state | merge { phase: "installed", again: false }))
+                  ok _ => {
+                    tell ("moss " + $state.offer.manifest.version + " is installed") "Restart to run it: Software Update has a Restart button."
+                    said ("installed " + $state.offer.manifest.version) ($state | merge { phase: "installed", again: false })
+                  }
                   err $why => (said ("not installed: " + $why) ($state | merge { phase: "failed", note: $why, again: false }))
                 })
               _ => ($state | merge { again: false })

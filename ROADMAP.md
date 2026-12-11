@@ -281,6 +281,34 @@ window of ours has been looked at only at the size it opens at (Demo
 and the Settings forms stay at the top, which may be right for a
 form); a window cannot say how small it may be made.
 
+**Notices, round 2 of 6: the bell, banners and the list (2026-12-10).**
+The top bar draws the session's notices: a bell by the clock with the
+count of notices in the list (accent while any are unread, muted when
+seen, nothing when empty), banners at the top right for new `normal` and
+`critical` notices (five seconds, fifteen with buttons, the pointer stops
+the time, three at most, newest on top; `critical` stays), and the list under the bell
+(newest first, a cross to clear, Clear all, buttons while the poster
+lives, a click opens the application). The bar holds `noticectl` and
+asks `changes` on its 100 ms tick (DESIGN: Notices on the screen). The
+compositor has a **top layer**: `top_layer`, the control endpoint's to
+grant, refused to an ordinary client; above every window, never focused,
+hit on its own area only, and not shown at all while a trusted surface
+(the login form) is up. An update by key changes a showing banner in
+place without restarting its time, and shows a gone one again only if it
+became more urgent or gained buttons. Software Update posts when an
+update is offered and when one is installed. The `notices` drill now
+clicks a banner's button, waits a banner out, opens the list from the
+bell and clears it, at 1.5x and 1.0x, with pictures kept; `comp` checks
+the layer's refusal. Open in round 2: the bar's dropdowns and the
+launcher are not in the top layer (they take the focus, which the layer
+never does); the list moves by the wheel only, no keyboard or dragged
+scroll bar; if the notice service stops the bar shows a muted bell until
+the next session, because an end can only be had by introduction and
+init cannot tell which unit asks on its unbadged front channel (a front
+channel badged per unit would let init re-introduce, authorised by the
+unit file: the clean fix); the notice service now starts with every
+graphical session, pulled up by the bar's give.
+
 **Notices, round 1 of 6 (2026-12-10, agreed with the user: a
 notification system in six rounds).** Each graphical session has a
 notice service (`noticesvc`) that owns the user's list: who posted each
@@ -312,10 +340,8 @@ sees none of it. Found: init's `logLine` wrote past its line for a long
 prefix, and killed the session's init; and a held wait took a token-0
 reply meant for another caller (the service now always replies by
 token).
-The remaining rounds, in order: **2** the top bar draws a bell with the
-unread count, the list and banners (a banner hides after a while; the
-notice stays), as the service's one display client, with a compositor
-top layer for banners over windows; **3** the Terminal posts when a long
+The remaining rounds, in order: **2** (landed, above) the bar's bell,
+banners and list, and the compositor's top layer; **3** the Terminal posts when a long
 command ends, and Settings gets a Notices tab (mutes, do-not-disturb);
 **4** a notice hub per machine, to which system services post the facts
 they own (a network joined or lost, a unit that failed, a home nearly
@@ -5642,6 +5668,12 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Notices, round 2: the bell, banners, the list and a top layer
+  (2026-12-10).** The top bar is the notice service's display client;
+  the compositor has a top layer only its control endpoint grants, never
+  focused, hidden while the login form is up. Open ("Notices, round 2 of
+  6"); DESIGN, "Notices on the screen".
 
 - ✅ **Notices, round 1: the service, and who is posting (2026-12-10).**
   A notice service per graphical session, the `notices` and

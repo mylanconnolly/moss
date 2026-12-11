@@ -231,6 +231,18 @@ fn menuProbe(control: u64, log_h: u64) void {
     demand(call(control, .{ .menu_restore = .{ .token = third } }) == .gpu_err);
     demand(call(disp, .{ .destroy_surface = .{ .surface = reused } }) == .ok);
     _ = usys.log(log_h, "comp: menu authority, disabled actions and stale tokens verified");
+    // The top layer is the control endpoint's to grant, and only to
+    // titleless chrome: an ordinary client asking for it is refused (not
+    // made an ordinary surface quietly), and so is a titled window.
+    const banner = probeSurface();
+    const window_probe = probeSurface();
+    title(window_probe, "Layer Probe");
+    demand(call(disp, .{ .top_layer = .{ .surface = banner } }) == .gpu_err);
+    demand(call(control, .{ .top_layer = .{ .surface = window_probe } }) == .gpu_err);
+    demand(call(control, .{ .top_layer = .{ .surface = banner } }) == .ok);
+    demand(call(disp, .{ .destroy_surface = .{ .surface = banner } }) == .ok);
+    demand(call(disp, .{ .destroy_surface = .{ .surface = window_probe } }) == .ok);
+    _ = usys.log(log_h, "compcli: top layer refused to a client, granted to chrome");
 }
 
 export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {

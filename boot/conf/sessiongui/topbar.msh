@@ -4,6 +4,9 @@
 # manager forwarded (`session: true`) and a read-only view of the home (to
 # read the user's saved appearance/locale), plus the session's own init front
 # channel (`init: self`) so its "Settings…" can launch the settings app.
+# It is the notice service's one display client: `noticectl`, the
+# control end, from which it draws the bell, the banners and the list.
+# (So the notice service starts with the session, pulled up by this give.)
 {
   image:     mshrun
   script:    scripts/dtopbar.msh
@@ -20,5 +23,6 @@
     { tag: conf, session: true, optional: true }
     { tag: view, fs: "", ro: true }
     { tag: init, self: true }
+    { tag: noticectl, unit: noticesvc, control: true }
   ]
 }

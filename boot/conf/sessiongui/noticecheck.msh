@@ -3,6 +3,9 @@
 # (`drill: true`), eager, and essential, so its end is the session's.
 # It holds the notice service as itself, and this init, to ask for the
 # service's channel by name and be refused, and to start noticepress.
+# And the session's display, font and display control: with them it
+# sets the session's text scale to 1.0 for the second look at the bar's
+# banners and list (`sessionfont`, as Settings does), and back.
 {
   image:     mshrun
   script:    scripts/noticecheck.msh
@@ -14,5 +17,8 @@
   give: [
     { tag: notices, unit: noticesvc }
     { tag: init, self: true }
+    { tag: display, session: true }
+    { tag: display_control, session: true }
+    { tag: font, session: true }
   ]
 }
