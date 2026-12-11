@@ -33,7 +33,11 @@
 //!  - A grant is dropped when its domain is destroyed, not when it
 //!    hands its device on.
 //!  - The IOMMU raises no interrupt the tree describes: refusals are
-//!    noticed by `poll`, once a second from the clock tick, and logged.
+//!    noticed by `poll` from the clock tick (every tick for the first
+//!    seconds of boot, when the bootloader's devices and the first
+//!    drivers' bring-up are what could be refused; once a second
+//!    after) and logged with the grants nearest the refused address
+//!    and whose they are.
 //!
 //! The table is read by the IOMMU straight from memory, behind the
 //! CPU's caches: every write to it is cleaned to memory before use.
@@ -41,6 +45,7 @@
 //! Ethernet controller's DMA at all (the vendor tree attaches it only
 //! to RP1's camera and display blocks).
 
+const std = @import("std");
 const dt = @import("shared").dt;
 const lock = @import("../../lock.zig");
 const log = @import("../../log.zig");
@@ -107,8 +112,27 @@ var top_pa: u64 = 0;
 pub var on = false;
 /// DMA accesses refused since boot, as `poll` has noticed them.
 pub var refusals: u64 = 0;
+/// Grants made since boot (taken back or not): a refusal noticed while
+/// it is 0 came from before any driver's DMA memory existed.
+var n_granted: u64 = 0;
 
-const Grant = struct { who: ?*anyopaque = null, pa: u64 = 0, npages: u64 = 0 };
+/// A grant, with its holder's name and domain number copied in (for a
+/// refusal's report, which is made from the clock tick and must not
+/// reach into a domain that may be going away).
+const Grant = struct {
+    who: ?*anyopaque = null,
+    pa: u64 = 0,
+    npages: u64 = 0,
+    name: [16]u8 = @splat(0),
+    name_len: u8 = 0,
+    id: u32 = 0,
+
+    fn holder(g: *const Grant) []const u8 {
+        return g.name[0..g.name_len];
+    }
+};
+/// Who a grant is made for, as a refusal's report names them.
+pub const Holder = struct { name: []const u8, id: u32 };
 var grants: [128]Grant = @splat(.{});
 
 const paths = [_][]const u8{ "/axi/iommu@5100", "/axi/iommu@5200", "/axi/iommu@5280" };
@@ -248,7 +272,7 @@ pub fn reachable(pa: u64, npages: u64) bool {
 /// Grant RP1's devices the pages at `pa`, on behalf of `who`. Returns
 /// the address a device uses for the first, or null (not reachable, no
 /// room to record it, no memory for a table page).
-pub fn map(who: *anyopaque, pa: u64, npages: u64) ?u64 {
+pub fn map(who: *anyopaque, holder: Holder, pa: u64, npages: u64) ?u64 {
     if (!on or !reachable(pa, npages)) return null;
     const saved = lk.lockIrqSave();
     defer lk.unlockRestore(saved);
@@ -278,7 +302,10 @@ pub fn map(who: *anyopaque, pa: u64, npages: u64) ?u64 {
     // now, so that no zero still in the cache lands on top of what the
     // device writes later.
     clean(pa, npages * mem.page_size);
-    g.* = .{ .who = who, .pa = pa, .npages = npages };
+    g.* = .{ .who = who, .pa = pa, .npages = npages, .id = holder.id };
+    g.name_len = @intCast(@min(holder.name.len, g.name.len));
+    @memcpy(g.name[0..g.name_len], holder.name[0..g.name_len]);
+    n_granted +%= 1;
     return rp1_inbound_offset + pa;
 }
 
@@ -321,25 +348,85 @@ pub fn release(who: *anyopaque) void {
     if (any) flush();
 }
 
-/// Notice and log a refused access. From the clock tick, once a second.
+/// The grants on either side of a refused address, and one holding it
+/// (which would be this file's bug: a granted page with no entry).
+const Near = struct { below: ?Grant = null, above: ?Grant = null, inside: ?Grant = null, live: u32 = 0 };
+
+fn nearest(addr: u64) Near {
+    var n: Near = .{};
+    for (&grants) |*g| {
+        if (g.who == null) continue;
+        n.live += 1;
+        const end = g.pa + g.npages * mem.page_size;
+        if (addr >= g.pa and addr < end) {
+            n.inside = g.*;
+        } else if (end <= addr) {
+            if (n.below == null or end > n.below.?.pa + n.below.?.npages * mem.page_size) n.below = g.*;
+        } else if (n.above == null or g.pa < n.above.?.pa) {
+            n.above = g.*;
+        }
+    }
+    return n;
+}
+
+/// "3ba34000+4096 (xhci, domain 23)": one grant, for a report line.
+fn grantText(buf: []u8, g: ?Grant) []const u8 {
+    const v = g orelse return "none";
+    return std.fmt.bufPrint(buf, "{x}+{d} ({s}, domain {d})", .{ v.pa, v.npages * mem.page_size, v.holder(), v.id }) catch "?";
+}
+
+/// Notice and log a refused access. From the clock tick: every tick in
+/// the first seconds of boot, once a second after (`timer.zig`). The
+/// refusal flags are sticky, so a line covers every refusal since the
+/// last look; the address register holds one of them.
+///
+/// What the hardware says of a refusal, as far as the vendor driver
+/// (bcm2712-iommu.c) names it: the flags in the control register (no
+/// valid entry for the page; past the address cap; a write to a page
+/// whose entry is not writeable) and the violation address register.
+/// It does not say whether a refused access to an unmapped page was a
+/// read or a write: every grant here is writeable, so "write refused"
+/// never appears for a granted page, and "no grant" covers both.
 pub fn poll() void {
     if (!on) return;
     if (!lk.tryLock()) return;
     const c = rd(regs, r_ctrl);
+    if (c & ctrl_refusals == 0) {
+        lk.unlock();
+        return;
+    }
     const vio = rd(regs, r_vio_addr);
-    if (c & ctrl_refusals != 0) wr(r_ctrl, ctrl_run | (c & ctrl_refusals));
-    lk.unlock();
-    if (c & ctrl_refusals == 0) return;
-    refusals += 1;
+    wr(r_ctrl, ctrl_run | (c & ctrl_refusals));
     // The violation register is not documented. Read on the board
     // (2026-12-01): a refused access to 0x05393000 left 0x0029c980 in
-    // it, the address shifted right by five. One sample; the raw value
-    // is logged beside the guess.
-    log.warn("iommu: bcm2712: refused DMA from RP1 ({s}{s}{s} ); near address {x} (violation register {x:0>8})", .{
+    // it, the address shifted right by five. The raw value is logged
+    // beside the guess.
+    const addr = @as(u64, vio) << 5;
+    const near = nearest(addr);
+    const granted = n_granted;
+    lk.unlock();
+    // No logging under `lk`: everything is copied out first.
+    refusals += 1;
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    log.warn("iommu: bcm2712: refused DMA from RP1 ({s}{s}{s} ); near address {x} (violation register {x:0>8}, control {x:0>8}); refusal {d}", .{
         if (c & ctrl_pt_invalid != 0) " no grant for the address;" else "",
         if (c & ctrl_cap_exceeded != 0) " address past the table's reach;" else "",
         if (c & ctrl_write_violation != 0) " write refused;" else "",
-        @as(u64, vio) << 5,
+        addr,
         vio,
+        c,
+        refusals,
     });
+    if (granted == 0) {
+        log.warn("iommu: bcm2712: refusal {d}: no grant had been made yet, so it came from before any driver's DMA memory existed (a device as the bootloader left it)", .{refusals});
+    } else if (near.inside) |g| {
+        log.warn("iommu: bcm2712: refusal {d}: the address is INSIDE a grant, {s} (its entry is missing: the kernel's bug)", .{ refusals, grantText(&b1, g) });
+    } else {
+        const gap_below: u64 = if (near.below) |g| addr - (g.pa + g.npages * mem.page_size) else 0;
+        const gap_above: u64 = if (near.above) |g| g.pa - addr else 0;
+        log.warn("iommu: bcm2712: refusal {d}: {d} grants live, {d} made since boot; nearest below: {s}, ending {x} before it; nearest above: {s}, starting {x} after it", .{
+            refusals, near.live, granted, grantText(&b1, near.below), gap_below, grantText(&b2, near.above), gap_above,
+        });
+    }
 }

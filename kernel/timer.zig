@@ -25,10 +25,20 @@ pub fn handleIrq() void {
         uptime_ticks += 1;
     }
     if (cpu == 0) if (log.wakeLine()) |intid| irq.poke(intid);
-    if (cpu == 0 and uptime_ticks % ticks_per_second == 0 and @hasDecl(arch.platform, "platformDmaPoll")) arch.platform.platformDmaPoll();
+    if (cpu == 0 and dmaPollDue(uptime_ticks) and @hasDecl(arch.platform, "platformDmaPoll")) arch.platform.platformDmaPoll();
     sched.onTick(cpu == 0);
     watchCores(cpu);
     arch.timer.rearm();
+}
+
+/// When the platform's IOMMU is looked at for refused DMA (the Pi 5's,
+/// which raises no interrupt): every tick for the first seconds, when
+/// what the bootloader left running and the first drivers' bring-up
+/// are what could be refused, so that the line lands beside what caused
+/// it; once a second after. A look is one register read.
+const dma_poll_every_tick_s = 5;
+fn dmaPollDue(ticks: u64) bool {
+    return ticks <= dma_poll_every_tick_s * ticks_per_second or ticks % ticks_per_second == 0;
 }
 
 // Core 0 keeps time: if its tick stops — a spin with interrupts masked,

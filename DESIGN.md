@@ -9880,7 +9880,9 @@ the boot left it, command `0000000d` (running), its rings at
 refusal near 0x3ba35080, a read. The kernel notices refusals by
 polling the IOMMU once a second from the clock tick
 (`bcmiommu.poll`), so the line is up to a second late and the read
-happened in the second before; the address is the first controller's,
+happened in the second before (wrong, as the next boot showed: the
+first look covers everything since the IOMMU went on; see "The
+refusal at 3ba35080 outlived the fix" below); the address is the first controller's,
 in the 9 ms it ran with mastering on (the register keeps one address,
 so whether the second controller was refused too in its 280 ms is
 not known). The order was the bug: `xhci` asked `BusReq.master` and
@@ -9926,6 +9928,92 @@ enough when the bit is not yours alone.
 the HVS clock off was one line over `usys.log_line_max` (256 bytes),
 and `bufPrint` failing printed `hvs: (a line too long to log)` in its
 place. Now three lines.
+
+**The refusal at 3ba35080 outlived the fix (diagnostics, 2026-12-11).**
+The next boot showed the ordering fix working as designed (both
+controllers halted and reset, `RP1 a bus master only now: both USB
+controllers reported halted`, both controllers up, mouse and keyboard
+read) and the same line: `refused DMA from RP1 ... near address
+3ba35080 (violation register 01dd1a84)`, the address and the register
+identical to the boot before. So the ordering was right and was not
+the cause. What separates the hypotheses, as read in the code:
+
+- *Our driver's structures* (A). Reviewed against xHCI 1.2 with the
+  Pi's 64-byte contexts and 2 scratch pages, every structure lies in a
+  page of its own allocation: the table of device contexts is 17
+  entries (136 bytes) for the 16 slots CONFIG is given; the command
+  and transfer rings are 256 entries in one page with the link at
+  entry 255; the event ring is the same page size and its table says
+  256 entries (one 4096-byte segment); the event ring's table is 16
+  bytes at offset 0 of a page whose scratch list starts at 2048 (2
+  pages: 16 bytes; at most 256: 2048, the page's end); an input
+  context is 33 x 64 = 2112 bytes in a page of its own, a device
+  context 32 x 64 = 2048 in the next, the control ring and the
+  descriptor page after; an endpoint's ring and its report buffer
+  (at most 4096 bytes, checked) are two pages. Nothing reads past its
+  page, so nothing reads past its grant (grants are whole
+  allocations). Those sizes are now `mosslib.usb.xhci`, host-tested
+  with both context sizes, and `xhci` refuses to start a controller
+  whose structures would not fit (`layoutFits`).
+- *The timing*. The kernel looked once a second, on whole seconds of
+  its own uptime, which starts when its clock starts, after the IOMMU
+  is switched on (+0.555); log stamps count from power-on. Both boots'
+  lines (+1.757, +1.737) are the *first* look, and so cover everything
+  from +0.555, including +0.555 to +0.84, before `pciebrcm` ran, when
+  RP1 was whatever the bootloader left it: very likely still a bus
+  master, with both controllers running on the bootloader's rings. The
+  address is in the first controller's boot memory (its tables at
+  0x3ba0d200 and 0x3ba2d000, its dequeue at 0x3ba310d8). Neither fix
+  could reach that window: `pciebrcm` clears RP1's master bit when it
+  configures the link and only then do the USB drivers run. If so the
+  refusal is the design working (the bootloader's device confined from
+  the first instant), and the remedy is a report that says so.
+- *The Ethernet controller* (B). A third RP1 device that can master;
+  the bootloader leaves its PHY held in reset (the gem driver's note),
+  so it receives nothing, but a transmitter or a ring pointer left set
+  is not ruled out by that.
+
+What was added to tell them apart, nothing of it a behaviour change on
+QEMU:
+- `bcmiommu.poll` runs every tick for the first 5 s of uptime (one
+  register read; `timer.dmaPollDue`), once a second after, so a
+  refusal's line lands within 10 ms of its cause. A grant records its
+  holder's name and domain number (copied: the report is made from the
+  tick and must not reach into a domain being torn down), and each
+  refusal line is followed by one saying either that no grant had been
+  made yet (so it came from a device as the bootloader left it), or the
+  nearest grant below and above with whose they are and how far each is
+  from the address, or that the address is inside a grant (a missing
+  entry: the kernel's bug). The control register is logged raw. The
+  hardware does not say whether a refused access to an unmapped page
+  was a read or a write: the vendor driver names only "no valid entry",
+  "past the cap" and "write to a read-only entry", and every grant here
+  is writeable.
+- `pciebrcm` logs the root port's and RP1's command registers as the
+  bootloader left them, before it clears RP1's master bit.
+- `pciebrcm` is given RP1's Ethernet controller (optional), maps it
+  read-only just before turning mastering on, logs its network control
+  (receive, transmit enabled), configuration, DMA configuration,
+  statuses and both rings' addresses, and drops the capability. It
+  never writes it: quiescing it there would make the link's driver a
+  second writer of a device net-rp1 owns, and an early one-shot owner
+  that stops it and hands it on is the shape for that, if the lines
+  show it is needed.
+- `xhci` says, per controller (`xhci#0`, `xhci#1`: both domains are
+  `[xhci]` in the log), every DMA allocation as the controller
+  addresses it (physical + 0x10_0000_0000) and what each part holds.
+
+The lines that decide it, from the next boot: under C, a refusal at
+about +0.56..+0.84 followed by `no grant had been made yet`, and
+`RP1's command register as the bootloader left it ... 0x...146`
+(bit 2 set); under A, a refusal after `RP1 is now a bus master` with a
+nearest grant ending a few bytes before the address, its holder `xhci`
+and the `xhci#N: DMA` line naming the structure; under B, the
+Ethernet controller's receive or transmit bit set or a ring address in
+the 0x3ba3_xxxx page. **Lesson:** a sticky flag polled on a slow
+clock says "since the last look", and the first look's "since" is the
+moment the flag was armed, not a second ago; the previous round read
+the line's stamp as the time of the access.
 
 ### Time zones (as built, 2026-12-09)
 

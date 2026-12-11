@@ -426,6 +426,92 @@ pub const hid = struct {
     };
 };
 
+/// How a host controller (xHCI) driver lays out the memory the
+/// controller reads and writes, and the sizes the specification gives
+/// each structure (xHCI 1.2: 6.1 the table of device contexts, 6.2 the
+/// contexts, 6.4 the rings, 6.5 the event ring's table, 4.20 the
+/// scratch pages), so that a check can say every structure the
+/// controller may read lies inside what was granted for it. Contexts
+/// are 32 bytes, or 64 where the controller's HCCPARAMS1 says (CSZ).
+pub const xhci = struct {
+    pub const page = 4096;
+    pub const trb = 16;
+    /// A ring is one page of entries, the last a link back to the first.
+    pub const ring_entries = page / trb;
+
+    /// A device context: the slot's and 31 endpoints'.
+    pub fn deviceContextBytes(ctx_size: u64) u64 {
+        return 32 * ctx_size;
+    }
+    /// An input context: the input control context, then a device
+    /// context's 32.
+    pub fn inputContextBytes(ctx_size: u64) u64 {
+        return 33 * ctx_size;
+    }
+    /// The table of device contexts: entry 0 (the scratch list) and
+    /// one per slot enabled (CONFIG.MaxSlotsEn).
+    pub fn dcbaaBytes(slots_enabled: u64) u64 {
+        return (slots_enabled + 1) * 8;
+    }
+    /// The event ring's table: 16 bytes a segment.
+    pub fn erstBytes(segments: u64) u64 {
+        return segments * 16;
+    }
+    /// The list of scratch pages: 8 bytes each.
+    pub fn scratchListBytes(pages: u64) u64 {
+        return pages * 8;
+    }
+    /// Where in its page the driver puts the scratch list (after the
+    /// event ring's table, 64-byte aligned as the spec asks).
+    pub const scratch_list_at = 256 * 8;
+    /// Where the context the controller is told of a device with (an
+    /// input context) is read for endpoint context `dci` (1..31): one
+    /// past it, after the input control context.
+    pub fn inputEndpointAt(ctx_size: u64, dci: u64) u64 {
+        return (dci + 1) * ctx_size;
+    }
+
+    /// The driver's own layout fits: true when, with contexts of
+    /// `ctx_size` bytes, `slots_enabled` slots and `scratch` pages,
+    /// every structure is inside its page.
+    pub fn layoutFits(ctx_size: u64, slots_enabled: u64, scratch: u64) bool {
+        if (ctx_size != 32 and ctx_size != 64) return false;
+        return dcbaaBytes(slots_enabled) <= page and
+            erstBytes(1) <= scratch_list_at and
+            scratch_list_at + scratchListBytes(scratch) <= page and
+            inputContextBytes(ctx_size) <= page and
+            deviceContextBytes(ctx_size) <= page and
+            ring_entries * trb == page;
+    }
+};
+
+test "an xHCI's structures, with 32- and 64-byte contexts" {
+    // 32-byte contexts.
+    try std.testing.expectEqual(@as(u64, 1024), xhci.deviceContextBytes(32));
+    try std.testing.expectEqual(@as(u64, 1056), xhci.inputContextBytes(32));
+    // 64-byte (the Pi 5's RP1 says so): 2048 and 2112, each inside a page.
+    try std.testing.expectEqual(@as(u64, 2048), xhci.deviceContextBytes(64));
+    try std.testing.expectEqual(@as(u64, 2112), xhci.inputContextBytes(64));
+    // The last endpoint context of an input context ends at its end.
+    try std.testing.expectEqual(xhci.inputContextBytes(64), xhci.inputEndpointAt(64, 31) + 64);
+    try std.testing.expectEqual(xhci.inputContextBytes(32), xhci.inputEndpointAt(32, 31) + 32);
+    // The table for 16 slots: 17 entries.
+    try std.testing.expectEqual(@as(u64, 136), xhci.dcbaaBytes(16));
+    try std.testing.expectEqual(@as(u64, 16), xhci.erstBytes(1));
+    try std.testing.expectEqual(@as(u64, 256), xhci.ring_entries);
+    // The Pi's: 16 slots, 2 scratch pages; QEMU's: up to 64, none.
+    try std.testing.expect(xhci.layoutFits(64, 16, 2));
+    try std.testing.expect(xhci.layoutFits(32, 16, 0));
+    // The most scratch pages the driver takes, and one too many for the
+    // list's half page.
+    try std.testing.expect(xhci.layoutFits(64, 16, 256));
+    try std.testing.expect(!xhci.layoutFits(64, 16, 257));
+    // 512 slots would not fit the table's page; 255 does.
+    try std.testing.expect(xhci.layoutFits(64, 255, 2));
+    try std.testing.expect(!xhci.layoutFits(64, 512, 2));
+    try std.testing.expect(!xhci.layoutFits(48, 16, 2));
+}
+
 test "a boot keyboard's reports say which keys went down and came up" {
     var k: hid.Keyboard = .{};
     var out: [20]hid.Keyboard.Change = undefined;

@@ -17,5 +17,9 @@
     { tag: device, device: mip, optional: true }
     { tag: device, device: rp1_irqcfg, optional: true }
     { tag: device, device: rp1_msix, optional: true }
+    # RP1's Ethernet controller, read (never written) just before RP1
+    # is made a bus master: whether the bootloader left it receiving
+    # and where its rings point. Dropped after; net-rp1 owns it.
+    { tag: device, device: gem, optional: true }
   ]
 }

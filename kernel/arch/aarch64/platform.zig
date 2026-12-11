@@ -180,13 +180,15 @@ pub fn platformDeviceAllowed(pa: u64, len: u64, intid: u32) bool {
 /// A platform device's DMA, on a machine whose IOMMU does not walk the
 /// holder's page tables (the Pi 5's, see bcmiommu.zig): whether the
 /// device at `pa` is behind it, a grant of pages to such devices
-/// (null: refused), the end of every grant a domain was given, and the
-/// once-a-second look for refused accesses.
+/// (null: refused; `holder` names the domain in a refusal's report),
+/// the end of every grant a domain was given, and the look for refused
+/// accesses (from the clock tick).
 pub fn platformDmaCovers(pa: u64) bool {
     return bcmiommu.covers(pa);
 }
-pub fn platformDmaMap(who: *anyopaque, pa: u64, npages: u64) ?u64 {
-    return bcmiommu.map(who, pa, npages);
+pub const PlatformDmaHolder = bcmiommu.Holder;
+pub fn platformDmaMap(who: *anyopaque, holder: PlatformDmaHolder, pa: u64, npages: u64) ?u64 {
+    return bcmiommu.map(who, holder, pa, npages);
 }
 pub fn platformDmaUnmap(pa: u64, npages: u64) void {
     bcmiommu.unmap(pa, npages);

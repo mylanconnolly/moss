@@ -270,6 +270,10 @@ var irq_notif: u64 = 0;
 /// the controller is.
 var bus: u64 = 0;
 var rp1_source: u64 = 0;
+/// Which of the machine's controllers this is (the device's index: 0
+/// for `usb`, 1 for `usb1`): both drivers are `[xhci]` in the log, so
+/// the lines naming DMA memory say `xhci#0` or `xhci#1`.
+var which: u8 = 0;
 /// Whether the controller came up, and whether its interrupt is armed.
 var up: bool = false;
 var irq_on: bool = false;
@@ -606,6 +610,7 @@ fn bringUp() bool {
     events_va = va + 2 * 4096;
     events_dev = dev + 2 * 4096;
     const table: [*]volatile u64 = @ptrFromInt(va + 3 * 4096);
+    comptime std.debug.assert(usb.xhci.scratch_list_at == 256 * 8);
     table[0] = events_dev;
     table[1] = ring_len;
     if (scratch != 0) {
@@ -616,11 +621,23 @@ fn bringUp() bool {
         @memset(@as([*]u8, @ptrFromInt(s.data[0]))[0 .. @as(usize, scratch) * 4096], 0);
         flush(s.data[0], @as(u64, scratch) * 4096);
         for (0..scratch) |i| table[256 + i] = s.data[1] + i * 4096;
-        dcbaa[0] = dev + 3 * 4096 + 256 * 8;
+        dcbaa[0] = dev + 3 * 4096 + usb.xhci.scratch_list_at;
+        say("xhci#{d}: DMA {x}+{d}: the controller's {d} scratch pages", .{ which, s.data[1], @as(u64, scratch) * 4096, scratch });
     }
     flush(va, 4 * 4096);
 
     const slots = @min(p1 & 0xff, max_slots);
+    // Every structure the controller reads is inside its page (lib/usb's
+    // `xhci`, host-tested with both context sizes); and the memory, as
+    // the controller is to address it, said once for a refusal to be
+    // matched against (the IOMMU's report names the physical address:
+    // RP1's addresses here are that plus 0x10_0000_0000).
+    if (!usb.xhci.layoutFits(ctx_size, slots, scratch)) return failed("the controller's structures do not fit this driver's pages");
+    say("xhci#{d}: DMA {x}+16384: device-context table {x} ({d} bytes, {d} slots), command ring {x}, event ring {x} ({d} entries), its table {x} ({d} bytes), scratch list {x} ({d} bytes)", .{
+        which,                    dev,                                dev,      usb.xhci.dcbaaBytes(slots), slots,
+        dev + 4096,               dev + 2 * 4096,                     ring_len, dev + 3 * 4096,             usb.xhci.erstBytes(1),
+        dev + 3 * 4096 + 256 * 8, usb.xhci.scratchListBytes(scratch),
+    });
     r32(op + o_config).* = slots;
     r64(op + o_dcbaap).* = dev;
     r64(op + o_crcr).* = commands.dev | 1;
@@ -732,6 +749,10 @@ fn attach(port: u32) void {
         }
         d.mem_va = m.data[0];
         d.mem_dev = m.data[1];
+        say("xhci#{d}: DMA {x}+16384 for slot {d}: input context {x} ({d} bytes), device context {x} ({d} bytes), control ring {x}, descriptor page {x}", .{
+            which,            m.data[1],                             slot,                 m.data[1],            usb.xhci.inputContextBytes(ctx_size),
+            m.data[1] + 4096, usb.xhci.deviceContextBytes(ctx_size), m.data[1] + 2 * 4096, m.data[1] + 3 * 4096,
+        });
     }
     @memset(@as([*]u8, @ptrFromInt(d.mem_va))[0 .. 4 * 4096], 0);
     n_plugs += 1;
@@ -905,6 +926,9 @@ fn openIface(f: Found) bool {
         }
         d.ep_va[f.n] = m.data[0];
         d.ep_dev[f.n] = m.data[1];
+        say("xhci#{d}: DMA {x}+8192 for slot {d} endpoint {x:0>2}: ring {x}, report buffer {x} ({d} bytes)", .{
+            which, m.data[1], f.slot, i.ep, m.data[1], m.data[1] + 4096, i.max_packet,
+        });
     }
     @memset(@as([*]u8, @ptrFromInt(d.ep_va[f.n]))[0 .. 2 * 4096], 0);
     flush(d.ep_va[f.n], 2 * 4096);
@@ -1402,7 +1426,10 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     log_h = log;
     const setup = boot.take(chan_h);
     dev_h = setup.device(.xhci);
-    if (dev_h == 0) dev_h = setup.deviceAt(.xhci, 1);
+    if (dev_h == 0) {
+        dev_h = setup.deviceAt(.xhci, 1);
+        which = 1;
+    }
     if (dev_h != 0) start(&setup);
     if (arg & 0xff == 1) drill();
 

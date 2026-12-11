@@ -241,9 +241,21 @@ controllers only.** A network boot could leave RP1's Ethernet
 controller running too; waiting for the network service's report would
 hold USB (and the keyboard the passphrase is typed on) until after the
 volume is unlocked, so it is not asked for. A Pi profile that starts
-only one USB controller waits the gate's 2 s and warns. NOT YET RUN ON
-THE BOARD: whether the bootloader's controllers halt and reset cleanly,
-and whether the refusal at 3ba35080 is gone.
+only one USB controller waits the gate's 2 s and warns. Run on the
+board: the controllers halt and reset cleanly, and the refusal at
+3ba35080 is NOT gone (same address and register). (3) **Whose access
+the refusal at 3ba35080 is.** Diagnostics in place (DESIGN, "The
+refusal at 3ba35080 outlived the fix"): the IOMMU looked at every tick
+for 5 s, each refusal with the nearest grants and their holders, or
+"no grant had been made yet"; RP1's and the root port's command
+registers as the bootloader left them; RP1's Ethernet controller's
+state read (read-only) just before mastering; every `xhci#N` DMA
+allocation named. The leading reading is a bootloader-left RP1 still a
+master between the IOMMU going on (+0.555) and `pciebrcm` (+0.84),
+i.e. the design confining the bootloader's controller. If instead the
+Ethernet controller is shown live, quiescing it needs an owner: an
+early one-shot unit holding it until net-rp1, not the link's driver
+writing it.
 
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the

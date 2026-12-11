@@ -1273,7 +1273,7 @@ pub fn mapDma(d: *Domain, npages: u64) !struct { va: u64, dev: u64 } {
     // of the IOMMU's reach, or no room to record it).
     var platform_dev: ?u64 = null;
     if (has_platform_dma and d.platform_dma) {
-        platform_dev = arch.platform.platformDmaMap(@ptrCast(d), pa, npages) orelse return Error.OutOfFrames;
+        platform_dev = arch.platform.platformDmaMap(@ptrCast(d), .{ .name = d.name, .id = d.id }, pa, npages) orelse return Error.OutOfFrames;
     }
     errdefer if (has_platform_dma and platform_dev != null) arch.platform.platformDmaUnmap(pa, npages);
     const base = try reserveWindowFrom(d, dma_window_base, npages, null, true);

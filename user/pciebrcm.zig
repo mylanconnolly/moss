@@ -201,6 +201,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     base = m.data[0];
 
     if (!external) {
+        gem_h = setup.device(.gem);
         mip_h = setup.device(.mip);
         irqcfg_h = setup.device(.rp1_irqcfg);
         msix_h = setup.device(.rp1_msix);
@@ -321,9 +322,44 @@ fn master() void {
     say("inbound window 2 (high; PCI address)", reg(0x4038).*);
     say("inbound window 2 remap (bit 0 = open)", reg(0x40b4).*);
     say("bus control, as the bootloader left it", reg(misc_ctrl).*);
+    gemAsFound();
     reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_master;
     rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_master;
     say("RP1 is now a bus master; command reads", rp1Cfg(cfg_command).* & 0xffff);
+}
+
+/// RP1's Ethernet controller (Cadence's), if this program is given it:
+/// a third device of RP1's that can master, which the USB drivers'
+/// reports do not cover and whose own driver (net-rp1) starts tens of
+/// seconds later, after the volume is opened. Read, never written,
+/// just before mastering goes on: whether the bootloader left its
+/// receiver or transmitter on and where its rings point, so that a
+/// refusal the IOMMU logs can be matched to them. Mapped read-only, so
+/// nothing this program does reaches the controller, and the
+/// capability dropped after: the controller's one owner is net-rp1.
+var gem_h: u64 = 0;
+fn gemAsFound() void {
+    if (gem_h == 0) return;
+    defer {
+        _ = usys.capDrop(gem_h);
+        gem_h = 0;
+    }
+    const m = usys.mmioMapReadOnly(gem_h);
+    if (m.err != .ok) return warn("Ethernet controller: could not be mapped to be read; mapping says", @intCast(@intFromEnum(m.err)));
+    const g: [*]const volatile u32 = @ptrFromInt(m.data[0]);
+    // The vendor kernel's macb.h: network control (bit 2 receive on,
+    // bit 3 transmit on, bit 9 transmit started), network configuration,
+    // DMA configuration, receive and transmit status, the two queues'
+    // pointers (low and high halves).
+    say("Ethernet controller as the bootloader left it: network control (bit 2 receive, bit 3 transmit)", g[0x000 / 4]);
+    say("Ethernet controller: network configuration", g[0x004 / 4]);
+    say("Ethernet controller: DMA configuration", g[0x010 / 4]);
+    say("Ethernet controller: receive status", g[0x020 / 4]);
+    say("Ethernet controller: transmit status", g[0x014 / 4]);
+    say("Ethernet controller: receive ring at (low)", g[0x018 / 4]);
+    say("Ethernet controller: receive ring at (high)", g[0x4d4 / 4]);
+    say("Ethernet controller: transmit ring at (low)", g[0x01c / 4]);
+    say("Ethernet controller: transmit ring at (high)", g[0x4c8 / 4]);
 }
 
 const inbound_pci: u64 = 0x10_0000_0000;
@@ -590,6 +626,13 @@ fn configure() bool {
     reg(cfg_prefetch).* = 0x0000_fff0; // nothing prefetchable: base above limit
     reg(cfg_command).* = (reg(cfg_command).* & 0xffff) | command_memory;
 
+    // Whether the bootloader left RP1 a bus master (bit 2), and the
+    // root port forwarding its requests (bit 2 there too): the kernel
+    // switched RP1's IOMMU on with an empty table long before this
+    // program runs, so while both are set anything the bootloader left
+    // running in RP1 reaches the IOMMU and is refused (and logged).
+    say("root port's command register as the bootloader left it (bit 2: forwards DMA)", reg(cfg_command).* & 0xffff);
+    say("RP1's command register as the bootloader left it (bit 2: a bus master)", rp1Cfg(cfg_command).* & 0xffff);
     const id = rp1Cfg(cfg_id).*;
     if (id != rp1_id) {
         warn("the device behind the root port is not RP1; its id reads", id);
