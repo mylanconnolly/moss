@@ -171,6 +171,7 @@ pub const UserPerms = enum {
     data, // RW, NX
     rodata, // R, NX
     device, // MMIO for userspace drivers: RW, NX, uncached
+    device_ro, // the same, read-only: a driver that must only look
     /// A frame buffer. Mapped as a device's registers are for now:
     /// write-combining needs a PAT entry this port does not set up,
     /// and no x86 machine is given such a device yet.
@@ -184,6 +185,7 @@ pub const UserPerms = enum {
             .data => present | writable | user | nx,
             .rodata => present | user | nx,
             .device, .framebuffer => present | writable | user | nx | pcd | pwt,
+            .device_ro => present | user | nx | pcd | pwt,
             .msi_doorbell => present | writable | nx | pcd | pwt,
         };
     }

@@ -96,9 +96,11 @@ pub const Syscall = enum(u64) {
     watch_deaths = 17,
     /// cap_drop(handle): release one capability
     cap_drop = 18,
-    /// mmio_map(device_handle) -> x1 = BAR va, x2 = BAR bytes, x3 = the
-    /// function's PCI config page va, x4 = the BAR's index (device-
-    /// attribute mappings)
+    /// mmio_map(device_handle, flags) -> x1 = BAR va, x2 = BAR bytes,
+    /// x3 = the function's PCI config page va, x4 = the BAR's index
+    /// (device-attribute mappings). `flags` bit 0 (`mmio_read_only`)
+    /// maps both read-only: a store faults the caller and never
+    /// reaches the device.
     mmio_map = 19,
     /// irq_bind(device_handle, notif_handle, 0): the device's interrupt
     /// line signals the notification; the line is masked until irq_ack
@@ -315,6 +317,10 @@ pub const BusReq = union(enum(u64)) {
 /// when the line carries pulses, not a level (a message interrupt
 /// turned into a line).
 pub const platform_intid_edge: u64 = 1 << 16;
+
+/// `mmio_map`'s flags: map the device read-only, for a program that
+/// must only look (the Pi's display probe).
+pub const mmio_read_only: u64 = 1 << 0;
 
 pub const BusResp = union(enum(u64)) {
     up: void,
@@ -609,6 +615,14 @@ pub const FwReq = union(enum(u64)) {
     /// for its frame buffer, at the size the firmware itself chose.
     /// -> screen
     screen: void,
+    /// One of the firmware's clocks, by its number in the firmware's
+    /// list (4 core, 13 the HDMI encoders', 14 the pixel valves', 16
+    /// the display compositor's). A question only. -> clock
+    clock: struct { id: u64 },
+    /// 24 bytes of the monitor's EDID as the firmware read it: block
+    /// `block` from byte `at`. Block 0 is asked of the firmware when
+    /// `at` is 0 and kept for the rest. -> bytes
+    edid: struct { block: u64, at: u64 },
 };
 
 pub const FwResp = union(enum(u64)) {
@@ -626,6 +640,13 @@ pub const FwResp = union(enum(u64)) {
     /// address, and its length above bit 32. A number only: no memory
     /// comes with it. All zero when the firmware has no picture.
     screen: struct { size: u64, format: u64, where: u64 },
+    /// A clock: its rate now and the most the firmware will set, in
+    /// Hz, and its state (bit 0 on, bit 1 the firmware has no such
+    /// clock), each 0 when not answered.
+    clock: struct { hz: u64, max_hz: u64, state: u64 },
+    /// 24 bytes, little-endian in three words. Asked past the end of
+    /// a block, the rest are zero.
+    bytes: struct { a: u64, b: u64, c: u64 },
     /// The firmware did not answer.
     failed: void,
 };
@@ -910,6 +931,9 @@ pub const ImageId = enum(u64) {
     /// administrator chose and puts their machine notices in this hub,
     /// and offers this hub's to the nodes that follow it.
     hublink = 71,
+    /// A read-only look at the Raspberry Pi 5's display hardware (the
+    /// HVS and its pixel valves) as the firmware left it, to the log.
+    hvsprobe = 72,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1858,6 +1882,15 @@ pub const DeviceKind = enum(u64) {
     /// The word that goes with it is the address it was registered
     /// at, for its driver to hold against what the firmware says.
     framebuffer = 53,
+    /// The Raspberry Pi 5's display compositor (BCM2712 HVS,
+    /// `brcm,bcm2712-hvs`): its registers and the display-list memory
+    /// above them. The firmware has it scanning out its own frame
+    /// buffer when the kernel starts.
+    hvs = 54,
+    /// One of the Pi 5's two pixel valves (`brcm,bcm2712-pixelvalve0`
+    /// and `1`, in that order): the timing generator between an HVS
+    /// channel and an HDMI encoder.
+    pixelvalve = 55,
 };
 
 /// One past the highest virtio DeviceKind: pcisvc's range pre-filter for
@@ -1865,7 +1898,7 @@ pub const DeviceKind = enum(u64) {
 pub const virtio_kind_count = 19;
 
 /// One past the highest DeviceKind value: what a per-kind table holds.
-pub const device_kind_count = 54;
+pub const device_kind_count = 56;
 
 pub const BootReq = union(enum(u64)) {
     /// + cap attachment: what it is for; `kind` (DeviceKind) files a

@@ -229,6 +229,106 @@ instead of tearing), real modes. Not verified on the Pi: the
 `memcpy` scanout copy and the counts (ask the user to boot once with
 `debug=gfx` and read the `gfx: burst` and `wf: frame` lines in Logs).
 
+**The Pi's display controller, part 2: staged (2026-12-11).** What was
+read and built is DESIGN, "The Pi's display hardware". In short: the
+firmware will not give a larger picture (its frame buffer is fixed at
+640x480, 720p or 1080p on the Pi 5, and only `framebuffer_depth` and
+`framebuffer_swap` still work in config.txt), so modes and layers are
+a driver's; and the firmware leaves the HVS running, so the first
+driver adopts that pipeline instead of setting a mode. Every stage
+past the probe touches hardware with no console to see a failure by,
+so each is turned on for **one boot at a time** first, and the
+machine must come back by itself from a black screen (the recovery
+design below is part of each stage, not an extra).
+- *Stage 0, built, NOT YET RUN ON THE BOARD: the probe.* `hvsprobe`,
+  read-only by the page tables (`mmio_read_only`). The user, once, at
+  the serial shell: `call (dial hvsprobe)?`, then sends the record it
+  answers and every `hvs:` line (Logs, or the serial terminal), plus
+  the kernel's boot line `iommu: bcm2712 /axi/iommu@5200`. What they
+  settle: the stepping; which channel and pixel valve run; the
+  firmware plane's format, read and shown size, address and row
+  length; the mode on the wire and its refresh; whether the HVS is
+  already scaling 1080p up to 2160p; whether the firmware gives the
+  EDID; whether the HVS reads memory through `iommu@5200` or around
+  it. Risk: a read of an unclocked block stops the machine (only the
+  pixel valve read is exposed, and only behind a running channel);
+  nothing persists, so a power cycle is a normal boot.
+- *Recovery design (needed from stage 2 on, built with it).* Three
+  layers, each sufficient alone for a black screen. (1) **One boot
+  only.** A new settable boot flag, `try=NAME` (lib/bootflags'
+  `settable`), set with `boot-flags-next "try=hvsflip"` at the serial
+  shell or by a Settings button (an administrator's, via `sysinit`).
+  The flag rides the existing `once` mechanism: at that boot
+  `sysupdate` puts the standing flags back on the boot partition
+  before anything else, so the boot after it, however this one ends,
+  is a normal one. Init starts a unit marked `trial: NAME` only when
+  the boot's flags name it and only `after:` sysupdate has said the
+  line is settled (written and read back); otherwise the trial never
+  runs on a boot that could repeat. (2) **A marker for standing use.**
+  When the user keeps a stage as standing, the driver first writes
+  `state/display/trying.msh` (stage, build, boot) through its own
+  view, before any register write, and clears it only when the user
+  answers the "Keep this display? Reverting in 15 s" dialog drawn
+  through the new path, with input that came through it. A marker
+  found at start means the last try did not finish: the driver writes
+  nothing to the hardware and runs the firmware frame buffer path
+  instead, which its unit file names as the alternative
+  (`fallback: framebuffer`, a new key: chosen in the unit file, said
+  in the log, never silent). (3) **Later, a watchdog.** The SoC's
+  watchdog (`brcm,bcm2835-pm`) under a userspace driver that the
+  compositor feeds once per presented frame: a stuck pipeline resets
+  the machine into (1) or (2) without anyone pulling power. A
+  config.txt experiment (32-bit pixels, say) uses the firmware's own
+  one-shot instead: `tryboot.txt`, loaded once when the firmware's
+  reboot flag is set (mailbox `SET_REBOOT_FLAGS`, vendor tag
+  0x00038064, not confirmed here) and forgotten at power-off;
+  `sysupdate` would write tryboot.txt and `vcfw` set the flag.
+- *Stage 1 (optional, small): 32-bit firmware pixels.* config.txt
+  `framebuffer_depth=32` and `framebuffer_ignore_alpha=1` take the
+  5-6-5 packing out of every copied pixel. Needs: the probe's plane
+  address first (does a 8.3 MB buffer still start at 0x3f800000, the
+  address `dtsvc` registers?); `sysupdate` able to write config.txt
+  (today `update` writes only the kernel and the flags); turned on by
+  tryboot first. If stage 2 lands soon this is moot: the driver's own
+  buffers are 32-bit.
+- *Stage 2: adopt the HVS, page flip.* A driver domain (gpusvc's plain
+  mode grows a third output, or a `hvsdrv` it talks to) holds `hvs`
+  read-write and the running channel's `pixelvalve`; tells the
+  firmware to let go (`NOTIFY_DISPLAY_DONE`, through vcfw); writes a
+  new display list past word 32 with one plane on its own buffer and
+  flips by writing the channel's `lptrs` in the pixel valve's
+  vertical blank (its GIC line, SPI 101 or 110, or the frame counter
+  polled). The compositor composes into the back buffer and flips:
+  one copy (surface to buffer) instead of two, and no tearing. Needs:
+  two 1920x1080x4 buffers the HVS can read as one linear range each,
+  which means either 8.3 MB physically contiguous (dma_alloc gives 64
+  pages a call) or the kernel mapping the driver's scattered grants
+  into `iommu@5200` contiguously (the DMA trust design: the kernel
+  owns that IOMMU, and would then confine the HVS to the driver's
+  pages; switching it on must keep the firmware plane's pages mapped
+  until the first flip). From the user: one trial boot, then one
+  standing boot with the keep dialog. Risk: a wrong list is a black
+  or garbled screen for that boot; layer (1) brings the next back.
+- *Stage 3: the hardware pointer.* A second plane in the same list
+  (64x64 ARGB at the pointer); a move rewrites that plane's position
+  word in the live list (vc4's async update does the same), so moving
+  the pointer costs no composition at all. Small once stage 2 runs.
+- *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
+  already at 3840x2160 with the HVS scaling.* Then the plane goes
+  3840x2160 unscaled and nothing below the HVS changes. Needs the
+  compositor's limits raised (`shared/display.zig` max 1920x1200, the
+  scanout surface size in kernel/ipc.zig), 33 MB buffers, and text
+  at 2.0x: 4x the pixels per damaged area, which the part 1 numbers
+  say is affordable for typing and pointer work and heavy for window
+  drags (2.5M px per six steps becomes ~10M). If the HDMI runs 1080p
+  (the monitor scaling), 4K and 1440p need stage 5.
+- *Stage 5: real mode setting.* Pixel valve timings, the HDMI encoder
+  and PHY (vc4_hdmi.c and vc4_hdmi_phy.c's vc6 parts), the two HDMI
+  clocks set through the firmware's clock interface, hot-plug, EDID
+  over DDC (`brcmstb-i2c`) unless the firmware's tag answers,
+  infoframes, and for 4K60 HDMI 2.0 scrambling. The large one; every
+  mode change a trial first, with the keep dialog.
+
 **Near-term priorities (2026-09-12).** Complete the shared GUI foundations
 and text interaction first: the "Unified GUI framework and polish" and
 "GUI editing residuals" work below, plus the existing terminal-tabs arc.

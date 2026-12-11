@@ -117,6 +117,17 @@ const known_paths = [_]KnownPath{
     // read on the board, not here.
     .{ .path = "/axi/pcie@1000120000/rp1/usb@200000", .kind = .xhci, .rp1_source = 31 },
     .{ .path = "/axi/pcie@1000120000/rp1/usb@300000", .kind = .xhci, .rp1_source = 36 },
+    // The display hardware the firmware leaves scanning out its frame
+    // buffer: the compositor (HVS: registers and display-list memory,
+    // 0x1a000 bytes) and its two pixel valves, the first then the
+    // second (each one page). The tree marks them disabled, the
+    // firmware's word to Linux. Registered so that a unit can be given
+    // them; only the display probe's (hvsprobe.msh, started by hand)
+    // asks, and it maps them read-only. Their interrupts are not
+    // handed over: nothing here waits on one yet.
+    .{ .path = "/hvs@107c580000", .kind = .hvs },
+    .{ .path = "/soc@107c000000/pixelvalve@7c410000", .kind = .pixelvalve },
+    .{ .path = "/soc@107c000000/pixelvalve@7c411000", .kind = .pixelvalve },
 };
 
 /// RP1's interrupts. RP1 sends its source n as message n (its driver

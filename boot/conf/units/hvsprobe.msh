@@ -1,0 +1,21 @@
+# The display probe (Raspberry Pi 5): a read-only look at the display
+# hardware the firmware left running (the HVS, the pixel valve behind
+# each running channel, the firmware's display clocks, the monitor's
+# EDID) written to the log under `hvs:`, then idle. Started only by
+# hand: it is in no profile and no unit gives it, so no boot runs it.
+# At the machine's shell: `call (dial hvsprobe)?`.
+# It is the only unit given the `hvs` and `pixelvalve` devices, and the
+# kernel maps them read-only for it (mmio_read_only); the firmware's
+# clocks and EDID are questions to the firmware's driver, which holds
+# the mailbox. On any other machine the devices are absent and the dial
+# is refused. DESIGN, "The Pi's display hardware", has why and what next.
+{
+  image:  hvsprobe
+  budget: { user: 2mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: device, device: pixelvalve, optional: true }
+    { tag: device, device: pixelvalve, index: 1, optional: true }
+    { tag: firmware, unit: firmware }
+  ]
+}

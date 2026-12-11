@@ -9508,6 +9508,126 @@ painted under opaque ones. A self-check that recomposes everything and
 compares is what makes cutting work safe: every partial-update change
 here was run against it.
 
+### The Pi's display hardware (as found, and a probe, 2026-12-11)
+
+Part 2 of the display work: a userspace driver for the Pi 5's display
+controller, for a hardware pointer, a page flip instead of a copy, and
+then real modes. No 3D (V3D) work. This section is what was read
+first, what was built (a read-only probe, run on no board yet), and
+why the plan in ROADMAP (Open, "The Pi's display controller") is
+staged as it is.
+
+**What the screen is today.** `dtsvc` registers the firmware's frame
+buffer as a `framebuffer` device at a fixed place (the last 8 MB below
+1 GB; `registerScreen`), `vcfw` answers `FwReq.screen` from the
+mailbox, and `gpusvc` in its plain mode checks the two agree and
+copies each finished rectangle into it (`plainStart`, `copyOut`). The
+mode list has one entry, the firmware's size (gpusvc's display
+protocol answers index 0 only), which is why Settings offers 1920x1080
+alone. The board's own answer (ROADMAP, 2026-12-07): 1920x1080, 3840
+bytes a row, so **16 bits a pixel** (the image's config.txt does not
+say `framebuffer_depth=32`): every copied pixel is also packed to
+5-6-5.
+
+**What the firmware will do without a driver: no bigger picture.** The
+firmware's engineers (raspberrypi/firmware#1904) say the Pi 5's
+firmware picture is the bootloader's diagnostic screen, kept "for test
+purposes": its size is 640x480, 720p or 1080p and is not
+configurable; `framebuffer_depth` and `framebuffer_swap` are the only
+config.txt keys it still honours; the firmware-side display driver
+(the one `hdmi_group`/`hdmi_mode`/`hdmi_cvt`, and the firmware-KMS tags,
+would drive) "has never been supported on pi5". The tree's
+`firmwarekms` node (`raspberrypi,rpi-firmware-kms-2712`) is that
+unsupported path. So a 4K or 1440p firmware frame buffer by
+configuration is not to be had, and nothing was built for it.
+Circle's notes on this board agree (no configuration in config.txt,
+the application cannot set the resolution). Not confirmed: whether the
+mailbox's `GET_EDID_BLOCK` (0x00030020) answers on the Pi 5; the probe
+asks it.
+
+**The hardware (BCM2712, the devicetree in tools/testdata/rpi5, and
+Linux 7.3's vc4 driver, which supports this chip):**
+
+| Block | Node | Registers | Interrupt |
+|---|---|---|---|
+| HVS (compositor, "generation 6") | `/hvs@107c580000` | 0x10_7c58_0000, 0x1a000 (display list memory from +0x4000) | three end-of-frame lines on the L2 controller at 0x7c502000 |
+| pixel valve 0 / 1 | `/soc@107c000000/pixelvalve@7c410000`, `@7c411000` | 0x10_7c41_0000 / 0x10_7c41_1000, 0x100 | GIC SPI 101 / 110 |
+| HDMI 0 / 1 | `hdmi@7c701400`, `hdmi@7c706400` | nine ranges each (core, DVP, PHY, RM, packet, metadata, CSC, CEC, HD) | HPD and CEC on the L2 controller at 0x7d510600 |
+| DDC (EDID) | `i2c@7d508200`, `i2c@7d508280` | `brcm,brcmstb-i2c` | via 0x7d508380 |
+
+All are `status = "disabled"` (the firmware's word to Linux). HVS
+channel n feeds pixel valve n, valve n feeds HDMI n (vc4_crtc.c's
+bcm2712 data). The clocks are the firmware's (`raspberrypi,
+firmware-clocks`): the HVS takes 4 (core) and 16 (disp), the HDMI
+blocks 13 (m2mc) and 14 (pixel-bvb). Linux sets them through the
+mailbox clock interface; there is no PLL to program from here. The HVS
+sits behind `iommu@5200` (its `iommus`), one of the three Broadcom
+IOMMUs the kernel owns (`bcmiommu`), which at boot logs its state
+(`iommu: bcm2712 /axi/iommu@5200: ... bypass=...`). Two steppings of
+the HVS (version 0x53, C; 0x54, D) put the per-channel registers in
+different places; `lib/hvs.zig` has both. For scale, Linux's pieces:
+vc4_hvs.c 1,817 lines, vc4_plane.c 2,620, vc4_crtc.c 1,542, vc4_kms.c
+1,194, vc4_hdmi.c 3,519, vc4_hdmi_phy.c 1,205 (all generations; the
+HDMI and its PHY are the bulk of a mode set).
+
+**What the firmware leaves, and why that is the valuable fact.** At
+hand-off the HVS is running a display list the firmware wrote in the
+first 32 words of its memory (vc4's `HVS_BOOTLOADER_DLIST_END`), with
+one plane reading the frame buffer, a pixel valve producing the
+timing and an HDMI encoder sending it. Linux tells the firmware to let
+go (`NOTIFY_DISPLAY_DONE`) and tears all of it down for a full mode
+set. A moss driver can instead **adopt** it: write a new display list
+elsewhere in the memory and point the channel at it (`lptrs`, which
+the HVS takes at the next frame: vc4's `vc4_hvs_install_dlist`). That
+is a page flip, and a second plane is a hardware pointer, with no
+clock, PHY or encoder touched. Whether the firmware's HDMI mode is
+1080p (the monitor scaling it) or already 2160p (the HVS scaling the
+1080p plane) is not known, and decides how far adoption alone goes:
+in the second case a 4K desktop is a 3840x2160 plane, not a mode set.
+
+**Built: the probe, read-only by the page tables.**
+- `mmio_map` takes a flag, `mmio_read_only`: the device's pages are
+  mapped without write permission (a new `UserPerms.device_ro` on both
+  ports). A store faults the program and never reaches the device.
+  The kernel does not decide who may only look; a program asks, and
+  the page tables hold it to that.
+- Two device kinds, `hvs` and `pixelvalve`, registered by `dtsvc` from
+  the nodes above (paths checked against the board's blob). Their
+  interrupts are not taken. Registering touches no register.
+- `vcfw` answers two more questions, numbers only: `FwReq.clock`
+  (state, rate and maximum of any firmware clock) and `FwReq.edid`
+  (24 bytes of an EDID block per call, from the firmware's
+  `GET_EDID_BLOCK`). It still sets no display clock.
+- `hvsprobe` (user/hvsprobe.zig, unit hvsprobe.msh): in no profile and
+  given by no unit, so no boot starts it; at the machine's shell
+  `call (dial hvsprobe)?` starts it and asks for one look. It asks the
+  firmware for the four display clocks and the EDID (logged as hex and
+  decoded by `lib/edid.zig`); reads the HVS only if the firmware does
+  not say its clock is off and its version is one it knows; logs the
+  global registers, each channel's control/status/list pointers, and
+  for a running channel its display list word by word and decoded
+  (`lib/hvs.zig`: format, order, read size, shown size and place,
+  address as the HVS sees it, bytes a row); counts frames over half a
+  second for the refresh; and last, after three seconds in which the
+  log keeper writes all of that, reads the pixel valve behind each
+  running channel, and only that one, with a warning line first
+  saying that a stop there means the block was not clocked. It
+  answers a short record and stays up (exiting would read to init as
+  a failure). The decoder is host-tested against display lists built
+  the way vc4's `vc6_plane_mode_set` writes them, the register
+  offsets against vc4_regs.h's constants for both steppings, and the
+  answer against the shell's data reader. Not run on a board.
+- No HDMI register is read: the HDMI blocks' clocks and power are not
+  known to be on (Linux powers the block before it reads it), and a
+  read of an unclocked block can stop the machine.
+
+**Lesson (from reading, before any code).** The question "can the
+firmware give a bigger frame buffer" had a two-line answer from the
+firmware's engineers that saved a config experiment with no recovery.
+And the most useful thing on the board is not a register map but its
+state: the pipeline already runs, so the first driver is an adoption,
+and the first program is one that looks.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

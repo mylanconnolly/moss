@@ -5,6 +5,7 @@
 
 pub const editor = @import("editor.zig");
 pub const edid = @import("edid.zig");
+pub const hvs = @import("hvs.zig");
 pub const ui = @import("ui.zig");
 pub const brotli = @import("brotli.zig");
 pub const dns = @import("dns.zig");
@@ -59,6 +60,7 @@ test {
     _ = hub;
     _ = editor;
     _ = edid;
+    _ = hvs;
     _ = ui;
     _ = brotli;
     _ = dns;

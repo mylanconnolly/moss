@@ -1194,6 +1194,12 @@ pub fn mapMmio(d: *Domain, base_pa: u64, pages: u64) !u64 {
     return mapFrames(d, base_pa, pages, .device);
 }
 
+/// Map a device's registers read-only (`mmio_read_only`): a store
+/// faults the domain and never reaches the device.
+pub fn mapMmioReadOnly(d: *Domain, base_pa: u64, pages: u64) !u64 {
+    return mapFrames(d, base_pa, pages, .device_ro);
+}
+
 /// Map a frame buffer device's memory: unowned as MMIO is, and mapped
 /// as memory that is not cached rather than as registers.
 pub fn mapFramebuffer(d: *Domain, base_pa: u64, pages: u64) !u64 {

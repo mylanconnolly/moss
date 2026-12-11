@@ -116,9 +116,14 @@ fn sysMmioMap(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const dev = &pci.devices[idx];
     if (dev.bar_len == 0) return errno(.bad_state);
     const pages = (dev.bar_len + 4095) / 4096;
-    const va = (if (dev.kind == .framebuffer) domain.mapFramebuffer(d, dev.bar_pa, pages) else domain.mapMmio(d, dev.bar_pa, pages)) catch return errno(.no_space);
+    const flags = frame.arg(1);
+    if (flags & ~shared.mmio_read_only != 0) return errno(.bad_arg);
+    // Read-only is the caller's to ask and the page tables' to hold:
+    // whatever the program then does, no store of its reaches the device.
+    const ro = flags & shared.mmio_read_only != 0;
+    const va = (if (ro) domain.mapMmioReadOnly(d, dev.bar_pa, pages) else if (dev.kind == .framebuffer) domain.mapFramebuffer(d, dev.bar_pa, pages) else domain.mapMmio(d, dev.bar_pa, pages)) catch return errno(.no_space);
     // A platform device has no configuration space.
-    const cfg = if (dev.cfg_pa == 0) 0 else domain.mapMmio(d, dev.cfg_pa, 1) catch return errno(.no_space);
+    const cfg = if (dev.cfg_pa == 0) 0 else (if (ro) domain.mapMmioReadOnly(d, dev.cfg_pa, 1) else domain.mapMmio(d, dev.cfg_pa, 1)) catch return errno(.no_space);
     frame.set(1, va);
     frame.set(2, pages * 4096);
     frame.set(3, cfg);
@@ -242,7 +247,7 @@ fn sysPlatformRegister(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const kind = std.enums.fromInt(shared.DeviceKind, frame.arg(1)) orelse return errno(.bad_arg);
     // The platform's kinds only: a virtio kind is a PCI function's.
     switch (kind) {
-        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci, .soc_reset, .pcie_ext, .nvme, .mip, .rp1_irqcfg, .rp1_msix, .soc_gpio, .soc_pinctrl, .soc_pinctrl_d0, .sdio, .xhci, .framebuffer => {},
+        .uart, .hwrng, .gem, .pcie_brcm, .rp1_clocks, .rp1_gpio, .thermal, .rp1_pwm, .vc_mailbox, .sdhci, .soc_reset, .pcie_ext, .nvme, .mip, .rp1_irqcfg, .rp1_msix, .soc_gpio, .soc_pinctrl, .soc_pinctrl_d0, .sdio, .xhci, .framebuffer, .hvs, .pixelvalve => {},
         else => return errno(.bad_arg),
     }
     const pa = frame.arg(2);

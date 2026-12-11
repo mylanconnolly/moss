@@ -302,6 +302,12 @@ pub fn mmioMap(handle: u64) IpcResult {
     return syscall6(.mmio_map, handle, 0, 0, 0, 0, 0);
 }
 
+/// The same, read-only: a store through it faults this program and
+/// never reaches the device.
+pub fn mmioMapReadOnly(handle: u64) IpcResult {
+    return syscall6(.mmio_map, handle, shared.mmio_read_only, 0, 0, 0, 0);
+}
+
 /// device_info(device): data[0] = DeviceKind, data[1] = requester id,
 /// data[2] = BAR bytes, data[3] = the word its describer attached (a
 /// platform network card's address: `shared.macIdent`), 0 for none.

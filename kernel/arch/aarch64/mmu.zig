@@ -177,6 +177,7 @@ pub const UserPerms = enum {
     data, // RW (EL0+EL1), XN everywhere
     rodata, // R (EL0), no execute anywhere (blob grants)
     device, // MMIO for userspace drivers: Device-nGnRnE, RW, XN
+    device_ro, // the same, read-only: a driver that must only look
     /// A frame buffer: memory something else reads behind the caches.
     /// Not cached, but memory and not registers, so the processor may
     /// gather neighbouring writes into one (what makes filling a
@@ -193,6 +194,7 @@ pub const UserPerms = enum {
             .data => attr_normal | sh_inner | af | ng | ap_el0 | pxn | uxn,
             .rodata => attr_normal | sh_inner | af | ng | ap_el0 | ap_ro | pxn | uxn,
             .device => attr_device | af | ng | ap_el0 | pxn | uxn,
+            .device_ro => attr_device | af | ng | ap_el0 | ap_ro | pxn | uxn,
             .framebuffer => attr_uncached | sh_inner | af | ng | ap_el0 | pxn | uxn,
             .msi_doorbell => attr_device | af | ng | pxn | uxn,
         };

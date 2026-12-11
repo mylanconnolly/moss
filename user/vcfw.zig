@@ -60,6 +60,7 @@ const status_empty: u32 = 1 << 30;
 const channel_property: u32 = 8;
 
 const tag_firmware_revision = 0x0000_0001;
+const tag_clock_state = 0x0003_0001;
 const tag_clock_rate = 0x0003_0002;
 const tag_voltage = 0x0003_0003;
 const tag_max_clock_rate = 0x0003_0004;
@@ -349,6 +350,53 @@ fn screen() ?Screen {
     return s;
 }
 
+/// Any of the firmware's clocks, by its number: asked by the display
+/// probe (the compositor's, the pixel valves', the encoders'), which
+/// holds no mailbox. Questions only; nothing here sets a display clock.
+fn anyClock(id: u64) shared.FwResp {
+    if (id == 0 or id > 64) return .failed;
+    const i: u32 = @intCast(id);
+    var st = [_]u32{ i, 0 };
+    var hz = [_]u32{ i, 0 };
+    var max = [_]u32{ i, 0 };
+    const a = ask(tag_clock_state, &st);
+    const b = ask(tag_clock_rate, &hz);
+    const c = ask(tag_max_clock_rate, &max);
+    if (!a and !b and !c) return .failed;
+    return .{ .clock = .{ .hz = if (b) hz[1] else 0, .max_hz = if (c) max[1] else 0, .state = if (a) st[1] else 0 } };
+}
+
+// The monitor's EDID as the firmware read it at boot (raspberrypi-
+// firmware.h's GET_EDID_BLOCK): block number in; block number, status
+// (0 = read) and the block's 128 bytes out. Whether the Pi 5's firmware
+// answers it is what the display probe finds out.
+const tag_edid_block = 0x0003_0020;
+var edid_buf: [128]u8 = @splat(0);
+var edid_block: u64 = ~@as(u64, 0);
+var edid_ok = false;
+
+fn edidBytes(block: u64, at: u64) shared.FwResp {
+    if (block > 255 or at >= 128) return .failed;
+    if (at == 0 or block != edid_block) {
+        edid_ok = false;
+        edid_block = block;
+        var v: [2 + 32]u32 = @splat(0);
+        v[0] = @intCast(block);
+        if (!ask(tag_edid_block, &v) or v[1] != 0) return .failed;
+        for (0..32) |w| std.mem.writeInt(u32, edid_buf[w * 4 ..][0..4], v[2 + w], .little);
+        edid_ok = true;
+    }
+    if (!edid_ok) return .failed;
+    var out: [24]u8 = @splat(0);
+    const n = @min(24, 128 - at);
+    @memcpy(out[0..n], edid_buf[at..][0..n]);
+    return .{ .bytes = .{
+        .a = std.mem.readInt(u64, out[0..8], .little),
+        .b = std.mem.readInt(u64, out[8..16], .little),
+        .c = std.mem.readInt(u64, out[16..24], .little),
+    } };
+}
+
 fn coreMicrovolts() u64 {
     var v = [_]u32{ voltage_core, 0 };
     return if (ask(tag_voltage, &v)) v[1] else 0;
@@ -423,6 +471,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 const s = screen() orelse break :blk .{ .screen = .{ .size = 0, .format = 0, .where = 0 } };
                 break :blk .{ .screen = .{ .size = s.w | @as(u64, s.h) << 32, .format = s.pitch | @as(u64, s.depth) << 32, .where = s.addr | @as(u64, s.bytes) << 32 } };
             },
+            .clock => |q| anyClock(q.id),
+            .edid => |q| edidBytes(q.block, q.at),
             .set_cpu => |q| blk: {
                 if (r.badge != control_badge) break :blk .failed;
                 const lo = clock(tag_min_clock_rate);

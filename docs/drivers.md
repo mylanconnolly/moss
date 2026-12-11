@@ -64,7 +64,9 @@ A device capability is an index into a small kernel table (16 entries).
 Through it a driver can:
 
 - `mmio_map` — map the device's BAR and its 4 KB PCI configuration page,
-  and learn the BAR index. The driver reads the PCI capability list
+  and learn the BAR index; with the `mmio_read_only` flag both are
+  mapped read-only, for a program that must only look (a store
+  faults it). The driver reads the PCI capability list
   itself to find the virtio common configuration, notification area,
   ISR byte, and device-specific configuration.
 - `irq_bind` — route the device's interrupt to a notification the driver
