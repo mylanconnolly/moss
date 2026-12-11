@@ -7,8 +7,16 @@
 # and its over-current line, which it hands to the controller.
 # Every give is optional, so the same profile runs where there is no
 # controller: the service then answers that nothing is there.
+# Early in the serial profile (the Pi's): the bootloader leaves this
+# controller running on its own rings, polling its keyboard, and every
+# poll is a DMA the IOMMU refuses until this driver halts it (46 of
+# them on the board, 2026-12-11, until +2.7 s). Started only by the
+# keys' unit, it waited until the system volume was found; early, it
+# starts just after the fan's control and RP1's link.
 {
-  image: xhci
+  image:    xhci
+  profiles: [serial]
+  early:    true
   give: [
     { tag: device, device: xhci, optional: true }
     { tag: bus, unit: pcie-rp1, optional: true }

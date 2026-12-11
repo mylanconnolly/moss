@@ -1736,6 +1736,12 @@ pub fn build(b: *std.Build) void {
     });
     fbcon_test_mod.addImport("shared", shared_test_mod);
     const fbcon_tests = b.addTest(.{ .root_module = fbcon_test_mod });
+    // The Pi 5 IOMMU's refusal runs (pure; bcmiommu.poll says them).
+    const refusalrun_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("kernel/arch/aarch64/refusalrun.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    }) });
     // Host baseline benchmarks (`zig build bench`): primitives + the
     // mossfs core over a RAM device, ReleaseFast. `bench-soft` strips the
     // CPU's AES feature to approximate today's no-NEON moss userspace.
@@ -1891,6 +1897,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(shared_tests).step);
     test_step.dependOn(&b.addRunArtifact(dt_tests).step);
     test_step.dependOn(&b.addRunArtifact(fbcon_tests).step);
+    test_step.dependOn(&b.addRunArtifact(refusalrun_tests).step);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
     test_step.dependOn(&b.addRunArtifact(mossfs_tests).step);
 

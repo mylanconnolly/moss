@@ -22,11 +22,15 @@
 //!   - a failed read returns all ones and no bus error.
 //!
 //! After that an RP1 peripheral is at the address the tree gives it,
-//! which is where dtsvc registered it. RP1 is not made a bus master
-//! until a driver asks (`BusReq.master`): until then it can be read
-//! and written and cannot touch memory. When it is, the inbound window
-//! is the tree's too, and what RP1 reaches through it is the kernel's
-//! to grant, page by page, through the SoC's IOMMU.
+//! which is where dtsvc registered it. RP1's bus-master bit is cleared
+//! here and set again only when a driver asks (`BusReq.master`), and
+//! then the inbound window is the tree's too. The bit is not what keeps
+//! RP1 from memory: on the board (2026-12-11) the bootloader's running
+//! USB controller went on being refused by the IOMMU, every 45 ms,
+//! after this program cleared the bit, until its driver halted it. As
+//! observed, the bit does not stop RP1's own masters reaching the
+//! IOMMU; what confines RP1 is that IOMMU, which grants it only the
+//! kernel's grants, page by page.
 //!
 //! The master bit is one for all of RP1, and the bootloader leaves
 //! RP1's two USB controllers running with rings in its own memory. So
@@ -646,7 +650,7 @@ fn configure() bool {
     rp1Cfg(cfg_command).* = (rp1Cfg(cfg_command).* & 0xffff) | command_memory;
 
     say("RP1 behind the root port, its peripherals at the devicetree's addresses; BAR1 reads", rp1Cfg(cfg_bar0 + 4).*);
-    say("RP1 is not a bus master (no DMA until a driver needs it); command reads", rp1Cfg(cfg_command).* & 0xffff);
+    say("RP1's bus-master bit is clear until a driver asks (the IOMMU, not this bit, is what confines its DMA); command reads", rp1Cfg(cfg_command).* & 0xffff);
     restWhenIdle();
     return true;
 }

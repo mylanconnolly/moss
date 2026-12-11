@@ -1,8 +1,13 @@
 # The second USB host controller of a machine that has two (the
 # Raspberry Pi 5: the other one inside RP1). As `usb`, without the
 # power pins, which are the first one's.
+# Early in the serial profile, as `usb` and for the same reason: the
+# bootloader leaves this controller running too, and RP1 is made a bus
+# master only once both drivers have halted theirs (pcie-rp1.msh).
 {
-  image: xhci
+  image:    xhci
+  profiles: [serial]
+  early:    true
   give: [
     { tag: device, device: xhci, index: 1, optional: true }
     { tag: bus, unit: pcie-rp1, optional: true }

@@ -242,20 +242,21 @@ controller running too; waiting for the network service's report would
 hold USB (and the keyboard the passphrase is typed on) until after the
 volume is unlocked, so it is not asked for. A Pi profile that starts
 only one USB controller waits the gate's 2 s and warns. Run on the
-board: the controllers halt and reset cleanly, and the refusal at
-3ba35080 is NOT gone (same address and register). (3) **Whose access
-the refusal at 3ba35080 is.** Diagnostics in place (DESIGN, "The
-refusal at 3ba35080 outlived the fix"): the IOMMU looked at every tick
-for 5 s, each refusal with the nearest grants and their holders, or
-"no grant had been made yet"; RP1's and the root port's command
-registers as the bootloader left them; RP1's Ethernet controller's
-state read (read-only) just before mastering; every `xhci#N` DMA
-allocation named. The leading reading is a bootloader-left RP1 still a
-master between the IOMMU going on (+0.555) and `pciebrcm` (+0.84),
-i.e. the design confining the bootloader's controller. If instead the
-Ethernet controller is shown live, quiescing it needs an owner: an
-early one-shot unit holding it until net-rp1, not the link's driver
-writing it.
+board: the controllers halt and reset cleanly. (3) The refusal at
+3ba35080 is **settled** (2026-12-11; DESIGN, "The refusal at 3ba35080,
+settled"): the bootloader's first USB controller, left running and
+polling its keyboard, refused by the IOMMU every 45 ms until `xhci#0`
+halts it, through and after `pciebrcm` clearing RP1's bus-master bit
+(seen not to stop RP1's masters; the IOMMU is what confines RP1).
+Harmless. Its 92 lines a boot are now 3 (the first in full, then one
+summary of the run), and the USB drivers start early in the serial
+profile, so the run should end well before +2.7 s. NOT YET RUN ON THE
+BOARD: the next boot should show one pair near 3ba35080 and one `...
+refusals near address 3ba35080 ... between +0.674 and +T, none since`
+with T at the earlier `xhci#0: ... is stopped`. Still open there: the
+second controller was never seen refused (only xHC0's addresses), and
+the Ethernet controller's read-only state just before mastering is
+logged but was not part of this verdict.
 
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
@@ -4693,7 +4694,9 @@ Order (each step ends gate-green):
    a write near 3ba35080 that nothing had been granted. Not looked
    into. A guess: the board's own boot code had a USB or network
    controller running with its own memory, until the driver here
-   reset it.
+   reset it. (Settled 2026-12-11: the bootloader's first USB
+   controller, a read each poll; DESIGN, "The refusal at 3ba35080,
+   settled".)
    **The first user is made at the login screen (2026-12-07, asked
    for by the user in place of seeded accounts).** A board's build
    ships conf/system-machine.msh as its conf/system.msh: no users.
@@ -6385,7 +6388,10 @@ What medit has that the Editor does not, after the editing core
   BARs (BAR1, the peripherals, at PCI 0), memory decoding on, failed
   reads as all ones. RP1 is deliberately not made a bus master: it
   can be read and written and cannot touch memory, until a driver that
-  needs DMA turns that on with something confining it. Third boot:
+  needs DMA turns that on with something confining it. (The bit was
+  later seen not to stop RP1's own masters, 2026-12-11: the
+  bootloader's running USB controller reached the IOMMU with it clear.
+  The IOMMU is what confines RP1.) Third boot:
   RP1's clock block reads, the Ethernet clocks are already enabled
   (`clk_eth ctrl` 0x10000800), and the controller's module ID is
   0x00070109 — a Cadence GEM. `dtsvc` gained the three devices (the

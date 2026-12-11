@@ -9888,7 +9888,9 @@ so whether the second controller was refused too in its 280 ms is
 not known). The order was the bug: `xhci` asked `BusReq.master` and
 only then stopped its controller, and RP1's master bit is one for all
 of RP1, so the first driver's ask let the second controller, whose
-driver had not started, run with the bit on.
+driver had not started, run with the bit on. (Wrong too, as two boots
+later showed: the refusals go on with the bit clear; see "The refusal
+at 3ba35080, settled" below. The ordering it led to is still right.)
 
 Who owns what fixes it: each `xhci` owns one controller's registers
 and `pciebrcm` (the `pcie-rp1` unit) owns RP1's command register.
@@ -9965,7 +9967,8 @@ the cause. What separates the hypotheses, as read in the code:
   address is in the first controller's boot memory (its tables at
   0x3ba0d200 and 0x3ba2d000, its dequeue at 0x3ba310d8). Neither fix
   could reach that window: `pciebrcm` clears RP1's master bit when it
-  configures the link and only then do the USB drivers run. If so the
+  configures the link and only then do the USB drivers run. (Half
+  wrong: the window was not closed by the bit; see "settled" below.) If so the
   refusal is the design working (the bootloader's device confined from
   the first instant), and the remedy is a report that says so.
 - *The Ethernet controller* (B). A third RP1 device that can master;
@@ -10014,6 +10017,72 @@ the 0x3ba3_xxxx page. **Lesson:** a sticky flag polled on a slow
 clock says "since the last look", and the first look's "since" is the
 moment the flag was armed, not a second ago; the previous round read
 the line's stamp as the time of the access.
+
+**The refusal at 3ba35080, settled: the bootloader's USB controller
+(2026-12-11).** The diagnostics above decided it on the next boot.
+The kernel reported `refused DMA from RP1 ... near address 3ba35080`
+46 times, about every 45 ms, from +0.674 s. `pciebrcm` cleared RP1's
+bus-master bit at +1.188 (command `0x146` -> `0x142`), and the
+refusals went on unchanged. The last came at +2.715, the moment
+`xhci#0` said `the controller the boot left running is stopped`,
+having found it `as the boot left it: command 0000000d, status
+00000018, device contexts at 3ba2d000, event ring table at 3ba0d200,
+dequeue 3ba310d8`. So: the bootloader leaves RP1's first USB controller
+running, polling its keyboard, with its structures at
+0x3ba0_d000..0x3ba3_5xxx; each poll is a DMA the IOMMU refuses, because
+nothing has granted that memory, until the controller's own driver
+halts it. The refusal is the design working (the bootloader's device
+confined from the instant the IOMMU went on) and harmless. One thing
+observed here that is not vendor fact: **RP1's bus-master bit did not
+stop RP1's own masters reaching the IOMMU.** With it clear for 1.5 s
+the controller's reads still arrived and were refused. What confines
+RP1 is the IOMMU; the bit is not relied on for anything now, and the
+text that said it was (`pciebrcm`'s "RP1 is not a bus master (no DMA
+until a driver needs it)", its header, the ROADMAP's PCIe entry) says
+what was seen instead.
+
+What changed:
+- *The report collapses runs* (`bcmiommu.poll`, the rule in
+  `kernel/arch/aarch64/refusalrun.zig`, host-tested). The first refusal
+  of a run (the same violation register and flags) is reported in full
+  as before, both lines; repeats are counted, not logged; the run ends
+  with one line, `iommu: bcm2712: N refusals near address A (violation
+  register V) between +T1 and +T2, none since; ...`, when a second
+  passes without a repeat or `..., then another address` when a
+  different refusal comes, which gets its own two lines. A run of one
+  has no summary. Times are the counter's seconds since power-on, as
+  the log's early stamps. It runs from core 0's tick only, after the
+  IOMMU's lock is dropped, as the report did; its state is touched
+  nowhere else. The 92 lines a boot are 3.
+- *The USB drivers start early* in the serial profile (the Pi's):
+  `usb.msh` and `usb1.msh` say `profiles: [serial]` and `early: true`.
+  Before, nothing started them but the keys' unit, a give of the
+  screen and of the eager `usb-keys`, which init reaches only after the
+  filesystem unit, whose start waits for the system volume to be found
+  (+2.65 s on the board). Early units start before the rest of the
+  profile, so the drivers start right after the fan's control (which
+  starts RP1's link) and should halt the bootloader's controllers
+  well before +2.7 (the next boot says by how much; on QEMU nothing
+  measures it). Nothing they are given waits on the volume
+  (the device, RP1's link, two pins), and `pcie-rp1`'s gate makes RP1 a
+  master once both have reported halted, as before, now sooner. In QEMU
+  the serial drill's `xhci` now starts before `fs`.
+
+Next boot: one pair of refusal lines near 3ba35080 from about +0.67,
+then one `... refusals near address 3ba35080 ... between +0.674 and
++T2, none since` with T2 near the new `xhci#0: ... is stopped` (about
++1.3 if the early start works as read). **Lessons.** (1) I attributed
+this refusal twice before the timing did: first to bootloader pointers
+used at mastering time, then to our own `xhci` driver's structures.
+What settled it was not reading code but setting the refusals' times
+against the halt: they stopped at the instant the controller did, and
+did not stop when the bus-master bit was cleared. A diagnosis that
+names its deciding observation in advance ("under C, ...; under A,
+...") is what made one boot enough. (2) A control bit's documented
+meaning is not evidence of what a particular device does with it; the
+bit was assumed to gate RP1's DMA, and the log shows it did not.
+(3) Report a repeating hardware event once and count it: 92 identical
+lines buried the two that mattered (the first and the last).
 
 ### The Pi's display controller, stage 2: adopt, flip, and a one-boot trial (as built, 2026-12-11; NOT YET RUN ON THE BOARD)
 

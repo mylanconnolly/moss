@@ -51,7 +51,9 @@ const lock = @import("../../lock.zig");
 const log = @import("../../log.zig");
 const mem = @import("../../mem.zig");
 const mmu = @import("mmu.zig");
+const cpu = @import("cpu.zig");
 const pmem = @import("../../pmem.zig");
+const refusalrun = @import("refusalrun.zig");
 
 /// The page all three sets of registers (and their shared cache's) are in.
 pub var page: ?dt.Reg = null;
@@ -375,10 +377,26 @@ fn grantText(buf: []u8, g: ?Grant) []const u8 {
     return std.fmt.bufPrint(buf, "{x}+{d} ({s}, domain {d})", .{ v.pa, v.npages * mem.page_size, v.holder(), v.id }) catch "?";
 }
 
+/// The run of refusals being counted (refusalrun.zig). Only `poll`
+/// touches it, and only core 0's tick calls `poll`.
+var run: refusalrun.Run = .{};
+
+fn uptimeMs() u64 {
+    const hz = cpu.cycleHz();
+    return if (hz < 1000) 0 else cpu.cycles() / (hz / 1000);
+}
+
 /// Notice and log a refused access. From the clock tick: every tick in
 /// the first seconds of boot, once a second after (`timer.zig`). The
-/// refusal flags are sticky, so a line covers every refusal since the
-/// last look; the address register holds one of them.
+/// refusal flags are sticky, so a look covers every refusal since the
+/// last; the address register holds one of them.
+///
+/// The first refusal of a run (the same violation register and flags)
+/// is reported in full; the repeats are counted, and the run is
+/// summarised in one line when another kind of refusal comes or a
+/// second passes without one (`refusalrun`). On the board (2026-12-11)
+/// the bootloader's USB controller, left running, was refused every
+/// 45 ms for two seconds: 92 identical lines before this.
 ///
 /// What the hardware says of a refusal, as far as the vendor driver
 /// (bcm2712-iommu.c) names it: the flags in the control register (no
@@ -393,6 +411,7 @@ pub fn poll() void {
     const c = rd(regs, r_ctrl);
     if (c & ctrl_refusals == 0) {
         lk.unlock();
+        if (run.quiet(uptimeMs())) |s| sayRun(s, "none since");
         return;
     }
     const vio = rd(regs, r_vio_addr);
@@ -407,6 +426,9 @@ pub fn poll() void {
     lk.unlock();
     // No logging under `lk`: everything is copied out first.
     refusals += 1;
+    const step = run.refused(.{ .vio = vio, .flags = c & ctrl_refusals }, uptimeMs());
+    if (step.summary) |s| sayRun(s, "then another address");
+    if (!step.full) return;
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
     log.warn("iommu: bcm2712: refused DMA from RP1 ({s}{s}{s} ); near address {x} (violation register {x:0>8}, control {x:0>8}); refusal {d}", .{
@@ -419,7 +441,7 @@ pub fn poll() void {
         refusals,
     });
     if (granted == 0) {
-        log.warn("iommu: bcm2712: refusal {d}: no grant had been made yet, so it came from before any driver's DMA memory existed (a device as the bootloader left it)", .{refusals});
+        log.warn("iommu: bcm2712: refusal {d}: no grant had been made yet, so it came from before any driver's DMA memory existed (a device as the bootloader left it); repeats of it are counted, not logged", .{refusals});
     } else if (near.inside) |g| {
         log.warn("iommu: bcm2712: refusal {d}: the address is INSIDE a grant, {s} (its entry is missing: the kernel's bug)", .{ refusals, grantText(&b1, g) });
     } else {
@@ -429,4 +451,18 @@ pub fn poll() void {
             refusals, near.live, granted, grantText(&b1, near.below), gap_below, grantText(&b2, near.above), gap_above,
         });
     }
+}
+
+/// One line for a run of identical refusals, its first reported whole.
+fn sayRun(s: refusalrun.Summary, how: []const u8) void {
+    log.warn("iommu: bcm2712: {d} refusals near address {x} (violation register {x:0>8}) between +{d}.{d:0>3} and +{d}.{d:0>3}, {s}; the first was reported in full, the rest counted", .{
+        s.count,
+        @as(u64, s.key.vio) << 5,
+        s.key.vio,
+        s.first_ms / 1000,
+        s.first_ms % 1000,
+        s.last_ms / 1000,
+        s.last_ms % 1000,
+        how,
+    });
 }
