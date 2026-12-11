@@ -232,6 +232,12 @@ const Unit = struct {
     stopped: bool = false,
     /// A step that ran and finished: not run again by what it follows.
     done: bool = false,
+    /// Its device had nothing in it (it exited `exit_no_medium`: an
+    /// empty card slot), or what it serves from had nothing: left down,
+    /// not a failure, no restart and no notice, and passed over as a
+    /// unit not for this machine is. Asked for by name, it is tried
+    /// again (a card put in since).
+    no_medium: bool = false,
     activating: bool = false,
     restarts: u64 = 0,
     /// The last death's exit code, for the unit list (a crash loop shows
@@ -805,6 +811,7 @@ fn rootPartition(id: [16]u8) u64 {
 /// failure.
 fn applicable(u: *const Unit, depth: u32) bool {
     if (depth > 8) return true; // a cycle is activation's to report
+    if (u.no_medium) return false;
     for (u.gives[0..u.ngives]) |g| {
         if (g.optional) continue;
         if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) continue;
@@ -937,7 +944,19 @@ fn giveOne(u: *Unit, g: Give) bool {
                 return false;
             }
             const endpoint = if (g.control) dep.control_cap else dep.chan_b;
-            return endpoint != 0 and boot.giveCapAt(u.chan_b, g.tag, g.index, endpoint);
+            if (endpoint == 0) return false;
+            // A network service's endpoints are views, each one holder's
+            // buffer and sockets: every unit is given one of its own
+            // (DESIGN, "One view, one holder").
+            if (g.tag == .net or g.tag == .net_control) {
+                const own = boot.netDerive(endpoint) orelse {
+                    warnLine("init: the network service would not give a view of its own to ", u.name);
+                    return false;
+                };
+                defer _ = usys.capDrop(own);
+                return boot.giveCapAt(u.chan_b, g.tag, g.index, own);
+            }
+            return boot.giveCapAt(u.chan_b, g.tag, g.index, endpoint);
         },
         .device => {
             // `device: entropy` is the one non-PCI "device": the kernel
@@ -1154,29 +1173,38 @@ fn giveOne(u: *Unit, g: Give) bool {
             const from: shared.CapTag = if (g.name.len > 0) (std.meta.stringToEnum(shared.CapTag, g.name) orelse return false) else g.tag;
             const cap = session_caps[@intFromEnum(from)];
             if (cap == 0) return false;
-            if (from == .conf and g.ro) {
-                const i = @intFromEnum(from);
-                if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
-                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", true) orelse return false;
-                defer _ = usys.capDrop(own);
-                return boot.giveCap(u.chan_b, g.tag, own);
-            }
-            if (from == .staging) {
-                const i = @intFromEnum(from);
-                if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
-                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", false) orelse return false;
-                defer _ = usys.capDrop(own);
-                return boot.giveCap(u.chan_b, g.tag, own);
-            }
             // A filesystem view has one holder's buffer: every unit
             // gets a view of its own derived from the session's, or
             // two of them (two terminals asking for help, two
             // browsers reading the trust roots) read each other's
-            // requests.
-            if (g.tag == .docs or g.tag == .assets or from == .logs) {
+            // requests. Every view: until 2026-12-11 the settings view
+            // (`conf`) was handed on whole when writable, and from
+            // round 6 the update checker, started with the session,
+            // attached its buffer to it beside the top bar's; the bar
+            // read the system's time zone through the checker's buffer,
+            // got nothing, and the session showed UTC. A derived view
+            // is never wider than the session's (the service keeps a
+            // read-only view read-only); the documentation, the assets
+            // and the logs are read-only whatever the give says.
+            if (fsViewTag(from)) {
                 const i = @intFromEnum(from);
                 if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
-                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", true) orelse return false;
+                const ro = g.ro or g.tag == .docs or g.tag == .assets or from == .logs;
+                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", ro) orelse return false;
+                defer _ = usys.capDrop(own);
+                return boot.giveCap(u.chan_b, g.tag, own);
+            }
+            // The network likewise: a view is one holder's buffer and
+            // sockets. Handed on whole (until 2026-12-11), Settings, the
+            // Browser, Software Update and its checker all held one view,
+            // and the last to attach a buffer owned it: the others' sends
+            // went out carrying its bytes (the Browser's TLS records to
+            // the update server) and their answers landed in its memory.
+            if (from == .net or from == .net_control) {
+                const own = boot.netDerive(cap) orelse {
+                    warnLine("init: the network service would not give a view of its own to ", u.name);
+                    return false;
+                };
                 defer _ = usys.capDrop(own);
                 return boot.giveCap(u.chan_b, g.tag, own);
             }
@@ -1639,14 +1667,79 @@ fn letGo(u: *Unit) void {
     u.ctl = 0;
 }
 
+/// The session's capabilities that are filesystem views.
+fn fsViewTag(t: shared.CapTag) bool {
+    return switch (t) {
+        // (Not `view`: the session's home, which this init derives from
+        // through its own buffer, and hands on only as derived views.)
+        .conf, .store, .docs, .assets, .logs, .staging => true,
+        else => false,
+    };
+}
+
+fn clearNoMedium(u: *Unit, depth: u32) void {
+    if (depth > 8) return;
+    u.no_medium = false;
+    for (u.gives[0..u.ngives]) |g| {
+        if (g.kind != .unit) continue;
+        if (unitByName(g.name)) |dep| clearNoMedium(dep, depth + 1);
+    }
+}
+
+/// Whether a unit it is given (`{ tag: disk, unit: sd }`) is down for
+/// want of a medium.
+fn followsNoMedium(u: *const Unit) bool {
+    for (u.gives[0..u.ngives]) |g| {
+        if (g.kind != .unit) continue;
+        const dep = unitByName(g.name) orelse continue;
+        if (dep.no_medium) return true;
+    }
+    return false;
+}
+
 /// One-for-one supervision with budget + backoff; an essential unit's
 /// exit takes the system down with its code.
 fn superviseDeaths() void {
+    // First whoever found its slot empty, so that what was serving from
+    // it, dead in the same breath, is seen to follow it below and not
+    // reported as a failure of its own (2026-12-11: a Pi with no card
+    // posted "sd stopped unexpectedly" and "sd-parts ..." every boot).
+    for (units[0..nunits]) |*u| {
+        if (!u.up or u.ctl == 0 or u.stopped) continue;
+        const st = usys.domainStat(u.ctl);
+        if (st.err != .ok or st.data[0] != @intFromEnum(shared.DomainState.dead)) continue;
+        if (st.data[1] != shared.exit_no_medium or u.essential) continue;
+        u.up = false;
+        u.last_exit = 0;
+        u.cpu_at = 0;
+        if (u.control_cap != 0) {
+            _ = usys.capDrop(u.control_cap);
+            u.control_cap = 0;
+        }
+        u.no_medium = true;
+        logLine("init: nothing in the device to serve (no medium); left down until asked for again: ", u.name);
+        letGo(u);
+    }
     for (units[0..nunits]) |*u| {
         if (!u.up or u.ctl == 0 or u.stopped) continue;
         const st = usys.domainStat(u.ctl);
         if (st.err != .ok) continue;
         if (st.data[0] != @intFromEnum(shared.DomainState.dead)) continue;
+        if (!u.essential and followsNoMedium(u)) {
+            // It served from a unit that has nothing in it: it ends
+            // with it, said once, and is no failure of its own.
+            u.up = false;
+            u.last_exit = 0;
+            u.cpu_at = 0;
+            if (u.control_cap != 0) {
+                _ = usys.capDrop(u.control_cap);
+                u.control_cap = 0;
+            }
+            u.no_medium = true;
+            logLine("init: what it serves from has no medium; left down with it: ", u.name);
+            letGo(u);
+            continue;
+        }
         u.up = false;
         u.last_exit = st.data[1];
         u.cpu_at = 0;
@@ -1935,6 +2028,9 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
                 logLine("init: refused the channel by name; its clients are introduced: ", u.name);
                 return failReply(chan, .denied);
             }
+            // Asked for by name: tried again even if its slot was
+            // empty (a card put in since), and so is what it serves from.
+            clearNoMedium(u, 0);
             if (!ensureUp(u)) return failReply(chan, .no_space);
             u.stopped = false; // connect doubles as (re)start
             _ = usys.replyTyped(shared.InitReply, chan, .connected, u.chan_b);

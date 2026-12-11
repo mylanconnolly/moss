@@ -29,6 +29,7 @@
 //!   expired) loses its banner, or its place in the queue, at once.
 
 const std = @import("std");
+const notice = @import("notice.zig");
 
 pub const max_shown = 3;
 pub const banner_ms: u64 = 5000;
@@ -250,9 +251,14 @@ pub fn stack(right: usize, top: usize, w: usize, gap: usize, heights: []const us
 /// How long ago, in a few characters: "now", "5 min", "3 h", "2 d";
 /// empty when the time is not known (0, or later than now: a clock that
 /// was set since).
+///
+/// Both are notice stamps (lib/notice.zig, "stamps"): wall time, or
+/// uptime while the machine did not know the time. An age is never
+/// measured from one to the other: a notice posted before the time was
+/// known and not yet given its wall time shows no age, not 20,000 days.
 pub fn ago(buf: []u8, now_ms: u64, at_ms: u64) []const u8 {
-    if (at_ms == 0 or at_ms > now_ms + 60_000) return "";
-    const s = (now_ms -| at_ms) / 1000;
+    if (at_ms > now_ms + 60_000) return "";
+    const s = (notice.ageMs(now_ms, at_ms) orelse return "") / 1000;
     if (s < 60) return "now";
     if (s < 3600) return std.fmt.bufPrint(buf, "{d} min", .{s / 60}) catch "";
     if (s < 86400) return std.fmt.bufPrint(buf, "{d} h", .{s / 3600}) catch "";
@@ -467,4 +473,10 @@ test "stacking, and how long ago" {
     try testing.expectEqualStrings("2 h", ago(&buf, 7_300_000, 100_000));
     try testing.expectEqualStrings("3 d", ago(&buf, 3 * 86_400_000 + 1, 1));
     try testing.expectEqualStrings("", ago(&buf, 100, 0));
+    // Stamps by uptime (the time not known): an age among themselves,
+    // none across the time becoming known.
+    const up = notice.uptime_mark;
+    try testing.expectEqualStrings("5 min", ago(&buf, up | 400_000, up | 100_000));
+    try testing.expectEqualStrings("", ago(&buf, 1_797_000_138_000, up | 7_900));
+    try testing.expectEqualStrings("", ago(&buf, up | 9_000, 1_797_000_138_000));
 }

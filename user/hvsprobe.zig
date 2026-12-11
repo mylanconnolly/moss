@@ -16,7 +16,10 @@
 //! Started only by hand: its unit (hvsprobe.msh) is in no profile and
 //! nothing gives it, so a boot never runs it. At the machine's shell,
 //! `call (dial hvsprobe)?` starts it and asks for one look; the answer
-//! is a short record and the detail is in the log. It stays up after
+//! is a short record and the detail is in the log. `call (dial
+//! hvsprobe)? { force: true }` reads the HVS although the firmware says
+//! its clock is off, a stage at a time with a pause between, and
+//! `{ force: true, pixelvalve: true }` reads the pixel valves last too. It stays up after
 //! (exiting would read as a failure to init) and looks again on every
 //! call.
 //!
@@ -94,9 +97,18 @@ fn clock(id: u64) Clock {
 
 const Summary = hvs.Summary;
 
-fn look() Summary {
+/// Between the stages of a forced look: long enough for the log keeper
+/// to have written every line before it, so that if the next read stops
+/// the machine, the kept ring says which read it was.
+fn stage(o: hvs.Options, comptime what: []const u8) void {
+    if (!o.force) return;
+    usys.sleepMs(3000);
+    warnf("hvs: (forced) next: " ++ what ++ "; if the machine stops here, that read stopped it", .{});
+}
+
+fn look(o: hvs.Options) Summary {
     var s: Summary = .{};
-    warnf("hvs: a look at the display hardware, read-only (the firmware's pipeline as it stands)", .{});
+    warnf("hvs: a look at the display hardware, read-only (the firmware's pipeline as it stands){s}", .{if (o.force) "; FORCED past the firmware's clock report" else ""});
 
     // The clocks first: questions to the firmware, no register read.
     const clocks = [_]struct { id: u64, name: []const u8 }{
@@ -122,9 +134,19 @@ fn look() Summary {
 
     // The HVS's clock, as the firmware says it. Off (and a clock the
     // firmware has): the registers are not touched.
-    if (disp.answered and disp.state & 3 == 0) {
-        warnf("hvs: the firmware says the HVS's clock is off; its registers are not read", .{});
-        s.why = "the HVS clock is off";
+    // The firmware reports a clock as on only when an operating system
+    // has asked for it (Linux's clk-raspberrypi notes that turning one
+    // off does not even stop it), so "off" here does not mean the HVS is
+    // stopped: on the Pi 5 (2026-12-11) it said disp off at 0 Hz while
+    // the screen showed the firmware's picture through the HVS. Linux's
+    // vc4 reads the HVS's version register before it enables either of
+    // the two clocks the tree gives the HVS (core, 4, and disp, 16), and
+    // enables both before configuring it; core was on at 500 MHz. Which
+    // of the two gates register access is not documented. So the look
+    // stops here unless asked to go on, and says how.
+    if (disp.answered and disp.state & 3 == 0 and !o.force) {
+        warnf("hvs: the firmware says the HVS's clock (disp, 16) is off; its registers are not read. The firmware reports only what an OS asked for, and core (4) is on, so the HVS is probably running: to read it anyway, `call (dial hvsprobe)? {{ force: true }}` (and `{{ force: true, pixelvalve: true }}` for the pixel valves last). The risk: a read of an unclocked block can freeze the machine; then power it off and on, nothing is written and nothing persists", .{});
+        s.why = "the HVS clock is off (force: true reads it anyway)";
         return s;
     }
     if (hvs_va == 0) {
@@ -132,6 +154,8 @@ fn look() Summary {
         return s;
     }
 
+    if (o.force) warnf("hvs: (forced) reading ONE register first, the HVS's version; if the machine stops here, reading the HVS with disp off stops it (power off and on)", .{});
+    if (o.force) usys.sleepMs(3000);
     const version = rd(hvs_va, hvs.r_version);
     const g = hvs.gen(version) orelse {
         warnf("hvs: version register {x:0>8}: not a stepping this knows (0x53 C, 0x54 D); nothing more is read", .{version});
@@ -140,6 +164,7 @@ fn look() Summary {
     };
     s.stepping = if (g == .c) "c" else "d";
     say("hvs: version {x:0>8}: stepping {s}", .{ version, s.stepping });
+    stage(o, "the global registers");
     var line: [usys.log_line_max]u8 = undefined;
     var w: std.Io.Writer = .fixed(&line);
     w.writeAll("hvs: regs") catch {};
@@ -153,6 +178,7 @@ fn look() Summary {
     }
     _ = usys.log(glog, w.buffered());
 
+    stage(o, "the display list memory and the channels");
     // The display list memory: its size in words, bounded by the block.
     const cxm = rd(hvs_va, hvs.r_cxm_size);
     const room: u32 = @intCast((hvs_len - hvs.dlist_start) / 4);
@@ -205,6 +231,7 @@ fn look() Summary {
         s.planes += @intCast(wk.n);
     }
 
+    stage(o, "the frame counters, twice");
     // The refresh, by the frame counters over half a second.
     var before: [hvs.channels]u32 = undefined;
     for (0..hvs.channels) |ci| before[ci] = hvs.channel(0, 0, rd(hvs_va, hvs.chanReg(g, @intCast(ci), .status)), 0, 0).frame_count;
@@ -225,6 +252,10 @@ fn look() Summary {
     // write all of the above.
     var paused = false;
     for (0..2) |vi| {
+        if (o.force and !o.pixelvalve) {
+            say("hvs: pixelvalve{d} not read: a forced look reads the pixel valves only when asked as well (`{{ force: true, pixelvalve: true }}`)", .{vi});
+            continue;
+        }
         if (!ch_info[vi].running()) {
             say("hvs: pixelvalve{d} not read: its channel is not running", .{vi});
             continue;
@@ -360,12 +391,13 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
                 }
                 _ = usys.replyTyped(shared.WorkResp, chan_h, if (ok) .ok else .refused, 0);
             },
-            .call => {
+            .call => |q| {
                 const b = buf orelse {
                     _ = usys.replyTyped(shared.WorkResp, chan_h, .refused, 0);
                     continue;
                 };
-                const n = look().write(b[0..buf_len]);
+                const asked: []const u8 = if (q.len == 0 or q.len > buf_len) "" else b[0..q.len];
+                const n = look(hvs.Options.parse(asked)).write(b[0..buf_len]);
                 _ = usys.replyTyped(shared.WorkResp, chan_h, .{ .value = .{ .len = n } }, 0);
             },
             else => {

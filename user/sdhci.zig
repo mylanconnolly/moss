@@ -102,6 +102,8 @@ var rca: u32 = 0;
 var sectors: u64 = 0;
 /// The last failure's error bits (the status register's upper half).
 var last_error: u32 = 0;
+/// bringUp found the slot empty: an outcome, not a failure.
+var no_medium = false;
 
 fn r32(off: u64) *volatile u32 {
     return @ptrFromInt(base + off);
@@ -273,12 +275,28 @@ fn bringUp() bool {
     setClock(400_000);
     usys.sleepMs(20); // power settling, and the 74 clocks a card wants first
 
-    if (r32(r_present).* & present_card == 0)
-        warn("sdhci: the controller reports no card (present {x:0>8}); trying all the same", .{r32(r_present).*});
+    // The card-detect line is asked, and then the card itself: a
+    // controller whose line says "none" is still tried (a slot wired
+    // without the line reads empty), and only a slot that says empty
+    // AND a card that does not answer at all is "no card", an outcome
+    // and not a failure. A card the line sees that does not answer is
+    // a failure, reported as one.
+    const said_empty = r32(r_present).* & present_card == 0;
+    if (said_empty)
+        say("sdhci: the controller reports no card (present {x:0>8}); asking all the same", .{r32(r_present).*});
 
     rca = 0;
     _ = command(0, 0, resp_none) orelse return failed("CMD0 (reset)");
-    const v = command(8, 0x1aa, resp_r1) orelse return failed("CMD8 (voltage check): no card, or one older than this driver reads");
+    const v = command(8, 0x1aa, resp_r1) orelse {
+        // No answer at all: a command timeout, or nothing came back.
+        const silent = last_error == 0xffff or last_error & 1 != 0;
+        if (said_empty and silent) {
+            no_medium = true;
+            say("sdhci: no card in the slot (present {x:0>8}, no answer to CMD8): nothing to serve", .{r32(r_present).*});
+            return false;
+        }
+        return failed("CMD8 (voltage check): a card that does not answer, or one older than this driver reads");
+    };
     if (v & 0xfff != 0x1aa) return failed("CMD8 echoed something else");
     // Ask for high capacity at 3.2-3.4 V until the card is out of its
     // own start-up (bit 31), a second at most.
@@ -381,7 +399,7 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     // The unit's arg: the clock the controller divides, in MHz, for a
     // board whose controller does not report it. 0: as it reports.
     base_clock = (arg & 0xffff) * 1_000_000;
-    if (!bringUp()) usys.exit(170);
+    if (!bringUp()) usys.exit(if (no_medium) shared.exit_no_medium else 170);
     blkserve.init(sectors);
 
     while (true) {

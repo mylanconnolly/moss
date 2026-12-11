@@ -51,6 +51,48 @@ pub const history_version = 1;
 pub const prefs_version = 1;
 pub const max_muted = 64;
 
+// ------------------------------------------------------------ stamps
+//
+// A notice's time (`at`, `expires`) is Unix milliseconds when the
+// machine knows the time. Before it does (a Pi has no clock of its own:
+// the time comes from the network some seconds into the boot) it is the
+// milliseconds since boot, marked with `uptime_mark`, and when the time
+// becomes known the keeper of the notice converts it (`settle`): the
+// wall time it was is the boot's wall time plus the uptime it was, the
+// same as now less how long ago, with no guess. Until 2026-12-11 an
+// unknown time was stored as the bare uptime, and the bar showed the
+// hub's first notices, posted 8 s into a boot, as 20,000 days old.
+//
+// The mark is bit 62: the stamp stays a positive i64 on the wire.
+
+pub const uptime_mark: u64 = 1 << 62;
+
+/// The time now as a notice keeps it: the wall time, or the uptime
+/// marked as such when the wall time is not known.
+pub fn stampNow(wall_ms: ?u64, mono_ms: u64) u64 {
+    return wall_ms orelse (mono_ms | uptime_mark);
+}
+
+pub fn isUptime(t: u64) bool {
+    return t & uptime_mark != 0;
+}
+
+/// A stamp in wall time, given the boot's wall time (the clock's
+/// `boot_epoch_ms`: wall now = boot_epoch + uptime now). A wall stamp,
+/// and 0 (none), as they are.
+pub fn settled(t: u64, boot_epoch_ms: u64) u64 {
+    if (!isUptime(t)) return t;
+    return boot_epoch_ms + (t & ~uptime_mark);
+}
+
+/// How long ago `at` was, in ms, against `now` (both stamps): null when
+/// one is wall time and the other uptime (an age is never measured
+/// across the clock becoming known) or `at` is none.
+pub fn ageMs(now: u64, at: u64) ?u64 {
+    if (at == 0 or isUptime(now) != isUptime(at)) return null;
+    return (now & ~uptime_mark) -| (at & ~uptime_mark);
+}
+
 pub const Urgency = enum(u8) { low = 0, normal = 1, critical = 2 };
 pub const Kind = enum(u8) { app = 0, system = 1, node = 2 };
 pub const State = enum(u8) { live = 0, cleared = 1, dismissed = 2, answered = 3, expired = 4 };
@@ -891,6 +933,20 @@ pub const Store = struct {
         return error.no_button;
     }
 
+    /// The time became known: every stamp taken by uptime converted to
+    /// wall time. How many notices changed.
+    pub fn settle(s: *Store, boot_epoch_ms: u64) usize {
+        var k: usize = 0;
+        for (s.notices[0..s.n]) |*n| {
+            if (!isUptime(n.at) and !isUptime(n.expires)) continue;
+            n.at = settled(n.at, boot_epoch_ms);
+            n.expires = settled(n.expires, boot_epoch_ms);
+            k += 1;
+        }
+        if (k > 0) s.serial += 1;
+        return k;
+    }
+
     /// Notices whose time has come: expired. How many.
     pub fn expire(s: *Store, wall_ms: u64) usize {
         var k: usize = 0;
@@ -1362,8 +1418,10 @@ fn readKept(v: mshl.Value, n: *Notice) error{Invalid}!void {
     if (state == .answered and answer >= spec.nbuttons) return error.Invalid;
     n.* = .{ .id = @intCast(id), .origin = kind, .node = @intCast(node) };
     n.sender.set(sender);
-    Store.fill(n, spec, @intCast(at));
-    n.expires = @intCast(expires);
+    // An uptime stamp of a boot gone (the session ended before the
+    // time was known) means nothing now: no time, rather than a wrong one.
+    Store.fill(n, spec, if (isUptime(@intCast(at))) 0 else @intCast(at));
+    n.expires = if (isUptime(@intCast(expires))) 0 else @intCast(expires);
     n.read = boolOf(r.get("read")) orelse return error.Invalid;
     n.state = state;
     n.answer = @intCast(answer);
@@ -1427,7 +1485,7 @@ test "the wire carries a send whole, and refuses one that is not" {
     for (0..2000) |_| {
         prng.random().bytes(&junk);
         junk[0] = wire_version;
-        _ = decode(junk[0 .. prng.random().uintLessThan(usize, junk.len)]) catch {};
+        _ = decode(junk[0..prng.random().uintLessThan(usize, junk.len)]) catch {};
     }
 }
 
@@ -1909,4 +1967,37 @@ test "another node's machine notices: origin node, their own source to mute, kep
 
 fn noHost(_: *anyopaque, _: *mshl.Interp, _: []const u8, _: []const mshl.Value, _: ?mshl.Value) mshl.Error!?mshl.Value {
     return null;
+}
+
+test "a notice stamped before the time was known is settled when it is" {
+    // Posted 7.9 s into a boot whose wall time is not known.
+    const at = stampNow(null, 7_900);
+    try std.testing.expect(isUptime(at));
+    // The time becomes known at uptime 16 s: 2026-12-11 14:42:18 UTC.
+    const wall_now: u64 = 1_797_000_138_000;
+    const boot_epoch = wall_now - 16_000;
+    const at_wall = settled(at, boot_epoch);
+    // now - (uptime_now - uptime_then)
+    try std.testing.expectEqual(wall_now - (16_000 - 7_900), at_wall);
+    try std.testing.expectEqual(@as(?u64, 8_100), ageMs(wall_now, at_wall));
+    // Never an age across the jump; one within the unknown stretch.
+    try std.testing.expectEqual(@as(?u64, null), ageMs(wall_now, at));
+    try std.testing.expectEqual(@as(?u64, 2_100), ageMs(stampNow(null, 10_000), at));
+    // Wall stamps and "none" are left alone.
+    try std.testing.expectEqual(wall_now, settled(wall_now, boot_epoch));
+    try std.testing.expectEqual(@as(u64, 0), settled(0, boot_epoch));
+    try std.testing.expectEqual(@as(?u64, null), ageMs(wall_now, 0));
+    // A store's notices, expiry too.
+    var st: Store = .{};
+    _ = try st.send(.app, "clock", 1, .{ .title = "early", .expires_s = 60 }, 7_900, at);
+    _ = try st.send(.app, "clock", 1, .{ .title = "late" }, 20_000, wall_now + 4_000);
+    // Not expired while unknown, nor at the moment it is known.
+    try std.testing.expectEqual(@as(usize, 0), st.expire(stampNow(null, 9_000)));
+    try std.testing.expectEqual(@as(usize, 1), st.settle(boot_epoch));
+    try std.testing.expectEqual(at_wall, st.notices[0].at);
+    try std.testing.expectEqual(at_wall + 60_000, st.notices[0].expires);
+    try std.testing.expectEqual(wall_now + 4_000, st.notices[1].at);
+    try std.testing.expectEqual(@as(usize, 0), st.settle(boot_epoch));
+    try std.testing.expectEqual(@as(usize, 0), st.expire(wall_now + 1_000));
+    try std.testing.expectEqual(@as(usize, 1), st.expire(at_wall + 60_000));
 }

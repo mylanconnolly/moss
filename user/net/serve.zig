@@ -18,7 +18,9 @@ const util = @import("util.zig");
 const hubclient = @import("../hubclient.zig");
 const mosslib = @import("mosslib");
 
-const max_views = 16;
+/// Views: the system's units that hold the network, and one for each
+/// program of each session that does (a view per holder, see opDerive).
+const max_views = 64;
 pub const NetView = struct {
     used: bool = false,
     filtered: bool = false,
@@ -792,8 +794,17 @@ fn releaseView(badge: u64) void {
     views[badge] = .{};
 }
 
+/// A view of a view: derive(::, 0) is a copy of the deriver's own reach
+/// (unrestricted from an unrestricted view, the same allowlist from a
+/// filtered one, the control view's power from the control view);
+/// anything else is an allowlist, which only an unrestricted view may
+/// draw (and which never configures interfaces). A view has one buffer and one set of
+/// sockets, so every program that holds the network holds a view of its
+/// own: init and the user service derive one per unit and per session
+/// (DESIGN, "One view, one holder").
 fn opDerive(v: *NetView, hi: u64, lo: u64, port: u64) void {
-    if (v.filtered) {
+    const copy = hi == 0 and lo == 0 and port == 0;
+    if (v.filtered and !copy) {
         nreply(nerr(.denied));
         return;
     }
@@ -803,10 +814,15 @@ fn opDerive(v: *NetView, hi: u64, lo: u64, port: u64) void {
         nreply(nerr(.no_space));
         return;
     }
-    // derive(::, 0) clones unrestricted; anything else is an allowlist.
-    views[slot] = .{
+    views[slot] = if (copy) .{
         .used = true,
-        .filtered = !(hi == 0 and lo == 0 and port == 0),
+        .filtered = v.filtered,
+        .control = v.control,
+        .allow = v.allow,
+        .allow_port = v.allow_port,
+    } else .{
+        .used = true,
+        .filtered = true,
         .allow = addr.fromWords(hi, lo),
         .allow_port = @intCast(port),
     };

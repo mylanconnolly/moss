@@ -1156,6 +1156,38 @@ const g_snpsid = 0xc120;
 const g_usb2phycfg = 0xc200;
 const g_usb3pipectl = 0xc2c0;
 
+/// RP1's controller as the boot left it, said, and stopped before
+/// anything else is touched. The Pi's bootloader drives these
+/// controllers itself (it can boot from USB) and may leave one running,
+/// its rings in the bootloader's memory; RP1's IOMMU then refuses what
+/// that controller writes there. On a Pi 5 (2026-12-11) one such refusal
+/// was logged as the second controller started ("refused DMA from RP1
+/// ... near address 3ba35080"), in memory no driver had been granted.
+/// This line names where the boot's rings were, so a refusal can be
+/// matched to them; and the controller is halted before its wrapper's
+/// transceivers are woken or put to sleep (which can post port changes
+/// into those rings). Only when the wrapper says the core is a host:
+/// in device mode the xHCI registers are not there to read.
+fn haltAsFound() void {
+    const host = (r32(base + g_ctl).* >> 12) & 3 == 1;
+    if (!host) return;
+    const caplength = r32(base + c_caplength).* & 0xff;
+    const opr = base + caplength;
+    const rtr = base + (r32(base + c_rtsoff).* & ~@as(u32, 0x1f));
+    const cmd = r32(opr + o_usbcmd).*;
+    const sts = r32(opr + o_usbsts).*;
+    say("xhci: as the boot left it: command {x:0>8}, status {x:0>8}, device contexts at {x}, event ring table at {x}, dequeue {x}", .{
+        cmd, sts, r64(opr + o_dcbaap).*, r64(rtr + i_erstba).*, r64(rtr + i_erdp).*,
+    });
+    if (cmd & cmd_run == 0) return;
+    // Interrupts off, then stopped: the xHCI halts within 16 ms of the
+    // run bit clearing.
+    r32(opr + o_usbcmd).* = cmd & ~(cmd_run | cmd_interrupts);
+    if (!waitFor(r32(opr + o_usbsts), sts_halted, sts_halted, 100)) {
+        warn("xhci: the controller the boot left running did not stop (status {x:0>8})", .{r32(opr + o_usbsts).*});
+    } else say("xhci: the controller the boot left running is stopped", .{});
+}
+
 /// RP1's controller, before it is treated as any xHCI: set to be a
 /// host, with what the board's devicetree asks of Linux's driver for
 /// it (the `snps,` properties of the two `usb@` nodes, written here
@@ -1216,6 +1248,7 @@ fn start(setup: *const boot.Setup) void {
                 .err => warn("xhci: the pin driver did not answer", .{}),
             }
         }
+        haltAsFound();
         if (!wrapperSetup()) return;
     }
 

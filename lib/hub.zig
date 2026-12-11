@@ -276,6 +276,21 @@ pub const Hub = struct {
         return 0;
     }
 
+    /// The time became known: rows stamped by uptime before it was
+    /// (`notice.stampNow`) converted to wall time. How many. Readers
+    /// hold copies and settle their own the same way, on the same
+    /// machine's clock, so nothing is announced.
+    pub fn settle(h: *Hub, boot_epoch_ms: u64) usize {
+        var k: usize = 0;
+        for (h.rows[0..h.n]) |*r| {
+            if (!notice.isUptime(r.at) and !notice.isUptime(r.expires)) continue;
+            r.at = notice.settled(r.at, boot_epoch_ms);
+            r.expires = notice.settled(r.expires, boot_epoch_ms);
+            k += 1;
+        }
+        return k;
+    }
+
     /// Rows whose time has come go. How many.
     pub fn expire(h: *Hub, wall_ms: u64) usize {
         var k: usize = 0;

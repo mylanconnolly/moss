@@ -3,7 +3,11 @@
 # each running channel, the firmware's display clocks, the monitor's
 # EDID) written to the log under `hvs:`, then idle. Started only by
 # hand: it is in no profile and no unit gives it, so no boot runs it.
-# At the machine's shell: `call (dial hvsprobe)?`.
+# At the machine's shell: `call (dial hvsprobe)?`; and, to read the HVS
+# although the firmware says its clock is off (a stage at a time; the
+# risk is a freeze, then a power cycle, nothing persists):
+# `call (dial hvsprobe)? { force: true }`, with `pixelvalve: true` beside
+# `force` for the pixel valves last.
 # It is the only unit given the `hvs` and `pixelvalve` devices, and the
 # kernel maps them read-only for it (mmio_read_only); the firmware's
 # clocks and EDID are questions to the firmware's driver, which holds

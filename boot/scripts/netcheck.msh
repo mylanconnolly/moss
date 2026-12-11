@@ -1,0 +1,48 @@
+# The browser drill's two network checkers (units netcheck-a and
+# netcheck-b, drill set 6): each asks the fixture's /submit, which
+# answers with the query and body it received, forty times over plain
+# HTTP while the other does the same and the Browser fetches its pages
+# over TLS, all in one session. Each request carries a nonce of its own,
+# and each answer must carry that nonce back: the server read the
+# request this program wrote, and this program read the server's answer
+# to it.
+#
+# Until 2026-12-11 every program of a session that held the network held
+# one network view, and a view has one buffer: whoever attached last
+# owned it, and the others' requests went out carrying its bytes (the
+# Browser's TLS records reached the update server). A request of the
+# wrong bytes is answered 400 or not at all; an answer read from another
+# program's buffer does not carry this one's nonce.
+
+def has [s, part] { ($s | split $part | len) > 1 }
+
+# Which checker this is, as far as the nonces go: the two start some
+# milliseconds apart.
+let who = (str (now))
+let url = "http://www.moss.test:8080/submit"
+let n = 0
+let bad = ""
+while $n < 40 and $bad == "" {
+  let nonce = ($who + "-" + (str $n))
+  match (fetch ($url + "?n=" + $nonce) { method: "POST", body: ("from-" + $nonce), timeout: 15000 }) {
+    ok $r => {
+      if $r.status != 200 {
+        let bad = ("the server answered " + (str $r.status))
+      } else if (not (has $r.body ("query n=" + $nonce))) or (not (has $r.body ("body from-" + $nonce))) {
+        let bad = "an answer that was not to this request"
+      } else {
+        let n = $n + 1
+      }
+    }
+    err $why => {
+      let bad = $why
+    }
+  }
+  sleep 150
+}
+if $bad == "" {
+  log "netcheck: verdict: 40 requests, each answered with its own nonce"
+} else {
+  log ("netcheck: verdict: FAIL after " + (str $n) + ": " + $bad)
+}
+""

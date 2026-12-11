@@ -363,6 +363,15 @@ design below is part of each stage, not an extra).
   say is affordable for typing and pointer work and heavy for window
   drags (2.5M px per six steps becomes ~10M). If the HDMI runs 1080p
   (the monitor scaling), 4K and 1440p need stage 5.
+- *What the board said (2026-12-11).* The monitor is on HDMI1 at
+  1080p60 (`HDMI1: best-mode 2 (limit 2) 1920x1080 60 Hz`; frame buffer
+  `FB0 disp 1`, so HVS channel 1, pixel valve 1) and the monitor scales
+  it: stage 4's "by adoption" has no 4K signal to adopt, and 4K needs
+  stage 5. The panel is 3840x2160 native by the bootloader's EDID log;
+  the mailbox's `GET_EDID_BLOCK` is refused. The firmware reports the
+  HVS's clock off while it runs, so the probe reads past that only when
+  asked (`call (dial hvsprobe)? { force: true }`); its first forced run
+  on the board is the next step here.
 - *Stage 5: real mode setting.* Pixel valve timings, the HDMI encoder
   and PHY (vc4_hdmi.c and vc4_hdmi_phy.c's vc6 parts), the two HDMI
   clocks set through the firmware's clock interface, hot-plug, EDID
@@ -6081,6 +6090,28 @@ What medit has that the Editor does not, after the editing core
   `sort-by` refuses an empty list; `echo` from inside a window
   is not seen until it closes (`note` is). The rest: Open, "Files,
   after the basics". DESIGN, "Files: New Folder, Rename, Delete".
+
+- ✅ **A fix round from the Pi: one view, one holder (2026-12-11).**
+  Eight faults the user saw on the Pi at caf245d (DESIGN, "A fix round
+  from the Pi"). The update check's garbage: every GUI app given the
+  session's network held one netsvc view, whose one buffer the last to
+  attach owned, so one app's sends went out with another's bytes (the
+  Browser's TLS to the update server) since 2026-09-18; every holder
+  now gets a view of its own (netsvc's copy-derive, `boot.netDerive`,
+  per session and per unit), and the settings and store views likewise,
+  which was also why the session showed UTC under a system default of
+  America/Chicago. The compositor: arrow pieces left by a raise inside
+  a pointer batch, and half-drawn windows read by a raise or an arrow
+  and never recommitted (the gfx drill's one-in-four STALE); the plain
+  copy out host-tested over 16 and 32 bits. An empty SD slot is "no
+  medium", not two critical notices a boot. Notices posted before the
+  clock is set are stamped by uptime and given their wall time when it
+  is. Settings' notification list grows. `hvsprobe` reads past the
+  firmware's clock report when asked (`{ force: true }`). The second
+  USB controller's refused DMA is characterised and logged for the next
+  boot. Drills: the browser drill's two network checkers, the guishell
+  drill's system zone, the gfx drill's presses in bursts, `boxed`'s
+  copy-derive.
 
 - ✅ **The drawing path, measured and made cheaper (2026-12-11).** Part
   1 of the display work. `debug=gfx` makes the compositor and every

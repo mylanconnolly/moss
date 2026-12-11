@@ -255,6 +255,21 @@ pub fn giveCap(boot_chan: u64, tag: shared.CapTag, cap: u64) bool {
     return give(boot_chan, .{ .cap = .{ .tag = @intFromEnum(tag), .kind = 0 } }, cap);
 }
 
+/// A network view of its own, drawn from `net` (a copy of that view's
+/// reach, no wider): what a holder of the network hands on, never the
+/// view itself. A view has one buffer and one set of sockets; two
+/// programs on one view send each other's bytes (DESIGN, "One view,
+/// one holder"). Null when the service would not.
+pub fn netDerive(net: u64) ?u64 {
+    return switch (usys.callTypedCap(shared.NetReq, shared.NetResp, net, .{ .derive = .{ .ip_hi = 0, .ip_lo = 0, .port = 0 } }, 0)) {
+        .ok => |ok| if (ok.rep == .ok and ok.cap != 0) ok.cap else blk: {
+            if (ok.cap != 0) _ = usys.capDrop(ok.cap);
+            break :blk null;
+        },
+        .err => null,
+    };
+}
+
 /// Hand over the i-th cap of a tag.
 pub fn giveCapAt(boot_chan: u64, tag: shared.CapTag, i: u64, cap: u64) bool {
     return give(boot_chan, .{ .cap = .{ .tag = @intFromEnum(tag), .kind = i } }, cap);

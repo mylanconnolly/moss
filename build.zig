@@ -1129,6 +1129,8 @@ pub fn build(b: *std.Build) void {
         "scripts/noticetime-door.msh",       "conf/sessiongui/timecheck.msh",
         "scripts/timecheck.msh",             "conf/sessiongui/timepost.msh",
         "scripts/timepost.msh",              "conf/units/rp1-clocks.msh",
+        "conf/sessiongui/netcheck-a.msh",    "conf/sessiongui/netcheck-b.msh",
+        "scripts/netcheck.msh",
         "conf/units/firmware.msh",           "conf/units/hvsprobe.msh",
         "conf/units/blk-parts.msh",          "conf/units/part-make.msh",
         "conf/units/part-check.msh",         "conf/units/sd.msh",

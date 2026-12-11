@@ -21,14 +21,33 @@ match (cat "conf/locale.msh") {
   _ => null
 }
 # And the time zone: this user's, else the system's, else UTC. Every
-# date and time the session shows is the zone's from here on.
-match (cat "conf/timezone.msh") {
-  ok $t => { sessionzone ($t | from-data | get "zone") }
-  # (`try`: a session that was handed no settings has no such command.)
-  _ => (match (try { sysconf-read "timezone" }) {
-      ok $t => { sessionzone ($t | from-data | get "default") }
-      _ => null
-    })
+# date and time the session shows is the zone's from here on. Said in
+# the log with where it came from, and a known instant written in it
+# (2026-12-11 14:42:18 UTC), so a drill sees what the bar will show.
+# (On the Pi, 2026-12-11, the bar showed UTC under a system default of
+# America/Chicago: the settings view was shared with the update checker,
+# and this read went through the checker's buffer. Every program has a
+# view of its own now.)
+def zone-of [text, key] {
+  match (try { $text | from-data | get $key }) {
+    ok $z => (str $z)
+    _ => ""
+  }
+}
+let myzone = (match (cat "conf/timezone.msh") {
+    ok $t => (zone-of $t "zone")
+    _ => ""
+  })
+# (`try`: a session that was handed no settings has no such command.)
+let syszone = (match (try { sysconf-read "timezone" }) {
+    ok $t => (zone-of $t "default")
+    _ => ""
+  })
+let zfrom = (if $myzone != "" { "mine" } else if $syszone != "" { "the system default" } else { "none chosen: UTC" })
+let zone = (if $myzone != "" { $myzone } else { $syszone })
+match (sessionzone $zone) {
+  ok $z => (log ("topbar: zone " + $z + " (" + $zfrom + "); 1797000138 is " + (match (fmt-time "en-US" 1797000138) { ok $t => $t; err $e => $e })))
+  err $e => (log ("topbar: zone " + $zone + " (" + $zfrom + ") refused: " + $e))
 }
 
 def clock-now [] {

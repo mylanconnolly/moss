@@ -1,0 +1,18 @@
+# One of the browser drill's two network checkers (scripts/netcheck.msh):
+# a unit of the session template only in a session of drill set 6
+# (profile browser), eager, and not essential: it asks the fixture
+# server forty times beside the other checker and the Browser, each
+# with the session's network as every app is given it, and says so.
+{
+  image:     mshrun
+  script:    scripts/netcheck.msh
+  budget:    { user: 16mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: false
+  oneshot:   true
+  drill:     6
+  give: [
+    { tag: net, session: true }
+  ]
+}

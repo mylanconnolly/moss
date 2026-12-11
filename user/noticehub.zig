@@ -138,8 +138,20 @@ var cur_token: u64 = 0;
 var arena_mem: [256 << 10]u8 = undefined;
 var arena: std.heap.FixedBufferAllocator = undefined;
 
+/// The time now as a row keeps it: wall time, or uptime marked as such
+/// while the machine does not know the time (lib/notice.zig, "stamps").
 fn wallMs() u64 {
-    return usys.wallMs() orelse usys.nowMs();
+    return notice.stampNow(usys.wallMs(), usys.nowMs());
+}
+
+/// Once the time is known, rows stamped before it are given their wall
+/// time (each tick: a row posted in the same tick as the clock was set
+/// is caught by the next).
+fn settleStamps() void {
+    const c = usys.clockGet();
+    if (c.source == .none) return;
+    const k = state.settle(c.boot_epoch_ms);
+    if (k > 0) logf("noticehub: the time is known; {d} rows posted before it given their wall time", .{k});
 }
 
 fn reply(rep: shared.HubResp) void {
@@ -350,6 +362,7 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
         switch (r.err) {
             .interrupted => {
                 _ = usys.notifyWait(notif);
+                settleStamps();
                 const gone = state.expire(wallMs());
                 if (gone > 0) logf("noticehub: {d} went by their time", .{gone});
             },

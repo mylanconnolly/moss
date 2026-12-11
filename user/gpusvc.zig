@@ -159,6 +159,13 @@ const Surface = struct {
     /// buffer is blank or half drawn (a window used to flash black, and
     /// the compositor's self-check read it as stale pixels).
     committed: bool = false,
+    /// Pixels of this surface composed while its owner may have been
+    /// drawing (it was neither parked for input nor in this commit):
+    /// recomposed when the owner is next still (`payOwed`).
+    /// A few rectangles, not their bounding box: an arrow's read at one
+    /// end of the bar and one at the other are two small repaints, not
+    /// the whole bar.
+    owed: [max_owed]?Rect = @splat(null),
     /// A restore (3) or a dock hide (5) the owner has not heard yet: it
     /// had no reader parked when it happened, so pumpFocus delivers it
     /// when one is — an event to an unparked owner used to be lost.
@@ -489,45 +496,15 @@ fn plainStart(log_h: u64) void {
     _ = usys.log(log_h, std.fmt.bufPrint(&l, "gpu: the firmware's screen, {d}x{d}, {d} bits a pixel", .{ w, h, plain_bytes * 8 }) catch "gpu: the firmware's screen");
 }
 
-/// Copy one rectangle of the backing to the screen.
+/// Copy one rectangle of the backing to the screen (shared/display.zig
+/// `copyRect`, host-tested over 16 and 32 bits; the screen is memory
+/// mapped uncached but gathering, never read back here).
 fn copyOut(r: Rect) void {
-    const chunk_bytes = chunk_pages * 4096;
-    var y = r.y;
-    while (y < r.y + r.h) : (y += 1) {
-        var off = y * fb_stride + r.x * 4;
-        var d = plain_va + y * plain_pitch + r.x * plain_bytes;
-        var left = r.w;
-        while (left > 0) {
-            const c = off / chunk_bytes;
-            const within = off - c * chunk_bytes;
-            const n = @min(left, (chunk_bytes - within) / 4);
-            const src: [*]const u32 = @ptrFromInt(fb_va[c] + within);
-            // The screen is memory mapped uncached but gathering (the
-            // kernel's `framebuffer` mapping), never read back here: a row
-            // is written front to back in the widest stores the copy
-            // makes. It was a volatile 32-bit store a pixel, which the
-            // compiler may neither widen nor merge.
-            if (plain_bytes == 4) {
-                const dst: [*]u32 = @ptrFromInt(d);
-                @memcpy(dst[0..n], src[0..n]);
-            } else {
-                // Packed a row piece at a time in ordinary memory, then
-                // copied out the same way.
-                var packed16: [256]u16 = undefined;
-                var done: usize = 0;
-                while (done < n) {
-                    const take: usize = @min(n - done, packed16.len);
-                    for (0..take) |i| packed16[i] = shared.display.rgb565(src[done + i]);
-                    const dst: [*]u16 = @ptrFromInt(d + done * 2);
-                    @memcpy(dst[0..take], packed16[0..take]);
-                    done += take;
-                }
-            }
-            off += n * 4;
-            d += n * plain_bytes;
-            left -= n;
-        }
-    }
+    shared.display.copyRect(
+        .{ .chunks = fb_va[0..n_chunks], .chunk_bytes = chunk_pages * 4096, .stride = fb_stride },
+        .{ .base = plain_va, .pitch = plain_pitch, .bytes = plain_bytes, .w = fb_w, .h = fb_h },
+        .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h },
+    );
 }
 
 // -------------------------------------------------------- surfaces
@@ -1099,6 +1076,91 @@ fn paintCells(list: []const *Surface, r: Rect, plan: Plan) void {
         if (intersect(surfaceRect(sf), r)) |ir| {
             blitRect(sf, ir);
             gfx.blit_px += ir.w * ir.h;
+            if (!verifying and !ownerStill(sf.owner)) owe(sf, ir);
+        }
+    }
+}
+
+// ------------------------------------------- reading a client's buffer
+//
+// A client draws its window in place, in the buffer it shares with this
+// service, and then commits what changed. Its buffer says what it means
+// only while it is still: blocked in a commit, or parked for input. Any
+// other recompose that reads it (a raise, the pointer's arrow, what a
+// destroyed window uncovers, a commit of the window beneath it) may read
+// it half drawn, and the client's next commit covers only what its own
+// diff says changed from its last frame, not what this service read in
+// between. Until 2026-12-11 that left half-drawn pieces on the screen:
+// the dock's band after a press raised it mid-draw (the gfx drill's
+// "verify STALE" at y=968, one run in four under load), and dark
+// arrow-sized blocks where the pointer had been. So whatever is read
+// while its owner may be drawing is owed, and composed again as soon as
+// the owner is still. Nothing is deferred: what is composed now is shown
+// now, and corrected moments later if it was read mid-draw.
+
+/// The client whose request is being served (its buffers are still: it
+/// is blocked in that call until it is answered).
+var committing_owner: ?u64 = null;
+
+const max_owed = 8;
+var verifying = false;
+
+/// Add `r` to what `sf` owes: into a rectangle whose union with it adds
+/// little (a quarter more than the two), else a free slot, else the one
+/// whose union grows least. Arrows read along a sweep are neighbours
+/// whose bounding box is a long diagonal band: kept apart, they cost
+/// what was read.
+fn owe(sf: *Surface, r: Rect) void {
+    const ra = r.w * r.h;
+    for (&sf.owed) |*o| if (o.*) |x| {
+        const u = unionRect(x, r);
+        if (contains(x, r)) return;
+        if (u.w * u.h * 4 <= (x.w * x.h + ra) * 5) {
+            o.* = u;
+            return;
+        }
+    };
+    for (&sf.owed) |*o| if (o.* == null) {
+        o.* = r;
+        return;
+    };
+    var best: usize = 0;
+    var best_growth: usize = std.math.maxInt(usize);
+    for (sf.owed, 0..) |o, i| {
+        const x = o.?;
+        const u = unionRect(x, r);
+        const growth = u.w * u.h - x.w * x.h;
+        if (growth < best_growth) {
+            best_growth = growth;
+            best = i;
+        }
+    }
+    sf.owed[best] = unionRect(sf.owed[best].?, r);
+}
+
+fn contains(outer: Rect, inner: Rect) bool {
+    return inner.x >= outer.x and inner.y >= outer.y and inner.x + inner.w <= outer.x + outer.w and inner.y + inner.h <= outer.y + outer.h;
+}
+
+fn ownerStill(owner: u64) bool {
+    if (committing_owner) |c| if (c == owner) return true;
+    for (&readers) |*rd| if (rd.used and rd.badge == owner and rd.token != 0) return true;
+    return false;
+}
+
+/// The owner is still now: what was read of its surfaces while it might
+/// not have been is composed again. (Composing it may read another
+/// client mid-draw: that one then owes in its turn.)
+fn payOwed(owner: u64) void {
+    const saved = committing_owner;
+    committing_owner = owner;
+    defer committing_owner = saved;
+    for (&surfaces) |*sf| {
+        if (!sf.used or sf.owner != owner) continue;
+        for (&sf.owed) |*o| {
+            const r = o.* orelse continue;
+            o.* = null;
+            if (shown(sf)) recompose(r, .owed);
         }
     }
 }
@@ -1111,6 +1173,8 @@ fn paintCells(list: []const *Surface, r: Rect, plan: Plan) void {
 fn composite(cause: Cause) bool {
     laid_ground = true;
     cursor_on_screen = cursorOnScanout();
+    arrow_x = cursor_x;
+    arrow_y = cursor_y;
     strip_drawn = stripState();
     trust_drawn = anyTrusted();
     gfx.full += 1;
@@ -1132,7 +1196,7 @@ var laid_ground: bool = false;
 // and counts the pixels that differ from what partial updates left
 // (`gfx: verify clean` or `gfx: verify STALE …`). A drill reads both.
 
-const Cause = enum { commit, cursor, move, focus, raise, create, destroy, show, ground, mode, top, other };
+const Cause = enum { commit, cursor, move, focus, raise, create, destroy, show, ground, mode, top, owed, other };
 
 const Tally = struct {
     frames: u64 = 0,
@@ -1194,8 +1258,8 @@ fn gfxIdleCheck() void {
     if (!usys.debugOn()) return;
     var l: [256]u8 = undefined;
     _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gfx: burst frames={d} full={d} composed={d} ground={d} blitted={d} shipped={d} commits={d}/{d} commit_px={d} ms={d} compose_us={d} ship_us={d}", .{
-        t.frames,      t.full,         t.composed_px,  t.ground_px,                 t.blit_px,                 t.shipped_px,
-        t.commits_rect, t.commits_whole, t.commit_px, t.last_ms -| t.began_ms, cyclesToUs(t.compose_cycles), cyclesToUs(t.ship_cycles),
+        t.frames,       t.full,          t.composed_px, t.ground_px,             t.blit_px,                    t.shipped_px,
+        t.commits_rect, t.commits_whole, t.commit_px,   t.last_ms -| t.began_ms, cyclesToUs(t.compose_cycles), cyclesToUs(t.ship_cycles),
     }) catch "gfx: burst");
     var c: [256]u8 = undefined;
     var n: usize = 0;
@@ -1229,12 +1293,44 @@ fn gfxVerify() void {
     }
     gfx_recheck_at = 0;
     refreshTicks();
+    if (plain) verifyCopyOut();
     if (v.stale == 0) {
         _ = usys.log(comp_log, "gfx: verify clean");
     } else {
         var l: [96]u8 = undefined;
         _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gfx: verify STALE {d} px, the first at {d},{d}", .{ v.stale, v.x, v.y }) catch "gfx: verify STALE");
     }
+}
+
+/// On a plain frame buffer, under `debug=gfx` only: what the screen
+/// holds against what the backing says it should (packed as the copy
+/// out packs). The composed buffer can be right while the copy out is
+/// wrong, and the check above reads only the composed buffer. The
+/// screen is ordinary memory (the Pi's firmware frame buffer, mapped
+/// uncached), so reading it is slow and safe; it is never read in
+/// normal operation.
+fn verifyCopyOut() void {
+    var bad: usize = 0;
+    var fx: usize = 0;
+    var fy: usize = 0;
+    for (0..fb_h) |y| {
+        fbRead(y * fb_stride, @ptrCast(&verify_row), fb_w * fb_bpp);
+        const row = plain_va + y * plain_pitch;
+        for (verify_row[0..fb_w], 0..) |px, x| {
+            const same = if (plain_bytes == 4)
+                @as(*const volatile u32, @ptrFromInt(row + x * 4)).* == px
+            else
+                @as(*const volatile u16, @ptrFromInt(row + x * 2)).* == shared.display.rgb565(px);
+            if (same) continue;
+            if (bad == 0) {
+                fx = x;
+                fy = y;
+            }
+            bad += 1;
+        }
+    }
+    var l: [96]u8 = undefined;
+    _ = usys.log(comp_log, if (bad == 0) "gfx: verify copy-out clean" else std.fmt.bufPrint(&l, "gfx: verify copy-out STALE {d} px, the first at {d},{d}", .{ bad, fx, fy }) catch "gfx: verify copy-out STALE");
 }
 
 const verify_rows = 16;
@@ -1249,6 +1345,11 @@ var verify_row: [shared.display.max_w]u32 = undefined;
 fn verifyScreen(fix: bool) struct { stale: usize, x: usize, y: usize } {
     const saved = gfx;
     defer gfx = saved;
+    // A first look, not a frame: everything it composes is put back as
+    // it was, so what it reads of a client mid-draw is not owed. The
+    // last look ships the bands that differ, and owes as any frame does.
+    verifying = !fix;
+    defer verifying = false;
     var stale: usize = 0;
     var fx: usize = 0;
     var fy: usize = 0;
@@ -1747,6 +1848,17 @@ fn moveCursor(nx: usize, ny: usize) void {
 
 /// Where the cursor was last drawn on the scanout, if it was.
 var cursor_on_screen: ?Rect = null;
+/// Where the arrow is drawn: the pointer's place as of the last
+/// `flushCursor` (or whole-screen composite), not as of the last frame
+/// read. Every recompose between two flushes draws the arrow here, where
+/// the screen already shows it, so the flush that moves it repairs every
+/// pixel it was ever drawn at. Until 2026-12-11 a recompose inside a
+/// batch (a press raises its window) drew it at the pointer's place of
+/// that moment, which the flush, knowing only where it had been shown
+/// and where it ended, never repaired: pieces of arrows stayed on the
+/// Pi's screen, whose slow copy-out made the batches long.
+var arrow_x: usize = 0;
+var arrow_y: usize = 0;
 
 fn cursorOnScanout() ?Rect {
     if (!cursor_shown) return null;
@@ -1755,6 +1867,8 @@ fn cursorOnScanout() ?Rect {
 
 fn flushCursor() void {
     const now = cursorOnScanout() orelse return;
+    arrow_x = cursor_x;
+    arrow_y = cursor_y;
     if (cursor_on_screen) |old| {
         if (std.meta.eql(old, now)) return;
         cursor_on_screen = now;
@@ -1782,12 +1896,12 @@ fn fbPx(x: usize, y: usize, word: u32) void {
 /// Draw the cursor arrow, clipped to `clip` and the scanout — last in
 /// compositeRect, so it sits over every surface and the secure strip.
 fn drawCursor(clip: Rect) void {
-    if (!cursor_shown) return;
+    if (!cursor_shown or cursor_on_screen == null) return;
     for (cursor_rows, 0..) |row, ry| {
         for (row, 0..) |ch, rx| {
             if (ch == ' ') continue;
-            const px = cursor_x + rx;
-            const py = cursor_y + ry;
+            const px = arrow_x + rx;
+            const py = arrow_y + ry;
             if (px >= fb_w or py >= fb_h) continue;
             if (px < clip.x or px >= clip.x + clip.w or py < clip.y or py >= clip.y + clip.h) continue;
             fbPx(px, py, if (ch == '#') cursor_fill else cursor_edge);
@@ -1982,6 +2096,7 @@ fn flushPending(chan_h: u64) void {
 fn serveSurfaces(chan_h: u64) noreturn {
     while (true) {
         const r = usys.recvMsg(chan_h);
+        committing_owner = null; // (a `continue` below may have left it set)
         expirePreview();
         gfxIdleCheck();
         if (r.err == .peer_dead) usys.exit(0);
@@ -2034,6 +2149,10 @@ fn serveSurfaces(chan_h: u64) noreturn {
             _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = 24 } }, 0, token);
             continue;
         }
+        // The caller is blocked in this call until it is answered: its
+        // buffers are still for as long as it is served (a title-bar drag
+        // is the client's own moves; a commit, its own commit).
+        committing_owner = badge;
         switch (req) {
             .output_info => {
                 const now = usys.cycles();
@@ -2349,6 +2468,13 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 if (dmg.w * dmg.h == sr.w * sr.h) gfx.commits_whole += 1 else gfx.commits_rect += 1;
                 gfx.commit_px += dmg.w * dmg.h;
                 const ok = if (laid_ground) compositeRect(dmg, .commit) else composite(.create);
+                // Still, blocked in this call: what was read of it mid-draw
+                // is put right now, before it draws again (what this
+                // commit just composed is paid already).
+                for (&sf.owed) |*o| if (o.*) |x| if (contains(dmg, x)) {
+                    o.* = null;
+                };
+                payOwed(badge);
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, if (ok) .ok else .{ .gpu_err = .{ .code = 5 } }, 0, token);
             },
             .destroy_surface => |q| {
@@ -2530,6 +2656,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 // the caller's focused surface arrives. The serve loop
                 // stays free to handle every other client meanwhile.
                 parkReader(badge, token, 0);
+                payOwed(badge);
                 // Keys first (the policy here), then the pointer ring —
                 // which flushes what was queued for a busy surface before
                 // and after it.
@@ -2546,6 +2673,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 // follows an already-due tick, so input cannot starve refresh.
                 const ticks = if (q.ms == 0) 0 else usys.msToTicks(q.ms);
                 parkReader(badge, token, ticks);
+                payOwed(badge);
                 // Alternate an overdue refresh with queued input, so neither
                 // continuous motion nor a slow-rendering client starves the other.
                 dispatchDueTicks(chan_h, true);
@@ -2589,6 +2717,8 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 _ = usys.capDrop(minted.data[1]);
             },
         }
+        // Answered: the caller runs again.
+        committing_owner = null;
         // Flush any focus change this request caused (a create takes focus,
         // a destroy/minimize hands it on, a restore claims it) to a window
         // waiting to hear it — and to a client that just re-parked.

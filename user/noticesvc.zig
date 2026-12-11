@@ -183,8 +183,24 @@ var dirty = false;
 var prefs: notice.Prefs = .{};
 var prefs_dirty = false;
 
+/// The time now as a notice keeps it: wall time, or uptime marked as
+/// such while the machine does not know the time (lib/notice.zig,
+/// "stamps").
 fn wallMs() u64 {
-    return usys.wallMs() orelse usys.nowMs();
+    return notice.stampNow(usys.wallMs(), usys.nowMs());
+}
+
+/// Once the time is known, notices stamped before it (its own, the
+/// machine's copied from the hub, those set for later that came due)
+/// are given their wall time.
+fn settleStamps() void {
+    const c = usys.clockGet();
+    if (c.source == .none) return;
+    const k = store.settle(c.boot_epoch_ms);
+    if (k == 0) return;
+    logf("noticesvc: the time is known; {d} notices posted before it given their wall time", .{k});
+    dirty = true;
+    changed();
 }
 
 /// A preference changed: what a reader sees changed with it (the
@@ -1022,6 +1038,7 @@ export fn umain(lh: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) noret
         switch (r.err) {
             .interrupted => {
                 _ = usys.notifyWait(notif);
+                settleStamps();
                 const expired = store.expire(wallMs());
                 if (expired > 0) logf("noticesvc: {d} expired", .{expired});
                 changed();

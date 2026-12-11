@@ -436,6 +436,53 @@ pub fn timing(w: []const u32) Timing {
 /// What the display probe answers its caller, besides the log: the
 /// first running channel's first plane, the mode its pixel valve
 /// sends, the refresh counted, and the monitor's preferred mode.
+/// What the probe was asked for (`call (dial hvsprobe)? { force: true }`):
+/// `force` reads the HVS although the firmware says its clock is off
+/// (the firmware reports a clock as on only when an operating system
+/// asked for it, and the screen may be showing a picture regardless);
+/// `pixelvalve` (with `force`) reads the pixel valve behind each running
+/// channel last. Read from the call's data literal by hand: the probe
+/// carries no interpreter. Anything else is ignored.
+pub const Options = struct {
+    force: bool = false,
+    pixelvalve: bool = false,
+
+    pub fn parse(text: []const u8) Options {
+        return .{ .force = flag(text, "force"), .pixelvalve = flag(text, "pixelvalve") };
+    }
+
+    /// `name: true` as a key of the record, not inside a string or
+    /// another name.
+    fn flag(text: []const u8, name: []const u8) bool {
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, text, at, name)) |i| {
+            at = i + name.len;
+            if (i > 0 and (std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '_' or text[i - 1] == '-' or text[i - 1] == '"')) continue;
+            var j = at;
+            while (j < text.len and text[j] == ' ') j += 1;
+            if (j >= text.len or text[j] != ':') continue;
+            j += 1;
+            while (j < text.len and text[j] == ' ') j += 1;
+            if (!std.mem.startsWith(u8, text[j..], "true")) continue;
+            const end = j + 4;
+            if (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '-')) continue;
+            return true;
+        }
+        return false;
+    }
+};
+
+test "the probe's options" {
+    try std.testing.expectEqual(Options{}, Options.parse(""));
+    try std.testing.expectEqual(Options{ .force = true }, Options.parse("{ force: true }"));
+    try std.testing.expectEqual(Options{ .force = true, .pixelvalve = true }, Options.parse("{ force: true, pixelvalve: true }"));
+    try std.testing.expectEqual(Options{}, Options.parse("{ force: false }"));
+    try std.testing.expectEqual(Options{}, Options.parse("{ forced: true }"));
+    try std.testing.expectEqual(Options{}, Options.parse("{ note: \"force: true\" }"[0..0]));
+    try std.testing.expectEqual(Options{}, Options.parse("{ unforce: true, force: trueish }"));
+    try std.testing.expectEqual(Options{ .pixelvalve = true }, Options.parse("{pixelvalve:true}"));
+}
+
 pub const Summary = struct {
     stepping: []const u8 = "none",
     running: u32 = 0,

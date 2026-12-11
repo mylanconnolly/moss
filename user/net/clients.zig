@@ -215,7 +215,29 @@ pub fn boxed(log_h: u64, chan_h: u64) noreturn {
     } })) != .denied) usys.exit(265);
     if (ncode(ncall(chan_h, .{ .tcp_listen = .{ .port = 8888 } })) != .denied) usys.exit(266);
     if (ncode(ncall(chan_h, .{ .ping = .{ .ip_hi = 0, .ip_lo = 1 } })) != .denied) usys.exit(267);
-    if (ncode(ncall(chan_h, .{ .derive = .{ .ip_hi = 0, .ip_lo = 0, .port = 0 } })) != .denied) usys.exit(268);
-    _ = usys.log(log_h, "boxed: allowlisted echo worked; v4+v6 gateways, loopback, listen, ping, derive all refused");
+    // A view may hand on a copy of itself (how every holder gets a view
+    // of its own) but nothing wider: an allowlist of its choosing is
+    // refused, and the copy is boxed exactly as it is.
+    const gw = shared.v4Words(shared.net_gw_ip4);
+    if (ncode(ncall(chan_h, .{ .derive = .{ .ip_hi = gw[0], .ip_lo = gw[1], .port = 9 } })) != .denied) usys.exit(268);
+    const copy = switch (usys.callTypedCap(shared.NetReq, shared.NetResp, chan_h, .{ .derive = .{ .ip_hi = 0, .ip_lo = 0, .port = 0 } }, 0)) {
+        .ok => |ok| if (ok.rep == .ok and ok.cap != 0) ok.cap else usys.exit(269),
+        .err => usys.exit(269),
+    };
+    if (ncode(ncall(copy, .{ .tcp_connect = .{ .ip_hi = gw[0], .ip_lo = gw[1], .port = 9 } })) != .denied) usys.exit(270);
+    if (ncode(ncall(copy, .{ .tcp_listen = .{ .port = 8888 } })) != .denied) usys.exit(271);
+    // Its own buffer and its own sockets: the parent's socket is not
+    // the copy's, and an echo on the copy carries the copy's bytes while
+    // the parent's buffer holds something else.
+    @memset(buf[0..64], 'P');
+    const cbuf: [*]u8 = @ptrFromInt(nattach(copy));
+    const cs = connectTo(copy, shared.v4Words(shared.net_echo_ip4), shared.net_echo_port) orelse usys.exit(272);
+    if (!waitEstablished(copy, cs)) usys.exit(273);
+    if (!echoRoundTrip(copy, cbuf, cs, "a view of its own")) usys.exit(274);
+    for (buf[0..64]) |b| if (b != 'P') usys.exit(275);
+    if (nnum(ncall(chan_h, .{ .tcp_status = .{ .sock = cs } })) != null) usys.exit(276);
+    _ = ncall(copy, .{ .tcp_close = .{ .sock = cs } });
+    _ = usys.capDrop(copy);
+    _ = usys.log(log_h, "boxed: allowlisted echo worked; v4+v6 gateways, loopback, listen, ping, a wider derive all refused; a copy is as boxed, with its own buffer");
     usys.exit(0);
 }

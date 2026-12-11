@@ -2050,6 +2050,17 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, closetab[0], closetab[1])) return sfail(spec, log_path, "click Close Tab");
     if (!try waitLogN(log_path, "page t2: reaped", 1, "closing the tab did not reap its page", spec, polls)) return false;
     sleepMs(300);
+    // The session's two network checkers (scripts/netcheck.msh), asking
+    // the fixture beside each other and the Browser: each request read
+    // as written and each answer its own. Until 2026-12-11 a session's
+    // programs shared one network view and its one buffer, and the
+    // Browser's TLS records went out on Software Update's connection.
+    if (!try waitLogN(log_path, "netcheck: verdict: ", 2, "the session's network checkers never finished", spec, polls)) return false;
+    if (std.mem.indexOf(u8, readLog(log_path), "netcheck: verdict: FAIL")) |_| {
+        reportFailure(spec.name, "a network checker's request or answer was another program's", log_path);
+        return false;
+    }
+    if (!try waitLogN(log_path, "netcheck: verdict: 40 requests, each answered with its own nonce", 2, "the session's network checkers did not both finish clean", spec, polls)) return false;
     // Quit through the window's close dot, then log out.
     const c = parseDot(readLog(log_path), "close=") orelse {
         reportFailure(spec.name, "could not find the close dot", log_path);
@@ -2882,8 +2893,8 @@ fn gfxSettle() void {
 fn gfxReport(name: []const u8, c: GfxCost) void {
     var line: [512]u8 = undefined;
     const s = std.fmt.bufPrint(&line, "gfx-table: {s}: frames={d} full={d} composed={d} ground={d} blitted={d} shipped={d} commits={d}/{d} compose_us={d} ship_us={d} wf_frames={d} wf_changed={d} wf_render_us={d} term_rows={d} term_cells={d}\n", .{
-        name,           c.frames,      c.full,         c.composed,        c.ground,     c.blitted,    c.shipped, c.commits_rect, c.commits_whole,
-        c.compose_us,   c.ship_us,     c.wf_frames,    c.wf_changed,      c.wf_render_us, c.term_rows, c.term_cells,
+        name,         c.frames,  c.full,      c.composed,   c.ground,       c.blitted,   c.shipped,    c.commits_rect, c.commits_whole,
+        c.compose_us, c.ship_us, c.wf_frames, c.wf_changed, c.wf_render_us, c.term_rows, c.term_cells,
     }) catch return;
     const f = cwd.createFile(io, check_dir ++ "/gfx-table.txt", .{ .truncate = false }) catch return;
     defer f.close(io);
@@ -2951,7 +2962,7 @@ fn gfxDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             if (std.mem.indexOf(u8, l, "gui: tab ") != null and std.mem.indexOf(u8, l, " 1 at ") != null) tab = l;
         }
         const tline = tab orelse return sfail(spec, log_path, "find the second Settings tab");
-        const after = tline[std.mem.indexOf(u8, tline, " 1 at ").? ..];
+        const after = tline[std.mem.indexOf(u8, tline, " 1 at ").?..];
         const tx = parseAfter(after, " 1 at ") orelse return sfail(spec, log_path, "parse the tab");
         const ty = parseAfter(after, ",") orelse return sfail(spec, log_path, "parse the tab");
         mark = readLog(log_path).len;
@@ -3069,6 +3080,45 @@ fn gfxDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (!gfxBound(spec, log_path, "the bell's list", bell_cost, 2_000_000)) return false;
         _ = q.sendKey("esc");
         sleepMs(600);
+    }
+
+    // 11. Presses inside bursts of moves, on Settings (behind the
+    // Editor): each press raises the window it lands on, which
+    // recomposes that window while the pointer is between where the arrow
+    // was shown and where the burst ends. Until 2026-12-11 that drew the
+    // arrow at the in-between place, and the batch's end repaired only
+    // where it had been shown and where it ended: the Pi's slow copy-out
+    // made the batches long enough to leave arrows' pieces on the screen.
+    // The self-check below (no "verify STALE") is the assertion.
+    {
+        var stab: ?[]const u8 = null;
+        var tl = std.mem.splitScalar(u8, readLog(log_path), '\n');
+        while (tl.next()) |l| {
+            if (std.mem.indexOf(u8, l, "gui: tab ") != null and std.mem.indexOf(u8, l, " 1 at ") != null) stab = l;
+        }
+        if (stab) |tline| {
+            const after = tline[std.mem.indexOf(u8, tline, " 1 at ").?..];
+            const tx = parseAfter(after, " 1 at ") orelse return sfail(spec, log_path, "parse the tab");
+            const ty = parseAfter(after, ",") orelse return sfail(spec, log_path, "parse the tab");
+            for (0..4) |k| {
+                const dx: u32 = @intCast(k * 7);
+                _ = moveScanout(&q, tx + 300, ty + 200);
+                sleepMs(300);
+                // No waits from here to the release: one batch, as often
+                // as the compositor is slower than the commands.
+                _ = moveScanout(&q, tx + dx, ty);
+                _ = q.sendClick(true);
+                _ = moveScanout(&q, tx + dx + 40, ty + 30);
+                _ = moveScanout(&q, tx + dx + 90, ty + 70);
+                _ = q.sendClick(false);
+                _ = moveScanout(&q, tx + dx + 140, ty + 110);
+                sleepMs(400);
+                // The Editor back in front, for the next press to raise.
+                _ = q.chord("alt", "tab");
+                sleepMs(400);
+            }
+            gfxSettle();
+        }
     }
 
     return desktopLogout(spec, log_path, polls, &q);
@@ -5145,14 +5195,14 @@ fn runNoticeFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     try appendBase(&args1, log1, bin, "noticefab-node1", "profile=noticefab node=1");
     try appendDisk(&args1, disk1);
     try args1.appendSlice(gpa, &.{
-        "-device",  gpu_device,
-        "-device",  "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
-        "-device",  "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
-        "-qmp",     try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
-        "-netdev",  "hubport,id=h1,hubid=0",
-        "-device",  "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=h1",
-        "-netdev",  try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
-        "-netdev",  "hubport,id=h2,hubid=0,netdev=s2",
+        "-device", gpu_device,
+        "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
+        "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
+        "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
+        "-netdev", "hubport,id=h1,hubid=0",
+        "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=h1",
+        "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
+        "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
     var c1 = try spawnQemu(args1.items);
     defer c1.kill(io);
@@ -5466,6 +5516,13 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // The desktop comes up: top bar + dock (eager), and the bar applies the
     // user's saved scale (1.5, seeded on first login) to the whole session.
     if (!try waitLogN(log_path, "topbar: ready", 1, "the desktop top bar never came up", spec, polls)) return false;
+    // Alice has chosen no zone, and the drills' system default is
+    // America/Chicago (boot/conf/system.msh): the session shows Chicago's
+    // time, a known instant (2026-12-11 14:42:18 UTC) as 8:42:18 AM. On
+    // the Pi the bar showed UTC: its read of the system's settings went
+    // through the update checker's buffer on a shared view (2026-12-11).
+    if (!try waitLogN(log_path, "topbar: zone America/Chicago (the system default); 1797000138 is 8:42:18", 1, "the session did not take the system's default time zone", spec, polls)) return false;
+    if (!try waitLogN(log_path, "locale: zone America/Chicago", 1, "the system's default zone did not reach the locale service", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
     if (!try waitLogN(log_path, "fontsvc: reconfigured (ui 24px, scale 1.50)", 1, "the top bar did not apply the user's scale at login", spec, polls)) return false;
     sleepMs(500);
@@ -7200,7 +7257,8 @@ const shell_script = [_]Step{
     .{ .send = "run nope", .expect = "err not_found" },
     // The desired-state tool from the shell: users created once, then kept.
     .{ .send = "run apply? | where kind == user | len", .expect = "2" },
-    .{ .send = "run apply? | where action == kept | len", .expect = "4" },
+    // Two users and three settings (editor, locale, timezone).
+    .{ .send = "run apply? | where action == kept | len", .expect = "5" },
     .{ .send = "ls conf/users? | get name", .expect = "alice.msh" },
     // A user marked absent goes — record and home; a missing name never
     // means that. Then the override is removed and the default re-applied,

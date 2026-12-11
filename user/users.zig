@@ -1435,7 +1435,15 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
     if (ok and gui_sessions and locale_cap != 0) ok = boot.giveCap(b, .locale, locale_cap);
     // The network: every GUI session may read the interfaces' status; only
     // an administrator's session may configure them.
-    if (ok and gui_sessions and net_cap != 0) ok = boot.giveCap(b, .net, net_cap);
+    // A view of its own for each session (a view is one holder's buffer
+    // and sockets: two sessions on one would send each other's bytes),
+    // and the session's init draws one for each of its programs.
+    if (ok and gui_sessions and net_cap != 0) {
+        if (boot.netDerive(net_cap)) |own| {
+            ok = boot.giveCap(b, .net, own);
+            _ = usys.capDrop(own);
+        } else ok = false;
+    }
     // The assets tier, read-only: trust roots and fonts for an app that
     // fetches over TLS or hosts pages.
     // (A view of its own for each session, as the documentation's is.)
@@ -1458,7 +1466,13 @@ fn spawnSession(s: *Session, budget: Budget, console: u64) bool {
             _ = usys.capDrop(own);
         }
     }
-    if (ok and gui_sessions and budget.admin and net_control_cap != 0) ok = boot.giveCap(b, .net_control, net_control_cap);
+    if (ok and gui_sessions and budget.admin and net_control_cap != 0) {
+        // The control view too: one of its own for each session.
+        if (boot.netDerive(net_control_cap)) |own| {
+            ok = boot.giveCap(b, .net_control, own);
+            _ = usys.capDrop(own);
+        } else ok = false;
+    }
     // The update's staging folder, to an administrator's session: what
     // Software Update fetches into and hands the update service.
     if (ok and gui_sessions and budget.admin and staging_cap != 0) {

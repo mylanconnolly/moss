@@ -166,8 +166,9 @@ pub fn active() bool {
     return mode != .off;
 }
 
+/// Now, as the notice service stamps (lib/notice.zig, "stamps").
 fn wallNow() u64 {
-    return usys.wallMs() orelse usys.nowMs();
+    return mosslib.notice.stampNow(usys.wallMs(), usys.nowMs());
 }
 
 // ------------------------------------------------------------ the bell

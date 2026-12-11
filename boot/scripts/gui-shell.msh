@@ -193,7 +193,10 @@ def notify-page [state] {
   let p = (notice-prefs-now)
   let srcs = (notice-sources-now)
   let after = ((terminal-conf) | get "notify_after")
-  { kind: "column", gap: 12, children: [
+  # The column takes the tab's height, and the list of applications the
+  # room its fixed neighbours leave (`grow`: at least five lines, more in
+  # a taller window, never a scroll bar on the window itself).
+  { kind: "column", gap: 12, grow: true, children: [
       { kind: "toggle", id: "dnd", label: "Do not disturb", on: $p.quiet }
       { kind: "label", wrap: true, muted: true, text: "While it is on, notices are kept under the bell and not shown as banners, unless one is critical." }
       { kind: "label", text: "Applications" }
@@ -201,6 +204,7 @@ def notify-page [state] {
         kind:  "scroll"
         id:    "sources"
         lines: 5
+        grow:  true
         child: { kind: "column", gap: 4, children: (match (len $srcs) {
               0 => [{ kind: "label", muted: true, text: "No application has notices for you yet." }]
               _ => ($srcs | map { source-row $state.apps $it })

@@ -78,7 +78,7 @@ nothing.
 | `row` | `children`, `gap` | Its children, side by side. |
 | `grid` | `children`, `cols`, `gap` | Its children in columns, each row as tall as its tallest child. `cols` is a count, or a list of weights. With `grow` it takes the height it is offered and shares the extra evenly among its rows; each child is then offered its row's height (which a `fill` button takes). |
 | `section` | `children`, `gap` | A column on a bordered panel. |
-| `scroll` | `id`, `h`, `child` | One child in a scrolling area `h` pixels tall (240 if left out). |
+| `scroll` | `id`, `h`, `lines`, `child` | One child in a scrolling area `h` pixels tall (240 if left out), or `lines` lines of body text tall at the text scale in force. With `grow` it is at least that, and takes its share of a column's spare height. |
 | `split` | `left`, `right`, `left_w` | Two panes with a divider. `left_w` is the left pane's width (220 if left out). |
 | `label` | `text`, `muted`, `role`, `wrap`, `shrink` | A line of text. `role: "title"` is the heading style, `role: "display"` the large figures of a readout. `wrap: true` breaks it over lines. `shrink: true` draws text too wide for one line in its role in the next smaller one that holds it (display, title, then body text, wrapped if `wrap`), and keeps the height of one line of the role it was given, its text on the bottom of it, so a readout does not move what is below it. |
 | `icon` | `name`, `size` | A named icon. `size` is from 12 to 64. |

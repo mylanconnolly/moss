@@ -1060,6 +1060,13 @@ pub const InitRequest = union(enum(u64)) {
     reintroduce: struct { tag: u64, index: u64 },
 };
 pub const PowerAction = enum(u64) { off = 1, restart = 2 };
+/// A driver's exit when its device is there and has nothing in it to
+/// serve: an empty card slot. Not a failure, and not the driver's to
+/// hide as one: init records it the way it records a unit that is not
+/// for this machine (said once in the log, no restart, no notice), and
+/// what was to be served from it is simply not there. A medium that is
+/// present and fails still exits with the driver's own failure code.
+pub const exit_no_medium: u64 = 240;
 /// Root exit codes the kernel reads as power requests (drills' own codes
 /// stay below; 0 is a clean shutdown too).
 pub const exit_power_off: u64 = 241;

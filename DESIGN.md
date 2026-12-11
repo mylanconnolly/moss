@@ -9628,6 +9628,203 @@ And the most useful thing on the board is not a register map but its
 state: the pipeline already runs, so the first driver is an adoption,
 and the first program is one that looks.
 
+### A fix round from the Pi: one view, one holder, and seven more (as built, 2026-12-11)
+
+Eight faults the user saw on the Raspberry Pi 5 running caf245d, each
+found to its owner.
+
+**One view, one holder (the update check's garbage).** The update
+server logged, from the Pi, "request lines" of 84 hex digits and a TLS
+application-data record (`17 03 03 00 13`, an encrypted close_notify),
+each byte-identical across attempts, and Software Update timed out. A
+network view (netsvc's `NetView`) has one payload buffer and one set of
+sockets, keyed by the channel's badge; `attach_buf` replaces the buffer.
+The user service handed every GUI session the same view of `net`, and a
+session's init handed the session's view whole to every unit given
+`{ tag: net, session: true }`: Settings (since 2026-09-17), the Browser
+(2026-09-18), Software Update (2026-12-09) and the update checker
+(2026-12-11). The last of them to attach owned the buffer; every other
+holder's `tcp_send` went out carrying the owner's bytes and its
+`tcp_recv` landed in the owner's memory. The TLS record was the
+Browser's, sent to the update server on Software Update's connection;
+the hex is most likely the tail of the update's own `manifest.sig`, a
+received segment left at the front of the buffer. So **one program's
+network bytes could reach another program's server, and its answers
+another program's memory, between any two GUI apps holding the network
+in one session since 2026-09-18, and between two users' sessions on one
+machine**; socket numbers were shared too (one could poll, read or close
+another's). It showed only now because the update checker starts with
+the session and attaches early, so every later fetch of Software
+Update's went out wrong; the serial console's `update` has a view of its
+own (`netview:`), which is why it still worked.
+
+The rule now: whoever holds a view hands on a view of its own, never the
+view. netsvc's `derive(::, 0)` is a copy of the deriver's reach (the
+same allowlist from a filtered view, the control power from the control
+view; an allowlist drawn from a filtered view is still refused, the
+`boxed` drill says both). `boot.netDerive` is the one call: users.zig
+derives one per session (and per admin session for `net_control`),
+init one per unit for session gives and for `{ unit: net }` gives.
+netsvc's view table grew from 16 to 64. The same bug was in the
+filesystem views and had been fixed for `docs`, `assets` and `logs`
+(two terminals reading each other's help requests); the settings view
+(`conf`, writable in an administrator's session) and the program store
+(`store`) were still handed whole. They are derived now too, which is
+item 8 below. **Lesson:** a capability whose service keeps per-holder
+state (a buffer, a cursor, a socket table) is per holder by
+construction, and handing it on is a bug whatever the tag; the fix
+that covered three tags was a list, and the next tag was not on it.
+The test gap: no drill ran two network programs in one session. The
+browser drill now does: its sessions are drill set 6, and two checkers
+(`netcheck-a`, `netcheck-b`) each ask the fixture's `/submit` forty
+times with nonces of their own beside the Browser's TLS, and each answer
+must carry its own nonce back.
+
+**The session's time zone (item 8).** With no zone of the user's and a
+system default of America/Chicago, the Pi's bar showed UTC. The bar
+reads `sysconf-read "timezone"` once at start, through the settings
+view, and since round 6 the update checker (eager, holding the same
+view) attached its buffer beside it: the bar's read went through the
+checker's buffer and failed, and `sessionzone` was never called. The
+resolution itself (the user's, else the system's, else UTC) was right
+and stays in the bar, which owns the session's appearance; the locale
+service only holds what it is told. The bar now logs what it chose and
+a known instant in it (`topbar: zone America/Chicago (the system
+default); 1797000138 is 8:42:18 AM`), and the drills' system settings
+name America/Chicago, so the guishell drill sees alice's session take
+it. The Clock, the Calendar and a notice's "was due" all format through
+the locale service's one zone.
+
+**Arrow pieces, and half-drawn windows (item 2).** Two compositor faults,
+both invisible to part 1's self-check by its construction.
+
+- A press inside a batch of pointer frames raises its window, which
+  recomposed the window's footprint with the arrow drawn at the
+  pointer's place of that moment; the batch's end (`flushCursor`)
+  repairs where the arrow was shown and where it ends, not the place in
+  between. On the Pi the copy out to the firmware's 16-bit frame buffer
+  is slow enough that batches are long, and the pieces stayed: the
+  "black blocks", and the dark mark on a text field's border. Now the
+  arrow is drawn where the screen shows it (`arrow_x`, `arrow_y`, moved
+  only by `flushCursor` and a whole composite), whatever the pointer's
+  live place.
+- A client draws in place in the buffer it shares with the compositor,
+  then commits what its tile diff says changed since its last frame. A
+  raise, an arrow, a destroy or another window's commit that composes
+  its footprint while it is drawing reads it half drawn, and its next
+  commit does not cover that. The gfx drill's "verify STALE" at y=968
+  (the dock, raised by the press that launched the Editor while it was
+  still drawing, about one run in four under load) was this. A
+  per-surface copy of what was committed would cost the compositor a
+  second mapping per surface (it has 64, and the backing takes 36), and
+  a private back buffer per client up to 9 MB of a 16 MB app budget; so
+  instead the compositor reads a client's buffer as given only while
+  the client is still (in a commit, or parked for input), and what it
+  reads otherwise is owed: the rectangle is composed again the moment
+  the owner parks or commits (`payOwed`). Nothing waits; a half-drawn
+  read is corrected within the client's own frame. "Still" includes
+  any call of the client's own being served (a title-bar drag is the
+  client's own moves). What is owed is up to eight rectangles, merged
+  only when the union adds little: as one bounding box, arrows read
+  along a sweep were a diagonal band, and the gfx drill's hover sweep
+  went from 17k px to 139k. The self-check's first look owes nothing
+  (it puts back all it composed); before that rule the top bar's whole
+  band was owed every second, read by the check while its clock drew.
+
+The copy out to a plain frame buffer is now `shared/display.zig`
+`copyRect`, host-tested against a whole copy over 16 and 32 bits with
+rectangles far apart, overlapping, clipped at both edges, odd-sized and
+crossing the backing's pieces; under `debug=gfx` only, the compositor on
+a plain frame buffer also compares the screen with the backing after
+each burst (`gfx: verify copy-out clean`), reading the firmware's frame
+buffer, which is ordinary memory mapped uncached; it is never read
+otherwise. The gfx drill gained a step of presses inside bursts of
+moves on a window behind another. **Lesson:** a self-check that
+compares the compositor with itself proves composition, not what
+reaches the glass, and not what a client meant; each layer needs its
+own comparison, and the Pi's 16-bit path had none.
+
+**An empty card slot (item 3).** `sdhci` exited 170 when CMD8 got no
+answer and init posted "sd stopped unexpectedly" and the same for
+`sd-parts` to the administrators every boot. Now a slot whose
+card-detect line says empty and whose card answers nothing at all is
+`shared.exit_no_medium` (240), an outcome: init logs it once, leaves
+the unit down with no restart and no notice, treats it as not for this
+machine (so the disk listing and the root search pass over it), and a
+unit that serves from it (`sd-parts`) follows it down the same way.
+A card the line sees that does not answer, or one that fails later, is
+still a failure. Asked for by name (`connect`), both are tried again.
+The other optional-hardware units have no medium to be absent: nvme,
+usb and the network are "not for this machine" when their device is
+not there, and a present device that fails should report. Not run on a
+board: whether the BCM2712's controller reports the card-detect line
+(if it reads "present" with an empty slot, the failure stays).
+
+**A notice's age across the clock being set (item 4).** The Pi has no
+clock; the hub's first notices came 8 s into the boot and were stamped
+with the uptime as if it were the time, so the bar called them 20,000
+days old. A notice's time is now the wall time, or the uptime marked as
+such (bit 62, `notice.stampNow`); once the clock is known, the hub, the
+session's notice service (its own notices, its copies of the hub's, and
+those set for later as they come due) convert every marked stamp, expiry
+too, to `boot_epoch + uptime_then`, which is now less how long ago,
+exactly (`settle`). The bar never measures an age between a marked and
+an unmarked stamp (`notice.ageMs`), and a marked stamp read back from a
+previous boot's history is dropped to "no time". Host-tested. The Logs
+app lists lines in the ring's order and filters by text and source,
+never by age, so the `+7.893` stamps before the clock and the wall times
+after it read in order.
+
+**Settings' Notifications tab (item 5).** The application list is a
+`scroll` with `lines: 5` and now `grow`: at least five lines, and the
+room its neighbours leave in a taller window. The toolkit already had
+`grow` on any column child, and a scroll already took the height it was
+offered; `docs/commands/gui.md` now says so of `scroll` and `lines`.
+
+**The display probe, by request (item 6).** The firmware said disp (16)
+off at 0 Hz and pixel-bvb (14) off while the screen showed its picture
+through the HVS: it reports a clock as on only when an operating system
+asked for it (Linux's `clk-raspberrypi` notes that turning one off does
+not even stop it). Linux's vc4 (`vc4_hvs.c`, `vc4_hvs_bind`) reads the
+HVS's version register before it enables either of the clocks the tree
+gives the HVS (`core`, 4, and `disp`, 16, in `bcm2712-rpi-5-b-base.dtsi`)
+and enables both before it configures the block; which of them gates
+register reads is not documented, and core was on at 500 MHz. So the
+probe takes `call (dial hvsprobe)? { force: true }` to read the HVS
+anyway, a stage at a time with three seconds between (one register,
+the version; the globals; the display list and channels; the frame
+counters), and `{ force: true, pixelvalve: true }` for the pixel valves
+last. Without it, it says how, and that the risk is a freeze, a power
+cycle and nothing persisting. The options are read from the call's
+literal by `hvs.Options.parse` (host-tested).
+
+What the Pi's boot log says of the display: the monitor is on HDMI1
+(`HDMI1: best-mode 2 (limit 2) 1920x1080 60 Hz`), the frame buffer is
+`FB0 disp 1 ... 1920x1080 stride 3840 base 0x3f800000`, so HVS channel
+1 and pixel valve 1; the signal is 1080p60 and the monitor scales it, so
+the 4K desktop "by adoption" is not there to adopt and needs mode
+setting. The panel's EDID is known from the bootloader's log (3840x2160
+native) although `GET_EDID_BLOCK` over the mailbox is refused. The
+kept ring was confirmed on the board across a clean restart
+(`previous ring: found 36415 bytes, 560 records ... stopped cleanly`).
+
+**A refused DMA at the second USB controller's start (item 7).** One
+`iommu: bcm2712: refused DMA from RP1 ( no grant for the address; );
+near address 3ba35080` line, as `usb1` started; the mouse on it worked.
+Not known before this round. No grant of the driver's is missing from
+its own structures (the context table, the command and event rings, the
+event ring's table and scratch list are all in its two DMA allocations,
+granted before the controller is told of them). The address is in the
+top of the first gigabyte, where the firmware and bootloader live, and
+the Pi's bootloader drives these controllers itself (it can boot from
+USB): the likely cause is a controller left running with the
+bootloader's rings, posting into them as the driver woke and slept its
+transceivers. The driver now logs what the boot left (command, status,
+the context table's and event ring's addresses) and halts a running
+controller before it touches the wrapper; the next boot's log says
+whether the refused address was the bootloader's ring. Unverified on
+the board.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

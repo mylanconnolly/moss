@@ -21,5 +21,8 @@
     # that has no per-user override. An admin changes it in the settings
     # app (a read-write conf view); everyone else sees it read-only.
     locale: { default: "en-US" }
+    # The system's time zone, for a session whose user has chosen none
+    # (the guishell drill reads its bar's clock in it).
+    timezone: { default: "America/Chicago" }
   }
 }
