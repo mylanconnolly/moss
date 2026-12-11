@@ -1,0 +1,18 @@
+# The page-flip drill (profile flipfake): a window whose button the
+# runner presses a dozen times, each press a frame presented through
+# the display driver's flips (the driver on its software model). The
+# runner first answers the compositor's keep question. Its exit ends
+# the boot.
+{
+  image:     mshrun
+  script:    scripts/flip-drill.msh
+  grant:     [log, bootfs]
+  budget:    { user: 24mb }
+  profiles:  [flipfake]
+  essential: true
+  give: [
+    { tag: clip, unit: clipsvc }
+    { tag: display, unit: compositor-flip }
+    { tag: font, unit: fontsvc }
+  ]
+}

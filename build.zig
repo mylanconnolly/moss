@@ -747,6 +747,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "noticehub", .src = "user/noticehub.zig" },
         .{ .name = "hublink", .src = "user/hublink.zig" },
         .{ .name = "hvsprobe", .src = "user/hvsprobe.zig" },
+        .{ .name = "hvsdrv", .src = "user/hvsdrv.zig" },
     };
     // The boot archive is packed at build time by tools/mkmarc from the
     // program images plus the literal boot files below, laid out per the
@@ -1132,6 +1133,11 @@ pub fn build(b: *std.Build) void {
         "conf/sessiongui/netcheck-a.msh",    "conf/sessiongui/netcheck-b.msh",
         "scripts/netcheck.msh",
         "conf/units/firmware.msh",           "conf/units/hvsprobe.msh",
+        "conf/units/hvs.msh",                "conf/units/hvs565.msh",
+        "conf/units/hvsfake.msh",            "conf/units/compositor-flip.msh",
+        "conf/units/flip-drill.msh",         "scripts/flip-drill.msh",
+        "conf/units/trial-script.msh",       "conf/units/trial-dummy.msh",
+        "scripts/trial-drill.msh",
         "conf/units/blk-parts.msh",          "conf/units/part-make.msh",
         "conf/units/part-check.msh",         "conf/units/sd.msh",
         "conf/units/sd-parts.msh",           "conf/units/sd-part-make.msh",
@@ -2059,7 +2065,7 @@ pub fn build(b: *std.Build) void {
     // Rows that are another drill's kernel with a profile of their own
     // (the kernel watches the boot the same way; what runs is the
     // profile's): the notice preferences drill on the notices kernel.
-    for ([_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" } }) |row| {
+    for ([_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" }, .{ "flipfake", "gui" }, .{ "trial", "update" } }) |row| {
         if (!check_filter.selected(only, row[0])) continue;
         _ = Variant.add(b, run_check, row[1], row[0], optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
     }

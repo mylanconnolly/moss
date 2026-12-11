@@ -84,6 +84,22 @@ pub fn cleanToMemory(ptr: [*]const u8, len: usize) void {
     asm volatile ("dsb sy" ::: .{ .memory = true });
 }
 
+/// Write a range's cache lines back and drop them (`dc civac`): memory
+/// about to be mapped uncached for a device, so that no line of its
+/// cacheable alias is written back over what the device is given later.
+pub fn cleanInvalidate(ptr: [*]const u8, len: usize) void {
+    const line: usize = 64;
+    var a = @intFromPtr(ptr) & ~(line - 1);
+    const end = @intFromPtr(ptr) + len;
+    while (a < end) : (a += line) {
+        asm volatile ("dc civac, %[a]"
+            :
+            : [a] "r" (a),
+            : .{ .memory = true });
+    }
+    asm volatile ("dsb sy" ::: .{ .memory = true });
+}
+
 /// The counter's frequency (a constant).
 pub fn cycleHz() u64 {
     return asm ("mrs %[v], cntfrq_el0"

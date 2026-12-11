@@ -55,6 +55,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64) callconv(.c) noreturn {
         plain = true;
     }
     keys_chan = setup.cap(.keys);
+    late_chan = setup.cap(.late);
     ptr_chan = setup.cap(.ptr);
     // The trusted-path token: the seat gives it to the compositor and to
     // the login greeter alike. A client that presents it over
@@ -427,6 +428,13 @@ fn fbWrite(off: usize, src: [*]const u8, len: usize) void {
 /// the scanout — the per-rect path a commit takes, so only the damaged
 /// region crosses the virtio boundary instead of the whole scanout.
 fn transferFlushRect(r: Rect) bool {
+    // Presenting by flips: the rectangle is owed to the buffers and goes
+    // out at the next present. Under QEMU the virtio scanout is still
+    // shipped as below, so the drill's screen is the backing's.
+    if (flip_on) {
+        flipDamage(r);
+        if (plain) return true;
+    }
     if (plain) {
         copyOut(r);
         return true;
@@ -484,6 +492,7 @@ fn plainStart(log_h: u64) void {
     const m = usys.mmioMap(plain_dev);
     if (m.err != .ok) plainFail(log_h, "gpusvc: the frame buffer could not be mapped", .{});
     plain_va = m.data[0];
+    plain_at = at;
     plain_pitch = pitch;
     plain_bytes = pitch / w;
     fb_w = w;
@@ -505,6 +514,381 @@ fn copyOut(r: Rect) void {
         .{ .base = plain_va, .pitch = plain_pitch, .bytes = plain_bytes, .w = fb_w, .h = fb_h },
         .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h },
     );
+}
+
+// ------------------------------------------------- a page flip (stage 2)
+//
+// The third way out to a monitor: a display controller's driver (the
+// Pi 5's `hvs`, DESIGN "The Pi's display controller, stage 2") hands
+// two buffers it can show, and shows whichever is asked for at the
+// start of a frame. Composition is unchanged (into the backing, which
+// is cached memory a blend may read); what changes is the copy out: a
+// frame's damage goes into the buffer not on the screen, which is then
+// flipped to, so nothing tears and the firmware's buffer is no longer
+// written. The buffer drawn into holds the picture of two frames ago:
+// `Owed` (shared/display.zig) carries each frame's damage to both.
+//
+// The driver's channel arrives late (init, `late: true`): the driver
+// starts after the system volume, whose passphrase this screen may be
+// asked for. The first picture shown through it carries the keep
+// question; no answer in 15 s, Escape, or any doubt the driver has
+// puts the firmware's picture back (`leaveFlips`), on this boot,
+// without a restart. Under QEMU the same path runs against the driver
+// on a software model of the controller (the `flipfake` drill): the
+// virtio scanout is still shipped as before, and `debug=gfx` compares
+// the buffer the driver says is shown with the backing.
+
+var late_chan: u64 = 0;
+var late_flip: u64 = 0; // the flip cap, handed over by the late reader
+var late_reader_stack: [16 << 10]u8 align(16) = undefined;
+const late_bit: u64 = 4;
+var flip_chan: u64 = 0;
+var flip_on = false;
+var flip_va: [2]u64 = .{ 0, 0 };
+var flip_len: [2]usize = .{ 0, 0 };
+var flip_pitch: [2]usize = .{ 0, 0 }; // [0] 5-6-5 rows, [1] 32-bit rows
+var flip_buf_px: [2]?u1 = .{ null, null }; // the format each buffer holds
+var flip_want_px: u1 = 0;
+var flip_deep = false; // the driver allows the 32-bit step
+var flip_front: ?u1 = null;
+var flip_owed: shared.display.Owed(2) = .{};
+var flip_pending = false;
+var flip_last_ms: u64 = 0;
+var flip_count: u64 = 0;
+/// A frame at 60 Hz: never ask for more than one flip in it.
+const flip_min_ms = 16;
+var plain_at: u64 = 0;
+
+/// The late channel's reader: init hands the flip cap over it once
+/// the driver is up (a `BootReq.cap` only init can send: it holds the
+/// other end alone). Rings the serve loop's doorbell.
+fn lateReader(_: u64) callconv(.c) void {
+    while (true) {
+        const r = usys.recvMsg(late_chan);
+        if (r.err == .peer_dead) return;
+        if (r.err != .ok) continue;
+        const req = shared.decodeMsg(shared.BootReq, r.data);
+        var ok = false;
+        if (req) |q| switch (q) {
+            .cap => |c| if (c.tag == @intFromEnum(shared.CapTag.flip) and r.cap != 0 and @atomicLoad(u64, &late_flip, .acquire) == 0) {
+                @atomicStore(u64, &late_flip, r.cap, .release);
+                ok = true;
+            },
+            else => {},
+        };
+        if (!ok and r.cap != 0) _ = usys.capDrop(r.cap);
+        _ = usys.replyTyped(shared.BootResp, late_chan, if (ok) .ok else .refused, 0);
+        if (ok and key_bell != 0) _ = usys.notifySignal(key_bell, late_bit);
+    }
+}
+
+fn flipCall(req: shared.FlipReq) ?shared.FlipResp {
+    return switch (usys.callTyped(shared.FlipReq, shared.FlipResp, flip_chan, req, 0)) {
+        .ok => |r| r,
+        .err => null,
+    };
+}
+
+/// The driver is up: adopt, take its buffers, and show the first
+/// picture through them. Anything short of that leaves this screen as
+/// it was (the firmware's buffer, or the virtio scanout) and says why.
+fn flipStart() void {
+    const cap = @atomicRmw(u64, &late_flip, .Xchg, 0, .acq_rel);
+    if (cap == 0 or flip_chan != 0) {
+        if (cap != 0) _ = usys.capDrop(cap);
+        return;
+    }
+    flip_chan = cap;
+    var l: [160]u8 = undefined;
+    const pitch: u64 = if (plain) plain_pitch else fb_w * 2;
+    const addr: u64 = if (plain) plain_at else 0x3f80_0000;
+    const got = switch (usys.callTypedCap(shared.FlipReq, shared.FlipResp, flip_chan, .{ .attach = .{ .size = fb_w | @as(u64, fb_h) << 32, .pitch = pitch, .addr = addr } }, 0)) {
+        .ok => |x| x,
+        .err => {
+            _ = usys.warn(comp_log, "gpu: the display driver did not answer; drawing as before");
+            return;
+        },
+    };
+    // Adopted: from here on this screen's own end of the driver (badged
+    // for it: if this program dies, the driver hears so and puts the
+    // firmware's picture back).
+    if (got.cap != 0) {
+        _ = usys.capDrop(flip_chan);
+        flip_chan = got.cap;
+    }
+    const rep = got.rep;
+    switch (rep) {
+        .adopted => |a| {
+            if (a.w != fb_w or a.h != fb_h) return flipGiveUp("the driver adopted another size");
+            flip_deep = a.deep != 0;
+        },
+        .failed => |f| {
+            _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: the display driver declined ({s}); drawing as before", .{if (std.enums.fromInt(shared.FlipWhy, f.why)) |w| @tagName(w) else "?"}) catch "gpu: the display driver declined");
+            return;
+        },
+        else => return flipGiveUp("the driver answered attach oddly"),
+    }
+    for (0..2) |i| {
+        const r = usys.callTypedCap(shared.FlipReq, shared.FlipResp, flip_chan, .{ .buffer = .{ .index = i } }, 0);
+        const given = switch (r) {
+            .ok => |x| x,
+            .err => return flipGiveUp("a buffer was not handed over"),
+        };
+        const b = switch (given.rep) {
+            .buffer => |b| b,
+            else => {
+                if (given.cap != 0) _ = usys.capDrop(given.cap);
+                return flipGiveUp("a buffer was refused");
+            },
+        };
+        if (given.cap == 0) return flipGiveUp("a buffer came without its memory");
+        const m = usys.shmMap(given.cap);
+        _ = usys.capDrop(given.cap);
+        if (m.err != .ok) return flipGiveUp("a buffer could not be mapped");
+        flip_va[i] = m.data[0];
+        flip_len[i] = m.data[1] * 4096;
+        flip_pitch = .{ @truncate(b.pitch & 0xffff_ffff), @truncate(b.pitch >> 32) };
+        const need = flip_pitch[if (flip_deep) 1 else 0] * fb_h;
+        if (flip_pitch[0] < fb_w * 2 or flip_len[i] < need) return flipGiveUp("a buffer is too small for the screen");
+    }
+    if (key_bell == 0) return flipGiveUp("no doorbell for the keep question's clock");
+    flip_on = true;
+    flip_owed = .{};
+    flip_want_px = 0;
+    flip_pending = true;
+    _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: presenting by page flips through the display driver: two buffers, {d} bytes a row at 5-6-5{s}", .{ flip_pitch[0], if (flip_deep) ", then 32 bits" else "" }) catch "gpu: presenting by page flips");
+    presentNow();
+    if (!flip_on) return;
+    keepAsk();
+}
+
+fn flipGiveUp(why: []const u8) void {
+    var l: [160]u8 = undefined;
+    _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: not presenting by flips: {s}; drawing as before", .{why}) catch "gpu: not presenting by flips");
+    if (flip_chan != 0) _ = flipCall(.revert);
+    flip_on = false;
+}
+
+/// A rectangle of the backing changed (and was composed): owed to both
+/// buffers, shown at the next present.
+fn flipDamage(r: Rect) void {
+    flip_owed.damage(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
+    flip_pending = true;
+}
+
+/// At the end of a batch: present if a frame is owed and the last flip
+/// was at least a frame ago; else make sure the tick comes back for it.
+fn presentDue() void {
+    if (!flip_on or !flip_pending) return;
+    if (usys.nowMs() -| flip_last_ms < flip_min_ms) {
+        refreshTicks();
+        return;
+    }
+    presentNow();
+}
+
+/// Bring the buffer off the screen up to date and flip to it. The call
+/// returns once the controller runs it (a frame or two): the buffer it
+/// left is then the one to draw into next.
+fn presentNow() void {
+    if (!flip_on or !flip_pending) return;
+    const back: u1 = if (flip_front) |f| ~f else 0;
+    const px = flip_want_px;
+    if (flip_buf_px[back] == null or flip_buf_px[back].? != px) flip_owed.forget(back);
+    const scr: shared.display.Screen = .{ .base = flip_va[back], .pitch = flip_pitch[px], .bytes = if (px == 1) 4 else 2, .w = fb_w, .h = fb_h };
+    const backing: shared.display.Backing = .{ .chunks = fb_va[0..n_chunks], .chunk_bytes = chunk_pages * 4096, .stride = fb_stride };
+    switch (flip_owed.take(back)) {
+        .whole => shared.display.copyRect(backing, scr, .{ .x = 0, .y = 0, .w = fb_w, .h = fb_h }),
+        .rects => |rs| for (rs) |r| shared.display.copyRect(backing, scr, r),
+    }
+    flip_buf_px[back] = px;
+    flip_pending = false;
+    const rep = flipCall(.{ .flip = .{ .index = back, .px = px } }) orelse return leaveFlips("the display driver did not answer a flip");
+    flip_last_ms = usys.nowMs();
+    var l: [160]u8 = undefined;
+    switch (rep) {
+        .shown => |s| {
+            if (s.index != back) {
+                _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: the driver shows buffer {d}, {d} was asked for", .{ s.index, back }) catch "gpu: the driver shows another buffer");
+                return leaveFlips("the driver showed another buffer than the one asked for");
+            }
+            const first_deep = px == 1 and (flip_front == null or flip_buf_px[~back] != 1);
+            flip_front = back;
+            flip_count += 1;
+            if (flip_count == 1) _ = usys.log(comp_log, "gpu: the first flip is shown");
+            if (first_deep) _ = usys.log(comp_log, "gpu: 32 bits a pixel through the flips; no packing to 5-6-5 from here");
+            // Step 5: once 5-6-5 runs, 32 bits (the driver allows it or not).
+            if (flip_deep and px == 0 and flip_want_px == 0) {
+                flip_want_px = 1;
+                flip_pending = true;
+            }
+        },
+        .refused => {
+            if (px == 1) {
+                _ = usys.warn(comp_log, "gpu: the 32-bit list was refused (an error bit, said in the driver's lines); staying at 5-6-5");
+                flip_deep = false;
+                flip_want_px = 0;
+                flip_buf_px[back] = null;
+                flip_pending = true;
+                refreshTicks();
+                return;
+            }
+            return leaveFlips("the driver refused a flip");
+        },
+        .reverted => return leaveFlips("the driver put the firmware's picture back (its log says why)"),
+        else => return leaveFlips("the driver answered a flip oddly"),
+    }
+    // Nothing owed: the frame tick goes back to what the readers want.
+    if (!flip_pending) refreshTicks();
+}
+
+/// Back to drawing as before, on this boot: the picture is copied to
+/// the firmware's buffer first, then the driver puts that buffer back
+/// on the screen. What was drawn through the flips is not lost.
+fn leaveFlips(why: []const u8) void {
+    if (!flip_on) return;
+    flip_on = false;
+    const asked = keep_state == .asking;
+    keep_state = if (keep_state == .kept) .kept else .gone;
+    if (asked) recompose(keepRect(), .top);
+    if (plain) copyOut(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
+    _ = flipCall(.revert);
+    var l: [200]u8 = undefined;
+    _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: back on the {s} ({s})", .{ if (plain) "firmware's frame buffer" else "screen as before", why }) catch "gpu: back on the firmware's frame buffer");
+    refreshTicks();
+}
+
+// The keep question: drawn by the compositor over everything (no client
+// can draw above it or take its keys), through the new path only, so a
+// yes means the new path shows a picture someone saw.
+const KeepState = enum { none, asking, kept, gone };
+var keep_state: KeepState = .none;
+var keep_deadline_ms: u64 = 0;
+var keep_drawn_secs: u64 = 0;
+const keep_ms = 15_000;
+const keep_scale = 2;
+const keep_lines = [_][]const u8{ "Keep this display?", "Enter or Y keeps it. Escape or N goes back.", "" };
+
+fn keepAsk() void {
+    keep_state = .asking;
+    keep_deadline_ms = usys.nowMs() + keep_ms;
+    keep_drawn_secs = keep_ms / 1000;
+    _ = usys.warn(comp_log, "gpu: keep this display? asked on the screen; reverting in 15 s unless Enter or Y");
+    recompose(keepRect(), .top);
+    refreshTicks();
+}
+
+fn keepSecondsLeft() u64 {
+    const now = usys.nowMs();
+    return if (keep_deadline_ms > now) (keep_deadline_ms - now + 999) / 1000 else 0;
+}
+
+fn keepRect() Rect {
+    const w = @min(fb_w, 46 * shared.font8x16.width * keep_scale + 64);
+    const h = @min(fb_h, keep_lines.len * shared.font8x16.height * keep_scale + 48);
+    return .{ .x = (fb_w - w) / 2, .y = (fb_h - h) / 3, .w = w, .h = h };
+}
+
+/// Paint the keep question where it meets `clip` (the last thing
+/// composed but the arrow).
+fn drawKeep(clip: Rect) void {
+    if (keep_state != .asking) return;
+    const box = keepRect();
+    const ir = intersect(box, clip) orelse return;
+    fillRect(ir, 0x0010_1820);
+    // A border in the trusted path's colour.
+    for ([_]Rect{
+        .{ .x = box.x, .y = box.y, .w = box.w, .h = 3 },
+        .{ .x = box.x, .y = box.y + box.h - 3, .w = box.w, .h = 3 },
+        .{ .x = box.x, .y = box.y, .w = 3, .h = box.h },
+        .{ .x = box.x + box.w - 3, .y = box.y, .w = 3, .h = box.h },
+    }) |edge| if (intersect(edge, clip)) |e| fillRect(e, secure_word);
+    var countdown: [48]u8 = undefined;
+    const third = std.fmt.bufPrint(&countdown, "Going back in {d} s.", .{keep_drawn_secs}) catch "";
+    for (keep_lines, 0..) |line0, li| {
+        const line = if (li == 2) third else line0;
+        const y0 = box.y + 24 + li * shared.font8x16.height * keep_scale;
+        for (line, 0..) |ch, ci| {
+            const x0 = box.x + 32 + ci * shared.font8x16.width * keep_scale;
+            const gi: usize = if (ch < shared.font8x16.first or ch > shared.font8x16.last) 0 else ch - shared.font8x16.first;
+            const glyph = shared.font8x16.glyphs[gi];
+            for (0..shared.font8x16.height * keep_scale) |gy| {
+                const py = y0 + gy;
+                if (py < clip.y or py >= clip.y + clip.h) continue;
+                const bits = glyph[gy / keep_scale];
+                for (0..shared.font8x16.width * keep_scale) |gx| {
+                    const px = x0 + gx;
+                    if (px < clip.x or px >= clip.x + clip.w or px >= box.x + box.w - 4) continue;
+                    if (bits & (@as(u8, 0x80) >> @intCast(gx / keep_scale)) != 0) fbPx(px, py, 0x00f0_f0f0);
+                }
+            }
+        }
+    }
+}
+
+/// A key while the question is up: the compositor's alone. True when
+/// it was taken.
+fn keepKey(c: u8) bool {
+    if (keep_state != .asking) return false;
+    switch (c) {
+        '\r', '\n', 'y', 'Y' => {
+            keep_state = .kept;
+            recompose(keepRect(), .top);
+            refreshTicks();
+            const ok = if (flipCall(.keep)) |r| r == .ok else false;
+            _ = usys.warn(comp_log, if (ok) "gpu: kept: the person said keep; the flips stay for this boot" else "gpu: keep was answered, and the driver did not take it");
+        },
+        27, 'n', 'N' => leaveFlips("the person said go back"),
+        else => {},
+    }
+    return true;
+}
+
+/// The question's clock (each tick while it is up): the countdown
+/// redrawn as it changes, and no answer in time is a no.
+fn keepTick() void {
+    if (keep_state != .asking) return;
+    const left = keepSecondsLeft();
+    if (left == 0) return leaveFlips("the keep question was not answered in 15 s");
+    if (left != keep_drawn_secs) {
+        keep_drawn_secs = left;
+        recompose(keepRect(), .top);
+    }
+}
+
+/// Under `debug=gfx`: the buffer on the screen against the backing (as
+/// the copy packs it). A frame owed is presented first; then the front
+/// buffer must hold every pixel the backing does: a two-buffer damage
+/// fault (a rectangle owed to one buffer and not the other) is a stale
+/// pixel here.
+fn verifyFlip() void {
+    if (!flip_on) return;
+    flip_last_ms = 0;
+    presentNow();
+    if (!flip_on) return;
+    const front = flip_front orelse return;
+    const px = flip_buf_px[front] orelse return;
+    var bad: usize = 0;
+    var fx: usize = 0;
+    var fy: usize = 0;
+    for (0..fb_h) |y| {
+        fbRead(y * fb_stride, @ptrCast(&verify_row), fb_w * fb_bpp);
+        const row = flip_va[front] + y * flip_pitch[px];
+        for (verify_row[0..fb_w], 0..) |p, x| {
+            const same = if (px == 1)
+                @as(*const volatile u32, @ptrFromInt(row + x * 4)).* == p
+            else
+                @as(*const volatile u16, @ptrFromInt(row + x * 2)).* == shared.display.rgb565(p);
+            if (same) continue;
+            if (bad == 0) {
+                fx = x;
+                fy = y;
+            }
+            bad += 1;
+        }
+    }
+    var l: [128]u8 = undefined;
+    _ = usys.log(comp_log, if (bad == 0) std.fmt.bufPrint(&l, "gfx: verify flip clean (buffer {d}, {s}, flip {d})", .{ front, if (px == 1) "32-bit" else "5-6-5", flip_count }) catch "gfx: verify flip clean" else std.fmt.bufPrint(&l, "gfx: verify flip STALE {d} px, the first at {d},{d} (buffer {d})", .{ bad, fx, fy, front }) catch "gfx: verify flip STALE");
 }
 
 // -------------------------------------------------------- surfaces
@@ -983,6 +1367,7 @@ fn composeRect(clip: Rect) void {
     }
     // The pointer cursor, last of all — the compositor draws it (trusted),
     // so it may sit over any surface and even the secure strip.
+    drawKeep(clip);
     drawCursor(clip);
 }
 
@@ -1293,7 +1678,8 @@ fn gfxVerify() void {
     }
     gfx_recheck_at = 0;
     refreshTicks();
-    if (plain) verifyCopyOut();
+    if (plain and !flip_on) verifyCopyOut();
+    verifyFlip();
     if (v.stale == 0) {
         _ = usys.log(comp_log, "gfx: verify clean");
     } else {
@@ -1555,6 +1941,13 @@ fn parkReader(badge: u64, token: u64, tick_ticks: u64) void {
 /// it when none do — so an idle compositor (no ticking client) never wakes.
 fn refreshTicks() void {
     var want: u64 = if (preview_deadline != 0) 1 else 0;
+    // A frame owed to the flips comes back within a tick; the keep
+    // question's countdown four times a second.
+    if (flip_on and flip_pending) want = 1;
+    if (keep_state == .asking) {
+        const t = usys.msToTicks(250);
+        if (want == 0 or t < want) want = t;
+    }
     // An open drawing burst, when it is to be said, needs a wake to see
     // it end.
     if ((gfx_open or gfx_recheck_at != 0) and usys.debugOn()) {
@@ -1712,6 +2105,11 @@ fn dispatchKeys(chan_h: u64) void {
             cycleFocus(chan_h); // composites what it changed (showWindow)
             keyRingPop();
             continue; // reserved even with only one window
+        }
+        // The keep question takes every key while it is up.
+        if (keepKey(c)) {
+            keyRingPop();
+            continue;
         }
         const sf = findSurface(focused) orelse {
             keyRingPop(); // nothing focused: the key has nowhere to go
@@ -2108,10 +2506,15 @@ fn serveSurfaces(chan_h: u64) noreturn {
             const bits = if (w.err == .ok) w.data[0] else 0;
             dispatchKeys(chan_h);
             dispatchPointer(chan_h);
-            if (bits & tick_bit != 0) dispatchTicks(chan_h);
+            if (bits & late_bit != 0) flipStart();
+            if (bits & tick_bit != 0) {
+                dispatchTicks(chan_h);
+                keepTick();
+            }
             pumpFocus(chan_h); // a click may have moved focus between windows
             syncTrust();
             flushCursor();
+            presentDue();
             continue;
         }
         if (r.err == .client_dead) {
@@ -2725,6 +3128,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
         pumpFocus(chan_h);
         syncTrust();
         flushCursor();
+        presentDue();
     }
 }
 
@@ -2856,7 +3260,7 @@ fn afterScanout(chan_h: u64) noreturn {
     // owns both). A reader thread per device does the blocking reads and
     // rings one shared doorbell bound to our recv, so the serve loop never
     // blocks on input and many clients can read at once.
-    if (keys_chan != 0 or ptr_chan != 0) {
+    if (keys_chan != 0 or ptr_chan != 0 or late_chan != 0) {
         const kb = usys.notifyCreate();
         if (kb.err != .ok) usys.exit(187);
         key_bell = kb.data[0];
@@ -2867,6 +3271,10 @@ fn afterScanout(chan_h: u64) noreturn {
         }
         if (ptr_chan != 0) {
             if (usys.threadCreate(ptrReader, 0, &ptr_reader_stack) != .ok) usys.exit(190);
+        }
+        // The late gives (the display driver's channel): their reader.
+        if (late_chan != 0) {
+            if (usys.threadCreate(lateReader, 0, &late_reader_stack) != .ok) usys.exit(191);
         }
     }
 

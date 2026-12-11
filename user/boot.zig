@@ -20,6 +20,7 @@ pub const max_device_kinds = shared.device_kind_count;
 /// tags; devices are filed by kind and take the next free index.
 pub const max_index = 8;
 pub const max_debug_units = 8;
+pub const max_try_units = 2;
 
 pub const Setup = struct {
     caps: [shared.cap_tag_count][max_index]u64 = @splat(@splat(0)),
@@ -44,6 +45,9 @@ pub const Setup = struct {
     quiet: bool = false,
     debug_units: [max_debug_units][24]u8 = @splat(@splat(0)),
     n_debug_units: usize = 0,
+    /// To init: the names the boot gave `try=` (a trial for this boot).
+    try_units: [max_try_units][24]u8 = @splat(@splat(0)),
+    n_try_units: usize = 0,
     arg_len: usize = 0,
 
     pub fn cap(s: *const Setup, tag: shared.CapTag) u64 {
@@ -215,6 +219,12 @@ pub fn takeExport(chan_h: u64, exported: u64) Setup {
                 if (s.n_debug_units < max_debug_units) {
                     _ = shared.wordsToStr(&s.debug_units[s.n_debug_units], .{ u.a, u.b, u.c });
                     s.n_debug_units += 1;
+                } else ok = false;
+            },
+            .try_unit => |u| {
+                if (s.n_try_units < max_try_units) {
+                    _ = shared.wordsToStr(&s.try_units[s.n_try_units], .{ u.a, u.b, u.c });
+                    s.n_try_units += 1;
                 } else ok = false;
             },
         }

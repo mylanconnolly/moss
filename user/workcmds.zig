@@ -574,7 +574,7 @@ fn unitRows(it: *mshl.Interp, sort_name: []const u8, selected: []const u8) mshl.
     const a = it.arena;
     const sort = std.meta.stringToEnum(UnitSort, sort_name) orelse .name;
     // The units.
-    const sh = usys.shmCreate(2);
+    const sh = usys.shmCreate(4);
     if (sh.err != .ok) return it.fail("unit-rows: out of shared memory", .{});
     defer _ = usys.capDrop(sh.data[0]);
     const m = usys.shmMap(sh.data[0]);
@@ -1002,10 +1002,10 @@ fn unitUp(name: []const u8) bool {
 
 fn unitUpOn(chan: u64, name: []const u8) bool {
     if (chan == 0) return false;
-    // Two pages: the machine's init has more units than one page of
-    // records holds (105 on 2026-09-18), and a unit past the page looked
-    // down for ever.
-    const sh = usys.shmCreate(2);
+    // Four pages, 256 records: the machine's init has more units than
+    // one page holds (105 on 2026-09-18), and two pages (128) were passed
+    // on 2026-12-11 (the display trials): a unit past the end looked down.
+    const sh = usys.shmCreate(4);
     if (sh.err != .ok) return false;
     defer _ = usys.capDrop(sh.data[0]);
     const m = usys.shmMap(sh.data[0]);

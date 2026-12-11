@@ -8,8 +8,10 @@
 # risk is a freeze, then a power cycle, nothing persists):
 # `call (dial hvsprobe)? { force: true }`, with `pixelvalve: true` beside
 # `force` for the pixel valves last.
-# It is the only unit given the `hvs` and `pixelvalve` devices, and the
-# kernel maps them read-only for it (mmio_read_only); the firmware's
+# The kernel maps the `hvs` and `pixelvalve` devices read-only for it
+# (mmio_read_only). The display driver's trials (hvs.msh, hvs565.msh)
+# hold `hvs` read-write, and init never has it up beside them (their
+# `not_with: [hvsprobe, ...]`, checked both ways); the firmware's
 # clocks and EDID are questions to the firmware's driver, which holds
 # the mailbox. On any other machine the devices are absent and the dial
 # is refused. DESIGN, "The Pi's display hardware", has why and what next.

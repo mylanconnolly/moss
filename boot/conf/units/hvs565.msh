@@ -1,0 +1,16 @@
+# The display driver's trial with the 32-bit step off (arg 2): the
+# lists stay 5-6-5, the format the firmware runs, and only the buffer
+# the plane reads changes. `boot-flags-next "try=hvs565"` at the serial
+# shell, then a restart; everything else as hvs.msh says.
+{
+  image:    hvsdrv
+  arg:      2
+  trial:    hvs565
+  not_with: [hvsprobe, hvs]
+  budget:   { user: 4mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

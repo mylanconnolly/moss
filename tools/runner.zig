@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, trial };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -180,6 +180,20 @@ const specs = [_]Spec{
     // The drawing path's costs, counted (`debug=gfx`): alice's desktop,
     // a workload at a time, and the compositor's own check after each
     // burst that partial updates left no stale pixel. The guishell kernel.
+    // Display stage 2's present path under QEMU: the compositor flips
+    // between two buffers through the display driver running on its
+    // software model of the Pi's controller (hvsfake), answers the keep
+    // question (the runner presses Enter), 32 bits after 5-6-5, and
+    // after twelve flips the model's frame counter stops: the driver's
+    // watch puts the firmware's list back and the compositor goes back
+    // to drawing as before, on the same boot. `debug=gfx` checks the
+    // buffer on the screen against the composed picture after each
+    // burst: no stale pixel across flips.
+    .{ .name = "flipfake", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gfx: verify flip clean", .extra3 = "gpu: back on the screen as before (the driver put the firmware's picture back", .extra4 = "gpu: 32 bits a pixel through the flips", .absent = "gfx: verify flip STALE", .append = "profile=flipfake debug=gfx", .timeout_s = 240 },
+    // The one-boot trial (`try=NAME`, `trial: NAME`), three boots of one
+    // disk with the runner as the firmware: each boot's arguments are
+    // the boot partition's cmdline.txt. See runTrial.
+    .{ .name = "trial", .kind = .trial, .pass = "update-test: PASS", .append = "profile=trial unattended root=" ++ sysvol_root, .timeout_s = 180 },
     .{ .name = "gfx", .kind = .gfx, .pass = "guishell-test: PASS", .extra = "gfx: verify clean", .always_extra = "gfx: burst frames=", .extra2 = "topbar: exit note=logging out", .absent = "gfx: verify STALE", .append = "profile=guishell debug=gfx", .timeout_s = 300 },
     .{ .name = "terminal", .kind = .terminal, .pass = "terminal-test: PASS", .extra = "term: console up", .append = "profile=terminal debug=term", .timeout_s = 150 },
     .{ .name = "locale", .kind = .blk, .pass = "locale-test: PASS", .extra = "loc de-DE: 1.234,56", .always_extra = "loc en-US: 1,234.56", .extra2 = "locale: CLDR 48.2.0 formatted", .extra3 = "zones: tzdata 2026f, 313 zones; Kolkata 19800 IST", .append = "profile=locale", .timeout_s = 120 },
@@ -719,6 +733,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .serial) return runSerial(spec, bin, polls);
     if (spec.kind == .install) return runInstall(spec, bin, polls);
     if (spec.kind == .update or spec.kind == .updgui) return runUpdate(spec, bin, polls);
+    if (spec.kind == .trial) return runTrial(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -731,7 +746,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .noticefab) return runNoticeFab(spec, bin, polls);
 
     const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
-    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx) try makeDisk(disk);
+    if (spec.kind == .blk or spec.kind == .net or spec.kind == .netconf or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .gseat or spec.kind == .gsession or spec.kind == .firstboot or spec.kind == .lconsole or spec.kind == .gisession or spec.kind == .gboom or spec.kind == .guishell or spec.kind == .guishellro or spec.kind == .display or spec.kind == .largetext or spec.kind == .power or spec.kind == .restart or spec.kind == .topbar or spec.kind == .explorer or spec.kind == .help or spec.kind == .terminal or spec.kind == .editor or spec.kind == .nodevm or spec.kind == .browser or spec.kind == .keptring or spec.kind == .notices or spec.kind == .noticeprefs or spec.kind == .noticehub or spec.kind == .noticetime or spec.kind == .gfx or spec.kind == .flipfake) try makeDisk(disk);
 
     if (spec.kind == .sysvol or spec.kind == .passform) try makeSysvolDisk(disk);
 
@@ -965,7 +980,8 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
             try appendDisk(&args, disk);
             try args.appendSlice(gpa, &.{ "-qmp", try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}) });
         },
-        .gseat, .gsession, .firstboot, .passform, .lconsole, .gisession, .gboom => {
+        .trial => try appendDisk(&args, disk),
+        .gseat, .gsession, .firstboot, .passform, .lconsole, .gisession, .gboom, .flipfake => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1155,6 +1171,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .browser) {
         if (!try browserDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .flipfake) {
+        if (!try flipfakeDrive(spec, log_path, polls)) return false;
     }
     if (spec.kind == .gfx) {
         if (!try gfxDrive(spec, log_path, polls)) return false;
@@ -4006,6 +4025,38 @@ const GuiInput = struct {
         return self.q.chord(modifier, code) and try self.ack();
     }
 };
+
+/// The page-flip drill (`flipfake`): wait for the keep question and
+/// the window; screendump the question; press Enter (the compositor's
+/// alone while the question is up); then press the window's button
+/// twelve times, each press acknowledged by its render. The model's
+/// frame counter stops along the way and the compositor goes back; the
+/// presses go on either way. The Spec's lines say the rest.
+fn flipfakeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
+    if (!try waitLogN(log_path, "gui: ready", 1, "the window never rendered", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gpu: keep this display? asked on the screen", 1, "the keep question was never asked", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    sleepMs(500);
+    const ppm_path = try std.fmt.allocPrint(gpa, "{s}/{s}-keep.ppm", .{ check_dir, spec.name });
+    _ = q.screendump(ppm_path);
+    if (!q.sendKey("ret")) return sfail(spec, log_path, "press Enter at the keep question");
+    if (!try waitLogN(log_path, "hvs: KEPT", 1, "the keep answer did not reach the driver", spec, polls)) return false;
+    var input = GuiInput{ .q = &q, .spec = spec, .log_path = log_path, .polls = polls };
+    if (!try input.settled()) return false;
+    for (0..11) |_| {
+        sleepMs(300);
+        if (!try input.key("ret")) return false;
+    }
+    sleepMs(300);
+    if (!q.sendKey("ret")) return sfail(spec, log_path, "press the button the last time");
+    return true;
+}
 
 /// The mshl GUI drill (`gui`): mshrun runs a GUI defined in mshl as a
 /// pure view/update service. Exercise increment, field editing, clipboard,
@@ -9518,6 +9569,79 @@ fn runUpdate(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const want = 2 + (got.len + cluster_bytes - 1) / cluster_bytes; // the root directory, the command line, the kernel
     if (used != want) return sfail(spec, log1, "clusters are marked used that no file owns");
     return true;
+}
+
+const trial_cmdline = "profile=trial unattended root=" ++ sysvol_root ++ "\n";
+
+/// The boot partition's cmdline.txt, as the firmware would read it.
+fn readCmdline(disk: []const u8) ![]const u8 {
+    const fat = @import("fat");
+    const boot_bytes = 4096 * 512;
+    const bytes = try cwd.readFileAlloc(io, disk, gpa, .limited(128 << 20));
+    const part = bytes[2048 * 512 ..][0..boot_bytes];
+    var mem: fat.MemDev = .{ .bytes = part };
+    const vol = fat.parse(part[0..512]) orelse return error.NotFat;
+    const cmd = try fat.locate(mem.dev(), &vol, &fat.shortName("cmdline.txt"));
+    const out = try gpa.alloc(u8, cmd.file.size);
+    try fat.readAll(mem.dev(), &vol, cmd.file, out);
+    return out;
+}
+
+/// The one-boot trial drill: three boots of one disk, each started
+/// with what its boot partition's cmdline.txt says (the runner is the
+/// Pi's firmware here). Boot 1 names no trial: the dummy trial unit is
+/// not started, and the script asks `boot-flags-next "try=dummy"`.
+/// Boot 2 says `try=dummy once`: the update service puts the standing
+/// line back, then init starts the trial. Boot 3 is the standing line
+/// again: no trial.
+fn runTrial(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const fat = @import("fat");
+    const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
+    try makeSysvolDisk(disk);
+    const boot_bytes = 4096 * 512;
+    const before = try gpa.alloc(u8, boot_bytes);
+    const old_kernel = try gpa.alloc(u8, 40_000);
+    @memset(old_kernel, 0x6f);
+    fat.buildTestWith(before, &.{
+        .{ .name = fat.shortName("cmdline.txt"), .bytes = trial_cmdline },
+        .{ .name = fat.shortName("kernel8.img"), .bytes = old_kernel },
+    }, 3, 8, 2);
+    {
+        const f = try cwd.openFile(io, disk, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, before, 2048 * 512);
+    }
+    const not_named = "init: a trial, not started: this boot's arguments do not name it (try=NAME): trial-dummy";
+    var s1 = spec;
+    s1.always_extra = not_named;
+    s1.extra2 = "trial: boot 1: refused as standing: try=NAME is for the next boot only";
+    s1.absent = "hvs: the display driver";
+    if (!try runOnce(s1, bin, disk, 1, "trial: boot 1: the next boot is to try the dummy, once", polls)) return false;
+    const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+    const line1 = readCmdline(disk) catch return sfail(spec, log1, "the boot partition's cmdline.txt does not read");
+    const want1 = "profile=trial unattended root=" ++ sysvol_root ++ " try=dummy once\n";
+    if (!std.mem.eql(u8, line1, want1)) return sfail(spec, log1, try std.fmt.allocPrint(gpa, "after boot 1 cmdline.txt is: {s}", .{line1}));
+
+    var s2 = spec;
+    s2.append = std.mem.trim(u8, line1, "\n");
+    s2.always_extra = "init: TRIAL for this boot only (try= with `once`; the standing arguments are back on the disk): starting unit trial-dummy";
+    s2.extra2 = "hvs: the display driver, on the software model";
+    s2.extra3 = "sysupdate: the last boot's flags were for it alone; cmdline.txt has the standing ones again";
+    if (!try runOnce(s2, bin, disk, 2, "trial: boot 2: the trial ran once, and the standing flags are back", polls)) return false;
+    const log2 = try std.fmt.allocPrint(gpa, "{s}/{s}-2.log", .{ check_dir, spec.name });
+    // The standing line was back on the disk before the trial started.
+    const all2 = readLog(log2);
+    const settled_at = std.mem.indexOf(u8, all2, "sysupdate: the last boot's flags were for it alone") orelse return sfail(spec, log2, "the flags were not put back");
+    const trial_at = std.mem.indexOf(u8, all2, "hvs: the display driver, on the software model") orelse return sfail(spec, log2, "the trial did not run");
+    if (trial_at < settled_at) return sfail(spec, log2, "the trial started before the standing flags were back on the disk");
+    const line2 = readCmdline(disk) catch return sfail(spec, log2, "the boot partition's cmdline.txt does not read");
+    if (!std.mem.eql(u8, line2, trial_cmdline)) return sfail(spec, log2, try std.fmt.allocPrint(gpa, "after boot 2 cmdline.txt is: {s}", .{line2}));
+
+    var s3 = spec;
+    s3.append = std.mem.trim(u8, line2, "\n");
+    s3.always_extra = not_named;
+    s3.absent = "hvs: the display driver";
+    return runOnce(s3, bin, disk, 3, "trial: boot 3: not tried again", polls);
 }
 
 /// The installer drill: see its Spec.

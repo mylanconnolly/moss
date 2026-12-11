@@ -1,0 +1,11 @@
+# The trial drill's dummy trial: the display driver on its software
+# model (arg 1), which starts, says so, and waits. `trial: dummy`: init
+# starts it only at a boot whose arguments say `try=dummy` and `once`,
+# after the update service has put the standing ones back.
+{
+  image:    hvsdrv
+  arg:      1
+  trial:    dummy
+  profiles: [trial]
+  budget:   { user: 4mb }
+}

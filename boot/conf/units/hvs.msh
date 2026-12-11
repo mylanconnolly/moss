@@ -1,0 +1,33 @@
+# The Raspberry Pi 5's display controller driver (user/hvsdrv.zig),
+# display stage 2: it adopts the pipeline the firmware left running
+# and gives the screen (gpusvc) two buffers to flip between. Nothing
+# here is a default: it is a TRIAL, started only at a boot whose
+# arguments say `try=hvs` and are for that boot alone. At the machine's
+# serial shell an administrator types
+#   boot-flags-next "try=hvs"
+#   power restart
+# and that one boot tries it; the update service puts the standing
+# arguments back before the trial starts, so the boot after it is the
+# firmware's picture again however this one ends (a power cycle ends a
+# black screen). The screen asks "Keep this display?" through the new
+# path; no answer in 15 s, or Escape, puts the firmware's picture back
+# on that boot.
+# It is the only writer of the HVS (the probe, hvsprobe, maps it
+# read-only and is never up beside it: `not_with`). Its view of
+# state/display holds the trying marker: written before its first
+# register write, removed only by Keep; found at start, it touches
+# nothing (remove state/display/trying.msh to try again). Its buffers
+# come from `dma_shm` on the HVS device. A screen's `late: true` give
+# hands its channel over once the system is up.
+{
+  image:    hvsdrv
+  arg:      0
+  trial:    hvs
+  not_with: [hvsprobe, hvs565]
+  budget:   { user: 4mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

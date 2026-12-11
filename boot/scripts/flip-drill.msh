@@ -1,0 +1,25 @@
+# The page-flip drill (profile flipfake): one button, pressed until the
+# count reaches twelve; every press is a frame the compositor presents
+# by flipping buffers through the display driver on its model.
+let final = (gui {
+    trace_input: true
+    init:        { count: 0, done: false }
+    title:       "Flips"
+    view: (fn [state] {
+        {
+          kind: "column"
+          gap:  16
+          children: [
+            { kind: "label", role: "title", text: ("Pressed " + (str $state.count) + " times") }
+            { kind: "button", id: "inc", label: "Press", variant: "primary" }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        match $ev.id {
+          "inc" => ($state | merge { count: ($state.count + 1), done: ($state.count >= 11) })
+          _ => $state
+        }
+      })
+  })
+"flip: done count=" + (str $final.count)

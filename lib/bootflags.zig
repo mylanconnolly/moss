@@ -4,8 +4,11 @@
 //! A boot's arguments are one line of words (the Pi's cmdline.txt).
 //! Most are the system's: `profile=`, `root=`, `interactive`,
 //! `unattended`, and anything else this file does not know. They are
-//! carried through untouched, in order. The rest are flags: `quiet`
-//! and `debug=NAMES` today (`settable`). Nothing here can add, drop or
+//! carried through untouched, in order. The rest are flags: `quiet`,
+//! `debug=NAMES` and `try=NAME` (`settable`). `try=NAME` names a trial
+//! (a unit file's `trial: NAME`, the display driver's first) and is for
+//! one boot only: it is never standing, so a boot that hangs in a trial
+//! is followed by one without it, however it ended. Nothing here can add, drop or
 //! change a system word, so no flag can point a boot at another
 //! partition.
 //!
@@ -23,7 +26,7 @@
 
 const std = @import("std");
 
-pub const Error = error{ NotAFlag, TooLong };
+pub const Error = error{ NotAFlag, TooLong, OneBootOnly };
 
 const later = "later:";
 const once = "once";
@@ -32,11 +35,23 @@ const once = "once";
 /// digits, `-`, `_`, separated by commas).
 pub fn settable(word: []const u8) bool {
     if (std.mem.eql(u8, word, "quiet")) return true;
+    if (isTry(word)) return true;
     if (!std.mem.startsWith(u8, word, "debug=")) return false;
     const names = word[6..];
     if (names.len == 0) return false;
     for (names) |c| {
         if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == ',')) return false;
+    }
+    return true;
+}
+
+/// `try=NAME`: a trial, one name (letters, digits, `-`, `_`; at most 24).
+pub fn isTry(word: []const u8) bool {
+    if (!std.mem.startsWith(u8, word, "try=")) return false;
+    const name = word[4..];
+    if (name.len == 0 or name.len > 24) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
     }
     return true;
 }
@@ -89,7 +104,10 @@ pub fn standing(line: []const u8, out: []u8) Error![]const u8 {
     var o: Out = .{ .buf = out };
     var it = words(line);
     while (it.next()) |w| switch (kindOf(w)) {
-        .flag => if (!p) try o.word("", w),
+        // A trial is never standing: a line that holds one without
+        // `once` (written by hand) has it dropped here, so settling or
+        // setting any flags takes it out.
+        .flag => if (!p and !isTry(w)) try o.word("", w),
         .set_aside => if (p) try o.word("", w[later.len..]),
         else => {},
     };
@@ -131,6 +149,8 @@ fn compose(line: []const u8, now: []const u8, aside: ?[]const u8, out: []u8) Err
 /// next boot stay waiting.
 pub fn setStanding(line: []const u8, flags: []const u8, out: []u8) Error![]const u8 {
     try checked(flags);
+    var it = words(flags);
+    while (it.next()) |w| if (isTry(w)) return Error.OneBootOnly;
     if (!pending(line)) return compose(line, flags, null, out);
     var keep: [256]u8 = undefined;
     return compose(line, try next(line, &keep), flags, out);
@@ -165,6 +185,29 @@ test "what a person may set" {
     try testing.expect(!settable("once"));
     try testing.expect(!settable("later:quiet"));
     try testing.expect(!settable("debug=a b"));
+}
+
+test "a trial is for the next boot only, and settling takes it out" {
+    try testing.expect(settable("try=hvs"));
+    try testing.expect(settable("try=hvs565"));
+    try testing.expect(!settable("try="));
+    try testing.expect(!settable("try=a,b"));
+    try testing.expect(!settable("try=../x"));
+    var b: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    var s: [64]u8 = undefined;
+    const line = "profile=serial root=G quiet\n";
+    const a = try setNext(line, "try=hvs", &b);
+    try testing.expectEqualStrings("profile=serial root=G try=hvs once later:quiet\n", a);
+    try testing.expectEqualStrings("try=hvs", try next(a, &s));
+    try testing.expectEqualStrings("quiet", try standing(a, &s));
+    try testing.expectEqualStrings(line, (try settle(a, &b2)).?);
+    // Never standing: refused as such, and dropped from a line that has
+    // one without `once`.
+    try testing.expectError(Error.OneBootOnly, setStanding(line, "try=hvs", &b));
+    try testing.expectError(Error.OneBootOnly, setStanding(a, "quiet try=hvs", &b));
+    try testing.expectEqualStrings("quiet", try standing("root=G quiet try=hvs\n", &s));
+    try testing.expectEqualStrings("root=G debug=gfx\n", try setStanding("root=G quiet try=hvs\n", "debug=gfx", &b));
 }
 
 test "standing flags replace the old ones and leave the system's words" {

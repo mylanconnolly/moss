@@ -1,0 +1,17 @@
+# The compositor of the `flipfake` drill: the keyboard seat's gpusvc on
+# virtio-gpu, and the display driver on its software model as a late
+# give, so it presents by page flips (and asks the keep question) as
+# the Pi's screen does on a trial boot. The virtio scanout is shipped
+# as always; `debug=gfx` checks the buffer the driver shows.
+{
+  image:  gpusvc
+  arg:    0
+  budget: { user: 32mb }
+  give: [
+    { tag: device, device: gpu }
+    { tag: keys, unit: kbd }
+    { tag: buf, shm: 1 }
+    { secret: conf/trust.token }
+    { tag: flip, unit: hvsfake, late: true }
+  ]
+}

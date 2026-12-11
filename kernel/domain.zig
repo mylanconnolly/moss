@@ -1030,7 +1030,7 @@ pub fn mapShm(d: *Domain, s: *ipc.Shm) !u64 {
             d.user_root_pa,
             base + i * mem.page_size,
             s.pages[i],
-            .data,
+            if (s.uncached) .framebuffer else .data,
             &d.kobj,
             false,
         ) catch |e| {

@@ -1058,7 +1058,12 @@ pub fn Flipper(comptime Bus: type) type {
                 return false;
             };
             const at = f.base + (@as(u32, buf) * 2 + @intFromEnum(px)) * list_slot;
-            f.bus.mark("hvs: writing the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words, not yet shown", .{ buf, @tagName(px), addr, pitch, at, n });
+            // The first write to the controller: said, and kept on the
+            // disk, before it is made. The later lists are only said.
+            const first = std.mem.allEqual(u32, &.{ f.lists[0][0], f.lists[0][1], f.lists[1][0], f.lists[1][1] }, 0);
+            if (first) {
+                f.bus.mark("hvs: FIRST WRITE: the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words of free list memory, not yet shown", .{ buf, @tagName(px), addr, pitch, at, n });
+            } else f.bus.say("hvs: writing the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words, not yet shown", .{ buf, @tagName(px), addr, pitch, at, n });
             for (0..n) |i| f.bus.wr(@intCast(dlist_start + (at + i) * 4), words[i]);
             for (0..n) |i| {
                 const back = f.bus.rd(@intCast(dlist_start + (at + i) * 4));
@@ -1133,7 +1138,7 @@ pub fn Flipper(comptime Bus: type) type {
             if (f.showing) |was| {
                 const head = f.lists[was.buf][@intFromEnum(was.px)];
                 if (head != 0 and why == .errors) {
-                    f.bus.mark("hvs: back to buffer {d} ({s}) after: {s}", .{ was.buf, @tagName(was.px), why.text() });
+                    f.bus.urgent("hvs: back to buffer {d} ({s}) after: {s}", .{ was.buf, @tagName(was.px), why.text() });
                     f.bus.wr(f.reg(.lptrs), (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head);
                     if (f.taken(head, f.lens[was.buf][@intFromEnum(was.px)]) and readErrors(f.bus, f.a.gen).eql(f.a.errors)) return .refused;
                 }
@@ -1154,11 +1159,22 @@ pub fn Flipper(comptime Bus: type) type {
                 f.bus.say("hvs: reverted before any flip ({s}): lptrs was never written; nothing more is written on this boot", .{why.text()});
                 return true;
             }
-            f.bus.mark("hvs: REVERT ({s}): channel {d} lptrs -> {x:0>8}, the firmware's list at word {d}", .{ why.text(), f.a.channel, f.a.fw_lptrs, f.a.head });
+            f.bus.urgent("hvs: REVERT ({s}): channel {d} lptrs -> {x:0>8}, the firmware's list at word {d}", .{ why.text(), f.a.channel, f.a.fw_lptrs, f.a.head });
             f.bus.wr(f.reg(.lptrs), f.a.fw_lptrs);
             const ok = f.taken(f.a.head, f.a.n);
             f.bus.say("hvs: {s}", .{if (ok) "the firmware's list runs again; nothing more is written on this boot" else "the channel was not seen taking the firmware's list back; nothing more is written on this boot"});
             return ok;
+        }
+
+        /// Which of our lists the channel runs now, read from `dl`: what
+        /// the screen holds, from the hardware's word and not ours.
+        pub fn running(f: *Self) ?Showing {
+            const active = f.status().active;
+            for (0..2) |b| for (0..2) |p| {
+                const head = f.lists[b][p];
+                if (head != 0 and active >= head and active <= head + f.lens[b][p]) return .{ .buf = @intCast(b), .px = @enumFromInt(p) };
+            };
+            return null;
         }
 
         /// The watch between flips: the frame counter still moving, no
@@ -1245,6 +1261,23 @@ pub const Model = struct {
         return m;
     }
 
+    /// The board's pipeline reshaped to another screen: the same words
+    /// but channel 1's size and the plane's size, address and row
+    /// length. What the QEMU drill's fake driver adopts, for whatever
+    /// size the virtual screen is.
+    pub fn forScreen(scr: Screen) Model {
+        var m = fromBoard();
+        const ctrl0 = chanReg(.c, 1, .ctrl0) / 4;
+        m.regs[ctrl0] = (m.regs[ctrl0] & ~@as(u32, (0x1fff << 16) | 0x1fff)) | ((scr.w - 1) << 16) | (scr.h - 1);
+        const at = board.list1_at;
+        m.mem[at + 3] = ((scr.h - 1) << 16) | (scr.w - 1);
+        m.mem[at + 5] = (m.mem[at + 5] & ~@as(u32, 0xff)) | @as(u32, @intCast((scr.addr >> 32) & 0xff));
+        m.mem[at + 6] = @truncate(scr.addr);
+        m.mem[at + 7] = scr.pitch;
+        if (scr.pitch == scr.w * 4) m.mem[at] = (m.mem[at] & ~@as(u32, 0x1f)) | fmt_rgba8888;
+        return m;
+    }
+
     pub fn rd(m: *Model, off: u32) u32 {
         if (off >= dlist_start) {
             const i = (off - dlist_start) / 4;
@@ -1327,7 +1360,21 @@ pub const Model = struct {
     pub fn mark(m: *Model, comptime fmt: []const u8, args: anytype) void {
         m.say(fmt, args);
     }
+
+    pub fn urgent(m: *Model, comptime fmt: []const u8, args: anytype) void {
+        m.say(fmt, args);
+    }
 };
+
+test "the board's pipeline reshaped for another screen is adopted as the board's is" {
+    const scr: Screen = .{ .addr = 0x3f80_0000, .w = 1280, .h = 1024, .pitch = 2560 };
+    var m = Model.forScreen(scr);
+    var mem: [max_mem_words]u32 = undefined;
+    const a = adopt(snapshot(&m, &mem).?, &mem, scr).ok;
+    try T.expectEqual(@as(u32, 1280), a.plane.src_w);
+    try T.expectEqual(@as(u32, 2560), a.plane.pitch);
+    try T.expect(adopt(snapshot(&m, &mem).?, &mem, board.screen) == .no);
+}
 
 // ------------------------------------------------------- stage-2 tests
 
@@ -1631,7 +1678,7 @@ test "every write is said before it is made" {
     _ = f.flip(0, .rgb565);
     _ = f.revert(.asked);
     const text = lines.items;
-    const first = std.mem.indexOf(u8, text, "hvs: writing the list for buffer 0").?;
+    const first = std.mem.indexOf(u8, text, "hvs: FIRST WRITE: the list for buffer 0").?;
     const flip_at = std.mem.indexOf(u8, text, "hvs: FIRST FLIP: channel 1 lptrs 00000160 -> 00000800").?;
     const revert_at = std.mem.indexOf(u8, text, "hvs: REVERT").?;
     try T.expect(first < flip_at and flip_at < revert_at);

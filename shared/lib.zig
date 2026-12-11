@@ -264,6 +264,13 @@ pub const Syscall = enum(u64) {
     /// window. Only for the controller of a link that has such a block
     /// (the Pi 5's external PCIe link); bad_state otherwise.
     dma_window = 52,
+    /// dma_shm(device_handle, pages) -> x1 = shm handle, x2 = the
+    /// address the device uses: a physically contiguous buffer, mapped
+    /// uncached wherever it is mapped, for a platform device whose DMA
+    /// nothing translates (the Pi 5's display controller). bad_state for
+    /// any other device: a PCI function's DMA and a translated or kept
+    /// one's come from `dma_alloc`.
+    dma_shm = 53,
     _,
 };
 
@@ -941,6 +948,11 @@ pub const ImageId = enum(u64) {
     /// A read-only look at the Raspberry Pi 5's display hardware (the
     /// HVS and its pixel valves) as the firmware left it, to the log.
     hvsprobe = 72,
+    /// The Raspberry Pi 5's display controller's driver: adopts the
+    /// firmware's pipeline and flips between two buffers (`FlipReq`).
+    /// Tried for one boot only (`try=hvs`); with arg bit 0 on a software
+    /// model of the controller, for the QEMU drill.
+    hvsdrv = 73,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1540,9 +1552,77 @@ pub const CapTag = enum(u64) {
     /// the user's record. Asked again whenever the end dies (the hub was
     /// started again). What the session's notice service holds.
     hubfeed = 54,
+    /// A display controller's driver, to the compositor that draws for
+    /// it (`FlipReq`): the driver holds the controller and its display
+    /// list; the compositor composes into the buffers the driver hands
+    /// it and asks for each to be shown. The Raspberry Pi 5's `hvs`
+    /// driver, tried for one boot (`try=hvs`).
+    flip = 55,
+    /// A channel from init that only init holds the other end of: what
+    /// a unit file marks `late: true` is handed over it once the unit
+    /// it comes from is up, not when this unit starts (the screen's
+    /// display driver, which waits on the system volume that the screen
+    /// itself asks the passphrase for). A `BootReq.cap` on it is init's.
+    late = 56,
 };
 
-pub const cap_tag_count = 55;
+pub const cap_tag_count = 57;
+
+/// The display controller's driver (user/hvsdrv.zig), asked by the
+/// compositor over a `flip` cap. Three words a message.
+pub const FlipReq = union(enum(u64)) {
+    /// The compositor's screen: `size` its width, its height above bit
+    /// 32; `pitch` the row length of the firmware's buffer and `addr`
+    /// its address, as the firmware's driver reported them. The driver
+    /// adopts the running pipeline only if it is exactly that one, and
+    /// writes its lists. -> `adopted`, or `failed` (FlipWhy).
+    attach: struct { size: u64, pitch: u64, addr: u64 },
+    /// Buffer `index` (0 or 1), for the compositor to draw in. ->
+    /// `buffer` + its shm cap.
+    buffer: struct { index: u64 },
+    /// Show buffer `index` in pixel format `px` (0 5-6-5, 1 XRGB8888):
+    /// returns once the controller is seen running it (one frame or
+    /// two). -> `shown`, `refused` (that buffer or format is not to be
+    /// had; what was shown still is), or `reverted` (the firmware's
+    /// picture is back, and stays for this boot).
+    flip: struct { index: u64, px: u64 },
+    /// The person said keep (the keep question, drawn through the new
+    /// path): the trying marker goes. -> `ok`
+    keep: void,
+    /// The firmware's picture back, now; nothing more is written to the
+    /// controller on this boot. -> `reverted`
+    revert: void,
+};
+
+pub const FlipResp = union(enum(u64)) {
+    /// Adopted: the screen's size, and whether the 32-bit step is
+    /// allowed on this run (`deep` 1) or held at 5-6-5.
+    adopted: struct { w: u64, h: u64, deep: u64 },
+    /// + the buffer's shm cap: its pages, and its rows' length in each
+    /// format (5-6-5 low half, 32-bit high half).
+    buffer: struct { pages: u64, pitch: u64 },
+    shown: struct { index: u64, px: u64 },
+    refused: void,
+    reverted: struct { why: u64 },
+    ok: void,
+    failed: struct { why: u64 },
+};
+
+/// Why the display driver declined (`FlipResp.failed`).
+pub const FlipWhy = enum(u64) {
+    /// A trying marker from an earlier try was found: nothing touched.
+    marked = 1,
+    /// The pipeline is not the one this adopts (the log says how).
+    not_adopted = 2,
+    /// The buffers could not be had.
+    no_buffers = 3,
+    /// The marker could not be written: not tried.
+    no_marker = 4,
+    /// Asked out of order, or after a revert.
+    bad_state = 5,
+    /// The lists did not read back as written.
+    readback = 6,
+};
 
 /// Init's introduction of a client to a service whose unit file says
 /// `named: true`. Such a service's own channel is held by its init
@@ -1940,6 +2020,11 @@ pub const BootReq = union(enum(u64)) {
     /// `debug=a,b` (up to 24 bytes of its name; "all" for every one),
     /// once per name.
     debug_unit: struct { a: u64, b: u64, c: u64 },
+    /// To init, from the boot's arguments: the name in `try=NAME` (up
+    /// to 24 bytes), the trial a unit file marks `trial: NAME`. Init
+    /// starts that unit only at a boot whose arguments are for it alone
+    /// (`once`) and only once the standing ones are back on the disk.
+    try_unit: struct { a: u64, b: u64, c: u64 },
     /// + cap: a shared buffer holding argument text that `arg` cannot
     /// carry (longer than 24 bytes, or more than one word): `len` bytes,
     /// words separated by NUL, the first the program's path argument.
@@ -3735,7 +3820,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

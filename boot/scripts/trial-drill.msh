@@ -1,0 +1,61 @@
+# The one-boot trial drill (profile trial), three boots of one disk.
+# The runner plays the firmware: each boot's arguments are what the
+# boot partition's cmdline.txt says when it starts.
+#   Boot 1: no trial is named; the dummy trial unit (trial-dummy, the
+#           display driver on its model) is not started. The script
+#           asks for `try=dummy` on the next boot only.
+#   Boot 2: the arguments say `try=dummy once`: the update service puts
+#           the standing ones back first, and only then does init start
+#           the trial. The flags read back settled.
+#   Boot 3: the line is the standing one again: no trial.
+# Which boot it is, the script keeps in state/trial/stage.
+def fail [why] {
+  log ("trial: FAIL " + $why)
+  err $why
+}
+
+match (mkdir state/trial) {
+  _ => ""
+}
+let stage = (match (open state/trial/stage) {
+    ok $t => (str ($t | from-data))
+    err _ => "0"
+  })
+let f = (boot-flags)?
+
+# Whether the dummy trial comes up within five seconds.
+def dummy-up [] {
+  let n = 0
+  while (not (unit-up "trial-dummy")) and ($n < 25) {
+    sleep 200
+    let n = $n + 1
+  }
+  unit-up "trial-dummy"
+}
+
+match $stage {
+  "0" => {
+    if (unit-up "trial-dummy") { (fail "boot 1: the trial ran with no try= named")? }
+    if (str $f.pending) != "false" { (fail "boot 1: flags for one boot were already waiting")? }
+    match (boot-flags-set "try=dummy") {
+      ok _ => { (fail "boot 1: a trial was taken as a standing flag")? }
+      err $why => { log ("trial: boot 1: refused as standing: " + $why) }
+    }
+    let g = (boot-flags-next "try=dummy")?
+    if (str $g.pending) != "true" or $g.next != "try=dummy" { (fail ("boot 1: the next boot's flags are " + $g.next))? }
+    ("1" | save state/trial/stage)?
+    log "trial: boot 1: the next boot is to try the dummy, once"
+  }
+  "1" => {
+    if (not (dummy-up)) { (fail "boot 2: the trial named for this boot did not start")? }
+    if (str $f.pending) != "false" or $f.next != "" { (fail ("boot 2: the flags were not settled: next " + $f.next))? }
+    ("2" | save state/trial/stage)?
+    log "trial: boot 2: the trial ran once, and the standing flags are back"
+  }
+  _ => {
+    sleep 1000
+    if (unit-up "trial-dummy") { (fail "boot 3: the trial ran again")? }
+    if (str $f.pending) != "false" { (fail "boot 3: flags for one boot are waiting")? }
+    log "trial: boot 3: not tried again"
+  }
+}

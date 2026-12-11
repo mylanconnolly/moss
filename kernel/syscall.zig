@@ -74,6 +74,7 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .irq_bind => sysIrqBind(d, frame.arg(0), frame.arg(1), frame.arg(2)),
         .irq_ack => sysIrqAck(d, frame.arg(0), frame.arg(1)),
         .dma_alloc => sysDmaAlloc(d, frame),
+        .dma_shm => sysDmaShm(d, frame),
         .notify_bind => sysNotifyBind(d, frame.arg(0)),
         .chan_mint => sysChanMint(d, frame),
         .chan_same => sysChanSame(d, frame),
@@ -385,6 +386,38 @@ fn sysDmaAlloc(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     const r = domain.mapDma(d, npages) catch return errno(.no_space);
     frame.set(1, r.va);
     frame.set(2, r.dev);
+    return errno(.ok);
+}
+
+/// dma_shm(device, pages): a buffer for that device to read or write by
+/// physical address, as a shared buffer its driver can hand on (the Pi's
+/// display controller scans out of buffers the compositor draws in). The
+/// device capability is the authority, and only a device the platform
+/// describes whose DMA nothing translates or confines qualifies: a PCI
+/// function's DMA is bound to its holder's address space (the IOMMU),
+/// and a device behind a translator the kernel programs page by page or
+/// behind a kept block gets its memory there (`dma_alloc`). What such a
+/// device may reach is then the driver's word (what it writes into the
+/// device's registers); this call does not make that true, it only
+/// gives the driver memory that is fit to name. Contiguous, uncached,
+/// charged to the shared buffers' account. x1 = the shm handle, x2 = the
+/// address the device uses (physical: nothing is in between).
+fn sysDmaShm(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    const idx = d.captable.?.lookup(h, .device) orelse return errno(.bad_handle);
+    const npages = frame.arg(1);
+    if (npages == 0 or npages > ipc.shm_max_pages) return errno(.bad_arg);
+    const dev = &pci.devices[idx];
+    if (dev.cfg_pa != 0 or pci.canDma(idx)) return errno(.bad_state);
+    if (@hasDecl(arch.platform, "platformDmaCovers") and arch.platform.platformDmaCovers(dev.bar_pa)) return errno(.bad_state);
+    if (@hasDecl(arch.platform, "platformPoolCovers") and arch.platform.platformPoolCovers(dev.bar_pa)) return errno(.bad_state);
+    const got = ipc.createDmaShm(@intCast(npages), d.name) orelse return errno(.no_space);
+    const sh = d.captable.?.insert(.shm, @intFromPtr(got.shm)) orelse {
+        ipc.unrefShm(got.shm);
+        return errno(.no_space);
+    };
+    frame.set(1, @bitCast(sh));
+    frame.set(2, got.pa);
     return errno(.ok);
 }
 

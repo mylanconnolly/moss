@@ -139,6 +139,11 @@ pub const Shm = struct {
     pages: [shm_max_pages]u64 = @splat(0),
     /// Who created it (for the leak bar's report).
     creator: [16]u8 = @splat(0),
+    /// A device's buffer (`createDmaShm`): its frames are one physically
+    /// contiguous run, and every mapping of it is uncached (Normal
+    /// non-cacheable, write-combining), so what a program stores is what
+    /// the device reads, with no cache to clean.
+    uncached: bool = false,
 };
 
 var channels_floor: [floor_channels]Channel = @splat(.{});
@@ -798,6 +803,48 @@ pub fn dumpShms() void {
         const n = std.mem.indexOfScalar(u8, &s.creator, 0) orelse 16;
         log.warn("shm[{d}]: {d} pages, {d} refs, created by {s}", .{ i, s.npages, s.refs, s.creator[0..n] });
     }
+}
+
+/// A buffer for a device that reads memory by physical address with
+/// nothing in between (dma_shm): `npages` physically contiguous frames,
+/// zeroed and written out of the CPU's caches, charged to the shared
+/// buffers' account like any other, and mapped uncached wherever it is
+/// mapped. Freed page by page with the rest (`unrefShm`): the frame
+/// allocator keeps no runs. Null when the account or the memory cannot
+/// give a run that long.
+pub fn createDmaShm(npages: u32, creator: []const u8) ?struct { shm: *Shm, pa: u64 } {
+    if (npages == 0 or npages > shm_max_pages) return null;
+    shm_account.charge(@as(u64, npages) * mem.page_size) catch {
+        log.info("dma_shm: refused {d} pages for {s}: account {d}/{d} KB", .{ npages, creator, shm_account.balance() / 1024, shm_account.limit / 1024 });
+        return null;
+    };
+    const pa = pmem.allocContiguous(npages) orelse {
+        shm_account.credit(@as(u64, npages) * mem.page_size);
+        log.info("dma_shm: no run of {d} free frames for {s}", .{ npages, creator });
+        return null;
+    };
+    const bytes = mem.physToPtr([*]u8, pa);
+    pmem.zeroPages(bytes, @as(usize, npages) * mem.page_size);
+    if (@hasDecl(arch.cpu, "cleanInvalidate")) arch.cpu.cleanInvalidate(bytes, @as(usize, npages) * mem.page_size);
+    const irqs = shm_lock.lockIrqSave();
+    const taken: ?*Shm = for (shms) |*s| {
+        if (!s.active) {
+            s.* = .{ .active = true, .refs = 1, .npages = 0, .uncached = true };
+            const k = @min(creator.len, 16);
+            @memcpy(s.creator[0..k], creator[0..k]);
+            break s;
+        }
+    } else null;
+    shm_lock.unlockRestore(irqs);
+    const s = taken orelse {
+        pmem.freeContiguous(pa, npages);
+        shm_account.credit(@as(u64, npages) * mem.page_size);
+        return null;
+    };
+    for (0..npages) |i| s.pages[i] = pa + i * mem.page_size;
+    s.npages = npages;
+    trace.record(.shm_create, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), npages);
+    return .{ .shm = s, .pa = pa };
 }
 
 pub fn createShmBy(npages: u32, creator: []const u8) ?*Shm {

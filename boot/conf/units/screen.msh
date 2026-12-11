@@ -19,5 +19,11 @@
     { tag: ptr, unit: usb-mouse }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }
+    # The display controller's driver, at a boot that tries it (try=hvs
+    # or try=hvs565; hvs.msh): handed over once the system is up, since
+    # it waits on the system volume this screen asks the passphrase for.
+    # At any other boot neither trial starts and the give is skipped.
+    { tag: flip, unit: hvs, late: true, optional: true }
+    { tag: flip, unit: hvs565, late: true, optional: true }
   ]
 }

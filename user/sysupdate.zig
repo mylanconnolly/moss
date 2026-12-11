@@ -399,8 +399,9 @@ fn flags(ask: FlagsAsk, given: []const u8, out: []u8) struct { ok: bool, len: us
         if (ask != .show) {
             const made = (if (ask == .standing) bootflags.setStanding(line, given, &new) else bootflags.setNext(line, given, &new)) catch |e| {
                 refusal = switch (e) {
-                    error.NotAFlag => "a flag is quiet or debug=NAMES; the system's own words (root=, profile=) are not set here",
+                    error.NotAFlag => "a flag is quiet, debug=NAMES or try=NAME; the system's own words (root=, profile=) are not set here",
                     error.TooLong => "the boot's arguments would be longer than this service writes",
+                    error.OneBootOnly => "try=NAME is for the next boot only (boot-flags-next), never standing",
                 };
                 break :done;
             };

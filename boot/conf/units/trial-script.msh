@@ -1,0 +1,4 @@
+# The one-boot trial drill (profile trial): three boots of one disk;
+# see scripts/trial-drill.msh. Its exit ends each boot.
+{ image: mshrun, script: scripts/trial-drill.msh, grant: [log, bootfs], budget: { user: 24mb }, profiles: [trial], essential: true,
+  give: [{ tag: init, self: true }, { tag: view, fs: "", ro: false }, { tag: buf, shm: 1 }] }

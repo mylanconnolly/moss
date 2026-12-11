@@ -382,6 +382,12 @@ pub fn bootArgs(platform: u64, buf: []u8) []const u8 {
 
 /// dma_window(device): data[0] = CPU address, data[1] = size, data[2] =
 /// bus address of the block kept for the link's DMA.
+/// dma_shm: data[0] = an shm handle, data[1] = the device's address
+/// for its first byte (contiguous; mapped uncached).
+pub fn dmaShm(device: u64, pages: u64) IpcResult {
+    return syscall6(.dma_shm, device, pages, 0, 0, 0, 0);
+}
+
 pub fn dmaWindow(device: u64) IpcResult {
     return syscall6(.dma_window, device, 0, 0, 0, 0, 0);
 }

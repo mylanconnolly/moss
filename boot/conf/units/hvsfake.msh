@@ -1,0 +1,16 @@
+# The display driver on a software model of the Pi 5's controller
+# (arg bit 0; lib/hvs.zig's Model, reshaped to the virtual screen): the
+# `flipfake` drill's flip target. The whole driver runs (adopt, the
+# marker, the lists, the flips, the watch) against the model, and the
+# compositor presents through it exactly as on the board. Arg 3073 is
+# 1 + (12 << 8): the model's frame counter stops after twelve flips,
+# so the watch's revert is drilled too. Not a trial: it touches no
+# hardware.
+{
+  image:  hvsdrv
+  arg:    3073
+  budget: { user: 4mb }
+  give: [
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+  ]
+}

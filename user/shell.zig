@@ -1109,7 +1109,7 @@ fn svcTable(it: *mshl.Interp) mshl.Error!Value {
     const a = it.arena;
     // init fills a buffer with a UnitRec per unit it knows; svc is the
     // table (filter it with `where`). No fixed catalog of service ids.
-    const sh = usys.shmCreate(1);
+    const sh = usys.shmCreate(4); // 256 records: every unit init can hold
     if (sh.err != .ok) return it.fail("svc: out of shared memory", .{});
     defer _ = usys.capDrop(sh.data[0]);
     const m = usys.shmMap(sh.data[0]);

@@ -21,14 +21,15 @@ change takes effect at the next boot.
 
 | Argument | |
 |---|---|
-| `flags` | The flags, as one string with spaces between: `quiet`, and `debug=` followed by names separated by commas, such as `debug=nvme,net` or `debug=all`. `""` for none. |
+| `flags` | The flags, as one string with spaces between: `quiet`, and `debug=` followed by names separated by commas, such as `debug=nvme,net` or `debug=all`. `""` for none. A trial, `try=NAME`, is never standing: see [`boot-flags-next`](boot-flags-next.md). |
 
 ## Answers
 
 `ok` with `{ standing, next, pending }` as the arguments now stand: see
 [`boot-flags`](boot-flags.md).
 
-`err a flag is quiet or debug=NAMES; ...` when any word given is not a
+`err try=NAME is for the next boot only ...` when a trial is given.
+`err a flag is quiet, debug=NAMES or try=NAME; ...` when any word given is not a
 flag: the system's own words, such as `root=` and `profile=`, cannot be
 set here. `err the boot's arguments would be longer than this service
 writes` and `err the flags are too long` for too much text. `err writing

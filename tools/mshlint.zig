@@ -53,7 +53,7 @@ const implicit_names = [_][]const u8{ "it", "in", "acc", "req" };
 const script_names = [_][]const u8{"args"};
 
 /// The keys the unit loader (user/init.zig, `parseUnit`) reads.
-const unit_keys = [_][]const u8{ "image", "arg", "node", "cores", "budget", "grant", "give", "restart", "profiles", "after", "essential", "oneshot", "script", "certify", "run", "install", "partitions", "early", "once", "app", "named", "drill" };
+const unit_keys = [_][]const u8{ "image", "arg", "node", "cores", "budget", "grant", "give", "restart", "profiles", "after", "essential", "oneshot", "script", "certify", "run", "install", "partitions", "early", "once", "app", "named", "drill", "trial", "not_with" };
 
 pub const Binding = struct {
     name: []const u8,

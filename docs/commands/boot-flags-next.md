@@ -20,7 +20,26 @@ the system's own words in the arguments are carried through untouched.
 
 | Argument | |
 |---|---|
-| `flags` | The flags for the next boot, as one string with spaces between: `quiet`, and `debug=` followed by names separated by commas. `""` for a boot with none. |
+| `flags` | The flags for the next boot, as one string with spaces between: `quiet`, `debug=` followed by names separated by commas, and `try=NAME`, a trial (below). `""` for a boot with none. |
+
+## Trials
+
+`try=NAME` starts, at that one boot, the unit whose file says
+`trial: NAME`, and nothing else does: init starts it only at a boot
+whose arguments are for that boot alone, and only after the update
+service has put the standing arguments back on the disk. So the boot
+after a trial is an ordinary one however the trial ends, a power cycle
+included. The trials there are:
+
+| Trial | |
+|---|---|
+| `try=hvs` | The Raspberry Pi 5's display driver: it takes over the picture the firmware shows and flips between two buffers of its own, at 5-6-5 and then at 32 bits a pixel. The screen asks "Keep this display?"; Enter or Y keeps it for that boot, Escape, N or 15 s without an answer puts the firmware's picture back on that boot. |
+| `try=hvs565` | The same, held at 5-6-5. |
+
+A try that did not end with Keep leaves `state/display/trying.msh`
+behind, and the next try touches nothing until that file is removed
+(`rm state/display/trying.msh`) and says so in the log and to the
+administrators.
 
 ## Answers
 
@@ -28,7 +47,7 @@ the system's own words in the arguments are carried through untouched.
 `next` is the flags just set and `pending` is `true`. See
 [`boot-flags`](boot-flags.md).
 
-`err a flag is quiet or debug=NAMES; ...` when any word given is not a
+`err a flag is quiet, debug=NAMES or try=NAME; ...` when any word given is not a
 flag: the system's own words, such as `root=` and `profile=`, cannot be
 set here. `err the boot's arguments would be longer than this service
 writes` and `err the flags are too long` for too much text. `err writing
@@ -41,6 +60,11 @@ reached. An `err` about `cmdline.txt` when the boot partition has no
 such file or it cannot be read.
 
 ## Examples
+
+```msh
+boot-flags-next "try=hvs"
+power restart
+```
 
 ```msh
 let set = (boot-flags-next "debug=nvme")?

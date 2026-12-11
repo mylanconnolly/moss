@@ -57,7 +57,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 // ------------------------------------------------------------------ units
 
 // Includes lazy GUI services as well as the drill profiles in the archive.
-const max_units = 192;
+const max_units = 256;
 const max_gives = 20;
 
 const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, usb_class, root, bootpart, self_init, session_cap };
@@ -101,6 +101,13 @@ const Give = struct {
     /// — the filesystem's disk is the memory disk under `serial`.
     only: u128 = 0,
     except: u128 = 0,
+    /// `late: true`: not made when the unit starts but once the system
+    /// is up (and at each start after), over a channel only this init
+    /// holds the other end of (`CapTag.late`). For a dependency that
+    /// must not hold up the receiver's start: the screen's display
+    /// driver waits on the system volume, whose passphrase the screen
+    /// itself is asked for.
+    late: bool = false,
 };
 
 /// When a give is made at all: every kind of give reads these, a
@@ -112,6 +119,7 @@ fn giveConditions(give: *Give, gr: anytype) void {
     if (gr.get("unattended")) |ov| give.when_unattended = ov.asBool();
     give.only = profileMask(gr.get("profiles"));
     give.except = profileMask(gr.get("except"));
+    if (gr.get("late")) |lv| give.late = lv.asBool();
 }
 
 /// A list of boot profile names as a bit per shared.BootProfile.
@@ -211,6 +219,18 @@ const Unit = struct {
     /// the unit has a restart budget, and then it is run again.
     oneshot: bool = false,
     after: []const u8 = "",
+    /// `trial: NAME`: started only at a boot whose arguments say
+    /// `try=NAME` and are for that boot alone (`once`), and only once the
+    /// update service has put the standing ones back on the disk: a
+    /// trial never runs at a boot that could repeat (DESIGN, "The Pi's
+    /// display controller, stage 2": the recovery's first layer).
+    trial: []const u8 = "",
+    /// `not_with: [NAME, ...]` (or one NAME): never up at the same time
+    /// as those units (either is refused while the other runs): programs
+    /// that must not hold one device at once (the display probe and the
+    /// display driver; the driver's two trials).
+    not_with: [4][]const u8 = @splat(""),
+    n_not_with: usize = 0,
     /// `script: path`: handed over as the argument text (mshrun reads
     /// the script at that path in its view).
     script: []const u8 = "",
@@ -250,6 +270,11 @@ const Unit = struct {
     /// and when it was taken, so the next reports a rate over the gap.
     cpu_total: u64 = 0,
     cpu_at: u64 = 0,
+    /// Its `late` channel, this init's end (a give marked `late: true`).
+    late_b: u64 = 0,
+    late_made: bool = false,
+    /// A trial's refusal said once.
+    trial_said: bool = false,
     buf_h: u64 = 0, // its `buf` shm cap, if a give created one
     buf_va: u64 = 0, // ... mapped here (secrets are staged through it)
     identity_restored: bool = false,
@@ -277,6 +302,14 @@ var once_boot = false;
 var quiet: bool = false;
 var debug_units: [boot.max_debug_units][24]u8 = @splat(@splat(0));
 var n_debug_units: usize = 0;
+/// The trials this boot's arguments name (`try=NAME`).
+var try_units: [boot.max_try_units][24]u8 = @splat(@splat(0));
+var n_try_units: usize = 0;
+/// The update service has said the standing arguments are back on the
+/// disk (null: not asked yet).
+var flags_settled: ?bool = null;
+/// The eager units have been started: late gives are made from here.
+var system_up = false;
 
 fn levelOf(u: *const Unit) shared.LogLevel {
     if (usys.debugOn()) return .debug;
@@ -604,6 +637,19 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (r.get("essential")) |e| u.essential = e.asBool();
     if (r.get("oneshot")) |e| u.oneshot = e.asBool();
     if (r.get("after")) |a| u.after = poolDup(str(a) orelse "");
+    if (r.get("trial")) |a| u.trial = poolDup(str(a) orelse "");
+    if (r.get("not_with")) |a| switch (a) {
+        .str => |one| {
+            u.not_with[0] = poolDup(one);
+            u.n_not_with = 1;
+        },
+        .list => |l| for (l) |item| {
+            if (u.n_not_with == u.not_with.len) break;
+            u.not_with[u.n_not_with] = poolDup(str(item) orelse continue);
+            u.n_not_with += 1;
+        },
+        else => {},
+    };
     if (r.get("script")) |sc| u.script = poolDup(str(sc) orelse "");
     if (r.get("install")) |e| u.install = e.asBool();
     if (r.get("partitions")) |e| u.partitions = e.asBool();
@@ -804,6 +850,117 @@ fn rootPartition(id: [16]u8) u64 {
     return found;
 }
 
+// ------------------------------------------------------------ trials
+
+fn hasLate(u: *const Unit) bool {
+    for (u.gives[0..u.ngives]) |g| if (g.late and giveApplies(g)) return true;
+    return false;
+}
+
+/// Make a unit's late gives over its late channel (`Give.late`): each
+/// as `giveOne` makes a give, to that channel instead of the unit's
+/// boot channel. An optional one that cannot be made is skipped (a
+/// trial not named by this boot), as at a start.
+fn makeLate(u: *Unit) void {
+    if (u.late_made or u.late_b == 0) return;
+    u.late_made = true;
+    for (u.gives[0..u.ngives]) |g| {
+        if (!g.late or !giveApplies(g)) continue;
+        const boot_chan = u.chan_b;
+        u.chan_b = u.late_b;
+        const ok = giveOne(u, g);
+        u.chan_b = boot_chan;
+        if (ok) {
+            logLine("init: late give made to unit ", u.name);
+        } else if (g.optional) {
+            logLine("init: optional late give skipped: ", g.name);
+        } else warnLine("init: late give failed: ", g.name);
+    }
+}
+
+fn tryNamed(name: []const u8) bool {
+    for (try_units[0..n_try_units]) |*t| if (std.mem.eql(u8, std.mem.sliceTo(t, 0), name)) return true;
+    return false;
+}
+
+/// A trial unit (`trial: NAME`) starts only when the boot's arguments
+/// name it, are for this boot alone, and the update service has written
+/// the standing ones back and read them back: so the boot after this
+/// one, however this one ends (a black screen, a hang, the power), is
+/// an ordinary one.
+fn trialAllowed(u: *Unit) bool {
+    if (!tryNamed(u.trial)) {
+        if (!u.trial_said) logLine("init: a trial, not started: this boot's arguments do not name it (try=NAME): ", u.name);
+        u.trial_said = true;
+        return false;
+    }
+    if (!once_boot) {
+        if (!u.trial_said) warnLine("init: try= on a boot whose arguments are not for that boot alone (no `once`); the trial is not started, it could repeat: ", u.name);
+        u.trial_said = true;
+        return false;
+    }
+    if (flags_settled == null) flags_settled = askSettled();
+    if (!flags_settled.?) {
+        if (!u.trial_said) warnLine("init: the standing boot arguments are not back on the disk; the trial is not started, it could repeat: ", u.name);
+        u.trial_said = true;
+        return false;
+    }
+    if (!u.trial_said) warnLine("init: TRIAL for this boot only (try= with `once`; the standing arguments are back on the disk): starting unit ", u.name);
+    u.trial_said = true;
+    return true;
+}
+
+/// Ask the unit that puts the standing arguments back (`once: true`)
+/// for the flags as they now stand on the disk: settled when they are
+/// no longer for one boot. It answers after its settling is done (it
+/// settles before it serves).
+fn askSettled() bool {
+    const svc = for (units[0..nunits]) |*o| {
+        if (o.once and applicable(o, 0)) break o;
+    } else return false;
+    if (!ensureUp(svc)) return false;
+    const sh = usys.shmCreate(1);
+    if (sh.err != .ok) return false;
+    defer _ = usys.capDrop(sh.data[0]);
+    const m = usys.shmMap(sh.data[0]);
+    if (m.err != .ok) return false;
+    defer _ = usys.shmUnmap(m.data[0]);
+    switch (usys.callTyped(shared.WorkReq, shared.WorkResp, svc.chan_b, .attach_buf, sh.data[0])) {
+        .ok => {},
+        .err => return false,
+    }
+    const b: [*]u8 = @ptrFromInt(m.data[0]);
+    const ask = "\"flags\"";
+    @memcpy(b[0..ask.len], ask);
+    const n = switch (usys.callTyped(shared.WorkReq, shared.WorkResp, svc.chan_b, .{ .call = .{ .len = ask.len } }, 0)) {
+        .ok => |rep| switch (rep) {
+            .value => |v| v.len,
+            else => return false,
+        },
+        .err => return false,
+    };
+    const text = b[0..@min(n, 4096)];
+    return std.mem.indexOf(u8, text, "pending: false") != null;
+}
+
+/// A unit that must not run beside another (`not_with`), either way.
+fn aloneAllowed(u: *const Unit) bool {
+    for (u.not_with[0..u.n_not_with]) |name| {
+        if (unitByName(name)) |o| if (liveUp(o)) {
+            warnLine("init: not started while a unit it excludes runs (not_with): ", u.name);
+            return false;
+        };
+    }
+    for (units[0..nunits]) |*o| {
+        if (o == u or !liveUp(o)) continue;
+        for (o.not_with[0..o.n_not_with]) |name| if (std.mem.eql(u8, name, u.name)) {
+            warnLine("init: not started while a unit that excludes it runs (not_with): ", u.name);
+            return false;
+        };
+    }
+    return true;
+}
+
 /// Is this unit for this machine: does every device it must be given
 /// exist, and is every unit it must be given for this machine too? A
 /// driver's unit names its device, so a machine without the device has
@@ -850,6 +1007,8 @@ fn nameDomain(u: *const Unit) void {
 /// budget, hand it every `give` over its boot channel, go, then the
 /// post-boot steps (certification, the store install).
 fn activate(u: *Unit) bool {
+    if (u.trial.len != 0 and !trialAllowed(u)) return false;
+    if (!aloneAllowed(u)) return false;
     u.activating = true;
     defer u.activating = false;
     if (!stage.load(boot_va, boot_len, u.image)) {
@@ -877,6 +1036,7 @@ fn activate(u: *Unit) bool {
         if (!ok) break;
         if ((g.only != 0 and g.only & profile_bit == 0) or g.except & profile_bit != 0) continue;
         if (g.when_unattended) |want| if (want != unattended) continue;
+        if (g.late) continue; // made once the system is up: `makeLate`
         ok = giveOne(u, g);
         if (!ok and g.optional) {
             logLine("init: optional give skipped: ", @tagName(g.kind));
@@ -894,6 +1054,22 @@ fn activate(u: *Unit) bool {
     }
     if (ok and levelOf(u) != .info) {
         ok = boot.give(u.chan_b, .{ .log_level = .{ .level = @intFromEnum(levelOf(u)) } }, 0);
+    }
+    // A unit with late gives gets the channel they will come over: its
+    // serving end; this init keeps the other (no one else can call it).
+    if (u.late_b != 0) {
+        _ = usys.capDrop(u.late_b);
+        u.late_b = 0;
+    }
+    u.late_made = false;
+    if (ok and hasLate(u)) {
+        const lc = usys.chanCreate();
+        ok = lc.err == .ok;
+        if (ok) {
+            ok = boot.giveCap(u.chan_b, .late, lc.data[0]);
+            _ = usys.capDrop(lc.data[0]);
+            if (ok) u.late_b = lc.data[1] else _ = usys.capDrop(lc.data[1]);
+        }
     }
     // The user manager hands the boot's `debug=` names on to each
     // session's init, so a name reaches the units a session starts too
@@ -925,6 +1101,8 @@ fn activate(u: *Unit) bool {
     }
     if (u.install) installStore(u);
     if (u.restarts == 0) logLine("init: started unit ", u.name);
+    // Started again once the system is up: its late gives now.
+    if (system_up and u.late_b != 0) makeLate(u);
     // The hub is up: what failed before it goes to it now.
     if (u.image == .noticehub and u.named and !session_mode) flushFailures();
     return true;
@@ -1901,6 +2079,8 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     quiet = setup.quiet;
     debug_units = setup.debug_units;
     n_debug_units = setup.n_debug_units;
+    try_units = setup.try_units;
+    n_try_units = setup.n_try_units;
     _ = usys.capDrop(chan_h);
 
     const notif = usys.notifyCreate();
@@ -1951,12 +2131,21 @@ fn system(notif: u64, profile: u64) noreturn {
             logLine("init: not for this machine (it has no such device): ", u.name);
             continue;
         }
+        // A trial this boot does not name is not a failure to start.
+        if (u.trial.len != 0 and !tryNamed(u.trial)) {
+            u.trial_said = true;
+            logLine("init: a trial, not started: this boot's arguments do not name it (try=NAME): ", u.name);
+            continue;
+        }
         if (!ensureUp(u)) warnLine("init: eager unit failed to start: ", u.name);
     };
     if (once_boot) for (units[0..nunits]) |*u| {
         if (!u.once) continue;
         if (!applicable(u, 0) or !ensureUp(u)) warnLine("init: this boot's arguments were for one boot, and the unit that puts the standing ones back did not start; they stay until it does: ", u.name);
     };
+    // The gives that wait for the system: now, to every unit up.
+    system_up = true;
+    for (units[0..nunits]) |*u| if (liveUp(u) and u.late_b != 0) makeLate(u);
     _ = usys.log(glog, "init: system up");
     while (true) {
         const r = usys.recvMsg(front_a);

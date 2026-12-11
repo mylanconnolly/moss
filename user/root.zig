@@ -167,6 +167,16 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
         const std = @import("std");
         var words = std.mem.tokenizeAny(u8, args, " \t\r\n");
         while (words.next()) |word| {
+            // `try=NAME`: a trial for this boot (lib/bootflags). Passed on
+            // whatever else the line says; init decides whether it runs
+            // (only at a boot that says `once`).
+            if (std.mem.startsWith(u8, word, "try=")) {
+                const name = word[4..];
+                if (name.len == 0 or name.len > 24) continue;
+                const w = shared.strToWords(name);
+                ok = ok and boot.give(b, .{ .try_unit = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
+                continue;
+            }
             if (!std.mem.startsWith(u8, word, "debug=")) continue;
             var names = std.mem.tokenizeScalar(u8, word[6..], ',');
             while (names.next()) |name| {
