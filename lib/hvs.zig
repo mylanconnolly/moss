@@ -2173,6 +2173,48 @@ pub const repair_bound_text = "more than 8 words repaired in any 10 s, or 3 pres
 pub const repair_said_max: u32 = 8;
 /// The misreads are said at the first, then at most this often.
 pub const misread_say_ms: u64 = 30_000;
+/// A list read back whole is trusted for this long (`Flipper.check_period_ms`).
+pub const check_period_default_ms: u64 = 1000;
+
+/// What the flips cost, from the driver's side, since the last line:
+/// flips asked, the list checks made for them (and by the periodic
+/// check) and their time, the time from the `lptrs` write to the flip
+/// seen taken (bounded below by the frame, above by when it was next
+/// asked), the frames between flips taken (1 is every frame: smooth),
+/// the questions asked, and flips that had to wait for the one before.
+pub const Stats = struct {
+    flips: u32 = 0,
+    checks: u32 = 0,
+    check_us_sum: u64 = 0,
+    check_us_max: u64 = 0,
+    latched: u32 = 0,
+    latch_us_sum: u64 = 0,
+    latch_us_max: u64 = 0,
+    /// Frames between consecutive flips taken: 1, 2, 3, 4 or more.
+    frames: [4]u32 = @splat(0),
+    queries: u32 = 0,
+    waited: u32 = 0,
+
+    pub fn checkTook(s: *Stats, us: u64) void {
+        s.checks +|= 1;
+        s.check_us_sum +|= us;
+        s.check_us_max = @max(s.check_us_max, us);
+    }
+
+    /// "N in S s; taken at frame gaps 1:a 2:b 3:c 4+:d (frames between
+    /// consecutive flips taken: all 1 is every frame); checks N avg/max
+    /// A/B us; lptrs to taken avg/max C/D ms; N asks (the compositor's
+    /// `settle`), N waited (flips asked while one was pending)".
+    pub fn write(s: *const Stats, out: *std.Io.Writer, span_ms: u64) void {
+        const cavg = if (s.checks == 0) 0 else s.check_us_sum / s.checks;
+        const lavg = if (s.latched == 0) 0 else s.latch_us_sum / s.latched;
+        out.print("{d} in {d}.{d} s; taken at frame gaps 1:{d} 2:{d} 3:{d} 4+:{d}; checks {d} avg/max {d}/{d} us; lptrs to taken avg/max {d}.{d}/{d}.{d} ms; {d} asks, {d} waited", .{
+            s.flips,   span_ms / 1000, span_ms % 1000 / 100, s.frames[0], s.frames[1],       s.frames[2],           s.frames[3],
+            s.checks,  cavg,           s.check_us_max,       lavg / 1000, lavg % 1000 / 100, s.latch_us_max / 1000, s.latch_us_max % 1000 / 100,
+            s.queries, s.waited,
+        }) catch {};
+    }
+};
 
 /// How a list is written. `burst`: every word, then every word read
 /// back. `paced`: each word read back as soon as it is written. After a
@@ -2242,10 +2284,38 @@ pub fn Flipper(comptime Bus: type) type {
         /// Words wrong on every read just after they were written (the
         /// list's own write, or a repair's): a write that did not land.
         lost_writes: u32 = 0,
+        /// A list is trusted this long after it was last read back
+        /// whole: a flip to it, or the periodic check of the list shown
+        /// (`checkShown`), reads it again only when it is older. The
+        /// tests set 0 (every flip checks, as before 2026-12-11's
+        /// "jitter" round); the driver keeps the second.
+        check_period_ms: u64 = check_period_default_ms,
+        /// When each list was last read back whole (null: never since
+        /// it was installed, which read it whole).
+        checked_ms: [2][2]?u64 = .{ .{ null, null }, .{ null, null } },
+        /// A flip written (`lptrs`) and not yet seen taken: `settle`
+        /// confirms it (the frame counter moved and `dl` runs it) or
+        /// gives up on it after three frames. The compositor does not
+        /// draw into either buffer while one is pending.
+        pending: ?Pending = null,
+        /// The outcome of a pending flip resolved by the watch's tick,
+        /// not yet asked for (`report`).
+        resolved: ?Outcome = null,
+        /// What this driver last wrote to `lptrs` (0: never).
+        lptrs_now: u32 = 0,
+        /// The frame counter at the last flip seen taken.
+        last_latch_count: ?u32 = null,
+        /// Costs, for the driver's line every few seconds (`Stats`).
+        stats: Stats = .{},
+        /// Flips seen taken, in all.
+        taken_total: u64 = 0,
 
         pub const State = enum { adopted, flipped, reverted };
         pub const Showing = struct { buf: u1, px: Pixels };
-        pub const Outcome = enum { shown, refused, reverted };
+        /// `queued`: `lptrs` is written, the flip waits for a frame
+        /// (`settle`). `pending`: asked, and still waiting.
+        pub const Outcome = enum { shown, refused, reverted, queued, pending };
+        pub const Pending = struct { buf: u1, px: Pixels, head: u32, len: u32, count0: u32, t0_ms: u64, t0_us: u64 };
         pub const Check = enum { clean, repaired, failed };
         pub const WordSeen = struct { count: u32 = 0, vals: [3]u32 = undefined, nv: u8 = 0, more: bool = false };
 
@@ -2283,6 +2353,28 @@ pub fn Flipper(comptime Bus: type) type {
         fn waitMs(f: *Self, ms: u64) void {
             const t0 = f.bus.nowMs();
             while (f.bus.nowMs() -% t0 < ms) f.bus.pause();
+        }
+
+        /// Microseconds, for the costs: the bus's own clock when it has
+        /// one (the driver's cycle counter), else its milliseconds.
+        fn nowUs(f: *Self) u64 {
+            return if (@hasDecl(Bus, "nowUs")) f.bus.nowUs() else f.bus.nowMs() * 1000;
+        }
+
+        /// `checkList`, timed for the stats.
+        fn checkTimed(f: *Self, buf: u1, px: Pixels, comptime role: []const u8) Check {
+            const t0 = f.nowUs();
+            const c = f.checkList(buf, px, role);
+            f.stats.checkTook(f.nowUs() -| t0);
+            if (c != .failed) f.checked_ms[buf][@intFromEnum(px)] = f.bus.nowMs();
+            return c;
+        }
+
+        /// A list due a check: read back whole longer ago than the
+        /// period (install reads it whole and starts the clock).
+        fn checkDue(f: *Self, buf: u1, px: Pixels) bool {
+            const at = f.checked_ms[buf][@intFromEnum(px)] orelse return true;
+            return f.bus.nowMs() -| at >= f.check_period_ms;
         }
 
         /// The words of a list of `n` held to what was written: all but
@@ -2604,6 +2696,7 @@ pub fn Flipper(comptime Bus: type) type {
             }
             f.lists[buf][@intFromEnum(px)] = at;
             f.lens[buf][@intFromEnum(px)] = n;
+            f.checked_ms[buf][@intFromEnum(px)] = f.bus.nowMs();
             @memcpy(f.saved[buf][@intFromEnum(px)][0..n], want);
             f.bus.say("hvs: list {d}/{s} at word {d}: {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} ... end {x:0>8}", .{ buf, @tagName(px), at, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[n - 1] });
             return true;
@@ -2628,35 +2721,53 @@ pub fn Flipper(comptime Bus: type) type {
             }
         }
 
-        /// Show `buf` in `px`: one write of `lptrs`, then confirm. A
-        /// list not taken, or an error register changed, puts back what
-        /// was shown before (the other buffer, or the firmware's list).
+        /// Show `buf` in `px` and wait until the channel runs it: `flipAsync`
+        /// then `report(true)`. What the tests drive; the driver answers
+        /// the compositor with the two halves apart, so it never waits a
+        /// frame on the compositor's behalf.
         pub fn flip(f: *Self, buf: u1, px: Pixels) Outcome {
+            const q = f.flipAsync(buf, px);
+            if (q != .queued) return q;
+            return f.report(true);
+        }
+
+        /// Show `buf` in `px`: one write of `lptrs`, taken by the HVS at
+        /// the start of the next frame; `.queued` at once, and `settle`
+        /// (or `report`) confirms it. A flip still pending from before is
+        /// settled first (waited for: the compositor asks only once it
+        /// is taken, so this is the rare case, and counted). The lists
+        /// involved are read back first when their last check is older
+        /// than `check_period_ms`: the one shown and the one to show. A
+        /// word changed since it was written is said, written again and
+        /// verified; a list is shown only whole.
+        pub fn flipAsync(f: *Self, buf: u1, px: Pixels) Outcome {
             if (f.state == .reverted) return .reverted;
+            if (f.pending != null) {
+                f.stats.waited +|= 1;
+                const o = f.report(true);
+                if (o != .shown) return o;
+            }
+            f.resolved = null;
             const head = f.lists[buf][@intFromEnum(px)];
             if (head == 0) return .refused;
             const len = f.lens[buf][@intFromEnum(px)];
-            // The lists as installed, still: the one being shown and the
-            // one to show. A word changed since (something else writing
-            // list memory, as the board's second trial saw) is said,
-            // written again and verified; a list is shown only whole.
             var needed = false;
-            if (f.showing) |was| if (was.buf != buf or was.px != px) {
-                switch (f.checkList(was.buf, was.px, "shown")) {
+            if (f.showing) |was| if ((was.buf != buf or was.px != px) and f.checkDue(was.buf, was.px)) {
+                switch (f.checkTimed(was.buf, was.px, "shown")) {
                     .clean => {},
                     .repaired => needed = true,
                     .failed => return f.fallBack(.readback),
                 }
             };
             const same = f.showing != null and f.showing.?.buf == buf and f.showing.?.px == px;
-            switch (if (same) f.checkList(buf, px, "shown") else f.checkList(buf, px, "next")) {
+            if (f.checkDue(buf, px)) switch (if (same) f.checkTimed(buf, px, "shown") else f.checkTimed(buf, px, "next")) {
                 .clean => {},
                 .repaired => needed = true,
                 .failed => {
                     f.bus.say("hvs: the list at {d} is not shown: a word written again in it did not read back", .{head});
                     return f.fallBack(.readback);
                 },
-            }
+            };
             if (needed) {
                 f.repair_presents += 1;
                 f.in_a_row += 1;
@@ -2672,23 +2783,107 @@ pub fn Flipper(comptime Bus: type) type {
             } else if (f.showing != null and f.showing.?.px != px) {
                 f.bus.mark("hvs: the pixel format changes: {s} -> {s} (buffer {d}); lptrs -> {x:0>8}", .{ @tagName(f.showing.?.px), @tagName(px), buf, value });
             }
+            const count0 = f.status().frame_count;
             f.bus.wr(f.reg(.lptrs), value);
+            f.lptrs_now = value;
             f.flips += 1;
-            if (!f.taken(head, len)) {
-                f.bus.say("hvs: channel {d} did not run the list at word {d} within two frames (dl={x}, status={x})", .{ f.a.channel, head, f.bus.rd(f.reg(.dl)), f.bus.rd(f.reg(.status)) });
-                return f.fallBack(.not_taken);
+            f.stats.flips +|= 1;
+            f.pending = .{ .buf = buf, .px = px, .head = head, .len = len, .count0 = count0, .t0_ms = f.bus.nowMs(), .t0_us = f.nowUs() };
+            return .queued;
+        }
+
+        /// The pending flip, if any, looked at once (or waited for, with
+        /// `wait`, at most three frames): taken (the frame counter moved
+        /// since `lptrs` was written and `dl` runs the new list: the
+        /// error registers are read, and a change goes back as
+        /// `fallBack` does), not yet, or not taken in three frames (the
+        /// firmware's list back). Null while still pending; else the
+        /// outcome, also kept in `resolved` for `report`.
+        pub fn settle(f: *Self, wait: bool) ?Outcome {
+            const p = f.pending orelse return null;
+            while (true) {
+                const c = f.status();
+                const frames = framesBetween(p.count0, c.frame_count);
+                if (frames >= 1 and c.active >= p.head and c.active <= p.head + p.len) {
+                    f.pending = null;
+                    f.taken_total += 1;
+                    f.last_count = c.frame_count;
+                    f.last_moved_ms = f.bus.nowMs();
+                    const us = f.nowUs() -| p.t0_us;
+                    f.stats.latched +|= 1;
+                    f.stats.latch_us_sum +|= us;
+                    f.stats.latch_us_max = @max(f.stats.latch_us_max, us);
+                    if (f.last_latch_count) |lc| {
+                        const between = framesBetween(lc, c.frame_count);
+                        f.stats.frames[@min(@max(between, 1), 4) - 1] +|= 1;
+                    }
+                    f.last_latch_count = c.frame_count;
+                    const e = readErrors(f.bus, f.a.gen);
+                    if (!e.eql(f.a.errors)) {
+                        f.bus.say("hvs: after the flip the error registers read handle_error={x} bad={x}/{x}/{x}/{x}", .{ e.handle_error, e.bad[0], e.bad[1], e.bad[2], e.bad[3] });
+                        return f.resolve(f.fallBack(.errors));
+                    }
+                    const was = f.showing;
+                    f.showing = .{ .buf = p.buf, .px = p.px };
+                    f.state = .flipped;
+                    if (f.flips == 1) f.bus.say("hvs: the first flip took: channel {d} runs our list at word {d} (buffer {d}, {s})", .{ f.a.channel, p.head, p.buf, @tagName(p.px) });
+                    if (was != null and was.?.px != p.px) f.bus.say("hvs: the {s} list runs with no error bits", .{@tagName(p.px)});
+                    return f.resolve(.shown);
+                }
+                if (frames >= 3 or f.bus.nowMs() -| p.t0_ms > frame_ms_max * 3) {
+                    f.pending = null;
+                    f.bus.say("hvs: channel {d} did not run the list at word {d} within two frames (dl={x}, status={x})", .{ f.a.channel, p.head, f.bus.rd(f.reg(.dl)), f.bus.rd(f.reg(.status)) });
+                    return f.resolve(f.fallBack(.not_taken));
+                }
+                if (!wait) return null;
+                f.bus.pause();
             }
-            const e = readErrors(f.bus, f.a.gen);
-            if (!e.eql(f.a.errors)) {
-                f.bus.say("hvs: after the flip the error registers read handle_error={x} bad={x}/{x}/{x}/{x}", .{ e.handle_error, e.bad[0], e.bad[1], e.bad[2], e.bad[3] });
-                return f.fallBack(.errors);
+        }
+
+        fn resolve(f: *Self, o: Outcome) Outcome {
+            f.resolved = o;
+            return o;
+        }
+
+        /// The compositor's question: what is shown now. `.pending`
+        /// while a flip waits for its frame (`wait`: until it is taken,
+        /// at most three frames); else the outcome of the last flip not
+        /// yet reported (`shown`; `refused` when a format change set an
+        /// error bit and the buffer before is shown again; `reverted`),
+        /// or `shown` (the buffer in `showing`) when there is none.
+        pub fn report(f: *Self, wait: bool) Outcome {
+            f.stats.queries +|= 1;
+            if (f.pending != null) {
+                if (f.settle(wait) == null) return .pending;
             }
-            const was = f.showing;
-            f.showing = .{ .buf = buf, .px = px };
-            f.state = .flipped;
-            if (f.flips == 1) f.bus.say("hvs: the first flip took: channel {d} runs our list at word {d} (buffer {d}, {s})", .{ f.a.channel, head, buf, @tagName(px) });
-            if (was != null and was.?.px != px) f.bus.say("hvs: the {s} list runs with no error bits", .{@tagName(px)});
-            return .shown;
+            const r = f.resolved orelse return if (f.state == .reverted) .reverted else .shown;
+            f.resolved = null;
+            return r;
+        }
+
+        /// The list shown, read back when its last check is older than
+        /// the period (the driver's tick): a word changed is repaired as
+        /// at a flip; one that does not stick, or repairs past the bound,
+        /// end the try. Not while a flip is pending (its own check came
+        /// just before it).
+        pub fn checkShown(f: *Self) Doubt {
+            if (f.state != .flipped or f.pending != null) return .none;
+            const s = f.showing orelse return .none;
+            if (!f.checkDue(s.buf, s.px)) return .none;
+            switch (f.checkTimed(s.buf, s.px, "shown")) {
+                .clean => f.in_a_row = 0,
+                .repaired => {
+                    f.repair_presents += 1;
+                    f.in_a_row += 1;
+                },
+                .failed => return .readback,
+            }
+            f.sayMisreads(false);
+            if (f.pastBound()) |why| {
+                f.bus.urgent("hvs: repairs past the bound ({s}): {s}", .{ why, repair_bound_text });
+                return .storm;
+            }
+            return .none;
         }
 
         /// Read the list for (`buf`, `px`) against what was written, the
@@ -2809,7 +3004,8 @@ pub fn Flipper(comptime Bus: type) type {
                 const head = f.lists[was.buf][@intFromEnum(was.px)];
                 if (head != 0 and why == .errors) {
                     f.bus.urgent("hvs: back to buffer {d} ({s}) after: {s}", .{ was.buf, @tagName(was.px), why.text() });
-                    f.bus.wr(f.reg(.lptrs), (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head);
+                    f.lptrs_now = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
+                    f.bus.wr(f.reg(.lptrs), f.lptrs_now);
                     if (f.taken(head, f.lens[was.buf][@intFromEnum(was.px)]) and readErrors(f.bus, f.a.gen).eql(f.a.errors)) return .refused;
                 }
             }
@@ -2825,12 +3021,14 @@ pub fn Flipper(comptime Bus: type) type {
             const was = f.state;
             f.state = .reverted;
             f.showing = null;
+            f.pending = null;
             if (was == .adopted and f.flips == 0) {
                 f.bus.say("hvs: reverted before any flip ({s}): lptrs was never written; nothing more is written on this boot", .{why.text()});
                 return true;
             }
             f.bus.urgent("hvs: REVERT ({s}): channel {d} lptrs -> {x:0>8}, the firmware's list at word {d}", .{ why.text(), f.a.channel, f.a.fw_lptrs, f.a.head });
             f.bus.wr(f.reg(.lptrs), f.a.fw_lptrs);
+            f.lptrs_now = f.a.fw_lptrs;
             const ok = f.taken(f.a.head, f.a.n);
             f.bus.say("hvs: {s}", .{if (ok) "the firmware's list runs again; nothing more is written on this boot" else "the channel was not seen taking the firmware's list back; nothing more is written on this boot"});
             return ok;
@@ -2850,6 +3048,9 @@ pub fn Flipper(comptime Bus: type) type {
         /// The watch between flips: the frame counter still moving, no
         /// new error bits, `lptrs` still ours. `.none` when all is well.
         pub fn watch(f: *Self) Doubt {
+            // A flip still pending is looked at first (the compositor may
+            // not ask for a while): its outcome waits in `resolved`.
+            if (f.pending != null) _ = f.settle(false);
             if (f.state != .flipped) return .none;
             const c = f.status();
             const now = f.bus.nowMs();
@@ -2858,8 +3059,7 @@ pub fn Flipper(comptime Bus: type) type {
                 f.last_moved_ms = now;
             } else if (now - f.last_moved_ms >= stall_ms) return .stalled;
             if (!readErrors(f.bus, f.a.gen).eql(f.a.errors)) return .errors;
-            const s = f.showing orelse return .none;
-            if (c.head != f.lists[s.buf][@intFromEnum(s.px)]) return .lptrs_moved;
+            if (f.lptrs_now != 0 and c.head != f.lptrs_now & 0xfff) return .lptrs_moved;
             return .none;
         }
     };
@@ -3354,6 +3554,7 @@ fn flipperOn(m: *Model) !Flipper(Model) {
     const s = snapshot(m, &mem).?;
     const a = adopt(s, &mem, board.screen).ok;
     var f = Flipper(Model).init(m, a, freeSpace(s, &mem, 4 * list_slot).?);
+    f.check_period_ms = 0;
     try T.expect(f.install(0, .rgb565, buf_a, 3840));
     try T.expect(f.install(1, .rgb565, buf_b, 3840));
     return f;
@@ -3448,6 +3649,7 @@ test "flips: each failure puts the firmware's list back" {
         var mem: [max_mem_words]u32 = undefined;
         const s = snapshot(&m, &mem).?;
         var f = Flipper(Model).init(&m, adopt(s, &mem, board.screen).ok, lists_from);
+        f.check_period_ms = 0;
         m.fault.bad_word = lists_from + 5;
         try T.expect(!f.install(0, .rgb565, buf_a, 3840));
         try T.expectEqual(Out.refused, f.flip(0, .rgb565));
@@ -3489,6 +3691,70 @@ test "the 32-bit step: an error bit goes back to the 5-6-5 buffer when it reads 
     try T.expectEqual(fmt_rgba8888, m2.scanout(1).?.format);
     try T.expectEqual(@as(u32, 7680), m2.scanout(1).?.pitch);
     try T.expectEqual(buf_b, m2.scanout(1).?.addr);
+}
+
+test "flips without waiting: queued at once, taken at the next frame, the outcome asked for after" {
+    var m = Model.fromBoard();
+    var f = try flipperOn(&m);
+    f.check_period_ms = check_period_default_ms;
+    const t0 = m.now;
+    // Queued: lptrs written, nothing waited for, the firmware's plane
+    // still shown until the frame starts.
+    try T.expectEqual(Out.queued, f.flipAsync(0, .rgb565));
+    try T.expectEqual(t0, m.now);
+    try T.expectEqual(@as(u64, 0x3f80_0000), m.scanout(1).?.addr);
+    try T.expectEqual(Out.pending, f.report(false));
+    m.advance(frame_wait_ms);
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expectEqual(buf_a, m.scanout(1).?.addr);
+    // A flip resolved by the driver's tick (the watch) is reported
+    // when asked.
+    try T.expectEqual(Out.queued, f.flipAsync(1, .rgb565));
+    m.advance(frame_wait_ms);
+    try T.expectEqual(Doubt.none, f.watch());
+    try T.expect(f.pending == null);
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expectEqual(@as(u1, 1), f.showing.?.buf);
+    // Asked again with nothing new: what is shown.
+    try T.expectEqual(Out.shown, f.report(false));
+    // A flip asked while one is pending waits for it (counted).
+    try T.expectEqual(Out.queued, f.flipAsync(0, .rgb565));
+    try T.expectEqual(Out.queued, f.flipAsync(1, .rgb565));
+    try T.expectEqual(@as(u32, 1), f.stats.waited);
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(buf_b, m.scanout(1).?.addr);
+    try T.expectEqual(@as(u32, 4), f.stats.flips);
+    try T.expectEqual(@as(u32, 4), f.stats.latched);
+    // Within the period no list was read back at a flip (install had
+    // just read each whole).
+    try T.expectEqual(@as(u32, 0), f.stats.checks);
+    // Never taken: the firmware's list back after three frames.
+    var m2 = Model.fromBoard();
+    var f2 = try flipperOn(&m2);
+    m2.fault.ignore_lptrs = true;
+    try T.expectEqual(Out.queued, f2.flipAsync(0, .rgb565));
+    m2.advance(frame_ms_max * 3 + 1);
+    try T.expectEqual(Out.reverted, f2.report(false));
+    try T.expectEqual(@as(u32, 0x160), m2.regs[chanReg(.c, 1, .lptrs) / 4]);
+}
+
+test "the list shown is read back once a period, on the tick, and repaired there" {
+    var m = Model.fromBoard();
+    var f = try flipperOn(&m);
+    f.check_period_ms = check_period_default_ms;
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    // A word of the shown list changed: not looked at within the period.
+    m.mem[f.lists[0][0] + 20] = 0x20000000;
+    try T.expectEqual(Doubt.none, f.checkShown());
+    try T.expectEqual(@as(u32, 0), f.repairs);
+    m.advance(check_period_default_ms);
+    try T.expectEqual(Doubt.none, f.checkShown());
+    try T.expectEqual(@as(u32, 1), f.repairs);
+    try T.expectEqual(@as(u32, 0xb0b0b0b0), m.mem[f.lists[0][0] + 20]);
+    try T.expectEqual(@as(u32, 1), f.stats.checks);
+    // And just after, not due again.
+    try T.expectEqual(Doubt.none, f.checkShown());
+    try T.expectEqual(@as(u32, 1), f.stats.checks);
 }
 
 test "every write is said before it is made" {
@@ -3535,7 +3801,9 @@ const Logged = struct {
     fn flipper(l: *Logged) Flipper(Model) {
         var mem: [max_mem_words]u32 = undefined;
         const s = snapshot(&l.m, &mem).?;
-        return Flipper(Model).init(&l.m, adopt(s, &mem, board.screen).ok, freeSpace(s, &mem, 4 * list_slot).?);
+        var f = Flipper(Model).init(&l.m, adopt(s, &mem, board.screen).ok, freeSpace(s, &mem, 4 * list_slot).?);
+        f.check_period_ms = 0;
+        return f;
     }
 };
 

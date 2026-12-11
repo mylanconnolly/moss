@@ -415,8 +415,18 @@ design below is part of each stage, not an extra).
   The driver `hvsdrv` holds `hvs` alone (no pixel valve, and no
   `NOTIFY_DISPLAY_DONE` except in `hvsown`: the adopted pipeline is the
   firmware's own); two `dma_shm` buffers; lists at words 2048..2304;
-  one `lptrs` write a present, confirmed by `dl`; 5-6-5 then 32 bits;
-  the frame counter polled (100 ms watch, and per flip). A try not
+  one `lptrs` write a present, answered at once and confirmed by `dl`
+  when the compositor next asks (`settle`; it writes neither buffer
+  meanwhile); 5-6-5 then 32 bits; the frame counter polled (100 ms
+  watch, and at each ask). **The kept trial on bf69de2 "looks much
+  more jittery" than the firmware path** (no corruption): the flip
+  call waited for its frame and the next present waited 16 ms after
+  that, then for an event, so frames went out every second or third
+  refresh, unevenly, and the pointer rode them (DESIGN,
+  "Smoothness"). Fixed in the code; the next trial's `gpu: flips:` and
+  `hvs: flips:` lines (every 5 s) say how it runs, frame gaps from
+  the hardware's counter; a `debug=gfx` boot without the trial says
+  the firmware path's `gpu: plain:` for comparison. A try not
   kept leaves `state/display/trying.msh`; remove it to try again. Next,
   in order: **confine the HVS by `iommu@5200`**, the hardware pointer,
   vblank by interrupt, the standing-use switch, mode setting. Open from

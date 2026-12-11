@@ -10169,9 +10169,12 @@ firmware's clock report says the HVS's clock is off; every read worked.
    against the hand-over values. Before the `lptrs` write the list to
    show and the list shown are read again (the context word left out)
    and any changed word written again and verified (since the second
-   trial; below). The compositor presents at most once a
-   frame (16 ms), and the call returns once the HVS runs the new list,
-   so the buffer drawn into next is never the one on the screen.
+   trial; below). Since the jitter round ("Smoothness" below) the flip
+   answers at once and the compositor asks `settle` until the HVS is
+   seen running the new list, writing neither buffer meanwhile, so the
+   buffer drawn into next is never the one on the screen; and the
+   checks above are made when a list's last one is a second old, and
+   on the driver's tick for the list shown.
 5. *32 bits*, a separate step after the first 5-6-5 flip runs: the next
    present fills the other buffer in XRGB8888 (the backing's own layout:
    a straight copy, no packing) and flips to its 32-bit list. The pixel
@@ -10832,6 +10835,120 @@ memory another master is busy with is a sample, not a fact; a reading
 that can be told from a write by reading again should be, at the
 moment it is seen, and the first trial's single read-back was the
 design that kept the question hidden for three rounds.
+
+**Smoothness: where a present's time went (2026-12-11, after the kept
+trial on bf69de2).** The owner: "it works okay but it looks much more
+jittery than before. the cursor seemed smoother [on the firmware frame
+buffer path]. there's no corruption or black boxes though". No log of
+that boot; the accounting is from the code (bf69de2), each suspect
+checked:
+- *The scanout buffers' mapping: not it.* `dma_shm` marks its shm
+  `uncached`, and `mapShm` maps such a buffer `.framebuffer`: MAIR index
+  2, `0x44`, Normal non-cacheable (writes gathered), the very attribute
+  `mmioMap` gives the firmware's frame buffer (`mapFramebuffer`). Not
+  Device memory. On x86_64 both are UC (`pcd|pwt`); the flip drills
+  there use plain shm on the model.
+- *Reading scanout memory: not it.* The compositor composes into the
+  backing (cached, its own) and copies damage out (`copyRect`, which
+  never reads the screen); what is owed to the other buffer is repaid
+  from the backing (`Owed`), not from the shown buffer. Only
+  `debug=gfx`'s checks read a screen (`verifyFlip`, `verifyCopyOut`).
+- *The flip call waited for its frame, holding the serve loop.*
+  `presentNow` called `flip` synchronously (gpusvc.zig:708) and the
+  driver answered only once `taken` saw the frame counter move and `dl`
+  in the new list (hvs.zig:2615, polling with `yield`): 0 to 17 ms
+  (avg ~8) a present in which no pointer frame, key or commit was
+  handled.
+- *The next present waited 16 ms after that answer, then for an
+  event.* `presentDue` (gpusvc.zig:683) presented only 16 ms after the
+  last flip *returned*, which is just after a frame started, so the
+  earliest next present fell 0.7 ms before the next frame; any later
+  and it caught the frame after. The wake was the next pointer frame
+  or the 10 ms tick (the kernel's), so frames went out every second or
+  third refresh, unevenly: 20 to 30 a second with a stutter, while the
+  firmware path wrote the arrow straight into the visible buffer at
+  every pointer batch (flushCursor -> copyOut, no frame in between).
+  **This is what we believe the jitter was** (high confidence for the
+  cadence: it follows from the code and the 10 ms tick; the trial's
+  own numbers will say, below).
+- *The pointer rode the presents.* Every move was a recompose of the
+  arrow's rectangles into the backing, owed to both buffers, shown at
+  the next present: a pointer-to-photon of a present's wait plus a
+  frame plus up to a frame of flip, so one to three frames behind the
+  hand, at the uneven cadence above.
+- *List checks at each present: cheap, but on the path.* 2 lists x 33
+  words, each word one read (four only on a misread, with 16 register
+  reads between): ~66-80 MMIO reads, tens of microseconds on the
+  board. Moved off the path anyway (below).
+- *The trial's 20 s watch ran on the driver's serve thread*: 4096 reads
+  a sample every tick (hvsdrv.zig:777); a flip asked during a sample
+  waited for it. Its cost on the board is unmeasured (the drill's
+  model: 1-4 ms a sample).
+- *Bytes.* A rectangle is written twice (once into each buffer), and at
+  32 bits a pixel against the firmware's 5-6-5: four times the bytes of
+  the old path for the same damage. For an arrow, 2 x 2 x 11x16 px:
+  nothing. For a window drag, real, and now counted.
+- *Logging on the path:* the driver's `mark` (a warning, then a sleep
+  so the log keeper commits it) is on the first flip and the format
+  change only: once each, 1.5 s, by design. Nothing else waits for the
+  disk.
+
+**What changed (the decisions).**
+- *A flip no longer waits for its frame.* `FlipReq.flip` writes `lptrs`
+  and answers `queued` at once (`Flipper.flipAsync`); `FlipReq.settle`
+  asks what it came to (`Flipper.report`: `pending`, `shown`, `refused`
+  when a format change set an error bit and the buffer before is shown
+  again, `reverted`), waiting only when asked to (`wait`, three frames
+  at most: `debug=gfx`'s check). The compositor's state machine is one
+  variable: `flip_inflight`, the buffer asked for and not yet seen
+  taken. While it is set the compositor writes *neither* buffer (the
+  one it leaves is on the screen until the frame starts; the one it
+  goes to after), but goes on composing into the backing and handling
+  input; at the end of every batch it asks `settle` (non-blocking, one
+  IPC) and presents as soon as the answer is `shown`. A flip in flight
+  is taken at the next frame start, so this presents at most once a
+  frame with no clock of its own, and every frame when there is
+  something to show and an event to notice it by (a pointer frame, a
+  commit; the 10 ms tick otherwise). The driver keeps every guarantee:
+  confirmation is the same test (the frame counter moved since the
+  write and `dl` inside the new list), made at each `settle` and at
+  its 100 ms tick (which also catches a flip nobody asks about); not
+  taken in three frames is a revert; error bits after it are read at
+  that moment and fall back as before; a client that dies is a revert.
+- *List checks off the hot path.* A list read back whole is trusted for
+  a second (`Flipper.check_period_ms`): a flip reads back the lists it
+  involves only when their last check is older; the driver's tick reads
+  back the list shown once a second (`checkShown`), repairing as at a
+  flip, within the same storm bound (now "3 checks in a row"). The
+  host tests keep the old rule (period 0: every flip checks) and add
+  the new.
+- *The trial's watch has a thread of its own* (`watchThread`, a sample
+  a tick for 20 s, read-only; on the model, every access is under
+  `model_lock`), and its cost per sample is in the driver's line.
+- *Counted always, said every 5 s while flipping* (Task 1's
+  instrumentation, both sides of the channel, each owning its own
+  numbers):
+  `gpu: flips: N presents, P pointer moves in S s; avg/max ms: compose
+  A/B, copy C/D, flip call E/F, asked to shown G/H, pointer to shown
+  I/J (n)` and `gpu: flips: written X MB, read back Y MB; N asks avg/max
+  K/L ms; M times a frame was owed while one was in flight` from the
+  compositor (compose: what the backing cost since the last present;
+  copy: the owed rectangles into the buffer; flip call: the IPC;
+  asked to shown: the flip asked to the compositor seeing it taken, an
+  upper bound on latency; pointer to shown: the first pointer move in a
+  present to that present seen taken, our pointer-to-photon estimate),
+  and `hvs: flips: N in S s; taken at frame gaps 1:a 2:b 3:c 4+:d;
+  checks N avg/max A/B us; lptrs to taken avg/max C/D ms; N asks, N
+  waited; watch thread: N samples avg/max E/F us` from the driver
+  (frame gaps: frames between consecutive flips taken, from the
+  hardware's own counter: all 1s is every refresh, the measure of
+  smoothness this round lacked). On the firmware's frame buffer the
+  same is said under `debug=gfx` (or `debug=screen`): `gpu: plain: N
+  copies, P pointer moves in S s; avg/max ms: compose A/B, copy C/D,
+  pointer to copied I/J (n; then up to a frame of scanout); written X
+  MB, read back Y MB`, so the two ways out can be set side by side on
+  one machine (`debug=gfx` also runs the screen checks after each
+  burst, whose reads count in "read back").
 
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver

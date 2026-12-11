@@ -46,15 +46,19 @@
 //! the frame counter stops after that many flips, to drill the watch's
 //! revert.
 //!
-//! Every list is checked again at each present (the one shown and the
-//! one to show, the context word left out as the HVS's own): a word
-//! found changed (wrong on every read) is said, written again and
-//! verified, and the try ends
-//! as any doubt does if one does not stick or the repairs pass
-//! `hvs.repair_bound_text`. From the first flip shown the whole list
-//! memory is watched for `trial_watch_ms` (`hvs.Watch`, a sample a
-//! tick), and the try's account (flips, repairs by word, the watch) is
-//! said when it is kept or reverted.
+//! A flip is one `lptrs` write, answered at once (`queued`); the
+//! compositor asks `settle` until it is seen taken and draws into
+//! neither buffer meanwhile, so neither waits a frame for the other.
+//! Every list is read back again when its last check is a second old
+//! (at a flip that involves it, and on the 100 ms tick for the list
+//! shown; the context word left out as the HVS's own): a word found
+//! changed (wrong on every read) is said, written again and verified,
+//! and the try ends as any doubt does if one does not stick or the
+//! repairs pass `hvs.repair_bound_text`. From the first flip shown the
+//! whole list memory is watched for `trial_watch_ms` (`hvs.Watch`, a
+//! sample a tick, on a thread of its own), and the try's account
+//! (flips, repairs by word, the watch) is said when it is kept or
+//! reverted; what the flips cost (`hvs.Stats`) every five seconds.
 //!
 //! Every read of the list memory is verified, not taken once: a read
 //! while the HVS runs can come back as the word the HVS is fetching
@@ -131,6 +135,12 @@ fn warnf(comptime fmt: []const u8, args: anytype) void {
 /// at once.
 var mark_ms: u64 = 1500;
 
+/// Microseconds from the cycle counter, for the costs said every few
+/// seconds.
+fn cycleUs() u64 {
+    return usys.cycles() / @max(usys.cycleHz() / 1_000_000, 1);
+}
+
 /// The registers, mapped read-write.
 const Mmio = struct {
     va: u64,
@@ -145,6 +155,9 @@ const Mmio = struct {
     }
     pub fn nowMs(_: *Mmio) u64 {
         return usys.nowMs();
+    }
+    pub fn nowUs(_: *Mmio) u64 {
+        return cycleUs();
     }
     pub fn pause(_: *Mmio) void {
         usys.yield();
@@ -161,6 +174,16 @@ const Mmio = struct {
     }
 };
 
+/// The model is one piece of memory two threads use (the serve loop and
+/// the trial's watch): each access holds this.
+var model_lock = std.atomic.Value(u32).init(0);
+fn modelLock() void {
+    while (model_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) usys.yield();
+}
+fn modelUnlock() void {
+    model_lock.store(0, .release);
+}
+
 /// The software controller, kept in step with the wall clock.
 const Fake = struct {
     m: hvs.Model,
@@ -170,15 +193,22 @@ const Fake = struct {
         f.m.advanceTo(usys.nowMs() - f.t0);
     }
     pub fn rd(f: *Fake, off: u32) u32 {
+        modelLock();
+        defer modelUnlock();
         f.sync();
         return f.m.rd(off);
     }
     pub fn wr(f: *Fake, off: u32, v: u32) void {
+        modelLock();
+        defer modelUnlock();
         f.sync();
         f.m.wr(off, v);
     }
     pub fn nowMs(_: *Fake) u64 {
         return usys.nowMs();
+    }
+    pub fn nowUs(_: *Fake) u64 {
+        return cycleUs();
     }
     pub fn pause(_: *Fake) void {
         usys.yield();
@@ -272,8 +302,7 @@ fn watchBegin(a: hvs.Adopted, base: u32) void {
     for (0..4) |k| dwatch.addQuiet(base + @as(u32, @intCast(k)) * hvs.list_slot + a.ctx_at);
     wcur = 0;
     if (fake_mode) {
-        fake.sync();
-        dwatch.baseline(&fake.m, wbuf[0][0..wwords], watch_t0);
+        dwatch.baseline(&fake, wbuf[0][0..wwords], watch_t0);
     } else dwatch.baseline(&mmio, wbuf[0][0..wwords], watch_t0);
     watch_frames = 0;
     watch_count = frameCount(a);
@@ -287,8 +316,7 @@ fn watchStep(a: hvs.Adopted, comptime prefix: []const u8) void {
     const now = usys.nowMs();
     if (dwatch.earlyDue(now)) dwatch.sayEarly(Sayer{}, prefix);
     if (fake_mode) {
-        fake.sync();
-        dwatch.sample(&fake.m, wbuf[wcur][0..wwords], wbuf[next][0..wwords], now);
+        dwatch.sample(&fake, wbuf[wcur][0..wwords], wbuf[next][0..wwords], now);
     } else dwatch.sample(&mmio, wbuf[wcur][0..wwords], wbuf[next][0..wwords], now);
     wcur = next;
     const c = frameCount(a);
@@ -636,41 +664,125 @@ fn state() hvs.Flipper(Mmio).State {
     return if (fake_mode) @enumFromInt(@intFromEnum(flip_fake.state)) else flip_real.state;
 }
 
-var flips_done: u64 = 0;
-/// The tick's notification: the watch every 100 ms, a sample every tick
-/// while the list memory is watched.
+/// The tick's notification: the watch, the periodic list check and the
+/// costs' line, every 100 ms.
 var bell: u64 = 0;
 
+const Out = hvs.Flipper(Fake).Outcome;
+
+fn outOf(o: anytype) Out {
+    return @enumFromInt(@intFromEnum(o));
+}
+
+/// The buffer the driver last saw taken (`showing`), for `shown`.
+fn shownResp() shared.FlipResp {
+    const s = if (fake_mode) flip_fake.showing else if (flip_real.showing) |x| hvs.Flipper(Fake).Showing{ .buf = x.buf, .px = x.px } else null;
+    const v = s orelse return .{ .reverted = .{ .why = 0 } };
+    return .{ .shown = .{ .index = v.buf, .px = @intFromEnum(v.px) } };
+}
+
+fn respOf(o: Out, index: u64, px_word: u64) shared.FlipResp {
+    return switch (o) {
+        .queued => .{ .queued = .{ .index = index, .px = px_word } },
+        .pending => .pending,
+        .shown => shownResp(),
+        .refused => .refused,
+        .reverted => .{ .reverted = .{ .why = 0 } },
+    };
+}
+
+/// A flip: `lptrs` written, answered at once (`queued`); the compositor
+/// asks `settle` for the frame. Since 2026-12-11's jitter round the
+/// driver no longer waits a frame inside the call, so the compositor's
+/// serve loop goes on handling input meanwhile.
 fn flip(index: u64, px_word: u64) shared.FlipResp {
     if (!adopted or index > 1 or px_word > 1) return .refused;
     const px: hvs.Pixels = @enumFromInt(px_word);
     if (px == .xrgb8888 and !deep_allowed) return .refused;
-    const out = if (fake_mode) flip_fake.flip(@intCast(index), px) else blk: {
-        const o = flip_real.flip(@intCast(index), px);
-        break :blk @as(hvs.Flipper(Fake).Outcome, @enumFromInt(@intFromEnum(o)));
-    };
-    flips_done += 1;
-    if (fake_mode and stall_after_flips != 0 and flips_done == stall_after_flips) {
+    const out = if (fake_mode) flip_fake.flipAsync(@intCast(index), px) else outOf(flip_real.flipAsync(@intCast(index), px));
+    afterOutcome();
+    if (out == .reverted) noteReverted();
+    return respOf(out, index, px_word);
+}
+
+/// What the last flip came to (`FlipReq.settle`).
+fn settleReq(wait: bool) shared.FlipResp {
+    if (!adopted) return .refused;
+    const out = if (fake_mode) flip_fake.report(wait) else outOf(flip_real.report(wait));
+    afterOutcome();
+    if (out == .reverted) noteReverted();
+    return respOf(out, 0, 0);
+}
+
+/// After any flip's outcome: the trial's watch starts at the first flip
+/// shown, and the model's frame counter stops after the flips the drill
+/// asked for.
+fn afterOutcome() void {
+    if (state() == .flipped and !watching and !watch_done) watchStart();
+    if (fake_mode and stall_after_flips != 0 and !model_stalled and flip_fake.taken_total >= stall_after_flips) {
+        model_stalled = true;
+        modelLock();
         fake.sync();
         fake.m.fault.stall_after = fake.m.fault.frames;
+        modelUnlock();
         sayf("hvs: (model) the frame counter stops now", .{});
     }
-    if (out == .shown and !watching and !watch_done) {
-        watchBegin(adopted_a, adopted_base);
-        watching = true;
-        watch_until = usys.nowMs() + trial_watch_ms;
-        _ = usys.timerArm(bell, 1, 1);
-        sayf("hvs: watching the whole list memory ({d} words) for {d} s from the first flip shown, a sample every tick ({d} ms), read-only", .{ wwords, trial_watch_ms / 1000, usys.tick_ms });
+}
+var model_stalled = false;
+
+/// A revert inside the flipper (a flip not taken, an error bit that did
+/// not clear, a list that did not read back): the summary and the
+/// marker, as any revert.
+fn noteReverted() void {
+    if (state() == .reverted) revert(.not_taken);
+}
+
+// ------------------------------------------------------------ the watch's thread
+//
+// The 20 s watch of the whole list memory reads 4096 words a sample; on
+// the serve loop's thread it held every flip and every question behind
+// it for the length of a sample. It runs on a thread of its own: it only
+// reads (the model's accesses are under `model_lock`).
+
+var watch_stack: [32 << 10]u8 align(16) = undefined;
+var watch_stop = std.atomic.Value(bool).init(false);
+/// The samples' cost, for the costs' line (the thread adds, the tick
+/// reads and resets: counts, not a ledger).
+var wstat_samples = std.atomic.Value(u32).init(0);
+var wstat_us_sum = std.atomic.Value(u64).init(0);
+var wstat_us_max = std.atomic.Value(u64).init(0);
+
+fn watchStart() void {
+    watchBegin(adopted_a, adopted_base);
+    watching = true;
+    watch_until = usys.nowMs() + trial_watch_ms;
+    if (usys.threadCreate(watchThread, 0, &watch_stack) != .ok) {
+        watching = false;
+        watch_done = true;
+        warnf("hvs: the trial's watch of the list memory could not start (no thread); the flips go on without it", .{});
+        return;
     }
-    return switch (out) {
-        .shown => blk: {
-            const r = if (fake_mode) flip_fake.running() else if (flip_real.running()) |s| hvs.Flipper(Fake).Showing{ .buf = s.buf, .px = s.px } else null;
-            const s = r orelse break :blk .{ .shown = .{ .index = index, .px = px_word } };
-            break :blk .{ .shown = .{ .index = s.buf, .px = @intFromEnum(s.px) } };
-        },
-        .refused => .refused,
-        .reverted => .{ .reverted = .{ .why = 0 } },
-    };
+    sayf("hvs: watching the whole list memory ({d} words) for {d} s from the first flip shown, a sample every tick ({d} ms), read-only, on a thread of its own", .{ wwords, trial_watch_ms / 1000, usys.tick_ms });
+}
+
+fn watchThread(_: u64) callconv(.c) void {
+    while (true) {
+        const t0 = cycleUs();
+        watchStep(adopted_a, trial_watch_prefix);
+        const us = cycleUs() -| t0;
+        _ = wstat_samples.fetchAdd(1, .monotonic);
+        _ = wstat_us_sum.fetchAdd(us, .monotonic);
+        if (us > wstat_us_max.load(.monotonic)) wstat_us_max.store(us, .monotonic);
+        if (watch_stop.load(.acquire)) {
+            watchReport(trial_watch_prefix ++ " (cut short by the revert)");
+            break;
+        }
+        if (usys.nowMs() >= watch_until) {
+            watchReport(trial_watch_prefix);
+            break;
+        }
+        usys.sleep(1);
+    }
 }
 
 var marker_settled = false;
@@ -680,12 +792,11 @@ fn summary(comptime when: []const u8) void {
     if (fake_mode) flip_fake.summary(when) else flip_real.summary(when);
 }
 
-fn watchEnd(comptime why: []const u8) void {
+fn watchEnd() void {
     if (!watching) return;
     watching = false;
     watch_done = true;
-    watchReport(trial_watch_prefix ++ why);
-    _ = usys.timerArm(bell, usys.msToTicks(100), 1);
+    watch_stop.store(true, .release);
 }
 
 /// The firmware's list back (lib/hvs.zig, `revert`), and the marker
@@ -697,7 +808,8 @@ fn revert(why: hvs.Doubt) void {
     if (!summary_said) {
         summary_said = true;
         summary("reverted");
-        watchEnd(" (cut short by the revert)");
+        statsLine(true);
+        watchEnd();
     }
     if (marker_settled) return;
     marker_settled = true;
@@ -711,12 +823,50 @@ fn revert(why: hvs.Doubt) void {
     } else warnf("hvs: nothing shown was changed, but the trying marker could not be removed; remove state/display/trying.msh to try again", .{});
 }
 
-fn watch() void {
-    if (!adopted) return;
-    const d = if (fake_mode) flip_fake.watch() else flip_real.watch();
-    if (d == .none) return;
-    warnf("hvs: the watch saw: {s}", .{d.text()});
-    revert(d);
+/// The tick: the watch between flips (it also settles a flip the
+/// compositor has not asked about), the list shown read back once a
+/// second, and the costs' line every few seconds.
+fn tick() void {
+    if (!adopted or state() == .reverted) return;
+    var d = if (fake_mode) flip_fake.watch() else flip_real.watch();
+    afterOutcome();
+    if (state() == .reverted) return noteReverted();
+    if (d == .none) d = if (fake_mode) flip_fake.checkShown() else flip_real.checkShown();
+    if (d != .none) {
+        warnf("hvs: the watch saw: {s}", .{d.text()});
+        revert(d);
+        return;
+    }
+    statsLine(false);
+}
+
+/// The driver's side of what the flips cost, every `stats_every_ms`
+/// while flipping (always, in a trial: it is how the owner's log tells
+/// a smooth screen from a jittery one).
+const stats_every_ms: u64 = 5000;
+var stats_since_ms: u64 = 0;
+
+fn statsLine(force: bool) void {
+    const now = usys.nowMs();
+    if (stats_since_ms == 0) stats_since_ms = now;
+    const span = now -| stats_since_ms;
+    if (!force and span < stats_every_ms) return;
+    const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
+    if (st.flips == 0 and st.latched == 0) {
+        stats_since_ms = now;
+        return;
+    }
+    var line: [usys.log_line_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    w.writeAll("hvs: flips: ") catch {};
+    st.write(&w, span);
+    const n = wstat_samples.swap(0, .monotonic);
+    const sum = wstat_us_sum.swap(0, .monotonic);
+    const mx = wstat_us_max.swap(0, .monotonic);
+    if (n != 0) w.print("; watch thread: {d} samples avg/max {d}/{d} us", .{ n, sum / n, mx }) catch {};
+    _ = usys.log(glog, w.buffered());
+    st.* = .{};
+    stats_since_ms = now;
 }
 
 // ------------------------------------------------------------ serving
@@ -773,11 +923,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             .ok => {},
             .interrupted => {
                 _ = usys.notifyWait(bell);
-                if (watching) {
-                    watchStep(adopted_a, trial_watch_prefix);
-                    if (usys.nowMs() >= watch_until) watchEnd("");
-                }
-                watch();
+                tick();
                 continue;
             },
             .client_dead => {
@@ -824,6 +970,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 _ = usys.replyTypedTo(shared.FlipResp, chan_h, .{ .buffer = .{ .pages = bufs[q.index].pages, .pitch = pitch } }, bufs[q.index].shm, r.token);
             },
             .flip => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, flip(q.index, q.px), 0, r.token),
+            .settle => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, settleReq(q.wait != 0), 0, r.token),
             .keep => {
                 if (!adopted or state() != .flipped) {
                     _ = usys.replyTypedTo(shared.FlipResp, chan_h, .refused, 0, r.token);
@@ -833,6 +980,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                     warnf("hvs: KEPT: the person said keep; the trying marker is removed. This boot keeps the flips; the next boot is the firmware's again (no standing switch yet)", .{});
                 } else warnf("hvs: KEPT, but the trying marker could not be removed; the next try will touch nothing until state/display/trying.msh is removed", .{});
                 summary("at keep");
+                statsLine(true);
                 _ = usys.replyTypedTo(shared.FlipResp, chan_h, .ok, 0, r.token);
             },
             .revert => {

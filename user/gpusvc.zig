@@ -555,10 +555,11 @@ var flip_deep = false; // the driver allows the 32-bit step
 var flip_front: ?u1 = null;
 var flip_owed: shared.display.Owed(2) = .{};
 var flip_pending = false;
-var flip_last_ms: u64 = 0;
 var flip_count: u64 = 0;
-/// A frame at 60 Hz: never ask for more than one flip in it.
-const flip_min_ms = 16;
+/// The buffer a flip was asked for and not yet seen taken: until it is,
+/// neither buffer is written (the one it leaves is on the screen until
+/// the frame starts; the one it goes to, after).
+var flip_inflight: ?u1 = null;
 var plain_at: u64 = 0;
 
 /// The late channel's reader: init hands the flip cap over it once
@@ -678,45 +679,58 @@ fn flipDamage(r: Rect) void {
     flip_pending = true;
 }
 
-/// At the end of a batch: present if a frame is owed and the last flip
-/// was at least a frame ago; else make sure the tick comes back for it.
+/// At the end of a batch: what the last flip came to, if it is still in
+/// flight (asked, never waited for); then present if a frame is owed and
+/// no flip is in flight. A flip in flight is taken at the next frame, so
+/// this presents at most once a frame without a clock of its own: until
+/// 2026-12-11 the flip call waited for its frame (the serve loop, and
+/// with it every pointer move, stood still for up to a frame) and the
+/// next present waited 16 ms after that answer, then for the next event
+/// or tick, so frames went out every second or third refresh, unevenly.
 fn presentDue() void {
-    if (!flip_on or !flip_pending) return;
-    if (usys.nowMs() -| flip_last_ms < flip_min_ms) {
+    if (!flip_on) return;
+    if (flip_inflight != null) {
+        flipSettle(false);
+        if (!flip_on) return;
+        if (flip_inflight != null) {
+            if (flip_pending) pstats.waited +|= 1;
+            refreshTicks();
+            return;
+        }
+    }
+    if (!flip_pending) {
         refreshTicks();
         return;
     }
     presentNow();
 }
 
-/// Bring the buffer off the screen up to date and flip to it. The call
-/// returns once the controller runs it (a frame or two): the buffer it
-/// left is then the one to draw into next.
-fn presentNow() void {
-    if (!flip_on or !flip_pending) return;
-    const back: u1 = if (flip_front) |f| ~f else 0;
-    const px = flip_want_px;
-    if (flip_buf_px[back] == null or flip_buf_px[back].? != px) flip_owed.forget(back);
-    const scr: shared.display.Screen = .{ .base = flip_va[back], .pitch = flip_pitch[px], .bytes = if (px == 1) 4 else 2, .w = fb_w, .h = fb_h };
-    const backing: shared.display.Backing = .{ .chunks = fb_va[0..n_chunks], .chunk_bytes = chunk_pages * 4096, .stride = fb_stride };
-    switch (flip_owed.take(back)) {
-        .whole => shared.display.copyRect(backing, scr, .{ .x = 0, .y = 0, .w = fb_w, .h = fb_h }),
-        .rects => |rs| for (rs) |r| shared.display.copyRect(backing, scr, r),
-    }
-    flip_buf_px[back] = px;
-    flip_pending = false;
-    const rep = flipCall(.{ .flip = .{ .index = back, .px = px } }) orelse return leaveFlips("the display driver did not answer a flip");
-    flip_last_ms = usys.nowMs();
+/// Ask the driver what the flip in flight came to (`wait`: until it is
+/// taken, three frames at most). `shown`: the buffer it left may be
+/// drawn into now.
+fn flipSettle(wait: bool) void {
+    const inflight = flip_inflight orelse return;
+    const t0 = usys.cycles();
+    const rep = flipCall(.{ .settle = .{ .wait = @intFromBool(wait) } }) orelse return leaveFlips("the display driver did not answer");
+    pstats.queries +|= 1;
+    pstats.query_us.add(cyclesToUs(usys.cycles() - t0));
     var l: [160]u8 = undefined;
     switch (rep) {
+        .pending => return,
         .shown => |s| {
-            if (s.index != back) {
-                _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: the driver shows buffer {d}, {d} was asked for", .{ s.index, back }) catch "gpu: the driver shows another buffer");
+            flip_inflight = null;
+            if (s.index != inflight) {
+                _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: the driver shows buffer {d}, {d} was asked for", .{ s.index, inflight }) catch "gpu: the driver shows another buffer");
                 return leaveFlips("the driver showed another buffer than the one asked for");
             }
-            const first_deep = px == 1 and (flip_front == null or flip_buf_px[~back] != 1);
-            flip_front = back;
+            const px = flip_buf_px[inflight] orelse 0;
+            const first_deep = px == 1 and (flip_front == null or flip_buf_px[~inflight] != 1);
+            flip_front = inflight;
             flip_count += 1;
+            const now_us = absUs(usys.cycles());
+            pstats.until_us.add(now_us -| flip_asked_us);
+            if (flip_ptr_us != 0) pstats.ptp_us.add(now_us -| flip_ptr_us);
+            flip_ptr_us = 0;
             if (flip_count == 1) _ = usys.log(comp_log, "gpu: the first flip is shown");
             if (first_deep) _ = usys.log(comp_log, "gpu: 32 bits a pixel through the flips; no packing to 5-6-5 from here");
             // Step 5: once 5-6-5 runs, 32 bits (the driver allows it or not).
@@ -724,6 +738,73 @@ fn presentNow() void {
                 flip_want_px = 1;
                 flip_pending = true;
             }
+            presentStatsLine(false);
+        },
+        .refused => {
+            // A format change set an error bit: the driver shows the
+            // buffer before again (still `flip_front`), and that buffer's
+            // picture is whole. The one asked for is not to be trusted.
+            flip_inflight = null;
+            flip_ptr_us = 0;
+            if (flip_buf_px[inflight] == 1) {
+                _ = usys.warn(comp_log, "gpu: the 32-bit list was refused (an error bit, said in the driver's lines); staying at 5-6-5");
+                flip_deep = false;
+                flip_want_px = 0;
+                flip_buf_px[inflight] = null;
+                flip_owed.forget(inflight);
+                flip_pending = true;
+                refreshTicks();
+                return;
+            }
+            return leaveFlips("the driver refused a flip");
+        },
+        .reverted => return leaveFlips("the driver put the firmware's picture back (its log says why)"),
+        else => return leaveFlips("the driver answered a flip oddly"),
+    }
+}
+
+/// Bring the buffer off the screen up to date and flip to it: the call
+/// returns at once (`queued`), the buffer in flight until `flipSettle`
+/// says it is taken. Never with a flip in flight: then both buffers are
+/// the screen's (the one it leaves until the frame starts, the one it
+/// goes to after).
+fn presentNow() void {
+    if (!flip_on or !flip_pending or flip_inflight != null) return;
+    const back: u1 = if (flip_front) |f| ~f else 0;
+    const px = flip_want_px;
+    if (flip_buf_px[back] == null or flip_buf_px[back].? != px) flip_owed.forget(back);
+    const scr: shared.display.Screen = .{ .base = flip_va[back], .pitch = flip_pitch[px], .bytes = if (px == 1) 4 else 2, .w = fb_w, .h = fb_h };
+    const backing: shared.display.Backing = .{ .chunks = fb_va[0..n_chunks], .chunk_bytes = chunk_pages * 4096, .stride = fb_stride };
+    const t0 = usys.cycles();
+    var bytes: u64 = 0;
+    switch (flip_owed.take(back)) {
+        .whole => {
+            shared.display.copyRect(backing, scr, .{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
+            bytes = @as(u64, fb_w) * fb_h * scr.bytes;
+        },
+        .rects => |rs| for (rs) |r| {
+            shared.display.copyRect(backing, scr, r);
+            bytes += @as(u64, r.w) * r.h * scr.bytes;
+        },
+    }
+    const t1 = usys.cycles();
+    flip_buf_px[back] = px;
+    flip_pending = false;
+    const rep = flipCall(.{ .flip = .{ .index = back, .px = px } }) orelse return leaveFlips("the display driver did not answer a flip");
+    const t2 = usys.cycles();
+    pstats.presents +|= 1;
+    pstats.compose_us.add(cyclesToUs(flip_compose_cyc));
+    flip_compose_cyc = 0;
+    pstats.copy_us.add(cyclesToUs(t1 - t0));
+    pstats.call_us.add(cyclesToUs(t2 - t1));
+    pstats.written +|= bytes;
+    flip_asked_us = absUs(t1);
+    flip_ptr_us = flip_ptr_first_us;
+    flip_ptr_first_us = 0;
+    switch (rep) {
+        .queued => |q| {
+            if (q.index != back) return leaveFlips("the driver queued another buffer than the one asked for");
+            flip_inflight = back;
         },
         .refused => {
             if (px == 1) {
@@ -740,8 +821,7 @@ fn presentNow() void {
         .reverted => return leaveFlips("the driver put the firmware's picture back (its log says why)"),
         else => return leaveFlips("the driver answered a flip oddly"),
     }
-    // Nothing owed: the frame tick goes back to what the readers want.
-    if (!flip_pending) refreshTicks();
+    refreshTicks();
 }
 
 /// Back to drawing as before, on this boot: the picture is copied to
@@ -750,17 +830,125 @@ fn presentNow() void {
 fn leaveFlips(why: []const u8) void {
     if (!flip_on) return;
     flip_on = false;
+    flip_inflight = null;
     const asked = keep_state == .asking;
     keep_state = if (keep_state == .kept) .kept else .gone;
     if (asked) {
         recompose(keepRect(), .top);
         keepRelease();
     }
+    presentStatsLine(true);
     if (plain) copyOut(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
     _ = flipCall(.revert);
     var l: [200]u8 = undefined;
     _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: back on the {s} ({s})", .{ if (plain) "firmware's frame buffer" else "screen as before", why }) catch "gpu: back on the firmware's frame buffer");
     refreshTicks();
+}
+
+// ------------------------------------------------- what presenting costs
+//
+// Counted always (a few adds a present), said every `pstats_every_ms`:
+// through the flips always (a trial's log is how a smooth screen is told
+// from a jittery one, on a machine with no console), on the firmware's
+// frame buffer under `debug=gfx` (or the unit's name), so the two ways
+// out can be set side by side on the same machine. The driver says its
+// side in its own `hvs: flips:` line.
+
+const Acc = struct {
+    n: u32 = 0,
+    sum: u64 = 0,
+    max: u64 = 0,
+    fn add(a: *Acc, v: u64) void {
+        a.n +|= 1;
+        a.sum +|= v;
+        a.max = @max(a.max, v);
+    }
+    /// " A.a/B.b" in milliseconds from microseconds.
+    fn write(a: *const Acc, w: *std.Io.Writer) void {
+        const avg = if (a.n == 0) 0 else a.sum / a.n;
+        w.print("{d}.{d}/{d}.{d}", .{ avg / 1000, avg % 1000 / 100, a.max / 1000, a.max % 1000 / 100 }) catch {};
+    }
+};
+
+const PresentStats = struct {
+    since_ms: u64 = 0,
+    presents: u32 = 0,
+    ptr_moves: u32 = 0,
+    compose_us: Acc = .{},
+    copy_us: Acc = .{},
+    call_us: Acc = .{},
+    query_us: Acc = .{},
+    until_us: Acc = .{},
+    ptp_us: Acc = .{},
+    written: u64 = 0,
+    read: u64 = 0,
+    queries: u32 = 0,
+    waited: u32 = 0,
+};
+var pstats: PresentStats = .{};
+const pstats_every_ms: u64 = 5000;
+/// What the composition cost since the last present (cycles).
+var flip_compose_cyc: u64 = 0;
+/// The first pointer move not yet in a present, and the one the flip in
+/// flight carries (cycle-clock microseconds; 0: none).
+var flip_ptr_first_us: u64 = 0;
+var flip_ptr_us: u64 = 0;
+/// When the flip in flight was asked for.
+var flip_asked_us: u64 = 0;
+
+fn mbWrite(w: *std.Io.Writer, bytes: u64) void {
+    const tenths = bytes * 10 / (1 << 20);
+    w.print("{d}.{d} MB", .{ tenths / 10, tenths % 10 }) catch {};
+}
+
+/// The line, if the time has come (or `force`: at the end of the flips).
+fn presentStatsLine(force: bool) void {
+    const now = usys.nowMs();
+    if (pstats.since_ms == 0) pstats.since_ms = now;
+    const span = now -| pstats.since_ms;
+    if (!force and span < pstats_every_ms) return;
+    if (pstats.presents == 0 and pstats.ptr_moves == 0) {
+        pstats = .{ .since_ms = now };
+        return;
+    }
+    var line: [usys.log_line_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    const p = &pstats;
+    if (flip_on or force) {
+        w.print("gpu: flips: {d} presents, {d} pointer moves in {d}.{d} s; avg/max ms: compose ", .{ p.presents, p.ptr_moves, span / 1000, span % 1000 / 100 }) catch {};
+        p.compose_us.write(&w);
+        w.writeAll(", copy ") catch {};
+        p.copy_us.write(&w);
+        w.writeAll(", flip call ") catch {};
+        p.call_us.write(&w);
+        w.writeAll(", asked to shown ") catch {};
+        p.until_us.write(&w);
+        w.writeAll(", pointer to shown ") catch {};
+        p.ptp_us.write(&w);
+        w.print(" ({d})", .{p.ptp_us.n}) catch {};
+        _ = usys.log(comp_log, w.buffered());
+        w = .fixed(&line);
+        w.writeAll("gpu: flips: written ") catch {};
+        mbWrite(&w, p.written);
+        w.writeAll(", read back ") catch {};
+        mbWrite(&w, p.read);
+        w.print("; {d} asks avg/max ", .{p.queries}) catch {};
+        p.query_us.write(&w);
+        w.print(" ms; {d} times a frame was owed while one was in flight", .{p.waited}) catch {};
+    } else {
+        w.print("gpu: plain: {d} copies, {d} pointer moves in {d}.{d} s; avg/max ms: compose ", .{ p.presents, p.ptr_moves, span / 1000, span % 1000 / 100 }) catch {};
+        p.compose_us.write(&w);
+        w.writeAll(", copy ") catch {};
+        p.copy_us.write(&w);
+        w.writeAll(", pointer to copied ") catch {};
+        p.ptp_us.write(&w);
+        w.print(" ({d}; then up to a frame of scanout); written ", .{p.ptp_us.n}) catch {};
+        mbWrite(&w, p.written);
+        w.writeAll(", read back ") catch {};
+        mbWrite(&w, p.read);
+    }
+    _ = usys.log(comp_log, w.buffered());
+    pstats = .{ .since_ms = now };
 }
 
 // The keep question: drawn by the compositor over everything (no client
@@ -1187,10 +1375,13 @@ fn keepTick() void {
 /// pixel here.
 fn verifyFlip() void {
     if (!flip_on) return;
-    flip_last_ms = 0;
-    presentNow();
+    flipSettle(true);
     if (!flip_on) return;
+    presentNow();
+    flipSettle(true);
+    if (!flip_on or flip_inflight != null) return;
     const front = flip_front orelse return;
+    pstats.read +|= @as(u64, fb_w) * fb_h * (if (flip_buf_px[front] == 1) @as(u64, 4) else 2);
     const px = flip_buf_px[front] orelse return;
     var bad: usize = 0;
     var fx: usize = 0;
@@ -1611,7 +1802,22 @@ fn compositeRect(clip: Rect, cause: Cause) bool {
     composeRect(clip);
     const t1 = usys.cycles();
     const ok = transferFlushRect(clip);
-    tallyFrame(clip, cause, t1 - t0, usys.cycles() - t1);
+    const t2 = usys.cycles();
+    tallyFrame(clip, cause, t1 - t0, t2 - t1);
+    if (flip_on) {
+        flip_compose_cyc += t1 - t0;
+    } else if (plain and usys.debugOn()) {
+        // The firmware's frame buffer: each rectangle is a copy out.
+        pstats.presents +|= 1;
+        pstats.compose_us.add(cyclesToUs(t1 - t0));
+        pstats.copy_us.add(cyclesToUs(t2 - t1));
+        pstats.written +|= @as(u64, clip.w) * clip.h * plain_bytes;
+        if (cause == .cursor and flip_ptr_first_us != 0) {
+            pstats.ptp_us.add(absUs(t2) -| flip_ptr_first_us);
+            flip_ptr_first_us = 0;
+        }
+        presentStatsLine(false);
+    }
     return ok;
 }
 
@@ -1951,6 +2157,12 @@ fn cyclesToUs(c: u64) u64 {
     return c * 1_000_000 / @max(usys.cycleHz(), 1);
 }
 
+/// A cycle count since boot as microseconds (no overflow however long
+/// the machine has run: divided first).
+fn absUs(c: u64) u64 {
+    return c / @max(usys.cycleHz() / 1_000_000, 1);
+}
+
 /// Close a burst that has gone quiet: say it, check the screen, start
 /// afresh. Called on every wake of the serve loop and on the timer the
 /// open burst keeps armed.
@@ -2020,6 +2232,7 @@ fn gfxVerify() void {
 /// uncached), so reading it is slow and safe; it is never read in
 /// normal operation.
 fn verifyCopyOut() void {
+    pstats.read +|= @as(u64, fb_w) * fb_h * plain_bytes;
     var bad: usize = 0;
     var fx: usize = 0;
     var fy: usize = 0;
@@ -2267,7 +2480,7 @@ fn refreshTicks() void {
     var want: u64 = if (preview_deadline != 0) 1 else 0;
     // A frame owed to the flips comes back within a tick; the keep
     // question's countdown four times a second.
-    if (flip_on and flip_pending) want = 1;
+    if (flip_on and (flip_pending or flip_inflight != null)) want = 1;
     if (keep_state == .asking) {
         const t = usys.msToTicks(250);
         if (want == 0 or t < want) want = t;
@@ -2563,6 +2776,10 @@ fn unionRect(a: Rect, b: Rect) Rect {
 /// rectangle when they are close, two when they are not (their bounding
 /// box was a band across the screen whenever the pointer jumped).
 fn moveCursor(nx: usize, ny: usize) void {
+    if (nx != cursor_x or ny != cursor_y) {
+        pstats.ptr_moves +|= 1;
+        if (flip_ptr_first_us == 0) flip_ptr_first_us = absUs(usys.cycles());
+    }
     cursor_x = nx;
     cursor_y = ny;
     cursor_shown = true;

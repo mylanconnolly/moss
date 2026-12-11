@@ -1600,10 +1600,14 @@ pub const FlipReq = union(enum(u64)) {
     /// `buffer` + its shm cap.
     buffer: struct { index: u64 },
     /// Show buffer `index` in pixel format `px` (0 5-6-5, 1 XRGB8888):
-    /// returns once the controller is seen running it (one frame or
-    /// two). -> `shown`, `refused` (that buffer or format is not to be
-    /// had; what was shown still is), or `reverted` (the firmware's
-    /// picture is back, and stays for this boot).
+    /// the driver writes the list pointer, which the controller takes
+    /// at the start of the next frame, and answers at once (since
+    /// 2026-12-11; it used to answer once the frame was seen). ->
+    /// `queued`, `refused` (that buffer or format is not to be had;
+    /// what was shown still is), or `reverted` (the firmware's picture
+    /// is back, and stays for this boot). Until `settle` says `shown`,
+    /// the compositor writes neither buffer: the one it left may still
+    /// be on the screen, and the new one is about to be.
     flip: struct { index: u64, px: u64 },
     /// The person said keep (the keep question, drawn through the new
     /// path): the trying marker goes. -> `ok`
@@ -1611,6 +1615,12 @@ pub const FlipReq = union(enum(u64)) {
     /// The firmware's picture back, now; nothing more is written to the
     /// controller on this boot. -> `reverted`
     revert: void,
+    /// What the last flip came to: `pending` while it waits for its
+    /// frame (with `wait` 1, the driver waits for it, three frames at
+    /// most); else `shown` (the buffer on the screen now), `refused` (a
+    /// format change set an error bit: the buffer before is shown
+    /// again), or `reverted`.
+    settle: struct { wait: u64 },
 };
 
 pub const FlipResp = union(enum(u64)) {
@@ -1625,6 +1635,10 @@ pub const FlipResp = union(enum(u64)) {
     reverted: struct { why: u64 },
     ok: void,
     failed: struct { why: u64 },
+    /// The flip is written; the controller takes it at the next frame.
+    queued: struct { index: u64, px: u64 },
+    /// The last flip still waits for its frame.
+    pending: void,
 };
 
 /// Why the display driver declined (`FlipResp.failed`).
