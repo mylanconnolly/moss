@@ -28,6 +28,13 @@
 //! is the tree's too, and what RP1 reaches through it is the kernel's
 //! to grant, page by page, through the SoC's IOMMU.
 //!
+//! The master bit is one for all of RP1, and the bootloader leaves
+//! RP1's two USB controllers running with rings in its own memory. So
+//! the unit's arg (bits 8-15) names how many of RP1's devices must
+//! report themselves halted (`BusReq.quiet`, from the USB drivers)
+//! before the bit goes on; an ask before then waits, 2 s at most, and
+//! past that the bit goes on with a warning (`shared.busgate`).
+//!
 //! RP1's interrupts (`BusReq.interrupt`). RP1 sends each of its 61
 //! sources as an MSI-X message: a write of the source's number to a
 //! PCI address. This program owns the three things that make such a
@@ -130,7 +137,7 @@ fn rp1Cfg(off: u64) *volatile u32 {
 
 fn say(text: []const u8, v: u32) void {
     if (usys.log_level == .warn) return;
-    var line: [120]u8 = undefined;
+    var line: [200]u8 = undefined;
     var n: usize = 0;
     for ("pciebrcm: ") |c| {
         line[n] = c;
@@ -155,7 +162,7 @@ fn say(text: []const u8, v: u32) void {
 
 /// The same line, said whatever the level: something failed or was refused.
 fn warn(text: []const u8, v: u32) void {
-    var line: [120]u8 = undefined;
+    var line: [200]u8 = undefined;
     var n: usize = 0;
     for ("pciebrcm: ") |c| {
         line[n] = c;
@@ -198,9 +205,20 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         irqcfg_h = setup.device(.rp1_irqcfg);
         msix_h = setup.device(.rp1_msix);
     }
+    // The unit's arg, bits 8-15: how many of RP1's devices report
+    // themselves quiet (`BusReq.quiet`) before RP1 is made a bus master.
+    if (!external) gate.want = @intCast((arg >> 8) & 0xff);
     const up = if (external) bringUpExternal(setup.cap(.devreset)) else configure();
+    bus_chan = chan_h;
     while (true) {
         const r = usys.recvMsg(chan_h);
+        if (r.err == .interrupted) {
+            // The deadline for the devices' reports.
+            _ = usys.notifyWait(deadline_n);
+            _ = usys.timerArm(deadline_n, 0, 0);
+            gateStep(gate.expired());
+            continue;
+        }
         if (r.err == .peer_dead) usys.exit(0);
         if (r.err != .ok) usys.exit(165);
         const req = shared.decodeMsg(shared.BusReq, r.data) orelse continue;
@@ -208,15 +226,75 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         switch (req) {
             .ready => {},
             .master => if (up) {
-                if (external) ok = masterExternal() else master();
+                if (external) ok = masterExternal() else switch (gate.ask()) {
+                    .wait => {
+                        if (park(r.token)) continue;
+                        // No room (or no timer) to wait with: as if the
+                        // deadline had passed.
+                        gateStep(gate.expired());
+                    },
+                    else => |step| gateStep(step),
+                }
             },
+            .quiet => if (up and !external) gateStep(gate.reportQuiet()),
             // The external link's drive is polled; its message block
-            // is another, not set up here.
-            .interrupt => |q| ok = up and !external and interruptArm(q.line, q.edge != 0),
+            // is another, not set up here. RP1's messages are writes
+            // RP1 makes as a bus master: not before the gate opens.
+            .interrupt => |q| ok = up and !external and gate.open and interruptArm(q.line, q.edge != 0),
             .interrupt_ack => |q| ok = up and !external and interruptAck(q.line),
         }
-        _ = usys.replyTyped(shared.BusResp, chan_h, if (ok) .up else .down, 0);
+        _ = usys.replyTypedTo(shared.BusResp, chan_h, if (ok) .up else .down, 0, r.token);
     }
+}
+
+// ------------------------------------------- when RP1 may be a master
+
+var bus_chan: u64 = 0;
+/// Whether RP1 may be made a bus master yet (`shared.busgate`).
+var gate: shared.busgate.Gate = .{};
+/// The asks for mastering waiting on it, by reply token.
+var parked: [4]u64 = @splat(0);
+var n_parked: usize = 0;
+var deadline_n: u64 = 0;
+/// How long an ask waits for the devices' reports.
+const quiet_wait_ms = 2000;
+
+/// Hold an ask for mastering until the gate opens; the first held arms
+/// the deadline. False when there is no room (or no timer) to wait.
+fn park(token: u64) bool {
+    if (n_parked == parked.len) return false;
+    if (deadline_n == 0) {
+        const n = usys.notifyCreate();
+        if (n.err != .ok) return false;
+        if (usys.notifyBind(n.data[0]) != .ok) return false;
+        deadline_n = n.data[0];
+    }
+    if (n_parked == 0 and usys.timerArm(deadline_n, usys.msToTicks(quiet_wait_ms), 1) != .ok) return false;
+    parked[n_parked] = token;
+    n_parked += 1;
+    return true;
+}
+
+fn gateStep(step: shared.busgate.Gate.Step) void {
+    switch (step) {
+        .wait, .answer => return,
+        .open_now => {
+            master();
+            if (gate.want != 0) say(if (gate.want == 2)
+                "RP1 a bus master only now: both USB controllers reported halted; reports"
+            else
+                "RP1 a bus master only now: every device the unit file names reported halted; reports", gate.quiet);
+        },
+        .open_late => {
+            master();
+            // A device the boot left running may read its old rings,
+            // which the IOMMU refuses and the kernel logs.
+            warn("RP1 made a bus master at the deadline: not every device reported halted; reports", gate.quiet);
+        },
+    }
+    if (deadline_n != 0) _ = usys.timerArm(deadline_n, 0, 0);
+    for (parked[0..n_parked]) |t| _ = usys.replyTypedTo(shared.BusResp, bus_chan, .up, 0, t);
+    n_parked = 0;
 }
 
 /// Let RP1 read and write memory: bus mastering on RP1 and on the root

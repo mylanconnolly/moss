@@ -23,6 +23,11 @@
 //!   - 1.8 V signalling and the speeds above 50 MHz that need it.
 //!   - A card changed while running. The card found at start is the
 //!     card.
+//!   - The slot's card-detect pin. The Pi 5's controller has none
+//!     wired (its own line reads "present" with the slot empty) and
+//!     the tree's `cd-gpios` is on a pin block nothing here holds yet;
+//!     an empty slot is known by nothing answering at all
+//!     (`shared.sdident`), and exits `shared.exit_no_medium`.
 //!
 //! Register layout and command set from the SD Host Controller
 //! Simplified Specification 3.00 and the Physical Layer Simplified
@@ -33,6 +38,7 @@ const shared = @import("shared");
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
 const blkserve = @import("blkserve.zig");
+const sdident = shared.sdident;
 
 comptime {
     asm (usys.imageHeader("sdhci"));
@@ -157,7 +163,7 @@ fn await(mask: u32, ms: u64) ?u32 {
             return st & mask;
         }
         if (@as(i64, @bitCast(end -% usys.cycles())) <= 0) {
-            last_error = 0xffff; // no answer at all
+            last_error = sdident.never_completed; // no answer at all
             recover();
             return null;
         }
@@ -191,7 +197,7 @@ fn command(index: u16, arg: u32, flags: u16) ?u32 {
         }
     }.f);
     if (!free) {
-        last_error = 0xfffe; // the lines never came free
+        last_error = sdident.lines_busy; // the lines never came free
         recover();
         return null;
     }
@@ -275,28 +281,18 @@ fn bringUp() bool {
     setClock(400_000);
     usys.sleepMs(20); // power settling, and the 74 clocks a card wants first
 
-    // The card-detect line is asked, and then the card itself: a
-    // controller whose line says "none" is still tried (a slot wired
-    // without the line reads empty), and only a slot that says empty
-    // AND a card that does not answer at all is "no card", an outcome
-    // and not a failure. A card the line sees that does not answer is
-    // a failure, reported as one.
-    const said_empty = r32(r_present).* & present_card == 0;
-    if (said_empty)
+    // The controller's card-detect line is said, not believed: the Pi
+    // 5's is not wired (present 1fff0000 with the slot empty, read on
+    // the board 2026-12-11; the tree gives the slot a GPIO for it,
+    // `cd-gpios`, on a pin block nothing here holds yet). The card is
+    // asked instead: a start-up in which nothing answers anything is
+    // an empty slot (`shared.sdident`), an outcome and not a failure.
+    if (r32(r_present).* & present_card == 0)
         say("sdhci: the controller reports no card (present {x:0>8}); asking all the same", .{r32(r_present).*});
 
     rca = 0;
     _ = command(0, 0, resp_none) orelse return failed("CMD0 (reset)");
-    const v = command(8, 0x1aa, resp_r1) orelse {
-        // No answer at all: a command timeout, or nothing came back.
-        const silent = last_error == 0xffff or last_error & 1 != 0;
-        if (said_empty and silent) {
-            no_medium = true;
-            say("sdhci: no card in the slot (present {x:0>8}, no answer to CMD8): nothing to serve", .{r32(r_present).*});
-            return false;
-        }
-        return failed("CMD8 (voltage check): a card that does not answer, or one older than this driver reads");
-    };
+    const v = command(8, 0x1aa, resp_r1) orelse return emptyOrNot();
     if (v & 0xfff != 0x1aa) return failed("CMD8 echoed something else");
     // Ask for high capacity at 3.2-3.4 V until the card is out of its
     // own start-up (bit 31), a second at most.
@@ -349,6 +345,32 @@ fn bringUp() bool {
 
     say("sdhci: a card of {f}, four data lines, {d} MHz; blocks moved by this program, the controller's interrupt unused", .{ shared.sizes.fmt(sectors * 512), speed });
     return true;
+}
+
+/// CMD8 failed. Whether anything is in the slot at all: an older SD
+/// card answers ACMD41, an MMC card CMD1. Only silence to all three is
+/// no card; anything else is a failure, reported as one.
+fn emptyOrNot() bool {
+    const e8 = last_error;
+    const r_8 = sdident.reply(e8);
+    if (r_8 != .silent) return failed("CMD8 (voltage check)");
+    // Asked as a card from before version 2.00 would be (no high
+    // capacity), and as an MMC card; a card in the slot is left in its
+    // start-up either way, and is not read by this driver.
+    const r41 = sdident.reply(if (appCommand(41, 0x0030_0000, resp_r3) == null) last_error else null);
+    const e41 = last_error;
+    const r1 = sdident.reply(if (command(1, 0x4030_0000, resp_r3) == null) last_error else null);
+    switch (sdident.afterCmd8(r_8, r41, r1)) {
+        .no_card => {
+            no_medium = true;
+            say("sdhci: nothing answered CMD8, ACMD41 or CMD1: no card in the slot (present {x:0>8}); nothing to serve", .{r32(r_present).*});
+            return false;
+        },
+        .old_sd => warn("sdhci: CMD8 got no answer and ACMD41 did: an SD card from before version 2.00, not read by this driver", .{}),
+        .mmc => warn("sdhci: only CMD1 was answered: an MMC card, not read by this driver", .{}),
+        .failed => warn("sdhci: CMD8 got no answer and what came after it was wrong (error bits {x:0>4} then {x:0>4}): a card or a controller in trouble", .{ e8, if (r41 == .garbled) e41 else last_error }),
+    }
+    return false;
 }
 
 fn failed(what: []const u8) bool {

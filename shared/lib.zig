@@ -311,6 +311,13 @@ pub const BusReq = union(enum(u64)) {
     /// The device's interrupt was serviced: deliver again if the
     /// source is still asserted, and on its next assertion.
     interrupt_ack: struct { line: u64 },
+    /// The caller's device is halted and does nothing on its own: it
+    /// holds no address to read or write. Said by a driver whose device
+    /// the boot may have left running (RP1's USB controllers), before
+    /// it asks for `master`. A bus whose devices share one master bit
+    /// (RP1's) turns it on only when every such device has said so
+    /// (`shared.busgate`); `master` waits until then. `up` always.
+    quiet: void,
 };
 
 /// `platform_register`'s interrupt argument: the line, and this bit
@@ -3030,6 +3037,8 @@ pub const sizes = @import("size.zig");
 pub const civil = @import("civil.zig");
 pub const tz = @import("tz.zig");
 pub const keptring = @import("keptring.zig");
+pub const sdident = @import("sdident.zig");
+pub const busgate = @import("busgate.zig");
 /// The 8x16 console font (printable ASCII), shared by the kernel's
 /// framebuffer console and the userspace terminal.
 pub const font8x16 = @import("font8x16.zig");
@@ -3753,6 +3762,8 @@ pub const assets_dir = "assets/";
 
 test {
     _ = keptring;
+    _ = sdident;
+    _ = busgate;
     _ = menus;
     _ = apps;
     _ = civil;

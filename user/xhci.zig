@@ -1156,21 +1156,29 @@ const g_snpsid = 0xc120;
 const g_usb2phycfg = 0xc200;
 const g_usb3pipectl = 0xc2c0;
 
-/// RP1's controller as the boot left it, said, and stopped before
-/// anything else is touched. The Pi's bootloader drives these
-/// controllers itself (it can boot from USB) and may leave one running,
-/// its rings in the bootloader's memory; RP1's IOMMU then refuses what
-/// that controller writes there. On a Pi 5 (2026-12-11) one such refusal
-/// was logged as the second controller started ("refused DMA from RP1
-/// ... near address 3ba35080"), in memory no driver had been granted.
-/// This line names where the boot's rings were, so a refusal can be
-/// matched to them; and the controller is halted before its wrapper's
-/// transceivers are woken or put to sleep (which can post port changes
-/// into those rings). Only when the wrapper says the core is a host:
-/// in device mode the xHCI registers are not there to read.
-fn haltAsFound() void {
+/// RP1's controller as the boot left it, said, stopped and reset
+/// before anything else is touched; true when it is quiet. The Pi's
+/// bootloader drives these controllers itself (it can boot from USB)
+/// and leaves both running, their rings in the bootloader's memory
+/// (read on a Pi 5, 2026-12-11: command 0000000d, rings at 3ba0d200
+/// and 3bb0d200). RP1's IOMMU refuses what a running one reads there
+/// once RP1 is a bus master: one such refusal was logged ("refused DMA
+/// from RP1 ... near address 3ba35080"), in the first controller's
+/// memory, most likely read in the 9 ms between this driver asking for
+/// mastering and stopping its controller (the kernel polls the IOMMU
+/// once a second, so the line came later; the second controller ran
+/// 280 ms with mastering on). So the controller is halted and reset
+/// first, reported quiet (`BusReq.quiet`), and mastering asked for
+/// only after, which the link's driver gives when both controllers
+/// have reported. The line
+/// names where the boot's rings were, so a refusal can be matched to
+/// them; and all this before the wrapper's transceivers are woken or
+/// put to sleep (which can post port changes into those rings). Only
+/// when the wrapper says the core is a host: in device mode the xHCI
+/// registers are not there to read.
+fn haltAsFound() bool {
     const host = (r32(base + g_ctl).* >> 12) & 3 == 1;
-    if (!host) return;
+    if (!host) return true;
     const caplength = r32(base + c_caplength).* & 0xff;
     const opr = base + caplength;
     const rtr = base + (r32(base + c_rtsoff).* & ~@as(u32, 0x1f));
@@ -1179,13 +1187,24 @@ fn haltAsFound() void {
     say("xhci: as the boot left it: command {x:0>8}, status {x:0>8}, device contexts at {x}, event ring table at {x}, dequeue {x}", .{
         cmd, sts, r64(opr + o_dcbaap).*, r64(rtr + i_erstba).*, r64(rtr + i_erdp).*,
     });
-    if (cmd & cmd_run == 0) return;
-    // Interrupts off, then stopped: the xHCI halts within 16 ms of the
-    // run bit clearing.
-    r32(opr + o_usbcmd).* = cmd & ~(cmd_run | cmd_interrupts);
-    if (!waitFor(r32(opr + o_usbsts), sts_halted, sts_halted, 100)) {
-        warn("xhci: the controller the boot left running did not stop (status {x:0>8})", .{r32(opr + o_usbsts).*});
-    } else say("xhci: the controller the boot left running is stopped", .{});
+    if (cmd & cmd_run != 0) {
+        // Interrupts off, then stopped: the xHCI halts within 16 ms of
+        // the run bit clearing.
+        r32(opr + o_usbcmd).* = cmd & ~(cmd_run | cmd_interrupts);
+        if (!waitFor(r32(opr + o_usbsts), sts_halted, sts_halted, 100)) {
+            warn("xhci: the controller the boot left running did not stop (status {x:0>8})", .{r32(opr + o_usbsts).*});
+            return false;
+        }
+        say("xhci: the controller the boot left running is stopped", .{});
+    }
+    // And reset, so that it holds none of the boot's addresses either.
+    r32(opr + o_usbcmd).* = cmd_reset;
+    if (!waitFor(r32(opr + o_usbcmd), cmd_reset, 0, 2000)) {
+        warn("xhci: the controller did not finish the reset after the boot's (command {x:0>8})", .{r32(opr + o_usbcmd).*});
+        return false;
+    }
+    say("xhci: reset: device contexts at {x}, event ring table at {x}", .{ r64(opr + o_dcbaap).*, r64(rtr + i_erstba).* });
+    return true;
 }
 
 /// RP1's controller, before it is treated as any xHCI: set to be a
@@ -1228,6 +1247,12 @@ fn wrapperSetup() bool {
 }
 
 /// Everything from the device being handed over to its ports read.
+/// Behind RP1's link, only the first half: the controller halted,
+/// reset and reported quiet. The rest (`finish`) asks for bus
+/// mastering, which RP1's link driver gives only when both of RP1's
+/// controllers have reported (`shared.busgate`); the second
+/// controller's driver is started by init only once this one has
+/// answered its first caller, so the rest waits for that.
 fn start(setup: *const boot.Setup) void {
     const m = usys.mmioMap(dev_h);
     if (m.err != .ok) return warn("xhci: the controller's registers could not be mapped", .{});
@@ -1235,31 +1260,66 @@ fn start(setup: *const boot.Setup) void {
     hz = usys.cycleHz();
 
     bus = setup.cap(.bus);
-    if (bus != 0) {
-        if (!busAsk(.ready) or !busAsk(.master)) return warn("xhci: the link the controller is behind is not up, or it may not do DMA; not started", .{});
-        rp1_source = usys.deviceInfo(dev_h).data[3];
-        // The sockets' power switch and its over-current line: handed
-        // to the controller (the pins' alternate function 2, "vbus1").
-        for (0..2) |i| {
-            const pin = setup.capAt(.pin, i);
-            if (pin == 0) continue;
-            switch (usys.callTyped(shared.PinReq, shared.PinResp, pin, .{ .function = .{ .alt = 2 } }, 0)) {
-                .ok => |r| if (r != .ok) warn("xhci: a power pin was refused its function", .{}),
-                .err => warn("xhci: the pin driver did not answer", .{}),
-            }
+    if (bus == 0) return finish();
+    if (!busAsk(.ready)) return warn("xhci: the link the controller is behind is not up; not started", .{});
+    rp1_source = usys.deviceInfo(dev_h).data[3];
+    // The sockets' power switch and its over-current line: handed
+    // to the controller (the pins' alternate function 2, "vbus1").
+    for (0..2) |i| {
+        const pin = setup.capAt(.pin, i);
+        if (pin == 0) continue;
+        switch (usys.callTyped(shared.PinReq, shared.PinResp, pin, .{ .function = .{ .alt = 2 } }, 0)) {
+            .ok => |r| if (r != .ok) warn("xhci: a power pin was refused its function", .{}),
+            .err => warn("xhci: the pin driver did not answer", .{}),
         }
-        haltAsFound();
+    }
+    if (haltAsFound()) {
+        _ = busAsk(.quiet);
+        say("xhci: halted and reset; reported quiet to the link's driver", .{});
+    }
+    // The first answer, or a moment at most if no one asks (a restart
+    // with nobody holding the old channel): then the rest.
+    const n = usys.notifyCreate();
+    if (n.err != .ok or usys.notifyBind(n.data[0]) != .ok) return finish();
+    irq_notif = n.data[0];
+    finish_due = true;
+    if (usys.timerArm(irq_notif, usys.msToTicks(finish_within_ms), finish_bit) != .ok) {
+        finish_due = false;
+        finish();
+    }
+}
+
+/// The start-up's second half is owed (`start`).
+var finish_due = false;
+const finish_within_ms = 500;
+/// The notification's bit for that deadline; the controller's
+/// interrupt is bit 0.
+const finish_bit: u64 = 1 << 1;
+
+/// The rest of the start-up, when it is owed.
+fn finishIfDue() void {
+    if (!finish_due) return;
+    finish_due = false;
+    _ = usys.timerArm(irq_notif, 0, 0);
+    finish();
+}
+
+fn finish() void {
+    if (bus != 0) {
+        if (!busAsk(.master)) return warn("xhci: the link the controller is behind may not do DMA; not started", .{});
         if (!wrapperSetup()) return;
     }
 
     if (!bringUp()) return;
     up = true;
 
-    const n = usys.notifyCreate();
-    if (n.err == .ok) {
-        irq_notif = n.data[0];
+    if (irq_notif == 0) {
+        const n = usys.notifyCreate();
+        if (n.err == .ok and usys.notifyBind(n.data[0]) == .ok) irq_notif = n.data[0];
+    }
+    if (irq_notif != 0) {
         irq_on = (bus == 0 or busAsk(.{ .interrupt = .{ .line = rp1_source, .edge = 1 } })) and
-            usys.irqBind(dev_h, irq_notif, 0) == .ok and usys.notifyBind(irq_notif) == .ok;
+            usys.irqBind(dev_h, irq_notif, 0) == .ok;
     }
     if (!irq_on) warn("xhci: no interrupt (the link's driver or the kernel refused it): what is plugged in now is read, what is plugged in later is not seen", .{});
 
@@ -1347,7 +1407,10 @@ export fn umain(log: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (arg & 0xff == 1) drill();
 
     chan = chan_h;
-    while (true) : (service()) {
+    while (true) : ({
+        finishIfDue();
+        service();
+    }) {
         const r = usys.recvMsg(chan_h);
         if (r.err == .interrupted) {
             _ = usys.notifyWait(irq_notif);

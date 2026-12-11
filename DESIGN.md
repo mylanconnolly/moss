@@ -9825,6 +9825,108 @@ controller before it touches the wrapper; the next boot's log says
 whether the refused address was the bootloader's ring. Unverified on
 the board.
 
+### A second fix round from the Pi (2026-12-11)
+
+Three things in the Pi 5's boot log at 390b197; nothing here was run
+on the board (there is no console channel to it), so each ends with
+the line its next boot should show.
+
+**An empty SD slot, again.** The last round made an empty slot
+`exit_no_medium` only when the controller's card-detect line said empty
+*and* CMD8 got no answer. On the board, with the slot empty, the
+controller said `present 1fff0000`: card inserted, stable, detect pin
+high. The Pi 5 does not wire the controller's own detect line; the tree
+gives the slot `cd-gpios = <&gpio@7d517c00 5 GPIO_ACTIVE_LOW>`, line 5
+(`SD_CDET_N`) of the SoC's always-on GPIO block, which no service here
+holds (`soc-pins` holds gpio@7d508500), so taking that pin is a new
+device kind, a holder and an early start (ROADMAP Open). What decides
+now needs no pin: an identification in which nothing answers anything
+is what an empty slot is electrically. After CMD8 fails, `sdhci` asks
+ACMD41 (through CMD55; an SD card older than 2.00 answers it) and CMD1
+(an MMC card answers it); `shared.sdident` classifies each outcome as
+answered, silent (the command-timeout bit alone, or no completion) or
+garbled (a checksum, end-bit or index error, timeout-and-checksum
+being a line conflict, or lines that never came free), and only three
+silences are `no_card`. An old SD or MMC card, or anything garbled,
+is a failure with its own line and still raises the notice.
+Host-tested over the cases. Next boot, empty slot: `sdhci: nothing
+answered CMD8, ACMD41 or CMD1: no card in the slot`, then `init:
+nothing in the device to serve (no medium) ...: sd` and `init: what it
+serves from has no medium; left down with it: sd-parts`, and no
+critical notice.
+
+The path from there was tried in QEMU (`sdhci-pci` with no card, the
+blk drill's kernel), and it was wrong: `init: unit failed (exit 240)`
+for `sd` and `(exit 170)` for `sd-parts`. Init's supervision loop
+looked for no-medium exits once, before handling the deaths, and the
+handling starts units: `part-make`'s end started `part-check`, whose
+root search started `sd` and `sd-parts`, and both died before the loop
+reached them. Now `takeNoMedium` is asked at every death and of
+whatever a dead unit served from, and it accepts a unit that is dying
+as well as dead: a unit's exit code is set as it exits, and the
+kernel releases its caps (so what it served hears `peer_dead` and may
+be seen dead first) before its state becomes dead. On the board the
+units start during the boot's own activation, so the board may never
+have hit this; QEMU did, every time. **Lesson:** a pass that
+classifies deaths before handling them is only right if handling
+starts nothing; init's handling starts a step's successor, so every
+"look first" has to be "look at each".
+
+**RP1 made a bus master over running controllers.** The log said, in
+order: `RP1 is now a bus master` (+1.408), the first USB controller as
+the boot left it, command `0000000d` (running), its rings at
+0x3ba0_0000-0x3ba3_xxxx, stopped at +1.417; the second, also running
+(rings at 0x3bb...), stopped at +1.697; then at +1.757 the IOMMU's
+refusal near 0x3ba35080, a read. The kernel notices refusals by
+polling the IOMMU once a second from the clock tick
+(`bcmiommu.poll`), so the line is up to a second late and the read
+happened in the second before; the address is the first controller's,
+in the 9 ms it ran with mastering on (the register keeps one address,
+so whether the second controller was refused too in its 280 ms is
+not known). The order was the bug: `xhci` asked `BusReq.master` and
+only then stopped its controller, and RP1's master bit is one for all
+of RP1, so the first driver's ask let the second controller, whose
+driver had not started, run with the bit on.
+
+Who owns what fixes it: each `xhci` owns one controller's registers
+and `pciebrcm` (the `pcie-rp1` unit) owns RP1's command register.
+`xhci` now, behind RP1's link, halts its controller, resets it (so it
+holds none of the boot's addresses) and reports `BusReq.quiet`, all
+before any DMA is asked for; `pciebrcm` turns the master bit on only
+when as many devices have reported as its unit file names (arg bits
+8-15; `pcie-rp1.msh` says 2), holding an ask for `master` (a deferred
+reply by token) until then. RP1's message interrupts are writes RP1
+makes as a master, so an `interrupt` ask before the gate opens is
+refused rather than opening it by the back door. The trap was init:
+it derives from `usb` and waits for the answer before starting `usb1`,
+so a `usb` that waits for `usb1`'s report before answering never gets
+one. So `xhci` behind the link does only the halting half before its
+first answer, and the rest (mastering, the wrapper, bring-up, ports)
+right after it, or after 500 ms if nobody asks (a restart whose old
+holders are gone). The gate's wait is bounded: past 2 s the bit goes
+on with a warning naming how many reported, so a profile with one
+controller is slower by 2 s and says why, rather than without USB.
+The rule is `shared.busgate`, host-tested over every order of reports,
+asks and the deadline; QEMU's xHCI starts halted and is not behind
+`pciebrcm`, so the drills run the unchanged path (`start` straight
+into `finish`). Next boot: per controller `xhci: as the boot left it
+...`, `xhci: the controller the boot left running is stopped`, `xhci:
+reset: device contexts at 0, event ring table at 0` and `xhci: halted
+and reset; reported quiet to the link's driver`; once, after both,
+`pciebrcm: RP1 is now a bus master` then `pciebrcm: RP1 a bus master
+only now: both USB controllers reported halted; reports 0x00000002`;
+and no `refused DMA from RP1` line. A `RP1 made a bus master at the
+deadline` warning means a controller did not halt or reset (its own
+warning says which). **Lesson:** one enable bit shared by several
+owners is a resource with several stakeholders, and its holder must
+hear from each before using it; asking "is my device quiet" is not
+enough when the bit is not yours alone.
+
+**A log line too long.** `hvsprobe`'s advice when the firmware calls
+the HVS clock off was one line over `usys.log_line_max` (256 bytes),
+and `bufPrint` failing printed `hvs: (a line too long to log)` in its
+place. Now three lines.
+
 ### Time zones (as built, 2026-12-09)
 
 Every date and time the system showed was UTC. A zone is now the

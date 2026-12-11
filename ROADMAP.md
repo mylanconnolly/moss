@@ -223,6 +223,28 @@ no 3D GPU work yet):
    (sign-in, passphrase) keep a plain frame nothing can draw into.
    Settings, Files, Clock and the Editor first.
 
+**From the Pi's boot at 390b197 (2026-12-11).** Left by the fix
+round that followed it (Landed: "A second fix round from the Pi").
+(1) **The SD slot's card-detect pin.** The tree gives the slot
+`cd-gpios = <&gpio@7d517c00 5 GPIO_ACTIVE_LOW>`: line 5 (`SD_CDET_N`)
+of the SoC's *always-on* GPIO block, not the block `soc-pins` holds
+(gpio@7d508500), and nothing holds the always-on block. Reading it
+properly needs a device kind for that block (dtsvc's row, the kernel's
+list of platform kinds), a holder handing single pins out (`soc-pins`
+growing a third block, or a service of its own), the line and polarity
+carried from the tree to `sd` rather than written in its unit file,
+and that holder started before `sd` (today `soc-pins` starts after the
+volume is unlocked; it would have to be up at +1 s). Until then an
+empty slot is known by silence (CMD8, ACMD41 and CMD1 all unanswered),
+which needs no pin. (2) **RP1's bus-master gate counts USB
+controllers only.** A network boot could leave RP1's Ethernet
+controller running too; waiting for the network service's report would
+hold USB (and the keyboard the passphrase is typed on) until after the
+volume is unlocked, so it is not asked for. A Pi profile that starts
+only one USB controller waits the gate's 2 s and warns. NOT YET RUN ON
+THE BOARD: whether the bootloader's controllers halt and reset cleanly,
+and whether the refusal at 3ba35080 is gone.
+
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
 keys (Shift Cmd N, F2, Delete, Backspace/Alt Up, arrows, Enter). Not
@@ -6057,6 +6079,28 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **A second fix round from the Pi (2026-12-11).** Three things
+  in the Pi's boot log at 390b197 (DESIGN, "A second fix round from
+  the Pi"). An empty SD slot still raised two critical notices: the
+  Pi 5's controller reports a card whether or not one is there, so
+  "the line says empty" never held; an empty slot is now a start-up in
+  which nothing answers CMD8, ACMD41 or CMD1 (`shared.sdident`,
+  host-tested), whatever the line says. Found on the way, in QEMU with
+  no card: init missed the no-medium exit of a unit that died while
+  its supervision loop was starting another (`part-check` started `sd`
+  and `sd-parts` from inside it), and reported both as failures; it now
+  looks for that exit at every death and in what a dead unit served
+  from, dying or dead. RP1 was made a bus master while both USB
+  controllers still ran with the bootloader's rings: each USB driver
+  now halts and resets its controller and reports it quiet
+  (`BusReq.quiet`) before asking for mastering, and the link's driver
+  turns mastering on only when both have (`shared.busgate`,
+  host-tested; 2 s at most, then a warning), the USB driver answering
+  its first caller before it asks so that init can start the second.
+  `hvsprobe`'s clock-off advice was one line past the log's 256 bytes;
+  now three. Open: the card-detect pin, and the gate's coverage (Open,
+  "From the Pi's boot at 390b197").
 
 - ✅ **The Calculator keeps the keyboard and goes on from `ans`
   (2026-12-11).** Queued item 1. Five general field keys in the GUI

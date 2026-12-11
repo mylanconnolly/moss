@@ -1687,14 +1687,38 @@ fn clearNoMedium(u: *Unit, depth: u32) void {
 }
 
 /// Whether a unit it is given (`{ tag: disk, unit: sd }`) is down for
-/// want of a medium.
+/// want of a medium, or has just died of it.
 fn followsNoMedium(u: *const Unit) bool {
     for (u.gives[0..u.ngives]) |g| {
         if (g.kind != .unit) continue;
         const dep = unitByName(g.name) orelse continue;
-        if (dep.no_medium) return true;
+        if (dep.no_medium or takeNoMedium(dep)) return true;
     }
     return false;
+}
+
+/// A unit found dead with `shared.exit_no_medium` (its slot was
+/// empty): left down, said once, no restart and no notice. True when
+/// it was.
+fn takeNoMedium(u: *Unit) bool {
+    if (!u.up or u.ctl == 0 or u.stopped or u.essential) return false;
+    // Dying will do: its exit code is set as it exits, and what it
+    // served hears it is gone (and may be seen dead first) before its
+    // teardown ends.
+    const st = usys.domainStat(u.ctl);
+    if (st.err != .ok or st.data[0] == @intFromEnum(shared.DomainState.alive)) return false;
+    if (st.data[1] != shared.exit_no_medium) return false;
+    u.up = false;
+    u.last_exit = 0;
+    u.cpu_at = 0;
+    if (u.control_cap != 0) {
+        _ = usys.capDrop(u.control_cap);
+        u.control_cap = 0;
+    }
+    u.no_medium = true;
+    logLine("init: nothing in the device to serve (no medium); left down until asked for again: ", u.name);
+    letGo(u);
+    return true;
 }
 
 /// One-for-one supervision with budget + backoff; an essential unit's
@@ -1704,27 +1728,18 @@ fn superviseDeaths() void {
     // it, dead in the same breath, is seen to follow it below and not
     // reported as a failure of its own (2026-12-11: a Pi with no card
     // posted "sd stopped unexpectedly" and "sd-parts ..." every boot).
-    for (units[0..nunits]) |*u| {
-        if (!u.up or u.ctl == 0 or u.stopped) continue;
-        const st = usys.domainStat(u.ctl);
-        if (st.err != .ok or st.data[0] != @intFromEnum(shared.DomainState.dead)) continue;
-        if (st.data[1] != shared.exit_no_medium or u.essential) continue;
-        u.up = false;
-        u.last_exit = 0;
-        u.cpu_at = 0;
-        if (u.control_cap != 0) {
-            _ = usys.capDrop(u.control_cap);
-            u.control_cap = 0;
-        }
-        u.no_medium = true;
-        logLine("init: nothing in the device to serve (no medium); left down until asked for again: ", u.name);
-        letGo(u);
-    }
+    // And again for each death below: the loop starts units (a step's
+    // successor), and one may find its slot empty and die meanwhile
+    // (the blk profile with no card: `part-check` started `sd` and
+    // `sd-parts` from inside this loop, and both were then reported as
+    // failures, exit 240 and 170).
+    for (units[0..nunits]) |*u| _ = takeNoMedium(u);
     for (units[0..nunits]) |*u| {
         if (!u.up or u.ctl == 0 or u.stopped) continue;
         const st = usys.domainStat(u.ctl);
         if (st.err != .ok) continue;
         if (st.data[0] != @intFromEnum(shared.DomainState.dead)) continue;
+        if (takeNoMedium(u)) continue;
         if (!u.essential and followsNoMedium(u)) {
             // It served from a unit that has nothing in it: it ends
             // with it, said once, and is no failure of its own.

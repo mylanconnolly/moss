@@ -145,7 +145,11 @@ fn look(o: hvs.Options) Summary {
     // of the two gates register access is not documented. So the look
     // stops here unless asked to go on, and says how.
     if (disp.answered and disp.state & 3 == 0 and !o.force) {
-        warnf("hvs: the firmware says the HVS's clock (disp, 16) is off; its registers are not read. The firmware reports only what an OS asked for, and core (4) is on, so the HVS is probably running: to read it anyway, `call (dial hvsprobe)? {{ force: true }}` (and `{{ force: true, pixelvalve: true }}` for the pixel valves last). The risk: a read of an unclocked block can freeze the machine; then power it off and on, nothing is written and nothing persists", .{});
+        // Three lines: a log line holds usys.log_line_max (256) bytes,
+        // and as one this was cut to "(a line too long to log)".
+        warnf("hvs: the firmware says the HVS's clock (disp, 16) is off; its registers are not read. It reports only what an OS asked for, and core (4) is on, so the HVS is probably running", .{});
+        warnf("hvs: to read it anyway: `call (dial hvsprobe)? {{ force: true }}` (and `{{ force: true, pixelvalve: true }}` for the pixel valves last)", .{});
+        warnf("hvs: the risk: a read of an unclocked block can freeze the machine; then power it off and on. Nothing is written and nothing persists", .{});
         s.why = "the HVS clock is off (force: true reads it anyway)";
         return s;
     }
