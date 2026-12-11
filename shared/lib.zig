@@ -1622,6 +1622,9 @@ pub const FlipWhy = enum(u64) {
     bad_state = 5,
     /// The lists did not read back as written.
     readback = 6,
+    /// List memory the driver does not own changed when its first list
+    /// was written (put back; the trying marker stays).
+    foreign = 7,
 };
 
 /// Init's introduction of a client to a service whose unit file says

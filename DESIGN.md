@@ -9794,8 +9794,10 @@ probe takes `call (dial hvsprobe)? { force: true }` to read the HVS
 anyway, a stage at a time with three seconds between (one register,
 the version; the globals; the display list and channels; the frame
 counters), and `{ force: true, pixelvalve: true }` for the pixel valves
-last. Without it, it says how, and that the risk is a freeze, a power
-cycle and nothing persisting. The options are read from the call's
+last (and, since the first trial, `{ force: true, mem: true }` for the
+whole list memory, run-length compressed, `hvs.Rle`). Without it, it
+says how, and that the risk is a freeze, a power cycle and nothing
+persisting. The options are read from the call's
 literal by `hvs.Options.parse` (host-tested).
 
 What the Pi's boot log says of the display: the monitor is on HDMI1
@@ -10084,7 +10086,7 @@ bit was assumed to gate RP1's DMA, and the log shows it did not.
 (3) Report a repeating hardware event once and count it: 92 identical
 lines buried the two that mattered (the first and the last).
 
-### The Pi's display controller, stage 2: adopt, flip, and a one-boot trial (as built, 2026-12-11; NOT YET RUN ON THE BOARD)
+### The Pi's display controller, stage 2: adopt, flip, and a one-boot trial (as built, 2026-12-11; first trial on the board declined at its first write)
 
 Display stage 2 (ROADMAP, "The Pi's display controller, part 2"): a
 userspace driver for the Pi 5's HVS that takes over the pipeline the
@@ -10147,7 +10149,12 @@ firmware's clock report says the HVS's clock is off; every read worked.
    for 32 bits control word 0's format to RGBA8888 and order ARGB, the
    pitch in pointer word 2, as `vc6_plane_mode_set` builds them), each
    followed by the firmware's own end word, written at 2048 + 64·(2·buffer
-   + format) and read back word for word. A mismatch: not used, revert.
+   + format) and verified whole (since the board's first trial: see
+   "The board's first trial" below): the slot read and logged before
+   the write, every word read back twice 20 ms apart, the memory
+   outside our slots watched around the first list, a bounded repair
+   of words that did not read back, a final check. A list that does not
+   read back whole is not used, and the try ends.
 4. *Flips.* One write of the channel's `lptrs` (the firmware's value with
    the head changed), which the HVS takes at the start of a frame
    (vc4's `vc4_hvs_install_dlist` writes it the same way); confirmed by
@@ -10171,10 +10178,15 @@ firmware's clock report says the HVS's clock is off; every read worked.
 Every register the driver writes, in order: list memory words
 2048..2080 (buffer 0, 5-6-5), 2112.. (buffer 0, 32-bit), 2176..
 (buffer 1, 5-6-5), 2240.. (buffer 1, 32-bit), each 33 words, before any
-flip and with nothing running there; then only `SCALER6_DISP1_LPTRS`
-(0x5c on stepping C, 0x150 on D, for channel 1), once per present, and
-on a revert its value as found (`00000160` on the board). Nothing else:
-no control, background, COB, UPM, LBM or pixel valve register.
+flip and with nothing running there (a word that did not read back is
+written again, alone, up to four times, inside its slot); then only
+`SCALER6_DISP1_LPTRS` (0x5c on stepping C, 0x150 on D, for channel 1),
+once per present, and on a revert its value as found (`00000160` on
+the board). Nothing else: no control, background, COB, UPM, LBM or
+pixel valve register. One exception, and only after a fault: if words
+0..63 or the adopted channel's list changed when the first list was
+written (aliasing), those words are written back as they were read
+just before, said loudly, and nothing more is written.
 
 **DMA, decided and said.** The HVS reads its planes by physical address
 through `iommu@5200`, which the kernel leaves bypassed as the firmware
@@ -10223,11 +10235,18 @@ task.
   driver writes the firmware's `lptrs` back, and the compositor carries
   on in plain mode on the same boot.
 - *Every doubt is the same revert*: an adopt refusal (nothing written),
-  a list that does not read back, a flip not taken, an error bit, the
-  counter stalled, `lptrs` moved, the compositor's end gone (a badged
-  end the driver minted at attach: if the compositor dies or is started
-  again the kernel says so), or the compositor asking. After a revert
-  nothing more is written on that boot.
+  a list that does not read back, memory outside our slots changed
+  around the first write, a list changed between its check and its
+  flip (each flip reads its list back first), a flip not taken, an
+  error bit, the counter stalled, `lptrs` moved, the compositor's end
+  gone (a badged end the driver minted at attach: if the compositor
+  dies or is started again the kernel says so), or the compositor
+  asking. After a revert nothing more is written on that boot. A try
+  that ends before anything shown changed (`lptrs` never written, no
+  memory outside our slots changed: `Flipper.untouched`) removes its
+  marker and says so (`hvs: the trying marker is removed: nothing shown
+  was changed ...`), so the owner can try again without a shell; every
+  other end keeps it.
 - *Layer 3, the watchdog*, is not built (ROADMAP).
 
 **What changed from the ROADMAP's design, and why.** The marker lives
@@ -10267,11 +10286,106 @@ composed picture after every burst (`gfx: verify flip clean`, never
 `STALE`); `trial` runs three boots of one disk with the runner as the
 firmware (each boot's arguments are the partition's cmdline.txt) and
 checks that the trial starts on the one boot only and after the line
-is settled. Unverified until the user's trial boot: everything that
-touches the board's registers and memory (whether `lptrs` latches at
-the frame and `dl` reads as the model assumes, the 32-bit list and its
-pixel memory, `dma_shm`'s frames as the HVS reads them, the uncached
-copy's speed).
+is settled. Since the board's first trial the host tests also run
+`install` on the model with the board's readback fault (free memory
+holding `20000000`, the 21st word of a burst lost: repaired on the
+first try, the list used, the next list paced and clean), a word that
+never sticks (not used, `untouched`, the paced list after it written
+for the comparison), an aliasing fault (memory of 2048 words repeated:
+the read-back alone cannot see it; the guard does, puts 31 words back,
+and nothing more is written), a context word the HVS writes by itself
+(left out of the guard, not a fault), a list changed between its check
+and its flip (never flipped to; once flipped, back to the firmware's),
+and the run-length lines. `flipfake` runs the driver with the board's
+readback fault on (`hvsfake.msh` arg bit 2) and requires the repair's
+line (`word 2068: stuck on try 1`). Not drilled: the marker's removal
+after a decline (the drill's model never declines; `untouched` is
+host-tested and the driver's few lines that act on it are not), and
+the aliasing put-back through the real driver. Unverified until the
+next trial boot: everything that touches the board's registers and
+memory beyond the first write (whether `lptrs` latches at the frame
+and `dl` reads as the model assumes, the 32-bit list and its pixel
+memory, `dma_shm`'s frames as the HVS reads them, the uncached copy's
+speed), and why the first write did not read back.
+
+**The board's first trial (2026-12-11): declined at the first write.**
+Adoption went as the probe's dump said it would:
+
+```
+hvs: step 1, adopt: version 00002453 cxm 4096 handle_error 0 bad 0/0/0/0
+hvs: channel 1: ctrl0=877f0437 ctrl1=00000100 lptrs=00000160 status=009c40ad dl=00000160
+hvs: adopted channel 1: list at word 352 (32 words, ended by 20000000), plane rgb565 1920x1080 at 3f800000, 3840 bytes a row; pointer 0 03332000
+hvs: step 2, buffer 0: 2025 pages physically contiguous and uncached, at aecb000 ...
+hvs: the trying marker is written (state/display/trying.msh); only Keep removes it
+hvs: FIRST WRITE: the list for buffer 0 (rgb565, address aecb000, 3840 bytes a row) at word 2048: 33 words of free list memory, not yet shown
+hvs: list word 2068 reads back 20000000, b0b0b0b0 was written; that list is not used
+hvs: reverted before any flip (the list memory did not read back as written): lptrs was never written; nothing more is written on this boot
+gpu: the display driver declined (readback); drawing as before
+```
+
+Words 2048..2067 (offsets 0..19) read back as written; word 2068
+(offset 20, one of the element's 24 `b0b0b0b0` words) read back
+`20000000`, the value that ends the firmware's lists. The picture was
+unharmed, and the decline was the design working: nothing shown was
+touched. **The cause is not known.** Readings that fit, none confirmed:
+(1) free list memory holds `20000000` (the firmware's fill) and the
+21st back-to-back write was lost (the HVS reading its context memory
+while we wrote? a limit on writes in a row?); (2) aliasing inside the
+4096 words, so that a later write (the end word at offset 32, say)
+landed on 2068, or ours landed somewhere the firmware's lists are;
+(3) something about that word; (4) a read that returned something
+other than what was there, the write having landed. The driver
+stopped at the first mismatch, so the log could not tell them apart.
+
+So `install` now gathers instead of stopping (above, step 3), and its
+lines tell the readings apart on the next trial boot:
+- `hvs: before, words 2048..2080: ...`: what free memory held before
+  the write (all `20000000` supports the fill of (1)).
+- `hvs: read-back 1 ...` and `hvs: read-back 2, 20 ms later, ...`:
+  every word that differed, each pass, as `+offset (word) read X wrote
+  Y`. One word in both: a lost write; different words in the two
+  passes, or the second clean: a read that lies, (4); a word written
+  at another offset showing up: aliasing, (2).
+- `hvs: aliasing check around the first write: words 0..63 and the
+  live list at 352..384 unchanged`, or `LIST MEMORY THIS DRIVER DOES
+  NOT OWN CHANGED ...` with each word, and their put-back: (2). Words
+  the HVS changes by itself between two reads a frame apart (a context
+  word) are said and left out.
+- `hvs: repair at 2048, ...: word 2068: stuck on try N` or `never`:
+  whether a word written alone lands (try 1, no wait; 2 after 3 ms; 3
+  after a frame, in case the HVS's own reads collide; 4 after 3 ms).
+  `never` on all four is (3) or a word something else keeps writing.
+- `hvs: final check ...`: whole twice a frame apart, or not. The list
+  is used only then.
+- After a slot with any mismatch, the next is written a word at a time,
+  each word read back at once (`written as a word at a time`,
+  `every word read back as written at once` or what differed). If the
+  first slot is not usable the driver still writes that one paced
+  slot, then ends the try, so one boot says whether a burst is what
+  loses words.
+- Before each flip the list is read back again, so a list changed
+  after its check (by the firmware, say) is never shown.
+
+A decline before `lptrs` was written now removes the marker
+(`Flipper.untouched`); the aliasing put-back keeps it.
+`hvsprobe { force: true, mem: true }` logs the whole list memory on a
+normal boot (`hvs: mem A..B: VALUE xN`, 96 lines at most), so what
+free memory holds can be seen without a trial at all.
+
+**The offsets, checked against vc4 (Linux 7.3,
+`drivers/gpu/drm/vc4/vc4_hvs.c`), for reading (2).** vc4 puts the
+display list at `regs + SCALER5_DLIST_START` (0x4000) for every
+generation from 5 on, the Pi 5's included, as here; it sizes its
+allocator from `SCALER6_CXM_SIZE` read as a count of words (4096 on
+the board) starting at `HVS_BOOTLOADER_DLIST_END` (32), so vc4 itself
+would place lists at word 2048; and an element plus its end word (33
+here, 10 or so in vc4's own) fits a 64-word slot. Nothing in our
+constants disagrees with vc4. What vc4 does not say: whether the
+firmware keeps anything of its own above its two lists (it allocates
+the memory on its side too), and whether all of the 4096 words are
+plain memory to the CPU on stepping C. (vc4's `drm_mm_init(start 32,
+size cxm)` covers words 32..4127, 32 past the end, a quirk of vc4's,
+not ours.)
 
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver
@@ -10284,7 +10398,13 @@ held 192, so every unit past the 128th always read as down (four pages
 now, and init holds 256); and a marker that "could not be written"
 was the driver's own 160-byte format buffer, too small for the line:
 a formatting failure returned as an I/O failure, the log naming the
-wrong suspect.
+wrong suspect. And from the board's first trial: a check that stops at
+the first mismatch is right for safety and wrong for a machine with
+no console, where each boot is an owner's reboot and paste. The
+decline was correct and taught one word; the same safety with the
+evidence gathered whole (before, both read-backs, the memory around,
+a bounded repair, the next slot written another way) costs a few
+lines and would have told the readings apart in that one boot.
 
 ### Time zones (as built, 2026-12-09)
 

@@ -441,14 +441,17 @@ pub fn timing(w: []const u32) Timing {
 /// (the firmware reports a clock as on only when an operating system
 /// asked for it, and the screen may be showing a picture regardless);
 /// `pixelvalve` (with `force`) reads the pixel valve behind each running
-/// channel last. Read from the call's data literal by hand: the probe
-/// carries no interpreter. Anything else is ignored.
+/// channel last; `mem` logs the whole display list memory as it reads
+/// it (run-length compressed, `Rle`), to see what free list memory
+/// holds. Read from the call's data literal by hand: the probe carries
+/// no interpreter. Anything else is ignored.
 pub const Options = struct {
     force: bool = false,
     pixelvalve: bool = false,
+    mem: bool = false,
 
     pub fn parse(text: []const u8) Options {
-        return .{ .force = flag(text, "force"), .pixelvalve = flag(text, "pixelvalve") };
+        return .{ .force = flag(text, "force"), .pixelvalve = flag(text, "pixelvalve"), .mem = flag(text, "mem") };
     }
 
     /// `name: true` as a key of the record, not inside a string or
@@ -481,6 +484,84 @@ test "the probe's options" {
     try std.testing.expectEqual(Options{}, Options.parse("{ note: \"force: true\" }"[0..0]));
     try std.testing.expectEqual(Options{}, Options.parse("{ unforce: true, force: trueish }"));
     try std.testing.expectEqual(Options{ .pixelvalve = true }, Options.parse("{pixelvalve:true}"));
+    try std.testing.expectEqual(Options{ .force = true, .mem = true }, Options.parse("{ force: true, mem: true }"));
+    try std.testing.expectEqual(Options{}, Options.parse("{ memory: true, dlmem: true }"));
+}
+
+/// How many equal words in a row `Rle` says as one run.
+pub const rle_run = 4;
+
+/// Display list memory as log lines: a run of `rle_run` or more equal
+/// words as `A..B: VALUE xN` (A and B the first and last word, both
+/// included), anything else eight words a line as `A: w w w ...`. One
+/// line per `next`, into `out` (90 bytes is enough); null at the end.
+pub const Rle = struct {
+    words: []const u32,
+    /// The word index of `words[0]`.
+    base: u32,
+    i: usize = 0,
+
+    fn runAt(r: *const Rle, i: usize) usize {
+        var j = i + 1;
+        while (j < r.words.len and r.words[j] == r.words[i]) j += 1;
+        return j - i;
+    }
+
+    pub fn next(r: *Rle, out: []u8) ?[]const u8 {
+        if (r.i >= r.words.len) return null;
+        var w: std.Io.Writer = .fixed(out);
+        const i = r.i;
+        const run = r.runAt(i);
+        if (run >= rle_run) {
+            w.print("{d}..{d}: {x:0>8} x{d}", .{ r.base + i, r.base + i + run - 1, r.words[i], run }) catch {};
+            r.i += run;
+            return w.buffered();
+        }
+        w.print("{d}:", .{r.base + i}) catch {};
+        var k: usize = 0;
+        while (k < 8 and r.i < r.words.len) : (k += 1) {
+            if (k > 0 and r.runAt(r.i) >= rle_run) break;
+            w.print(" {x:0>8}", .{r.words[r.i]}) catch {};
+            r.i += 1;
+        }
+        return w.buffered();
+    }
+
+    /// How many lines are left: for a "N more lines not shown" note.
+    pub fn remaining(r: Rle) usize {
+        var c = r;
+        var line: [96]u8 = undefined;
+        var n: usize = 0;
+        while (c.next(&line)) |_| n += 1;
+        return n;
+    }
+};
+
+test "list memory as lines: runs as one, the rest eight a line" {
+    var words: [64]u32 = @splat(0x20000000);
+    // A 33-word slot all one value: one line.
+    {
+        var r: Rle = .{ .words = words[0..33], .base = 2048 };
+        var line: [96]u8 = undefined;
+        try T.expectEqualStrings("2048..2080: 20000000 x33", r.next(&line).?);
+        try T.expect(r.next(&line) == null);
+    }
+    // The board's element, then its end word and free memory.
+    @memcpy(words[0..board.list1.len], &board.list1);
+    var r: Rle = .{ .words = &words, .base = 352 };
+    var line: [96]u8 = undefined;
+    try T.expectEqualStrings("352: 6000c004 00000000 4000fff0 0437077f 800001c2 03332000 3f800000 00000f00", r.next(&line).?);
+    try T.expectEqualStrings("360..383: b0b0b0b0 x24", r.next(&line).?);
+    try T.expectEqual(@as(usize, 1), r.remaining());
+    try T.expectEqualStrings("384..415: 20000000 x32", r.next(&line).?);
+    try T.expect(r.next(&line) == null);
+    // Short runs stay in a stretch; a long run breaks it.
+    const mixed = [_]u32{ 1, 1, 1, 2, 3, 3, 4, 4, 4, 4, 5 };
+    var m: Rle = .{ .words = &mixed, .base = 0 };
+    try T.expectEqualStrings("0: 00000001 00000001 00000001 00000002 00000003 00000003", m.next(&line).?);
+    try T.expectEqualStrings("6..9: 00000004 x4", m.next(&line).?);
+    try T.expectEqualStrings("10: 00000005", m.next(&line).?);
+    try T.expect(m.next(&line) == null);
 }
 
 pub const Summary = struct {
@@ -987,6 +1068,7 @@ pub const Doubt = enum {
     readback,
     asked,
     client_gone,
+    foreign,
 
     pub fn text(d: Doubt) []const u8 {
         return switch (d) {
@@ -998,6 +1080,7 @@ pub const Doubt = enum {
             .readback => "the list memory did not read back as written",
             .asked => "the compositor asked (the keep question was not answered yes, or it left the flips)",
             .client_gone => "the compositor went away while our list was shown",
+            .foreign => "list memory this driver does not own changed when its first list was written (put back as it was)",
         };
     }
 };
@@ -1006,6 +1089,26 @@ pub const Doubt = enum {
 /// Hz); the frame counter not moving for `stall_ms` is a fault.
 pub const frame_ms_max: u64 = 42;
 pub const stall_ms: u64 = 500;
+
+/// A frame at the board's 59.88 Hz, rounded up: the wait that lets the
+/// HVS read its lists once between two of ours.
+pub const frame_wait_ms: u64 = 17;
+/// Between the two read-backs of a list just written.
+pub const second_read_ms: u64 = 20;
+/// The repair: a word that did not read back is written again alone
+/// and read after each of these waits in turn, until it reads back.
+pub const repair_waits = [_]u64{ 0, 3, frame_wait_ms, 3 };
+/// The list memory outside our slots watched around the first write:
+/// words 0..guard_low-1 (where list memory aliased at 2048 or 1024
+/// words would land) and the adopted channel's live list.
+pub const guard_low: u32 = 64;
+
+/// How a list is written. `burst`: every word, then every word read
+/// back. `paced`: each word read back as soon as it is written. After a
+/// list whose words did not all read back, the next is paced, so one
+/// boot shows whether the way of writing matters (the board's first
+/// write, 2026-12-11, lost one word of a 33-word burst).
+pub const Discipline = enum { burst, paced };
 
 /// The driver's state machine: lists for two buffers in two formats,
 /// written to free list memory, then a flip per present by one register
@@ -1030,6 +1133,21 @@ pub fn Flipper(comptime Bus: type) type {
         last_count: u32 = 0,
         last_moved_ms: u64 = 0,
         flips: u64 = 0,
+        /// Lists attempted (installed or not): the first is said as the
+        /// first write and watched for aliasing.
+        slots_tried: u32 = 0,
+        /// The next list is written `paced` (a list before it did not
+        /// read back whole).
+        paced: bool = false,
+        /// How the last list attempted was written.
+        last_discipline: Discipline = .burst,
+        /// Memory outside our slots changed around the first write (and
+        /// was put back): something shown may have been touched.
+        foreign_changed: bool = false,
+        /// Each installed list's words: read back again before each
+        /// flip to it, so a list changed since (by anyone) is never
+        /// shown.
+        saved: [2][2][max_elem + 1]u32 = undefined,
 
         pub const State = enum { adopted, flipped, reverted };
         pub const Showing = struct { buf: u1, px: Pixels };
@@ -1047,33 +1165,283 @@ pub fn Flipper(comptime Bus: type) type {
             return channel(0, 0, f.bus.rd(f.reg(.status)), f.bus.rd(f.reg(.lptrs)), f.bus.rd(f.reg(.dl)));
         }
 
-        /// Write the list for (`buf`, `px`) at its slot and read it back.
+        /// Nothing shown was changed on this boot: no `lptrs` write was
+        /// ever made and no memory outside our slots changed. A trial
+        /// that ends so may be tried again (the driver removes its
+        /// marker).
+        pub fn untouched(f: *const Self) bool {
+            return f.flips == 0 and !f.foreign_changed;
+        }
+
+        const slot_max = max_elem + 1;
+        /// A bit per word of a slot.
+        const Mask = u64;
+        comptime {
+            std.debug.assert(slot_max <= 64);
+        }
+
+        fn memOff(i: u32) u32 {
+            return @intCast(dlist_start + @as(u64, i) * 4);
+        }
+
+        fn waitMs(f: *Self, ms: u64) void {
+            const t0 = f.bus.nowMs();
+            while (f.bus.nowMs() -% t0 < ms) f.bus.pause();
+        }
+
+        /// Read the slot at `at` into `got`; the words that differ from
+        /// `want`.
+        fn readBack(f: *Self, at: u32, want: []const u32, got: []u32) Mask {
+            var m: Mask = 0;
+            for (want, 0..) |w, i| {
+                got[i] = f.bus.rd(memOff(at + @as(u32, @intCast(i))));
+                if (got[i] != w) m |= @as(Mask, 1) << @intCast(i);
+            }
+            return m;
+        }
+
+        /// Log lines built a piece at a time, each under the log's 256
+        /// bytes, at most `max_lines`, then a count of what was left out.
+        const Lines = struct {
+            buf: [200]u8 = undefined,
+            len: usize = 0,
+            lines: u32 = 0,
+            left_out: u32 = 0,
+            const max_lines = 5;
+
+            fn add(l: *Lines, f: *Self, comptime fmt: []const u8, args: anytype) void {
+                var tmp: [128]u8 = undefined;
+                const piece = std.fmt.bufPrint(&tmp, fmt, args) catch return;
+                if (l.lines >= max_lines) {
+                    l.left_out += 1;
+                    return;
+                }
+                if (l.len + piece.len > 180) {
+                    l.flush(f);
+                    if (l.lines >= max_lines) {
+                        l.left_out += 1;
+                        return;
+                    }
+                    const indent = "  ";
+                    @memcpy(l.buf[0..indent.len], indent);
+                    l.len = indent.len;
+                }
+                @memcpy(l.buf[l.len..][0..piece.len], piece);
+                l.len += piece.len;
+            }
+            fn flush(l: *Lines, f: *Self) void {
+                if (l.len == 0) return;
+                f.bus.say("hvs: {s}", .{l.buf[0..l.len]});
+                l.lines += 1;
+                l.len = 0;
+            }
+            fn done(l: *Lines, f: *Self) void {
+                l.flush(f);
+                if (l.left_out != 0) f.bus.say("hvs:   ({d} more not shown)", .{l.left_out});
+            }
+        };
+
+        /// The words that differ, compactly: offset in the slot, word,
+        /// what was read, what was written.
+        fn sayMisses(f: *Self, comptime what: []const u8, at: u32, want: []const u32, got: []const u32, m: Mask) void {
+            if (m == 0) return;
+            var l: Lines = .{};
+            l.add(f, what ++ " of the list at {d}: {d} of {d} words differ:", .{ at, @popCount(m), want.len });
+            for (want, 0..) |w, i| {
+                if (m & (@as(Mask, 1) << @intCast(i)) == 0) continue;
+                l.add(f, " +{d} ({d}) read {x:0>8} wrote {x:0>8};", .{ i, at + i, got[i], w });
+            }
+            l.done(f);
+        }
+
+        /// Words as they stand, run-length compressed (`Rle`).
+        fn sayWords(f: *Self, comptime what: []const u8, at: u32, words: []const u32) void {
+            var r: Rle = .{ .words = words, .base = at };
+            var line: [96]u8 = undefined;
+            var n: u32 = 0;
+            while (n < 6) : (n += 1) {
+                const t = r.next(&line) orelse return;
+                f.bus.say("hvs: " ++ what ++ " {s}", .{t});
+            }
+            const more = r.remaining();
+            if (more != 0) f.bus.say("hvs: " ++ what ++ " ({d} more lines not shown)", .{more});
+        }
+
+        /// List memory outside our slots, read twice a frame apart
+        /// before the first write: words the HVS changes by itself (a
+        /// context word, say) are left out of the comparison after.
+        const Guard = struct {
+            idx: [guard_low + slot_max]u32 = undefined,
+            val: [guard_low + slot_max]u32 = undefined,
+            moving: [guard_low + slot_max]bool = undefined,
+            len: usize = 0,
+            fn add(g: *Guard, i: u32) void {
+                for (g.idx[0..g.len]) |j| if (j == i) return;
+                g.idx[g.len] = i;
+                g.len += 1;
+            }
+        };
+
+        fn guardTake(f: *Self, g: *Guard, at: u32, n: u32) void {
+            var i: u32 = 0;
+            while (i < guard_low) : (i += 1) if (i < at or i >= at + n) g.add(i);
+            i = f.a.head;
+            while (i <= f.a.head + f.a.n) : (i += 1) if (i < at or i >= at + n) g.add(i);
+            for (g.idx[0..g.len], 0..) |w, k| g.val[k] = f.bus.rd(memOff(w));
+            f.waitMs(frame_wait_ms);
+            var moved: u32 = 0;
+            var l: Lines = .{};
+            for (g.idx[0..g.len], 0..) |w, k| {
+                const v = f.bus.rd(memOff(w));
+                g.moving[k] = v != g.val[k];
+                if (g.moving[k]) {
+                    if (moved == 0) l.add(f, "words that changed by themselves in a frame (left out of the aliasing check):", .{});
+                    l.add(f, " {d} {x:0>8}->{x:0>8};", .{ w, g.val[k], v });
+                    moved += 1;
+                }
+                g.val[k] = v;
+            }
+            l.done(f);
+        }
+
+        /// Whether the guarded words changed; if they did, each is said,
+        /// written back as it was, and `foreign_changed` set.
+        fn guardCheck(f: *Self, g: *const Guard, comptime when: []const u8) bool {
+            var changed: [guard_low + slot_max]bool = @splat(false);
+            var now: [guard_low + slot_max]u32 = undefined;
+            var count: u32 = 0;
+            for (g.idx[0..g.len], 0..) |w, k| {
+                if (g.moving[k]) continue;
+                now[k] = f.bus.rd(memOff(w));
+                if (now[k] != g.val[k]) {
+                    changed[k] = true;
+                    count += 1;
+                }
+            }
+            if (count == 0) {
+                f.bus.say("hvs: aliasing check " ++ when ++ ": words 0..{d} and the live list at {d}..{d} unchanged", .{ guard_low - 1, f.a.head, f.a.head + f.a.n });
+                return false;
+            }
+            f.foreign_changed = true;
+            f.bus.urgent("hvs: LIST MEMORY THIS DRIVER DOES NOT OWN CHANGED " ++ when ++ ": {d} words of 0..{d} and the live list at {d}..{d}; putting them back as they were", .{ count, guard_low - 1, f.a.head, f.a.head + f.a.n });
+            var l: Lines = .{};
+            for (g.idx[0..g.len], 0..) |w, k| {
+                if (changed[k]) l.add(f, " {d} was {x:0>8} now {x:0>8};", .{ w, g.val[k], now[k] });
+            }
+            l.done(f);
+            var back: u32 = 0;
+            for (g.idx[0..g.len], 0..) |w, k| {
+                if (!changed[k]) continue;
+                f.bus.wr(memOff(w), g.val[k]);
+                if (f.bus.rd(memOff(w)) == g.val[k]) back += 1;
+            }
+            f.bus.urgent("hvs: put back: {d} of {d} read as they were; the trying marker stays", .{ back, count });
+            return true;
+        }
+
+        /// Write each word of `bad` again alone and read it back, up to
+        /// `repair_waits.len` times; said per word.
+        fn repair(f: *Self, at: u32, want: []const u32, bad: Mask) void {
+            var l: Lines = .{};
+            l.add(f, "repair at {d}, each word written again alone, read after 0 ms, 3 ms, a frame, 3 ms:", .{at});
+            for (want, 0..) |w, i| {
+                if (bad & (@as(Mask, 1) << @intCast(i)) == 0) continue;
+                const off = memOff(at + @as(u32, @intCast(i)));
+                var stuck: ?usize = null;
+                var last: u32 = 0;
+                for (repair_waits, 0..) |ms, t| {
+                    f.bus.wr(off, w);
+                    f.waitMs(ms);
+                    last = f.bus.rd(off);
+                    if (last == w) {
+                        stuck = t + 1;
+                        break;
+                    }
+                }
+                if (stuck) |t| {
+                    l.add(f, " word {d}: stuck on try {d};", .{ at + i, t });
+                } else l.add(f, " word {d}: never (reads {x:0>8});", .{ at + i, last });
+            }
+            l.done(f);
+        }
+
+        /// Write the list for (`buf`, `px`) at its slot and verify it.
         /// The list memory there is used by no channel, so this changes
-        /// nothing on the screen.
+        /// nothing on the screen. The evidence is gathered whole, not
+        /// stopped at the first mismatch: the slot's words before the
+        /// write; every word read back twice, 20 ms apart; around the
+        /// first list, the memory outside our slots (aliasing); a repair
+        /// of each word that did not read back, then a final check twice
+        /// a frame apart. The list is used only if it reads back whole
+        /// (at once, or at the final check after the repair).
         pub fn install(f: *Self, buf: u1, px: Pixels, addr: u64, pitch: u32) bool {
-            if (f.state == .reverted) return false;
-            var words: [max_elem + 1]u32 = undefined;
+            if (f.state == .reverted or f.foreign_changed) return false;
+            var words: [slot_max]u32 = undefined;
             const n = buildList(f.a, &words, addr, px, pitch) orelse {
                 f.bus.say("hvs: no list for buffer {d} ({s}) at {x}: past the HVS's 40-bit reach or a bad row length", .{ buf, @tagName(px), addr });
                 return false;
             };
+            const want = words[0..n];
             const at = f.base + (@as(u32, buf) * 2 + @intFromEnum(px)) * list_slot;
+            const first = f.slots_tried == 0;
+            f.slots_tried += 1;
+            const disc: Discipline = if (f.paced) .paced else .burst;
+            f.last_discipline = disc;
+            var got: [slot_max]u32 = undefined;
+            for (0..n) |i| got[i] = f.bus.rd(memOff(at + @as(u32, @intCast(i))));
             // The first write to the controller: said, and kept on the
             // disk, before it is made. The later lists are only said.
-            const first = std.mem.allEqual(u32, &.{ f.lists[0][0], f.lists[0][1], f.lists[1][0], f.lists[1][1] }, 0);
             if (first) {
-                f.bus.mark("hvs: FIRST WRITE: the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words of free list memory, not yet shown", .{ buf, @tagName(px), addr, pitch, at, n });
-            } else f.bus.say("hvs: writing the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words, not yet shown", .{ buf, @tagName(px), addr, pitch, at, n });
-            for (0..n) |i| f.bus.wr(@intCast(dlist_start + (at + i) * 4), words[i]);
-            for (0..n) |i| {
-                const back = f.bus.rd(@intCast(dlist_start + (at + i) * 4));
-                if (back != words[i]) {
-                    f.bus.say("hvs: list word {d} reads back {x:0>8}, {x:0>8} was written; that list is not used", .{ at + i, back, words[i] });
-                    return false;
-                }
+                f.bus.mark("hvs: FIRST WRITE: the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words of free list memory, not yet shown; written as a {s}", .{ buf, @tagName(px), addr, pitch, at, n, if (disc == .burst) "burst" else "word at a time" });
+            } else f.bus.say("hvs: writing the list for buffer {d} ({s}, address {x}, {d} bytes a row) at word {d}: {d} words, not yet shown; {s}", .{ buf, @tagName(px), addr, pitch, at, n, if (disc == .burst) "a burst" else "a word at a time, each read back at once" });
+            f.sayWords("before, words", at, got[0..n]);
+            var guard: Guard = .{};
+            if (first) f.guardTake(&guard, at, n);
+
+            var at_once: Mask = 0;
+            switch (disc) {
+                .burst => for (want, 0..) |w, i| f.bus.wr(memOff(at + @as(u32, @intCast(i))), w),
+                .paced => for (want, 0..) |w, i| {
+                    const off = memOff(at + @as(u32, @intCast(i)));
+                    f.bus.wr(off, w);
+                    got[i] = f.bus.rd(off);
+                    if (got[i] != w) at_once |= @as(Mask, 1) << @intCast(i);
+                },
+            }
+            if (disc == .paced) {
+                if (at_once == 0) f.bus.say("hvs: every word read back as written at once", .{}) else f.sayMisses("read at once, a word at a time,", at, want, got[0..n], at_once);
+            }
+            const m1 = f.readBack(at, want, got[0..n]);
+            f.sayMisses("read-back 1", at, want, got[0..n], m1);
+            f.waitMs(second_read_ms);
+            const m2 = f.readBack(at, want, got[0..n]);
+            f.sayMisses("read-back 2, 20 ms later,", at, want, got[0..n], m2);
+            if (m1 == 0 and m2 == 0) f.bus.say("hvs: the list at {d} read back as written, twice, 20 ms apart", .{at});
+            if (first and f.guardCheck(&guard, "around the first write")) return false;
+
+            var clean = m1 == 0 and m2 == 0;
+            if (!clean) {
+                f.repair(at, want, m1 | m2);
+                const v1 = f.readBack(at, want, got[0..n]);
+                f.sayMisses("final check 1", at, want, got[0..n], v1);
+                f.waitMs(frame_wait_ms);
+                const v2 = f.readBack(at, want, got[0..n]);
+                f.sayMisses("final check 2, a frame later,", at, want, got[0..n], v2);
+                clean = v1 == 0 and v2 == 0;
+                if (clean) f.bus.say("hvs: final check of the list at {d}: read back whole twice, a frame apart", .{at});
+                if (first and f.guardCheck(&guard, "after the repair")) return false;
+            }
+            if (!f.paced and (at_once | m1 | m2) != 0) {
+                f.paced = true;
+                f.bus.say("hvs: the next list is written a word at a time, each word read back at once, to compare with this {s}", .{if (disc == .burst) "burst" else "one"});
+            }
+            if (!clean) {
+                f.bus.say("hvs: the list at {d} did not read back whole; that list is not used", .{at});
+                return false;
             }
             f.lists[buf][@intFromEnum(px)] = at;
             f.lens[buf][@intFromEnum(px)] = n;
+            @memcpy(f.saved[buf][@intFromEnum(px)][0..n], want);
             f.bus.say("hvs: list {d}/{s} at word {d}: {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} ... end {x:0>8}", .{ buf, @tagName(px), at, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[n - 1] });
             return true;
         }
@@ -1105,6 +1473,17 @@ pub fn Flipper(comptime Bus: type) type {
             const head = f.lists[buf][@intFromEnum(px)];
             if (head == 0) return .refused;
             const len = f.lens[buf][@intFromEnum(px)];
+            // The list as installed, still: a word changed since (the
+            // firmware writing list memory it thinks free, say) would be
+            // shown, so it is never flipped to.
+            var got: [slot_max]u32 = undefined;
+            const want = f.saved[buf][@intFromEnum(px)][0..len];
+            const changed = f.readBack(head, want, got[0..len]);
+            if (changed != 0) {
+                f.sayMisses("before the flip, a read", head, want, got[0..len], changed);
+                f.bus.say("hvs: the list at {d} changed after it was verified; it is not shown", .{head});
+                return f.fallBack(.readback);
+            }
             const value = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
             if (f.flips == 0) {
                 f.bus.mark("hvs: FIRST FLIP: channel {d} lptrs {x:0>8} -> {x:0>8} (buffer {d}, {s}); if the screen goes black here, power off and on: the next boot is the firmware's", .{ f.a.channel, f.a.fw_lptrs, value, buf, @tagName(px) });
@@ -1225,6 +1604,8 @@ pub const Model = struct {
     next_frame: u64 = 16,
     frame_ms: u64 = 16,
     writes: u32 = 0,
+    /// Words written to list memory since the last list memory read.
+    burst: u32 = 0,
     fault: Fault = .{},
     /// For the tests: every line said, kept.
     log: ?*std.ArrayList(u8) = null,
@@ -1241,8 +1622,35 @@ pub const Model = struct {
         error_clears: bool = false,
         /// List memory from this word reads back wrong.
         bad_word: ?u32 = null,
+        /// List memory words written back to back (no list memory read
+        /// between) are counted, and the one that makes the count this
+        /// is dropped: one reading of the board's first write
+        /// (2026-12-11), which lost the 21st word of a 33-word burst.
+        drop_burst: ?u32 = null,
+        /// A word whose writes never land.
+        stuck_word: ?u32 = null,
+        /// The memory is really this many words, repeated: word i is
+        /// word i mod this (an aliasing fault).
+        alias_words: ?u32 = null,
+        /// The HVS writes the shown list's context word (position 3)
+        /// at each frame, as vc4 says it does.
+        live_context: bool = false,
         frames: u64 = 0,
     };
+
+    /// Fill list memory from `lists_from` on with `v` (the board's free
+    /// memory read back `20000000` where a write was lost).
+    pub fn prefillFree(m: *Model, v: u32) void {
+        @memset(m.mem[lists_from..], v);
+    }
+
+    /// The board's readback fault of 2026-12-11, as one hypothesis
+    /// reproduces it: free memory holding `20000000`, the 21st word of
+    /// a burst lost.
+    pub fn boardReadback(m: *Model) void {
+        m.prefillFree(0x20000000);
+        m.fault.drop_burst = 21;
+    }
 
     pub fn fromBoard() Model {
         var m: Model = .{};
@@ -1280,8 +1688,10 @@ pub const Model = struct {
 
     pub fn rd(m: *Model, off: u32) u32 {
         if (off >= dlist_start) {
-            const i = (off - dlist_start) / 4;
+            m.burst = 0;
+            var i = (off - dlist_start) / 4;
             if (i >= m.mem.len) return 0;
+            if (m.fault.alias_words) |a| i %= a;
             if (m.fault.bad_word) |b| if (i >= b) return m.mem[i] ^ 1;
             return m.mem[i];
         }
@@ -1292,7 +1702,11 @@ pub const Model = struct {
     pub fn wr(m: *Model, off: u32, v: u32) void {
         m.writes += 1;
         if (off >= dlist_start) {
-            const i = (off - dlist_start) / 4;
+            var i = (off - dlist_start) / 4;
+            m.burst += 1;
+            if (m.fault.drop_burst) |d| if (m.burst == d) return;
+            if (m.fault.stuck_word) |w| if (i == w) return;
+            if (m.fault.alias_words) |a| i %= a;
             if (i < m.mem.len) m.mem[i] = v;
             return;
         }
@@ -1334,6 +1748,7 @@ pub const Model = struct {
             if (m.fault.ignore_lptrs) continue;
             const head = m.regs[chanReg(.c, c, .lptrs) / 4] & 0xfff;
             m.regs[chanReg(.c, c, .dl) / 4] = head;
+            if (m.fault.live_context and m.mem[head] & ctl0_valid != 0 and head + 4 < m.mem.len) m.mem[head + 4] +%= 1;
             if (m.fault.error_on_8888) {
                 const wk = walk(&m.mem, head);
                 var deep = false;
@@ -1682,4 +2097,181 @@ test "every write is said before it is made" {
     const flip_at = std.mem.indexOf(u8, text, "hvs: FIRST FLIP: channel 1 lptrs 00000160 -> 00000800").?;
     const revert_at = std.mem.indexOf(u8, text, "hvs: REVERT").?;
     try T.expect(first < flip_at and flip_at < revert_at);
+}
+
+/// A model that keeps its log, and the driver's lists on it, for the
+/// install tests.
+const Logged = struct {
+    lines: std.ArrayList(u8) = .empty,
+    m: Model,
+
+    fn init(m: Model) Logged {
+        return .{ .m = m };
+    }
+    fn attach(l: *Logged) void {
+        l.m.log = &l.lines;
+        l.m.log_gpa = T.allocator;
+    }
+    fn deinit(l: *Logged) void {
+        l.lines.deinit(T.allocator);
+    }
+    fn has(l: *const Logged, want: []const u8) bool {
+        return std.mem.indexOf(u8, l.lines.items, want) != null;
+    }
+    fn expect(l: *const Logged, want: []const u8) !void {
+        if (!l.has(want)) {
+            std.debug.print("not in the log: \"{s}\"\n--- log ---\n{s}\n", .{ want, l.lines.items });
+            return error.NotLogged;
+        }
+    }
+    fn flipper(l: *Logged) Flipper(Model) {
+        var mem: [max_mem_words]u32 = undefined;
+        const s = snapshot(&l.m, &mem).?;
+        return Flipper(Model).init(&l.m, adopt(s, &mem, board.screen).ok, freeSpace(s, &mem, 4 * list_slot).?);
+    }
+};
+
+test "install on a clean board: one burst a list, read back twice, nothing repaired" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.attach();
+    var f = l.flipper();
+    const w0 = l.m.writes;
+    try T.expect(f.install(0, .rgb565, buf_a, 3840));
+    try T.expect(f.install(1, .rgb565, buf_b, 3840));
+    // Exactly the list's words, once each: no repair, no put-back.
+    try T.expectEqual(w0 + 2 * 33, l.m.writes);
+    try T.expectEqual(Discipline.burst, f.last_discipline);
+    try T.expect(!f.paced and !f.foreign_changed and f.untouched());
+    try l.expect("hvs: FIRST WRITE: the list for buffer 0 (rgb565, address 2a000000, 3840 bytes a row) at word 2048: 33 words of free list memory, not yet shown; written as a burst");
+    try l.expect("hvs: before, words 2048..2080: 00000000 x33");
+    try l.expect("hvs: aliasing check around the first write: words 0..63 and the live list at 352..384 unchanged");
+    try l.expect("hvs: the list at 2048 read back as written, twice, 20 ms apart");
+    try T.expect(!l.has("repair"));
+    try T.expect(!l.has("differ"));
+    // The aliasing check is the first list's only.
+    try T.expectEqual(@as(usize, 1), std.mem.count(u8, l.lines.items, "aliasing check"));
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    try T.expect(!f.untouched());
+}
+
+test "the board's readback: a lost burst word is repaired and the list used; the next list is paced and clean" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.m.boardReadback();
+    l.attach();
+    var f = l.flipper();
+    try T.expect(f.install(0, .rgb565, buf_a, 3840));
+    try l.expect("hvs: before, words 2048..2080: 20000000 x33");
+    try l.expect("hvs: read-back 1 of the list at 2048: 1 of 33 words differ: +20 (2068) read 20000000 wrote b0b0b0b0;");
+    try l.expect("hvs: read-back 2, 20 ms later, of the list at 2048: 1 of 33 words differ: +20 (2068)");
+    try l.expect("unchanged");
+    try l.expect(" word 2068: stuck on try 1;");
+    try l.expect("hvs: final check of the list at 2048: read back whole twice, a frame apart");
+    try l.expect("hvs: the next list is written a word at a time, each word read back at once, to compare with this burst");
+    try T.expect(f.paced);
+    try T.expectEqual(@as(u32, 2048), f.lists[0][0]);
+    // The next list: a word at a time, and with this fault nothing is lost.
+    try T.expect(f.install(1, .rgb565, buf_b, 3840));
+    try T.expectEqual(Discipline.paced, f.last_discipline);
+    try l.expect("a word at a time, each read back at once");
+    try l.expect("hvs: every word read back as written at once");
+    try l.expect("hvs: the list at 2176 read back as written, twice, 20 ms apart");
+    // And the lists work.
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    try T.expectEqual(buf_a, l.m.scanout(1).?.addr);
+    try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+    try T.expectEqual(buf_b, l.m.scanout(1).?.addr);
+}
+
+test "a word that never sticks: that list is not used, nothing shown changed, the paced list after is evidence" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.m.prefillFree(0x20000000);
+    l.m.fault.stuck_word = 2068;
+    l.attach();
+    var f = l.flipper();
+    try T.expect(!f.install(0, .rgb565, buf_a, 3840));
+    try l.expect(" word 2068: never (reads 20000000);");
+    try l.expect("hvs: final check 1 of the list at 2048: 1 of 33 words differ");
+    try l.expect("hvs: final check 2, a frame later, of the list at 2048: 1 of 33 words differ");
+    try l.expect("hvs: the list at 2048 did not read back whole; that list is not used");
+    try T.expectEqual(@as(u32, 0), f.lists[0][0]);
+    try T.expect(f.untouched());
+    try T.expectEqual(Discipline.burst, f.last_discipline);
+    // The one more list the driver writes, paced, for the comparison.
+    try T.expect(f.install(1, .rgb565, buf_b, 3840));
+    try T.expectEqual(Discipline.paced, f.last_discipline);
+    // Declined: lptrs never written, so the marker may go.
+    try T.expectEqual(Out.refused, f.flip(0, .rgb565));
+    try T.expect(f.revert(.readback));
+    try T.expect(f.untouched());
+    try T.expectEqual(@as(u32, 0x160), l.m.regs[chanReg(.c, 1, .lptrs) / 4]);
+    try T.expectEqual(@as(u64, 0x3f80_0000), l.m.scanout(1).?.addr);
+}
+
+test "aliasing: memory the driver does not own changed is said, put back, and nothing more is written" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    // The memory is 2048 words, repeated: our slot at 2048 is words 0..32
+    // (31 of them change: word 1 is 0 in the list too, and 32 is already
+    // the end word channel 0 runs).
+    l.m.fault.alias_words = 2048;
+    var before: [guard_low]u32 = undefined;
+    @memcpy(&before, l.m.mem[0..guard_low]);
+    l.attach();
+    var f = l.flipper();
+    try T.expect(!f.install(0, .rgb565, buf_a, 3840));
+    try T.expect(f.foreign_changed and !f.untouched());
+    // The read-back alone could not tell: it reads the same words.
+    try l.expect("hvs: the list at 2048 read back as written, twice, 20 ms apart");
+    try l.expect("hvs: LIST MEMORY THIS DRIVER DOES NOT OWN CHANGED around the first write: 31 words of 0..63 and the live list at 352..384; putting them back as they were");
+    try l.expect(" 0 was 00000000 now 6000c004;");
+    try l.expect("hvs: put back: 31 of 31 read as they were; the trying marker stays");
+    try T.expectEqualSlices(u32, &before, l.m.mem[0..guard_low]);
+    // The firmware's list is as it was, and nothing more is written.
+    try T.expectEqualSlices(u32, board.list1[0..], l.m.mem[board.list1_at..][0..board.list1.len]);
+    const w = l.m.writes;
+    try T.expect(!f.install(1, .rgb565, buf_b, 3840));
+    try T.expect(f.revert(.foreign));
+    try T.expectEqual(w, l.m.writes);
+    try T.expect(!f.untouched());
+}
+
+test "a context word the HVS writes by itself is left out of the aliasing check" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.m.fault.live_context = true;
+    l.attach();
+    var f = l.flipper();
+    try T.expect(f.install(0, .rgb565, buf_a, 3840));
+    try l.expect("hvs: words that changed by themselves in a frame (left out of the aliasing check): 356 ");
+    try l.expect("unchanged");
+    try T.expect(!f.foreign_changed);
+}
+
+test "a list changed after it was verified is never flipped to" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.attach();
+    var f = l.flipper();
+    try T.expect(f.install(0, .rgb565, buf_a, 3840));
+    try T.expect(f.install(1, .rgb565, buf_b, 3840));
+    // Someone writes our list memory after the check.
+    l.m.mem[2048 + 20] = 0x20000000;
+    try T.expectEqual(Out.reverted, f.flip(0, .rgb565));
+    try l.expect("hvs: before the flip, a read of the list at 2048: 1 of 33 words differ: +20 (2068) read 20000000 wrote b0b0b0b0;");
+    try T.expectEqual(@as(u32, 0x160), l.m.regs[chanReg(.c, 1, .lptrs) / 4]);
+    try T.expect(f.untouched());
+    // Once flipped, the same check sends the screen back to the firmware.
+    var l2 = Logged.init(Model.fromBoard());
+    defer l2.deinit();
+    var f2 = l2.flipper();
+    try T.expect(f2.install(0, .rgb565, buf_a, 3840));
+    try T.expect(f2.install(1, .rgb565, buf_b, 3840));
+    try T.expectEqual(Out.shown, f2.flip(0, .rgb565));
+    l2.m.mem[2176 + 6] ^= 0x1000;
+    try T.expectEqual(Out.reverted, f2.flip(1, .rgb565));
+    try T.expectEqual(@as(u64, 0x3f80_0000), l2.m.scanout(1).?.addr);
+    try T.expect(!f2.untouched());
 }

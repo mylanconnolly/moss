@@ -29,9 +29,17 @@
 //! Its arg bit 0: no hardware, but `lib/hvs.zig`'s software model of
 //! the board's controller, reshaped to the compositor's screen (the
 //! QEMU drill's flip target: the whole driver, against the model). Bit
-//! 1: hold at 5-6-5 (the 32-bit step off: the `hvs565` trial). Bits 8
-//! and up (the model only): the frame counter stops after that many
-//! flips, to drill the watch's revert.
+//! 1: hold at 5-6-5 (the 32-bit step off: the `hvs565` trial). Bit 2
+//! (the model only): the board's readback of 2026-12-11 as the model
+//! plays it (free memory holding 20000000, the 21st word of a burst
+//! lost), so the repair is drilled. Bits 8 and up (the model only): the
+//! frame counter stops after that many flips, to drill the watch's
+//! revert.
+//!
+//! A try that ends before anything shown changed (no `lptrs` write,
+//! and no list memory outside its own slots touched) removes its
+//! marker, and says so: nothing it did needs a power cycle to undo, so
+//! the next `try=hvs` boot may try again. Every other end keeps it.
 //!
 //! DMA: the HVS reads its planes by physical address and `iommu@5200`,
 //! which sits in front of it, is left as the firmware left it
@@ -148,6 +156,7 @@ const client_badge: u64 = 1;
 var fake_mode = false;
 var deep_allowed = true;
 var stall_after_flips: u64 = 0;
+var model_readback = false;
 
 var mmio: Mmio = .{ .va = 0 };
 var fake: Fake = undefined;
@@ -235,6 +244,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     if (fake_mode) {
         fake = .{ .m = hvs.Model.forScreen(scr), .t0 = usys.nowMs() };
         if (stall_after_flips != 0) sayf("hvs: (model) the frame counter will stop after {d} flips", .{stall_after_flips});
+        if (model_readback) {
+            fake.m.boardReadback();
+            sayf("hvs: (model) free list memory holds 20000000 and the 21st word of a burst is lost, as the board's first write was", .{});
+        }
     }
     const snap = (if (fake_mode) hvs.snapshot(&fake, &mem) else hvs.snapshot(&mmio, &mem)) orelse {
         const v = if (fake_mode) fake.m.rd(hvs.r_version) else mmio.rd(hvs.r_version);
@@ -297,12 +310,39 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     adopted = true;
     scr_w = scr.w;
     scr_h = scr.h;
-    var ok = true;
-    for (0..2) |i| {
-        ok = ok and install(@intCast(i), .rgb565, bufs[i].dev, scr.w * 2);
-        if (deep_allowed) ok = ok and install(@intCast(i), .xrgb8888, bufs[i].dev, scr.w * 4);
+    // Every list is verified whole (lib/hvs.zig, `install`). One that
+    // is not usable ends the try, but not before one more list, when
+    // that one was a burst: the next is written a word at a time, and
+    // its outcome says whether the way of writing is what failed.
+    const slots = [_]struct { buf: u1, px: hvs.Pixels }{
+        .{ .buf = 0, .px = .rgb565 },  .{ .buf = 0, .px = .xrgb8888 },
+        .{ .buf = 1, .px = .rgb565 },  .{ .buf = 1, .px = .xrgb8888 },
+    };
+    var failed = false;
+    for (slots) |sl| {
+        if (sl.px == .xrgb8888 and !deep_allowed) continue;
+        const row: u32 = scr.w * sl.px.bytes();
+        if (install(sl.buf, sl.px, bufs[sl.buf].dev, row)) {
+            if (failed) {
+                sayf("hvs: that list, written a word at a time, read back whole where the burst before it did not", .{});
+                break;
+            }
+            continue;
+        }
+        if (foreign()) break;
+        if (failed) {
+            sayf("hvs: that list, written a word at a time, did not read back whole either", .{});
+            break;
+        }
+        failed = true;
+        if (lastDiscipline() != .burst) break;
+        sayf("hvs: one more list, a word at a time, for the comparison; the try ends after it whatever it shows", .{});
     }
-    if (!ok) {
+    if (foreign()) {
+        revert(.foreign);
+        return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.foreign) } };
+    }
+    if (failed) {
         revert(.readback);
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.readback) } };
     }
@@ -317,6 +357,18 @@ fn noBuffers(pages: u64) shared.FlipResp {
 
 fn install(buf: u1, px: hvs.Pixels, addr: u64, pitch: u32) bool {
     return if (fake_mode) flip_fake.install(buf, px, addr, pitch) else flip_real.install(buf, px, addr, pitch);
+}
+
+fn foreign() bool {
+    return if (fake_mode) flip_fake.foreign_changed else flip_real.foreign_changed;
+}
+
+fn lastDiscipline() hvs.Discipline {
+    return if (fake_mode) flip_fake.last_discipline else flip_real.last_discipline;
+}
+
+fn untouched() bool {
+    return if (fake_mode) flip_fake.untouched() else flip_real.untouched();
 }
 
 fn state() hvs.Flipper(Mmio).State {
@@ -350,9 +402,23 @@ fn flip(index: u64, px_word: u64) shared.FlipResp {
     };
 }
 
+var marker_settled = false;
+
+/// The firmware's list back (lib/hvs.zig, `revert`), and the marker
+/// settled once: removed when nothing shown was changed (no `lptrs`
+/// write, no memory outside our slots), kept otherwise.
 fn revert(why: hvs.Doubt) void {
     if (!adopted) return;
     _ = if (fake_mode) flip_fake.revert(why) else flip_real.revert(why);
+    if (marker_settled) return;
+    marker_settled = true;
+    if (!untouched()) {
+        if (foreign()) warnf("hvs: the trying marker stays: list memory this driver does not own was changed (and put back); the next try touches nothing until state/display/trying.msh is removed", .{});
+        return;
+    }
+    if (clearMarker()) {
+        warnf("hvs: the trying marker is removed: nothing shown was changed (lptrs never written), so a later try=hvs boot may try again", .{});
+    } else warnf("hvs: nothing shown was changed, but the trying marker could not be removed; remove state/display/trying.msh to try again", .{});
 }
 
 fn watch() void {
@@ -370,6 +436,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     fake_mode = arg & 1 != 0;
     deep_allowed = arg & 2 == 0;
     stall_after_flips = arg >> 8;
+    model_readback = arg & 4 != 0;
     if (fake_mode) mark_ms = 100;
     const setup = boot.take(chan_h);
     view = setup.cap(.view);

@@ -19,9 +19,12 @@
 //! is a short record and the detail is in the log. `call (dial
 //! hvsprobe)? { force: true }` reads the HVS although the firmware says
 //! its clock is off, a stage at a time with a pause between, and
-//! `{ force: true, pixelvalve: true }` reads the pixel valves last too. It stays up after
-//! (exiting would read as a failure to init) and looks again on every
-//! call.
+//! `{ force: true, pixelvalve: true }` reads the pixel valves last too.
+//! `mem: true` beside `force` logs the whole display list memory as it
+//! is read (`hvs: mem` lines, runs of equal words as one line, at most
+//! 96 lines), to show what free list memory holds on a normal boot. It
+//! stays up after (exiting would read as a failure to init) and looks
+//! again on every call.
 //!
 //! The order is the safe one. The HVS is read only when the firmware
 //! says it is showing a picture through it; the clocks and the EDID
@@ -189,6 +192,7 @@ fn look(o: hvs.Options) Summary {
     const words: u32 = if (cxm == 0 or cxm > room) room else cxm;
     const nmem = @min(words, mem.len);
     for (0..nmem) |i| mem[i] = rd(hvs_va, hvs.dlist_start + i * 4);
+    if (o.mem) dumpMem(mem[0..nmem]);
 
     var ch_info: [hvs.channels]hvs.Channel = undefined;
     for (0..hvs.channels) |ci| {
@@ -290,6 +294,25 @@ fn look(o: hvs.Options) Summary {
     }
     say("hvs: done; nothing was written", .{});
     return s;
+}
+
+/// The most lines `mem: true` writes: the whole memory is 4096 words,
+/// and the log keeper writes every line to the disk.
+const mem_lines_max = 96;
+
+/// The display list memory as read, every word, run-length compressed
+/// (`hvs.Rle`: `A..B: VALUE xN` for a run, eight words a line else).
+fn dumpMem(words: []const u32) void {
+    say("hvs: mem: the whole display list memory, {d} words, as read (A..B: VALUE xN is a run of N equal words, A and B included)", .{words.len});
+    var r: hvs.Rle = .{ .words = words, .base = 0 };
+    var line: [96]u8 = undefined;
+    var n: u32 = 0;
+    while (n < mem_lines_max) : (n += 1) {
+        const t = r.next(&line) orelse return;
+        say("hvs: mem {s}", .{t});
+    }
+    const more = r.remaining();
+    if (more != 0) say("hvs: mem: {d} more lines not shown (from word {d})", .{ more, r.i });
 }
 
 /// Block 0 of the monitor's EDID through the firmware's driver, to the

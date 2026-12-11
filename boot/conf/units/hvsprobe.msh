@@ -7,7 +7,8 @@
 # although the firmware says its clock is off (a stage at a time; the
 # risk is a freeze, then a power cycle, nothing persists):
 # `call (dial hvsprobe)? { force: true }`, with `pixelvalve: true` beside
-# `force` for the pixel valves last.
+# `force` for the pixel valves last, and `mem: true` beside `force` for
+# the whole display list memory in the log (`hvs: mem` lines).
 # The kernel maps the `hvs` and `pixelvalve` devices read-only for it
 # (mmio_read_only). The display driver's trials (hvs.msh, hvs565.msh)
 # hold `hvs` read-write, and init never has it up beside them (their

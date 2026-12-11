@@ -372,11 +372,29 @@ design below is part of each stage, not an extra).
   (today `update` writes only the kernel and the flags); turned on by
   tryboot first. If stage 2 lands soon this is moot: the driver's own
   buffers are 32-bit.
-- *Stage 2: adopt the HVS, page flip. BUILT and drilled (2026-12-11),
-  NOT YET RUN ON THE BOARD* (DESIGN, "The Pi's display controller,
-  stage 2"; layers (1) and (2) above are built, the marker used from
-  the first trial, and the driver reaches the screen by a late give
-  because the marker's volume asks its passphrase on that screen).
+- *Stage 2: adopt the HVS, page flip. BUILT and drilled (2026-12-11);
+  the first trial on the board DECLINED at its first write* (DESIGN,
+  "The Pi's display controller, stage 2"; layers (1) and (2) above are
+  built, the marker used from the first trial, and the driver reaches
+  the screen by a late give because the marker's volume asks its
+  passphrase on that screen). The board's first trial (2026-12-11)
+  adopted channel 1 exactly as the probe said, then the first list
+  (33 words at 2048) read back whole but for word 2068 (offset 20:
+  `20000000` where `b0b0b0b0` was written); declined, picture
+  unharmed, cause NOT KNOWN (DESIGN, "The board's first trial", has
+  the four readings). The driver now gathers the evidence instead of
+  stopping: the slot before the write, two read-backs with every
+  mismatch, an aliasing guard on words 0..63 and the live list (put
+  back and the marker kept if they changed), a repair of up to four
+  single writes a word, a final check twice a frame apart (the list
+  used only then), the next slot written a word at a time for the
+  comparison, and every list read back again before its flip. A
+  decline before `lptrs` was written removes the marker itself. **For
+  the next trial**, the same `boot-flags-next "try=hvs"` (and, on a
+  normal boot first if wanted, `call (dial hvsprobe)? { force: true,
+  mem: true }` for the whole list memory as `hvs: mem` lines); send
+  every `hvs:` line from `FIRST WRITE` to `ready`/`reverted`, and the
+  `gpu:` lines after.
   The driver `hvsdrv` holds `hvs` alone (no pixel valve, no
   `NOTIFY_DISPLAY_DONE`: the adopted pipeline is the firmware's own);
   two `dma_shm` buffers; lists at words 2048..2304; one `lptrs` write a

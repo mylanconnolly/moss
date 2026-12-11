@@ -35,6 +35,8 @@ const Spec = struct {
     extra3: ?[]const u8 = null,
     /// A fifth.
     extra4: ?[]const u8 = null,
+    /// A sixth.
+    extra5: ?[]const u8 = null,
     /// A line the log must NOT carry (a program told to keep quiet).
     absent: ?[]const u8 = null,
     /// For panic-path tests, "KERNEL PANIC" is the point, not a failure.
@@ -189,7 +191,7 @@ const specs = [_]Spec{
     // to drawing as before, on the same boot. `debug=gfx` checks the
     // buffer on the screen against the composed picture after each
     // burst: no stale pixel across flips.
-    .{ .name = "flipfake", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gfx: verify flip clean", .extra3 = "gpu: back on the screen as before (the driver put the firmware's picture back", .extra4 = "gpu: 32 bits a pixel through the flips", .absent = "gfx: verify flip STALE", .append = "profile=flipfake debug=gfx", .timeout_s = 240 },
+    .{ .name = "flipfake", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gfx: verify flip clean", .extra3 = "gpu: back on the screen as before (the driver put the firmware's picture back", .extra4 = "gpu: 32 bits a pixel through the flips", .extra5 = "hvs: repair at 2048, each word written again alone, read after 0 ms, 3 ms, a frame, 3 ms: word 2068: stuck on try 1;", .absent = "gfx: verify flip STALE", .append = "profile=flipfake debug=gfx", .timeout_s = 240 },
     // The one-boot trial (`try=NAME`, `trial: NAME`), three boots of one
     // disk with the runner as the firmware: each boot's arguments are
     // the boot partition's cmdline.txt. See runTrial.
@@ -9203,7 +9205,9 @@ fn watch(log_path: []const u8, spec: Spec, extra: ?[]const u8, polls: *u64) Verd
             std.mem.indexOf(u8, content, spec.extra3.?) != null;
         const have_extra4 = spec.extra4 == null or
             std.mem.indexOf(u8, content, spec.extra4.?) != null;
-        if (have_pass and have_extra and have_always and have_extra2 and have_extra3 and have_extra4) return .{ .ok = true };
+        const have_extra5 = spec.extra5 == null or
+            std.mem.indexOf(u8, content, spec.extra5.?) != null;
+        if (have_pass and have_extra and have_always and have_extra2 and have_extra3 and have_extra4 and have_extra5) return .{ .ok = true };
 
         if (n * poll_ms / 1000 > spec.timeout_s) {
             return .{ .ok = false, .why = "timeout" };
