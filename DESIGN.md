@@ -11227,6 +11227,51 @@ chose; the zone is resolved by whoever owns the surface (the bar for a
 session, the form before one, the serial shell for the console), and a
 default left to whatever a shared service last held is UTC by accident.
 
+**The flogin hang that followed it (2026-12-11), and what it was
+not.** After this landed, the `flogin` drill hung now and then under
+load: `no login prompt on node 2`, then the 60 s dump. The dump looked
+like a lost wake in the console driver: `cons` parked on its own
+notification with no bits latched, and usersvc's console thread waiting
+on `chan#9` with a request delivered and not answered (`pending=1`
+counts a received call awaiting its reply, not a queued one). It was
+neither the zone nor a lost wake. `ConsReq.zone` is sent only by the
+serial line's shell, and the drill's node 2 has none; its prompt is
+usersvc's, which never sends it. The `cons` driver was in `read`,
+correctly waiting for a line. The prompt had been written, and QEMU
+threw it away: a virtconsole with nobody connected to its chardev
+drops what the guest writes. The runner listened to node 2's console
+only after node 1 had published its session manager, and in the
+failing runs node 2 reached its prompt first. The two nodes' logs
+share a wall clock: node 2's `login prompts on 1 consoles` before node
+1's `usersvc: published to the pool`, in every failing run and in
+none that passed. The race dates from the drill's first day
+(2026-09-03). This change moved boot timings and made it more
+frequent, and the soak that found it ran four copies at once. A runner
+that listens late reproduces the hang every time, with the same dump.
+The fix is in the runner: node 2's chardev is `wait=on`, so the
+machine does not start until the drill is listening (the `login`
+drill's two consoles too), and `listenConsole` fails with `the console
+was listened to only after the guest wrote its login prompt` if the
+order is ever lost again. The same late listener with the check in
+place fails in seconds with that line instead of hanging for a minute.
+
+Each console driver's handling of the request was checked on the way.
+All six answer it. `uart` takes the zone or refuses it with code 5.
+`cons`, `term`, `passform`, `inputsvc` and `usbhid` refuse it with
+code 4. Each drops the page's cap on every path. On the Pi the serial
+shell's sign-in prompt does come after `consoleZone`: one settings
+read, one read of tz.db and one call that `uart` always answers,
+19 ms in the `serial` drill under TCG. It is bounded, and nothing on
+it waits on a peer that may not answer.
+
+**Lesson:** a dump that shows a driver blocked with a request pending
+means a lost wake only if that driver was meant to be woken. Here it
+was waiting for a person to type, and the person (the runner) had
+never seen the prompt. The first gate passed the change once. A soak
+under load found the fault and a bisection blamed this change. The
+cause was in the harness, and the two nodes' log stamps showed it
+before any code was read.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

@@ -8100,7 +8100,8 @@ fn runLogin(spec: Spec, bin: []const u8, polls: *u64) !bool {
     for (ports, 0..) |port, i| {
         try args.appendSlice(gpa, &.{
             "-device",  "virtio-serial-pci,disable-legacy=on,iommu_platform=on",
-            "-chardev", try std.fmt.allocPrint(gpa, "socket,id=c{d},host=127.0.0.1,port={d},server=on,wait=off", .{ i, port }),
+            // wait=on: the machine starts once both are listened to.
+            "-chardev", try std.fmt.allocPrint(gpa, "socket,id=c{d},host=127.0.0.1,port={d},server=on,wait=on", .{ i, port }),
             "-device",  try std.fmt.allocPrint(gpa, "virtconsole,chardev=c{d}", .{i}),
         });
     }
@@ -8108,25 +8109,7 @@ fn runLogin(spec: Spec, bin: []const u8, polls: *u64) !bool {
     defer child.kill(io);
 
     var taps: [2]*ConsoleTap = undefined;
-    for (ports, 0..) |port, i| {
-        var fd: ?Io.net.Stream = null;
-        for (0..50) |_| {
-            fd = tcpConnect(port) catch {
-                sleepMs(100);
-                polls.* += 1;
-                continue;
-            };
-            break;
-        }
-        const sock = fd orelse {
-            reportFailure(spec.name, "console socket never accepted", log_path);
-            return false;
-        };
-        taps[i] = try gpa.create(ConsoleTap);
-        taps[i].* = .{ .stream = sock };
-        const th = try std.Thread.spawn(.{}, ConsoleTap.readerLoop, .{taps[i]});
-        th.detach();
-    }
+    for (ports, 0..) |port, i| taps[i] = (try listenConsole(spec, port, log_path, polls)) orelse return false;
     for (taps) |tap| {
         if (!waitFor(tap, login_prompt, 600, polls)) {
             reportFailure(spec.name, "no login prompt", log_path);
@@ -8895,11 +8878,14 @@ fn floginBoot(spec: Spec, bin: []const u8, disk1: []const u8, disk2: []const u8,
         "-device",  "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
         "-object",  try std.fmt.allocPrint(gpa, "filter-dump,id=f2,netdev=n0,file={s}/{s}-node2-{d}.pcap", .{ check_dir, spec.name, boot }),
         "-device",  "virtio-serial-pci,disable-legacy=on,iommu_platform=on",
-        "-chardev", try std.fmt.allocPrint(gpa, "socket,id=c0,host=127.0.0.1,port={d},server=on,wait=off", .{port}),
+        // wait=on: node 2 does not start until the drill is listening
+        // (see listenConsole).
+        "-chardev", try std.fmt.allocPrint(gpa, "socket,id=c0,host=127.0.0.1,port={d},server=on,wait=on", .{port}),
         "-device",  "virtconsole,chardev=c0",
     });
     var c2 = try spawnQemu(args2.items);
     defer c2.kill(io);
+    const tap = (try listenConsole(spec, port, log2, polls)) orelse return false;
 
     // Node 1 must be serving before anyone logs in on node 2.
     var published = false;
@@ -8918,23 +8904,6 @@ fn floginBoot(spec: Spec, bin: []const u8, disk1: []const u8, disk2: []const u8,
         return false;
     }
 
-    var fd: ?Io.net.Stream = null;
-    for (0..50) |_| {
-        fd = tcpConnect(port) catch {
-            sleepMs(100);
-            polls.* += 1;
-            continue;
-        };
-        break;
-    }
-    const sock = fd orelse {
-        reportFailure(spec.name, "console socket never accepted", log2);
-        return false;
-    };
-    const tap = try gpa.create(ConsoleTap);
-    tap.* = .{ .stream = sock };
-    const th = try std.Thread.spawn(.{}, ConsoleTap.readerLoop, .{tap});
-    th.detach();
     if (!waitFor(tap, login_prompt, 600, polls)) {
         reportFailure(spec.name, "no login prompt on node 2", log2);
         return false;
@@ -9325,6 +9294,41 @@ fn stampLen(line: []const u8) usize {
         }
     }
     return 0;
+}
+
+/// Connect to a guest console's chardev and start reading it. The
+/// chardev must be `server=on,wait=on`: a virtconsole with nobody
+/// connected throws what the guest writes away (QEMU drops a console's
+/// bytes it cannot send), and usersvc writes its login prompt once,
+/// then waits for a line. Until 2026-12-11 flogin listened to node 2
+/// only after node 1 had published, so when node 2 got to its prompt
+/// first the prompt went to nobody and the drill hung on a console
+/// driver correctly waiting for input. wait=on makes the order a fact;
+/// the check below says so plainly if it is ever lost again.
+fn listenConsole(spec: Spec, port: u16, log_path: []const u8, polls: *u64) !?*ConsoleTap {
+    var fd: ?Io.net.Stream = null;
+    for (0..300) |_| {
+        fd = tcpConnect(port) catch {
+            sleepMs(100);
+            polls.* += 1;
+            continue;
+        };
+        break;
+    }
+    const sock = fd orelse {
+        reportFailure(spec.name, "console socket never accepted", log_path);
+        return null;
+    };
+    if (std.mem.indexOf(u8, readLog(log_path), "login prompts on") != null) {
+        std.debug.print("[FAIL] {s}: the console was listened to only after the guest wrote its login prompt (lost)\n", .{spec.name});
+        reportFailure(spec.name, "console listened to late", log_path);
+        return null;
+    }
+    const tap = try gpa.create(ConsoleTap);
+    tap.* = .{ .stream = sock };
+    const th = try std.Thread.spawn(.{}, ConsoleTap.readerLoop, .{tap});
+    th.detach();
+    return tap;
 }
 
 /// Poll the console tap for a pattern; `ticks` are 100ms polls.
