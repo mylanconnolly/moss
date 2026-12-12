@@ -536,7 +536,10 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   each burst the compositor recomposes the whole screen into a scratch
   and counts pixels that differ from what partial updates left. A
   partial-redraw bug shows as `gfx: verify STALE N px, the first at
-  X,Y`. The `gfx` row runs a workload at a time, writes
+  X,Y (where every client was still)`; a difference only under windows
+  whose clients were drawing is looked at again, up to ten times, and
+  says `(under a client drawing at each of 10 looks)` if it never
+  settles. The `gfx` row runs a workload at a time, writes
   `zig-out/check/gfx-table.txt` and asserts the bounds.
 
 - One OS test by hand, without the whole gate: `zig build -D<name>-test`

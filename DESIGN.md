@@ -9732,6 +9732,22 @@ both invisible to part 1's self-check by its construction.
   went from 17k px to 139k. The self-check's first look owes nothing
   (it puts back all it composed); before that rule the top bar's whole
   band was owed every second, read by the check while its clock drew.
+- The self-check's second look raced the same clock (2026-12-12): one
+  gfx run in about twenty under load said `verify STALE 6368 px, the
+  first at 1134,16` — the top bar's clock area, with the bar's next
+  `wf: frame` (one rectangle) logged just after the verdict. The bar
+  redraws its whole buffer in place each second; a look that composes
+  from a client's buffer while that client is drawing reads a frame
+  not yet committed, and calling that stale is the check's error, not
+  the compositor's. Now a differing pixel under a surface whose owner
+  is not still (the same `ownerStill` that decides what is owed) is
+  unsure: the look puts it back, owes nothing, and looks again 300 ms
+  later, up to ten times; a difference where every client was still is
+  stale at once, and one under a client that was drawing at all ten
+  looks is still reported stale. Only the last look ships what it
+  recomposed, so no look repairs the evidence the next needs.
+  **Lesson:** a check that reads shared state must read it when its
+  writer is quiescent, and know which pixels it read that way.
 
 The copy out to a plain frame buffer is now `shared/display.zig`
 `copyRect`, host-tested against a whole copy over 16 and 32 bits with

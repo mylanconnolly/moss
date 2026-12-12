@@ -2528,24 +2528,54 @@ fn gfxIdleCheck() void {
 /// first one looked (its commit then comes, and is composed, between
 /// the two). Pixels nobody recomposed are still wrong at the second.
 var gfx_recheck_at: u64 = 0;
+/// Second looks taken since the first found a difference.
+var gfx_rechecks: u32 = 0;
+/// How many second looks a difference that lies only under drawing
+/// clients gets before it is called stale anyway: 3 s of looks, every
+/// 300 ms. A client that is never still at any of them (none draws
+/// that much) is reported as before, so this delays a verdict and never
+/// drops one.
+const gfx_max_rechecks = 10;
 
 fn gfxVerify() void {
     const final = gfx_recheck_at != 0;
-    const v = verifyScreen(final);
-    if (v.stale != 0 and !final) {
+    const last = final and gfx_rechecks + 1 >= gfx_max_rechecks;
+    // Only the last look may fix: one that puts back what it composed
+    // leaves the evidence for the next (and owes nothing, so no repaint
+    // covers a real miss before that look sees it).
+    var v = verifyScreen(last);
+    if (v.sure + v.unsure != 0 and !last and (!final or v.sure == 0)) {
+        // A first look that differed, or a second whose every differing
+        // pixel lies under a client that was drawing: look again.
+        if (final) {
+            // What the check before 2026-12-12 called stale, said.
+            gfx_rechecks += 1;
+            var lb: [128]u8 = undefined;
+            _ = usys.log(comp_log, std.fmt.bufPrint(&lb, "gfx: verify again: {d} px under a client drawing, the first at {d},{d}", .{ v.unsure, v.ux, v.uy }) catch "gfx: verify again");
+        }
         gfx_recheck_at = usys.nowMs() + gfx_quiet_ms;
         refreshTicks();
         return;
     }
+    // A sure difference at a look that put it back: once more, to fix
+    // the screen and owe what a drawing client's buffer gave (the
+    // verdict is this look's).
+    if (v.sure != 0 and !last) _ = verifyScreen(true);
     gfx_recheck_at = 0;
+    const rechecks = gfx_rechecks;
+    gfx_rechecks = 0;
     refreshTicks();
     if (plain and !flip_on) verifyCopyOut();
     verifyFlip();
-    if (v.stale == 0) {
-        _ = usys.log(comp_log, "gfx: verify clean");
+    var l: [160]u8 = undefined;
+    if (v.sure + v.unsure == 0) {
+        _ = usys.log(comp_log, if (rechecks == 0) "gfx: verify clean" else std.fmt.bufPrint(&l, "gfx: verify clean (after {d} looks while a client drew)", .{rechecks + 1}) catch "gfx: verify clean");
+    } else if (v.sure != 0) {
+        _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gfx: verify STALE {d} px, the first at {d},{d} (where every client was still)", .{ v.sure + v.unsure, v.x, v.y }) catch "gfx: verify STALE");
     } else {
-        var l: [96]u8 = undefined;
-        _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gfx: verify STALE {d} px, the first at {d},{d}", .{ v.stale, v.x, v.y }) catch "gfx: verify STALE");
+        v.x = v.ux;
+        v.y = v.uy;
+        _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gfx: verify STALE {d} px, the first at {d},{d} (under a client drawing at each of {d} looks)", .{ v.unsure, v.x, v.y, rechecks + 1 }) catch "gfx: verify STALE");
     }
 }
 
@@ -2588,36 +2618,67 @@ var verify_row: [shared.display.max_w]u32 = undefined;
 /// Recompose the whole scanout a band at a time over what partial
 /// updates left there, and count the pixels that come out different: a
 /// rectangle someone forgot to recompose (or a client that drew and did
-/// not commit) is a stale pixel here. A band that differed is shipped,
-/// so the screen is right afterwards either way. Not counted in the tally.
-fn verifyScreen(fix: bool) struct { stale: usize, x: usize, y: usize } {
+/// not commit) is a stale pixel here. With `fix` (the last look) a band
+/// that differed is shipped, so the screen is right afterwards either
+/// way. Not counted in the tally.
+///
+/// A differing pixel under a surface whose owner is not still (not
+/// parked for input, not in a call being served) is `unsure`: that
+/// owner may be drawing into the buffer this look just read, its commit
+/// not yet made. Until 2026-12-12 the second look counted those as
+/// stale like any other, and once in about twenty runs under load the
+/// gfx drill failed with "verify STALE 6368 px, the first at 1134,16":
+/// the top bar's clock, which redraws its whole bar in place every
+/// second, read mid-draw, its commit logged just after the verdict.
+/// Pixels where every client was still are `sure`.
+const Verdict = struct { sure: usize = 0, unsure: usize = 0, x: usize = 0, y: usize = 0, ux: usize = 0, uy: usize = 0 };
+fn verifyScreen(fix: bool) Verdict {
     const saved = gfx;
     defer gfx = saved;
-    // A first look, not a frame: everything it composes is put back as
-    // it was, so what it reads of a client mid-draw is not owed. The
-    // last look ships the bands that differ, and owes as any frame does.
+    // A look that puts back what it composed is not a frame, so what it
+    // reads of a client mid-draw is not owed. The last look ships the
+    // bands that differ, and owes as any frame does.
     verifying = !fix;
     defer verifying = false;
-    var stale: usize = 0;
-    var fx: usize = 0;
-    var fy: usize = 0;
+    var v: Verdict = .{};
     var y: usize = 0;
     while (y < fb_h) : (y += verify_rows) {
         const h = @min(verify_rows, fb_h - y);
         for (0..h) |r| fbRead((y + r) * fb_stride, @ptrCast(verify_saved[r * fb_w ..].ptr), fb_w * fb_bpp);
         const band: Rect = .{ .x = 0, .y = y, .w = fb_w, .h = h };
         composeRect(band);
+        // The surfaces in this band whose owners may be drawing.
+        var busy: [max_surfaces]Rect = undefined;
+        var nb: usize = 0;
+        for (&surfaces) |*sf| {
+            if (!shown(sf) or ownerStill(sf.owner)) continue;
+            if (intersect(surfaceRect(sf), band)) |ir| {
+                busy[nb] = ir;
+                nb += 1;
+            }
+        }
         var bad = false;
         for (0..h) |r| {
             fbRead((y + r) * fb_stride, @ptrCast(&verify_row), fb_w * fb_bpp);
             for (verify_row[0..fb_w], verify_saved[r * fb_w ..][0..fb_w], 0..) |now, was, x| {
                 if (now == was) continue;
-                if (stale == 0) {
-                    fx = x;
-                    fy = y + r;
-                }
-                stale += 1;
                 bad = true;
+                const under_busy = for (busy[0..nb]) |b| {
+                    if (x >= b.x and x < b.x + b.w and y + r >= b.y and y + r < b.y + b.h) break true;
+                } else false;
+                if (under_busy) {
+                    if (v.unsure == 0) {
+                        v.ux = x;
+                        v.uy = y + r;
+                    }
+                    v.unsure += 1;
+                } else {
+                    if (v.sure == 0) {
+                        v.x = x;
+                        v.y = y + r;
+                    }
+                    v.sure += 1;
+                }
             }
         }
         // A band that differed: shipped as recomposed when this is the
@@ -2628,7 +2689,7 @@ fn verifyScreen(fix: bool) struct { stale: usize, x: usize, y: usize } {
             } else for (0..h) |r| fbWrite((y + r) * fb_stride, @ptrCast(verify_saved[r * fb_w ..].ptr), fb_w * fb_bpp);
         }
     }
-    return .{ .stale = stale, .x = fx, .y = fy };
+    return v;
 }
 
 /// Read `len` bytes of the backing at linear offset `off` (fbWrite's
