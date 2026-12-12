@@ -451,24 +451,38 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
     };
     sayf("hvs: step 1, adopt: version {x:0>8} cxm {d} handle_error {x} bad {x}/{x}/{x}/{x}", .{ snap.version, snap.cxm, snap.errors.handle_error, snap.errors.bad[0], snap.errors.bad[1], snap.errors.bad[2], snap.errors.bad[3] });
-    // Each list memory word was read until two reads agreed: a misread
-    // is not adopted.
-    if (snap.late != 0 or snap.unsettled != 0) sayf("hvs: step 1: list memory read until two reads in a row agreed: {d} words not at once (misreads), {d} never in {d} reads (the first at word {d})", .{ snap.late, snap.unsettled, hvs.settle_max, snap.unsettled_at });
+    // Each list memory word was read until three spaced reads in a row
+    // agreed: a misread is not adopted (two back-to-back reads agreed
+    // on one on the board, 2026-12-12).
+    if (snap.late != 0 or snap.unsettled != 0) {
+        var at_buf: [40]u8 = undefined;
+        const at_text: []const u8 = if (snap.unsettled != 0) std.fmt.bufPrint(&at_buf, " (the first at word {d})", .{snap.unsettled_at}) catch "" else "";
+        sayf("hvs: step 1: list memory read until {d} spaced reads in a row agreed: {d} words not on their first {d} reads (misreads), {d} never in {d} reads{s}", .{ hvs.settle_agree, snap.late, hvs.settle_agree, snap.unsettled, hvs.settle_max, at_text });
+    }
     for (0..hvs.channels) |ci| {
         const cw = snap.ch[ci];
         sayf("hvs: channel {d}: ctrl0={x:0>8} ctrl1={x:0>8} lptrs={x:0>8} status={x:0>8} dl={x:0>8}", .{ ci, cw.ctrl0, cw.ctrl1, cw.lptrs, cw.status, cw.dl });
     }
-    const a = switch (hvs.adopt(snap, &mem, scr)) {
+    const a0 = switch (hvs.adopt(snap, &mem, scr)) {
         .ok => |a| a,
         .no => |w| {
             warnf("hvs: NOT ADOPTED: {s}; nothing was written, the firmware's picture stays", .{w.text()});
             return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
         },
     };
-    if (if (fake_mode) hvs.confirmAdopted(&fake.m, a, &mem) else hvs.confirmAdopted(&mmio, a, &mem)) |w| {
-        warnf("hvs: NOT ADOPTED: word {d} of the firmware's list read {x:0>8} at adoption and otherwise on all {d} reads since (a misread adopted, or a list that moves); nothing was written", .{ w, mem[w], hvs.verify_reads });
-        return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
-    }
+    // The adopted list read again: a word adopted from a misread is
+    // corrected (every later read agrees on its true value); a list
+    // whose reads keep changing is declined.
+    const a = switch (if (fake_mode) hvs.confirm(&fake.m, snap, &mem, scr, a0) else hvs.confirm(&mmio, snap, &mem, scr, a0)) {
+        .ok => |c| blk: {
+            if (c.corrected != 0) sayf("hvs: step 1: {d} words adopted from a misread, corrected: the first, word {d}, was read {x:0>8} and is {x:0>8} (on all {d} reads since)", .{ c.corrected, c.first, c.was, c.is, hvs.verify_reads });
+            break :blk c.a;
+        },
+        .no => |w| {
+            warnf("hvs: NOT ADOPTED: {s}; nothing was written, the firmware's picture stays", .{w.text()});
+            return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
+        },
+    };
     sayf("hvs: adopted channel {d}: list at word {d} (a {d}-word plane, then {d} disabled slots, END at word {d}), plane {s} {d}x{d} at {x}, {d} bytes a row; pointer 0 {x:0>8}; our lists end with END, as vc4's do", .{ a.channel, a.head, a.n, a.skipped, a.list_end, hvs.formatName(a.plane.format), a.plane.src_w, a.plane.src_h, a.plane.addr, a.plane.pitch, a.words[a.ptr_at] });
     const base = hvs.freeSpace(snap, &mem, hvs.lists_words) orelse {
         warnf("hvs: NOT ADOPTED: the list memory from word {d} is in use; nothing was written", .{hvs.lists_from});
@@ -676,10 +690,12 @@ fn handOver(a: hvs.Adopted, base: u32, first: hvs.Snapshot) bool {
     const now = snap.ch[a.channel];
     const ch = hvs.channel(now.ctrl0, now.ctrl1, now.status, now.lptrs, now.dl);
     var differ: u32 = 0;
+    // Each word held to its adopted value by spaced reads (a misread in
+    // the snapshot is not a difference).
     for (0..a.n + 1) |i| {
         if (i == a.ctx_at) continue;
         const want = if (i == a.n) a.term else a.words[i];
-        if (wbuf[0][a.head + i] != want) differ += 1;
+        if (!hvs.readVerify(&mmio, hvs.memOffOf(a.head + i), want).ok) differ += 1;
     }
     sayf("hvs: after the hand-over: channel {d} ctrl0={x:0>8} lptrs={x:0>8} status={x:0>8} dl={x:0>8}; {d} words of the firmware's list differ from adoption (the context word left out); handle_error {x}", .{ a.channel, now.ctrl0, now.lptrs, now.status, now.dl, differ, snap.errors.handle_error });
     if (now.ctrl0 != was.ctrl0 or now.lptrs != was.lptrs or !ch.running() or ch.active != a.head or differ != 0 or !snap.errors.eql(a.errors)) {

@@ -234,18 +234,19 @@ fn look(o: hvs.Options) Summary {
     const room: u32 = @intCast((hvs_len - hvs.dlist_start) / 4);
     const words: u32 = if (cxm == 0 or cxm > room) room else cxm;
     const nmem = @min(words, mem.len);
-    // Each word read until two reads in a row agree: a single read of
-    // list memory can come back as the word the HVS is fetching (the
-    // board's kept trial, 2026-12-11; DESIGN, "Misreads").
+    // Each word read until three spaced reads in a row agree: a single
+    // read of list memory can come back as the word the HVS is fetching
+    // (the board's kept trial, 2026-12-11), and two back-to-back reads
+    // can both (its adoption, 2026-12-12; DESIGN, "Misreads").
     var bus: Bus = .{};
     var late: u32 = 0;
     var unsettled: u32 = 0;
     for (0..nmem) |i| {
         const r = hvs.readSettled(&bus, hvs.memOffOf(i));
         mem[i] = r.value;
-        if (!r.agreed) unsettled += 1 else if (r.reads > 2) late += 1;
+        if (!r.agreed) unsettled += 1 else if (!r.atOnce()) late += 1;
     }
-    say("hvs: list memory read word by word until two reads in a row agreed: {d} words not at once (misreads), {d} never in {d} reads", .{ late, unsettled, hvs.settle_max });
+    say("hvs: list memory read word by word until {d} spaced reads in a row agreed: {d} words not on their first {d} reads (misreads), {d} never in {d} reads", .{ hvs.settle_agree, late, hvs.settle_agree, unsettled, hvs.settle_max });
     if (o.mem) dumpMem(mem[0..nmem]);
 
     var ch_info: [hvs.channels]hvs.Channel = undefined;

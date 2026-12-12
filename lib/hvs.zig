@@ -908,8 +908,8 @@ pub const Watch = struct {
     }
 
     /// Sample 0: the memory read into `buf` through `bus` (`rd(off)`),
-    /// each word until two reads agree (`readSettled`), so a misread is
-    /// not taken as the baseline.
+    /// each word until three spaced reads agree (`readSettled`), so a
+    /// misread is not taken as the baseline.
     pub fn baseline(w: *Watch, bus: anytype, buf: []u32, now_ms: u64) void {
         w.begin(now_ms);
         for (buf, 0..) |*x, i| {
@@ -1367,7 +1367,8 @@ test "the probe's watch over the board's memory: only the context word moves, an
     try T.expectEqual(w.quiet_diffs, w.quiet_kinds[@intFromEnum(Watch.Kind.lasting)]);
     // One difference a frame (16 ms in the model).
     try T.expect(w.quiet_diffs >= 92 and w.quiet_diffs <= 94);
-    try l.expect("hvs: watch @0: ch0 lptrs=20 dl=20 status=");
+    // Sample 0 reads each word until three spaced reads agree: 3 ms.
+    try l.expect("hvs: watch @3: ch0 lptrs=20 dl=20 status=");
     try l.expect("hvs: watch @1000: ");
     try l.expect("hvs: watch: the first ");
     try l.expect("did not differ from it");
@@ -1400,12 +1401,14 @@ test "the probe's watch tells a read that came back different once from a change
     try T.expect(w.kinds[t] >= 2);
     try T.expectEqual(@as(u32, 1), w.kinds[ls]);
     try T.expectEqual(w.samples - 1, w.kinds[mv]);
-    try l.expect("sample 1 (0 ms after sample 0) differed from it in 1 words: 0 read once, 0 stayed, 1 moving");
-    try l.expect(": 700 00000007->00000008 @0 moving (00000009 0000000a);");
+    // Sample 0 reads each word until three spaced reads agree (word
+    // 700 never does: its ninth read, 8, is taken): 8 ms.
+    try l.expect("sample 1 (8 ms after sample 0) differed from it in 1 words: 0 read once, 0 stayed, 1 moving");
+    try l.expect(": 700 00000008->00000009 @8 moving (0000000a 0000000b);");
     try l.expect("hvs: watch: word 45: was b0b0b0b0; transient reads only: ");
     try l.expect(" read once as 20000000, then as before;");
     try l.expect("hvs: watch: word 3000: was b0b0b0b0; lasting changes only: 1 changed and stayed, to 20000000; @");
-    try l.expect("hvs: watch: word 700: was 00000007; still moving: ");
+    try l.expect("hvs: watch: word 700: was 00000008; still moving: ");
     var it = std.mem.splitScalar(u8, l.lines.items, '\n');
     while (it.next()) |ln| try T.expect(ln.len <= 256);
 }
@@ -1708,21 +1711,40 @@ pub const ChanWords = struct { ctrl0: u32 = 0, ctrl1: u32 = 0, lptrs: u32 = 0, s
 // list words returns the word it fetches. So a word is verified by up
 // to `verify_reads` reads (right on any is right; only a word wrong on
 // every read has changed), and a word read with nothing to hold it to
-// is read until two reads in a row agree (`readSettled`). The reads
-// that came back wrong and then right are counted (`Misreads`), by the
+// is read until `settle_agree` reads in a row agree, each read apart
+// from the last by `retry_gap_reads` (`readSettled`). The reads that
+// came back wrong and then right are counted (`Misreads`), by the
 // value seen, and said apart from real changes.
+//
+// Two reads made back to back are not two witnesses. The board's
+// adoption of 2026-12-12 read word 483 of the firmware's list as
+// 20000000 twice in a row (the snapshot's settle then read without a
+// gap between its first two reads), adopted that, and the later
+// verify, whose reads are spaced, read the true word on all four: one
+// fetch window spans both back-to-back reads, so they misread
+// together (an inference from that log). Every read of a word with no
+// expected value is spaced now, three must agree, and the adopted list
+// is read again (`confirm`) and a misread found there corrected.
 
 /// Reads of a word held to an expected value: right on any of these is
 /// right. At the board's 2 misreads in 1000, if independent, a word is
 /// wrongly found changed once in (1/0.002)^4 = 6e10 checks.
 pub const verify_reads = 4;
-/// Reads of a word with no expected value, until two in a row agree.
-pub const settle_max = 8;
-/// Between a read that disagreed and the next read of the same word:
-/// this many reads of the version register. The board's misreads came
-/// in runs of up to eight consecutive addresses (one HVS fetch spanning
-/// several CPU reads, by the inference above), so a re-read at once
-/// could land in the same fetch; these move it past one.
+/// Reads of a word with no expected value: taken when this many spaced
+/// reads in a row agree. Three, not two: two back-to-back reads agreed
+/// on a misread on the board, and with the reads spaced a misread must
+/// repeat across three fetch windows to be taken ((0.002)^3, about one
+/// word in 10^8, if the spaced reads are independent).
+pub const settle_agree = 3;
+/// ... at most this many reads; a word whose reads never agreed so is
+/// said (`agreed` false).
+pub const settle_max = 9;
+/// Between two reads of the same word (verify's retries, and every
+/// read of a settle): this many reads of the version register. The
+/// board's misreads came in runs of up to eight consecutive addresses
+/// (one HVS fetch spanning several CPU reads, by the inference above),
+/// so a re-read at once could land in the same fetch; these move it
+/// past one.
 pub const retry_gap_reads = 16;
 
 fn retryGap(bus: anytype) void {
@@ -1740,9 +1762,17 @@ pub const Verified = struct {
     last: u32,
     reads: u32,
     /// The reads that were wrong before one was right (misreads, when
-    /// `ok`).
+    /// `ok`), or every read (when not).
     wrong: [verify_reads]u32 = undefined,
     nwrong: u32 = 0,
+
+    /// Not `ok`, and every read the same value: the word holds another
+    /// value, steadily (four spaced reads agreeing).
+    pub fn steady(v: *const Verified) bool {
+        if (v.ok or v.nwrong == 0) return false;
+        for (v.wrong[1..v.nwrong]) |x| if (x != v.wrong[0]) return false;
+        return true;
+    }
 };
 
 /// Read the list word at `off` until it reads `want`, at most
@@ -1765,22 +1795,38 @@ pub fn readVerify(bus: anytype, off: u32, want: u32) Verified {
     return v;
 }
 
-pub const Settled = struct { value: u32, reads: u32, agreed: bool };
+pub const Settled = struct {
+    value: u32,
+    reads: u32,
+    agreed: bool,
 
-/// Read the list word at `off` until two reads in a row agree, at most
-/// `settle_max` reads; `agreed` false when they never did (the last read
-/// is the value then). Two reads when nothing is wrong.
+    /// Agreed on its first `settle_agree` reads: no read was off.
+    pub fn atOnce(s: Settled) bool {
+        return s.agreed and s.reads == settle_agree;
+    }
+};
+
+/// Read the list word at `off` until `settle_agree` reads in a row
+/// agree, every read `retry_gap_reads` apart, at most `settle_max`
+/// reads; `agreed` false when they never did (the last read is the
+/// value then). `settle_agree` reads when nothing is wrong.
 pub fn readSettled(bus: anytype, off: u32) Settled {
-    var prev = bus.rd(off);
+    var val = bus.rd(off);
+    var run: u32 = 1;
     var reads: u32 = 1;
     while (reads < settle_max) {
-        if (reads > 1) retryGap(bus);
+        retryGap(bus);
         const x = bus.rd(off);
         reads += 1;
-        if (x == prev) return .{ .value = x, .reads = reads, .agreed = true };
-        prev = x;
+        if (x == val) {
+            run += 1;
+            if (run == settle_agree) return .{ .value = x, .reads = reads, .agreed = true };
+        } else {
+            val = x;
+            run = 1;
+        }
     }
-    return .{ .value = prev, .reads = reads, .agreed = false };
+    return .{ .value = val, .reads = reads, .agreed = false };
 }
 
 /// Reads that came back wrong and then right: how many, in how many
@@ -1834,15 +1880,19 @@ test "a word is right if any of its reads is; a word with nothing to hold it to,
     // Never right: a real change.
     const x = readVerify(&m, memOffOf(2048), 0x12345678);
     try T.expect(!x.ok and x.reads == verify_reads);
-    // Settled: with every second read wrong two never agree.
+    // Settled: with every second (or third) read wrong three never
+    // agree in a row.
     m.fault.glitch = .{ .every = 2 };
     const st = readSettled(&m, memOffOf(352));
     try T.expect(!st.agreed and st.reads == settle_max);
     m.fault.glitch = .{ .every = 3 };
+    try T.expect(!readSettled(&m, memOffOf(352)).agreed);
+    m.fault.glitch = .{ .every = 4 };
     const s2 = readSettled(&m, memOffOf(352));
-    try T.expect(s2.agreed and s2.value == 0x6000c004 and s2.reads == 2);
+    try T.expect(s2.agreed and s2.value == 0x6000c004 and s2.reads == settle_agree and s2.atOnce());
+    // The fourth read is wrong: the three after it agree.
     const s3 = readSettled(&m, memOffOf(352));
-    try T.expect(s3.agreed and s3.value == 0x6000c004 and s3.reads == 3);
+    try T.expect(s3.agreed and s3.value == 0x6000c004 and s3.reads == settle_agree + 1 and !s3.atOnce());
     var mr: Misreads = .{};
     for ([_]u32{ 1, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10 }) |k| mr.add(k);
     mr.reads = 1_000_000;
@@ -1860,17 +1910,17 @@ pub const Snapshot = struct {
     cxm: u32 = 0,
     errors: Errors = .{},
     ch: [channels]ChanWords = @splat(.{}),
-    /// List memory words whose first two reads did not agree (settled
-    /// on a later read), and words whose reads never agreed in
-    /// `settle_max` (the first of them in `unsettled_at`).
+    /// List memory words whose first `settle_agree` reads did not all
+    /// agree (settled on later reads), and words whose reads never
+    /// agreed so in `settle_max` (the first of them in `unsettled_at`).
     late: u32 = 0,
     unsettled: u32 = 0,
     unsettled_at: u32 = 0,
 };
 
 /// Read a snapshot through `bus`, the list memory into `mem` (its first
-/// `min(cxm_size, mem.len)` words, each read until two reads agree,
-/// `readSettled`). Null when the stepping is unknown: then no
+/// `min(cxm_size, mem.len)` words, each read until `settle_agree`
+/// spaced reads in a row agree, `readSettled`). Null when the stepping is unknown: then no
 /// per-channel register is read at all.
 pub fn snapshot(bus: anytype, mem: []u32) ?Snapshot {
     var s: Snapshot = .{ .version = bus.rd(r_version) };
@@ -1894,23 +1944,70 @@ pub fn snapshot(bus: anytype, mem: []u32) ?Snapshot {
         if (!r.agreed) {
             if (s.unsettled == 0) s.unsettled_at = @intCast(i);
             s.unsettled += 1;
-        } else if (r.reads > 2) s.late += 1;
+        } else if (!r.atOnce()) s.late += 1;
     }
     return s;
 }
 
+/// What reading the adopted list again found (`confirm`).
+pub const Confirmed = union(enum) {
+    ok: struct {
+        a: Adopted,
+        /// Words of the list whose adopted value was a misread: every
+        /// later read agreed on another value, which the copy now
+        /// holds. The first of them: where, as adopted, and as it is.
+        corrected: u32 = 0,
+        first: u32 = 0,
+        was: u32 = 0,
+        is: u32 = 0,
+    },
+    no: Why,
+};
+
+/// Corrections at most this many times before a list is taken to move.
+pub const confirm_rounds = 2;
+
 /// The adopted list read again against the snapshot it was adopted
-/// from, every word from its head to its END but the context word
-/// (`readVerify`): null when it holds, else the first word that read
-/// otherwise on every read. A misread in the snapshot that two reads
-/// agreed on is not adopted.
-pub fn confirmAdopted(bus: anytype, a: Adopted, mem: []const u32) ?u32 {
-    var i = a.head;
-    while (i <= a.list_end and i < mem.len) : (i += 1) {
-        if (i == a.head + a.ctx_at) continue;
-        if (!readVerify(bus, memOffOf(i), mem[i]).ok) return i;
+/// from, every word from its head to its END but the context word (the
+/// HVS's to write), each by `readVerify`. A word that reads otherwise
+/// on all `verify_reads` reads and the same value on every one of them
+/// was adopted from a misread (or written once between, which is the
+/// same to the driver: the word is what it is now): `mem` takes that
+/// value and the list is decided again (`adopt`) and read again. A word
+/// whose later reads disagree among themselves, or a list still
+/// needing corrections after `confirm_rounds`, is a list that moves:
+/// declined. So is a list that, corrected, is no longer one to adopt.
+pub fn confirm(bus: anytype, s: Snapshot, mem: []u32, scr: Screen, adopted: Adopted) Confirmed {
+    var a = adopted;
+    var corrected: u32 = 0;
+    var first: u32 = 0;
+    var was: u32 = 0;
+    var is: u32 = 0;
+    var round: u32 = 0;
+    while (true) : (round += 1) {
+        var here: u32 = 0;
+        var i = a.head;
+        while (i <= a.list_end and i < mem.len) : (i += 1) {
+            if (i == a.head + a.ctx_at) continue;
+            const v = readVerify(bus, memOffOf(i), mem[i]);
+            if (v.ok) continue;
+            if (!v.steady()) return .{ .no = Why.of("word {d} of the firmware's list read {x:0>8} at adoption, then {x:0>8} {x:0>8} {x:0>8} {x:0>8} (a list that moves)", .{ i, mem[i], v.wrong[0], v.wrong[1], v.wrong[2], v.wrong[3] }) };
+            if (round == confirm_rounds) return .{ .no = Why.of("word {d} of the firmware's list read {x:0>8}, then {x:0>8}, after {d} words were corrected (a list that moves)", .{ i, mem[i], v.wrong[0], corrected }) };
+            if (corrected == 0) {
+                first = @intCast(i);
+                was = mem[i];
+                is = v.wrong[0];
+            }
+            mem[i] = v.wrong[0];
+            corrected += 1;
+            here += 1;
+        }
+        if (here == 0) return .{ .ok = .{ .a = a, .corrected = corrected, .first = first, .was = was, .is = is } };
+        a = switch (adopt(s, mem, scr)) {
+            .ok => |x| x,
+            .no => |w| return .{ .no = Why.of("{d} words adopted from a misread, corrected (the first, word {d}, read {x:0>8}, is {x:0>8}); then: {s}", .{ corrected, first, was, is, w.text() }) },
+        };
     }
-    return null;
 }
 
 pub fn memWords(s: Snapshot) u32 {
@@ -1957,10 +2054,12 @@ pub const Why = struct {
     pub fn text(w: *const Why) []const u8 {
         return w.buf[0..w.len];
     }
+    /// Cut short, not lost, when it does not fit.
     fn of(comptime fmt: []const u8, args: anytype) Why {
         var w: Why = .{};
-        const s: []const u8 = std.fmt.bufPrint(&w.buf, fmt, args) catch "";
-        w.len = s.len;
+        var out: std.Io.Writer = .fixed(&w.buf);
+        out.print(fmt, args) catch {};
+        w.len = out.buffered().len;
         return w;
     }
 };
@@ -3531,6 +3630,11 @@ pub const Model = struct {
     writes: u32 = 0,
     /// Words written to list memory since the last list memory read.
     burst: u32 = 0,
+    /// The model's notion of the HVS's fetch windows: one passes at
+    /// every register read (not a list memory read) and every
+    /// millisecond. Reads of list memory with none between are in one
+    /// window (`Fault.correlated`).
+    ticks: u64 = 0,
     fault: Fault = .{},
     /// For the tests: every line said, kept.
     log: ?*std.ArrayList(u8) = null,
@@ -3581,6 +3685,13 @@ pub const Model = struct {
         /// 80000000, 6000c007, 6000c004 in turn) and the word 8 on
         /// from the one addressed. Reads only; writes land.
         glitch: ?Glitch = null,
+        /// A word that misreads as `value` in the first `windows` fetch
+        /// windows in which it is read, on every read of it in each of
+        /// them: back-to-back reads agree on the misread, reads spaced
+        /// by a register read see it only that many times (the board's
+        /// adoption of 2026-12-12, by the inference in "reading list
+        /// memory").
+        correlated: ?Correlated = null,
         counted: u32 = 0,
         frames: u64 = 0,
         /// The frame channel 1 first ran a list other than the
@@ -3604,6 +3715,7 @@ pub const Model = struct {
 
     pub const Flaky = struct { word: u32, value: u32, every: u32, reads: u32 = 0 };
     pub const Glitch = struct { every: u32, reads: u32 = 0, hits: u32 = 0 };
+    pub const Correlated = struct { word: u32, value: u32, windows: u32 = 1, hit: u32 = 0, at: ?u64 = null };
     pub const glitch_vocab = [_]u32{ 0x20000000, 0x80000000, 0x6000c007, 0x6000c004 };
 
     pub fn addStray(m: *Model, st: Stray) void {
@@ -3688,6 +3800,14 @@ pub const Model = struct {
                     return if (g.hits % 2 == 1) glitch_vocab[(g.hits / 2) % glitch_vocab.len] else m.mem[(i + 8) % m.mem.len];
                 }
             }
+            if (m.fault.correlated) |*c| if (i == c.word) {
+                if (c.at == m.ticks) return c.value;
+                if (c.hit < c.windows) {
+                    c.hit += 1;
+                    c.at = m.ticks;
+                    return c.value;
+                }
+            };
             if (m.fault.flaky) |*f| if (i == f.word) {
                 f.reads +%= 1;
                 if (f.every != 0 and f.reads % f.every == 0) return f.value;
@@ -3699,6 +3819,7 @@ pub const Model = struct {
             };
             return m.mem[i];
         }
+        m.ticks +%= 1;
         if (off / 4 >= m.regs.len) return 0;
         return m.regs[off / 4];
     }
@@ -3728,6 +3849,7 @@ pub const Model = struct {
 
     pub fn advance(m: *Model, ms: u64) void {
         m.now += ms;
+        m.ticks +%= ms;
         while (m.now >= m.next_frame) {
             m.next_frame += m.frame_ms;
             m.frameStart();
@@ -4877,10 +4999,12 @@ test "misreads and a real change together: the change is repaired and said, the 
     try T.expectEqual(@as(u32, 0), f.lost_writes);
 }
 
-test "adoption survives misreads: the snapshot reads until two reads agree, and the list adopted is read again" {
+test "adoption survives misreads: the snapshot reads until three spaced reads agree, and the list adopted is read again" {
     var clean = Model.fromBoard();
     var cmem: [max_mem_words]u32 = undefined;
-    const ca = adopt(snapshot(&clean, &cmem).?, &cmem, board.screen).ok;
+    const cs = snapshot(&clean, &cmem).?;
+    try T.expect(cs.late == 0 and cs.unsettled == 0);
+    const ca = adopt(cs, &cmem, board.screen).ok;
     var m = Model.fromBoard();
     m.fault.glitch = .{ .every = 5 };
     var mem: [max_mem_words]u32 = undefined;
@@ -4889,15 +5013,100 @@ test "adoption survives misreads: the snapshot reads until two reads agree, and 
     try T.expect(s.late > 0 and s.unsettled == 0);
     const a = adopt(s, &mem, board.screen).ok;
     try T.expectEqualSlices(u32, &ca.words, &a.words);
-    try T.expectEqual(@as(?u32, null), confirmAdopted(&m, a, &mem));
-    // A misread two reads agreed on (here put into the copy by hand) is
-    // caught by the reading again: the word, not adopted.
-    mem[352 + 20] = 0x20000000;
-    const b = adopt(s, &mem, board.screen).ok;
-    try T.expectEqual(@as(?u32, 372), confirmAdopted(&m, b, &mem));
+    const c = confirm(&m, s, &mem, board.screen, a).ok;
+    try T.expectEqual(@as(u32, 0), c.corrected);
     // Reads that never agree are counted.
     var w = Model.fromBoard();
     w.fault.glitch = .{ .every = 2 };
     const s2 = snapshot(&w, &mem).?;
     try T.expect(s2.unsettled > 0);
+}
+
+test "a misread that back-to-back reads agree on is not adopted: the settle's reads are spaced" {
+    // The board, 2026-12-12: word 483 (in a disabled slot of the
+    // firmware's list) read 20000000 on two reads in a row at adoption
+    // and its true value on all four spaced reads after. Two
+    // back-to-back reads (no register read between, so one fetch
+    // window here) agree on the misread; the settle's spaced reads do
+    // not.
+    var m = Model.fromBoard();
+    const truth = m.mem[483];
+    try T.expect(truth != 0x20000000);
+    m.fault.correlated = .{ .word = 483, .value = 0x20000000 };
+    try T.expectEqual(@as(u32, 0x20000000), m.rd(memOffOf(483)));
+    try T.expectEqual(@as(u32, 0x20000000), m.rd(memOffOf(483)));
+    m.fault.correlated.?.hit = 0;
+    m.fault.correlated.?.at = null;
+    var mem: [max_mem_words]u32 = undefined;
+    const s = snapshot(&m, &mem).?;
+    try T.expectEqual(truth, mem[483]);
+    try T.expect(s.late == 1 and s.unsettled == 0);
+    const a = adopt(s, &mem, board.screen).ok;
+    try T.expectEqual(@as(u32, 0), confirm(&m, s, &mem, board.screen, a).ok.corrected);
+}
+
+test "a misread adopted is corrected at the reading again; a list that moves is still declined" {
+    // A misread that lands in three spaced reads in a row (more than
+    // the board showed) is adopted; the reading again sees the true
+    // word on all four reads, corrects the copy and says so.
+    var m = Model.fromBoard();
+    const truth = m.mem[483];
+    m.fault.correlated = .{ .word = 483, .value = 0x20000000, .windows = settle_agree };
+    var mem: [max_mem_words]u32 = undefined;
+    const s = snapshot(&m, &mem).?;
+    try T.expectEqual(@as(u32, 0x20000000), mem[483]);
+    const a = adopt(s, &mem, board.screen).ok;
+    const c = confirm(&m, s, &mem, board.screen, a).ok;
+    try T.expectEqual(@as(u32, 1), c.corrected);
+    try T.expectEqual(@as(u32, 483), c.first);
+    try T.expectEqual(@as(u32, 0x20000000), c.was);
+    try T.expectEqual(truth, c.is);
+    try T.expectEqual(truth, mem[483]);
+    try T.expectEqual(a.head, c.a.head);
+    // A corrected word that changes the list's shape is decided again:
+    // a disabled slot's first word (480) misread as END (80000000, of
+    // the vocabulary) is adopted as a list ending there; corrected, the
+    // list runs on to its END at 608, and that is what is adopted.
+    var m2 = Model.fromBoard();
+    m2.fault.correlated = .{ .word = 480, .value = ctl0_end, .windows = settle_agree };
+    var mem2: [max_mem_words]u32 = undefined;
+    const s2 = snapshot(&m2, &mem2).?;
+    const a2 = adopt(s2, &mem2, board.screen).ok;
+    try T.expectEqual(@as(u32, 480), a2.list_end);
+    const c2 = confirm(&m2, s2, &mem2, board.screen, a2).ok;
+    try T.expectEqual(@as(u32, 1), c2.corrected);
+    try T.expectEqual(@as(u32, 608), c2.a.list_end);
+    try T.expectEqual(@as(u32, 0x20000000), c2.is);
+    // A word in the list that reads differently at every read: its
+    // later reads disagree among themselves, declined.
+    var mv = Model.fromBoard();
+    var mvmem: [max_mem_words]u32 = undefined;
+    const sv = snapshot(&mv, &mvmem).?;
+    const av = adopt(sv, &mvmem, board.screen).ok;
+    mv.fault.counting_word = 483;
+    const nv = confirm(&mv, sv, &mvmem, board.screen, av).no;
+    try T.expect(std.mem.indexOf(u8, nv.text(), "word 483 of the firmware's list read") != null);
+    try T.expect(std.mem.endsWith(u8, nv.text(), "(a list that moves)"));
+    // A word that keeps changing to a steady new value between each
+    // reading again: corrected twice, then declined.
+    var ch = Model.fromBoard();
+    var chmem: [max_mem_words]u32 = undefined;
+    const sc = snapshot(&ch, &chmem).?;
+    const ac = adopt(sc, &chmem, board.screen).ok;
+    const Stepping = struct {
+        m: *Model,
+        n: u32 = 0,
+        pub fn rd(t: *@This(), off: u32) u32 {
+            // Each pass of the reading again over the list (one read of
+            // word 483 when it holds) sees 483 one higher.
+            if (off == memOffOf(483)) {
+                t.n += 1;
+                if (t.n % verify_reads == 1) t.m.mem[483] +%= 1;
+            }
+            return t.m.rd(off);
+        }
+    };
+    var st: Stepping = .{ .m = &ch };
+    const nc = confirm(&st, sc, &chmem, board.screen, ac).no;
+    try T.expect(std.mem.indexOf(u8, nc.text(), "words were corrected (a list that moves)") != null);
 }

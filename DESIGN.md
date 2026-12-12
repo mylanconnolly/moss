@@ -10701,12 +10701,28 @@ memory").**
   `retry_gap_reads` (16) reads of the version register.
 - *A word with nothing to hold it to* (the snapshot adoption decides
   from, the guard's first take, the probe's look and dump, the watch's
-  baseline) is read until two reads in a row agree, at most
-  `settle_max` (8); the snapshot counts the words that did not agree at
-  once and those that never did, and the driver says both. Adoption
-  then reads its list again against the snapshot (`confirmAdopted`):
-  a word two reads agreed on wrongly is caught there and nothing is
-  adopted.
+  baseline, the "before" words of an install) is read until
+  `settle_agree` (3) reads in a row agree, every read
+  `retry_gap_reads` from the last, at most `settle_max` (9); the
+  snapshot counts the words that did not agree on their first three
+  reads and those that never did, and the driver says both (the first
+  of the latter's word only when there is one). Until 2026-12-12 it was
+  two reads in a row, the first two back to back: see "Adoption and
+  the misread two reads agreed on" below.
+- *The adopted list read again* (`confirm`): every word from the
+  list's head to its END but the context word, held to the snapshot by
+  `readVerify`. A word that reads otherwise on all four reads and the
+  same value on all four was adopted from a misread (or written once
+  between, which comes to the same: the word is what it is now): the
+  copy takes that value, the list is decided again (`adopt`) and read
+  again, and the driver says `N words adopted from a misread,
+  corrected: the first, word W, was read X and is Y`. A word whose
+  four reads disagree among themselves, a list still needing
+  corrections after `confirm_rounds` (2), or one that corrected is no
+  longer one to adopt, is declined (`NOT ADOPTED ... (a list that
+  moves)`), nothing written. The pipeline checked after DISPLAY_DONE
+  holds the adopted words by `readVerify` too, not by a snapshot's
+  copy.
 - *Counted apart.* The misreads are counted by the value seen
   (`Misreads`), said at the first and then at most every 30 s, with the
   rate a million reads, and in the trial summary; the repairs and
@@ -10722,7 +10738,8 @@ Every word that reads differently is read twice more (each
 once" (a transient read); both as the new value, "stayed" (a write);
 anything else, "moving". The sample keeps the re-reads' value (or the
 word read until two reads agree), so a transient is not counted again
-as a change back. The report gives the counts by kind, outside the
+as a change back (its baseline, sample 0, reads each word as the
+snapshot does). The report gives the counts by kind, outside the
 context words and in them, the transient reads a million reads and by
 value, and per word its old value, a verdict (`transient reads only`,
 `lasting changes only`, `still moving`, `mixed`) and the values of each
@@ -10748,8 +10765,8 @@ samples at 25 a millisecond, the old crash), and the flips on a model
 whose every 37th list read is wrong (300 presents: nothing repaired,
 nothing reverted, the misreads counted and said once), with a real
 change among the misreads (repaired), a lost write (said), and
-adoption through misreads (the same list adopted; a misread agreed on
-is caught by `confirmAdopted`). The model's `glitch` fault returns, on
+adoption through misreads (the same list adopted; see below for the
+misread adopted and corrected). The model's `glitch` fault returns, on
 every Nth list read, the list vocabulary or the word 8 on. `flipfake`
 runs the driver with it (bit 32, one read in 500) beside the real
 strays (bit 16, still repaired) and the lost burst word (bit 4, now
@@ -10828,12 +10845,49 @@ and colours come from when something does.
   same drill with the give taken away (`except: [flipbare]`), and
   checks the fallback's line and its ground and border.
 
+**Adoption and the misread two reads agreed on (2026-12-12).** The
+board's `try=hvs` boot declined at adoption: `step 1: list memory read
+until two reads in a row agreed: 10 words not at once (misreads)`,
+then `NOT ADOPTED: word 483 of the firmware's list read 20000000 at
+adoption and otherwise on all 4 reads since`. Word 483 is inside a
+disabled slot of the firmware's list (352..608); the snapshot's
+`readSettled` read it 20000000 twice in a row and took that, and the
+read-again's four spaced reads all read the true word. The first two
+reads of the old settle had no gap between them; every retry of
+`readVerify` had one. The reading (an inference from that one log, in
+line with the runs of eight consecutive misread addresses): two
+back-to-back reads fall in one HVS fetch window and misread together,
+so their agreeing proves nothing. The settle now spaces every read and
+wants three in a row (`settle_agree`), and the read-again corrects a
+word all its later reads agree on instead of declining (above): a
+misread adopted is a fault of our reading, not of the list, and
+declining for it gave the screen back to the firmware for no reason
+the board had. A list whose later reads disagree, or keep changing,
+is still declined. Cost: a word is 3 reads and 32 register reads, the
+4096-word snapshot about 143 000 reads (on the board's 377 000 reads a
+second, about 0.4 s, once at adoption and once at a watch's baseline;
+an estimate, not measured). The model's `correlated` fault reproduces
+it: a word that misreads in its first N fetch windows, a window being
+the list reads with no register read between (the model's `ticks`
+advance at every register read and every millisecond); back-to-back
+reads agree on the misread, spaced reads see it N times. Drilled
+(host): the board's case (N = 1) adopts the true word, `late` 1; a
+misread in three windows is adopted and corrected (`1 words ...`,
+word 483); a slot head misread as END (the list adopted as ending at
+480) corrected and decided again (END at 608); a word that counts at
+every read, and one that steps to a new steady value at every pass,
+declined as moving.
+
 *Lessons.* A diagnostic for a machine without a console must survive
 the very thing it is looking for: the watch was built for a few stray
 writes, its histogram sized for them, and the board answered with a
 storm and the tool died with its evidence unprinted. And twice we took
 misreads for a writer: at word 2068 on the first trial, and in the
-`20000000` runs of the normal boot's dump. A value read once from
+`20000000` runs of the normal boot's dump; the third time (2026-12-12)
+a misread was taken for the firmware's list, because two reads made
+back to back agreed on it. Two reads agreeing is proof only if they
+could have disagreed: reads of the same word inside one fetch window
+are one witness, not two. A value read once from
 memory another master is busy with is a sample, not a fact; a reading
 that can be told from a write by reading again should be, at the
 moment it is seen, and the first trial's single read-back was the

@@ -392,8 +392,11 @@ design below is part of each stage, not an extra).
   `80000000`, `6000c00x`) and reads right at the next (DESIGN, "The
   third trial", the inference labelled as one). Nothing else writes
   the list memory. The reads are now verified (a word is right if any
-  of 4 reads is; a word with nothing to hold it to is read until two
-  reads agree; adoption reads its list again), the misreads counted
+  of 4 reads is; a word with nothing to hold it to is read until three
+  spaced reads in a row agree, since two back-to-back reads agreed on a
+  misread at the 2026-12-12 adoption; adoption reads its list again and
+  corrects a word adopted from a misread, declining only a list that
+  moves: DESIGN, "Adoption and the misread two reads agreed on"), the misreads counted
   apart from repairs, the bound counts only real repairs, and a word
   wrong after its own write is said as `A WRITE DID NOT LAND`. The
   probe's first watch died 2.6 s in (a 16-bit counter); the watch now
@@ -408,7 +411,7 @@ design below is part of each stage, not an extra).
   reads`, and the `word N:` lines are the key ones). (2)
   `boot-flags-next "try=hvs"`, then `power restart`; press Enter at
   "Keep this display?" and use the machine a few minutes; send the
-  `hvs: step 1` lines, every `hvs: A WRITE DID NOT LAND`, `changed since
+  `hvs: step 1` lines (with any `adopted from a misread, corrected`), every `hvs: A WRITE DID NOT LAND`, `changed since
   it was written`, `list memory reads that came back wrong` and `REVERT`
   line, the `hvs: trial summary` lines (at keep, and at the end if
   reverted), and every `hvs: watch during the trial` line.
