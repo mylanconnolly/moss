@@ -1,0 +1,36 @@
+# The display driver's confined trial with its proof (arg 576: 64, the
+# reads confined by iommu@5200 as hvsiommu.msh says; 512, the refusal
+# probe; user/hvsdrv.zig, DESIGN "The refusal probe"). A clean confined
+# trial looks the same whether the HVS reads through iommu@5200 or past
+# it, so this one makes a small buffer of its own before it asks for
+# the confinement (the kernel grants only buffers made while confined,
+# so that one never is) and fills it with a magenta-and-green
+# checkerboard. A few seconds into the flips, with the pointer's plane
+# running, the plane is pointed at that buffer for twelve frames at the
+# top left of the screen, the refusals counted at each vertical blank
+# before, during and after, and then put back. One `hvs: refusal probe:`
+# line says PROVEN, NOT PROVEN or INCONCLUSIVE. On the screen: the
+# picture stops for about two seconds (the marked line's pause and the
+# probe), the pointer is gone for a fifth of a second, and at the top
+# left either nothing (refused: the IOMMU's trap page is zeros, which
+# show the desktop through) or the checkerboard (the reads went past
+# it). An explained outcome carries on as the hvsiommu trial; anything
+# unexplained reverts as it does. Reads only, of the driver's own
+# memory. Never part of `try=hvs` or `try=hvsiommu`.
+# `boot-flags-next "try=hvsrefuse"` at the serial shell, then a
+# restart; Keep as for any trial. Everything else as hvsiommu.msh says.
+{
+  image:    hvsdrv
+  arg:      576
+  trial:    hvsrefuse
+  not_with: [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvspoll]
+  budget:   { user: 4mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: device, device: framebuffer }
+    { tag: device, device: pixelvalve, optional: true }
+    { tag: device, device: pixelvalve, index: 1, optional: true }
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

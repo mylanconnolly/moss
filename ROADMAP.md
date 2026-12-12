@@ -498,10 +498,25 @@ design below is part of each stage, not an extra).
     `iommu: bcm2712` line (boot and after) and every `hvs:` line
     through the keep and the summary. Open from it:
     - **No proof yet that the HVS reads through it**: no refusal is
-      what both "confined" and "not in the path" look like. A
-      deliberate refused read (the pointer's plane at a page made
-      before the ask, for a frame) would prove it as `rp1probe`
-      proved `@5280`; not built.
+      what both "confined" and "not in the path" look like. The
+      deliberate refused read is BUILT AS ITS OWN TRIAL, NOT YET RUN
+      ON THE BOARD (2026-12-12; DESIGN, "The refusal probe"):
+      `try=hvsrefuse` (`hvsrefuse.msh`, arg 576) is `hvsiommu` plus a
+      buffer made before the ask (never granted, no kernel surface
+      added), at which the pointer's plane is pointed for 12 frames at
+      32,32, refusals counted at each vertical blank 6 frames before,
+      during, and 12 after the put-back. For the run:
+      `boot-flags-next "try=hvsrefuse"`, `power restart`, Keep, move
+      the mouse and wait ~5 s; watch the top left corner for a 200 ms
+      square (nothing there: refused; a magenta-and-green checkerboard:
+      bypassed); send every `iommu: bcm2712` line and every `hvs:`
+      line, above all `hvs: refusal probe:` (PROVEN / NOT PROVEN /
+      INCONCLUSIVE) and the kernel's `refused DMA from the HVS` lines
+      with their nearest grants. Open after it: whether the violation
+      register's `>> 5` holds on `@5200` (a wrong one says
+      INCONCLUSIVE, outside the buffer); what the HVS does on an
+      aborted read (trap-page zeros, or an error bit: said beside the
+      verdict).
     - **The frame buffer's capability is held twice** (the screen
       draws in it; the trial only names it to the kernel, never maps
       it): a narrower "names this memory" capability would be tighter.

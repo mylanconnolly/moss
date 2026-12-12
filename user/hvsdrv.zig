@@ -50,8 +50,12 @@
 //! trial: the unit's explicit choice, never a fallback). Bit 8 (the
 //! model only): the stand-in for the pixel valve and its interrupt is
 //! not given, as a unit without `device: pixelvalve` (drilled: the
-//! refusal). Bits 16 and up (the model only): the frame counter stops
-//! after that many flips, to drill the watch's revert.
+//! refusal). Bit 9: the refusal probe, with bit 6 (the `hvsrefuse`
+//! trial, below). Bit 10 (the model only): the model's IOMMU is not in
+//! the HVS's path (switched on and granting, but refusing nothing), so
+//! the probe's "not proven" is drilled. Bits 16 and up (the model
+//! only): the frame counter stops after that many flips, to drill the
+//! watch's revert.
 //!
 //! The vertical blank (DESIGN, "Vblank by interrupt"): unless its unit
 //! chose to poll, this driver is given both pixel valves by device
@@ -147,6 +151,25 @@
 //! refusal: one reverts the try and switches the IOMMU back off. Any
 //! other revert leaves it on (the firmware's buffer stays granted), and
 //! so does Keep. The marker stays once it was switched on.
+//!
+//! The `hvsrefuse` trial (arg bits 6 and 9; DESIGN, "The refusal
+//! probe") is that trial plus its proof: a clean confined trial looks
+//! the same whether the HVS reads through `iommu@5200` or past it, so
+//! before the ask it makes one more `dma_shm` buffer, 64x64 ARGB filled
+//! with a magenta-and-green checkerboard, which the kernel therefore
+//! never grants (it grants only buffers made while confined). A few
+//! seconds into the flips, with the pointer's plane running, it points
+//! that plane at the buffer for `hvs.probe.shown_frames` frames at the
+//! top left, counting refusals (`dma_refused`) at each vertical blank
+//! before, during and after, and puts it back (`hvs.RefusalProbe`). The
+//! serve loop waits meanwhile (the marked line's pause and about half a
+//! second), so nothing else is written between the looks. One line
+//! says the verdict: PROVEN (refused at that buffer, only while it was
+//! shown), NOT PROVEN (nothing refused) or INCONCLUSIVE (why). A probe
+//! whose refusals are all explained carries on as an ordinary confined
+//! trial; anything unexplained (a refusal before or after, a list not
+//! taken, error bits that stay, the vertical blank lost) reverts as
+//! that trial reverts. Reads only, of the driver's own memory.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -330,6 +353,36 @@ const FakeDma = struct {
     }
 };
 
+/// The refusal probe's clock: the next vertical blank (the serve loop's
+/// own path for it, so the flips' bookkeeping stays true), or null when
+/// none comes within `hvs.vblank_lost_ms`. On the model, the probe's
+/// square as the model composes it is said once it runs.
+const ProbeClock = struct {
+    pub fn frame(_: *ProbeClock) ?void {
+        const t0 = usys.nowMs();
+        const n0 = vb.total;
+        while (usys.nowMs() -| t0 < hvs.vblank_lost_ms) {
+            const w = usys.notifyWait(bell);
+            const bits = if (w.err == .ok) w.data[0] else 0;
+            if (bits & irq_bit != 0) vblankIrq();
+            if (vb.total != n0) return {};
+        }
+        return null;
+    }
+    pub fn shownOnce(_: *ProbeClock) void {
+        if (!fake_mode) return;
+        const x: u32 = @intCast(hvs.probe.x + 4);
+        const y: u32 = @intCast(hvs.probe.y + 4);
+        modelLock();
+        fake.sync();
+        const got = fake.m.pixel(1, x, y);
+        const pl = fake.m.pointerShown(1);
+        modelUnlock();
+        const pattern = hvs.probe.pat_magenta & 0x00ff_ffff;
+        sayf("hvs: (model) the probe's square at {d},{d} composes {x:0>6} (plane at {x}): {s}", .{ x, y, got orelse 0, if (pl) |q| q.addr else 0, if (got != null and got.? == pattern) "the buffer's own pattern: the reads went past the IOMMU" else "not the pattern: the trap page's zeros, the screen under it showing through" });
+    }
+};
+
 var kdma: KernelDma = .{};
 var fdma: FakeDma = undefined;
 var conf_real: hvs.Confinement(KernelDma) = .{ .d = &kdma };
@@ -482,7 +535,7 @@ fn vblankIrq() void {
     } else if (vb.total <= 3) {
         sayf("hvs: vblank {d}: INTSTAT {x:0>8}; the HVS's channel {d} at frame {d}, line {d}, dl {x}, lptrs {x}", .{ vb.total, seen.stat, adopted_ch, c.frame_count, c.line, busRd(vb_dl_reg) & 0xfff, busRd(vb_lptrs_reg) & 0xfff });
     }
-    if (seen.ours and vblank_on and adopted and state() != .reverted) {
+    if (seen.ours and vblank_on and adopted and state() != .reverted and !probing) {
         const told = if (fake_mode) flip_fake.atVblank() else flip_real.atVblank();
         afterOutcome();
         if (state() == .reverted) noteReverted();
@@ -616,6 +669,19 @@ var model_glitch = false;
 var handover = false;
 /// The `hvsiommu` trial: the HVS's reads confined by `iommu@5200` first.
 var confine_mode = false;
+/// The `hvsrefuse` trial: the refusal probe after the first flips.
+var probe_mode = false;
+/// The model only: its IOMMU is not in the HVS's path.
+var model_bypass = false;
+/// The probe's buffer, made before the ask (never granted).
+var probe_buf: Buffer = .{};
+var probe_done = false;
+/// The serve loop is inside the probe: the interrupts are its clock.
+var probing = false;
+/// Refusals the probe counted and explained (said apart at Keep).
+var probe_counted: u64 = 0;
+/// When the first flip was seen shown (the probe waits from it).
+var first_shown_ms: u64 = 0;
 /// The firmware frame buffer's device (the `hvsiommu` trial's grant).
 var fb_dev: u64 = 0;
 /// The marker was written before the first write (the `hvsiommu`
@@ -824,6 +890,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
             fake.m.boardReadback();
             sayf("hvs: (model) free list memory holds 20000000 and the 21st word of a burst is lost, as the board's first write was", .{});
         }
+        if (model_bypass) {
+            fake.m.dma.bypass = true;
+            sayf("hvs: (model) its IOMMU is not in the HVS's path: switched on and granting as asked, but the HVS's reads go to memory as addressed and nothing is refused", .{});
+        }
         if (model_glitch) {
             fake.m.fault.glitch = .{ .every = 500 };
             sayf("hvs: (model) one list memory read in 500 comes back wrong (20000000, 80000000, 6000c007, 6000c004 or another word), as the board's did", .{});
@@ -872,6 +942,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         warnf("hvs: NOT ADOPTED: the list memory from word {d} is in use; nothing was written", .{hvs.lists_from});
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
     };
+
+    // The hvsrefuse trial: the probe's buffer, made before the ask so
+    // the kernel never grants it.
+    if (probe_mode and !probeBuffer()) return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_buffers) } };
 
     // The hvsiommu trial: the HVS's reads confined before anything is
     // had or written (the marker first).
@@ -1170,6 +1244,128 @@ fn confineFirst(a: hvs.Adopted, scr: hvs.Screen) bool {
     }
 }
 
+/// The refusal probe's buffer (the hvsrefuse trial), before the ask:
+/// `hvs.probe.pages` of `dma_shm`, which the kernel grants only while
+/// the HVS is confined, so this one never; filled with the probe's
+/// pattern and held until this driver ends. False: not had (said;
+/// nothing was written, the marker not yet).
+fn probeBuffer() bool {
+    const pages = hvs.probe.pages;
+    if (fake_mode) {
+        const s = usys.shmCreate(pages);
+        if (s.err != .ok) return probeNoBuffer();
+        probe_buf = .{ .shm = s.data[0], .dev = 0x2d00_0000, .pages = pages };
+    } else {
+        // Translating already (another ask on this boot) would mean the
+        // buffer is granted as it is made, and the probe would prove
+        // nothing: said, and not tried.
+        const r = usys.dmaRefused(hvs_dev);
+        if (r.err == .ok and r.data[2] != 0) {
+            warnf("hvs: NOT TRIED: iommu@5200 is translating already, so the refusal probe's buffer would be granted as it is made; nothing was written", .{});
+            return false;
+        }
+        const d = usys.dmaShm(hvs_dev, pages);
+        if (d.err != .ok) return probeNoBuffer();
+        probe_buf = .{ .shm = d.data[0], .dev = d.data[1], .pages = pages };
+        if (probe_buf.dev + pages * 4096 > hvs.addr_limit) return probeNoBuffer();
+    }
+    const mp = usys.shmMap(probe_buf.shm);
+    if (mp.err != .ok) return probeNoBuffer();
+    const img = @as([*]u8, @ptrFromInt(mp.data[0]))[0..hvs.probe.bytes];
+    hvs.probe.fill(img);
+    if (fake_mode) fake.m.bind(probe_buf.dev, img);
+    const reach: u64 = 4 << 30;
+    sayf("hvs: refusal probe: its buffer, made before iommu@5200 is switched on and so never granted: {d} pages at {x}{s}, a magenta-and-green checkerboard, held until this driver ends", .{ pages, probe_buf.dev, if (probe_buf.dev + pages * 4096 <= reach) " (inside the IOMMU table's 4 GiB reach: a read is refused as no grant)" else " (past the IOMMU table's 4 GiB reach: a read is refused as past the cap)" });
+    return true;
+}
+
+fn probeNoBuffer() bool {
+    warnf("hvs: NOT TRIED: the refusal probe's buffer ({d} pages) could not be had; iommu@5200 was not touched and nothing was written", .{hvs.probe.pages});
+    return false;
+}
+
+/// The pointer's plane as the flipper has it.
+fn ptrMode() hvs.Flipper(Fake).PtrMode {
+    return if (fake_mode) flip_fake.ptr_mode else @enumFromInt(@intFromEnum(flip_real.ptr_mode));
+}
+
+/// Whether the refusal probe runs now (from the tick): the trial
+/// confined and flipping by the vertical blank, no flip pending, the
+/// picture settled, and the pointer's plane running (or, after a while,
+/// at least not given up). Said once when it cannot run at all.
+fn probeDue() bool {
+    if (!probe_mode or probe_done or state() != .flipped or first_shown_ms == 0) return false;
+    if (!confOn() or !vblank_on) {
+        probe_done = true;
+        warnf("hvs: refusal probe: NOT TRIED: {s}; the try goes on, its confinement not shown", .{if (!confOn()) "iommu@5200 is not on" else "the flips are not clocked by the vertical blank"});
+        return false;
+    }
+    const pending = if (fake_mode) flip_fake.pending != null else flip_real.pending != null;
+    if (pending) return false;
+    const since = usys.nowMs() -| first_shown_ms;
+    if (since < hvs.probe.delay_ms) return false;
+    switch (ptrMode()) {
+        .on => return true,
+        .hidden => return since >= hvs.probe.hidden_ms,
+        .trying => return false,
+        .none, .failed => {
+            probe_done = true;
+            warnf("hvs: refusal probe: NOT TRIED: the pointer's plane is not to be had on this boot ({s}); the try goes on as an ordinary hvsiommu trial, its confinement not shown", .{@tagName(ptrMode())});
+            return false;
+        },
+    }
+}
+
+/// The probe, then what comes of it: an explained outcome carries on as
+/// an ordinary confined trial (its refusals taken as seen); anything
+/// unexplained reverts as the hvsiommu trial does.
+fn runProbe() void {
+    probe_done = true;
+    probing = true;
+    var clock: ProbeClock = .{};
+    const t = if (fake_mode)
+        hvs.RefusalProbe(Fake, FakeDma).run(&flip_fake, &conf_fake, &clock, probe_buf.dev, hvs.probe.bytes)
+    else
+        hvs.RefusalProbe(Mmio, KernelDma).run(&flip_real, &conf_real, &clock, probe_buf.dev, hvs.probe.bytes);
+    probing = false;
+    // The frames the probe waited through are not vertical blanks missed.
+    vbResync();
+    {
+        var line: [usys.log_line_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        t.write(&w);
+        _ = usys.warn(glog, w.buffered());
+    }
+    if (t.errs_seen) warnf("hvs: refusal probe: the HVS's error registers left their adopted values meanwhile, {s}", .{if (t.errs_clear) "and came back by the end (an aborted read may set them)" else "and did NOT come back"});
+    if (t.after != 0) warnf("hvs: refusal probe: refused after the put-back, the last near {x}", .{t.after_last});
+    const said = t.verdict();
+    const refusals = t.before + t.during + t.after;
+    const why: ?hvs.Doubt = if (t.lost)
+        .vblank_lost
+    else if (t.written and !t.back)
+        .not_taken
+    else if (!t.errs_clear)
+        .errors
+    else if (said.v == .inconclusive and refusals != 0)
+        .dma_refused
+    else if (t.written and !t.taken)
+        .not_taken
+    else if (!t.written and !t.no_count)
+        .readback
+    else
+        null;
+    if (why) |d| {
+        warnf("hvs: refusal probe: the try ends ({s}): the firmware's picture comes back{s}", .{ d.text(), if (d == .dma_refused) " and iommu@5200 is switched back off" else "" });
+        revert(d);
+        return;
+    }
+    if (fake_mode) conf_fake.seen = t.count_end else conf_real.seen = t.count_end;
+    probe_counted = t.during;
+    if (t.during == 0) {
+        sayf("hvs: refusal probe: done, the pointer's plane back at its image; the try carries on as an ordinary hvsiommu trial (nothing was refused), its confinement not shown", .{});
+    } else sayf("hvs: refusal probe: done, the pointer's plane back at its image; the try carries on as an ordinary hvsiommu trial ({d} refusal(s), all the probe's, taken as seen)", .{t.during});
+}
+
 fn noBuffers(pages: u64) shared.FlipResp {
     warnf("hvs: NOT TRIED: two buffers of {d} pages each could not be had; nothing was written", .{pages});
     if (confAsked()) warnf("hvs: iommu@5200 stays on, the firmware's frame buffer granted for the boot; the trying marker stays", .{});
@@ -1238,6 +1434,7 @@ fn pointerReq(x: u64, y: u64, flags: u64) shared.FlipResp {
 /// drew, where the list says the pointer is). Counted; the first few
 /// and any wrong one said.
 fn checkModelPointer() void {
+    if (probing) return;
     if (!fake_mode or flip_fake.ptr_mode != .on or flip_fake.pending != null or flip_fake.ptr_unsent or flip_fake.state == .reverted) return;
     const p = flip_fake.ptr;
     if (!p.shown) return;
@@ -1314,6 +1511,7 @@ fn settleReq(wait: bool) shared.FlipResp {
 /// shown, and the model's frame counter stops after the flips the drill
 /// asked for.
 fn afterOutcome() void {
+    if (state() == .flipped and first_shown_ms == 0) first_shown_ms = usys.nowMs();
     if (state() == .flipped and !watching and !watch_done) watchStart();
     checkModelPointer();
     if (fake_mode and stall_after_flips != 0 and !model_stalled and flip_fake.taken_total >= stall_after_flips) {
@@ -1447,6 +1645,8 @@ fn tick() void {
         revert(.vblank_lost);
         return;
     }
+    // The hvsrefuse trial: the probe, once, when it is due.
+    if (probeDue()) return runProbe();
     var d = if (fake_mode) flip_fake.watch() else flip_real.watch();
     afterOutcome();
     if (state() == .reverted) return noteReverted();
@@ -1513,6 +1713,8 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     model_strays = arg & 16 != 0;
     model_glitch = arg & 32 != 0;
     confine_mode = arg & 64 != 0;
+    probe_mode = arg & 512 != 0;
+    model_bypass = arg & 1024 != 0;
     if (fake_mode) mark_ms = 100;
     const setup = boot.take(chan_h);
     view = setup.cap(.view);
@@ -1552,6 +1754,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             warnf("hvs: vblank: NOT GIVEN: no pixel valve (the unit's device: pixelvalve, index 0 and 1); the vertical blank by interrupt is refused, nothing will be tried, and nothing polls instead (a unit that means to poll says so: hvspoll)", .{});
         } else sayf("hvs: vblank: given pixel valve 0 {s}, pixel valve 1 {s}; the one behind the channel adopted is taken, with its interrupt", .{ if (pv_devs[0] != 0) "yes" else "no", if (pv_devs[1] != 0) "yes" else "no" });
     }
+    if (probe_mode and !confine_mode) {
+        probe_mode = false;
+        warnf("hvs: refusal probe: NOT TRIED on this boot: it needs the reads confined (arg bit 6 with bit 9, as hvsrefuse.msh gives); without them a refusal cannot happen", .{});
+    } else if (probe_mode) sayf("hvs: then the refusal probe (hvsrefuse): a deliberate read of a buffer never granted, {d} frames, to show the HVS reads through iommu@5200", .{hvs.probe.shown_frames});
     if (view == 0) warnf("hvs: no view of state/display: there is no place for the trying marker, so nothing will be tried", .{});
     var mb: [512]u8 = undefined;
     if (readMarker(&mb)) |text| {
@@ -1660,7 +1866,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 // Settled: a revert after Keep says nothing of the marker.
                 marker_settled = true;
                 summary("at keep");
-                if (confOn()) sayf("hvs: at keep: iommu@5200 on, {d} refusals since it was switched on", .{confSeen()});
+                if (confOn()) sayf("hvs: at keep: iommu@5200 on, {d} refusals since it was switched on{s}", .{ confSeen() - probe_counted, if (probe_done) " besides the refusal probe's (said above)" else "" });
                 statsLine(true);
                 _ = usys.replyTypedTo(shared.FlipResp, chan_h, .ok, 0, r.token);
             },

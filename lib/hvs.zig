@@ -2760,6 +2760,14 @@ pub fn Flipper(comptime Bus: type) type {
         /// handled now (for the stats).
         vblanks: u64 = 0,
         in_vblank: bool = false,
+        /// The refusal probe (`RefusalProbe`, the `hvsrefuse` trial):
+        /// while set, every list written carries the pointer's element
+        /// shown at `probe.x`, `probe.y` reading this address (the
+        /// probe's buffer, never granted) instead of the pointer's
+        /// image; null again for the put-back. `probe_slot` is the slot
+        /// the last probe list went into (`probeList`).
+        probe_img: ?u64 = null,
+        probe_slot: ?Showing = null,
 
         pub const State = enum { adopted, flipped, reverted };
         pub const Showing = struct { buf: u1, px: Pixels, k: u2 = 0 };
@@ -2887,6 +2895,7 @@ pub fn Flipper(comptime Bus: type) type {
         /// The pointer as our lists carry it now: as asked, unless the
         /// plane is not (yet, or any more) to be shown.
         fn ptrNow(f: *const Self) Pointer {
+            if (f.probe_img != null) return .{ .x = probe.x, .y = probe.y, .image = 0, .shown = true };
             var p = f.ptr;
             if (f.ptr_mode == .none or f.ptr_mode == .hidden or f.ptr_mode == .failed) p.shown = false;
             return p;
@@ -2897,7 +2906,7 @@ pub fn Flipper(comptime Bus: type) type {
             const img = f.ptr_img.?;
             const pitch: u32 = f.ptr_scr_w * px.bytes();
             const u = ptrUpm(main_p0, pitch);
-            ptrElement(out, p, img[p.image], f.ptr_scr_w, f.ptr_scr_h, u.base, u.handle);
+            ptrElement(out, p, f.probe_img orelse img[p.image], f.ptr_scr_w, f.ptr_scr_h, u.base, u.handle);
         }
 
         /// The words slot `s` should hold now: the screen's plane as
@@ -3452,6 +3461,47 @@ pub fn Flipper(comptime Bus: type) type {
                 if (h != 0 and active >= h and active <= h + len) return k;
             }
             return null;
+        }
+
+        /// The refusal probe's list (`RefusalProbe`): an idle slot of the
+        /// buffer shown brought to what it should hold with the pointer's
+        /// element reading `img` (null: as the pointer is again, the
+        /// put-back), read back as any list, and `lptrs` moved to it. No
+        /// flip is left pending: the probe watches the channel itself
+        /// (`probeTaken`), and an error bit meanwhile is its evidence,
+        /// not a fallback. Null: not written (no buffer shown, a flip
+        /// pending, no pointer element in our lists, or the slot did not
+        /// read back); `lptrs` was then not touched.
+        pub fn probeList(f: *Self, img: ?u64) ?u32 {
+            if (f.state != .flipped or f.pending != null or f.ptr_img == null) return null;
+            const was = f.showing orelse return null;
+            const keep = f.probe_img;
+            f.probe_img = img;
+            const s: Showing = .{ .buf = was.buf, .px = was.px, .k = f.idleSlot(was.buf, was.px) };
+            if (f.prepare(s) == .failed) {
+                f.probe_img = keep;
+                f.bus.say("hvs: the list at {d} is not shown: a word written again in it did not read back", .{f.headOf(s)});
+                return null;
+            }
+            const head = f.headOf(s);
+            f.lptrs_now = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
+            f.bus.wr(f.reg(.lptrs), f.lptrs_now);
+            f.flips += 1;
+            f.probe_slot = s;
+            return head;
+        }
+
+        /// Whether the channel runs the last probe list now (then it is
+        /// what is shown).
+        pub fn probeTaken(f: *Self) bool {
+            const s = f.probe_slot orelse return false;
+            const c = f.status();
+            const head = f.headOf(s);
+            if (head == 0 or c.active < head or c.active > head + f.lens[s.buf][@intFromEnum(s.px)]) return false;
+            f.showing = s;
+            f.last_count = c.frame_count;
+            f.last_moved_ms = f.bus.nowMs();
+            return true;
         }
 
         /// The pointer's plane: its two images (bus addresses of
@@ -4064,6 +4114,12 @@ pub const Model = struct {
         /// A grant the model's "kernel" does not make (a buffer whose
         /// grant failed): its address.
         forget: ?u64 = null,
+        /// The IOMMU is not in the HVS's path at all: switched on and
+        /// granting as asked, but the HVS's reads go to memory as
+        /// addressed, so nothing is ever refused (the refusal probe's
+        /// "not proven"). Off: a refused read is sent to the trap page,
+        /// the kernel's zeroed page (`pixel` composes zeros for it).
+        bypass: bool = false,
 
         pub const Span = struct { addr: u64, len: u64 };
 
@@ -4086,7 +4142,7 @@ pub const Model = struct {
 
     /// Each plane channel `ch`'s list shows, held to the grants.
     fn dmaFrame(m: *Model, head: u32) void {
-        if (!m.dma.on) return;
+        if (!m.dma.on or m.dma.bypass) return;
         const wk = walk(&m.mem, head);
         for (wk.planes[0..wk.n]) |p| {
             const bpp: u64 = if (p.format == fmt_rgb565) 2 else 4;
@@ -4364,7 +4420,10 @@ pub const Model = struct {
             if (x < p.x or y < p.y or x >= p.x + p.src_w or y >= p.y + p.src_h) continue;
             const bpp: u32 = if (p.format == fmt_rgb565) 2 else 4;
             const at = p.addr + @as(u64, y - p.y) * p.pitch + @as(u64, x - p.x) * bpp;
-            const raw = m.fetch(at, bpp) orelse return null;
+            // A read the IOMMU refuses is sent to its trap page (zeros).
+            const trap = [4]u8{ 0, 0, 0, 0 };
+            const refused = m.dma.on and !m.dma.bypass and !m.dma.granted(at, bpp);
+            const raw = if (refused) trap[0..bpp] else m.fetch(at, bpp) orelse return null;
             if (bpp == 2) {
                 const v = std.mem.readInt(u16, raw[0..2], .little);
                 const r: u32 = (v >> 11) & 0x1f;
@@ -4577,6 +4636,504 @@ test "confinement: the firmware's own reads refused at the ask: off again, not t
     try T.expect(c.asked and !c.on and !m.dma.on);
     try T.expect(std.mem.indexOf(u8, lines.items, "were REFUSED through iommu@5200") != null);
     try T.expect(std.mem.indexOf(u8, lines.items, "switched back off (its reads of the firmware's buffer were refused)") != null);
+}
+
+// ------------------------------------------------------- the refusal probe
+
+/// The `hvsrefuse` trial's proof that the HVS's reads go through
+/// `iommu@5200` (DESIGN, "The refusal probe"): a clean confined trial
+/// is what an IOMMU in the path and an IOMMU beside it both look like,
+/// so for a bounded moment the pointer's plane is pointed at a buffer
+/// of this driver's that was made before the ask (`dma_shm` grants only
+/// buffers made while confined, so it never is), and the refusals are
+/// counted frame by frame, by the vertical blank, before, during and
+/// after; then it is put back. Reads only: the buffer is the driver's
+/// own shared memory, filled with `probe.fill`'s pattern.
+pub const probe = struct {
+    /// Where the plane is shown: 64x64 near the top left corner.
+    pub const x: i32 = 32;
+    pub const y: i32 = 32;
+    /// The buffer: one pointer image's worth (64x64 ARGB, 4 pages).
+    pub const bytes: u32 = ptr_image_bytes;
+    pub const pages: u64 = (bytes + 4095) / 4096;
+    /// Frames counted (by the HVS's own counter, looked at each
+    /// vertical blank) before the plane is pointed at the buffer, while
+    /// it is, and after it is put back.
+    pub const before_frames: u32 = 6;
+    pub const shown_frames: u32 = 12;
+    pub const after_frames: u32 = 12;
+    /// How long after the first flip shown it waits (the picture
+    /// settled), and how long it waits for the pointer's plane to be on
+    /// before it takes a plane not yet shown on this boot.
+    pub const delay_ms: u64 = 3000;
+    pub const hidden_ms: u64 = 10_000;
+    /// The pattern: 8x8 checks of opaque magenta and green
+    /// (premultiplied ARGB), which no desktop draws in a corner.
+    pub const pat_magenta: u32 = 0xffff00ff;
+    pub const pat_green: u32 = 0xff00ff00;
+
+    pub fn fill(img: []u8) void {
+        var i: usize = 0;
+        while (i + 4 <= img.len and i < bytes) : (i += 4) {
+            const px = i / 4;
+            const cx = (px % ptr_size) / 8;
+            const cy = (px / ptr_size) / 8;
+            std.mem.writeInt(u32, img[i..][0..4], if ((cx + cy) % 2 == 0) pat_magenta else pat_green, .little);
+        }
+    }
+
+    /// What the bcm2712 IOMMU gives the HVS for a refused read, as the
+    /// kernel programs it (bcmiommu.zig `switchOn`): the illegal-address
+    /// register sends it to the kernel's trap page (zeroed), and the
+    /// abort bits are set as the vendor driver sets them; which of the
+    /// two the HVS sees is not documented.
+    pub const on_refusal = "iommu@5200 sends a refused read to the kernel's trap page (zeros: transparent here, the desktop shows through) and also has its abort bits set: if the abort wins, black, garbage or an error bit";
+};
+
+pub const Verdict = enum { proven, not_proven, inconclusive };
+
+/// What the probe counted. Refusals are the kernel's count (one per
+/// look that found the IOMMU's sticky flags set, looked at each
+/// vertical blank), so they count frames refused more than reads.
+pub const Tally = struct {
+    buf: u64,
+    len: u64,
+    /// The refusals could not be read (`dma_refused` not answered).
+    no_count: bool = false,
+    /// The vertical blank or the frame counter stopped meanwhile.
+    lost: bool = false,
+    written: bool = false,
+    taken: bool = false,
+    back: bool = false,
+    before: u64 = 0,
+    before_frames: u32 = 0,
+    /// Refusals from the probe list's write until a frame after the
+    /// put-back was seen taken, the looks in which they came, the
+    /// frames the probe list ran, and the first refused frame (1: the
+    /// first frame that ran it).
+    during: u64 = 0,
+    refused_frames: u32 = 0,
+    shown: u32 = 0,
+    first_at: u32 = 0,
+    last: u64 = 0,
+    outside: bool = false,
+    after: u64 = 0,
+    after_frames: u32 = 0,
+    after_last: u64 = 0,
+    /// The error registers left adoption's values meanwhile, and were
+    /// adoption's again at the end.
+    errs_seen: bool = false,
+    errs_clear: bool = true,
+    count_end: u64 = 0,
+
+    fn inside(t: *const Tally, addr: u64) bool {
+        return addr >= t.buf and addr < t.buf + t.len;
+    }
+
+    pub const Said = struct { v: Verdict, why: []const u8 };
+
+    pub fn verdict(t: *const Tally) Said {
+        if (t.no_count) return .{ .v = .inconclusive, .why = "the refusals could not be read (dma_refused not answered)" };
+        if (t.before != 0) return .{ .v = .inconclusive, .why = "refusals came before anything was pointed at the buffer (something else is refused)" };
+        if (!t.written) return .{ .v = .inconclusive, .why = if (t.lost) "the vertical blank or the frame counter stopped before anything was pointed at the buffer" else "the probe's list could not be written (nothing was pointed at the buffer)" };
+        if (!t.taken) return .{ .v = .inconclusive, .why = if (t.lost) "the vertical blank or the frame counter stopped before the probe's list ran" else "the channel never ran the probe's list" };
+        if (!t.back) return .{ .v = .inconclusive, .why = if (t.lost) "the vertical blank or the frame counter stopped before the put-back was seen" else "the put-back list was not seen taken" };
+        if (t.during == 0 and t.after == 0) return .{ .v = .not_proven, .why = "no refusal while the HVS was pointed at the ungranted buffer: its reads bypass iommu@5200, or a refusal is not reported" };
+        if (t.during == 0) return .{ .v = .inconclusive, .why = "refusals came only after the put-back" };
+        if (t.outside) return .{ .v = .inconclusive, .why = "refused meanwhile, but outside the buffer (the violation register read as on RP1's IOMMU: address >> 5)" };
+        if (t.after != 0) return .{ .v = .inconclusive, .why = "refusals went on after the put-back" };
+        if (t.lost) return .{ .v = .inconclusive, .why = "the vertical blank or the frame counter stopped while the frames after were counted" };
+        return .{ .v = .proven, .why = "refused at the ungranted buffer while it was shown, and only then" };
+    }
+
+    /// The verdict in one line (the log takes 256 bytes).
+    pub fn write(t: *const Tally, out: *std.Io.Writer) void {
+        const s = t.verdict();
+        switch (s.v) {
+            .proven => out.print("hvs: refusal probe: PROVEN: iommu@5200 refused the HVS's reads of the ungranted buffer {x}+{d}: {d} refusal(s) in {d} looks over the {d} frames shown (from frame {d}), the last near {x}; none in {d} frames before, {d} after", .{ t.buf, t.len, t.during, t.refused_frames, t.shown, t.first_at, t.last, t.before_frames, t.after_frames }) catch {},
+            .not_proven => out.print("hvs: refusal probe: NOT PROVEN: {s}; the plane read {x}+{d} for {d} frames ({d} before and {d} after clean too)", .{ s.why, t.buf, t.len, t.shown, t.before_frames, t.after_frames }) catch {},
+            .inconclusive => out.print("hvs: refusal probe: INCONCLUSIVE: {s}; refusals/frames before {d}/{d}, during {d}/{d} (near {x}), after {d}/{d}", .{ s.why, t.before, t.before_frames, t.during, t.shown, t.last, t.after, t.after_frames }) catch {},
+        }
+    }
+};
+
+/// The probe's run, generic as `Flipper` and `Confinement` are: on the
+/// board, the driver's registers and the kernel's IOMMU; in the tests
+/// and the drills, the model. `clock.frame()` waits for the next
+/// vertical blank (null: none came, `vblank_lost_ms`); an optional
+/// `clock.shownOnce()` is called at the first look after the probe's
+/// list is seen running (the drill composes the model's pixel there).
+/// Synchronous: the driver's serve loop waits through it (about half a
+/// second, and the marked line's pause), so no flip or pointer move
+/// comes between the looks. Every way out puts the pointer back unless
+/// nothing was pointed at the buffer.
+pub fn RefusalProbe(comptime Bus: type, comptime D: type) type {
+    return struct {
+        const New = struct { n: u64, last: u64 };
+        const Look = struct {
+            f: *Flipper(Bus),
+            c: *Confinement(D),
+            t: *Tally,
+            count: u64,
+
+            /// New refusals since the last look.
+            fn delta(l: *Look) ?New {
+                const r = l.c.d.refused() orelse return null;
+                if (r.count <= l.count) return null;
+                const n = r.count - l.count;
+                l.count = r.count;
+                return .{ .n = n, .last = r.last };
+            }
+
+            fn errors(l: *Look) void {
+                if (!readErrors(l.f.bus, l.f.a.gen).eql(l.f.a.errors)) l.t.errs_seen = true;
+            }
+
+            fn frameNow(l: *Look) u32 {
+                return l.f.status().frame_count;
+            }
+
+            fn during(l: *Look, d: New) void {
+                l.t.during += d.n;
+                l.t.refused_frames += 1;
+                l.t.last = d.last;
+                if (!l.t.inside(d.last)) l.t.outside = true;
+            }
+        };
+
+        pub fn run(f: *Flipper(Bus), c: *Confinement(D), clock: anytype, buf: u64, len: u64) Tally {
+            var t: Tally = .{ .buf = buf, .len = len };
+            const r0 = c.d.refused() orelse {
+                t.no_count = true;
+                return t;
+            };
+            var l: Look = .{ .f = f, .c = c, .t = &t, .count = r0.count };
+            f.bus.mark("hvs: REFUSAL PROBE: the pointer's plane is pointed next, for {d} frames, at {x}+{d}, a buffer of this driver's made before iommu@5200 was switched on and so never granted; {d} frames are counted before and {d} after the put-back", .{ probe.shown_frames, buf, len, probe.before_frames, probe.after_frames });
+            f.bus.say("hvs: refusal probe: on the screen, a 64x64 square at {d},{d} for about {d} ms (the pointer is gone meanwhile). IN THE PATH: {s}. BYPASSED: a magenta-and-green checkerboard, the buffer's own pixels", .{ probe.x, probe.y, probe.shown_frames * 17, probe.on_refusal });
+            // Before: nothing changed, the refusals counted.
+            const c0 = l.frameNow();
+            var looks: u32 = 0;
+            while (framesBetween(c0, l.frameNow()) < probe.before_frames) : (looks += 1) {
+                if (looks > probe.before_frames + 6 or clock.frame() == null) {
+                    t.lost = true;
+                    break;
+                }
+                if (l.delta()) |d| t.before += d.n;
+                l.errors();
+            }
+            t.before_frames = framesBetween(c0, l.frameNow());
+            if (t.lost or t.before != 0) {
+                t.count_end = l.count;
+                return t;
+            }
+            // During: the plane at the ungranted buffer.
+            _ = f.probeList(buf) orelse {
+                t.count_end = l.count;
+                return t;
+            };
+            t.written = true;
+            const cw = l.frameNow();
+            var ct: ?u32 = null;
+            looks = 0;
+            while (true) : (looks += 1) {
+                if (looks > probe.shown_frames + 8 or clock.frame() == null) {
+                    t.lost = true;
+                    break;
+                }
+                const now = l.frameNow();
+                if (ct == null) {
+                    if (f.probeTaken()) {
+                        ct = now;
+                        if (@hasDecl(@TypeOf(clock.*), "shownOnce")) clock.shownOnce();
+                    } else if (framesBetween(cw, now) >= 3) {
+                        if (l.delta()) |d| l.during(d);
+                        break;
+                    }
+                }
+                if (l.delta()) |d| {
+                    l.during(d);
+                    if (t.first_at == 0) t.first_at = if (ct) |x| framesBetween(x, now) + 1 else 1;
+                }
+                l.errors();
+                if (ct) |x| if (framesBetween(x, now) + 1 >= probe.shown_frames) break;
+            }
+            t.taken = ct != null;
+            if (ct) |x| t.shown = framesBetween(x, l.frameNow()) + 1;
+            // The put-back, whatever came of it: the pointer as it is.
+            _ = f.probeList(null) orelse {
+                f.probe_img = null;
+                t.count_end = l.count;
+                return t;
+            };
+            const cb = l.frameNow();
+            var cp: ?u32 = null;
+            looks = 0;
+            const lost_before = t.lost;
+            while (!lost_before) : (looks += 1) {
+                if (looks > probe.after_frames + 10 or clock.frame() == null) {
+                    t.lost = true;
+                    break;
+                }
+                const now = l.frameNow();
+                if (cp == null) {
+                    if (f.probeTaken()) cp = now else if (framesBetween(cb, now) >= 3) break;
+                }
+                // The frame the put-back is seen in, and one more, may
+                // still hold the last probe frame's refusal (the kernel's
+                // flags are looked at after the frame that set them).
+                const grace = if (cp) |x| framesBetween(x, now) <= 1 else true;
+                if (l.delta()) |d| {
+                    if (grace) l.during(d) else {
+                        t.after += d.n;
+                        t.after_last = d.last;
+                    }
+                }
+                l.errors();
+                if (cp) |x| if (framesBetween(x, now) >= 1 + probe.after_frames) break;
+            }
+            t.back = cp != null;
+            if (cp) |x| t.after_frames = framesBetween(x, l.frameNow()) -| 1;
+            t.errs_clear = readErrors(f.bus, f.a.gen).eql(f.a.errors);
+            t.count_end = l.count;
+            return t;
+        }
+    };
+}
+
+/// The model's clock for the probe: time passes to the next frame's
+/// start (the pixel valve's interrupt comes with it).
+const ProbeModelClock = struct {
+    m: *Model,
+    stop_after: ?u32 = null,
+    frames: u32 = 0,
+    shown_px: ?u32 = null,
+    pub fn frame(c: *ProbeModelClock) ?void {
+        if (c.stop_after) |n| if (c.frames >= n) return null;
+        c.frames += 1;
+        const n = c.m.fault.frames;
+        while (c.m.fault.frames == n) c.m.advance(1);
+        return {};
+    }
+    pub fn shownOnce(c: *ProbeModelClock) void {
+        c.shown_px = c.m.pixel(1, probe.x + 4, probe.y + 4);
+    }
+};
+
+const ProbeRig = struct {
+    rig: PtrRig,
+    d: ModelDma = undefined,
+    c: Confinement(ModelDma) = undefined,
+    pbuf: []u8,
+    lines: std.ArrayList(u8) = .empty,
+    const pbuf_at: u64 = 0x2d00_0000;
+
+    fn init(r: *ProbeRig) !void {
+        r.rig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+        r.pbuf = try T.allocator.alloc(u8, probe.bytes);
+        probe.fill(r.pbuf);
+        r.rig.m.log = &r.lines;
+        r.rig.m.log_gpa = T.allocator;
+        // The probe's buffer is made (and bound) before the ask: never
+        // granted. Then confined, then the buffers granted as made.
+        r.rig.m.bind(pbuf_at, r.pbuf);
+        r.d = .{ .m = &r.rig.m, .fb = board.screen.addr, .fb_len = 0x80_0000 };
+        r.c = .{ .d = &r.d };
+        try T.expectEqual(Confinement(ModelDma).Begin.on, r.c.begin(r.d.fb, r.d.fb_len));
+        for ([_]u64{ buf_a, buf_b }) |b| try T.expect(r.rig.m.dma.grant(b, 1920 * 1080 * 4));
+        for ([_]u64{ img_a, img_b }) |b| try T.expect(r.rig.m.dma.grant(b, ptr_image_bytes));
+        try r.rig.init();
+        const f = &r.rig.f;
+        try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+        try T.expectEqual(Out.queued, f.pointer(.{ .x = 600, .y = 400, .shown = true }));
+        try T.expectEqual(Out.shown, f.report(true));
+        try T.expectEqual(Flipper(Model).PtrMode.on, f.ptr_mode);
+        try T.expect(r.c.check() == null);
+    }
+    fn deinit(r: *ProbeRig) void {
+        r.rig.deinit();
+        T.allocator.free(r.pbuf);
+        r.lines.deinit(T.allocator);
+    }
+    fn run(r: *ProbeRig, clock: anytype) Tally {
+        return RefusalProbe(Model, ModelDma).run(&r.rig.f, &r.c, clock, pbuf_at, probe.bytes);
+    }
+    fn said(r: *ProbeRig, t: *const Tally) ![]const u8 {
+        var line: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        t.write(&w);
+        try T.expect(w.buffered().len < line.len);
+        const at = r.lines.items.len;
+        try r.lines.appendSlice(T.allocator, w.buffered());
+        return r.lines.items[at..];
+    }
+    /// After the probe: the pointer back at its own image and place, the
+    /// screen's buffer as before, the flips and moves going on.
+    fn putBack(r: *ProbeRig) !void {
+        const m = &r.rig.m;
+        const f = &r.rig.f;
+        try T.expect(f.probe_img == null);
+        try T.expectEqual(@as(u32, 600), m.pointerShown(1).?.x);
+        try T.expectEqual(img_a, m.pointerShown(1).?.addr);
+        try T.expectEqual(white, m.pixel(1, 601, 401).?);
+        try T.expectEqual(blue, m.pixel(1, probe.x + 4, probe.y + 4).?);
+        try T.expectEqual(buf_a, m.scanout(1).?.addr);
+        try T.expectEqual(Out.queued, f.pointer(.{ .x = 610, .y = 400, .shown = true }));
+        try T.expectEqual(Out.shown, f.report(true));
+        try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+        try T.expectEqual(green, m.pixel(1, 900, 900).?);
+        try T.expectEqual(Doubt.none, f.watch());
+    }
+};
+
+test "the refusal probe in the path: refused at the ungranted buffer while shown and only then, the square the trap page's zeros, put back clean" {
+    var r: ProbeRig = .{ .rig = undefined, .pbuf = &.{} };
+    try r.init();
+    defer r.deinit();
+    var clock: ProbeModelClock = .{ .m = &r.rig.m };
+    const t = r.run(&clock);
+    try T.expectEqual(Verdict.proven, t.verdict().v);
+    try T.expect(t.taken and t.back and t.errs_clear and !t.outside and !t.lost);
+    try T.expectEqual(@as(u64, 0), t.before);
+    try T.expectEqual(@as(u64, 0), t.after);
+    try T.expectEqual(probe.shown_frames, t.shown);
+    try T.expect(t.refused_frames >= probe.shown_frames);
+    try T.expectEqual(@as(u32, 1), t.first_at);
+    try T.expectEqual(ProbeRig.pbuf_at, t.last);
+    try T.expect(t.after_frames >= probe.after_frames);
+    // The trap page's zeros, premultiplied: the screen shows through.
+    try T.expectEqual(blue, clock.shown_px.?);
+    const line = try r.said(&t);
+    try T.expect(std.mem.startsWith(u8, line, "hvs: refusal probe: PROVEN: iommu@5200 refused the HVS's reads of the ungranted buffer 2d000000+16384: "));
+    try T.expect(std.mem.indexOf(u8, r.lines.items, "hvs: REFUSAL PROBE: the pointer's plane is pointed next") != null);
+    // The confinement takes the probe's refusals as explained, and
+    // nothing is refused from here on.
+    r.c.seen = t.count_end;
+    try r.putBack();
+    r.rig.m.advance(200);
+    try T.expect(r.c.check() == null);
+}
+
+test "the refusal probe bypassed: nothing refused, the buffer's own pattern on the screen, NOT PROVEN, put back clean" {
+    var r: ProbeRig = .{ .rig = undefined, .pbuf = &.{} };
+    try r.init();
+    defer r.deinit();
+    r.rig.m.dma.bypass = true;
+    var clock: ProbeModelClock = .{ .m = &r.rig.m };
+    const t = r.run(&clock);
+    try T.expectEqual(Verdict.not_proven, t.verdict().v);
+    try T.expectEqual(@as(u64, 0), t.during);
+    try T.expectEqual(probe.pat_magenta & 0x00ff_ffff, clock.shown_px.?);
+    const line = try r.said(&t);
+    try T.expect(std.mem.startsWith(u8, line, "hvs: refusal probe: NOT PROVEN: no refusal while the HVS was pointed at the ungranted buffer"));
+    try r.putBack();
+}
+
+test "the refusal probe: refusals before it, a list never taken, a stopped clock: INCONCLUSIVE, nothing left pointed at the buffer" {
+    // Something else refused before anything is pointed: not tried.
+    {
+        var r: ProbeRig = .{ .rig = undefined, .pbuf = &.{} };
+        try r.init();
+        defer r.deinit();
+        const Bump = struct {
+            inner: ProbeModelClock,
+            n: u32 = 0,
+            pub fn frame(b: *@This()) ?void {
+                b.n += 1;
+                if (b.n == 2) b.inner.m.dma.refusals += 1;
+                return b.inner.frame();
+            }
+        };
+        var bump: Bump = .{ .inner = .{ .m = &r.rig.m } };
+        const t = r.run(&bump);
+        try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+        try T.expect(!t.written);
+        try T.expect(t.before >= 1);
+        try T.expect(std.mem.indexOf(u8, t.verdict().why, "before anything was pointed") != null);
+        try T.expect(r.rig.f.probe_img == null);
+        try T.expectEqual(img_a, r.rig.m.pointerShown(1).?.addr);
+    }
+    // The channel does not take the probe's list: put back, said.
+    {
+        var r: ProbeRig = .{ .rig = undefined, .pbuf = &.{} };
+        try r.init();
+        defer r.deinit();
+        const Ignore = struct {
+            inner: ProbeModelClock,
+            n: u32 = 0,
+            pub fn frame(b: *@This()) ?void {
+                b.n += 1;
+                b.inner.m.fault.ignore_lptrs = b.n > probe.before_frames and b.n <= probe.before_frames + 4;
+                return b.inner.frame();
+            }
+        };
+        var ig: Ignore = .{ .inner = .{ .m = &r.rig.m } };
+        const t = r.run(&ig);
+        try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+        try T.expect(t.written and !t.taken and t.back);
+        try T.expect(std.mem.indexOf(u8, t.verdict().why, "never ran the probe's list") != null);
+        try T.expect(r.rig.f.probe_img == null);
+        try T.expectEqual(img_a, r.rig.m.pointerShown(1).?.addr);
+    }
+    // The vertical blank stops while the plane reads the buffer: the
+    // put-back is still written (the HVS takes lptrs at the next frame).
+    {
+        var r: ProbeRig = .{ .rig = undefined, .pbuf = &.{} };
+        try r.init();
+        defer r.deinit();
+        var clock: ProbeModelClock = .{ .m = &r.rig.m, .stop_after = probe.before_frames + 3 };
+        const t = r.run(&clock);
+        try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+        try T.expect(t.lost and t.written and !t.back);
+        try T.expect(r.rig.f.probe_img == null);
+        r.rig.m.advance(20);
+        try T.expectEqual(img_a, r.rig.m.pointerShown(1).?.addr);
+    }
+}
+
+test "the refusal probe's verdicts, each said in one line under 256 bytes" {
+    const base: Tally = .{ .buf = 0x0b02_1000, .len = 16384, .written = true, .taken = true, .back = true, .shown = 12, .before_frames = 6, .after_frames = 12 };
+    var t = base;
+    try T.expectEqual(Verdict.not_proven, t.verdict().v);
+    t.during = 13;
+    t.refused_frames = 13;
+    t.first_at = 1;
+    t.last = 0x0b02_1000;
+    try T.expectEqual(Verdict.proven, t.verdict().v);
+    t.after = 1;
+    try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+    t.after = 0;
+    t.outside = true;
+    try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+    t = base;
+    t.after = 2;
+    try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+    t = base;
+    t.before = 1;
+    try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+    t = base;
+    t.back = false;
+    t.during = 3;
+    try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+    t = base;
+    t.no_count = true;
+    try T.expectEqual(Verdict.inconclusive, t.verdict().v);
+    // The longest lines, with the widest numbers.
+    const wide: Tally = .{ .buf = 0xff_ffff_f000, .len = 16384, .written = true, .taken = true, .back = true, .during = 99999, .refused_frames = 99999, .shown = 99999, .first_at = 99999, .last = 0xff_ffff_ffe0, .before = 0, .before_frames = 99999, .after = 99999, .after_frames = 99999, .outside = true };
+    var proven = wide;
+    proven.outside = false;
+    proven.after = 0;
+    var clean = wide;
+    clean.during = 0;
+    clean.after = 0;
+    clean.outside = false;
+    for ([_]Tally{ wide, proven, clean }, [_]Verdict{ .inconclusive, .proven, .not_proven }) |x, v| {
+        try T.expectEqual(v, x.verdict().v);
+        var line: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        x.write(&w);
+        try T.expect(w.end < line.len);
+        try T.expect(std.mem.startsWith(u8, w.buffered(), "hvs: refusal probe: "));
+    }
 }
 
 test "the board's pipeline reshaped for another screen is adopted as the board's is" {

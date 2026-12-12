@@ -11296,8 +11296,10 @@ switches translation on in one control write. From then on `dma_shm`
 for the HVS grants the buffer (read-only, keyed by the shared buffer,
 taken back in `unrefShm` before its frames are freed, whoever held it
 last: the compositor holds the scanout buffers too), or refuses it
-(out of reach above 4 GB, no room): no ungranted buffer is ever handed
-out. `dma_confine(..., off)` writes the registers back as found
+(out of reach above 4 GB, no room): no buffer made while it is
+confined is handed out ungranted (one made before the ask never is
+granted, then or later: the refusal probe below uses exactly that).
+`dma_confine(..., off)` writes the registers back as found
 (translation off first), keeps the grants and the table true, and says
 so. `dma_refused(hvs device)` looks at the IOMMU at once and answers
 the refusals since boot and the last one's address. Refusals are
@@ -11339,9 +11341,8 @@ ask (off again, declined). Only the board shows that the HVS's reads go
 through `@5200`, at the addresses the lists hold, and that nothing else
 reads through it: a trial with no refusal is consistent with confined
 reads and with an IOMMU not in the path at all. The proof, as RP1's
-was, needs a deliberate refused read (for instance the pointer's plane
-pointed for one frame at a page made before the ask, so never
-granted): not built.
+was, needs a deliberate refused read: built since as its own trial,
+`hvsrefuse` ("The refusal probe", below), not yet run on the board.
 
 **Vblank by interrupt (as built, 2026-12-12; drilled on the model, NOT
 YET RUN ON THE BOARD).** Until now a flip was seen taken by polling:
@@ -11471,6 +11472,130 @@ its unit file, and a flip is seen taken at the vertical blank.
   not a change of design. Also: the interrupt comes every frame, idle
   or not (60 wakes a second for the driver); Linux turns it off when
   no one waits, which is left for later.
+
+**The refusal probe: the `hvsrefuse` trial (as built, 2026-12-12;
+drilled on the model, NOT YET RUN ON THE BOARD).** The `hvsiommu`
+trial's open question, built as its own one-boot trial
+(`try=hvsrefuse`, `boot/conf/units/hvsrefuse.msh`, arg 576: 64, the
+confinement as above; 512, the probe), off by default and never part
+of `try=hvs` or `try=hvsiommu`. A confined trial with no refusal is
+what an IOMMU in the HVS's path and an IOMMU beside it both look like;
+RP1's IOMMU was proven by a read it had to refuse (`rp1probe`, ROADMAP
+Phase 12), and this is the same proof for `@5200`.
+- *No kernel surface.* The kernel grants a `dma_shm` buffer of the HVS
+  only while its driver has asked for confinement (`shmGranted`: the
+  table exists), and only at its making; a buffer made before the ask
+  is never granted, then or later. So the driver makes one more buffer
+  before it asks (`hvs.probe.pages`, 4: one pointer image, 64x64
+  ARGB), maps it, and fills it with 8x8 checks of opaque magenta and
+  green (`probe.fill`). It is the driver's own shared memory, so the
+  HVS is never pointed at anything the driver does not own; the device
+  capability the driver already holds is the only authority used
+  (`dma_shm`, `dma_refused`), and nothing new was added to the kernel
+  (bcmiommu.zig's header now names the property the probe rests on).
+  A driver started again after an ask on the same boot would have its
+  buffer granted (the table, once made, stays); the trying marker
+  already stops a second try on a boot, and the driver declines if
+  `dma_refused` says the IOMMU is translating when it makes the buffer.
+  Considered and not built: a syscall to revoke one grant, or to make a
+  buffer while confined and hold it ungranted. Both are wider than the
+  question needs (one "do not grant" path inside a confined boot would
+  be a hole to reason about forever); the ordering already gives it.
+- *When, and which plane.* From the tick, once: the trial flipping by
+  the vertical blank, no flip pending, `probe.delay_ms` (3 s) after the
+  first flip shown, and the pointer's plane `on` (or, after
+  `probe.hidden_ms`, 10 s, at least not given up; `none` or `failed`:
+  `NOT TRIED`, said once, and the trial goes on unproven). The
+  pointer's plane, because it is the one small plane already proven on
+  the board with no error bits, and moving it is the list path every
+  pointer move takes. `Flipper.probe_img` makes every list written
+  carry the pointer's element shown at `probe.x`,`probe.y` (32,32)
+  reading the probe's buffer; `probeList` writes it into an idle twin
+  (verified as any list), moves `lptrs`, and leaves no flip pending:
+  the probe watches the channel itself (`probeTaken`), so an error bit
+  meanwhile is evidence, not the pointer plane's fallback.
+- *The count* (`hvs.RefusalProbe`, generic over the bus and the ask's
+  side like `Confinement`). Synchronous, in the serve loop: a marked
+  line (`hvs: REFUSAL PROBE: ...`, which waits for the log keeper as
+  every risky write does), one line saying what the screen will show
+  either way, then by the vertical blank (`ProbeClock.frame`: the serve
+  loop's own interrupt path, so the frame bookkeeping stays true) and
+  the HVS's own frame counter: `probe.before_frames` (6) frames with
+  nothing changed, a look at `dma_refused` at each; the probe's list;
+  `probe.shown_frames` (12) frames from the first that runs it; the
+  put-back (the pointer as it is); `probe.after_frames` (12) frames
+  after it. The frame the put-back is seen in and one more count as
+  "during" (the IOMMU's flags are looked at after the frame that set
+  them). Every way out writes the put-back once anything was pointed
+  at the buffer; a frame counter or vertical blank that stops ends the
+  look (`lost`), bounded by a count of looks in each phase. The kernel
+  counts a refusal per look that found the sticky flags (pollOne), so
+  "refusals" are looks with a refusal, about one a frame.
+- *The verdict, one line* (`Tally.verdict`, `Tally.write`, under 256
+  bytes, host-tested at its widest). `hvs: refusal probe: PROVEN:
+  iommu@5200 refused the HVS's reads of the ungranted buffer B+16384: N
+  refusal(s) in K looks over the 12 frames shown (from frame F), the
+  last near A; none in 6 frames before, 12 after`; `NOT PROVEN: no
+  refusal while the HVS was pointed at the ungranted buffer: its reads
+  bypass iommu@5200, or a refusal is not reported; ...`; or
+  `INCONCLUSIVE: <why>; refusals/frames before, during (near A),
+  after` for: refusals before anything was pointed (something else is
+  refused: then nothing is pointed at all), the probe's list never run,
+  the put-back not seen, refusals only after or still after the
+  put-back, a refused address outside the buffer (the violation
+  register is read as on RP1's IOMMU, address >> 5; on `@5200` that is
+  the one inference the address check rests on, so a timing match at a
+  wrong address is said, not counted as proof), the clock lost, or
+  `dma_refused` not answered.
+- *After it* (`runProbe`). Explained outcomes (PROVEN, NOT PROVEN) with
+  the put-back seen and the error registers as adopted carry on as an
+  ordinary `hvsiommu` trial: the probe's refusals are taken as seen by
+  the confinement's watch (`Confinement.seen`), Keep says them apart
+  (`at keep: iommu@5200 on, 0 refusals since it was switched on besides
+  the refusal probe's`). Anything unexplained reverts as that trial
+  does, said first (`hvs: refusal probe: the try ends (...)`): the
+  vertical blank lost (`vblank_lost`), the put-back not taken
+  (`not_taken`), error bits that stayed (`errors`), unexplained
+  refusals (`dma_refused`, which also switches the IOMMU back off).
+  Error bits that came and went are said beside the verdict (an
+  aborted read may set them).
+- *What the screen shows* (the owner is its only observer). The
+  picture stops for about two seconds (the marked line's 1.5 s pause
+  and the probe's half second: the compositor's calls wait), the
+  pointer is gone for about 200 ms, and a 64x64 square at 32,32 shows
+  for those 200 ms either nothing (refused: the kernel programs
+  `@5200`'s illegal-address register to send a refused read to its
+  trap page, a zeroed page of its own, and zeros are a fully
+  transparent premultiplied pixel, so the desktop shows through) or the
+  magenta-and-green checkerboard (the reads went past the IOMMU). The
+  kernel also sets the IOMMU's abort bits, as the vendor driver does;
+  which of the two the HVS gets is not documented, so a black or
+  garbage square, or an error bit, is possible on a refusal too, and
+  the log says which (`errs_seen`).
+- *The model and the drills.* `Model.dma.bypass` plays an IOMMU beside
+  the path (switched on and granting, refusing nothing); otherwise a
+  refused read composes zeros (`Model.pixel`), as the trap page would.
+  Arg bit 1024 (the model only) sets it. `flipbare` (`hvsfake-bare`,
+  arg 629 = 117 + 512) drills the in-path side: PROVEN at the model's
+  `2d000000+16384`, the square composing the screen under it; `flipfake`
+  (`hvsfake`, arg 788085 = 786549 + 512 + 1024) the bypassed side: NOT
+  PROVEN, the square composing the checkerboard. Both then require the
+  pointer composed as drawn at the corner (the put-back), and flipfake
+  still reverts at its stalled counter later. Host tests: PROVEN with
+  refusals from frame 1, none before or after, the trap's zeros, the
+  pointer and flips and confinement clean after; NOT PROVEN with the
+  pattern composed; refusals before (nothing pointed), a list not
+  taken, a clock that stops (the put-back still written); every
+  verdict's line at its widest.
+- *What stays unproven after a PROVEN.* That nothing else reads through
+  `@5200` (a refusal outside the probe would say so, as before); that
+  the violation register's shift is right (the address check would
+  call a wrong one INCONCLUSIVE); and the scanout buffers' grants are
+  then known to be what the HVS's reads are held to, but the firmware's
+  frame buffer grant stays for the boot. A NOT PROVEN would mean either
+  the HVS bypasses `@5200` (the tree's `iommus` notwithstanding) or the
+  IOMMU refuses without setting the flags the kernel reads; the
+  checkerboard on the screen tells those apart.
 
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver

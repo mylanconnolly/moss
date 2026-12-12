@@ -1136,7 +1136,7 @@ pub fn build(b: *std.Build) void {
         "scripts/netcheck.msh",
         "conf/units/firmware.msh",           "conf/units/hvsprobe.msh",
         "conf/units/hvs.msh",                "conf/units/hvs565.msh",
-        "conf/units/hvsiommu.msh",
+        "conf/units/hvsiommu.msh",           "conf/units/hvsrefuse.msh",
         "conf/units/hvsown.msh",
         "conf/units/hvspoll.msh",
         "conf/units/hvsfake.msh",            "conf/units/compositor-flip.msh",

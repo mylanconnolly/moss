@@ -30,8 +30,12 @@
 //! and translation switched on, in one write, with no bypass. From then
 //! on every `dma_shm` buffer made for the HVS is granted (read-only: it
 //! only reads) for as long as the buffer's frames exist, and nothing
-//! else is reachable by it. The ask is the display driver's trial's
-//! (`try=hvsiommu`), not a boot's: whether this IOMMU is in the HVS's
+//! else is reachable by it. A buffer made before the ask is never
+//! granted, then or later: that is what the `hvsrefuse` trial's probe
+//! points the HVS at to see a refusal (its proof that the HVS reads
+//! through this IOMMU at all), with no surface of its own here. The
+//! ask is the display driver's trial's (`try=hvsiommu`, and
+//! `try=hvsrefuse`), not a boot's: whether this IOMMU is in the HVS's
 //! path at all, and sees the addresses the display list holds, only
 //! the board can say. The driver may switch it back off (its revert),
 //! to the registers as they were found, said in the log.

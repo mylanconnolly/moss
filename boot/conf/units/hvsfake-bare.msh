@@ -1,14 +1,18 @@
 # The display driver on its model for the `flipbare` drill: as
 # hvsfake (the burst word lost, someone else's words in our lists, the
-# misreads, the reads confined by the model's IOMMU: arg 117 is
-# 1 + 4 + 16 + 32 + 64; the vertical blank by the model's pixel valve's
-# interrupt), but the model's frame counter never stops. `flipfake`
-# drills the revert that a stopped counter brings; `flipbare` drags a
-# window through the flips, and a revert partway would end the flips
-# the drag is there to measure.
+# misreads, the reads confined by the model's IOMMU, the refusal probe:
+# arg 629 is 1 + 4 + 16 + 32 + 64 + 512; the vertical blank by the
+# model's pixel valve's interrupt), but the model's frame counter never
+# stops, and its IOMMU is in the HVS's path: the probe's twelve frames
+# are refused at the ungranted buffer, the square composes the trap
+# page's zeros (the screen through it), the verdict is PROVEN and the
+# pointer is put back. `flipfake` drills the revert that a stopped
+# counter brings (and the probe NOT PROVEN); `flipbare` drags a window
+# through the flips, and a revert partway would end the flips the drag
+# is there to measure.
 {
   image:  hvsdrv
-  arg:    117
+  arg:    629
   budget: { user: 4mb }
   give: [
     { tag: view, fs: state/display, ro: false, mkdir: true }

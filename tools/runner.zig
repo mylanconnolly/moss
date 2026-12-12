@@ -4224,6 +4224,24 @@ fn flipfakeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (!moveScanout(&q, px, 512)) return sfail(spec, log_path, "move the pointer");
         sleepMs(20);
     }
+    // The refusal probe (both drivers' arg bit 512, the hvsrefuse
+    // trial's path): once the pointer's plane runs, it is pointed for
+    // twelve frames at a buffer made before the confinement (never
+    // granted) and put back. `flipbare`'s model has its IOMMU in the
+    // path (refused at that buffer, the square the trap page's zeros);
+    // `flipfake`'s beside it (nothing refused, the buffer's checkerboard
+    // composed). The corner check below is the put-back's: the pointer
+    // composed as drawn again.
+    {
+        const bare = std.mem.eql(u8, spec.name, "flipbare");
+        if (!try waitLogN(log_path, "hvs: refusal probe: done, the pointer's plane back at its image", 1, "the refusal probe did not end clean", spec, polls)) return false;
+        const log = readLog(log_path);
+        const verdict = if (bare) "hvs: refusal probe: PROVEN: iommu@5200 refused the HVS's reads of the ungranted buffer 2d000000+16384: " else "hvs: refusal probe: NOT PROVEN: no refusal while the HVS was pointed at the ungranted buffer";
+        if (std.mem.indexOf(u8, log, verdict) == null) return sfail(spec, log_path, if (bare) "the probe was not PROVEN with the model's IOMMU in the path" else "the probe was not NOT PROVEN with the model's IOMMU beside the path");
+        const square = if (bare) "not the pattern: the trap page's zeros" else "the buffer's own pattern: the reads went past the IOMMU";
+        if (std.mem.indexOf(u8, log, square) == null) return sfail(spec, log_path, "the model did not compose the probe's square as its IOMMU says");
+        if (std.mem.indexOf(u8, log, "hvs: REFUSAL PROBE: the pointer's plane is pointed next") == null) return sfail(spec, log_path, "the probe's marked line was not said");
+    }
     if (!moveScanout(&q, 1270, 1020)) return sfail(spec, log_path, "move the pointer to the corner");
     if (!try waitLogN(log_path, "hvs: (model) the pointer at 1270,1020 (as drawn, plane 10x4 at 1270,1020)", 1, "the model did not compose the pointer clipped at the corner", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "(WRONG,") != null) return sfail(spec, log_path, "the model composed the pointer's pixels wrong");

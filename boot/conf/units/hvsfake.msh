@@ -25,11 +25,17 @@
 # question is answered), and the IOMMU left on across the stalled
 # counter's revert. Arg 786549 = 786485 + 64. The stopped counter is
 # the HVS's: the model's pixel valve keeps its time, so the interrupts
-# go on and the watch, not the vertical blank's loss, reverts. Not a
-# trial: it touches no hardware.
+# go on and the watch, not the vertical blank's loss, reverts. Plus 512,
+# the refusal probe (the hvsrefuse trial's path), and 1024, the model's
+# IOMMU not in the HVS's path: once the pointer's plane runs it is
+# pointed for twelve frames at a buffer never granted, nothing is
+# refused, the model composes the buffer's own checkerboard there, the
+# verdict is NOT PROVEN and the pointer is put back (flipbare drills the
+# PROVEN side). Arg 788085 = 786549 + 512 + 1024. Not a trial: it
+# touches no hardware.
 {
   image:  hvsdrv
-  arg:    786549
+  arg:    788085
   budget: { user: 4mb }
   give: [
     { tag: view, fs: state/display, ro: false, mkdir: true }
