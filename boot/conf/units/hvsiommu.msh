@@ -1,0 +1,32 @@
+# The display driver's trial with its DMA confined (arg 64;
+# user/hvsdrv.zig, DESIGN "Confining the HVS"): everything the `hvs`
+# trial does, but first, after adoption and before its buffers are had,
+# with the trying marker written, it asks the kernel to switch on
+# iommu@5200, the IOMMU the devicetree puts in front of the HVS and of
+# nothing else. The kernel grants the firmware's frame buffer first
+# (read-only, for the rest of the boot: the firmware's display list
+# scans it out every frame), then turns translation on with no bypass;
+# from then on each dma_shm buffer of the HVS (the two scanout buffers,
+# the pointer's two images) is granted as it is made, and the HVS can
+# read nothing else. The firmware's list is read through it for a few
+# frames first: a refusal there switches it back off and nothing is
+# tried; a refusal later reverts the try and switches it back off.
+# `boot-flags-next "try=hvsiommu"` at the serial shell, then a restart.
+# The marker stays once the IOMMU was switched on, Keep apart.
+# The frame buffer's device is given only to name that memory to the
+# kernel for its grant (dma_confine): this driver never maps it; the
+# screen (gpusvc) is its user. Every other boot leaves iommu@5200 as
+# the firmware left it (the kernel's boot line says so).
+{
+  image:    hvsdrv
+  arg:      64
+  trial:    hvsiommu
+  not_with: [hvsprobe, hvs, hvs565, hvsown]
+  budget:   { user: 4mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: device, device: framebuffer }
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

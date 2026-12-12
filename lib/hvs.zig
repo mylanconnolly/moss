@@ -2364,6 +2364,7 @@ pub const Doubt = enum {
     foreign,
     storm,
     handover,
+    dma_refused,
 
     pub fn text(d: Doubt) []const u8 {
         return switch (d) {
@@ -2378,6 +2379,7 @@ pub const Doubt = enum {
             .foreign => "list memory this driver does not own changed when its first list was written (put back as it was)",
             .storm => "the lists kept changing after they were written: " ++ repair_bound_text,
             .handover => "the firmware hand-over (hvsown) did not go as it should",
+            .dma_refused => "iommu@5200 refused a read by the HVS (an address no grant covers)",
         };
     }
 };
@@ -3725,6 +3727,10 @@ pub const Model = struct {
     /// window (`Fault.correlated`).
     ticks: u64 = 0,
     fault: Fault = .{},
+    /// The IOMMU in front of the HVS, as the model plays it (the
+    /// hvsiommu trial): off as the firmware leaves it; on, every plane a
+    /// running list shows must lie in a grant, or its read is refused.
+    dma: Dma = .{},
     /// For the tests: every line said, kept.
     log: ?*std.ArrayList(u8) = null,
     log_gpa: std.mem.Allocator = undefined,
@@ -3801,6 +3807,49 @@ pub const Model = struct {
         every: u64 = 0,
         landed: u32 = 0,
     };
+
+    pub const Dma = struct {
+        on: bool = false,
+        grants: [8]?Span = @splat(null),
+        /// Refused plane reads, a frame each (the kernel's count), and
+        /// the last one's address.
+        refusals: u64 = 0,
+        last: u64 = 0,
+        /// A grant the model's "kernel" does not make (a buffer whose
+        /// grant failed): its address.
+        forget: ?u64 = null,
+
+        pub const Span = struct { addr: u64, len: u64 };
+
+        pub fn grant(d: *Dma, addr: u64, len: u64) bool {
+            if (d.forget) |f| if (f == addr) return false;
+            for (&d.grants) |*g| if (g.* == null) {
+                g.* = .{ .addr = addr, .len = len };
+                return true;
+            };
+            return false;
+        }
+
+        fn granted(d: *const Dma, addr: u64, len: u64) bool {
+            for (d.grants) |og| if (og) |g| {
+                if (addr >= g.addr and addr + len <= g.addr + g.len) return true;
+            };
+            return false;
+        }
+    };
+
+    /// Each plane channel `ch`'s list shows, held to the grants.
+    fn dmaFrame(m: *Model, head: u32) void {
+        if (!m.dma.on) return;
+        const wk = walk(&m.mem, head);
+        for (wk.planes[0..wk.n]) |p| {
+            const bpp: u64 = if (p.format == fmt_rgb565) 2 else 4;
+            const len = @as(u64, p.pitch) * (p.src_h -| 1) + @as(u64, p.src_w) * bpp;
+            if (m.dma.granted(p.addr, len)) continue;
+            m.dma.refusals += 1;
+            m.dma.last = p.addr;
+        }
+    }
 
     pub const Flaky = struct { word: u32, value: u32, every: u32, reads: u32 = 0 };
     pub const Glitch = struct { every: u32, reads: u32 = 0, hits: u32 = 0 };
@@ -3964,6 +4013,7 @@ pub const Model = struct {
             if (m.fault.ignore_lptrs) continue;
             const head = m.regs[chanReg(.c, c, .lptrs) / 4] & 0xfff;
             m.regs[chanReg(.c, c, .dl) / 4] = head;
+            m.dmaFrame(head);
             if (m.fault.live_context and m.mem[head] & ctl0_valid != 0 and head + 4 < m.mem.len) m.mem[head + 4] +%= 1;
             if (m.fault.error_on_8888) {
                 const wk = walk(&m.mem, head);
@@ -4085,6 +4135,173 @@ pub const Model = struct {
         m.say(fmt, args);
     }
 };
+
+// ------------------------------------------------------- confinement
+
+/// How long the firmware's list is left to run through the IOMMU just
+/// switched on before its refusals are looked at: ten frames at the
+/// board's 59.88 Hz, and the kernel's look is made at the ask.
+pub const confine_settle_ms: u64 = 170;
+
+/// The `hvsiommu` trial's confinement of the HVS's reads by
+/// `iommu@5200` (the kernel's, switched on at this driver's ask:
+/// `dma_confine`). `D` is the ask's side: the kernel on the board, the
+/// model's `Dma` in the drill and the tests. It has
+/// `confine(on: bool) ?Confined` (null: refused, the kernel's log says
+/// why), `refused() ?Refused`, `wait(ms)`, and `say`/`urgent`.
+pub const Confined = struct { ctrl: u64, already: bool };
+pub const Refused = struct { count: u64, last: u64, on: bool };
+
+pub fn Confinement(comptime D: type) type {
+    return struct {
+        const Self = @This();
+        d: *D,
+        /// Switched on at this driver's ask on this boot: what the HVS
+        /// can read was changed (the trying marker stays).
+        asked: bool = false,
+        /// Translating now, by this driver's ask.
+        on: bool = false,
+        /// The refusals counted at the last look.
+        seen: u64 = 0,
+
+        pub const Begin = enum { on, not_switched, refused };
+
+        /// Switch it on (the kernel grants the firmware's frame buffer
+        /// first), let the firmware's list run through it, and look:
+        /// a refusal of those reads means the HVS's addresses are not
+        /// what the grant covers, and it goes off again.
+        pub fn begin(c: *Self, fb: u64, fb_len: u64) Begin {
+            const base: u64 = if (c.d.refused()) |r| r.count else 0;
+            const r = c.d.confine(true) orelse {
+                c.d.urgent("hvs: NOT TRIED: iommu@5200 was not switched on (the kernel's log says why: iommu: lines); nothing was written to the controller", .{});
+                return .not_switched;
+            };
+            c.asked = true;
+            c.on = true;
+            c.d.urgent("hvs: iommu@5200 switched on at this driver's ask (control {x:0>8}{s}), the firmware's frame buffer {x}+{d} granted read-only first; its list is read through it for {d} ms before anything is written", .{ r.ctrl, if (r.already) ", already on" else "", fb, fb_len, confine_settle_ms });
+            c.d.wait(confine_settle_ms);
+            const now = c.d.refused() orelse Refused{ .count = base, .last = 0, .on = true };
+            if (now.count > base) {
+                c.d.urgent("hvs: the HVS's reads of the firmware's frame buffer were REFUSED through iommu@5200: {d} refusal(s) in {d} ms, the last near {x}; so the IOMMU is in its path but its addresses are not the ones granted", .{ now.count - base, confine_settle_ms, now.last });
+                c.off("its reads of the firmware's buffer were refused");
+                return .refused;
+            }
+            c.seen = now.count;
+            c.d.say("hvs: {d} ms (about {d} frames) of the firmware's list read through iommu@5200 with no refusal", .{ confine_settle_ms, confine_settle_ms / 17 });
+            return .on;
+        }
+
+        pub const New = struct { n: u64, last: u64 };
+
+        /// Refusals since the last look, if any.
+        pub fn check(c: *Self) ?New {
+            if (!c.on) return null;
+            const r = c.d.refused() orelse return null;
+            if (r.count <= c.seen) return null;
+            const n = r.count - c.seen;
+            c.seen = r.count;
+            return .{ .n = n, .last = r.last };
+        }
+
+        /// Back off, as the firmware left it (a refusal's revert).
+        pub fn off(c: *Self, comptime why: []const u8) void {
+            if (!c.on) return;
+            c.on = false;
+            if (c.d.confine(false)) |r| {
+                c.d.urgent("hvs: iommu@5200 switched back off (" ++ why ++ "): control {x:0>8}, as the firmware left it; the HVS's reads are not confined from here on", .{r.ctrl});
+            } else c.d.urgent("hvs: iommu@5200 could NOT be switched back off (" ++ why ++ "); the kernel's log says how it stands", .{});
+        }
+    };
+}
+
+/// The model's side of the ask (the tests', and the QEMU drill's under
+/// the driver's own lock): the frame buffer granted, then on.
+pub const ModelDma = struct {
+    m: *Model,
+    fb: u64,
+    fb_len: u64,
+
+    pub fn confine(d: *ModelDma, on: bool) ?Confined {
+        if (on) {
+            const already = d.m.dma.on;
+            if (!already and !d.m.dma.granted(d.fb, d.fb_len) and !d.m.dma.grant(d.fb, d.fb_len)) return null;
+            d.m.dma.on = true;
+            return .{ .ctrl = 0x040d0801, .already = already };
+        }
+        d.m.dma.on = false;
+        return .{ .ctrl = 0, .already = false };
+    }
+    pub fn refused(d: *ModelDma) ?Refused {
+        return .{ .count = d.m.dma.refusals, .last = d.m.dma.last, .on = d.m.dma.on };
+    }
+    pub fn wait(d: *ModelDma, ms: u64) void {
+        d.m.advance(ms);
+    }
+    pub fn say(d: *ModelDma, comptime fmt: []const u8, args: anytype) void {
+        d.m.say(fmt, args);
+    }
+    pub fn urgent(d: *ModelDma, comptime fmt: []const u8, args: anytype) void {
+        d.m.say(fmt, args);
+    }
+};
+
+test "confinement: the firmware's buffer granted first, its list read with no refusal" {
+    const scr: Screen = .{ .addr = 0x3f80_0000, .w = 1280, .h = 1024, .pitch = 2560 };
+    var m = Model.forScreen(scr);
+    var d: ModelDma = .{ .m = &m, .fb = scr.addr, .fb_len = 0x80_0000 };
+    var c: Confinement(ModelDma) = .{ .d = &d };
+    try T.expectEqual(Confinement(ModelDma).Begin.on, c.begin(d.fb, d.fb_len));
+    try T.expect(c.asked and c.on and m.dma.on);
+    m.advance(500);
+    try T.expect(c.check() == null);
+    try T.expectEqual(@as(u64, 0), m.dma.refusals);
+}
+
+test "confinement: a list naming memory no grant covers is refused, every frame it runs" {
+    const scr: Screen = .{ .addr = 0x3f80_0000, .w = 1280, .h = 1024, .pitch = 2560 };
+    var m = Model.forScreen(scr);
+    var d: ModelDma = .{ .m = &m, .fb = scr.addr, .fb_len = 0x80_0000 };
+    var c: Confinement(ModelDma) = .{ .d = &d };
+    _ = c.begin(d.fb, d.fb_len);
+    // A buffer granted, and the firmware's plane moved to it: no refusal.
+    try T.expect(m.dma.grant(0x2a00_0000, 1280 * 1024 * 2));
+    const at = board.list1_at;
+    const was = m.mem[at + 6];
+    m.mem[at + 6] = 0x2a00_0000;
+    m.advance(100);
+    try T.expect(c.check() == null);
+    // Past the grant's end by a row: refused at each frame.
+    m.mem[at + 6] = 0x2a00_0000 + 2560;
+    m.advance(100);
+    const n = c.check().?;
+    try T.expect(n.n >= 5);
+    try T.expectEqual(@as(u64, 0x2a00_0000 + 2560), n.last);
+    m.mem[at + 6] = was;
+    // Off: as the firmware left it, nothing refused.
+    c.off("the test's");
+    m.mem[at + 6] = 0x2a00_0000 + 2560;
+    m.advance(100);
+    try T.expect(!m.dma.on);
+    try T.expect(c.check() == null);
+}
+
+test "confinement: the firmware's own reads refused at the ask: off again, not tried" {
+    const scr: Screen = .{ .addr = 0x3f80_0000, .w = 1280, .h = 1024, .pitch = 2560 };
+    var m = Model.forScreen(scr);
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(T.allocator);
+    m.log = &lines;
+    m.log_gpa = T.allocator;
+    // The HVS reads at addresses the grant does not cover (as it would
+    // if it presented them in another window): the grant is made where
+    // the list does not read.
+    var d: ModelDma = .{ .m = &m, .fb = 0x3000_0000, .fb_len = 0x80_0000 };
+    var c: Confinement(ModelDma) = .{ .d = &d };
+    try T.expectEqual(Confinement(ModelDma).Begin.refused, c.begin(scr.addr, 0x80_0000));
+    try T.expect(c.asked and !c.on and !m.dma.on);
+    try T.expect(std.mem.indexOf(u8, lines.items, "were REFUSED through iommu@5200") != null);
+    try T.expect(std.mem.indexOf(u8, lines.items, "switched back off (its reads of the firmware's buffer were refused)") != null);
+}
 
 test "the board's pipeline reshaped for another screen is adopted as the board's is" {
     const scr: Screen = .{ .addr = 0x3f80_0000, .w = 1280, .h = 1024, .pitch = 2560 };

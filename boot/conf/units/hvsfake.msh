@@ -14,10 +14,16 @@
 # ran, so the misreads are drilled (verified reads repair nothing for
 # them; the watch counts them as transient reads); and the model's
 # frame counter stops after twelve flips, so the watch's revert is
-# drilled too. Not a trial: it touches no hardware.
+# drilled too. Plus 64: the reads confined first, by the model's IOMMU
+# (the hvsiommu trial's path: the firmware's buffer granted, then each
+# buffer and pointer image as it is made, every plane a running list
+# shows held to the grants; a refusal would revert before the keep
+# question is answered), and the IOMMU left on across the stalled
+# counter's revert. Arg 3189 = 3125 + 64. Not a trial: it touches no
+# hardware.
 {
   image:  hvsdrv
-  arg:    3125
+  arg:    3189
   budget: { user: 4mb }
   give: [
     { tag: view, fs: state/display, ro: false, mkdir: true }

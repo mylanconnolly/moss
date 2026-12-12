@@ -10227,8 +10227,10 @@ id), and none whose DMA the kernel already confines (behind
 `iommu@5280`, or the external link's kept block); a PCI function's
 DMA is still bound to its holder's tables. Confining the HVS through
 `iommu@5200` (the kernel programming its table with the firmware's
-buffer and the driver's grants, as for RP1) is the next stage's first
-task.
+buffer and the driver's grants, as for RP1) was the next stage's first
+task: built as its own trial, `try=hvsiommu` ("Confining the HVS"
+below). (The board's control register for it reads 00000000: off, not
+translating, rather than "bypassed".)
 
 **Recovery.** Three layers were designed (ROADMAP); two are built.
 - *Layer 1, one boot only.* `try=NAME` is a flag of its own in
@@ -11217,6 +11219,106 @@ the order they cost:
   (the model checks a pointer only once a list carrying it is taken;
   its driver, `hvsfake-bare`, never stops the frame counter, which
   `flipfake` still does to drill the revert).
+
+**Confining the HVS: the `hvsiommu` trial (as built, 2026-12-12; NOT
+YET RUN ON THE BOARD).** The HVS's DMA confined the way RP1's is, as a
+separate one-boot trial (`try=hvsiommu`, `boot/conf/units/hvsiommu.msh`,
+arg 64), so `try=hvs` is unchanged until the board has said it works.
+
+*What the tree says (the pinned vendor tree, tools/testdata/rpi5; a
+host test in `lib/dt.zig` holds it when the tree is fetched).* Each of
+the three IOMMUs, and the nodes whose `iommus` name it: `iommu@5200`
+(phandle 0x4e, no `aperture-size`, no `dma-iova-offset`, an
+`#interconnect-cells` nothing uses) fronts the HVS (`/hvs@107c580000`)
+and nothing else; `iommu@5100` (aperture 4 GB) the video decoder
+(`codec@800000`) and the ISP back end (`pisp_be@880000`); `iommu@5280`
+(`dma-iova-offset` 0x10_0000_0000) RP1's two camera inputs, two DSI,
+VEC and DPI (and, proven on the board, its Ethernet and USB, which the
+tree does not say). The HVS's writeback blocks (`mop@7c500000`,
+`moplet@7c501000`) name no IOMMU: whether their writes go through
+`iommu@5200` is unknown; nothing here enables them and the firmware
+is not known to (inference). So no other master the tree describes is
+broken by turning `@5200` on; what the tree does not describe only
+the board can show, by a refusal.
+
+*Addresses.* The HVS takes 40-bit addresses (pointer word 0's low byte
+and word 1) and they are physical: the firmware's list holds
+0x3f800000 for the buffer the CPU writes at 0x3f800000, and `dma_shm`
+hands the driver the physical address it puts in its lists
+(0x0b01d000, the pointer image on the board). No 0xc0000000 alias is in
+play on this SoC; the root node has no `dma-ranges` for the HVS. Linux
+leaves 0..40 GB bypassed and maps IOVAs at 40 GB up; this kernel uses
+the shape already proven on `iommu@5280` (same identification
+0x20804774): no bypass, cap at 4 GB, a two-level table indexed from
+address 0, identity entries. Whether `@5200` sees the HVS's address
+unchanged (as `@5280` sees RP1's once the link has taken its inbound
+offset off) is the one inference the trial tests: if it does not, the
+firmware's own reads are refused at the ask, and it goes back off.
+
+*Kernel* (`kernel/arch/aarch64/bcmiommu.zig`, bookkeeping in
+`bcmgrants.zig`, host-tested). The file holds instances now: RP1's,
+switched on at boot as before; the HVS's, found at boot by its tree
+(`Fdt.iommuMaster`: the one node naming it must be the HVS, or it is
+never switched on), reported (`... in front of the HVS (107c580000),
+the one device the tree names behind it; left as the firmware left
+it (control 00000000: not translating ...)`) and left alone until
+`dma_confine(hvs device, framebuffer device, on)`. Both capabilities
+are the authority: the HVS's to decide what it may read, the frame
+buffer's to name that memory (the `framebuffer` device's range, 8 MB
+at 0x3f800000, which `platform_register` already refused unless it lay
+outside the kernel's RAM). On that ask the kernel builds the table,
+grants the frame buffer read-only with a key that lasts the boot,
+logs the registers before, the grant, the registers after, and
+switches translation on in one control write. From then on `dma_shm`
+for the HVS grants the buffer (read-only, keyed by the shared buffer,
+taken back in `unrefShm` before its frames are freed, whoever held it
+last: the compositor holds the scanout buffers too), or refuses it
+(out of reach above 4 GB, no room): no ungranted buffer is ever handed
+out. `dma_confine(..., off)` writes the registers back as found
+(translation off first), keeps the grants and the table true, and says
+so. `dma_refused(hvs device)` looks at the IOMMU at once and answers
+the refusals since boot and the last one's address. Refusals are
+logged per instance (`iommu: bcm2712 /axi/iommu@5200: refused DMA from
+the HVS (...)`, RP1's lines unchanged), with the nearest grants; a write
+to a read-only grant is said as the HVS writing (no grant of the HVS's
+is writeable, so a writeback it was not asked for would show).
+
+*Driver* (`user/hvsdrv.zig`, `hvs.Confinement` in `lib/hvs.zig`).
+After adoption, before any buffer: the firmware's plane held to the
+frame buffer device's range; the marker written and committed; a
+marked line (`hvs: CONFINE ...`); the ask; then the firmware's list
+read through it for 170 ms (ten frames) and the refusals looked at:
+one switches it back off and the try is declined (`not_confined`),
+none goes on to the buffers, each granted as it is made. Every 100 ms
+tick asks for refusals; one reverts the try (`dma_refused`) and
+switches the IOMMU back off. Any other revert, and Keep, leave it on
+(the frame buffer stays granted for the firmware's list). The marker
+stays once it was switched on; an ask the kernel refused changed
+nothing and removes it. The `hvs: DMA not confined` line is now true
+either way: on the other trials it says the IOMMU is left as the
+firmware left it (not translating: the board's control 00000000, so
+"bypassed" was the wrong word), and in this one `hvs: DMA confined by
+iommu@5200 (at this driver's ask): ...`, with a second
+line saying that the IOMMU being in the HVS's path at all is the
+tree's word until a refusal shows it.
+
+*What the drills show and what only the board can.* The model plays
+the IOMMU (`Model.dma`: off as found; on, every plane a running list
+shows must lie in a grant, a refusal a frame otherwise), and both page
+flip drills now run with it (`hvsfake` arg 3189, `hvsfake-bare` 117):
+the grants of the firmware's buffer, both buffers and both images,
+no refusal through the drag and the keep question, and (flipfake) the
+IOMMU left on across the stalled counter's revert. `flipbare` requires
+the confined line, the 170 ms line and `at keep: iommu@5200 on, 0
+refusals`. Host tests hold the refusal paths: a list naming memory past
+a grant refused every frame; the firmware's own reads refused at the
+ask (off again, declined). Only the board shows that the HVS's reads go
+through `@5200`, at the addresses the lists hold, and that nothing else
+reads through it: a trial with no refusal is consistent with confined
+reads and with an IOMMU not in the path at all. The proof, as RP1's
+was, needs a deliberate refused read (for instance the pointer's plane
+pointed for one frame at a page made before the ask, so never
+granted): not built.
 
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver

@@ -432,7 +432,8 @@ design below is part of each stage, not an extra).
   the firmware path's `gpu: plain:` for comparison. A try not
   kept leaves `state/display/trying.msh`; remove it to try again. Next,
   in order: **confine the HVS by `iommu@5200`** (the hardware pointer
-  is built: stage 3), vblank by interrupt, the standing-use switch, mode setting. Open from
+  is built: stage 3; the confinement is built as the `hvsiommu`
+  trial, not yet run), vblank by interrupt, the standing-use switch, mode setting. Open from
   this stage:
   - **Whether writes are lost like reads**: vc4 writes lists while the
     HVS runs and never reads back; the driver now says any word wrong
@@ -441,10 +442,35 @@ design below is part of each stage, not an extra).
   - **The display's firmware requests share the control endpoint**
     with `set_cpu` (`thermal` holds it too): a separate badge for the
     display hand-over would narrow that.
-  - **Confine the HVS by `iommu@5200`** (the next stage's first task):
-    the kernel programs its table with the firmware's buffer and the
-    driver's grants (as for RP1); today nothing but the driver's list
-    directs the HVS's reads, said in the log at each try.
+  - **Confine the HVS by `iommu@5200`**: BUILT AS ITS OWN TRIAL,
+    NOT YET RUN ON THE BOARD (2026-12-12; DESIGN, "Confining the
+    HVS"). `try=hvsiommu` (`hvsiommu.msh`, arg 64): after adoption and
+    the marker, the driver asks the kernel (`dma_confine`, with the
+    HVS's and the frame buffer's device capabilities) to switch
+    `iommu@5200` on with the firmware's frame buffer granted read-only
+    for the boot; its `dma_shm` buffers are granted as made; the
+    firmware's list is read through it for 170 ms before anything is
+    written, and a refusal then or later (`dma_refused`, each tick)
+    switches it back off and declines or reverts the try. Every other
+    boot leaves it as the firmware left it (control 0, not
+    translating), said at boot. For the run: `boot-flags-next
+    "try=hvsiommu"`, `power restart`, Keep, drag a window; send every
+    `iommu: bcm2712` line (boot and after) and every `hvs:` line
+    through the keep and the summary. Open from it:
+    - **No proof yet that the HVS reads through it**: no refusal is
+      what both "confined" and "not in the path" look like. A
+      deliberate refused read (the pointer's plane at a page made
+      before the ask, for a frame) would prove it as `rp1probe`
+      proved `@5280`; not built.
+    - **The frame buffer's capability is held twice** (the screen
+      draws in it; the trial only names it to the kernel, never maps
+      it): a narrower "names this memory" capability would be tighter.
+    - **Standing use** needs `try=hvs` itself to confine, once the
+      board has kept a confined trial; then `hvsiommu` goes.
+    - What else reads through `@5200` the tree does not say (the
+      writeback blocks `mop`/`moplet` name no IOMMU; a second monitor
+      on HDMI0 would be the firmware's list on channel 0): a refusal
+      would say, the nearest grants with it.
   - **Vblank by interrupt**: the three end-of-frame lines are behind the
     L2 controller at 0x7c502000 (the pixel valves' SPI 101/110 are the
     other way); the driver polls the frame counter today.
@@ -499,7 +525,8 @@ design below is part of each stage, not an extra).
     millisecond after the merge (DESIGN). Revisit only if the board's
     lines show presents waiting on the copy.
   Remaining for the display, in order: confine the HVS by
-  `iommu@5200`; vblank by interrupt (no polling, and a present timed
+  `iommu@5200` (built as the `hvsiommu` trial: run it on the board);
+  vblank by interrupt (no polling, and a present timed
   to the frame); the standing-use switch; mode setting (4K, stages 4
   and 5 below).
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI

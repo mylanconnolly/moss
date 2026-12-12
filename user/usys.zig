@@ -388,6 +388,18 @@ pub fn dmaShm(device: u64, pages: u64) IpcResult {
     return syscall6(.dma_shm, device, pages, 0, 0, 0, 0);
 }
 
+/// dma_confine(device, framebuffer, on): data[0] = the IOMMU's control
+/// register after, data[1] = 1 when it was already so.
+pub fn dmaConfine(device: u64, framebuffer: u64, on: bool) IpcResult {
+    return syscall6(.dma_confine, device, framebuffer, @intFromBool(on), 0, 0, 0);
+}
+
+/// dma_refused(device): data[0] = refusals since boot, data[1] = the
+/// last one's address, data[2] = 1 while the IOMMU translates.
+pub fn dmaRefused(device: u64) IpcResult {
+    return syscall6(.dma_refused, device, 0, 0, 0, 0, 0);
+}
+
 pub fn dmaWindow(device: u64) IpcResult {
     return syscall6(.dma_window, device, 0, 0, 0, 0, 0);
 }

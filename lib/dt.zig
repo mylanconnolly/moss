@@ -389,7 +389,7 @@ pub const Fdt = struct {
     /// when no node matches or the match has no reg.
     pub fn regsOf(self: Fdt, compats: []const []const u8, out: []Reg) ?[]Reg {
         var info: Found = .{};
-        return self.scan(compats, null, out, &info);
+        return self.scan(.{ .compats = compats }, out, &info);
     }
 
     /// A device node as an enumerator needs it: its first `reg` entry as
@@ -407,6 +407,12 @@ pub const Fdt = struct {
         /// bytes: a network card's address, where the firmware knows it
         /// and the card does not.
         mac: ?[6]u8 = null,
+        /// The node's `phandle`, when it has one: how other nodes name it.
+        phandle: ?u32 = null,
+        /// The first phandle of the node's `iommus` (the IOMMU its DMA
+        /// goes through, for an IOMMU whose `#iommu-cells` is 0, as the
+        /// Pi 5's are), when it has one.
+        iommu: ?u32 = null,
 
         /// Whether the node's compatible list holds `name` exactly.
         pub fn is(d: Device, name: []const u8) bool {
@@ -417,15 +423,40 @@ pub const Fdt = struct {
     };
 
     /// What `scan` reports about the node it matched, beyond its regs.
-    const Found = struct { spi: ?u32 = null, compatible: []const u8 = "", mac: ?[6]u8 = null };
+    const Found = struct { spi: ?u32 = null, compatible: []const u8 = "", mac: ?[6]u8 = null, phandle: ?u32 = null, iommu: ?u32 = null };
+
+    /// What `scan` looks for: a node by compatible (`compats`), by
+    /// `path`, or (`iommu`) one whose `iommus` names that phandle; and
+    /// the `nth` such node, from 0.
+    const Want = struct {
+        compats: []const []const u8 = &.{},
+        path: ?[]const u8 = null,
+        iommu: ?u32 = null,
+        nth: usize = 0,
+    };
 
     /// The first node whose compatible list holds one of `compats`.
     pub fn deviceByCompatible(self: Fdt, compats: []const []const u8) ?Device {
         var out: [1]Reg = undefined;
         var info: Found = .{};
-        const found = self.scan(compats, null, &out, &info) orelse return null;
+        const found = self.scan(.{ .compats = compats }, &out, &info) orelse return null;
         if (found.len == 0) return null;
-        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible, .mac = info.mac };
+        return device(found[0], info);
+    }
+
+    fn device(r: Reg, info: Found) Device {
+        return .{ .base = r.base, .size = r.size, .intid = info.spi, .compatible = info.compatible, .mac = info.mac, .phandle = info.phandle, .iommu = info.iommu };
+    }
+
+    /// The `nth` node (from 0, in the tree's order) whose `iommus` names
+    /// the IOMMU with phandle `phandle`: the devices whose DMA goes
+    /// through it, as the tree describes them. Null past the last.
+    pub fn iommuMaster(self: Fdt, phandle: u32, nth: usize) ?Device {
+        var out: [1]Reg = undefined;
+        var info: Found = .{};
+        const found = self.scan(.{ .iommu = phandle, .nth = nth }, &out, &info) orelse return null;
+        if (found.len == 0) return null;
+        return device(found[0], info);
     }
 
     /// The node at `path` ("/soc@107c000000/serial@7d001000": every
@@ -433,9 +464,9 @@ pub const Fdt = struct {
     pub fn deviceByPath(self: Fdt, path: []const u8) ?Device {
         var out: [1]Reg = undefined;
         var info: Found = .{};
-        const found = self.scan(&.{}, path, &out, &info) orelse return null;
+        const found = self.scan(.{ .path = path }, &out, &info) orelse return null;
         if (found.len == 0) return null;
-        return .{ .base = found[0].base, .size = found[0].size, .intid = info.spi, .compatible = info.compatible, .mac = info.mac };
+        return device(found[0], info);
     }
 
     /// The console the firmware names: /chosen `stdout-path`, less any
@@ -486,7 +517,10 @@ pub const Fdt = struct {
     /// The walk behind `regsOf` and the device lookups: the first node
     /// matching by compatible (when `path` is null) or the node at
     /// `path`.
-    fn scan(self: Fdt, compats: []const []const u8, path: ?[]const u8, out: []Reg, info: *Found) ?[]Reg {
+    fn scan(self: Fdt, want_: Want, out: []Reg, info: *Found) ?[]Reg {
+        const compats = want_.compats;
+        const path = want_.path;
+        var skip = want_.nth;
         // What the node at each depth declares for its children (the
         // spec's defaults until it says otherwise), and its own pending
         // match: a node's properties come in any order, so the verdict
@@ -500,6 +534,8 @@ pub const Fdt = struct {
             interrupts: ?[]const u8 = null,
             mac: ?[6]u8 = null,
             compatible: []const u8 = "",
+            phandle: ?u32 = null,
+            iommu: ?u32 = null,
             /// Where in `path` this node's name ends, when the node and
             /// every ancestor match the path so far.
             path_end: ?usize = null,
@@ -537,6 +573,10 @@ pub const Fdt = struct {
                     const node = levels[depth];
                     candidate: {
                         if (!node.match) break :candidate;
+                        if (skip != 0) {
+                            skip -= 1;
+                            break :candidate;
+                        }
                         const reg = node.reg orelse return null;
                         const parent = levels[depth - 1];
                         const stride = (parent.ac + parent.sc) * 4;
@@ -566,6 +606,8 @@ pub const Fdt = struct {
                         }
                         info.compatible = node.compatible;
                         info.mac = node.mac;
+                        info.phandle = node.phandle;
+                        info.iommu = node.iommu;
                         return out[0..n];
                     }
                     depth -= 1;
@@ -594,6 +636,16 @@ pub const Fdt = struct {
                         node.ranges = data;
                     } else if (std.mem.eql(u8, name, "interrupts")) {
                         node.interrupts = data;
+                    } else if (std.mem.eql(u8, name, "phandle") and data.len == 4) {
+                        node.phandle = be32(data[0..4]);
+                    } else if (std.mem.eql(u8, name, "iommus") and data.len >= 4) {
+                        node.iommu = be32(data[0..4]);
+                        if (want_.iommu) |want| {
+                            var o: usize = 0;
+                            while (o + 4 <= data.len) : (o += 4) {
+                                if (be32(data[o..][0..4]) == want) node.match = true;
+                            }
+                        }
                     } else if (std.mem.eql(u8, name, "local-mac-address") and data.len == 6) {
                         node.mac = data[0..6].*;
                     } else if (std.mem.eql(u8, name, "#address-cells") and data.len == 4) {
@@ -1010,4 +1062,37 @@ test "a device under a bus is found at its CPU-physical address" {
     // Compatible entries match whole, not by prefix.
     try std.testing.expect(fdt.findReg("arm,pl01") == null);
     try std.testing.expect(fdt.findReg("arm,pl031") == null);
+}
+
+test "the Pi 5's tree: what goes through each of its three IOMMUs" {
+    // The vendor tree (tools/testdata/rpi5, PIN): the board the display
+    // driver's confinement is built for. `iommu@5200` fronts the HVS
+    // and nothing else the tree describes; `iommu@5100` the video
+    // decoder and the ISP back end; `iommu@5280` RP1's camera and
+    // display blocks (and, proven on the board, its Ethernet and USB).
+    const blob align(8) = @embedFile("rpi5_dtb").*;
+    if (blob.len == 0) return error.SkipZigTest; // not fetched
+    const fdt = try Fdt.parse(&blob);
+    const Want = struct { path: []const u8, masters: []const []const u8 };
+    const cases = [_]Want{
+        .{ .path = "/axi/iommu@5200", .masters = &.{"brcm,bcm2712-hvs"} },
+        .{ .path = "/axi/iommu@5100", .masters = &.{ "brcm,bcm2712-hevc-dec", "raspberrypi,pispbe" } },
+        .{ .path = "/axi/iommu@5280", .masters = &.{ "raspberrypi,rp1-cfe", "raspberrypi,rp1-cfe", "raspberrypi,rp1dsi", "raspberrypi,rp1dsi", "raspberrypi,rp1vec", "raspberrypi,rp1dpi" } },
+    };
+    for (cases) |c| {
+        const iommu = fdt.deviceByPath(c.path).?;
+        try std.testing.expect(iommu.is("brcm,bcm2712-iommu"));
+        var n: usize = 0;
+        while (fdt.iommuMaster(iommu.phandle.?, n)) |d| : (n += 1) {
+            if (n >= c.masters.len or !d.is(c.masters[n])) {
+                std.debug.print("{s}: master {d} at {x}: {s}\n", .{ c.path, n, d.base, d.compatible });
+                return error.UnexpectedMaster;
+            }
+            try std.testing.expectEqual(iommu.phandle.?, d.iommu.?);
+        }
+        try std.testing.expectEqual(c.masters.len, n);
+    }
+    const hvs = fdt.deviceByCompatible(&.{"brcm,bcm2712-hvs"}).?;
+    try std.testing.expectEqual(@as(u64, 0x10_7c58_0000), hvs.base);
+    try std.testing.expectEqual(fdt.deviceByPath("/axi/iommu@5200").?.phandle.?, hvs.iommu.?);
 }

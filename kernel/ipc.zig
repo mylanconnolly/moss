@@ -144,6 +144,10 @@ pub const Shm = struct {
     /// non-cacheable, write-combining), so what a program stores is what
     /// the device reads, with no cache to clean.
     uncached: bool = false,
+    /// Its frames are granted on a device's IOMMU (`dma_shm` for a
+    /// confined display controller): the grant is taken back before
+    /// they are freed.
+    dma_granted: bool = false,
 };
 
 var channels_floor: [floor_channels]Channel = @splat(.{});
@@ -919,6 +923,8 @@ pub fn unrefShm(s: *Shm) void {
     // names it any more.
     trace.record(.shm_free, (@intFromPtr(s) - @intFromPtr(shms.ptr)) / @sizeOf(Shm), 0);
     shm_lock.unlockRestore(irqs);
+    // No device may read the frames once they are anyone else's.
+    if (@hasDecl(arch.platform, "platformShmRelease") and s.dma_granted) arch.platform.platformShmRelease(@intFromPtr(s), s.pages[0], s.npages);
     for (0..s.npages) |i| {
         kalloc.freePage(&shm_account, mem.physToPtr([*]u8, s.pages[i]));
     }

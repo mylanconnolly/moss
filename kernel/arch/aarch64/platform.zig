@@ -200,6 +200,31 @@ pub fn platformDmaPoll() void {
     bcmiommu.poll();
 }
 
+/// A platform device whose DMA goes through an IOMMU its driver asks to
+/// have switched on (the Pi 5's display controller, see bcmiommu.zig):
+/// the ask (`dma_confine`: the firmware frame buffer's range granted
+/// first, for the rest of the boot; `want` false switches it back off),
+/// whether a `dma_shm` buffer for that device is granted on it, the
+/// grant and its end (keyed by the buffer), and its refusals so far.
+pub const PlatformConfined = bcmiommu.Confined;
+pub const PlatformConfineError = bcmiommu.ConfineError;
+pub fn platformDmaConfine(dev_pa: u64, fb_pa: u64, fb_len: u64, want: bool) PlatformConfineError!PlatformConfined {
+    return bcmiommu.confine(dev_pa, fb_pa, fb_len, want);
+}
+pub fn platformShmGranted(dev_pa: u64) bool {
+    return bcmiommu.shmGranted(dev_pa);
+}
+pub fn platformShmGrant(dev_pa: u64, key: usize, holder: PlatformDmaHolder, pa: u64, npages: u64) bool {
+    return bcmiommu.shmGrant(dev_pa, key, holder, pa, npages);
+}
+pub fn platformShmRelease(key: usize, pa: u64, npages: u64) void {
+    bcmiommu.shmRelease(key, pa, npages);
+}
+pub const PlatformRefused = bcmiommu.Refused;
+pub fn platformDmaRefused(dev_pa: u64) ?PlatformRefused {
+    return bcmiommu.refused(dev_pa);
+}
+
 /// A link with no IOMMU whose devices get their DMA memory from a block
 /// kept for it (the Pi 5's external PCIe link, see dmapool.zig): whether
 /// the device at `pa` is behind it, an allocation for its holder, the

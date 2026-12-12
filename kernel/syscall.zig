@@ -75,6 +75,8 @@ pub fn dispatch(frame: *arch.trap.TrapFrame) void {
         .irq_ack => sysIrqAck(d, frame.arg(0), frame.arg(1)),
         .dma_alloc => sysDmaAlloc(d, frame),
         .dma_shm => sysDmaShm(d, frame),
+        .dma_confine => sysDmaConfine(d, frame),
+        .dma_refused => sysDmaRefused(d, frame),
         .notify_bind => sysNotifyBind(d, frame.arg(0)),
         .chan_mint => sysChanMint(d, frame),
         .chan_same => sysChanSame(d, frame),
@@ -412,12 +414,77 @@ fn sysDmaShm(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
     if (@hasDecl(arch.platform, "platformDmaCovers") and arch.platform.platformDmaCovers(dev.bar_pa)) return errno(.bad_state);
     if (@hasDecl(arch.platform, "platformPoolCovers") and arch.platform.platformPoolCovers(dev.bar_pa)) return errno(.bad_state);
     const got = ipc.createDmaShm(@intCast(npages), d.name) orelse return errno(.no_space);
+    // A device whose driver has asked for its DMA to be confined (the
+    // Pi's display controller, `dma_confine`): the buffer is granted on
+    // its IOMMU before anyone has it, or it is not had at all.
+    if (@hasDecl(arch.platform, "platformShmGranted") and arch.platform.platformShmGranted(dev.bar_pa)) {
+        if (!arch.platform.platformShmGrant(dev.bar_pa, @intFromPtr(got.shm), .{ .name = d.name, .id = d.id }, got.pa, npages)) {
+            ipc.unrefShm(got.shm);
+            return errno(.no_space);
+        }
+        got.shm.dma_granted = true;
+    }
     const sh = d.captable.?.insert(.shm, @intFromPtr(got.shm)) orelse {
         ipc.unrefShm(got.shm);
         return errno(.no_space);
     };
     frame.set(1, @bitCast(sh));
     frame.set(2, got.pa);
+    return errno(.ok);
+}
+
+/// dma_confine(device_handle, framebuffer_handle, on): switch on the
+/// IOMMU in front of a platform device whose driver asks for it (the
+/// Pi 5's display controller), with the firmware's frame buffer — the
+/// `framebuffer` device's range, which the firmware's display list
+/// scans out — granted for the rest of the boot first; from then on
+/// its `dma_shm` buffers are granted, and nothing else is reachable by
+/// it. `on` 0 switches it back off, as found (the framebuffer handle
+/// is then not looked at). Both capabilities are the authority: the
+/// device's, to decide what it may read; the frame buffer's, to name
+/// that memory. x1 = the control register after, x2 = 1 when it was
+/// already so. bad_state: no such IOMMU in front of this device, an
+/// IOMMU this kernel does not know, or the frame buffer out of its
+/// reach; no_space: no memory for the table. Every step is in the
+/// kernel's log.
+fn sysDmaConfine(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    const idx = d.captable.?.lookup(h, .device) orelse return errno(.bad_handle);
+    if (!@hasDecl(arch.platform, "platformDmaConfine")) return errno(.bad_state);
+    const dev = &pci.devices[idx];
+    if (dev.cfg_pa != 0) return errno(.bad_state);
+    const want = frame.arg(2) != 0;
+    var fb_pa: u64 = 0;
+    var fb_len: u64 = 0;
+    if (want) {
+        const fh: shared.Handle = @bitCast(frame.arg(1));
+        const fidx = d.captable.?.lookup(fh, .device) orelse return errno(.bad_handle);
+        const fb = &pci.devices[fidx];
+        if (fb.kind != .framebuffer) return errno(.bad_handle);
+        fb_pa = fb.bar_pa;
+        fb_len = fb.bar_len;
+    }
+    const r = arch.platform.platformDmaConfine(dev.bar_pa, fb_pa, fb_len, want) catch |e| return errno(switch (e) {
+        error.NoMemory => .no_space,
+        else => .bad_state,
+    });
+    frame.set(1, r.ctrl);
+    frame.set(2, @intFromBool(r.already));
+    return errno(.ok);
+}
+
+/// dma_refused(device_handle) -> x1 = the DMA refusals of the device's
+/// IOMMU since boot (looked for now), x2 = the last one's address, x3 =
+/// 1 while it translates. The device's capability is the authority to
+/// ask; bad_state for a device with no such IOMMU.
+fn sysDmaRefused(d: *domain.Domain, frame: *arch.trap.TrapFrame) u64 {
+    const h: shared.Handle = @bitCast(frame.arg(0));
+    const idx = d.captable.?.lookup(h, .device) orelse return errno(.bad_handle);
+    if (!@hasDecl(arch.platform, "platformDmaRefused")) return errno(.bad_state);
+    const r = arch.platform.platformDmaRefused(pci.devices[idx].bar_pa) orelse return errno(.bad_state);
+    frame.set(1, r.count);
+    frame.set(2, r.last);
+    frame.set(3, @intFromBool(r.on));
     return errno(.ok);
 }
 

@@ -1134,6 +1134,7 @@ pub fn build(b: *std.Build) void {
         "scripts/netcheck.msh",
         "conf/units/firmware.msh",           "conf/units/hvsprobe.msh",
         "conf/units/hvs.msh",                "conf/units/hvs565.msh",
+        "conf/units/hvsiommu.msh",
         "conf/units/hvsown.msh",
         "conf/units/hvsfake.msh",            "conf/units/compositor-flip.msh",
         "conf/units/hvsfake-bare.msh",
@@ -1730,6 +1731,14 @@ pub fn build(b: *std.Build) void {
         .target = host_target,
         .optimize = optimize,
     });
+    // The Pi 5's vendor tree, for the test of what its IOMMUs front,
+    // when fetched (tools/fetch-rpi5-dtb.sh; ignored by git): without
+    // it the test is given nothing and skips.
+    if (std.Io.Dir.cwd().access(b.graph.io, "tools/testdata/rpi5/bcm2712-rpi-5-b.dtb", .{})) |_| {
+        dt_test_mod.addAnonymousImport("rpi5_dtb", .{ .root_source_file = b.path("tools/testdata/rpi5/bcm2712-rpi-5-b.dtb") });
+    } else |_| {
+        dt_test_mod.addAnonymousImport("rpi5_dtb", .{ .root_source_file = b.addWriteFiles().add("no-rpi5.dtb", "") });
+    }
     const dt_tests = b.addTest(.{ .root_module = dt_test_mod });
     const fbcon_test_mod = b.createModule(.{
         .root_source_file = b.path("kernel/fbcon.zig"),
@@ -1741,6 +1750,12 @@ pub fn build(b: *std.Build) void {
     // The Pi 5 IOMMU's refusal runs (pure; bcmiommu.poll says them).
     const refusalrun_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("kernel/arch/aarch64/refusalrun.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    }) });
+    // The Pi 5 IOMMUs' grant bookkeeping (pure; bcmiommu keeps the table).
+    const bcmgrants_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("kernel/arch/aarch64/bcmgrants.zig"),
         .target = host_target,
         .optimize = optimize,
     }) });
@@ -1900,6 +1915,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(dt_tests).step);
     test_step.dependOn(&b.addRunArtifact(fbcon_tests).step);
     test_step.dependOn(&b.addRunArtifact(refusalrun_tests).step);
+    test_step.dependOn(&b.addRunArtifact(bcmgrants_tests).step);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
     test_step.dependOn(&b.addRunArtifact(mossfs_tests).step);
 

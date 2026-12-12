@@ -271,6 +271,18 @@ pub const Syscall = enum(u64) {
     /// any other device: a PCI function's DMA and a translated or kept
     /// one's come from `dma_alloc`.
     dma_shm = 53,
+    /// dma_confine(device_handle, framebuffer_handle, on) -> x1 = the
+    /// IOMMU's control register after, x2 = 1 when it was already so:
+    /// switch on (on = 1) the IOMMU in front of a platform device whose
+    /// driver asks for it (the Pi 5's display controller), the frame
+    /// buffer device's range granted first for the rest of the boot;
+    /// its `dma_shm` buffers are granted from then on. on = 0: back off,
+    /// as found. bad_state for a device with no such IOMMU.
+    dma_confine = 54,
+    /// dma_refused(device_handle) -> x1 = DMA refusals by the device's
+    /// IOMMU since boot, x2 = the last one's address, x3 = 1 while it
+    /// translates. bad_state for a device with no such IOMMU.
+    dma_refused = 55,
     _,
 };
 
@@ -1674,6 +1686,10 @@ pub const FlipWhy = enum(u64) {
     /// List memory the driver does not own changed when its first list
     /// was written (put back; the trying marker stays).
     foreign = 7,
+    /// The HVS's reads could not be confined by its IOMMU (the
+    /// `hvsiommu` trial): not switched on, or the firmware's own reads
+    /// refused at once (the log says which).
+    not_confined = 8,
 };
 
 /// Init's introduction of a client to a service whose unit file says

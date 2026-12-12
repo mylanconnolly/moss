@@ -42,7 +42,9 @@
 //! list memory read in 500 comes back wrong (the list vocabulary or
 //! another word), as the board's reads did while the HVS ran, so the
 //! misreads are drilled: verified reads, nothing repaired for them, the
-//! watch's transient reads. Bits 8 and up (the model only):
+//! watch's transient reads. Bit 6: the HVS's reads confined by
+//! `iommu@5200` before anything is written (the `hvsiommu` trial,
+//! below; on the model, the model's IOMMU). Bits 8 and up (the model only):
 //! the frame counter stops after that many flips, to drill the watch's
 //! revert.
 //!
@@ -95,15 +97,31 @@
 //! marker, and says so: nothing it did needs a power cycle to undo, so
 //! the next `try=hvs` boot may try again. Every other end keeps it.
 //!
-//! DMA: the HVS reads its planes by physical address and `iommu@5200`,
-//! which sits in front of it, is left as the firmware left it
-//! (bypassed). Nothing confines what it reads but the display list,
-//! and this program is the list's only writer: it names only the
-//! firmware's buffer and its own two (from `dma_shm`, held for its
+//! DMA: the HVS reads its planes by physical address, and the tree puts
+//! `iommu@5200` in front of it (the hvs node's `iommus`; no other node
+//! names that IOMMU). In the `hvs`, `hvs565` and `hvsown` trials it is
+//! left as the firmware left it (not translating): nothing confines
+//! what the HVS reads but the display list, and this program is the
+//! list's only writer: it names only the firmware's buffer, its own two
+//! and the pointer's two images (from `dma_shm`, held for its
 //! lifetime). The HVS only reads planes (no writeback channel is
 //! enabled here), so a wrong address shows a wrong picture; it writes
-//! no memory. Said at start as a decision, not hidden: confining it by
-//! that IOMMU is the next stage's first task.
+//! no memory. Said at start as a decision, not hidden.
+//!
+//! The `hvsiommu` trial (arg bit 6) confines it: after adoption and
+//! before its buffers are had, with the marker written and committed,
+//! it asks the kernel (`dma_confine`, with the HVS's capability and the
+//! firmware frame buffer's, the unit's `device: framebuffer`, which it
+//! never maps) to switch `iommu@5200` on with that buffer granted
+//! first, read-only, for the rest of the boot. The firmware's list is
+//! then left to run through it for `hvs.confine_settle_ms` and its
+//! refusals looked at (`dma_refused`): one means the HVS presents
+//! addresses the grant does not cover, and the IOMMU goes back off and
+//! nothing is tried. Its buffers and images are then granted by the
+//! kernel as they are made (`dma_shm`), and every tick looks for a
+//! refusal: one reverts the try and switches the IOMMU back off. Any
+//! other revert leaves it on (the firmware's buffer stays granted), and
+//! so does Keep. The marker stays once it was switched on.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -232,6 +250,93 @@ const Fake = struct {
     }
 };
 
+/// The kernel's side of the confinement ask (`dma_confine`, `dma_refused`).
+const KernelDma = struct {
+    pub fn confine(_: *KernelDma, on: bool) ?hvs.Confined {
+        const r = usys.dmaConfine(hvs_dev, fb_dev, on);
+        if (r.err != .ok) {
+            warnf("hvs: dma_confine({s}) answered {s}", .{ if (on) "on" else "off", @tagName(r.err) });
+            return null;
+        }
+        return .{ .ctrl = r.data[0], .already = r.data[1] != 0 };
+    }
+    pub fn refused(_: *KernelDma) ?hvs.Refused {
+        const r = usys.dmaRefused(hvs_dev);
+        if (r.err != .ok) return null;
+        return .{ .count = r.data[0], .last = r.data[1], .on = r.data[2] != 0 };
+    }
+    pub fn wait(_: *KernelDma, ms: u64) void {
+        usys.sleepMs(ms);
+    }
+    pub fn say(_: *KernelDma, comptime fmt: []const u8, args: anytype) void {
+        sayf(fmt, args);
+    }
+    pub fn urgent(_: *KernelDma, comptime fmt: []const u8, args: anytype) void {
+        warnf(fmt, args);
+    }
+};
+
+/// The model's IOMMU, under the model's lock and kept to the wall clock.
+const FakeDma = struct {
+    md: hvs.ModelDma,
+
+    pub fn confine(d: *FakeDma, on: bool) ?hvs.Confined {
+        modelLock();
+        defer modelUnlock();
+        fake.sync();
+        return d.md.confine(on);
+    }
+    pub fn refused(d: *FakeDma) ?hvs.Refused {
+        modelLock();
+        defer modelUnlock();
+        fake.sync();
+        return d.md.refused();
+    }
+    pub fn wait(_: *FakeDma, ms: u64) void {
+        usys.sleepMs(ms);
+    }
+    pub fn say(_: *FakeDma, comptime fmt: []const u8, args: anytype) void {
+        sayf(fmt, args);
+    }
+    pub fn urgent(_: *FakeDma, comptime fmt: []const u8, args: anytype) void {
+        warnf(fmt, args);
+    }
+};
+
+var kdma: KernelDma = .{};
+var fdma: FakeDma = undefined;
+var conf_real: hvs.Confinement(KernelDma) = .{ .d = &kdma };
+var conf_fake: hvs.Confinement(FakeDma) = .{ .d = &fdma };
+
+fn confAsked() bool {
+    return if (fake_mode) conf_fake.asked else conf_real.asked;
+}
+fn confOn() bool {
+    return if (fake_mode) conf_fake.on else conf_real.on;
+}
+fn confCheck() ?hvs.Confinement(KernelDma).New {
+    if (fake_mode) {
+        const n = conf_fake.check() orelse return null;
+        return .{ .n = n.n, .last = n.last };
+    }
+    return conf_real.check();
+}
+fn confSeen() u64 {
+    return if (fake_mode) conf_fake.seen else conf_real.seen;
+}
+
+/// A buffer made on the model is granted as the kernel grants a
+/// `dma_shm` buffer on the board while the HVS is confined: before
+/// anyone has it, or it is not had.
+fn fakeGrant(dev: u64, pages: u64) bool {
+    if (!fake_mode or !confAsked()) return true;
+    modelLock();
+    const ok = fake.m.dma.grant(dev, pages * 4096);
+    modelUnlock();
+    if (ok) sayf("hvs: (model) granted {x}+{d} read-only on the model's IOMMU, as the kernel grants a dma_shm buffer", .{ dev, pages * 4096 });
+    return ok;
+}
+
 const client_badge: u64 = 1;
 var fake_mode = false;
 var deep_allowed = true;
@@ -241,6 +346,13 @@ var model_strays = false;
 var model_glitch = false;
 /// The `hvsown` trial: the firmware hand-over before the first write.
 var handover = false;
+/// The `hvsiommu` trial: the HVS's reads confined by `iommu@5200` first.
+var confine_mode = false;
+/// The firmware frame buffer's device (the `hvsiommu` trial's grant).
+var fb_dev: u64 = 0;
+/// The marker was written before the first write (the `hvsiommu`
+/// trial writes it before the IOMMU is switched on).
+var marker_written = false;
 /// NOTIFY_DISPLAY_DONE was sent: the marker stays, whatever follows.
 var handed_over = false;
 var fw: u64 = 0;
@@ -489,6 +601,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
     };
 
+    // The hvsiommu trial: the HVS's reads confined before anything is
+    // had or written (the marker first).
+    if (confine_mode and !confineFirst(a, scr)) return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_confined) } };
+
     // Step 2: the buffers. Sized for 32 bits a pixel when that step is
     // allowed (either format fits), else for 16.
     const bpp: u64 = if (deep_allowed) 4 else 2;
@@ -498,6 +614,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
             const s = usys.shmCreate(pages);
             if (s.err != .ok) return noBuffers(pages);
             bufs[i] = .{ .shm = s.data[0], .dev = 0x2a00_0000 + i * 0x0100_0000, .pages = pages };
+            if (!fakeGrant(bufs[i].dev, pages)) return noBuffers(pages);
         } else {
             const d = usys.dmaShm(hvs_dev, pages);
             if (d.err != .ok) return noBuffers(pages);
@@ -515,6 +632,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
             const s = usys.shmCreate(ppages);
             if (s.err != .ok) break;
             ptr_bufs[i] = .{ .shm = s.data[0], .dev = 0x2c00_0000 + i * 0x0001_0000, .pages = ppages };
+            if (!fakeGrant(ptr_bufs[i].dev, ppages)) break;
             const mp = usys.shmMap(s.data[0]);
             if (mp.err == .ok) {
                 fake_img_va[i] = mp.data[0];
@@ -535,17 +653,24 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         const mp = usys.shmMap(bufs[i].shm);
         if (mp.err == .ok) fake.m.bind(bufs[i].dev, @as([*]const u8, @ptrFromInt(mp.data[0]))[0 .. bufs[i].pages * 4096]);
     };
-    if (!fake_mode) {
-        warnf("hvs: DMA not confined by an IOMMU on this boot: iommu@5200 is left bypassed, as the firmware left it", .{});
-        warnf("hvs: the display list, written by this driver alone, is what directs the HVS: it names the firmware's buffer, these two and the pointer's two images only, and the HVS only reads them", .{});
+    if (confOn()) {
+        warnf("hvs: DMA confined by iommu@5200 (at this driver's ask): the HVS may read only the firmware's buffer at {x}, buffers {x} and {x}, pointer images {x} and {x}, each granted read-only{s}", .{ adoptedPlane(a), bufs[0].dev, bufs[1].dev, ptr_bufs[0].dev, ptr_bufs[1].dev, if (fake_mode) " (the model's IOMMU)" else " (each in the kernel's iommu: lines)" });
+        sayf("hvs: a refusal by iommu@5200 reverts the try and switches it back off", .{});
+        if (!fake_mode) sayf("hvs: that the HVS's reads go through iommu@5200 at all is the devicetree's word (the hvs node's iommus); none of them is expected to be refused, and only a refusal would show it on the board", .{});
+    } else if (!fake_mode) {
+        warnf("hvs: DMA not confined by an IOMMU on this boot: iommu@5200 is left as the firmware left it (not translating); the hvsiommu trial (try=hvsiommu) confines it", .{});
     }
+    if (!fake_mode) warnf("hvs: the display list, written by this driver alone, is what directs the HVS: it names the firmware's buffer, these two and the pointer's two images only, and the HVS only reads them", .{});
 
     // The marker, before the first write.
-    if (!writeMarker()) {
-        warnf("hvs: NOT TRIED: the trying marker could not be written to state/display; nothing was written to the controller", .{});
-        return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_marker) } };
+    if (!marker_written) {
+        if (!writeMarker()) {
+            warnf("hvs: NOT TRIED: the trying marker could not be written to state/display; nothing was written to the controller", .{});
+            return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_marker) } };
+        }
+        marker_written = true;
+        warnf("hvs: the trying marker is written (state/display/trying.msh); only Keep removes it", .{});
     }
-    warnf("hvs: the trying marker is written (state/display/trying.msh); only Keep removes it", .{});
 
     // Step 3's first half: our lists, in free list memory.
     if (fake_mode) {
@@ -706,8 +831,63 @@ fn handOver(a: hvs.Adopted, base: u32, first: hvs.Snapshot) bool {
     return true;
 }
 
+fn adoptedPlane(a: hvs.Adopted) u64 {
+    return a.plane.addr;
+}
+
+/// The hvsiommu trial's first step, after adoption and before anything
+/// is had or written: the firmware's plane held to the frame buffer
+/// device's range (what the kernel grants), the marker, then the ask.
+/// False: stop (said why).
+fn confineFirst(a: hvs.Adopted, scr: hvs.Screen) bool {
+    var fb: u64 = scr.addr;
+    var fb_len: u64 = @as(u64, scr.pitch) * scr.h;
+    if (!fake_mode) {
+        if (fb_dev == 0) {
+            warnf("hvs: NOT TRIED: not given the firmware frame buffer's device (the unit's device: framebuffer), which is what names it to the kernel for its grant; nothing was written", .{});
+            return false;
+        }
+        const info = usys.deviceInfo(fb_dev);
+        if (info.err != .ok or info.data[2] == 0) {
+            warnf("hvs: NOT TRIED: the frame buffer's device could not be read; nothing was written", .{});
+            return false;
+        }
+        fb = info.data[3];
+        fb_len = info.data[2];
+    }
+    const plane_len = @as(u64, a.plane.pitch) * a.plane.src_h;
+    if (a.plane.addr < fb or a.plane.addr + plane_len > fb + fb_len) {
+        warnf("hvs: NOT TRIED: the firmware's plane reads {x}+{d}, which is not inside the frame buffer device's {x}+{d} that would be granted; nothing was written", .{ a.plane.addr, plane_len, fb, fb_len });
+        return false;
+    }
+    if (fake_mode) fdma = .{ .md = .{ .m = &fake.m, .fb = fb, .fb_len = fb_len } };
+    if (!writeMarker()) {
+        warnf("hvs: NOT TRIED: the trying marker could not be written to state/display; iommu@5200 was not touched and nothing was written to the controller", .{});
+        return false;
+    }
+    marker_written = true;
+    warnf("hvs: the trying marker is written (state/display/trying.msh); only Keep removes it", .{});
+    const say = "hvs: CONFINE (the hvsiommu trial): iommu@5200 is switched on next, the firmware's frame buffer {x}+{d} granted read-only first (the plane reads {x}+{d}); if the screen goes wrong from here, power off and on: the next boot is the firmware's, and this try's marker stays";
+    if (fake_mode) fake.mark(say, .{ fb, fb_len, a.plane.addr, plane_len }) else mmio.mark(say, .{ fb, fb_len, a.plane.addr, plane_len });
+    const got = if (fake_mode) conf_fake.begin(fb, fb_len) else conf_real.begin(fb, fb_len);
+    switch (got) {
+        .on => return true,
+        .not_switched => {
+            if (clearMarker()) {
+                warnf("hvs: the trying marker is removed: iommu@5200 was not switched on and nothing was written", .{});
+            } else warnf("hvs: iommu@5200 was not switched on and nothing was written, but the trying marker could not be removed; remove state/display/trying.msh to try again", .{});
+            return false;
+        },
+        .refused => {
+            warnf("hvs: NOT TRIED: confinement was refused by the HVS's own reads (above); the trying marker stays, since what the HVS could read was changed for a moment", .{});
+            return false;
+        },
+    }
+}
+
 fn noBuffers(pages: u64) shared.FlipResp {
     warnf("hvs: NOT TRIED: two buffers of {d} pages each could not be had; nothing was written", .{pages});
+    if (confAsked()) warnf("hvs: iommu@5200 stays on, the firmware's frame buffer granted for the boot; the trying marker stays", .{});
     return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_buffers) } };
 }
 
@@ -937,6 +1117,11 @@ fn watchEnd() void {
 fn revert(why: hvs.Doubt) void {
     if (!adopted) return;
     _ = if (fake_mode) flip_fake.revert(why) else flip_real.revert(why);
+    if (why == .dma_refused) {
+        if (fake_mode) conf_fake.off("a read was refused during the try") else conf_real.off("a read was refused during the try");
+    } else if (confOn() and !summary_said) {
+        sayf("hvs: iommu@5200 stays on after the revert: the firmware's list reads the firmware's frame buffer, granted for the boot ({d} refusals since it was switched on)", .{confSeen()});
+    }
     if (!summary_said) {
         summary_said = true;
         summary("reverted");
@@ -945,7 +1130,8 @@ fn revert(why: hvs.Doubt) void {
     }
     if (marker_settled) return;
     marker_settled = true;
-    if (!untouched() or handed_over) {
+    if (!untouched() or handed_over or confAsked()) {
+        if (confAsked()) warnf("hvs: the trying marker stays: iommu@5200 was switched on at this boot", .{});
         if (foreign()) warnf("hvs: the trying marker stays: list memory this driver does not own was changed (and put back); the next try touches nothing until state/display/trying.msh is removed", .{});
         if (handed_over) warnf("hvs: the trying marker stays: NOTIFY_DISPLAY_DONE was sent on this boot", .{});
         return;
@@ -960,6 +1146,11 @@ fn revert(why: hvs.Doubt) void {
 /// second, and the costs' line every few seconds.
 fn tick() void {
     if (!adopted or state() == .reverted) return;
+    if (confCheck()) |n| {
+        warnf("hvs: REFUSED DMA during the try: iommu@5200 refused {d} read(s) by the HVS since the last look, the last near {x} (the kernel's iommu: lines say which grants are nearest)", .{ n.n, n.last });
+        revert(.dma_refused);
+        return;
+    }
     var d = if (fake_mode) flip_fake.watch() else flip_real.watch();
     afterOutcome();
     if (state() == .reverted) return noteReverted();
@@ -1013,6 +1204,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     handover = arg & 8 != 0;
     model_strays = arg & 16 != 0;
     model_glitch = arg & 32 != 0;
+    confine_mode = arg & 64 != 0;
     if (fake_mode) mark_ms = 100;
     const setup = boot.take(chan_h);
     view = setup.cap(.view);
@@ -1020,7 +1212,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (view != 0) view_buf = @ptrFromInt(fsc.attachBuf(view).va);
 
     fw = setup.cap(.firmware);
-    sayf("hvs: the display driver, {s}; the 32-bit step {s}{s}", .{ if (fake_mode) "on the software model (no hardware)" else "for this boot only (a trial)", if (deep_allowed) "on" else "off (5-6-5 only)", if (handover) "; the firmware hand-over first (hvsown)" else "" });
+    sayf("hvs: the display driver, {s}; the 32-bit step {s}{s}{s}", .{ if (fake_mode) "on the software model (no hardware)" else "for this boot only (a trial)", if (deep_allowed) "on" else "off (5-6-5 only)", if (handover) "; the firmware hand-over first (hvsown)" else "", if (confine_mode) "; the HVS's reads confined by iommu@5200 first (hvsiommu)" else "" });
     if (!fake_mode) {
         hvs_dev = setup.device(.hvs);
         if (hvs_dev == 0) {
@@ -1033,6 +1225,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             usys.exit(2);
         }
         mmio.va = m.data[0];
+        if (confine_mode) fb_dev = setup.device(.framebuffer);
     }
     if (view == 0) warnf("hvs: no view of state/display: there is no place for the trying marker, so nothing will be tried", .{});
     var mb: [512]u8 = undefined;
@@ -1122,7 +1315,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 if (clearMarker()) {
                     warnf("hvs: KEPT: the person said keep; the trying marker is removed. This boot keeps the flips; the next boot is the firmware's again (no standing switch yet)", .{});
                 } else warnf("hvs: KEPT, but the trying marker could not be removed; the next try will touch nothing until state/display/trying.msh is removed", .{});
+                // Settled: a revert after Keep says nothing of the marker.
+                marker_settled = true;
                 summary("at keep");
+                if (confOn()) sayf("hvs: at keep: iommu@5200 on, {d} refusals since it was switched on", .{confSeen()});
                 statsLine(true);
                 _ = usys.replyTypedTo(shared.FlipResp, chan_h, .ok, 0, r.token);
             },

@@ -201,7 +201,7 @@ const specs = [_]Spec{
     // The same drill with the compositor given no font service: the keep
     // question is the built-in box, and the log says why (flipfakeDrive
     // checks which box by the drill's name, and its pixels).
-    .{ .name = "flipbare", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gpu: the keep question in the built-in box (no font service was given to the compositor)", .absent = "gfx: verify flip STALE", .append = "profile=flipbare debug=gfx", .timeout_s = 240 },
+    .{ .name = "flipbare", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gpu: the keep question in the built-in box (no font service was given to the compositor)", .extra3 = "hvs: DMA confined by iommu@5200 (at this driver's ask)", .extra4 = "hvs: at keep: iommu@5200 on, 0 refusals since it was switched on", .extra5 = "hvs: 170 ms (about 10 frames) of the firmware's list read through iommu@5200 with no refusal", .absent = "gfx: verify flip STALE", .append = "profile=flipbare debug=gfx", .timeout_s = 240 },
     // The one-boot trial (`try=NAME`, `trial: NAME`), three boots of one
     // disk with the runner as the firmware: each boot's arguments are
     // the boot partition's cmdline.txt. See runTrial.
