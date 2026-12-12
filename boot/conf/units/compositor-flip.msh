@@ -13,6 +13,7 @@
   give: [
     { tag: device, device: gpu }
     { tag: keys, unit: kbd }
+    { tag: ptr, unit: ptr }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }
     { tag: flip, unit: hvsfake, late: true }

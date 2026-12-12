@@ -414,8 +414,8 @@ design below is part of each stage, not an extra).
   reverted), and every `hvs: watch during the trial` line.
   The driver `hvsdrv` holds `hvs` alone (no pixel valve, and no
   `NOTIFY_DISPLAY_DONE` except in `hvsown`: the adopted pipeline is the
-  firmware's own); two `dma_shm` buffers; lists at words 2048..2304;
-  one `lptrs` write a present, answered at once and confirmed by `dl`
+  firmware's own); two `dma_shm` buffers; lists at words 2048..2304
+  (and their twins to 2816 since stage 3); one `lptrs` write a present, answered at once and confirmed by `dl`
   when the compositor next asks (`settle`; it writes neither buffer
   meanwhile); 5-6-5 then 32 bits; the frame counter polled (100 ms
   watch, and at each ask). **The kept trial on bf69de2 "looks much
@@ -428,8 +428,8 @@ design below is part of each stage, not an extra).
   the hardware's counter; a `debug=gfx` boot without the trial says
   the firmware path's `gpu: plain:` for comparison. A try not
   kept leaves `state/display/trying.msh`; remove it to try again. Next,
-  in order: **confine the HVS by `iommu@5200`**, the hardware pointer,
-  vblank by interrupt, the standing-use switch, mode setting. Open from
+  in order: **confine the HVS by `iommu@5200`** (the hardware pointer
+  is built: stage 3), vblank by interrupt, the standing-use switch, mode setting. Open from
   this stage:
   - **Whether writes are lost like reads**: vc4 writes lists while the
     HVS runs and never reads back; the driver now says any word wrong
@@ -454,14 +454,24 @@ design below is part of each stage, not an extra).
   - The keep question's timeout and Escape paths are drilled only by
     reasoning (the drill presses Enter); the revert path itself is
     drilled through the model's stalled counter.
-- *Stage 3: the hardware pointer.* A second plane in the same list
-  (64x64 ARGB at the pointer); a move rewrites that plane's position
-  word in the live list (vc4's async update does the same), so moving
-  the pointer costs no composition at all. Small once stage 2 runs:
-  `hvs.buildList` copies the adopted element and its end word; a second
-  element goes before the end word (vc6_plane_mode_set's unity ARGB
-  plane, its own pixel memory range and handle), and the 64-word list
-  slots grow to hold both (the firmware's element is 32 words).
+- *Stage 3: the hardware pointer. BUILT IN THE TRIAL, drilled on the
+  model, not yet run on the board (2026-12-11).* A second plane in
+  every list (64x64 premultiplied ARGB, its own pixel memory and
+  handle, as vc6_plane_mode_set builds one), clipped at the edges,
+  hidden by VALID clear; a move is one `FlipReq.pointer` and costs no
+  composition and no buffer flip. Unlike vc4's async update nothing is
+  written into a list the HVS runs: each list has two twins, a move
+  goes into an idle one (only the changed words, each read back) and
+  `lptrs` moves to it, taken whole at the next frame. On trial at its
+  first showing; an error bit gives it up for the boot and the
+  compositor composes the arrow again (DESIGN, "The pointer as a
+  plane"). For the next trial: send the `gpu: the pointer`, `hvs: the
+  pointer's plane` and any `POINTER PLANE GIVEN UP` lines with the
+  `flips:` lines.
+  Remaining for the display, in order: confine the HVS by
+  `iommu@5200`; vblank by interrupt (no polling, and a present timed
+  to the frame); the standing-use switch; mode setting (4K, stages 4
+  and 5 below).
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
   already at 3840x2160 with the HVS scaling.* Then the plane goes
   3840x2160 unscaled and nothing below the HVS changes. Needs the

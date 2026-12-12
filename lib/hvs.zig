@@ -659,7 +659,7 @@ pub const Watch = struct {
     pub const full_per_word = 3;
     pub const per_max = 64;
     pub const per_lines_max = 48;
-    pub const quiet_max = 16;
+    pub const quiet_max = 32;
     pub const first_max = 16;
     /// Intervals between samples with a change, by the millisecond, up
     /// to a second (the last bucket is "longer").
@@ -1656,6 +1656,9 @@ pub const max_elem = 48;
 pub const lists_from: u32 = 2048;
 /// One list's slot: an element and its end word, rounded up.
 pub const list_slot: u32 = 64;
+/// All our slots: four lists (two buffers, two formats) and two twins
+/// of each (`Flipper.twinAt`).
+pub const lists_words: u32 = 12 * list_slot;
 /// The unified pixel memory's size, in its 256-byte units (vc4's
 /// `drm_mm_init(&hvs->upm_mm, 0, 1024 * HVS_UBM_WORD_SIZE)`).
 pub const upm_units: u32 = 1024;
@@ -2109,6 +2112,145 @@ pub fn buildList(a: Adopted, out: []u32, addr: u64, px: Pixels, pitch: u32) ?u32
     return a.n + 1;
 }
 
+// ------------------------------------------------- the pointer's plane
+//
+// Display stage 3, the hardware pointer (DESIGN, "The pointer as a
+// plane"): a second element after the screen's plane in every one of
+// our lists, a 64x64 ARGB8888 image (premultiplied, as vc4 blends a
+// plane with per-pixel alpha by default: `vc4_hvs5_get_alpha_blend_mode`
+// gives ALPHA_MODE_PIPELINE | ALPHA_PREMULT on stepping C) from a small
+// `dma_shm` buffer of its own, built as `vc6_plane_mode_set` builds a
+// unity linear plane: control 0, position 0, control 2, position 2, the
+// context word, three pointer words, and the element's own END word
+// inside its size (vc4 writes `SCALER6_CTL0_END` and counts it in
+// `SCALER6_CTL0_NEXT`; the walk steps past it). Its own unified pixel
+// memory range (3 units of 256 bytes for 256-byte rows at two lines,
+// `vc6_upm_size`) and handle, apart from the screen plane's. Partly off
+// an edge, the source is clipped and the address moved to the first
+// pixel shown, as vc4's `vc4_plane_setup_clipping_and_scaling` and the
+// `offsets` of vc6_plane_mode_set do (the position fields are unsigned).
+// Hidden: the element stays with VALID clear and its size kept, as the
+// firmware leaves its disabled 32-word slots: the HVS steps over it.
+
+pub const ptr_size: u32 = 64;
+
+/// A plane blended by its pixels' alpha (control word 2's alpha mode
+/// "pipeline", 0): the pointer's; the screen's planes are fixed alpha.
+pub fn perPixelAlpha(p: Plane) bool {
+    return field(p.ctl2, 31, 30) == 0;
+}
+pub const ptr_pitch: u32 = ptr_size * 4;
+pub const ptr_words: u32 = 9;
+pub const ptr_image_bytes: u32 = ptr_size * ptr_pitch;
+const ctl0_unity: u32 = 1 << 15;
+/// Control word 2 for a plane with per-pixel alpha, premultiplied
+/// (SCALER5_CTL2_ALPHA_MODE_PIPELINE, SCALER5_CTL2_ALPHA_PREMULT), at
+/// full plane alpha (0xfff in 15..4, `state->alpha >> 4`).
+pub const ptr_ctl2: u32 = (1 << 29) | (0xfff << 4);
+
+/// What the compositor asks the pointer to be: where its image's top
+/// left pixel goes (may be off any edge), which of its two images, and
+/// whether it is shown.
+pub const Pointer = struct { x: i32 = 0, y: i32 = 0, image: u1 = 0, shown: bool = false };
+
+/// The pointer's place on a `w` x `h` screen after clipping: the source
+/// offset in its image, the size shown, the screen position; `visible`
+/// false when nothing of it is on the screen (or it is hidden).
+pub const PtrPlace = struct { x: u32, y: u32, sx: u32, sy: u32, w: u32, h: u32, visible: bool };
+
+pub fn ptrPlace(p: Pointer, w: u32, h: u32) PtrPlace {
+    const s: i64 = ptr_size;
+    const x0: i64 = @max(@as(i64, p.x), 0);
+    const y0: i64 = @max(@as(i64, p.y), 0);
+    const x1: i64 = @min(@as(i64, p.x) + s, @as(i64, w));
+    const y1: i64 = @min(@as(i64, p.y) + s, @as(i64, h));
+    if (!p.shown or x1 <= x0 or y1 <= y0) return .{ .x = 0, .y = 0, .sx = 0, .sy = 0, .w = 1, .h = 1, .visible = false };
+    return .{ .x = @intCast(x0), .y = @intCast(y0), .sx = @intCast(x0 - p.x), .sy = @intCast(y0 - p.y), .w = @intCast(x1 - x0), .h = @intCast(y1 - y0), .visible = true };
+}
+
+/// The pointer's pixel memory: 3 units at the top of the 1024, below the
+/// screen plane's range if that reaches there; its handle the one after
+/// the screen plane's.
+pub fn ptrUpm(main_p0: u32, main_pitch: u32) struct { base: u32, handle: u32 } {
+    const need = upmSize(ptr_pitch, 0);
+    const mbase = field(main_p0, 28, 16);
+    const mend = mbase + upmSize(main_pitch, field(main_p0, 9, 8));
+    const base = if (mend <= upm_units - need) upm_units - need else mbase -| need;
+    return .{ .base = base, .handle = (field(main_p0, 14, 10) + 1) % 32 };
+}
+
+/// The pointer's element (`ptr_words` words) for a screen `w` x `h`,
+/// its image at `img` (bus address), pixel memory as `ptrUpm` says.
+pub fn ptrElement(out: *[ptr_words]u32, p: Pointer, img: u64, w: u32, h: u32, upm_base: u32, handle: u32) void {
+    const pl = ptrPlace(p, w, h);
+    const addr = img + @as(u64, pl.sy) * ptr_pitch + @as(u64, pl.sx) * 4;
+    out[0] = (ptr_words << 24) | ctl0_unity | (order_argb << 13) | fmt_rgba8888 | (if (pl.visible) ctl0_valid else 0);
+    out[1] = (pl.y << 16) | pl.x;
+    out[2] = ptr_ctl2;
+    out[3] = ((pl.h - 1) << 16) | (pl.w - 1);
+    out[4] = context_placeholder;
+    out[5] = (upm_base << 16) | (handle << 10) | @as(u32, @intCast((addr >> 32) & 0xff));
+    out[6] = @truncate(addr);
+    out[7] = ptr_pitch;
+    out[8] = ctl0_end;
+}
+
+test "the pointer's element: as vc6_plane_mode_set builds a unity ARGB plane, clipped at every edge, hidden" {
+    var e: [ptr_words]u32 = undefined;
+    const img: u64 = 0x2c00_0000;
+    ptrElement(&e, .{ .x = 100, .y = 200, .shown = true }, img, 1920, 1080, 1021, 9);
+    try T.expectEqual(@as(u32, 0x4900c007), e[0]);
+    try T.expectEqual(@as(u32, (200 << 16) | 100), e[1]);
+    try T.expectEqual(@as(u32, 0x2000fff0), e[2]);
+    try T.expectEqual(@as(u32, (63 << 16) | 63), e[3]);
+    try T.expectEqual(@as(u32, (1021 << 16) | (9 << 10)), e[5]);
+    try T.expectEqual(@as(u32, 0x2c00_0000), e[6]);
+    try T.expectEqual(@as(u32, 256), e[7]);
+    try T.expectEqual(ctl0_end, e[8]);
+    // As a list: the screen's plane, then this; the walk steps past its
+    // inner END to the list's.
+    var lm: [64]u32 = @splat(0);
+    lm[0] = 0x6000c004 & ~@as(u32, 0x3f << 24) | (8 << 24);
+    lm[1] = 0;
+    lm[2] = 0x4000fff0;
+    lm[3] = (1079 << 16) | 1919;
+    lm[4] = context_placeholder;
+    lm[5] = 0x03332000;
+    lm[6] = 0x2a00_0000;
+    lm[7] = 7680;
+    @memcpy(lm[8..17], &e);
+    lm[17] = ctl0_end;
+    const wk = walk(&lm, 0);
+    try T.expectEqual(Walk.Stop.end, wk.stop);
+    try T.expectEqual(@as(usize, 2), wk.n);
+    try T.expectEqual(@as(u32, 100), wk.planes[1].x);
+    try T.expectEqual(@as(u32, 64), wk.planes[1].src_w);
+    // Off the right and bottom: the size shrinks.
+    ptrElement(&e, .{ .x = 1900, .y = 1070, .shown = true }, img, 1920, 1080, 1021, 9);
+    try T.expectEqual(@as(u32, (9 << 16) | 19), e[3]);
+    try T.expectEqual(@as(u32, (1070 << 16) | 1900), e[1]);
+    // Off the left and top: placed at 0, the source moved in.
+    ptrElement(&e, .{ .x = -10, .y = -3, .shown = true }, img, 1920, 1080, 1021, 9);
+    try T.expectEqual(@as(u32, 0), e[1]);
+    try T.expectEqual(@as(u32, (60 << 16) | 53), e[3]);
+    try T.expectEqual(@as(u32, 0x2c00_0000 + 3 * 256 + 10 * 4), e[6]);
+    // Hidden, or wholly off: not valid, the size kept.
+    ptrElement(&e, .{ .x = 5, .y = 5, .shown = false }, img, 1920, 1080, 1021, 9);
+    try T.expectEqual(@as(u32, 0x0900c007), e[0]);
+    ptrElement(&e, .{ .x = -64, .y = 5, .shown = true }, img, 1920, 1080, 1021, 9);
+    try T.expectEqual(@as(u32, 0), e[0] & ctl0_valid);
+    lm[8] = 0x0900c007;
+    try T.expectEqual(@as(usize, 1), walk(&lm, 0).n);
+    // Its pixel memory: at the top, clear of the screen plane's at
+    // 0x333 for 32-bit rows (819 + 61 = 880); below a plane moved up.
+    const u = ptrUpm(0x03332000, 7680);
+    try T.expectEqual(@as(u32, 1021), u.base);
+    try T.expectEqual(@as(u32, 9), u.handle);
+    try T.expectEqual(@as(u32, 3), upmSize(ptr_pitch, 0));
+    const hi = ptrUpm((963 << 16) | (8 << 10), 7680);
+    try T.expectEqual(@as(u32, 960), hi.base);
+}
+
 // ------------------------------------------------------------ the flips
 
 pub const Doubt = enum {
@@ -2194,6 +2336,7 @@ pub const Stats = struct {
     frames: [4]u32 = @splat(0),
     queries: u32 = 0,
     waited: u32 = 0,
+    ptr_moves: u32 = 0,
 
     pub fn checkTook(s: *Stats, us: u64) void {
         s.checks +|= 1;
@@ -2208,10 +2351,10 @@ pub const Stats = struct {
     pub fn write(s: *const Stats, out: *std.Io.Writer, span_ms: u64) void {
         const cavg = if (s.checks == 0) 0 else s.check_us_sum / s.checks;
         const lavg = if (s.latched == 0) 0 else s.latch_us_sum / s.latched;
-        out.print("{d} in {d}.{d} s; taken at frame gaps 1:{d} 2:{d} 3:{d} 4+:{d}; checks {d} avg/max {d}/{d} us; lptrs to taken avg/max {d}.{d}/{d}.{d} ms; {d} asks, {d} waited", .{
-            s.flips,   span_ms / 1000, span_ms % 1000 / 100, s.frames[0], s.frames[1],       s.frames[2],           s.frames[3],
-            s.checks,  cavg,           s.check_us_max,       lavg / 1000, lavg % 1000 / 100, s.latch_us_max / 1000, s.latch_us_max % 1000 / 100,
-            s.queries, s.waited,
+        out.print("{d} flips, {d} pointer moves in {d}.{d} s; taken at frame gaps 1:{d} 2:{d} 3:{d} 4+:{d}; checks {d} avg/max {d}/{d} us; lptrs to taken avg/max {d}.{d}/{d}.{d} ms; {d} asks, {d} waited", .{
+            s.flips,  s.ptr_moves, span_ms / 1000, span_ms % 1000 / 100, s.frames[0],       s.frames[1],           s.frames[2],                 s.frames[3],
+            s.checks, cavg,        s.check_us_max, lavg / 1000,          lavg % 1000 / 100, s.latch_us_max / 1000, s.latch_us_max % 1000 / 100, s.queries,
+            s.waited,
         }) catch {};
     }
 };
@@ -2240,6 +2383,14 @@ pub fn Flipper(comptime Bus: type) type {
         /// written.
         lists: [2][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 } },
         lens: [2][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+        /// Each list's two twins (`slots` of a (buffer, format): the
+        /// list above is twin 0), the same words but the pointer's, at
+        /// `twinAt`; 0 when not written. A list the HVS runs, or the one
+        /// `lptrs` points at, is never written: a change (the pointer
+        /// moved, a flip) goes into an idle twin, read back whole, and
+        /// `lptrs` moves to it, so the HVS only ever takes a list whole
+        /// at a frame's start.
+        twins: [2][2][slots - 1]u32 = @splat(@splat(@splat(0))),
         state: State = .adopted,
         /// What the channel was last confirmed to show.
         showing: ?Showing = null,
@@ -2260,7 +2411,7 @@ pub fn Flipper(comptime Bus: type) type {
         /// Each installed list's words: read back again before each
         /// flip to it (and the shown one at each present), so a list
         /// changed since (by anyone) is repaired before it is shown.
-        saved: [2][2][max_elem + 1]u32 = undefined,
+        saved: [2][2][slots][slot_max]u32 = undefined,
         /// The repairs: list checks made, words repaired, presents that
         /// needed one (and in a row), when the last few were made (the
         /// bound), what each word offset was found holding, and the
@@ -2272,7 +2423,7 @@ pub fn Flipper(comptime Bus: type) type {
         repair_said: u32 = 0,
         recent: [repair_window_max + 1]u64 = @splat(0),
         recent_n: u32 = 0,
-        by_word: [max_elem + 1]WordSeen = @splat(.{}),
+        by_word: [slot_max]WordSeen = @splat(.{}),
         ctx_differed: u32 = 0,
         ctx_last: u32 = 0,
         /// Reads of our lists and the guarded memory that came back
@@ -2292,7 +2443,7 @@ pub fn Flipper(comptime Bus: type) type {
         check_period_ms: u64 = check_period_default_ms,
         /// When each list was last read back whole (null: never since
         /// it was installed, which read it whole).
-        checked_ms: [2][2]?u64 = .{ .{ null, null }, .{ null, null } },
+        checked_ms: [2][2][slots]?u64 = @splat(@splat(@splat(null))),
         /// A flip written (`lptrs`) and not yet seen taken: `settle`
         /// confirms it (the frame counter moved and `dl` runs it) or
         /// gives up on it after three frames. The compositor does not
@@ -2307,15 +2458,33 @@ pub fn Flipper(comptime Bus: type) type {
         last_latch_count: ?u32 = null,
         /// Costs, for the driver's line every few seconds (`Stats`).
         stats: Stats = .{},
-        /// Flips seen taken, in all.
+        /// Flips seen taken, in all (the pointer's moves not counted).
         taken_total: u64 = 0,
+        /// The pointer's plane (stage 3): its two images' bus addresses
+        /// (null: our lists carry no pointer element), the screen it is
+        /// clipped to, its pixel memory, what the compositor asked for,
+        /// and how far it has come: `hidden` until first shown,
+        /// `trying` until that list is seen taken with no error bit,
+        /// then `on`; `failed` after an error bit it caused (said, and
+        /// the composited pointer is the compositor's again).
+        ptr_img: ?[2]u64 = null,
+        ptr_scr_w: u32 = 0,
+        ptr_scr_h: u32 = 0,
+        ptr: Pointer = .{},
+        ptr_mode: PtrMode = .none,
+        ptr_moves: u64 = 0,
 
         pub const State = enum { adopted, flipped, reverted };
-        pub const Showing = struct { buf: u1, px: Pixels };
+        pub const Showing = struct { buf: u1, px: Pixels, k: u2 = 0 };
+        pub const PtrMode = enum { none, hidden, trying, on, failed };
+        /// Lists a (buffer, format) has: the one installed and its twins.
+        pub const slots = 3;
         /// `queued`: `lptrs` is written, the flip waits for a frame
         /// (`settle`). `pending`: asked, and still waiting.
         pub const Outcome = enum { shown, refused, reverted, queued, pending };
-        pub const Pending = struct { buf: u1, px: Pixels, head: u32, len: u32, count0: u32, t0_ms: u64, t0_us: u64 };
+        /// `ptr_only`: written for the pointer alone (no buffer flip in
+        /// it): its outcome is nobody's question.
+        pub const Pending = struct { buf: u1, px: Pixels, k: u2 = 0, head: u32, len: u32, count0: u32, t0_ms: u64, t0_us: u64, ptr_only: bool = false };
         pub const Check = enum { clean, repaired, failed };
         pub const WordSeen = struct { count: u32 = 0, vals: [3]u32 = undefined, nv: u8 = 0, more: bool = false };
 
@@ -2339,11 +2508,11 @@ pub fn Flipper(comptime Bus: type) type {
             return f.flips == 0 and !f.foreign_changed;
         }
 
-        const slot_max = max_elem + 1;
+        const slot_max = max_elem + 1 + ptr_words;
         /// A bit per word of a slot.
         const Mask = u64;
         comptime {
-            std.debug.assert(slot_max <= 64);
+            std.debug.assert(slot_max <= 64 and slot_max <= list_slot);
         }
 
         fn memOff(i: u32) u32 {
@@ -2362,29 +2531,141 @@ pub fn Flipper(comptime Bus: type) type {
         }
 
         /// `checkList`, timed for the stats.
-        fn checkTimed(f: *Self, buf: u1, px: Pixels, comptime role: []const u8) Check {
+        fn checkTimed(f: *Self, s: Showing, comptime role: []const u8) Check {
             const t0 = f.nowUs();
-            const c = f.checkList(buf, px, role);
+            const c = f.checkList(s.buf, s.px, s.k, role);
             f.stats.checkTook(f.nowUs() -| t0);
-            if (c != .failed) f.checked_ms[buf][@intFromEnum(px)] = f.bus.nowMs();
+            if (c != .failed) f.checked_ms[s.buf][@intFromEnum(s.px)][s.k] = f.bus.nowMs();
             return c;
         }
 
         /// A list due a check: read back whole longer ago than the
-        /// period (install reads it whole and starts the clock).
-        fn checkDue(f: *Self, buf: u1, px: Pixels) bool {
-            const at = f.checked_ms[buf][@intFromEnum(px)] orelse return true;
+        /// period (writing it reads it whole and starts the clock).
+        fn checkDue(f: *Self, s: Showing) bool {
+            const at = f.checked_ms[s.buf][@intFromEnum(s.px)][s.k] orelse return true;
             return f.bus.nowMs() -| at >= f.check_period_ms;
         }
 
         /// The words of a list of `n` held to what was written: all but
-        /// the context word, which is the HVS's (vc4: "Context.
+        /// the context words (the screen plane's and, when the list has
+        /// one, the pointer's), which are the HVS's (vc4: "Context.
         /// Written by the HVS.").
         fn care(f: *const Self, n: usize) Mask {
             const all: Mask = if (n >= 64) ~@as(Mask, 0) else (@as(Mask, 1) << @intCast(n)) - 1;
-            return all & ~(@as(Mask, 1) << @intCast(f.a.ctx_at));
+            var m = all & ~(@as(Mask, 1) << @intCast(f.a.ctx_at));
+            if (f.ptr_img != null and n > f.a.n + 4) m &= ~(@as(Mask, 1) << @intCast(f.a.n + 4));
+            return m;
         }
 
+        /// A context word of our lists: the screen plane's, or the
+        /// pointer's.
+        fn isCtx(f: *const Self, i: usize) bool {
+            return i == f.a.ctx_at or (f.ptr_img != null and i == f.a.n + 4);
+        }
+
+        /// Where twin `k` (1 or 2) of the list for (`buf`, `px`) lives:
+        /// after the four lists, two slots each.
+        pub fn twinAt(f: *const Self, buf: u1, px: Pixels, k: u2) u32 {
+            return f.base + (4 + (@as(u32, buf) * 2 + @intFromEnum(px)) * 2 + (k - 1)) * list_slot;
+        }
+
+        /// The head of slot `k` of (`buf`, `px`): 0 when not written.
+        pub fn slotHead(f: *const Self, buf: u1, px: Pixels, k: u2) u32 {
+            return if (k == 0) f.lists[buf][@intFromEnum(px)] else f.twins[buf][@intFromEnum(px)][k - 1];
+        }
+
+        fn headOf(f: *const Self, s: Showing) u32 {
+            return f.slotHead(s.buf, s.px, s.k);
+        }
+
+        /// The pointer as our lists carry it now: as asked, unless the
+        /// plane is not (yet, or any more) to be shown.
+        fn ptrNow(f: *const Self) Pointer {
+            var p = f.ptr;
+            if (f.ptr_mode == .none or f.ptr_mode == .hidden or f.ptr_mode == .failed) p.shown = false;
+            return p;
+        }
+
+        /// The pointer's element words for `p` in a list for `px`.
+        fn ptrWords(f: *const Self, out: *[ptr_words]u32, p: Pointer, px: Pixels, main_p0: u32) void {
+            const img = f.ptr_img.?;
+            const pitch: u32 = f.ptr_scr_w * px.bytes();
+            const u = ptrUpm(main_p0, pitch);
+            ptrElement(out, p, img[p.image], f.ptr_scr_w, f.ptr_scr_h, u.base, u.handle);
+        }
+
+        /// The words slot `s` should hold now: the screen's plane as
+        /// installed, the pointer as it is now, END.
+        fn content(f: *const Self, s: Showing, out: []u32) u32 {
+            const n = f.lens[s.buf][@intFromEnum(s.px)];
+            @memcpy(out[0..n], f.saved[s.buf][@intFromEnum(s.px)][0][0..n]);
+            if (f.ptr_img != null) {
+                var e: [ptr_words]u32 = undefined;
+                f.ptrWords(&e, f.ptrNow(), s.px, out[f.a.ptr_at]);
+                @memcpy(out[f.a.n..][0..ptr_words], &e);
+            }
+            return n;
+        }
+
+        /// Bring slot `s` to `want`: only the words that differ from what
+        /// it was last written with (all of them the first time), each
+        /// read back (`verify_reads`) at once; one wrong on every read is
+        /// said, repaired as at install, and the slot is used only if it
+        /// then reads back. Read back whole too when its check is due.
+        /// The slot is idle (neither run nor pointed at): no order of
+        /// these writes can be seen.
+        fn writeSlot(f: *Self, s: Showing, want: []const u32, fresh: bool) Check {
+            const at = f.headOf(s);
+            const saved = &f.saved[s.buf][@intFromEnum(s.px)][s.k];
+            var bad: Mask = 0;
+            var got: [slot_max]u32 = undefined;
+            var wrote: u32 = 0;
+            for (want, 0..) |w, i| {
+                if (!fresh and saved[i] == w) continue;
+                const off = memOff(at + @as(u32, @intCast(i)));
+                f.bus.wr(off, w);
+                wrote += 1;
+                if (f.care(want.len) & (@as(Mask, 1) << @intCast(i)) == 0) continue;
+                const v = f.verify(off, w);
+                got[i] = if (v.ok) w else v.first;
+                if (!v.ok) bad |= @as(Mask, 1) << @intCast(i);
+            }
+            @memcpy(saved[0..want.len], want);
+            if (bad != 0) {
+                f.sayLost("a list written for a flip or the pointer", at, want, got[0..want.len], bad);
+                f.repair(at, want, bad);
+                const again = f.readBack(at, want, got[0..want.len]);
+                if (again != 0) {
+                    f.sayMisses("after the repair", at, want, got[0..want.len], again);
+                    return .failed;
+                }
+                f.checked_ms[s.buf][@intFromEnum(s.px)][s.k] = f.bus.nowMs();
+                return .repaired;
+            }
+            if (fresh) {
+                f.checked_ms[s.buf][@intFromEnum(s.px)][s.k] = f.bus.nowMs();
+                return .clean;
+            }
+            if (f.checkDue(s)) return f.checkTimed(s, "next");
+            return .clean;
+        }
+
+        /// A slot of (`buf`, `px`) neither run (`dl`) nor pointed at
+        /// (`lptrs`): one always is, of three.
+        fn idleSlot(f: *Self, buf: u1, px: Pixels) u2 {
+            const running_at = f.status().active;
+            const pointed = f.lptrs_now & 0xfff;
+            const len = f.lens[buf][@intFromEnum(px)];
+            var k: u2 = 0;
+            while (k < slots) : (k += 1) {
+                const h = f.slotHead(buf, px, k);
+                if (h == 0) continue;
+                if (running_at >= h and running_at <= h + len) continue;
+                if (f.lptrs_now != 0 and pointed == h) continue;
+                return k;
+            }
+            return 0;
+        }
         /// Read the slot at `at` into `got`; the words that differ from
         /// `want` on every one of `verify_reads` reads (a read wrong and
         /// then right is a misread, counted, and the word is right),
@@ -2393,7 +2674,7 @@ pub fn Flipper(comptime Bus: type) type {
             var m: Mask = 0;
             for (want, 0..) |w, i| {
                 const off = memOff(at + @as(u32, @intCast(i)));
-                if (i == f.a.ctx_at) {
+                if (f.isCtx(i)) {
                     got[i] = f.bus.rd(off);
                     f.mis.reads +|= 1;
                     continue;
@@ -2628,10 +2909,18 @@ pub fn Flipper(comptime Bus: type) type {
         pub fn install(f: *Self, buf: u1, px: Pixels, addr: u64, pitch: u32) bool {
             if (f.state == .reverted or f.foreign_changed) return false;
             var words: [slot_max]u32 = undefined;
-            const n = buildList(f.a, &words, addr, px, pitch) orelse {
+            var n = buildList(f.a, &words, addr, px, pitch) orelse {
                 f.bus.say("hvs: no list for buffer {d} ({s}) at {x}: past the HVS's 40-bit reach or a bad row length", .{ buf, @tagName(px), addr });
                 return false;
             };
+            // The pointer's element (stage 3), hidden, before the END.
+            if (f.ptr_img != null) {
+                var e: [ptr_words]u32 = undefined;
+                f.ptrWords(&e, f.ptrNow(), px, words[f.a.ptr_at]);
+                @memcpy(words[f.a.n..][0..ptr_words], &e);
+                words[f.a.n + ptr_words] = ctl0_end;
+                n += ptr_words;
+            }
             const want = words[0..n];
             const at = f.base + (@as(u32, buf) * 2 + @intFromEnum(px)) * list_slot;
             const first = f.slots_tried == 0;
@@ -2655,7 +2944,7 @@ pub fn Flipper(comptime Bus: type) type {
                 .paced => for (want, 0..) |w, i| {
                     const off = memOff(at + @as(u32, @intCast(i)));
                     f.bus.wr(off, w);
-                    if (i == f.a.ctx_at) continue;
+                    if (f.isCtx(i)) continue;
                     const v = f.verify(off, w);
                     got[i] = if (v.ok) w else v.first;
                     if (!v.ok) at_once |= @as(Mask, 1) << @intCast(i);
@@ -2696,9 +2985,27 @@ pub fn Flipper(comptime Bus: type) type {
             }
             f.lists[buf][@intFromEnum(px)] = at;
             f.lens[buf][@intFromEnum(px)] = n;
-            f.checked_ms[buf][@intFromEnum(px)] = f.bus.nowMs();
-            @memcpy(f.saved[buf][@intFromEnum(px)][0..n], want);
+            f.checked_ms[buf][@intFromEnum(px)][0] = f.bus.nowMs();
+            @memcpy(f.saved[buf][@intFromEnum(px)][0][0..n], want);
             f.bus.say("hvs: list {d}/{s} at word {d}: {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} ... end {x:0>8}", .{ buf, @tagName(px), at, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[n - 1] });
+            if (f.ptr_img != null) {
+                f.bus.say("hvs: and the pointer's plane in it, hidden: {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8}", .{ words[f.a.n], words[f.a.n + 1], words[f.a.n + 2], words[f.a.n + 3], words[f.a.n + 4], words[f.a.n + 5], words[f.a.n + 6], words[f.a.n + 7], words[f.a.n + 8] });
+            }
+            // Its twins: the same words in two more slots, each written
+            // whole and read back, so a change always has a list neither
+            // run nor pointed at to go into.
+            var k: u2 = 1;
+            while (k < slots) : (k += 1) {
+                const tat = f.twinAt(buf, px, k);
+                f.twins[buf][@intFromEnum(px)][k - 1] = tat;
+                if (f.writeSlot(.{ .buf = buf, .px = px, .k = k }, want, true) == .failed) {
+                    f.twins[buf][@intFromEnum(px)][k - 1] = 0;
+                    f.lists[buf][@intFromEnum(px)] = 0;
+                    f.bus.say("hvs: the twin at {d} did not read back whole; the list for buffer {d} ({s}) is not used", .{ tat, buf, @tagName(px) });
+                    return false;
+                }
+            }
+            f.bus.say("hvs: twins at {d} and {d}, read back whole", .{ f.twinAt(buf, px, 1), f.twinAt(buf, px, 2) });
             return true;
         }
 
@@ -2731,13 +3038,15 @@ pub fn Flipper(comptime Bus: type) type {
             return f.report(true);
         }
 
-        /// Show `buf` in `px`: one write of `lptrs`, taken by the HVS at
-        /// the start of the next frame; `.queued` at once, and `settle`
-        /// (or `report`) confirms it. A flip still pending from before is
-        /// settled first (waited for: the compositor asks only once it
-        /// is taken, so this is the rare case, and counted). The lists
-        /// involved are read back first when their last check is older
-        /// than `check_period_ms`: the one shown and the one to show. A
+        /// Show `buf` in `px`: an idle slot of that list brought to the
+        /// pointer as it is now (`writeSlot`: only the words that differ,
+        /// each read back), then one write of `lptrs`, taken by the HVS
+        /// at the start of the next frame; `.queued` at once, and
+        /// `settle` (or `report`) confirms it. A flip still pending from
+        /// before is settled first (waited for: the compositor asks only
+        /// once it is taken, so this is the rare case, and counted). The
+        /// list shown is read back first when its last check is older
+        /// than `check_period_ms`, and the slot to show when it is. A
         /// word changed since it was written is said, written again and
         /// verified; a list is shown only whole.
         pub fn flipAsync(f: *Self, buf: u1, px: Pixels) Outcome {
@@ -2748,26 +3057,24 @@ pub fn Flipper(comptime Bus: type) type {
                 if (o != .shown) return o;
             }
             f.resolved = null;
-            const head = f.lists[buf][@intFromEnum(px)];
-            if (head == 0) return .refused;
-            const len = f.lens[buf][@intFromEnum(px)];
+            if (f.lists[buf][@intFromEnum(px)] == 0) return .refused;
             var needed = false;
-            if (f.showing) |was| if ((was.buf != buf or was.px != px) and f.checkDue(was.buf, was.px)) {
-                switch (f.checkTimed(was.buf, was.px, "shown")) {
+            if (f.showing) |was| if ((was.buf != buf or was.px != px) and f.checkDue(was)) {
+                switch (f.checkTimed(was, "shown")) {
                     .clean => {},
                     .repaired => needed = true,
                     .failed => return f.fallBack(.readback),
                 }
             };
-            const same = f.showing != null and f.showing.?.buf == buf and f.showing.?.px == px;
-            if (f.checkDue(buf, px)) switch (if (same) f.checkTimed(buf, px, "shown") else f.checkTimed(buf, px, "next")) {
+            const s: Showing = .{ .buf = buf, .px = px, .k = f.idleSlot(buf, px) };
+            switch (f.prepare(s)) {
                 .clean => {},
                 .repaired => needed = true,
                 .failed => {
-                    f.bus.say("hvs: the list at {d} is not shown: a word written again in it did not read back", .{head});
+                    f.bus.say("hvs: the list at {d} is not shown: a word written again in it did not read back", .{f.headOf(s)});
                     return f.fallBack(.readback);
                 },
-            };
+            }
             if (needed) {
                 f.repair_presents += 1;
                 f.in_a_row += 1;
@@ -2777,18 +3084,79 @@ pub fn Flipper(comptime Bus: type) type {
                 f.bus.urgent("hvs: repairs past the bound ({s}): {s}", .{ why, repair_bound_text });
                 return f.fallBack(.storm);
             }
-            const value = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
+            const value = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | f.headOf(s);
             if (f.flips == 0) {
                 f.bus.mark("hvs: FIRST FLIP: channel {d} lptrs {x:0>8} -> {x:0>8} (buffer {d}, {s}); if the screen goes black here, power off and on: the next boot is the firmware's", .{ f.a.channel, f.a.fw_lptrs, value, buf, @tagName(px) });
             } else if (f.showing != null and f.showing.?.px != px) {
                 f.bus.mark("hvs: the pixel format changes: {s} -> {s} (buffer {d}); lptrs -> {x:0>8}", .{ @tagName(f.showing.?.px), @tagName(px), buf, value });
             }
+            f.point(s, false);
+            f.stats.flips +|= 1;
+            return .queued;
+        }
+
+        /// Slot `s` brought to what it should hold now (`content`).
+        fn prepare(f: *Self, s: Showing) Check {
+            var want: [slot_max]u32 = undefined;
+            const n = f.content(s, &want);
+            return f.writeSlot(s, want[0..n], false);
+        }
+
+        /// `lptrs` to slot `s`: the HVS takes it at the next frame. What
+        /// was pending is replaced (the HVS takes whatever `lptrs` holds
+        /// when the frame starts); a buffer flip in it stays one.
+        fn point(f: *Self, s: Showing, ptr_only: bool) void {
+            const head = f.headOf(s);
+            const value = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
+            const still = if (f.pending) |p| p.ptr_only else true;
             const count0 = f.status().frame_count;
             f.bus.wr(f.reg(.lptrs), value);
             f.lptrs_now = value;
             f.flips += 1;
-            f.stats.flips +|= 1;
-            f.pending = .{ .buf = buf, .px = px, .head = head, .len = len, .count0 = count0, .t0_ms = f.bus.nowMs(), .t0_us = f.nowUs() };
+            f.pending = .{ .buf = s.buf, .px = s.px, .k = s.k, .head = head, .len = f.lens[s.buf][@intFromEnum(s.px)], .count0 = count0, .t0_ms = f.bus.nowMs(), .t0_us = f.nowUs(), .ptr_only = ptr_only and still };
+        }
+
+        /// The pointer's plane: its two images (bus addresses of
+        /// `ptr_image_bytes` each, premultiplied ARGB, `ptr_pitch` bytes
+        /// a row) and the screen it is clipped to. Before `install`: the
+        /// lists are then written with the pointer's element, hidden.
+        pub fn setPointer(f: *Self, img0: u64, img1: u64, w: u32, h: u32) void {
+            f.ptr_img = .{ img0, img1 };
+            f.ptr_scr_w = w;
+            f.ptr_scr_h = h;
+            f.ptr_mode = .hidden;
+        }
+
+        /// The pointer moved, changed its image, or was shown or hidden:
+        /// an idle slot of the list on the screen (or the one going to
+        /// it) is brought to it and `lptrs` moves there; no buffer is
+        /// flipped and nothing is composed. `.queued`; `.refused` when
+        /// the plane is not to be had on this boot (none, or it failed:
+        /// the compositor draws the pointer itself); `.reverted`. The
+        /// first time it is shown it is `trying` until that list is seen
+        /// taken with no error bit (`settle`); a buffer flip asked
+        /// meanwhile waits for that.
+        pub fn pointer(f: *Self, p: Pointer) Outcome {
+            if (f.state == .reverted) return .reverted;
+            if (f.ptr_img == null or f.ptr_mode == .none or f.ptr_mode == .failed) return .refused;
+            if (f.ptr_mode == .hidden and p.shown) {
+                if (f.pending != null and f.report(true) == .reverted) return .reverted;
+                f.ptr_mode = .trying;
+                f.bus.urgent("hvs: the pointer's plane, shown for the first time: {d},{d}; an error bit after it puts the composited pointer back for this boot", .{ p.x, p.y });
+            }
+            f.ptr = p;
+            f.ptr_moves += 1;
+            f.stats.ptr_moves +|= 1;
+            const on: Showing = if (f.pending) |q| .{ .buf = q.buf, .px = q.px, .k = q.k } else f.showing orelse return .queued;
+            const s: Showing = .{ .buf = on.buf, .px = on.px, .k = f.idleSlot(on.buf, on.px) };
+            switch (f.prepare(s)) {
+                .clean, .repaired => {},
+                .failed => {
+                    f.bus.say("hvs: the list at {d} is not shown: a word written again in it did not read back", .{f.headOf(s)});
+                    return f.fallBack(.readback);
+                },
+            }
+            f.point(s, true);
             return .queued;
         }
 
@@ -2796,9 +3164,11 @@ pub fn Flipper(comptime Bus: type) type {
         /// `wait`, at most three frames): taken (the frame counter moved
         /// since `lptrs` was written and `dl` runs the new list: the
         /// error registers are read, and a change goes back as
-        /// `fallBack` does), not yet, or not taken in three frames (the
-        /// firmware's list back). Null while still pending; else the
-        /// outcome, also kept in `resolved` for `report`.
+        /// `fallBack` does, or, when the list only moved or first showed
+        /// the pointer, as `ptrFallBack` does), not yet, or not taken in
+        /// three frames (the firmware's list back). Null while still
+        /// pending; else the outcome, kept in `resolved` for `report`
+        /// unless the pending list was the pointer's alone.
         pub fn settle(f: *Self, wait: bool) ?Outcome {
             const p = f.pending orelse return null;
             while (true) {
@@ -2806,7 +3176,7 @@ pub fn Flipper(comptime Bus: type) type {
                 const frames = framesBetween(p.count0, c.frame_count);
                 if (frames >= 1 and c.active >= p.head and c.active <= p.head + p.len) {
                     f.pending = null;
-                    f.taken_total += 1;
+                    if (!p.ptr_only) f.taken_total += 1;
                     f.last_count = c.frame_count;
                     f.last_moved_ms = f.bus.nowMs();
                     const us = f.nowUs() -| p.t0_us;
@@ -2821,13 +3191,19 @@ pub fn Flipper(comptime Bus: type) type {
                     const e = readErrors(f.bus, f.a.gen);
                     if (!e.eql(f.a.errors)) {
                         f.bus.say("hvs: after the flip the error registers read handle_error={x} bad={x}/{x}/{x}/{x}", .{ e.handle_error, e.bad[0], e.bad[1], e.bad[2], e.bad[3] });
+                        if (p.ptr_only or f.ptr_mode == .trying) return f.ptrFallBack(p.ptr_only);
                         return f.resolve(f.fallBack(.errors));
                     }
                     const was = f.showing;
-                    f.showing = .{ .buf = p.buf, .px = p.px };
+                    f.showing = .{ .buf = p.buf, .px = p.px, .k = p.k };
                     f.state = .flipped;
                     if (f.flips == 1) f.bus.say("hvs: the first flip took: channel {d} runs our list at word {d} (buffer {d}, {s})", .{ f.a.channel, p.head, p.buf, @tagName(p.px) });
                     if (was != null and was.?.px != p.px) f.bus.say("hvs: the {s} list runs with no error bits", .{@tagName(p.px)});
+                    if (f.ptr_mode == .trying and f.ptr.shown) {
+                        f.ptr_mode = .on;
+                        f.bus.urgent("hvs: the pointer's plane runs with no error bits (list at {d}): the pointer moves without a flip from here", .{p.head});
+                    }
+                    if (p.ptr_only) return .shown;
                     return f.resolve(.shown);
                 }
                 if (frames >= 3 or f.bus.nowMs() -| p.t0_ms > frame_ms_max * 3) {
@@ -2838,6 +3214,33 @@ pub fn Flipper(comptime Bus: type) type {
                 if (!wait) return null;
                 f.bus.pause();
             }
+        }
+
+        /// An error bit after a list that moved or first showed the
+        /// pointer: the pointer's plane is given up for this boot (said
+        /// loudly: the compositor draws the pointer itself again), a
+        /// list with it hidden is shown in its place, and if the
+        /// registers then read clean the flips go on; else the
+        /// firmware's list, as any error.
+        fn ptrFallBack(f: *Self, ptr_only: bool) Outcome {
+            f.ptr_mode = .failed;
+            f.bus.urgent("hvs: POINTER PLANE GIVEN UP for this boot: an error bit after the list that {s} it; the compositor draws the pointer again", .{if (ptr_only) "moved or showed" else "carried"});
+            const was = f.showing orelse {
+                _ = f.revert(.errors);
+                return f.resolve(.reverted);
+            };
+            const s: Showing = .{ .buf = was.buf, .px = was.px, .k = f.idleSlot(was.buf, was.px) };
+            if (f.prepare(s) == .failed) return f.resolve(f.fallBack(.readback));
+            const head = f.headOf(s);
+            f.lptrs_now = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
+            f.bus.wr(f.reg(.lptrs), f.lptrs_now);
+            if (f.taken(head, f.lens[s.buf][@intFromEnum(s.px)]) and readErrors(f.bus, f.a.gen).eql(f.a.errors)) {
+                f.showing = s;
+                f.bus.urgent("hvs: the list without the pointer runs with no error bits; the flips go on", .{});
+                return if (ptr_only) .shown else f.resolve(.refused);
+            }
+            _ = f.revert(.errors);
+            return f.resolve(.reverted);
         }
 
         fn resolve(f: *Self, o: Outcome) Outcome {
@@ -2869,8 +3272,8 @@ pub fn Flipper(comptime Bus: type) type {
         pub fn checkShown(f: *Self) Doubt {
             if (f.state != .flipped or f.pending != null) return .none;
             const s = f.showing orelse return .none;
-            if (!f.checkDue(s.buf, s.px)) return .none;
-            switch (f.checkTimed(s.buf, s.px, "shown")) {
+            if (!f.checkDue(s)) return .none;
+            switch (f.checkTimed(s, "shown")) {
                 .clean => f.in_a_row = 0,
                 .repaired => {
                     f.repair_presents += 1;
@@ -2892,11 +3295,11 @@ pub fn Flipper(comptime Bus: type) type {
         /// read whole once more. Said word for word (`repair_said_max`
         /// times, then a count every tenth), counted by offset for the
         /// summary, timed for the bound.
-        pub fn checkList(f: *Self, buf: u1, px: Pixels, comptime role: []const u8) Check {
-            const at = f.lists[buf][@intFromEnum(px)];
+        pub fn checkList(f: *Self, buf: u1, px: Pixels, k: u2, comptime role: []const u8) Check {
+            const at = f.slotHead(buf, px, k);
             const n = f.lens[buf][@intFromEnum(px)];
             if (at == 0) return .clean;
-            const want = f.saved[buf][@intFromEnum(px)][0..n];
+            const want = f.saved[buf][@intFromEnum(px)][k][0..n];
             var got: [slot_max]u32 = undefined;
             f.checks += 1;
             const m = f.readBack(at, want, got[0..n]);
@@ -3001,7 +3404,7 @@ pub fn Flipper(comptime Bus: type) type {
         /// to the firmware's.
         fn fallBack(f: *Self, why: Doubt) Outcome {
             if (f.showing) |was| {
-                const head = f.lists[was.buf][@intFromEnum(was.px)];
+                const head = f.headOf(was);
                 if (head != 0 and why == .errors) {
                     f.bus.urgent("hvs: back to buffer {d} ({s}) after: {s}", .{ was.buf, @tagName(was.px), why.text() });
                     f.lptrs_now = (f.a.fw_lptrs & ~@as(u32, 0xfff)) | head;
@@ -3038,9 +3441,10 @@ pub fn Flipper(comptime Bus: type) type {
         /// the screen holds, from the hardware's word and not ours.
         pub fn running(f: *Self) ?Showing {
             const active = f.status().active;
-            for (0..2) |b| for (0..2) |p| {
-                const head = f.lists[b][p];
-                if (head != 0 and active >= head and active <= head + f.lens[b][p]) return .{ .buf = @intCast(b), .px = @enumFromInt(p) };
+            for (0..2) |b| for (0..2) |p| for (0..slots) |k| {
+                const s: Showing = .{ .buf = @intCast(b), .px = @enumFromInt(p), .k = @intCast(k) };
+                const head = f.headOf(s);
+                if (head != 0 and active >= head and active <= head + f.lens[b][p]) return s;
             };
             return null;
         }
@@ -3117,6 +3521,8 @@ pub const board = struct {
 /// drill's fake driver runs the whole driver on it.
 pub const Model = struct {
     regs: [0x400 / 4]u32 = @splat(0),
+    /// Memory its planes read, by bus address (`bind`, `pixel`).
+    bound: [6]?Bound = @splat(null),
     mem: [max_mem_words]u32 = @splat(0),
     now: u64 = 0,
     /// The time the next frame starts.
@@ -3139,6 +3545,10 @@ pub const Model = struct {
         error_on_8888: bool = false,
         /// ... and clears once a frame runs without one.
         error_clears: bool = false,
+        /// A list showing a plane with per-pixel alpha (the pointer's)
+        /// sets an error bit (cleared, with `error_clears`, once a frame
+        /// runs without one).
+        error_on_ptr: bool = false,
         /// List memory from this word reads back wrong.
         bad_word: ?u32 = null,
         /// List memory words written back to back (no list memory read
@@ -3347,19 +3757,101 @@ pub const Model = struct {
             if (m.fault.error_on_8888) {
                 const wk = walk(&m.mem, head);
                 var deep = false;
-                for (wk.planes[0..wk.n]) |p| deep = deep or p.format == fmt_rgba8888;
+                for (wk.planes[0..wk.n]) |p| deep = deep or (p.format == fmt_rgba8888 and !perPixelAlpha(p));
                 if (deep) m.regs[r_handle_error / 4] |= 1 else if (m.fault.error_clears) m.regs[r_handle_error / 4] = 0;
+            }
+            if (m.fault.error_on_ptr) {
+                const wk = walk(&m.mem, head);
+                var ptr = false;
+                for (wk.planes[0..wk.n]) |p| ptr = ptr or perPixelAlpha(p);
+                if (ptr) m.regs[r_handle_error / 4] |= 4 else if (m.fault.error_clears) m.regs[r_handle_error / 4] = 0;
             }
         }
     }
 
-    /// The plane channel `ch` shows on top now, if any: the last of its
-    /// list (later elements are composed over earlier ones, as vc4
-    /// orders planes by zpos), all here being opaque and full-screen.
+    /// The screen's plane channel `ch` shows on top now, if any: the
+    /// last opaque plane of its list (later elements are composed over
+    /// earlier ones, as vc4 orders planes by zpos); the pointer's plane,
+    /// with per-pixel alpha, is `pointerShown`.
     pub fn scanout(m: *Model, ch: u32) ?Plane {
         const head = m.regs[chanReg(.c, ch, .dl) / 4] & 0xfff;
         const wk = walk(&m.mem, head);
-        return if (wk.n == 0) null else wk.planes[wk.n - 1];
+        var k = wk.n;
+        while (k > 0) {
+            k -= 1;
+            if (!perPixelAlpha(wk.planes[k])) return wk.planes[k];
+        }
+        return null;
+    }
+
+    /// The pointer's plane channel `ch` shows now (valid, per-pixel
+    /// alpha), if any.
+    pub fn pointerShown(m: *Model, ch: u32) ?Plane {
+        const head = m.regs[chanReg(.c, ch, .dl) / 4] & 0xfff;
+        const wk = walk(&m.mem, head);
+        var k = wk.n;
+        while (k > 0) {
+            k -= 1;
+            if (perPixelAlpha(wk.planes[k])) return wk.planes[k];
+        }
+        return null;
+    }
+
+    /// Memory the model's planes read, by bus address (`bind`): the
+    /// buffers' and the pointer images' pixels, for `pixel`.
+    pub const Bound = struct { addr: u64, bytes: []const u8 };
+    pub fn bind(m: *Model, addr: u64, bytes: []const u8) void {
+        for (&m.bound) |*b| if (b.* == null) {
+            b.* = .{ .addr = addr, .bytes = bytes };
+            return;
+        };
+    }
+    fn fetch(m: *const Model, addr: u64, n: usize) ?[]const u8 {
+        for (m.bound) |ob| if (ob) |b| {
+            if (addr >= b.addr and addr + n <= b.addr + b.bytes.len) return b.bytes[addr - b.addr ..][0..n];
+        };
+        return null;
+    }
+
+    /// The pixel channel `ch` composes at (`x`, `y`), as XRGB: every
+    /// valid plane of its list that covers the point, bottom to top, an
+    /// opaque one replacing what is under it (5-6-5 widened), one with
+    /// per-pixel alpha blended over it premultiplied (out = src + dst x
+    /// (255 - a) / 255, per channel). Null when a plane's memory is not
+    /// bound, or nothing covers the point.
+    pub fn pixel(m: *Model, ch: u32, x: u32, y: u32) ?u32 {
+        const head = m.regs[chanReg(.c, ch, .dl) / 4] & 0xfff;
+        const wk = walk(&m.mem, head);
+        var out: ?u32 = null;
+        for (wk.planes[0..wk.n]) |p| {
+            if (x < p.x or y < p.y or x >= p.x + p.src_w or y >= p.y + p.src_h) continue;
+            const bpp: u32 = if (p.format == fmt_rgb565) 2 else 4;
+            const at = p.addr + @as(u64, y - p.y) * p.pitch + @as(u64, x - p.x) * bpp;
+            const raw = m.fetch(at, bpp) orelse return null;
+            if (bpp == 2) {
+                const v = std.mem.readInt(u16, raw[0..2], .little);
+                const r: u32 = (v >> 11) & 0x1f;
+                const g: u32 = (v >> 5) & 0x3f;
+                const b: u32 = v & 0x1f;
+                out = (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+                continue;
+            }
+            const v = std.mem.readInt(u32, raw[0..4], .little);
+            if (!perPixelAlpha(p)) {
+                out = v & 0x00ff_ffff;
+                continue;
+            }
+            const a = v >> 24;
+            const under = out orelse 0;
+            var px: u32 = 0;
+            inline for (.{ 0, 8, 16 }) |sh| {
+                const sc = (v >> sh) & 0xff;
+                const dc = (under >> sh) & 0xff;
+                px |= @as(u32, @min(255, sc + dc * (255 - a) / 255)) << @as(u5, sh);
+            }
+            out = px;
+        }
+        return out;
     }
 
     /// How many planes channel `ch` composes now.
@@ -3757,6 +4249,227 @@ test "the list shown is read back once a period, on the tick, and repaired there
     try T.expectEqual(@as(u32, 1), f.stats.checks);
 }
 
+const img_a: u64 = 0x2c00_0000;
+const img_b: u64 = 0x2c01_0000;
+
+/// The board's pipeline with the pointer's plane in our lists: both
+/// buffers at both formats, each buffer's pixels and both images bound
+/// to the model, so `pixel` composes what the screen would show. The
+/// screen is all one colour per buffer; image A an opaque white square
+/// with a black top-left pixel and a transparent bottom-right quarter,
+/// image B half-transparent grey.
+const PtrRig = struct {
+    m: Model,
+    f: Flipper(Model) = undefined,
+    bufa: []u8,
+    bufb: []u8,
+    ia: []u8,
+    ib: []u8,
+
+    fn init(rig: *PtrRig) !void {
+        const a = T.allocator;
+        rig.bufa = try a.alloc(u8, 1920 * 1080 * 4);
+        rig.bufb = try a.alloc(u8, 1920 * 1080 * 4);
+        rig.ia = try a.alloc(u8, ptr_image_bytes);
+        rig.ib = try a.alloc(u8, ptr_image_bytes);
+        // Buffer A: 5-6-5 blue (and 32-bit blue); B: green.
+        var i: usize = 0;
+        while (i < rig.bufa.len) : (i += 4) {
+            std.mem.writeInt(u32, rig.bufa[i..][0..4], if (i < 1920 * 1080 * 2) 0x001f001f else 0x000000ff, .little);
+            std.mem.writeInt(u32, rig.bufb[i..][0..4], if (i < 1920 * 1080 * 2) 0x07e007e0 else 0x0000ff00, .little);
+        }
+        for (0..ptr_size) |y| for (0..ptr_size) |x| {
+            const o = y * ptr_pitch + x * 4;
+            const va: u32 = if (x == 0 and y == 0) 0xff000000 else if (x >= 32 and y >= 32) 0 else 0xffffffff;
+            std.mem.writeInt(u32, rig.ia[o..][0..4], va, .little);
+            std.mem.writeInt(u32, rig.ib[o..][0..4], 0x80404040, .little);
+        };
+        rig.m.bind(buf_a, rig.bufa);
+        rig.m.bind(buf_b, rig.bufb);
+        rig.m.bind(img_a, rig.ia);
+        rig.m.bind(img_b, rig.ib);
+        var mem: [max_mem_words]u32 = undefined;
+        const s = snapshot(&rig.m, &mem).?;
+        rig.f = Flipper(Model).init(&rig.m, adopt(s, &mem, board.screen).ok, freeSpace(s, &mem, lists_words).?);
+        rig.f.setPointer(img_a, img_b, 1920, 1080);
+        try T.expect(rig.f.install(0, .rgb565, buf_a, 3840));
+        try T.expect(rig.f.install(0, .xrgb8888, buf_a, 7680));
+        try T.expect(rig.f.install(1, .rgb565, buf_b, 3840));
+        try T.expect(rig.f.install(1, .xrgb8888, buf_b, 7680));
+    }
+    fn deinit(rig: *PtrRig) void {
+        T.allocator.free(rig.bufa);
+        T.allocator.free(rig.bufb);
+        T.allocator.free(rig.ia);
+        T.allocator.free(rig.ib);
+    }
+};
+
+const white: u32 = 0x00ff_ffff;
+const blue: u32 = 0x0000_00ff;
+const green: u32 = 0x0000_ff00;
+
+test "the pointer's plane: hidden at first, moved without a buffer flip, never by writing a list the HVS runs" {
+    var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+    try rig.init();
+    defer rig.deinit();
+    const f = &rig.f;
+    const m = &rig.m;
+    // Each list is 42 words: the screen's 32, the pointer's 9, END.
+    try T.expectEqual(@as(u32, 42), f.lens[0][0]);
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    // Hidden: one plane composed, the screen's pixel.
+    try T.expectEqual(@as(usize, 1), m.planesShown(1));
+    try T.expectEqual(blue, m.pixel(1, 101, 101).?);
+    const flips_before = f.stats.flips;
+    // Shown at 100,100: tried, then on.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 100, .y = 100, .shown = true }));
+    try T.expectEqual(Flipper(Model).PtrMode.trying, f.ptr_mode);
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(Flipper(Model).PtrMode.on, f.ptr_mode);
+    try T.expectEqual(@as(u32, 100), m.pointerShown(1).?.x);
+    try T.expectEqual(@as(u32, 0), m.pixel(1, 100, 100).?); // its black tip
+    try T.expectEqual(white, m.pixel(1, 101, 101).?);
+    try T.expectEqual(blue, m.pixel(1, 140, 140).?); // its clear quarter
+    try T.expectEqual(blue, m.pixel(1, 99, 101).?);
+    // A hundred moves: each into a slot neither run nor pointed at, the
+    // buffer the same, no buffer flip counted, the pixels following.
+    var x: i32 = 100;
+    for (0..100) |i| {
+        x += 7;
+        const running = f.running().?;
+        const run_head = f.headOf(running);
+        var before: [64]u32 = undefined;
+        @memcpy(&before, m.mem[run_head..][0..64]);
+        try T.expectEqual(Out.queued, f.pointer(.{ .x = x, .y = 300, .shown = true }));
+        try T.expectEqualSlices(u32, &before, m.mem[run_head..][0..64]);
+        if (i % 3 != 0) m.advance(frame_wait_ms);
+        if (i % 3 == 2) {
+            try T.expectEqual(Out.shown, f.report(false));
+            try T.expectEqual(@as(u32, @intCast(x)), m.pointerShown(1).?.x);
+            try T.expectEqual(white, m.pixel(1, @intCast(x + 1), 301).?);
+            try T.expectEqual(buf_a, m.scanout(1).?.addr);
+        }
+    }
+    try T.expectEqual(flips_before, f.stats.flips);
+    try T.expectEqual(@as(u64, 101), f.ptr_moves);
+    // Hidden again: the element stays, not valid.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 500, .y = 300, .shown = false }));
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(@as(usize, 1), m.planesShown(1));
+    try T.expect(m.pointerShown(1) == null);
+    try T.expectEqual(blue, m.pixel(1, 501, 301).?);
+}
+
+test "the pointer's plane at every edge, across a flip and the format change, and its other image" {
+    var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+    try rig.init();
+    defer rig.deinit();
+    const f = &rig.f;
+    const m = &rig.m;
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    // Partly off the right and the bottom: 20x10 of it shown.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 1900, .y = 1070, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    const pr = m.pointerShown(1).?;
+    try T.expectEqual(@as(u32, 20), pr.src_w);
+    try T.expectEqual(@as(u32, 10), pr.src_h);
+    try T.expectEqual(white, m.pixel(1, 1919, 1079).?);
+    // Off the left and the top: placed at 0,0, its image read from
+    // (10,3): the black tip is off the screen, the white is at 0,0.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = -10, .y = -3, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(@as(u32, 0), m.pointerShown(1).?.x);
+    try T.expectEqual(@as(u32, 54), m.pointerShown(1).?.src_w);
+    try T.expectEqual(white, m.pixel(1, 0, 0).?);
+    // The tip itself at 0,0.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 0, .y = 0, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(@as(u32, 0), m.pixel(1, 0, 0).?);
+    // Wholly off: nothing shown, nothing refused.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = -64, .y = 10, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expect(m.pointerShown(1) == null);
+    // A flip to the other buffer carries the pointer where it is.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 640, .y = 480, .shown = true }));
+    try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+    try T.expectEqual(buf_b, m.scanout(1).?.addr);
+    try T.expectEqual(@as(u32, 640), m.pointerShown(1).?.x);
+    try T.expectEqual(white, m.pixel(1, 641, 481).?);
+    try T.expectEqual(green, m.pixel(1, 710, 481).?);
+    // A move asked while a flip is pending goes into the list the flip
+    // goes to: the flip is not lost, the pointer not lagged.
+    try T.expectEqual(Out.queued, f.flipAsync(0, .xrgb8888));
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 650, .y = 490, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(fmt_rgba8888, m.scanout(1).?.format);
+    try T.expectEqual(buf_a, m.scanout(1).?.addr);
+    try T.expectEqual(@as(u32, 650), m.pointerShown(1).?.x);
+    try T.expectEqual(white, m.pixel(1, 651, 491).?);
+    try T.expectEqual(blue, m.pixel(1, 900, 900).?);
+    // The other image, half-transparent grey over blue.
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 650, .y = 900, .image = 1, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(@as(u32, 0x0040_40bf), m.pixel(1, 651, 901).?);
+}
+
+test "the pointer's plane given up after an error bit, said, and the flips go on; or the firmware's list if it stays" {
+    {
+        var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+        try rig.init();
+        defer rig.deinit();
+        const f = &rig.f;
+        const m = &rig.m;
+        try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+        m.fault.error_on_ptr = true;
+        m.fault.error_clears = true;
+        try T.expectEqual(Out.queued, f.pointer(.{ .x = 100, .y = 100, .shown = true }));
+        try T.expectEqual(Out.shown, f.report(true));
+        try T.expectEqual(Flipper(Model).PtrMode.failed, f.ptr_mode);
+        try T.expect(m.pointerShown(1) == null);
+        try T.expectEqual(Flipper(Model).State.flipped, f.state);
+        try T.expectEqual(Out.refused, f.pointer(.{ .x = 120, .y = 100, .shown = true }));
+        // The flips go on, the pointer hidden in every list from here.
+        try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+        try T.expectEqual(buf_b, m.scanout(1).?.addr);
+        try T.expect(m.pointerShown(1) == null);
+        try T.expectEqual(Doubt.none, f.watch());
+    }
+    {
+        var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+        try rig.init();
+        defer rig.deinit();
+        const f = &rig.f;
+        const m = &rig.m;
+        try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+        m.fault.error_on_ptr = true; // and it stays
+        try T.expectEqual(Out.queued, f.pointer(.{ .x = 100, .y = 100, .shown = true }));
+        try T.expectEqual(Out.reverted, f.report(true));
+        try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+    }
+}
+
+test "misreads while the pointer moves: counted apart, nothing repaired, nothing reverted" {
+    var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+    try rig.init();
+    defer rig.deinit();
+    const f = &rig.f;
+    const m = &rig.m;
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 10, .y = 10, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    // Misreads while moving: counted, nothing repaired, nothing reverted.
+    m.fault.glitch = .{ .every = 37 };
+    for (0..60) |i| {
+        try T.expectEqual(Out.queued, f.pointer(.{ .x = @intCast(10 + i), .y = 10, .shown = true }));
+        m.advance(frame_wait_ms);
+        try T.expectEqual(Out.shown, f.report(false));
+    }
+    try T.expectEqual(@as(u32, 0), f.repairs);
+    try T.expect(f.mis.total > 0);
+    try T.expectEqual(@as(u32, 69), m.pointerShown(1).?.x);
+}
+
 test "every write is said before it is made" {
     var lines: std.ArrayList(u8) = .empty;
     defer lines.deinit(T.allocator);
@@ -3815,8 +4528,9 @@ test "install on a clean board: one burst a list, read back twice, nothing repai
     const w0 = l.m.writes;
     try T.expect(f.install(0, .rgb565, buf_a, 3840));
     try T.expect(f.install(1, .rgb565, buf_b, 3840));
-    // Exactly the list's words, once each: no repair, no put-back.
-    try T.expectEqual(w0 + 2 * 33, l.m.writes);
+    // Exactly the list's words, once each in each of its three slots
+    // (the list and its two twins): no repair, no put-back.
+    try T.expectEqual(w0 + 2 * 3 * 33, l.m.writes);
     try T.expectEqual(Discipline.burst, f.last_discipline);
     try T.expect(!f.paced and !f.foreign_changed and f.untouched());
     try l.expect("hvs: FIRST WRITE: the list for buffer 0 (rgb565, address 2a000000, 3840 bytes a row) at word 2048: 33 words of free list memory, not yet shown; written as a burst");

@@ -1596,8 +1596,10 @@ pub const FlipReq = union(enum(u64)) {
     /// adopts the running pipeline only if it is exactly that one, and
     /// writes its lists. -> `adopted`, or `failed` (FlipWhy).
     attach: struct { size: u64, pitch: u64, addr: u64 },
-    /// Buffer `index` (0 or 1), for the compositor to draw in. ->
-    /// `buffer` + its shm cap.
+    /// Buffer `index` (0 or 1), for the compositor to draw in; 2 and 3
+    /// are the pointer's two images (64x64 ARGB, premultiplied, 256
+    /// bytes a row), `refused` when there is no pointer plane on this
+    /// boot. -> `buffer` + its shm cap.
     buffer: struct { index: u64 },
     /// Show buffer `index` in pixel format `px` (0 5-6-5, 1 XRGB8888):
     /// the driver writes the list pointer, which the controller takes
@@ -1621,6 +1623,15 @@ pub const FlipReq = union(enum(u64)) {
     /// format change set an error bit: the buffer before is shown
     /// again), or `reverted`.
     settle: struct { wait: u64 },
+    /// The pointer, drawn by the controller as a plane of its own (no
+    /// buffer is flipped or composed): its image's top left at `x`, `y`
+    /// (two's complement: may be off any edge), `flags` bit 0 the image
+    /// (2 or 3 above), bit 1 shown. The first time it is shown it is on
+    /// trial until `settle` says `shown` with `ptr` 1 (on) or 0 (an
+    /// error bit: given up for this boot). -> `queued`, `refused` (no
+    /// pointer plane on this boot, or given up: the compositor draws
+    /// the pointer itself), or `reverted`.
+    pointer: struct { x: u64, y: u64, flags: u64 },
 };
 
 pub const FlipResp = union(enum(u64)) {
@@ -1630,7 +1641,8 @@ pub const FlipResp = union(enum(u64)) {
     /// + the buffer's shm cap: its pages, and its rows' length in each
     /// format (5-6-5 low half, 32-bit high half).
     buffer: struct { pages: u64, pitch: u64 },
-    shown: struct { index: u64, px: u64 },
+    /// `ptr` 1: the pointer is the controller's plane (`FlipReq.pointer`).
+    shown: struct { index: u64, px: u64, ptr: u64 = 0 },
     refused: void,
     reverted: struct { why: u64 },
     ok: void,

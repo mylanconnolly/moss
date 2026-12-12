@@ -993,7 +993,17 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
             try args.appendSlice(gpa, &.{ "-qmp", try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}) });
         },
         .trial => try appendDisk(&args, disk),
-        .gseat, .gsession, .firstboot, .passform, .lconsole, .gisession, .gboom, .flipfake => {
+        // The page-flip drill: a tablet too, for the pointer's plane.
+        .flipfake => {
+            try args.appendSlice(gpa, &.{
+                "-device", gpu_device,
+                "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
+                "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
+                "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
+            });
+            try appendDisk(&args, disk);
+        },
+        .gseat, .gsession, .firstboot, .passform, .lconsole, .gisession, .gboom => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -4095,6 +4105,24 @@ fn flipfakeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.sendKey("ret")) return sfail(spec, log_path, "press Enter at the keep question");
     if (!try waitLogN(log_path, "hvs: KEPT", 1, "the keep answer did not reach the driver", spec, polls)) return false;
     if (!try waitLogN(log_path, "hvs: trial summary (at keep): ", 1, "the driver gave no account of the try at keep", spec, polls)) return false;
+    // The pointer: the compositor tries the controller's plane at its
+    // first move (the flips running, the 32-bit step settled); once it
+    // is on, moves go to the driver alone and the model's composed
+    // pixels are held to the image, here at a corner where the plane is
+    // clipped to 10x4 (1270 and 1020 survive the tablet's scaling).
+    if (!moveScanout(&q, 640, 512)) return sfail(spec, log_path, "move the pointer");
+    if (!try waitLogN(log_path, "gpu: the pointer is the controller's plane", 1, "the pointer never became the controller's plane", spec, polls)) return false;
+    if (!try waitLogN(log_path, "hvs: the pointer's plane runs with no error bits", 1, "the driver never saw the pointer's plane run", spec, polls)) return false;
+    var px: u32 = 640;
+    for (0..20) |_| {
+        px += 25;
+        if (!moveScanout(&q, px, 512)) return sfail(spec, log_path, "move the pointer");
+        sleepMs(20);
+    }
+    if (!moveScanout(&q, 1270, 1020)) return sfail(spec, log_path, "move the pointer to the corner");
+    if (!try waitLogN(log_path, "hvs: (model) the pointer at 1270,1020 (as drawn, plane 10x4 at 1270,1020)", 1, "the model did not compose the pointer clipped at the corner", spec, polls)) return false;
+    if (std.mem.indexOf(u8, readLog(log_path), "(WRONG,") != null) return sfail(spec, log_path, "the model composed the pointer's pixels wrong");
+    if (!moveScanout(&q, 640, 512)) return sfail(spec, log_path, "move the pointer back");
     var input = GuiInput{ .q = &q, .spec = spec, .log_path = log_path, .polls = polls };
     if (!try input.settled()) return false;
     for (0..11) |_| {

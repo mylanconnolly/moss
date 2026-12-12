@@ -10191,9 +10191,12 @@ Every register the driver writes, in order: list memory words
 2048..2080 (buffer 0, 5-6-5), 2112.. (buffer 0, 32-bit), 2176..
 (buffer 1, 5-6-5), 2240.. (buffer 1, 32-bit), each 33 words, before any
 flip and with nothing running there (a word that did not read back is
-written again, alone, up to four times, inside its slot); then only
+written again, alone, up to four times, inside its slot); since stage
+3 each 42 words (the pointer's element) and two twins of each at
+2304..2816, written then, and afterwards only words of a slot neither
+run nor pointed at (a flip, a pointer move); then only
 `SCALER6_DISP1_LPTRS` (0x5c on stepping C, 0x150 on D, for channel 1),
-once per present, and on a revert its value as found (`00000160` on
+once per present or pointer move, and on a revert its value as found (`00000160` on
 the board). Nothing else: no control, background, COB, UPM, LBM or
 pixel valve register. One exception, and only after a fault: if words
 0..63 or the adopted channel's list changed when the first list was
@@ -10949,6 +10952,112 @@ checked:
   MB, read back Y MB`, so the two ways out can be set side by side on
   one machine (`debug=gfx` also runs the screen checks after each
   burst, whose reads count in "read back").
+
+**The pointer as a plane (display stage 3, as built in the trial,
+2026-12-11).** The pointer no longer rides the presents: it is a
+second element in every one of our lists, and a move is one message.
+- *Who owns what.* The compositor alone knows where the pointer is and
+  what it looks like (no client reaches any of this); it draws the
+  arrow once into two 64x64 images the driver hands it
+  (`FlipReq.buffer` 2 and 3: `dma_shm` buffers of 4 pages, like the
+  screen's, by the same device capability) and says each move with
+  `FlipReq.pointer { x, y, flags }` (signed place of the image's top
+  left; flags: which image, shown). The driver alone writes the list
+  memory. One message a move, rather than a shared word the driver
+  reads on a timer: the driver has no vblank (it polls), a timer of 10
+  ms ticks would add up to a frame of lag and a thread, and a shared
+  word would be a second channel into the driver's state that only
+  the message's order makes safe. The compositor sends one per input
+  batch, only when the place changed (the drill's 23 moves cost 0.3 ms
+  avg a call on the model under TCG).
+- *The element, as vc4 builds it.* `hvs.ptrElement`, from
+  `vc6_plane_mode_set` (vc4_plane.c 1734..2087) for a unity linear
+  ARGB8888 plane: control 0 (VALID, NEXT 9, UNITY, order ARGB, format
+  RGBA8888), position 0 (y<<16 | x), control 2 (`0x2000fff0`: alpha
+  mode pipeline, PREMULT, plane alpha 0xfff, what
+  `vc4_hvs5_get_alpha_blend_mode` gives a plane with per-pixel alpha
+  on stepping C, so the images are premultiplied ARGB), position 2
+  (h-1, w-1), the context word (`c0c0c0c0`, the HVS's: left out of
+  every read-back, as the screen plane's is), pointer words 0..2
+  (upper address with its own unified pixel memory, then lower
+  address, pitch 256), and the element's own END inside its size, as
+  vc4 writes it. Its pixel memory is 3 units of 256 bytes
+  (`vc6_upm_size` for 256-byte rows, two lines) at 1021, clear of the
+  screen plane's 0x333 + 61 at 32 bits (or below it if that plane was
+  moved up), and its handle the screen plane's + 1. A list is now the
+  screen's 32 words, the pointer's 9, END: 42 of the slot's 64.
+- *Edges.* The position fields are unsigned, so a pointer partly off
+  the left or top is placed at 0 and its source moved in (address +
+  sy*256 + sx*4, the size shrunk), as vc4's clipping and `offsets` do;
+  off the right or bottom only the size shrinks; wholly off, or hidden,
+  the element keeps its size with VALID clear, as the firmware's own
+  disabled slots, and the HVS steps over it. Our lists are written
+  with it hidden; it is shown only after the flips run and the 32-bit
+  step is settled.
+- *No write to a list the HVS runs: twins, and `lptrs`.* vc4's async
+  update (`vc4_plane_atomic_async_update`, vc4_plane.c 2263..2335)
+  writes pos0, pos2 and ptr0 into the *live* list, in that order and
+  unsynchronised: between the writes the HVS can see a new place with
+  an old size or source (a frame's glitch at an edge, which vc4
+  accepts), and on this board we do not know that a write to list
+  memory the HVS is fetching lands (reads do not: the misreads). So
+  here a list the HVS runs, or the one `lptrs` points at, is never
+  written. Each (buffer, format) list has two twins
+  (`Flipper.twinAt`: 2304..2816, twelve 64-word slots from 2048,
+  `hvs.lists_words`), installed with it and read back whole. A move
+  (or a flip) brings an idle slot of the list on the screen (or the
+  one going to it: never ours to lose) to the new state, writing only
+  the words that differ (1 to 3 for a move), each read back by the
+  4-read rule (a word wrong on every read is said, repaired, and the
+  slot is used only if it then reads back; whole when its check is a
+  second old), and then writes `lptrs`, which the HVS takes whole at
+  the next frame's start, exactly as the flips proven on the board.
+  The idle slot is the one neither `dl` runs nor `lptrs` names: of
+  three, one always is (the HVS can only move from the one it runs to
+  the one `lptrs` names, never to a third). A move asked while a flip
+  is pending goes into the list that flip goes to, so the flip is not
+  lost and the pointer not lagged (host-tested); a flip carries the
+  pointer as it is. What the HVS can see between our writes: nothing,
+  the slot is idle until `lptrs` names it.
+- *Trial and fall back.* The first time it is shown the plane is
+  `trying` until that list is seen taken with no error bit, and the
+  compositor keeps composing the arrow until the driver says it runs
+  (`settle` answers `shown` with `ptr` 1), then erases it. An error bit
+  after a list that moved or first showed the pointer gives the plane
+  up for the boot, said loudly (`hvs: POINTER PLANE GIVEN UP`): a slot
+  with it hidden is shown in its place, and if the registers read clean
+  the flips go on and the compositor composes the arrow again (`ptr` 0,
+  or `refused` to the next move; logged as a warning). If they stay
+  set, the firmware's list, as any error. The adoption check, the
+  revert path, the marker and the keep question are unchanged; a revert
+  draws the arrow back into the backing before the picture goes to the
+  firmware's buffer.
+- *Tested.* Host: the element against vc4's construction, clipped at
+  each edge, hidden, the walk through it, its pixel memory; on the
+  model (now composing pixels: `Model.bind` the buffers and images,
+  `Model.pixel` blends planes bottom to top, premultiplied, and
+  `scanout`/`pointerShown` tell the screen's plane from the pointer's
+  by their alpha mode): hidden at first, then a hundred moves each into
+  a slot neither run nor named, the running list's words unchanged by
+  every one, the buffer unflipped and no buffer flip counted, the
+  pixels following; the four edges; across a buffer flip and the
+  format change; a move while a flip is pending; the other image
+  (half-transparent grey blended); an error bit that clears (given up,
+  the flips go on, moves refused) and one that stays (reverted);
+  misreads while moving (counted, nothing repaired). Drilled:
+  `flipfake` and `flipbare` now have a tablet; the runner moves the
+  pointer, waits for the plane to run, moves it twenty times and into
+  the corner where it is clipped to 10x4, and the fake driver holds the
+  model's composed pixel at the arrow's fill to the image after each
+  move it sees taken (`hvs: (model) the pointer at 1270,1020 (as
+  drawn, plane 10x4 ...)`, `checked at N places, 0 wrong`); the
+  compositor's line shows the moves did not add presents.
+- *Unverified on the board:* that the HVS composes a second plane in
+  this list at all as vc4's would (the UPM range and handle we chose,
+  the ARGB order and premultiplied blend, the in-element END); what an
+  error looks like if it does not (the trial gives the plane up and
+  says so); the cost of a move there (`gpu: flips: ... pointer calls
+  avg/max` and the driver's checks line).
 
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver

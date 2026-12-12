@@ -46,6 +46,13 @@
 //! the frame counter stops after that many flips, to drill the watch's
 //! revert.
 //!
+//! The pointer is a plane of its own in every list (stage 3): two
+//! small images the compositor draws once (`buffer` 2 and 3), and a
+//! move (`FlipReq.pointer`) goes into one of each list's two twins
+//! that the HVS neither runs nor is pointed at, read back, then
+//! `lptrs` moves to it: no list the HVS runs is ever written. Shown on
+//! trial; an error bit gives it up for the boot, said loudly.
+//!
 //! A flip is one `lptrs` write, answered at once (`queued`); the
 //! compositor asks `settle` until it is seen taken and draws into
 //! neither buffer meanwhile, so neither waits a frame for the other.
@@ -299,7 +306,11 @@ fn watchBegin(a: hvs.Adopted, base: u32) void {
     watch_t0 = usys.nowMs();
     dwatch = hvs.Watch.init(watch_t0);
     dwatch.addQuiet(a.head + a.ctx_at);
-    for (0..4) |k| dwatch.addQuiet(base + @as(u32, @intCast(k)) * hvs.list_slot + a.ctx_at);
+    // Every slot's context words (the screen plane's and the pointer's).
+    for (0..12) |k| {
+        dwatch.addQuiet(base + @as(u32, @intCast(k)) * hvs.list_slot + a.ctx_at);
+        if (ptr_bufs[0].shm != 0) dwatch.addQuiet(base + @as(u32, @intCast(k)) * hvs.list_slot + a.n + 4);
+    }
     wcur = 0;
     if (fake_mode) {
         dwatch.baseline(&fake, wbuf[0][0..wwords], watch_t0);
@@ -346,6 +357,15 @@ fn watchFor(a: hvs.Adopted, base: u32, ms: u64, comptime prefix: []const u8, tra
 
 const Buffer = struct { shm: u64 = 0, dev: u64 = 0, pages: u64 = 0 };
 var bufs: [2]Buffer = .{ .{}, .{} };
+/// The pointer's two images (stage 3): `hvs.ptr_image_bytes` each, the
+/// compositor's to fill. Not had: no pointer plane on this boot.
+var ptr_bufs: [2]Buffer = .{ .{}, .{} };
+/// The model's view of the buffers and images (the drill checks the
+/// pointer's pixels as the model composes them), mapped in fake mode.
+var fake_img_va: [2]u64 = .{ 0, 0 };
+var ptr_checked: u32 = 0;
+var ptr_last_checked: ?hvs.Pointer = null;
+var ptr_wrong: u32 = 0;
 var scr_w: u32 = 0;
 var scr_h: u32 = 0;
 
@@ -450,7 +470,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
     }
     sayf("hvs: adopted channel {d}: list at word {d} (a {d}-word plane, then {d} disabled slots, END at word {d}), plane {s} {d}x{d} at {x}, {d} bytes a row; pointer 0 {x:0>8}; our lists end with END, as vc4's do", .{ a.channel, a.head, a.n, a.skipped, a.list_end, hvs.formatName(a.plane.format), a.plane.src_w, a.plane.src_h, a.plane.addr, a.plane.pitch, a.words[a.ptr_at] });
-    const base = hvs.freeSpace(snap, &mem, 4 * hvs.list_slot) orelse {
+    const base = hvs.freeSpace(snap, &mem, hvs.lists_words) orelse {
         warnf("hvs: NOT ADOPTED: the list memory from word {d} is in use; nothing was written", .{hvs.lists_from});
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
     };
@@ -472,9 +492,38 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         sayf("hvs: step 2, buffer {d}: {d} pages {s} {x}, held until this driver ends", .{ i, pages, if (fake_mode) "of shared memory, which the model calls" else "physically contiguous and uncached, at", bufs[i].dev });
         if (bufs[i].dev + pages * 4096 > hvs.addr_limit) return noBuffers(pages);
     }
+    // The pointer's two images (stage 3): small, and optional: without
+    // them the lists carry no pointer element and the compositor draws
+    // the pointer as before.
+    const ppages = (hvs.ptr_image_bytes + 4095) / 4096;
+    for (0..2) |i| {
+        if (fake_mode) {
+            const s = usys.shmCreate(ppages);
+            if (s.err != .ok) break;
+            ptr_bufs[i] = .{ .shm = s.data[0], .dev = 0x2c00_0000 + i * 0x0001_0000, .pages = ppages };
+            const mp = usys.shmMap(s.data[0]);
+            if (mp.err == .ok) {
+                fake_img_va[i] = mp.data[0];
+                fake.m.bind(ptr_bufs[i].dev, @as([*]const u8, @ptrFromInt(mp.data[0]))[0..hvs.ptr_image_bytes]);
+            }
+        } else {
+            const d = usys.dmaShm(hvs_dev, ppages);
+            if (d.err != .ok or d.data[1] + ppages * 4096 > hvs.addr_limit) break;
+            ptr_bufs[i] = .{ .shm = d.data[0], .dev = d.data[1], .pages = ppages };
+        }
+    }
+    if (ptr_bufs[1].shm == 0) {
+        ptr_bufs = .{ .{}, .{} };
+        warnf("hvs: no memory for the pointer's two images; the compositor draws the pointer on this boot", .{});
+    } else sayf("hvs: the pointer's images: {d} pages each at {x} and {x}, a 64x64 ARGB plane in every list", .{ ppages, ptr_bufs[0].dev, ptr_bufs[1].dev });
+    if (fake_mode) for (0..2) |i| {
+        // The model composes the screen's pixels from these too.
+        const mp = usys.shmMap(bufs[i].shm);
+        if (mp.err == .ok) fake.m.bind(bufs[i].dev, @as([*]const u8, @ptrFromInt(mp.data[0]))[0 .. bufs[i].pages * 4096]);
+    };
     if (!fake_mode) {
         warnf("hvs: DMA not confined by an IOMMU on this boot: iommu@5200 is left bypassed, as the firmware left it", .{});
-        warnf("hvs: the display list, written by this driver alone, is what directs the HVS: it names the firmware's buffer and these two only, and the HVS only reads them", .{});
+        warnf("hvs: the display list, written by this driver alone, is what directs the HVS: it names the firmware's buffer, these two and the pointer's two images only, and the HVS only reads them", .{});
     }
 
     // The marker, before the first write.
@@ -487,6 +536,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     // Step 3's first half: our lists, in free list memory.
     if (fake_mode) {
         flip_fake = hvs.Flipper(Fake).init(&fake, a, base);
+        if (ptr_bufs[0].shm != 0) flip_fake.setPointer(ptr_bufs[0].dev, ptr_bufs[1].dev, scr.w, scr.h);
         if (model_strays) {
             // As the board's second trial saw: after the first flip, a
             // b0b0b0b0 word of the list shown next made 20000000 and its
@@ -499,6 +549,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         }
     } else {
         flip_real = hvs.Flipper(Mmio).init(&mmio, a, base);
+        if (ptr_bufs[0].shm != 0) flip_real.setPointer(ptr_bufs[0].dev, ptr_bufs[1].dev, scr.w, scr.h);
     }
     adopted = true;
     adopted_a = a;
@@ -678,7 +729,67 @@ fn outOf(o: anytype) Out {
 fn shownResp() shared.FlipResp {
     const s = if (fake_mode) flip_fake.showing else if (flip_real.showing) |x| hvs.Flipper(Fake).Showing{ .buf = x.buf, .px = x.px } else null;
     const v = s orelse return .{ .reverted = .{ .why = 0 } };
-    return .{ .shown = .{ .index = v.buf, .px = @intFromEnum(v.px) } };
+    const on = if (fake_mode) flip_fake.ptr_mode == .on else flip_real.ptr_mode == .on;
+    return .{ .shown = .{ .index = v.buf, .px = @intFromEnum(v.px), .ptr = @intFromBool(on) } };
+}
+
+/// The pointer moved, changed or was shown or hidden (`FlipReq.pointer`).
+fn pointerReq(x: u64, y: u64, flags: u64) shared.FlipResp {
+    if (!adopted) return .refused;
+    const p: hvs.Pointer = .{
+        .x = @truncate(@as(i64, @bitCast(x))),
+        .y = @truncate(@as(i64, @bitCast(y))),
+        .image = @intCast(flags & 1),
+        .shown = flags & 2 != 0,
+    };
+    const out = if (fake_mode) flip_fake.pointer(p) else outOf(flip_real.pointer(p));
+    afterOutcome();
+    if (out == .reverted) noteReverted();
+    return respOf(out, 0, 0);
+}
+
+/// On the model: the pointer's pixels as the model composes them, held
+/// to its image (the first opaque pixel of the image the compositor
+/// drew, where the list says the pointer is). Counted; the first few
+/// and any wrong one said.
+fn checkModelPointer() void {
+    if (!fake_mode or flip_fake.ptr_mode != .on or flip_fake.pending != null) return;
+    const p = flip_fake.ptr;
+    if (!p.shown) return;
+    if (ptr_last_checked) |l| if (std.meta.eql(l, p)) return;
+    ptr_last_checked = p;
+    const va = fake_img_va[p.image];
+    if (va == 0) return;
+    const img: [*]const u32 = @ptrFromInt(va);
+    var ix: u32 = 0;
+    var iy: u32 = 0;
+    var found = false;
+    // The first opaque pixel with colour in it (the arrow's fill): one
+    // the screen under it would not happen to match.
+    outer: for (0..hvs.ptr_size) |yy| for (0..hvs.ptr_size) |xx| {
+        const v = img[yy * hvs.ptr_size + xx];
+        if (v >> 24 == 0xff and v & 0x00ff_ffff != 0) {
+            ix = @intCast(xx);
+            iy = @intCast(yy);
+            found = true;
+            break :outer;
+        }
+    };
+    if (!found) return;
+    const sx = @as(i64, p.x) + ix;
+    const sy = @as(i64, p.y) + iy;
+    if (sx < 0 or sy < 0 or sx >= scr_w or sy >= scr_h) return;
+    modelLock();
+    fake.sync();
+    const got = fake.m.pixel(1, @intCast(sx), @intCast(sy));
+    const pl = fake.m.pointerShown(1);
+    modelUnlock();
+    const want = img[iy * hvs.ptr_size + ix] & 0x00ff_ffff;
+    ptr_checked += 1;
+    const ok = got != null and got.? == want;
+    if (!ok) ptr_wrong += 1;
+    const clipped = if (pl) |q| q.src_w < hvs.ptr_size or q.src_h < hvs.ptr_size else false;
+    if (ptr_checked <= 3 or !ok or clipped) sayf("hvs: (model) the pointer at {d},{d} ({s}, plane {d}x{d} at {d},{d}): image pixel +{d},+{d} composed {x:0>6}, the image's {x:0>6}", .{ p.x, p.y, if (ok) "as drawn" else "WRONG", if (pl) |q| q.src_w else 0, if (pl) |q| q.src_h else 0, if (pl) |q| q.x else 0, if (pl) |q| q.y else 0, ix, iy, got orelse 0, want });
 }
 
 fn respOf(o: Out, index: u64, px_word: u64) shared.FlipResp {
@@ -719,6 +830,7 @@ fn settleReq(wait: bool) shared.FlipResp {
 /// asked for.
 fn afterOutcome() void {
     if (state() == .flipped and !watching and !watch_done) watchStart();
+    checkModelPointer();
     if (fake_mode and stall_after_flips != 0 and !model_stalled and flip_fake.taken_total >= stall_after_flips) {
         model_stalled = true;
         modelLock();
@@ -852,7 +964,7 @@ fn statsLine(force: bool) void {
     const span = now -| stats_since_ms;
     if (!force and span < stats_every_ms) return;
     const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
-    if (st.flips == 0 and st.latched == 0) {
+    if (st.flips == 0 and st.latched == 0 and st.ptr_moves == 0) {
         stats_since_ms = now;
         return;
     }
@@ -865,6 +977,7 @@ fn statsLine(force: bool) void {
     const mx = wstat_us_max.swap(0, .monotonic);
     if (n != 0) w.print("; watch thread: {d} samples avg/max {d}/{d} us", .{ n, sum / n, mx }) catch {};
     _ = usys.log(glog, w.buffered());
+    if (fake_mode and ptr_checked != 0) sayf("hvs: (model) the pointer's pixels checked at {d} places, {d} wrong", .{ ptr_checked, ptr_wrong });
     st.* = .{};
     stats_since_ms = now;
 }
@@ -962,6 +1075,15 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 if (end != 0) _ = usys.capDrop(end);
             },
             .buffer => |q| {
+                if (adopted and (q.index == 2 or q.index == 3)) {
+                    const b = ptr_bufs[q.index - 2];
+                    if (b.shm == 0) {
+                        _ = usys.replyTypedTo(shared.FlipResp, chan_h, .refused, 0, r.token);
+                        continue;
+                    }
+                    _ = usys.replyTypedTo(shared.FlipResp, chan_h, .{ .buffer = .{ .pages = b.pages, .pitch = hvs.ptr_pitch } }, b.shm, r.token);
+                    continue;
+                }
                 if (!adopted or q.index > 1 or bufs[q.index].shm == 0) {
                     _ = usys.replyTypedTo(shared.FlipResp, chan_h, .refused, 0, r.token);
                     continue;
@@ -971,6 +1093,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             },
             .flip => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, flip(q.index, q.px), 0, r.token),
             .settle => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, settleReq(q.wait != 0), 0, r.token),
+            .pointer => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, pointerReq(q.x, q.y, q.flags), 0, r.token),
             .keep => {
                 if (!adopted or state() != .flipped) {
                     _ = usys.replyTypedTo(shared.FlipResp, chan_h, .refused, 0, r.token);

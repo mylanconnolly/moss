@@ -655,6 +655,7 @@ fn flipStart() void {
         if (flip_pitch[0] < fb_w * 2 or flip_len[i] < need) return flipGiveUp("a buffer is too small for the screen");
     }
     if (key_bell == 0) return flipGiveUp("no doorbell for the keep question's clock");
+    hwPtrTake();
     flip_on = true;
     flip_owed = .{};
     flip_want_px = 0;
@@ -689,6 +690,24 @@ fn flipDamage(r: Rect) void {
 /// or tick, so frames went out every second or third refresh, unevenly.
 fn presentDue() void {
     if (!flip_on) return;
+    if (hw_ptr == .asking) {
+        hwPtrPoll();
+        if (!flip_on) return;
+        if (hw_ptr == .asking) {
+            refreshTicks();
+            return;
+        }
+    }
+    if (hw_ptr == .idle and flip_inflight == null and cursor_shown) {
+        if (flip_front) |f| if (!flip_deep or flip_buf_px[f] == 1) {
+            hwPtrAsk();
+            if (!flip_on) return;
+            if (hw_ptr == .asking) {
+                refreshTicks();
+                return;
+            }
+        };
+    }
     if (flip_inflight != null) {
         flipSettle(false);
         if (!flip_on) return;
@@ -838,11 +857,162 @@ fn leaveFlips(why: []const u8) void {
         keepRelease();
     }
     presentStatsLine(true);
+    // The pointer back in the picture (the composited arrow), before the
+    // picture goes back to the firmware's buffer.
+    const had_hw = hw_ptr == .on;
+    hw_ptr = .none;
+    if (had_hw) {
+        cursor_on_screen = null;
+        flushCursor();
+    }
     if (plain) copyOut(.{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
     _ = flipCall(.revert);
     var l: [200]u8 = undefined;
     _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: back on the {s} ({s})", .{ if (plain) "firmware's frame buffer" else "screen as before", why }) catch "gpu: back on the firmware's frame buffer");
     refreshTicks();
+}
+
+// ------------------------------------------- the pointer as a plane
+//
+// Display stage 3 (DESIGN, "The pointer as a plane"): when the display
+// driver offers the pointer's two images (`FlipReq.buffer` 2 and 3), the
+// arrow is drawn into them once, premultiplied ARGB, and from then on a
+// pointer move is one `FlipReq.pointer` message: the driver writes the
+// new place into a list the HVS is not running and points the channel at
+// it, so the pointer moves at the next frame with nothing composed and
+// no buffer flipped. The compositor stays the only one who knows where
+// the pointer is and what it looks like; no client reaches this. It is
+// tried once the flips run (and the 32-bit step is settled): shown, it
+// is on trial until the driver has seen that list run with no error bit
+// (`settle` answers `ptr`), and until then the arrow is still composed,
+// in the same place. An error bit gives it up for the boot (the driver's
+// lines say so) and the arrow is composed as before; so is a revert.
+
+const HwPtr = enum { none, idle, asking, on, failed };
+var hw_ptr: HwPtr = .none;
+var hw_ptr_va: [2]u64 = .{ 0, 0 };
+var hw_ptr_image: u1 = 0;
+var hw_ptr_at: ?[2]i64 = null;
+
+/// The driver's pointer images, if it has them: mapped and drawn.
+fn hwPtrTake() void {
+    hw_ptr = .none;
+    for (0..2) |i| {
+        const r = usys.callTypedCap(shared.FlipReq, shared.FlipResp, flip_chan, .{ .buffer = .{ .index = 2 + i } }, 0);
+        const given = switch (r) {
+            .ok => |x| x,
+            .err => return,
+        };
+        switch (given.rep) {
+            .buffer => {},
+            else => {
+                if (given.cap != 0) _ = usys.capDrop(given.cap);
+                _ = usys.log(comp_log, "gpu: the display driver has no pointer plane on this boot; the pointer is composed");
+                return;
+            },
+        }
+        if (given.cap == 0) return;
+        const m = usys.shmMap(given.cap);
+        _ = usys.capDrop(given.cap);
+        if (m.err != .ok or m.data[1] * 4096 < 64 * 64 * 4) return;
+        hw_ptr_va[i] = m.data[0];
+        hwPtrDraw(m.data[0]);
+    }
+    hw_ptr = .idle;
+    _ = usys.log(comp_log, "gpu: the pointer can be the display controller's own plane (two 64x64 images, drawn); tried once the flips run");
+}
+
+/// The arrow into a 64x64 image, premultiplied ARGB (opaque or clear,
+/// so premultiplying changes nothing), its tip at the top left.
+fn hwPtrDraw(va: u64) void {
+    const img: [*]volatile u32 = @ptrFromInt(va);
+    for (0..64) |y| for (0..64) |x| {
+        var px: u32 = 0;
+        if (y < cursor_h and x < cursor_w) {
+            const ch = cursor_rows[y][x];
+            if (ch == '#') px = 0xff00_0000 | cursor_fill else if (ch == '.') px = 0xff00_0000 | cursor_edge;
+        }
+        img[y * 64 + x] = px;
+    };
+}
+
+fn hwPtrCall(x: i64, y: i64, visible: bool) ?shared.FlipResp {
+    const t0 = usys.cycles();
+    const r = flipCall(.{ .pointer = .{ .x = @bitCast(x), .y = @bitCast(y), .flags = @as(u64, hw_ptr_image) | (if (visible) @as(u64, 2) else 0) } });
+    pstats.ptr_call_us.add(cyclesToUs(usys.cycles() - t0));
+    return r;
+}
+
+/// The first time: shown where the arrow is, on trial.
+fn hwPtrAsk() void {
+    const x: i64 = @intCast(cursor_x);
+    const y: i64 = @intCast(cursor_y);
+    const rep = hwPtrCall(x, y, true) orelse return leaveFlips("the display driver did not answer");
+    switch (rep) {
+        .queued => {
+            hw_ptr = .asking;
+            hw_ptr_at = .{ x, y };
+            _ = usys.log(comp_log, "gpu: the pointer as the controller's plane: asked; the arrow is composed until the driver has seen it run");
+        },
+        .reverted => leaveFlips("the driver put the firmware's picture back (its log says why)"),
+        else => {
+            hw_ptr = .failed;
+            _ = usys.log(comp_log, "gpu: the driver refused the pointer plane; the pointer is composed");
+        },
+    }
+}
+
+/// On trial: has the driver seen it run?
+fn hwPtrPoll() void {
+    const rep = flipCall(.{ .settle = .{ .wait = 0 } }) orelse return leaveFlips("the display driver did not answer");
+    switch (rep) {
+        .pending => {},
+        .shown => |sh| {
+            if (sh.ptr == 1) {
+                hw_ptr = .on;
+                _ = usys.log(comp_log, "gpu: the pointer is the controller's plane: it moves without a present from here");
+                // The composed arrow goes; the plane is in its place.
+                if (cursor_on_screen) |r| {
+                    cursor_on_screen = null;
+                    recompose(r, .cursor);
+                }
+                hwPtrMove();
+            } else {
+                hw_ptr = .failed;
+                _ = usys.warn(comp_log, "gpu: the pointer plane was given up (an error bit: the driver's lines say); the pointer is composed as before");
+            }
+        },
+        .reverted => leaveFlips("the driver put the firmware's picture back (its log says why)"),
+        else => {
+            hw_ptr = .failed;
+            _ = usys.warn(comp_log, "gpu: the pointer plane's trial was answered oddly; the pointer is composed as before");
+        },
+    }
+}
+
+/// A move: one message, when the place changed.
+fn hwPtrMove() void {
+    if (!cursor_shown) return;
+    const x: i64 = @intCast(cursor_x);
+    const y: i64 = @intCast(cursor_y);
+    if (hw_ptr_at) |at| if (at[0] == x and at[1] == y) return;
+    const rep = hwPtrCall(x, y, true) orelse return leaveFlips("the display driver did not answer");
+    switch (rep) {
+        .queued => {
+            hw_ptr_at = .{ x, y };
+            if (flip_ptr_first_us != 0) {
+                pstats.ptp_us.add(absUs(usys.cycles()) -| flip_ptr_first_us);
+                flip_ptr_first_us = 0;
+            }
+        },
+        .reverted => leaveFlips("the driver put the firmware's picture back (its log says why)"),
+        else => {
+            hw_ptr = .failed;
+            _ = usys.warn(comp_log, "gpu: the driver no longer takes the pointer plane (its lines say why); the pointer is composed as before");
+            cursor_on_screen = null;
+            flushCursor();
+        },
+    }
 }
 
 // ------------------------------------------------- what presenting costs
@@ -880,6 +1050,7 @@ const PresentStats = struct {
     query_us: Acc = .{},
     until_us: Acc = .{},
     ptp_us: Acc = .{},
+    ptr_call_us: Acc = .{},
     written: u64 = 0,
     read: u64 = 0,
     queries: u32 = 0,
@@ -934,7 +1105,9 @@ fn presentStatsLine(force: bool) void {
         mbWrite(&w, p.read);
         w.print("; {d} asks avg/max ", .{p.queries}) catch {};
         p.query_us.write(&w);
-        w.print(" ms; {d} times a frame was owed while one was in flight", .{p.waited}) catch {};
+        w.print(" ms; {d} times a frame was owed while one was in flight; {d} pointer calls avg/max ", .{ p.waited, p.ptr_call_us.n }) catch {};
+        p.ptr_call_us.write(&w);
+        w.writeAll(" ms") catch {};
     } else {
         w.print("gpu: plain: {d} copies, {d} pointer moves in {d}.{d} s; avg/max ms: compose ", .{ p.presents, p.ptr_moves, span / 1000, span % 1000 / 100 }) catch {};
         p.compose_us.write(&w);
@@ -2087,7 +2260,7 @@ fn payOwed(owner: u64) void {
 /// per-rect commits below then preserve outside their own rects.
 fn composite(cause: Cause) bool {
     laid_ground = true;
-    cursor_on_screen = cursorOnScanout();
+    cursor_on_screen = if (flip_on and hw_ptr == .on) null else cursorOnScanout();
     arrow_x = cursor_x;
     arrow_y = cursor_y;
     strip_drawn = stripState();
@@ -2480,7 +2653,7 @@ fn refreshTicks() void {
     var want: u64 = if (preview_deadline != 0) 1 else 0;
     // A frame owed to the flips comes back within a tick; the keep
     // question's countdown four times a second.
-    if (flip_on and (flip_pending or flip_inflight != null)) want = 1;
+    if (flip_on and (flip_pending or flip_inflight != null or hw_ptr == .asking)) want = 1;
     if (keep_state == .asking) {
         const t = usys.msToTicks(250);
         if (want == 0 or t < want) want = t;
@@ -2805,6 +2978,7 @@ fn cursorOnScanout() ?Rect {
 }
 
 fn flushCursor() void {
+    if (flip_on and hw_ptr == .on) return hwPtrMove();
     const now = cursorOnScanout() orelse return;
     arrow_x = cursor_x;
     arrow_y = cursor_y;
@@ -2836,6 +3010,7 @@ fn fbPx(x: usize, y: usize, word: u32) void {
 /// compositeRect, so it sits over every surface and the secure strip.
 fn drawCursor(clip: Rect) void {
     if (!cursor_shown or cursor_on_screen == null) return;
+    if (flip_on and hw_ptr == .on) return; // the controller's plane draws it
     for (cursor_rows, 0..) |row, ry| {
         for (row, 0..) |ch, rx| {
             if (ch == ' ') continue;
