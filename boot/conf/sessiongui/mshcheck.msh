@@ -1,0 +1,9 @@
+# The msh checker: reads a copy of a document's text and says what is
+# wrong with it, for the Editor. Lazy: started by the Editor's `check`
+# give. It holds nothing but its own channel, so a fault in it costs the
+# checking and never an unsaved edit (the Editor holds those).
+{
+  image:  mshcheck
+  grant:  [log]
+  budget: { user: 24mb }
+}

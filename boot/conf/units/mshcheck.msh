@@ -1,0 +1,10 @@
+# The msh checker for the editor drill (the session's is
+# conf/sessiongui/mshcheck.msh): a copy of the text in, its problems out.
+# arg 1: a text holding `#!fault-drill` makes the checker fault, so the
+# drill can show that the Editor's unsaved edits outlive it.
+{
+  image:  mshcheck
+  arg:    1
+  grant:  [log]
+  budget: { user: 24mb }
+}

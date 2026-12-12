@@ -1578,7 +1578,7 @@ pub const Interp = struct {
         self.lineReset();
         self.reclaim();
         var p = Parser{ .it = self, .lex = Lexer{ .src = src } };
-        const prog = try p.program();
+        const prog = try p.top();
         var v: Value = .nothing;
         for (prog, 0..) |stmt, i| {
             if (i > 0) self.reclaim();
@@ -1595,7 +1595,7 @@ pub const Interp = struct {
     /// inside a command); the caller renders the value if it wants to.
     pub fn evalSource(self: *Interp, src: []const u8) Error!Value {
         var p = Parser{ .it = self, .lex = Lexer{ .src = src } };
-        const prog = try p.program();
+        const prog = try p.top();
         return self.settle(try self.evalBlock(prog));
     }
 
@@ -1618,7 +1618,7 @@ pub const Interp = struct {
     pub fn evalScriptEach(self: *Interp, src: []const u8, out: *std.ArrayList(u8), sink: ?*const fn (text: []const u8) void) Error!Value {
         if (self.frame == null) self.lineReset();
         var p = Parser{ .it = self, .lex = Lexer{ .src = src } };
-        const prog = try p.program();
+        const prog = try p.top();
         var last: Value = .nothing;
         for (prog, 0..) |stmt, i| {
             if (i > 0) self.reclaim();
@@ -6816,13 +6816,55 @@ pub const TokenClass = enum(u8) {
 };
 
 /// One classified stretch of a line, by byte offsets into it. What lies
-/// between spans (spaces) is plain.
-pub const TokenSpan = struct { start: usize, end: usize, class: TokenClass };
+/// between spans (spaces) is plain. `refused` marks what the lexer
+/// already knows the parser will refuse: an operator glued to a value
+/// (`$a*2`) and a `${` with no `}` after it in the string.
+pub const TokenSpan = struct { start: usize, end: usize, class: TokenClass, refused: bool = false };
 
-/// How a line begins, which is all msh carries across a line break: in
-/// code, or inside a string a line above opened (a string runs on to its
-/// closing quote, as the interpreter reads it).
-pub const LineState = enum(u8) { code, string };
+/// How a line begins, which is what msh carries across a line break:
+/// inside a string a line above opened (a string runs on to its closing
+/// quote, as the interpreter reads it) or in code, and how many brackets
+/// are open there. `lists` has bit `i` set when the bracket open at
+/// level `i` is a `[` (levels past 23 are taken for blocks): a line
+/// inside a list starts with an item, not a command. `.code` and
+/// `.string` are the two starts at the top level.
+pub const LineState = packed struct(u32) {
+    in_string: bool = false,
+    /// Open brackets, saturating at 127.
+    depth: u7 = 0,
+    lists: u24 = 0,
+
+    pub const code: LineState = .{};
+    pub const string: LineState = .{ .in_string = true };
+
+    /// A line starting here may restart a parse: in code, nothing open.
+    pub fn top(s: LineState) bool {
+        return !s.in_string and s.depth == 0;
+    }
+
+    /// The innermost open bracket is a `[`.
+    pub fn inList(s: LineState) bool {
+        if (s.depth == 0 or s.depth > 24) return false;
+        return (s.lists >> @intCast(s.depth - 1)) & 1 != 0;
+    }
+
+    fn open(s: *LineState, list: bool) void {
+        if (s.depth == std.math.maxInt(u7)) return;
+        if (s.depth < 24) {
+            const bit = @as(u24, 1) << @intCast(s.depth);
+            if (list) s.lists |= bit else s.lists &= ~bit;
+        }
+        s.depth += 1;
+    }
+
+    fn close(s: *LineState) void {
+        s.depth -|= 1;
+    }
+
+    fn name(s: LineState) []const u8 {
+        return if (s.in_string) "string" else "code";
+    }
+};
 
 const keywords = [_][]const u8{
     "let",     "def",     "fn",         "if",          "else", "for",  "in",    "while", "match",   "try",     "shape",
@@ -6859,8 +6901,11 @@ pub const LineTokens = struct {
     taken: usize = 0,
 
     pub fn init(line: []const u8, start: LineState) LineTokens {
-        var t: LineTokens = .{ .lex = .{ .src = line }, .state = .code };
-        if (start == .string) t.openString(0);
+        var t: LineTokens = .{ .lex = .{ .src = line }, .state = start };
+        t.state.in_string = false;
+        // A line inside a list starts with one of its items.
+        t.command_pos = !start.inList();
+        if (start.in_string) t.openString(0);
         return t;
     }
 
@@ -6878,12 +6923,16 @@ pub const LineTokens = struct {
         t.str_end = body_start + s.body.len;
         t.str_close = s.closed;
         t.in_str = true;
-        t.state = if (s.closed) .code else .string;
+        t.state.in_string = !s.closed;
     }
 
     fn push(t: *LineTokens, start: usize, end: usize, class: TokenClass) void {
+        t.pushAs(start, end, class, false);
+    }
+
+    fn pushAs(t: *LineTokens, start: usize, end: usize, class: TokenClass, refused: bool) void {
         if (end <= start) return;
-        t.queue[t.queued] = .{ .start = start, .end = end, .class = class };
+        t.queue[t.queued] = .{ .start = start, .end = end, .class = class, .refused = refused };
         t.queued += 1;
     }
 
@@ -6911,7 +6960,7 @@ pub const LineTokens = struct {
             // the interpreter refuses the string; its `${` is still marked
             // and what follows is string.
             const close = std.mem.indexOfScalarPos(u8, src[0..t.str_end], i + 2, '}');
-            t.push(i, i + 2, .interp);
+            t.pushAs(i, i + 2, .interp, close == null);
             if (close) |c| {
                 t.push(i + 2, c, .variable);
                 t.push(c, c + 1, .interp);
@@ -6944,6 +6993,12 @@ pub const LineTokens = struct {
         const src = t.lex.src;
         var opens_stage = false;
         var after: @TypeOf(t.after) = .none;
+        switch (tok) {
+            .lparen, .lbrace => t.state.open(false),
+            .lbracket => t.state.open(true),
+            .rparen, .rbrace, .rbracket => t.state.close(),
+            else => {},
+        }
         const class: TokenClass = switch (tok) {
             .eof => {
                 // `next` steps over a comment silently: it is the rest
@@ -6982,7 +7037,7 @@ pub const LineTokens = struct {
             .rparen, .rbrace, .lbracket, .rbracket, .comma => .punct,
             .ret_arrow, .redirect, .question, .op, .neg, .tight => .operator,
         };
-        t.push(start, end, class);
+        t.pushAs(start, end, class, tok == .tight);
         t.command_pos = opens_stage;
         t.after = after;
         return true;
@@ -7015,7 +7070,7 @@ fn spansText(line: []const u8, start: LineState, buf: []u8) ![]const u8 {
         last = s.end;
         try w.print("{s}:{s} ", .{ @tagName(s.class), line[s.start..s.end] });
     }
-    try w.print("-> {s}", .{@tagName(t.endState())});
+    try w.print("-> {s}", .{t.endState().name()});
     return w.buffered();
 }
 
@@ -7150,8 +7205,23 @@ const Parser = struct {
     tok: Tok = .eof,
     peeked: bool = false,
     tok_start: usize = 0,
+    /// Where the token at `tok_start` ends.
+    tok_end: usize = 0,
     /// The text between the braces of the block most recently parsed.
     last_block_src: []const u8 = "",
+    /// How deeply what is being read nests (`deeper`).
+    depth: usize = 0,
+    /// Tokens a check may still read before it gives up; null for no
+    /// bound (the interpreter's own parse). Every loop of the parser ends
+    /// at the end of its input, so an exhausted budget reads as that.
+    budget: ?*usize = null,
+    exhausted: bool = false,
+    /// The bytes of `lex.src` the last refusal is about.
+    err_start: usize = 0,
+    err_end: usize = 0,
+    /// The deepest stack frame `deeper` saw (the host tests measure
+    /// what a level of nesting costs with it).
+    low_frame: usize = std.math.maxInt(usize),
 
     fn a(p: *Parser) std.mem.Allocator {
         return p.it.arena;
@@ -7177,7 +7247,18 @@ const Parser = struct {
         if (!p.peeked) {
             skipSpace(&p.lex);
             p.tok_start = p.lex.pos;
+            if (p.budget) |left| {
+                if (left.* == 0) {
+                    p.exhausted = true;
+                    p.tok = .eof;
+                    p.tok_end = p.tok_start;
+                    p.peeked = true;
+                    return p.tok;
+                }
+                left.* -= 1;
+            }
             p.tok = p.lex.next();
+            p.tok_end = p.lex.pos;
             p.peeked = true;
         }
         return p.tok;
@@ -7193,9 +7274,37 @@ const Parser = struct {
         while (l.pos < l.src.len and (l.src[l.pos] == ' ' or l.src[l.pos] == '\t' or l.src[l.pos] == '\r')) l.pos += 1;
     }
 
-    fn syntax(p: *Parser, comptime fmt: []const u8, args: anytype) Error {
+    /// A refusal, about the token read last (the one looked at, or the
+    /// one just taken): its bytes are where the problem is shown.
+    noinline fn syntax(p: *Parser, comptime fmt: []const u8, args: anytype) Error {
+        return p.syntaxAt(p.tok_start, @max(p.tok_start, p.tok_end), fmt, args);
+    }
+
+    noinline fn syntaxAt(p: *Parser, start: usize, end: usize, comptime fmt: []const u8, args: anytype) Error {
+        p.err_start = start;
+        p.err_end = end;
         p.it.err_msg = std.fmt.allocPrint(p.a(), fmt, args) catch "syntax error";
         return Error.Syntax;
+    }
+
+    /// One level further into what nests (a bracket, a block, a `not`,
+    /// an `else if`). The parser recurses, so without a bound a line of
+    /// ten thousand `(` would overflow the stack of whichever domain is
+    /// reading it; past `max_nesting` it is a refusal like any other.
+    /// Paired with `p.depth -= 1` on the way out.
+    fn deeper(p: *Parser) Error!void {
+        if (@import("builtin").is_test) p.low_frame = @min(p.low_frame, @frameAddress());
+        if (p.depth >= max_nesting) return p.syntax("this nests more than {d} deep; give part of it a name with `let` or `def`", .{max_nesting});
+        p.depth += 1;
+    }
+
+    /// A whole program: statements to the end, with nothing left over.
+    /// A `}` that closes nothing used to end the program there, and
+    /// whatever followed it was never read at all.
+    fn top(p: *Parser) Error![]const *Node {
+        const stmts = try p.program();
+        if (p.peekAt() == .rbrace) return p.syntax("this `}}` closes nothing: no `{{` is open before it", .{});
+        return stmts;
     }
 
     fn mk(p: *Parser, n: Node) Error!*Node {
@@ -7302,6 +7411,8 @@ const Parser = struct {
     }
 
     fn stmt(p: *Parser) Error!*Node {
+        try p.deeper();
+        defer p.depth -= 1;
         p.setExpr(false);
         const t = p.peekAt();
         if (isWord(t, "let")) {
@@ -7374,6 +7485,9 @@ const Parser = struct {
             _ = p.take();
             if (isWord(p.peekAt(), "if")) {
                 _ = p.take();
+                // An `else if` chain is read by recursion: each link nests.
+                try p.deeper();
+                defer p.depth -= 1;
                 else_ = try p.ifRest();
             } else else_ = try p.block();
         }
@@ -7579,6 +7693,8 @@ const Parser = struct {
     /// or quoted word (an enumeration's member), `$name`, `[S]`,
     /// `{ key: S, … }`, or `(S | S)`.
     fn shapeTerm(p: *Parser) Error!Shape {
+        try p.deeper();
+        defer p.depth -= 1;
         p.setExpr(true);
         const t = p.take();
         switch (t) {
@@ -7648,6 +7764,16 @@ const Parser = struct {
         }
     }
 
+    /// Where `raw` (a string token's text) starts in the source, so a
+    /// refusal inside it can point at its own bytes; null when it is not
+    /// a piece of the source.
+    fn offsetIn(p: *const Parser, raw: []const u8) ?usize {
+        const base = @intFromPtr(p.lex.src.ptr);
+        const at = @intFromPtr(raw.ptr);
+        if (at < base or at + raw.len > base + p.lex.src.len) return null;
+        return at - base;
+    }
+
     fn stringNode(p: *Parser, raw: []const u8) Error!*Node {
         var parts: std.ArrayList(StrPart) = .empty;
         var text: std.ArrayList(u8) = .empty;
@@ -7679,14 +7805,21 @@ const Parser = struct {
                 const from = i + 2;
                 var j = from;
                 while (j < raw.len and raw[j] != '}') j += 1;
-                if (j == raw.len) return p.syntax("in a string, `${{` needs its `}}`", .{});
+                const here = p.offsetIn(raw);
+                if (j == raw.len) {
+                    if (here) |o| return p.syntaxAt(o + i, o + i + 2, "in a string, `${{` needs its `}}`", .{});
+                    return p.syntax("in a string, `${{` needs its `}}`", .{});
+                }
                 const path = raw[from..j];
                 var segs = std.mem.splitScalar(u8, path, '.');
                 var first = true;
                 while (segs.next()) |seg| : (first = false) {
                     const ok = seg.len > 0 and Lexer.nameEnd(seg, 0) == seg.len and
                         (!first or std.ascii.isAlphabetic(seg[0]) or seg[0] == '_');
-                    if (!ok) return p.syntax("in a string, `${{...}}` holds a variable's name and its fields (${{name}}, ${{name.field}}), not '{s}'", .{path});
+                    if (!ok) {
+                        if (here) |o| return p.syntaxAt(o + i, o + j + 1, "in a string, `${{...}}` holds a variable's name and its fields (${{name}}, ${{name.field}}), not '{s}'", .{path});
+                        return p.syntax("in a string, `${{...}}` holds a variable's name and its fields (${{name}}, ${{name.field}}), not '{s}'", .{path});
+                    }
                 }
                 try parts.append(p.a(), .{ .var_ = path });
                 i = j;
@@ -7694,7 +7827,8 @@ const Parser = struct {
             }
             if (c == '$' and i + 1 < raw.len and (std.ascii.isAlphabetic(raw[i + 1]) or raw[i + 1] == '_')) {
                 const end = Lexer.nameEnd(raw, i + 1);
-                return p.syntax("in a string a variable is written ${{{s}}}; for a dollar sign, \\$", .{raw[i + 1 .. end]});
+                const o = p.offsetIn(raw) orelse return p.syntax("in a string a variable is written ${{{s}}}; for a dollar sign, \\$", .{raw[i + 1 .. end]});
+                return p.syntaxAt(o + i, o + end, "in a string a variable is written ${{{s}}}; for a dollar sign, \\$", .{raw[i + 1 .. end]});
             }
             try text.append(p.a(), c);
         }
@@ -7734,6 +7868,8 @@ const Parser = struct {
     fn notExpr(p: *Parser) Error!*Node {
         if (isWord(p.peekAt(), "not")) {
             _ = p.take();
+            try p.deeper();
+            defer p.depth -= 1;
             const operand = try p.notExpr();
             return p.mk(.{ .unop = .{ .op = .not, .operand = operand } });
         }
@@ -7795,12 +7931,16 @@ const Parser = struct {
         const t = p.peekAt();
         if (t == .neg) {
             _ = p.take();
+            try p.deeper();
+            defer p.depth -= 1;
             p.setExpr(true);
             const operand = try p.unary();
             return p.mk(.{ .unop = .{ .op = .neg, .operand = operand } });
         }
         if (isWord(t, "bit-not")) {
             _ = p.take();
+            try p.deeper();
+            defer p.depth -= 1;
             p.setExpr(true);
             const operand = try p.unary();
             return p.mk(.{ .unop = .{ .op = .bit_not, .operand = operand } });
@@ -7830,34 +7970,18 @@ const Parser = struct {
         return base;
     }
 
+    /// The recursion of every bracket goes through here, so it is kept
+    /// to a dispatch: the arms that build something big are functions of
+    /// their own, and their temporaries are not on the stack of every
+    /// level of a nested expression (a level cost 3 KB in ReleaseSafe
+    /// before, a third of it this frame).
     fn primary(p: *Parser) Error!*Node {
+        try p.deeper();
+        defer p.depth -= 1;
         const t = p.take();
         switch (t) {
-            .number => |n| return p.mk(.{ .lit = n }),
-            .string => |s| return p.stringNode(s),
-            .var_ => |name| return p.mk(.{ .var_ = name }),
-            .word => |w| {
-                if (std.mem.eql(u8, w, "true")) return p.mk(.{ .lit = .{ .bool = true } });
-                if (std.mem.eql(u8, w, "false")) return p.mk(.{ .lit = .{ .bool = false } });
-                if (std.mem.eql(u8, w, "null") or std.mem.eql(u8, w, "nothing")) return p.mk(.{ .lit = .nothing });
-                if (std.mem.eql(u8, w, "fn")) {
-                    const ps = try p.params("fn");
-                    const body = try p.block();
-                    return p.mk(.{ .fn_ = .{ .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .implicit = false, .src = p.last_block_src } });
-                }
-                if (std.mem.eql(u8, w, "shape")) return p.mk(.{ .shape_lit = try p.shapeTerm() });
-                if (std.mem.eql(u8, w, "match")) return p.matchExpr();
-                if (std.mem.eql(u8, w, "if")) return p.ifRest();
-                if (std.mem.eql(u8, w, "try")) {
-                    p.setExpr(false);
-                    const inner = if (p.peekAt() == .lbrace) try p.block() else blk: {
-                        p.setExpr(true);
-                        break :blk try p.postfix();
-                    };
-                    return p.mk(.{ .try_ = inner });
-                }
-                return p.mk(.{ .word = w });
-            },
+            .number, .string, .var_ => return p.atom(t),
+            .word => |w| return p.wordPrimary(w),
             .lparen => {
                 const inner = try p.pipeline();
                 p.setExpr(true);
@@ -7865,24 +7989,7 @@ const Parser = struct {
                 _ = p.take();
                 return inner;
             },
-            .lbracket => {
-                var items: std.ArrayList(*Node) = .empty;
-                while (true) {
-                    p.setExpr(true);
-                    const n = p.peekAt();
-                    if (n == .rbracket) {
-                        _ = p.take();
-                        break;
-                    }
-                    if (n == .comma or n == .newline) {
-                        _ = p.take();
-                        continue;
-                    }
-                    if (n == .eof) return p.syntax("']' expected", .{});
-                    try items.append(p.a(), try p.expr());
-                }
-                return p.mk(.{ .list = items.items });
-            },
+            .lbracket => return p.listLit(),
             .lbrace => {
                 // `{ word: ...` is a record literal; anything else a block.
                 if (p.recordAhead()) return p.recordLit();
@@ -7892,6 +7999,57 @@ const Parser = struct {
             .tight => |op| return p.tightErr(op),
             else => return p.syntax("expression expected", .{}),
         }
+    }
+
+    noinline fn atom(p: *Parser, t: Tok) Error!*Node {
+        return switch (t) {
+            .number => |n| p.mk(.{ .lit = n }),
+            .string => |s| p.stringNode(s),
+            .var_ => |name| p.mk(.{ .var_ = name }),
+            else => unreachable,
+        };
+    }
+
+    noinline fn wordPrimary(p: *Parser, w: []const u8) Error!*Node {
+        if (std.mem.eql(u8, w, "true")) return p.mk(.{ .lit = .{ .bool = true } });
+        if (std.mem.eql(u8, w, "false")) return p.mk(.{ .lit = .{ .bool = false } });
+        if (std.mem.eql(u8, w, "null") or std.mem.eql(u8, w, "nothing")) return p.mk(.{ .lit = .nothing });
+        if (std.mem.eql(u8, w, "fn")) {
+            const ps = try p.params("fn");
+            const body = try p.block();
+            return p.mk(.{ .fn_ = .{ .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .implicit = false, .src = p.last_block_src } });
+        }
+        if (std.mem.eql(u8, w, "shape")) return p.mk(.{ .shape_lit = try p.shapeTerm() });
+        if (std.mem.eql(u8, w, "match")) return p.matchExpr();
+        if (std.mem.eql(u8, w, "if")) return p.ifRest();
+        if (std.mem.eql(u8, w, "try")) {
+            p.setExpr(false);
+            const inner = if (p.peekAt() == .lbrace) try p.block() else blk: {
+                p.setExpr(true);
+                break :blk try p.postfix();
+            };
+            return p.mk(.{ .try_ = inner });
+        }
+        return p.mk(.{ .word = w });
+    }
+
+    noinline fn listLit(p: *Parser) Error!*Node {
+        var items: std.ArrayList(*Node) = .empty;
+        while (true) {
+            p.setExpr(true);
+            const n = p.peekAt();
+            if (n == .rbracket) {
+                _ = p.take();
+                break;
+            }
+            if (n == .comma or n == .newline) {
+                _ = p.take();
+                continue;
+            }
+            if (n == .eof) return p.syntax("']' expected", .{});
+            try items.append(p.a(), try p.expr());
+        }
+        return p.mk(.{ .list = items.items });
     }
 
     /// After a consumed '{': does a `word:` follow (past newlines)?
@@ -8024,6 +8182,8 @@ const Parser = struct {
     }
 
     fn pattern(p: *Parser) Error!Pattern {
+        try p.deeper();
+        defer p.depth -= 1;
         p.setExpr(true);
         const t = p.take();
         switch (t) {
@@ -8106,6 +8266,116 @@ const Parser = struct {
         }
     }
 };
+
+// ---------------------------------------------------------------- check
+
+/// How deep the parser goes into what nests (brackets, blocks, `not`s,
+/// `else if`s) before it refuses (`Parser.deeper`): far past anything
+/// written by hand, and far short of the stack of a domain that parses
+/// (the host test below measures what a level costs).
+pub const max_nesting = 64;
+
+pub const Severity = enum(u8) { err, warn };
+
+/// One thing wrong with a program, by the bytes of the source it is
+/// about. `end` may equal `start`: a problem at the end of the text.
+pub const Problem = struct { start: usize, end: usize, severity: Severity = .err, msg: []const u8 };
+
+/// At most this many problems are reported for one text.
+pub const max_problems = 64;
+
+/// The line starts of a source, in order: where `check` may begin a
+/// parse again after a refusal.
+const LineWalk = struct {
+    src: []const u8,
+    /// The start of the line `state` is for.
+    at: usize = 0,
+    state: LineState = .code,
+
+    /// The first line start after the line holding `pos` at which
+    /// nothing is open: in code, no bracket open. Null when none is.
+    fn restartAfter(w: *LineWalk, pos: usize) ?usize {
+        while (true) {
+            const nl = std.mem.indexOfScalarPos(u8, w.src, w.at, '\n') orelse return null;
+            var t = LineTokens.init(w.src[w.at..nl], w.state);
+            while (t.next()) |_| {}
+            w.state = t.endState();
+            w.at = nl + 1;
+            if (w.at > pos and w.state.top()) return w.at;
+        }
+    }
+};
+
+var check_ctx: u8 = 0;
+fn checkCall(_: *anyopaque, _: *Interp, _: []const u8, _: []const Value, _: ?Value) Error!?Value {
+    return null;
+}
+
+/// What is wrong with `src` as a program, without running any of it:
+/// every refusal the parser makes, by position, in order. One refusal
+/// spoils only its own statement: the parse begins again at the next
+/// line that starts in code with no bracket open, so two broken lines
+/// are two problems. The lexer's own refusals (an operator glued to a
+/// value, a `${` with no `}`) are added where no parse reached them.
+/// Everything is made in `arena`, which the caller resets; the parse is
+/// bounded in depth (`max_nesting`) and in tokens read, so no text can
+/// take it past its stack or keep it going.
+pub fn check(arena: std.mem.Allocator, src: []const u8) Error![]const Problem {
+    var it = Interp.init(arena, arena, .{ .ctx = &check_ctx, .call = checkCall });
+    var problems: std.ArrayList(Problem) = .empty;
+    var walk: LineWalk = .{ .src = src };
+    // A token costs at least a byte; re-reading one under the other mode
+    // and lookahead read some more than once, never sixteen times.
+    var budget: usize = 16 * src.len + 1024;
+    var from: usize = 0;
+    while (problems.items.len < max_problems) {
+        var p = Parser{ .it = &it, .lex = .{ .src = src, .pos = from }, .budget = &budget };
+        const failed = if (p.top()) |_| false else |e| switch (e) {
+            Error.Syntax => true,
+            Error.OutOfMemory => return e,
+            // Nothing runs, so nothing else is expected; were it to come,
+            // it is a problem to show, not a reason to stop the checker.
+            Error.Runtime, Error.Exit => true,
+        };
+        if (p.exhausted) {
+            try problems.append(arena, .{ .start = p.tok_start, .end = p.tok_start, .severity = .warn, .msg = "checking stopped here: the text is too involved to read in one go" });
+            break;
+        }
+        if (!failed) break;
+        try problems.append(arena, .{ .start = p.err_start, .end = p.err_end, .msg = it.err_msg });
+        from = walk.restartAfter(@max(p.err_start, p.err_end -| 1)) orelse break;
+    }
+    // What the lexer refuses, where no parse came to it (it was past a
+    // refusal in the same statement) or said it otherwise.
+    var at: usize = 0;
+    var state: LineState = .code;
+    while (at <= src.len and problems.items.len < max_problems) {
+        const nl = std.mem.indexOfScalarPos(u8, src, at, '\n') orelse src.len;
+        var t = LineTokens.init(src[at..nl], state);
+        while (t.next()) |span| {
+            if (!span.refused) continue;
+            const s = at + span.start;
+            const e = at + span.end;
+            var covered = false;
+            for (problems.items) |q| covered = covered or (s < @max(q.end, q.start + 1) and q.start < e);
+            if (covered or problems.items.len >= max_problems) continue;
+            const text = src[s..e];
+            const msg = if (std.mem.eql(u8, text, "${"))
+                "in a string, `${` needs its `}`"
+            else
+                try std.fmt.allocPrint(arena, "`{s}` needs a space on each side to be an operator: a {s} b", .{ text, text });
+            try problems.append(arena, .{ .start = s, .end = e, .msg = msg });
+        }
+        state = t.endState();
+        at = nl + 1;
+    }
+    std.mem.sort(Problem, problems.items, {}, struct {
+        fn before(_: void, x: Problem, y: Problem) bool {
+            return x.start < y.start;
+        }
+    }.before);
+    return problems.items;
+}
 
 // ------------------------------------------------------------------ tests
 
@@ -10367,4 +10637,229 @@ test "exact numbers: a long loop's memory does not grow with its length" {
     }
     // The answer itself grows (a few digits), nothing else does.
     try std.testing.expect(peaks[1] < peaks[0] + 64 * 1024);
+}
+
+// ------------------------------------------------------- check: tests
+
+fn checkOf(arena: *std.heap.ArenaAllocator, src: []const u8) ![]const Problem {
+    return check(arena.allocator(), src);
+}
+
+test "check: a refusal says which bytes it is about" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const glued = "let a = $b*2";
+    var ps = try checkOf(&arena, glued);
+    try std.testing.expectEqual(@as(usize, 1), ps.len);
+    try std.testing.expectEqualStrings("*", glued[ps[0].start..ps[0].end]);
+    try std.testing.expectEqualStrings("`*` needs a space on each side to be an operator: a * b", ps[0].msg);
+    try std.testing.expectEqual(Severity.err, ps[0].severity);
+    const unclosed = "echo \"x ${y\"";
+    ps = try checkOf(&arena, unclosed);
+    try std.testing.expectEqual(@as(usize, 1), ps.len);
+    try std.testing.expectEqualStrings("${", unclosed[ps[0].start..ps[0].end]);
+    const bare = "echo \"hi $who\"";
+    ps = try checkOf(&arena, bare);
+    try std.testing.expectEqualStrings("$who", bare[ps[0].start..ps[0].end]);
+    // At the end of the text the span is empty, and at the end.
+    const open_paren = "ls (a";
+    ps = try checkOf(&arena, open_paren);
+    try std.testing.expectEqual(@as(usize, 1), ps.len);
+    try std.testing.expectEqual(open_paren.len, ps[0].start);
+    try std.testing.expectEqual(ps[0].start, ps[0].end);
+    try std.testing.expectEqualStrings("')' expected", ps[0].msg);
+    // A `}` that closes nothing is refused: it used to end the program
+    // there, and what followed it was never read.
+    const stray = "echo a\n}\necho b";
+    ps = try checkOf(&arena, stray);
+    try std.testing.expectEqual(@as(usize, 1), ps.len);
+    try std.testing.expectEqualStrings("}", stray[ps[0].start..ps[0].end]);
+    // A sound program has nothing to say.
+    ps = try checkOf(&arena,
+        \\# a unit, a function, a match and a list over lines
+        \\def greet [who: string] -> string { "hi ${who}" }
+        \\let xs = [
+        \\  1, 2,
+        \\  3
+        \\]
+        \\for x in $xs { if $x > 1 { echo (greet "a") } else if $x == 0 { echo z } }
+        \\match (ok 1) { ok $v => $v, err _ => 0 }
+        \\{ image: medit, give: [{ tag: clip, unit: clipsvc }] }
+    );
+    try std.testing.expectEqual(@as(usize, 0), ps.len);
+}
+
+test "check: one refusal spoils only its own statement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src = "let a = $b*2\necho ok\nif { }\necho fine\nlet x = $y +\necho end";
+    const ps = try checkOf(&arena, src);
+    try std.testing.expectEqual(@as(usize, 3), ps.len);
+    var lines: [3]usize = undefined;
+    for (ps, 0..) |p, i| lines[i] = std.mem.count(u8, src[0..p.start], "\n");
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 4 }, &lines);
+    // A line inside an open bracket is no place to begin again: the
+    // list's own lines are the statement's, and the next is after `]`.
+    const list = "let xs = [1, $a*2,\n  $b/2,\n]\nlet y = $z*3";
+    const lp = try checkOf(&arena, list);
+    try std.testing.expectEqual(@as(usize, 3), lp.len); // `*`, then `/` by the lexer, then `*`
+    try std.testing.expectEqualStrings("*", list[lp[0].start..lp[0].end]);
+    try std.testing.expectEqualStrings("/", list[lp[1].start..lp[1].end]);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, list[0..lp[2].start], "\n"));
+}
+
+test "check: nesting past the bound is refused, not followed off the stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u8{ '(', '[', '{' }) |opener| {
+        const deep = try a.alloc(u8, 20_000);
+        @memset(deep, opener);
+        const ps = try check(a, deep);
+        try std.testing.expectEqual(@as(usize, 1), ps.len);
+        try std.testing.expect(std.mem.startsWith(u8, ps[0].msg, "this nests more than 64 deep"));
+    }
+    const nots = try a.alloc(u8, 4 * 5000);
+    for (0..5000) |i| @memcpy(nots[i * 4 ..][0..4], "not ");
+    try std.testing.expect(std.mem.startsWith(u8, (try check(a, nots))[0].msg, "this nests more than"));
+    // The interpreter reads through the same parser: the shell refuses
+    // it too, where it used to overflow the stack of the shell's domain.
+    var t: TestState = undefined;
+    t.start();
+    defer t.stop();
+    const parens = try a.alloc(u8, 20_000);
+    @memset(parens, '(');
+    try std.testing.expectError(Error.Syntax, t.it.run(parens));
+    try std.testing.expect(std.mem.startsWith(u8, t.it.err_msg, "this nests more than 64 deep"));
+    // Inside the bound it is an ordinary program; and what a level of
+    // nesting costs in stack, measured, keeps the whole bound inside the
+    // 256 KiB a domain is given by default in the build user programs
+    // have (ReleaseSafe: 2 KB a level, 128 KB in all); a Debug build
+    // costs five times that, and the checker's domain asks for 1 MiB.
+    const levels = 60;
+    const nested = try std.mem.concat(a, u8, &.{ "(" ** levels, "1", ")" ** levels });
+    try expectOut(&t.it, nested, "1\n");
+    var p = Parser{ .it = &t.it, .lex = .{ .src = nested } };
+    const top_frame = @frameAddress();
+    _ = try p.top();
+    const per_level = (top_frame - p.low_frame) / levels;
+    std.debug.print("\nmshl: a level of nesting costs {d} bytes of stack ({s})\n", .{ per_level, @tagName(@import("builtin").mode) });
+    if (@import("builtin").mode == .Debug) {
+        try std.testing.expect(per_level * max_nesting < 1024 * 1024);
+    } else try std.testing.expect(per_level * max_nesting < 160 * 1024);
+}
+
+test "check: a five-thousand-line file is one parse, in bounded memory" {
+    const gpa = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    const line_count = 5000;
+    for (0..line_count) |i| try src.print(gpa, "ls /data | where size > {d}kb | first {d} # line {d}\n", .{ i, i, i });
+    const buf = try gpa.alloc(u8, 16 << 20);
+    defer gpa.free(buf);
+    var fba = std.heap.FixedBufferAllocator.init(buf);
+    // One parse: no problem, tokens read in proportion to the text.
+    var it = Interp.init(fba.allocator(), fba.allocator(), .{ .ctx = &check_ctx, .call = checkCall });
+    var budget: usize = 16 * src.items.len + 1024;
+    var p = Parser{ .it = &it, .lex = .{ .src = src.items }, .budget = &budget };
+    _ = try p.top();
+    const read = 16 * src.items.len + 1024 - budget;
+    std.debug.print("\nmshl: check of {d} bytes read {d} tokens\n", .{ src.items.len, read });
+    try std.testing.expect(read < src.items.len / 2);
+    fba.reset();
+    try std.testing.expectEqual(@as(usize, 0), (try check(fba.allocator(), src.items)).len);
+    std.debug.print("mshl: check of {d} bytes used {d} bytes of memory\n", .{ src.items.len, fba.end_index });
+    // What the checker's domain must hold for the largest document the
+    // Editor keeps (256 KiB): this file is 236 KB.
+    try std.testing.expect(fba.end_index < 8 << 20);
+    // A refusal in the middle is found at its line, and the rest is read.
+    fba.reset();
+    // `size>= 2500kb`: a comparison glued to the word before it.
+    const mid = std.mem.indexOf(u8, src.items, " > 2500kb").?;
+    src.items[mid] = '>';
+    src.items[mid + 1] = '=';
+    const ps = try check(fba.allocator(), src.items);
+    try std.testing.expectEqual(@as(usize, 1), ps.len);
+    try std.testing.expectEqual(@as(usize, 2500), std.mem.count(u8, src.items[0..ps[0].start], "\n"));
+}
+
+test "check: a text that would take the parser long stops with a warning" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var it = Interp.init(arena.allocator(), arena.allocator(), .{ .ctx = &check_ctx, .call = checkCall });
+    var budget: usize = 5;
+    var p = Parser{ .it = &it, .lex = .{ .src = "echo a b c d e f g h" }, .budget = &budget };
+    _ = try p.top();
+    try std.testing.expect(p.exhausted);
+}
+
+test "highlight: a line inside a list starts with an item, inside a block with a command" {
+    const src = "let xs = [\n  one\n  two\n]\nif $a {\n  echo b\n}\necho x";
+    var state: LineState = .code;
+    var firsts: [8]TokenClass = undefined;
+    var depths: [8]u7 = undefined;
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |line| : (n += 1) {
+        depths[n] = state.depth;
+        var t = LineTokens.init(line, state);
+        firsts[n] = (t.next() orelse unreachable).class;
+        while (t.next()) |_| {}
+        state = t.endState();
+    }
+    try std.testing.expectEqualSlices(u7, &.{ 0, 1, 1, 1, 0, 1, 1, 0 }, depths[0..n]);
+    try std.testing.expectEqualSlices(TokenClass, &.{ .keyword, .plain, .plain, .punct, .keyword, .command, .punct, .command }, firsts[0..n]);
+    try std.testing.expect(state.top());
+    // The lexer's refusals are marked as such.
+    var t = LineTokens.init("echo $a*2 \"${x\"", .code);
+    var refused: usize = 0;
+    while (t.next()) |s| refused += @intFromBool(s.refused);
+    try std.testing.expectEqual(@as(usize, 2), refused);
+}
+
+test "check: whatever it is handed, it answers (random text and broken programs)" {
+    // The checker is its own domain so that a fault costs nothing, but a
+    // fault is still a bug: every text is answered, never a crash. Random
+    // strings over msh's own punctuation, and a sound program cut and
+    // spliced at random places.
+    var prng = std.Random.DefaultPrng.init(0x6d7368);
+    const r = prng.random();
+    const alphabet = "()[]{}\"'$#|;,:=<>!?+-*/%.\\\n \tabcxyz019_${}letdefifmatchfnokerr";
+    const sound =
+        \\def f [a: int, b] -> int { if $a > 1 { $a * 2 } else { -$a } }
+        \\let xs = [1, 2.5, "s ${x}", { k: v, n: [3] }]
+        \\for x in $xs { match $x { ok $v => $v, [$h, ..$t] => $h, { k } => 0, _ => nothing } }
+        \\ls /bin | where size > 4kb | sort-by name | first 3 > out.txt
+        \\let s: shape = shape { a: int | string, b: [ok int] }
+        \\while not true and false or (1 bit-and 2) == 0 { try { f 1 }? }
+    ;
+    var buf: [512]u8 = undefined;
+    for (0..3000) |round| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const n = r.uintLessThan(usize, buf.len);
+        if (round % 2 == 0) {
+            for (buf[0..n]) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        } else {
+            // A piece of the sound program, a few bytes changed.
+            const from = r.uintLessThan(usize, sound.len);
+            const len = @min(n, sound.len - from);
+            @memcpy(buf[0..len], sound[from..][0..len]);
+            for (0..r.uintLessThan(usize, 4)) |_| if (len > 0) {
+                buf[r.uintLessThan(usize, len)] = alphabet[r.uintLessThan(usize, alphabet.len)];
+            };
+            const ps = try check(arena.allocator(), buf[0..len]);
+            for (ps) |p| try std.testing.expect(p.start <= p.end and p.end <= len);
+            continue;
+        }
+        const ps = try check(arena.allocator(), buf[0..n]);
+        for (ps) |p| try std.testing.expect(p.start <= p.end and p.end <= n);
+        try std.testing.expect(ps.len <= max_problems);
+    }
+    // The sound program is sound.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ps = try check(arena.allocator(), sound);
+    for (ps) |p| std.debug.print("unexpected: {s} at {d}\n", .{ p.msg, p.start });
+    try std.testing.expectEqual(@as(usize, 0), ps.len);
 }

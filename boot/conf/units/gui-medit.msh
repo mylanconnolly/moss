@@ -13,5 +13,6 @@
     { tag: display, unit: compositor-ptr }
     { tag: font, unit: fontsvc }
     { tag: picker, unit: editor-filepicker }
+    { tag: check, unit: mshcheck, optional: true }
   ]
 }

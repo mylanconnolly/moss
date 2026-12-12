@@ -8,7 +8,8 @@
 //! the document.
 //!
 //! The cache keeps, per line, the state the line starts in (for msh: in
-//! code, or inside a string a line above opened). Lines `0..clean` have
+//! code or inside a string a line above opened, and the brackets open
+//! there, so a list's lines read as items). Lines `0..clean` have
 //! a known start; an edit pulls `clean` back to the edited line, and
 //! `ensure` walks it forward again only as far as a caller asks. Walking
 //! stops early once it is past the last changed line and a recomputed
@@ -65,8 +66,15 @@ pub fn tokens(line: []const u8, start: LineState) mshl.LineTokens {
     return mshl.LineTokens.init(line, start);
 }
 
+/// What one `sync` found: the buffer's splices since the last (valid
+/// until the next sync), or that the log did not cover what happened (a
+/// load) and everything kept by line is to be thrown away. Whoever keeps
+/// more by line (the diagnostics' marks) follows the same log through
+/// this, since the cache is its one reader.
+pub const Synced = struct { changes: []const editor.Change, reset: bool };
+
 /// Per-line start states of one buffer, kept current from its change
-/// log. Fixed storage, one byte a line, so following an edit never
+/// log. Fixed storage, four bytes a line, so following an edit never
 /// allocates and never fails. The cache is the buffer's single
 /// `takeChanges` consumer.
 pub const Lines = struct {
@@ -83,22 +91,32 @@ pub const Lines = struct {
     epoch: ?u64 = null,
     /// Bytes lexed to find line starts, ever: the cost a test measures.
     lexed: u64 = 0,
+    /// Edits seen, ever (a splice or a restart each): moves whenever the
+    /// text may have changed, so a reader can tell typing from a pause.
+    edits: u64 = 0,
 
     /// Bring the cache up to the buffer's edits since the last call, and
     /// to `syntax` (a change of it starts afresh).
-    pub fn sync(self: *Lines, buffer: *editor.Buffer, syntax: Syntax) void {
+    pub fn sync(self: *Lines, buffer: *editor.Buffer, syntax: Syntax) Synced {
         const changes = buffer.takeChanges();
         const n = buffer.lineCount();
         if (syntax != self.syntax or self.epoch != buffer.changes_epoch or n > self.starts.len) {
-            return self.reset(buffer, syntax);
+            self.reset(buffer, syntax);
+            return .{ .changes = &.{}, .reset = true };
         }
         for (changes) |c| self.apply(c);
+        self.edits += changes.len;
         // The log describes every splice; if the arithmetic disagrees
         // with the buffer, start again rather than colour from a guess.
-        if (self.count != n) self.reset(buffer, syntax);
+        if (self.count != n) {
+            self.reset(buffer, syntax);
+            return .{ .changes = &.{}, .reset = true };
+        }
+        return .{ .changes = changes, .reset = false };
     }
 
     fn reset(self: *Lines, buffer: *const editor.Buffer, syntax: Syntax) void {
+        self.edits += 1;
         self.syntax = syntax;
         self.epoch = buffer.changes_epoch;
         self.count = @min(buffer.lineCount(), self.starts.len);
@@ -172,7 +190,7 @@ const testing = std.testing;
 
 fn fixture(e: *editor.Editor, lines: *Lines, text: []const u8) !void {
     try e.load(text);
-    lines.sync(&e.buffer, .msh);
+    _ = lines.sync(&e.buffer, .msh);
 }
 
 /// What a fresh walk from the top says, for comparing with the cache.
@@ -187,7 +205,7 @@ fn truth(buffer: *const editor.Buffer, out: []LineState) void {
 }
 
 fn expectAgrees(e: *editor.Editor, lines: *Lines) !void {
-    lines.sync(&e.buffer, .msh);
+    _ = lines.sync(&e.buffer, .msh);
     var want: [64]LineState = undefined;
     truth(&e.buffer, &want);
     for (0..e.buffer.lineCount()) |i| try testing.expectEqual(want[i], lines.ensure(&e.buffer, i));
@@ -266,14 +284,14 @@ test "the cache walks only as far as it is asked, and an edit inside one line st
     // what it was, so the rest stands.
     e.setCursor(.{ .line = 3, .col = 1 }, false);
     try e.typed("x");
-    lines.sync(&e.buffer, .msh);
+    _ = lines.sync(&e.buffer, .msh);
     try testing.expectEqual(@as(usize, 4), lines.clean);
     _ = lines.ensure(&e.buffer, 7);
     try testing.expectEqual(@as(u64, 7 + 2), lines.lexed);
     try testing.expectEqual(@as(usize, 8), lines.clean);
     try expectAgrees(&e, &lines);
     // A syntax change starts over, and plain needs no walking at all.
-    lines.sync(&e.buffer, .plain);
+    _ = lines.sync(&e.buffer, .plain);
     try testing.expectEqual(LineState.code, lines.ensure(&e.buffer, 7));
     try testing.expectEqual(Syntax.plain, lines.syntax);
 }
@@ -302,7 +320,7 @@ test "typing in a few-thousand-line file costs lines, not the document" {
         fn cost(ed: *editor.Editor, ls: *Lines, text: []const u8, last: usize) !u64 {
             const before = ls.lexed;
             if (text.len == 0) try ed.backspace() else try ed.typed(text);
-            ls.sync(&ed.buffer, .msh);
+            _ = ls.sync(&ed.buffer, .msh);
             _ = ls.ensure(&ed.buffer, last);
             return ls.lexed - before;
         }
@@ -326,4 +344,26 @@ test "typing in a few-thousand-line file costs lines, not the document" {
     var want: [line_count + 1]LineState = undefined;
     truth(&e.buffer, &want);
     for (0..e.buffer.lineCount()) |i| try testing.expectEqual(want[i], lines.ensure(&e.buffer, i));
+}
+
+test "a list's lines after the first start inside it, and draw as items" {
+    var e = try editor.Editor.init(testing.allocator);
+    defer e.deinit();
+    var lines: Lines = .{};
+    try fixture(&e, &lines, "let xs = [\n  one\n  two\n]\necho x");
+    try expectAgrees(&e, &lines);
+    try testing.expect(lines.ensure(&e.buffer, 1).inList());
+    var t = tokens(e.buffer.lineSlice(1), lines.ensure(&e.buffer, 1));
+    try testing.expectEqual(Class.plain, t.next().?.class);
+    try testing.expect(lines.ensure(&e.buffer, 4).top());
+    // Closing the list early takes the lines after it back out, and the
+    // cache's early stop compares depths as well as strings.
+    e.setCursor(.{ .line = 1, .col = 5 }, false);
+    e.auto_pairs = false;
+    try e.typed("]");
+    try expectAgrees(&e, &lines);
+    try testing.expect(lines.ensure(&e.buffer, 2).top());
+    const before = lines.edits;
+    _ = lines.sync(&e.buffer, .msh);
+    try testing.expectEqual(before, lines.edits); // nothing typed, nothing moved
 }

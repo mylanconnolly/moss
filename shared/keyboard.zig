@@ -67,6 +67,10 @@ pub const delete_word_right = 214;
 pub const new_folder = 215;
 /// F2: rename the selection (a file manager's).
 pub const rename_item = 216;
+/// F8 and Shift F8: the next and the previous problem in a document (an
+/// editor's diagnostics).
+pub const next_problem = 217;
+pub const previous_problem = 218;
 pub const readonly_view = 176;
 pub const leave_view = 177;
 // 180..211 are the application keys of a custom menu (shared/menus.zig:
@@ -141,6 +145,7 @@ pub const Decoder = struct {
             else => {},
         };
         if (code == 60 and !ctrl and !alt and !meta and !shift) return rename_item;
+        if (code == 66 and !ctrl and !alt and !meta) return if (shift) previous_problem else next_problem;
         var ch = base(code);
         if (ctrl and ch >= 'a' and ch <= 'z') return ch - 'a' + 1;
         if (alt or meta) return 0; // unsupported shortcuts must not insert text
@@ -323,6 +328,15 @@ test "a file manager's keys: Shift Cmd N, F2 and Delete" {
     _ = d.feed(29, 1);
     try std.testing.expectEqual(@as(u8, menu_focus), d.feed(60, 1));
     try std.testing.expectEqualStrings("", terminal(new_folder));
+}
+
+test "an editor's problem keys: F8 and Shift F8" {
+    var d: Decoder = .{};
+    try std.testing.expectEqual(@as(u8, next_problem), d.feed(66, 1));
+    _ = d.feed(42, 1);
+    try std.testing.expectEqual(@as(u8, previous_problem), d.feed(66, 1));
+    _ = d.feed(42, 0);
+    try std.testing.expectEqualStrings("", terminal(next_problem));
 }
 
 test "global menu keyboard entry is reserved and ignores release" {

@@ -12622,13 +12622,13 @@ reopened `editor-test.txt` drew in one and the reopened
 `editor-lines.msh` (`x(y`, `# one(a)`) in more than one, and keeps a
 screendump of it.
 
-Not done: the start state carries only "inside a string", so the lines
-of a multi-line list after the first read as commands; Zig and the
-other languages; italics. Diagnostics and completion (ROADMAP's next
-item) can stand on the same pieces: `LineTokens` already knows the
-tokens the parser will refuse (a `tight` operator, a `${` without its
-`}`), and a per-line error list kept beside `Lines.starts` follows
-edits by the same change log.
+Not done: Zig and the other languages; italics. (Until 2026-12-12 the
+start state carried only "inside a string", so the lines of a
+multi-line list after the first read as commands. It is now a
+`LineState` of four bytes: inside a string or not, the brackets open,
+and which of them are `[`; a line whose innermost open bracket is a
+`[` starts with an item. The cache's early stop compares the whole
+state, so closing a list early re-walks the lines it took back out.)
 
 Lesson: an early stop is only as good as the value it stops against.
 The cost test was first written expecting a keystroke just after
@@ -12637,6 +12637,111 @@ starts below the screen were never computed, and stopping on a match
 with a placeholder would have been luck, not knowledge. So the cost
 claim is two-part (the view until the walk has seen the end, a line
 after), and the test now says so.
+
+**The Editor checks msh (as built, 2026-12-12).** An `.msh` document
+is checked after a pause in typing; each problem is underlined, marked
+in the gutter, said in the status line when the caret is on its line,
+and reached with F8 / Shift F8. Stage A of ROADMAP's queued item 4
+(parse errors); completion, unit files and the deeper lints follow,
+with the owner's decisions recorded there.
+
+*Where the parse runs, and why not in the Editor.* What a fault costs
+decides it. An unsaved edit exists in one place: the tab's
+`core.Editor` (`user/medit.zig`, `Tab.ed`), in the Editor's own pool.
+The document broker (`filepicker`) holds the selected file's authority
+and answers `load`, `save` and `save_as`; it keeps no draft between
+saves (`shared/filepicker.zig`). The Editor's panic handler is
+`usys.exit(255)`, and a fault is the kernel killing the domain: either
+way every unsaved tab goes with it. And the parser recursed with no
+bound, so a line of `((((…` would take any domain that parsed it past
+its stack. So the parse runs in a domain of its own: `mshcheck`
+(`user/mshcheck.zig`), a lazy session unit holding nothing but its
+channel and the log, given to the Editor as `{ tag: check, unit:
+mshcheck, optional: true }` (an Editor whose checker cannot start
+edits unchecked and says so once). The Editor registers for a badged
+channel and attaches a buffer of 68 pages (`shared/check.zig`, the
+clipboard's model); a check copies the text to its start and gets back
+up to 64 records of 128 bytes (bytes `start..end`, severity, a message
+cut to 118 bytes on a character's edge). When the checker's domain
+dies, the Editor's next call comes back refused: it says "Checking
+stopped: the msh checker ended. Your edits are safe." and checks no
+more. Init leaves the unit down (no restart budget) until the next
+Editor's give starts it again; this Editor's give was to the instance
+that is gone, and it holds no front channel to ask for a new one. The
+drill makes the fault real: its checker (unit `arg: 1`) stores to an
+unmapped page when a text holds `#!fault-drill`, with that line typed
+and unsaved; the Editor takes more typing and saves all of it (18 +
+17 bytes). What is not covered: the call is synchronous, so a checker
+that hung would hold the window (no edit lost) until it was stopped.
+The parse is bounded in depth and in tokens read, which ends every
+loop of the parser; only a lexer loop that failed to advance could.
+
+*The check* (`mshl.check(arena, src)`) parses the whole text as a
+program and returns every refusal with the bytes it is about. The
+parser now records where (`Parser.syntax`: the token read last,
+`tok_start..tok_end`; a refusal inside a string points at its own `${`
+or `$name` by `syntaxAt`), which the interpreter's messages never had.
+After a refusal the parse begins again at the next line that starts
+in code with no bracket open (`LineState.top`, from the same
+`LineTokens` walk the colouring uses), so one broken statement spoils
+only itself: two broken lines are two problems, and a broken line
+inside a list is one problem for the whole list. Then the lexer's own
+refusals (`TokenSpan.refused`: an operator glued to the value before
+it, a `${` with no `}` on its line) are added where no parse reached
+them. Bounds: `max_nesting` (64) on every recursion of the parser
+(`deeper`: a bracket, a block, `not`, a unary minus, an `else if`
+link, a shape, a pattern), on the interpreter's own path too, so the
+shell refuses what used to overflow its stack; and a budget of 16
+tokens a byte (a check that runs out says so as a warning). The arena
+is reset for each check: the checker's is a fixed 12 MiB region.
+
+*Cost* (host, a 5,000-line 277 KB file): one parse reads 60,001
+tokens and 7.9 MB of arena. Stack (measured by the host test from
+frame addresses): a level of nesting cost 3 KB in ReleaseSafe, a third
+of it `primary`'s frame, which held every arm's `Node` temporaries;
+with the arms as functions of their own it is 2 KB, 128 KB for the
+whole bound, inside the 256 KiB a domain gets by default. A Debug
+build costs 11 KB a level; the checker asks for 1 MiB.
+
+*In the Editor.* `syntax.Lines.sync` now hands back the splices it
+read (`Synced`) and counts edits; the Editor notes when the count last
+moved, and on its 250 ms tick checks once it has stood still for 400
+ms. Marks (`lib/diag.zig`, 64 per tab, fixed storage) are made from
+the answer by walking the checked text's line ends the way the buffer
+splits them (LF, CRLF, a lone CR), and follow the same splices until
+the next check: a mark below an edit moves with it, one on a line a
+splice replaced stays on the splice's first line (the log does not
+say where in it the text went; the next check does). An error is a
+solid underline and a filled dot in the gutter, a warning a dashed
+underline and a ring, so the shape says which as well as the colour
+(`diag_err`, `diag_warn`: each 3:1 on the ground and on the gutter's
+surface, neither `primary` nor `focus`; lowest light warning 4.7:1).
+F8 and Shift F8 are seat keys 217 and 218 (`shared/keyboard.zig`),
+going round the document's end and announced as "Problem 2 of 3, line
+14: …". Only `.msh` documents are checked, by the rule the colouring
+uses. Stage A has no warnings of its own; the drawing and the
+protocol carry them for the lints to come.
+
+*The drill* (`editor`) reopens `editor-lines.msh` (`x(y`, `x(y`, `#
+one(a)`): one problem, `')' expected` at the end of line 1, the second
+line inside the first's bracket; F8 goes there, a `)` moves the
+problem to line 2, F8 and another `)` clear it. Two lines `let a =
+$b*2` and `let c = $d*3` are two problems; Shift F8 from the end goes
+to the second; deleting both clears them. Then the fault above. Under
+its test flag the Editor logs `editor: problems N first=L:C MSG`,
+`editor: underlines N TITLE` and `editor: problem I/N line L`;
+screendumps `editor-diag.ppm` and `editor-diag2.ppm`.
+
+Lessons. A `}` that closes nothing ended the program: `program()`
+stops at a `}` for the block that called it, and at the top nothing
+looked at what followed, so a stray brace silently dropped the rest of
+a script. The top level (`Parser.top`) now refuses it; all 333 `.msh`
+files in the tree check clean. The parser's stack is a frame per
+grammar rule per level, and the largest frame was the one every level
+passes through; measure it (frame addresses in a host test) rather
+than guess a bound. The runner's `typeText` returned false with no
+word for a character it had no key for (`*` before, `#` now); it now
+says which.
 
 The editor has **no filesystem view**. The session's `filepicker` unit owns
 its home view and draws Open/Save dialogs with folder browsing and filename

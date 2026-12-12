@@ -38,6 +38,13 @@ pub const Palette = struct {
     syn_variable: u32, // `$name`, and a name a `let` binds
     syn_operator: u32, // operators, brackets, `${ }`
     syn_name: u32, // a command, a function a `def` names, a record key
+    // A problem in source text: the underline under it and the gutter
+    // mark beside it (filled for an error, hollow for a warning, so the
+    // shape says which as well as the colour). Marks, not text: 3:1
+    // against `bg` (WCAG's bar for a graphic), and neither is `primary`
+    // or `focus`, so a problem never reads as the selection or the caret.
+    diag_err: u32,
+    diag_warn: u32,
     border_w: usize, // outline thickness (thicker at high contrast)
     focus_w: usize, // focus-ring thickness
 };
@@ -82,6 +89,8 @@ pub fn resolve(theme: Theme, contrast: Contrast, cmode: ColorMode) Palette {
             .syn_variable = 0xe5c07b,
             .syn_operator = 0x56c1cc,
             .syn_name = 0x6cb6ff,
+            .diag_err = if (cb) 0xff8a3d else 0xff6b6b,
+            .diag_warn = if (cb) 0xf0e442 else 0xe6b422,
             .border_w = 1,
             .focus_w = 3,
         },
@@ -108,6 +117,8 @@ pub fn resolve(theme: Theme, contrast: Contrast, cmode: ColorMode) Palette {
             .syn_variable = 0x8a5a00,
             .syn_operator = 0x0f6f78,
             .syn_name = 0x1d4fc4,
+            .diag_err = if (cb) 0xb34400 else 0xc8221e,
+            .diag_warn = if (cb) 0x7d6a00 else 0x946200,
             .border_w = 1,
             .focus_w = 3,
         },
@@ -139,6 +150,8 @@ pub fn resolve(theme: Theme, contrast: Contrast, cmode: ColorMode) Palette {
         p.syn_variable = if (dark) 0xffff66 else 0x5c4400;
         p.syn_operator = if (dark) 0x66ffff else 0x005560;
         p.syn_name = if (dark) 0x8cc8ff else 0x0000c0;
+        p.diag_err = if (cb) (if (dark) 0xff7b29 else 0xa33a00) else (if (dark) 0xff4d4d else 0xc00000);
+        p.diag_warn = if (cb) (if (dark) 0xf0e442 else 0x6b5a00) else (if (dark) 0xffb000 else 0x7a5000);
         p.border_w = 2;
         p.focus_w = 5;
     }
@@ -209,6 +222,24 @@ test "source colours are body text: legible on the ground, apart from each other
         }
     }
     try std.testing.expectEqual(@as(u32, 2100), contrast100(0x000000, 0xffffff));
+}
+
+test "problem marks: legible as marks on the ground, apart from the selection, the caret and each other" {
+    inline for (.{ Theme.dark, Theme.light }) |theme| {
+        inline for (.{ Contrast.normal, Contrast.high }) |contrast| {
+            inline for (.{ ColorMode.default, ColorMode.cb_safe }) |cmode| {
+                const p = resolve(theme, contrast, cmode);
+                for ([_]u32{ p.diag_err, p.diag_warn }) |ink| {
+                    // WCAG's 3:1 for a graphic that carries meaning, on the
+                    // window ground and on the gutter's surface.
+                    try std.testing.expect(contrast100(ink, p.bg) >= 300);
+                    try std.testing.expect(contrast100(ink, p.surface) >= 300);
+                    try std.testing.expect(ink != p.primary and ink != p.focus and ink != p.bg);
+                }
+                try std.testing.expect(p.diag_err != p.diag_warn);
+            }
+        }
+    }
 }
 
 test "colourblind-safe accents avoid a red/green cue and shade clamps" {

@@ -9,6 +9,7 @@ const wf = @import("windowframe.zig");
 const ui = @import("widgets.zig");
 const boot = @import("boot.zig");
 const clip = @import("clipboard.zig");
+const checker = @import("checker.zig");
 const document = @import("document.zig");
 const Document = document.Client;
 const strip = @import("tabstrip.zig");
@@ -52,6 +53,15 @@ const Tab = struct {
     /// Syntax colouring's line starts, kept from the buffer's change log
     /// (lib/syntax.zig): paint only, never the text.
     lines: ml.syntax.Lines = .{},
+    /// What the last check of an msh document found (lib/diag.zig),
+    /// moved by the same change log until the next check replaces it.
+    marks: ml.diag.Marks = .{},
+    /// `lines.edits` when the text was last checked (null: never), the
+    /// last value seen, and when it was seen to move: a check waits for
+    /// a pause in typing (`pause_ms`), never a keystroke.
+    checked_edits: ?u64 = null,
+    seen_edits: u64 = 0,
+    edits_at: u64 = 0,
     fn title(self: *const Tab) []const u8 {
         if (self.doc) |*d| {
             const path = d.title();
@@ -218,6 +228,142 @@ fn drawLine(index: usize, y: usize) void {
         wf.fillRect(area.x + gutter + (col - active.left) * cell, y, cell, line_h, wf.pal.primary);
     };
 }
+
+// ------------------------------------------------------------ diagnostics
+
+/// How long the text must stand still before it is checked: a pause in
+/// typing, one or two of the window's 250 ms ticks.
+const pause_ms = 400;
+/// The gutter's room for a problem's mark, left of the line numbers.
+fn markRoom() usize {
+    return if (diagnosing()) line_h / 2 + 10 else 0;
+}
+/// Problems are looked for in an msh document (by its name, as the
+/// colouring goes); without a checker the Editor says so once (`runCheck`).
+fn diagnosing() bool {
+    return active.lines.syntax == .msh;
+}
+fn diagInk(sev: ml.diag.Severity) u32 {
+    return if (sev == .err) wf.pal.diag_err else wf.pal.diag_warn;
+}
+/// A problem's mark in the gutter: filled for an error, a ring for a
+/// warning, so the shape says which as well as the colour.
+fn drawMark(y: usize, sev: ml.diag.Severity) void {
+    const d = @max(6, line_h * 2 / 5);
+    const x = area.x + 6;
+    const top = y + (line_h -| d) / 2;
+    wf.fillRoundRect(x, top, d, d, d / 2, diagInk(sev));
+    if (sev == .warn) {
+        const t = @max(2, d / 4);
+        wf.fillRoundRect(x + t, top + t, d - 2 * t, d - 2 * t, (d - 2 * t) / 2, wf.pal.surface);
+    }
+}
+/// Underlines drawn in the last frame, for the drill's log line.
+var frame_underlines: usize = 0;
+var logged_underlines: struct { tab: ?*Tab, count: usize } = .{ .tab = null, .count = 0 };
+/// The underline under a problem's bytes on line `index`: solid for an
+/// error, dashed for a warning. A problem at a line's end (or the
+/// text's) is one cell wide there.
+fn drawUnderlines(index: usize, y: usize) void {
+    const s = active.ed.buffer.lineSlice(index);
+    const thick: usize = wf.pal.border_w + 1;
+    for (active.marks.slice()) |*m| {
+        if (m.line != index) continue;
+        const b0 = @min(m.col, s.len);
+        const b1 = @min(@max(m.end, m.col), s.len);
+        const c0 = visualCol(s, b0);
+        const c1 = @max(c0 + 1, visualCol(s, b1));
+        if (c1 <= active.left or c0 >= active.left + cols()) continue;
+        const v0 = @max(c0, active.left) - active.left;
+        const v1 = @min(c1, active.left + cols()) - active.left;
+        const x = area.x + gutter + v0 * cell;
+        const w = (v1 - v0) * cell;
+        const yy = y + line_h -| thick;
+        if (m.severity == .err) {
+            wf.fillRect(x, yy, w, thick, diagInk(m.severity));
+        } else {
+            const dash = @max(2, cell / 2);
+            var at: usize = 0;
+            while (at < w) : (at += dash * 2) wf.fillRect(x + at, yy, @min(dash, w - at), thick, diagInk(m.severity));
+        }
+        frame_underlines += 1;
+    }
+}
+/// Said once when checking cannot happen, so a missing diagnostic is
+/// never taken for a sound document.
+var told_unavailable = false;
+fn checkDue() bool {
+    if (!diagnosing() or active.checked_edits == active.seen_edits) return false;
+    return usys.nowMs() -| active.edits_at >= pause_ms;
+}
+/// Hand a copy of the text to the checker and pin what it found to the
+/// lines. The text never leaves this domain any other way, and nothing
+/// is parsed here: whatever the parser meets, a fault ends the
+/// checker's domain, not this one, which holds the unsaved edits.
+fn runCheck() void {
+    const tab = active;
+    tab.marks.follow(tab.lines.sync(&tab.ed.buffer, ml.syntax.forName(tab.title())));
+    tab.checked_edits = tab.lines.edits;
+    tab.seen_edits = tab.lines.edits;
+    if (checker.authority == 0 or checker.lost) {
+        tab.marks.clear();
+        if (!told_unavailable) {
+            told_unavailable = true;
+            status(if (checker.lost) "Checking stopped: the msh checker ended. Your edits are safe." else "This Editor has no msh checker: problems are not shown.");
+            warn("editor: no msh checker; diagnostics off", .{});
+        }
+        return;
+    }
+    const text = tab.ed.contentAlloc(pool.allocator()) catch return;
+    defer pool.allocator().free(text);
+    const answer = checker.check(text) catch |e| {
+        tab.marks.clear();
+        switch (e) {
+            error.CheckerLost => {
+                told_unavailable = true;
+                status("Checking stopped: the msh checker ended. Your edits are safe.");
+                warn("editor: the msh checker is gone; diagnostics off", .{});
+            },
+            error.TooLarge, error.OutOfMemory => status("This document is too large to check."),
+            else => warn("editor: check refused: {s}", .{@errorName(e)}),
+        }
+        return;
+    };
+    tab.marks.clear();
+    var loc: ml.diag.Locator = .{ .text = text };
+    // The checker is trusted with nothing: what it wrote is clamped to
+    // the record, and a message that is not UTF-8 is not shown as text.
+    for (answer.records) |*r| {
+        const msg = r.msg[0..@min(r.len, r.msg.len)];
+        _ = tab.marks.add(&loc, r.start, r.end, if (r.severity == 1) .warn else .err, if (std.unicode.utf8ValidateSlice(msg)) msg else "(the checker's message was not text)");
+    }
+    if (test_mode) {
+        if (tab.marks.count == 0) {
+            log("editor: problems 0 {s}", .{tab.title()});
+        } else {
+            const m = &tab.marks.slice()[0];
+            log("editor: problems {d} first={d}:{d} {s}", .{ tab.marks.count, m.line + 1, m.col + 1, m.text() });
+        }
+    }
+}
+/// F8 / Shift F8: the caret to the next or previous problem, said in the
+/// status line.
+fn gotoProblem(forward: bool) void {
+    if (!diagnosing()) return status("Problems are shown for msh documents.");
+    if (checker.authority == 0 or checker.lost) return status("This Editor has no msh checker: problems are not shown.");
+    const marks = &active.marks;
+    const i = marks.step(active.ed.cursor.line, active.ed.cursor.col, forward) orelse return status("No problems found.");
+    const m = &marks.slice()[i];
+    const line = @min(m.line, active.ed.buffer.lineCount() - 1);
+    const s = active.ed.buffer.lineSlice(line);
+    var col = @min(m.col, s.len);
+    while (col > 0 and col < s.len and s[col] & 0xc0 == 0x80) col -= 1;
+    active.ed.setCursor(.{ .line = line, .col = col }, false);
+    reveal();
+    var b: [200]u8 = undefined;
+    status(std.fmt.bufPrint(&b, "Problem {d} of {d}, line {d}: {s}", .{ marks.ordinal(i), marks.count, line + 1, m.text() }) catch "");
+    log("editor: problem {d}/{d} line {d}", .{ marks.ordinal(i), marks.count, line + 1 });
+}
 fn publishMenu() void {
     const menu = shared.menus;
     var enabled = menu.offered(.editor);
@@ -291,18 +437,25 @@ fn render() void {
     }
     const status_h = wf.lineOf(wf.R_UI) + 20;
     area = .{ .x = 0, .y = y, .w = wf.win_w, .h = wf.win_h -| status_h -| y };
+    // Colour by the document's name, as the comment syntax goes: a
+    // document saved under a `.msh` name is coloured from then on. The
+    // same change log moves the problems' marks, and says when the text
+    // last changed (a check waits for it to stand still).
+    active.marks.follow(active.lines.sync(&active.ed.buffer, ml.syntax.forName(active.title())));
+    if (active.lines.edits != active.seen_edits) {
+        active.seen_edits = active.lines.edits;
+        active.edits_at = usys.nowMs();
+    }
     var number: [24]u8 = undefined;
     const digits = std.fmt.bufPrint(&number, "{d}", .{active.ed.buffer.lineCount()}) catch "1";
-    gutter = wf.strW(mono, digits) + 24;
+    gutter = wf.strW(mono, digits) + 24 + markRoom();
     if (active.needs_reveal) {
         reveal();
         active.needs_reveal = false;
     }
     active.top = @min(active.top, active.ed.buffer.lineCount() - 1);
-    // Colour by the document's name, as the comment syntax goes: a
-    // document saved under a `.msh` name is coloured from then on.
-    active.lines.sync(&active.ed.buffer, ml.syntax.forName(active.title()));
     frame_ink_count = 0;
+    frame_underlines = 0;
     wf.fillRect(area.x, area.y, gutter - 8, area.h, wf.pal.surface);
     wf.clip_x0 = area.x;
     wf.clip_y0 = area.y;
@@ -314,6 +467,10 @@ fn render() void {
         const ns = std.fmt.bufPrint(&number, "{d}", .{idx + 1}) catch "";
         wf.drawStr(area.x + gutter - 16 - wf.strW(mono, ns), yy, mono, ns, wf.pal.text_muted, wf.pal.surface);
         drawLine(idx, yy);
+        if (diagnosing()) {
+            if (active.marks.onLine(idx)) |m| drawMark(yy, m.severity);
+            drawUnderlines(idx, yy);
+        }
     }
     if (wf.win_focused and !active.finding and pending == .none and active.ed.cursor.line >= active.top and active.ed.cursor.line < active.top + rows()) {
         const col = visualCol(active.ed.buffer.lineSlice(active.ed.cursor.line), active.ed.cursor.col);
@@ -324,14 +481,24 @@ fn render() void {
         logged_inks = .{ .tab = active, .syntax = active.lines.syntax, .count = frame_ink_count };
         log("editor: ink syntax={s} colours={d} {s}", .{ @tagName(active.lines.syntax), frame_ink_count, active.title() });
     }
+    if (test_mode and (logged_underlines.tab != active or logged_underlines.count != frame_underlines)) {
+        logged_underlines = .{ .tab = active, .count = frame_underlines };
+        log("editor: underlines {d} {s}", .{ frame_underlines, active.title() });
+    }
     if (active.ed.buffer.lineCount() > rows() and area.h > 0) {
         const thumb = @max(16, area.h * rows() / active.ed.buffer.lineCount());
         const off = (area.h -| thumb) * active.top / @max(1, active.ed.buffer.lineCount() - 1);
         wf.fillRoundRect(area.x + area.w - 5, area.y + off, 4, thumb, 2, wf.pal.text_muted);
     }
     wf.fillRect(0, wf.win_h - status_h, wf.win_w, 1, wf.pal.border);
-    var foot: [200]u8 = undefined;
+    var foot: [400]u8 = undefined;
     const read_only = if (selected_document) |d| d.read_only else false;
+    // The caret line's problem comes first: what is wrong where you are.
+    var said: [160]u8 = undefined;
+    const problem: []const u8 = if (!diagnosing()) "" else if (active.marks.onLine(active.ed.cursor.line)) |m|
+        (std.fmt.bufPrint(&said, "{s}: {s}   ·   ", .{ if (m.severity == .err) "Error" else "Warning", m.text() }) catch "")
+    else
+        "";
     // The cursor line's terminator is named when it is not LF: a file
     // that mixes them (HL7: CR between segments) shows which is which.
     const eol: []const u8 = switch (active.ed.buffer.eolAt(active.ed.cursor.line)) {
@@ -339,7 +506,7 @@ fn render() void {
         .crlf => "   ·   CRLF",
         .lf, .none => "",
     };
-    const text = if (active.message_len > 0) active.message[0..active.message_len] else std.fmt.bufPrint(&foot, "{s}Ln {d}, Col {d}   ·   UTF-8{s}   ·   {d} lines", .{ if (read_only) "Read-only · " else "", active.ed.cursor.line + 1, visualCol(active.ed.buffer.lineSlice(active.ed.cursor.line), active.ed.cursor.col) + 1, eol, active.ed.buffer.lineCount() }) catch "UTF-8";
+    const text = if (active.message_len > 0) active.message[0..active.message_len] else std.fmt.bufPrint(&foot, "{s}{s}Ln {d}, Col {d}   ·   UTF-8{s}   ·   {d} lines", .{ problem, if (read_only) "Read-only · " else "", active.ed.cursor.line + 1, visualCol(active.ed.buffer.lineSlice(active.ed.cursor.line), active.ed.cursor.col) + 1, eol, active.ed.buffer.lineCount() }) catch "UTF-8";
     wf.drawStrTrunc(pad, wf.win_h - status_h + 10, wf.R_UI, text, wf.win_w -| pad * 2, wf.pal.text_muted, wf.pal.bg);
     if (pending != .none) {
         const mw = @min(wf.win_w -| 32, @as(usize, 620));
@@ -495,6 +662,7 @@ fn pollHandoff() bool {
 fn removeActive() void {
     const old = active;
     logged_inks.tab = null; // its address may come back as another tab's
+    logged_underlines.tab = null;
     _ = tabs.orderedRemove(active_index);
     _ = tab_items.orderedRemove(active_index);
     if (old.doc) |*d| d.deinit();
@@ -685,6 +853,12 @@ fn key(ch: u8) void {
     }
     if (ch == k.find or ch == k.replace) {
         openFind(ch == k.replace);
+        return;
+    }
+    if (ch == k.next_problem or ch == k.previous_problem) {
+        active.finding = false;
+        active.replacing = false;
+        gotoProblem(ch == k.next_problem);
         return;
     }
     if (active.finding) {
@@ -948,6 +1122,8 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     authority = setup.cap(.picker);
     receiver = setup.cap(.documents);
     clip.authority = setup.cap(.clip);
+    checker.authority = setup.cap(.check);
+    if (checker.authority == 0) log("editor: no msh checker given; msh documents are not checked", .{});
     if (test_mode) {
         document.probeQueueAuthority(authority) catch {
             warn("editor: handoff authority FAILED", .{});
@@ -1027,6 +1203,10 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             if (wf.refreshFontMetrics()) {
                 _ = wf.refreshAppearance();
                 for (tabs.items) |tab| tab.needs_reveal = true;
+            } else if (pending == .none and checkDue()) {
+                // The tick: an msh document whose text has stood still
+                // for a pause is checked (never per keystroke).
+                runCheck();
             } else repaint = false;
         } else if (ev.kind == 1) pointer(ev) else key(ev.ch);
         // Finish the event on its original tab before adopting a handoff. A

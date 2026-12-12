@@ -13,6 +13,7 @@ const std = @import("std");
 /// name it.
 pub const dt = @import("dt");
 pub const picker = @import("filepicker.zig");
+pub const check = @import("check.zig");
 pub const apps = @import("apps.zig");
 pub const menus = @import("menus.zig");
 pub const keyboard = @import("keyboard.zig");
@@ -984,6 +985,9 @@ pub const ImageId = enum(u64) {
     /// Tried for one boot only (`try=hvs`); with arg bit 0 on a software
     /// model of the controller, for the QEMU drill.
     hvsdrv = 73,
+    /// The msh checker: reads a copy of a document's text and says what
+    /// is wrong with it (shared/check.zig), for the Editor.
+    mshcheck = 74,
 };
 
 /// Services init knows how to activate. Discovery is by protocol id over
@@ -1595,9 +1599,14 @@ pub const CapTag = enum(u64) {
     /// display driver, which waits on the system volume that the screen
     /// itself asks the passphrase for). A `BootReq.cap` on it is init's.
     late = 56,
+    /// The msh checker's channel (mshcheck, `check.Req`): the Editor
+    /// hands it a copy of a document's text and gets back what is wrong
+    /// with it, so a parser fault ends the checker, never the domain
+    /// holding the unsaved text.
+    check = 57,
 };
 
-pub const cap_tag_count = 57;
+pub const cap_tag_count = 58;
 
 /// The display controller's driver (user/hvsdrv.zig), asked by the
 /// compositor over a `flip` cap. Three words a message.

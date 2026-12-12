@@ -2831,6 +2831,9 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     _ = q.screendump(check_dir ++ "/editor-lines.ppm");
     if (!q.chord("meta_l", "s")) return false;
     if (!try waitLogN(log_path, "editor: saved editor-lines.msh", 2, "the commented document did not save", spec, polls)) return false;
+    // The tab that saved it was checked too (it is an `.msh` from its
+    // first save): the reopened one's marks are counted from here.
+    const underlined_before = std.mem.count(u8, readLog(log_path), "editor: underlines 1 editor-lines.msh");
     if (!q.chord("meta_l", "o")) return false;
     if (!try waitLogN(log_path, "chooser: open dialog", 5, "the line-commands document could not be reopened", spec, polls)) return false;
     if (!q.chord("meta_l", "a") or !q.typeText("editor-lines.msh") or !q.sendKey("ret")) return false;
@@ -2843,6 +2846,63 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // command, a bracket and a command, `# one(a)` a comment.
     if (!try waitEditorInk(log_path, "msh", "editor-lines.msh", 2, 12, "a .msh document was not drawn in syntax colours", spec, polls)) return false;
     _ = q.screendump(check_dir ++ "/editor-syntax.ppm");
+    // Diagnostics: the msh checker (its own domain, handed a copy of the
+    // text after a pause in typing) finds `x(y` unclosed. Its `(` is
+    // still open on the next line, so the whole document is one
+    // statement and one problem, at the end of line 1.
+    if (!try waitLogN(log_path, "editor: underlines 1 editor-lines.msh", underlined_before + 1, "the reopened document's problem was not underlined", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: problems 1 first=1:4 ')' expected", 1, "the checker did not find the unclosed `(`", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-diag.ppm");
+    // F8 takes the caret to it; closing the bracket moves the problem to
+    // line 2, and F8 again and a second `)` clear it.
+    if (!q.sendKey("f8")) return false;
+    if (!try waitLogN(log_path, "editor: problem 1/1 line 1", 1, "F8 did not go to the problem", spec, polls)) return false;
+    if (!q.typeText(")")) return false;
+    if (!try waitLogN(log_path, "editor: problems 1 first=2:4 ')' expected", 1, "the fixed line was not checked again after the pause", spec, polls)) return false;
+    if (!q.sendKey("f8")) return false;
+    if (!try waitLogN(log_path, "editor: problem 1/1 line 2", 1, "F8 did not go to the next problem", spec, polls)) return false;
+    const clear_before = std.mem.count(u8, readLog(log_path), "editor: underlines 0 editor-lines.msh");
+    if (!q.typeText(")")) return false;
+    if (!try waitLogN(log_path, "editor: problems 0 editor-lines.msh", 1, "the fixed document still had a problem", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: underlines 0 editor-lines.msh", clear_before + 1, "a fixed problem was still underlined", spec, polls)) return false;
+    // Two broken lines are two problems: one refusal spoils only its own
+    // statement. Shift F8 from the end goes back to the second.
+    if (!q.chord("meta_l", "down") or !q.sendKey("ret") or !q.typeText("let a = $b*2") or !q.sendKey("ret") or !q.typeText("let c = $d*3")) return false;
+    if (!try waitLogN(log_path, "editor: problems 2 first=4:11 `*` needs a space", 1, "two broken lines were not two problems", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-diag2.ppm");
+    if (!q.chord("shift", "f8")) return false;
+    if (!try waitLogN(log_path, "editor: problem 2/2 line 5", 1, "Shift F8 did not go back to the second problem", spec, polls)) return false;
+    // Taking both lines out clears them; the fixed document is saved so
+    // the window closes without asking.
+    if (!q.chord2("shift", "meta_l", "k")) return false;
+    sleepMs(100);
+    if (!q.chord2("shift", "meta_l", "k")) return false;
+    if (!try waitLogN(log_path, "editor: problems 0 editor-lines.msh", 2, "deleting the broken lines did not clear their problems", spec, polls)) return false;
+    if (!q.chord("meta_l", "s")) return false;
+    if (!try waitLogN(log_path, "editor: saved editor-lines.msh", 3, "the fixed document did not save", spec, polls)) return false;
+    // A checker that faults costs no edit: the text is only ever lent to
+    // it. A line the drill's checker faults on (its unit's arg) is typed
+    // and left unsaved; the checker's domain dies on a real fault, the
+    // Editor says checking stopped, takes more typing, and saves every
+    // byte of it.
+    const saved_bytes = blk: {
+        const content = readLog(log_path);
+        const key = "editor: saved editor-lines.msh bytes=";
+        const at = std.mem.lastIndexOf(u8, content, key) orelse return sfail(spec, log_path, "no size for the saved document");
+        const rest = content[at + key.len ..];
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        break :blk std.fmt.parseInt(usize, rest[0..end], 10) catch return sfail(spec, log_path, "the saved size is not a number");
+    };
+    if (!q.chord("meta_l", "down") or !q.sendKey("ret") or !q.typeText("#!fault-drill")) return false;
+    if (!try waitLogN(log_path, "mshcheck: faulting on purpose", 1, "the drill's checker did not fault", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: the msh checker is gone; diagnostics off", 1, "the Editor did not notice its checker was gone", spec, polls)) return false;
+    if (!q.typeText(" ok")) return false;
+    sleepMs(100);
+    if (!q.chord("meta_l", "s")) return false;
+    const after = try std.fmt.allocPrint(gpa, "editor: saved editor-lines.msh bytes={d}", .{saved_bytes + "\n#!fault-drill ok".len});
+    defer gpa.free(after);
+    if (!try waitLogN(log_path, after, 1, "an edit made around the checker's fault was lost", spec, polls)) return false;
     // Cmd-W closes one document; the remaining clean tabs stay in the same
     // process until Shift-Cmd-W explicitly closes the complete window.
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
@@ -9162,6 +9222,7 @@ const Qmp = struct {
                 ':' => "semicolon",
                 '_' => "minus",
                 '&' => "7",
+                '#' => "3",
                 '$' => "4",
                 '+' => "equal",
                 '*' => "8",
@@ -9185,7 +9246,12 @@ const Qmp = struct {
                     '[' => "bracket_left",
                     ']' => "bracket_right",
                     '\\' => "backslash",
-                    else => return false,
+                    else => {
+                        // Said, since the drill that asked fails with no
+                        // reason of its own (`*` and `#` were found so).
+                        std.debug.print("runner: typeText has no key for '{c}'\n", .{c});
+                        return false;
+                    },
                 };
                 if (!q.sendKey(qcode)) return false;
             }

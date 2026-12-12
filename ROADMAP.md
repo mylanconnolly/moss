@@ -207,12 +207,49 @@ no 3D GPU work yet):
    Rename, Delete"); what is left is "Files, after the basics" below.
 3. ~~Editor: syntax highlighting for msh, from mshl's own lexer and the
    buffer's change log.~~ Done 2026-12-11 (Landed: "The Editor colours
-   msh"). Left: Zig and the other languages; a multi-line list's
-   lines after the first read as commands (the start state carries
-   only "inside a string"); comments are not italic (the mono face has
-   no italic yet).
-4. Editor: diagnostics and completion. A plan first: the lint and language
-   server run on the host over tree-sitter, which does not run inside moss.
+   msh"). Left: Zig and the other languages; comments are not italic
+   (the mono face has no italic yet). (A multi-line list's lines no
+   longer read as commands: a line's start carries its open brackets
+   since 2026-12-12.)
+4. Editor: diagnostics and completion for msh. **Decided by the owner
+   (2026-12-12):** (1) *Where checking runs*: losing unsaved data is a
+   Very Bad Thing, and the Editor's own domain holds the only copy of
+   an unsaved edit (the document broker keeps nothing between saves),
+   so the parse runs in a domain of its own, `mshcheck`, lent a copy of
+   the text over the `check` give; a parser fault ends that domain,
+   never the Editor's. A nesting bound in the parser is mandatory
+   either way (now `mshl.max_nesting`, on the shell's path too).
+   (2) *Completion is proactive*: it opens as you type (builtins,
+   commands, names in scope), not only on a key or after `$`, since it
+   helps someone learning the language; Ctrl-Space opens it and Esc
+   dismisses it. (3) *Diagnostics wait for a pause in typing*, never
+   per keystroke. (4) *Unit files are in scope*: one shared key list
+   and set of refusals used by init's `parseUnit`, the lint tool and
+   the Editor. (5) Completion lists *all commands, tagged by family*.
+   (6) Completion lists *programs on the store* (`run NAME`, `use
+   NAME`) through an explicit, read-only capability given in the
+   Editor's unit file that lists names only; file paths stay out (the
+   picker owns the file view). (7) *Linting becomes one shared
+   library* used by the host tool and the OS, and the deeper lints
+   (unbound variables, arity, duplicate record keys, non-exhaustive
+   match, unused `let`, ...) follow on it.
+   **Stage A done 2026-12-12** (Landed: "The Editor checks msh"): parse
+   errors with positions and recovery, marks, F8, the checker's domain.
+   Stages left, in order: **B** completion (proactive, as decided;
+   commands by family from `builtinSignature`/`builtin_names` and the
+   command families; names in scope; programs on the store through the
+   new read-only listing give), one completion library shared with the
+   shell's `edComplete` (user/shell.zig, user/lineedit.zig); **C**
+   unit files (the key list and refusals of `parseUnit` made a shared
+   table, checked in the Editor for `conf/units`/`conf/sessiongui`
+   documents and by mshlint); **D** the deeper lints and the unified
+   lint library, with tools/mshlint.zig moved onto it (it runs on
+   tree-sitter today, which does not run inside moss). Also left from
+   stage A: the checker call is synchronous, so a checker that hung
+   (it is bounded in depth and in tokens read, so only a lexer bug
+   could) would hold the Editor's window until it is stopped; and a
+   checker that died stays down for that Editor (its give was to the
+   instance that is gone) until the Editor is started again.
 5. The Pi shows only 1920×1080 on a 4K monitor (the firmware's framebuffer,
    by hypothesis); real modes come with the display-controller driver.
 6. Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
@@ -6240,6 +6277,33 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The Editor checks msh (2026-12-12).** Queued item 4, stage A.
+  The Editor's tabs hold the only copy of an unsaved edit, so nothing
+  is parsed there: a new lazy unit, `mshcheck`, is lent a copy of the
+  text over the `check` give (a buffer the Editor attaches, the
+  clipboard's model) and answers each problem's bytes and message.
+  `mshl.check` reports every refusal by position and begins again at
+  the next line that starts in code with no bracket open, so one
+  broken statement is one problem; the lexer's own refusals (`$a*2`,
+  `${` with no `}`) come too. The Editor checks after a 400 ms pause
+  in typing, underlines the bytes (solid for an error, dashed for a
+  warning), marks the gutter (a dot, a ring), says the caret line's
+  problem in the status line and goes to the next and previous with
+  F8 and Shift F8; marks move with the change log until the next
+  check. Two new theme tokens (`diag_err`, `diag_warn`), each 3:1 on
+  the ground and the gutter in every theme. Bugs found: the parser had
+  no bound on nesting (a line of `(` overflowed the stack of whatever
+  parsed it, the shell included: now refused past 64, and a level's
+  stack cost cut from 3 KB to 2 KB in ReleaseSafe); a `}` that closed
+  nothing ended a program there, and everything after it was never
+  read; a multi-line list's lines were coloured as commands; the
+  runner's `typeText` refused `#` with no word. The `editor` drill
+  types, sees, fixes and clears problems, goes to them with F8, and
+  has the drill's checker fault on purpose (a store to an unmapped
+  page) with an unsaved line in the buffer: the Editor says checking
+  stopped, takes more typing and saves every byte. DESIGN, "The Editor
+  checks msh".
 
 - ✅ **The time before anyone signs in, and the console's
   (2026-12-11; drilled, not yet seen on the board).** On the Pi, set to
