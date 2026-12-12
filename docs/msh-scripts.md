@@ -138,7 +138,11 @@ What init does with the code depends on the unit:
   N times. Out of tries, it is left down and what waits on it is not
   started. The first start's setup is one of these.
 - **Any other unit** is restarted while it has restart budget left,
-  and then left down.
+  and then left down. One with no budget (every app) that exits 0, as
+  an app does when its window is closed, is simply down until it is
+  started again (the dock): `init: unit exited (exit 0); down until it
+  is started again`, an info line, not trouble. A non-zero exit says
+  `init: unit failed (exit N) ...`, a warning.
 - **An `essential` unit** ends the system or the session whatever the
   code was.
 

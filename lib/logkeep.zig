@@ -587,6 +587,8 @@ test "trouble: the lines that say something went wrong, taken from the drills' l
     };
     const no = [_][]const u8{
         "21:27:44.735 [init] init: unit exceeded its restart budget; leaving it down: win-demo",
+        "21:27:44.735 [init] init: unit exited (exit 0); down until it is started again: settings",
+        "21:27:44.735 [init] init: unit exited (exit 0) after its 5 restarts; leaving it down: dock",
         "21:00:25.406 [init] init: power request: restart",
         "+0.057 [info ] tables: 64 domains, 256 threads",
         "21:28:14.210 [mshrun] mshrun: install: refused: not confirmed",

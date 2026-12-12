@@ -1985,7 +1985,16 @@ fn superviseDeaths() void {
             if (u.last_exit != 0) {
                 var why: [96]u8 = undefined;
                 warnLine(std.fmt.bufPrint(&why, "init: unit failed (exit {d}) and has no restarts left; leaving it down: ", .{u.last_exit}) catch "init: unit failed and has no restarts left; leaving it down: ", u.name);
-            } else warnLine("init: unit exceeded its restart budget; leaving it down: ", u.name);
+            } else if (u.max_restarts == 0) {
+                // Closed (an app's window) or done: down until it is
+                // started again (the dock, the front channel). Until
+                // 2026-12-12 this said the unit "exceeded its restart
+                // budget", as a warning, for every app closed.
+                logLine("init: unit exited (exit 0); down until it is started again: ", u.name);
+            } else {
+                var why: [96]u8 = undefined;
+                warnLine(std.fmt.bufPrint(&why, "init: unit exited (exit 0) after its {d} restarts; leaving it down: ", .{u.restarts}) catch "init: unit exited after its restarts; leaving it down: ", u.name);
+            }
             letGo(u);
             tellFailure(u, true);
             continue;
