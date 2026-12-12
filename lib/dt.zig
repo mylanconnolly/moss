@@ -1095,4 +1095,15 @@ test "the Pi 5's tree: what goes through each of its three IOMMUs" {
     const hvs = fdt.deviceByCompatible(&.{"brcm,bcm2712-hvs"}).?;
     try std.testing.expectEqual(@as(u64, 0x10_7c58_0000), hvs.base);
     try std.testing.expectEqual(fdt.deviceByPath("/axi/iommu@5200").?.phandle.?, hvs.iommu.?);
+    // The pixel valves' vertical blank interrupts go to the GIC
+    // directly (SPI 0x65 and 0x6e, level), not through the display's
+    // L2 controller at 0x7c502000 as the HVS's own lines do: the
+    // display driver is given them with the valves (dtsvc).
+    const pv0 = fdt.deviceByPath("/soc@107c000000/pixelvalve@7c410000").?;
+    const pv1 = fdt.deviceByPath("/soc@107c000000/pixelvalve@7c411000").?;
+    try std.testing.expect(pv0.is("brcm,bcm2712-pixelvalve0") and pv1.is("brcm,bcm2712-pixelvalve1"));
+    try std.testing.expectEqual(@as(u64, 0x10_7c41_0000), pv0.base);
+    try std.testing.expectEqual(@as(u64, 0x10_7c41_1000), pv1.base);
+    try std.testing.expectEqual(@as(?u32, 32 + 0x65), pv0.intid);
+    try std.testing.expectEqual(@as(?u32, 32 + 0x6e), pv1.intid);
 }

@@ -122,12 +122,16 @@ const known_paths = [_]KnownPath{
     // 0x1a000 bytes) and its two pixel valves, the first then the
     // second (each one page). The tree marks them disabled, the
     // firmware's word to Linux. Registered so that a unit can be given
-    // them; only the display probe's (hvsprobe.msh, started by hand)
-    // asks, and it maps them read-only. Their interrupts are not
-    // handed over: nothing here waits on one yet.
+    // them: the display probe (hvsprobe.msh, started by hand) maps them
+    // read-only; the display driver's trials (hvs.msh and the others)
+    // hold the HVS and both valves, and take the vertical blank
+    // interrupt of the valve behind the channel they adopt. A valve's
+    // interrupt goes to the GIC directly (SPI 0x65, 0x6e), so it is
+    // handed over with it; the HVS's own lines are behind the display's
+    // L2 controller (0x7c502000), which nothing here drives.
     .{ .path = "/hvs@107c580000", .kind = .hvs },
-    .{ .path = "/soc@107c000000/pixelvalve@7c410000", .kind = .pixelvalve },
-    .{ .path = "/soc@107c000000/pixelvalve@7c411000", .kind = .pixelvalve },
+    .{ .path = "/soc@107c000000/pixelvalve@7c410000", .kind = .pixelvalve, .interrupt = true },
+    .{ .path = "/soc@107c000000/pixelvalve@7c411000", .kind = .pixelvalve, .interrupt = true },
 };
 
 /// RP1's interrupts. RP1 sends its source n as message n (its driver

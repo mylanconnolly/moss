@@ -25,12 +25,14 @@
     # quarter of a second) the question is the built-in 8x16 box.
     { tag: font, unit: fontsvc, optional: true }
     # The display controller's driver, at a boot that tries it (try=hvs,
-    # try=hvs565, try=hvsown or try=hvsiommu; hvs.msh): handed over once the system is up, since
-    # it waits on the system volume this screen asks the passphrase for.
-    # At any other boot neither trial starts and the give is skipped.
+    # try=hvs565, try=hvsown, try=hvsiommu or try=hvspoll; hvs.msh):
+    # handed over once the system is up, since it waits on the system
+    # volume this screen asks the passphrase for. At any other boot no
+    # trial starts and the give is skipped.
     { tag: flip, unit: hvs, late: true, optional: true }
     { tag: flip, unit: hvs565, late: true, optional: true }
     { tag: flip, unit: hvsown, late: true, optional: true }
     { tag: flip, unit: hvsiommu, late: true, optional: true }
+    { tag: flip, unit: hvspoll, late: true, optional: true }
   ]
 }

@@ -18,14 +18,17 @@
 # the list memory, and there is none. The "stray writes" were misreads:
 # a CPU read of list memory while the HVS runs can return the word the
 # HVS is fetching (DESIGN, "Misreads"). It stays in the tree, unused.
+# The vertical blank by the pixel valve's interrupt, as hvs.msh says.
 {
   image:    hvsdrv
   arg:      8
   trial:    hvsown
-  not_with: [hvsprobe, hvs, hvs565, hvsiommu]
+  not_with: [hvsprobe, hvs, hvs565, hvsiommu, hvspoll]
   budget:   { user: 4mb }
   give: [
     { tag: device, device: hvs }
+    { tag: device, device: pixelvalve, optional: true }
+    { tag: device, device: pixelvalve, index: 1, optional: true }
     { tag: view, fs: state/display, ro: false, mkdir: true }
     { tag: firmware, unit: firmware, control: true }
     { tag: hubpost, unit: noticehub, optional: true }

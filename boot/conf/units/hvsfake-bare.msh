@@ -1,9 +1,11 @@
 # The display driver on its model for the `flipbare` drill: as
 # hvsfake (the burst word lost, someone else's words in our lists, the
 # misreads, the reads confined by the model's IOMMU: arg 117 is
-# 1 + 4 + 16 + 32 + 64), but the model's frame counter never stops. `flipfake` drills the revert that a stopped counter
-# brings; `flipbare` drags a window through the flips, and a revert
-# partway would end the flips the drag is there to measure.
+# 1 + 4 + 16 + 32 + 64; the vertical blank by the model's pixel valve's
+# interrupt), but the model's frame counter never stops. `flipfake`
+# drills the revert that a stopped counter brings; `flipbare` drags a
+# window through the flips, and a revert partway would end the flips
+# the drag is there to measure.
 {
   image:  hvsdrv
   arg:    117

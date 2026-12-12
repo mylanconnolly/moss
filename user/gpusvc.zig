@@ -655,6 +655,7 @@ fn flipStart() void {
         if (flip_pitch[0] < fb_w * 2 or flip_len[i] < need) return flipGiveUp("a buffer is too small for the screen");
     }
     if (key_bell == 0) return flipGiveUp("no doorbell for the keep question's clock");
+    flipBell();
     hwPtrTake();
     flip_on = true;
     flip_owed = .{};
@@ -664,6 +665,49 @@ fn flipStart() void {
     presentNow();
     if (!flip_on) return;
     keepAsk();
+}
+
+/// The driver's bell (`FlipReq.bell`): when it sees flips taken at the
+/// display's vertical blank (its pixel valve's interrupt), it hands over
+/// a notification of its own that it signals then, and a thread here
+/// waits on it and rings this loop's doorbell (`shown_bit`), so a flip
+/// in flight is asked about once, when it was taken, and needs no tick.
+/// A driver that polls refuses, and `settle` is asked at each batch and
+/// tick as before.
+const shown_bit: u64 = 8;
+var flip_rings = false;
+var flip_shown_n: u64 = 0;
+var shown_reader_stack: [8 << 10]u8 align(16) = undefined;
+
+fn shownReader(_: u64) callconv(.c) void {
+    while (true) {
+        const w = usys.notifyWait(flip_shown_n);
+        if (w.err != .ok) return;
+        _ = usys.notifySignal(key_bell, shown_bit);
+    }
+}
+
+fn flipBell() void {
+    const r = usys.callTypedCap(shared.FlipReq, shared.FlipResp, flip_chan, .bell, 0);
+    const got = switch (r) {
+        .ok => |x| x,
+        .err => {
+            _ = usys.warn(comp_log, "gpu: the display driver did not answer for its bell: a flip in flight is asked about at each batch and tick");
+            return;
+        },
+    };
+    if (got.rep != .ok or got.cap == 0) {
+        if (got.cap != 0) _ = usys.capDrop(got.cap);
+        _ = usys.log(comp_log, "gpu: the display driver polls for the frame: a flip in flight is asked about at each batch and tick");
+        return;
+    }
+    flip_shown_n = got.cap;
+    if (usys.threadCreate(shownReader, 0, &shown_reader_stack) != .ok) {
+        _ = usys.warn(comp_log, "gpu: no thread for the display driver's bell: a flip in flight is asked about at each batch and tick");
+        return;
+    }
+    flip_rings = true;
+    _ = usys.log(comp_log, "gpu: told by the display driver's bell at the vertical blank that shows each flip: no tick while one is in flight");
 }
 
 fn flipGiveUp(why: []const u8) void {
@@ -2865,8 +2909,11 @@ fn parkReader(badge: u64, token: u64, tick_ticks: u64) void {
 fn refreshTicks() void {
     var want: u64 = if (preview_deadline != 0) 1 else 0;
     // A frame owed to the flips comes back within a tick; the keep
-    // question's countdown four times a second.
-    if (flip_on and (flip_pending or flip_inflight != null or hw_ptr == .asking or drag_held)) want = 1;
+    // question's countdown four times a second. With the driver's bell
+    // a flip in flight is told when taken, and a frame owed meanwhile
+    // goes out then: no tick for either.
+    const flight = flip_pending or flip_inflight != null;
+    if (flip_on and ((flight and !flip_rings) or hw_ptr == .asking or drag_held)) want = 1;
     if (keep_state == .asking) {
         const t = usys.msToTicks(250);
         if (want == 0 or t < want) want = t;

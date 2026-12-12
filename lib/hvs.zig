@@ -445,6 +445,174 @@ pub fn timing(w: []const u32) Timing {
     };
 }
 
+// ------------------------------------------------------ the vertical blank
+
+/// A pixel valve's interrupt bits (vc4_regs.h `PV_INT_*`), one per
+/// event, in the order a frame meets them (sync, back porch, active,
+/// front porch; the horizontal ones each line). The same bit in
+/// `pv_inten` enables the event and in `pv_intstat` says it happened;
+/// INTSTAT is cleared a bit at a time by writing that bit
+/// (vc4_crtc_irq_handler writes `PV_INT_VFP_START` back).
+pub const pv_int_hsync_start: u32 = 1 << 0;
+pub const pv_int_hbp_start: u32 = 1 << 1;
+pub const pv_int_hact_start: u32 = 1 << 2;
+pub const pv_int_hfp_start: u32 = 1 << 3;
+pub const pv_int_vsync_start: u32 = 1 << 4;
+pub const pv_int_vbp_start: u32 = 1 << 5;
+pub const pv_int_vact_start: u32 = 1 << 6;
+pub const pv_int_vfp_start: u32 = 1 << 7;
+pub const pv_int_vfp_end: u32 = 1 << 8;
+pub const pv_int_vid_idle: u32 = 1 << 9;
+/// The one interrupt the display driver enables, as vc4's
+/// `vc4_crtc_enable_vblank` does: the start of the vertical front porch,
+/// just after a frame's last active line has gone out, which is where
+/// vc4 looks for the HVS running the list a flip installed
+/// (`vc4_crtc_handle_page_flip`).
+pub const pv_vblank_bit: u32 = pv_int_vfp_start;
+
+/// How long the interrupt is watched before the first list is written:
+/// about fifteen frames, to hold it to the HVS's own frame counter.
+pub const vblank_try_ms: u64 = 250;
+/// While flipping, no vertical blank for this long ends the try (its
+/// interrupt is how a flip is seen taken).
+pub const vblank_lost_ms: u64 = 250;
+
+/// The vertical blanks since the last costs' line.
+pub const VblankStats = struct {
+    irqs: u32 = 0,
+    /// The line rose and INTSTAT did not hold the vertical blank's bit.
+    not_ours: u32 = 0,
+    /// Frames the HVS counted between two interrupts, past one.
+    missed: u32 = 0,
+    /// Interrupts with the HVS's frame counter where it was at the last.
+    still: u32 = 0,
+    line_min: u32 = std.math.maxInt(u32),
+    line_max: u32 = 0,
+    line_sum: u64 = 0,
+    us_sum: u64 = 0,
+    us_max: u64 = 0,
+
+    /// What an interrupt cost the driver, from its wake to its ack.
+    pub fn handled(s: *VblankStats, us: u64) void {
+        s.us_sum +|= us;
+        s.us_max = @max(s.us_max, us);
+    }
+
+    /// "N irqs (R.r/s), missed M, counter still S, not ours X; HVS line
+    /// at irq a/b/c; handled D/E us; flips seen at irq K (1st/2nd/3rd+
+    /// after lptrs p/q/r)": interrupts and their rate; frames the HVS
+    /// counted past one between two; interrupts with its counter still;
+    /// rises without our bit; the line it composed when one came
+    /// (min/avg/max); the handling's avg/max; and from the flips'
+    /// `Stats`, buffer flips seen taken at an interrupt and at which one
+    /// after their write. Short: the log takes 256 bytes a line.
+    pub fn write(s: *const VblankStats, out: *std.Io.Writer, span_ms: u64, flips: *const Stats) void {
+        const rate10 = if (span_ms == 0) 0 else @as(u64, s.irqs) * 10_000 / span_ms;
+        const lavg = if (s.irqs == 0) 0 else s.line_sum / s.irqs;
+        const uavg = if (s.irqs == 0) 0 else s.us_sum / s.irqs;
+        out.print("{d} irqs ({d}.{d}/s), missed {d}, counter still {d}, not ours {d}; HVS line at irq {d}/{d}/{d}; handled {d}/{d} us; flips seen at irq {d} (1st/2nd/3rd+ after lptrs {d}/{d}/{d})", .{
+            s.irqs,   rate10 / 10,     rate10 % 10,       s.missed,          s.still,           s.not_ours, if (s.irqs == 0) 0 else s.line_min, lavg, s.line_max, uavg,
+            s.us_max, flips.at_vblank, flips.vb_after[0], flips.vb_after[1], flips.vb_after[2],
+        }) catch {};
+    }
+};
+
+/// The vertical blank by the pixel valve's interrupt (DESIGN, "Vblank
+/// by interrupt"). The driver owns the pixel valve behind the channel
+/// it adopted by the device capability its unit gives, and the
+/// interrupt comes as that device's, bound to the driver's
+/// notification. This is all it does with the block: one bit of INTEN
+/// written (and written back as found at the end), one bit of INTSTAT
+/// cleared at each interrupt. The timing registers are the firmware's
+/// and are never written.
+pub const Vblank = struct {
+    /// INTEN and INTSTAT as found, before any write.
+    found_inten: u32 = 0,
+    found_stat: u32 = 0,
+    /// INTEN holds our bit (and `end` puts it back).
+    on: bool = false,
+    /// Our interrupts in all.
+    total: u64 = 0,
+    /// The HVS's frame counter at the last one, and when it came.
+    last_count: ?u32 = null,
+    last_ms: u64 = 0,
+    s: VblankStats = .{},
+
+    pub const Begin = union(enum) {
+        ok,
+        /// INTEN held these bits already: someone else's (the firmware's)
+        /// interrupts; not shared, nothing written.
+        busy: u32,
+        /// INTEN read back as this after our write (put back as found).
+        not_set: u32,
+    };
+
+    /// Enable the vertical blank alone: INTEN and INTSTAT read (the
+    /// caller logged the block's words first); if INTEN is clear, our
+    /// bit's stale latch cleared, our bit enabled, INTEN read back.
+    pub fn begin(v: *Vblank, pv: anytype) Begin {
+        v.found_inten = pv.rd(pv_inten);
+        v.found_stat = pv.rd(pv_intstat);
+        if (v.found_inten != 0) return .{ .busy = v.found_inten };
+        pv.wr(pv_intstat, pv_vblank_bit);
+        pv.wr(pv_inten, pv_vblank_bit);
+        v.on = true;
+        const back = pv.rd(pv_inten);
+        if (back != pv_vblank_bit) {
+            v.end(pv);
+            return .{ .not_set = back };
+        }
+        return .ok;
+    }
+
+    /// INTEN back as found and our latch cleared; nothing else.
+    pub fn end(v: *Vblank, pv: anytype) void {
+        if (!v.on) return;
+        v.on = false;
+        pv.wr(pv_inten, v.found_inten);
+        pv.wr(pv_intstat, pv_vblank_bit);
+    }
+
+    /// `stat`: INTSTAT as read.
+    pub const Seen = struct { ours: bool, moved: u32 = 0, stat: u32 = 0 };
+
+    /// An interrupt: INTSTAT read and our bit, only it, cleared by
+    /// writing it; counted with where the HVS was (its frame counter
+    /// and the line it composed). The caller acks the line after.
+    pub fn at(v: *Vblank, pv: anytype, count: u32, line: u32, now_ms: u64) Seen {
+        const st = pv.rd(pv_intstat);
+        if (st & pv_vblank_bit == 0) {
+            v.s.not_ours +|= 1;
+            return .{ .ours = false, .stat = st };
+        }
+        pv.wr(pv_intstat, pv_vblank_bit);
+        v.total += 1;
+        v.s.irqs +|= 1;
+        v.last_ms = now_ms;
+        const moved: u32 = if (v.last_count) |lc| framesBetween(lc, count) else 1;
+        v.last_count = count;
+        if (moved == 0) v.s.still +|= 1 else if (moved > 1) v.s.missed +|= moved - 1;
+        v.s.line_min = @min(v.s.line_min, line);
+        v.s.line_max = @max(v.s.line_max, line);
+        v.s.line_sum +|= line;
+        return .{ .ours = true, .moved = moved, .stat = st };
+    }
+
+    /// Whether the interrupt behaved as the vertical blank over the try
+    /// before the first write: `irqs` of ours and `not_ours` against
+    /// the `frames` the HVS counted meanwhile. Null: it did; else why
+    /// not. Lenient on a short count (the drill's stand-in for the line
+    /// wakes on a 10 ms clock), strict on a storm or another source.
+    pub fn verdict(irqs: u64, not_ours: u64, frames: u64) ?[]const u8 {
+        if (irqs == 0) return "no interrupt came";
+        if (irqs < 3) return "fewer than three interrupts came";
+        if (not_ours > 2) return "the line rose without the vertical blank's bit in INTSTAT (something else on the line)";
+        if (irqs > frames + 2) return "more interrupts than frames (a storm)";
+        if (irqs * 2 < frames) return "fewer than half as many interrupts as frames";
+        return null;
+    }
+};
+
 // ---------------------------------------------------------------- summary
 
 /// What the display probe answers its caller, besides the log: the
@@ -2365,6 +2533,7 @@ pub const Doubt = enum {
     storm,
     handover,
     dma_refused,
+    vblank_lost,
 
     pub fn text(d: Doubt) []const u8 {
         return switch (d) {
@@ -2380,6 +2549,7 @@ pub const Doubt = enum {
             .storm => "the lists kept changing after they were written: " ++ repair_bound_text,
             .handover => "the firmware hand-over (hvsown) did not go as it should",
             .dma_refused => "iommu@5200 refused a read by the HVS (an address no grant covers)",
+            .vblank_lost => "the pixel valve's vertical blank interrupt stopped coming (it is how a flip is seen taken)",
         };
     }
 };
@@ -2438,6 +2608,11 @@ pub const Stats = struct {
     queries: u32 = 0,
     waited: u32 = 0,
     ptr_moves: u32 = 0,
+    /// The vertical blank by interrupt: buffer flips seen taken at an
+    /// interrupt, and at which interrupt after their `lptrs` write (the
+    /// first vertical blank after it, the second, the third or later).
+    at_vblank: u32 = 0,
+    vb_after: [3]u32 = @splat(0),
 
     pub fn checkTook(s: *Stats, us: u64) void {
         s.checks +|= 1;
@@ -2577,6 +2752,14 @@ pub fn Flipper(comptime Bus: type) type {
         /// `ptr` was asked to go with the next flip and no list pointed
         /// at since carries it (`pointerWithFlip`).
         ptr_unsent: bool = false,
+        /// A flip is seen taken at the pixel valve's vertical blank
+        /// (`atVblank`), not when asked: `report` without `wait` and the
+        /// watch's tick then only say what the last interrupt found.
+        vblank_mode: bool = false,
+        /// Vertical blanks seen (`atVblank`), and whether one is being
+        /// handled now (for the stats).
+        vblanks: u64 = 0,
+        in_vblank: bool = false,
 
         pub const State = enum { adopted, flipped, reverted };
         pub const Showing = struct { buf: u1, px: Pixels, k: u2 = 0 };
@@ -2605,6 +2788,8 @@ pub fn Flipper(comptime Bus: type) type {
             flip_count0: u32 = 0,
             flip_t0_ms: u64 = 0,
             flip_t0_us: u64 = 0,
+            /// `vblanks` at the buffer flip's own write.
+            flip_vb0: u64 = 0,
         };
         pub const Check = enum { clean, repaired, failed };
         pub const WordSeen = struct { count: u32 = 0, vals: [3]u32 = undefined, nv: u8 = 0, more: bool = false };
@@ -3242,7 +3427,7 @@ pub fn Flipper(comptime Bus: type) type {
             f.ptr_unsent = false;
             const now_ms = f.bus.nowMs();
             const now_us = f.nowUs();
-            var p: Pending = .{ .buf = s.buf, .px = s.px, .k = s.k, .head = head, .len = f.lens[s.buf][@intFromEnum(s.px)], .count0 = count0, .t0_ms = now_ms, .t0_us = now_us, .ptr_only = ptr_only and still, .flip_count0 = count0, .flip_t0_ms = now_ms, .flip_t0_us = now_us };
+            var p: Pending = .{ .buf = s.buf, .px = s.px, .k = s.k, .head = head, .len = f.lens[s.buf][@intFromEnum(s.px)], .count0 = count0, .t0_ms = now_ms, .t0_us = now_us, .ptr_only = ptr_only and still, .flip_count0 = count0, .flip_t0_ms = now_ms, .flip_t0_us = now_us, .flip_vb0 = f.vblanks };
             // A pointer move over a buffer flip still waiting: the move
             // goes into another slot of the same buffer, and the flip
             // keeps its own clock (`settle`). Until 2026-12-12 the move
@@ -3253,6 +3438,7 @@ pub fn Flipper(comptime Bus: type) type {
                 p.flip_count0 = was.flip_count0;
                 p.flip_t0_ms = was.flip_t0_ms;
                 p.flip_t0_us = was.flip_t0_us;
+                p.flip_vb0 = was.flip_vb0;
             };
             f.pending = p;
         }
@@ -3365,6 +3551,11 @@ pub fn Flipper(comptime Bus: type) type {
             f.stats.latch_us_max = @max(f.stats.latch_us_max, us);
             if (!p.ptr_only) {
                 f.taken_total += 1;
+                if (f.in_vblank) {
+                    f.stats.at_vblank +|= 1;
+                    const after = f.vblanks -| p.flip_vb0;
+                    f.stats.vb_after[@min(@max(after, 1), 3) - 1] +|= 1;
+                }
                 if (f.last_latch_count) |lc| {
                     const between = framesBetween(lc, c.frame_count);
                     f.stats.frames[@min(@max(between, 1), 4) - 1] +|= 1;
@@ -3447,11 +3638,37 @@ pub fn Flipper(comptime Bus: type) type {
         pub fn report(f: *Self, wait: bool) Outcome {
             f.stats.queries +|= 1;
             if (f.pending != null) {
+                // By interrupt, only a wait looks at the channel (a flip
+                // asked over a pending one, the pointer's first showing);
+                // the question alone is answered from the last vertical
+                // blank: a buffer flip it saw taken is told even while a
+                // pointer move since waits for its own frame.
+                if (f.vblank_mode and !wait) {
+                    const r = f.resolved orelse return .pending;
+                    f.resolved = null;
+                    return r;
+                }
                 if (f.settle(wait) == null) return .pending;
             }
             const r = f.resolved orelse return if (f.state == .reverted) .reverted else .shown;
             f.resolved = null;
             return r;
+        }
+
+        /// A vertical blank (the pixel valve's interrupt, `vblank_mode`):
+        /// the flip pending, if any, looked at once, as `settle` does
+        /// (taken: the frame counter moved since its write and the
+        /// channel runs a slot of its buffer; given up after three
+        /// frames). True when a buffer flip's outcome came of it (in
+        /// `resolved`, for `report`): the compositor is to be told.
+        pub fn atVblank(f: *Self) bool {
+            f.vblanks += 1;
+            if (f.state == .reverted) return false;
+            const p = f.pending orelse return false;
+            f.in_vblank = true;
+            defer f.in_vblank = false;
+            _ = f.settle(false);
+            return !p.ptr_only and f.resolved != null;
         }
 
         /// The list shown, read back when its last check is older than
@@ -3643,8 +3860,9 @@ pub fn Flipper(comptime Bus: type) type {
         /// new error bits, `lptrs` still ours. `.none` when all is well.
         pub fn watch(f: *Self) Doubt {
             // A flip still pending is looked at first (the compositor may
-            // not ask for a while): its outcome waits in `resolved`.
-            if (f.pending != null) _ = f.settle(false);
+            // not ask for a while): its outcome waits in `resolved`. By
+            // interrupt, the vertical blank looks (`atVblank`).
+            if (f.pending != null and !f.vblank_mode) _ = f.settle(false);
             if (f.state != .flipped) return .none;
             const c = f.status();
             const now = f.bus.nowMs();
@@ -3703,6 +3921,21 @@ pub const board = struct {
     }
 };
 
+/// Pixel valve 1 as the model holds it: CEA 1080p60 as the board's probe
+/// decoded it (2026-12-11: 2200x1125, two pixels a clock; the words are
+/// built from that decoding, not the board's own), enabled, video on and
+/// continuous, no interrupt enabled.
+pub const board_pv: [pv_words]u32 = blk: {
+    var w: [pv_words]u32 = @splat(0);
+    w[0] = 1 | (1 << 2);
+    w[1] = 1 | 2;
+    w[3] = (148 << 16) | 44;
+    w[4] = (88 << 16) | 1920;
+    w[5] = (36 << 16) | 5;
+    w[6] = (4 << 16) | 1080;
+    break :blk w;
+};
+
 /// A software HVS (stepping C's register layout): registers and list
 /// memory as words, channels that take `lptrs` at each frame's start
 /// and count frames, and faults to inject. What `scanout` answers is
@@ -3731,6 +3964,16 @@ pub const Model = struct {
     /// hvsiommu trial): off as the firmware leaves it; on, every plane a
     /// running list shows must lie in a grant, or its read is refused.
     dma: Dma = .{},
+    /// The pixel valve behind channel 1 (`pvRd`, `pvWr`): its timing
+    /// words as the probe decoded the board's (CEA 1080p60), INTEN clear
+    /// as the model's firmware leaves it, and INTSTAT latching every
+    /// vertical event at each frame's start, after the HVS took `lptrs`
+    /// (the order vc4's page flip check assumes). The line it raises
+    /// (`pvLine`) is what the drill's stand-in for the kernel delivers.
+    pv: [pv_words]u32 = board_pv,
+    /// Writes to the pixel valve's words other than INTEN and INTSTAT
+    /// (the firmware's timing: the driver must never make one).
+    pv_other_writes: u32 = 0,
     /// For the tests: every line said, kept.
     log: ?*std.ArrayList(u8) = null,
     log_gpa: std.mem.Allocator = undefined,
@@ -3787,6 +4030,9 @@ pub const Model = struct {
         /// adoption of 2026-12-12, by the inference in "reading list
         /// memory").
         correlated: ?Correlated = null,
+        /// The pixel valve raises no vertical event (its interrupt never
+        /// comes).
+        pv_silent: bool = false,
         counted: u32 = 0,
         frames: u64 = 0,
         /// The frame channel 1 first ran a list other than the
@@ -3976,6 +4222,31 @@ pub const Model = struct {
         if (off / 4 < m.regs.len) m.regs[off / 4] = v;
     }
 
+    /// The pixel valve's word at `off` (a register read: a fetch window
+    /// passes, as for the HVS's registers).
+    pub fn pvRd(m: *Model, off: u32) u32 {
+        m.ticks +%= 1;
+        if (off / 4 >= m.pv.len) return 0;
+        return m.pv[off / 4];
+    }
+
+    /// INTSTAT clears the bits written; INTEN holds what is written;
+    /// any other word is written too, and counted (`pv_other_writes`).
+    pub fn pvWr(m: *Model, off: u32, v: u32) void {
+        if (off / 4 >= m.pv.len) return;
+        if (off == pv_intstat) {
+            m.pv[off / 4] &= ~v;
+            return;
+        }
+        if (off != pv_inten) m.pv_other_writes += 1;
+        m.pv[off / 4] = v;
+    }
+
+    /// The pixel valve's interrupt line: an enabled event latched.
+    pub fn pvLine(m: *const Model) bool {
+        return m.pv[pv_intstat / 4] & m.pv[pv_inten / 4] != 0;
+    }
+
     pub fn nowMs(m: *Model) u64 {
         return m.now;
     }
@@ -4002,6 +4273,11 @@ pub const Model = struct {
     fn frameStart(m: *Model) void {
         m.fault.frames += 1;
         m.strayWrites();
+        // The pixel valve keeps its own time: its events go on when the
+        // HVS's counter stops (raised below, after the HVS's frame start).
+        defer if (!m.fault.pv_silent) {
+            m.pv[pv_intstat / 4] |= pv_int_vsync_start | pv_int_vbp_start | pv_int_vact_start | pv_int_vfp_start | pv_int_vfp_end;
+        };
         const stalled = if (m.fault.stall_after) |n| m.fault.frames > n else false;
         if (stalled) return;
         for (0..2) |ci| {
@@ -5505,4 +5781,193 @@ test "a misread adopted is corrected at the reading again; a list that moves is 
     var st: Stepping = .{ .m = &ch };
     const nc = confirm(&st, sc, &chmem, board.screen, ac).no;
     try T.expect(std.mem.indexOf(u8, nc.text(), "words were corrected (a list that moves)") != null);
+}
+
+/// The model's pixel valve as the driver's bus sees it.
+const TestPv = struct {
+    m: *Model,
+    pub fn rd(p: *TestPv, off: u32) u32 {
+        return p.m.pvRd(off);
+    }
+    pub fn wr(p: *TestPv, off: u32, v: u32) void {
+        p.m.pvWr(off, v);
+    }
+};
+
+/// The driver's interrupt path on the model, as the kernel delivers a
+/// level line (masked from delivery until acked): time passes a
+/// millisecond at a time and each rise is handled at once. True when a
+/// buffer flip's outcome came of an interrupt.
+fn vblankFor(m: *Model, pv: *TestPv, v: *Vblank, f: *Flipper(Model), ms: u64) bool {
+    var told = false;
+    for (0..ms) |_| {
+        m.advance(1);
+        if (!m.pvLine()) continue;
+        const c = channel(0, 0, m.rd(chanReg(.c, 1, .status)), 0, 0);
+        if (v.at(pv, c.frame_count, c.line, m.now).ours and f.atVblank()) told = true;
+    }
+    return told;
+}
+
+test "the vertical blank: one bit enabled, one bit cleared, the timing never written; INTEN in use is left alone" {
+    var m = Model.fromBoard();
+    var pv: TestPv = .{ .m = &m };
+    var v: Vblank = .{};
+    // A stale latch from before is cleared, only the one bit enabled.
+    m.advance(20);
+    try T.expect(m.pv[pv_intstat / 4] & pv_int_vfp_start != 0);
+    try T.expect(!m.pvLine());
+    try T.expectEqual(Vblank.Begin.ok, v.begin(&pv));
+    try T.expectEqual(pv_vblank_bit, m.pv[pv_inten / 4]);
+    try T.expect(m.pv[pv_intstat / 4] & pv_vblank_bit == 0);
+    // The other events stay latched (not ours to clear) and raise
+    // nothing: the line is an enabled latch.
+    try T.expect(m.pv[pv_intstat / 4] & pv_int_vact_start != 0);
+    try T.expect(!m.pvLine());
+    // An interrupt a frame, each cleared by writing its bit alone.
+    var irqs: u32 = 0;
+    var t: u64 = 0;
+    while (t < 160) : (t += 1) {
+        m.advance(1);
+        if (!m.pvLine()) continue;
+        const c = channel(0, 0, m.rd(chanReg(.c, 1, .status)), 0, 0);
+        try T.expect(v.at(&pv, c.frame_count, c.line, m.now).ours);
+        try T.expect(!m.pvLine());
+        try T.expect(m.pv[pv_intstat / 4] & pv_int_vact_start != 0);
+        irqs += 1;
+    }
+    try T.expectEqual(@as(u32, 10), irqs);
+    try T.expectEqual(@as(u32, 0), v.s.missed);
+    try T.expectEqual(@as(?[]const u8, null), Vblank.verdict(irqs, v.s.not_ours, 10));
+    // A frame not handled: the next interrupt says one frame missed.
+    m.advance(32);
+    const c = channel(0, 0, m.rd(chanReg(.c, 1, .status)), 0, 0);
+    try T.expectEqual(@as(u32, 2), v.at(&pv, c.frame_count, c.line, m.now).moved);
+    try T.expectEqual(@as(u32, 1), v.s.missed);
+    // The end: INTEN as found, nothing else in the block ever written.
+    v.end(&pv);
+    try T.expectEqual(@as(u32, 0), m.pv[pv_inten / 4]);
+    try T.expectEqual(@as(u32, 0), m.pv_other_writes);
+    try T.expectEqualSlices(u32, board_pv[0..9], m.pv[0..9]);
+    // INTEN already holding someone's bits: nothing written, said busy.
+    var m2 = Model.fromBoard();
+    m2.pv[pv_inten / 4] = pv_int_vid_idle;
+    var pv2: TestPv = .{ .m = &m2 };
+    var v2: Vblank = .{};
+    try T.expectEqual(Vblank.Begin{ .busy = pv_int_vid_idle }, v2.begin(&pv2));
+    try T.expectEqual(pv_int_vid_idle, m2.pv[pv_inten / 4]);
+    try T.expect(!v2.on);
+    // The verdicts on a try that went wrong.
+    try T.expect(Vblank.verdict(0, 0, 15) != null);
+    try T.expect(Vblank.verdict(2, 0, 15) != null);
+    try T.expect(Vblank.verdict(15, 5, 15) != null);
+    try T.expect(Vblank.verdict(40, 0, 15) != null);
+    try T.expect(Vblank.verdict(5, 0, 15) != null);
+    try T.expectEqual(@as(?[]const u8, null), Vblank.verdict(14, 0, 15));
+    // A silent pixel valve raises nothing.
+    var m3 = Model.fromBoard();
+    m3.fault.pv_silent = true;
+    var pv3: TestPv = .{ .m = &m3 };
+    var v3: Vblank = .{};
+    try T.expectEqual(Vblank.Begin.ok, v3.begin(&pv3));
+    m3.advance(250);
+    try T.expect(!m3.pvLine());
+    // The costs' line fits the log's 256 bytes with big numbers in it.
+    var line: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    w.writeAll("hvs: vblank: ") catch {};
+    const big: VblankStats = .{ .irqs = 99999, .not_ours = 99999, .missed = 99999, .still = 99999, .line_min = 2159, .line_max = 2250, .line_sum = 2200 * 99999, .us_sum = 99999 * 99999, .us_max = 999999 };
+    const fs: Stats = .{ .at_vblank = 99999, .vb_after = .{ 99999, 99999, 99999 } };
+    big.write(&w, 5000, &fs);
+    try T.expect(w.buffered().len < line.len);
+    try T.expect(std.mem.endsWith(u8, w.buffered(), "99999/99999/99999)"));
+}
+
+test "flips by the vertical blank: seen taken at the first interrupt after lptrs, asks answered from it" {
+    var m = Model.fromBoard();
+    var f = try flipperOn(&m);
+    f.check_period_ms = check_period_default_ms;
+    f.vblank_mode = true;
+    var pv: TestPv = .{ .m = &m };
+    var v: Vblank = .{};
+    try T.expectEqual(Vblank.Begin.ok, v.begin(&pv));
+    try T.expectEqual(Out.queued, f.flipAsync(0, .rgb565));
+    // The frame passes but no interrupt is handled: the question is
+    // answered from the last vertical blank, and the tick does not look.
+    m.advance(frame_wait_ms);
+    try T.expectEqual(buf_a, m.scanout(1).?.addr);
+    try T.expectEqual(Out.pending, f.report(false));
+    try T.expectEqual(Doubt.none, f.watch());
+    try T.expect(f.pending != null);
+    // The interrupt, latched meanwhile, handled: taken, and the
+    // compositor is to be told.
+    try T.expect(vblankFor(&m, &pv, &v, &f, 1));
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expectEqual(@as(u32, 1), f.stats.at_vblank);
+    // A run of flips, one asked as soon as the last was told: each seen
+    // at the first vertical blank after its write.
+    var buf: u1 = 1;
+    for (0..30) |_| {
+        try T.expectEqual(Out.queued, f.flipAsync(buf, .rgb565));
+        try T.expect(vblankFor(&m, &pv, &v, &f, 17));
+        try T.expectEqual(Out.shown, f.report(false));
+        try T.expectEqual(if (buf == 0) buf_a else buf_b, m.scanout(1).?.addr);
+        buf = ~buf;
+    }
+    try T.expectEqual(@as(u32, 31), f.stats.at_vblank);
+    try T.expectEqual(@as(u32, 31), f.stats.vb_after[0]);
+    try T.expectEqual(@as(u32, 0), f.stats.vb_after[2]);
+    try T.expectEqual(@as(u32, 0), f.stats.waited);
+    // No vertical blank but its own: the interrupts with nothing pending
+    // tell no one.
+    try T.expect(!vblankFor(&m, &pv, &v, &f, 100));
+    try T.expectEqual(@as(u32, 0), m.pv_other_writes);
+    // Never taken: given up at the third vertical blank, the firmware's
+    // list back, and that outcome told.
+    m.fault.ignore_lptrs = true;
+    try T.expectEqual(Out.queued, f.flipAsync(buf, .rgb565));
+    try T.expect(vblankFor(&m, &pv, &v, &f, 3 * 17));
+    try T.expectEqual(Out.reverted, f.report(false));
+    try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
+}
+
+test "flips by the vertical blank while the pointer moves faster than frames: a flip each frame, seen at its interrupt" {
+    var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+    try rig.init();
+    defer rig.deinit();
+    const f = &rig.f;
+    const m = &rig.m;
+    m.frame_ms = 17;
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 10, .y = 10, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    f.vblank_mode = true;
+    var pv: TestPv = .{ .m = m };
+    var v: Vblank = .{};
+    try T.expectEqual(Vblank.Begin.ok, v.begin(&pv));
+    var x: i32 = 10;
+    var buf: u1 = 1;
+    var presents: u32 = 0;
+    var t: u64 = 0;
+    while (t < 1000) {
+        try T.expectEqual(Out.queued, f.flipAsync(buf, .rgb565));
+        presents += 1;
+        const t_flip = t;
+        while (true) {
+            const told = vblankFor(m, &pv, &v, f, 4);
+            t += 4;
+            x += 3;
+            try T.expectEqual(Out.queued, f.pointer(.{ .x = x, .y = 10, .shown = true }));
+            if (told) break;
+            try T.expectEqual(Out.pending, f.report(false));
+            try T.expect(t - t_flip <= 17 + 4);
+        }
+        try T.expectEqual(Out.shown, f.report(false));
+        try T.expectEqual(if (buf == 0) buf_a else buf_b, m.scanout(1).?.addr);
+        buf = ~buf;
+    }
+    try T.expect(presents >= 45);
+    try T.expectEqual(presents, f.stats.at_vblank);
+    try T.expectEqual(@as(u32, 0), f.stats.waited);
+    try T.expectEqual(@as(u32, 0), f.repairs);
 }

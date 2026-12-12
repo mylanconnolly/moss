@@ -4186,6 +4186,30 @@ fn flipfakeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.sendKey("ret")) return sfail(spec, log_path, "press Enter at the keep question");
     if (!try waitLogN(log_path, "hvs: KEPT", 1, "the keep answer did not reach the driver", spec, polls)) return false;
     if (!try waitLogN(log_path, "hvs: trial summary (at keep): ", 1, "the driver gave no account of the try at keep", spec, polls)) return false;
+    // The vertical blank by interrupt (the model's pixel valve, its line
+    // signalled by the driver's stand-in for the kernel): tried before
+    // the first list, the flips' clock after, the compositor told by the
+    // driver's bell, and flips seen taken at an interrupt (the vblank
+    // line said with the costs at keep).
+    if (!try waitLogN(log_path, "by interrupt from here, a flip seen taken at the vertical blank after it", 1, "the vertical blank was not tried before the first list", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gpu: told by the display driver's bell at the vertical blank", 1, "the compositor did not take the driver's bell", spec, polls)) return false;
+    if (!try waitLogN(log_path, "hvs: vblank: ", 1, "the driver said nothing of the vertical blanks", spec, polls)) return false;
+    {
+        const log = readLog(log_path);
+        if (std.mem.indexOf(u8, log, "hvs: vblank: NOT TRIED") != null) return sfail(spec, log_path, "the vertical blank was refused on the model");
+        var seen: u32 = 0;
+        var rest = log;
+        while (std.mem.indexOf(u8, rest, "flips seen at irq ")) |at| {
+            seen += parseAfter(rest[at..], "flips seen at irq ") orelse 0;
+            rest = rest[at + 1 ..];
+        }
+        if (seen == 0) return sfail(spec, log_path, "no flip was seen taken at a vertical blank");
+    }
+    // `flipfake` only: a second driver on the model, its pixel valve
+    // withheld, says so in one line and tries nothing.
+    if (std.mem.eql(u8, spec.name, "flipfake")) {
+        if (!try waitLogN(log_path, "hvs: vblank: NOT GIVEN: no pixel valve and no interrupt", 1, "the driver given no pixel valve did not say so", spec, polls)) return false;
+    }
     // The pointer: the compositor tries the controller's plane at its
     // first move (the flips running, the 32-bit step settled); once it
     // is on, moves go to the driver alone and the model's composed

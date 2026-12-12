@@ -19,14 +19,24 @@
 # nothing (remove state/display/trying.msh to try again). Its buffers
 # come from `dma_shm` on the HVS device. A screen's `late: true` give
 # hands its channel over once the system is up.
+# The vertical blank comes by interrupt: both pixel valves are given,
+# and the driver takes the one behind the channel it adopts (channel n
+# feeds valve n), binds its interrupt, and in it writes only INTEN's
+# vertical blank bit (put back at the end) and clears that bit of
+# INTSTAT at each interrupt; its timing is never written. Not given, or
+# not coming as a vertical blank when tried before the first list: the
+# try is declined, said in the log, and nothing polls instead.
+# `try=hvspoll` (hvspoll.msh) is this trial polling for the frame.
 {
   image:    hvsdrv
   arg:      0
   trial:    hvs
-  not_with: [hvsprobe, hvs565, hvsown, hvsiommu]
+  not_with: [hvsprobe, hvs565, hvsown, hvsiommu, hvspoll]
   budget:   { user: 4mb }
   give: [
     { tag: device, device: hvs }
+    { tag: device, device: pixelvalve, optional: true }
+    { tag: device, device: pixelvalve, index: 1, optional: true }
     { tag: view, fs: state/display, ro: false, mkdir: true }
     { tag: hubpost, unit: noticehub, optional: true }
   ]

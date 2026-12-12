@@ -2,8 +2,12 @@
 # (arg bit 0; lib/hvs.zig's Model, reshaped to the virtual screen): the
 # `flipfake` drill's flip target. The whole driver runs (adopt, the
 # marker, the lists, the flips, the watch) against the model, and the
-# compositor presents through it exactly as on the board. Arg 3125 is
-# 1 + 4 + 16 + 32 + (12 << 8): 4, the model loses the 21st word of a
+# compositor presents through it exactly as on the board. The vertical
+# blank comes by interrupt, from the model's pixel valve, its line
+# signalled by a thread of the driver's standing in for the kernel (no
+# QEMU device is a pixel valve): tried before the first list, then the
+# flips' clock, and the compositor told by the driver's bell.
+# Arg 786485 is 1 + 4 + 16 + 32 + (12 << 16): 4, the model loses the 21st word of a
 # burst into free memory holding 20000000, as the board's first write did
 # (2026-12-11), so the install's repair is drilled; 16, after the first
 # flip something else writes our lists, as the board's second trial
@@ -19,11 +23,13 @@
 # buffer and pointer image as it is made, every plane a running list
 # shows held to the grants; a refusal would revert before the keep
 # question is answered), and the IOMMU left on across the stalled
-# counter's revert. Arg 3189 = 3125 + 64. Not a trial: it touches no
-# hardware.
+# counter's revert. Arg 786549 = 786485 + 64. The stopped counter is
+# the HVS's: the model's pixel valve keeps its time, so the interrupts
+# go on and the watch, not the vertical blank's loss, reverts. Not a
+# trial: it touches no hardware.
 {
   image:  hvsdrv
-  arg:    3189
+  arg:    786549
   budget: { user: 4mb }
   give: [
     { tag: view, fs: state/display, ro: false, mkdir: true }

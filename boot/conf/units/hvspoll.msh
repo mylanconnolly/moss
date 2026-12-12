@@ -1,0 +1,22 @@
+# The display driver's trial polling for the frame (arg bit 7, 128):
+# everything the `hvs` trial does, but no pixel valve is given or
+# touched and a flip is seen taken when the compositor asks (at each
+# input batch and its 10 ms tick), as every trial did before the
+# vertical blank came by interrupt (DESIGN, "Vblank by interrupt").
+# Polling is this unit's explicit choice, never a fallback: the other
+# trials decline when their interrupt is not to be had. For comparing
+# the two on the board, and the way to flip if the interrupt does not
+# come there. `boot-flags-next "try=hvspoll"` at the serial shell, then
+# a restart; everything else as hvs.msh says.
+{
+  image:    hvsdrv
+  arg:      128
+  trial:    hvspoll
+  not_with: [hvsprobe, hvs, hvs565, hvsown, hvsiommu]
+  budget:   { user: 4mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

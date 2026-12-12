@@ -6,8 +6,9 @@
 //! and shows whichever the compositor asks for by one register write
 //! per frame (`lptrs`), so the compositor draws the next picture while
 //! the last is shown and nothing tears. It sets no mode, touches no
-//! clock, pixel valve or HDMI block, and tells the firmware nothing
-//! (but in the `hvsown` trial: below).
+//! clock or HDMI block, writes nothing of the pixel valve's but its
+//! vertical blank interrupt's two bits (below), and tells the firmware
+//! nothing (but in the `hvsown` trial: below).
 //!
 //! Tried for one boot at a time (init's `trial: hvs`: only a boot whose
 //! arguments say `try=hvs` and `once` starts it, after the update
@@ -44,9 +45,33 @@
 //! misreads are drilled: verified reads, nothing repaired for them, the
 //! watch's transient reads. Bit 6: the HVS's reads confined by
 //! `iommu@5200` before anything is written (the `hvsiommu` trial,
-//! below; on the model, the model's IOMMU). Bits 8 and up (the model only):
-//! the frame counter stops after that many flips, to drill the watch's
-//! revert.
+//! below; on the model, the model's IOMMU). Bit 7: poll for the frame
+//! instead of taking the vertical blank by interrupt (the `hvspoll`
+//! trial: the unit's explicit choice, never a fallback). Bit 8 (the
+//! model only): the stand-in for the pixel valve and its interrupt is
+//! not given, as a unit without `device: pixelvalve` (drilled: the
+//! refusal). Bits 16 and up (the model only): the frame counter stops
+//! after that many flips, to drill the watch's revert.
+//!
+//! The vertical blank (DESIGN, "Vblank by interrupt"): unless its unit
+//! chose to poll, this driver is given both pixel valves by device
+//! capability (`device: pixelvalve`, index 0 and 1) and owns the one
+//! behind the channel it adopts (channel n feeds valve n): it maps that
+//! one, binds its interrupt (the device's, GIC SPI 0x65 or 0x6e) to its
+//! notification, enables the start of the vertical front porch alone in
+//! INTEN and clears that bit of INTSTAT at each interrupt; nothing else
+//! in the block is written, and the timing is the firmware's. Before
+//! the first list it watches the interrupt for `hvs.vblank_try_ms`
+//! against the HVS's frame counter; a valve not given, its interrupts
+//! already enabled by someone, or an interrupt that does not come as a
+//! vertical blank: said in one line, nothing written to the HVS, the
+//! try declined (`no_vblank`). From then on a flip is seen taken at the
+//! vertical blank (the same rule as before: the frame counter moved
+//! since the flip's write and the channel runs its buffer), not when
+//! the compositor asks, and the compositor is told by a notification
+//! of this driver's (`FlipReq.bell`). On the model a thread stands in
+//! for the line (the model's pixel valve raises it, the thread signals
+//! as the kernel would, masked until the ack).
 //!
 //! The pointer is a plane of its own in every list (stage 3): two
 //! small images the compositor draws once (`buffer` 2 and 3), and a
@@ -193,6 +218,7 @@ const Mmio = struct {
     pub fn mark(_: *Mmio, comptime fmt: []const u8, args: anytype) void {
         warnf(fmt, args);
         usys.sleepMs(mark_ms);
+        vbResync();
     }
     pub fn urgent(_: *Mmio, comptime fmt: []const u8, args: anytype) void {
         warnf(fmt, args);
@@ -244,6 +270,7 @@ const Fake = struct {
     pub fn mark(_: *Fake, comptime fmt: []const u8, args: anytype) void {
         warnf(fmt, args);
         usys.sleepMs(100);
+        vbResync();
     }
     pub fn urgent(_: *Fake, comptime fmt: []const u8, args: anytype) void {
         warnf(fmt, args);
@@ -335,6 +362,247 @@ fn fakeGrant(dev: u64, pages: u64) bool {
     modelUnlock();
     if (ok) sayf("hvs: (model) granted {x}+{d} read-only on the model's IOMMU, as the kernel grants a dma_shm buffer", .{ dev, pages * 4096 });
     return ok;
+}
+
+// ------------------------------------------------------------ the vertical blank
+
+/// The bits of the driver's notification (`bell`, bound to its recv):
+/// the pixel valve's interrupt (the kernel signals 1 for a bound line;
+/// on the model the stand-in signals the same) and the 100 ms tick.
+const irq_bit: u64 = 1;
+const tick_bit: u64 = 2;
+
+/// By interrupt (false: the unit chose to poll, arg bit 7).
+var vblank_mode = true;
+/// The model only: the stand-in for the valve and its line not given.
+var model_no_source = false;
+/// Why the vertical blank is not to be had on this run, said at start
+/// (a valve not given): every attach is then declined.
+var vblank_refused: ?[]const u8 = null;
+/// The two pixel valves the unit gives (index 0 and 1), and the one in
+/// use: behind the adopted channel.
+var pv_devs: [2]u64 = .{ 0, 0 };
+var pv_dev: u64 = 0;
+var pv_index: u32 = 0;
+var pv_mmio: Mmio = .{ .va = 0 };
+var vb: hvs.Vblank = .{};
+/// The interrupt is the flips' clock (after its try before the first list).
+var vblank_on = false;
+/// The adopted channel's status register, read at each interrupt.
+var vb_status_reg: u32 = 0;
+/// The driver's own notification the compositor waits on (`FlipReq.bell`):
+/// signalled when a flip is seen taken at a vertical blank, or the try ends.
+var shown_bell: u64 = 0;
+
+/// The model's pixel valve, under the model's lock.
+const FakePv = struct {
+    pub fn rd(_: *FakePv, off: u32) u32 {
+        modelLock();
+        defer modelUnlock();
+        fake.sync();
+        return fake.m.pvRd(off);
+    }
+    pub fn wr(_: *FakePv, off: u32, v: u32) void {
+        modelLock();
+        defer modelUnlock();
+        fake.sync();
+        fake.m.pvWr(off, v);
+    }
+};
+var fake_pv: FakePv = .{};
+
+fn pvRd(off: u32) u32 {
+    return if (fake_mode) fake_pv.rd(off) else pv_mmio.rd(off);
+}
+
+/// After a marked line's pause (the driver chose not to look for a
+/// while, so the log reaches the disk): the frames meanwhile are not
+/// vertical blanks the flips missed.
+fn vbResync() void {
+    vb.last_count = null;
+    vb.last_ms = usys.nowMs();
+}
+
+fn vbEnd() void {
+    if (!vb.on) return;
+    if (fake_mode) vb.end(&fake_pv) else vb.end(&pv_mmio);
+    vblank_on = false;
+    sayf("hvs: vblank: pixel valve {d}'s INTEN put back as found ({x:0>8}), its INTSTAT bit 7 cleared; {d} vertical blanks taken in all", .{ pv_index, vb.found_inten, vb.total });
+}
+
+/// The stand-in for the kernel on the model: the model's pixel valve
+/// raises its line (an enabled event latched), and this thread signals
+/// the driver's notification as the kernel signals a bound line, masked
+/// until the driver acks (a level line). It looks every tick (10 ms),
+/// so it is late by up to a tick and may merge two frames under load;
+/// the kernel on the board is neither.
+var line_stack: [16 << 10]u8 align(16) = undefined;
+var line_masked = std.atomic.Value(bool).init(false);
+var line_started = false;
+
+fn fakeLine(_: u64) callconv(.c) void {
+    while (true) {
+        usys.sleep(1);
+        if (line_masked.load(.acquire)) continue;
+        modelLock();
+        fake.sync();
+        const up = fake.m.pvLine();
+        modelUnlock();
+        if (!up) continue;
+        line_masked.store(true, .release);
+        _ = usys.notifySignal(bell, irq_bit);
+    }
+}
+
+fn lineAck() void {
+    if (fake_mode) {
+        line_masked.store(false, .release);
+    } else if (pv_dev != 0) _ = usys.irqAck(pv_dev, 0);
+}
+
+/// The compositor told: a flip's outcome waits for its `settle`.
+fn ring() void {
+    if (shown_bell != 0) _ = usys.notifySignal(shown_bell, 1);
+}
+
+/// The pixel valve's interrupt: INTSTAT's bit 7 cleared (only it), the
+/// line acked, counted against the HVS's frame counter; then, once the
+/// interrupt is the flips' clock, the flip pending looked at, and the
+/// compositor told if its outcome came of it. The first three are said
+/// word for word (where the HVS was when the vertical blank came: the
+/// evidence for which interrupt fits the HVS's frame start).
+fn vblankIrq() void {
+    const t0 = cycleUs();
+    if (!vb.on) return lineAck();
+    const c = hvs.channel(0, 0, busRd(vb_status_reg), 0, 0);
+    const seen = if (fake_mode) vb.at(&fake_pv, c.frame_count, c.line, usys.nowMs()) else vb.at(&pv_mmio, c.frame_count, c.line, usys.nowMs());
+    lineAck();
+    if (!seen.ours) {
+        if (vb.s.not_ours <= 3) warnf("hvs: vblank: the line rose with INTSTAT {x:0>8}, without bit 7 (not ours; acked)", .{seen.stat});
+    } else if (vb.total <= 3) {
+        sayf("hvs: vblank {d}: INTSTAT {x:0>8}; the HVS's channel {d} at frame {d}, line {d}, dl {x}, lptrs {x}", .{ vb.total, seen.stat, adopted_ch, c.frame_count, c.line, busRd(vb_dl_reg) & 0xfff, busRd(vb_lptrs_reg) & 0xfff });
+    }
+    if (seen.ours and vblank_on and adopted and state() != .reverted) {
+        const told = if (fake_mode) flip_fake.atVblank() else flip_real.atVblank();
+        afterOutcome();
+        if (state() == .reverted) noteReverted();
+        if (told) ring();
+    }
+    vb.s.handled(cycleUs() -| t0);
+}
+var adopted_ch: u32 = 0;
+var vb_dl_reg: u32 = 0;
+var vb_lptrs_reg: u32 = 0;
+
+/// Before the first list: the valve behind the adopted channel taken,
+/// its interrupt bound, its vertical blank enabled alone, and watched
+/// for `hvs.vblank_try_ms` against the HVS's frame counter. Null: the
+/// interrupt is the flips' clock from here; else why not (said), with
+/// INTEN as found again.
+fn vblankFirst(a: hvs.Adopted) ?[]const u8 {
+    if (!vblank_mode) {
+        sayf("hvs: vblank: polled, as this unit chose (arg bit 7, the hvspoll trial): a flip is seen taken when the compositor asks; no pixel valve is touched", .{});
+        return null;
+    }
+    adopted_ch = a.channel;
+    vb_status_reg = hvs.chanReg(a.gen, a.channel, .status);
+    vb_dl_reg = hvs.chanReg(a.gen, a.channel, .dl);
+    vb_lptrs_reg = hvs.chanReg(a.gen, a.channel, .lptrs);
+    if (a.channel > 1) {
+        warnf("hvs: vblank: NOT TRIED: the adopted channel {d} has no pixel valve of its own", .{a.channel});
+        return "no pixel valve behind the channel";
+    }
+    pv_index = a.channel;
+    if (fake_mode) {
+        sayf("hvs: vblank: pixel valve {d}, behind the adopted channel {d}: the model's (no hardware), its line raised by the model and signalled by a thread standing in for the kernel", .{ pv_index, a.channel });
+    } else {
+        pv_dev = pv_devs[pv_index];
+        if (pv_dev == 0) {
+            warnf("hvs: vblank: NOT TRIED: not given pixel valve {d} (pixelvalve@7c41{d}000, HDMI{d}), the one behind the adopted channel {d} (the unit's device: pixelvalve, index {d}); nothing was written to the HVS", .{ pv_index, pv_index, pv_index, a.channel, pv_index });
+            return "the pixel valve behind the channel not given";
+        }
+        const m = usys.mmioMap(pv_dev);
+        if (m.err != .ok or m.data[1] < hvs.pv_words * 4) {
+            warnf("hvs: vblank: NOT TRIED: pixel valve {d} could not be mapped; nothing was written to the HVS", .{pv_index});
+            return "the pixel valve could not be mapped";
+        }
+        pv_mmio.va = m.data[0];
+        sayf("hvs: vblank: pixel valve {d} (pixelvalve@7c41{d}000, GIC SPI {d}, HDMI{d}), behind the adopted channel {d}; the other valve is held, never mapped", .{ pv_index, pv_index, if (pv_index == 0) @as(u32, 0x65) else 0x6e, pv_index, a.channel });
+    }
+    // The block read and said before any write.
+    var pw: [hvs.pv_words]u32 = undefined;
+    for (0..hvs.pv_words) |i| pw[i] = pvRd(@intCast(i * 4));
+    {
+        var line: [usys.log_line_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        w.print("hvs: vblank: pixelvalve{d} as found", .{pv_index}) catch {};
+        for (pw) |x| w.print(" {x:0>8}", .{x}) catch {};
+        _ = usys.log(glog, w.buffered());
+        const t = hvs.timing(&pw);
+        sayf("hvs: vblank: pixelvalve{d}: {s}, video {s}, {d}x{d}, h total {d}, v total {d}; INTEN {x:0>8} INTSTAT {x:0>8} STAT {x:0>8}", .{ pv_index, if (t.enabled) "on" else "off", if (t.video) "on" else "off", t.hactive, t.vactive, t.htotal(), t.vtotal(), pw[hvs.pv_inten / 4], pw[hvs.pv_intstat / 4], pw[hvs.pv_stat / 4] });
+    }
+    if (!fake_mode) {
+        const e = usys.irqBind(pv_dev, bell, 0);
+        if (e != .ok) {
+            warnf("hvs: vblank: NOT TRIED: pixel valve {d}'s interrupt could not be bound ({s}); nothing was written", .{ pv_index, @tagName(e) });
+            return "its interrupt could not be bound";
+        }
+    }
+    const say = "hvs: VBLANK: pixel valve {d}'s INTEN gets bit 7 (the start of the vertical front porch) and nothing else, and INTSTAT bit 7 is cleared at each interrupt; no other word of the valve is written, its timing never";
+    if (fake_mode) fake.mark(say, .{pv_index}) else mmio.mark(say, .{pv_index});
+    switch (if (fake_mode) vb.begin(&fake_pv) else vb.begin(&pv_mmio)) {
+        .ok => {},
+        .busy => |bits| {
+            warnf("hvs: vblank: NOT TRIED: pixel valve {d}'s INTEN holds {x:0>8} already: someone else (the firmware) takes its interrupts, and they are not shared; nothing was written", .{ pv_index, bits });
+            return "the pixel valve's interrupts are someone else's";
+        },
+        .not_set => |back| {
+            warnf("hvs: vblank: NOT TRIED: pixel valve {d}'s INTEN read back {x:0>8} after bit 7 alone was written (put back as found)", .{ pv_index, back });
+            return "the pixel valve's INTEN did not take the write";
+        },
+    }
+    if (fake_mode and !line_started) {
+        line_started = true;
+        if (usys.threadCreate(fakeLine, 0, &line_stack) != .ok) {
+            vbEnd();
+            warnf("hvs: vblank: NOT TRIED: no thread for the model's line", .{});
+            return "no thread for the model's line";
+        }
+    }
+    // The try: the interrupts against the HVS's own count of frames.
+    const t0 = usys.nowMs();
+    const c0 = frameCount(a);
+    while (usys.nowMs() -| t0 < hvs.vblank_try_ms) {
+        const w = usys.notifyWait(bell);
+        const bits = if (w.err == .ok) w.data[0] else 0;
+        if (bits & irq_bit != 0) vblankIrq();
+    }
+    const ms = usys.nowMs() -| t0;
+    const frames = hvs.framesBetween(c0, frameCount(a));
+    const irqs = vb.s.irqs;
+    if (hvs.Vblank.verdict(irqs, vb.s.not_ours, frames)) |why| {
+        warnf("hvs: vblank: NOT TRIED: {s}: {d} interrupts ({d} not ours) in {d} ms against {d} frames of the HVS's counter; INTEN put back, nothing was written to the HVS", .{ why, irqs, vb.s.not_ours, ms, frames });
+        vbEnd();
+        return why;
+    }
+    sayf("hvs: vblank: {d} interrupts in {d} ms against {d} frames of the HVS's counter ({d} missed, {d} not ours): by interrupt from here, a flip seen taken at the vertical blank after it and the compositor told by this driver's bell", .{ irqs, ms, frames, vb.s.missed, vb.s.not_ours });
+    vb.s = .{};
+    vblank_on = true;
+    return null;
+}
+
+/// A try declined for want of the vertical blank: nothing was written
+/// to the HVS, so the marker goes (but where the IOMMU was switched on).
+fn noVblank() shared.FlipResp {
+    if (confAsked()) {
+        warnf("hvs: iommu@5200 stays on, the firmware's frame buffer granted for the boot; the trying marker stays", .{});
+    } else if (marker_written) {
+        if (clearMarker()) {
+            warnf("hvs: the trying marker is removed: nothing shown was changed (no list written, lptrs never written)", .{});
+        } else warnf("hvs: nothing shown was changed, but the trying marker could not be removed; remove state/display/trying.msh to try again", .{});
+    }
+    warnf("hvs: the vertical blank is not polled for instead: a unit that means to poll says so (the hvspoll trial, try=hvspoll)", .{});
+    return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_vblank) } };
 }
 
 const client_badge: u64 = 1;
@@ -540,6 +808,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.marked) } };
     }
     if (adopted) return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.bad_state) } };
+    if (vblank_refused) |why| {
+        warnf("hvs: not tried: the vertical blank is not to be had ({s}, said at start); the firmware's picture stays", .{why});
+        return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_vblank) } };
+    }
     const scr: hvs.Screen = .{ .addr = addr, .w = @truncate(size), .h = @truncate(size >> 32), .pitch = @truncate(pitch) };
     sayf("hvs: the compositor's screen: {d}x{d}, {d} bytes a row, the firmware's buffer at {x}", .{ scr.w, scr.h, scr.pitch, scr.addr });
     if (scr.w == 0 or scr.h == 0 or scr.w > 4096 or scr.h > 4096) return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
@@ -672,6 +944,11 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         warnf("hvs: the trying marker is written (state/display/trying.msh); only Keep removes it", .{});
     }
 
+    // The vertical blank, before any list: by the pixel valve's
+    // interrupt, tried against the HVS's frame counter (or polled, when
+    // the unit says so).
+    if (vblankFirst(a) != null) return noVblank();
+
     // Step 3's first half: our lists, in free list memory.
     if (fake_mode) {
         flip_fake = hvs.Flipper(Fake).init(&fake, a, base);
@@ -690,6 +967,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         flip_real = hvs.Flipper(Mmio).init(&mmio, a, base);
         if (ptr_bufs[0].shm != 0) flip_real.setPointer(ptr_bufs[0].dev, ptr_bufs[1].dev, scr.w, scr.h);
     }
+    if (fake_mode) flip_fake.vblank_mode = vblank_on else flip_real.vblank_mode = vblank_on;
     adopted = true;
     adopted_a = a;
     adopted_base = base;
@@ -736,6 +1014,13 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.readback) } };
     }
     sayf("hvs: ready: lists for both buffers at 5-6-5{s}; the first flip waits for the compositor's first picture", .{if (deep_allowed) " and 32 bits" else " (the 32-bit step is off)"});
+    // The interrupts while the lists were written waited (the line held
+    // until handled): not frames missed by the flips. Counted from here.
+    if (vblank_on) {
+        vb.s = .{};
+        vb.last_count = null;
+        vb.last_ms = usys.nowMs();
+    }
     return .{ .adopted = .{ .w = scr.w, .h = scr.h, .deep = @intFromBool(deep_allowed) } };
 }
 
@@ -1117,6 +1402,10 @@ fn watchEnd() void {
 fn revert(why: hvs.Doubt) void {
     if (!adopted) return;
     _ = if (fake_mode) flip_fake.revert(why) else flip_real.revert(why);
+    // The compositor told now, not at its next present; the vertical
+    // blank given back (nothing is flipped from here).
+    ring();
+    vbEnd();
     if (why == .dma_refused) {
         if (fake_mode) conf_fake.off("a read was refused during the try") else conf_real.off("a read was refused during the try");
     } else if (confOn() and !summary_said) {
@@ -1151,6 +1440,13 @@ fn tick() void {
         revert(.dma_refused);
         return;
     }
+    // By interrupt, the vertical blank is how a flip is seen taken: its
+    // stopping ends the try (no polling takes its place).
+    if (vblank_on and usys.nowMs() -| vb.last_ms > hvs.vblank_lost_ms) {
+        warnf("hvs: vblank: no interrupt from pixel valve {d} for {d} ms ({d} in all); the try ends", .{ pv_index, usys.nowMs() -| vb.last_ms, vb.total });
+        revert(.vblank_lost);
+        return;
+    }
     var d = if (fake_mode) flip_fake.watch() else flip_real.watch();
     afterOutcome();
     if (state() == .reverted) return noteReverted();
@@ -1177,6 +1473,7 @@ fn statsLine(force: bool) void {
     const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
     if (st.flips == 0 and st.latched == 0 and st.ptr_moves == 0) {
         stats_since_ms = now;
+        vb.s = .{};
         return;
     }
     var line: [usys.log_line_max]u8 = undefined;
@@ -1188,6 +1485,15 @@ fn statsLine(force: bool) void {
     const mx = wstat_us_max.swap(0, .monotonic);
     if (n != 0) w.print("; watch thread: {d} samples avg/max {d}/{d} us", .{ n, sum / n, mx }) catch {};
     _ = usys.log(glog, w.buffered());
+    // By interrupt: what the vertical blanks were, on a line of their own.
+    if (vb.total != 0) {
+        var vl: [usys.log_line_max]u8 = undefined;
+        var vw: std.Io.Writer = .fixed(&vl);
+        vw.writeAll("hvs: vblank: ") catch {};
+        vb.s.write(&vw, span, st);
+        _ = usys.log(glog, vw.buffered());
+        vb.s = .{};
+    }
     if (fake_mode and ptr_checked != 0) sayf("hvs: (model) the pointer's pixels checked at {d} places, {d} wrong", .{ ptr_checked, ptr_wrong });
     st.* = .{};
     stats_since_ms = now;
@@ -1199,7 +1505,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     glog = log_h;
     fake_mode = arg & 1 != 0;
     deep_allowed = arg & 2 == 0;
-    stall_after_flips = arg >> 8;
+    stall_after_flips = arg >> 16;
+    vblank_mode = arg & 128 == 0;
+    model_no_source = arg & 256 != 0;
     model_readback = arg & 4 != 0;
     handover = arg & 8 != 0;
     model_strays = arg & 16 != 0;
@@ -1227,6 +1535,23 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         mmio.va = m.data[0];
         if (confine_mode) fb_dev = setup.device(.framebuffer);
     }
+    // The vertical blank: by the pixel valve's interrupt, the valve and
+    // its interrupt given by capability, or polled when the unit says so.
+    // Not given and not chosen: refused, said once, nothing tried.
+    if (!vblank_mode) {
+        sayf("hvs: vblank: polled, as this unit chose (arg bit 7); no pixel valve is asked for", .{});
+    } else if (fake_mode) {
+        if (model_no_source) {
+            vblank_refused = "the model's pixel valve not given";
+            warnf("hvs: vblank: NOT GIVEN: no pixel valve and no interrupt (the model's stand-in withheld, arg bit 8, as a unit without device: pixelvalve); the vertical blank by interrupt is refused, nothing will be tried, and nothing polls instead", .{});
+        } else sayf("hvs: vblank: by the model's pixel valve, its line signalled by a thread standing in for the kernel", .{});
+    } else {
+        pv_devs = .{ setup.deviceAt(.pixelvalve, 0), setup.deviceAt(.pixelvalve, 1) };
+        if (pv_devs[0] == 0 and pv_devs[1] == 0) {
+            vblank_refused = "no pixel valve given";
+            warnf("hvs: vblank: NOT GIVEN: no pixel valve (the unit's device: pixelvalve, index 0 and 1); the vertical blank by interrupt is refused, nothing will be tried, and nothing polls instead (a unit that means to poll says so: hvspoll)", .{});
+        } else sayf("hvs: vblank: given pixel valve 0 {s}, pixel valve 1 {s}; the one behind the channel adopted is taken, with its interrupt", .{ if (pv_devs[0] != 0) "yes" else "no", if (pv_devs[1] != 0) "yes" else "no" });
+    }
     if (view == 0) warnf("hvs: no view of state/display: there is no place for the trying marker, so nothing will be tried", .{});
     var mb: [512]u8 = undefined;
     if (readMarker(&mb)) |text| {
@@ -1241,15 +1566,22 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (nb.err != .ok) usys.exit(3);
     bell = nb.data[0];
     if (usys.notifyBind(bell) != .ok) usys.exit(4);
-    _ = usys.timerArm(bell, usys.msToTicks(100), 1);
+    _ = usys.timerArm(bell, usys.msToTicks(100), tick_bit);
+    // The compositor's doorbell, this driver's to signal (`FlipReq.bell`).
+    if (vblank_mode and vblank_refused == null) {
+        const sb = usys.notifyCreate();
+        if (sb.err == .ok) shown_bell = sb.data[0];
+    }
 
     while (true) {
         const r = usys.recvMsg(chan_h);
         switch (r.err) {
             .ok => {},
             .interrupted => {
-                _ = usys.notifyWait(bell);
-                tick();
+                const w = usys.notifyWait(bell);
+                const bits = if (w.err == .ok) w.data[0] else 0;
+                if (bits & irq_bit != 0) vblankIrq();
+                if (bits & tick_bit != 0) tick();
                 continue;
             },
             .client_dead => {
@@ -1307,6 +1639,16 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             .flip => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, flip(q.index, q.px), 0, r.token),
             .settle => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, settleReq(q.wait != 0), 0, r.token),
             .pointer => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, pointerReq(q.x, q.y, q.flags), 0, r.token),
+            .bell => {
+                // Only once the interrupt is the flips' clock: a polled
+                // driver has nothing to ring at, and says so.
+                if (!adopted or !vblank_on or shown_bell == 0) {
+                    _ = usys.replyTypedTo(shared.FlipResp, chan_h, .refused, 0, r.token);
+                    continue;
+                }
+                _ = usys.replyTypedTo(shared.FlipResp, chan_h, .ok, shown_bell, r.token);
+                sayf("hvs: vblank: the compositor waits on this driver's bell: told at the vertical blank that shows each flip", .{});
+            },
             .keep => {
                 if (!adopted or state() != .flipped) {
                     _ = usys.replyTypedTo(shared.FlipResp, chan_h, .refused, 0, r.token);

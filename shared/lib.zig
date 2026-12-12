@@ -1657,6 +1657,15 @@ pub const FlipReq = union(enum(u64)) {
     /// it (the compositor, while a window is dragged); a pointer on
     /// trial is moved now regardless.
     pointer: struct { x: u64, y: u64, flags: u64 },
+    /// The driver's own doorbell for "a flip was seen taken", when it
+    /// learns that from the display's vertical blank (the pixel valve's
+    /// interrupt, given to it in its unit). -> `ok` + a notification
+    /// cap the driver signals each time the flip in flight is seen
+    /// taken (or the try ends), so the compositor asks `settle` then
+    /// rather than on a clock; `refused` when this driver polls (its
+    /// unit chose so): ask `settle` as before. The notification is the
+    /// driver's: the compositor waits on it, the driver signals it.
+    bell: void,
 };
 
 pub const FlipResp = union(enum(u64)) {
@@ -1699,6 +1708,12 @@ pub const FlipWhy = enum(u64) {
     /// `hvsiommu` trial): not switched on, or the firmware's own reads
     /// refused at once (the log says which).
     not_confined = 8,
+    /// The vertical blank was to come by interrupt and does not: the
+    /// pixel valve or its interrupt not given, its interrupts already
+    /// someone's, or none (or too many) arrived when tried (the log
+    /// says which). Nothing was written to the HVS; a unit that means
+    /// to poll says so (the `hvspoll` trial).
+    no_vblank = 9,
 };
 
 /// Init's introduction of a client to a service whose unit file says
@@ -2060,7 +2075,8 @@ pub const DeviceKind = enum(u64) {
     hvs = 54,
     /// One of the Pi 5's two pixel valves (`brcm,bcm2712-pixelvalve0`
     /// and `1`, in that order): the timing generator between an HVS
-    /// channel and an HDMI encoder.
+    /// channel and an HDMI encoder. Its interrupt (the vertical blank,
+    /// among its events) goes with it: the display driver binds it.
     pixelvalve = 55,
 };
 

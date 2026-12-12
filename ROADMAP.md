@@ -452,13 +452,15 @@ design below is part of each stage, not an extra).
   it was written`, `list memory reads that came back wrong` and `REVERT`
   line, the `hvs: trial summary` lines (at keep, and at the end if
   reverted), and every `hvs: watch during the trial` line.
-  The driver `hvsdrv` holds `hvs` alone (no pixel valve, and no
-  `NOTIFY_DISPLAY_DONE` except in `hvsown`: the adopted pipeline is the
-  firmware's own); two `dma_shm` buffers; lists at words 2048..2304
+  The driver `hvsdrv` holds `hvs` (and, since 2026-12-12, the pixel
+  valve behind its channel for the vertical blank's interrupt alone),
+  and no `NOTIFY_DISPLAY_DONE` except in `hvsown`: the adopted pipeline
+  is the firmware's own; two `dma_shm` buffers; lists at words 2048..2304
   (and their twins to 2816 since stage 3); one `lptrs` write a present, answered at once and confirmed by `dl`
-  when the compositor next asks (`settle`; it writes neither buffer
-  meanwhile); 5-6-5 then 32 bits; the frame counter polled (100 ms
-  watch, and at each ask). **The kept trial on bf69de2 "looks much
+  (`settle`; the compositor writes neither buffer meanwhile); 5-6-5
+  then 32 bits; the frame counter looked at the vertical blank (it was
+  polled, at each ask and the 100 ms watch, until 2026-12-12; still so
+  in `hvspoll`). **The kept trial on bf69de2 "looks much
   more jittery" than the firmware path** (no corruption): the flip
   call waited for its frame and the next present waited 16 ms after
   that, then for an event, so frames went out every second or third
@@ -470,7 +472,8 @@ design below is part of each stage, not an extra).
   kept leaves `state/display/trying.msh`; remove it to try again. Next,
   in order: **confine the HVS by `iommu@5200`** (the hardware pointer
   is built: stage 3; the confinement is built as the `hvsiommu`
-  trial, not yet run), vblank by interrupt, the standing-use switch, mode setting. Open from
+  trial, not yet run), vblank by interrupt (built in every trial but
+  `hvspoll`, not yet run), the standing-use switch, mode setting. Open from
   this stage:
   - **Whether writes are lost like reads**: vc4 writes lists while the
     HVS runs and never reads back; the driver now says any word wrong
@@ -508,15 +511,46 @@ design below is part of each stage, not an extra).
       writeback blocks `mop`/`moplet` name no IOMMU; a second monitor
       on HDMI0 would be the firmware's list on channel 0): a refusal
       would say, the nearest grants with it.
-  - **Vblank by interrupt**: the three end-of-frame lines are behind the
-    L2 controller at 0x7c502000 (the pixel valves' SPI 101/110 are the
-    other way); the driver polls the frame counter today.
+  - **Vblank by interrupt: BUILT, drilled on the model, NOT YET RUN ON
+    THE BOARD (2026-12-12; DESIGN, "Vblank by interrupt").** Not the
+    HVS's end-of-frame lines (behind the L2 controller at 0x7c502000,
+    which nothing drives) but the pixel valve's own interrupt, straight
+    to the GIC (valve 0 SPI 0x65, valve 1 SPI 0x6e): `dtsvc` registers
+    the valves with their interrupts, the trials `hvs`, `hvs565`,
+    `hvsown` and `hvsiommu` are given both valves, and the driver takes
+    the one behind its channel (1 on the board, HDMI1), enables
+    `PV_INT_VFP_START` alone, and sees each flip taken at the vertical
+    blank; the compositor is told by the driver's bell (`FlipReq.bell`)
+    and arms no tick for a flip in flight. Not given, INTEN already
+    someone's, or not coming as a vertical blank in a 250 ms try
+    before the first list: declined, said, nothing written; polling is
+    only `try=hvspoll` (arg bit 7), for comparison. For the next trial:
+    `boot-flags-next "try=hvs"`, `power restart`, Keep, idle 10 s, then
+    drag Settings for 10 s; send every `hvs: vblank` line (the valve as
+    found, the first three interrupts, the try's verdict, and the costs
+    line each 5 s), the `hvs: flips:` and `gpu: flips:` lines (`asked to
+    shown` against polling's 15.4/21.1), and any `NOT TRIED`. If it
+    declines or `flips seen at irq` shows mostly `2nd`, then the same
+    with `try=hvspoll` for the comparison. Open from it:
+    - **Which bit**: at `VFP_START` vc4 assumes the HVS has taken
+      `lptrs` for the next frame; if the board's `HVS line at irq` and
+      `2nd` counts say otherwise, `PV_INT_VACT_START` (bit 6) is the
+      one-constant change.
+    - **INTEN as the firmware leaves it** was never logged; a set bit
+      declines the try (not shared).
+    - **The interrupt never sleeps**: 60 wakes a second while the
+      trial runs, idle or not; Linux enables it only while someone
+      waits (`drm_vblank_get`). Later, if the cost shows.
+    - **The driver's death**: if it dies without its revert, the
+      kernel masks the line but INTEN keeps bit 7 (harmless, not undone).
   - **The standing-use switch** (a setting, and the keep question on a
     standing boot): not built; every boot but a trial is the firmware's.
   - **A driver-side revert reaches the screen only at the next present**:
     the firmware's buffer shows the last picture copied there until
     the compositor next draws (it learns of the revert by its next
-    flip). A notification from the driver would close that.
+    flip). The driver's bell now rings at a revert, but the compositor
+    asks `settle` only with a flip in flight; asking on any ring would
+    close it.
   - The keep question's timeout and Escape paths are drilled only by
     reasoning (the drill presses Enter); the revert path itself is
     drilled through the model's stalled counter.
@@ -551,7 +585,8 @@ design below is part of each stage, not an extra).
   - **"Shown" is polled**: the compositor learns a flip was taken at
     its next batch or 10 ms tick (idle `asked to shown` 15.4 ms, about
     7 of it polling: inference); user space has no finer clock short
-    of spinning. Vblank by interrupt ends it.
+    of spinning. Vblank by interrupt ends it: built (above), not yet
+    run on the board.
   - **The window's own latency**: a client-driven drag is a round trip
     behind the mouse, and the pointer now waits for it. If that feels
     laggy on the board, a compositor-driven "interactive move" (the
@@ -563,8 +598,9 @@ design below is part of each stage, not an extra).
     lines show presents waiting on the copy.
   Remaining for the display, in order: confine the HVS by
   `iommu@5200` (built as the `hvsiommu` trial: run it on the board);
-  vblank by interrupt (no polling, and a present timed
-  to the frame); the standing-use switch; mode setting (4K, stages 4
+  vblank by interrupt (built in the trials: run it on the board; a
+  present timed to the frame is the step after); the standing-use
+  switch; mode setting (4K, stages 4
   and 5 below).
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
   already at 3840x2160 with the HVS scaling.* Then the plane goes
@@ -6277,6 +6313,39 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The display's vertical blank by interrupt (2026-12-12; drilled
+  on the model, NOT YET RUN ON THE BOARD).** The user's option A: the
+  display driver is given the pixel valve and its interrupt by
+  capability in its unit, and a flip is seen taken at the vertical
+  blank instead of when the compositor asks. The pixel valves'
+  interrupts go to the GIC directly (SPI 0x65, 0x6e), so no owner for
+  the display's L2 controller and no syscall: `dtsvc` hands the valves'
+  interrupts over, the trials are given both valves (optional), and
+  `hvsdrv` maps the one behind its adopted channel, binds its
+  interrupt, writes INTEN bit 7 (`PV_INT_VFP_START`) alone and clears
+  INTSTAT bit 7 at each interrupt, never the timing. It is tried for
+  250 ms against the HVS's frame counter before the first list, and a
+  valve not given, INTEN already in use, or a bad verdict declines the
+  try in one line, nothing written; polling is a unit's choice only
+  (`hvspoll`, arg bit 7). The flips' rule is unchanged, applied at the
+  interrupt (`Flipper.atVblank`); no interrupt for 250 ms while
+  flipping ends the try. The compositor is told by a notification of
+  the driver's (`FlipReq.bell`) and drops its tick for a flip in flight.
+  Said: `hvs: vblank:` lines (the valve as found, the first three
+  interrupts with where the HVS was, the verdict, a costs line each
+  5 s: rate, frames missed, the HVS's line at the interrupt, flips seen
+  at the 1st or 2nd interrupt after their write). The model has a
+  pixel valve and the fake driver a thread standing in for the kernel's
+  delivery; `flipfake` and `flipbare` drill the path and a third fake
+  driver with the valve withheld drills the `NOT GIVEN` line. Bugs
+  found on the way: `settle` answered from the vertical blank still
+  said `pending` while a pointer move waited behind a flip already
+  seen taken (the drag test caught it: the outcome is told first now);
+  the costs line did not fit the log's 256 bytes beside the flips'
+  (its own line, host-tested to fit); and the first lines counted the
+  frames of the driver's own marked pauses as missed vertical blanks
+  (resynced after each pause).
 
 - ✅ **The Editor checks msh (2026-12-12).** Queued item 4, stage A.
   The Editor's tabs hold the only copy of an unsaved edit, so nothing

@@ -1,0 +1,13 @@
+# The display driver on its model with the vertical blank NOT GIVEN
+# (arg 257: 1, the model; 256, its stand-in for the pixel valve and its
+# interrupt withheld, as a unit on the board without `device:
+# pixelvalve`), for the `flipfake` drill: it must say so in one line at
+# start (`hvs: vblank: NOT GIVEN:`), refuse the vertical blank by
+# interrupt, and poll for nothing instead (only a unit's arg bit 7
+# polls). Nothing presents through it; it waits, declining any attach.
+{
+  image:    hvsdrv
+  arg:      257
+  budget:   { user: 4mb }
+  profiles: [flipfake]
+}

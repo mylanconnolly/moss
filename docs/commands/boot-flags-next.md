@@ -33,8 +33,9 @@ included. The trials there are:
 
 | Trial | |
 |---|---|
-| `try=hvs` | The Raspberry Pi 5's display driver: it takes over the picture the firmware shows and flips between two buffers of its own, at 5-6-5 and then at 32 bits a pixel. The screen asks "Keep this display?"; Enter or Y keeps it for that boot, Escape, N or 15 s without an answer puts the firmware's picture back on that boot. |
+| `try=hvs` | The Raspberry Pi 5's display driver: it takes over the picture the firmware shows and flips between two buffers of its own, at 5-6-5 and then at 32 bits a pixel, each flip seen shown at the display's vertical blank (an interrupt of the display's timing block, tried for a quarter of a second first; if it does not come as it should, nothing is tried and the log says why). The screen asks "Keep this display?"; Enter or Y keeps it for that boot, Escape, N or 15 s without an answer puts the firmware's picture back on that boot. |
 | `try=hvs565` | The same, held at 5-6-5. |
+| `try=hvspoll` | The same as `try=hvs`, but without the vertical blank's interrupt: the driver looks for each flip when the screen asks, as the trials did before. For comparing the two, or for flipping where the interrupt does not come. |
 | `try=hvsiommu` | The same as `try=hvs`, with the display controller's memory reads confined first: the kernel switches on the IOMMU in front of it with only the firmware's picture granted, then each buffer the driver makes as it is made. A refused read ends the try (the IOMMU is switched back off and the firmware's picture comes back); the log says each grant and any refusal. |
 | `try=hvsown` | The same as `try=hvs`, but first it does what Linux does before it takes the display: it marks the display's clocks as the system's and tells the firmware to stop its display driver (NOTIFY_DISPLAY_DONE). The firmware may then stop keeping the picture, so the screen can go black until the machine is switched off and on; the boot after is the firmware's picture again. Its log compares the writes into the display's list memory before and after. |
 
