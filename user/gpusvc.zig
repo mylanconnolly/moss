@@ -690,6 +690,8 @@ fn flipDamage(r: Rect) void {
 /// or tick, so frames went out every second or third refresh, unevenly.
 fn presentDue() void {
     if (!flip_on) return;
+    // A drag's hold run out (no move for a while): the pointer is its own.
+    if (drag_held and !dragHeld() and hw_ptr == .on) hwPtrMove();
     if (hw_ptr == .asking) {
         hwPtrPoll();
         if (!flip_on) return;
@@ -748,6 +750,7 @@ fn flipSettle(wait: bool) void {
             flip_count += 1;
             const now_us = absUs(usys.cycles());
             pstats.until_us.add(now_us -| flip_asked_us);
+            if (dragging()) dstats.until_us.add(now_us -| flip_asked_us);
             if (flip_ptr_us != 0) pstats.ptp_us.add(now_us -| flip_ptr_us);
             flip_ptr_us = 0;
             if (flip_count == 1) _ = usys.log(comp_log, "gpu: the first flip is shown");
@@ -796,19 +799,34 @@ fn presentNow() void {
     const backing: shared.display.Backing = .{ .chunks = fb_va[0..n_chunks], .chunk_bytes = chunk_pages * 4096, .stride = fb_stride };
     const t0 = usys.cycles();
     var bytes: u64 = 0;
+    var px_n: u64 = 0;
+    var rects_n: u64 = 0;
     switch (flip_owed.take(back)) {
         .whole => {
             shared.display.copyRect(backing, scr, .{ .x = 0, .y = 0, .w = fb_w, .h = fb_h });
-            bytes = @as(u64, fb_w) * fb_h * scr.bytes;
+            px_n = @as(u64, fb_w) * fb_h;
+            rects_n = 1;
         },
         .rects => |rs| for (rs) |r| {
             shared.display.copyRect(backing, scr, r);
-            bytes += @as(u64, r.w) * r.h * scr.bytes;
+            px_n += @as(u64, r.w) * r.h;
+            rects_n += 1;
         },
     }
+    bytes = px_n * scr.bytes;
+    pstats.damage_px.add(px_n);
+    if (dragging()) {
+        dstats.presents +|= 1;
+        dstats.damage_px.add(px_n);
+        dstats.copy_us.add(cyclesToUs(usys.cycles() - t0));
+        dstats.compose_us.add(cyclesToUs(flip_compose_cyc));
+    }
+    pstats.damage_rects +|= rects_n;
     const t1 = usys.cycles();
     flip_buf_px[back] = px;
     flip_pending = false;
+    dragPointer();
+    if (!flip_on) return;
     const rep = flipCall(.{ .flip = .{ .index = back, .px = px } }) orelse return leaveFlips("the display driver did not answer a flip");
     const t2 = usys.cycles();
     pstats.presents +|= 1;
@@ -990,17 +1008,24 @@ fn hwPtrPoll() void {
     }
 }
 
-/// A move: one message, when the place changed.
+/// A move: one message, when the place changed. While a window is
+/// dragged (`dragHeld`) the pointer waits for the present instead.
 fn hwPtrMove() void {
     if (!cursor_shown) return;
-    const x: i64 = @intCast(cursor_x);
-    const y: i64 = @intCast(cursor_y);
+    if (dragHeld()) return;
+    hwPtrSend(@intCast(cursor_x), @intCast(cursor_y), false);
+}
+
+fn hwPtrSend(x: i64, y: i64, with_flip: bool) void {
     if (hw_ptr_at) |at| if (at[0] == x and at[1] == y) return;
-    const rep = hwPtrCall(x, y, true) orelse return leaveFlips("the display driver did not answer");
+    const t0 = usys.cycles();
+    const rep = flipCall(.{ .pointer = .{ .x = @bitCast(x), .y = @bitCast(y), .flags = @as(u64, hw_ptr_image) | 2 | (if (with_flip) @as(u64, 4) else 0) } }) orelse return leaveFlips("the display driver did not answer");
+    pstats.ptr_call_us.add(cyclesToUs(usys.cycles() - t0));
     switch (rep) {
         .queued => {
             hw_ptr_at = .{ x, y };
-            if (flip_ptr_first_us != 0) {
+            // Carried by the flip: its time is counted when that is shown.
+            if (!with_flip and flip_ptr_first_us != 0) {
                 pstats.ptp_us.add(absUs(usys.cycles()) -| flip_ptr_first_us);
                 flip_ptr_first_us = 0;
             }
@@ -1013,6 +1038,118 @@ fn hwPtrMove() void {
             flushCursor();
         },
     }
+}
+
+// ------------------------------------------- the pointer with a dragged window
+//
+// The pointer's plane moves at the next frame after the mouse does; a
+// window dragged by its client moves a round trip later (the event to
+// the client, its move, the compose, the present, the frame), so on
+// the board the window trailed the arrow by one to three frames and
+// the two visibly came apart. While a window is dragged (a press on a
+// surface, then that surface moved by its owner with the button still
+// held) the pointer is not moved on its own: it goes with the present,
+// carried by the flip (`FlipReq.pointer` bit 2), at the grab point of
+// the window as composed in that present: where the press landed in
+// the window, which the client's move keeps under the pointer. At an
+// edge where the window stops (it is clamped to the screen) the real
+// pointer is used. No move for `drag_hold_ms` (the client stopped, or
+// the drag was not a window's) and the pointer is immediate again;
+// with no drag it always is.
+
+var drag_sf: u64 = 0;
+var drag_gx: i64 = 0;
+var drag_gy: i64 = 0;
+var drag_held = false;
+var drag_move_ms: u64 = 0;
+const drag_hold_ms: u64 = 50;
+
+/// One drag's account, said when it ends (a line a drag, through the
+/// flips only): what a person feels as smooth or not, by itself.
+const DragStats = struct {
+    t0_ms: u64 = 0,
+    moves: u32 = 0,
+    presents: u32 = 0,
+    carried: u32 = 0,
+    damage_px: Acc = .{},
+    copy_us: Acc = .{},
+    compose_us: Acc = .{},
+    until_us: Acc = .{},
+};
+var dstats: DragStats = .{};
+
+/// A drag under way: the pressed surface has moved since the press.
+fn dragging() bool {
+    return drag_sf != 0 and dstats.moves != 0;
+}
+
+fn dragSay() void {
+    const d = &dstats;
+    if (d.moves == 0 or !flip_on) return;
+    var line: [usys.log_line_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    const span = usys.nowMs() -| d.t0_ms;
+    const davg = if (d.damage_px.n == 0) 0 else d.damage_px.sum / d.damage_px.n;
+    w.print("gpu: flips: a window dragged: {d} moves, {d} presents in {d}.{d} s (the pointer carried by {d}); damage avg/max {d}/{d} kpx; avg/max ms: compose ", .{ d.moves, d.presents, span / 1000, span % 1000 / 100, d.carried, davg / 1000, d.damage_px.max / 1000 }) catch {};
+    d.compose_us.write(&w);
+    w.writeAll(", copy ") catch {};
+    d.copy_us.write(&w);
+    w.writeAll(", asked to shown ") catch {};
+    d.until_us.write(&w);
+    _ = usys.log(comp_log, w.buffered());
+}
+
+/// A press on surface `id`: the grab point, should its owner drag it.
+fn dragPress(id: u64) void {
+    if (drag_sf != 0) dragSay();
+    dstats = .{ .t0_ms = usys.nowMs() };
+    drag_held = false;
+    drag_sf = 0;
+    const sf = findSurface(id) orelse return;
+    drag_sf = id;
+    drag_gx = @as(i64, @intCast(cursor_x)) - @as(i64, sf.x);
+    drag_gy = @as(i64, @intCast(cursor_y)) - @as(i64, sf.y);
+}
+
+/// The button let go: the pointer is its own again.
+fn dragRelease() void {
+    if (drag_sf != 0) dragSay();
+    dstats = .{};
+    drag_sf = 0;
+    drag_held = false;
+}
+
+/// The pressed surface moved by its owner, the button held.
+fn dragMoved(id: u64) void {
+    if (id != drag_sf or prev_buttons == 0) return;
+    dstats.moves +|= 1;
+    if (!flip_on or hw_ptr != .on) return;
+    drag_held = true;
+    drag_move_ms = usys.nowMs();
+    refreshTicks();
+}
+
+/// Whether the pointer goes with the present now (a drag held, its
+/// last move recent).
+fn dragHeld() bool {
+    if (!drag_held) return false;
+    if (!flip_on or hw_ptr != .on or usys.nowMs() -| drag_move_ms > drag_hold_ms) {
+        drag_held = false;
+        return false;
+    }
+    return true;
+}
+
+/// Just before a flip: the pointer where the window composed in it puts
+/// the grab point, carried by that flip.
+fn dragPointer() void {
+    if (!cursor_shown or !dragHeld()) return;
+    const sf = findSurface(drag_sf) orelse return dragRelease();
+    const x: i64 = if (sf.x == 0 or sf.x + sf.w >= fb_w) @intCast(cursor_x) else @as(i64, sf.x) + drag_gx;
+    const y: i64 = if (sf.y == 0 or sf.y + sf.h >= fb_h) @intCast(cursor_y) else @as(i64, sf.y) + drag_gy;
+    pstats.drag_ptrs +|= 1;
+    dstats.carried +|= 1;
+    hwPtrSend(x, y, true);
 }
 
 // ------------------------------------------------- what presenting costs
@@ -1051,6 +1188,14 @@ const PresentStats = struct {
     until_us: Acc = .{},
     ptp_us: Acc = .{},
     ptr_call_us: Acc = .{},
+    /// Pixels copied into the buffer flipped to, a present (what it was
+    /// owed: its own damage since it was last brought up to date).
+    damage_px: Acc = .{},
+    damage_rects: u64 = 0,
+    /// Window moves asked for (a drag is one a pointer event).
+    moves: u32 = 0,
+    /// Pointer places carried by a flip (a window dragged).
+    drag_ptrs: u32 = 0,
     written: u64 = 0,
     read: u64 = 0,
     queries: u32 = 0,
@@ -1108,6 +1253,13 @@ fn presentStatsLine(force: bool) void {
         w.print(" ms; {d} times a frame was owed while one was in flight; {d} pointer calls avg/max ", .{ p.waited, p.ptr_call_us.n }) catch {};
         p.ptr_call_us.write(&w);
         w.writeAll(" ms") catch {};
+        _ = usys.log(comp_log, w.buffered());
+        // What each present copied (the buffer's own damage since it was
+        // last flipped to): a window drag should be about the window.
+        w = .fixed(&line);
+        const davg = if (p.damage_px.n == 0) 0 else p.damage_px.sum / p.damage_px.n;
+        const screen_px = @max(@as(u64, fb_w) * fb_h, 1);
+        w.print("gpu: flips: damage a present avg/max {d}/{d} kpx ({d}%/{d}% of the screen), {d}.{d} rectangles a present; {d} window moves, the pointer carried by {d} flips", .{ davg / 1000, p.damage_px.max / 1000, davg * 100 / screen_px, p.damage_px.max * 100 / screen_px, if (p.presents == 0) 0 else p.damage_rects / p.presents, if (p.presents == 0) 0 else p.damage_rects * 10 / p.presents % 10, p.moves, p.drag_ptrs }) catch {};
     } else {
         w.print("gpu: plain: {d} copies, {d} pointer moves in {d}.{d} s; avg/max ms: compose ", .{ p.presents, p.ptr_moves, span / 1000, span % 1000 / 100 }) catch {};
         p.compose_us.write(&w);
@@ -2653,7 +2805,7 @@ fn refreshTicks() void {
     var want: u64 = if (preview_deadline != 0) 1 else 0;
     // A frame owed to the flips comes back within a tick; the keep
     // question's countdown four times a second.
-    if (flip_on and (flip_pending or flip_inflight != null or hw_ptr == .asking)) want = 1;
+    if (flip_on and (flip_pending or flip_inflight != null or hw_ptr == .asking or drag_held)) want = 1;
     if (keep_state == .asking) {
         const t = usys.msToTicks(250);
         if (want == 0 or t < want) want = t;
@@ -3114,6 +3266,8 @@ fn dispatchPointer(chan_h: u64) void {
         const press = (buttons & ~prev_buttons) != 0; // a newly-pressed button
         prev_buttons = buttons;
         const under = surfaceUnderCursor();
+        if (press) dragPress(under);
+        if (buttons == 0) dragRelease();
         if (press and pointer_capture == 0) {
             if (findSurface(under)) |target| {
                 if (target.pointer_tracking) pointer_capture = under;
@@ -3627,6 +3781,8 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 sf.x = nx;
                 sf.y = ny;
                 const nu: Rect = .{ .x = nx, .y = ny, .w = sf.w, .h = sf.h };
+                pstats.moves +|= 1;
+                dragMoved(q.surface);
                 const bx0 = @min(old.x, nu.x);
                 const by0 = @min(old.y, nu.y);
                 const bx1 = @max(old.x + old.w, nu.x + nu.w);

@@ -11115,6 +11115,109 @@ second element in every one of our lists, and a move is one message.
   says so); the cost of a move there (`gpu: flips: ... pointer calls
   avg/max` and the driver's checks line).
 
+**A window dragged through the flips (2026-12-12, after the board's
+first run of stage 3).** The board ran 1920x1080 at 32 bits with the
+pointer's plane: the pointer smooth, a dragged window "still not
+exactly smooth", the firmware path remembered as smoother. Its lines
+while dragging Settings (about 700x770): `28 presents, 520 pointer
+moves in 5.0 s ... asked to shown 31.1/55.3`, `49 presents ... written
+468.5 MB ... 615 times a frame was owed while one was in flight`,
+`hvs: ... taken at frame gaps 1:18 2:6 3:3 4+:11`. Three causes, in
+the order they cost:
+- *The pointer's moves restarted the flip's clock* (the big one).
+  `settle` took a flip as shown when the frame counter had moved since
+  the last `lptrs` write and `dl` ran the last list written. A pointer
+  move while a buffer flip waited goes, rightly, into another slot of
+  the buffer flipped to, and re-pointed `lptrs`: and the "last write"
+  became the move's. The compositor asks at the end of each batch, the
+  batch that just moved the pointer, so while the mouse moved (100
+  moves a second against 60 frames) the counter had never moved since
+  the last write when asked, and a flip was seen taken only in a frame
+  with no move: four and more frames between flips, 6 to 10 presents a
+  second. Now `Pending` keeps the buffer flip's own count and time
+  across moves (`flip_count0`, `flip_t0_*`), and the flip is taken when
+  the channel runs *any* slot of its buffer a frame after the flip's
+  own write: every slot of that buffer shows it, and the buffer it
+  left is read by no list the channel runs. If the slot running is not
+  the last one written, the move stays pending as the pointer's alone
+  (`latched`). A flip over a pointer's list still pending no longer
+  waits for it (the flip's list carries the pointer as it is and
+  replaces it in `lptrs`); before, that wait was up to a frame inside
+  the compositor's call (`flip call 2.2/12.4`). The frame-gap histogram
+  now counts buffer flips only. Host test: a move every 4 ms, asked
+  right after each move: before, never seen taken; now within a frame
+  and a move (at most 21 ms at 17 ms frames), 0 waits, a present a
+  frame.
+- *A move's damage was kept as a stack* (`Owed`). Each move damages the
+  box of where the window was and where it went; the per-buffer list
+  kept every such box apart unless one held the other, so each present
+  copied the window once per move since that buffer was last drawn
+  (two presents' worth with two buffers): 468.5 MB in 49 presents is
+  9.6 MB a present, four to five windows of 2.2 MB, more than the
+  whole screen's 8.3 MB, into memory mapped uncached. Now a rectangle
+  merges with an owed one when their union is at most a quarter more
+  than the two apart (repeated, since a merged one may now reach
+  another), as the compositor's per-surface `owe` already did; when
+  eight are owed the new one joins the one whose union grows least
+  instead of everything becoming one box. The host test drags a
+  700x770 window 6x4 px a move, four moves a present: each buffer is
+  owed one 748x802 rectangle (600 kpx, 2.4 MB at 32 bits) where eight
+  rectangles of 546 kpx (17.5 MB) were copied before; the 4000-frame
+  stale-pixel test is unchanged and passes.
+- *The window trailed the pointer.* The plane moves at the next frame;
+  the window a round trip later (the event to the client, its
+  `move_surface`, the compose, the present, the frame), one to three
+  frames behind, so the two came apart while dragging. Decided: while
+  a window is dragged the pointer goes with the present. A press on a
+  surface notes the grab point (where in the surface it landed); when
+  that surface's owner then moves it with the button held, pointer
+  moves stop being sent on their own (`dragHeld`), and just before
+  each flip the compositor says the pointer with `FlipReq.pointer` bit
+  2 (`Flipper.pointerWithFlip`: no list written, the flip's list
+  carries it) at the window's place plus the grab point, which is
+  where the client's move keeps the pointer; at an edge where the
+  window is clamped, the real pointer. So the arrow and the window move
+  in the same frame, both a round trip late, rather than the arrow
+  early and the window late. Why this and not a faster window: the
+  client owns the drag (windowframe computes the place), and making
+  the compositor move windows itself is a protocol change (an
+  "interactive move" request) worth its own round; this keeps every
+  owner as it is and costs nothing when nothing is dragged. With no
+  drag the pointer is immediate, as before; no move for 50 ms
+  (`drag_hold_ms`: the client stopped, or the press was not a window's
+  drag) and it is immediate again; a pointer on trial or composed is
+  untouched. Inference, to be checked on the board: the drag feels
+  like one object at the window's latency; if the pointer then feels
+  laggy, the interactive move is the next step.
+- *Considered and not built.* A third scanout buffer: composition
+  already overlaps a flip in flight (it goes into the cached backing;
+  only the copy into a buffer waits), so a third buffer could hide only
+  the copy, which after the merge is about 2.4 MB, under a millisecond
+  at the board's measured 2.6 GB/s (`copy 3.7` ms for 9.6 MB), and the
+  `lptrs` model has no queue: a second flip before the first is taken
+  replaces it, so "mailbox" presents would need to learn which of two
+  was taken. Not needed for this. Finer polling: "shown" is seen when
+  the compositor asks (each batch, else its 10 ms tick), so idle
+  `asked to shown` 15.4 ms is about 8 ms of waiting for the frame plus
+  about 7 of polling (inference: a uniform frame phase gives 8.3). User
+  space has no finer clock than the 10 ms tick but spinning
+  (`usys.yield` loops burn a core for up to a frame a present), so
+  this is left to vblank by interrupt (ROADMAP: the HVS's end-of-frame
+  lines behind the L2 controller at 0x7c502000; `hvsdrv` would own it,
+  by an interrupt on its `hvs` device capability, `irqBind` to a
+  notification, and answer `settle` from it).
+- *Said.* `gpu: flips: damage a present avg/max A/B kpx (a%/b% of the
+  screen), R rectangles a present; M window moves, the pointer carried
+  by K flips` every 5 s with the other two `gpu: flips:` lines, and one
+  line a drag when it ends: `gpu: flips: a window dragged: M moves, P
+  presents in S s (the pointer carried by K); damage avg/max A/B kpx;
+  avg/max ms: compose, copy, asked to shown`. Drilled: `flipbare` now
+  drags its window by the titlebar, a move every 15 ms, and requires
+  the drag's line with K > 0 and the model's pointer pixels right
+  (the model checks a pointer only once a list carrying it is taken;
+  its driver, `hvsfake-bare`, never stops the frame counter, which
+  `flipfake` still does to drill the revert).
+
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver
 a dependency of the screen that asks for that volume's passphrase; it

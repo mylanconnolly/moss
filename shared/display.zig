@@ -161,26 +161,55 @@ pub fn Owed(comptime nbuf: usize) type {
         n: [nbuf]usize = @splat(0),
         whole: [nbuf]bool = @splat(true),
 
-        /// A rectangle changed on the screen.
+        /// A rectangle changed on the screen. Owed rectangles that
+        /// overlap it are merged with it when their union is at most a
+        /// quarter more than the two apart (a window dragged a few
+        /// pixels a move is one rectangle a little larger than the
+        /// window, not a stack of nearly the same one: until 2026-12-12
+        /// each was kept apart and copied whole, so a present while
+        /// dragging wrote more than a whole screen); else kept apart;
+        /// when full, merged into the one whose union grows least.
         pub fn damage(o: *Self, r: Rect) void {
             if (r.w == 0 or r.h == 0) return;
             for (0..nbuf) |b| {
                 if (o.whole[b]) continue;
-                // Inside one already owed: nothing more.
+                var cur = r;
+                var i: usize = 0;
                 var inside = false;
-                for (o.rects[b][0..o.n[b]]) |q| {
-                    if (r.x >= q.x and r.y >= q.y and r.x + r.w <= q.x + q.w and r.y + r.h <= q.y + q.h) inside = true;
+                while (i < o.n[b]) {
+                    const q = o.rects[b][i];
+                    if (contains(q, cur)) {
+                        inside = true;
+                        break;
+                    }
+                    const u = unite(q, cur);
+                    if (contains(cur, q) or u.w * u.h * 4 <= (q.w * q.h + cur.w * cur.h) * 5) {
+                        // Taken into `cur`; the ones looked at before may
+                        // now merge with the larger rectangle: again.
+                        cur = u;
+                        o.n[b] -= 1;
+                        o.rects[b][i] = o.rects[b][o.n[b]];
+                        i = 0;
+                        continue;
+                    }
+                    i += 1;
                 }
                 if (inside) continue;
                 if (o.n[b] == max_rects) {
-                    // Full: everything owed becomes its bounding box.
-                    var box = r;
-                    for (o.rects[b][0..o.n[b]]) |q| box = unite(box, q);
-                    o.rects[b][0] = box;
-                    o.n[b] = 1;
+                    var best: usize = 0;
+                    var best_growth: usize = std.math.maxInt(usize);
+                    for (o.rects[b][0..o.n[b]], 0..) |q, j| {
+                        const u = unite(q, cur);
+                        const growth = u.w * u.h - q.w * q.h;
+                        if (growth < best_growth) {
+                            best_growth = growth;
+                            best = j;
+                        }
+                    }
+                    o.rects[b][best] = unite(o.rects[b][best], cur);
                     continue;
                 }
-                o.rects[b][o.n[b]] = r;
+                o.rects[b][o.n[b]] = cur;
                 o.n[b] += 1;
             }
         }
@@ -205,6 +234,10 @@ pub fn Owed(comptime nbuf: usize) type {
             return .{ .rects = o.rects[b][0..o.n[b]] };
         }
     };
+}
+
+fn contains(outer: Rect, inner: Rect) bool {
+    return inner.x >= outer.x and inner.y >= outer.y and inner.x + inner.w <= outer.x + outer.w and inner.y + inner.h <= outer.y + outer.h;
 }
 
 fn unite(a: Rect, b: Rect) Rect {
@@ -264,14 +297,50 @@ test "what a buffer is owed: whole at first, then this frame's and the last" {
     // Buffer 1 is owed both frames' rectangles; buffer 0 only the second.
     try std.testing.expectEqual(@as(usize, 2), o.take(1).rects.len);
     try std.testing.expectEqual(@as(usize, 1), o.take(0).rects.len);
-    // A rectangle inside one owed is not owed again; past eight, the box.
+    // A rectangle inside one owed is not owed again; past eight, the
+    // ninth goes into the one whose union with it grows least.
     o.damage(.{ .x = 0, .y = 0, .w = 50, .h = 50 });
     o.damage(.{ .x = 5, .y = 5, .w = 5, .h = 5 });
     try std.testing.expectEqual(@as(usize, 1), o.take(1).rects.len);
     for (0..9) |i| o.damage(.{ .x = i * 10, .y = 0, .w = 3, .h = 3 });
     const d = o.take(1).rects;
-    try std.testing.expectEqual(@as(usize, 1), d.len);
-    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 83, .h = 3 }, d[0]);
+    try std.testing.expectEqual(@as(usize, 8), d.len);
+    var px: usize = 0;
+    for (d) |q| px += q.w * q.h;
+    try std.testing.expectEqual(@as(usize, 7 * 9 + 13 * 3), px);
+}
+
+test "a window dragged: what a buffer is owed is about the window, not a stack of it" {
+    // A 700x770 window moved 6 px right and 4 down at a time, a few
+    // moves a present, each move's damage the box of where it was and
+    // where it went (as the compositor's move does). With two buffers
+    // each is owed two presents' moves: before 2026-12-12 every move
+    // was its own rectangle, about 4 MB at 32 bits each.
+    var o: Owed(2) = .{};
+    _ = o.take(0);
+    _ = o.take(1);
+    var x: usize = 100;
+    var y: usize = 100;
+    var back: usize = 0;
+    var worst: usize = 0;
+    for (0..40) |_| {
+        for (0..4) |_| {
+            o.damage(.{ .x = x, .y = y, .w = 700 + 6, .h = 770 + 4 });
+            x += 6;
+            y += 4;
+        }
+        var px: usize = 0;
+        switch (o.take(back)) {
+            .whole => unreachable,
+            .rects => |rs| for (rs) |q| {
+                px += q.w * q.h;
+            },
+        }
+        worst = @max(worst, px);
+        back = 1 - back;
+    }
+    // Eight moves of 6 by 4 px: one rectangle of (706+42) x (774+28).
+    try std.testing.expectEqual(@as(usize, (700 + 6 + 7 * 6) * (770 + 4 + 7 * 4)), worst);
 }
 
 pub fn offered(w: u32, h: u32, preferred: Mode) bool {

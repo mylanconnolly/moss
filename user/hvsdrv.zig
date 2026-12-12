@@ -758,7 +758,11 @@ fn pointerReq(x: u64, y: u64, flags: u64) shared.FlipResp {
         .image = @intCast(flags & 1),
         .shown = flags & 2 != 0,
     };
-    const out = if (fake_mode) flip_fake.pointer(p) else outOf(flip_real.pointer(p));
+    const later = flags & 4 != 0;
+    const out = if (fake_mode)
+        (if (later) flip_fake.pointerWithFlip(p) else flip_fake.pointer(p))
+    else
+        outOf(if (later) flip_real.pointerWithFlip(p) else flip_real.pointer(p));
     afterOutcome();
     if (out == .reverted) noteReverted();
     return respOf(out, 0, 0);
@@ -769,7 +773,7 @@ fn pointerReq(x: u64, y: u64, flags: u64) shared.FlipResp {
 /// drew, where the list says the pointer is). Counted; the first few
 /// and any wrong one said.
 fn checkModelPointer() void {
-    if (!fake_mode or flip_fake.ptr_mode != .on or flip_fake.pending != null) return;
+    if (!fake_mode or flip_fake.ptr_mode != .on or flip_fake.pending != null or flip_fake.ptr_unsent or flip_fake.state == .reverted) return;
     const p = flip_fake.ptr;
     if (!p.shown) return;
     if (ptr_last_checked) |l| if (std.meta.eql(l, p)) return;

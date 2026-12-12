@@ -4123,6 +4123,42 @@ fn flipfakeDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "hvs: (model) the pointer at 1270,1020 (as drawn, plane 10x4 at 1270,1020)", 1, "the model did not compose the pointer clipped at the corner", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "(WRONG,") != null) return sfail(spec, log_path, "the model composed the pointer's pixels wrong");
     if (!moveScanout(&q, 640, 512)) return sfail(spec, log_path, "move the pointer back");
+    // A window dragged by its titlebar, a move every 15 ms: what each
+    // present copied is the window's own damage (merged per buffer, not
+    // a stack of nearly the same rectangle), and the pointer goes with
+    // the flip that shows the window under it (`gpu: flips: a window
+    // dragged:`, said when the drag ends, with how many flips carried it).
+    // `flipbare` only: its model's frame counter never stops, where
+    // `flipfake`'s stops after twelve flips to drill the revert.
+    if (std.mem.eql(u8, spec.name, "flipbare")) {
+        const dots = parseDot(readLog(log_path), "max=") orelse return sfail(spec, log_path, "find the window's titlebar (gui: dots)");
+        const fx = dots[0] + 80;
+        const fy = dots[1];
+        const ax = struct {
+            fn f(v: i64, span: u64) u32 {
+                return @intCast(@as(u64, @intCast(v)) * 32768 / span);
+            }
+        }.f;
+        if (!q.sendPointer(ax(fx, scanout_w), ax(fy, scanout_h))) return sfail(spec, log_path, "move to the titlebar");
+        sleepMs(100);
+        if (!q.sendClick(true)) return sfail(spec, log_path, "press the titlebar");
+        const steps: i64 = 40;
+        var i: i64 = 1;
+        while (i <= steps) : (i += 1) {
+            if (!q.sendPointer(ax(@as(i64, fx) + 6 * i, scanout_w), ax(@as(i64, fy) + 4 * i, scanout_h))) return sfail(spec, log_path, "drag the window");
+            sleepMs(15);
+        }
+        sleepMs(200);
+        if (!q.sendClick(false)) return sfail(spec, log_path, "let go of the titlebar");
+        if (!try waitLogN(log_path, "gui: Flips moved to", 1, "dragging the titlebar did not move the window", spec, polls)) return false;
+        if (!try waitLogN(log_path, "gpu: flips: a window dragged: ", 1, "the compositor gave no account of the drag", spec, polls)) return false;
+        const log = readLog(log_path);
+        const at = std.mem.lastIndexOf(u8, log, "gpu: flips: a window dragged: ").?;
+        const carried = parseAfter(log[at..], "(the pointer carried by ") orelse 0;
+        if (carried == 0) return sfail(spec, log_path, "no flip carried the pointer while the window was dragged");
+        if (std.mem.indexOf(u8, log, "(WRONG,") != null) return sfail(spec, log_path, "the model composed the pointer's pixels wrong while dragging");
+        if (!moveScanout(&q, 640, 512)) return sfail(spec, log_path, "move the pointer back");
+    }
     var input = GuiInput{ .q = &q, .spec = spec, .log_path = log_path, .polls = polls };
     if (!try input.settled()) return false;
     for (0..11) |_| {

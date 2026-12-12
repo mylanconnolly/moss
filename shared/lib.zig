@@ -1630,7 +1630,11 @@ pub const FlipReq = union(enum(u64)) {
     /// trial until `settle` says `shown` with `ptr` 1 (on) or 0 (an
     /// error bit: given up for this boot). -> `queued`, `refused` (no
     /// pointer plane on this boot, or given up: the compositor draws
-    /// the pointer itself), or `reverted`.
+    /// the pointer itself), or `reverted`. Bit 2: carried by the next
+    /// `flip` instead of moved now (no list written for it alone), so
+    /// the pointer moves in the frame that shows what was composed with
+    /// it (the compositor, while a window is dragged); a pointer on
+    /// trial is moved now regardless.
     pointer: struct { x: u64, y: u64, flags: u64 },
 };
 

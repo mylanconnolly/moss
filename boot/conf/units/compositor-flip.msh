@@ -5,7 +5,9 @@
 # as always; `debug=gfx` checks the buffer the driver shows.
 # The font service, as `screen` has it: the keep question in the
 # system's look. Not under `flipbare`, the same drill with the
-# compositor given no font service, so the built-in box asks.
+# compositor given no font service, so the built-in box asks; and its
+# driver's model never stops its frame counter (hvsfake-bare), so the
+# runner's window drag runs through the flips from end to end.
 {
   image:  gpusvc
   arg:    0
@@ -16,7 +18,8 @@
     { tag: ptr, unit: ptr }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }
-    { tag: flip, unit: hvsfake, late: true }
+    { tag: flip, unit: hvsfake, late: true, except: [flipbare] }
+    { tag: flip, unit: hvsfake-bare, late: true, except: [flipfake] }
     { tag: font, unit: fontsvc, optional: true, except: [flipbare] }
   ]
 }

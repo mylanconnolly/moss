@@ -2572,6 +2572,9 @@ pub fn Flipper(comptime Bus: type) type {
         ptr: Pointer = .{},
         ptr_mode: PtrMode = .none,
         ptr_moves: u64 = 0,
+        /// `ptr` was asked to go with the next flip and no list pointed
+        /// at since carries it (`pointerWithFlip`).
+        ptr_unsent: bool = false,
 
         pub const State = enum { adopted, flipped, reverted };
         pub const Showing = struct { buf: u1, px: Pixels, k: u2 = 0 };
@@ -2582,8 +2585,25 @@ pub fn Flipper(comptime Bus: type) type {
         /// (`settle`). `pending`: asked, and still waiting.
         pub const Outcome = enum { shown, refused, reverted, queued, pending };
         /// `ptr_only`: written for the pointer alone (no buffer flip in
-        /// it): its outcome is nobody's question.
-        pub const Pending = struct { buf: u1, px: Pixels, k: u2 = 0, head: u32, len: u32, count0: u32, t0_ms: u64, t0_us: u64, ptr_only: bool = false };
+        /// it): its outcome is nobody's question. `head`, `count0` and
+        /// `t0_*` are the last `lptrs` write's; `flip_count0` and
+        /// `flip_t0_*` the buffer flip's own, kept across the pointer's
+        /// moves into other slots of the same buffer (each of which shows
+        /// that buffer), so a move never restarts the flip's clock.
+        pub const Pending = struct {
+            buf: u1,
+            px: Pixels,
+            k: u2 = 0,
+            head: u32,
+            len: u32,
+            count0: u32,
+            t0_ms: u64,
+            t0_us: u64,
+            ptr_only: bool = false,
+            flip_count0: u32 = 0,
+            flip_t0_ms: u64 = 0,
+            flip_t0_us: u64 = 0,
+        };
         pub const Check = enum { clean, repaired, failed };
         pub const WordSeen = struct { count: u32 = 0, vals: [3]u32 = undefined, nv: u8 = 0, more: bool = false };
 
@@ -3150,11 +3170,16 @@ pub fn Flipper(comptime Bus: type) type {
         /// verified; a list is shown only whole.
         pub fn flipAsync(f: *Self, buf: u1, px: Pixels) Outcome {
             if (f.state == .reverted) return .reverted;
-            if (f.pending != null) {
+            // A buffer flip still pending is waited for. A pointer's list
+            // alone is not: the flip's list carries the pointer as it is
+            // now and replaces it in `lptrs` (the HVS takes whatever
+            // `lptrs` holds at a frame's start). Until 2026-12-12 that
+            // waited too, up to a frame inside the compositor's call.
+            if (f.pending) |p| if (!p.ptr_only) {
                 f.stats.waited +|= 1;
                 const o = f.report(true);
                 if (o != .shown) return o;
-            }
+            };
             f.resolved = null;
             if (f.lists[buf][@intFromEnum(px)] == 0) return .refused;
             var needed = false;
@@ -3212,7 +3237,33 @@ pub fn Flipper(comptime Bus: type) type {
             f.bus.wr(f.reg(.lptrs), value);
             f.lptrs_now = value;
             f.flips += 1;
-            f.pending = .{ .buf = s.buf, .px = s.px, .k = s.k, .head = head, .len = f.lens[s.buf][@intFromEnum(s.px)], .count0 = count0, .t0_ms = f.bus.nowMs(), .t0_us = f.nowUs(), .ptr_only = ptr_only and still };
+            f.ptr_unsent = false;
+            const now_ms = f.bus.nowMs();
+            const now_us = f.nowUs();
+            var p: Pending = .{ .buf = s.buf, .px = s.px, .k = s.k, .head = head, .len = f.lens[s.buf][@intFromEnum(s.px)], .count0 = count0, .t0_ms = now_ms, .t0_us = now_us, .ptr_only = ptr_only and still, .flip_count0 = count0, .flip_t0_ms = now_ms, .flip_t0_us = now_us };
+            // A pointer move over a buffer flip still waiting: the move
+            // goes into another slot of the same buffer, and the flip
+            // keeps its own clock (`settle`). Until 2026-12-12 the move
+            // restarted it, and a flip was seen taken only in a frame
+            // with no move: while dragging, the board's flips came every
+            // fourth frame or later.
+            if (f.pending) |was| if (!was.ptr_only and ptr_only) {
+                p.flip_count0 = was.flip_count0;
+                p.flip_t0_ms = was.flip_t0_ms;
+                p.flip_t0_us = was.flip_t0_us;
+            };
+            f.pending = p;
+        }
+
+        /// The slot of (`buf`, `px`) whose list holds word `active`, if any.
+        fn slotRunning(f: *const Self, buf: u1, px: Pixels, active: u32) ?u2 {
+            const len = f.lens[buf][@intFromEnum(px)];
+            var k: u2 = 0;
+            while (k < slots) : (k += 1) {
+                const h = f.slotHead(buf, px, k);
+                if (h != 0 and active >= h and active <= h + len) return k;
+            }
+            return null;
         }
 
         /// The pointer's plane: its two images (bus addresses of
@@ -3272,40 +3323,17 @@ pub fn Flipper(comptime Bus: type) type {
             const p = f.pending orelse return null;
             while (true) {
                 const c = f.status();
-                const frames = framesBetween(p.count0, c.frame_count);
-                if (frames >= 1 and c.active >= p.head and c.active <= p.head + p.len) {
-                    f.pending = null;
-                    if (!p.ptr_only) f.taken_total += 1;
-                    f.last_count = c.frame_count;
-                    f.last_moved_ms = f.bus.nowMs();
-                    const us = f.nowUs() -| p.t0_us;
-                    f.stats.latched +|= 1;
-                    f.stats.latch_us_sum +|= us;
-                    f.stats.latch_us_max = @max(f.stats.latch_us_max, us);
-                    if (f.last_latch_count) |lc| {
-                        const between = framesBetween(lc, c.frame_count);
-                        f.stats.frames[@min(@max(between, 1), 4) - 1] +|= 1;
-                    }
-                    f.last_latch_count = c.frame_count;
-                    const e = readErrors(f.bus, f.a.gen);
-                    if (!e.eql(f.a.errors)) {
-                        f.bus.say("hvs: after the flip the error registers read handle_error={x} bad={x}/{x}/{x}/{x}", .{ e.handle_error, e.bad[0], e.bad[1], e.bad[2], e.bad[3] });
-                        if (p.ptr_only or f.ptr_mode == .trying) return f.ptrFallBack(p.ptr_only);
-                        return f.resolve(f.fallBack(.errors));
-                    }
-                    const was = f.showing;
-                    f.showing = .{ .buf = p.buf, .px = p.px, .k = p.k };
-                    f.state = .flipped;
-                    if (f.flips == 1) f.bus.say("hvs: the first flip took: channel {d} runs our list at word {d} (buffer {d}, {s})", .{ f.a.channel, p.head, p.buf, @tagName(p.px) });
-                    if (was != null and was.?.px != p.px) f.bus.say("hvs: the {s} list runs with no error bits", .{@tagName(p.px)});
-                    if (f.ptr_mode == .trying and f.ptr.shown) {
-                        f.ptr_mode = .on;
-                        f.bus.urgent("hvs: the pointer's plane runs with no error bits (list at {d}): the pointer moves without a flip from here", .{p.head});
-                    }
-                    if (p.ptr_only) return .shown;
-                    return f.resolve(.shown);
-                }
-                if (frames >= 3 or f.bus.nowMs() -| p.t0_ms > frame_ms_max * 3) {
+                // A buffer flip is taken once the channel runs any slot of
+                // its buffer a frame after the flip's own write (a pointer
+                // move since went into another slot of the same buffer);
+                // a pointer's list alone once it runs that list.
+                const frames = framesBetween(if (p.ptr_only) p.count0 else p.flip_count0, c.frame_count);
+                const k: ?u2 = if (p.ptr_only)
+                    (if (c.active >= p.head and c.active <= p.head + p.len) p.k else null)
+                else
+                    f.slotRunning(p.buf, p.px, c.active);
+                if (frames >= 1 and k != null) return f.latched(p, c, k.?);
+                if (frames >= 3 or f.bus.nowMs() -| (if (p.ptr_only) p.t0_ms else p.flip_t0_ms) > frame_ms_max * 3) {
                     f.pending = null;
                     f.bus.say("hvs: channel {d} did not run the list at word {d} within two frames (dl={x}, status={x})", .{ f.a.channel, p.head, f.bus.rd(f.reg(.dl)), f.bus.rd(f.reg(.status)) });
                     return f.resolve(f.fallBack(.not_taken));
@@ -3313,6 +3341,67 @@ pub fn Flipper(comptime Bus: type) type {
                 if (!wait) return null;
                 f.bus.pause();
             }
+        }
+
+        /// `p` seen taken, the channel running slot `k` of its buffer.
+        /// When that is not the last list pointed at (a pointer move
+        /// since, not yet taken), the buffer flip is settled and the
+        /// move stays pending, as the pointer's alone. The error
+        /// registers are read; the frame gaps count buffer flips only.
+        fn latched(f: *Self, p: Pending, c: Channel, k: u2) Outcome {
+            const whole = k == p.k and framesBetween(p.count0, c.frame_count) >= 1;
+            if (whole) f.pending = null else {
+                var rest = p;
+                rest.ptr_only = true;
+                f.pending = rest;
+            }
+            f.last_count = c.frame_count;
+            f.last_moved_ms = f.bus.nowMs();
+            const us = f.nowUs() -| (if (p.ptr_only) p.t0_us else p.flip_t0_us);
+            f.stats.latched +|= 1;
+            f.stats.latch_us_sum +|= us;
+            f.stats.latch_us_max = @max(f.stats.latch_us_max, us);
+            if (!p.ptr_only) {
+                f.taken_total += 1;
+                if (f.last_latch_count) |lc| {
+                    const between = framesBetween(lc, c.frame_count);
+                    f.stats.frames[@min(@max(between, 1), 4) - 1] +|= 1;
+                }
+                f.last_latch_count = c.frame_count;
+            }
+            const e = readErrors(f.bus, f.a.gen);
+            if (!e.eql(f.a.errors)) {
+                f.pending = null;
+                f.bus.say("hvs: after the flip the error registers read handle_error={x} bad={x}/{x}/{x}/{x}", .{ e.handle_error, e.bad[0], e.bad[1], e.bad[2], e.bad[3] });
+                if (p.ptr_only or f.ptr_mode == .trying) return f.ptrFallBack(p.ptr_only);
+                return f.resolve(f.fallBack(.errors));
+            }
+            const was = f.showing;
+            f.showing = .{ .buf = p.buf, .px = p.px, .k = k };
+            f.state = .flipped;
+            const head = f.slotHead(p.buf, p.px, k);
+            if (f.flips == 1) f.bus.say("hvs: the first flip took: channel {d} runs our list at word {d} (buffer {d}, {s})", .{ f.a.channel, head, p.buf, @tagName(p.px) });
+            if (was != null and was.?.px != p.px) f.bus.say("hvs: the {s} list runs with no error bits", .{@tagName(p.px)});
+            if (whole and f.ptr_mode == .trying and f.ptr.shown) {
+                f.ptr_mode = .on;
+                f.bus.urgent("hvs: the pointer's plane runs with no error bits (list at {d}): the pointer moves without a flip from here", .{head});
+            }
+            if (p.ptr_only) return .shown;
+            return f.resolve(.shown);
+        }
+
+        /// The pointer's place for the next buffer flip to carry, with no
+        /// list written for it now: it moves in the frame that shows the
+        /// buffer composed with it (`FlipReq.pointer` bit 2). Not while
+        /// the plane is hidden or on trial: then as `pointer`.
+        pub fn pointerWithFlip(f: *Self, p: Pointer) Outcome {
+            if (f.state == .reverted) return .reverted;
+            if (f.ptr_mode != .on) return f.pointer(p);
+            f.ptr = p;
+            f.ptr_moves += 1;
+            f.stats.ptr_moves +|= 1;
+            f.ptr_unsent = true;
+            return .queued;
         }
 
         /// An error bit after a list that moved or first showed the
@@ -4569,6 +4658,96 @@ test "the pointer's plane given up after an error bit, said, and the flips go on
         try T.expectEqual(Out.reverted, f.report(true));
         try T.expectEqual(@as(u32, 0x160), m.regs[chanReg(.c, 1, .lptrs) / 4]);
     }
+}
+
+test "a buffer flip is seen taken at its frame while the pointer moves faster than frames" {
+    // The board's drag of 2026-12-12: a pointer move every few ms (faster
+    // than the 16.7 ms frame) re-pointed `lptrs` at another slot of the
+    // buffer flipped to, and each re-point restarted the flip's clock, so
+    // `settle` saw the flip taken only in a gap of a frame between moves:
+    // 28 presents in 5 s while dragging. Every slot of the buffer flipped
+    // to shows that buffer; the flip is taken when the channel runs any
+    // of them a frame after the flip's own write.
+    var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+    try rig.init();
+    defer rig.deinit();
+    const f = &rig.f;
+    const m = &rig.m;
+    m.frame_ms = 17;
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    try T.expectEqual(Out.queued, f.pointer(.{ .x = 10, .y = 10, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    var x: i32 = 10;
+    var buf: u1 = 1;
+    var presents: u32 = 0;
+    var waited_ms: u64 = 0;
+    var waited_max: u64 = 0;
+    var t: u64 = 0;
+    while (t < 1000) {
+        try T.expectEqual(Out.queued, f.flipAsync(buf, .rgb565));
+        presents += 1;
+        const t_flip = t;
+        // Moves every 4 ms until the flip is seen taken, each asked
+        // about just after the move, as the compositor asks at the end
+        // of the batch that moved the pointer.
+        while (true) {
+            m.advance(4);
+            t += 4;
+            x += 3;
+            try T.expectEqual(Out.queued, f.pointer(.{ .x = x, .y = 10, .shown = true }));
+            const o = f.report(false);
+            if (o == .shown) break;
+            try T.expectEqual(Out.pending, o);
+            // Never a running list written (the twins' rule), and no
+            // flip takes more than a frame and a move to be seen.
+            try T.expect(t - t_flip <= 17 + 4);
+        }
+        waited_ms += t - t_flip;
+        waited_max = @max(waited_max, t - t_flip);
+        try T.expectEqual(if (buf == 0) buf_a else buf_b, m.scanout(1).?.addr);
+        try T.expectEqual(buf, f.showing.?.buf);
+        buf = ~buf;
+    }
+    // A present every frame or so, not one in a gap between moves.
+    try T.expect(presents >= 45);
+    try T.expect(waited_max <= 21);
+    // A flip over a pointer's list still pending does not wait for it,
+    // and every buffer flip's frame gap is counted, none of the moves'.
+    try T.expectEqual(@as(u32, 0), f.stats.waited);
+    try T.expectEqual(presents, f.stats.frames[0] + f.stats.frames[1] + f.stats.frames[2] + f.stats.frames[3]);
+    // The pointer's last list is taken too, in its turn.
+    m.advance(17);
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expect(f.pending == null);
+    try T.expectEqual(@as(u32, @intCast(x)), m.pointerShown(1).?.x);
+    try T.expectEqual(Flipper(Model).State.flipped, f.state);
+    try T.expectEqual(@as(u32, 0), f.repairs);
+}
+
+test "the pointer carried by the next flip: it moves in the frame that shows the buffer, not before" {
+    var rig: PtrRig = .{ .m = Model.fromBoard(), .bufa = &.{}, .bufb = &.{}, .ia = &.{}, .ib = &.{} };
+    try rig.init();
+    defer rig.deinit();
+    const f = &rig.f;
+    const m = &rig.m;
+    try T.expectEqual(Out.shown, f.flip(0, .rgb565));
+    // On trial it moves now, as `pointer` does.
+    try T.expectEqual(Out.queued, f.pointerWithFlip(.{ .x = 100, .y = 100, .shown = true }));
+    try T.expectEqual(Out.shown, f.report(true));
+    try T.expectEqual(Flipper(Model).PtrMode.on, f.ptr_mode);
+    try T.expectEqual(@as(u32, 100), m.pointerShown(1).?.x);
+    // On: nothing written, nothing pointed, until the flip.
+    const w = m.writes;
+    try T.expectEqual(Out.queued, f.pointerWithFlip(.{ .x = 300, .y = 200, .shown = true }));
+    try T.expectEqual(w, m.writes);
+    try T.expect(f.pending == null);
+    m.advance(frame_wait_ms * 2);
+    try T.expectEqual(@as(u32, 100), m.pointerShown(1).?.x);
+    try T.expectEqual(buf_a, m.scanout(1).?.addr);
+    try T.expectEqual(Out.shown, f.flip(1, .rgb565));
+    try T.expectEqual(buf_b, m.scanout(1).?.addr);
+    try T.expectEqual(@as(u32, 300), m.pointerShown(1).?.x);
+    try T.expectEqual(white, m.pixel(1, 301, 201).?);
 }
 
 test "misreads while the pointer moves: counted apart, nothing repaired, nothing reverted" {

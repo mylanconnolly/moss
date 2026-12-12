@@ -471,6 +471,33 @@ design below is part of each stage, not an extra).
   plane"). For the next trial: send the `gpu: the pointer`, `hvs: the
   pointer's plane` and any `POINTER PLANE GIVEN UP` lines with the
   `flips:` lines.
+  *Ran on the board (2026-12-12): the pointer smooth, a dragged window
+  not.* Fixed in user space (DESIGN, "A window dragged through the
+  flips"): a pointer move no longer restarts the clock of a buffer
+  flip waiting for its frame (flips were seen taken only in frames
+  with no move: 6 to 10 presents a second while dragging); a move's
+  damage merges with what a buffer is owed instead of stacking (9.6 MB
+  copied a present while dragging, more than the screen); and while a
+  window is dragged the pointer goes with the flip that shows the
+  window under it (`FlipReq.pointer` bit 2). For the next run: the
+  three `gpu: flips:` lines (the third new: damage a present, window
+  moves, flips that carried the pointer), each `gpu: flips: a window
+  dragged:` line, and the `hvs: flips:` lines (frame gaps now count
+  buffer flips only), from an idle spell and a drag of Settings. Open
+  from it:
+  - **"Shown" is polled**: the compositor learns a flip was taken at
+    its next batch or 10 ms tick (idle `asked to shown` 15.4 ms, about
+    7 of it polling: inference); user space has no finer clock short
+    of spinning. Vblank by interrupt ends it.
+  - **The window's own latency**: a client-driven drag is a round trip
+    behind the mouse, and the pointer now waits for it. If that feels
+    laggy on the board, a compositor-driven "interactive move" (the
+    client asks, the compositor moves the window with the pointer in
+    the same present) is the next step: a protocol change.
+  - **A third scanout buffer**: not built; composition already
+    overlaps a flip in flight and the copy it could hide is about a
+    millisecond after the merge (DESIGN). Revisit only if the board's
+    lines show presents waiting on the copy.
   Remaining for the display, in order: confine the HVS by
   `iommu@5200`; vblank by interrupt (no polling, and a present timed
   to the frame); the standing-use switch; mode setting (4K, stages 4
