@@ -41,7 +41,7 @@ def system-time [who] {
   let from = (if $syszone != "" { "the system default" } else { "none chosen: UTC" })
   match (sessionzone $syszone) {
     ok $z => {
-      log ($who + ": zone " + $z + " (" + $from + "); 1797000138 is " + (match (fmt-time "" 1797000138) { ok $t => $t; err $e => $e }))
+      log ($who + ": zone " + $z + " (" + $from + "); the fixed instant 1797000138 reads " + (match (fmt-time "" 1797000138) { ok $t => $t; err $e => $e }) + " there (a check of the zone, not the time now)")
       $z
     }
     err $e => {

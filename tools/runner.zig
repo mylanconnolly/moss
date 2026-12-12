@@ -5706,7 +5706,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // default zone and locale, put in force on the locale service by
     // the form itself. On the Pi it showed UTC, asking for "en-US" and
     // no zone at all (2026-12-11); a form that does that again fails here.
-    if (!try waitLogN(log_path, "gui: zone America/Chicago (the system default); 1797000138 is 8:42:18", 1, "the sign-in form did not take the system's default time zone", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: zone America/Chicago (the system default); the fixed instant 1797000138 reads 8:42:18", 1, "the sign-in form did not take the system's default time zone", spec, polls)) return false;
     if (!try waitLogN(log_path, "gui: locale en-US (the system default)", 1, "the sign-in form did not take the system's default locale", spec, polls)) return false;
     if (!try desktopSignIn(spec, log_path, polls, &q, "alice", "alice-pass")) return false;
     // The desktop comes up: top bar + dock (eager), and the bar applies the
@@ -5717,7 +5717,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // time, a known instant (2026-12-11 14:42:18 UTC) as 8:42:18 AM. On
     // the Pi the bar showed UTC: its read of the system's settings went
     // through the update checker's buffer on a shared view (2026-12-11).
-    if (!try waitLogN(log_path, "topbar: zone America/Chicago (the system default); 1797000138 is 8:42:18", 1, "the session did not take the system's default time zone", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: zone America/Chicago (the system default); the fixed instant 1797000138 reads 8:42:18", 1, "the session did not take the system's default time zone", spec, polls)) return false;
     // Twice: the sign-in form's, then the session's.
     if (!try waitLogN(log_path, "locale: zone America/Chicago", 2, "the system's default zone did not reach the locale service", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;

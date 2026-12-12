@@ -9690,7 +9690,9 @@ resolution itself (the user's, else the system's, else UTC) was right
 and stays in the bar, which owns the session's appearance; the locale
 service only holds what it is told. The bar now logs what it chose and
 a known instant in it (`topbar: zone America/Chicago (the system
-default); 1797000138 is 8:42:18 AM`), and the drills' system settings
+default); the fixed instant 1797000138 reads 8:42:18 AM there (a check
+of the zone, not the time now)`; until 2026-12-12 it said `1797000138
+is 8:42:18 AM`, below), and the drills' system settings
 name America/Chicago, so the guishell drill sees alice's session take
 it. The Clock, the Calendar and a notice's "was due" all format through
 the locale service's one zone.
@@ -11210,8 +11212,15 @@ through a read-only `conf` view (a new give in `gui-screen` and the
 drills' form units: the capability that says what the system's
 settings are, read-only because the form changes none) and puts them
 in force at every round, before the form is drawn, logging `gui: zone
-America/Chicago (the system default); 1797000138 is 8:42:18 AM` as the
-bar does. With no zone to be had the clock is labelled `UTC` and the
+America/Chicago (the system default); the fixed instant 1797000138
+reads 8:42:18 AM there (a check of the zone, not the time now)` as the
+bar does. (It said `1797000138 is 8:42:18 AM` until 2026-12-12, and a
+Pi boot whose clock was not yet set read as if the form had shown
+8:42 AM as the time: 1797000138 is a fixed instant, 2026-12-11
+14:42:18 UTC, formatted only to show the zone took. What the form and
+the bar show before the clock is set is `--:--:--` and no date: the
+locale service formats "now" from `wallMs`, null while the kernel's
+clock source is none, and answers `no_clock`.) With no zone to be had the clock is labelled `UTC` and the
 log says why. The two scripts carry the same few lines: a script read
 from the archive has no module path to share them through (`use`
 wants a store, `source` a view), and neither unit should get one for
