@@ -522,6 +522,18 @@ pub fn main(init: std.process.Init) !u8 {
 
     const started = Io.Clock.awake.now(io);
     const workers: u16 = @intCast(@min(jobs_n, @max(jobs.items.len, 1)));
+    // Two runs on one machine share ports unless one has a lane of its
+    // own: the second is refused here, before it starts a QEMU that
+    // would fail to bind or a QMP client that would reach the first
+    // run's machine (2026-12-12: such a pair hung for an hour and a half).
+    for (0..workers) |w| {
+        slot = slot_base + @as(u16, @intCast(w));
+        if (slotPortsBusy()) |port| {
+            std.debug.print("runner: port {d} is already in use: is another check running on this machine? Give one of them a lane of its own (-Dlane=N); `ss -ltnp` names who holds the port\n", .{port});
+            return 2;
+        }
+    }
+    slot = 0;
     var pool: Pool = .{ .jobs = jobs.items };
     var threads: [max_jobs]?std.Thread = @splat(null);
     for (0..workers) |w| {
@@ -691,6 +703,15 @@ fn runJob(j: *Job) void {
     var ok = true;
     var runs: u32 = 0;
     while (ok and runs < j.repeat) : (runs += 1) {
+        machinesReset(label);
+        // Another run's QEMU on one of this slot's ports would answer
+        // this drill's QMP, and this drill's own QEMU would exit unable
+        // to bind it: said plainly, not waited on.
+        if (slotPortsBusy()) |port| {
+            std.debug.print("[FAIL] {s}: port {d} of this drill's slot is already in use, before its QEMU started: another check run on this machine without -Dlane? (`ss -ltnp` names who holds it)\n", .{ label, port });
+            ok = false;
+            break;
+        }
         ok = runSpec(j.spec, j.bin, &j.polls) catch |e| blk: {
             std.debug.print("[FAIL] {s}: runner error {t}\n", .{ label, e });
             break :blk false;
@@ -1064,19 +1085,19 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     if (spec.kind == .net or spec.kind == .dot or spec.kind == .web or spec.kind == .localeupd or spec.kind == .topbar) try appendDisk(&args, disk);
 
     var tls_server: ?std.process.Child = null;
-    if (spec.kind == .net) tls_server = try spawnQemu(&.{
+    if (spec.kind == .net) tls_server = try spawnHelper(&.{
         "openssl", "s_server",                     "-accept", try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{guest_tls_port}), "-www", "-tls1_3", "-quiet",
         "-cert",   "lib/tls/moss-test-server.pem", "-key",    "lib/tls/moss-test-server.key",
     });
     // The locale updater fetches its fixture blob over TLS: openssl in
     // file-serving mode (-WWW), the moss test cert, files relative to the
     // repo root (so GET /tools/testdata/cldr-fixture.db works).
-    if (spec.kind == .localeupd) tls_server = try spawnQemu(&.{
+    if (spec.kind == .localeupd) tls_server = try spawnHelper(&.{
         "openssl", "s_server",                     "-accept", try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{guest_locale_port}), "-WWW", "-tls1_3", "-quiet",
         "-cert",   "lib/tls/moss-test-server.pem", "-key",    "lib/tls/moss-test-server.key",
     });
     defer if (tls_server) |*t| t.kill(io);
-    var child = try spawnQemu(args.items);
+    const child = try startQemu(args.items);
     defer child.kill(io);
     if (spec.kind == .net) {
         if (!try httpProbe(spec, log_path, polls)) return false;
@@ -1274,7 +1295,7 @@ fn gpuScreendump(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gpu: surface committed") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the gpu client never committed a surface", log_path);
             return false;
         }
@@ -1339,7 +1360,7 @@ fn termScreendump(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "term: rendered") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the terminal never rendered", log_path);
             return false;
         }
@@ -1416,7 +1437,7 @@ fn ptrInject(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "ptr: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the pointer driver never became ready", log_path);
             return false;
         }
@@ -1447,7 +1468,7 @@ fn ptrInject(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         // on the press, "ptr: click".
         if (std.mem.indexOf(u8, content, "x=16384") != null and
             std.mem.indexOf(u8, content, "ptr: click") != null) return true;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the pointer frames were not decoded", log_path);
             return false;
         }
@@ -1466,7 +1487,7 @@ fn pointerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "pointer: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the pointer client never came up", log_path);
             return false;
         }
@@ -1502,7 +1523,7 @@ fn pointerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the click was routed to the wrong surface", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the click never reached the client", log_path);
             return false;
         }
@@ -1588,7 +1609,7 @@ fn guiclickDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
                 break;
             }
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the GUI never advertised its widget boxes", log_path);
             return false;
         }
@@ -1624,7 +1645,7 @@ fn guiclickDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: done count=1") != null) return true;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the clicks did not drive the GUI to count=1", log_path);
             return false;
         }
@@ -1709,7 +1730,7 @@ fn waitListGeom(spec: Spec, log_path: []const u8, polls: *u64, id: []const u8) ?
     while (true) {
         const content = readLog(log_path);
         if (parseListGeom(content, id)) |g| return g;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             var mb: [96]u8 = undefined;
             reportFailure(spec.name, std.fmt.bufPrint(&mb, "the list {s} never logged its geometry", .{id}) catch "a list never logged its geometry", log_path);
             return null;
@@ -2932,7 +2953,7 @@ fn waitEditorInk(log_path: []const u8, syntax: []const u8, title: []const u8, lo
             const t = words.rest();
             if (std.mem.eql(u8, s, syntax) and std.mem.eql(u8, t, title)) if (colours) |c| if (c >= lo and c <= hi) return true;
         }
-        if ((spec.panic_is_failure and std.mem.indexOf(u8, content, "KERNEL PANIC") != null) or n * poll_ms / 1000 > spec.timeout_s) {
+        if ((spec.panic_is_failure and std.mem.indexOf(u8, content, "KERNEL PANIC") != null) or overdue(spec, n)) {
             reportFailure(spec.name, why, log_path);
             return false;
         }
@@ -3762,7 +3783,7 @@ fn inputInject(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "input: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the input driver never became ready", log_path);
             return false;
         }
@@ -3788,7 +3809,7 @@ fn inputInject(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "input: key 35") != null and
             std.mem.indexOf(u8, content, "input: key 23") != null) return true;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the injected keys were not decoded (wanted codes 35 and 23)", log_path);
             return false;
         }
@@ -3808,7 +3829,7 @@ fn seatDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gsh: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the graphical session never started", log_path);
             return false;
         }
@@ -3832,7 +3853,7 @@ fn seatDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gsh: line hi") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the typed line did not reach the session", log_path);
             return false;
         }
@@ -3875,7 +3896,7 @@ fn gseatDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "msh: up, serving the console") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "msh never came up on the graphical console", log_path);
             return false;
         }
@@ -3934,7 +3955,7 @@ fn compScreendump(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "comp: surfaces up") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the compositor client never came up", log_path);
             return false;
         }
@@ -3987,7 +4008,7 @@ fn focusDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "focus: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the focus client never came up", log_path);
             return false;
         }
@@ -4014,7 +4035,7 @@ fn focusDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the compositor routed keys to the wrong window", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the focus routing was never confirmed", log_path);
             return false;
         }
@@ -4051,7 +4072,7 @@ fn trustDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             return false;
         }
         if (std.mem.indexOf(u8, content, "trust: attached") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the login greeter never came up", log_path);
             return false;
         }
@@ -4087,7 +4108,7 @@ fn trustDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const done = std.mem.indexOf(u8, content, "trust: ok") != null and
             std.mem.indexOf(u8, content, "trust: fake refused") != null;
         if (done) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the trusted-path verdict was never confirmed", log_path);
             return false;
         }
@@ -4306,7 +4327,7 @@ fn guiDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the gui app never rendered", log_path);
             return false;
         }
@@ -4384,7 +4405,7 @@ fn guiDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the gui app closed with the wrong final editing state", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the gui app never updated its state and closed", log_path);
             return false;
         }
@@ -4405,7 +4426,7 @@ fn guiLoginDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the login form never rendered", log_path);
             return false;
         }
@@ -4448,7 +4469,7 @@ fn guiLoginDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the typed credentials did not reach update intact", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the login was never accepted", log_path);
             return false;
         }
@@ -4469,7 +4490,7 @@ fn gtrustDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the trusted login never rendered", log_path);
             return false;
         }
@@ -4525,7 +4546,7 @@ fn gtrustDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the typed credentials did not reach update intact", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the trusted login was never accepted", log_path);
             return false;
         }
@@ -4546,7 +4567,7 @@ fn gsessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the login form never rendered", log_path);
             return false;
         }
@@ -4588,7 +4609,7 @@ fn gsessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the GUI credentials did not authenticate a real session", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "no session was ever opened from the GUI login", log_path);
             return false;
         }
@@ -4679,7 +4700,7 @@ fn waitLogN(log_path: []const u8, needle: []const u8, n_needed: usize, why: []co
         polls.* += 1;
         const content = readLog(log_path);
         if (countOccurrences(content, needle) >= n_needed) return true;
-        if ((spec.panic_is_failure and std.mem.indexOf(u8, content, "KERNEL PANIC") != null) or n * poll_ms / 1000 > spec.timeout_s) {
+        if ((spec.panic_is_failure and std.mem.indexOf(u8, content, "KERNEL PANIC") != null) or overdue(spec, n)) {
             reportFailure(spec.name, why, log_path);
             return false;
         }
@@ -4906,7 +4927,7 @@ fn desktopSignIn(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, user: [
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the login form never rendered", log_path);
             return false;
         }
@@ -4959,11 +4980,16 @@ fn noticesSteps(spec: Spec, log_path: []const u8, polls: *u64, steps: []const NS
             sleepMs(poll_ms);
             n += 1;
             polls.* += 1;
-            const content = readLogOwned(log_path) orelse continue;
+            // No log yet is a wait like any other: the clock runs, and a
+            // QEMU that never opened its log has exited (`overdue`).
+            const content = readLogOwned(log_path) orelse {
+                if (overdue(spec, n)) return sfail(spec, log_path, st.why);
+                continue;
+            };
             defer gpa.free(content);
             if (countOccurrences(content, st.line) >= st.n) break;
             if (std.mem.indexOf(u8, content, ": FAIL") != null) return sfail(spec, log_path, "a drill unit reported FAIL");
-            if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) return sfail(spec, log_path, st.why);
+            if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) return sfail(spec, log_path, st.why);
         }
     }
     return true;
@@ -5004,14 +5030,20 @@ fn noticesWaitFrom(spec: Spec, log_path: []const u8, polls: *u64, from: usize, n
         sleepMs(poll_ms);
         n += 1;
         polls.* += 1;
-        const content = readLogOwned(log_path) orelse continue;
+        const content = readLogOwned(log_path) orelse {
+            if (overdue(spec, n)) {
+                _ = sfail(spec, log_path, why);
+                return null;
+            }
+            continue;
+        };
         defer gpa.free(content);
         if (from <= content.len) if (std.mem.indexOfPos(u8, content, from, needle)) |at| return at;
         if (std.mem.indexOf(u8, content, ": FAIL") != null) {
             _ = sfail(spec, log_path, "a drill unit reported FAIL");
             return null;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             _ = sfail(spec, log_path, why);
             return null;
         }
@@ -5490,7 +5522,7 @@ fn runNoticeFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -5502,7 +5534,7 @@ fn runNoticeFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     var q = qmpConnect(qmpPort()) catch return sfail(spec, log1, "could not reach node 1's QMP port");
@@ -6948,7 +6980,7 @@ fn lconsoleDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the session ended before an interactive shell came up", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "no interactive shell ever came up", log_path);
             return false;
         }
@@ -6975,7 +7007,7 @@ fn lconsoleDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "login: session ok who=alice") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the interactive session never ended from the typed exit", log_path);
             return false;
         }
@@ -7018,7 +7050,7 @@ fn gisessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the login form never rendered", log_path);
             return false;
         }
@@ -7051,7 +7083,7 @@ fn gisessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
             reportFailure(spec.name, "the login did not open an interactive session", log_path);
             return false;
         }
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "no interactive shell ever came up", log_path);
             return false;
         }
@@ -7071,7 +7103,7 @@ fn gisessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: session ok who=alice") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or k * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, k)) {
             reportFailure(spec.name, "the interactive session never ended from the typed exit", log_path);
             return false;
         }
@@ -7095,7 +7127,7 @@ fn gboomDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool 
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: ready") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the gui app never rendered", log_path);
             return false;
         }
@@ -7126,7 +7158,7 @@ fn gboomDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool 
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: update crashed — recovering") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or m * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, m)) {
             reportFailure(spec.name, "the runtime never reported recovering from the update crash", log_path);
             return false;
         }
@@ -7154,7 +7186,7 @@ fn gboomDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool 
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "gui: session survived count=1") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or k * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, k)) {
             reportFailure(spec.name, "the runtime did not survive the crash and increment afterward", log_path);
             return false;
         }
@@ -7172,7 +7204,7 @@ fn httpProbe(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "script: serving http") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the script never started serving http", log_path);
             return false;
         }
@@ -7254,7 +7286,7 @@ fn tlsProbe(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "script: serving https") != null) break;
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or n * poll_ms / 1000 > spec.timeout_s) {
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) {
             reportFailure(spec.name, "the script never started serving https", log_path);
             return false;
         }
@@ -7322,23 +7354,23 @@ fn runCluster(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s9,listen=127.0.0.1:{d}", .{clusterPort3()}),
         "-netdev", "hubport,id=h9,hubid=0,netdev=s9",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
-    var c2 = try spawnQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node2", .{spec.name}), log2, bin, clusterPort(), "node=2 drill=1"));
+    const c2 = try startQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node2", .{spec.name}), log2, bin, clusterPort(), "node=2 drill=1"));
     defer c2.kill(io);
-    var c3 = try spawnQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node3", .{spec.name}), log3, bin, clusterPort2(), "node=3"));
+    const c3 = try startQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node3", .{spec.name}), log3, bin, clusterPort2(), "node=3"));
     defer c3.kill(io);
     // The imposter: wrong fabric key; the handshake must refuse it.
     const log9 = try std.fmt.allocPrint(gpa, "{s}/{s}-node9.log", .{ check_dir, spec.name });
     cwd.deleteFile(io, log9) catch {};
-    var c9 = try spawnQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node9", .{spec.name}), log9, bin, clusterPort3(), "node=9 badkey=1"));
+    const c9 = try startQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node9", .{spec.name}), log9, bin, clusterPort3(), "node=9 badkey=1"));
     defer c9.kill(io);
 
     // Stage: wait for the death marker, then relaunch node 2 (the rejoin).
-    var c2b: ?std.process.Child = null;
-    defer if (c2b) |*c| c.kill(io);
+    var c2b: ?*std.process.Child = null;
+    defer if (c2b) |c| c.kill(io);
     const death_deadline = 600; // polls
     var seen_death = false;
     for (0..death_deadline) |_| {
@@ -7355,7 +7387,7 @@ fn runCluster(spec: Spec, bin: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, "death never detected", log1);
         return false;
     }
-    c2b = try spawnQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node2b", .{spec.name}), log2b, bin, clusterPort(), "node=2 drill=0"));
+    c2b = try startQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node2b", .{spec.name}), log2b, bin, clusterPort(), "node=2 drill=0"));
 
     // The verdict lives in node 1's log; the gossip proof in node 3's.
     const verdict = watch(log1, spec, spec.extra, polls);
@@ -7807,12 +7839,13 @@ fn runSerialOnce(spec: Spec, bin: []const u8, polls: *u64, run_no: u32, append: 
     if (disk) |d| try appendDisk(&args, d);
     try args.appendSlice(gpa, &.{ "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0" });
 
-    var child = try spawnQemu(args.items);
+    const child = try startQemu(args.items);
     defer child.kill(io);
 
     var fd: ?Io.net.Stream = null;
     for (0..50) |_| {
         fd = tcpConnect(shellPort()) catch {
+            if (machinesGone()) break;
             sleepMs(100);
             polls.* += 1;
             continue;
@@ -7958,13 +7991,14 @@ fn runShellOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extr
         "-device",  "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=un0",
     });
 
-    var child = try spawnQemu(args.items);
+    const child = try startQemu(args.items);
     defer child.kill(io);
 
     // Connect (QEMU binds the chardev at startup).
     var fd: ?Io.net.Stream = null;
     for (0..50) |_| {
         fd = tcpConnect(shellPort()) catch {
+            if (machinesGone()) break;
             sleepMs(100);
             polls.* += 1;
             continue;
@@ -8201,7 +8235,7 @@ fn runLogin(spec: Spec, bin: []const u8, polls: *u64) !bool {
             "-device",  try std.fmt.allocPrint(gpa, "virtconsole,chardev=c{d}", .{i}),
         });
     }
-    var child = try spawnQemu(args.items);
+    const child = try startQemu(args.items);
     defer child.kill(io);
 
     var taps: [2]*ConsoleTap = undefined;
@@ -8292,7 +8326,7 @@ fn runFabGui(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8308,7 +8342,7 @@ fn runFabGui(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     // The window opens only after node 2 joins the fabric and the first
@@ -8430,7 +8464,7 @@ fn runNodes(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8446,7 +8480,7 @@ fn runNodes(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     if (!try waitLogN(log2, "gui: ready", 1, "the Nodes app never came up on node 2", spec, polls)) return false;
@@ -8509,7 +8543,7 @@ fn runNetBrowse(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8526,7 +8560,7 @@ fn runNetBrowse(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     if (!try waitLogN(log2, "gui: ready", 1, "the explorer never came up on node 2", spec, polls)) return false;
@@ -8618,7 +8652,7 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8631,7 +8665,7 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
         "-object", try std.fmt.allocPrint(gpa, "filter-dump,id=webfab2,netdev=n0,file={s}/webfab-node2.pcap", .{check_dir}),
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     var q = qmpConnect(qmpPort()) catch {
@@ -8741,7 +8775,7 @@ fn runWebExit(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8752,7 +8786,7 @@ fn runWebExit(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     var q = qmpConnect(qmpPort()) catch {
@@ -8854,7 +8888,7 @@ fn runFabSignal(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8866,7 +8900,7 @@ fn runFabSignal(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     // Node 1 wakes (bits=5) only after node 2's notify frame crosses the
@@ -8902,7 +8936,7 @@ fn runBrowse(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8914,7 +8948,7 @@ fn runBrowse(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
 
     // Node 1 prints the count only after its call reaches node 2, node 2
@@ -8961,7 +8995,7 @@ fn floginBoot(spec: Spec, bin: []const u8, disk1: []const u8, disk2: []const u8,
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
     });
-    var c1 = try spawnQemu(args1.items);
+    const c1 = try startQemu(args1.items);
     defer c1.kill(io);
     sleepMs(1000);
 
@@ -8979,7 +9013,7 @@ fn floginBoot(spec: Spec, bin: []const u8, disk1: []const u8, disk2: []const u8,
         "-chardev", try std.fmt.allocPrint(gpa, "socket,id=c0,host=127.0.0.1,port={d},server=on,wait=on", .{port}),
         "-device",  "virtconsole,chardev=c0",
     });
-    var c2 = try spawnQemu(args2.items);
+    const c2 = try startQemu(args2.items);
     defer c2.kill(io);
     const tap = (try listenConsole(spec, port, log2, polls)) orelse return false;
 
@@ -9267,6 +9301,7 @@ fn qmpConnect(port: u16) !Qmp {
     var conn: ?Io.net.Stream = null;
     for (0..50) |_| {
         conn = tcpConnect(port) catch {
+            if (machinesGone()) return error.QmpConnect;
             sleepMs(poll_ms);
             continue;
         };
@@ -9368,6 +9403,34 @@ fn stripLine(out: []u8, line: []const u8) usize {
     return n + rest.len;
 }
 
+test "a machine that exited is seen gone after one more look, said, and still reaped by kill" {
+    io = std.testing.io;
+    gpa = std.heap.smp_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/m.log", .{tmp.sub_path});
+    // As QEMU does when its QMP port is taken: a line on stderr, status 1.
+    machinesReset("machine-test");
+    const c = try startQemu(&.{ "sh", "-c", "echo 'Failed to find an available port: Address already in use' >&2; exit 1", "sh", "-serial", try std.fmt.allocPrint(gpa, "file:{s}", .{log}) });
+    defer c.kill(io);
+    var looks: usize = 0;
+    while (!machinesGone()) : (looks += 1) {
+        try std.testing.expect(looks < 100);
+        sleepMs(20);
+    }
+    try std.testing.expect(gone_said);
+    try std.testing.expect(c.id != null); // a zombie, for kill to reap
+    const end = machineEnded(c).?;
+    try std.testing.expectEqual(@as(u8, 1), end.code);
+    try std.testing.expect(std.mem.indexOf(u8, readTail(try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/m-qemu.err", .{tmp.sub_path}), 600), "Address already in use") != null);
+    // A machine still running is not gone.
+    machinesReset("machine-test-2");
+    const d = try startQemu(&.{ "sleep", "5" });
+    defer d.kill(io);
+    try std.testing.expect(!machinesGone());
+    try std.testing.expect(!machinesGone());
+}
+
 test "stripLine removes the host's and the guest's stamps" {
     var buf: [128]u8 = undefined;
     const cases = [_][2][]const u8{
@@ -9411,6 +9474,7 @@ fn listenConsole(spec: Spec, port: u16, log_path: []const u8, polls: *u64) !?*Co
     var fd: ?Io.net.Stream = null;
     for (0..300) |_| {
         fd = tcpConnect(port) catch {
+            if (machinesGone()) break;
             sleepMs(100);
             polls.* += 1;
             continue;
@@ -9437,6 +9501,7 @@ fn listenConsole(spec: Spec, port: u16, log_path: []const u8, polls: *u64) !?*Co
 fn waitFor(tap: *ConsoleTap, pat: []const u8, ticks: u64, polls: *u64) bool {
     for (0..ticks) |_| {
         if (tap.contains(pat)) return true;
+        if (machinesGone()) return tap.contains(pat);
         sleepMs(poll_ms);
         polls.* += 1;
     }
@@ -9487,15 +9552,17 @@ fn watch(log_path: []const u8, spec: Spec, extra: ?[]const u8, polls: *u64) Verd
             std.mem.indexOf(u8, content, spec.extra9.?) != null;
         if (have_pass and have_extra and have_always and have_extra2 and have_extra3 and have_extra4 and have_extra5 and have_extra6 and have_extra7 and have_extra8 and have_extra9) return .{ .ok = true };
 
-        if (n * poll_ms / 1000 > spec.timeout_s) {
-            return .{ .ok = false, .why = "timeout" };
+        if (overdue(spec, n)) {
+            return .{ .ok = false, .why = if (gone_said) "QEMU exited" else "timeout" };
         }
     }
 }
 
 fn reportFailure(name: []const u8, why: []const u8, log_path: []const u8) void {
     std.debug.print("[FAIL] {s}: {s} (log: {s})\n", .{ name, why, log_path });
-    if (fail_qmp) |q| dumpVcpus(q, name);
+    // Not when the machine has gone: what answers on its QMP port then
+    // is nobody, or another run's QEMU.
+    if (fail_qmp) |q| if (!gone_said) dumpVcpus(q, name);
     const content = readLog(log_path);
     if (content.len == 0) return;
     var start = content.len;
@@ -9546,13 +9613,210 @@ fn dumpVcpus(q: *Qmp, name: []const u8) void {
     }
 }
 
-fn spawnQemu(argv: []const []const u8) !std.process.Child {
+/// A helper process of a drill (a fixture server): nothing it says is kept.
+fn spawnHelper(argv: []const []const u8) !std.process.Child {
     return std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
     });
+}
+
+// ------------------------------------------------ the drill's machines
+//
+// Every wait in a drill reads a serial log until a line shows or the
+// spec's time is up. Until 2026-12-12 none of them asked whether the
+// machine writing that log was still there. A QEMU that could not bind
+// its QMP port (another `zig build check` started without `-Dlane` had
+// it) exits at once with status 1, before it opens its serial file; the
+// runner, still dialling the port, reached the OTHER run's QEMU and
+// handshook with it; and the notices drills' step loop, which skipped a
+// log it could not read (`orelse continue`) without looking at the
+// clock, waited on a file that would never exist: 96 minutes, two
+// zombie QEMUs, killed by hand. So a QEMU is started here, its stderr
+// kept beside its log, and every wait asks `machinesGone` (through
+// `overdue`): a machine that exited with an error, or every machine of
+// the drill exited, ends the wait with what QEMU said. And before a
+// drill starts, the ports of its slot must be free (`slotPortsBusy`).
+
+const max_machines = 8;
+/// The QEMUs of the drill this worker thread is running (a killed one
+/// has `id == null` and is passed over). Heap-held, so a pointer here
+/// outlives the frame that started it; reset as each drill begins.
+threadlocal var machines: [max_machines]?*std.process.Child = @splat(null);
+threadlocal var machine_err: [max_machines][]const u8 = @splat("");
+/// The label of the drill this thread runs, for what a wait says when
+/// its machine has gone.
+threadlocal var drill_label: []const u8 = "";
+/// A machine was seen gone: the next look at the log is the last (QEMU
+/// wrote its last line before it exited, so one more read sees it all).
+threadlocal var gone_seen = false;
+/// That it had gone is said once per drill, not by every wait after it.
+threadlocal var gone_said = false;
+
+fn machinesReset(label: []const u8) void {
+    machines = @splat(null);
+    drill_label = label;
+    gone_seen = false;
+    gone_said = false;
+}
+
+/// Start a drill's QEMU: its stderr into `<log>-qemu.err` (the log named
+/// by its `-serial file:`), and watched by `machinesGone` from here on.
+fn startQemu(argv: []const []const u8) !*std.process.Child {
+    var err_path: []const u8 = "";
+    for (argv, 0..) |a, i| {
+        if (i > 0 and std.mem.eql(u8, argv[i - 1], "-serial") and std.mem.startsWith(u8, a, "file:")) {
+            const log = a["file:".len..];
+            const stem = if (std.mem.endsWith(u8, log, ".log")) log[0 .. log.len - 4] else log;
+            err_path = try std.fmt.allocPrint(gpa, "{s}-qemu.err", .{stem});
+        }
+    }
+    const err_file: ?Io.File = if (err_path.len != 0) cwd.createFile(io, err_path, .{ .truncate = true }) catch null else null;
+    defer if (err_file) |f| f.close(io);
+    const child = try gpa.create(std.process.Child);
+    child.* = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = if (err_file) |f| .{ .file = f } else .ignore,
+    });
+    for (&machines, &machine_err) |*m, *e| if (m.* == null or m.*.?.id == null) {
+        m.* = child;
+        e.* = if (err_file != null) err_path else "";
+        break;
+    };
+    return child;
+}
+
+/// How a machine ended, if it has: its exit code, or the signal that
+/// killed it. The process is left a zombie (`WNOWAIT`): `Child.kill`
+/// reaps it as the drill unwinds, and a pid reaped here would be free
+/// for reuse by the time that kill was sent.
+const Ended = union(enum) { code: u8, signal: u32 };
+fn machineEnded(c: *const std.process.Child) ?Ended {
+    const pid = c.id orelse return null;
+    const builtin = @import("builtin");
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var info: linux.siginfo_t = undefined;
+            info.fields.common.first.piduid.pid = 0;
+            const rc = linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+            if (linux.errno(rc) != .SUCCESS or info.fields.common.first.piduid.pid == 0) return null;
+            const st = info.fields.common.second.sigchld.status;
+            return if (info.code == @intFromEnum(linux.CLD.EXITED)) .{ .code = @truncate(@as(u32, @bitCast(st))) } else .{ .signal = @bitCast(st) };
+        },
+        .macos => {
+            // <sys/wait.h>: P_PID 1, WNOHANG 1, WEXITED 4, WNOWAIT 0x20;
+            // CLD_EXITED 1.
+            const waitid = struct {
+                extern "c" fn waitid(idtype: c_uint, id: c_uint, infop: *std.c.siginfo_t, options: c_int) c_int;
+            }.waitid;
+            var info: std.c.siginfo_t = undefined;
+            info.pid = 0;
+            if (waitid(1, @intCast(pid), &info, 0x1 | 0x4 | 0x20) != 0 or info.pid == 0) return null;
+            return if (info.code == 1) .{ .code = @truncate(@as(u32, @bitCast(info.status))) } else .{ .signal = @bitCast(info.status) };
+        },
+        else => return null,
+    }
+}
+
+/// Why this drill's machines can say no more, once that is so: one
+/// exited with an error (a port it could not bind, a bad argument, a
+/// crash), or every one of them has exited (a guest that powered off
+/// without the line a wait is for will never write it). Null while
+/// they run, and once more after they are first seen gone, so the wait
+/// that asks reads the log once more first. Said once per drill, with
+/// the end of what QEMU wrote to stderr.
+fn machinesGone() bool {
+    var live: usize = 0;
+    var bad: ?usize = null;
+    var bad_end: Ended = .{ .code = 0 };
+    var any: ?usize = null;
+    var any_end: Ended = .{ .code = 0 };
+    for (machines, 0..) |m, i| {
+        const c = m orelse continue;
+        if (c.id == null) continue;
+        const end = machineEnded(c) orelse {
+            live += 1;
+            continue;
+        };
+        if (any == null) {
+            any = i;
+            any_end = end;
+        }
+        const failed = switch (end) {
+            .code => |x| x != 0,
+            .signal => true,
+        };
+        if (failed and bad == null) {
+            bad = i;
+            bad_end = end;
+        }
+    }
+    const which = bad orelse if (live == 0) any else null;
+    const i = which orelse return false;
+    if (!gone_seen) {
+        gone_seen = true;
+        return false;
+    }
+    if (gone_said) return true;
+    gone_said = true;
+    // The host tests' stderr is read as a failure's (HACKING.md).
+    if (@import("builtin").is_test) return true;
+    const end = if (bad != null) bad_end else any_end;
+    var eb: [32]u8 = undefined;
+    const how = switch (end) {
+        .code => |x| std.fmt.bufPrint(&eb, "status {d}", .{x}) catch "?",
+        .signal => |s| std.fmt.bufPrint(&eb, "signal {d}", .{s}) catch "?",
+    };
+    const said = if (machine_err[i].len != 0) readTail(machine_err[i], 600) else "";
+    std.debug.print("[FAIL] {s}: QEMU exited ({s}) before the drill was done{s}{s}\n", .{
+        drill_label, how,
+        if (said.len != 0) "; it said: " else if (machine_err[i].len != 0) "; it said nothing (" else "",
+        if (said.len != 0) said else if (machine_err[i].len != 0) machine_err[i] else "",
+    });
+    if (said.len == 0 and machine_err[i].len != 0) std.debug.print("       )\n", .{});
+    if (std.mem.indexOf(u8, said, "Address already in use") != null)
+        std.debug.print("       a port of this drill's slot was taken: another check run on this machine without -Dlane? (`ss -ltnp` names who holds it)\n", .{});
+    return true;
+}
+
+/// The last `max` bytes of a small file, trimmed; "" when unreadable.
+fn readTail(path: []const u8, max: usize) []const u8 {
+    const data = cwd.readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return "";
+    const t = std.mem.trim(u8, data, " \r\n\t");
+    return if (t.len > max) t[t.len - max ..] else t;
+}
+
+/// A wait's `n` polls are past the spec's time, or the drill's machines
+/// are gone (`machinesGone`): either way, nothing more is coming.
+fn overdue(spec: Spec, n: u64) bool {
+    return n * poll_ms / 1000 > spec.timeout_s or machinesGone();
+}
+
+/// The host ports a drill in this slot binds or dials (`hostPort`'s
+/// offsets: the cluster's three, the shell's console and the login
+/// drill's two after it, the forwards, QMP, the fabric login's hub).
+const slot_port_offsets = [_]u16{ 1, 2, 3, 4, 5, 6, 9, 11, 13, 14 };
+
+/// The first port of this slot something already listens on: another
+/// run's QEMU, most likely (two runs without `-Dlane` share slots). A
+/// listener of this run's own is gone by now, since a drill's QEMUs are
+/// killed and reaped before the next drill in the slot starts.
+fn slotPortsBusy() ?u16 {
+    for (slot_port_offsets) |off| {
+        const port = hostPort(off);
+        const addr = Io.net.IpAddress.parse("127.0.0.1", port) catch continue;
+        var server = addr.listen(io, .{ .reuse_address = true }) catch |e| switch (e) {
+            error.AddressInUse => return port,
+            else => continue,
+        };
+        server.deinit(io);
+    }
+    return null;
 }
 
 fn sleepMs(ms: u64) void {

@@ -543,6 +543,23 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   then `zig-out/bin/moss-check <name> zig-out/bin/moss-kernel.bin`
   (the runner is installed alongside the kernel). Logs land in
   `zig-out/check/`.
+- **A drill's QEMU is watched, not assumed.** Each QEMU's stderr goes
+  to `zig-out/check/<log stem>-qemu.err`, and every wait in the runner
+  ends through `overdue(spec, n)`: the spec's time, or the drill's
+  machines gone — one exited non-zero, or all of them exited — which
+  prints `[FAIL] <drill>: QEMU exited (status N) before the drill was
+  done; it said: …` after one more read of the log (a guest that
+  powered off wrote its last line before QEMU exited). A new wait loop
+  uses `overdue`, never its own `n * poll_ms / 1000 > spec.timeout_s`,
+  and never `continue`s past a log it cannot read without asking it:
+  that was the 96-minute hang of 2026-12-12 (two `zig build check`s
+  side by side without `-Dlane`; the second's QEMU could not bind its
+  QMP port, exited before opening its log, the runner handshook with
+  the first run's QEMU, and the notices drills' step loop skipped the
+  missing log forever). Two runs on one machine need a lane each but
+  one (`-Dlane=N`); the runner refuses to start when a port of its slots
+  is already listened on, and a drill refuses the same before its QEMU
+  starts.
 - A kernel fault dump prints the top 0x120 bytes of the current thread's
   stack after the registers. An SPSR-looking word (`0x60000345`) there,
   or a stack pointer below the thread's stack, is a stack overflow — a
