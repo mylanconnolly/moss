@@ -90,14 +90,20 @@ The Pi now starts from the NVMe drive. Three questions, in this order.
    time; an answer on either one is taken. It is not stored anywhere:
    there is no way to recover a forgotten one.
 2. **A wireless network.** Shown only if the Wi-Fi card started.
-   "look for networks" takes up to twelve seconds; choose one, type its
-   passphrase, and "join". A network joined here is joined again by
+   "look for networks" takes up to twelve seconds, and the form says
+   "Looking for networks…" meanwhile; choose one, type its passphrase,
+   and "join", which says "Joining…" until it knows. The buttons are
+   greyed while it waits, and what is typed meanwhile is thrown away.
+   The outcome is said on the form, and the passphrase field is
+   emptied either way. A network joined here is joined again by
    itself at every start. "continue" skips the step, which is the
    right answer with a cable plugged in.
 3. **The first account.** A name (lowercase letters, digits, `-` and
    `_`, up to 16) and a passphrase typed twice. This account is an
-   administrator. If something is refused the form says what and stays
-   up. A machine with no monitor is asked the same on its serial line.
+   administrator. The form says "Creating the account…" for the few
+   seconds that takes. If something is refused the form says what and
+   stays up. A machine with no monitor is asked the same on its serial
+   line.
 
 Then the login screen. Sign in with the account you just made; see
 [the desktop](desktop.md).

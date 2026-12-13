@@ -19,8 +19,8 @@
 
 # Step 1: the network, on a machine with a Wi-Fi card that came up
 # (one without is not asked; a cable needs no step). Looking for
-# networks takes about ten seconds and the form waits for it; the list
-# is what was heard, read again at each drawing. A network joined is
+# networks takes about ten seconds, and the form says so while it
+# waits (below); the list is what was heard, read again at each drawing. A network joined is
 # saved with the system's settings, and the network service joins it
 # by itself from then on. Skipping is allowed: the account does not
 # need a network.
@@ -41,43 +41,76 @@ def network-status [] {
   }
 }
 
+# What the network form says, in the log as well (where a drill would
+# read it).
+#
+# Looking and joining each take seconds (a join up to thirty), and the
+# window says so while it waits: "Looking for networks…" or
+# "Joining…", its buttons and the passphrase field disabled (`again:
+# true` draws that before `update` is called again to do it), and what
+# was typed meanwhile is dropped. The outcome is said in place. A join
+# empties the passphrase field whatever its outcome (a new field: `gen`
+# renews its id, and the runtime wipes the old one's text), as the
+# sign-in form does. Until 2026-12-13 the window sat as it was through
+# both, taking keys it then typed into the form after.
+def network-says [state, note] {
+  log ("first-boot: the form says: " + $note)
+  $state | merge { note: $note }
+}
+
 def network [] {
   gui {
-    init:    { sel: "", note: "", heard: 0, done: false }
+    init:    { sel: "", note: "", heard: 0, gen: 0, busy: "", again: false, done: false }
     title:   "moss"
     trusted: true
     view: (fn [state] {
+        let busy = ($state.busy != "")
         {
           kind: "column"
           children: [
             { kind: "label", role: "title", text: "Network" }
             { kind: "label", text: (network-status) }
             { kind: "label", muted: true, text: $state.note }
-            { kind: "button", id: "scan", label: "look for networks" }
+            { kind: "button", id: "scan", label: "look for networks", disabled: $busy }
             { kind: "list", id: "nets", key: ("heard-" + (str $state.heard)), h: 220, fit: true, selected: $state.sel
               cols: [{ title: "Name", w: 6 } { title: "Protection", w: 4 } { title: "Signal", w: 2 }]
               rows: (wifi-heard) }
-            { kind: "field", id: "pass", label: "passphrase", secret: true }
+            { kind: "field", id: ("pass-" + (str $state.gen)), label: "passphrase", secret: true, disabled: $busy }
             { kind: "row", children: [
-                { kind: "button", id: "join", label: "join", variant: "primary", disabled: ($state.sel == "") }
-                { kind: "button", id: "next", label: "continue" }
+                { kind: "button", id: "join", label: "join", variant: "primary", disabled: ($busy or ($state.sel == "")) }
+                { kind: "button", id: "next", label: "continue", disabled: $busy }
               ] }
           ]
         }
       })
     update: (fn [state, ev] {
+        let ready = { busy: "", again: false }
         match $ev.id {
-          "scan" => (match (wifi-scan) {
-              ok $l => ($state | merge { heard: ($state.heard + 1), sel: "", note: ((str (len $l)) + " networks heard. Choose one.") })
-              err $e => ($state | merge { note: ("Looking did not work: " + $e + ".") })
-            })
+          "scan" => (network-says ($state | merge { busy: "scan", again: true }) "Looking for networks…")
           "nets" => (match ($ev.col >= 0) {
               true => $state
               _ => ($state | merge { sel: $ev.row, note: "" })
             })
-          "join" => (match (wifi-join $state.sel $ev.fields.pass) {
-              ok $s => ($state | merge { note: "Joined, and saved for the next start." })
-              err $e => ($state | merge { note: ("Not joined: " + $e + ".") })
+          "join" => (match ($state.sel == "") {
+              true => $state
+              _ => (network-says ($state | merge { busy: "join", again: true }) "Joining…")
+            })
+          # The request itself, once the window has said it is waiting.
+          # The passphrase is read from its field, as at the press: it
+          # is never kept in the state.
+          "again" => (match $state.busy {
+              "scan" => (match (wifi-scan) {
+                  ok $l => (network-says ($state | merge $ready | merge { heard: ($state.heard + 1), sel: "" }) ((str (len $l)) + " networks heard. Choose one."))
+                  err $e => (network-says ($state | merge $ready) ("Looking did not work: " + $e + "."))
+                })
+              "join" => {
+                let after = ($state | merge $ready | merge { gen: ($state.gen + 1) })
+                match (wifi-join $state.sel ($ev.fields | get ("pass-" + (str $state.gen)))) {
+                  ok _ => (network-says $after "Joined, and saved for the next start.")
+                  err $e => (network-says $after ("Not joined: " + $e + "."))
+                }
+              }
+              _ => ($state | merge $ready)
             })
           "next" => ($state | merge { done: true })
           _ => $state

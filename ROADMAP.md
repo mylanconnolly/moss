@@ -335,10 +335,18 @@ Landed: "The sign-in screen stays up, and comes back". (1) Run on the
 board: a wrong passphrase, Enter in the name field, the screen back
 after a fault. (2) Closed 2026-12-13 ("The sign-in form stays up
 while it checks"): `login-start`/`login-wait`, and the form says
-"Checking…" in place. Left from it: the first boot's network step
-still sits frozen through `wifi-scan` (about ten seconds) and
-`wifi-join`, and the Users app through `passwd` and `user-add`; each
-is the same `again` change. (3) The down page says to
+"Checking…" in place. What it left (the first boot's network step
+frozen through `wifi-scan` and `wifi-join`, the Users app through
+`passwd` and `user-add`) closed the same day ("The other forms say
+what they wait for"). Left from that: the network step's "Looking for
+networks…" and "Joining…" are not drilled (QEMU has no Wi-Fi card, so
+the step is never asked there) and want a run on the board; two
+windows still wait in `update` without saying so, and are not the
+same small change: the browser's download (`fetch` then `save-as`; a
+busy browser is the wrong fix, the download wants to go on while the
+pages work, as a job of its own) and the Nodes window's Check and Run
+(`remote`, as long as the line run or a peer's timeout; `again` would
+fit, but nothing slow has been seen there yet). (3) The down page says to
 restart the machine and offers no button: nothing on that screen holds
 the power to (init's front channel is far more than that). (4) No
 drill kills a unit from outside, because nothing but init can; the
@@ -6713,6 +6721,23 @@ What medit has that the Editor does not, after the editing core
   widened. Gate row `firstboot`: the checking state (screendump), the
   dropped keys, no close or new window between submit and refusal.
   DESIGN, "The sign-in form stays up while it checks".
+- ✅ **The other forms say what they wait for (2026-12-13; drilled in
+  QEMU where it can be, the network step NOT YET RUN ON THE BOARD).**
+  The first boot's network step says "Looking for networks…" around
+  `wifi-scan` and "Joining…" around `wifi-join`; the Users app says
+  "Creating the account…" around `user-add` and "Changing the
+  passphrase…" around `passwd`. Each is the `again` change in the
+  script alone: buttons and fields disabled, what was typed meanwhile
+  dropped, the outcome said in place, the passphrase fields renewed
+  (empty, the old text wiped) after every answer, the passphrase read
+  from its field and never kept in the state. No capability or
+  protocol changed. Gate row `guishell`: Users' two lines around a new
+  user; a wrong passphrase (busy picture `users-changing.ppm`, three
+  dropped keys, the refusal in place, three new empty fields), then
+  the right one into those fields alone, then back. `firstboot`: the
+  network step passed by on a machine with no Wi-Fi card. The sweep's
+  findings are in the residual. DESIGN, "The sign-in form stays up
+  while it checks" (its last part).
 
 - ✅ **The display's vertical blank by interrupt (2026-12-12; drilled
   on the model, NOT YET RUN ON THE BOARD).** The user's option A: the

@@ -324,6 +324,14 @@ A machine keeps at least one administrator, nobody removes
 themselves, and a user who is signed in is not removed. A change to
 someone's limit or role is in force the next time they sign in.
 
+Adding a user and changing a passphrase take a few seconds, because
+the passphrase is stretched into a key (and a wrong one is answered
+after a pause). Meanwhile the window says "Creating the account…" or
+"Changing the passphrase…", with the page's fields and button greyed,
+and what you type is thrown away. The outcome is said in the same
+place, and the passphrase fields are emptied whatever it is; a
+refused new user keeps the name and the limit you typed.
+
 ### The bell: notices
 
 At the right of the top bar, by the clock, a bell counts the notices

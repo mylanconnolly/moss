@@ -1601,6 +1601,21 @@ fn widgetCenter(content: []const u8, id: []const u8) ?[2]u32 {
     return .{ x, y };
 }
 
+/// The id of the last widget a GUI logged (`marker` is "[tag] gui:
+/// widget ") whose id begins with `prefix`, copied into `out` (at most
+/// 15 bytes, the rest zero): a field whose id is renewed by a counter.
+fn lastWidgetId(content: []const u8, marker: []const u8, prefix: []const u8, out: *[16]u8) ?[]const u8 {
+    var buf: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "{s}{s}", .{ marker, prefix }) catch return null;
+    const i = std.mem.lastIndexOf(u8, content, key) orelse return null;
+    const start = i + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, content, start, ' ') orelse return null;
+    if (end - start >= out.len) return null;
+    @memset(out, 0);
+    @memcpy(out[0 .. end - start], content[start..end]);
+    return out[0 .. end - start];
+}
+
 /// The compositor's scanout size (gpusvc's fb_w/fb_h); the tablet is
 /// absolute (0..32767), so a scanout point scales by these to a tablet one.
 const scanout_w = 1280;
@@ -4912,6 +4927,11 @@ fn gsessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 /// record the setup wrote is one a login unseals.
 fn firstbootDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "gui: ready", 1, "the setup form never rendered", spec, polls)) return false;
+    // The network step is asked only on a machine with a Wi-Fi card that
+    // came up, which QEMU has not: its form (and its "Looking for
+    // networks…" and "Joining…") is not reachable here, only on a board.
+    // The step is passed by, and says so.
+    if (countOccurrences(readLog(log_path), "[first-boot-drill] first-boot: no Wi-Fi card to ask about") != 1) return sfail(spec, log_path, "pass the network step by on a machine with no Wi-Fi card");
     var q = qmpConnect(qmpPort()) catch {
         reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
         return false;
@@ -6902,7 +6922,13 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     const add = widgetCenter(readLog(log_path), "add") orelse return sfail(spec, log_path, "no Add user button was logged");
     if (!clickScanout(&q, add[0], add[1])) return sfail(spec, log_path, "click Add user");
+    // Making the account takes seconds on a board (the passphrase is
+    // stretched): the page says so first, its fields and button
+    // disabled, and says the outcome in place.
+    const users_says = "[users] users: the form says: ";
+    if (!try waitLogN(log_path, users_says ++ "Creating the account…", 1, "Users did not say it was making the account", spec, polls)) return false;
     if (!try waitLogN(log_path, "usersvc: a new user: dana", 1, "the new user was not made", spec, polls)) return false;
+    if (!try waitLogN(log_path, users_says ++ "dana can sign in now.", 1, "Users did not say the account was made", spec, polls)) return false;
     if (!try waitLogN(log_path, "usersvc: dana's home may grow to 16 MB", 1, "the new user's limit was not kept", spec, polls)) return false;
     // She is selected, so her panel is there: its toggle and its button.
     if (!try waitLogN(log_path, "gui: widget remove at", 1, "the new user's panel was not shown", spec, polls)) return false;
@@ -6920,6 +6946,60 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (press == 0 and countOccurrences(readLog(log_path), "usersvc: removed") != 0) return sfail(spec, log_path, "a user was removed at the first press");
     }
     if (!try waitLogN(log_path, "usersvc: removed, with their home: dana", 1, "the user was not removed at the second press", spec, polls)) return false;
+    // Her own passphrase. A wrong one first: the page says "Changing the
+    // passphrase…" with its fields and button disabled while the session
+    // manager checks (a refusal comes after two seconds' pause); three
+    // keys typed meanwhile are dropped when it is over; the refusal is
+    // said in place, and the three passphrase fields are new and empty.
+    // Then the right one, typed into those fields alone, changes it,
+    // which it could not if the dropped keys or the wrong passphrase were
+    // still in them; and back, so the volume is as it was.
+    {
+        const pass_tab = tabCenter(readLog(log_path), "tabs", 2) orelse return sfail(spec, log_path, "find the Your passphrase tab");
+        if (!clickScanout(&q, pass_tab[0], pass_tab[1])) return sfail(spec, log_path, "click the Your passphrase tab");
+        if (!try waitLogN(log_path, "[users] gui: widget passwd at", 1, "the Your passphrase page was not laid out", spec, polls)) return false;
+        sleepMs(300);
+        const tries = comptime [_]struct { old: []const u8, new: []const u8, says: []const u8 }{
+            .{ .old = "not-alice-pass", .new = "alice-new", .says = "That is not the passphrase you have." },
+            .{ .old = "alice-pass", .new = "alice-new", .says = "Your passphrase is changed. Your files are as they were." },
+            .{ .old = "alice-new", .new = "alice-pass", .says = "Your passphrase is changed. Your files are as they were." },
+        };
+        var ids_before: [3][16]u8 = @splat(@splat(0));
+        inline for (tries, 0..) |t, ti| {
+            var ids: [3][16]u8 = @splat(@splat(0));
+            for ([_][]const u8{ "old-", "new-", "new2-" }, [_][]const u8{ t.old, t.new, t.new }, 0..) |prefix, text, fi| {
+                const id = lastWidgetId(readLog(log_path), "[users] gui: widget ", prefix, &ids[fi]) orelse return sfail(spec, log_path, "a passphrase field was not logged");
+                if (ti > 0 and std.mem.eql(u8, id, std.mem.sliceTo(&ids_before[fi], 0))) return sfail(spec, log_path, "the passphrase fields were not renewed (emptied) after a change was answered");
+                const at = widgetCenter(readLog(log_path), id) orelse return sfail(spec, log_path, "a passphrase field had no place");
+                if (!clickScanout(&q, at[0], at[1])) return sfail(spec, log_path, "click a passphrase field");
+                sleepMs(200);
+                if (!q.typeText(text)) return sfail(spec, log_path, "type into a passphrase field");
+                sleepMs(150);
+            }
+            ids_before = ids;
+            const submits_before = countOccurrences(readLog(log_path), "[users] gui: action passwd");
+            const agains_before = countOccurrences(readLog(log_path), "[users] gui: action again");
+            const pw = widgetCenter(readLog(log_path), "passwd") orelse return sfail(spec, log_path, "no Change passphrase button was logged");
+            if (!clickScanout(&q, pw[0], pw[1])) return sfail(spec, log_path, "click Change passphrase");
+            if (!try waitLogN(log_path, users_says ++ "Changing the passphrase…", ti + 1, "Users did not say it was changing the passphrase", spec, polls)) return false;
+            if (ti == 0) {
+                if (!q.typeText("zzz")) return sfail(spec, log_path, "type during the passphrase check");
+                // Said once the frame its update made (the busy page) is
+                // committed: the picture is that state.
+                if (!try waitLogN(log_path, "[users] gui: action passwd", submits_before + 1, "the busy page was never drawn", spec, polls)) return false;
+                if (countOccurrences(readLog(log_path), users_says ++ t.says) == 0) _ = q.screendump(check_dir ++ "/users-changing.ppm");
+            }
+            if (!try waitLogN(log_path, users_says ++ t.says, if (ti == 2) 2 else 1, "Users did not say how the passphrase change went, in place", spec, polls)) return false;
+            if (ti == 0) {
+                if (!try waitLogN(log_path, "[users] gui: busy over; dropped 3 keys", 1, "the keys typed during the passphrase check were not dropped", spec, polls)) return false;
+                if (countOccurrences(readLog(log_path), "usersvc: passphrase changed") != 0) return sfail(spec, log_path, "a wrong passphrase changed it");
+            } else {
+                if (!try waitLogN(log_path, "usersvc: passphrase changed for alice", ti, "the right passphrase did not change it (were the fields emptied after the refusal?)", spec, polls)) return false;
+            }
+            if (!try waitLogN(log_path, "[users] gui: action again", agains_before + 1, "the page was not drawn again with the outcome", spec, polls)) return false;
+            sleepMs(300);
+        }
+    }
     const closed_before_users = countOccurrences(readLog(log_path), "gui: closed");
     if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close Users");
     if (!try waitLogN(log_path, "gui: closed", closed_before_users + 1, "Users did not close", spec, polls)) return false;

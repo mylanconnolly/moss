@@ -6,9 +6,22 @@
 # session may do all of it, anyone else sees themselves and changes
 # their own passphrase. This script shows what came back.
 #
-# State: { tab, sel, note, gen, sure }. `sel` is the selected user's name;
-# `gen` renews the fields' ids so they empty after a thing is done;
-# `sure` is the name a removal has been asked for once already.
+# State: { tab, sel, note, gen, sgen, sure, busy, again }. `sel` is the
+# selected user's name; `gen` renews the fields' ids so they empty after
+# a thing is done; `sgen` renews only the passphrase fields' ids, so a
+# refusal empties them and keeps the name and the size; `sure` is the
+# name a removal has been asked for once already.
+#
+# Adding a user and changing a passphrase take seconds (the session
+# manager stretches the passphrase; a wrong one is answered after a
+# pause), and the window says so while it waits: "Creating the
+# account…" or "Changing the passphrase…", the page's fields and its
+# button disabled. `busy` names which, and `again: true` has the
+# runtime draw that before it calls `update` with `{ id: "again" }`,
+# which is the request itself; what was typed meanwhile is dropped.
+# The outcome is said in place, and the passphrase fields are emptied
+# whatever it is. Until 2026-12-13 the window sat as it was through
+# the request, taking keys it then typed into the page.
 
 # What a refusal says to a person.
 def why [word] {
@@ -45,8 +58,27 @@ def me [all] {
   $all | find (fn [u] { $u.you })
 }
 
+# What the page says, in the log as well (where a drill reads it).
+def say [state, text] {
+  log ("users: the form says: " + $text)
+  $state | merge { note: $text }
+}
+
+# A thing done: said, and every field emptied.
 def done [state, text] {
-  $state | merge { note: $text, gen: ($state.gen + 1), sure: "" }
+  say ($state | merge { gen: ($state.gen + 1), sgen: ($state.sgen + 1), sure: "" }) $text
+}
+
+# A request answered: the window takes input again, and the passphrase
+# fields are new ones, empty, whatever the answer.
+def over [state] {
+  $state | merge { busy: "", again: false, sgen: ($state.sgen + 1) }
+}
+
+# A passphrase field's id: renewed each time a request is answered (a
+# new id is an empty field, and the runtime wipes the old one's text).
+def secret-id [state, name] {
+  $name + "-" + (str $state.sgen)
 }
 
 # The selected user's panel, an administrator's.
@@ -80,31 +112,32 @@ def chosen [state, u] {
 
 def add-panel [state] {
   let g = (str $state.gen)
+  let busy = ($state.busy != "")
   {
     kind: "section"
     gap:  8
     children: [
       { kind: "label", text: "Add a user" }
-      { kind: "field", id: ("name-" + $g), label: "name" }
-      { kind: "field", id: ("pass-" + $g), label: "their first passphrase", secret: true }
-      { kind: "field", id: ("again-" + $g), label: "again", secret: true }
-      { kind: "field", id: ("disk-" + $g), label: "largest their files may grow to, such as 20gb (empty: all free space)" }
-      { kind: "button", id: "add", label: "Add user", variant: "primary" }
+      { kind: "field", id: ("name-" + $g), label: "name", disabled: $busy }
+      { kind: "field", id: (secret-id $state "pass"), label: "their first passphrase", secret: true, disabled: $busy }
+      { kind: "field", id: (secret-id $state "again"), label: "again", secret: true, disabled: $busy }
+      { kind: "field", id: ("disk-" + $g), label: "largest their files may grow to, such as 20gb (empty: all free space)", disabled: $busy }
+      { kind: "button", id: "add", label: "Add user", variant: "primary", disabled: $busy }
     ]
   }
 }
 
 def pass-panel [state] {
-  let g = (str $state.gen)
+  let busy = ($state.busy != "")
   {
     kind: "section"
     gap:  8
     children: [
       { kind: "label", text: "Your passphrase" }
-      { kind: "field", id: ("old-" + $g), label: "the one you have", secret: true }
-      { kind: "field", id: ("new-" + $g), label: "a new one", secret: true }
-      { kind: "field", id: ("new2-" + $g), label: "again", secret: true }
-      { kind: "button", id: "passwd", label: "Change passphrase" }
+      { kind: "field", id: (secret-id $state "old"), label: "the one you have", secret: true, disabled: $busy }
+      { kind: "field", id: (secret-id $state "new"), label: "a new one", secret: true, disabled: $busy }
+      { kind: "field", id: (secret-id $state "new2"), label: "again", secret: true, disabled: $busy }
+      { kind: "button", id: "passwd", label: "Change passphrase", disabled: $busy }
     ]
   }
 }
@@ -118,7 +151,7 @@ def page-of [admin, tab] {
 }
 
 let final = (gui {
-    init:  { tab: 0, sel: "", note: "", gen: 0, sure: "" }
+    init:  { tab: 0, sel: "", note: "", gen: 0, sgen: 0, sure: "", busy: "", again: false }
     title: "Users"
     width: 720
     view: (fn [state] {
@@ -196,35 +229,46 @@ let final = (gui {
             })
           "add" => {
             let name = ($ev.fields | get ("name-" + $g))
-            let pass = ($ev.fields | get ("pass-" + $g))
+            let pass = ($ev.fields | get (secret-id $state "pass"))
             if ($name == "") or ($pass == "") {
               $state | merge { note: "A name and a passphrase are both needed." }
             } else {
-              if $pass != ($ev.fields | get ("again-" + $g)) {
+              if $pass != ($ev.fields | get (secret-id $state "again")) {
                 $state | merge { note: "Those two passphrases were not the same." }
               } else {
-                match (try { user-add $name $pass { disk: ($ev.fields | get ("disk-" + $g)) } }) {
-                  ok _ => (done ($state | merge { sel: $name, tab: 0 }) ($name + " can sign in now."))
-                  err $w => ($state | merge { note: (why $w) })
-                }
+                say ($state | merge { busy: "add", again: true }) "Creating the account…"
               }
             }
           }
           "passwd" => {
-            let new = ($ev.fields | get ("new-" + $g))
+            let new = ($ev.fields | get (secret-id $state "new"))
             if $new == "" {
               $state | merge { note: "A new passphrase is needed." }
             } else {
-              if $new != ($ev.fields | get ("new2-" + $g)) {
+              if $new != ($ev.fields | get (secret-id $state "new2")) {
                 $state | merge { note: "Those two new passphrases were not the same." }
               } else {
-                match (passwd ($ev.fields | get ("old-" + $g)) $new) {
-                  ok _ => (done $state "Your passphrase is changed. Your files are as they were.")
-                  err _ => ($state | merge { note: "That is not the passphrase you have." })
-                }
+                say ($state | merge { busy: "pass", again: true }) "Changing the passphrase…"
               }
             }
           }
+          # The request itself, once the window has said it is waiting.
+          # The passphrases are read from the fields, as at the press:
+          # they are never kept in the state.
+          "again" => (match $state.busy {
+              "add" => {
+                let name = ($ev.fields | get ("name-" + $g))
+                match (try { user-add $name ($ev.fields | get (secret-id $state "pass")) { disk: ($ev.fields | get ("disk-" + $g)) } }) {
+                  ok _ => (done (over ($state | merge { sel: $name, tab: 0 })) ($name + " can sign in now."))
+                  err $w => (say (over $state) (why $w))
+                }
+              }
+              "pass" => (match (passwd ($ev.fields | get (secret-id $state "old")) ($ev.fields | get (secret-id $state "new"))) {
+                  ok _ => (done (over $state) "Your passphrase is changed. Your files are as they were.")
+                  err $w => (say (over $state) (match $w { "denied" => "That is not the passphrase you have."; _ => (why $w) }))
+                })
+              _ => (over $state)
+            })
           _ => $state
         }
       })

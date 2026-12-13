@@ -12463,6 +12463,40 @@ typed into the busy window. And when a protocol already has the two
 halves (`login`, `wait`), a command that fuses them decides the
 interface for every caller; give the halves names too.
 
+**The same in the other forms (as built, 2026-12-13).** The first
+boot's network step and the Users app were left frozen through their
+slow calls; each is now the same `again` change, in the script alone
+(no runtime, protocol or capability change). The network step says
+`Looking for networks…` around `wifi-scan` (about ten seconds) and
+`Joining…` around `wifi-join` (up to thirty), with its buttons and
+passphrase field disabled; Users says `Creating the account…` around
+`user-add` and `Changing the passphrase…` around `passwd` (a wrong
+one is answered after the session manager's two seconds), with the
+page's fields and button disabled. `busy` in the state names which
+request the `again` step makes. The passphrase is read from its field
+in the `again` event, as it was from the press's event before: it is
+never put in the state, and it crosses to the same service in the same
+command. Every answer renews the passphrase fields' ids (`pass-N`;
+Users keeps a second counter, `sgen`, for them alone), so they come
+back empty and the runtime wipes the old text, while a refused new
+user keeps its name and size. Each form logs what it says
+(`first-boot: the form says: …`, `users: the form says: …`), which is
+what a drill waits on. The `guishell` drill waits for Users' two
+lines around making dana, then types a wrong passphrase on Your
+passphrase, waits for `Changing the passphrase…`, types three keys,
+takes `users-changing.ppm`, and wants the refusal, `dropped 3 keys`
+and three new, empty fields: the right passphrase typed into them
+alone then changes it, and a third change puts it back. The network
+step is not drilled: it is asked only where a Wi-Fi card came up,
+which QEMU has none of; `firstboot` now checks that it was passed by
+and said so. The sweep of the other msh windows found no other form
+in this shape that is the same small change: Software Update and
+`passform` were already right, Settings has no Wi-Fi page and its
+network page's `net-configure` answers at once, Disks only reads; the
+browser's download and the Nodes window's Check and Run (ROADMAP)
+wait in `update` for a fetch or a remote line, but a busy window there
+is not the right shape.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard
