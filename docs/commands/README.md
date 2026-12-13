@@ -370,6 +370,8 @@ For the login screen and the first-boot setup: signing in and making the first a
 | [`enroll`](enroll.md) | Make the machine's first user, an administrator. |
 | [`enrolled`](enrolled.md) | Say whether this machine has any user yet. |
 | [`login`](login.md) | Sign a user in and run their session until it ends. |
+| [`login-start`](login-start.md) | Sign a user in and answer as soon as their session is open. |
+| [`login-wait`](login-wait.md) | Wait for a session that login-start opened to end. |
 
 ## System settings
 

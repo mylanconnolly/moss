@@ -3533,7 +3533,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
         // badge and a second holder's parked read would overwrite the
         // first's token — the shared-buffer race, by another name.
         const surface_op = switch (req) {
-            .create_surface, .next_input, .next_input_tick, .register, .attach_trusted => true,
+            .create_surface, .next_input, .next_input_tick, .register, .attach_trusted, .drop_input => true,
             else => false,
         };
         if (surface_op and badge == control_badge) {
@@ -3903,6 +3903,28 @@ fn serveSurfaces(chan_h: u64) noreturn {
                     o.dialog_for = q.surface;
                 };
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
+            },
+            .drop_input => {
+                // What reached the compositor first goes to the queues it
+                // would have gone to (the caller holds no reader while it
+                // asks this, so its share is queued, not delivered), and
+                // then the caller's queues are emptied. A press dropped
+                // leaves no drag half begun here: `pressed`/the drag state
+                // is the client's, and it never saw the press.
+                dispatchKeys(chan_h);
+                dispatchPointer(chan_h);
+                var nkeys: u64 = 0;
+                var nptr: u64 = 0;
+                for (&surfaces) |*sf| {
+                    if (!sf.used or sf.owner != badge) continue;
+                    while (sf.pend_head != sf.pend_tail) : (sf.pend_head = (sf.pend_head + 1) % pend_cap) {
+                        switch (sf.pend[sf.pend_head]) {
+                            .key => nkeys += 1,
+                            .ptr => nptr += 1,
+                        }
+                    }
+                }
+                _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .dropped = .{ .keys = nkeys, .pointer = nptr } }, 0, token);
             },
             .move_surface => |q| {
                 const sf = findSurface(q.surface) orelse {

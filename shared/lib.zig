@@ -2413,6 +2413,15 @@ pub const GpuReq = union(enum(u64)) {
     /// so whichever came last took the front (the display drill's
     /// terminal over Settings' "Keep this display?", 2026-12-12).
     take_place: struct { surface: u64, old: u64 },
+    /// Drop the input queued for the caller's surfaces and not yet read:
+    /// the keys and the pointer's events that came while it was busy and
+    /// held no reader. A window that drew itself busy (the sign-in
+    /// form's "Checking…", 2026-12-13) asks it when the busy run is
+    /// over, so what was typed into the busy window is not typed into
+    /// the next attempt's field. The caller's own queue only: nothing
+    /// queued for another client's surface, and no focus, restore or
+    /// output news. -> `dropped`.
+    drop_input: void,
 };
 pub const GpuResp = union(enum(u64)) {
     menu: struct { token: u64, profile: u64, enabled: u64 },
@@ -2458,6 +2467,8 @@ pub const GpuResp = union(enum(u64)) {
     work: struct { xy: u64, wh: u64 },
     /// The monitor id (output_monitor), a string in three words (strToWords).
     monitor: struct { a: u64, b: u64, c: u64 },
+    /// `drop_input`: how many keys and pointer events were dropped.
+    dropped: struct { keys: u64, pointer: u64 },
 };
 
 /// The system font service (fontsvc). A client attaches a request/response

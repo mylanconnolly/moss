@@ -163,6 +163,8 @@ pub const commands = [_]Entry{
     .{ .name = "log-save", .family = 4, .summary = "Save a boot's log where the user chooses, however large it is." },
     .{ .name = "log-text", .family = 4, .summary = "The newest lines of a boot's log, as one text." },
     .{ .name = "login", .family = 16, .summary = "Sign a user in and run their session until it ends." },
+    .{ .name = "login-start", .family = 16, .summary = "Sign a user in and answer as soon as their session is open." },
+    .{ .name = "login-wait", .family = 16, .summary = "Wait for a session that login-start opened to end." },
     .{ .name = "lookup", .family = 4, .summary = "Get a handle to a service a node has published." },
     .{ .name = "ls", .family = 2, .summary = "List what a folder holds, as a table." },
     .{ .name = "machine-launch", .family = 4, .summary = "Start one of the machine's units through the machine's init." },

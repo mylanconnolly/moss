@@ -14,9 +14,10 @@
 # which says what is missing and stays up; Enter in the name field
 # goes on to the passphrase, as Tab does. What the session manager
 # refuses (a wrong passphrase, a name with no account, a name or a
-# passphrase of a length no account has) is said on the form when it
-# opens again, with the name kept, the passphrase cleared and the
-# keyboard in the passphrase field. One sentence for all of them: the
+# passphrase of a length no account has) is said on the form, which
+# said "Checking…" while it waited and never went away, with the name
+# kept, the passphrase cleared and the keyboard in the passphrase
+# field. One sentence for all of them: the
 # screen never says whether the name or the passphrase was wrong.
 # (On the Pi, 2026-12-12, Enter in the name field with the passphrase
 # empty sent both to `login`, whose length rule then stopped the
@@ -85,9 +86,9 @@ def date-now [] {
   }
 }
 
-# What the form says when it opens again after a refusal. `denied` is
-# every wrong name and passphrase alike; `refused` is a session that
-# could not be opened (none free, the home already open somewhere).
+# What the form says after a refusal. `denied` is every wrong name
+# and passphrase alike; `refused` is a session that could not be
+# opened (none free, the home already open somewhere).
 def refusal [why] {
   match $why {
     "refused" => "Signing in is not possible just now. Try again in a moment."
@@ -101,43 +102,72 @@ def say [state, note, at] {
   $state | merge { note: $note, at: $at }
 }
 
-# One showing of the form. It answers the name and the passphrase with
-# `done` true, or `done` false if the window went without them. `note`
-# is said above the button; `name` is put in the name field, and with
-# one there the keyboard starts in the passphrase field.
-def sign-in-form [zone, note, name] {
-  if $note != "" { log ("gui: the form says: " + $note) }
+# The passphrase field of attempt `gen`: a new id each attempt, so a
+# refusal shows an empty field (a field's text is the runtime's, kept
+# by its id), while the name field keeps what was typed in it.
+def pass-id [gen] { "pass-" + (str $gen) }
+
+# The form, up until someone has signed in. It answers the session
+# `login-start` opened (`done` true), or `done` false if the window
+# was closed without one.
+#
+# Sending is two steps in one window. The sign-in button (or Enter in
+# the passphrase field) checks the fields can be sent and answers a
+# state that says "Checking…", with the fields and the button disabled
+# and `again: true`, so the runtime draws that before it calls
+# `update` with `again`, which is the check itself (`login-start`: the
+# session manager stretches the passphrase, about two seconds). A
+# refusal is said in the same window: the name kept, an empty
+# passphrase field with the keyboard in it. The runtime drops what was
+# typed while it said "Checking…". A sign-in ends the form, and the
+# window goes as the session's desktop comes. Until 2026-12-13 the
+# window closed on Enter and a new one opened after the check, so for
+# the two seconds a person saw their sign-in vanish (the Pi's log:
+# `gui: closed`, the refusal, `gui: placed`).
+def sign-in-form [zone] {
   gui {
-    init:    { user: $name, pass: "", note: $note, at: (if $name == "" { "user" } else { "pass" }), done: false }
+    init:    { user: "", pass: "", note: "", at: "user", gen: 0, checking: false, again: false, session: nothing, done: false }
     title:   "moss"
     trusted: true
     tick:    1000
     view: (fn [state] {
+        let busy = $state.checking
         {
           kind: "column"
           children: [
             { kind: "label", role: "title", text: (clock-now $zone) }
             { kind: "label", muted: true, text: (date-now) }
             { kind: "label", text: "sign in to moss" }
-            { kind: "field", id: "user", label: "user", value: $name, submit: "next", focus: ($state.at == "user") }
-            { kind: "field", id: "pass", label: "pass", secret: true, focus: ($state.at == "pass") }
-            { kind: "label", wrap: true, text: $state.note }
-            { kind: "button", id: "login", label: "sign in", variant: "primary" }
+            { kind: "field", id: "user", label: "user", submit: "next", focus: ($state.at == "user"), disabled: $busy }
+            { kind: "field", id: (pass-id $state.gen), label: "pass", secret: true, focus: ($state.at == "pass"), disabled: $busy }
+            # Two lines' room, whatever is said: the window is sized
+            # when it opens, before there is anything to say.
+            { kind: "scroll", id: "note", lines: 2, child: { kind: "label", wrap: true, text: $state.note } }
+            { kind: "button", id: "login", label: "sign in", variant: "primary", disabled: $busy }
           ]
         }
       })
     update: (fn [state, ev] {
-        let user = $ev.fields.user
-        let pass = $ev.fields.pass
         match $ev.id {
-          "next" => (if $user == "" { say $state "Type your name." "user" } else { $state | merge { note: "", at: "pass" } })
-          "login" => (if $user == "" {
+          "next" => (if $ev.fields.user == "" { say $state "Type your name." "user" } else { $state | merge { note: "", at: "pass" } })
+          "login" => {
+            let user = $ev.fields.user
+            let pass = ($ev.fields | get (pass-id $state.gen))
+            if $user == "" {
               say $state "Type your name and your passphrase." "user"
             } else {
               if $pass == "" {
                 say $state "Type your passphrase." "pass"
               } else {
-                { user: $user, pass: $pass, note: "", at: "pass", done: true }
+                say ($state | merge { user: $user, pass: $pass, checking: true, again: true }) "Checking…" "pass"
+              }
+            }
+          }
+          "again" => (match (login-start $state.user $state.pass) {
+              ok $s => ($state | merge { pass: "", note: "", checking: false, again: false, session: $s, done: true })
+              err $e => {
+                log ("gui: sign-in refused (" + $e + "); asking again")
+                say ($state | merge { pass: "", gen: ($state.gen + 1), checking: false, again: false }) (refusal $e) "pass"
               }
             })
           _ => $state
@@ -148,27 +178,19 @@ def sign-in-form [zone, note, name] {
 
 let once = ($args | any { $it == "once" })
 let zone = (system-time "gui")
-let note = ""
-let name = ""
 let going = true
 while $going {
-  let creds = (sign-in-form $zone $note $name)
-  if $creds.done {
-    match (login $creds.user $creds.pass) {
-      ok $s => {
-        log ("gui: session ok who=" + $s.who)
-        let note = ""
-        let name = ""
-        let going = (not $once)
-        # The session's top bar put its user's zone and locale in force
-        # and took them out at sign-out: the system's again.
-        if $going { let zone = (system-time "gui") }
-      }
-      err $e => {
-        log ("gui: sign-in refused (" + $e + "); asking again")
-        let note = (refusal $e)
-        let name = $creds.user
-      }
+  let form = (sign-in-form $zone)
+  if $form.done {
+    # The form is down and the session up: wait for it to end. It
+    # ends at sign-out, or failing: either way it is over.
+    match (login-wait $form.session) {
+      ok $s => (log ("gui: session ok who=" + $s.who))
+      err $e => (log ("gui: the session's end was not seen (" + $e + ")"))
     }
+    let going = (not $once)
+    # The session's top bar put its user's zone and locale in force
+    # and took them out at sign-out: the system's again.
+    if $going { let zone = (system-time "gui") }
   }
 }

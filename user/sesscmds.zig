@@ -1,7 +1,12 @@
 //! sess — the mshl login command, for a host that holds a `sess` cap
 //! (the session manager, usersvc). `login NAME PASS` authenticates the
 //! credentials and runs the session to completion, returning `ok { who }`
-//! or `err`. Only data — the name and the passphrase — crosses. This is
+//! or `err`. It is two steps, and each is a command of its own too:
+//! `login-start` (the manager's `login`: the check, and the session
+//! opened) and `login-wait` (its `wait`: until the session ends), so a
+//! sign-in form can stay up saying "Checking…" through the first and
+//! come down before the second. Only data — the name and the
+//! passphrase — crosses, and only in the first. This is
 //! how a GUI greeter turns credentials collected in a form into a real,
 //! authenticated, home-isolated session, instead of a hardcoded check;
 //! usersvc unseals the identity, spawns a session domain under the user's
@@ -37,8 +42,11 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "enroll")) {
         return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "pass", .shape = .string }, .{ .name = "options", .shape = .record, .optional = true } }, .ret = .any };
     }
-    if (std.mem.eql(u8, name, "login")) {
+    if (std.mem.eql(u8, name, "login") or std.mem.eql(u8, name, "login-start")) {
         return .{ .params = &.{ .{ .name = "name", .shape = .string }, .{ .name = "pass", .shape = .string } }, .ret = .any };
+    }
+    if (std.mem.eql(u8, name, "login-wait")) {
+        return .{ .params = &.{.{ .name = "session", .shape = .record }}, .ret = .any };
     }
     return null;
 }
@@ -127,8 +135,17 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
         r.* = .{ .ok = true, .val = .{ .str = try it.arena.dupe(u8, user) } };
         return .{ .result = r };
     }
-    if (!std.mem.eql(u8, name, "login")) return null;
-    if (args.len != 2 or args[0] != .str or args[1] != .str) return it.fail("login: NAME and PASS (strings) expected", .{});
+    if (std.mem.eql(u8, name, "login-wait")) {
+        const bad = "login-wait: the record login-start answered expected";
+        if (args.len != 1 or args[0] != .record) return it.fail(bad, .{});
+        const who = args[0].record.get("who") orelse return it.fail(bad, .{});
+        const sid = args[0].record.get("session") orelse return it.fail(bad, .{});
+        if (who != .str or sid != .int or sid.int < 0) return it.fail(bad, .{});
+        return try waitFor(it, @intCast(sid.int), who.str, true);
+    }
+    const start = std.mem.eql(u8, name, "login-start");
+    if (!start and !std.mem.eql(u8, name, "login")) return null;
+    if (args.len != 2 or args[0] != .str or args[1] != .str) return it.fail("{s}: NAME and PASS (strings) expected", .{name});
     const user = args[0].str;
     const pass = args[1].str;
     // What was typed is answered, never a stop: a name or a passphrase
@@ -139,7 +156,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     if (user.len == 0 or user.len > 16 or pass.len == 0 or pass.len > 256) {
         return try errResult(it, "denied");
     }
-    if (!ensureBuf()) return it.fail("login: cannot attach a buffer to the session manager", .{});
+    if (!ensureBuf()) return it.fail("{s}: cannot attach a buffer to the session manager", .{name});
 
     const nw = sessWord(0, user);
     const pw = sessWord(512, pass);
@@ -149,16 +166,45 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     console_cap = 0; // sent once — it becomes the session's
     const rep = switch (usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .login = .{ .name = nw, .pass = pw } }, console)) {
         .ok => |r| r,
-        .err => return it.fail("login: the session manager did not answer", .{}),
+        .err => return it.fail("{s}: the session manager did not answer", .{name}),
     };
     const sid = switch (rep) {
         .session => |s| s.sid,
         .denied => return try errResult(it, "denied"),
         else => return try errResult(it, "refused"),
     };
-    // Run the session to completion and tear it down. The console-less
-    // session is the verifier program: it does its home I/O and exits.
-    _ = usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .wait = .{ .sid = sid } }, 0);
+    if (!start) return try waitFor(it, sid, user, false);
+
+    // `login-start`: the session is open and running. The caller waits
+    // for it with `login-wait`, handed this record.
+    const keys = try it.arena.alloc([]const u8, 2);
+    keys[0] = "who";
+    keys[1] = "session";
+    const vals = try it.arena.alloc(Value, 2);
+    vals[0] = .{ .str = try it.arena.dupe(u8, user) };
+    vals[1] = .{ .int = @intCast(sid) };
+    const r = try it.arena.create(mshl.Result);
+    r.* = .{ .ok = true, .val = .{ .record = .{ .keys = keys, .vals = vals } } };
+    return .{ .result = r };
+}
+
+/// Run session `sid` to completion (the manager tears it down when it
+/// ends) and answer `ok { who }`. The console-less session is the
+/// verifier program: it does its home I/O and exits. `strict`
+/// (`login-wait`): a session the manager does not know (ended and torn
+/// down, or never opened) is `err gone`, one another caller already
+/// waits on `err busy`, and no answer stops the line; `login` has
+/// always answered `ok` once the session was open, and still does.
+fn waitFor(it: *mshl.Interp, sid: u64, user: []const u8, strict: bool) mshl.Error!Value {
+    const rep = usys.callTyped(shared.SessReq, shared.SessResp, sess_chan, .{ .wait = .{ .sid = sid } }, 0);
+    if (strict) switch (rep) {
+        .ok => |r| switch (r) {
+            .exited => {},
+            .sess_err => |e| return try errResult(it, if (e.code == 3) "busy" else "gone"),
+            else => return try errResult(it, "gone"),
+        },
+        .err => return it.fail("login-wait: the session manager did not answer", .{}),
+    };
 
     const keys = try it.arena.alloc([]const u8, 1);
     keys[0] = "who";

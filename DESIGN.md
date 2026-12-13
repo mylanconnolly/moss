@@ -12128,6 +12128,95 @@ a machine's only way in is supervised like one: a budget that refills
 and an `instead` for when it cannot come back. A trusted window that
 ends leaves nothing behind it on the screen.
 
+### The sign-in form stays up while it checks (as built, 2026-12-13)
+
+On the Pi a wrong passphrase read in the log as `gui: enter in pass
+submits login`, `gui: closed`, two seconds, `usersvc: login refused`,
+the note, `gui: placed`: the form closed on Enter, the monitor showed
+no form while the session manager stretched the passphrase, and a new
+form opened with the message. A person saw their sign-in vanish and
+could not tell whether anything was happening; a right passphrase had
+the same gap before the desktop. The cause was the one the last
+section named: `login` is one call that checks and then runs the
+session to its end, so a form that stayed up through it would have
+stayed up over the session.
+
+**Who owns what.** Nothing moved between domains and no capability
+changed. The check stays the session manager's (`SessReq.login`,
+which already answered as soon as the session was open; `SessReq.wait`
+was always a second request). The split is in the command that drives
+it, on the channel `gui-screen` already holds: `login-start NAME PASS`
+is the manager's `login` (the passphrase crosses there, in the shared
+page, and is wiped from it after the call, exactly as `login` did),
+answering `ok { who, session }`; `login-wait S` is its `wait`, and only
+the session's number crosses. `login` is still both, for the scripts
+that want one call (and keeps answering `ok` once the session opened,
+whatever the wait says). The waiting is the toolkit's, in the form's
+own domain: the `gui` runtime's `again` (the Software Update window's
+steps), a state that is drawn and then handed straight back to
+`update` with `{ id: "again" }`, so "Checking…" is on the screen
+before the blocking call begins. No mshl background job was needed: a
+window that cannot take input while it checks needs no second thread.
+
+**The form, in one window.** `scripts/screen-login.msh` is one `gui`
+call until someone signs in. Sign in (or Enter in the passphrase
+field) with both fields filled answers `{ checking: true, again: true
+}`: the note says `Checking…`, the two fields and the button are
+`disabled`. The `again` step calls `login-start`. A refusal answers the
+note (the same two sentences as before), the name field untouched
+(its text is the runtime's, kept by its id), and a new passphrase
+field (`pass-N`, a new id is an empty field) holding the keyboard. A
+sign-in answers `done`, the window closes as the session's desktop
+comes, and the script calls `login-wait`. The note sits in a two-line
+`scroll`, because the window is sized once when it opens, before there
+is anything to say. The first boot's account step does the same with
+`enroll` ("Creating the account…"); it never closed, but it sat frozen
+with its keys queued. `passform` (the system volume's passphrase) was
+already right: it says "One moment." and ignores keys while the key
+service works.
+
+**Three toolkit changes it needed.**
+
+- A field takes `disabled: true`: painted on the plain surface with its
+  text muted, no caret or ring, and not a focus stop. Buttons and
+  switches had it; a field never had.
+- Input that came while the window was busy is dropped. During an
+  `again` step the runtime reads no input, so the compositor queues
+  what is typed for the surface (its per-surface pending queue, the
+  one that keeps a busy client's clicks in order). When the run ends
+  the runtime asks `GpuReq.drop_input`, which empties the caller's own
+  queues (its surfaces only; focus, restore and output news are kept)
+  and answers how many went, logged as `gui: busy over; dropped N keys
+  and M pointer events that came meanwhile`. Before, the three keys a
+  drill typed during "Checking…" landed in the next attempt's
+  passphrase field. It is the compositor's because it owns the queue:
+  the client cannot tell queued input from new by time (the input
+  event carries none, and a reply's latency under load is not a
+  clock).
+- A secret field's text is wiped (zeroed, not only forgotten) when a
+  render leaves the field out of the view, and when the window ends.
+  A new `pass-N` per attempt would otherwise have kept every earlier
+  attempt's text in its buffer, and in every event's `fields`, for as
+  long as the form was up; a closing window's buffers were not zeroed
+  either.
+
+**The drill.** `firstboot` types a wrong passphrase, waits for `the
+form says: Checking…`, types three keys, waits for `gui: action
+login` (said once the frame that update made is committed) and takes
+`firstboot-checking.ppm` unless the refusal is already in. Then the
+refusal, the note, and `dropped 3 keys`; with `gui: closed` still
+once (the setup's), `gui: placed` and `gui: ready` for the form still
+once each: no window went or came. The passphrase alone then signs in,
+which it could not if the dropped keys were in the field. The
+restarted screen says both later refusals in its one window. The setup
+form's `Creating the account…` is waited for.
+
+**Lesson:** a slow request from a window is two states, not a closed
+window: draw "busy" first (`again`), do the request, and drop what was
+typed into the busy window. And when a protocol already has the two
+halves (`login`, `wait`), a command that fuses them decides the
+interface for every caller; give the halves names too.
+
 ### GUIs in mshl
 
 The console arc gave the substrate — surfaces, a compositor, keyboard

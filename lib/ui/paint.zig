@@ -113,6 +113,11 @@ pub const FieldStyle = struct {
     /// Text that fits sits at the field's right end, as a calculator's
     /// figures do; text that does not scrolls as usual.
     end: bool = false,
+    /// Not taking input just now (a form while what it sent is
+    /// checked): the panel on the plain surface, its text muted, never
+    /// a caret or a focus ring, as a disabled button keeps its shape and
+    /// mutes its ink.
+    disabled: bool = false,
 };
 /// How far right a field's text is moved: by the room left over when
 /// `end` and everything shown fits. The click that places the caret
@@ -133,8 +138,10 @@ pub fn fieldRoom(w: usize) usize {
 /// a caret bar when focused.
 pub fn field(b: Brush, r: Rect, ed: *text.Editor, style: FieldStyle) void {
     const p = b.pal;
-    const focused = style.focused;
-    b.canvas.panel(r.x, r.y, r.w, r.h, control.radius, p.field_bg, if (focused) p.focus else p.border, if (focused) p.focus_w else p.border_w);
+    const focused = style.focused and !style.disabled;
+    const bg = if (style.disabled) p.surface else p.field_bg;
+    const ink = if (style.disabled) p.text_muted else p.text;
+    b.canvas.panel(r.x, r.y, r.w, r.h, control.radius, bg, if (focused) p.focus else p.border, if (focused) p.focus_w else p.border_w);
     const room = fieldRoom(r.w);
     var dots: [text.Editor.capacity]u8 = @splat('*');
     const shown: []const u8 = if (style.secret) dots[0..ed.len] else ed.buf[0..ed.len];
@@ -157,7 +164,7 @@ pub fn field(b: Brush, r: Rect, ed: *text.Editor, style: FieldStyle) void {
         b.face.draw(b.canvas, x, y, .ui, shown[ed.first..lo], p.text, p.field_bg);
         b.face.draw(b.canvas, sx, y, .ui, shown[lo..hi], p.primary_ink, p.primary);
         b.face.draw(b.canvas, sx + sw, y, .ui, shown[hi..last], p.text, p.field_bg);
-    } else b.face.draw(b.canvas, x, y, .ui, shown[ed.first..last], p.text, p.field_bg);
+    } else b.face.draw(b.canvas, x, y, .ui, shown[ed.first..last], ink, bg);
     if (focused) b.canvas.fillRect(x + b.width(shown[ed.first..ed.cursor]), y, 2, b.line(), p.focus);
 }
 
@@ -913,6 +920,19 @@ test "a field paints its text, its selection inverted, and a caret only when foc
     ed.seed("*******");
     field(b, r, &ed, .{});
     try std.testing.expectEqual(dots_ink, countColor(&bench.canvas, r, b.pal.text));
+}
+
+test "a disabled field keeps its text, muted, on the plain surface, and never shows focus" {
+    var bench: Bench = .{};
+    const b = bench.brush();
+    var ed: text.Editor = .{};
+    ed.seed("ada");
+    const r: Rect = .{ .x = 0, .y = 0, .w = 120, .h = 24 };
+    field(b, r, &ed, .{ .focused = true, .disabled = true });
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, r, b.pal.focus)); // no caret, no ring
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, r, b.pal.text));
+    try std.testing.expect(countColor(&bench.canvas, r, b.pal.text_muted) > 0); // the text, muted
+    try std.testing.expectEqual(b.pal.surface, bench.canvas.at(r.x + r.w - 6, r.y + r.h / 2));
 }
 
 test "a field whose text sits at its end moves it right while it fits, and scrolls as usual when not" {

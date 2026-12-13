@@ -24,7 +24,11 @@ drawn as that state has it, and `update` is called at once with
 step answering a state that says what the next will do, so the window
 has said "Fetching…" before the fetch begins. The script must answer
 `again: false` when it is finished, or it never waits for the person
-again.
+again. What was typed or clicked into the window while it ran is
+dropped when it is finished, not handed to what it shows then: a
+sign-in form that said "Checking…" does not find the keys pressed
+meanwhile in its next passphrase field. A step should show that it
+takes no input (its fields and buttons `disabled`).
 
 Tab moves the focus between widgets and Enter fires the focused one.
 A click focuses the widget under it and fires it. Text typed into a
@@ -84,7 +88,7 @@ nothing.
 | `icon` | `name`, `size` | A named icon. `size` is from 12 to 64. |
 | `button` | `id`, `label`, `icon`, `icon_only`, `variant`, `disabled`, `fill` | Fires `{ id, fields }`. `variant` is `"primary"` (the accent fill), `"danger"`, `"quiet"` (flat, a step below a raised button: secondary keys) or `"accent"` (raised, its label in the accent colour: a keypad's operators). `fill: true` makes it as wide as its place (a grid cell, a row's `flex` share, a column's width) and as tall as any height it is offered beyond its own. |
 | `toggle`, `checkbox` | `id`, `label`, `on`, `disabled` | A switch or a box. Fires `{ id, fields }`; the script flips `on` in its state. |
-| `field` | `id`, `label`, `value`, `secret`, `submit`, `cancel`, `focus`, `live`, `caret`, `select` | A line of text to edit. `value` is its first content. `secret: true` shows dots. `submit` names a button that Enter presses, and `cancel` an id that Escape fires. `focus: true` holds the keyboard (above). `live: true` fires `{ id, fields, carets }` with the field's own id at every edit that changes its text. `caret: N` puts the caret after the Nth character of the first content, and `select: true` selects all of it, so typing replaces it; either only when the field first appears (a new `id` is a new field). A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
+| `field` | `id`, `label`, `value`, `secret`, `submit`, `cancel`, `focus`, `live`, `caret`, `select`, `disabled` | A line of text to edit. `value` is its first content. `secret: true` shows dots, and its text is wiped from memory when a view leaves the field out and when the window ends. `disabled: true` shows the field muted with its text kept, and the focus passes it by. `submit` names a button that Enter presses, and `cancel` an id that Escape fires. `focus: true` holds the keyboard (above). `live: true` fires `{ id, fields, carets }` with the field's own id at every edit that changes its text. `caret: N` puts the caret after the Nth character of the first content, and `select: true` selects all of it, so typing replaces it; either only when the field first appears (a new `id` is a new field). A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
 | `list` | `id`, `key`, `rows`, `cols`, `h`, `lines`, `auto`, `selected`, `sort`, `tail`, `fit`, `empty`, `active` | A scrolling table. Each row is `{ id, cells }`, with an optional `icon`. Each of `cols` is `{ title, w, right }`. Fires `{ id, row, activated, col }`. `lines: N` in place of `h` makes it N rows tall (and its header) at the text scale in force. |
 | `tabs` | `id`, `items`, `selected`, `bar` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. |
 | `chart` | `title`, `caption`, `values`, `h` | A history graph. `values` is a list of numbers from 0 to 1000, the newest last. |

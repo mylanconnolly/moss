@@ -12,6 +12,12 @@ are right, the manager opens a session for that user: a domain of its
 own, under the user's budgets, with a view of their home. `login`
 then waits. It answers only when the session has ended.
 
+`login` is two halves, and each is a command of its own:
+[`login-start`](login-start.md) answers once the session is open,
+and [`login-wait`](login-wait.md) waits for it to end. A sign-in form
+uses the halves, so it can say "Checking…" while the passphrase is
+checked and close only as the session begins.
+
 Only the name and the passphrase cross to the manager, and the buffer
 they cross in is wiped afterwards. The script never sees a key.
 
@@ -64,5 +70,6 @@ shell does not have this command.
 
 - [`enrolled`](enrolled.md), [`enroll`](enroll.md) for a machine with no user yet.
 - [`passwd`](passwd.md) changes a passphrase from inside a session.
+- [`login-start`](login-start.md) and [`login-wait`](login-wait.md), the two halves.
 - [`gui`](gui.md) for the form that collects the name and passphrase.
 - [Users and sessions](../users.md).

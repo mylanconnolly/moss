@@ -92,23 +92,32 @@ def network [] {
 # machine has no user at all, so this is not a way in later. What it
 # refuses is said in the form, which stays up. A trusted surface:
 # nothing else can draw one like it.
+#
+# Making the account takes seconds (the passphrase is stretched), and
+# the window says so while it waits: "Creating the account…", its
+# fields and button disabled (`again: true` draws that before
+# `update` is called again to do it), and what was typed meanwhile is
+# dropped. Until 2026-12-13 the window sat as it was, taking keys it
+# then typed into the form after.
 def account [] {
+  let ready = { note: "No one has an account on this machine yet.", busy: false, again: false, done: false }
   gui {
-    init:    { note: "No one has an account on this machine yet.", done: false }
+    init:    $ready
     title:   "moss"
     trusted: true
     view: (fn [state] {
+        let busy = $state.busy
         {
           kind: "column"
           children: [
             { kind: "label", role: "title", text: "Welcome to moss" }
             { kind: "label", text: "Create the first account. It will be an administrator." }
             { kind: "label", muted: true, text: $state.note }
-            { kind: "field", id: "user", label: "name" }
-            { kind: "field", id: "pass", label: "passphrase", secret: true }
-            { kind: "field", id: "again", label: "again", secret: true }
-            { kind: "field", id: "disk", label: "largest their files may grow to, such as 20gb (empty: all the disk's free space)" }
-            { kind: "button", id: "create", label: "create account", variant: "primary" }
+            { kind: "field", id: "user", label: "name", disabled: $busy }
+            { kind: "field", id: "pass", label: "passphrase", secret: true, disabled: $busy }
+            { kind: "field", id: "again", label: "again", secret: true, disabled: $busy }
+            { kind: "field", id: "disk", label: "largest their files may grow to, such as 20gb (empty: all the disk's free space)", disabled: $busy }
+            { kind: "button", id: "create", label: "create account", variant: "primary", disabled: $busy }
           ]
         }
       })
@@ -116,18 +125,20 @@ def account [] {
         match $ev.id {
           "create" => {
             if ($ev.fields.user == "") or ($ev.fields.pass == "") {
-              { note: "A name and a passphrase are both needed.", done: false }
+              $ready | merge { note: "A name and a passphrase are both needed." }
             } else {
               if ($ev.fields.pass == $ev.fields.again) {
-                match (enroll $ev.fields.user $ev.fields.pass { disk: $ev.fields.disk }) {
-                  ok $who => { { note: "", done: true } }
-                  err $e => { { note: ("That did not work: " + $e + "."), done: false } }
-                }
+                log "first-boot: the form says: Creating the account…"
+                { note: "Creating the account…", busy: true, again: true, done: false }
               } else {
-                { note: "Those two passphrases were not the same.", done: false }
+                $ready | merge { note: "Those two passphrases were not the same." }
               }
             }
           }
+          "again" => (match (enroll $ev.fields.user $ev.fields.pass { disk: $ev.fields.disk }) {
+              ok _ => ($ready | merge { note: "", done: true })
+              err $e => ($ready | merge { note: ("That did not work: " + $e + ".") })
+            })
           _ => $state
         }
       })

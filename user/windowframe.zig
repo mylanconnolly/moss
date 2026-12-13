@@ -1036,6 +1036,21 @@ pub fn nextInput() ?Event {
     };
 }
 
+/// Drop the input the compositor queued for this window while it held
+/// no reader (`GpuReq.drop_input`): what was typed and clicked while it
+/// was busy. Answers how many keys and pointer events went, or null if
+/// the compositor did not answer.
+pub const Dropped = struct { keys: u64, pointer: u64 };
+pub fn dropInput() ?Dropped {
+    return switch (usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .drop_input, 0)) {
+        .ok => |r| switch (r) {
+            .dropped => |d| .{ .keys = d.keys, .pointer = d.pointer },
+            else => null,
+        },
+        .err => null,
+    };
+}
+
 // ------------------------------------------------------------ snapping
 
 /// The desktop work area a maximized window fills: between the struts the

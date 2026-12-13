@@ -556,8 +556,23 @@ const FieldBuf = struct {
 var field_bufs: [max_fields]FieldBuf = @splat(.{});
 
 fn resetFields() void {
+    for (&field_bufs) |*f| if (f.used and f.secret) wipeField(f);
     field_bufs = @splat(.{});
     field_drag = null;
+}
+
+/// A secret field's text is gone from memory when its field is: wiped,
+/// not only forgotten, when a render leaves it out of the view and when
+/// a window ends. A sign-in form shows a new passphrase field for each
+/// attempt (a new id is an empty field), and until 2026-12-13 every
+/// earlier attempt's text stayed in its buffer, and in every event's
+/// `fields`, for as long as the window was up.
+fn wipeField(f: *FieldBuf) void {
+    @memset(&f.edit.buf, 0);
+    f.* = .{};
+}
+fn sweepSecretFields() void {
+    for (&field_bufs) |*f| if (f.used and f.secret and f.last_seen != render_serial) wipeField(f);
 }
 
 /// The edit buffer for a field id, created (seeded from `seed`) on first sight.
@@ -687,6 +702,7 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
     hovered = saved_hover;
     pressed = saved_press;
     paintDialog(tree, top);
+    sweepSecretFields();
     return nfoc;
 }
 fn dialogOf(tree: Value) ?mshl.Record {
@@ -1791,8 +1807,12 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
         fb.fresh = false;
         seedCaret(&fb.edit, rec);
     }
-    ui.paint.field(wf.brush(), .{ .x = x, .y = yy, .w = avail_w, .h = bh }, &fb.edit, .{ .focused = focused, .secret = fb.secret, .end = fb.end });
-    if (nfoc < focusables.len) {
+    // `disabled: true`: shown, its text kept, and not a stop for the
+    // focus, so nothing types into it (a form while what it sent is
+    // checked).
+    const disabled = boolField(rec, "disabled", false);
+    ui.paint.field(wf.brush(), .{ .x = x, .y = yy, .w = avail_w, .h = bh }, &fb.edit, .{ .focused = focused, .secret = fb.secret, .end = fb.end, .disabled = disabled });
+    if (!disabled and nfoc < focusables.len) {
         // `submit: "go"`: Enter in the field presses that button;
         // `cancel: "clear"`: Escape fires that id. `focus: true`: the
         // keyboard lives here (see `holder`). `live: true`: every edit
@@ -3421,9 +3441,22 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 state = try callUpdate(it, update, state, ev);
                 tree = try it.callValue(view, &.{state}, null, null);
                 if (isDone(state)) break;
+                // A busy run is over (`again` answered, and the state no
+                // longer asks for it): what was typed and clicked while
+                // the window drew itself busy is dropped, not handed to
+                // what it shows now. The compositor queued it; a key
+                // typed during the sign-in form's "Checking…" landed in
+                // the passphrase field of the next attempt.
+                if (once_more and !wantsAgain(state)) {
+                    if (wf.dropInput()) |d| if (d.keys + d.pointer > 0) {
+                        var line: [96]u8 = undefined;
+                        _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: busy over; dropped {d} keys and {d} pointer events that came meanwhile", .{ d.keys, d.pointer }) catch "gui: busy over; dropped what came meanwhile");
+                    };
+                }
             }
         }
     }
     _ = usys.log(log_h, "gui: closed");
+    resetFields(); // a secret field's text goes with its window
     return try epoch.finish(state);
 }

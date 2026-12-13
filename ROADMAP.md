@@ -333,11 +333,12 @@ logged but was not part of this verdict.
 **The sign-in screen, after it stays up (2026-12-12).** Left by
 Landed: "The sign-in screen stays up, and comes back". (1) Run on the
 board: a wrong passphrase, Enter in the name field, the screen back
-after a fault. (2) The form closes while `login` asks (two seconds for
-a refusal) and opens again with the note: a form that stayed up would
-stay over the session that follows, and `login` is one call that runs
-the session to its end. Splitting it (authenticate, then run) would
-let the form say "checking" and stay. (3) The down page says to
+after a fault. (2) Closed 2026-12-13 ("The sign-in form stays up
+while it checks"): `login-start`/`login-wait`, and the form says
+"Checking…" in place. Left from it: the first boot's network step
+still sits frozen through `wifi-scan` (about ten seconds) and
+`wifi-join`, and the Users app through `passwd` and `user-add`; each
+is the same `again` change. (3) The down page says to
 restart the machine and offers no button: nothing on that screen holds
 the power to (init's front channel is far more than that). (4) No
 drill kills a unit from outside, because nothing but init can; the
@@ -6597,6 +6598,25 @@ What medit has that the Editor does not, after the editing core
   a name too long, an unknown name, the screen ending and coming
   back, the down page. DESIGN, "The sign-in screen stays up, and
   comes back".
+- ✅ **The sign-in form stays up while it checks (2026-12-13; seen on
+  the Pi, drilled in QEMU, NOT YET RUN ON THE BOARD).** On the Pi the
+  form closed on Enter, the monitor showed nothing for the two seconds
+  of the check, and a new form opened with the refusal. `login` is now
+  also two commands on the same channel, `login-start` (the manager's
+  `login`: the passphrase crosses there, as before, and is wiped from
+  the page) and `login-wait` (its `wait`). The form uses the `gui`
+  runtime's `again`: it draws "Checking…" with its fields and button
+  disabled, then checks, and says the refusal in the same window (name
+  kept, an empty passphrase field with the keyboard) or closes as the
+  session comes. Toolkit: a field's `disabled`; `GpuReq.drop_input`,
+  which the runtime asks when an `again` run ends so keys typed into
+  the busy window are not typed into the next attempt (three were, in
+  the drill, before); a secret field's text zeroed when the view drops
+  it and when the window ends. The first boot's account step says
+  "Creating the account…" the same way. No capability added or
+  widened. Gate row `firstboot`: the checking state (screendump), the
+  dropped keys, no close or new window between submit and refusal.
+  DESIGN, "The sign-in form stays up while it checks".
 
 - ✅ **The display's vertical blank by interrupt (2026-12-12; drilled
   on the model, NOT YET RUN ON THE BOARD).** The user's option A: the
