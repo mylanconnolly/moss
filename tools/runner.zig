@@ -1838,6 +1838,21 @@ fn waitListGeom(spec: Spec, log_path: []const u8, polls: *u64, id: []const u8) ?
     }
 }
 
+/// Wait until the list `id`'s last logged line counts `want` rows: a
+/// search that narrows a list is done when the list says so, not after a
+/// sleep (a loaded machine took longer than 600 ms once, 2026-12-13).
+fn waitListCount(spec: Spec, log_path: []const u8, polls: *u64, id: []const u8, want: u32) bool {
+    var n: u64 = 0;
+    while (true) {
+        const content = readLog(log_path);
+        if (listCount(content, id) == want) return true;
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null or overdue(spec, n)) return false;
+        sleepMs(poll_ms);
+        n += 1;
+        polls.* += 1;
+    }
+}
+
 /// The unsigned integer immediately after `key` in `s` (up to a space/CR/end).
 fn parseAfter(s: []const u8, key: []const u8) ?u32 {
     const at = std.mem.indexOf(u8, s, key) orelse return null;
@@ -7459,8 +7474,7 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, zfind[0], zfind[1])) return sfail(spec, log_path, "click the zone search field");
     sleepMs(200);
     if (!q.typeText("kolkata") or !q.sendKey("ret")) return sfail(spec, log_path, "type the zone search");
-    sleepMs(600);
-    if (listCount(readLog(log_path), "zones") != 1) return sfail(spec, log_path, "a search for kolkata did not leave one zone");
+    if (!waitListCount(spec, log_path, polls, "zones", 1)) return sfail(spec, log_path, "a search for kolkata did not leave one zone");
     const zrows = parseListGeom(readLog(log_path), "zones") orelse return sfail(spec, log_path, "the found zone's row");
     if (!clickScanout(&q, zrows[0], zrows[1] + zrows[2] / 2)) return sfail(spec, log_path, "select the zone");
     sleepMs(300);
