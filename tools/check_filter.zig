@@ -1,5 +1,6 @@
 //! Shared build/run selection: a base name includes its suffixed rows
-//! (`+rs`, the ReleaseSafe kernel; `+gicv2`, the GICv2 machine; `+6g`,
+//! (`+rs`, the ReleaseSafe kernel; `+gicv2`, the GICv2 machine; `+1x`,
+//! the Pi's 1.0x text on 1920x1080; `+6g`,
 //! RAM past 4 GB); an
 //! explicit suffixed name selects only that row.
 const std = @import("std");

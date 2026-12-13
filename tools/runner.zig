@@ -353,8 +353,53 @@ const specs = [_]Spec{
 };
 
 const check_dir = "zig-out/check";
-/// The display drills' GPU: the boot-time scanout the desktop starts on.
-const gpu_device = "virtio-gpu-pci,id=moss-gpu,disable-legacy=on,iommu_platform=on,xres=1280,yres=1024";
+/// The display drills' GPU: the boot-time scanout the desktop starts on,
+/// which QEMU's EDID gives as the monitor's native mode (gpusvc boots at
+/// it): 1280×1024, or 1920×1080 on a `+1x` row (`onex`).
+const gpu_device_std = "virtio-gpu-pci,id=moss-gpu,disable-legacy=on,iommu_platform=on,xres=1280,yres=1024";
+const gpu_device_1x = "virtio-gpu-pci,id=moss-gpu,disable-legacy=on,iommu_platform=on,xres=1920,yres=1080";
+
+/// This worker's row is a `+1x` one: the Raspberry Pi 5's desktop, at
+/// 1.0× text scale (the archive's home skeleton, build.zig) on a
+/// 1920×1080 monitor. Set with `slot`, before the row runs; the screen
+/// size below follows it.
+threadlocal var onex: bool = false;
+
+/// The row's suffix (`+1x`, `+6g`, ...; "" for a plain row): a drill's
+/// screenshots are named for its row, since a row and its suffixed
+/// twin run at the same time and would otherwise write, and read back,
+/// each other's pictures (`zig-out/check/editor-picker+1x.ppm`).
+threadlocal var row_suffix: []const u8 = "";
+
+/// A screenshot's path for this row: `X.ppm` as `X<suffix>.ppm`.
+fn shotPath(path: []const u8) []const u8 {
+    if (row_suffix.len == 0 or !std.mem.endsWith(u8, path, ".ppm")) return path;
+    // Named for the row already (`<spec.name>.ppm`).
+    if (std.mem.endsWith(u8, path[0 .. path.len - 4], row_suffix)) return path;
+    return std.fmt.allocPrint(gpa, "{s}{s}.ppm", .{ path[0 .. path.len - 4], row_suffix }) catch path;
+}
+
+fn gpuDevice() []const u8 {
+    return if (onex) gpu_device_1x else gpu_device_std;
+}
+
+/// The scanout the row's desktop boots at (the monitor's native mode):
+/// what a drill clicks in, and what it expects a maximized window and a
+/// screenshot to span. A drill that changes the output (`display`)
+/// tracks the new size itself, from here.
+fn screenW() u32 {
+    return if (onex) 1920 else 1280;
+}
+fn screenH() u32 {
+    return if (onex) 1080 else 1024;
+}
+
+/// The session's text scale as fontsvc says it in its `reconfigured`
+/// line once the top bar has pushed the user's saved layer: the home
+/// skeleton's 1.5, or 1.0 on a `+1x` row.
+fn sessionFontLine() []const u8 {
+    return if (onex) "fontsvc: reconfigured (ui 16px, scale 1.00)" else "fontsvc: reconfigured (ui 24px, scale 1.50)";
+}
 /// The launcher lists every `app:` unit of the session template
 /// (boot/conf/sessiongui): five today. A new app changes this once.
 /// The launcher's ready line, without its catalog size: adding an app is
@@ -705,6 +750,10 @@ const Pool = struct {
 
 fn runJob(j: *Job) void {
     const label = j.spec.name;
+    onex = std.mem.endsWith(u8, label, "+1x");
+    row_suffix = label[@import("check_filter.zig").baseName(label).len..];
+    scanout_w = screenW();
+    scanout_h = screenH();
     // HVF has no nested virtualization: the hypervisor drills are not
     // for this mode, and say so rather than fail at EL1.
     if (force_hvf) for ([_][]const u8{ "vm", "guest", "vmnode", "nodevm" }) |el2| if (std.mem.eql(u8, label, el2)) {
@@ -829,7 +878,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // server: a script the runner writes, started once a request.
         .update, .updgui => {
             if (spec.kind == .updgui) try args.appendSlice(gpa, &.{
-                "-device", gpu_device,
+                "-device", gpuDevice(),
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
                 "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
                 "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -937,7 +986,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
                 "-netdev", "hubport,id=h2,hubid=0",
                 "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=h2",
                 "-device", "virtio-rng-pci,disable-legacy=on,iommu_platform=on",
-                "-device", gpu_device,
+                "-device", gpuDevice(),
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
                 "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
                 "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -957,7 +1006,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // "both" verification) and inject input.
         .gpu, .term, .comp => try args.appendSlice(gpa, &.{
             "-device",
-            gpu_device,
+            gpuDevice(),
             "-qmp",
             try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
         }),
@@ -1002,7 +1051,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The compositor pointer drill and the mshl GUI click drill: a
         // display, keyboard + tablet, QMP.
         .pointer, .guiclick, .desktop, .topbar, .dock, .listdemo, .cascade, .activity, .console => try args.appendSlice(gpa, &.{
-            "-device", gpu_device,
+            "-device", gpuDevice(),
             "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
             "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
             "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -1011,7 +1060,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // to render on and a keyboard to type into, plus QMP to type and
         // screendump.
         .seat, .focus, .trust, .readers, .gui, .guilogin, .gtrust => try args.appendSlice(gpa, &.{
-            "-device", gpu_device,
+            "-device", gpuDevice(),
             "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
             "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
         }),
@@ -1043,7 +1092,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // The page-flip drill: a tablet too, for the pointer's plane.
         .flipfake, .flipstand, .fliplate => {
             try args.appendSlice(gpa, &.{
-                "-device", gpu_device,
+                "-device", gpuDevice(),
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
                 "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
                 "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -1052,7 +1101,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         },
         .gseat, .gsession, .firstboot, .passform, .lconsole, .gisession, .gboom => {
             try args.appendSlice(gpa, &.{
-                "-device", gpu_device,
+                "-device", gpuDevice(),
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
                 "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
             });
@@ -1063,7 +1112,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         // after the keyboard) rides along for a working cursor.
         .guishell, .guishellro, .display, .largetext, .power, .restart, .explorer, .terminal, .editor, .browser, .help, .notices, .noticeprefs, .noticehub, .noticetime, .gfx => {
             try args.appendSlice(gpa, &.{
-                "-device", gpu_device,
+                "-device", gpuDevice(),
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
                 "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
                 "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -1616,10 +1665,11 @@ fn lastWidgetId(content: []const u8, marker: []const u8, prefix: []const u8, out
     return out[0 .. end - start];
 }
 
-/// The compositor's scanout size (gpusvc's fb_w/fb_h); the tablet is
-/// absolute (0..32767), so a scanout point scales by these to a tablet one.
-const scanout_w = 1280;
-const scanout_h = 1024;
+/// The compositor's scanout size (gpusvc's fb_w/fb_h) at boot; the
+/// tablet is absolute (0..32767), so a scanout point scales by these to
+/// a tablet one.
+threadlocal var scanout_w: u32 = 1280;
+threadlocal var scanout_h: u32 = 1024;
 
 /// Move the cursor over a scanout point and click (down then up). Scanout
 /// coordinates scale to the tablet's 0..32767 range.
@@ -2753,7 +2803,7 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "maximized=true", 1, "title double click did not maximize Editor", spec, polls)) return false;
     sleepMs(120);
     const expanded = Frame.read(log_path) orelse return false;
-    if (expanded[0] != 0 or expanded[2] != 1280 or expanded[3] <= original[3]) return sfail(spec, log_path, "title maximize did not fill work area");
+    if (expanded[0] != 0 or expanded[2] != screenW() or expanded[3] <= original[3]) return sfail(spec, log_path, "title maximize did not fill work area");
     _ = q.screendump(check_dir ++ "/editor-flush-maximized.ppm");
     if (!clickScanout(&q, expanded[2] / 2, expanded[1] + expanded[4] / 2) or !clickScanout(&q, expanded[2] / 2, expanded[1] + expanded[4] / 2)) return false;
     if (!try waitLogN(log_path, "maximized=false", 2, "title double click did not restore Editor", spec, polls)) return false;
@@ -2762,7 +2812,7 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(120);
     _ = q.screendump(check_dir ++ "/editor-flush-restored.ppm");
     const rounded = readPpm(check_dir ++ "/editor-flush-restored.ppm") orelse return sfail(spec, log_path, "read rounded Editor screenshot");
-    if (rounded.w != 1280 or rounded.h != 1024) return sfail(spec, log_path, "unexpected Editor screenshot dimensions");
+    if (rounded.w != screenW() or rounded.h != screenH()) return sfail(spec, log_path, "unexpected Editor screenshot dimensions");
     const ground = pixelAt(rounded, original[0] -| 1, original[1]);
     for ([_][2]usize{ .{ original[0], original[1] }, .{ original[0] + original[2] - 1, original[1] }, .{ original[0], original[1] + original[3] - 1 }, .{ original[0] + original[2] - 1, original[1] + original[3] - 1 } }) |corner| {
         if (!std.mem.eql(u8, &ground, &pixelAt(rounded, corner[0], corner[1]))) return sfail(spec, log_path, "rounded corner did not reveal desktop");
@@ -3706,17 +3756,19 @@ fn desktopDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     defer q.close();
     fail_qmp = &q;
     defer fail_qmp = null;
-    // Alpha (320px) opened at (120,200), Beta at (560,240) — no overlap; a
-    // titlebar is ~50px, its drag band clear of the dots at x≈120..170.
+    // Alpha (320px) opened at (120,200), Beta at (560,240) — no overlap.
+    // Its titlebar is its dots' row, the drag band right of the dots.
     // Click Alpha's titlebar to raise it above Beta (which opened later).
-    if (!clickScanout(&q, 280, 225)) {
+    const alpha = unitDots(readLog(log_path), "win-alpha") orelse return sfail(spec, log_path, "Alpha's traffic lights were not logged");
+    const band = [2]u32{ alpha[4] + 75, alpha[5] };
+    if (!clickScanout(&q, band[0], band[1])) {
         reportFailure(spec.name, "QMP could not click Alpha's titlebar", log_path);
         return false;
     }
     if (!try waitLogN(log_path, "comp: surface raised", 1, "clicking a window did not raise it", spec, polls)) return false;
     sleepMs(300);
     // Drag Alpha's titlebar to a new spot.
-    if (!dragScanout(&q, 280, 225, 500, 450)) {
+    if (!dragScanout(&q, band[0], band[1], 500, 450)) {
         reportFailure(spec.name, "QMP could not drag Alpha", log_path);
         return false;
     }
@@ -3746,8 +3798,8 @@ fn desktopDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         var grab_y: u32 = g0[1] + 18;
         const steps = [_]Snap{
             .{ .tx = 6, .ty = 500, .want = "gui: snapped left" },
-            .{ .tx = 1274, .ty = 500, .want = "gui: snapped right" },
-            .{ .tx = 640, .ty = 6, .want = "gui: maximized" },
+            .{ .tx = screenW() - 6, .ty = 500, .want = "gui: snapped right" },
+            .{ .tx = screenW() / 2, .ty = 6, .want = "gui: maximized" },
         };
         for (steps) |s| {
             if (!dragScanout(&q, grab_x, grab_y, s.tx, s.ty)) {
@@ -3772,8 +3824,9 @@ fn desktopDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     }
     if (!try waitLogN(log_path, "win-alpha: closed", 1, "Alpha's close box did not close it", spec, polls)) return false;
     sleepMs(300);
-    // Close Beta by its red dot (it never moved: 560,240).
-    if (!clickScanout(&q, 560 + 22, 240 + 30)) {
+    // Close Beta by its red dot (it never moved), where Beta said it is.
+    const bdot = unitDots(readLog(log_path), "win-beta") orelse return sfail(spec, log_path, "Beta's traffic lights were not logged");
+    if (!clickScanout(&q, bdot[0], bdot[1])) {
         reportFailure(spec.name, "QMP could not click Beta's close box", log_path);
         return false;
     }
@@ -5948,7 +6001,7 @@ fn runNoticeFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     try appendBase(&args1, log1, bin, "noticefab-node1", "profile=noticefab node=1");
     try appendDisk(&args1, disk1);
     try args1.appendSlice(gpa, &.{
-        "-device", gpu_device,
+        "-device", gpuDevice(),
         "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -6284,7 +6337,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // Twice: the sign-in form's, then the session's.
     if (!try waitLogN(log_path, "locale: zone America/Chicago", 2, "the system's default zone did not reach the locale service", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
-    if (!try waitLogN(log_path, "fontsvc: reconfigured (ui 24px, scale 1.50)", 1, "the top bar did not apply the user's scale at login", spec, polls)) return false;
+    if (!try waitLogN(log_path, sessionFontLine(), 1, "the top bar did not apply the user's scale at login", spec, polls)) return false;
     sleepMs(500);
     // The dock logs its pills just after `ready`; under load the serial
     // line can land after a fixed pause (x86_64, 2026-12-10), so wait
@@ -6532,7 +6585,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         sleepMs(300);
         _ = q.screendump(check_dir ++ "/files-15x.ppm");
     }
-    if (!try openAppMenu(spec, log_path, polls, &q, "File", 1280, 1024)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "File", screenW(), screenH())) return false;
     if (!q.sendKey("ret")) return false; // Open the selected first folder.
     if (!try waitLogN(log_path, "gui: action files", 1, "File Open did not navigate Files", spec, polls)) return false;
     sleepMs(150);
@@ -6544,28 +6597,37 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, bc_x, bc_y)) return false;
     if (!try waitLogN(log_path, "gui: action location", 1, "root breadcrumb did not return to the capability root", spec, polls)) return false;
     sleepMs(150);
-    if (!try openAppMenu(spec, log_path, polls, &q, "Go", 1280, 1024)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "Go", screenW(), screenH())) return false;
     if (!q.sendKey("home") or !q.sendKey("down") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "gui: action refresh", 1, "Go Refresh did not refresh Files", spec, polls)) return false;
     sleepMs(150);
     const minimized = countOccurrences(readLog(log_path), "gui: minimized");
-    if (!try openAppMenu(spec, log_path, polls, &q, "Window", 1280, 1024)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "Window", screenW(), screenH())) return false;
     if (!q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "gui: minimized", minimized + 1, "Window Minimize did not hide Files", spec, polls)) return false;
     const restored = countOccurrences(readLog(log_path), "gui: restored");
     if (!clickScanout(&q, files[0], files[1])) return false;
     if (!try waitLogN(log_path, "gui: restored", restored + 1, "dock did not restore menu-minimized Files", spec, polls)) return false;
     sleepMs(200);
-    if (!try openAppMenu(spec, log_path, polls, &q, "Window", 1280, 1024)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "Window", screenW(), screenH())) return false;
     if (!q.sendKey("end") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "dock: running explorer=false", 1, "Window Close did not close Files", spec, polls)) return false;
 
     // Reopen Files and activate real documents through the broker. Last two
     // root rows are the deliberately sorted zz fixtures; double-click is the
     // same activation path used by Enter and File > Open.
+    // Its rows are clicked where the new Files says they are, once it is
+    // in front: the line before is the closed one's, and a click before
+    // the new window exists lands on whatever is under it (Settings,
+    // 2026-12-13, under the gate's load: "double-click did not open the
+    // first selected document").
+    const reopen_lists = countOccurrences(readLog(log_path), "[explorer] gui: list files ");
+    const reopen_fronts = countOccurrences(readLog(log_path), "topbar: active Files");
     if (!clickScanout(&q, files[0], files[1])) return false;
     if (!try waitLogN(log_path, "dock: running explorer=true", 2, "Files did not reopen", spec, polls)) return false;
-    sleepMs(400);
+    if (!try waitLogN(log_path, "[explorer] gui: list files ", reopen_lists + 1, "the reopened Files did not lay its list out", spec, polls)) return false;
+    if (!try waitLogN(log_path, "topbar: active Files", reopen_fronts + 1, "the reopened Files did not come to the front", spec, polls)) return false;
+    sleepMs(300);
     const fg = parseListGeom(readLog(log_path), "files") orelse return sfail(spec, log_path, "Files handoff geometry");
     const fl = std.mem.lastIndexOf(u8, readLog(log_path), "gui: list files ") orelse return false;
     const count = parseAfter(readLog(log_path)[fl..], "count=") orelse return false;
@@ -6646,7 +6708,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const corner = pixelAt(shot, ix + 4, iy + 4);
         if (mid[2] < 190 or mid[2] > 210 or (corner[0] == mid[0] and corner[1] == mid[1] and corner[2] == mid[2])) return sfail(spec, log_path, "the picture's pixels are not on the screen");
     }
-    if (!try openAppMenu(spec, log_path, polls, &q, "Window", 1280, 1024)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "Window", screenW(), screenH())) return false;
     if (!q.sendKey("end") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "pictures: closed", 1, "Pictures did not close", spec, polls)) return false;
     sleepMs(500);
@@ -6666,7 +6728,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         }
     }
     sleepMs(200);
-    if (!try openAppMenu(spec, log_path, polls, &q, "Window", 1280, 1024)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "Window", screenW(), screenH())) return false;
     if (!q.sendKey("end") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "dock: running explorer=false", 2, "Files did not close after handoff", spec, polls)) return false;
     if (!q.chord2("shift", "ctrl", "tab") or !q.chord("meta_l", "a") or !q.typeText("Saved after Files exit") or !q.chord("meta_l", "s")) return false;
@@ -6699,7 +6761,7 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "editor: exit", 2, "reopened Editor did not close", spec, polls)) return false;
 
     // A resident dock must ignore Escape even when directly focused.
-    if (!clickScanout(&q, 5, 1000) or !q.sendKey("esc")) return false;
+    if (!clickScanout(&q, 5, screenH() - 24) or !q.sendKey("esc")) return false;
     sleepMs(150);
     if (countOccurrences(readLog(log_path), "dock: closed") != 0) return sfail(spec, log_path, "Escape dismissed resident dock");
     if (!q.chord("meta_l", "spc")) return false;
@@ -7193,9 +7255,11 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     defer fail_qmp = null;
     if (!try bobSettingsOpen(spec, log_path, polls, &q)) return false;
     // Reopen Settings in the same process after each Apply. Both cached
-    // metrics and the resident bars must follow 1.5 -> 1.0 -> 1.5.
+    // metrics and the resident bars must follow 1.5 -> 1.0 -> 1.5 (on a
+    // `+1x` row, whose session starts at 1.0, 1.0 -> 1.5 -> 1.0).
     const initial_small = widgetCenter(readLog(log_path), "smaller") orelse return sfail(spec, log_path, "initial font geometry");
-    for ([_][]const u8{ "smaller", "larger" }, 0..) |id, pass| {
+    const steps: [2][]const u8 = if (onex) .{ "larger", "smaller" } else .{ "smaller", "larger" };
+    for (steps, 0..) |id, pass| {
         const button = widgetCenter(readLog(log_path), id) orelse return sfail(spec, log_path, "font size button");
         for (0..2) |_| {
             if (!clickScanout(&q, button[0], button[1])) return sfail(spec, log_path, "change font size");
@@ -7208,7 +7272,7 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const current = widgetCenter(readLog(log_path), "smaller") orelse return sfail(spec, log_path, "scaled font geometry");
         if (pass == 0 and current[1] == initial_small[1]) return sfail(spec, log_path, "scale did not reflow Settings");
         if (pass == 1 and current[1] != initial_small[1]) return sfail(spec, log_path, "font geometry drifted after round trip");
-        _ = q.screendump(if (pass == 0) check_dir ++ "/settings-scale-100.ppm" else check_dir ++ "/settings-scale-150.ppm");
+        _ = q.screendump(if ((pass == 0) != onex) check_dir ++ "/settings-scale-100.ppm" else check_dir ++ "/settings-scale-150.ppm");
     }
     // High contrast, applied live, must reach every piece of chrome: the
     // top bar, the dock, Settings' own title band and the compositor's
@@ -7245,7 +7309,7 @@ fn guishellroDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const Probe = struct { x: usize, y: usize, what: []const u8, want: [3]u8 };
         const probes = [_]Probe{
             .{ .x = 600, .y = 4, .what = "top bar", .want = pass.bar },
-            .{ .x = 20, .y = 1020, .what = "dock", .want = pass.bar },
+            .{ .x = 20, .y = screenH() - 4, .what = "dock", .want = pass.bar },
             .{ .x = 100, .y = 300, .what = "desktop ground", .want = pass.ground },
         };
         for (probes) |pr| {
@@ -8845,7 +8909,7 @@ fn runFabGui(spec: Spec, bin: []const u8, polls: *u64) !bool {
     try args2.appendSlice(gpa, &.{
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
-        "-device", gpu_device,
+        "-device", gpuDevice(),
         "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
     });
@@ -8982,7 +9046,7 @@ fn runNodes(spec: Spec, bin: []const u8, polls: *u64) !bool {
     try args2.appendSlice(gpa, &.{
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
-        "-device", gpu_device,
+        "-device", gpuDevice(),
         "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -9062,7 +9126,7 @@ fn runNetBrowse(spec: Spec, bin: []const u8, polls: *u64) !bool {
     try args2.appendSlice(gpa, &.{
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=n0,connect=127.0.0.1:{d}", .{floginPort()}),
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=n0",
-        "-device", gpu_device,
+        "-device", gpuDevice(),
         "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -9154,7 +9218,7 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-object", try std.fmt.allocPrint(gpa, "filter-dump,id=webfab1,netdev=h1,file={s}/webfab-node1.pcap", .{check_dir}),
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
-        "-device", gpu_device,
+        "-device", gpuDevice(),
         "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -9273,7 +9337,7 @@ fn runWebExit(spec: Spec, bin: []const u8, polls: *u64) !bool {
         "-device", "virtio-net-pci,disable-legacy=on,iommu_platform=on,netdev=h1",
         "-netdev", try std.fmt.allocPrint(gpa, "socket,id=s2,listen=127.0.0.1:{d}", .{floginPort()}),
         "-netdev", "hubport,id=h2,hubid=0,netdev=s2",
-        "-device", gpu_device,
+        "-device", gpuDevice(),
         "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
         "-device", "virtio-tablet-pci,disable-legacy=on,iommu_platform=on",
         "-qmp",    try std.fmt.allocPrint(gpa, "tcp:127.0.0.1:{d},server=on,wait=off", .{qmpPort()}),
@@ -9666,7 +9730,7 @@ const Qmp = struct {
     fn screendump(q: *Qmp, ppm_path: []const u8) bool {
         // x86 also has the firmware's VGA console. QMP's default display
         // is that console, not the virtio scanout the graphical drill uses.
-        const cmd = std.fmt.allocPrint(gpa, "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{s}\",\"device\":\"moss-gpu\"}}}}", .{ppm_path}) catch return false;
+        const cmd = std.fmt.allocPrint(gpa, "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{s}\",\"device\":\"moss-gpu\"}}}}", .{shotPath(ppm_path)}) catch return false;
         return q.execute(cmd);
     }
 
@@ -9818,7 +9882,7 @@ const Ppm = struct { w: usize, h: usize, px: []const u8 };
 
 /// Parse a QEMU screendump (binary P6, maxval 255). Null on malformation.
 fn readPpm(path: []const u8) ?Ppm {
-    const data = cwd.readFileAlloc(io, path, gpa, .limited(64 << 20)) catch return null;
+    const data = cwd.readFileAlloc(io, shotPath(path), gpa, .limited(64 << 20)) catch return null;
     if (data.len < 2 or data[0] != 'P' or data[1] != '6') return null;
     var i: usize = 2;
     const w = ppmUint(data, &i) orelse return null;
@@ -10009,6 +10073,21 @@ fn waitFor(tap: *ConsoleTap, pat: []const u8, ticks: u64, polls: *u64) bool {
 
 const Verdict = struct { ok: bool, why: []const u8 = "" };
 
+/// The layout checks every drill makes, at every text scale and screen
+/// size (DESIGN, "Drills at the Pi's 1.0x"): a window made outside the
+/// desktop's work area (`wf:`, the window frame's own check) and a
+/// control painted narrower than its content (`gui: squeezed`, the
+/// widget runtime's). The first such line, whole, or null.
+fn layoutFault(content: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "wf: window outside the work area", "gui: squeezed " }) |key| {
+        const at = std.mem.indexOf(u8, content, key) orelse continue;
+        const sol = if (std.mem.lastIndexOfScalar(u8, content[0..at], '\n')) |nl| nl + 1 else 0;
+        const eol = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse content.len;
+        return std.mem.trimEnd(u8, content[sol..eol], "\r");
+    }
+    return null;
+}
+
 /// Poll the log until pass markers appear, a failure marker appears, or the
 /// timeout lapses.
 fn watch(log_path: []const u8, spec: Spec, extra: ?[]const u8, polls: *u64) Verdict {
@@ -10029,6 +10108,10 @@ fn watch(log_path: []const u8, spec: Spec, extra: ?[]const u8, polls: *u64) Verd
         if (spec.absent) |line| if (std.mem.indexOf(u8, content, line) != null) {
             return .{ .ok = false, .why = "a line that must not appear" };
         };
+        if (layoutFault(content)) |line| {
+            std.debug.print("[FAIL] {s}: {s}\n", .{ spec.name, line });
+            return .{ .ok = false, .why = "a window or a control was laid out wrong (the line above)" };
+        }
         const have_pass = std.mem.indexOf(u8, content, spec.pass) != null;
         const have_extra = extra == null or std.mem.indexOf(u8, content, extra.?) != null;
         const have_always = spec.always_extra == null or
@@ -10282,9 +10365,8 @@ fn machinesGone() bool {
     };
     const said = if (machine_err[i].len != 0) readTail(machine_err[i], 600) else "";
     std.debug.print("[FAIL] {s}: QEMU exited ({s}) before the drill was done{s}{s}\n", .{
-        drill_label, how,
-        if (said.len != 0) "; it said: " else if (machine_err[i].len != 0) "; it said nothing (" else "",
-        if (said.len != 0) said else if (machine_err[i].len != 0) machine_err[i] else "",
+        drill_label,                                                                                      how,
+        if (said.len != 0) "; it said: " else if (machine_err[i].len != 0) "; it said nothing (" else "", if (said.len != 0) said else if (machine_err[i].len != 0) machine_err[i] else "",
     });
     if (said.len == 0 and machine_err[i].len != 0) std.debug.print("       )\n", .{});
     if (std.mem.indexOf(u8, said, "Address already in use") != null)
@@ -11074,8 +11156,18 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
     const settings = parseDockItem(readLog(log_path), 0) orelse return sfail(spec, log_path, "parse the Settings pill");
     if (!clickScanout(q, settings[0], settings[1])) return sfail(spec, log_path, "click the Settings pill");
     sleepMs(250);
-    var width: u32 = 1280;
-    var height: u32 = 1024;
+    // The modes visited, as rows of the Displays list (shared/display's
+    // `modes`): a wider one, kept; the smallest, left to expire when
+    // Settings dies mid-preview; and the boot mode again, kept. A `+1x`
+    // row boots at 1920x1080, so its wider one is 1920x1200.
+    const OutMode = struct { row: usize, w: u32, h: u32, name: []const u8 };
+    const wide: OutMode = if (onex) .{ .row = 6, .w = 1920, .h = 1200, .name = "1920x1200" } else .{ .row = 5, .w = 1920, .h = 1080, .name = "1920x1080" };
+    const small: OutMode = .{ .row = 0, .w = 1024, .h = 768, .name = "1024x768" };
+    const home: OutMode = if (onex) .{ .row = 5, .w = 1920, .h = 1080, .name = "1920x1080" } else .{ .row = 3, .w = 1280, .h = 1024, .name = "1280x1024" };
+    var tb: [48]u8 = undefined;
+    const wide_line = try std.fmt.allocPrint(gpa, "gpu: output {s}", .{wide.name});
+    var width: u32 = screenW();
+    var height: u32 = screenH();
     var ready = countOccurrences(readLog(log_path), "gui: ready");
     // Displays is a tab of the Settings window; the tab strip logs each
     // tab's centre as it paints.
@@ -11085,7 +11177,8 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
     var lists = countOccurrences(readLog(log_path), "gui: list resolution");
     if (!clickOutput(q, displays, width, height)) return false;
     if (!try waitLogN(log_path, "gui: list resolution", lists + 1, "Displays page did not open", spec, polls)) return false;
-    for ([_]usize{ 5, 0, 3 }, 0..) |row, pass| {
+    for ([_]OutMode{ wide, small, home }, 0..) |mode, pass| {
+        const row = mode.row;
         const geom = waitListGeom(spec, log_path, polls, "resolution") orelse return false;
         if (!clickOutput(q, .{ geom[0], geom[1] + geom[2] / 2 }, width, height)) return false;
         sleepMs(100);
@@ -11095,7 +11188,7 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
         }
         sleepMs(150);
         ready = countOccurrences(readLog(log_path), "gui: ready");
-        const target = if (pass == 0) "gpu: output 1920x1080" else if (pass == 1) "gpu: output 1024x768" else "gpu: output 1280x1024";
+        const target = std.fmt.bufPrint(&tb, "gpu: output {s}", .{mode.name}) catch return false;
         const changes = countOccurrences(readLog(log_path), target);
         const reflows_before = countOccurrences(readLog(log_path), "term: reflow");
         const pills_before = countOccurrences(readLog(log_path), "dock: item 3 cx=");
@@ -11103,8 +11196,8 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
         sleepMs(100);
         if (!q.sendKey("ret")) return false;
         if (!try waitLogN(log_path, target, changes + 1, "resolution preview failed", spec, polls)) return false;
-        width = if (pass == 0) 1920 else if (pass == 1) 1024 else 1280;
-        height = if (pass == 0) 1080 else if (pass == 1) 768 else 1024;
+        width = mode.w;
+        height = mode.h;
         if (!try waitLogN(log_path, "gui: ready", ready + 1, "confirmation did not open", spec, polls)) return false;
         if (!try waitLogN(log_path, "term: reflow", reflows_before + 1, "existing terminal did not follow output resize", spec, polls)) return false;
         // The dock lays its pills out again at the new output, and the
@@ -11138,7 +11231,7 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
             while (true) : (shots += 1) {
                 _ = q.screendump(check_dir ++ "/display-1920-term-max.ppm");
                 img = readPpm(check_dir ++ "/display-1920-term-max.ppm") orelse return sfail(spec, log_path, "read maximized terminal screenshot");
-                if (img.w == 1920) break;
+                if (img.w == wide.w) break;
                 if (shots == 25) return sfail(spec, log_path, "maximized screenshot width");
                 sleepMs(200);
                 polls.* += 2;
@@ -11161,16 +11254,16 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
             sleepMs(250);
         }
         if (pass == 1) {
-            const rollbacks = countOccurrences(readLog(log_path), "gpu: output 1920x1080");
+            const rollbacks = countOccurrences(readLog(log_path), wide_line);
             const term = parseDockItem(readLog(log_path), 3) orelse return sfail(spec, log_path, "parse the Terminal pill after the resize");
             if (!clickOutput(q, term, width, height)) return false;
             sleepMs(150);
             const exits = countOccurrences(readLog(log_path), "dock: running settings=false");
             if (!q.typeText("stop settings") or !q.sendKey("ret")) return false;
             if (!try waitLogN(log_path, "dock: running settings=false", exits + 1, "Settings did not stop during preview", spec, polls)) return false;
-            if (!try waitLogN(log_path, "gpu: output 1920x1080", rollbacks + 1, "preview did not revert after Settings died", spec, polls)) return false;
-            width = 1920;
-            height = 1080;
+            if (!try waitLogN(log_path, wide_line, rollbacks + 1, "preview did not revert after Settings died", spec, polls)) return false;
+            width = wide.w;
+            height = wide.h;
             sleepMs(500);
             const confirmations = countOccurrences(readLog(log_path), "display: mode confirmed");
             if (!q.typeText("stop dock\nstart dock\n")) return false;
@@ -11183,7 +11276,7 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
             // mode, not the abandoned 1024x768 preview.
             const monitor = monitorId(readLog(log_path)) orelse return sfail(spec, log_path, "monitor identity in the log");
             var cmd: [160]u8 = undefined;
-            const check = std.fmt.bufPrint(&cmd, "if (((cat \"conf/display-{s}.msh\")? | from-data | get \"mode\") == \"1920x1080\") {{ start settings }}", .{monitor}) catch return false;
+            const check = std.fmt.bufPrint(&cmd, "if (((cat \"conf/display-{s}.msh\")? | from-data | get \"mode\") == \"{s}\") {{ start settings }}", .{ monitor, wide.name }) catch return false;
             if (!q.typeText(check) or !q.sendKey("ret")) return false;
             if (!try waitLogN(log_path, "gui: ready", ready + 1, "confirmed resolution was not persisted", spec, polls)) return false;
             sleepMs(250);
@@ -11271,7 +11364,15 @@ fn monitorId(content: []const u8) ?[]const u8 {
 /// the preview ran out its 15 s while the screenshots waited for 1920
 /// ("maximized screenshot width", three x86_64 gates).
 fn termDots(content: []const u8) ?[6]u32 {
-    const at = std.mem.lastIndexOf(u8, content, "[term] gui: dots ") orelse return null;
+    return unitDots(content, "term");
+}
+
+/// The last traffic-light dots a unit's own domain logged (`[unit] gui:
+/// dots ...`, the unit's name as the log has it), as termDots.
+fn unitDots(content: []const u8, unit: []const u8) ?[6]u32 {
+    var kb: [48]u8 = undefined;
+    const key = std.fmt.bufPrint(&kb, "[{s}] gui: dots ", .{unit}) catch return null;
+    const at = std.mem.lastIndexOf(u8, content, key) orelse return null;
     const eol = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse return null; // a whole line only
     const line = content[at..eol]; // parseDot reads the last dots line in what it is given
     const close = parseDot(line, "close=") orelse return null;
@@ -11415,8 +11516,8 @@ fn adaptiveSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp)
     if (!try waitLogN(log_path, "gui: ready", ready + 1, "3x Settings did not open", spec, polls)) return false;
     if (!try waitLogN(log_path, "ui 48px, scale 3.00", 1, "maximum text scale not applied", spec, polls)) return false;
     sleepMs(300);
-    var width: u32 = 1280;
-    var height: u32 = 1024;
+    var width: u32 = screenW();
+    var height: u32 = screenH();
     for ([_]usize{ 0, 3 }, 0..) |row, pass| {
         // The tab strip is the first focus target. Home scrolls the
         // viewport back to its top after the previous wheel exercise; a

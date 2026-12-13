@@ -14671,6 +14671,95 @@ no files needs a guard. And `echo` from inside a window is not seen
 until the window closes (mshrun prints it at exit); `note` reaches the
 log at once, which is what a drill can wait on.
 
+### Drills at the Pi's 1.0x: the `+1x` rows (as built, 2026-12-13)
+
+Every GUI drill ran its session at 1.5x text (the home skeleton's
+scale, seeded at the first login) on QEMU's 1280x1024 monitor. The
+Raspberry Pi 5 runs 1.0x on 1920x1080, and windows had been wrong only
+there, found by a person. The gate now runs a few session drills the
+Pi's way as `+1x` rows (HACKING, "The `+1x` rows").
+
+**How the row gets the Pi's settings.** By the same two facts a real
+machine has, and nothing an application can see. The screen size is
+the monitor's: the row's virtio-gpu has `xres=1920,yres=1080`, which
+QEMU puts in its EDID as the native mode, and gpusvc boots at the
+native mode (it says `gpu: monitor ... native 1920x1080`). The text
+scale is the user's saved one: a Pi user's `conf/font.msh` says
+`scale: 1.0` because they set it in Settings; a drill's home is new
+each boot, so the row's archive is the gate's with one file swapped,
+`conf/skel/font.msh` from `boot/conf/skel/font-1x.msh` (`mkmarc
+--base`, so the second archive costs one copy, not a second list of
+three hundred entries). Init seeds it into the fresh home, the top bar
+reads it and pushes it to fontsvc (`fontsvc: reconfigured (ui 16px,
+scale 1.00)`): from the home file on, the Pi's path, line for line.
+The alternatives were worse: driving Settings to 1.0 at the start of
+each row moves every count a drill waits on and is a change of scale
+in a running session, not a session that began at 1.0; a boot flag or
+an application's test key is a back door no real machine uses (the
+Editor's Ctrl-Space scale key stays what it was, a picture of the
+popup at two scales).
+
+**What the runner had written down.** Most of it was already read from
+the log (`gui: widget`, `gui: dots`, `dock: item`, `topbar: button`,
+`gui: list`). What was not: the tablet's divisor (`scanout_w`/`h`,
+1280 and 1024 as constants), a maximized Editor's expected width and
+a screenshot's size, the bar menus' output size, a dock probe at
+y=1020 and a click at y=1000, the desktop drill's snap targets (1274,
+640) and its two windows' title bands and close dots (computed from
+their unit files' `at:` and a guess at the frame's insets), and the
+display drill's three modes (its "wider" one was 1920x1080, which is
+the `+1x` row's boot mode). Each now comes from the row
+(`screenW()`/`screenH()`, `onex`) or from the window's own
+`[unit] gui: dots` line. And the rows wrote their screenshots over
+their twins' (a row and its `+1x`, `+6g` or `+gicv2` twin run at the
+same time, and some drills read a picture back): each row's pictures
+carry its suffix now.
+
+**General checks, both scales.** The drills had no assertion that a
+window opens inside the desktop or that a control shows its whole
+label; a person saw both. Two lines now, and every drill fails on
+either (`layoutFault` in the runner's verdict): the window frame says
+`wf: window outside the work area` when a window it makes (opened,
+resized, re-made for a new output; not the bars) is not wholly inside
+the work area the compositor publishes, and the widget runtime says
+`gui: squeezed <kind> "<label>" needs N px, given M` whenever the set
+of buttons, switches and one-line labels painted narrower than their
+content changes. A label meant to hold a sentence of any length is a
+`wrap: true` label.
+
+**What they found.** Nothing at 1.0x on 1920x1080 in the drilled
+paths (the session drills' windows all fit and their controls all
+read whole), and these at the gate's other scales that a person
+would see on a smaller screen or larger text, each fixed where it
+lives: Software Update's "Check automatically once a day, and say
+when there is an update" switch was cut short at 1.25x and up in its
+632 px (by 6 px at 1.25x, 390 at 2x); switches now wrap a label that does not fit
+beside the control, the control on its first line, up to four lines
+(`paint.toggleSizeIn`, host-tested), and say `squeezed` only past
+that. The Calendar's today, a primary button in a 56 px grid cell,
+wanted 60 at 1.5x; it fills its cell (`fill: true`). Logs' "Saved 182
+lines as boot-1-all.txt (15.9 KB)." ran past its 408 px beside four
+buttons, the Demo window's one-line label past its 340 px window, the
+component gallery's "Space or Enter flips the focused one. A
+destructive action asks first:" past its 438 px (at 1.0x), and, at 3x
+on 1024x768 (`largetext`), Settings' "Keep this resolution?" title and
+its "Resolution saved for this monitor." note, and "Colourblind-safe
+colours (managed)" (a switch, so the toolkit's wrap took it); the
+labels all wrap now (`wrap: true`), as do Settings' other status
+notes beside buttons. And a guishell race the gate's load showed once (Files
+reopened, its rows clicked by the closed window's list line before
+the new window existed, the clicks landing on Settings): the drill
+waits for the new list and the window in front.
+
+**Not bugs, but seen.** At 1.0x on 1920x1080 every window is small in
+the middle of the screen: `width:` is pixels, not text, so Settings
+(760 px), the Terminal (760 px, about 85 columns) and Files (960)
+take half the width and leave the rest empty, while at 3.0x the same
+pixels are cramped. A width in text units (like `lines:` for a
+scroll's height) would follow the scale; that is a change to every
+window's size and is left (ROADMAP Open). The Terminal draws its grid
+flush to the window's left edge with no inset, at both scales.
+
 ## The web
 
 The browser arc (ROADMAP, "A web browser") begins here; each stage adds

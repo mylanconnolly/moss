@@ -283,8 +283,12 @@ no 3D GPU work yet):
    table's.
 5. The Pi shows only 1920×1080 on a 4K monitor (the firmware's framebuffer,
    by hypothesis); real modes come with the display-controller driver.
-6. Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
-   the drills 1.5× at 1920×1200, and windows have been wrong only there.
+6. ~~Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
+   the drills 1.5× at 1920×1200, and windows have been wrong only there.~~
+   Done 2026-12-13 (Landed: "The gate runs the Pi's desktop: `+1x`
+   rows"). (The drills ran 1.5× on 1280×1024, not 1920×1200.) Left: the
+   rows cover the session drills only; window widths are pixels that do
+   not follow the text scale (see the entry).
 7. Window headers an application can fill (asked 2026-12-11, not urgent):
    tabs, a path bar or a search field in the row that is the title bar
    today, beside the window dots, so applications are more compact while
@@ -294,6 +298,14 @@ no 3D GPU work yet):
    on its empty parts, the title folded in or dropped. Trusted surfaces
    (sign-in, passphrase) keep a plain frame nothing can draw into.
    Settings, Files, Clock and the Editor first.
+8. Window widths that follow the text (found 2026-12-13 by the `+1x`
+   rows, not urgent): a window's `width:` is pixels, so on the Pi's
+   1920x1080 at 1.0x Settings and the Terminal (760 px) and Files (960)
+   sit small in the middle of the screen, and at 3x the same pixels are
+   cramped (every label the gate found cut short was in a fixed width).
+   A width in text units, as `lines:` is for a height, or a share of the
+   work area; it changes every window's size, so the owner's call. The
+   Terminal's grid also has no inset from the window's edge.
 
 **From the Pi's boot at 390b197 (2026-12-11).** Left by the fix
 round that followed it (Landed: "A second fix round from the Pi").
@@ -6464,6 +6476,46 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The gate runs the Pi's desktop: `+1x` rows (2026-12-13).**
+  Queued item 6. The Pi runs 1.0x text on 1920x1080; every GUI drill
+  ran its session at 1.5x on 1280x1024 (not 1920x1200, as the item
+  said), and windows had been wrong only on the board. A `+1x` row
+  boots the drill as the Pi is set: QEMU's monitor says 1920x1080 in
+  its EDID (the compositor boots at the native mode) and the row's
+  archive is the gate's with `conf/skel/font.msh` at 1.0
+  (`boot/conf/skel/font-1x.msh`, `mkmarc --base`), so the user's saved
+  scale is 1.0 from the first login and the top bar pushes it to
+  fontsvc as it does a Pi user's; no application can tell. Rows:
+  `guishell`, `display`, `guishellro`, `firstboot`, `desktop`, both
+  ports. The runner lost what it had written down for 1.5x on 1280x1024
+  (the tablet's divisor, a maximized window's width, a screenshot's
+  size, bar and dock probes, the desktop drill's snap targets and its
+  windows' dots, the display drill's modes) for `screenW()`/`screenH()`,
+  `onex` and each window's own `[unit] gui: dots`; and each row's
+  screenshots carry its suffix (a row and its twins wrote over each
+  other's pictures). Two checks every drill now makes at every scale:
+  `wf: window outside the work area` (the window frame) and `gui:
+  squeezed` (the widget runtime: a button, switch or one-line label
+  painted narrower than its content). At 1.0x on 1920x1080 the drilled
+  windows were all right; the checks found, at the gate's other
+  scales: Software Update's daily-check switch cut short from 1.25x
+  (switches now wrap a long label beside the control, `paint.
+  toggleSizeIn`, host-tested), the Calendar's today button wider than
+  its cell at 1.5x (it fills the cell), and one-line labels cut short
+  that are sentences (Logs' "Saved … lines as …", the Demo window's,
+  the component gallery's, and at 3x Settings' "Keep this
+  resolution?" and "Resolution saved for this monitor."), which wrap.
+  Found on the way: `guishell` clicked a reopened Files' rows by the
+  closed window's list line, before the new window existed (under
+  load, the clicks went to Settings); it waits for the new list and
+  the window in front. Left: window `width:` is pixels, so at 1.0x on
+  1920x1080 windows are small in the middle of the screen and at 3x
+  cramped (a width in text units would follow the scale; it changes
+  every window and is for the owner); the rows cover the session
+  drills, not `editor`, `explorer`, `terminal` or `gfx` (no session,
+  so only the screen size would change; all four passed as `+1x` rows
+  when tried); the Terminal's grid has no inset from the window edge.
 
 - ✅ **A present timed to the frame, and the interrupt asleep while
   idle (2026-12-13; drilled on the model, NOT YET RUN ON THE BOARD;

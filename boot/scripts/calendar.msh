@@ -41,7 +41,7 @@ def cell [m, day] {
     { kind: "label", text: "" }
   } else {
     if $day == $m.today {
-      { kind: "button", id: "today", label: (str $day), variant: "primary" }
+      { kind: "button", id: "today", label: (str $day), variant: "primary", fill: true }
     } else {
       { kind: "label", text: (str $day) }
     }

@@ -1395,6 +1395,20 @@ pub fn build(b: *std.Build) void {
     kernel_mod.addAnonymousImport("user_blobs", .{
         .root_source_file = user_blobs_src,
     });
+    // The `+1x` rows' archive: this one with the home skeleton at 1.0×
+    // (boot/conf/skel/font-1x.msh), so a fresh home's saved text scale
+    // is the system size, as on a machine whose user set it in Settings.
+    const pack_1x = b.addRunArtifact(mkmarc);
+    const marc_1x_out = pack_1x.addOutputFileArg("bootfs.marc");
+    pack_1x.addArg("--base");
+    pack_1x.addFileArg(marc_out);
+    pack_1x.addPrefixedFileArg("conf/skel/font.msh=", b.path("boot/conf/skel/font-1x.msh"));
+    const user_blobs_1x = b.addWriteFiles();
+    _ = user_blobs_1x.addCopyFile(marc_1x_out, "bootfs.marc");
+    const user_blobs_1x_src = user_blobs_1x.add(
+        "user_blobs.zig",
+        "pub const bootfs = @embedFile(\"bootfs.marc\");\n",
+    );
 
     const kernel = b.addExecutable(.{
         .name = "moss-kernel.elf",
@@ -2022,6 +2036,14 @@ pub fn build(b: *std.Build) void {
     const gicv2_variants = [_][]const u8{
         "sched", "ipc", "blk", "fs", "net", "gui",
     };
+    // The `+1x` rows (below): the drills whose session lays out the most
+    // of the desktop at the user's scale, for about four drill-minutes.
+    // `editor`, `explorer` and `terminal` boot no session (they run at
+    // 1.0 already, so a row adds only the screen size), and `gfx` counts
+    // costs, not layout; all four pass as `+1x` rows and are left out.
+    const onex_variants = [_][]const u8{
+        "guishell", "display", "guishellro", "firstboot", "desktop",
+    };
     const Variant = struct {
         fn add(
             bb: *std.Build,
@@ -2107,7 +2129,8 @@ pub fn build(b: *std.Build) void {
     // Rows that are another drill's kernel with a profile of their own
     // (the kernel watches the boot the same way; what runs is the
     // profile's): the notice preferences drill on the notices kernel.
-    for ([_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" }, .{ "flipfake", "gui" }, .{ "flipbare", "gui" }, .{ "flipstand", "gui" }, .{ "fliplate", "gui" }, .{ "trial", "update" } }) |row| {
+    const reuse_rows = [_][2][]const u8{ .{ "gfx", "guishell" }, .{ "noticeprefs", "notices" }, .{ "noticehub", "notices" }, .{ "noticefab", "notices" }, .{ "noticetime", "notices" }, .{ "flipfake", "gui" }, .{ "flipbare", "gui" }, .{ "flipstand", "gui" }, .{ "fliplate", "gui" }, .{ "trial", "update" } };
+    for (reuse_rows) |row| {
         if (!check_filter.selected(only, row[0])) continue;
         _ = Variant.add(b, run_check, row[1], row[0], optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
     }
@@ -2134,6 +2157,19 @@ pub fn build(b: *std.Build) void {
         const label = b.fmt("{s}+6g", .{vn});
         if (!check_filter.selected(only, label)) continue;
         _ = Variant.add(b, run_check, vn, label, optimize, kernel_target, shared_mod, user_blobs_src, &all_test_opts, linker_script, arch);
+    };
+    // And at 1.0× on a 1920×1080 monitor (the `+1x` rows, both ports):
+    // the Raspberry Pi 5's desktop, where every other GUI row runs 1.5×
+    // on 1280×1024. The archive's home skeleton says 1.0 (so the user's
+    // saved scale is the system size from the first login) and the
+    // runner gives QEMU's display a 1920×1080 native mode in its EDID.
+    if (!force_hvf) for (onex_variants) |vn| {
+        const label = b.fmt("{s}+1x", .{vn});
+        if (!check_filter.selected(only, label)) continue;
+        const kernel_of = for (reuse_rows) |row| {
+            if (std.mem.eql(u8, row[0], vn)) break row[1];
+        } else vn;
+        _ = Variant.add(b, run_check, kernel_of, label, optimize, kernel_target, shared_mod, user_blobs_1x_src, &all_test_opts, linker_script, arch);
     };
     // The gate: every drill and the suffixed rows, on whichever port -Darch names.
     const check_step = b.step("check", "Run the full OS test suite in QEMU (plus host unit tests); -Darch=x86_64 runs it on the x86_64 port");

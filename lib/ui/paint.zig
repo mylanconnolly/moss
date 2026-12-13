@@ -198,6 +198,47 @@ pub fn toggleSize(b: Brush, label: []const u8, check: bool) geometry.Size {
     return .{ .w = c.w + (if (label.len > 0) 8 + b.width(label) else 0), .h = controlHeight(b) };
 }
 
+/// Lines a toggle's label wraps to, at most.
+pub const max_toggle_lines = 4;
+
+/// A toggle's footprint in `avail_w`: `toggleSize` when its label fits
+/// on one line, else the label wrapped beside the control (the control
+/// on the first line), up to `max_toggle_lines`. A long label at a large
+/// text scale cut short mid-sentence (Software Update's "Check
+/// automatically once a day, and say when there is an update", at
+/// 1.25x and up in its 632 px, 2026-12-13).
+pub fn toggleSizeIn(b: Brush, label: []const u8, check: bool, avail_w: usize) geometry.Size {
+    const one = toggleSize(b, label, check);
+    if (one.w <= avail_w or label.len == 0) return one;
+    var lines: [max_toggle_lines][]const u8 = undefined;
+    const n = toggleLines(b, label, check, avail_w, &lines);
+    return .{ .w = avail_w, .h = controlHeight(b) + (@max(n, 1) - 1) * b.line() };
+}
+
+/// The label's lines in `avail_w` (one when it fits).
+fn toggleLines(b: Brush, label: []const u8, check: bool, avail_w: usize, out: *[max_toggle_lines][]const u8) usize {
+    const c = toggleControl(b, check);
+    const room = avail_w -| (c.w + 8);
+    if (b.width(label) <= room) {
+        out[0] = label;
+        return 1;
+    }
+    return wrapText(b, label, room, out);
+}
+
+/// Whether the label, wrapped as `toggle` paints it in `avail_w`, is
+/// shown whole: no word wider than the room and no more lines than
+/// `max_toggle_lines`.
+pub fn toggleFits(b: Brush, label: []const u8, check: bool, avail_w: usize) bool {
+    if (label.len == 0) return toggleControl(b, check).w <= avail_w;
+    var lines: [max_toggle_lines][]const u8 = undefined;
+    const n = toggleLines(b, label, check, avail_w, &lines);
+    const room = avail_w -| (toggleControl(b, check).w + 8);
+    for (lines[0..n]) |l| if (b.width(l) > room) return false;
+    const last = lines[n - 1];
+    return @intFromPtr(last.ptr) + last.len == @intFromPtr(label.ptr) + label.len;
+}
+
 fn checkMark(c: *const Canvas, x: usize, y: usize, size: usize, ink: u32) void {
     // Two strokes: a short one down to the low point, a long one up to
     // the top right. Stamped as discs so the joint is round at any size.
@@ -232,7 +273,10 @@ pub fn toggle(b: Brush, r: Rect, label: []const u8, style: ToggleStyle) void {
     const p = b.pal;
     const c = toggleControl(b, style.check);
     const cx = r.x;
-    const cy = r.y + (r.h -| c.h) / 2;
+    // The control sits on the first line: the whole height when the
+    // label is one line, the first `controlHeight` when it wraps.
+    const head = @min(r.h, controlHeight(b));
+    const cy = r.y + (head -| c.h) / 2;
     const ring = if (style.focused) p.focus else p.border;
     const ring_w = if (style.focused) p.focus_w else p.border_w;
     var fill = if (style.disabled) p.surface else if (style.on) p.primary else p.surface_hi;
@@ -251,7 +295,12 @@ pub fn toggle(b: Brush, r: Rect, label: []const u8, style: ToggleStyle) void {
     }
     if (label.len > 0) {
         const ink = if (style.disabled) p.text_muted else p.text;
-        b.face.drawTrunc(b.canvas, r.x + c.w + 8, r.y + (r.h -| b.line()) / 2, .ui, label, r.w -| (c.w + 8), ink, style.ground);
+        var lines: [max_toggle_lines][]const u8 = undefined;
+        const n = toggleLines(b, label, style.check, r.w, &lines);
+        const first = r.y + (head -| b.line()) / 2;
+        for (lines[0..n], 0..) |l, i| {
+            b.face.drawTrunc(b.canvas, r.x + c.w + 8, first + i * b.line(), .ui, l, r.w -| (c.w + 8), ink, style.ground);
+        }
     }
 }
 
@@ -983,6 +1032,29 @@ test "the tab strip lifts and underlines the selected tab and hits its close tar
     }
     try std.testing.expect(close_found);
     try std.testing.expectEqual(tabs.Hit.none, tabStripHit(b, r, &items, state, 0, 40)); // outside
+}
+
+test "a toggle whose label does not fit wraps it beside the control, and says when even that does not" {
+    var bench: Bench = .{};
+    const b = bench.brush();
+    const label = "Check automatically once a day, and say when there is an update";
+    const one = toggleSize(b, label, false);
+    // Room for it all on one line: the one-line footprint, as before.
+    try std.testing.expectEqual(one, toggleSizeIn(b, label, false, one.w));
+    try std.testing.expect(toggleFits(b, label, false, one.w));
+    // Half the room: as wide as offered, taller by the lines it took.
+    const half = toggleSizeIn(b, label, false, one.w / 2 + 40);
+    try std.testing.expectEqual(one.w / 2 + 40, half.w);
+    try std.testing.expect(half.h > one.h and (half.h - one.h) % b.line() == 0);
+    try std.testing.expect(toggleFits(b, label, false, half.w));
+    // Its lines are painted: ink on the second line's row.
+    const r: Rect = .{ .x = 0, .y = 0, .w = half.w, .h = half.h };
+    toggle(b, r, label, .{ .on = false, .ground = 0x010101 });
+    const c = toggleControl(b, false);
+    const second: Rect = .{ .x = c.w + 8, .y = controlHeight(b), .w = half.w - c.w - 8, .h = b.line() };
+    try std.testing.expect(countColor(&bench.canvas, second, b.pal.text) > 0);
+    // So narrow it needs more lines than a toggle has: not whole.
+    try std.testing.expect(!toggleFits(b, label, false, c.w + 8 + b.width("automatically") + 2));
 }
 
 test "a toggle reads its state from the fill and the knob's side, and a checkbox from its mark" {

@@ -80,7 +80,7 @@ let final = (gui {
                     { kind: "toggle", id: "managed", label: "Managed by policy", on: true, disabled: true }
                   ] }
                 { kind: "row", children: [
-                    { kind: "label", muted: true, flex: 1, text: "Space or Enter flips the focused one. A destructive action asks first:" }
+                    { kind: "label", muted: true, wrap: true, flex: 1, text: "Space or Enter flips the focused one. A destructive action asks first:" }
                     { kind: "button", id: "ask", icon: "x", label: "Delete all…", variant: "danger" }
                   ] }
               ]

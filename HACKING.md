@@ -25,6 +25,35 @@ done without rediscovering the sharp edges.
   log (also copied to `<label>-failed.log`, which a rerun does not
   overwrite) — the way to chase an intermittent one. `-Doptimize=ReleaseSafe`
   runs the whole suite optimized.
+- **The `+1x` rows: the Pi's desktop.** Every GUI drill runs a session
+  at the home skeleton's 1.5× text on QEMU's 1280×1024 monitor; the
+  Raspberry Pi 5 runs 1.0× on 1920×1080, and windows went wrong only
+  there. A `+1x` row (`guishell+1x`, both ports; build.zig's
+  `onex_variants`) boots the same drill as the Pi gets both: an archive
+  whose `conf/skel/font.msh` is `boot/conf/skel/font-1x.msh` (packed by
+  `mkmarc --base`, the one difference), so the user's saved scale is
+  1.0 from the first login and the top bar pushes it to fontsvc as it
+  does a Pi user's; and a GPU whose EDID says 1920×1080 (the runner's
+  `gpuDevice()`), which the compositor boots at. No application knows.
+  In the runner, `onex` is true for the row, `screenW()`/`screenH()`
+  are the boot output (`scanout_w`/`h`, which `clickScanout` divides
+  by, follow them), and `sessionFontLine()` is the scale line to wait
+  for. A drill that runs as a `+1x` row reads every position from the
+  log (`gui: widget`, `gui: dots`, `dock: item`, `topbar: button`, a
+  unit's own `[name] gui: dots` through `unitDots`) and every size from
+  those functions, never 1280, 1024 or 1.5 written down; a drill whose
+  steps depend on the scale (`guishellro` steps 1.0→1.5→1.0 there) or
+  on the boot mode (`display`'s wider mode is 1920×1200 there) says so
+  with `onex`. Screenshots are named for the row (`shotPath`:
+  `settings+1x.ppm`), since a row and its twins run at once. To add a
+  row: its name in `onex_variants`, then run it and the plain row.
+- **Layout faults fail every drill** (`layoutFault` in the runner, at
+  both scales): `wf: window outside the work area` (the window frame,
+  when a window it makes is not wholly between the bars) and `gui:
+  squeezed <kind> "<label>" needs N px, given M` (the widget runtime,
+  when a button, switch or one-line label is painted narrower than its
+  content). A label that may be long and is meant to be cut belongs
+  in a `wrap: true` label or a list, not a one-line label.
 - `-Darch=x86_64` builds the x86_64 port (VT-d as the IOMMU, AMD-V as
   the hypervisor, the log on the framebuffer as well as the serial
   port) — the kernel ELF and every program. `zig build

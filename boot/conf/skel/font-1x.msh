@@ -1,0 +1,12 @@
+# The home skeleton of the gate's `+1x` rows (build.zig): the archive
+# those rows boot is the ordinary one with this file as its
+# conf/skel/font.msh, so a fresh home starts at the system size, as a
+# person's does once they set 1.0 in Settings (the Raspberry Pi 5's
+# owner runs 1.0 at 1920×1080). Everything after the seed is the same
+# path: the top bar reads conf/font.msh and pushes it to fontsvc.
+{
+  scale:    1.0
+  theme:    dark
+  contrast: normal
+  colors:   default
+}

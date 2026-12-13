@@ -192,7 +192,7 @@ let final = (gui {
                 { kind: "button", id: "copy-shown", label: "Copy shown", disabled: (($l.rows | len) == 0) }
                 { kind: "button", id: "save", label: "Save shown…", disabled: (($l.rows | len) == 0) }
                 { kind: "button", id: "save-all", label: "Save boot…", disabled: (not $l.available) }
-                { kind: "label", muted: true, flex: 1, text: $state.note }
+                { kind: "label", muted: true, wrap: true, flex: 1, text: $state.note }
               ] }
           ]
         }

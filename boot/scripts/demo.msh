@@ -11,7 +11,7 @@ let final = (gui {
         {
           kind: "column"
           children: [
-            { kind: "label", text: "a demo app launched from the dock" }
+            { kind: "label", wrap: true, text: "a demo app launched from the dock" }
             { kind: "label", muted: true, text: ("taps: " + (str $state.n)) }
             { kind: "button", id: "tap", label: "tap me", variant: "primary" }
           ]

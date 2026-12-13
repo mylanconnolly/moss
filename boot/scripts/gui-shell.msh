@@ -215,7 +215,7 @@ def notify-page [state] {
       { kind: "label", wrap: true, muted: true, text: (after-words $after) }
       { kind: "row", gap: 8, children: [
           { kind: "button", id: "clearall", label: "Clear all notices" }
-          { kind: "label", muted: true, flex: 1, text: $state.note }
+          { kind: "label", muted: true, wrap: true, flex: 1, text: $state.note }
         ] }
     ] }
 }
@@ -269,7 +269,7 @@ def displays-page [state] {
       { kind: "list", id: "resolution", key: "modes", h: 200, grow: true, rows: (display-modes), active: ($state.choice != "") }
       { kind: "row", children: [
           { kind: "button", id: "preview", label: "Preview resolution", variant: "primary", disabled: (($state.choice == "") or (not $info.can_change)) }
-          { kind: "label", muted: true, flex: 1, text: $state.note }
+          { kind: "label", muted: true, wrap: true, flex: 1, text: $state.note }
         ] }
     ] }
 }
@@ -305,7 +305,7 @@ def network-page [state] {
               (match (net-admin) {
                   true => { kind: "row", gap: 8, children: [
                       { kind: "button", id: "netapply", label: "Apply", variant: "primary" }
-                      { kind: "label", muted: true, flex: 1, text: $state.note }
+                      { kind: "label", muted: true, wrap: true, flex: 1, text: $state.note }
                     ] }
                   _ => { kind: "label", wrap: true, muted: true, text: "An administrator manages network settings." }
                 })
@@ -367,7 +367,7 @@ def preview-flow [choice, monitor] {
           view: (fn [_state] {
               let current = (display-info)
               { kind: "column", gap: 16, children: [
-                  { kind: "label", role: "title", text: (match ($current.seconds > 0) { true => "Keep this resolution?"; _ => "Previous resolution restored" }) }
+                  { kind: "label", role: "title", wrap: true, text: (match ($current.seconds > 0) { true => "Keep this resolution?"; _ => "Previous resolution restored" }) }
                   { kind: "label", text: $current.mode }
                   { kind: "label", wrap: true, muted: true, text: (match ($current.seconds > 0) { true => ("Reverting in " + (str $current.seconds) + " seconds."); _ => "The preview expired without confirmation." }) }
                   { kind: "row", children: [

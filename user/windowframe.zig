@@ -730,6 +730,13 @@ pub fn openSurfaceFocused(cascade: bool, activate: bool) bool {
         },
         else => return false,
     };
+    // Where it landed, against the work area it was placed in: a window
+    // made (opened, resized, re-made for a new output) past the bars or
+    // the screen's edge is one a person must move before they can read
+    // it. Said in the log, which the drills fail on, at both text scales
+    // (the `+1x` rows: the Pi's 1.0x at 1920x1080 is where windows were
+    // wrong). The bars sit outside the work area by design: not windows.
+    if (rounded) sayPlacement();
     if (cs.cap == 0) return false;
     const m = usys.shmMap(cs.cap);
     if (m.err != .ok) {
@@ -746,6 +753,15 @@ pub fn openSurfaceFocused(cascade: bool, activate: bool) bool {
     // a maximized terminal at 1920x1200 had a title bar 1280 wide.
     clipReset();
     return true;
+}
+
+/// `wf: window outside the work area` when the window just made is not
+/// wholly inside it.
+fn sayPlacement() void {
+    const wa = workArea();
+    if (win_x >= wa.x and win_y >= wa.y and win_x + win_w <= wa.x + wa.w and win_y + win_h <= wa.y + wa.h) return;
+    var l: [128]u8 = undefined;
+    _ = usys.log(log_h, std.fmt.bufPrint(&l, "wf: window outside the work area: {d},{d} {d}x{d} in {d},{d} {d}x{d}", .{ win_x, win_y, win_w, win_h, wa.x, wa.y, wa.w, wa.h }) catch "wf: window outside the work area");
 }
 
 /// Draw after content so edge-aligned tabs, scrolling and partial terminal

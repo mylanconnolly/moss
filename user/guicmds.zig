@@ -284,6 +284,40 @@ var scrolls: [16]ScrollState = @splat(.{});
 var scroll_owner: usize = 0;
 var reveal_focus = true;
 var layout_overflow = false;
+/// Controls this render painted narrower than their own content (a
+/// button or a switch whose label was cut, a one-line label cut short):
+/// the window's layout gave them less than they need. Said in the log
+/// whenever the set changes (`gui: squeezed`), and the drills fail on
+/// the line at both text scales; it is how a layout that fits at 1.5x
+/// on 1280x1024 and not at 1.0x on the Pi's 1920x1080 (or the other way
+/// round) is found by the gate instead of by a person.
+const Squeeze = struct { kind: []const u8, name: []const u8, natural: usize, given: usize };
+var squeezed: [8]Squeeze = undefined;
+var nsqueezed: usize = 0;
+fn noteSqueeze(kind: []const u8, name: []const u8, natural: usize, given: usize) void {
+    if (natural <= given) return;
+    for (squeezed[0..nsqueezed]) |q| if (std.mem.eql(u8, q.name, name) and std.mem.eql(u8, q.kind, kind)) return;
+    if (nsqueezed == squeezed.len) return;
+    squeezed[nsqueezed] = .{ .kind = kind, .name = name, .natural = natural, .given = given };
+    nsqueezed += 1;
+}
+/// The set of squeezed controls last said (a hash; 0 when none was).
+var announced_squeeze: u64 = 0;
+fn saySqueezes() void {
+    var h: u64 = 0;
+    for (squeezed[0..nsqueezed]) |q| {
+        h = (h ^ 0xcbf29ce484222325) *% 0x100000001b3;
+        for (q.kind) |c| h = (h ^ c) *% 0x100000001b3;
+        for (q.name) |c| h = (h ^ c) *% 0x100000001b3;
+        h = (h ^ q.given) *% 0x100000001b3;
+    }
+    if (h == announced_squeeze) return;
+    announced_squeeze = h;
+    for (squeezed[0..nsqueezed]) |q| {
+        var l: [160]u8 = undefined;
+        _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: squeezed {s} \"{s}\" needs {d} px, given {d}", .{ q.kind, q.name[0..@min(q.name.len, 64)], q.natural, q.given }) catch "gui: squeezed");
+    }
+}
 /// Counts renders: a widget's runtime state (an edit buffer, a list's
 /// scroll, a breadcrumb's selection) remembers the render it was last
 /// painted in, which is its *lifetime* — present in the latest render, or
@@ -686,6 +720,7 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
     guipage.beginRender();
     scroll_owner = 0;
     layout_overflow = false;
+    nsqueezed = 0;
     const dialog_up = dialogOf(tree) != null;
     const saved_sel = sel_focus;
     const saved_hover = hovered;
@@ -1555,7 +1590,10 @@ fn layoutLabel(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool
     const slot = if (role != given) lineOf(given) else 0;
     if (!boolField(rec, "wrap", false) or avail_w == 0) {
         const h = lineOf(role);
-        if (paint) drawStrTrunc(x, y + (slot -| h), role, text, avail_w, ink, content_bg);
+        if (paint) {
+            drawStrTrunc(x, y + (slot -| h), role, text, avail_w, ink, content_bg);
+            noteSqueeze("label", text, strW(role, text), avail_w);
+        }
         return .{ .w = @min(avail_w, strW(role, text)), .h = @max(h, slot) };
     }
     // Wrapped: the toolkit breaks the lines (`paint.wrapText`, host-tested);
@@ -1742,6 +1780,7 @@ fn drawButton(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     const box = buttonBox(rec, avail_w, avail_h);
     const w = box.w;
     const h = box.h;
+    if (!boolField(rec, "fill", false)) noteSqueeze("button", if (label.len > 0) label else strField(rec, "id"), ui.paint.buttonSize(wf.brush(), label, icon).w, w);
     // The toolkit paints it (lib/ui/paint.zig); this is the binding: the
     // record's fields and the runtime's focus/hover/press state as a style.
     ui.paint.button(wf.brush(), .{ .x = x, .y = y, .w = w, .h = h }, label, icon, .{
@@ -1768,9 +1807,10 @@ fn drawButton(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
 fn layoutToggle(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool) Size {
     const check = std.mem.eql(u8, strField(rec, "kind"), "checkbox");
     const label = strField(rec, "label");
-    const size = ui.paint.toggleSize(wf.brush(), label, check);
+    const size = ui.paint.toggleSizeIn(wf.brush(), label, check, avail_w);
     const w = @min(avail_w, size.w);
     if (!paint) return .{ .w = w, .h = size.h };
+    if (!ui.paint.toggleFits(wf.brush(), label, check, w)) noteSqueeze(if (check) "checkbox" else "toggle", label, ui.paint.toggleSize(wf.brush(), label, check).w, w);
     const disabled = boolField(rec, "disabled", false);
     const is_on = boolField(rec, "on", false);
     const focused = !disabled and wf.win_focused and nfoc == sel_focus;
@@ -2845,6 +2885,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             var dl: [96]u8 = undefined;
             _ = usys.log(log_h, std.fmt.bufPrint(&dl, "gui: dots close={d},{d} min={d},{d} max={d},{d}", .{ wf.win_x + wf.dots_cx[0], wf.win_y + wf.dots_cy, wf.win_x + wf.dots_cx[1], wf.win_y + wf.dots_cy, wf.win_x + wf.dots_cx[2], wf.win_y + wf.dots_cy }) catch "gui: dots");
         }
+        saySqueezes();
         // The widgets change with the state (a confirm step's buttons appear
         // when it opens): announce the set again whenever it differs from
         // the last announced one, so a host finds the new buttons' centres.
