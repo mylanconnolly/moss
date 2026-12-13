@@ -14,7 +14,8 @@
 # Copy line puts the selected line on the clipboard; Copy shown the
 # newest lines shown that fit on it (4 KB). Save shown… writes every
 # line that passes the filters, Save boot… the whole boot, where the
-# user chooses in the Save dialog, a part at a time (`log-save`): this
+# user chooses in the Save dialog, a part at a time (`log-save`, staged:
+# a save that stops part-way leaves the chosen name as it was): this
 # app holds no view of the home and writes nothing itself. Saved text
 # is in UTC and says so; the table shows the session's own zone.
 #

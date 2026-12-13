@@ -820,9 +820,10 @@ pub fn logText(it: *mshl.Interp, introspect: u64, boot: []const u8, filter: []co
 
 // ------------------------------------------------------------ saving
 /// A boot's lines (all, or those that pass the filters) through the
-/// Save dialog, a part at a time: the first part is the dialog's save,
-/// the rest are added to it, so a boot of any size is saved without
-/// being held. The text is what is kept (UTC), with a first line that
+/// Save dialog, a part at a time: the dialog opens a staged save and
+/// every part is added to it, the last committing, so a boot of any
+/// size is saved without being held and a save stopped part-way leaves
+/// no part of it under the name. The text is what is kept (UTC), with a first line that
 /// says so.
 const Saver = struct {
     doc: *Document,
@@ -837,10 +838,17 @@ const Saver = struct {
     filter: []const u8,
     source: []const u8,
 
+    /// The save is staged (`begin_as`): the dialog, then every part,
+    /// the first too, appended to a staging file beside the chosen name,
+    /// which the last renames over it. A save that stops part-way (a
+    /// failed part, or this program gone) leaves the name as it was and
+    /// no part-file: `abandon` here, the broker on a dead endpoint.
+    /// Until 2026-12-13 the first part was an ordinary Save As, and a
+    /// save stopped after it left a truncated log under the name.
     fn flush(sv: *Saver, last: bool) void {
         if (sv.stop) return;
         if (!sv.started) {
-            const ok = sv.doc.save(sv.buf[0..sv.len], true) catch |e| {
+            const ok = sv.doc.beginAs(sv.doc.name[0..sv.doc.name_len]) catch |e| {
                 sv.failed = e;
                 sv.stop = true;
                 return;
@@ -851,10 +859,12 @@ const Saver = struct {
                 sv.stop = true;
                 return;
             }
-        } else if (sv.len > 0 or last) {
+        }
+        if (sv.len > 0 or last) {
             sv.doc.append(sv.buf[0..sv.len], last) catch |e| {
                 sv.failed = e;
                 sv.stop = true;
+                sv.doc.abandon();
                 return;
             };
         }
@@ -925,7 +935,7 @@ pub fn save(it: *mshl.Interp, introspect: u64, picker: u64, boot: []const u8, fi
     }
     sv.flush(true);
     if (sv.cancelled) return try it.mkResult(false, .{ .str = "cancelled" });
-    if (sv.failed) |e| return try it.mkResult(false, .{ .str = try std.fmt.allocPrint(it.arena, "log-save: the save failed ({s}); what was written before it stays", .{@errorName(e)}) });
+    if (sv.failed) |e| return try it.mkResult(false, .{ .str = try std.fmt.allocPrint(it.arena, "log-save: the save failed ({s}); the file was left as it was", .{@errorName(e)}) });
     return try it.mkResult(true, try mshl.toValue(it.arena, .{
         .name = try it.arena.dupe(u8, doc.title()),
         .lines = @as(i64, @intCast(sv.lines)),

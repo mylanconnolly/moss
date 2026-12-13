@@ -36,9 +36,11 @@ views](../filesystem.md#the-kept-log)).
 
 `ok` with `{ name, lines, bytes }`: the name the user chose, and how
 many lines and bytes were written. `err cancelled` when the dialog was
-closed. Other errs are sentences beginning `log-save:`; when a part
-after the first fails, the parts written before it stay in the file
-and the err says so.
+closed. Other errs are sentences beginning `log-save:`. The save is
+staged: the parts go to a file beside the chosen name and the last
+renames it over the name, so when a part fails (or the program stops
+part-way) the chosen name is left as it was and nothing half-written
+is kept.
 
 ## Examples
 

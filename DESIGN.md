@@ -7618,8 +7618,17 @@ same client, the document it saved last, its end; `last` commits):
 256 KB at a time, so a boot of any size is never held whole by the
 app or the picker. The app still holds no view of the home and the
 session none writable of `state/log`; the picker still writes only
-the file the user chose. Parts after the first are not one
-replacement: a stop in the middle leaves what was written. A line cut
+the file the user chose. Since 2026-12-13 the save is staged, as a
+download's is (`begin_as`, "A download beside the window"): the
+dialog opens it, every part, the first too, goes to a staging file
+beside the chosen name, and the last renames it over the name, so a
+save stopped part-way (a failed part, which `abandon`s it, or Logs
+gone, which the broker sees) leaves the name as it was and no
+part-file; until then the first part was an ordinary Save As and a stop
+in the middle left a truncated log under the name. Same capability,
+same broker request a download uses; nothing on the broker's side
+changed. The restart drill counts `filepicker: staged save committed`
+for both of its saves. A line cut
 short in the middle of a character is written with `?`, as the
 picker saves UTF-8 only. Saved text is UTC, and its first line says
 so.

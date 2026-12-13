@@ -365,8 +365,7 @@ save there, its reach unchanged, is what they wait for); a notice when
 one ends behind another window (the browser holds no notice poster:
 adding one is the owner's call); a tab fetching through another node's
 exit still downloads through this machine. (The browser's view is its
-own `state/browser` since 2026-12-13.) `log-save` could use the staged
-save too, so a stopped save leaves no part-file.
+own `state/browser` since 2026-12-13, and `log-save` is staged too.)
 A page whose script calls `history.pushState`/`history.back()` (the
 fixture `app.html`) is reloaded by the browser window for each URL it
 reports, forever: the window should take a reported URL that it did

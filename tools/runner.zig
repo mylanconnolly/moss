@@ -5453,11 +5453,16 @@ fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !boo
     _ = q.screendump(check_dir ++ "/logs-boot1-filtered.ppm");
     // Save it where alice chooses.
     const save = widgetCenter(readLog(log_path), "save") orelse return sfail(spec, log_path, "find Save");
+    // Both saves are staged (the broker's `begin_as`): the parts go to a
+    // staging file the last renames over the name, so a save stopped
+    // part-way leaves no truncated log under it.
+    const staged = countOccurrences(readLog(log_path), "filepicker: staged save committed");
     if (!clickScanout(&q, save[0], save[1])) return sfail(spec, log_path, "click Save");
     if (!try waitLogN(log_path, "chooser: save dialog", 1, "the Save dialog did not open for the log", spec, polls)) return false;
     sleepMs(300);
     if (!q.chord("meta_l", "a") or !q.typeText("boot-1-log.txt") or !q.sendKey("ret")) return sfail(spec, log_path, "name the saved log");
     if (!try waitLogN(log_path, "console: saved boot-1-log.txt lines=", 1, "the first boot's line was not saved through the picker", spec, polls)) return false;
+    if (!try waitLogN(log_path, "filepicker: staged save committed", staged + 1, "the log was not saved staged", spec, polls)) return false;
     sleepMs(800); // the Save dialog is closing; Logs must have the focus
     // And the whole boot, which is saved a part at a time (its first
     // part is 8 KB, so this boot's is more than one).
@@ -5468,6 +5473,7 @@ fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !boo
     if (!q.chord("meta_l", "a") or !q.typeText("boot-1-all.txt") or !q.sendKey("ret")) return sfail(spec, log_path, "name the saved boot");
     if (!try waitLogN(log_path, "console: saved boot-1-all.txt lines=", 1, "the whole first boot was not saved", spec, polls)) return false;
     if ((parseAfter(readLog(log_path), "console: saved boot-1-all.txt lines=") orelse 0) < 100) return sfail(spec, log_path, "save every line of the first boot");
+    if (!try waitLogN(log_path, "filepicker: staged save committed", staged + 2, "the whole boot was not saved staged", spec, polls)) return false;
     sleepMs(800);
     // Forget it: the sheet opens on Cancel, Tab reaches "Forget boot 1",
     // and the keeper, asked through its control endpoint, deletes it.
