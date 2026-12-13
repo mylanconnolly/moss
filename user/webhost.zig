@@ -611,12 +611,14 @@ pub const Host = struct {
     /// The origin's records to its file (rewritten whole).
     fn storageSave(h: *Host, origin: []const u8) void {
         if (h.store_view == 0) return;
-        if (!h.store_dir_made) {
+        const first = !h.store_dir_made;
+        if (first) {
             _ = fsc.fsMkdir(h.store_view, h.store_buf, h.store_dir[0..h.store_dir_len]);
             h.store_dir_made = true;
         }
         var pbuf: [192]u8 = undefined;
         const path = h.storePath(origin, &pbuf) orelse return;
+
         const fd = switch (fsc.fsOpen(h.store_view, h.store_buf, path, 1)) {
             .fd => |fd| fd,
             .err => |e| {
@@ -640,6 +642,9 @@ pub const Host = struct {
             }
             at += size;
         }
+        // Said once a host life, after the first whole write: where the
+        // pages' storage went (the browser drill waits for it).
+        if (first) logf(h.log, "webhost: storage: kept {s} in {s}", .{ origin, h.store_dir[0..h.store_dir_len] });
     }
 
     /// Read the system faces from a view (`assets/fonts/...` under it)

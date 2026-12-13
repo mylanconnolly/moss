@@ -12550,10 +12550,29 @@ the wrong fix: a download should go on while the pages work.
   the editor's flush-rename-flush). A failed part, `abandon`, or the
   endpoint's death (client_dead) removes the staging file. No path
   crosses from the application; the reach is the chosen name and a
-  sibling the broker names. The browser's unit also gives it a
-  writable home view (`view: fs ""`, for its own state: bookmarks,
-  history, page storage); the download does not use it, and narrowing
-  that view to `state/browser` is left (ROADMAP).
+  sibling the broker names. The browser's own view, which the
+  download does not use, was the whole home, writable; since
+  2026-12-13 it is `state/browser` (`mkdir: true`), the folder its
+  bookmarks, history, script list, home page and pages' storage are
+  in, and nothing else of the home. The script names its files in that
+  folder; the pages' storage folder is the window's to name (`gui {
+  storage: "storage" }`) rather than a path the runtime chose under
+  any view it was handed. One consequence: `mshrun` derives a user's
+  own program store from `img` of its view, which a narrowed view has
+  not, so the browser stages `webpage` from the system store only (it
+  always found it there). Narrowing it found a bug: the page host was
+  given its storage folder at start and then `Host.reset` (the first
+  page's set-up) cleared it, so since 2026-09-26 no page's
+  `localStorage` reached the disk. `guipage` now keeps the folder and
+  hands it to the host after each reset; the browser drill loads a
+  fixture that counts its visits in `localStorage` (`visits.html`),
+  waits for `webhost: storage: kept`, and the session's checker lists
+  the folder from outside (`bookmarks.msh`, `history.msh`, `storage`).
+  The fixture app (`app.html`) was the first choice and showed another
+  bug, left open (ROADMAP): its script's `history.pushState` then
+  `history.back()` are reported as URLs, and the window reloads the
+  page for each, which runs the script again — the app reloaded 550
+  times in a minute.
 - *Streamed, bounded.* The job reads from the broker into the document
   endpoint's own shared buffer and sends a part every 64 KiB, so no
   domain holds a whole body; the total is the broker's 24 MB cap,
@@ -16420,8 +16439,11 @@ to, and the page domain parses the next document with scripting off —
 where the switch takes effect. The webpagecli drill loads the fixture
 app with scripts off and on and reads both documents back. And
 `localStorage` reached the disk: the browser runtime hands the host the
-program's own view (a session app's home) as the store's directory,
-`state/browser/storage/`, one file per origin named by a hash of it;
+program's own view as the store's directory, `state/browser/storage/`
+of the home (since 2026-12-13 the view is `state/browser` itself and
+the folder is the window's `storage` key; and only since then has it
+reached the disk at all, see "A download beside the window"), one file
+per origin named by a hash of it;
 an origin's records are read on its first touch and its file rewritten
 on every change, so a page's storage is there at the next boot. The
 headless `web-render` stays in memory. Found on the way: the fabric

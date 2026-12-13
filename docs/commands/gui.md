@@ -59,6 +59,7 @@ Only `view` and `update` are required.
 | `width` | The window's width in pixels, 200 or more, and never wider than the display. Left out, a default width. The height follows the content. |
 | `at` | A record `{ x, y }`: where to put the window. Left out, it is centred. |
 | `tick` | Milliseconds between timed redraws, or `true` for 1000. On a tick `view` is called again with the same state; `update` is not called. Left out, no timer. |
+| `storage` | A folder of this program's view where the `page` leaves' `localStorage` is kept, one file per site, so a page's storage is there the next time. Left out, it is kept in memory only, while the program runs. The browser names `storage` (its view is its own folder). |
 | `trusted` | `true` makes the window the login surface. The program must hold the token for it; if the compositor refuses, `gui` stops with an error. |
 | `isolate` | `true` runs `update` in a worker domain, so a fault in it does not end the window. It needs a spawner; without one `update` runs in this program as usual. |
 | `node` | A fabric node's number: run `view` and `update` there, with this program only drawing. It needs the fabric; if the node cannot be reached the app runs here. |

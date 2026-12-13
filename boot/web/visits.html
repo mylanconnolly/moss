@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: visits</title>
+</head>
+<body>
+<h1>Visits</h1>
+<p>This page counts its visits in localStorage, which the browser keeps
+in its own folder: <span id="n">?</span>.</p>
+<script>
+  var n = Number(localStorage.getItem('visits') || '0') + 1;
+  localStorage.setItem('visits', String(n));
+  document.getElementById('n').textContent = String(n);
+</script>
+</body>
+</html>

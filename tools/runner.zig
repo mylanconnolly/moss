@@ -2190,6 +2190,22 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, std.fmt.bufPrint(&b, "the linked styles did not paint (swatch {d} of 8000, imported {d})", .{ swatch, imported }) catch "no linked styles", log_path);
         return false;
     }
+    // A page's localStorage reaches the disk, in the Browser's own
+    // folder (its view is state/browser, nothing else of the home):
+    // visits.html counts its visits there. Until 2026-12-13 the host was
+    // set up after the folder was given and forgot it, so no page's
+    // storage was ever kept.
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the visits page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    if (!q.typeText("http://www.moss.test:8080/visits.html")) return false;
+    const go_app = widgetCenter(readLog(log_path), "go") orelse return false;
+    const visits_done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    if (!clickScanout(&q, go_app[0], go_app[1])) return sfail(spec, log_path, "click Go for the visits page");
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: visits\"", 1, "the visits page never loaded", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webhost: storage: kept http://www.moss.test:8080", 1, "the visits page's localStorage was not kept on the disk", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: load done", visits_done, "the visits page never finished loading", spec, polls)) return false;
+    if (std.mem.indexOf(u8, readLog(log_path), "webhost: storage: cannot open") != null) return sfail(spec, log_path, "the page storage could not be written in the Browser's folder");
     // A download: the page reports a resource it will not show, and the
     // window offers it in its own chrome. Nothing is fetched and no
     // dialog opens until Save… there is pressed; then the Save dialog
@@ -2352,6 +2368,18 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "download d3: cancelled: ", 1, "closing the browser did not cancel slow-b", spec, polls)) return false;
     if (!try waitLogN(log_path, "download d4: cancelled: ", 1, "closing the browser did not cancel slow-c", spec, polls)) return false;
     if (!try waitLogN(log_path, "dlcheck: 0 staging files left, 0 slow files saved", 1, "the downloads left a staging file or a slow file in the home", spec, polls)) return false;
+    // What the Browser keeps is in its folder, read from outside it.
+    {
+        const tag = "dlcheck: the browser's folder holds ";
+        if (!try waitLogN(log_path, tag, 1, "the checker did not list the Browser's folder", spec, polls)) return false;
+        const log = readLog(log_path);
+        const at = std.mem.indexOf(u8, log, tag).? + tag.len;
+        const end = std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len;
+        const held = log[at..end];
+        for ([_][]const u8{ "bookmarks.msh", "history.msh", "storage" }) |name| {
+            if (std.mem.indexOf(u8, held, name) == null) return sfail(spec, log_path, "the Browser's folder lacks its bookmarks, history or page storage");
+        }
+    }
     sleepMs(300);
     return try desktopLogout(spec, log_path, polls, &q);
 }

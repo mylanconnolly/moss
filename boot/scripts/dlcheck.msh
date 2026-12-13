@@ -55,5 +55,11 @@ if not (present "dl-big.txt") {
   let left = (staging)
   let slow = ((names) | filter (fn [x] { ($x | split "slow-" | len) > 1 }))
   log ("dlcheck: " + (str (len $left)) + " staging files left, " + (str (len $slow)) + " slow files saved")
+  # And what the Browser keeps: its own folder, its whole view.
+  let kept = (match (ls "state/browser") {
+      ok $rows => ([] + ($rows | map { $it.name }))
+      _ => []
+    })
+  log ("dlcheck: the browser's folder holds " + ($kept | join " "))
 }
 ""

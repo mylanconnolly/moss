@@ -169,10 +169,21 @@ pub fn setup(spawner_cap: u64, n: *netcmds.Net, view_chan: u64, buf: [*]u8, asse
     log_h = log;
 }
 
-/// Where the pages' `localStorage` persists: a directory of the
-/// session's home, given by the program that has the view.
+/// Where the pages' `localStorage` persists: a folder of the program's
+/// own view, named by the window (`gui { storage }`). Kept here and
+/// handed to the host each time it is set up: `Host.reset` starts it
+/// over, and until 2026-12-13 it wiped a folder given before the first
+/// page, so no page's storage ever reached the disk.
+var storage_view: u64 = 0;
+var storage_buf: [*]u8 = undefined;
+var storage_dir: [128]u8 = undefined;
+var storage_dir_len: usize = 0;
 pub fn setStorageDir(view_chan: u64, buf: [*]u8, dir: []const u8) void {
-    host.setStorageDir(view_chan, buf, dir);
+    storage_view = view_chan;
+    storage_buf = buf;
+    storage_dir_len = @min(dir.len, storage_dir.len);
+    @memcpy(storage_dir[0..storage_dir_len], dir[0..storage_dir_len]);
+    if (host_ready) host.setStorageDir(storage_view, storage_buf, storage_dir[0..storage_dir_len]);
 }
 
 /// Whether the broker is up (a page has been hosted): a download is a
@@ -221,6 +232,7 @@ fn ensureHost(it: *mshl.Interp) bool {
     if (!host_ready) {
         host.reset(log_h, spawner, net.?);
         if (!host.init()) return refuse("no channel for the pages");
+        if (storage_view != 0 and storage_dir_len > 0) host.setStorageDir(storage_view, storage_buf, storage_dir[0..storage_dir_len]);
         if (view != 0) _ = host.loadFontsFrom(view, view_buf, if (view_is_assets) "" else "assets/");
         tlscmds.warmRoots(); // before the first page's handshake
         host_ready = true;

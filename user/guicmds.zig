@@ -153,10 +153,14 @@ pub fn setupPages(spawner: u64, n: *@import("netcmds.zig").Net, view_chan: u64, 
     guipage.setup(spawner, n, view_chan, view_buf, assets_view, stores, log, fabric);
 }
 
-/// The pages' `localStorage` persists under the program's own view (a
-/// session app's home), in `state/browser/storage`.
+/// The program's own view, where a window that names a `storage` folder
+/// keeps its pages' `localStorage`. A window that names none keeps it in
+/// memory for its life: the runtime picks no folder of anyone's view.
+var storage_view: u64 = 0;
+var storage_view_buf: [*]u8 = undefined;
 pub fn setStorageView(view_chan: u64, view_buf: [*]u8) void {
-    guipage.setStorageDir(view_chan, view_buf, "state/browser/storage");
+    storage_view = view_chan;
+    storage_view_buf = view_buf;
 }
 
 pub fn boolField(rec: mshl.Record, key: []const u8, dflt: bool) bool {
@@ -2883,6 +2887,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         else => 0,
     } else 0;
     const app_tick_ms = wf.tick_ms;
+    // `storage: "<folder>"`: the pages' localStorage is kept in that
+    // folder of this program's view (the browser's is its own
+    // state/browser, so the folder is `storage`).
+    if (spec.get("storage")) |s| if (s == .str and s.str.len > 0 and storage_view != 0) guipage.setStorageDir(storage_view, storage_view_buf, s.str);
     page_it = it;
     defer page_it = null;
     defer guipage.reapAll();

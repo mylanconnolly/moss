@@ -14,16 +14,17 @@
 # field when the page reports its final URL (a field keeps its own text
 # by id); `nav` is a nonce that makes the page reload the same URL;
 # `back`/`fwd` are its history, `skip` marks a history move so the URL
-# the page reports for it is not pushed again. Bookmarks persist under
-# the home's state/browser/ as data; history lines go to history.msh.
+# the page reports for it is not pushed again. Bookmarks persist as
+# data; history lines go to history.msh. This app's view is its own
+# folder, the home's state/browser/ (the unit's give), and nothing else
+# of the home: every name below is in that folder, and the pages'
+# localStorage is its storage/ (the `storage` key of the window).
 
-let store = "state/browser"
-
-# The home page: `state/browser/home.msh` in the home holds a URL as
+# The home page: `home.msh` in this app's folder holds a URL as
 # data; without one the first tab is a New Tab (the fixture home of the
 # drills is a page a hand-run desktop can never reach).
 def load-home [] {
-  match (cat ($store + "/home.msh")) {
+  match (cat "home.msh") {
     ok $text => (match ($text | from-data) {
         ok $v => (match $v { $u => $u })
         _ => ""
@@ -90,7 +91,7 @@ def go [state, url] {
 }
 
 def load-bookmarks [] {
-  match (cat ($store + "/bookmarks.msh")) {
+  match (cat "bookmarks.msh") {
     ok $text => (match ($text | from-data) {
         ok $v => $v
         _ => []
@@ -100,14 +101,11 @@ def load-bookmarks [] {
 }
 
 def save-bookmarks [marks] {
-  match (mkdir $store) {
-    _ => ""
-  }
-  save ($store + "/bookmarks.msh") (to-data $marks)
+  save "bookmarks.msh" (to-data $marks)
 }
 
 # Scripts per site: the user's list of origins with scripts off
-# (state/browser/noscript.msh in the home) under the administrator's
+# (noscript.msh in this app's folder) under the administrator's
 # policy (conf/app/web.msh: { scripts: "on" | "off", allow: [origins],
 # deny: [origins], render: node, exit: node }; deny wins, then allow,
 # then the user's list, then the default, which is on; `render` is the
@@ -115,7 +113,7 @@ def save-bookmarks [marks] {
 # fetches leave through, 0 or absent for this machine). The page leaf carries the verdict, and the
 # page domain honours it from its next load.
 def load-noscript [] {
-  match (cat ($store + "/noscript.msh")) {
+  match (cat "noscript.msh") {
     ok $text => (match ($text | from-data) {
         ok $v => $v
         _ => []
@@ -125,10 +123,7 @@ def load-noscript [] {
 }
 
 def save-noscript [list] {
-  match (mkdir $store) {
-    _ => ""
-  }
-  save ($store + "/noscript.msh") (to-data $list)
+  save "noscript.msh" (to-data $list)
 }
 
 def load-policy [] {
@@ -179,11 +174,8 @@ def scripts-for [policy, noscript, url] {
 }
 
 def note-history [url] {
-  match (mkdir $store) {
-    _ => ""
-  }
-  let old = (match (cat ($store + "/history.msh")) { ok $t => $t; _ => "" })
-  save ($store + "/history.msh") ($old + $url + "\n")
+  let old = (match (cat "history.msh") { ok $t => $t; _ => "" })
+  save "history.msh" ($old + $url + "\n")
 }
 
 def status-line [state, tab] {
@@ -381,6 +373,8 @@ let final = (gui {
         # yields a table; adding a list makes the list `children` wants.)
         { kind: "column", gap: 6, children: ($chrome + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $downloads + $status) }
       })
+    # The pages' localStorage: the storage/ folder of this app's view.
+    storage: "storage"
     update: (fn [state, ev] {
         match $ev.id {
           "go" => {
