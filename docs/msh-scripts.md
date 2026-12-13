@@ -118,7 +118,9 @@ The keys that matter for a script:
 | `profiles: [ … ]` | The boots in which init starts the unit by itself. With none, the unit is lazy: it starts when something asks for it (`launch`, `dial`, or another unit's `give`). |
 | `oneshot: true` | The unit is a step: it is expected to finish. Units that name it in `after` start when it exits 0. |
 | `after: NAME` | Start when the step `NAME` has finished. |
-| `restart: { max: N }` | How many times init runs it again after it dies. |
+| `words: [WORD, …]` | Words for the script, its `$args`, as a shell hands a script the words after its path. |
+| `restart: { max: N }` | How many times init runs it again after it dies. With `period: S` the count is of deaths in a row that each came within S seconds of the unit's start: a life that lasted S seconds earns the budget back. |
+| `instead: NAME` | Out of restarts and left down, init starts the unit `NAME` in its place, once, and says so in the log. |
 | `essential: true` | When this unit exits, the system (or the session) shuts down with its exit code. |
 | `arg: 3` | Serve the script as a service instead of running it once. See [a script as a service](#a-script-as-a-service). |
 
@@ -136,7 +138,8 @@ What init does with the code depends on the unit:
   written: a non-zero exit shuts the system down with that code.
 - **A `oneshot` step with `restart: { max: N }`** is run again, up to
   N times. Out of tries, it is left down and what waits on it is not
-  started. The first start's setup is one of these.
+  started (and its `instead`, if it names one, is). The first start's
+  setup is one of these.
 - **Any other unit** is restarted while it has restart budget left,
   and then left down. One with no budget (every app) that exits 0, as
   an app does when its window is closed, is simply down until it is
@@ -350,8 +353,8 @@ See [testing](testing.md).
   words after it, arrive whole: up to 24 bytes in the boot message
   itself, more (at most 1024) in a buffer handed with it. Nothing is
   cut short; a longer line fails at the prompt with a message. The
-  words are `$args`, a list of strings (empty for none, for a unit's
-  script, and in a sourced script). There is no environment; what a
+  words are `$args`, a list of strings (empty for none and in a
+  sourced script; a unit's are its `words:`). There is no environment; what a
   script needs to know besides it reads from a file in its view or is
   told through `$in` as a worker or service.
 - **`run mshrun`.** The manifest (`boot/conf/units/mshrun.msh`) gives

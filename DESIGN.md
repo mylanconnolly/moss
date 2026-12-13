@@ -11876,10 +11876,11 @@ Pi boot whose clock was not yet set read as if the form had shown
 the bar show before the clock is set is `--:--:--` and no date: the
 locale service formats "now" from `wallMs`, null while the kernel's
 clock source is none, and answers `no_clock`.) With no zone to be had the clock is labelled `UTC` and the
-log says why. The two scripts carry the same few lines: a script read
-from the archive has no module path to share them through (`use`
-wants a store, `source` a view), and neither unit should get one for
-that. The top bar also takes the system's default locale now for a
+log says why. The two scripts carried the same few lines (a script
+read from the archive has no module path to share them through: `use`
+wants a store, `source` a view, and neither unit should get one for
+that) until 2026-12-12, when the drills' form became the Pi's script
+given the word `once` (the next section). The top bar also takes the system's default locale now for a
 user who has none (it took the built-in en-US, whatever `locale`
 said). The clock is re-read at every tick (`tick: 1000`): dashes until
 the time is known, the time from the first tick after the network
@@ -11989,6 +11990,113 @@ never seen the prompt. The first gate passed the change once. A soak
 under load found the fault and a bisection blamed this change. The
 cause was in the harness, and the two nodes' log stamps showed it
 before any code was read.
+
+### The sign-in screen stays up, and comes back (as built, 2026-12-12)
+
+On the Pi a person pressed Enter in the sign-in screen's name field.
+The form's runtime presses the next button for an Enter in a field
+(`gui: enter in user submits login`), so the form closed and handed
+`login` the name and an empty passphrase. `login`'s length rule (a name
+1 to 16 bytes, a passphrase 1 to 256) was a hard error, not an answer:
+it stopped the script (`mshrun: scripts/screen-login.msh: login: a
+name is 1..16 bytes and a passphrase 1..256`), the unit had no
+restart budget, and init left it down. The monitor showed a pointer
+and nothing else until the power was pulled. Reproduced in the
+`firstboot` drill with the old script: a name and Enter ends it, and
+so does Enter in an empty name field (and, by the same rule, a name of
+17 bytes or more).
+A wrong passphrase and a name with no account did not end it, but the
+form closed for the two-second pause and came back empty with nothing
+said, which is the "it didn't correct me" half of the report. A
+passphrase over 256 bytes cannot be typed (a field holds 64).
+
+**What typed text gets now, at each layer.**
+
+- `login`'s length rule answers `err denied`, as a wrong passphrase
+  does: no account has such a name or passphrase. What is typed is
+  answered and never stops the line. "The session manager did not
+  answer" still stops it, because that is a fault and not a refusal:
+  the screen ends, init starts it again, and the restart wires it to
+  the session manager that came back. (`passwd` had the same rule
+  stopping the Users app's script for an empty current passphrase; its
+  lengths are answers now too: `denied` for `old`, `refused` for
+  `new`.)
+- The form (`scripts/screen-login.msh`) catches what it can see. Enter
+  in the name field goes on to the passphrase field (the field's
+  `submit: next`, the update moving the `focus: true` holder), as Tab
+  does, and says `Type your name.` if the name is empty. The sign-in
+  button with a field empty says which is missing and stays up.
+- What the session manager refuses is said when the form opens again.
+  A form that stayed up through `login` would stay up over the
+  session that follows it, so the form closes, `login` runs, and the
+  next showing carries the note. The name is kept, the passphrase
+  field is empty (a new `gui` call has new field buffers), and the
+  keyboard starts in it. `denied` (a wrong passphrase, a name with no
+  account, a length no account has) is one sentence: `That name and
+  passphrase did not work. Try again.` It never says which was wrong.
+  `refused` (no session free, the home already open) is `Signing in is
+  not possible just now.` Each note is logged as `gui: the form says:
+  ...`, and each refusal as `gui: sign-in refused (denied); asking
+  again`.
+
+**One script for the machine and the drills.** The drills' front door
+(`gui-session.msh`) was a copy of the screen's form that signed in
+once. No drill ran the Pi's script. It is gone: the drills' units
+(`gui-guishell`, `gui-session`, `gui-isession`, `gui-browser`,
+`gui-webfab`, `first-login-drill`) run `screen-login.msh` with
+`words: [once]`, a new unit key whose words reach a unit's script as
+its `$args`, as a shell hands words to a script it runs. Every drill
+that signs in now signs in through the screen the machine shows. The
+log lines are the drills' (`gui: zone ...`, `gui: session ok
+who=...`).
+
+**When it ends anyway, init brings it back.** Restart budgets were the
+boot's and never refilled. A screen that has to be up for months
+cannot live on one: any budget is spent by enough ordinary faults over
+a long enough time. `restart: { max: N, period: S }` adds a period. A
+death more than S seconds after the unit's last start sets the count
+back to 0, so `max` bounds a crash loop and not a lifetime.
+`gui-screen` has `{ max: 5, period: 60 }`, with init's linear backoff
+(100 ms more per death in the loop). Out of restarts, a unit's
+`instead: NAME` has init start that unit in its place, once, with a
+warning line. That is OTP's escalation, chosen in the unit file and
+said in the log, not a stand-in picked by init. `gui-screen` and the
+first boot's setup (out of its three tries, the screen that waits on
+it never starts) name `gui-screen-down`. It runs
+`scripts/screen-down.msh`, a plain window that says signing in is not
+available and that a restart tries again, so the monitor never shows
+only a pointer. It holds a display and a font, and no session manager
+and no token. The serial console's sign-in is the shell's, in Zig, and
+it loops on every refusal; its passphrase buffer was 128 bytes against
+the manager's 256, and is 256 now.
+
+**The drill.** `firstboot` runs the machine's script after its setup
+step, and does what the person did and more: Enter in the empty name
+field, a name and two Enters (the second in the empty passphrase
+field), a wrong passphrase, then the passphrase alone on the form that
+came back (proving the name was kept and the field emptied). The
+front door is non-essential with `restart: { max: 1 }`, as the Pi's is
+restartable. Its end after the session (`once`) is the screen going
+away; the drill waits for `init: unit died; restarted it`, sees the
+form back, types a name of 22 bytes and a name with no account (each
+said with the same sentence), and signs in. That spends the budget,
+and init starts `first-login-down` (the same down page, `once`, and
+essential), which the drill sees rendered and closes to end the boot
+under the leak bar. Screendumps: `firstboot-refused.ppm` and
+`firstboot-down.ppm`. Nothing in moss kills a unit from outside but
+init, and the drill does not add a way. The screen's end in the drill
+is its own exit 0, which takes the same restart path as a fault's
+exit 1 (only the log line and the failure notice differ). The fault
+path was seen once with the old script under the new init: exit 1,
+restarted, out, down page.
+
+**Lesson:** a script that turns what a person types into a command's
+arguments must get an answer back from that command, not a stop.
+Builtins that check input answer `err`, and a stop is for what the
+caller cannot have meant (a wrong type) or a fault. And a unit that is
+a machine's only way in is supervised like one: a budget that refills
+and an `instead` for when it cannot come back. A trusted window that
+ends leaves nothing behind it on the screen.
 
 ### GUIs in mshl
 

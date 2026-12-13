@@ -7,9 +7,11 @@
 # It holds what its steps need and no more: the session manager, for
 # the first user's making; the network service's view and its control
 # endpoint, to look for a wireless network and join one; and the
-# system's settings writable, where a network joined is saved. A failure does not end the boot (the restart
-# budget): it is run again, and out of tries the screen has no login
-# and the serial console says why.
+# system's settings writable, where a network joined is saved. A
+# failure does not end the boot (the restart budget): it is run again,
+# and out of tries the screen has no login, says so (gui-screen-down,
+# started in its place) and the serial console's log says why. What is
+# typed into it never ends it: every refusal is said on its form.
 {
   image:    mshrun
   script:   scripts/first-boot.msh
@@ -18,6 +20,7 @@
   profiles: [serial]
   oneshot:  true
   restart:  { max: 3 }
+  instead:  gui-screen-down
   after:    apply
   give: [
     { tag: display, unit: screen }

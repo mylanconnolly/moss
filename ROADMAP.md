@@ -300,6 +300,23 @@ second controller was never seen refused (only xHC0's addresses), and
 the Ethernet controller's read-only state just before mastering is
 logged but was not part of this verdict.
 
+**The sign-in screen, after it stays up (2026-12-12).** Left by
+Landed: "The sign-in screen stays up, and comes back". (1) Run on the
+board: a wrong passphrase, Enter in the name field, the screen back
+after a fault. (2) The form closes while `login` asks (two seconds for
+a refusal) and opens again with the note: a form that stayed up would
+stay over the session that follows, and `login` is one call that runs
+the session to its end. Splitting it (authenticate, then run) would
+let the form say "checking" and stay. (3) The down page says to
+restart the machine and offers no button: nothing on that screen holds
+the power to (init's front channel is far more than that). (4) No
+drill kills a unit from outside, because nothing but init can; the
+drill's screen ends by its own exit, which takes the same restart
+path as a fault. The first-boot setup's own retry (`restart: { max:
+3 }`) is still not drilled. (5) Other scripts that pass typed text to
+builtins whose input rules stop the line (`user-add`'s lengths are
+caught by the Users app's `try`; others not audited one by one).
+
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
 keys (Shift Cmd N, F2, Delete, Backspace/Alt Up, arrows, Enter). Not
@@ -4508,7 +4525,8 @@ not fix, each verified by reading:
   `conf/fabric/root.seed`).
 - A `run` argument reaches a program only as the path of a view, and
   is 24 bytes of text.
-- Restart budgets are per boot and never replenish.
+- Restart budgets are per boot and never replenish, unless the unit
+  gives `restart: { period: S }` (a life of S seconds refills it).
 - The session template is the archive's; a home's `conf/units/`
   replaces it wholesale.
 
@@ -6382,6 +6400,34 @@ What medit has that the Editor does not, after the editing core
   of one disk (`display=firmware`; standing, confirmed, quiet; a model
   stalled before confirmation, reverted and posted, the marker kept;
   the boot after it held by init's guard and posted).
+- ✅ **The sign-in screen stays up, and comes back (2026-12-12; seen
+  on the Pi, drilled in QEMU, NOT YET RUN ON THE BOARD).** On the Pi,
+  Enter in the sign-in screen's name field sent `login` an empty
+  passphrase. `login`'s length rule stopped the script, `gui-screen`
+  had no restarts, and the monitor showed a pointer until a power
+  restart. Reproduced in `firstboot` with the old script: a name and
+  Enter, or Enter alone, ended it. A wrong passphrase or an unknown
+  name closed the form for two seconds and brought it back empty with
+  nothing said. Now `login` answers its length rule `err denied`, as a
+  wrong passphrase (`passwd`'s rule likewise: it stopped the Users
+  app's script on an empty current passphrase). The form catches empty
+  fields itself, and Enter in the name field goes on to the
+  passphrase. Each refusal is said when the form opens again, in one
+  sentence that never says which was wrong, with the name kept, the
+  passphrase field emptied and the keyboard in it. One script serves
+  the machine and the drills: `gui-session.msh` is gone, and the
+  drills' front doors run `screen-login.msh` given `words: [once]` (a
+  new unit key: a unit script's `$args`). Init: `restart: { period: S
+  }` refills a budget after a life of S seconds (budgets were the
+  boot's), and `instead: NAME` starts a unit in the place of one out
+  of restarts. `gui-screen` is `{ max: 5, period: 60 }` with `instead:
+  gui-screen-down`, a plain page that says signing in is not
+  available (the first boot's setup names it too). The serial shell's
+  passphrase buffer was 128 bytes against the manager's 256. Gate
+  row `firstboot` drills all of it: empty fields, a wrong passphrase,
+  a name too long, an unknown name, the screen ending and coming
+  back, the down page. DESIGN, "The sign-in screen stays up, and
+  comes back".
 
 - ✅ **The display's vertical blank by interrupt (2026-12-12; drilled
   on the model, NOT YET RUN ON THE BOARD).** The user's option A: the

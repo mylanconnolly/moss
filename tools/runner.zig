@@ -4670,7 +4670,7 @@ fn gsessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         const ok = std.mem.indexOf(u8, content, "usersvc: session opened for alice") != null and
             std.mem.indexOf(u8, content, "gui: session ok who=alice") != null;
         if (ok) break;
-        if (std.mem.indexOf(u8, content, "gui: session failed") != null) {
+        if (std.mem.indexOf(u8, content, "gui: sign-in refused") != null) {
             reportFailure(spec.name, "the GUI credentials did not authenticate a real session", log_path);
             return false;
         }
@@ -4708,14 +4708,70 @@ fn firstbootDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "usersvc: the first user, an administrator: ada", 1, "the setup form made no user", spec, polls)) return false;
     if (!try waitLogN(log_path, "init: step done: first-boot-drill", 1, "the setup program did not end once the user was made", spec, polls)) return false;
     if (!try waitLogN(log_path, "gui: ready", 2, "the login form never followed the setup", spec, polls)) return false;
-    for ([_][]const u8{ "ada", "ada-pass" }) |text| {
-        if (!q.typeText(text)) return sfail(spec, log_path, "type into the login form");
-        sleepMs(100);
-        _ = q.sendKey("tab");
+    // The login screen (scripts/screen-login.msh, the Pi's) and what a
+    // person gets wrong at it. On the Pi, 2026-12-12, Enter in the name
+    // field with the passphrase empty ended the screen for good. Each
+    // mistake is said on the form, which stays up (no `gui: closed`
+    // until a sign-in is sent), and nothing typed ends the script.
+    const says = "gui: the form says: ";
+    const wrong = says ++ "That name and passphrase did not work. Try again.";
+    // Enter with nothing typed.
+    if (!keys(&q, &.{"ret"})) return sfail(spec, log_path, "press Enter in the empty name field");
+    if (!try waitLogN(log_path, says ++ "Type your name.", 1, "an empty name was not caught on the form", spec, polls)) return false;
+    // A name, then Enter: that moves to the passphrase field (it is not
+    // a sign-in), so a second Enter, in the empty passphrase field,
+    // asks for the passphrase.
+    if (!q.typeText("ada")) return sfail(spec, log_path, "type the name");
+    if (!keys(&q, &.{"ret"}) or !keys(&q, &.{"ret"})) return sfail(spec, log_path, "press Enter twice");
+    if (!try waitLogN(log_path, says ++ "Type your passphrase.", 1, "Enter in the name field did not go on to an empty passphrase, or that was not caught", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "gui: closed") != 1) return sfail(spec, log_path, "keep the form up through empty fields (only the setup's window has closed)");
+    // A wrong passphrase: refused, and said on the form when it opens
+    // again, with the name kept and the keyboard in an emptied
+    // passphrase field...
+    if (!q.typeText("not-her-pass") or !keys(&q, &.{"ret"})) return sfail(spec, log_path, "type a wrong passphrase");
+    if (!try waitLogN(log_path, "gui: sign-in refused (denied); asking again", 1, "a wrong passphrase was not refused and asked again", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: ready", 3, "the form did not come back after a wrong passphrase", spec, polls)) return false;
+    if (!try waitLogN(log_path, wrong, 1, "the form did not say the passphrase was not right", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/firstboot-refused.ppm");
+    // ...so the passphrase alone, typed now, signs her in.
+    if (!q.typeText("ada-pass") or !keys(&q, &.{"ret"})) return sfail(spec, log_path, "type the passphrase after the refusal");
+    if (!try waitLogN(log_path, "usersvc: session opened for ada", 1, "the user the setup made could not sign in (the name was not kept, or the passphrase field not emptied)", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: session ok who=ada", 1, "the login screen did not see the session end", spec, polls)) return false;
+    // The screen ends with the session (`once`): init starts it again,
+    // as it does the Pi's, and it comes back.
+    if (!try waitLogN(log_path, "init: unit died; restarted it (one-for-one): first-login-drill", 1, "init did not start the login screen again when it ended", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: ready", 4, "the login screen did not come back", spec, polls)) return false;
+    // A name longer than any account's (17 bytes and more): `login`'s
+    // length rule, which stopped the Pi's screen, is a refusal like a
+    // wrong passphrase, and says the same.
+    if (!q.typeText("adaaaaaaaaaaaaaaaaaaaa") or !keys(&q, &.{"tab"}) or !q.typeText("ada-pass") or !keys(&q, &.{"ret"})) return sfail(spec, log_path, "type a name too long");
+    if (!try waitLogN(log_path, "gui: sign-in refused (denied); asking again", 2, "a name too long was not refused and asked again", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: ready", 5, "the form did not come back after a name too long", spec, polls)) return false;
+    if (!try waitLogN(log_path, wrong, 2, "the form did not say a name too long was not right", spec, polls)) return false;
+    // A name with no account: the same sentence, never which was wrong.
+    if (!keys(&q, &.{"shift-tab"}) or !q.chord("ctrl", "u") or !q.typeText("nobody") or !keys(&q, &.{"tab"}) or !q.typeText("ada-pass") or !keys(&q, &.{"ret"})) return sfail(spec, log_path, "type a name with no account");
+    if (!try waitLogN(log_path, "gui: sign-in refused (denied); asking again", 3, "a name with no account was not refused and asked again", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: ready", 6, "the form did not come back after a name with no account", spec, polls)) return false;
+    if (!try waitLogN(log_path, wrong, 3, "the form did not say a name with no account was not right", spec, polls)) return false;
+    if (!keys(&q, &.{"shift-tab"}) or !q.chord("ctrl", "u") or !q.typeText("ada") or !keys(&q, &.{"tab"}) or !q.typeText("ada-pass") or !keys(&q, &.{"ret"})) return sfail(spec, log_path, "sign in on the screen that came back");
+    if (!try waitLogN(log_path, "usersvc: session opened for ada", 2, "ada could not sign in on the screen that came back", spec, polls)) return false;
+    // That end spends the budget (`restart: { max: 1 }`): init leaves
+    // the screen down and starts the page that says so in its place.
+    if (!try waitLogN(log_path, "init: starting in its place, as its unit file says: first-login-down", 1, "init did not start the down page in the login screen's place", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: ready", 7, "the down page never rendered", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/firstboot-down.ppm");
+    // Closing it ends the drill (`once`; essential).
+    if (!q.chord("meta_l", "w")) return sfail(spec, log_path, "close the down page");
+    return true;
+}
+
+/// Keys pressed one after another, a beat apart, as a hand would.
+fn keys(q: *Qmp, names: []const []const u8) bool {
+    for (names) |k| {
+        const ok = if (std.mem.eql(u8, k, "shift-tab")) q.chord("shift", "tab") else q.sendKey(k);
+        if (!ok) return false;
         sleepMs(100);
     }
-    _ = q.sendKey("ret");
-    if (!try waitLogN(log_path, "usersvc: session opened for ada", 1, "the user the setup made could not sign in", spec, polls)) return false;
     return true;
 }
 
@@ -7167,7 +7223,7 @@ fn gisessionDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         polls.* += 1;
         const content = readLog(log_path);
         if (std.mem.indexOf(u8, content, "msh: up, serving the console") != null) break;
-        if (std.mem.indexOf(u8, content, "gui: session failed") != null) {
+        if (std.mem.indexOf(u8, content, "gui: sign-in refused") != null) {
             reportFailure(spec.name, "the login did not open an interactive session", log_path);
             return false;
         }

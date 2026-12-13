@@ -17,6 +17,15 @@ window: its three dots are grey and do nothing, what you type into it
 reaches no other program, and only the system can put one up, so a
 program cannot imitate it to collect your passphrase.
 
+Enter in the name field moves to the passphrase field. A field left
+empty is pointed out on the form. A name and passphrase that do not
+work are refused with one sentence, which never says which of the two
+was wrong; the form comes back with the name still in it and the
+passphrase field empty, ready for the passphrase again. If the screen
+itself stops, the system starts it again. If it keeps stopping, a page
+says that signing in is not available, and restarting the machine
+tries again.
+
 To leave, open the **Moss** menu at the left end of the top bar:
 
 | Item | What it does |

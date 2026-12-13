@@ -625,8 +625,11 @@ fn signIn() void {
         while (true) usys.sleepMs(60_000);
     }
     var name: [16]u8 = undefined;
-    var pass: [128]u8 = undefined;
-    var again: [128]u8 = undefined;
+    // A passphrase is 1 to 256 bytes, as the session manager takes it.
+    // These held 128 until 2026-12-12: a longer one was cut short here
+    // and never matched.
+    var pass: [256]u8 = undefined;
+    var again: [256]u8 = undefined;
     defer @memset(&pass, 0);
     defer @memset(&again, 0);
     while (true) {

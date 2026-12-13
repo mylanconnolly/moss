@@ -2,7 +2,8 @@
 # gui-guishell login form, handing the session to usersvc-browser.
 {
   image:     mshrun
-  script:    scripts/gui-session.msh
+  script:    scripts/screen-login.msh
+  words:     [once]
   grant:     [log, bootfs]
   budget:    { user: 24mb }
   profiles:  [browser]

@@ -143,7 +143,13 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     if (is(u8, name, "passwd")) {
         const old = args[0].str;
         const new = args[1].str;
-        if (old.len == 0 or old.len > 256 or new.len == 0 or new.len > 256) return it.fail("passwd: a passphrase is 1 to 256 bytes", .{});
+        // What was typed is answered, not a stop (an empty current
+        // passphrase in the Users app's form stopped its script, and
+        // its window went with it, until 2026-12-12):
+        // no passphrase has another length, so an `old` of one is a
+        // wrong one, and a `new` of one cannot be made.
+        if (old.len == 0 or old.len > 256) return try it.mkResult(false, .{ .str = "denied" });
+        if (new.len == 0 or new.len > 256) return try it.mkResult(false, .{ .str = "refused" });
         defer @memset(buf[0..1024], 0);
         return try ask(it, .{ .passwd = .{ .old = word(0, buf, old), .new = word(512, buf, new) } });
     }

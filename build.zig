@@ -402,7 +402,7 @@ pub fn build(b: *std.Build) void {
     const firstboot_test = b.option(
         bool,
         "firstboot-test",
-        "Run the first-boot drill: on a volume with no user the setup program makes the first one at its form, and the login after it signs that user in (profile=firstboot)",
+        "Run the first-boot drill: on a volume with no user the setup program makes the first one at its form; the login screen after it shows what was typed wrong and stays up, comes back when it ends, and signs that user in (profile=firstboot)",
     ) orelse false;
     const passform_test = b.option(
         bool,
@@ -1055,7 +1055,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/gui-term.msh",           "conf/units/gui-tshell.msh",
         "conf/units/gui-login.msh",          "scripts/gui-login.msh",
         "conf/units/gui-tlogin.msh",         "scripts/gui-tlogin.msh",
-        "conf/units/gui-session.msh",        "scripts/gui-session.msh",
+        "conf/units/gui-session.msh",        "scripts/screen-down.msh",
         "scripts/screen-login.msh",          "scripts/first-boot.msh",
         "conf/units/first-boot.msh",         "conf/units/first-boot-drill.msh",
         "conf/units/first-login-drill.msh",  "conf/units/usersvc-first.msh",
@@ -1163,6 +1163,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/screen.msh",             "conf/units/screen-term.msh",
         "conf/units/usersvc-screen.msh",     "conf/units/gui-screen.msh",
         "conf/units/usbhid-drill.msh",       "conf/units/usbhid-drill-mouse.msh",
+        "conf/units/gui-screen-down.msh",    "conf/units/first-login-down.msh",
     }) |f| {
         // A board's build ships no users: its first is made at the
         // login screen (conf/system-machine.msh says why).

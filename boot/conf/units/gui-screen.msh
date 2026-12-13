@@ -3,6 +3,16 @@
 # machine runs (scripts/screen-login.msh), started when the first
 # boot's setup has ended (first-boot), so there is someone to sign in
 # as. Not essential: the serial console is what the boot stands on.
+#
+# But it is the machine's only graphical way in, so it is started
+# again when it ends: nothing typed ends it (the script answers every
+# refusal on the form), so an end is a fault, and the restart re-wires
+# it to a display server or session manager that was itself started
+# again. The budget refills: five deaths in a row, each within a
+# minute of its start, is a crash loop, and then init starts
+# gui-screen-down in its place, which says so on the screen. Until
+# 2026-12-12 it had no restarts at all, and one refusal by `login`
+# left the Pi's monitor with a pointer and no way in.
 {
   image:    mshrun
   script:   scripts/screen-login.msh
@@ -10,6 +20,8 @@
   budget:   { user: 24mb }
   profiles: [serial]
   after:    first-boot
+  restart:  { max: 5, period: 60 }
+  instead:  gui-screen-down
   give: [
     { tag: display, unit: screen }
     { tag: font, unit: fontsvc }

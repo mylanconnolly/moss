@@ -199,6 +199,18 @@ const Unit = struct {
     gives: [max_gives]Give = undefined,
     ngives: usize = 0,
     max_restarts: u64 = 0,
+    /// `restart: { period: S }`: a life that lasted S seconds earns
+    /// the budget back, so `max` counts deaths in a row that each came
+    /// within S seconds of their start (a crash loop), not every death
+    /// since the boot. 0: the budget is the boot's, and never refills.
+    restart_period_ms: u64 = 0,
+    /// When it was last started (`usys.nowMs`), for `restart_period_ms`.
+    started_ms: u64 = 0,
+    /// `instead: NAME`: out of restarts and left down, init starts that
+    /// unit in its place, once: what the machine shows when the thing
+    /// it stood on cannot be brought back (the sign-in screen's "it
+    /// stopped" page). Chosen in the unit file, said in the log.
+    instead: []const u8 = "",
     /// Eager under these profiles (bit per shared.BootProfile).
     profiles: u128 = 0,
     essential: bool = false,
@@ -651,9 +663,11 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     }
     if (r.get("restart")) |rs| {
         if (rs == .record) {
-            if (rs.record.get("max")) |m| u.max_restarts = @intCast(int(m) orelse 0);
+            if (rs.record.get("max")) |m| u.max_restarts = @intCast(@max(int(m) orelse 0, 0));
+            if (rs.record.get("period")) |p| u.restart_period_ms = @as(u64, @intCast(@max(int(p) orelse 0, 0))) * 1000;
         }
     }
+    if (r.get("instead")) |a| u.instead = poolDup(str(a) orelse "");
     if (r.get("profiles")) |pl| {
         if (pl == .list) for (pl.list) |item| {
             const pn = str(item) orelse continue;
@@ -680,6 +694,25 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (r.get("guard")) |a| u.guard = poolDup(str(a) orelse "");
     if (r.get("guard_note")) |a| u.guard_note = poolDup(str(a) orelse "");
     if (r.get("script")) |sc| u.script = poolDup(str(sc) orelse "");
+    // `words: [word, ...]`: words for the script (its `$args`), after
+    // the path, NUL-separated as a shell hands a script its words.
+    if (r.get("words")) |al| if (al == .list and u.script.len > 0) {
+        var line: [256]u8 = undefined;
+        var n: usize = 0;
+        if (u.script.len <= line.len) {
+            @memcpy(line[0..u.script.len], u.script);
+            n = u.script.len;
+            for (al.list) |item| {
+                const w = str(item) orelse continue;
+                if (n + 1 + w.len > line.len) break;
+                line[n] = 0;
+                @memcpy(line[n + 1 .. n + 1 + w.len], w);
+                n += 1 + w.len;
+            }
+            const d = poolDup(line[0..n]);
+            if (n > u.script.len and d.ptr != @as([*]const u8, &line)) u.script = d;
+        }
+    };
     if (r.get("install")) |e| u.install = e.asBool();
     if (r.get("partitions")) |e| u.partitions = e.asBool();
     if (r.get("early")) |e| u.early = e.asBool();
@@ -1202,6 +1235,7 @@ fn activate(u: *Unit) bool {
     }
     u.up = true;
     u.stopped = false;
+    u.started_ms = usys.nowMs();
     if (u.certify != null and !certifyFinish(u)) {
         warnLine("init: certification failed for unit ", u.name);
     }
@@ -2074,6 +2108,9 @@ fn superviseDeaths() void {
             _ = usys.capDrop(u.control_cap);
             u.control_cap = 0;
         }
+        // A life that lasted its period earns the budget back: what is
+        // counted is a crash loop, not a machine that has run for months.
+        if (u.restart_period_ms != 0 and usys.nowMs() -| u.started_ms >= u.restart_period_ms) u.restarts = 0;
         if (u.essential) {
             warnLine("init: essential unit exited; shutting down: ", u.name);
             shutdown(st.data[1]);
@@ -2092,6 +2129,7 @@ fn superviseDeaths() void {
                 if (u.restarts >= u.max_restarts) {
                     warnLine("init: step failed and is out of tries; what waits on it is not started: ", u.name);
                     letGo(u);
+                    startInstead(u);
                     continue;
                 }
                 u.restarts += 1;
@@ -2131,6 +2169,7 @@ fn superviseDeaths() void {
             }
             letGo(u);
             tellFailure(u, true);
+            startInstead(u);
             continue;
         }
         u.restarts += 1;
@@ -2140,6 +2179,18 @@ fn superviseDeaths() void {
         }
         tellFailure(u, false);
     }
+}
+
+/// A unit left down out of restarts that names one to run `instead`:
+/// that one is started, once, and the log says so. What it is is the
+/// unit file's choice (the sign-in screen's names a page that says the
+/// screen stopped), never a quiet stand-in chosen here.
+fn startInstead(u: *Unit) void {
+    if (u.instead.len == 0) return;
+    const alt = unitByName(u.instead) orelse return warnLine("init: no such unit to start in its place: ", u.instead);
+    if (alt.up or alt.done) return;
+    warnLine("init: starting in its place, as its unit file says: ", alt.name);
+    if (!ensureUp(alt)) warnLine("init: could not start in its place: ", alt.name);
 }
 
 /// The system is going down: every unit is destroyed, and then init

@@ -137,7 +137,7 @@ a real board, fetch its blob (`tools/fetch-rpi5-dtb.sh`) and
 
 **A unit** (anything init starts): a file `boot/conf/units/<name>.msh` —
 an mshl record with `image`, optional `arg`/`budget` (`kobj`, `user`,
-`cpu` in permille of a core or `"25%"`)/`cores` (a partition)/`grant`/`restart`,
+`cpu` in permille of a core or `"25%"`)/`cores` (a partition)/`grant`/`restart` (`{ max: N, period: S }`: a life of S seconds refills it)/`instead` (the unit started in its place when it is out of restarts)/`words` (a `script`'s `$args`),
 `give` lines (`{ tag: device, device: blk }`, `{ tag: disk, unit: blk }`,
 `{ tag: disk, unit: blk-parts, part: 1 }` for one partition of a disk,
 `{ tag: devreset, unit: soc-reset, reset: 43 }` for one reset line (as `pin:` and `clock:` are one pin and one clock),

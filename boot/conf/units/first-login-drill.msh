@@ -1,14 +1,26 @@
 # What follows the first boot's setup in its drill (profile firstboot):
-# the front door's login form (scripts/gui-session.msh), started when
-# the setup has ended. The drill signs in as the user the setup made.
+# the machine's login screen (scripts/screen-login.msh, the one the
+# Pi's monitor shows), started when the setup has ended. The drill
+# types what a person gets wrong (empty fields, a name too long, a
+# wrong passphrase, a name with no account) and sees each said on the
+# form, then signs in as the user the setup made.
+#
+# One sign-in each life (`once`), and not essential: its end after the
+# session is the screen going away, which init answers as it answers
+# the Pi's (gui-screen), by starting it again. The drill signs in once
+# more on the screen that came back; at that end the budget is spent,
+# and init starts first-login-down in its place (`instead:`), whose
+# end is the drill's.
 {
-  image:     mshrun
-  script:    scripts/gui-session.msh
-  grant:     [log, bootfs]
-  budget:    { user: 24mb }
-  profiles:  [firstboot]
-  essential: true
-  after:     first-boot-drill
+  image:    mshrun
+  script:   scripts/screen-login.msh
+  words:    [once]
+  grant:    [log, bootfs]
+  budget:   { user: 24mb }
+  profiles: [firstboot]
+  after:    first-boot-drill
+  restart:  { max: 1 }
+  instead:  first-login-down
   give: [
     { tag: display, unit: compositor }
     { tag: font, unit: fontsvc }

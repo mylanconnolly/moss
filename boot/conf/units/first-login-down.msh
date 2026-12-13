@@ -1,0 +1,17 @@
+# The first-boot drill's "sign-in is down" page (scripts/screen-down.msh,
+# what gui-screen-down shows on the Pi): started by init in the place of
+# first-login-drill once that is out of restarts. Given `once`, closing
+# it ends it, and it is essential: the drill ends with it.
+{
+  image:     mshrun
+  script:    scripts/screen-down.msh
+  words:     [once]
+  grant:     [log, bootfs]
+  budget:    { user: 16mb }
+  essential: true
+  give: [
+    { tag: display, unit: compositor }
+    { tag: font, unit: fontsvc }
+    { tag: buf, shm: 1 }
+  ]
+}

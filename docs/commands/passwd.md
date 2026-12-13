@@ -23,7 +23,9 @@ A wrong `old` is answered after a pause of two seconds.
 | `old` | The passphrase as it is now. 1 to 256 bytes. |
 | `new` | The passphrase to change to. 1 to 256 bytes. |
 
-A passphrase outside those lengths stops the line.
+A passphrase outside those lengths is an answer, not a stop: an `old`
+of another length is `err denied`, as a wrong one is, and a `new` of
+another length is `err refused`.
 
 ## Answers
 

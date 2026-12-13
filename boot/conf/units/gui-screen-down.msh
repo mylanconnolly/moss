@@ -1,0 +1,17 @@
+# What the firmware's screen shows when its sign-in screen is down for
+# good (scripts/screen-down.msh): started by init in gui-screen's place
+# once that unit is out of restarts (its `instead:`), and never else. A
+# plain window: the screen's display server and the font, and nothing
+# that signs anyone in.
+{
+  image:   mshrun
+  script:  scripts/screen-down.msh
+  grant:   [log, bootfs]
+  budget:  { user: 16mb }
+  restart: { max: 3, period: 60 }
+  give: [
+    { tag: display, unit: screen }
+    { tag: font, unit: fontsvc }
+    { tag: buf, shm: 1 }
+  ]
+}

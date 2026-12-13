@@ -2,7 +2,8 @@
 # node 1): the login form, handing the session to usersvc-webfab.
 {
   image:     mshrun
-  script:    scripts/gui-session.msh
+  script:    scripts/screen-login.msh
+  words:     [once]
   grant:     [log, bootfs]
   budget:    { user: 24mb }
   profiles:  [webfab]

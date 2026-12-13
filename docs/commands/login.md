@@ -25,7 +25,9 @@ session, which runs a shell on it. A console is handed over once.
 | `name` | The user's name. 1 to 16 bytes. |
 | `pass` | The passphrase. 1 to 256 bytes. |
 
-Both must be strings of those lengths, or the line stops.
+Both must be strings. A name or a passphrase of another length is
+answered `err denied`, as a wrong one is: no account has it, and a
+login screen shows the refusal and asks again rather than stopping.
 
 ## Answers
 
@@ -38,13 +40,15 @@ does not say which, and it comes after a pause of two seconds.
 is free, the user's home is already open, or the session failed to
 start. Both are strings.
 
-The line fails when the session manager does not answer.
+The line fails when the session manager does not answer: that is a
+fault, not a refusal, and a login screen run by init ends on it and is
+started again, wired to the session manager that came back.
 
 ## Examples
 
 ```msh
 login alice "alice-pass"
-match (login $creds.user $creds.pass) { ok $s => (log ("session ended who=" + $s.who)); err $e => (log ("sign-in failed: " + $e)) }
+match (login $creds.user $creds.pass) { ok $s => (log ("session ended who=" + $s.who)); err $e => (log ("sign-in refused: " + $e)) }
 while true { match (login $user $pass) { ok _ => nothing; err $e => (note $e) } }
 ```
 

@@ -131,8 +131,13 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value) mshl.Error!
     if (args.len != 2 or args[0] != .str or args[1] != .str) return it.fail("login: NAME and PASS (strings) expected", .{});
     const user = args[0].str;
     const pass = args[1].str;
+    // What was typed is answered, never a stop: a name or a passphrase
+    // of a length no account has is refused as a wrong one is, so a
+    // login screen shows it and asks again. Until 2026-12-12 this
+    // stopped the line, and the Pi's sign-in screen with it, for an
+    // Enter pressed in the name field with the passphrase still empty.
     if (user.len == 0 or user.len > 16 or pass.len == 0 or pass.len > 256) {
-        return it.fail("login: a name is 1..16 bytes and a passphrase 1..256", .{});
+        return try errResult(it, "denied");
     }
     if (!ensureBuf()) return it.fail("login: cannot attach a buffer to the session manager", .{});
 

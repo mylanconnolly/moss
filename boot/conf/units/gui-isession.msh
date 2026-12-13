@@ -6,7 +6,8 @@
 # Same script as gsession; only the console give differs.
 {
   image:     mshrun
-  script:    scripts/gui-session.msh
+  script:    scripts/screen-login.msh
+  words:     [once]
   grant:     [log, bootfs]
   budget:    { user: 24mb }
   profiles:  [gisession]

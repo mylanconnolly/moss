@@ -1,0 +1,36 @@
+# What the screen shows when the sign-in screen is down for good: init
+# started it again as often as its unit allows (gui-screen's restart
+# budget, `restart: { max: 5, period: 60 }`: five deaths in a row each
+# within a minute of its start), and then started this in its place
+# (`instead: gui-screen-down`). The first boot's setup names it too:
+# out of tries, the sign-in screen that waits on it never starts.
+# Without it the monitor would show a pointer and nothing to do with
+# it.
+#
+# A plain window in the system's look. It asks for nothing and holds
+# nothing: no session manager, no token. Closed, it opens again; given
+# `once` (the first-boot drill's unit, first-login-down) closing it
+# ends it, and that ends the drill.
+log "screen-down: what signs people in on this screen is down for good; saying so on it"
+
+def show [] {
+  gui {
+    init:  { }
+    title: "moss"
+    view: (fn [state] {
+        {
+          kind: "column"
+          children: [
+            { kind: "label", role: "title", text: "Signing in is not available" }
+            { kind: "label", wrap: true, text: "What signs people in on this screen stopped, and could not be started again." }
+            { kind: "label", wrap: true, muted: true, text: "Restart the machine to try again. The serial console still works, and its log says what went wrong." }
+          ]
+        }
+      })
+    update: (fn [state, ev] { $state })
+  }
+}
+
+let once = ($args | any { $it == "once" })
+show
+while (not $once) { show }

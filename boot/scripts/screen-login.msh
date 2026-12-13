@@ -1,10 +1,29 @@
-# The front door of a machine with a monitor (unit gui-screen): the
-# login screen, for as long as the machine runs. gui-session.msh is one
-# sign-in and one session, which is what a drill wants; this goes round.
+# The front door: the login screen, for as long as the machine runs
+# (unit gui-screen, on the Raspberry Pi 5's monitor). Given the word
+# `once` (`words: [once]` in a drill's unit) it is one sign-in and one
+# session, and then it ends, which is what a drill's front door wants
+# (units gui-guishell, gui-session, first-login-drill and the rest).
+# One script for both, so every drill that signs in signs in through
+# the screen the machine shows.
 #
 # There is someone to sign in as by the time this runs: the first
 # boot's setup (scripts/first-boot.msh) ends before it starts. The form
 # is a trusted surface: nothing else can draw one like it.
+#
+# Nothing typed here ends it. An empty field is caught in the form,
+# which says what is missing and stays up; Enter in the name field
+# goes on to the passphrase, as Tab does. What the session manager
+# refuses (a wrong passphrase, a name with no account, a name or a
+# passphrase of a length no account has) is said on the form when it
+# opens again, with the name kept, the passphrase cleared and the
+# keyboard in the passphrase field. One sentence for all of them: the
+# screen never says whether the name or the passphrase was wrong.
+# (On the Pi, 2026-12-12, Enter in the name field with the passphrase
+# empty sent both to `login`, whose length rule then stopped the
+# script; the screen was gone for good and the monitor showed a
+# pointer.) A fault that does end it (the display or the session
+# manager gone) is init's to mend: the unit is started again, and
+# re-wired to what came back.
 
 # The time shown before anyone signs in is the SYSTEM's: there is no
 # user yet, so the zone and the locale are the system's defaults (the
@@ -66,37 +85,90 @@ def date-now [] {
   }
 }
 
-def sign-in [] {
-  let zone = (system-time "screen")
-  let creds = (gui {
-      init:    { user: "", pass: "", done: false }
-      title:   "moss"
-      trusted: true
-      tick:    1000
-      view: (fn [state] {
-          {
-            kind: "column"
-            children: [
-              { kind: "label", role: "title", text: (clock-now $zone) }
-              { kind: "label", muted: true, text: (date-now) }
-              { kind: "label", text: "sign in to moss" }
-              { kind: "field", id: "user", label: "user" }
-              { kind: "field", id: "pass", label: "pass", secret: true }
-              { kind: "button", id: "login", label: "sign in", variant: "primary" }
-            ]
-          }
-        })
-      update: (fn [state, ev] {
-          match $ev.id {
-            "login" => { { user: $ev.fields.user, pass: $ev.fields.pass, done: true } }
-            _ => $state
-          }
-        })
-    })
-  match (login $creds.user $creds.pass) {
-    ok $s => { log ("gui: session ended who=" + $s.who) }
-    err $e => { log ("gui: sign-in failed: " + $e) }
+# What the form says when it opens again after a refusal. `denied` is
+# every wrong name and passphrase alike; `refused` is a session that
+# could not be opened (none free, the home already open somewhere).
+def refusal [why] {
+  match $why {
+    "refused" => "Signing in is not possible just now. Try again in a moment."
+    _ => "That name and passphrase did not work. Try again."
   }
 }
 
-while true { sign-in }
+# A note for the form, said in the log too (a drill reads it there).
+def say [state, note, at] {
+  log ("gui: the form says: " + $note)
+  $state | merge { note: $note, at: $at }
+}
+
+# One showing of the form. It answers the name and the passphrase with
+# `done` true, or `done` false if the window went without them. `note`
+# is said above the button; `name` is put in the name field, and with
+# one there the keyboard starts in the passphrase field.
+def sign-in-form [zone, note, name] {
+  if $note != "" { log ("gui: the form says: " + $note) }
+  gui {
+    init:    { user: $name, pass: "", note: $note, at: (if $name == "" { "user" } else { "pass" }), done: false }
+    title:   "moss"
+    trusted: true
+    tick:    1000
+    view: (fn [state] {
+        {
+          kind: "column"
+          children: [
+            { kind: "label", role: "title", text: (clock-now $zone) }
+            { kind: "label", muted: true, text: (date-now) }
+            { kind: "label", text: "sign in to moss" }
+            { kind: "field", id: "user", label: "user", value: $name, submit: "next", focus: ($state.at == "user") }
+            { kind: "field", id: "pass", label: "pass", secret: true, focus: ($state.at == "pass") }
+            { kind: "label", wrap: true, text: $state.note }
+            { kind: "button", id: "login", label: "sign in", variant: "primary" }
+          ]
+        }
+      })
+    update: (fn [state, ev] {
+        let user = $ev.fields.user
+        let pass = $ev.fields.pass
+        match $ev.id {
+          "next" => (if $user == "" { say $state "Type your name." "user" } else { $state | merge { note: "", at: "pass" } })
+          "login" => (if $user == "" {
+              say $state "Type your name and your passphrase." "user"
+            } else {
+              if $pass == "" {
+                say $state "Type your passphrase." "pass"
+              } else {
+                { user: $user, pass: $pass, note: "", at: "pass", done: true }
+              }
+            })
+          _ => $state
+        }
+      })
+  }
+}
+
+let once = ($args | any { $it == "once" })
+let zone = (system-time "gui")
+let note = ""
+let name = ""
+let going = true
+while $going {
+  let creds = (sign-in-form $zone $note $name)
+  if $creds.done {
+    match (login $creds.user $creds.pass) {
+      ok $s => {
+        log ("gui: session ok who=" + $s.who)
+        let note = ""
+        let name = ""
+        let going = (not $once)
+        # The session's top bar put its user's zone and locale in force
+        # and took them out at sign-out: the system's again.
+        if $going { let zone = (system-time "gui") }
+      }
+      err $e => {
+        log ("gui: sign-in refused (" + $e + "); asking again")
+        let note = (refusal $e)
+        let name = $creds.user
+      }
+    }
+  }
+}

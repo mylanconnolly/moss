@@ -172,7 +172,10 @@ The remaining keys: `arg` (the program's personality word), `budget`
 (`kobj`, `user`, `cpu` as permille of a core or `"25%"`), `cores` (a
 partition reserved for the unit alone), `grant` (`log`, `spawner`,
 `bootfs`, `introspect`, `clock` — the right to set the wall clock),
-`restart: { max: N }`, `profiles`,
+`restart: { max: N, period: S }` (`period`: a life of S seconds earns
+the budget back), `instead` (the unit started in this one's place
+when it is out of restarts), `words` (words for a unit's `script`, its `$args`),
+`profiles`,
 `essential`, `oneshot`, `after`, `node` (`node: boot`: the program's
 node id is the boot's, `node=N` in the boot arguments, 1 by default —
 its `arg` becomes role | node << 8, and its `certify` names this
@@ -338,7 +341,11 @@ failed.
 - **Supervision numbers**: backoff is `sleep(restarts)` ticks, and a
   tick is 100 ms; `restart: { max: N }` is the budget (the demo services
   use 5, `rngd` 5). A unit with no `restart` key has budget 0 and stays
-  down after its first death. The flap drill's budget is 3 and its
+  down after its first death. Without `period` the budget is the
+  boot's and never refills; with it, a death more than `period`
+  seconds after the unit's start sets the count back to 0, so the
+  budget bounds a crash loop and not a machine's months (the sign-in
+  screen, gui-screen: `{ max: 5, period: 60 }`). The flap drill's budget is 3 and its
   escalation code 77.
 - **Certification** (`certify: { root, node, gossip, spawn, state }`):
   before `go`, init reads the node's identity seed from
