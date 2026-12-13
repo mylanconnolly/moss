@@ -1011,7 +1011,7 @@ messages.
 {a: 1}
 > (str null) == ""
 true
-> fn [x, y] { $x }
+> fn [x, y] { $x + $y }
 <fn fn [x, y]>
 > ok 5
 5

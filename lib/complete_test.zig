@@ -70,6 +70,27 @@ test "complete: a command's position offers the language, the text's functions a
     try std.testing.expect(r.total > 250);
 }
 
+test "complete: a session's own names, typed lines ago (the shell's)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [2048]u8 = undefined;
+    const session = [_]cmp.Session{ .{ .name = "total" }, .{ .name = "tidy-up", .function = true }, .{ .name = "count" } };
+    // After `$`: every name the session holds, once each (a name the
+    // line binds too is the line's).
+    var r = try completeAt(a, "echo $to^", .{ .session = &session });
+    try std.testing.expectEqualStrings("total:variable", labels(r, &buf));
+    try std.testing.expectEqualStrings("bound in this session", r.items[0].doc);
+    r = try completeAt(a, "let total = 2; echo $to^", .{ .session = &session });
+    try std.testing.expectEqualStrings("total:variable", labels(r, &buf));
+    try std.testing.expect(std.mem.startsWith(u8, r.items[0].doc, "let total = 2"));
+    // Where a command goes: the session's functions, before the builtins.
+    r = try completeAt(a, "ti^", .{ .session = &session });
+    try std.testing.expectEqualStrings("tidy-up:function", labels(r, &buf)[0.."tidy-up:function".len]);
+    r = try completeAt(a, "cou^", .{ .session = &session });
+    for (r.items) |c| try std.testing.expect(!std.mem.eql(u8, c.label, "count") or c.kind != .function);
+}
+
 test "complete: names in scope, where they are bound" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

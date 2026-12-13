@@ -943,7 +943,13 @@ fn edComplete(_: *anyopaque, before: []const u8, word: []const u8, first: bool, 
             .program => storePrograms(&program_list, &program_names),
             else => &.{},
         };
-        if (C.complete(fba.allocator(), src, src.len, .{ .programs = programs, .filter = .{ .ctx = undefined, .has = shellHas } })) |r| switch (r.context) {
+        // The session's own names (`def`s and `let`s typed on earlier
+        // lines live in the interpreter, not in this line's text).
+        var held: [mshl.max_vars]mshl.Interp.SessionName = undefined;
+        var session: [mshl.max_vars]mosslib.complete.Session = undefined;
+        const names = interp.sessionNames(&held);
+        for (names, session[0..names.len]) |h, *o| o.* = .{ .name = h.name, .function = h.function };
+        if (C.complete(fba.allocator(), src, src.len, .{ .programs = programs, .session = session[0..names.len], .filter = .{ .ctx = undefined, .has = shellHas } })) |r| switch (r.context) {
             .command, .variable, .program => {
                 // The line editor replaces its whole word (split at
                 // spaces): what of it is before the library's word (a

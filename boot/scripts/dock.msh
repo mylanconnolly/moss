@@ -15,7 +15,7 @@ let final = (gui {
           ]
         }
       })
-    update: (fn [state, ev] {
+    update: (fn [_state, ev] {
         launch $ev.unit
         { open: $ev.unit }
       })

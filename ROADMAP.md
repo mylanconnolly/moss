@@ -249,14 +249,27 @@ no 3D GPU work yet):
    checks with in place of its own list, and that the Editor's checker
    checks and completes unit files from (a document in a `conf/units/`,
    `conf/session/` or `conf/sessiongui/` folder, by the path the broker
-   reports; the request says so); mshls completes their keys too. Stage
-   left: **D** the deeper lints and the unified lint library, with
-   tools/mshlint.zig moved onto it (it runs on tree-sitter today, which
-   does not run inside moss), and mshls's hover and definition with it
-   (a unit key's summary on hover belongs there).
-   Left from B: the shell completes from the line only (not the
-   session's own `def`s and `let`s, which live in its interpreter);
-   record fields after `$r.`; a checker that hangs is said after 4 s
+   reports; the request says so); mshls completes their keys too.
+   **Stage D done 2026-12-13** (Landed: "The lint is one library, in
+   the Editor too"): `lib/lint.zig` on mshl's own parser (spans from
+   `mshl.parseSpans`), every rule mshlint had carried over (the ones
+   the parser now refuses left to it) and the deeper ones added as far
+   as each can be sure (unbound, used before its `let`, unused `let`
+   and parameter with `_` meaning unused, arity of the file's `def`s
+   and the language's verbs, unreachable arms, a written-out shape a
+   `match` does not cover, duplicate keys in patterns and shapes);
+   mshlint, mshls (diagnostics with rule codes, hover, definition,
+   symbols, a unit key's line on hover) and the Editor's checker run
+   it; the Editor counts errors and warnings and F8 visits both; the
+   shell's Tab completes the session's own `def`s and `let`s.
+   What is left of item 4: record fields after `$r.` (not started);
+   host commands' arity (the command index carries no signatures); the
+   formatter is still on the tree-sitter grammar, and with it mshls's
+   formatting and the grammar's own highlight queries (the lint and
+   everything inside moss are not); a module a file `use`s is read by
+   the host tool only (the checker holds no capability to read one,
+   and none was given).
+   Left from B: a checker that hangs is said after 4 s
    but holds the worker until it is stopped (no way for the Editor to
    stop it: that is init's, and its `again` end asks for nothing else).
    Left from C: unit names after `unit:`, `after:`, `not_with:`,
@@ -6392,6 +6405,62 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The lint is one library, in the Editor too (2026-12-13).**
+  Queued item 4, stage D, as the owner decided: one lint library for
+  the host tool and the OS, and the deeper lints on it.
+  `lib/lint.zig` (`lint.For(mshl)`, freestanding, everything in the
+  caller's arena) walks the interpreter's own tree: the parser, given
+  a span table (`mshl.parseSpans`; the interpreter's own parse pays a
+  null test per node), records each node's bytes, and a name in a node
+  is a slice of the source, so its place is its address. A problem has
+  bytes, a severity, a stable rule name and one sentence. Carried over
+  from mshlint with the same verdicts: unbound and used-before-let,
+  unused `let` in a function, typed `let` against a literal, arity of
+  the file's `def`s and the verbs' signatures, both a piped value and
+  an argument, a literal that cannot be the parameter, `return`/
+  `break`/`continue`, a `def` shadowing a builtin, a block that does
+  something before a stage that stops (modules read through the
+  host's `Options.modules`), an endless `range`, an arm after a
+  catch-all. Left to the parser, which refuses them now: duplicate
+  record keys, a `match` without a shape that is not exhaustive, a
+  parameter twice, a `def` of the language's own word, a chained
+  comparison, `$x` bare in a string, an operator without its spaces.
+  New: a parameter nothing reads (and a name starting `_` meant
+  unused), a `let`'s own value reading its name, an arm with a literal
+  (or an `ok`/`err`) an earlier unguarded arm takes, a written-out
+  shape a `match` does not cover (the interpreter's own `uncovered`,
+  run before the match does; a `$shape` is left to it), duplicate keys
+  in record patterns and shapes; a name called as a command counts as
+  read; a `def` bound twice is not judged for arity. A walk that
+  passes 256 levels (a chain of 20,000 `+`s) stops with a warning, at
+  160 KB of stack in ReleaseSafe. mshlint is the library plus files,
+  modules and the unit table (its tree-sitter dependence gone; the
+  session shell's store check moved into `shared/units.zig`, so the
+  Editor has it too); mshls takes its diagnostics (with the rule as
+  the code), hover, definition and symbols from it, and a unit key's
+  line on hover. The Editor's checker runs it on a text that parses
+  (its memory reset after the parse); the Editor counts errors and
+  warnings in the status line, logs each mark under its test flag, and
+  F8 says which it reached. The shell's Tab offers the session's own
+  names (`Interp.sessionNames`). No capability added or widened, no
+  kernel change. Found by the new rules: 13 handler parameters in
+  boot/'s pages that nothing read (`view: fn [state]`, `update: fn
+  [state, ev]`, `def with [state, ...]`), now `_`-named; a docs
+  example (`fn [x, y] { $x }`) that read one of two. Found on the way:
+  `match` arms in a function answering a `range` were taken for a
+  value made whole (a one-stage pipeline is the statement's, not a
+  bracket's). Cost: 129 KB in 5,000 lines in about 31 ms (ReleaseSafe,
+  host) and 7.6 MB of the checker's 12 MB. Tests: every rule with its
+  negatives, the analysis, the bounds, every `.msh` under boot/ and
+  lib/msh/ and the documentation's transcripts clean
+  (`lib/lint_test.zig`); the tool's output, unit files and a module
+  from disk; mshls's codes and unit-key hover; the session's names in
+  completion; the `editor` drill (an unused `let` a warning at its
+  name, `$nme` an error at its bytes, one of each, F8 to both, gone
+  when the lines go, the document's digest after reopening) and the
+  `shell` drill (Tab on a `let` and a `def` of earlier lines). DESIGN,
+  "The lint is one library".
 
 - ✅ **The Editor knows unit files (2026-12-12).** Queued item 4,
   stage C, as the owner decided: one shared key list and set of

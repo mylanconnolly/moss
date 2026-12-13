@@ -14,7 +14,10 @@
 //!     because the line being typed is almost never a whole program and
 //!     a parse that stops at the first refusal would know nothing;
 //!   * programs on the store: handed in by the caller (`Options.programs`),
-//!     who holds the capability that lists them.
+//!     who holds the capability that lists them;
+//!   * names a shell's session holds (`def`s and `let`s typed on earlier
+//!     lines, in its interpreter): handed in by the shell
+//!     (`Options.session`, from `mshl.Interp.sessionNames`).
 //!
 //! A unit file completes from its own table (`unit`, given
 //! shared/units.zig): the keys of the record the cursor is in (a give's
@@ -109,8 +112,18 @@ pub const Filter = struct {
     has: *const fn (ctx: *const anyopaque, name: []const u8) bool,
 };
 
+/// A name a shell's session has bound (`mshl.Interp.sessionNames`): what
+/// the text being completed cannot show, since it was typed lines ago.
+pub const Session = struct {
+    name: []const u8,
+    /// Its value is a function: offered where a command goes too.
+    function: bool = false,
+};
+
 pub const Options = struct {
     programs: []const Program = &.{},
+    /// The names the session holds (the shell's; empty elsewhere).
+    session: []const Session = &.{},
     filter: ?Filter = null,
     /// At most this many candidates are kept (the best, by `narrow`'s
     /// order); `Result.total` says how many matched.
@@ -148,6 +161,11 @@ pub const script_names = [_]Implicit{
 pub fn implicitDoc(name: []const u8) ?[]const u8 {
     for (implicit_names ++ script_names) |i| if (std.mem.eql(u8, i.name, name)) return i.doc;
     return null;
+}
+
+fn has(items: []const Candidate, label: []const u8) bool {
+    for (items) |c| if (std.mem.eql(u8, c.label, label)) return true;
+    return false;
 }
 
 /// A command's entry in the index, by name.
@@ -716,6 +734,9 @@ pub fn For(comptime mshl: type) type {
                         if (b.kind == .def) continue; // called by name, not `$`
                         try out.append(a, .{ .label = b.name, .kind = .variable, .doc = an.describe(b) });
                     }
+                    for (opts.session) |sn| if (!has(out.items, sn.name)) {
+                        try out.append(a, .{ .label = sn.name, .kind = .variable, .doc = "bound in this session" });
+                    };
                 },
                 .command => {
                     const an = try analyze(a, src);
@@ -723,6 +744,9 @@ pub fn For(comptime mshl: type) type {
                         if (b.kind != .def) continue;
                         try out.append(a, .{ .label = b.name, .kind = .function, .doc = an.describe(b) });
                     }
+                    for (opts.session) |sn| if (sn.function and !has(out.items, sn.name)) {
+                        try out.append(a, .{ .label = sn.name, .kind = .function, .doc = "a function of this session" });
+                    };
                     for (&index.forms) |*f| {
                         // Operators and literals do not start a stage;
                         // `not` does.

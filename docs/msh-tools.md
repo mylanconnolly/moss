@@ -10,34 +10,45 @@ have said when the line ran: a variable that was never set, a `match`
 that misses a case, a misspelt key in a unit file. **mshls** is a
 language server: it puts all of that inside an editor as you type.
 
-They are built from one description of the syntax, so they agree with
-each other, and they treat scripts, unit files and settings files
+The linter reads msh with the interpreter's own parser, through a
+library (`lib/lint.zig`) that moss's Editor runs too, so what it says
+is about the program the interpreter would run. The grammar and the
+formatter are a second description of the syntax, held to the first by
+the tests. All of them treat scripts, unit files and settings files
 alike, because those are all the same notation (see
 [Data](msh-data.md)).
 
-None of them runs inside moss. They are host programs, built with the
-rest of the tree, and the repository's own tests hold every `.msh`
-file in it to them.
+The four are host programs, built with the rest of the tree, and the
+repository's own tests hold every `.msh` file in it to them. Inside
+moss, the Editor gives the linter's findings as you type (see [the
+desktop guide](desktop.md#editor)).
 
 ## How it works
 
-### One grammar, three tools
+### Two readings of one syntax
 
 ```mermaid
 flowchart TD
-  G["tools/tree-sitter-mshl/grammar.js\nthe syntax, written once"] -- "tree-sitter generate" --> P["src/parser.c\ngenerated, and committed"]
-  P --> E["an editor:\nhighlighting and structure"]
-  P --> T["tools/mshtree.zig\nthe parser, for the tools"]
-  T --> F["mshfmt\nlayout"]
-  T --> L["mshlint\nscopes, bindings, checks"]
+  M["lib/mshl.zig\nthe interpreter's parser"] --> LL["lib/lint.zig\nscopes, bindings, rules"]
+  LL --> L["mshlint\nfiles, modules, unit files"]
+  LL --> K["the Editor's checker\n(inside moss)"]
   L --> S["mshls\ndiagnostics, hover, definition,\nsymbols, completion"]
+  G["tools/tree-sitter-mshl/grammar.js\nthe syntax, for editors"] -- "tree-sitter generate" --> P["src/parser.c\ngenerated, and committed"]
+  P --> E["an editor:\nhighlighting and structure"]
+  P --> T["tools/mshtree.zig\nthe parser, for the formatter"]
+  T --> F["mshfmt\nlayout"]
   F --> S
 ```
 
+The linter is the lint library (`lib/lint.zig`) on the interpreter's
+own parser in `lib/mshl.zig`, which is what decides what a line
+means: the parser hands it every node with the bytes it came from
+(`mshl.parseSpans`). The same library runs in the Editor's checker
+inside moss, where no C runtime is.
+
 The grammar is a [tree-sitter](https://tree-sitter.github.io/)
-grammar. It is a second description of the language: the first is the
-interpreter's own parser in `lib/mshl.zig`, which is what decides
-what a line means. The grammar is written to make the same decisions:
+grammar, for editors on the host and for the formatter. It is a second
+description of the language, written to make the parser's decisions:
 
 - a stage that begins with a bare word is a command and its
   arguments; one that begins with a variable followed by arguments
@@ -115,23 +126,29 @@ status is 1 if there was any. `NAME` gives standard input a path, for
 the messages and for the checks that depend on where a file lives.
 
 A finding is an **error** when the line would fail if it ran, and a
-**warning** when it would run but probably not as meant.
+**warning** when it would run but probably not as meant. Each has a
+rule's name (`mshls` gives it as the diagnostic's code), and a rule
+says nothing when it cannot be sure: a missed problem costs less than
+a false one.
 
-| Check | Kind | What it finds |
+| Rule | Kind | What it finds |
 |---|---|---|
-| syntax | error | A file that does not parse, and where: `syntax error at ...`, `syntax error: missing ...`. |
-| unbound | error | `$x` that nothing binds: no `let x`, parameter, `for x`, pattern, or implicit name (`$it`, `$in`, `$acc`, `$req`) in any enclosing scope. Also `$x` used before its `let` in the same scope. |
-| typed let | error | A literal that cannot be what its `let` says: `let x: int = "hi"`. Only a literal against a single plain type; anything less certain is left to the interpreter. |
-| match | error | A `match` that is not exhaustive by the interpreter's rule, and an arm after a catch-all, which can never be reached. |
-| call | error | A function of the file's own given the wrong number of arguments; a verb of the language given too few or too many, both a piped value and an argument where it takes one or the other, or a literal that cannot be what the parameter is (`first "two"`, `map 5`). |
-| def | error | A parameter named twice; a `def` named with one of the language's own words (`if`, `let`, `match`). |
-| no such word | error | `return`, `break` or `continue` used as a command: the language has none of them. |
-| comparison | error | A comparison chained to another: `a < b < c`. |
-| unused | warning | A `let` inside a function that nothing reads. |
-| record | warning | The same key twice in one record. |
-| def | warning | A `def` whose name is a built-in's. |
-| lazy block | warning | A `map`, `filter` or `skip-while` whose block does something, feeding a stage that stops early. |
-| endless | warning | A `range` with no end that is asked for whole. |
+| syntax | error | A file that does not parse, and where: the interpreter's own refusals, each with the bytes it is about. Among them, because the parser refuses them: a record key given twice, a `match` with no shape that is not exhaustive, a parameter named twice, a `def` named with one of the language's own words, a comparison chained (`a < b < c`), `$x` in a string without braces, an operator without its spaces. The other rules wait for a file that parses. |
+| unbound | error | `$x` that nothing binds: no `let x`, parameter, `for x`, pattern, or implicit name (`$it`, `$in`, `$acc`, `$req`, and the script's `$args`) in any enclosing scope. |
+| used-before-let | error | `$x` before its `let` in the same scope, its own `let`'s value included (`let x = $x + 1` with no `x` before it). |
+| let-shape | error | A literal that cannot be what its `let` says: `let x: int = "hi"`. Only a literal against a single plain type. |
+| unreachable-arm | error | A `match` arm that an earlier arm always takes first: one after a catch-all, the same literal twice, an `ok 5` after `ok _`. |
+| match-uncovered | error | `match v: S { ... }` whose arms do not cover `S`, when `S` is written out (no `$shape`); the message is the interpreter's, `the arms do not cover symlink`. |
+| arity | error | A function of the file's own given the wrong number of arguments; a verb of the language given too few or too many. |
+| input-twice | error | A verb that takes its value from the pipe or as an argument, given both: `"x" \| len 3`. |
+| argument-kind | error | A literal that cannot be what the verb's parameter is: `first "two"`, `map 5`. |
+| no-such-word | error | `return`, `break` or `continue` used as a command: the language has none of them. |
+| unused | warning | A `let` or a parameter inside a function that nothing reads. A name that starts with `_` is meant unused. |
+| shadows-builtin | warning | A `def` whose name is a built-in's. |
+| duplicate-key | warning | The same key twice in a record pattern or a record shape. |
+| lazy-effect | warning | A `map`, `filter` or `skip-while` whose block does something, feeding a stage that stops early. |
+| endless-range | warning | A `range` with no end that is asked for whole. |
+| too-deep | warning | The program nests deeper than the lint follows (256 levels of its tree, as a long chain of operators makes): it stopped there. |
 | unit | error or warning | In a unit file, by the unit table init reads it with: a key init does not read, a value of the wrong kind or outside its set, a give with nothing to give. An error where init refuses the unit file (or the give fails), a warning where it reads on without that part. |
 
 Some of these need saying more exactly.
@@ -140,26 +157,52 @@ Some of these need saying more exactly.
 `while`, `try` or a `match` arm is not: it binds in the scope round
 it, as it does when it runs. Order matters only within one scope:
 `def f { $x }` may be written above `let x`, because `f` runs later,
-so a name bound anywhere in an enclosing scope counts.
+so a name bound anywhere in an enclosing scope counts. A `let` inside
+an `if` binds the name for what follows, though the `if` may not have
+run: the lint cannot know, and says nothing.
+
+**Names from outside.** What runs a script binds `$args` (the words
+after its path) and the pipeline's `$in`; a block argument gets `$it`,
+`reduce`'s block `$acc`, a `serve` handler `$req`. These count as
+bound everywhere. A script sourced at a prompt also sees the session's
+own names, which the lint cannot see: such a script is reported as
+using names it does not bind.
 
 **Strings.** A variable inside a string is a use of it. For a dotted
 one, `"${r.status}"`, the variable is `r`; the fields are not checked.
-A `$` and a name without braces (`"hi $who"`) is an error, as it is to
-the interpreter.
 
-**Operators.** An operator without a space on each side (`$a -1`,
-`$a >2`) and a `-` with a space after it where it negates (`- $a`) are
-errors: the interpreter refuses each, and the grammar alone would read
-them as arithmetic.
+**Unused.** Inside a function (a `def`, a `fn`, a block argument), a
+`let` or a parameter nothing reads is a warning. A function handed to
+something that calls it with a fixed number of arguments (a page's
+`view: fn [state] { ... }`, `reduce`'s block) may not need them all:
+name the one it does not need with a leading `_` (`fn [_state, ev]`).
+A file's top-level `let`s are what a module exports (see
+[Modules](msh-modules.md)), so they are never reported. A name the
+file calls as a command (`f 1` where `let f = fn ...`) is read by it.
 
 **Calls.** The lint knows how many arguments a function takes when
-the function is a `def` in the same file, and what a verb of the
-language takes from the language's own signatures (the ones
-`signature NAME` shows). It says nothing about a host's command, a
-function from a module, or a name bound with `let`: those it cannot
+the function is a `def` in the same file that nothing else in its
+scope binds again, and what a verb of the language takes from the
+language's own signatures (the ones `signature NAME` shows). It says
+nothing about a host's command (the command index carries no
+signatures, and which commands a script has depends on what runs it),
+a function from a module, or a name bound with `let`: those it cannot
 see the shape of. A literal is checked only where it cannot be right
 whatever else is true: quoted text where a count goes, a number or
 text where a function goes.
+
+**Match.** The parser itself refuses a `match` without a shape that is
+not exhaustive (it needs an unguarded catch-all, `_` or `$name`, or
+both `ok _` and `err _`, or both `true` and `false`). With a shape
+written out, `match $t: dir | file | link { ... }`, which arms cover it
+is decidable before it runs, and the lint asks the interpreter's own
+rule: a word needs its literal, `bool` both literals, `result` both
+sides, a record shape record patterns that cover each of its cases.
+With a `$shape` in it, it is known only where the match runs, and
+nothing is said. An arm is unreachable after an unguarded catch-all,
+after an unguarded arm with the same literal, or after an unguarded
+`ok _` (or `err _`) when it is an `ok` (or `err`) too; an arm with an
+`if` never takes another's place.
 
 **An endless range.** `range 5` counts from 5 without end, and a
 pipeline takes what it wants of it. Asked for whole it never
@@ -169,7 +212,7 @@ one only after a verb that wants every item (`range 0 | sort | first
 3`). It is not given when the pipeline is what a function answers,
 since whoever calls the function may take only some; when a `for`
 walks it, which is a loop that is meant to go on; or when a stage is
-a command the lint does not know.
+a command the lint does not know, or not a command at all.
 
 **A block that does something.** A pipeline is
 [pulled from its end](msh-pipelines.md#when-the-work-is-done), so
@@ -202,6 +245,7 @@ not an error here and is simply not looked into. Only the function's
 own body and the module's other functions it calls are read. A
 function reached through a name is followed one step: `let f =
 $m.tidy` or `let f = fn [x] { rm $x }`, then `$f $it` or `f $it`.
+Inside moss (the Editor) no module is read.
 
 **What it does not find.** These would run wrong or fail, and the
 lint says nothing of them today:
@@ -214,23 +258,13 @@ lint says nothing of them today:
   above.
 - An unknown command. Any word may be a host's command, so a typing
   mistake in a command's name is found when it runs.
-- A parameter, or a `for`'s variable, that nothing reads.
+- A `for`'s variable or a pattern's name that nothing reads, and a
+  function that is never called.
 - A function that reads `$in` twice, which walks a pipeline twice.
 - A function handed in as an argument and called there: what it does
   is not followed into the function it was given to.
 - A function whose last statement is a pipeline with a block that
   does something, when it is the caller that stops early.
-
-**Unused, but not at the top.** A file's top-level `let`s are what a
-module exports (see [Modules](msh-modules.md)), so they are never
-reported as unused.
-
-**Match.** The rule is the interpreter's: a `match` is exhaustive when
-it has an unguarded catch-all arm (`_` or `$name`), or both `ok _` and
-`err _`, or both `true` and `false`. An arm with an `if` never counts.
-A `match` whose subject carries a shape (`match $t: dir | file { ...
-}`) is not judged here: the interpreter checks its arms against the
-shape where the `match` runs.
 
 **Unit files.** A file under `conf/units/`, `conf/session/` or
 `conf/sessiongui/` must be one record, and is checked against the unit
@@ -261,10 +295,11 @@ a unit file the same way, by its folder, from the same table.
 output. An editor that starts it for `.msh` files gets:
 
 - **diagnostics** as you type: the linter's findings, errors as
-  errors and warnings as warnings;
+  errors and warnings as warnings, each with its rule as the code;
 - **hover** on a `$name` or a command's name: the `let` line that
   bound it, a `def`'s header, what an implicit name such as `$it` is,
-  or a built-in's signature;
+  or a built-in's signature; in a unit file, on a key, the unit
+  table's line for it;
 - **go to definition**: from a use to its binding;
 - **document symbols**: the file's `def`s and `let`s;
 - **completion**: by where the cursor is, from the same library the
@@ -281,10 +316,11 @@ A script is small, and that is cheap.
 
 ### Building and setting up
 
-The three tools need the tree-sitter runtime library on the host:
-`brew install tree-sitter` on macOS, the distribution's `tree-sitter`
-package on Linux, or `-Dtree-sitter=PREFIX` to say where it is (a
-prefix with `include/` and `lib/`).
+mshfmt, and mshls (which formats with it), need the tree-sitter
+runtime library on the host: `brew install tree-sitter` on macOS, the
+distribution's `tree-sitter` package on Linux, or `-Dtree-sitter=PREFIX`
+to say where it is (a prefix with `include/` and `lib/`). mshlint
+needs nothing but the tree.
 
 | Command | Does |
 |---|---|
@@ -313,12 +349,12 @@ see [the desktop guide](desktop.md#editor)), so what it shows as a
 string, a comment or a variable is what `msh` will read as one. Its
 classes are coarser than the grammar's highlight queries (a word is a
 command by where it stands, not by a parse). Its problems come from
-the interpreter's own parser (`mshl.check`) and its completion from
-`lib/complete.zig`, both run in a domain of their own (the msh
-checker) so that nothing they meet can cost an unsaved edit; a unit
-file is also checked and completed against the unit table there, as
-the linter checks it. The deeper lints here (unused names, arity, a
-`match` that misses a case) are not in the Editor yet.
+the interpreter's own parser (`mshl.check`) and then the linter's
+library (`lib/lint.zig`: every rule above but `unit` and a module's
+reading), and its completion from `lib/complete.zig`, all run in a
+domain of their own (the msh checker) so that nothing they meet can
+cost an unsaved edit; a unit file is checked and completed against
+the unit table there instead, as the linter checks it.
 
 ## In detail
 
@@ -327,11 +363,14 @@ the linter checks it. The deeper lints here (unused names, arity, a
   `queries/highlights.scm` is the highlighting; `test/corpus/` holds
   the recorded parses (`data.txt`, `match.txt`, `pipelines.txt`,
   `statements.txt`). `tools/mshtree.zig` wraps the generated parser
-  for the three tools.
-- **The linter's analysis is the server's.** `mshlint.analyze`
-  resolves every reference to its binding; hover and definition in
-  `mshls` are read from that, and its diagnostics are the linter's
-  own, under the source name `mshlint`. Completion is
+  for the formatter. `lib/lint.zig` is the lint library, its tests
+  `lib/lint_test.zig` (run by `zig build test`, which also holds every
+  `.msh` under `boot/` and `lib/msh/` and the documentation's
+  transcripts to it).
+- **The linter's analysis is the server's.** `lint.For(mshl).analyze`
+  resolves every reference to its binding; hover, definition and
+  symbols in `mshls` are read from that, and its diagnostics are the
+  linter's own, under the source name `mshlint`. Completion is
   `lib/complete.zig`'s, which reads scopes from the lexer instead, so
   a line being typed that does not parse yet still completes.
 - **Commands and their summaries** come from the command reference:
@@ -362,22 +401,23 @@ the linter checks it. The deeper lints here (unused names, arity, a
   a plain type in a `let`, a wrong shape is found by the interpreter,
   when the function is called.
 - **A lone `-` as an argument is not read by the grammar.** `echo a
-  - b` runs, and the tools report a syntax error on it. Quote it.
+  - b` runs, and the formatter reports a syntax error on it (the
+  linter reads it as the interpreter does). Quote it.
 - **A field inside a string is not checked.** `"${r.statsu}"` is the
   interpreter's to refuse.
 - **A bare word or number as a `match` subject with a shape** keeps
   its colon in one token, so `match dir: dir | file { ... }` is read
-  by the interpreter and not by the grammar. Put the subject in a
-  variable or in parentheses.
-- **Unused is only reported inside functions**, and only for `let`.
-  An unused parameter or a function that is never called is not
-  reported.
-- **Nothing runs inside moss.** The system's own editor does not
-  colour msh, and there is no `fmt` or `lint` command at a moss
-  prompt.
+  by the interpreter (and the linter) and not by the grammar. Put the
+  subject in a variable or in parentheses for the formatter.
+- **Unused is only reported inside functions**, and only for a `let`
+  or a parameter. A function that is never called is not reported.
+- **There is no `fmt` or `lint` command at a moss prompt.** The
+  Editor shows the linter's findings; the formatter is the host's.
 - **Two descriptions of one syntax** can disagree on a line nobody
-  has written yet. The tests catch every case that is in the tree; a
-  new construct needs the grammar changed with the interpreter.
+  has written yet: the grammar (the formatter, an editor's colours)
+  and the interpreter's parser (the linter, moss). The tests catch
+  every case that is in the tree; a new construct needs the grammar
+  changed with the interpreter.
 
 ## Dig deeper
 
@@ -386,8 +426,9 @@ the linter checks it. The deeper lints here (unused names, arity, a
   programs](msh-scripts.md), where it runs.
 - `tools/README.md`: editor setup. `tools/tree-sitter-mshl/README.md`:
   regenerating and testing the grammar.
-- Source: `tools/mshtree.zig`, `tools/mshfmt.zig`,
-  `tools/mshlint.zig`, `tools/mshls.zig`; the build steps are in
-  `build.zig` under "The mshl tools".
+- Source: `lib/lint.zig` (the rules), `tools/mshtree.zig`,
+  `tools/mshfmt.zig`, `tools/mshlint.zig`, `tools/mshls.zig`; the
+  build steps are in `build.zig` under "The mshl tools". HACKING,
+  "Adding a lint rule".
 - `lib/mshl.zig`: the interpreter, whose grammar comment at the top
   is the authority the tree-sitter grammar follows.

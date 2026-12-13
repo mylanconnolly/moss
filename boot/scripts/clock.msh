@@ -83,7 +83,7 @@ def start-timer [secs, state] {
 # --- the pages: each the same height (`lines`), so the window that is
 # sized around the first is right for every one, at every text scale.
 
-def clock-page [state] {
+def clock-page [_state] {
   match (now-rec) {
     nothing => [{ kind: "label", wrap: true, text: "This machine does not know the time yet." }]
     $n => [

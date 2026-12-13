@@ -382,18 +382,43 @@ and the top of `user/shell.zig`); run the interpreter's tests with
 the *syntax* also changes `tools/tree-sitter-mshl/grammar.js`, with a
 corpus entry for it (`tree-sitter generate && tree-sitter test`; record
 a new tree with `tree-sitter test -u` and read it before trusting it),
-and then `zig build fmt-test lint-test ls-test` — the tools compile
-the generated parser in (`tools/mshtree.zig`), so a grammar change is a
-formatter, lint and language-server change, and every `.msh` under
-`boot/` must still come out unchanged and clean (a new spacing rule means running
+and then `zig build fmt-test lint-test ls-test` — the formatter
+compiles the generated parser in (`tools/mshtree.zig`), so a grammar
+change is a formatter change, and every `.msh` under `boot/` must still
+come out unchanged (a new spacing rule means running
 `zig-out/bin/mshfmt` over the tree and reading the diff; a new kind of
 token needs its `Leaf.Kind` and a `needSpace` rule, and a test in
-`tools/mshfmt.zig`; a new binding form or scope needs `collect`/`check`
-in `tools/mshlint.zig`, and the server's hover/definition/completion
-follow from its `Analysis` — a new binding kind needs a line in
-`describe`). The implicit names a block gets (`it`, `in`, `acc`, `req`) are
-`lib/complete.zig`'s list, which the lint and mshls read: a host that
-calls a block with new names adds them there.
+`tools/mshfmt.zig`). The lint reads the interpreter's own tree, so a
+new `Node` variant is a new arm in `lib/lint.zig`'s `eachKid` (the
+switch is exhaustive: the build says so), a new binding form or scope
+a line in its `collect` and `check`, and the server's
+hover/definition/symbols follow from its `Analysis` (a new binding
+kind needs a line in mshls's `describe`). A node the lint must place
+(a refusal's bytes are `syntax`'s, but a rule's are the node's) needs
+its span: `mk` records the token taken last, `cover(n, start)` a node
+made of several. The implicit names a block gets (`it`, `in`, `acc`,
+`req`) are `lib/complete.zig`'s list, which the lint and mshls read: a
+host that calls a block with new names adds them there.
+
+**Adding a lint rule** (`lib/lint.zig`): a name in `Rule` (stable: the
+language server gives it as a diagnostic's code), a line in the
+module's comment and in docs/msh-tools.md's table, and the check
+itself, in `checkHere` for one node (or `functionScope`/`unused` for a
+scope's names), reporting with `l.report(span, severity, rule, ...)`
+at the narrowest bytes that are the problem (a name's own, by
+`nameSpan`/`varSpan`; a node's, by `spanOf`). An error is what fails
+where the line runs; a warning what runs but probably not as meant.
+The rule says nothing when it cannot be sure: a name the file binds
+twice, a host's command, a `$shape`, anything only running would show.
+Host tests in `lib/lint_test.zig` with both kinds of case, the
+negatives most (shadowing, closures, names from outside); then `zig
+build test`, whose tests lint every `.msh` under `boot/` and
+`lib/msh/` and the documentation's transcripts clean (a finding there
+is a real mistake to fix, or a page showing the rule on purpose, listed
+in `shown_on_purpose`), and `zig build lint-test`. The Editor's checker
+and mshls run it with nothing more; keep it inside the walk's bounds
+(`max_walk`, the arena handed in) and away from anything a host must
+give (a module is read only through `Options.modules`).
 
 **Adding a unit file key** is the table first, then init. Every key a
 unit file may have, the kind of value it takes, its closed set of words

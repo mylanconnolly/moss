@@ -67,7 +67,7 @@ def dcol-of [sort] {
 }
 
 # The state with one field changed; everything else carried.
-def with [state, tab, sort, sel, confirm, note] {
+def with [_state, tab, sort, sel, confirm, note] {
   { tab: $tab, sort: $sort, sel: $sel, confirm: $confirm, note: $note }
 }
 

@@ -405,6 +405,12 @@ fn checkAnswered(ans: *const checker.Answer) bool {
         } else {
             const m = &tab.marks.slice()[0];
             log("editor: problems {d} first={d}:{d} {s}", .{ tab.marks.count, m.line + 1, m.col + 1, m.text() });
+            const c = markCounts(&tab.marks);
+            log("editor: marks errors={d} warnings={d} {s}", .{ c.errors, c.warnings, tab.title() });
+            // Each of the first few, where it is (line:col-endcol, by byte).
+            for (tab.marks.slice()[0..@min(tab.marks.count, 8)]) |*mk| {
+                log("editor: mark {d}:{d}-{d} {s} {s}", .{ mk.line + 1, mk.col + 1, if (mk.end == std.math.maxInt(usize)) 0 else mk.end + 1, if (mk.severity == .err) "error" else "warning", mk.text() });
+            }
         }
     }
     return true;
@@ -776,8 +782,16 @@ fn popPointer(x: usize, y: usize) bool {
     }
     return true;
 }
-/// F8 / Shift F8: the caret to the next or previous problem, said in the
-/// status line.
+/// How many errors and warnings a tab's marks hold.
+fn markCounts(marks: *const ml.diag.Marks) struct { errors: usize, warnings: usize } {
+    var e: usize = 0;
+    for (marks.slice()) |*m| {
+        if (m.severity == .err) e += 1;
+    }
+    return .{ .errors = e, .warnings = marks.count - e };
+}
+/// F8 / Shift F8: the caret to the next or previous problem, error or
+/// warning, said in the status line.
 fn gotoProblem(forward: bool) void {
     if (!diagnosing()) return status("Problems are shown for msh documents.");
     if (!checker.available()) return status("This Editor has no msh checker: problems are not shown.");
@@ -791,8 +805,9 @@ fn gotoProblem(forward: bool) void {
     active.ed.setCursor(.{ .line = line, .col = col }, false);
     reveal();
     var b: [200]u8 = undefined;
-    status(std.fmt.bufPrint(&b, "Problem {d} of {d}, line {d}: {s}", .{ marks.ordinal(i), marks.count, line + 1, m.text() }) catch "");
-    log("editor: problem {d}/{d} line {d}", .{ marks.ordinal(i), marks.count, line + 1 });
+    const kind = if (m.severity == .err) "error" else "warning";
+    status(std.fmt.bufPrint(&b, "Problem {d} of {d}, line {d} ({s}): {s}", .{ marks.ordinal(i), marks.count, line + 1, kind, m.text() }) catch "");
+    log("editor: problem {d}/{d} line {d} {s}", .{ marks.ordinal(i), marks.count, line + 1, kind });
 }
 fn publishMenu() void {
     const menu = shared.menus;
@@ -925,10 +940,22 @@ fn render() void {
     const read_only = if (selected_document) |d| d.read_only else false;
     // The caret line's problem comes first: what is wrong where you are.
     var said: [160]u8 = undefined;
-    const problem: []const u8 = if (!diagnosing()) "" else if (active.marks.onLine(active.ed.cursor.line)) |m|
+    const here: []const u8 = if (!diagnosing()) "" else if (active.marks.onLine(active.ed.cursor.line)) |m|
         (std.fmt.bufPrint(&said, "{s}: {s}   ·   ", .{ if (m.severity == .err) "Error" else "Warning", m.text() }) catch "")
     else
         "";
+    // Then how many of each the document has: F8 visits both.
+    var with_counts: [240]u8 = undefined;
+    const problem: []const u8 = if (!diagnosing() or active.marks.count == 0) here else blk: {
+        const c = markCounts(&active.marks);
+        var w: std.Io.Writer = .fixed(&with_counts);
+        w.writeAll(here) catch {};
+        if (c.errors > 0) w.print("{d} error{s}", .{ c.errors, if (c.errors == 1) "" else "s" }) catch {};
+        if (c.errors > 0 and c.warnings > 0) w.writeAll(", ") catch {};
+        if (c.warnings > 0) w.print("{d} warning{s}", .{ c.warnings, if (c.warnings == 1) "" else "s" }) catch {};
+        w.writeAll("   ·   ") catch {};
+        break :blk w.buffered();
+    };
     // The cursor line's terminator is named when it is not LF: a file
     // that mixes them (HL7: CR between segments) shows which is which.
     const eol: []const u8 = switch (active.ed.buffer.eolAt(active.ed.cursor.line)) {

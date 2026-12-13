@@ -92,7 +92,7 @@ let final = (gui {
           ]
         }
       })
-    update: (fn [state, ev] {
+    update: (fn [_state, ev] {
         match $ev.item {
           "Log Out" => { { note: "logging out", done: true } }
           "Restart" => {

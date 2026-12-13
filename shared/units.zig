@@ -873,6 +873,25 @@ pub fn Reader(comptime mshl: type) type {
                         }
                     }
                 };
+                // A shell in a session holds the home as its whole
+                // filesystem, so the home's img/ is its only store unless
+                // it is handed the system's: without `{ tag: store,
+                // session: true }` it cannot `run` a program, `use` a
+                // module or `install` one (the Terminal, 2026-12-10). A
+                // system shell holds the volume, whose img/ is the store.
+                if (c.opts.session) if (r.get("image")) |img| if (img == .str and std.mem.eql(u8, img.str, "shell")) {
+                    var has_store = false;
+                    if (r.get("give")) |g| if (g == .list) for (g.list) |item| {
+                        if (item != .record) continue;
+                        const t = item.record.get("tag") orelse continue;
+                        if (t == .str and std.mem.eql(u8, t.str, "store")) has_store = true;
+                    };
+                    if (!has_store) {
+                        const i = indexOf(r, "image").?;
+                        const s: Span = if (i < n.kids.len) n.kids[i].span else head;
+                        if (c.out.items.len < mshl.max_problems) try c.out.append(c.a, .{ .start = c.at(s).start, .end = c.at(s).end, .severity = .warn, .msg = "a session's shell without the system store cannot run programs: give it `{ tag: store, session: true }`" });
+                    }
+                };
                 if (c.opts.session) if (r.get("grant")) |g| if (g == .list) {
                     const gi = indexOf(r, "grant").?;
                     const gn: ?Node = if (gi < n.kids.len) n.kids[gi] else null;

@@ -44,7 +44,7 @@ let final = (gui {
     init:  { tick: 0 }
     title: "Disks"
     width: 720
-    view: (fn [state] {
+    view: (fn [_state] {
         let all = (match (disks) { ok $d => $d; err _ => nothing })
         let people = (user-list)
         {

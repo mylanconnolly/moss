@@ -8,6 +8,8 @@ pub const syntax = @import("syntax.zig");
 pub const diag = @import("diag.zig");
 /// Completion for msh (`complete.For(mshl)` is its analysis).
 pub const complete = @import("complete.zig");
+/// The msh lint (`lint.For(mshl)` is its analysis).
+pub const lint = @import("lint.zig");
 pub const edid = @import("edid.zig");
 pub const hvs = @import("hvs.zig");
 pub const ui = @import("ui.zig");
@@ -67,6 +69,8 @@ test {
     _ = diag;
     _ = complete;
     _ = @import("complete_test.zig");
+    _ = lint;
+    _ = @import("lint_test.zig");
     // The unit file table (shared/units.zig): only the host test module
     // gives lib/ the shared module.
     _ = @import("units_test.zig");

@@ -1,7 +1,8 @@
-//! mshls — the language server for mshl, on the same parser as mshfmt
-//! and mshlint (tools/mshtree.zig): diagnostics are the lint's, hover,
-//! go-to-definition and completion come from its scopes, formatting is
-//! the formatter's. LSP over stdio (Content-Length framing, JSON-RPC),
+//! mshls — the language server for mshl. Diagnostics are the lint's
+//! (lib/lint.zig through tools/mshlint.zig, unit files included), hover,
+//! go-to-definition and symbols come from the lint library's scopes, on
+//! mshl's own parser; completion is lib/complete.zig's; formatting is
+//! mshfmt's (the one part still on the tree-sitter grammar). LSP over stdio (Content-Length framing, JSON-RPC),
 //! whole-document sync — a script is small, and re-analysis is cheap.
 //!
 //!   initialize / initialized / shutdown / exit
@@ -21,9 +22,10 @@ const std = @import("std");
 const mshlint = @import("mshlint");
 const mshfmt = @import("mshfmt");
 const mshl = @import("mshl");
-const mshcomplete = @import("mshcomplete");
+const mshcomplete = @import("mshlintlib").complete;
 const shared = @import("shared");
 const Complete = mshcomplete.For(mshl);
+const Lint = mshlint.Lint;
 const json = std.json;
 
 const version = "0.1";
@@ -71,7 +73,7 @@ fn rangeOf(src: []const u8, start: usize, end: usize) Range {
 
 // ------------------------------------------------------------ messages
 
-const Diagnostic = struct { range: Range, severity: u8, source: []const u8 = "mshlint", message: []const u8 };
+const Diagnostic = struct { range: Range, severity: u8, source: []const u8 = "mshlint", code: []const u8 = "", message: []const u8 };
 const Location = struct { uri: []const u8, range: Range };
 const TextEdit = struct { range: Range, newText: []const u8 };
 const MarkupContent = struct { kind: []const u8 = "markdown", value: []const u8 };
@@ -210,12 +212,12 @@ pub const Server = struct {
 
     fn publish(s: *Server, a: std.mem.Allocator, uri: []const u8) DispatchError!void {
         const d = s.docs.get(uri) orelse return;
-        var an = try mshlint.analyze(a, uri, d.text);
-        defer an.deinit();
-        const out = try a.alloc(Diagnostic, an.diags.len);
-        for (an.diags, out) |dg, *o| o.* = .{
+        const diags = try mshlint.lint(a, uri, d.text);
+        const out = try a.alloc(Diagnostic, diags.len);
+        for (diags, out) |dg, *o| o.* = .{
             .range = rangeOf(d.text, dg.start, dg.end),
             .severity = if (dg.severity == .err) 1 else 2,
+            .code = dg.rule,
             .message = dg.msg,
         };
         try s.notify(a, "textDocument/publishDiagnostics", .{ .uri = uri, .diagnostics = out });
@@ -224,22 +226,35 @@ pub const Server = struct {
     // ----------------------------------------------------------- queries
 
     /// The binding under the cursor: a reference, or the definition itself.
-    fn bindingUnder(an: *const mshlint.Analysis, at: usize) ?*mshlint.Binding {
+    /// The lint library's reading of a document: its scopes and every
+    /// reference resolved.
+    fn analyze(a: std.mem.Allocator, uri: []const u8, text: []const u8) !Lint.Analysis {
+        return Lint.analyze(a, text, .{ .path = uri, .modules = mshlint.modules() });
+    }
+
+    fn bindingUnder(an: *const Lint.Analysis, at: usize) ?*Lint.Binding {
         return an.refAt(@intCast(at)) orelse an.bindingAt(@intCast(at));
     }
 
     fn hover(s: *Server, a: std.mem.Allocator, params: json.Value) DispatchError!?Hover {
         const d = try s.doc(params);
         const at = try position(params, d.text);
-        var an = try mshlint.analyze(a, d.uri, d.text);
-        defer an.deinit();
+        const an = try analyze(a, d.uri, d.text);
         const span = wordAt(d.text, at);
         if (bindingUnder(&an, at)) |b| {
             return .{ .contents = .{ .value = try describe(a, d.text, b) }, .range = rangeOf(d.text, span.start, span.end) };
         }
+        const word = d.text[span.start..span.end];
+        // In a unit file, a key: the unit table's line for it, in the
+        // record it is in (a give's key inside a give).
+        if (shared.units.isUnitPath(d.uri) and span.end < d.text.len and d.text[span.end] == ':') {
+            const place = shared.units.Reader(mshl).placeAt(d.text, span.start);
+            if (place.what == .key) if (place.shape) |shape| if (shape.find(word)) |k| {
+                return .{ .contents = .{ .value = try std.fmt.allocPrint(a, "`{s}` — {s}\n\nTakes {s}.", .{ k.name, k.summary, k.kind.says() }) }, .range = rangeOf(d.text, span.start, span.end) };
+            };
+        }
         // A builtin command's name: its signature, when it has one, and
         // its page's summary (the same line completion shows).
-        const word = d.text[span.start..span.end];
         for (mshl.builtin_names) |n| if (std.mem.eql(u8, n, word)) {
             const line = if (mshl.builtinSignature(n)) |sig| mshl.signatureText(a, n, sig) catch n else n;
             const summary = if (mshcomplete.command(n)) |e| e.summary else if (mshcomplete.form(n)) |f| mshcomplete.formDoc(f) else "";
@@ -248,7 +263,7 @@ pub const Server = struct {
         return null;
     }
 
-    fn describe(a: std.mem.Allocator, src: []const u8, b: *mshlint.Binding) ![]const u8 {
+    fn describe(a: std.mem.Allocator, src: []const u8, b: *Lint.Binding) ![]const u8 {
         return switch (b.kind) {
             .let, .for_ => try std.fmt.allocPrint(a, "```msh\n{s}\n```", .{firstLine(src[b.at..b.stmt_end])}),
             .def => blk: {
@@ -288,8 +303,7 @@ pub const Server = struct {
     fn definition(s: *Server, a: std.mem.Allocator, params: json.Value) DispatchError!?Location {
         const d = try s.doc(params);
         const at = try position(params, d.text);
-        var an = try mshlint.analyze(a, d.uri, d.text);
-        defer an.deinit();
+        const an = try analyze(a, d.uri, d.text);
         const b = bindingUnder(&an, at) orelse return null;
         if (b.kind == .implicit) return null;
         return .{ .uri = d.uri, .range = rangeOf(d.text, b.name_start, b.name_end) };
@@ -306,8 +320,7 @@ pub const Server = struct {
 
     fn symbols(s: *Server, a: std.mem.Allocator, params: json.Value) DispatchError![]const DocumentSymbol {
         const d = try s.doc(params);
-        var an = try mshlint.analyze(a, d.uri, d.text);
-        defer an.deinit();
+        const an = try analyze(a, d.uri, d.text);
         var out: std.ArrayList(DocumentSymbol) = .empty;
         for (an.scopes[0].names.items) |b| {
             if (b.kind != .let and b.kind != .def) continue;
@@ -527,6 +540,13 @@ test "initialize, then diagnostics on open and change" {
     try testing.expectEqual(@as(i64, 1), start.object.get("line").?.integer);
     try testing.expectEqual(@as(i64, 5), start.object.get("character").?.integer);
     try testing.expectEqual(@as(i64, 1), diags[0].object.get("severity").?.integer);
+    try testing.expectEqualStrings("unbound", diags[0].object.get("code").?.string);
+    // A warning: an unused `let` in a function.
+    const w = try h.open("file:///w.msh", "def f [] { let spare = 1 }\n");
+    const wd = w[0].object.get("params").?.object.get("diagnostics").?.array.items;
+    try testing.expectEqual(@as(usize, 1), wd.len);
+    try testing.expectEqual(@as(i64, 2), wd[0].object.get("severity").?.integer);
+    try testing.expectEqualStrings("unused", wd[0].object.get("code").?.string);
 
     const c = try h.send(
         \\{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///t.msh","version":2},"contentChanges":[{"text":"let x = 1\necho $x\n"}]}}
@@ -602,6 +622,12 @@ test "completion in a unit file: its keys, from the unit table" {
     try testing.expectEqualStrings("essential", items[0].object.get("label").?.string);
     try testing.expectEqual(@as(i64, completion_property), items[0].object.get("kind").?.integer);
     try testing.expect(items[0].object.get("documentation") != null);
+    // Hover on a key: the table's line for it, a give's inside a give.
+    _ = try h.open(uri, "{\n  image: shell\n  give: [{ tag: view, fs: \"\" }]\n}\n");
+    const hk = try h.at(2, "textDocument/hover", uri, 1, 3);
+    try testing.expect(std.mem.startsWith(u8, hk.object.get("contents").?.object.get("value").?.string, "`image` — "));
+    const hg = try h.at(3, "textDocument/hover", uri, 2, 12);
+    try testing.expect(std.mem.startsWith(u8, hg.object.get("contents").?.object.get("value").?.string, "`tag` — "));
 }
 
 test "formatting: one edit, or none when the text is already formatted" {

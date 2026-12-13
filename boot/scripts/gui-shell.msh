@@ -364,7 +364,7 @@ def preview-flow [choice, monitor] {
           width: 560
           tick:  200
           init:  { keep: false }
-          view: (fn [state] {
+          view: (fn [_state] {
               let current = (display-info)
               { kind: "column", gap: 16, children: [
                   { kind: "label", role: "title", text: (match ($current.seconds > 0) { true => "Keep this resolution?"; _ => "Previous resolution restored" }) }

@@ -12,10 +12,11 @@ Linux — the static archive if the prefix has one, else the shared
 library — or `-Dtree-sitter=PREFIX`) — `mshtree.zig` (the
 parser and its helpers), `mshfmt.zig` (the formatter: `zig build fmt`
 installs `zig-out/bin/mshfmt`, `zig build fmt-test` runs its tests and
-checks every `.msh` under `boot/` is formatted), `mshlint.zig` (the
-lint: `zig build lint`, `zig build lint-test` runs its tests and lints
-the tree) and `mshls.zig` (the language server: `zig build ls`,
-`zig build ls-test`).
+checks every `.msh` under `boot/` is formatted) and `mshls.zig` (the
+language server, which formats with it: `zig build ls`, `zig build
+ls-test`). `mshlint.zig` (the lint: `zig build lint`, `zig build
+lint-test` runs its tests and lints the tree) is the lint library
+`lib/lint.zig` on the interpreter's own parser, and needs no runtime.
 
 ## Editors
 

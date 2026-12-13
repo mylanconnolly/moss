@@ -7,7 +7,7 @@ let final = (gui {
     init:  { n: 0 }
     title: "Window"
     width: 360
-    view: (fn [state] {
+    view: (fn [_state] {
         {
           kind: "column"
           children: [
@@ -16,6 +16,6 @@ let final = (gui {
           ]
         }
       })
-    update: (fn [state, ev] { $state })
+    update: (fn [state, _ev] { $state })
   })
 echo "win-mid: closed"

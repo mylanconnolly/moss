@@ -1,6 +1,8 @@
 //! mshcheck — reads a copy of a document's text and says what is wrong
-//! with it as msh (`mshl.check`), or what could be written at a place in
-//! it (`lib/complete.zig`), for the Editor. A document the Editor says is
+//! with it as msh (`mshl.check`, and for a text that parses the lint's
+//! rules, `lib/lint.zig`: unbound and unused names, calls that cannot be
+//! right, dead or missing arms ...), or what could be written at a place
+//! in it (`lib/complete.zig`), for the Editor. A document the Editor says is
 //! a unit file (`Language.unit`, by its path) is also checked against the
 //! unit table (`shared.units`: keys init does not read, values of the
 //! wrong kind or outside their set) and completes from it (keys, tags,
@@ -32,6 +34,7 @@ const boot = @import("boot.zig");
 const fsc = @import("fsclient.zig");
 const proto = shared.check;
 const C = ml.complete.For(mshl);
+const Lint = ml.lint.For(mshl);
 const Units = shared.units.Reader(mshl);
 
 /// The parse nests by recursion: 64 levels cost 128 KB in a ReleaseSafe
@@ -86,6 +89,7 @@ fn checkText(c: *Client, len: usize, lang: proto.Language) union(enum) { done: s
     const text = buf[0..len];
     if (fault_drill and std.mem.indexOf(u8, text, "#!fault-drill") != null) faultOnPurpose("checking");
     var fba = std.heap.FixedBufferAllocator.init(&arena_mem);
+    const out: [*]proto.Record = @ptrCast(@alignCast(buf + proto.records_at));
     var problems = mshl.check(fba.allocator(), text) catch |e| switch (e) {
         error.OutOfMemory => return .{ .refused = .out_of_memory },
         else => return .{ .refused = .bad_request },
@@ -95,16 +99,33 @@ fn checkText(c: *Client, len: usize, lang: proto.Language) union(enum) { done: s
     if (lang.isUnit() and problems.len == 0) {
         problems = Units.check(fba.allocator(), text, .{ .session = lang == .session_unit }) catch return .{ .refused = .out_of_memory };
     }
-    const out: [*]proto.Record = @ptrCast(@alignCast(buf + proto.records_at));
-    const n = @min(problems.len, proto.max_records);
-    for (problems[0..n], 0..) |p, i| {
-        var r: proto.Record = .{ .start = @intCast(p.start), .end = @intCast(p.end), .severity = @intFromEnum(p.severity), .len = 0, .msg = undefined };
-        const m = proto.cut(p.msg, proto.msg_bytes);
-        @memcpy(r.msg[0..m.len], m);
-        r.len = @intCast(m.len);
-        out[i] = r;
+    // An msh text that parses has the lint's rules run over it (unbound
+    // names, calls, unused names, arms ...). The parse's memory is not
+    // needed by then: the lint reads the text again in all of the region.
+    if (lang == .msh and problems.len == 0) {
+        fba.reset();
+        const found = Lint.lint(fba.allocator(), text, .{ .path = "", .max = proto.max_records + 1 }) catch {
+            // The parse fitted and the lint's reading did not: said, so a
+            // document without marks is never taken for one found sound.
+            write(out, 0, .{ .start = 0, .end = 0, .severity = .warn, .msg = "the deeper checks were not made: this text needs more memory to read than the checker has" });
+            return .{ .done = .{ .count = 1, .more = false } };
+        };
+        const n = @min(found.len, proto.max_records);
+        for (found[0..n], 0..) |p, i| write(out, i, .{ .start = p.start, .end = p.end, .severity = if (p.severity == .err) .err else .warn, .msg = p.msg });
+        return .{ .done = .{ .count = n, .more = found.len > n } };
     }
+    const n = @min(problems.len, proto.max_records);
+    for (problems[0..n], 0..) |p, i| write(out, i, p);
     return .{ .done = .{ .count = n, .more = problems.len > n } };
+}
+
+/// Record `i` of the answer, from one problem.
+fn write(out: [*]proto.Record, i: usize, p: mshl.Problem) void {
+    var r: proto.Record = .{ .start = @intCast(p.start), .end = @intCast(p.end), .severity = @intFromEnum(p.severity), .len = 0, .msg = undefined };
+    const m = proto.cut(p.msg, proto.msg_bytes);
+    @memcpy(r.msg[0..m.len], m);
+    r.len = @intCast(m.len);
+    out[i] = r;
 }
 
 // ------------------------------------------------------------ programs

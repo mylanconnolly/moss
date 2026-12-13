@@ -174,7 +174,8 @@ typed message codecs, rings, the boot archive), the devicetree parser,
 the `lib/` modules (lz4, xts, fabric certificates, user credentials,
 layered settings, the msh language),
 and the full mossfs suite. `zig build fmt-test lint-test ls-test`
-(host tree-sitter runtime needed: `brew install tree-sitter`) runs the
+(host tree-sitter runtime needed for the formatter and the server:
+`brew install tree-sitter`) runs the
 mshl formatter's, lint's and language server's tests and checks every
 `.msh` under `boot/` is formatted and lints clean.
 

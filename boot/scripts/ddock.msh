@@ -38,13 +38,13 @@ let final = (gui {
     dock: true
     tick: 1000
     init: { }
-    view: (fn [state] {
+    view: (fn [_state] {
         let all = (apps)
         {
           items: (($all | where dock) + ($all | where running | where dock == false))
         }
       })
-    update: (fn [state, ev] {
+    update: (fn [_state, ev] {
         match (toggle-window $ev.title) {
           ok _ => { { } }
           _ => { launch $ev.unit; { } }

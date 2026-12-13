@@ -147,10 +147,25 @@ test "check: what init refuses of `app`, and a session's grants" {
     try expectAmong("{ image: shell, app: { name: \"A\", description: \"B\", icon: x, windo: \"C\" } }\n", 2, .err, "`windo` is not a key of `app` (init refuses the unit file); did you mean `window`?", "windo");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const ps = try R.check(arena.allocator(), "{ image: shell, grant: [introspect, hypervisor] }\n", .{ .session = true });
+    const ps = try R.check(arena.allocator(), "{ image: shell, grant: [introspect, hypervisor], give: [{ tag: store, session: true }] }\n", .{ .session = true });
     try std.testing.expectEqual(@as(usize, 1), ps.len);
     try std.testing.expectEqualStrings("a session's init refuses the `hypervisor` grant", ps[0].msg);
     try std.testing.expectEqual(@as(usize, 0), (try R.check(arena.allocator(), "{ image: shell, grant: [introspect, hypervisor] }\n", .{})).len);
+}
+
+test "check: a session's shell is handed the system store (moved here from mshlint)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad = "{ image: shell, give: [{ tag: console, unit: sterm }, { tag: view, fs: \"\" }] }\n";
+    const ps = try R.check(a, bad, .{ .session = true });
+    try std.testing.expectEqual(@as(usize, 1), ps.len);
+    try std.testing.expect(ps[0].severity == .warn);
+    try std.testing.expectEqualStrings("shell", bad[ps[0].start..ps[0].end]);
+    try std.testing.expect(std.mem.indexOf(u8, ps[0].msg, "without the system store") != null);
+    try std.testing.expectEqual(@as(usize, 0), (try R.check(a, "{ image: shell, give: [{ tag: view, fs: \"\" }, { tag: store, session: true }] }\n", .{ .session = true })).len);
+    // A system shell holds the volume, whose img/ is the system's store.
+    try std.testing.expectEqual(@as(usize, 0), (try R.check(a, "{ image: shell, give: [{ tag: view, fs: \"\" }] }\n", .{})).len);
 }
 
 test "check: what is not one record" {

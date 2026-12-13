@@ -2500,6 +2500,19 @@ pub const Interp = struct {
         try self.bindSlot(name, if (box) |b| b.value else v, box);
     }
 
+    pub const SessionName = struct { name: []const u8, function: bool };
+
+    /// What the session has bound, at most `out.len` of them: each name,
+    /// and whether its value is a function (called by its name) or not
+    /// (read as `$name`). For a shell's completion; the names are the
+    /// session's and are read at once (the next binding may move them).
+    pub fn sessionNames(self: *Interp, out: []SessionName) []SessionName {
+        const s = self.session orelse return out[0..0];
+        const n = @min(out.len, s.names.items.len);
+        for (out[0..n], s.names.items[0..n], s.slots.items[0..n]) |*o, name, slot| o.* = .{ .name = name, .function = slot.value == .func };
+        return out[0..n];
+    }
+
     /// Bind in the session (the host's way to preset a variable).
     pub fn setVar(self: *Interp, name: []const u8, v: Value) Error!void {
         const saved = self.frame;
@@ -7222,6 +7235,14 @@ const Parser = struct {
     /// The deepest stack frame `deeper` saw (the host tests measure
     /// what a level of nesting costs with it).
     low_frame: usize = std.math.maxInt(usize),
+    /// Where each node read came from in `lex.src`, for a lint's reading
+    /// (`parseSpans`); null for the interpreter's own parse, which pays a
+    /// test of it per node and nothing more.
+    spans: ?*Spans = null,
+    /// The bytes of the token taken last: a node made from it alone
+    /// (a literal, a name) has these.
+    last_start: usize = 0,
+    last_end: usize = 0,
 
     fn a(p: *Parser) std.mem.Allocator {
         return p.it.arena;
@@ -7230,6 +7251,8 @@ const Parser = struct {
     fn take(p: *Parser) Tok {
         const t = p.peekAt();
         p.peeked = false;
+        p.last_start = p.tok_start;
+        p.last_end = p.tok_end;
         return t;
     }
 
@@ -7310,7 +7333,22 @@ const Parser = struct {
     fn mk(p: *Parser, n: Node) Error!*Node {
         const out = try p.a().create(Node);
         out.* = n;
+        if (p.spans) |sp| try sp.put(p.a(), out, .{ .start = @intCast(p.last_start), .end = @intCast(p.last_end) });
         return out;
+    }
+
+    /// For a lint's reading: `n` runs from `start` to the end of the
+    /// token taken last (a node made of several, whose `mk` saw only
+    /// its last token).
+    fn cover(p: *Parser, n: *Node, start: usize) Error!*Node {
+        if (p.spans) |sp| try sp.put(p.a(), n, .{ .start = @intCast(@min(start, p.last_end)), .end = @intCast(p.last_end) });
+        return n;
+    }
+
+    /// Where a node already read starts (a lint's reading only).
+    fn startOf(p: *Parser, n: *const Node) usize {
+        const sp = p.spans orelse return 0;
+        return if (sp.get(n)) |s| s.start else p.last_start;
     }
 
     /// An operator that is not standing free. Said the same wherever it
@@ -7364,13 +7402,14 @@ const Parser = struct {
     fn block(p: *Parser) Error!*Node {
         p.setExpr(false);
         if (p.peekAt() != .lbrace) return p.syntax("'{{' expected", .{});
+        const open = p.tok_start;
         _ = p.take();
         const start = p.lex.pos;
         const stmts = try p.program();
         if (p.peekAt() != .rbrace) return p.syntax("'}}' expected", .{});
         p.last_block_src = std.mem.trim(u8, p.lex.src[start..p.tok_start], " \t\r\n");
         _ = p.take();
-        return p.mk(.{ .block = stmts });
+        return p.cover(try p.mk(.{ .block = stmts }), open);
     }
 
     /// `[a, b]`, or annotated: `[a: int, b: string | nothing]`, then an
@@ -7415,6 +7454,7 @@ const Parser = struct {
         defer p.depth -= 1;
         p.setExpr(false);
         const t = p.peekAt();
+        const s0 = p.tok_start;
         if (isWord(t, "let")) {
             _ = p.take();
             const name = p.take();
@@ -7430,7 +7470,7 @@ const Parser = struct {
             if (eq != .op or eq.op != .assign) return p.syntax("let: '=' expected", .{});
             _ = p.take();
             const e = try p.expr();
-            return p.mk(.{ .let = .{ .name = nm, .shape = shape, .expr = e } });
+            return p.cover(try p.mk(.{ .let = .{ .name = nm, .shape = shape, .expr = e } }), s0);
         }
         if (isWord(t, "def")) {
             _ = p.take();
@@ -7444,7 +7484,7 @@ const Parser = struct {
             if (isKeywordStart(name.word)) return p.syntax("def: `{s}` is the language's own word and cannot name a function", .{name.word});
             const ps = try p.params("def");
             const body = try p.block();
-            return p.mk(.{ .def = .{ .name = name.word, .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .src = p.last_block_src } });
+            return p.cover(try p.mk(.{ .def = .{ .name = name.word, .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .src = p.last_block_src } }), s0);
         }
         if (isWord(t, "if")) {
             _ = p.take();
@@ -7459,14 +7499,14 @@ const Parser = struct {
             p.setExpr(true);
             const iter = try p.expr();
             const body = try p.block();
-            return p.mk(.{ .for_ = .{ .name = name.word, .iter = iter, .body = body } });
+            return p.cover(try p.mk(.{ .for_ = .{ .name = name.word, .iter = iter, .body = body } }), s0);
         }
         if (isWord(t, "while")) {
             _ = p.take();
             p.setExpr(true);
             const cond = try p.expr();
             const body = try p.block();
-            return p.mk(.{ .while_ = .{ .cond = cond, .body = body } });
+            return p.cover(try p.mk(.{ .while_ = .{ .cond = cond, .body = body } }), s0);
         }
         return p.pipeline();
     }
@@ -7476,6 +7516,7 @@ const Parser = struct {
     /// an argument in parentheses): the value of the branch taken, or
     /// nothing when none is.
     fn ifRest(p: *Parser) Error!*Node {
+        const s0 = p.last_start; // the `if`, just taken
         p.setExpr(true);
         const cond = try p.expr();
         const then = try p.block();
@@ -7491,7 +7532,7 @@ const Parser = struct {
                 else_ = try p.ifRest();
             } else else_ = try p.block();
         }
-        return p.mk(.{ .if_ = .{ .cond = cond, .then = then, .else_ = else_ } });
+        return p.cover(try p.mk(.{ .if_ = .{ .cond = cond, .then = then, .else_ = else_ } }), s0);
     }
 
     fn pipeline(p: *Parser) Error!*Node {
@@ -7513,7 +7554,8 @@ const Parser = struct {
             }
             break;
         }
-        return p.mk(.{ .pipeline = .{ .stages = stages.items, .redirect = redirect } });
+        const n = try p.mk(.{ .pipeline = .{ .stages = stages.items, .redirect = redirect } });
+        return if (p.spans != null) p.cover(n, p.startOf(stages.items[0])) else n;
     }
 
     /// A pipeline stage: a command call, a call of a function value
@@ -7522,6 +7564,7 @@ const Parser = struct {
         p.setExpr(false);
         const t = p.peekAt();
         if (t == .word and !isKeywordStart(t.word) and !looksNumeric(t.word)) {
+            const name_at = p.tok_start;
             _ = p.take();
             var args: std.ArrayList(*Node) = .empty;
             const is_where = std.mem.eql(u8, t.word, "where");
@@ -7531,7 +7574,7 @@ const Parser = struct {
             } else {
                 try p.argList(&args);
             }
-            const call = try p.mk(.{ .call = .{ .name = t.word, .args = args.items } });
+            const call = try p.cover(try p.mk(.{ .call = .{ .name = t.word, .args = args.items } }), name_at);
             return p.trailingUnwrap(call);
         }
         if (t == .var_) {
@@ -7542,14 +7585,14 @@ const Parser = struct {
             if (callee.* != .unwrap and argStart(p.peekAt())) {
                 var args: std.ArrayList(*Node) = .empty;
                 try p.argList(&args);
-                const call = try p.mk(.{ .callv = .{ .callee = callee, .args = args.items } });
+                const call = try p.cover(try p.mk(.{ .callv = .{ .callee = callee, .args = args.items } }), start);
                 return p.trailingUnwrap(call);
             }
             // A stage that is just `$f` or `$m.f`: a function value there
             // is called with the pipeline's input (the only way to call a
             // function of no parameters); anything else is the value.
             if ((callee.* == .var_ or callee.* == .field) and stageEnd(p.peekAt())) {
-                return p.mk(.{ .callv = .{ .callee = callee, .args = &.{} } });
+                return p.cover(try p.mk(.{ .callv = .{ .callee = callee, .args = &.{} } }), start);
             }
             // Not a call: an expression that happens to start with $var.
             p.lex.pos = start;
@@ -7575,7 +7618,7 @@ const Parser = struct {
         p.setExpr(false);
         if (p.peekAt() == .question) {
             _ = p.take();
-            return p.mk(.{ .unwrap = n });
+            return p.cover(try p.mk(.{ .unwrap = n }), p.startOf(n));
         }
         return n;
     }
@@ -7623,7 +7666,10 @@ const Parser = struct {
                 if (std.mem.eql(u8, w, "true")) return p.mk(.{ .lit = .{ .bool = true } });
                 if (std.mem.eql(u8, w, "false")) return p.mk(.{ .lit = .{ .bool = false } });
                 if (std.mem.eql(u8, w, "null") or std.mem.eql(u8, w, "nothing")) return p.mk(.{ .lit = .nothing });
-                if (std.mem.eql(u8, w, "shape")) return p.mk(.{ .shape_lit = try p.shapeTerm() });
+                if (std.mem.eql(u8, w, "shape")) {
+                    const s0 = p.last_start;
+                    return p.cover(try p.mk(.{ .shape_lit = try p.shapeTerm() }), s0);
+                }
                 return p.mk(.{ .lit = .{ .str = w } });
             },
             .number => |n| {
@@ -7656,7 +7702,7 @@ const Parser = struct {
                 if (p.recordAhead()) return p.recordLit();
                 p.rewind();
                 const body = try p.block();
-                return p.mk(.{ .fn_ = .{ .params = &.{}, .param_shapes = &.{}, .ret = null, .body = body, .implicit = true, .src = p.last_block_src } });
+                return p.cover(try p.mk(.{ .fn_ = .{ .params = &.{}, .param_shapes = &.{}, .ret = null, .body = body, .implicit = true, .src = p.last_block_src } }), p.startOf(body));
             },
             else => return p.syntax("unexpected token in arguments", .{}),
         }
@@ -7850,7 +7896,7 @@ const Parser = struct {
         while (isWord(p.peekAt(), "or")) {
             _ = p.take();
             const rhs = try p.andExpr();
-            lhs = try p.mk(.{ .binop = .{ .op = .@"or", .lhs = lhs, .rhs = rhs } });
+            lhs = try p.cover(try p.mk(.{ .binop = .{ .op = .@"or", .lhs = lhs, .rhs = rhs } }), p.startOf(lhs));
         }
         return lhs;
     }
@@ -7860,7 +7906,7 @@ const Parser = struct {
         while (isWord(p.peekAt(), "and")) {
             _ = p.take();
             const rhs = try p.notExpr();
-            lhs = try p.mk(.{ .binop = .{ .op = .@"and", .lhs = lhs, .rhs = rhs } });
+            lhs = try p.cover(try p.mk(.{ .binop = .{ .op = .@"and", .lhs = lhs, .rhs = rhs } }), p.startOf(lhs));
         }
         return lhs;
     }
@@ -7868,10 +7914,11 @@ const Parser = struct {
     fn notExpr(p: *Parser) Error!*Node {
         if (isWord(p.peekAt(), "not")) {
             _ = p.take();
+            const s0 = p.last_start;
             try p.deeper();
             defer p.depth -= 1;
             const operand = try p.notExpr();
-            return p.mk(.{ .unop = .{ .op = .not, .operand = operand } });
+            return p.cover(try p.mk(.{ .unop = .{ .op = .not, .operand = operand } }), s0);
         }
         return p.cmpExpr();
     }
@@ -7883,7 +7930,7 @@ const Parser = struct {
             .eq, .ne, .lt, .le, .gt, .ge => {
                 _ = p.take();
                 const rhs = try p.addExpr();
-                return p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } });
+                return p.cover(try p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } }), p.startOf(lhs));
             },
             else => {},
         };
@@ -7897,12 +7944,12 @@ const Parser = struct {
             if (t == .op and (t.op == .add or t.op == .sub)) {
                 _ = p.take();
                 const rhs = try p.mulExpr();
-                lhs = try p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } });
+                lhs = try p.cover(try p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } }), p.startOf(lhs));
             } else if (bitWord(t, false)) |op| {
                 _ = p.take();
                 p.setExpr(true);
                 const rhs = try p.mulExpr();
-                lhs = try p.mk(.{ .binop = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+                lhs = try p.cover(try p.mk(.{ .binop = .{ .op = op, .lhs = lhs, .rhs = rhs } }), p.startOf(lhs));
             } else break;
         }
         return lhs;
@@ -7916,12 +7963,12 @@ const Parser = struct {
             if (t == .op and (t.op == .mul or t.op == .div or t.op == .mod)) {
                 _ = p.take();
                 const rhs = try p.unary();
-                lhs = try p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } });
+                lhs = try p.cover(try p.mk(.{ .binop = .{ .op = t.op, .lhs = lhs, .rhs = rhs } }), p.startOf(lhs));
             } else if (bitWord(t, true)) |op| {
                 _ = p.take();
                 p.setExpr(true);
                 const rhs = try p.unary();
-                lhs = try p.mk(.{ .binop = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+                lhs = try p.cover(try p.mk(.{ .binop = .{ .op = op, .lhs = lhs, .rhs = rhs } }), p.startOf(lhs));
             } else break;
         }
         return lhs;
@@ -7931,19 +7978,21 @@ const Parser = struct {
         const t = p.peekAt();
         if (t == .neg) {
             _ = p.take();
+            const s0 = p.last_start;
             try p.deeper();
             defer p.depth -= 1;
             p.setExpr(true);
             const operand = try p.unary();
-            return p.mk(.{ .unop = .{ .op = .neg, .operand = operand } });
+            return p.cover(try p.mk(.{ .unop = .{ .op = .neg, .operand = operand } }), s0);
         }
         if (isWord(t, "bit-not")) {
             _ = p.take();
+            const s0 = p.last_start;
             try p.deeper();
             defer p.depth -= 1;
             p.setExpr(true);
             const operand = try p.unary();
-            return p.mk(.{ .unop = .{ .op = .bit_not, .operand = operand } });
+            return p.cover(try p.mk(.{ .unop = .{ .op = .bit_not, .operand = operand } }), s0);
         }
         return p.postfix();
     }
@@ -7961,10 +8010,12 @@ const Parser = struct {
                 const start = p.lex.pos;
                 while (p.lex.pos < p.lex.src.len and (std.ascii.isAlphanumeric(p.lex.src[p.lex.pos]) or p.lex.src[p.lex.pos] == '_' or p.lex.src[p.lex.pos] == '-')) p.lex.pos += 1;
                 if (p.lex.pos == start) return p.syntax("field name expected after '.'", .{});
-                base = try p.mk(.{ .field = .{ .base = base, .name = p.lex.src[start..p.lex.pos] } });
+                p.last_end = p.lex.pos;
+                base = try p.cover(try p.mk(.{ .field = .{ .base = base, .name = p.lex.src[start..p.lex.pos] } }), p.startOf(base));
             } else if (ch == '?') {
                 p.lex.pos += 1;
-                base = try p.mk(.{ .unwrap = base });
+                p.last_end = p.lex.pos;
+                base = try p.cover(try p.mk(.{ .unwrap = base }), p.startOf(base));
             } else break;
         }
         return base;
@@ -8011,16 +8062,17 @@ const Parser = struct {
     }
 
     noinline fn wordPrimary(p: *Parser, w: []const u8) Error!*Node {
+        const s0 = p.last_start; // the word, just taken
         if (std.mem.eql(u8, w, "true")) return p.mk(.{ .lit = .{ .bool = true } });
         if (std.mem.eql(u8, w, "false")) return p.mk(.{ .lit = .{ .bool = false } });
         if (std.mem.eql(u8, w, "null") or std.mem.eql(u8, w, "nothing")) return p.mk(.{ .lit = .nothing });
         if (std.mem.eql(u8, w, "fn")) {
             const ps = try p.params("fn");
             const body = try p.block();
-            return p.mk(.{ .fn_ = .{ .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .implicit = false, .src = p.last_block_src } });
+            return p.cover(try p.mk(.{ .fn_ = .{ .params = ps.names, .param_shapes = ps.shapes, .ret = ps.ret, .body = body, .implicit = false, .src = p.last_block_src } }), s0);
         }
-        if (std.mem.eql(u8, w, "shape")) return p.mk(.{ .shape_lit = try p.shapeTerm() });
-        if (std.mem.eql(u8, w, "match")) return p.matchExpr();
+        if (std.mem.eql(u8, w, "shape")) return p.cover(try p.mk(.{ .shape_lit = try p.shapeTerm() }), s0);
+        if (std.mem.eql(u8, w, "match")) return p.cover(try p.matchExpr(), s0);
         if (std.mem.eql(u8, w, "if")) return p.ifRest();
         if (std.mem.eql(u8, w, "try")) {
             p.setExpr(false);
@@ -8028,12 +8080,13 @@ const Parser = struct {
                 p.setExpr(true);
                 break :blk try p.postfix();
             };
-            return p.mk(.{ .try_ = inner });
+            return p.cover(try p.mk(.{ .try_ = inner }), s0);
         }
         return p.mk(.{ .word = w });
     }
 
     noinline fn listLit(p: *Parser) Error!*Node {
+        const s0 = p.last_start; // the `[`, just taken
         var items: std.ArrayList(*Node) = .empty;
         while (true) {
             p.setExpr(true);
@@ -8049,7 +8102,7 @@ const Parser = struct {
             if (n == .eof) return p.syntax("']' expected", .{});
             try items.append(p.a(), try p.expr());
         }
-        return p.mk(.{ .list = items.items });
+        return p.cover(try p.mk(.{ .list = items.items }), s0);
     }
 
     /// After a consumed '{': does a `word:` follow (past newlines)?
@@ -8064,6 +8117,7 @@ const Parser = struct {
     }
 
     fn recordLit(p: *Parser) Error!*Node {
+        const s0 = p.last_start; // the `{`, just taken
         var fields: std.ArrayList(RecField) = .empty;
         while (true) {
             p.setExpr(true);
@@ -8093,7 +8147,7 @@ const Parser = struct {
                 else => return p.syntax("record: 'key:' expected", .{}),
             }
         }
-        return p.mk(.{ .record = fields.items });
+        return p.cover(try p.mk(.{ .record = fields.items }), s0);
     }
 
     // Pattern matching.
@@ -8121,6 +8175,8 @@ const Parser = struct {
         if (p.peekAt() != .lbrace) return p.syntax("match: '{{' expected", .{});
         _ = p.take();
         var arms: std.ArrayList(Arm) = .empty;
+        // Where each arm is, for a lint's reading.
+        var arm_spans: std.ArrayList(SrcSpan) = .empty;
         var catch_all = false;
         var ok_all = false;
         var err_all = false;
@@ -8138,6 +8194,7 @@ const Parser = struct {
                 continue;
             }
             if (t == .eof) return p.syntax("match: '}}' expected", .{});
+            const arm_at = p.tok_start;
             const pat = try p.pattern();
             var guard: ?*Node = null;
             p.setExpr(true);
@@ -8158,7 +8215,9 @@ const Parser = struct {
                 }
             }
             try arms.append(p.a(), .{ .pat = pat, .guard = guard, .body = body });
+            if (p.spans != null) try arm_spans.append(p.a(), .{ .start = @intCast(arm_at), .end = @intCast(p.last_end) });
         }
+        if (p.spans) |sp| for (arms.items, arm_spans.items) |*arm, s| try sp.put(p.a(), arm, s);
         if (arms.items.len == 0) return p.syntax("match: no arms", .{});
         if (shape == null and !catch_all and !(ok_all and err_all) and !(true_lit and false_lit)) {
             if (ok_all) return p.syntax("match: not exhaustive — no `err _ =>` arm", .{});
@@ -8345,8 +8404,19 @@ pub fn check(arena: std.mem.Allocator, src: []const u8) Error![]const Problem {
         try problems.append(arena, .{ .start = p.err_start, .end = p.err_end, .msg = it.err_msg });
         from = walk.restartAfter(@max(p.err_start, p.err_end -| 1)) orelse break;
     }
-    // What the lexer refuses, where no parse came to it (it was past a
-    // refusal in the same statement) or said it otherwise.
+    try lexRefusals(arena, src, &problems);
+    std.mem.sort(Problem, problems.items, {}, struct {
+        fn before(_: void, x: Problem, y: Problem) bool {
+            return x.start < y.start;
+        }
+    }.before);
+    return problems.items;
+}
+
+/// What the lexer refuses (an operator glued to a value, a `${` with no
+/// `}` on its line), where none of `problems` covers it: no parse came to
+/// it (it was past a refusal in the same statement) or said it otherwise.
+pub fn lexRefusals(arena: std.mem.Allocator, src: []const u8, problems: *std.ArrayList(Problem)) Error!void {
     var at: usize = 0;
     var state: LineState = .code;
     while (at <= src.len and problems.items.len < max_problems) {
@@ -8369,12 +8439,80 @@ pub fn check(arena: std.mem.Allocator, src: []const u8) Error![]const Problem {
         state = t.endState();
         at = nl + 1;
     }
-    std.mem.sort(Problem, problems.items, {}, struct {
-        fn before(_: void, x: Problem, y: Problem) bool {
-            return x.start < y.start;
-        }
-    }.before);
-    return problems.items;
+}
+
+// ------------------------------------------------------- a lint's reading
+
+/// Bytes of a source: where a node, or a match's arm, was read from.
+pub const SrcSpan = struct { start: u32, end: u32 };
+/// Each node of a reading (and each `Arm` of a match) to its bytes,
+/// keyed by its address.
+pub const Spans = std.AutoHashMapUnmanaged(*const anyopaque, SrcSpan);
+
+/// A whole program as the parser reads it, with where every node came
+/// from: what a lint walks (lib/lint.zig). A name in a node (a `$var`'s,
+/// a `let`'s, a record key) is a slice of the source itself, so its own
+/// bytes are known from its address too.
+pub const Parsed = struct { stmts: []const *Node, spans: Spans };
+
+/// Read `src` for a lint: the statements and their spans, or null when
+/// it does not parse (what is wrong is `check`'s to say). Bounded as
+/// `check` is, in nesting and in tokens read; everything is made in
+/// `arena`.
+pub fn parseSpans(arena: std.mem.Allocator, src: []const u8) Error!?Parsed {
+    var it = Interp.init(arena, arena, .{ .ctx = &check_ctx, .call = checkCall });
+    var spans: Spans = .empty;
+    // About a node for every four bytes: room made once, not doubled into
+    // the arena (where every smaller table would stay).
+    try spans.ensureTotalCapacity(arena, @intCast(@min(src.len / 4 + 16, 1 << 20)));
+    var budget: usize = 16 * src.len + 1024;
+    var p = Parser{ .it = &it, .lex = .{ .src = src }, .budget = &budget, .spans = &spans };
+    const stmts = p.top() catch |e| switch (e) {
+        Error.OutOfMemory => return e,
+        else => return null,
+    };
+    if (p.exhausted) return null;
+    return .{ .stmts = stmts, .spans = spans };
+}
+
+/// Does the shape name a `$shape`, which only the place it runs knows?
+pub fn shapeHasRef(s: Shape) bool {
+    return switch (s) {
+        .ref => true,
+        .list_of, .ok, .err => |inner| shapeHasRef(inner.*),
+        .one_of => |alts| for (alts) |alt| {
+            if (shapeHasRef(alt)) break true;
+        } else false,
+        .record_of => |fields| for (fields) |f| {
+            if (shapeHasRef(f.shape)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// What the arms of a `match v: S { ... }` leave of S uncovered, as it
+/// would be said where the match runs ("the arms do not cover ..."), by
+/// the rule it runs by (`Interp.uncovered`). Null when they cover it, when
+/// the match has no shape (the parser checked it), or when S names a
+/// `$shape`. Decided before it runs, since the match refuses whatever
+/// value comes: one that has the shape finds a case uncovered, and one
+/// that has not fails the shape.
+pub fn matchUncovered(arena: std.mem.Allocator, node: *const Node) Error!?[]const u8 {
+    if (node.* != .match_) return null;
+    const m = &node.match_;
+    const s = m.shape orelse return null;
+    if (shapeHasRef(s)) return null;
+    var it = Interp.init(arena, arena, .{ .ctx = &check_ctx, .call = checkCall });
+    var pats: std.ArrayList(*const Pattern) = .empty;
+    for (m.arms) |*arm| if (arm.guard == null) try pats.append(arena, &arm.pat);
+    const missing = (try it.uncovered(s, pats.items)) orelse return null;
+    return try missing.text(arena);
+}
+
+/// The two values a literal pattern could match are the same.
+pub fn sameLiteral(a: Value, b: Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return valueEql(a, b);
 }
 
 // ------------------------------------------------------------------ tests

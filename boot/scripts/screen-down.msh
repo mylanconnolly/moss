@@ -17,7 +17,7 @@ def show [] {
   gui {
     init:  { }
     title: "moss"
-    view: (fn [state] {
+    view: (fn [_state] {
         {
           kind: "column"
           children: [
@@ -27,7 +27,7 @@ def show [] {
           ]
         }
       })
-    update: (fn [state, ev] { $state })
+    update: (fn [state, _ev] { $state })
   }
 }
 

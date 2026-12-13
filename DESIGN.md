@@ -13580,6 +13580,138 @@ shell reads `give` from a manifest copied out of the unit file):
 "init ignores it" and "nobody reads it" are different findings, and
 the table has to know the second reader.
 
+**The lint is one library (as built, 2026-12-13).** Stage D of
+ROADMAP's queued item 4: "linting becomes one shared library used by
+the host tool and the OS, and the deeper lints follow on it."
+
+*On the interpreter's own tree.* mshlint ran on the tree-sitter
+grammar, a C runtime that does not run inside moss and a second
+description of the syntax. The library (`lib/lint.zig`,
+`lint.For(mshl)`, tests in `lib/lint_test.zig`) reads the tree the
+interpreter runs. The parser's `Node` has no positions, and giving it
+some would cost every node the interpreter keeps; instead the parser
+takes an optional span table (`Parser.spans`): `mk` records the bytes
+of the token taken last (a literal's, a name's), `cover(n, start)` the
+bytes of a node made of several (a statement, a call from its name, a
+binop from its left side, a match from its word, each arm keyed by its
+`Arm`). `mshl.parseSpans` is that parse with `check`'s bounds (nesting,
+tokens), the table sized once (a node about every four bytes) so the
+arena does not keep each doubling. A name in a node (`$x`, a `let`'s, a
+key, a parameter, a pattern's) is a slice of the source, so its own
+bytes are its address less the source's; a string's text is the
+parser's copy and is placed by its node. The interpreter's own parse
+has `spans` null and pays a test per node. Analysis (scopes, bindings,
+references) is the old lint's, on `Node`s: a function's body is a
+scope with its parameters and implicit names, a block under
+`if`/`for`/`while`/`try`/an arm binds in the frame around it, a
+binding knows when it is ready (the end of a `let`, so `let x = $x`
+with no `x` before is caught), and `eachKid` is the one exhaustive
+switch over `Node` every walk goes through. Problems carry bytes, a
+severity (`err` fails where the line runs, `warn` runs but probably
+not as meant), a `Rule` (its name is stable: mshls's diagnostic code)
+and one sentence.
+
+*The rules, and how far each goes.* What the parser refuses is its
+own (`syntax`): since stage A it refuses duplicate record keys, a
+shapeless `match` that is not exhaustive, a parameter twice, a `def`
+of the language's own word, `$x` bare in a string, an operator
+without its spaces, and (it always stopped at the second `<`) a
+chained comparison; mshlint's copies of those were dropped. The
+others wait for a text that parses. *unbound*: `$x` with no binding in
+any enclosing scope; the implicit names (`$it`, `$in`, `$acc`, `$req`)
+and the script's `$args` (what mshrun and the shell bind, found by
+reading every `setVar`) count as bound everywhere; a script sourced at
+a prompt that reads the session's names is reported, as before.
+*used-before-let*: in the same scope, an outer binding aside.
+*unused*: a `let` or a parameter in a function that nothing reads;
+the language had no `_` convention, so one was decided: a name that
+starts with `_` is meant unused (13 handler parameters in boot/'s
+pages, `view: fn [state]` and the like, are now `_state`/`_ev`); a
+name called as a command (`f 1` with `let f = fn ...`) is read, since
+a call looks for a function bound to the name first. *arity*: a call
+of a `def` the scope binds exactly once (defs have exact arity), and
+of a verb against `mshl.builtinSignature`; a host's command is not
+judged, since `lib/cmdindex.zig` carries no signatures and which
+commands a script has depends on what runs it. *input-twice*,
+*argument-kind*, *no-such-word*, *shadows-builtin*, *lazy-effect*,
+*endless-range*, *let-shape*: mshlint's, unchanged in verdict (a
+later stage the lint cannot name now ends the `range` and lazy-block
+searches rather than being passed over). *unreachable-arm*: after an
+unguarded catch-all, after an unguarded arm with the same literal
+(same kind and value), after an unguarded `ok _`/`err _` for another
+of the same side. *match-uncovered*: with a written-out shape the
+interpreter's own `uncovered` (`mshl.matchUncovered`) decides it
+before the match runs; the match refuses whatever comes (a value
+outside the shape fails the shape), so a gap is certain. A `$shape`
+in it is the interpreter's to resolve, and nothing is said.
+*duplicate-key*: in a record pattern or a record shape (a literal's is
+the parser's). *too-deep*: the walk follows 256 levels (the parser
+bounds brackets, but `1 + 1 + ...` and `$a.b.c...` nest in the tree
+without one) and says where it stopped; a level is a frame of `check`
+and one of `eachKid`, the per-node rules being a frame of their own
+(`checkHere`), which took a level from 7.4 KB to 2.6 KB in Debug and
+640 bytes in ReleaseSafe: 160 KB for the whole bound in the checker's
+build. A module a file `use`s is read only through `Options.modules`:
+the host tool reads the disk, the Editor's checker reads nothing.
+
+*Where it runs.* mshlint is the library plus what a host does: files,
+modules from disk, and the unit table's checks for a file in a unit
+folder (prefixed `unit: `); its command line, output and exit codes
+are as they were, and it no longer links the tree-sitter runtime (the
+formatter does, and mshls through it). The session shell's store
+check moved from mshlint into the unit table (`shared/units.zig`), so
+the Editor makes it too. mshls's diagnostics, hover, definition and
+symbols are the library's, and hover on a unit file's key gives the
+table's line. In moss, `mshcheck` runs `mshl.check` as before; an msh
+text with no refusal is then linted with the region reset (the parse
+is not needed after), and a text whose lint does not fit says so as a
+warning rather than look sound. The Editor already drew a warning as
+a ring and a dashed underline; it now counts errors and warnings at
+the bottom ("1 error, 1 warning"), F8 says which it reached ("Problem
+1 of 2, line 5 (warning)"), and under its test flag logs `editor:
+marks errors=E warnings=W TITLE` and each of the first eight marks
+(`editor: mark L:C-E error|warning MSG`). Nothing new runs in the
+Editor's domain: it copies the records out and validates them as in
+stage A.
+
+*The shell's Tab* offers the session's own names (stage B's left
+item): `Interp.sessionNames` reads the session scope's names and
+whether each holds a function, and `complete.Options.session` adds
+them after `$` (all) and where a command goes (the functions), each
+once and after what the line itself binds. Record fields after `$r.`
+were not attempted.
+
+*Cost* (host, 129 KB in 5,000 lines, `def`s, `let`s, pipelines,
+matches): one lint about 31 ms in ReleaseSafe (280 in Debug) and 7.6 MB of
+arena: the parse with its span table 6.6 MB, the analysis 1 MB. The
+checker's region is 12 MB and its parse alone 5.4 MB, which is why
+the region is reset between the two. Under QEMU's emulation that is
+a few hundred milliseconds on the checker's worker thread after a
+400 ms pause, never in the Editor's.
+
+*The drill* (`editor`, in stage B's completion document before its
+last save): `def greet [_who] { let spare = 1 }` and `echo $nme` are
+typed; the log has `problems 2 first=5:24 let spare is never used`,
+`marks errors=1 warnings=1`, `mark 5:24-29 warning ...` and `mark
+6:6-10 error $nme is not bound anywhere in scope`; F8 goes to `1/2
+line 5 warning` and `2/2 line 6 error`; deleting the two lines clears
+both; the save that follows has stage B's bytes and the reopened
+document its digest. The `shell` drill types `let lintdrill-total =
+4242` and a `def`, and Tab completes `$lintdrill-t` and `lintdrill-he`
+from the session. Screendump `editor-lint.ppm`.
+
+Lessons. A second grammar is a second language: the old lint flagged
+what the parser already refused, under other words, and could not
+run where the parser runs. Positions can be had without growing the
+tree: a side table filled only when asked for, and the source's own
+slices for names. A walk that recurses per node needs its own bound
+even when the parser has one, since a chain of operators is deep in
+the tree and flat in brackets; and keep each level's frame small by
+putting the per-node work in a function of its own. A new rule run
+over the tree found what the tree did on purpose (handlers whose
+caller fixes the arity) before it found mistakes, which is what a
+convention like `_` is for.
+
 The editor has **no filesystem view**. The session's `filepicker` unit owns
 its home view and draws Open/Save dialogs with folder browsing and filename
 entry. `shared/filepicker.zig` exposes a register/attach/open/save/save-as

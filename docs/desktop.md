@@ -249,8 +249,16 @@ what is saved or copied is the text.
 
 An `.msh` document is also checked once you pause typing: a problem
 is underlined (solid for an error, dashed for a warning), marked in
-the margin, and said at the bottom when the caret is on its line.
-**F8** goes to the next problem and **Shift F8** to the one before.
+the margin (a dot for an error, a ring for a warning), and said at
+the bottom when the caret is on its line; the bottom line also counts
+the errors and warnings in the document. **F8** goes to the next
+problem, error or warning, and **Shift F8** to the one before. Once
+the text reads as msh, the checks are [the linter's](msh-tools.md#mshlint-the-linter):
+an error is what would fail when the line runs (a `$name` nothing
+binds, a function given the wrong number of arguments, a `match` arm
+that can never be reached), a warning what runs but probably not as
+meant (a `let` or a parameter nothing reads; a name that starts with
+`_` is meant unused).
 
 As you type a name, the Editor offers what could go there, in a list
 under the caret: where a command starts, the language's own words

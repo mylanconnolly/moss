@@ -755,9 +755,11 @@ pub fn build(b: *std.Build) void {
     // standard hierarchy (identity in etc/, boot config in conf/, images
     // in img/).
 
-    // The mshl tools: mshfmt, mshlint and mshls, on the tree-sitter grammar's
-    // generated parser and the tree-sitter runtime the host provides
-    // (`brew install tree-sitter`; -Dtree-sitter=PREFIX elsewhere). Their
+    // The mshl tools: mshfmt, mshlint and mshls. mshfmt is on the
+    // tree-sitter grammar's generated parser and the tree-sitter runtime
+    // the host provides (`brew install tree-sitter`; -Dtree-sitter=PREFIX
+    // elsewhere), and mshls formats with it; mshlint is the lint library
+    // (lib/lint.zig, on mshl's own parser) and needs no runtime. Their
     // own steps and tests, outside the gate: host tooling, not the OS.
     // `fmt-test` checks every .msh under boot/ is formatted; `lint-test`
     // that every one lints clean; `ls-test` is the server's own tests.
@@ -800,22 +802,24 @@ pub fn build(b: *std.Build) void {
                 });
             }
         }.make;
-        // Completion (lib/complete.zig): the same library the Editor's
-        // checker and the shell complete with. It imports no interpreter
-        // of its own; a tool makes its analysis with `For(mshl)`.
-        const complete_mod = b.createModule(.{ .root_source_file = b.path("lib/complete.zig"), .target = host_target, .optimize = .Debug });
-        const base_imports = [_]std.Build.Module.Import{ .{ .name = "mshtree", .module = tree_mod }, .{ .name = "mshl", .module = mshl_mod }, .{ .name = "shared", .module = shared_host_mod }, .{ .name = "mshcomplete", .module = complete_mod } };
-        const fmt_mod = toolModule(b, "mshfmt", host_target, &base_imports);
+        // The lint library (lib/lint.zig), the same the Editor's checker
+        // runs, with the completion library inside it (`.complete`: the
+        // shell's and the Editor's), so that lib/complete.zig is in one
+        // module of the tools'. Neither imports an interpreter of its own;
+        // a tool makes their analyses with `For(mshl)`.
+        const lintlib_mod = b.createModule(.{ .root_source_file = b.path("lib/lint.zig"), .target = host_target, .optimize = .Debug });
+        const base_imports = [_]std.Build.Module.Import{ .{ .name = "mshl", .module = mshl_mod }, .{ .name = "shared", .module = shared_host_mod }, .{ .name = "mshlintlib", .module = lintlib_mod } };
+        const fmt_mod = toolModule(b, "mshfmt", host_target, &(base_imports ++ [_]std.Build.Module.Import{.{ .name = "mshtree", .module = tree_mod }}));
         const lint_mod = toolModule(b, "mshlint", host_target, &base_imports);
-        const ls_mod = toolModule(b, "mshls", host_target, &(base_imports ++ [_]std.Build.Module.Import{ .{ .name = "mshfmt", .module = fmt_mod }, .{ .name = "mshlint", .module = lint_mod } }));
-        const Tool = struct { name: []const u8, mod: *std.Build.Module, step: []const u8, test_step: []const u8, over_tree: ?[]const []const u8, what: []const u8 };
+        const ls_mod = toolModule(b, "mshls", host_target, &(base_imports ++ [_]std.Build.Module.Import{ .{ .name = "mshtree", .module = tree_mod }, .{ .name = "mshfmt", .module = fmt_mod }, .{ .name = "mshlint", .module = lint_mod } }));
+        const Tool = struct { name: []const u8, mod: *std.Build.Module, step: []const u8, test_step: []const u8, over_tree: ?[]const []const u8, what: []const u8, runtime: bool };
         for ([_]Tool{
-            .{ .name = "mshfmt", .mod = fmt_mod, .step = "fmt", .test_step = "fmt-test", .over_tree = &.{"--check"}, .what = "the mshl formatter" },
-            .{ .name = "mshlint", .mod = lint_mod, .step = "lint", .test_step = "lint-test", .over_tree = &.{}, .what = "the mshl lint" },
-            .{ .name = "mshls", .mod = ls_mod, .step = "ls", .test_step = "ls-test", .over_tree = null, .what = "the mshl language server" },
+            .{ .name = "mshfmt", .mod = fmt_mod, .step = "fmt", .test_step = "fmt-test", .over_tree = &.{"--check"}, .what = "the mshl formatter", .runtime = true },
+            .{ .name = "mshlint", .mod = lint_mod, .step = "lint", .test_step = "lint-test", .over_tree = &.{}, .what = "the mshl lint", .runtime = false },
+            .{ .name = "mshls", .mod = ls_mod, .step = "ls", .test_step = "ls-test", .over_tree = null, .what = "the mshl language server", .runtime = true },
         }) |t| {
             const exe = b.addExecutable(.{ .name = t.name, .root_module = t.mod });
-            const step = b.step(t.step, b.fmt("build {s}, {s} (needs the tree-sitter runtime)", .{ t.name, t.what }));
+            const step = b.step(t.step, b.fmt("build {s}, {s}{s}", .{ t.name, t.what, if (t.runtime) " (needs the tree-sitter runtime)" else "" }));
             step.dependOn(&b.addInstallArtifact(exe, .{}).step);
             const tests = b.addTest(.{ .root_module = t.mod });
             const test_step = b.step(t.test_step, if (t.over_tree != null) b.fmt("{s}'s own tests, then {s} over every .msh under boot/", .{ t.name, t.name }) else b.fmt("{s}'s own tests", .{t.name}));

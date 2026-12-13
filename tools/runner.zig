@@ -3033,6 +3033,7 @@ fn editorCompletion(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !boo
     if (!try waitLogN(log_path, "editor: the msh checker was started again", 1, "the Editor did not say its checker was back", spec, polls)) return false;
     if (!q.sendKey("ret") or !q.typeText(" done")) return false;
     if (!try waitLogN(log_path, "editor: completion accepted echo builtin", 1, "Enter did not take `echo`", spec, polls)) return false;
+    if (!try editorLint(spec, log_path, polls, q)) return false;
     if (!q.chord("meta_l", "s")) return false;
     const final = "let total = 1\nfilter $total\nrun hello\necho done";
     const saved_final = try std.fmt.allocPrint(gpa, "editor: saved editor-complete.msh bytes={d}", .{final.len});
@@ -3099,6 +3100,37 @@ fn editorUnitFile(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool 
     const digest_line = try std.fmt.allocPrint(gpa, "editor: digest {s}", .{std.fmt.bytesToHex(sum, .lower)});
     defer gpa.free(digest_line);
     return try waitLogN(log_path, digest_line, 1, "the unit file's bytes differed after reopening", spec, polls);
+}
+
+/// The lint in the Editor (ROADMAP's queued item 4, stage D), in the
+/// completion document before its last save (whose bytes and digest after
+/// reopening then prove the lines went whole): two lines are added, an
+/// unused `let` in a function (a warning, at its name) and an unbound
+/// `$nme` (an error, at its own bytes, naming it); the marks are one of
+/// each, F8 visits the warning and then the error, and taking the lines
+/// out clears both.
+fn editorLint(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    // Brackets pair as they are typed and a closer typed steps over its
+    // pair, so the line is the bytes typed.
+    if (!q.sendKey("ret") or !q.typeText("def greet [_who] { let spare = 1 }") or !q.sendKey("ret") or !q.typeText("echo $nme")) return false;
+    if (!try waitLogN(log_path, "editor: problems 2 first=5:24 let spare is never used", 1, "an unused `let` in a function was not a problem at its name", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: marks errors=1 warnings=1 editor-complete.msh", 1, "the unbound name and the unused `let` were not one error and one warning", spec, polls)) return false;
+    // Each where it is, naming what: `spare` at its name on line 5,
+    // `$nme` from its dollar sign on line 6.
+    if (!try waitLogN(log_path, "editor: mark 5:24-29 warning let spare is never used", 1, "the unused `let` was not a warning at its name", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: mark 6:6-10 error $nme is not bound anywhere in scope", 1, "the unbound `$nme` was not an error at its own bytes naming it", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-lint.ppm");
+    // F8 from the end goes round to the warning, then to the error.
+    if (!q.sendKey("f8")) return false;
+    if (!try waitLogN(log_path, "editor: problem 1/2 line 5 warning", 1, "F8 did not go to the warning", spec, polls)) return false;
+    if (!q.sendKey("f8")) return false;
+    if (!try waitLogN(log_path, "editor: problem 2/2 line 6 error", 1, "F8 did not go on to the error", spec, polls)) return false;
+    // The caret is on the error's line: it goes, then the warning's.
+    const zeros = countOccurrences(readLog(log_path), "editor: problems 0 editor-complete.msh");
+    if (!q.chord2("shift", "meta_l", "k")) return false;
+    sleepMs(100);
+    if (!q.chord2("shift", "meta_l", "k")) return false;
+    return try waitLogN(log_path, "editor: problems 0 editor-complete.msh", zeros + 1, "taking the two lines out did not clear their problems", spec, polls);
 }
 
 /// Poll until the Editor's latest `editor: ink syntax=S colours=N TITLE`
@@ -8038,6 +8070,15 @@ const shell_script = [_]Step{
     .{ .send = "rm data/big.txt", .expect = "" },
     .{ .send = "mkd\t", .expect = "mkdir", .raw = true },
     .{ .send = "\x03", .expect = "^C", .raw = true },
+    // Tab completes the session's own names, bound on lines before (they
+    // live in the interpreter, not in the line): a `let` after `$`, a
+    // `def` where a command goes.
+    .{ .send = "let lintdrill-total = 4242", .expect = "" },
+    .{ .send = "def lintdrill-hello [] { \"hello from a def\" }", .expect = "" },
+    .{ .send = "echo $lintdrill-t\t", .expect = "lintdrill-total", .raw = true },
+    .{ .send = "\r", .expect = "4242", .raw = true },
+    .{ .send = "lintdrill-he\t", .expect = "lintdrill-hello", .raw = true },
+    .{ .send = "\r", .expect = "hello from a def", .raw = true },
     // Ctrl-R searches what was typed: words whole or letters in order,
     // the match on the prompt's line (this console answers no
     // question about its cursor); Ctrl-G leaves the line as it was,
