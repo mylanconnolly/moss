@@ -295,8 +295,21 @@ on working. Nothing appears under the chosen name until the last byte
 is in (the parts go to a staging file beside it, renamed over the name
 at the end), so a cancelled or failed download leaves nothing behind.
 Three run at once at most; closing a tab leaves its downloads running,
-closing the window cancels them. A download is UTF-8 text for now, and
-24 MB at most, the broker's limit for anything it fetches. The Site panel shows the origin, the
+closing the window cancels them. A download is saved as the bytes the
+site sent, whatever they are (a picture, an archive, a PDF), and may be
+as large as 4 GB, a limit of its own (not a page's 24 MB: nothing holds
+a download whole) that stops a body that never ends; a file the site
+says is larger is refused before anything is written. The room on the
+volume is the real bound: a download that fills it ends "there is no
+room left for it where it was being saved" and leaves nothing behind.
+The name the dialog suggests comes from the address's last part, its
+%-escapes read and made safe (no `/` or `\`, no leading dot, no
+control characters, at most 56 bytes, "download" when nothing is
+left); the name the user types is the one used. A download that ends
+while the window is not in front, or its tab is not the one showing,
+is told as a notice from the Web app (the session's notice service
+stamps it as the browser's); a press on it brings the window up. The
+Site panel shows the origin, the
 page domain's memory against its budget, and what it holds.
 
 Pictures and web fonts are the page's own work. The cascade collects a
@@ -377,9 +390,10 @@ Hangul come from the fallback face); bold is synthesized and there is
 no italic; no cache, no cookie jar, and one parked connection per
 page rather than a pool (the session's `webfetch` unit of the plan); no content coding in the page;
 no stop button; a select cycles its options rather than opening a
-list; binary downloads wait for a bytes save in the picker, and a
-download leaves through this machine's network even when its tab
-fetches through another node's exit. A page on
+list; a download's suggested name is not taken from the site's
+`Content-Disposition` (the Save dialog comes before the request), a
+download is not resumed, and one leaves through this machine's network
+even when its tab fetches through another node's exit. A page on
 another node streams a resource one 32 KB chunk per poll and shows no
 memory figure in the Site panel; an exit node fetches for its clients
 one at a time. Menus

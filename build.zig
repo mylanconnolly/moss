@@ -1145,7 +1145,7 @@ pub fn build(b: *std.Build) void {
         "scripts/netcheck.msh",
         "conf/units/webslow.msh",            "scripts/webslow.msh",
         "conf/sessiongui/dlcheck.msh",       "scripts/dlcheck.msh",
-        "web/utf8.txt",
+        "web/utf8.txt",                      "web/bytes.bin",
         "conf/units/firmware.msh",           "conf/units/hvsprobe.msh",
         "conf/units/hvs.msh",                "conf/units/hvs565.msh",
         "conf/units/hvsiommu.msh",           "conf/units/hvsrefuse.msh",

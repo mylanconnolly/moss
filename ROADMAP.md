@@ -359,13 +359,15 @@ what they wait for"). Left from that: the network step's "Looking for
 networks…" and "Joining…" are not drilled (QEMU has no Wi-Fi card, so
 the step is never asked there) and want a run on the board; the
 browser's download, which waited in `update` too, is a job of its own
-since 2026-12-13 (Landed: "A download beside the window"), which left:
-binary downloads (the document broker saves UTF-8 text only; a bytes
-save there, its reach unchanged, is what they wait for); a notice when
-one ends behind another window (the browser holds no notice poster:
-adding one is the owner's call); a tab fetching through another node's
-exit still downloads through this machine. (The browser's view is its
-own `state/browser` since 2026-12-13, and `log-save` is staged too.)
+since 2026-12-13 (Landed: "A download beside the window"), which left
+binary downloads and a notice when one ends out of sight, both closed
+the same day (Landed: "Any bytes, and a notice out of sight"), which
+left in turn: the suggested name ignores `Content-Disposition` (the
+dialog comes before the request); filling the volume is read, not
+drilled; a download is not resumed. Still open: a tab fetching through
+another node's exit still downloads through this machine. (The
+browser's view is its own `state/browser` since 2026-12-13, and
+`log-save` is staged too.)
 A page whose script calls `history.pushState`/`history.back()` (the
 fixture `app.html`) is reloaded by the browser window for each URL it
 reports, forever: the window should take a reported URL that it did
@@ -2645,8 +2647,8 @@ not fix, each verified by reading:
       events arriving one per tick, which a drill must wait out. Not
       built, said so: a select's popup (it cycles), cookies (the Site
       panel says so), forced colours beyond the media query, binary
-      downloads (the picker saves UTF-8 text; a bytes save comes with
-      the images of stage 8), a `sessionfont` push mid-session (the
+      downloads (the picker saves UTF-8 text; closed 2026-12-13, "Any
+      bytes, and a notice out of sight"), a `sessionfont` push mid-session (the
       zoom follows the scale at each render), Escape's return to the
       chrome lands on the first widget.
     - ✅ **(8) Images and web fonts** (2026-09-18). `lib/image.zig`:
@@ -2695,7 +2697,7 @@ not fix, each verified by reading:
       the queued load and one for the find, a newer one superseding),
       which took 1 MB off the image. Not built, said so: SVG, WebP, animated GIF
       (the first frame), `srcset`/`picture`, a bytes save in the picker
-      (a binary download still waits), and images in `background-image`.
+      (closed 2026-12-13), and images in `background-image`.
     - ✅ **First real sites** (2026-09-18, between stages 8 and 9). The
       desktop's Web app could not open a page outside the drills: six
       bugs, none in a stage's own exit test. (1) The network stack, in
@@ -6846,6 +6848,37 @@ What medit has that the Editor does not, after the editing core
   network step passed by on a machine with no Wi-Fi card. The sweep's
   findings are in the residual. DESIGN, "The sign-in form stays up
   while it checks" (its last part).
+- ✅ **Any bytes, and a notice out of sight (2026-12-13).** A download
+  was text only and ended unseen behind other windows. The document
+  broker's `begin_as` carries a kind (`text` or `bytes`), the caller
+  code's choice: a bytes staged save's parts are written as they come,
+  while documents keep their text contract (`load`, an Open and Files'
+  handoff still refuse what is not text, and a large binary file now
+  says it is not text rather than too large for the Editor). A download
+  is bytes, cut anywhere, up to 4 GB (`dl.max_bytes`, its own limit on
+  its broker client: nothing holds it whole; past it, refused at the
+  head or stopped, with a sentence), the full volume its real bound
+  (`no_space`, the staging file removed, a plain sentence). A
+  navigation opens as a look (`web.open_look`), so a file over the
+  page's 24 MB cap is offered at all: until now none was. The
+  suggested name is decoded and made safe (`dl.suggestName`,
+  host-tested). The browser's unit is given the session's notice
+  service, as the Clock, Calendar and Terminal are: init introduces it
+  under its unit name, so its notices are stamped `browser`; a
+  download that ends with the window not in front or its tab not
+  showing posts one, and a press on it brings the window up by the
+  bar's rule. `digest` (size and SHA-256 of a file). Gate row
+  `browser`: a short download ends behind the next Save dialog and the
+  service stamps its notice the browser's; a hostile name arrives
+  `_.huge.bin`; a 4 GB-and-a-byte answer is refused with no file; a
+  four-part binary download's digest matches on the wire and on disk.
+  Found: `serve` ended its server when a spawn was refused for room
+  with finished workers holding it; it reaps one and retries now; and
+  x86_64's Pictures image passed the 4 MB program stage (now 5 MB);
+  and the home's filesystem service died (silently: its panic now
+  logs) of a read that crossed its backing file's 32 KB window.
+  DESIGN, "Any bytes, and a notice out of sight".
+
 - ✅ **A download beside the window (2026-12-13).** The browser's
   download was `fetch` then `save-as` inside `update`: the window froze
   from the click to the save, the body was held whole, and a page's

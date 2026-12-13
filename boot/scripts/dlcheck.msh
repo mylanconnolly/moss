@@ -6,7 +6,9 @@
 #
 # First the completed download, dl-big.txt: its size, and the fixture's
 # first line counted (80 copies were sent), and whether slow-a.txt,
-# cancelled by then, is absent. Then, once the Browser has closed (its
+# cancelled by then, is absent; the binary bytes.bin's size and
+# SHA-256 (`digest`), and huge.bin, refused at its head, absent. Then,
+# once the Browser has closed (its
 # two downloads still running are cancelled with it), that no staging
 # file (`.saving-…`) is left and no slow file was ever saved.
 
@@ -47,6 +49,14 @@ if not (present "dl-big.txt") {
   log ("dlcheck: dl-big.txt " + (str $size) + " bytes, " + (str $copies) + " copies of the fixture")
   log ("dlcheck: the home holds " + ((names) | join " "))
   log ("dlcheck: slow-a.txt " + (match (present "slow-a.txt") { true => "present"; _ => "absent" }) + " after its cancel")
+  # The binary download, saved before dl-big.txt: its size and digest as
+  # the disk has them (the runner compares the digest with the
+  # fixture's); and huge.bin, refused at its head, never there.
+  match (digest "bytes.bin") {
+    ok $d => { log ("dlcheck: bytes.bin " + (str $d.size) + " bytes, sha256 " + $d.sha256) }
+    err $e => { log ("dlcheck: bytes.bin could not be read: " + (str $e)) }
+  }
+  log ("dlcheck: huge.bin " + (match (present "huge.bin") { true => "present"; _ => "absent" }) + " after its refusal")
   let m = 0
   while (len (staging)) > 0 and $m < 600 {
     sleep 250

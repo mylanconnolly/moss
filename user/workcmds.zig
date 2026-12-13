@@ -2095,7 +2095,11 @@ fn poolServe(it: *mshl.Interp, n: *netcmds.Net, l: u64, src: []const u8, count: 
         // A worker for this connection: a fresh spawn, reaping one of ours
         // if every worker slot is taken (the pool is full).
         var out = spawnWorker(stage, src);
-        if (out == .failed and std.mem.eql(u8, out.failed, "too_many")) {
+        // A full budget is a full pool too: the workers that finished
+        // are only reaped when a slot is wanted, and their memory is
+        // the next one's (the browser drill's slow fixture, its fourth
+        // connection refused with three workers done, 2026-12-13).
+        if (out == .failed and (std.mem.eql(u8, out.failed, "too_many") or (std.mem.eql(u8, out.failed, "refused") and n_inflight > 0))) {
             if (n_inflight == 0) {
                 n.closeRaw(id); // no worker to serve it, and none to reap
                 return try errResult(it, "serve: no worker slots are free");

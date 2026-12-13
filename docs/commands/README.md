@@ -109,6 +109,7 @@ The filesystem, through the view of it the program was given.
 | [`append`](append.md) | Add text at the end of a file. |
 | [`cat`](cat.md) | Read a whole file as text. |
 | [`df`](df.md) | Say how full the volume is and how it is kept. |
+| [`digest`](digest.md) | Say how large a file is and what its SHA-256 is. |
 | [`edit-file`](edit-file.md) | Open a file in the Editor application. |
 | [`fmt-size`](fmt-size.md) | Write a number of bytes the way a person reads a size. |
 | [`fs-compression`](fs-compression.md) | Show or set how the volume compresses new writes. |

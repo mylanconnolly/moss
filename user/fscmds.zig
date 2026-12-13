@@ -85,9 +85,12 @@ const module_err = blk: {
 };
 const module_result = mshl.resultShape(.string, module_err);
 const df_shape = mshl.shapeOf(Df);
+/// `digest`'s answer: a file's size and SHA-256, as hex.
+const Digest = struct { size: i64, sha256: []const u8 };
+const digest_result = mshl.resultShape(mshl.shapeOf(Digest), fs_err);
 const path_param = Param{ .name = "path", .shape = .string };
 
-pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "read-lines", "write", "append", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file", "view-file", "fmt-size" };
+pub const command_names = [_][]const u8{ "ls", "tree", "cat", "open", "read-lines", "write", "append", "save", "stat", "mkdir", "rm", "mv", "ln", "readlink", "sync", "df", "fs-compression", "recompress", "source", "module", "fs-rows", "fs-parent", "fs-derive", "fs-leave", "fs-derived", "edit-file", "view-file", "fmt-size", "digest" };
 
 // `fs-rows` returns rows ready for the GUI `list` widget: `{ id, cells, icon }`
 // where cells are display strings (name, friendly kind, human size), directories first then alphabetical. Built with
@@ -106,6 +109,9 @@ pub fn signature(name: []const u8) ?Signature {
     if (is(name, "write") or is(name, "append")) return .{ .params = &.{ path_param, .{ .name = "text" } }, .ret = done_result };
     if (is(name, "save")) return .{ .params = &.{ path_param, .{ .name = "text", .optional = true } }, .input = .{ .optional = .any }, .ret = done_result };
     if (is(name, "stat")) return .{ .params = &.{path_param}, .ret = stat_result };
+    // `digest PATH`: the file's size and SHA-256, read a piece at a
+    // time (any bytes, any size), through this program's own view.
+    if (is(name, "digest")) return .{ .params = &.{path_param}, .ret = digest_result };
     if (is(name, "mkdir") or is(name, "rm")) return .{ .params = &.{path_param}, .ret = done_result };
     if (is(name, "mv")) return .{ .params = &.{ .{ .name = "from", .shape = .string }, .{ .name = "to", .shape = .string } }, .ret = done_result };
     if (is(name, "ln")) return .{ .params = &.{ path_param, .{ .name = "target", .shape = .string } }, .ret = done_result };
@@ -250,6 +256,30 @@ pub fn call(fs: *const Fs, it: *mshl.Interp, name: []const u8, args: []const Val
             .ok => |st| try okv(it, try statRecord(it, baseName(path), st)),
             .err => |e| try errWord(it, e),
         };
+    }
+    if (is(name, "digest")) {
+        const t = try fs.resolve(it, args[0].str);
+        switch (fsc.fsStatR(t.chan, t.buf, t.path)) {
+            .ok => |st| if (st.typ == @intFromEnum(shared.FsType.dir)) return try errWord(it, .denied),
+            .err => |e| return try errWord(it, e),
+        }
+        const fd = switch (fsc.fsOpen(t.chan, t.buf, t.path, 0)) {
+            .fd => |f| f,
+            .err => |e| return try errWord(it, e),
+        };
+        defer fsc.fsClose(t.chan, fd);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        var off: u64 = 0;
+        while (true) {
+            const n = fsc.fsReadAt(t.chan, fd, off, shared.fs_max_io) orelse return try errWord(it, .io);
+            if (n == 0) break;
+            h.update(t.buf[0..n]);
+            off += n;
+        }
+        var sum: [32]u8 = undefined;
+        h.final(&sum);
+        const hex = std.fmt.bytesToHex(sum, .lower);
+        return try okv(it, try mshl.toValue(a, Digest{ .size = @intCast(off), .sha256 = try a.dupe(u8, &hex) }));
     }
     if (is(name, "mkdir")) {
         const t = try fs.resolve(it, args[0].str);

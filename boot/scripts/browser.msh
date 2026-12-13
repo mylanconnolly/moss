@@ -206,9 +206,11 @@ def status-line [state, tab] {
 # window's own chrome, which a page cannot paint or press. Save… hands
 # it to the window's broker (`download-start`): the Save dialog, then
 # the bytes, beside the window, whose `transfer` events say how far it
-# has got and how it ended. A row is { id, url, name, state, got,
+# has got and how it ended. A row is { id, url, name, tab, state, got,
 # total, text }; an offer's id is "o" and its tab's (one per tab, the
-# newest), a running download's the broker's ("d3").
+# newest), a running download's the broker's ("d3"); `tab` is the tab
+# that offered it. A download is saved as the server's bytes, whatever
+# they are; the broker writes them to the name the user chose.
 def site-of [url] {
   $url | split "/" | first 3 | last 1 | join ""
 }
@@ -275,7 +277,31 @@ def save-offer [state, id] {
   }
 }
 
-# A download's news: progress quietly, an ending in the log.
+# A download that ended where the person could not see it (another
+# window in front, this one minimized, or its tab not the one showing)
+# is told through the session's notice service, which stamps it as
+# this program's (`browser`): a press on it brings this window up, as
+# the bar does for any application's notice. A cancel is the person's
+# own doing and is not told. Without the service (a unit not given it)
+# the ending is only in the row.
+def tell-ending [state, d, ev] {
+  let unseen = ((not $ev.in_front) or ($d.tab != $state.active))
+  let ended = ($ev.state == "saved" or $ev.state == "failed")
+  if $unseen and $ended {
+    let title = (match $ev.state { "saved" => "Download finished"; _ => "Download failed" })
+    let full = (match $ev.state { "saved" => $ev.text; _ => ($ev.name + ": " + $ev.text) })
+    let body = (match ((len $full) > 400) { true => $ev.text; _ => $full })
+    match (try { notice-send $title $body { key: ("download-" + $ev.id), icon: "globe" } }) {
+      # A refusal (`err`), or the command stopped for want of the
+      # service, which `try` turns into one: either way, a line.
+      ok $n => { log ("browser: notice #" + (str $n) + " for " + $ev.name + " (" + $ev.state + ", out of sight)") }
+      err $why => { log ("browser: no notice for " + $ev.name + ": " + (str $why)) }
+    }
+  }
+}
+
+# A download's news: progress quietly, an ending in the log (and, out
+# of sight, a notice).
 def on-transfer [state, ev] {
   match ($state.downloads | find (fn [d] { $d.id == $ev.id })) {
     nothing => $state
@@ -287,6 +313,7 @@ def on-transfer [state, ev] {
           "cancelled" => { log ("browser: download " + $ev.name + " cancelled: " + $ev.text) }
           _ => ""
         }
+        tell-ending $state $d $ev
       }
       set-download $state $ev.id { state: $ev.state, got: $ev.got, total: $ev.total, name: $ev.name, text: $ev.text }
     }
@@ -527,7 +554,7 @@ let final = (gui {
                     # An offer, nothing more: the tab's newest replaces its
                     # last, and nothing is fetched until Save… is pressed.
                     let id = ("o" + $ev.id)
-                    let offer = { id: $id, url: $ev.text, name: (name-of $ev.text), state: "offered", got: 0, total: -1, text: "" }
+                    let offer = { id: $id, url: $ev.text, name: (name-of $ev.text), tab: $ev.id, state: "offered", got: 0, total: -1, text: "" }
                     log ("browser: download offered: " + $ev.text)
                     $state | merge { downloads: (($state.downloads | filter (fn [d] { $d.id != $id })) + [$offer]) }
                   }

@@ -1305,11 +1305,13 @@ fn headerName(rec: mshl.Record) []const u8 {
 }
 
 /// A download's news for `update`: `{ id, kind: "transfer", state, got,
-/// total, name, text }` — `state` one of asking, fetching, saved,
-/// failed, cancelled; `total` -1 when the site gave no length; `name`
-/// the file's (the suggestion until the user names it); `text` the
-/// ending's sentence.
-fn mkDownloadEvent(it: *mshl.Interp, de: guidownload.Event) mshl.Error!Value {
+/// total, name, text, in_front }` — `state` one of asking, fetching,
+/// saved, failed, cancelled; `total` -1 when the site gave no length;
+/// `name` the file's (the suggestion until the user names it); `text`
+/// the ending's sentence; `in_front` whether the window has the
+/// keyboard and is not minimized as the news is handed over (an app
+/// tells a person of an ending they did not see, `notice-send`).
+fn mkDownloadEvent(it: *mshl.Interp, de: guidownload.Event, in_front: bool) mshl.Error!Value {
     return try mshl.toValue(it.arena, .{
         .id = try it.arena.dupe(u8, de.idText()),
         .kind = @as([]const u8, "transfer"),
@@ -1318,6 +1320,7 @@ fn mkDownloadEvent(it: *mshl.Interp, de: guidownload.Event) mshl.Error!Value {
         .total = if (de.total) |t| @as(i64, @intCast(t)) else @as(i64, -1),
         .name = try it.arena.dupe(u8, de.nameText()),
         .text = try it.arena.dupe(u8, de.msgText()),
+        .in_front = in_front,
     });
 }
 
@@ -3762,7 +3765,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             // sparingly, and the app logs how each ends).
             action_len = if (fired_download != null) 0 else @min(id.len, action_id.len);
             @memcpy(action_id[0..action_len], id[0..action_len]);
-            const ev = if (fired_page) |pe| try mkPageEvent(it, pe) else if (fired_download) |de| try mkDownloadEvent(it, de) else if (fired_list) try mkListEvent(it, id, fired_row, fired_activated, fired_col) else try mkEvent(it, id);
+            const ev = if (fired_page) |pe| try mkPageEvent(it, pe) else if (fired_download) |de| try mkDownloadEvent(it, de, wf.win_focused and !minimized) else if (fired_list) try mkListEvent(it, id, fired_row, fired_activated, fired_col) else try mkEvent(it, id);
             if (remote_node != 0) {
                 // The app runs on the fabric: ship the event, render the
                 // tree that comes back. A dropped round trip keeps the last

@@ -28,7 +28,8 @@ pub const Req = union(enum(u64)) {
     read_at: struct { off: u64, max: u64 },
     save: struct { len: u64 },
     save_as: struct { len: u64 },
-    /// Add `len` bytes (in the buffer's data area, UTF-8 text) to the end
+    /// Add `len` bytes (in the buffer's data area, UTF-8 text, or any
+    /// bytes for a staged save begun as `bytes`) to the end
     /// of the document this client saved last: how a document larger
     /// than one buffer is saved, its first part with `save_as` (the
     /// dialog) and the rest a part at a time, never held whole. `last`
@@ -56,11 +57,21 @@ pub const Req = union(enum(u64)) {
     /// the file under the name, if there was one, is untouched until
     /// the commit. No reach beyond `save_as`: the one name the user
     /// chose, and a sibling the broker names itself.
-    begin_as: struct { name_len: u64 },
+    ///
+    /// `kind` is a `SaveKind`: `text` parts are checked as every
+    /// document is (UTF-8, no NUL), `bytes` parts are written as they
+    /// come (a download is the server's bytes, whatever they are). The
+    /// kind is the calling program's choice, made in its code: it
+    /// widens nothing, since the reach is the same one name, and a
+    /// file saved as bytes is still refused as a document by `load`,
+    /// `open` and an offer unless it is text.
+    begin_as: struct { name_len: u64, kind: u64 },
     /// The staged save this client began is not wanted: its staging
     /// file goes. `ok` whether or not one was there.
     abandon: void,
 };
+/// What a staged save's parts are (`begin_as`).
+pub const SaveKind = enum(u64) { text = 0, bytes = 1 };
 pub const Resp = union(enum(u64)) {
     registered: void,
     offered: struct { ticket: u64 },

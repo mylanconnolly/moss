@@ -166,13 +166,15 @@ pub const Client = struct {
     /// true once the user chose a name (`title()`), with nothing under
     /// it yet; false when the dialog was cancelled. The parts then go
     /// with `appendBuffered`, the last renaming the staging file over
-    /// the name; `abandon` drops it.
-    pub fn beginAs(self: *Client, suggest: []const u8) !bool {
+    /// the name; `abandon` drops it. `kind` says whether the parts are
+    /// text (checked as a document's are) or bytes (written as they
+    /// come): the caller's choice, never its input's.
+    pub fn beginAs(self: *Client, suggest: []const u8, kind: p.SaveKind) !bool {
         if (self.chan == 0 or self.va == 0) return error.DocumentUnavailable;
         const k = @min(suggest.len, 56);
         const bytes: [*]u8 = @ptrFromInt(self.va);
         @memcpy(bytes[p.name_offset..][0..k], suggest[0..k]);
-        return (try self.request(.{ .begin_as = .{ .name_len = k } })) != null;
+        return (try self.request(.{ .begin_as = .{ .name_len = k, .kind = @intFromEnum(kind) } })) != null;
     }
 
     /// The shared buffer's data area: a part is written here, in place,

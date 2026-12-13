@@ -52,7 +52,9 @@ comptime {
 const std = @import("std");
 pub const panic = std.debug.FullPanic(uPanic);
 
-fn uPanic(_: []const u8, _: ?usize) noreturn {
+fn uPanic(msg: []const u8, ret: ?usize) noreturn {
+    var b: [200]u8 = undefined;
+    if (glog != 0) _ = usys.warn(glog, std.fmt.bufPrint(&b, "fs: panic: {s} (at 0x{x})", .{ msg[0..@min(msg.len, 140)], ret orelse 0 }) catch "fs: panic");
     usys.exit(255);
 }
 
@@ -854,7 +856,12 @@ fn fileRead(_: *anyopaque, sector: u64, count: u64, dst: []u8) mossfs.DevError!v
         @memcpy(dst[0..len], ra_buf[off - ra_off .. off - ra_off + len]);
         return;
     }
-    if (len > shared.fs_max_io) {
+    // Larger than a window, or across a window's edge: read as asked.
+    // (A read that crossed an edge was copied out of the one window it
+    // began in, past that window's end: the home service died of an
+    // index out of bounds, 33280 of 32768, under the browser drill's
+    // downloads, 2026-12-13.)
+    if (len > shared.fs_max_io or off % shared.fs_max_io + len > shared.fs_max_io) {
         const n = fsc.fsReadAt(file_view, file_fd, off, len) orelse return backingFailed("read", off);
         const k = @min(n, len);
         @memcpy(dst[0..k], file_buf[0..k]);

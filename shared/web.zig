@@ -27,6 +27,31 @@ pub const data_pages: u64 = 64;
 /// a page keeps: past it a page is refused, or dies of its own arena.
 pub const max_resource: u64 = 24 << 20;
 
+/// `open`'s flag for a navigation: the page reads the type before the
+/// body and leaves a body that is not a document unread (it reports a
+/// download, which the window fetches on its own terms). So a length
+/// past `max_resource` refuses such an open only for a document
+/// (`isDocumentType`); a large file is still offered as a download.
+pub const open_look: u64 = 1 << 1;
+
+/// A type a page shows as a document (HTML, XHTML, any text, or none
+/// said): what a navigation reads; anything else is a download. The
+/// page and its broker decide by this one rule.
+pub fn isDocumentType(ct: []const u8) bool {
+    const mime = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, ct, ';')) |i| ct[0..i] else ct, " ");
+    return mime.len == 0 or std.ascii.eqlIgnoreCase(mime, "text/html") or std.ascii.eqlIgnoreCase(mime, "application/xhtml+xml") or std.ascii.startsWithIgnoreCase(mime, "text/");
+}
+
+test "a navigation reads a document and offers anything else" {
+    try std.testing.expect(isDocumentType(""));
+    try std.testing.expect(isDocumentType("text/html; charset=utf-8"));
+    try std.testing.expect(isDocumentType("Text/Plain"));
+    try std.testing.expect(isDocumentType("application/xhtml+xml"));
+    try std.testing.expect(!isDocumentType("application/octet-stream"));
+    try std.testing.expect(!isDocumentType("application/zip"));
+    try std.testing.expect(!isDocumentType("image/png"));
+}
+
 pub const PageReq = union(enum(u64)) {
     /// The page's data buffer: the reply carries the shm cap.
     attach_data: void,
@@ -49,6 +74,7 @@ pub const PageReq = union(enum(u64)) {
     /// bits 32..47 = the length of the page's origin following the body,
     /// for a script's cross-origin request: the broker sends `Origin`
     /// and admits the answer only if `Access-Control-Allow-Origin` does.
+    /// Bit 1 (`open_look`): a navigation's look, see there.
     open: struct { off: u64, len: u64, flags: u64 },
     /// Per-origin storage (`localStorage`), kept by the host under a
     /// quota: `op` is a `StorageOp`; the key is data[0..key_len], the

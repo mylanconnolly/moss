@@ -67,6 +67,7 @@ pub const commands = [_]Entry{
     .{ .name = "date", .family = 3, .summary = "Tell the date and time, as a record." },
     .{ .name = "df", .family = 2, .summary = "Say how full the volume is and how it is kept." },
     .{ .name = "dial", .family = 4, .summary = "Start a service unit through init and get a handle to call it." },
+    .{ .name = "digest", .family = 2, .summary = "Say how large a file is and what its SHA-256 is." },
     .{ .name = "disks", .family = 4, .summary = "List the machine's disks and their partitions." },
     .{ .name = "dispatch", .family = 4, .summary = "Start a worker on a value without waiting for it." },
     .{ .name = "display-confirm", .family = 11, .summary = "Keep the resolution being previewed." },

@@ -867,14 +867,25 @@ fn openUrl(url_text: []const u8, post: bool, body: []const u8) Opened {
     return openUrlFrom(url_text, post, body, "");
 }
 
+/// `openUrl` for a navigation: a look (`wire.open_look`), so a file
+/// that is not a document is opened whatever its size, to be offered
+/// as a download and never read here.
+fn openNav(url_text: []const u8, post: bool, body: []const u8) Opened {
+    return openUrlFlags(url_text, post, body, "", wire.open_look);
+}
+
 /// `openUrl` with the page's origin, for a script's cross-origin
 /// request (the broker does the CORS check).
 fn openUrlFrom(url_text: []const u8, post: bool, body: []const u8, origin: []const u8) Opened {
+    return openUrlFlags(url_text, post, body, origin, 0);
+}
+
+fn openUrlFlags(url_text: []const u8, post: bool, body: []const u8, origin: []const u8, extra: u64) Opened {
     if (url_text.len + body.len + origin.len > data_len or body.len > 0xffffff or origin.len > 0xffff) return .{ .refused = .bad_url };
     @memcpy(data[0..url_text.len], url_text);
     @memcpy(data[url_text.len .. url_text.len + body.len], body);
     @memcpy(data[url_text.len + body.len .. url_text.len + body.len + origin.len], origin);
-    const flags: u64 = (if (post) @as(u64, 1) else 0) | (@as(u64, body.len) << 8) | (@as(u64, origin.len) << 32);
+    const flags: u64 = (if (post) @as(u64, 1) else 0) | extra | (@as(u64, body.len) << 8) | (@as(u64, origin.len) << 32);
     const opened = switch (call(.{ .open = .{ .off = 0, .len = url_text.len, .flags = flags } })) {
         .opened => |o| o,
         .refused => |r| return .{ .refused = std.enums.fromInt(wire.RefuseCode, r.code) orelse .protocol },
@@ -967,9 +978,10 @@ fn mimeOf(ct: []const u8) []const u8 {
     return std.mem.trim(u8, if (std.mem.indexOfScalar(u8, ct, ';')) |i| ct[0..i] else ct, " ");
 }
 
-/// A document this page can show: HTML, or text it wraps.
+/// A document this page can show: HTML, or text it wraps (the rule
+/// the broker shares, `wire.isDocumentType`).
 fn renderable(mime: []const u8) bool {
-    return mime.len == 0 or std.ascii.eqlIgnoreCase(mime, "text/html") or std.ascii.eqlIgnoreCase(mime, "application/xhtml+xml") or std.ascii.startsWithIgnoreCase(mime, "text/");
+    return wire.isDocumentType(mime);
 }
 
 /// The document's markup from what arrived: HTML as it is, plain text
@@ -1010,7 +1022,7 @@ fn load(url_text: []const u8, post: bool, body_text: []const u8) void {
     const body = body_keep[0..bn];
     event(.load, @intFromEnum(wire.LoadState.loading), 0);
     load_t0 = usys.nowMs();
-    const status: u64 = switch (openUrl(target, post, body)) {
+    const status: u64 = switch (openNav(target, post, body)) {
         .ok => |st| st,
         .refused => |code| {
             fresh();

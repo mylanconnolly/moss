@@ -24,6 +24,7 @@
     { tag: init, self: true }
     { tag: picker, unit: filepicker }
     { tag: clip, unit: clipsvc }
+    { tag: notices, unit: noticesvc }
     { tag: display, session: true }
     { tag: font, session: true }
     { tag: net, session: true }

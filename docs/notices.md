@@ -23,7 +23,9 @@ You can also **mute** one application: its notices are kept, but never
 shown as a banner and never counted as new. Both are in Settings, under
 Notifications, and do not disturb is also a switch at the top of the
 list. And the Terminal tells you when a command you typed takes a
-while and ends while you are in another window.
+while and ends while you are in another window, as the Web app does
+when a download finishes or fails out of sight (a press on its notice
+brings the window back).
 
 The machine tells you things too: that it joined a network or lost
 it, that one of its services stopped unexpectedly (if you are an
@@ -65,8 +67,9 @@ followed until someone asks, and each machine decides what it shares.
 **Who may post.** A program's unit file lists what it is handed. A
 program whose file says `{ tag: notices, unit: noticesvc }` can post;
 any other cannot. Today that is the Terminal (and so any script you
-run at its prompt), Calendar, the Clock, Software Update and the
-session's update checker. Software Update posts
+run at its prompt), Calendar, the Clock, Software Update, the Web app
+(its pages cannot: they hold nothing but their way to the window) and
+the session's update checker. Software Update posts
 when a check finds a newer system, and again (the same notice, updated)
 when one is installed and needs a restart; the restart is the window's
 own button.

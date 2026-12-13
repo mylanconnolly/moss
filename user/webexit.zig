@@ -57,6 +57,8 @@ const Client = struct {
     origin: [512]u8 = undefined,
     origin_len: usize = 0,
     post: bool = false,
+    /// The open is a navigation's look (`wire.open_look`).
+    look: bool = false,
     /// A read under way: how much; its outcome.
     max: usize = 0,
     status: u64 = 0,
@@ -101,6 +103,7 @@ fn worker(idx: u64) callconv(.c) void {
             .none => {},
             .open => {
                 host.lock.acquire();
+                c.broker.look = c.look;
                 const out = host.brokerOpenFrom(&c.broker, c.url[0..c.url_len], c.post, c.body[0..c.body_len], c.origin[0..c.origin_len], tag);
                 switch (out) {
                     .refused => |code| {
@@ -260,6 +263,7 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, _: u64, _: u64) callconv(.c) no
                 c.body_len = bl;
                 c.origin_len = ol;
                 c.post = o.flags & 1 != 0;
+                c.look = o.flags & wire.open_look != 0;
                 c.job = .open;
                 c.state.store(@intFromEnum(State.opening), .release);
                 _ = usys.notifySignal(c.bell, 1);

@@ -4,25 +4,42 @@
 # while the drill switches tabs, starts two more and cancels it. Typed
 # as a download, so a page declines it. Each connection gets a worker
 # of its own (`serve`, four at once), which ends when the client goes:
-# a page's look at the head, and a download cancelled. The path only
-# names the download.
+# a page's look at the head, and a download cancelled. The path mostly
+# only names the download; two kinds of path are answered otherwise:
+# one with "huge" in it says it is 4 GB and a byte (past a download's
+# limit) and closes, and one with "short" in it is 384 KB
+# (nine and a half seconds), which ends while the drill has another
+# window in front.
 let srv = (listen 8081)?
 echo "webslow: serving http"
 (serve $srv {
-    # The request: one receive holds it, and nothing in it matters.
+    # The request: one receive holds it, and nothing else in it matters.
     let req = (recv $in)?
-    # A 64-byte line, 64 times: one piece of 4096 bytes.
-    let line = "moss slow fixture: this line is sent slowly, on purpose. 012345\n"
-    let piece = $line
-    while (len $piece) < 4096 {
-      let piece = ($piece + $piece)
+    let line = (match (from-bytes $req) { ok $t => ($t | lines | first 1 | join ""); _ => "" })
+    let huge = (($line | split "huge" | len) > 1)
+    let total = (match (($line | split "short" | len) > 1) { true => 393216; _ => 8388608 })
+    match $huge {
+      true => {
+        (send $in "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4294967297\r\nConnection: close\r\n\r\n")?
+        # Nothing more, and the worker goes at once (its budget is the
+        # next connection's): a page's look offers it from the head, a
+        # download refuses it there.
+        "refused"
+      }
+      _ => {
+        # A 64-byte line, 64 times: one piece of 4096 bytes.
+        let piece = "moss slow fixture: this line is sent slowly, on purpose. 012345\n"
+        while (len $piece) < 4096 {
+          let piece = ($piece + $piece)
+        }
+        (send $in ("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + (str $total) + "\r\nConnection: close\r\n\r\n"))?
+        let sent = 0
+        while $sent < $total {
+          (send $in $piece)?
+          let sent = ($sent + 4096)
+          sleep 100
+        }
+        "sent"
+      }
     }
-    (send $in "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 8388608\r\nConnection: close\r\n\r\n")?
-    let sent = 0
-    while $sent < 8388608 {
-      (send $in $piece)?
-      let sent = ($sent + 4096)
-      sleep 100
-    }
-    "sent"
   })?

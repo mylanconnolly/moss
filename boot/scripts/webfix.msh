@@ -8,7 +8,8 @@
 # a small file sent many times over (/big: index.html × 8192), and one
 # larger than a page domain's arena (/boom: × 40000, 23.8 MB — under
 # the broker's cap, over what a page can hold), /dl-big.txt (a text
-# download larger than one part), and /submit, which
+# download larger than one part), /bytes.bin (a binary one), and
+# /submit, which
 # answers a form with the method, query and body it received. Serves
 # until the boot ends.
 let pages = [
@@ -48,6 +49,10 @@ def page [req] {
     # A download in several parts: 80 copies of a UTF-8 text (316 KB),
     # its characters falling across the parts' edges.
     "/dl-big.txt" => { status: 200, headers: { content-type: "application/octet-stream" }, body: { file: "utf8.txt", repeat: 80 } }
+    # A binary download: 60 copies of 4096 bytes that are not text (every
+    # byte value, a NUL first, and a four-byte character cut short at
+    # the end of each copy, so at every 64 KiB part's edge), four parts.
+    "/bytes.bin" => { status: 200, headers: { content-type: "application/octet-stream" }, body: { file: "bytes.bin", repeat: 60 } }
     "/submit" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>moss fixture: submitted</title><h1>Submitted</h1><p>method " + $req.method + "</p><p>query " + $req.query + "</p><p>body " + $req.body + "</p>") }
     "/boom" => { status: 200, body: { file: "index.html", repeat: 40000 } }
     _ => (match ($req.path | split "/acid3/") {

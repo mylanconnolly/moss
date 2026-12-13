@@ -2,6 +2,8 @@
 # HTTP on 8081 over loopback, every answer 8 MB of text at 40 KB/s, a
 # worker per connection. A spawner for the workers and the system store
 # their image is loaded from; its budget is its own image and four
-# workers'.
-{ image: mshrun, script: scripts/webslow.msh, grant: [log, bootfs, spawner], budget: { user: 56mb }, profiles: [browser],
+# workers' (kernel objects too: a worker asks 1 MB of them, and the
+# default 1 MB let a third connection's worker be refused once the
+# drill's short and huge fixtures came, 2026-12-13).
+{ image: mshrun, script: scripts/webslow.msh, grant: [log, bootfs, spawner], budget: { user: 56mb, kobj: 4mb }, profiles: [browser],
   give: [{ tag: net, netview: net }, { tag: store, fs: img, ro: true }] }

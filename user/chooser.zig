@@ -267,7 +267,14 @@ fn choose(saving: bool, initial: []const u8, out: *[256]u8) ?[]const u8 {
     draw(saving);
     var line: [96]u8 = undefined;
     _ = usys.log(glog, std.fmt.bufPrint(&line, "chooser: frame x={d} y={d} w={d} h={d} title={d}", .{ wf.win_x, wf.win_y, wf.win_w, wf.win_h, wf.title_h }) catch "chooser: frame");
-    _ = usys.log(glog, if (saving) "chooser: save dialog" else "chooser: open dialog");
+    if (saving) {
+        // The name it offers, as the application suggested it (a
+        // download's comes from the network, made safe by the browser
+        // and checked again by the broker before it reaches here).
+        var said: [160]u8 = undefined;
+        const offered = edit.buf[0..edit.len];
+        _ = usys.log(glog, std.fmt.bufPrint(&said, "chooser: save dialog offering \"{s}\"", .{offered[0..@min(offered.len, 120)]}) catch "chooser: save dialog");
+    } else _ = usys.log(glog, "chooser: open dialog");
     while (true) {
         const ev = wf.nextInput() orelse return null;
         var submit = false;

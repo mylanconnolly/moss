@@ -5,15 +5,19 @@
 //! Who does what. The bytes are fetched by the broker that already
 //! fetches for the window's pages (`webhost`, over this program's
 //! network view, its trust roots and its policy: `http`/`https` only,
-//! ten redirects, the 24 MB cap, the 10 s stall), through a broker
-//! client of the job's own. They are written by the session's document
-//! broker (`filepicker`), to the one file the user chose in its Save
-//! dialog, a part at a time: the job holds a selected-document endpoint
-//! (`Document`), the same authority `save-as` holds, and the broker
-//! stages the parts beside the chosen name and renames them over it
-//! with the last (`begin_as`), so a download stopped anywhere leaves no
-//! file under that name. Neither this program nor the network broker
-//! gains a view of the user's files for it.
+//! ten redirects, the 10 s stall), through a broker client of the
+//! job's own, whose limit is a download's (`dl.max_bytes`, 4 GB) and
+//! not a page's 24 MB: nothing holds a download whole. They are written
+//! by the session's document broker (`filepicker`), to the one file the
+//! user chose in its Save dialog, a part at a time, as bytes (a
+//! download is whatever the server sent; the broker checks a document's
+//! parts as text, and a download says it is not one): the job holds a
+//! selected-document endpoint (`Document`), the same authority
+//! `save-as` holds, and the broker stages the parts beside the chosen
+//! name and renames them over it with the last (`begin_as`), so a
+//! download stopped anywhere leaves no file under that name. Neither
+//! this program nor the network broker gains a view of the user's
+//! files for it.
 //!
 //! How the window stays live. Each job runs on a thread of its own in
 //! this domain (three at most), started with the first job in its slot
@@ -47,6 +51,9 @@ pub const max_jobs = 3;
 /// What a job sends the document broker at a time (at most its buffer,
 /// 256 KiB): small enough that the bytes reach the disk as they come.
 const part_bytes: usize = 64 << 10;
+/// How a download's parts are saved: as bytes, cut anywhere. The kind
+/// is this code's, never a page's or a server's to choose.
+const save_kind: dl.Kind = .bytes;
 /// How often a job's bytes alone are worth an event for the app, and a
 /// line in the log.
 const progress_every_ms: u64 = 500;
@@ -327,9 +334,9 @@ fn finish(s: *Slot, state: State, comptime fmt: []const u8, args: anytype) void 
 /// The document broker's refusal, as the end of "Not saved: …".
 fn docSentence(e: anyerror) []const u8 {
     return switch (e) {
-        error.NotText => "the file is not UTF-8 text, and a download is saved as text for now.",
+        error.NotText => "the file is not UTF-8 text.",
         error.ReadOnly => "that place is read-only.",
-        error.DiskFull => "there is no room left on the volume.",
+        error.DiskFull => "there is no room left for it where it was being saved, and nothing of it was kept.",
         error.NotFile => "that name is a folder.",
         error.InvalidPath => "that name cannot be used.",
         error.DocumentBusy => "the Save dialog is busy; try again.",
@@ -349,7 +356,10 @@ fn job(s: *Slot) void {
     // The user names the file first; nothing is fetched for a dialog
     // that is cancelled.
     var suggest: [64]u8 = undefined;
-    const chosen = doc.beginAs(dl.suggestName(url, &suggest)) catch |e| return finish(s, .failed, "Not saved: {s}", .{docSentence(e)});
+    const chosen = doc.beginAs(dl.suggestName(url, &suggest), switch (save_kind) {
+        .bytes => .bytes,
+        .text => .text,
+    }) catch |e| return finish(s, .failed, "Not saved: {s}", .{docSentence(e)});
     if (!chosen) return finish(s, .cancelled, "Not saved: the Save dialog was cancelled.", .{});
     s.lock.acquire();
     s.name_len = @min(doc.title().len, s.name.len);
@@ -365,7 +375,7 @@ fn job(s: *Slot) void {
     // policy, redirects and trust roots.
     const h = &guipage.host;
     const c = s.client();
-    c.* = .{};
+    c.* = .{ .limit = dl.max_bytes };
     h.lock.acquire();
     const opened = h.brokerOpen(c, url, false, "", tag);
     var status: u64 = 0;
@@ -415,6 +425,7 @@ fn job(s: *Slot) void {
         h.lock.release();
         if (r.end == .failed) {
             doc.abandon();
+            if (c.over) return finish(s, .failed, "Not saved: {s}", .{dl.too_large});
             return finish(s, .failed, "Not saved: the connection failed after {d} bytes.", .{got});
         }
         const now = usys.nowMs();
@@ -430,9 +441,9 @@ fn job(s: *Slot) void {
         }
         const done = r.end == .done;
         if (done or have == part_bytes) {
-            // A part never ends inside a character: the document broker
-            // checks each part is text. The last part takes the rest.
-            const n = if (done) have else dl.textCut(buf[0..have]);
+            // A bytes part is cut anywhere; a text part never inside a
+            // character (the broker checks it). The last takes the rest.
+            const n = if (done) have else dl.partCut(save_kind, buf[0..have]);
             doc.appendBuffered(n, done) catch |e| {
                 // The broker removed its staging file with the refusal.
                 return finish(s, .failed, "Not saved: {s}", .{docSentence(e)});

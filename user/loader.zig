@@ -44,7 +44,11 @@ pub const Stage = struct {
     // by ipc.shm_max_pages (2250), far above.
     /// The page image passed 3 MB when its scripts' prelude landed
     /// (2026-09-28: 3,152,712 bytes against 768 pages' 3,145,728).
-    pub const default_pages: u64 = 1024;
+    /// x86_64's Pictures (the script runner with the picture decoders)
+    /// passed 4 MB on 2026-12-13 (4,230,344 bytes against 1024 pages'
+    /// 4,194,304) with binary downloads, and Files could not open a
+    /// picture: 1280 pages (5 MB).
+    pub const default_pages: u64 = 1280;
 
     /// Why the last `load` refused, for the caller's log: a stage too
     /// small once read as "image missing" for a day.

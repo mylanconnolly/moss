@@ -20,7 +20,7 @@ name at the end. A download that is cancelled, fails, or whose window
 closes leaves no file under the name, and its staging file is removed.
 
 The window hears how a download goes as events for its `update`,
-`{ id, kind: "transfer", state, got, total, name, text }`:
+`{ id, kind: "transfer", state, got, total, name, text, in_front }`:
 
 - `state`: `asking` while the Save dialog is up, `fetching` while the
   bytes come, then `saved`, `failed` or `cancelled`.
@@ -30,15 +30,26 @@ The window hears how a download goes as events for its `update`,
   user names it.
 - `text`: once it has ended, a sentence saying how ("Saved as
   notes.txt.", "Not saved: the site answered 404.").
+- `in_front`: whether the window had the keyboard and was not
+  minimized when the event was handed over: an app that tells the
+  person of an ending they did not see (`notice-send`) decides by it.
 
 Progress comes at most twice a second; each change of state comes at
 once and is never dropped.
 
 The address is fetched as the window's pages fetch: `http` and `https`
-only, ten redirects at most, 24 MB at most, and a site that sends
-nothing for ten seconds has failed. The file is saved as UTF-8 text,
-as everything the Save dialog saves is for now: a file that is not
-text ends `failed` with that sentence and is not kept.
+only, ten redirects at most, and a site that sends nothing for ten
+seconds has failed. It may be as large as 4 GB, a download's own limit
+(not a page's 24 MB: nothing holds it whole); a site that says it is
+larger is refused before anything is written, and a body that grows
+past it is stopped. The file is saved as the bytes the site sent,
+whatever they are. A volume that fills ends it `failed` ("there is no
+room left for it where it was being saved") with nothing kept.
+
+The Save dialog suggests a name from the address's last part, its
+%-escapes read and made safe: no `/`, `\` or `:`, no leading dot, no
+control characters, at most 56 bytes, "download" when nothing is left.
+The name the user types is the one used.
 
 At most three downloads run at once. Closing the window cancels the
 ones still running; closing a tab does not.

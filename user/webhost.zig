@@ -445,6 +445,18 @@ pub const Client = struct {
     kept_key: [conn_key_max]u8 = undefined,
     kept_key_len: usize = 0,
     kept_ms: u64 = 0,
+    /// The most this client's body may be: the page-resource cap for a
+    /// page (what it holds whole), a download's own limit for a
+    /// download, which holds no whole body (lib/download.zig).
+    limit: u64 = wire.max_resource,
+    /// The last body passed `limit` (its read failed for that).
+    over: bool = false,
+    /// The next open is a look (`wire.open_look`): a navigation, which
+    /// reads the type before the body and leaves a body that is not a
+    /// document unread, reporting it as a download. A length past
+    /// `limit` refuses such an open only for a document. Cleared by the
+    /// open it is for.
+    look: bool = false,
 };
 
 /// An event of a remote page, posted by the pump for `step`; `kind`
@@ -2125,6 +2137,7 @@ pub const Host = struct {
                 const origin = pl[12 + url_len + body_len ..];
                 h.lock.acquire();
                 defer h.lock.release();
+                p.client.look = flags & wire.open_look != 0;
                 switch (h.brokerOpenFrom(&p.client, url, flags & 1 != 0, body, origin, tag)) {
                     .refused => |code| r.feed = .{ .refused = code },
                     .opened => |op| {
@@ -2233,6 +2246,9 @@ pub const Host = struct {
     /// the simple CORS case (no credentials, no preflight).
     pub fn brokerOpenFrom(h: *Host, c: *Client, url_in: []const u8, post_in: bool, body_in: []const u8, origin: []const u8, tag: []const u8) OpenOut {
         c.local_left = null;
+        // A look is for this open only: whoever wants one sets it each time.
+        const look = c.look;
+        c.look = false;
         if (local) |serve| if (serve(url_in)) |l| {
             if (c.open) |*res| {
                 res.conn.close(h.net);
@@ -2244,7 +2260,8 @@ pub const Host = struct {
             @memcpy(h.url_buf[0..url_in.len], url_in);
             return .{ .opened = .{ .status = l.status, .url = h.url_buf[0..url_in.len], .ct = l.ct } };
         };
-        if (c.exit) |*x| return h.exitOpen(x, url_in, post_in, body_in, origin, tag);
+        c.over = false;
+        if (c.exit) |*x| return h.exitOpen(x, url_in, post_in, body_in, origin, look, tag);
         if (c.open) |*res| {
             res.conn.close(h.net);
             c.open = null;
@@ -2419,8 +2436,16 @@ pub const Host = struct {
                 hops += 1;
                 continue;
             };
-            if (head.framing == .length and head.framing.length > wire.max_resource) {
+            // A body said to be past the limit is refused before it is
+            // read: but a look at a file that is not a document goes
+            // on, so the page can offer it as a download (a file over
+            // the page's cap was never offered until 2026-12-13); the
+            // page leaves it unread, and the download has its own limit.
+            if (head.framing == .length and head.framing.length > c.limit and
+                !(look and !wire.isDocumentType(http.headerValue(head.headers, "content-type") orelse "")))
+            {
                 conn.close(h.net);
+                logf(h.log, "webhost: {s}: {s}: refused: the site says {d} bytes, past the {d} this fetch may take", .{ tag, url, head.framing.length, c.limit });
                 return .{ .refused = .too_large };
             }
             if (origin.len > 0) {
@@ -2473,6 +2498,7 @@ pub const Host = struct {
         @memcpy(h.origin_buf[0..origin_len], d[off + len + body_len .. off + len + body_len + origin_len]);
         var tag_buf: [24]u8 = undefined;
         const tag = std.fmt.bufPrint(&tag_buf, "page {d}", .{id}) catch "page";
+        p.client.look = flags & wire.open_look != 0;
         switch (h.brokerOpenFrom(&p.client, d[off .. off + len], flags & 1 != 0, h.body[0..body_len], h.origin_buf[0..origin_len], tag)) {
             .refused => |code| h.refuse(code),
             .opened => |op| {
@@ -2594,7 +2620,9 @@ pub const Host = struct {
                 },
             }
             res.served += produced - before;
-            if (res.served > wire.max_resource) {
+            if (res.served > c.limit) {
+                logf(h.log, "webhost: {s}: the body passed the {d} bytes this fetch may take", .{ tag, c.limit });
+                c.over = true;
                 h.finish(c);
                 return .{ .len = 0, .end = .failed };
             }
@@ -2735,7 +2763,7 @@ pub const Host = struct {
         c.exit = null;
     }
 
-    fn exitOpen(h: *Host, x: *Exit, url_in: []const u8, post: bool, body: []const u8, origin: []const u8, tag: []const u8) OpenOut {
+    fn exitOpen(h: *Host, x: *Exit, url_in: []const u8, post: bool, body: []const u8, origin: []const u8, look_open: bool, tag: []const u8) OpenOut {
         const buf = x.buf();
         if (url_in.len == 0 or url_in.len > h.url_buf.len or 6 + url_in.len + body.len + origin.len > buf.len) return .{ .refused = .bad_url };
         wire.putU16(buf[0..2], url_in.len);
@@ -2745,7 +2773,8 @@ pub const Host = struct {
         @memcpy(buf[6 + url_in.len .. 6 + url_in.len + body.len], body);
         @memcpy(buf[6 + url_in.len + body.len .. 6 + url_in.len + body.len + origin.len], origin);
         x.reading = false;
-        switch (usys.callTyped(wire.ExitReq, wire.ExitResp, x.chan, .{ .open = .{ .client = x.id, .flags = if (post) 1 else 0, .key = x.key } }, 0)) {
+        const look: u64 = if (look_open) wire.open_look else 0;
+        switch (usys.callTyped(wire.ExitReq, wire.ExitResp, x.chan, .{ .open = .{ .client = x.id, .flags = (if (post) @as(u64, 1) else 0) | look, .key = x.key } }, 0)) {
             .ok => |rep| switch (rep) {
                 .pending => {},
                 .refused => |rf| return .{ .refused = std.enums.fromInt(wire.RefuseCode, rf.code) orelse .policy },

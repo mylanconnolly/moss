@@ -45,7 +45,9 @@ fn failed(t: *const Target, e: anyerror) []const u8 {
 }
 fn message(t: *const Target, err: anyerror) []const u8 {
     return switch (err) {
-        error.NotText => "This file is not UTF-8 text.",
+        // Whatever its size: a picture, an archive or a program is not
+        // "too large for Editor" (editorfile.headIsText).
+        error.NotText => "This file is not text, and nothing here opens its kind.",
         error.NotPicture => "This file is not a PNG, JPEG or GIF picture.",
         error.FileTooLarge => t.too_large,
         error.FileNotFound => "This file is no longer available.",

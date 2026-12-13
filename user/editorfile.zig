@@ -66,6 +66,30 @@ pub fn validateText(data: []const u8) Error!void {
     if (std.mem.indexOfScalar(u8, data, 0) != null or !std.unicode.utf8ValidateSlice(data)) return error.NotText;
 }
 
+/// Whether the start of a file (`head`, which may end inside a
+/// character) could be text: no NUL, and UTF-8 but for an incomplete
+/// sequence at its very end. How a file too large to load is told
+/// apart from one that is not text at all, so that a picture, an
+/// archive or a program says "not text" and not "too large for the
+/// Editor", which would mean it could be opened if it were smaller.
+pub fn headIsText(head: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, head, 0) != null) return false;
+    var end = head.len;
+    // At most three bytes of a sequence the head cut short.
+    var back: usize = 0;
+    while (end > 0 and back < 3 and head[end - 1] & 0xc0 == 0x80) : (back += 1) end -= 1;
+    if (end > 0 and head[end - 1] >= 0xc0) {
+        const lead = head[end - 1];
+        const need: usize = if (lead & 0xe0 == 0xc0) 2 else if (lead & 0xf0 == 0xe0) 3 else if (lead & 0xf8 == 0xf0) 4 else 0;
+        if (need > back + 1) end -= 1 else end = head.len;
+    } else end = head.len;
+    return std.unicode.utf8ValidateSlice(head[0..end]);
+}
+
+/// What a staged part is: text, checked as a document is, or bytes,
+/// written as they come (`shared.picker.SaveKind`).
+pub const PartKind = enum { text, bytes };
+
 /// What a picture broker asks of a file before it offers it: a regular
 /// file, not larger than a picture may be, that begins as a PNG, a JPEG
 /// or a GIF does. Nothing is decoded here: the broker holds the user's
@@ -117,7 +141,13 @@ pub fn load(chan: u64, buf: [*]u8, path: []const u8, dst: []u8) Error![]const u8
         .err => |err| return convert(err),
     };
     if (st.typ != @intFromEnum(shared.FsType.file)) return error.NotFile;
-    if (st.size > @min(dst.len, max_bytes)) return error.TooLarge;
+    if (st.size > @min(dst.len, max_bytes)) {
+        // Too large either way; but a file that is not text is said to
+        // be that, whatever its size.
+        var head: [512]u8 = undefined;
+        const n = readPiece(chan, buf, path, 0, &head) catch return error.TooLarge;
+        return if (headIsText(head[0..n])) error.TooLarge else error.NotText;
+    }
     const fd = switch (fs.fsOpen(chan, buf, path, 0)) {
         .fd => |value| value,
         .err => |err| return convert(err),
@@ -247,11 +277,16 @@ pub fn discard(chan: u64, buf: [*]u8, temp: []const u8) bool {
     return fs.fsDelete(chan, buf, temp) == .ok;
 }
 
-/// Add text to the end of an existing document (a large save's later
-/// parts), and commit when `last`. The file must be a file already.
-pub fn append(chan: u64, buf: [*]u8, path: []const u8, data: []const u8, last: bool) Error!void {
+/// Add a part to the end of an existing file (a large save's later
+/// parts, a staged save's), and commit when `last`. The file must be a
+/// file already. A `text` part is checked as a document is; a `bytes`
+/// part (a staged save begun as bytes) only for its size.
+pub fn append(chan: u64, buf: [*]u8, path: []const u8, data: []const u8, last: bool, kind: PartKind) Error!void {
     try validatePath(path);
-    try validateText(data);
+    switch (kind) {
+        .text => try validateText(data),
+        .bytes => if (data.len > max_bytes) return error.TooLarge,
+    }
     if (chan == 0) return error.Unavailable;
     const st = switch (fs.fsStatR(chan, buf, path)) {
         .ok => |st| st,
@@ -291,4 +326,21 @@ test "editor file paths stay relative and text stays valid" {
     try std.testing.expectError(error.NotText, validateText("\xc0\x80"));
     try std.testing.expectError(error.NotText, validateText("\xf0\x9f"));
     try std.testing.expectError(error.TooLarge, validateText(&([_]u8{'a'} ** (max_bytes + 1))));
+}
+
+test "the head of a file says whether it could be text" {
+    try std.testing.expect(headIsText("Hello, 世界\n"));
+    try std.testing.expect(headIsText(""));
+    // Cut inside a character: still text.
+    try std.testing.expect(headIsText("Gr\xc3"));
+    try std.testing.expect(headIsText("a\xe4\xb8"));
+    try std.testing.expect(headIsText("a\xf0\x9f\x98"));
+    // A picture, an archive, a program: not text.
+    try std.testing.expect(!headIsText("\x89PNG\r\n\x1a\n\x00\x00"));
+    try std.testing.expect(!headIsText("PK\x03\x04\x14\x00"));
+    try std.testing.expect(!headIsText("\x7fELF\x02\x01\x01\x00\x00"));
+    try std.testing.expect(!headIsText("a\xff b"));
+    try std.testing.expect(!headIsText("a\xc3 b"));
+    // A lone continuation byte at the end is not a cut character.
+    try std.testing.expect(!headIsText("ab\x80"));
 }

@@ -848,7 +848,7 @@ const Saver = struct {
     fn flush(sv: *Saver, last: bool) void {
         if (sv.stop) return;
         if (!sv.started) {
-            const ok = sv.doc.beginAs(sv.doc.name[0..sv.doc.name_len]) catch |e| {
+            const ok = sv.doc.beginAs(sv.doc.name[0..sv.doc.name_len], .text) catch |e| {
                 sv.failed = e;
                 sv.stop = true;
                 return;

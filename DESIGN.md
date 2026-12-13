@@ -8351,7 +8351,10 @@ domain not given the service has no end of it at all and cannot get one
 by name. A program can hand its end to another domain it spawns (a
 `run` program, a worker), which then posts as the same unit: that is
 delegation by the holder, the capability model's own rule, and the
-scripts the Terminal runs post as `terminal` for the same reason.
+scripts the Terminal runs post as `terminal` for the same reason. (The
+browser holds one since 2026-12-13 and does not hand it on: its page
+domains hold only their end to the window, so a page cannot post as
+`browser`.)
 
 What else could adopt it, by adding `named: true` to its unit file and
 reading badge 0 as introductions: the clipboard (which today cannot say
@@ -12590,7 +12593,8 @@ the wrong fix: a download should go on while the pages work.
   an incomplete sequence for the next part). A download is text, as
   everything that broker saves is; a binary file ends "not UTF-8 text"
   and is not kept. A bytes save in the picker is what binary downloads
-  wait for.
+  wait for. (Since the same day a download is bytes, up to 4 GB: "Any
+  bytes, and a notice out of sight", below.)
 
 **How the window stays live.** `guidownload.zig` in the GUI runtime: a
 job runs on a thread of its own in the browser's domain (three slots,
@@ -12629,7 +12633,8 @@ closing the window cancels them (`stopAll`, a moment for each to
 remove its staging file; one waiting on the dialog ends with the
 program, and the document broker writes nothing for an asker that is
 gone). No notice is posted when one finishes behind another window:
-the browser holds no notice poster, and adding one is a follow-up.
+the browser holds no notice poster, and adding one is a follow-up
+(done the same day, below).
 
 **The drill.** `browser`: notes.download is offered, and neither the
 dialog nor a fetch happens until Save…; saved through a staged save. A
@@ -12667,6 +12672,163 @@ parts must not be seen under its name until it is whole; a staging file
 the broker names keeps the reach to the one file the user chose. (3) A
 window sized once must give room to what appears in it, not grow under
 its own edge.
+
+### Any bytes, and a notice out of sight (as built, 2026-12-13)
+
+The download above saved UTF-8 text only and said nothing when it
+ended behind another window. Both are closed; nothing new holds the
+network or the home.
+
+**Bytes, without loosening documents.** The document broker checks
+every save as text (UTF-8, no NUL) because it serves the Editor: what
+it saves, the Editor and Files open through it. `begin_as` now carries
+a kind (`picker.SaveKind`, `text` or `bytes`); a staged save begun as
+bytes has its parts written as they come (`editorfile.append` with
+`PartKind.bytes`, checked only for size), and the broker logs which
+(`staged save begun (bytes)`). The kind is the caller's code's:
+guidownload passes `bytes` always (`save_kind`), and neither a page
+nor a server reaches it; an unknown kind is refused. Nothing else
+changed for documents: `save`, `save_as`, a non-staged `append` (the
+Editor's large save) and `load` are text as before, so a file saved as
+bytes is still refused as a document by `load`, an Open and Files'
+handoff unless it is text. The reach is the same one name the user
+chose and the broker's own sibling. A bytes part is cut anywhere
+(`dl.partCut`); `textCut` stays for a text save.
+
+**What opening a binary file does.** Files hands a file that is not a
+picture to the Editor through an offer, which the broker loads first:
+a binary file fails there and the Editor is never started. It said
+"This file is not UTF-8 text."; a binary file over 256 KB said "too
+large for Editor (256 KiB maximum)", which reads as if it would open
+if smaller. `editorfile.load` now looks at a large file's first 512
+bytes (`headIsText`: no NUL, UTF-8 but for a character cut short at
+the end) and says `NotText` for one that is not text whatever its
+size, and Files says "This file is not text, and nothing here opens
+its kind." Files lists a download with its size as any file.
+
+**How large.** The page-resource cap (24 MB, `web.max_resource`)
+bounds what a page holds whole; a download holds a 64 KiB part at a
+time. A download's limit is its own, `dl.max_bytes`, 4 GB, set on its
+broker client (`webhost.Client.limit`, the page cap the default): a
+guard against a body that never ends (chunked or unframed, from a
+broken or hostile server) quietly filling the home, well above any
+file a person downloads here today. A site that says more is refused
+at the head; a body that grows past it is stopped (`Client.over`);
+both end "Not saved: the file is larger than the browser downloads
+(4 GB)." with the staging file removed. The stall limit (10 s) stays.
+The room on the volume is the real bound. A write to a full home is
+refused as `no_space` (mossfs gates allocating writes on its reserve;
+a home's writes are refused at the system volume's last 8 MB), the
+broker abandons the staged save (removal is not gated on free space)
+and the row says "there is no room left for it where it was being
+saved, and nothing of it was kept." That chain is the existing one
+(mossfs's ENOSPC host tests, `fs.zig`'s `no_space`, the broker's
+`failure`): it is read, not drilled — the drills' disk has 40 MB free,
+and filling it is minutes under TCG. A home's freed blocks still do
+not go back to the system volume (as before).
+
+**A file over the page cap was never offered.** The page's look at a
+navigation went through the same open as a resource, and a declared
+length past 24 MB was refused there: the page showed "too large" and
+never reported a download, so no large file could be downloaded at
+all. A navigation now opens with `web.open_look`: a length past the
+limit refuses it only for a document type (`web.isDocumentType`, the
+one rule the page and broker share), so anything else is opened,
+reported, cancelled unread, and offered. The flag crosses a page
+hosted on another node (`relayOpen` passes the flags) and an exit
+(`ExitReq.open` flags, `webexit` sets the look).
+
+**The suggested name.** From the URL's last path segment only: the
+Save dialog comes before the request, so `Content-Disposition` is not
+seen (left). `dl.suggestName` decodes %-escapes and makes the name
+safe, since every byte is the network's: `/`, `\` and `:` become `_`
+(an escape can carry a separator); C0, DEL and C1 go; a byte that is
+not UTF-8 becomes `_`; leading dots and spaces go (no hidden file,
+never `.` or `..`); trailing spaces go; at most 56 bytes, cut on a
+character and keeping an extension of up to 12; "download" when
+nothing is left. Host-tested. It was cut at 56 bytes anywhere before,
+so a long name in a non-Latin script lost its suggestion (the broker
+refuses a name that is not UTF-8). The broker checks it again (a plain
+basename or nothing), and the dialog logs what it offers (`chooser:
+save dialog offering "NAME"`). The name used is the one the user types.
+
+**A notice when one ends out of sight.** Session applications post
+notices already (the Clock, the Calendar, Software Update, the
+Terminal's long commands), each with `{ tag: notices, unit: noticesvc
+}` in its unit file: init introduces the unit to the session's notice
+service under the name it read the file by, and hands it a minted end;
+the service stamps every notice with that name, so one application
+cannot speak as another, and a domain not given it cannot get it by
+name. The browser's file now has that give (one line). Its pages hold
+nothing but their badged end to the window, so a page cannot post, and
+the window's text is its own: "Download finished" or "Download
+failed", the name the user chose, the ending's sentence. The runtime
+puts `in_front` (the window has the keyboard and is not minimized) on
+each `transfer` event; the app posts when a download is saved or fails
+and the window is not in front or the download's tab (kept on its
+row) is not the one showing, keyed by the download so a repeat updates
+it; a cancel, the person's own doing, posts nothing. A press on the
+notice brings the browser up by the bar's existing rule for an
+application's notice (`openApp`, the unit's application record); no new
+action was built. `notice-send` runs inside `try`, so a browser unit
+without the give still runs, and logs why it did not tell.
+
+**`digest`.** A file's size and SHA-256 read a piece at a time through
+the program's own view (fscmds): how the drill's checker reads a
+binary download off the disk, and how a person checks a download
+against the digest its site publishes.
+
+**The drill** (`browser`, three downloads before the slow ones): the
+first tab offers huge.bin and the second is shown again; short-s (384
+KB from the slow fixture) starts, and the first tab's offer is saved at
+once, so its Save dialog is in front while short-s runs; short-s ends
+there: notice #1, `noticesvc: #1 from browser`. (The first cut typed a
+second offer before that dialog came, and under three drills at once
+short-s had ended in front first.) The huge offer's address ends
+`%2e%2e%2f.huge%01%0a.bin`; the dialog offers `_.huge.bin`; the site
+says 4 GB and a byte (the page offered it, over its own cap), and the
+download is refused at the head with the sentence and its staging file
+removed (its tab not the one showing, that is a notice too); the
+checker finds no huge.bin. bytes.bin (60 copies of 4096 bytes: every byte value, a NUL,
+a four-byte character cut short at each copy's end and so at every
+part's edge; four parts) is saved with the window in front, no notice;
+its digest is the fixture's, and the checker's `digest` of the file on
+disk is the same. The drill's guest time went from about 69 s to 95 s
+(x86_64 under KVM).
+
+**Found on the way.** `serve` reaped a finished worker only when all
+its slots were taken, and a spawn refused for room ended `serve`, and
+with it the server: the slow fixture's fourth connection, with three
+finished workers holding its budget, closed before the head and every
+later one too. A refusal for room with workers in flight now reaps one
+and tries again, as a full pool does (`poolServe`). The slow fixture's
+kernel-object budget is raised to fit four workers. And x86_64's
+Pictures image (the script runner with the picture decoders) passed the
+4 MB program stage with this round's code (4,230,344 bytes): init could
+not stage it and Files could not open a picture (`guishell`). The stage
+is 1280 pages (5 MB) now, `loader.Stage.default_pages`, as each earlier
+crossing raised it; a stage is shared memory taken whole, so the cost
+is a megabyte for each program that keeps one.
+The second banner of two stands over the window's chrome where the
+drill clicks Go next: the drill waits for both to go.
+And the home's filesystem service died silently under the drill's
+writes (two runs in three, x86_64, three at once): the checker's reads
+answered `io` and the home listed nothing. Its panic handler exited
+without a word; it now logs the panic first (`fs: panic: …`), which
+said "index out of bounds: index 33280, len 32768" in `fileRead`, the
+home volume's read of its backing file: a read of up to one window
+(32 KB) that crossed a window's edge was copied out of the window it
+began in, past its end. Such a read now goes to the file as asked.
+Latent since the home became a volume in a file; this round's heavier
+writes (three more downloads in the drill's home) first reached it.
+
+*Lessons.* (1) A rule that protects a reader (text, for the Editor)
+belongs on the reading side too: the bytes save could be added because
+`load` already refuses what is not text. (2) A limit set for one use
+(a page's arena) applied by a shared path (the broker's open) blocks a
+use that never needed it; the look flag says which use it is. (3) A
+name from the network is decoded before it is cleaned, or an escape
+carries what the cleaning removes.
 
 ### GUIs in mshl
 

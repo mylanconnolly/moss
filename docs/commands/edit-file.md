@@ -28,8 +28,9 @@ has finished with it.
 `err` with a sentence written to be shown to the person, not a word
 to match on. It says the file could not be opened and why, for one:
 `Opening in Editor is unavailable in this session.` when this program
-was not given the means, or that the file is not UTF-8 text, is too
-large for Editor, or is no longer there.
+was not given the means, or that the file is not text (whatever its
+size: nothing here opens its kind), is too large for Editor, or is no
+longer there.
 
 ## Examples
 
