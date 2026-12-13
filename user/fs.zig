@@ -109,6 +109,10 @@ const View = struct {
     /// The badge that derived this view (0: the root).
     parent: u64 = 0,
     ro: bool = false,
+    /// Names only: the folder's listing and nothing else, no file opened,
+    /// no deeper folder (`FsReq.derive`'s `derive_names`): what a program
+    /// that completes a store's program names holds.
+    names: bool = false,
     kind: ViewKind = .uroot,
     boot_prefix: [48]u8 = undefined,
     boot_prefix_len: usize = 0,
@@ -227,6 +231,13 @@ fn serve() noreturn {
             _ = usys.replyTyped(shared.FsResp, serve_a, ferr(.bad_fd), 0);
             continue;
         };
+        // A names-only view lists its own folder and derives only its
+        // like; anything else is refused before it is looked at.
+        if (v.names and !namesAllowed(req)) {
+            if (r.cap != 0) _ = usys.capDrop(r.cap);
+            _ = usys.replyTyped(shared.FsResp, serve_a, ferr(.denied), 0);
+            continue;
+        }
         const timed = disk_ok and usys.debugOn();
         const began = if (timed) usys.cycles() else 0;
         switch (req) {
@@ -246,7 +257,7 @@ fn serve() noreturn {
             .read => |io| reply(doRead(v, io.fd, io.off, io.len)),
             .write => |io| reply(doWrite(v, io.fd, io.off, io.len)),
             .list => |l| reply(doList(v, l.path_off, l.path_len)),
-            .derive => |dv| doDerive(v, r.badge, dv.path_off, dv.path_len, dv.ro != 0),
+            .derive => |dv| doDerive(v, r.badge, dv.path_off, dv.path_len, dv.ro & shared.derive_ro != 0, dv.ro & shared.derive_names != 0),
             .revoke => |rv| reply(doRevoke(r.badge, rv.badge)),
             .delete => |d| reply(doDelete(v, d.path_off, d.path_len)),
             .rename => |rn| reply(doRename(v, rn.from, rn.to)),
@@ -1438,7 +1449,18 @@ fn doList(v: *View, path_off: u64, path_len: u64) shared.FsResp {
     return .{ .num = .{ .n = n } };
 }
 
-fn doDerive(v: *View, caller: u64, path_off: u64, path_len: u64, want_ro: bool) void {
+/// What a names-only view may ask: its own folder's listing, its own
+/// like again (each holder its own buffer), a buffer, and nothing more.
+fn namesAllowed(req: shared.FsReq) bool {
+    return switch (req) {
+        .attach_buf => true,
+        .list => |l| l.path_len == 0,
+        .derive => |dv| dv.path_len == 0,
+        else => false,
+    };
+}
+
+fn doDerive(v: *View, caller: u64, path_off: u64, path_len: u64, want_ro_in: bool, want_names: bool) void {
     const fail = struct {
         fn f(code: shared.FsErr) void {
             _ = usys.replyTyped(shared.FsResp, serve_a, .{
@@ -1446,6 +1468,9 @@ fn doDerive(v: *View, caller: u64, path_off: u64, path_len: u64, want_ro: bool) 
             }, 0);
         }
     }.f;
+    // A names-only view is read-only too, and never wider than its maker.
+    const names = v.names or want_names;
+    const want_ro = want_ro_in or names;
     const path = viewPath(v, path_off, path_len) orelse return fail(.bad_path);
     var scratch: [64]u8 = undefined;
     const res = resolve(v, path, &scratch, true);
@@ -1477,6 +1502,7 @@ fn doDerive(v: *View, caller: u64, path_off: u64, path_len: u64, want_ro: bool) 
         },
     }
     nv.parent = caller;
+    nv.names = names;
     const minted = usys.chanMint(serve_a, slot);
     if (minted.err != .ok) {
         nv.used = false;

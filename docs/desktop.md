@@ -247,6 +247,32 @@ string left open colours what follows it as string, as `msh` would
 read it, until its closing quote. Colouring is only on the screen:
 what is saved or copied is the text.
 
+An `.msh` document is also checked once you pause typing: a problem
+is underlined (solid for an error, dashed for a warning), marked in
+the margin, and said at the bottom when the caret is on its line.
+**F8** goes to the next problem and **Shift F8** to the one before.
+
+As you type a name, the Editor offers what could go there, in a list
+under the caret: where a command starts, the language's own words
+(`let`, `if`, `match` ...), every command with its family (Files, The
+network ...), and the functions the document defines; after `$`, the
+names in scope there (a `let` above, a function's parameters, `$it`
+in a block); after `run` or `use`, the programs on your store and the
+system's. The line under the list says what the selected one does, in
+the words of its page in [the command reference](commands/README.md).
+It comes by itself when you stop typing for a moment, and at once
+with **Ctrl Space**. **Up** and **Down** choose, **Enter** or **Tab**
+puts the choice in place of the word, **Esc** closes the list, and a
+click on a line takes it. Anything else you type goes into the
+document as ever and the list narrows to match; when what you have
+typed is already the whole name, Enter and Tab are the document's.
+
+Checking and completion are done by a program of their own (the msh
+checker), which is lent a copy of the text. If it ever fails, your
+typing and your unsaved changes are not touched: the Editor says that
+checking stopped, and starts a fresh checker the next time it needs
+one.
+
 ### How full your home is
 
 The bottom of **Files** says how much your home holds and how much

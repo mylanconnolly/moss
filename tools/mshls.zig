@@ -10,7 +10,9 @@
 //!   textDocument/definition   where that binding is
 //!   textDocument/formatting   one edit replacing the document with mshfmt's
 //!   textDocument/documentSymbol   the file's `def`s and `let`s
-//!   textDocument/completion   the names in scope, and the builtins
+//!   textDocument/completion   lib/complete.zig's: the language's words,
+//!                             every command with its summary, and the
+//!                             names in scope, by where the cursor is
 //!
 //! `Server.handle` takes one message and appends any replies to `out`,
 //! so the tests drive it without a transport; `main` is the framing.
@@ -19,6 +21,8 @@ const std = @import("std");
 const mshlint = @import("mshlint");
 const mshfmt = @import("mshfmt");
 const mshl = @import("mshl");
+const mshcomplete = @import("mshcomplete");
+const Complete = mshcomplete.For(mshl);
 const json = std.json;
 
 const version = "0.1";
@@ -72,12 +76,14 @@ const TextEdit = struct { range: Range, newText: []const u8 };
 const MarkupContent = struct { kind: []const u8 = "markdown", value: []const u8 };
 const Hover = struct { contents: MarkupContent, range: Range };
 const DocumentSymbol = struct { name: []const u8, detail: []const u8, kind: u8, range: Range, selectionRange: Range };
-const CompletionItem = struct { label: []const u8, kind: u8, detail: []const u8 };
+const CompletionItem = struct { label: []const u8, kind: u8, detail: []const u8, documentation: ?[]const u8 = null };
 
 const symbol_function = 12;
 const symbol_variable = 13;
 const completion_function = 3;
 const completion_variable = 6;
+const completion_module = 9;
+const completion_keyword = 14;
 
 const Capabilities = struct {
     textDocumentSync: u8 = 1, // full
@@ -228,11 +234,13 @@ pub const Server = struct {
         if (bindingUnder(&an, at)) |b| {
             return .{ .contents = .{ .value = try describe(a, d.text, b) }, .range = rangeOf(d.text, span.start, span.end) };
         }
-        // A builtin command's name: its signature, when it has one.
+        // A builtin command's name: its signature, when it has one, and
+        // its page's summary (the same line completion shows).
         const word = d.text[span.start..span.end];
         for (mshl.builtin_names) |n| if (std.mem.eql(u8, n, word)) {
             const line = if (mshl.builtinSignature(n)) |sig| mshl.signatureText(a, n, sig) catch n else n;
-            return .{ .contents = .{ .value = try std.fmt.allocPrint(a, "```msh\n{s}\n```\nbuiltin", .{line}) }, .range = rangeOf(d.text, span.start, span.end) };
+            const summary = if (mshcomplete.command(n)) |e| e.summary else if (mshcomplete.form(n)) |f| mshcomplete.formDoc(f) else "";
+            return .{ .contents = .{ .value = try std.fmt.allocPrint(a, "```msh\n{s}\n```\n{s}{s}builtin", .{ line, summary, if (summary.len > 0) "\n\n" else "" }) }, .range = rangeOf(d.text, span.start, span.end) };
         };
         return null;
     }
@@ -253,12 +261,7 @@ pub const Server = struct {
     }
 
     fn implicitDoc(name: []const u8) []const u8 {
-        const eql = std.mem.eql;
-        if (eql(u8, name, "it")) return "the item a block argument is called with (a row, under `where`)";
-        if (eql(u8, name, "in")) return "the pipeline's input to this stage or script";
-        if (eql(u8, name, "acc")) return "the accumulator, in a `reduce` block";
-        if (eql(u8, name, "req")) return "the request record `serve` calls a handler with";
-        return "an implicit name";
+        return mshcomplete.implicitDoc(name) orelse "an implicit name";
     }
 
     fn firstLine(s: []const u8) []const u8 {
@@ -319,18 +322,21 @@ pub const Server = struct {
     fn completion(s: *Server, a: std.mem.Allocator, params: json.Value) DispatchError![]const CompletionItem {
         const d = try s.doc(params);
         const at = try position(params, d.text);
-        var an = try mshlint.analyze(a, d.uri, d.text);
-        defer an.deinit();
+        // The library the Editor and the shell complete with: by where the
+        // cursor is (a command, after `$`, ...), from the lexer, so a
+        // line being typed that does not parse yet still completes.
+        const r = try Complete.complete(a, d.text, at, .{});
         var out: std.ArrayList(CompletionItem) = .empty;
-        for (try an.visible(a, @intCast(at))) |b| try out.append(a, .{
-            .label = b.name,
-            .kind = if (b.kind == .def) completion_function else completion_variable,
-            .detail = @tagName(b.kind),
-        });
-        for (mshl.builtin_names) |n| try out.append(a, .{
-            .label = n,
-            .kind = completion_function,
-            .detail = if (mshl.builtinSignature(n)) |sig| mshl.signatureText(a, n, sig) catch "builtin" else "builtin",
+        for (r.items) |c| try out.append(a, .{
+            .label = c.label,
+            .kind = switch (c.kind) {
+                .keyword => completion_keyword,
+                .builtin, .command, .function => completion_function,
+                .variable, .key => completion_variable,
+                .program => completion_module,
+            },
+            .detail = if (c.kind == .command and c.family < mshcomplete.index.families.len) mshcomplete.index.families[c.family] else if (c.kind == .builtin) (if (mshl.builtinSignature(c.label)) |sig| mshl.signatureText(a, c.label, sig) catch "builtin" else "builtin") else c.kind.word(),
+            .documentation = if (c.doc.len > 0) c.doc else null,
         });
         return out.items;
     }
@@ -560,16 +566,23 @@ test "hover, definition, symbols and completion from the scopes" {
     try testing.expectEqual(@as(usize, 2), syms.len);
     try testing.expectEqualStrings("greeting", syms[0].object.get("name").?.string);
     try testing.expectEqualStrings("shout", syms[1].object.get("name").?.string);
-    // completion inside shout: `what` is visible, `greeting` too, and the builtins
-    const items = (try h.at(8, "textDocument/completion", uri, 1, 20)).array.items;
+    // completion inside `${...}` in shout: `what` is visible, `greeting` too
+    const items = (try h.at(8, "textDocument/completion", uri, 1, 27)).array.items;
     var seen_what = false;
-    var seen_map = false;
+    var seen_greeting = false;
     for (items) |it| {
         const l = it.object.get("label").?.string;
         seen_what = seen_what or std.mem.eql(u8, l, "what");
-        seen_map = seen_map or std.mem.eql(u8, l, "map");
+        seen_greeting = seen_greeting or std.mem.eql(u8, l, "greeting");
     }
-    try testing.expect(seen_what and seen_map);
+    try testing.expect(seen_what and seen_greeting);
+    // where a stage starts, after `| `: the builtins, with their summaries
+    const cmds = (try h.at(9, "textDocument/completion", uri, 3, 5)).array.items;
+    var map_doc: ?[]const u8 = null;
+    for (cmds) |it| if (std.mem.eql(u8, it.object.get("label").?.string, "map")) {
+        map_doc = it.object.get("documentation").?.string;
+    };
+    try testing.expectEqualStrings("Make a new list by doing something to every item.", map_doc.?);
 }
 
 test "formatting: one edit, or none when the text is already formatted" {

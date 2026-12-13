@@ -2940,19 +2940,111 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     };
     if (!q.chord("meta_l", "down") or !q.sendKey("ret") or !q.typeText("#!fault-drill")) return false;
     if (!try waitLogN(log_path, "mshcheck: faulting on purpose", 1, "the drill's checker did not fault", spec, polls)) return false;
-    if (!try waitLogN(log_path, "editor: the msh checker is gone; diagnostics off", 1, "the Editor did not notice its checker was gone", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: the msh checker is gone; it is asked for again at the next request", 1, "the Editor did not notice its checker was gone", spec, polls)) return false;
     if (!q.typeText(" ok")) return false;
     sleepMs(100);
     if (!q.chord("meta_l", "s")) return false;
     const after = try std.fmt.allocPrint(gpa, "editor: saved editor-lines.msh bytes={d}", .{saved_bytes + "\n#!fault-drill ok".len});
     defer gpa.free(after);
     if (!try waitLogN(log_path, after, 1, "an edit made around the checker's fault was lost", spec, polls)) return false;
+    if (!try editorCompletion(spec, log_path, polls, &q)) return false;
     // Cmd-W closes one document; the remaining clean tabs stay in the same
     // process until Shift-Cmd-W explicitly closes the complete window.
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
     if (!q.chord("meta_l", "w")) return false;
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
     return try waitLogN(log_path, "editor: exit", 1, "Close Window left the editor's other tabs running", spec, polls);
+}
+
+/// Completion in the Editor (ROADMAP's queued item 4, stage B): in a new
+/// `.msh` document, a builtin, a name in scope and a program on the
+/// store are each taken from the popup; the popup is seen at both text
+/// scales; the drill's checker faults on a completion request, typing
+/// goes on through it and the bytes saved are exact; and the next
+/// request has init start a fresh checker, which answers.
+fn editorCompletion(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const base = readLog(log_path);
+    const saves = countOccurrences(base, "chooser: save dialog");
+    const opens = countOccurrences(base, "chooser: open dialog");
+    const tabs = countOccurrences(base, "editor: tab ");
+    const drawn = countOccurrences(base, "editor: popup drawn");
+    const gone = countOccurrences(base, "editor: the msh checker is gone");
+    // What the checker holds of the store is names: its own probe at
+    // start found a manifest would not open and a folder would not be
+    // derived, and the names were listed.
+    const probe = "mshcheck: names-only store: open refused, derive refused, ";
+    if (!try waitLogN(log_path, probe, 1, "the checker's store view was more than names (or was not given)", spec, polls)) return false;
+    {
+        const content = readLog(log_path);
+        const at = std.mem.indexOf(u8, content, probe).? + probe.len;
+        var end = at;
+        while (end < content.len and std.ascii.isDigit(content[end])) end += 1;
+        const listed = std.fmt.parseInt(usize, content[at..end], 10) catch 0;
+        if (listed == 0) return sfail(spec, log_path, "the checker listed no programs on the store");
+    }
+    if (!q.chord("meta_l", "n")) return false;
+    if (!try waitLogN(log_path, "editor: tab ", tabs + 1, "Cmd-N did not open a tab for the completion document", spec, polls)) return false;
+    if (!q.chord("meta_l", "s")) return false;
+    if (!try waitLogN(log_path, "chooser: save dialog", saves + 1, "the completion document did not ask where to save", spec, polls)) return false;
+    if (!q.chord("meta_l", "a") or !q.typeText("editor-complete.msh") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "editor: saved editor-complete.msh bytes=0", 1, "the completion document did not save", spec, polls)) return false;
+    // A builtin: `fil` stands still, and the popup comes by itself.
+    if (!q.typeText("let total = 1") or !q.sendKey("ret") or !q.typeText("fil")) return false;
+    if (!try waitLogN(log_path, "first=filter:builtin prefix=fil", 1, "typing `fil` did not offer `filter`", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: popup drawn", drawn + 1, "the completion popup was not drawn", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-complete-1.0x.ppm");
+    // The same popup at 1.5x and back (the drill's key: Ctrl-Space while
+    // it is open, in the Editor's test mode only).
+    if (!q.chord("ctrl", "spc")) return false;
+    if (!try waitLogN(log_path, "editor: test scale 1.5", 1, "the drill could not set the text scale", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: popup drawn", drawn + 2, "the popup was not drawn again at 1.5x", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-complete-1.5x.ppm");
+    if (!q.chord("ctrl", "spc")) return false;
+    if (!try waitLogN(log_path, "editor: test scale 1.0", 1, "the drill could not set the text scale back", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: popup drawn", drawn + 3, "the popup was not drawn again at 1.0x", spec, polls)) return false;
+    if (!q.sendKey("tab")) return false;
+    if (!try waitLogN(log_path, "editor: completion accepted filter builtin", 1, "Tab did not take `filter`", spec, polls)) return false;
+    // A name in scope, after `$`.
+    if (!q.typeText(" $to")) return false;
+    if (!try waitLogN(log_path, "editor: completion open 1 first=total:variable prefix=to", 1, "`$to` did not offer the `let` above it", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-complete-name.ppm");
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "editor: completion accepted total variable", 1, "Enter did not take `total`", spec, polls)) return false;
+    // A program on the store, through the checker's names-only view.
+    if (!q.sendKey("ret") or !q.typeText("run hel")) return false;
+    if (!try waitLogN(log_path, "first=hello:program prefix=hel", 1, "`run hel` did not offer the store's `hello`", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-complete-program.ppm");
+    if (!q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "editor: completion accepted hello program", 1, "Enter did not take `hello`", spec, polls)) return false;
+    // The checker faults on a completion request; typing goes on, and
+    // what was typed is saved to the byte.
+    if (!q.sendKey("ret") or !q.typeText("#!fault-complete")) return false;
+    if (!try waitLogN(log_path, "mshcheck: faulting on purpose (the drill, completing)", 1, "the drill's checker did not fault while completing", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: the msh checker is gone", gone + 1, "the Editor did not notice its checker died while completing", spec, polls)) return false;
+    if (!q.typeText(" ok") or !q.chord("meta_l", "s")) return false;
+    const typed = "let total = 1\nfilter $total\nrun hello\n#!fault-complete ok";
+    const saved_typed = try std.fmt.allocPrint(gpa, "editor: saved editor-complete.msh bytes={d}", .{typed.len});
+    defer gpa.free(saved_typed);
+    if (!try waitLogN(log_path, saved_typed, 1, "typing around the checker's fault was lost", spec, polls)) return false;
+    // The line goes, and the next request has a fresh checker answer.
+    if (!q.chord("shift", "home") or !q.sendKey("backspace") or !q.typeText("ec")) return false;
+    if (!try waitLogN(log_path, "first=echo:builtin prefix=ec", 1, "completion did not come back with a fresh checker", spec, polls)) return false;
+    if (!try waitLogN(log_path, "editor: the msh checker was started again", 1, "the Editor did not say its checker was back", spec, polls)) return false;
+    if (!q.sendKey("ret") or !q.typeText(" done")) return false;
+    if (!try waitLogN(log_path, "editor: completion accepted echo builtin", 1, "Enter did not take `echo`", spec, polls)) return false;
+    if (!q.chord("meta_l", "s")) return false;
+    const final = "let total = 1\nfilter $total\nrun hello\necho done";
+    const saved_final = try std.fmt.allocPrint(gpa, "editor: saved editor-complete.msh bytes={d}", .{final.len});
+    defer gpa.free(saved_final);
+    if (!try waitLogN(log_path, saved_final, 1, "the completed document did not save", spec, polls)) return false;
+    if (!q.chord("meta_l", "o")) return false;
+    if (!try waitLogN(log_path, "chooser: open dialog", opens + 1, "the completed document could not be reopened", spec, polls)) return false;
+    if (!q.chord("meta_l", "a") or !q.typeText("editor-complete.msh") or !q.sendKey("ret")) return false;
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(final, &sum, .{});
+    const digest_line = try std.fmt.allocPrint(gpa, "editor: digest {s}", .{std.fmt.bytesToHex(sum, .lower)});
+    defer gpa.free(digest_line);
+    return try waitLogN(log_path, digest_line, 1, "the completed document's bytes differed after reopening", spec, polls);
 }
 
 /// Poll until the Editor's latest `editor: ink syntax=S colours=N TITLE`

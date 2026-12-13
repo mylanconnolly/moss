@@ -53,7 +53,9 @@ pub const Io = struct {
     write: *const fn (ctx: *anyopaque, bytes: []const u8) void,
     /// Fill `out` with completions of `word` (first = command position);
     /// returns the count. A candidate ending in '/' is a directory.
-    complete: *const fn (ctx: *anyopaque, word: []const u8, first: bool, out: *[max_candidates][candidate_len]u8, lens: *[max_candidates]usize) usize,
+    /// `before` is the line before the word (what completion reads the
+    /// word's place from: after `run`, a program).
+    complete: *const fn (ctx: *anyopaque, before: []const u8, word: []const u8, first: bool, out: *[max_candidates][candidate_len]u8, lens: *[max_candidates]usize) usize,
 };
 
 pub const Editor = struct {
@@ -601,7 +603,7 @@ pub const Editor = struct {
         }
         var cands: [max_candidates][candidate_len]u8 = undefined;
         var lens: [max_candidates]usize = undefined;
-        const n = e.io.complete(e.io.ctx, e.buf[start..e.cursor], first, &cands, &lens);
+        const n = e.io.complete(e.io.ctx, e.buf[0..start], e.buf[start..e.cursor], first, &cands, &lens);
         if (n == 0) return;
         // Common prefix of every candidate.
         var common = lens[0];
@@ -763,7 +765,7 @@ const Fake = struct {
         f.n += k;
     }
 
-    fn complete(_: *anyopaque, _: []const u8, _: bool, _: *[max_candidates][candidate_len]u8, _: *[max_candidates]usize) usize {
+    fn complete(_: *anyopaque, _: []const u8, _: []const u8, _: bool, _: *[max_candidates][candidate_len]u8, _: *[max_candidates]usize) usize {
         return 0;
     }
 

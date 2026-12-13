@@ -13233,6 +13233,8 @@ and unsaved; the Editor takes more typing and saves all of it (18 +
 that hung would hold the window (no edit lost) until it was stopped.
 The parse is bounded in depth and in tokens read, which ends every
 loop of the parser; only a lexer loop that failed to advance could.
+(Both closed by stage B, below: the call is a worker thread's, and a
+dead checker is asked for again at the next request.)
 
 *The check* (`mshl.check(arena, src)`) parses the whole text as a
 program and returns every refusal with the bytes it is about. The
@@ -13300,6 +13302,160 @@ passes through; measure it (frame addresses in a host test) rather
 than guess a bound. The runner's `typeText` returned false with no
 word for a character it had no key for (`*` before, `#` now); it now
 says which.
+
+**The Editor completes msh (as built, 2026-12-12).** Stage B of
+ROADMAP's queued item 4. As a name is typed in an `.msh` document,
+a list opens under the caret with what could go there, each with its
+kind and a line saying what it does; it narrows as typing goes on.
+
+*One library* (`lib/complete.zig`, host-tested in
+`lib/complete_test.zig`): given a text and a byte offset, the context
+(`command`, `variable`, `program`, `argument`, `none`, and `field`,
+a seam not answered yet), the bytes a choice replaces, and the
+candidates best first. Where each comes from, so none is a second
+list: the commands, their families and their one-line summaries are
+`lib/cmdindex.zig`, which `zig build cmdref` writes from the command
+reference's own pages (a page's first line of prose is its summary,
+as the index has always said it) and `cmdref-check` (part of `zig
+build test`) holds to them; the language's words that are no command
+(`let`, `if`, `match` ...) come from docs/msh.md's table of
+built-ins, the one place each is said in a line; the implicit names
+(`$it`, `$in`, `$acc`, `$req`, `$args`) moved here from
+`tools/mshls.zig` and `tools/mshlint.zig`, which now read them from
+it. Names in scope are read from the interpreter's own lexer
+(`mshl.LineTokens`, the colouring's), not from a parse: the line
+being completed is almost never a whole program, and a parse stops
+at its first refusal (mshls's old completion, on the tree-sitter
+scopes, offered nothing in scope while the file had a syntax error).
+The walk keeps a stack of brackets: a `{` after `def NAME [..]` or
+`fn [..]` is a function (its parameters and `$in`), one standing as
+an argument (`map { .. }`) a block function (`$it`, `$acc` ...), one
+of `if`/`for`/`while`/`match`/`try`/an arm a block whose `let`s land
+in the frame around it (mshlint's rule); a `let` is visible from its
+statement's end, a `def` in all of its frame, a pattern's `$x` from
+itself on. Candidates are ordered by how they match (the word's start
+exactly, then ignoring case, then a `-` part: `by` finds `sort-by`),
+the word itself first, then kind (names in scope, functions,
+keywords, builtins, commands, programs), then by name; `narrow` does
+the same to a list already in hand, which is all the Editor does as a
+word grows. Cost (host, 100 KB in 5,000 lines, the caret at the end):
+one completion is a lexer pass over the text, 5 ms in ReleaseSafe (35
+in Debug) and 2 MB of arena.
+
+Because one file may belong to one Zig module only, and the host tools
+build `lib/mshl.zig` as a module of their own, the analysis is
+`complete.For(mshl)` over whichever interpreter the caller has, and
+the library imports none; its tests, which need one, are a file apart.
+
+*Where it runs: in the checker.* Completion needs the lexer walk and
+the store's names, and a bug in either must cost no typing and no
+text. So it runs in `mshcheck`, which is already lent a copy of the
+text: `check.Req.complete { len, cursor, lang }` answers `completed {
+count, total|context, span }` with up to 512 records of 128 bytes
+(name, line, kind, family) in the same buffer the problems use (80
+pages now). The Editor copies what it is sent into its own memory,
+takes a name only if it is printable UTF-8 on one line, and from then
+on only compares bytes (`narrow`).
+
+*Typing is never held* (stage A's two open items). The call to the
+checker is a worker thread's in the Editor (`user/checker.zig`): the
+window's thread copies the text into a staging buffer, hands it over
+(`submit`, an atomic state and a notification) and goes back to its
+keys; a later turn of its loop picks the answer up (`take`), on a 40
+ms tick while one is out or due and the usual 250 ms otherwise. One
+request is out at a time; an answer the Editor no longer wants is
+dropped by its sequence number (a check whose text has moved on, a
+completion for a place the caret has left: its word must still start
+on the caret's line at or before the caret). A checker that does not
+answer in 4 s is said in the status line ("not answering ... your
+edits are safe"); only the worker waits for it. A checker whose
+domain ended is asked for again at the next request, not in a loop:
+the Editor holds `{ tag: again, self: true }`, an end of its init's
+channel badged for this unit (bit 32 marks it) on which init answers
+`reintroduce` and refuses everything else; `reintroduce` now also
+gives a plain `{ unit: ... }` give again (not a control end, not a
+network view), from the instance that is up, starting it if the last
+one died. The authority is the unit file's give, asked twice. The
+Editor says "Checking stopped ... it is started again at the next
+request", and "The msh checker is back" when a fresh one answers. A
+text that makes it fault makes it fault once per request, and a
+request is made only by typing or a changed text.
+
+*The store, by an explicit capability.* Owner: the filesystem service
+(`user/fs.zig`) of each volume, whose `img/` holds the programs as
+manifests `img/NAME.msh` beside content-addressed images; the shell
+and `run` read it through a read-only view (`store`). The checker is
+to know names and read nothing, so the service grew the narrowest
+view it could: `derive` with `shared.derive_names` gives a
+names-only view, which answers its own folder's `list`, `attach_buf`
+and a `derive` of its like, and refuses everything else (`denied`)
+before looking at it; it is read-only, and nothing derived from it is
+wider. Init's `names: true` on a view give (`fs:` or `session:`)
+derives one. The checker's unit gives two under the new tag
+`programs`: index 0 the user's own `img/` (from the session's home),
+1 the system store (from the session's `store`); the drill's checker
+has the system's. It lists them at most every 5 s, keeping names that
+end in `.msh`. A probe in the drill's checker proves the view: a
+manifest will not open, a folder below will not derive, and the
+names list (78 programs).
+
+*In the Editor.* The popup is drawn last, in the window's palette
+(`surface`, `border`, `primary` for the selection, `text_muted` for
+the tags and the line), sized from the fonts (a row is the UI line
+plus a pad, the width the longest name and tag, at least forty
+cells), under the caret's line or above it when there is no room.
+A command's tag is its family; others their kind. Keys while it is
+open: Up/Down (and Ctrl-P/N, Page Up/Down) choose, Enter or Tab take
+the choice in place of the whole word at the caret as one undo step,
+Esc closes it and nothing else, a click on a row takes it and a click
+elsewhere closes it. Any other key is the document's, and the list
+follows the word (a name character narrows it, a deletion narrows it
+the other way and asks again for what it had cut, anything else
+closes it). When the word typed is already the whole name, Enter and
+Tab are the document's: the list never takes a newline that adds
+nothing. It opens unasked after 300 ms of stillness following a name
+character or `$` (the check waits 400), at once on **Ctrl-Space**
+(seat key 219; Cmd-Space stays the launcher's, Ctrl-Space typed a
+space before), and unasked it does not open when nothing matches or
+the only match is the word itself. The shell's Tab uses the same
+library (below).
+
+*The shell and mshls.* The shell's `edComplete` hands the line to
+the library: command position, `$` names and the programs after
+`run`/`use` (listed through the store views it already holds) come
+from it, filtered to the commands this shell has (its own and those
+its families answer a signature for); paths stay the shell's. The
+line editor now passes the line before the word, and a candidate
+keeps what precedes the library's word in the editor's (`(fil` to
+`(filter`). `mshls` completes with the library (kinds, the family or
+a builtin's signature as detail, the summary as documentation) and
+its hover adds a builtin's summary; its hover, definition and
+symbols stay on mshlint's tree-sitter analysis until stage D.
+
+*The drill* (`editor`, after stage A's part): a new tab saved as
+`editor-complete.msh`; `fil` stands still and the popup offers
+`filter` (with `edit-file` and `view-file`, by their `-file`); the
+same popup at 1.5x and back (in the Editor's test mode only,
+Ctrl-Space while the popup is open pushes a `{ scale: 1.5 }` layer to
+the font service and takes it back); Tab takes `filter`; `$to` offers
+the `let total` above it, Enter takes it; `run hel` offers the store's
+`hello`; then `#!fault-complete` makes the drill's checker fault on a
+completion request, the Editor says so, ` ok` is typed through it and
+saved to the byte (57); the line is cleared, `ec` has a fresh checker
+offer `echo`, and the document saved and reopened has the digest of
+`let total = 1\nfilter $total\nrun hello\necho done`. Log lines:
+`editor: completion open N first=NAME:KIND prefix=P`, `... accepted
+NAME KIND`, `editor: popup drawn row=R ...` once the frame is
+committed, `mshcheck: names-only store: ...`. Screendumps
+`editor-complete-1.0x.ppm`, `-1.5x`, `-name`, `-program`.
+
+Lessons. A file may be in one module only: a library under lib/ that
+imports the interpreter cannot be built beside the tools' own module
+of it, so it takes the interpreter as a parameter. A caret just after
+a string's `${` stands in the `${` token, not in a name (the name is
+empty): context at a token's end must look at the token it ends. A
+`-` part is a match worth having (`file` finds `edit-file`), and is
+ranked below every start, so it never comes before what was typed.
 
 The editor has **no filesystem view**. The session's `filepicker` unit owns
 its home view and draws Open/Save dialogs with folder browsing and filename

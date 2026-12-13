@@ -289,6 +289,123 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
+    // The same index as data, for completion (lib/complete.zig): every
+    // command's family and summary, read from the pages above and
+    // nowhere else, so the shell, the Editor and mshls describe a
+    // command in the words its page does.
+    {
+        var titles: std.ArrayList([]const u8) = .empty;
+        var title_of: [families.len + 1]u8 = undefined;
+        for (families, 0..) |fam, fi| {
+            const at = for (titles.items, 0..) |t, ti| {
+                if (std.mem.eql(u8, t, fam.title)) break ti;
+            } else blk: {
+                try titles.append(a, fam.title);
+                break :blk titles.items.len - 1;
+            };
+            title_of[fi] = @intCast(at);
+        }
+        try titles.append(a, scripted_title);
+        title_of[families.len] = @intCast(titles.items.len - 1);
+        var data: std.ArrayList(u8) = .empty;
+        try data.appendSlice(a,
+            \\//! Every command msh can run, its family and its one-line summary,
+            \\//! as docs/commands/ says them: written by `zig build cmdref` from
+            \\//! the pages (the summary is a page's first line of prose) and
+            \\//! checked by `zig build cmdref-check`. Do not edit: edit the page.
+            \\//! What reads it: completion (lib/complete.zig), for the Editor,
+            \\//! the shell and mshls.
+            \\
+            \\pub const Entry = struct { name: []const u8, family: u8, summary: []const u8 };
+            \\
+            \\/// The families, in the order the index lists them.
+            \\pub const families = [_][]const u8{
+            \\
+        );
+        for (titles.items) |t| try data.appendSlice(a, try std.fmt.allocPrint(a, "    \"{s}\",\n", .{t}));
+        try data.appendSlice(a, "};\n\n/// By name.\npub const commands = [_]Entry{\n");
+        for (commands.items, 0..) |c, ci| {
+            var plain: std.ArrayList(u8) = .empty;
+            for (summaries[ci]) |ch| switch (ch) {
+                '`' => {},
+                '"', '\\' => {
+                    try plain.append(a, '\\');
+                    try plain.append(a, ch);
+                },
+                else => try plain.append(a, ch),
+            };
+            try data.appendSlice(a, try std.fmt.allocPrint(a, "    .{{ .name = \"{s}\", .family = {d}, .summary = \"{s}\" }},\n", .{ c.name, title_of[c.family], plain.items }));
+        }
+        try data.appendSlice(a, "};\n");
+        // The language's own words that are not commands (`let`, `if`,
+        // `and`, `true` ...): from the one table that says each in a
+        // line, docs/msh.md's "Every built-in, in one table".
+        try data.appendSlice(a,
+            \\
+            \\pub const Form = struct { name: []const u8, kind: []const u8, summary: []const u8 };
+            \\
+            \\/// The language's words that are not commands, as docs/msh.md's
+            \\/// table of built-ins says them.
+            \\pub const forms = [_]Form{
+            \\
+        );
+        {
+            const guide = try root.readFileAlloc(io, "docs/msh.md", a, .limited(1 << 20));
+            const head = "\n## Every built-in, in one table\n";
+            const from = (std.mem.indexOf(u8, guide, head) orelse {
+                std.debug.print("docs/msh.md has no `## Every built-in, in one table`\n", .{});
+                return 1;
+            }) + head.len;
+            const to = std.mem.indexOfPos(u8, guide, from, "\n## ") orelse guide.len;
+            var rows = std.mem.splitScalar(u8, guide[from..to], '\n');
+            var nforms: usize = 0;
+            while (rows.next()) |row| {
+                if (!std.mem.startsWith(u8, row, "| `")) continue;
+                var cells = std.mem.splitSequence(u8, row[2..], " | ");
+                const names = cells.next() orelse continue;
+                const kind = cells.next() orelse continue;
+                const line = std.mem.trimEnd(u8, cells.rest(), " |");
+                var prose: std.ArrayList(u8) = .empty;
+                var i: usize = 0;
+                while (i < line.len) : (i += 1) {
+                    const ch = line[i];
+                    if (ch == '`') continue;
+                    // `[text](link)` is its text.
+                    if (ch == '[') if (std.mem.indexOfScalarPos(u8, line, i, ']')) |close| if (close + 1 < line.len and line[close + 1] == '(') {
+                        const end = std.mem.indexOfScalarPos(u8, line, close, ')') orelse line.len;
+                        try prose.appendSlice(a, line[i + 1 .. close]);
+                        i = end;
+                        continue;
+                    };
+                    if (ch == '"' or ch == '\\') try prose.append(a, '\\');
+                    try prose.append(a, ch);
+                }
+                const summary = std.mem.trim(u8, prose.items, " ");
+                var words = std.mem.splitSequence(u8, names, ", ");
+                while (words.next()) |quoted| {
+                    const w = std.mem.trim(u8, quoted, "`");
+                    if (!isName(w) or seen.contains(w)) continue;
+                    try data.appendSlice(a, try std.fmt.allocPrint(a, "    .{{ .name = \"{s}\", .kind = \"{s}\", .summary = \"{s}\" }},\n", .{ w, kind, summary }));
+                    nforms += 1;
+                }
+            }
+            if (nforms == 0) {
+                std.debug.print("docs/msh.md's table of built-ins gave no words\n", .{});
+                return 1;
+            }
+        }
+        try data.appendSlice(a, "};\n");
+        const have_data = root.readFileAlloc(io, "lib/cmdindex.zig", a, .limited(1 << 20)) catch "";
+        if (!std.mem.eql(u8, have_data, data.items)) {
+            if (writing) {
+                try root.writeFile(io, .{ .sub_path = "lib/cmdindex.zig", .data = data.items });
+            } else {
+                std.debug.print("lib/cmdindex.zig is not what the pages make it (`zig build cmdref` writes it)\n", .{});
+                wrong += 1;
+            }
+        }
+    }
+
     if (wrong != 0) {
         std.debug.print("cmdref: {d} thing(s) wrong in the command reference\n", .{wrong});
         return 1;

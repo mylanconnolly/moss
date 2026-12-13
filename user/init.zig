@@ -80,6 +80,9 @@ const Give = struct {
     allow: u32 = 0, // netview: a one-destination allowlist (v4), 0 = none
     port: u64 = 0,
     mkdir: bool = false, // view: create the directory first (idempotent)
+    /// `names: true` on a view (`fs:` or a session's): names only, the
+    /// folder's listing and nothing else (`shared.derive_names`).
+    names: bool = false,
     /// Which of several: the i-th device of a kind, or the index the
     /// receiver files the cap under (a program handed two consoles).
     index: u64 = 0,
@@ -634,6 +637,7 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 give.name = poolDup(str(x) orelse continue);
                 if (gr.get("ro")) |ro| give.ro = ro.asBool();
                 if (gr.get("mkdir")) |mk| give.mkdir = mk.asBool();
+                if (gr.get("names")) |nm| give.names = nm.asBool();
             } else if (gr.get("netview")) |x| {
                 give.kind = .netview;
                 give.name = poolDup(str(x) orelse continue);
@@ -653,6 +657,9 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 // volume's size through the settings view, and is not
                 // to have the settings to change).
                 give.ro = if (gr.get("ro")) |rv| rv.asBool() else false;
+                // `names: true`: a view of it that lists its folder and
+                // does nothing else (the checker, completing programs).
+                if (gr.get("names")) |nm| give.names = nm.asBool();
             } else continue;
             if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
             if (gr.get("unlock")) |x| give.unlock = poolDup(str(x) orelse continue);
@@ -1359,11 +1366,12 @@ fn giveOne(u: *Unit, g: Give) bool {
                 mkdirp(chan, buf, path);
                 if (!fsc.fsMkdir(chan, buf, path)) return false;
             }
-            const view = fsc.fsDerive(chan, buf, path, g.ro) orelse {
+            const derived = if (g.names) fsc.fsDeriveNames(chan, buf, path) else fsc.fsDerive(chan, buf, path, g.ro);
+            const view = derived orelse {
                 warnLine("init: view derive failed: ", path);
                 return false;
             };
-            const ok = boot.giveCap(u.chan_b, g.tag, view);
+            const ok = boot.giveCapAt(u.chan_b, g.tag, g.index, view);
             _ = usys.capDrop(view);
             return ok;
         },
@@ -1481,6 +1489,16 @@ fn giveOne(u: *Unit, g: Give) bool {
             // (the service was started again) and be known by the
             // badge. Every other unit gets the plain end: a badge is a
             // kernel table entry, spent only where it is used.
+            // `{ tag: again, self: true }`: an end that asks one thing,
+            // `reintroduce`, for this unit's own gives (a service of its
+            // started afresh after its end died): nothing else this init
+            // answers, not a unit by name and not a stop.
+            if (g.tag == .again) {
+                const end = usys.chanMint(front_a, unitBadge(u) | again_badge);
+                if (end.err != .ok) return false;
+                defer _ = usys.capDrop(end.data[1]);
+                return boot.giveCap(u.chan_b, g.tag, end.data[1]);
+            }
             if (!introducedTo(u)) return boot.giveCap(u.chan_b, g.tag, front_b);
             const minted = usys.chanMint(front_a, unitBadge(u));
             if (minted.err != .ok) return false;
@@ -1508,9 +1526,10 @@ fn giveOne(u: *Unit, g: Give) bool {
                 const i = @intFromEnum(from);
                 if (session_view_bufs[i] == null) session_view_bufs[i] = @ptrFromInt(fsc.attachBuf(cap).va);
                 const ro = g.ro or g.tag == .docs or g.tag == .assets or from == .logs;
-                const own = fsc.fsDerive(cap, session_view_bufs[i].?, "", ro) orelse return false;
+                const derived = if (g.names) fsc.fsDeriveNames(cap, session_view_bufs[i].?, "") else fsc.fsDerive(cap, session_view_bufs[i].?, "", ro);
+                const own = derived orelse return false;
                 defer _ = usys.capDrop(own);
-                return boot.giveCap(u.chan_b, g.tag, own);
+                return boot.giveCapAt(u.chan_b, g.tag, g.index, own);
             }
             // The network likewise: a view is one holder's buffer and
             // sockets. Handed on whole (until 2026-12-11), Settings, the
@@ -1577,6 +1596,10 @@ fn introduce(name: []const u8, g: Give, dep: *Unit) ?u64 {
 fn unitBadge(u: *const Unit) u64 {
     return (@intFromPtr(u) - @intFromPtr(&units[0])) / @sizeOf(Unit) + 1;
 }
+
+/// The bit that marks a unit's `again` end (`CapTag.again`): it may
+/// ask `reintroduce` and nothing else.
+const again_badge: u64 = 1 << 32;
 
 /// Does any give of this unit's name a `named: true` service?
 fn introducedTo(u: *const Unit) bool {
@@ -2390,6 +2413,11 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
         failReply(chan, .bad_arg);
         return;
     };
+    // An `again` end asks for its unit's own gives again, and only that.
+    if (r.badge & again_badge != 0 and req != .reintroduce) {
+        if (r.cap != 0) _ = usys.capDrop(r.cap);
+        return failReply(chan, .denied);
+    }
     switch (req) {
         .apps => |q| {
             if (r.cap == 0) return failReply(chan, .bad_arg);
@@ -2578,12 +2606,24 @@ fn handleRequest(chan: u64, r: usys.IpcResult) void {
             // Who asks is the badge of the end this init handed it,
             // never a word it sent: the plain end (badge 0) is no unit.
             if (r.cap != 0) _ = usys.capDrop(r.cap);
-            if (r.badge == 0 or r.badge > nunits) return failReply(chan, .denied);
-            const u = &units[@intCast(r.badge - 1)];
+            const which = r.badge & ~again_badge;
+            if (which == 0 or which > nunits) return failReply(chan, .denied);
+            const u = &units[@intCast(which - 1)];
             for (u.gives[0..u.ngives]) |g| {
                 if (g.kind != .unit or @intFromEnum(g.tag) != q.tag or g.index != q.index or !giveApplies(g)) continue;
                 const dep = unitByName(g.name) orelse break;
-                if (!dep.named) break;
+                if (!dep.named) {
+                    // A plain service's channel, as the give made it at
+                    // the start: the same authority again, from the
+                    // instance that is up now (started for this if the
+                    // last one died). Not a control end, not a network
+                    // view: those are made otherwise.
+                    if (g.control or g.tag == .net or g.tag == .net_control) break;
+                    if (!applicable(dep, 0) or !ensureUp(dep) or dep.chan_b == 0) return failReply(chan, .no_space);
+                    _ = usys.replyTyped(shared.InitReply, chan, .connected, dep.chan_b);
+                    logLine("init: gave its service again: ", u.name);
+                    return;
+                }
                 if (!ensureUp(dep)) return failReply(chan, .no_space);
                 const cap = introduce(u.name, g, dep) orelse return failReply(chan, .denied);
                 _ = usys.replyTyped(shared.InitReply, chan, .connected, cap);

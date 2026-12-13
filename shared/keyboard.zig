@@ -71,6 +71,9 @@ pub const rename_item = 216;
 /// editor's diagnostics).
 pub const next_problem = 217;
 pub const previous_problem = 218;
+/// Ctrl-Space: offer completion now (an editor's; it also opens by
+/// itself as a name is typed). Cmd-Space stays the launcher's.
+pub const complete = 219;
 pub const readonly_view = 176;
 pub const leave_view = 177;
 // 180..211 are the application keys of a custom menu (shared/menus.zig:
@@ -103,6 +106,7 @@ pub const Decoder = struct {
         const meta = self.held[6] or self.held[7];
         if (!alt and !meta and ((code == 68 and !ctrl and !shift) or (code == 60 and ctrl and !shift))) return menu_focus;
         if (meta and code == 57 and !ctrl and !alt) return launcher;
+        if (ctrl and code == 57 and !meta and !alt) return complete;
         if (code == 15) return if (alt) switch_window else if (ctrl) (if (shift) previous_tab else next_tab) else if (shift) back_tab else '\t';
         if (meta and code == 38 and shift) return readonly_view;
         if (meta and code == 38 and alt) return leave_view;
@@ -328,6 +332,17 @@ test "a file manager's keys: Shift Cmd N, F2 and Delete" {
     _ = d.feed(29, 1);
     try std.testing.expectEqual(@as(u8, menu_focus), d.feed(60, 1));
     try std.testing.expectEqualStrings("", terminal(new_folder));
+}
+
+test "an editor's completion key: Ctrl-Space, not the launcher's Cmd-Space" {
+    var d: Decoder = .{};
+    _ = d.feed(29, 1);
+    try std.testing.expectEqual(@as(u8, complete), d.feed(57, 1));
+    _ = d.feed(29, 0);
+    try std.testing.expectEqual(@as(u8, ' '), d.feed(57, 1));
+    _ = d.feed(125, 1);
+    try std.testing.expectEqual(@as(u8, launcher), d.feed(57, 1));
+    try std.testing.expectEqualStrings("", terminal(complete));
 }
 
 test "an editor's problem keys: F8 and Shift F8" {

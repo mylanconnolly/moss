@@ -6,6 +6,8 @@
 pub const editor = @import("editor.zig");
 pub const syntax = @import("syntax.zig");
 pub const diag = @import("diag.zig");
+/// Completion for msh (`complete.For(mshl)` is its analysis).
+pub const complete = @import("complete.zig");
 pub const edid = @import("edid.zig");
 pub const hvs = @import("hvs.zig");
 pub const ui = @import("ui.zig");
@@ -63,6 +65,8 @@ test {
     _ = editor;
     _ = syntax;
     _ = diag;
+    _ = complete;
+    _ = @import("complete_test.zig");
     _ = edid;
     _ = hvs;
     _ = ui;

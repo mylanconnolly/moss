@@ -369,11 +369,24 @@ pub fn fsDerive(chan: u64, buf: [*]u8, path: []const u8, ro: bool) ?u64 {
     return d.cap;
 }
 
+/// A names-only view of `path`: its listing and nothing else
+/// (`shared.derive_names`), for a holder that is to know what a folder
+/// holds and never read it — the checker completing program names.
+pub fn fsDeriveNames(chan: u64, buf: [*]u8, path: []const u8) ?u64 {
+    const d = fsDeriveFlags(chan, buf, path, shared.derive_ro | shared.derive_names) orelse return null;
+    return d.cap;
+}
+
 /// Derive, and learn the new view's badge — its name for `revoke`.
-pub fn fsDeriveBadged(chan: u64, buf: [*]u8, path: []const u8, ro: bool) ?struct { cap: u64, badge: u64 } {
+pub const Derived = struct { cap: u64, badge: u64 };
+pub fn fsDeriveBadged(chan: u64, buf: [*]u8, path: []const u8, ro: bool) ?Derived {
+    return fsDeriveFlags(chan, buf, path, if (ro) shared.derive_ro else 0);
+}
+
+fn fsDeriveFlags(chan: u64, buf: [*]u8, path: []const u8, flags: u64) ?Derived {
     @memcpy(buf[1024 .. 1024 + path.len], path);
     switch (usys.callTypedCap(shared.FsReq, shared.FsResp, chan, .{
-        .derive = .{ .path_off = 1024, .path_len = path.len, .ro = @intFromBool(ro) },
+        .derive = .{ .path_off = 1024, .path_len = path.len, .ro = flags },
     }, 0)) {
         .ok => |ok| {
             if (ok.cap == 0) return null;

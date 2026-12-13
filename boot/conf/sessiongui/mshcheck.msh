@@ -1,9 +1,15 @@
 # The msh checker: reads a copy of a document's text and says what is
-# wrong with it, for the Editor. Lazy: started by the Editor's `check`
-# give. It holds nothing but its own channel, so a fault in it costs the
-# checking and never an unsaved edit (the Editor holds those).
+# wrong with it, or what could be written at a place in it, for the
+# Editor. Lazy: started by the Editor's `check` give. It holds its own
+# channel and the names of the programs on the two stores (names-only
+# views: each folder's listing, never a file in it), so a fault in it
+# costs the checking and never an unsaved edit (the Editor holds those).
 {
   image:  mshcheck
   grant:  [log]
   budget: { user: 24mb }
+  give: [
+    { tag: programs, fs: img, names: true, index: 0, optional: true }
+    { tag: programs, session: store, names: true, index: 1, optional: true }
+  ]
 }

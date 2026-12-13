@@ -236,7 +236,7 @@ answers as a value.
 
 | Name | Kind | In one line |
 |---|---|---|
-| `let` | statement | Name a value. [Values](msh-values.md#variables) |
+| `let` | statement | [Name a value.](msh-values.md#variables) |
 | `def` | statement | Name a function. |
 | `if`, `else` | statement and expression | Choose by a bool. |
 | `for`, `in` | statement | Once for each item. |

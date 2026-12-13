@@ -197,6 +197,16 @@ failing the unit; the program sees the tag absent. A give may also be
 endpoint (the compositor's `display_control`, the network service's
 `net_control`) is minted by the service, handed to init with `ready`,
 and given on with `{ tag: …, unit: …, control: true }`.
+A view give (`fs:` or `session:`) with `names: true` is names only:
+the folder's listing and nothing else (`shared.derive_names`, refused
+by the filesystem service for every other request) — the msh
+checker's `{ tag: programs, session: store, names: true, index: 1 }`.
+A unit that may need a plain service again after that service's
+domain ended (the Editor and its checker) holds `{ tag: again, self:
+true }`: an end of init's channel badged for it on which init answers
+`reintroduce` (the unit's own `{ unit: ... }` give, from the instance
+that is up, started for it if need be) and refuses everything else;
+the Editor's `user/checker.zig` is the pattern.
 A service that must know WHICH unit is calling says `named: true` in
 its own unit file (the notice service does): init then keeps its
 channel to itself, refuses `connect_named` for it (`dial`, `launch`,
@@ -343,8 +353,14 @@ service *decides* — not there, refused, closed — is a result
 (`it.mkResult(false, .{ .str = @tagName(e) })`, the word from the
 protocol's error enum, and `mshl.resultShape(ok, err)` in the
 signature); what is misuse is caught by the signature; what is broken
-infrastructure (`the service did not answer`) is `it.fail`. Add the
-name to `command_names` (tab completion), and extend `shell_script` in
+infrastructure (`the service did not answer`) is `it.fail`. Give it a
+page (`zig build cmdref` starts one and writes the index): its first
+line of prose is the line completion shows beside it in the Editor,
+the shell and mshls (`lib/cmdindex.zig`, also written by `cmdref` and
+checked by `zig build test`; never edit it by hand). A command the
+shell answers itself and no family's `signature` knows goes in
+`command_names` too (the shell's Tab offers the index's commands that
+it has). Extend `shell_script` in
 `tools/runner.zig` so the scripted console session covers it (`.raw =
 true` sends bytes without a newline; an empty `expect` waits for the
 prompt only; remember the `?` after a stage that answers a result). A LANGUAGE feature (a verb over

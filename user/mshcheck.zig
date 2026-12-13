@@ -1,26 +1,33 @@
 //! mshcheck — reads a copy of a document's text and says what is wrong
-//! with it as msh (`mshl.check`), for the Editor. It is its own domain so
-//! that whatever the parser meets cannot cost an unsaved edit: the text
-//! the Editor is holding lives only in the Editor's domain (the document
+//! with it as msh (`mshl.check`), or what could be written at a place in
+//! it (`lib/complete.zig`), for the Editor. It is its own domain so that
+//! whatever the reading meets cannot cost an unsaved edit: the text the
+//! Editor is holding lives only in the Editor's domain (the document
 //! service keeps nothing between saves), and before this the parse would
 //! have run there. A fault here ends this domain; the Editor's call comes
-//! back refused and it says that checking stopped.
+//! back refused, it says that checking stopped, and asks init for a
+//! fresh checker at its next request (`CapTag.again`).
 //!
-//! It holds no capability but its own channel and the log. A client
+//! It holds its own channel, the log, and the names of the programs on
+//! the stores (`CapTag.programs`: names-only views, 0 the user's own
+//! img/, 1 the system's): their listing, never a file in them. A client
 //! registers for a badged channel and attaches a buffer of
-//! `check.buf_pages` pages (the clipboard's model); a check reads the
+//! `check.buf_pages` pages (the clipboard's model); a request reads the
 //! text from the start of that buffer and writes the answer's records at
-//! `check.records_at`. The parse's memory is a fixed region reset for
-//! each check, and the parse is bounded in depth and in tokens read
+//! `check.records_at`. The reading's memory is a fixed region reset for
+//! each request, and the parse is bounded in depth and in tokens read
 //! (`mshl.max_nesting`, the check's budget), so a text can neither take
 //! it past its stack nor keep it busy.
 
 const std = @import("std");
 const shared = @import("shared");
-const mshl = @import("mosslib").mshl;
+const ml = @import("mosslib");
+const mshl = ml.mshl;
 const usys = @import("usys.zig");
 const boot = @import("boot.zig");
+const fsc = @import("fsclient.zig");
 const proto = shared.check;
+const C = ml.complete.For(mshl);
 
 /// The parse nests by recursion: 64 levels cost 128 KB in a ReleaseSafe
 /// build and five times that in Debug (mshl's host test measures it).
@@ -38,10 +45,11 @@ fn uPanic(msg: []const u8, _: ?usize) noreturn {
 
 var glog: u64 = 0;
 /// arg 1 (the editor drill's unit only): a text holding `#!fault-drill`
-/// makes this domain fault.
+/// makes this domain fault while checking it, and one holding
+/// `#!fault-complete` while completing in it.
 var fault_drill = false;
 
-/// What one parse may use: the 236 KB host test file takes 7.6 MB.
+/// What one request may use: the 236 KB host test file takes 7.6 MB.
 var arena_mem: [12 << 20]u8 align(16) = undefined;
 
 const Client = struct { used: bool = false, badge: u64 = 0, va: u64 = 0, pages: u64 = 0 };
@@ -57,18 +65,21 @@ fn fail(chan: u64, code: proto.Error) void {
     _ = usys.replyTyped(proto.Resp, chan, .{ .failed = .{ .code = @intFromEnum(code) } }, 0);
 }
 
+/// A real fault (a store to an unmapped page, as a bug in the reading
+/// would make), not an orderly exit: the drill's proof that a checker
+/// that faults costs the Editor nothing.
+fn faultOnPurpose(what: []const u8) void {
+    var b: [80]u8 = undefined;
+    _ = usys.warn(glog, std.fmt.bufPrint(&b, "mshcheck: faulting on purpose (the drill, {s})", .{what}) catch "mshcheck: faulting on purpose");
+    @as(*volatile u8, @ptrFromInt(0x18)).* = 1;
+}
+
 /// Check the client's text and write the records. The answer, or why not.
 fn checkText(c: *Client, len: usize) union(enum) { done: struct { count: usize, more: bool }, refused: proto.Error } {
     if (len > proto.text_max) return .{ .refused = .too_large };
     const buf: [*]u8 = @ptrFromInt(c.va);
     const text = buf[0..len];
-    if (fault_drill and std.mem.indexOf(u8, text, "#!fault-drill") != null) {
-        // The editor drill's proof that a checker that faults costs the
-        // Editor nothing: a real fault (a store to an unmapped page, as
-        // a parser bug would make), not an orderly exit.
-        _ = usys.warn(glog, "mshcheck: faulting on purpose (the drill)");
-        @as(*volatile u8, @ptrFromInt(0x18)).* = 1;
-    }
+    if (fault_drill and std.mem.indexOf(u8, text, "#!fault-drill") != null) faultOnPurpose("checking");
     var fba = std.heap.FixedBufferAllocator.init(&arena_mem);
     const problems = mshl.check(fba.allocator(), text) catch |e| switch (e) {
         error.OutOfMemory => return .{ .refused = .out_of_memory },
@@ -78,13 +89,126 @@ fn checkText(c: *Client, len: usize) union(enum) { done: struct { count: usize, 
     const n = @min(problems.len, proto.max_records);
     for (problems[0..n], 0..) |p, i| {
         var r: proto.Record = .{ .start = @intCast(p.start), .end = @intCast(p.end), .severity = @intFromEnum(p.severity), .len = 0, .msg = undefined };
-        var m = @min(p.msg.len, proto.msg_bytes);
-        while (m > 0 and m < p.msg.len and p.msg[m] & 0xc0 == 0x80) m -= 1;
-        @memcpy(r.msg[0..m], p.msg[0..m]);
-        r.len = @intCast(m);
+        const m = proto.cut(p.msg, proto.msg_bytes);
+        @memcpy(r.msg[0..m.len], m);
+        r.len = @intCast(m.len);
         out[i] = r;
     }
     return .{ .done = .{ .count = n, .more = problems.len > n } };
+}
+
+// ------------------------------------------------------------ programs
+
+/// The stores' names-only views (`CapTag.programs`), each with its own
+/// buffer; 0 when not given.
+const Store = struct { chan: u64 = 0, buf: u64 = 0, own: bool };
+var stores = [2]Store{ .{ .own = true }, .{ .own = false } };
+/// The programs last listed, and when: a store changes when a program
+/// is installed, so the list is read again after a while, not per word.
+var program_names: [16 << 10]u8 = undefined;
+var programs: [512]ml.complete.Program = undefined;
+var program_count: usize = 0;
+var listed_at: ?u64 = null;
+const relist_ms = 5000;
+
+fn attach(s: *Store) bool {
+    if (s.buf != 0) return true;
+    const sh = usys.shmCreate(shared.fs_buf_pages);
+    if (sh.err != .ok) return false;
+    defer _ = usys.capDrop(sh.data[0]);
+    const m = usys.shmMap(sh.data[0]);
+    if (m.err != .ok) return false;
+    switch (usys.callTyped(shared.FsReq, shared.FsResp, s.chan, .attach_buf, sh.data[0])) {
+        .ok => |rep| if (rep != .ok) {
+            _ = usys.shmUnmap(m.data[0]);
+            return false;
+        },
+        .err => {
+            _ = usys.shmUnmap(m.data[0]);
+            return false;
+        },
+    }
+    s.buf = m.data[0];
+    return true;
+}
+
+/// The program names on the stores: a manifest `img/NAME.msh` is a
+/// program (or a module) called NAME. The user's own first.
+fn listPrograms() []const ml.complete.Program {
+    const now = usys.nowMs();
+    if (listed_at) |t| if (now -% t < relist_ms) return programs[0..program_count];
+    listed_at = now;
+    program_count = 0;
+    var used: usize = 0;
+    for (&stores) |*s| {
+        if (s.chan == 0 or !attach(s)) continue;
+        const buf: [*]u8 = @ptrFromInt(s.buf);
+        const n = fsc.fsList(s.chan, buf, "") orelse continue;
+        var names = std.mem.splitScalar(u8, buf[0..@min(n, shared.fs_list_max)], '\n');
+        while (names.next()) |entry| {
+            if (!std.mem.endsWith(u8, entry, shared.img_manifest_ext)) continue;
+            const name = entry[0 .. entry.len - shared.img_manifest_ext.len];
+            if (name.len == 0 or program_count == programs.len or used + name.len > program_names.len) continue;
+            @memcpy(program_names[used .. used + name.len], name);
+            programs[program_count] = .{ .name = program_names[used .. used + name.len], .own = s.own };
+            program_count += 1;
+            used += name.len;
+        }
+    }
+    return programs[0..program_count];
+}
+
+/// The editor drill's proof that what this domain holds of the store is
+/// its names and nothing else: a manifest will not open, a folder below
+/// will not be derived, and the listing still comes.
+fn probeNamesOnly() void {
+    const s = &stores[1];
+    if (s.chan == 0 or !attach(s)) return;
+    const buf: [*]u8 = @ptrFromInt(s.buf);
+    const opened = fsc.fsOpen(s.chan, buf, "hello.msh", 0);
+    const open_refused = opened == .err and opened.err == .denied;
+    if (opened == .fd) fsc.fsClose(s.chan, opened.fd);
+    const deeper = fsc.fsDerive(s.chan, buf, "sub", false);
+    if (deeper) |d| _ = usys.capDrop(d);
+    const listed = listPrograms().len;
+    listed_at = null;
+    var b: [120]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&b, "mshcheck: names-only store: open {s}, derive {s}, {d} programs listed", .{
+        if (open_refused) "refused" else "ALLOWED",
+        if (deeper == null) "refused" else "ALLOWED",
+        listed,
+    }) catch "mshcheck: names-only store");
+}
+
+// ---------------------------------------------------------- completion
+
+const Completed = union(enum) {
+    done: struct { count: usize, total: usize, start: usize, end: usize, context: ml.complete.Context },
+    refused: proto.Error,
+};
+
+/// What could be written at `cursor` in the client's text: candidates,
+/// best first, written as records.
+fn completeText(c: *Client, len: usize, cursor: usize) Completed {
+    if (len > proto.text_max or cursor > len) return .{ .refused = .too_large };
+    const buf: [*]u8 = @ptrFromInt(c.va);
+    const text = buf[0..len];
+    if (fault_drill and std.mem.indexOf(u8, text, "#!fault-complete") != null) faultOnPurpose("completing");
+    const progs = listPrograms();
+    var fba = std.heap.FixedBufferAllocator.init(&arena_mem);
+    const r = C.complete(fba.allocator(), text, cursor, .{ .programs = progs, .max = proto.max_candidates }) catch return .{ .refused = .out_of_memory };
+    const out: [*]proto.Candidate = @ptrCast(@alignCast(buf + proto.records_at));
+    for (r.items, 0..) |cand, i| {
+        var rec: proto.Candidate = .{ .label = undefined, .doc = undefined, .label_len = 0, .doc_len = 0, .kind = @intFromEnum(cand.kind), .family = cand.family };
+        const l = proto.cut(cand.label, proto.label_bytes);
+        const d = proto.cut(cand.doc, proto.doc_bytes);
+        @memcpy(rec.label[0..l.len], l);
+        @memcpy(rec.doc[0..d.len], d);
+        rec.label_len = @intCast(l.len);
+        rec.doc_len = @intCast(d.len);
+        out[i] = rec;
+    }
+    return .{ .done = .{ .count = r.items.len, .total = r.total, .start = r.start, .end = r.end, .context = r.context } };
 }
 
 export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {
@@ -92,8 +216,15 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     _ = blob_len;
     glog = log_h;
     fault_drill = arg == 1;
-    _ = boot.take(chan_h); // nothing but the channel: it reads what it is handed
-    _ = usys.log(glog, "mshcheck: up");
+    const setup = boot.take(chan_h);
+    stores[0].chan = setup.capAt(.programs, 0);
+    stores[1].chan = setup.capAt(.programs, 1);
+    var said: [96]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&said, "mshcheck: up (program names: own store {s}, system store {s})", .{
+        if (stores[0].chan != 0) "listed" else "not given",
+        if (stores[1].chan != 0) "listed" else "not given",
+    }) catch "mshcheck: up");
+    if (fault_drill) probeNamesOnly();
 
     while (true) {
         const r = usys.recvMsg(chan_h);
@@ -168,6 +299,28 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                 }
                 switch (checkText(c, q.len)) {
                     .done => |d| _ = usys.replyTyped(proto.Resp, chan_h, .{ .checked = .{ .count = d.count, .more = @intFromBool(d.more) } }, 0),
+                    .refused => |why| fail(chan_h, why),
+                }
+            },
+            .complete => |q| {
+                const c = clientFor(r.badge) orelse {
+                    fail(chan_h, .no_buffer);
+                    continue;
+                };
+                if (c.va == 0) {
+                    fail(chan_h, .no_buffer);
+                    continue;
+                }
+                if (q.lang != @intFromEnum(proto.Language.msh)) {
+                    fail(chan_h, .unknown_language);
+                    continue;
+                }
+                switch (completeText(c, q.len, q.cursor)) {
+                    .done => |d| _ = usys.replyTyped(proto.Resp, chan_h, .{ .completed = .{
+                        .count = d.count,
+                        .total = proto.packTotal(d.total, @intFromEnum(d.context)),
+                        .span = @as(u64, @intCast(d.start)) | (@as(u64, @intCast(d.end)) << 32),
+                    } }, 0),
                     .refused => |why| fail(chan_h, why),
                 }
             },

@@ -14,5 +14,6 @@
     { tag: font, unit: fontsvc }
     { tag: picker, unit: editor-filepicker }
     { tag: check, unit: mshcheck, optional: true }
+    { tag: again, self: true }
   ]
 }

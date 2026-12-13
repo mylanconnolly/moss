@@ -887,17 +887,73 @@ const command_names = [_][]const u8{
     "share", "unshare", "shares", "accept-share",
 } ++ acctcmds.command_names ++ calccmds.command_names ++ noticecmds.command_names;
 
-/// Tab completion: command names in command position, paths elsewhere
-/// (listing the prefix's directory through the view; directories get a
-/// trailing '/').
-fn edComplete(_: *anyopaque, word: []const u8, first: bool, out: *[lineedit.max_candidates][lineedit.candidate_len]u8, lens: *[lineedit.max_candidates]usize) usize {
+/// The commands this shell runs: its own, and those of the families it
+/// was built with (the library offers every command; a shell offers
+/// what it can do).
+fn shellHas(_: *const anyopaque, name: []const u8) bool {
+    for (command_names) |c| if (is(c, name)) return true;
+    return hostSignature(undefined, name) != null;
+}
+
+/// The program names on the stores this shell holds (`img/NAME.msh`),
+/// for `run NAME` and `use NAME`: the user's own first.
+fn storePrograms(out: []mosslib.complete.Program, names: []u8) []mosslib.complete.Program {
+    var n: usize = 0;
+    var used: usize = 0;
+    for (stores, 0..) |maybe, si| {
+        const st = maybe orelse continue;
+        const len = fsc.fsList(st.chan, st.buf, "") orelse continue;
+        var it = std.mem.splitScalar(u8, st.buf[0..@min(len, shared.fs_list_max)], '\n');
+        while (it.next()) |entry| {
+            if (!std.mem.endsWith(u8, entry, shared.img_manifest_ext)) continue;
+            const name = entry[0 .. entry.len - shared.img_manifest_ext.len];
+            if (name.len == 0 or n == out.len or used + name.len > names.len) continue;
+            @memcpy(names[used .. used + name.len], name);
+            out[n] = .{ .name = names[used .. used + name.len], .own = si == 0 };
+            n += 1;
+            used += name.len;
+        }
+    }
+    return out[0..n];
+}
+
+var complete_mem: [128 << 10]u8 = undefined;
+var complete_src: [lineedit.max_line]u8 = undefined;
+var program_list: [256]mosslib.complete.Program = undefined;
+var program_names: [8 << 10]u8 = undefined;
+
+/// Tab completion. Where a name is written — a command, `$name`, the
+/// program after `run` or `use` — by the same library the Editor and
+/// mshls complete with (lib/complete.zig), offering the commands this
+/// shell has; paths elsewhere (listing the prefix's directory through
+/// the view; directories get a trailing '/').
+fn edComplete(_: *anyopaque, before: []const u8, word: []const u8, first: bool, out: *[lineedit.max_candidates][lineedit.candidate_len]u8, lens: *[lineedit.max_candidates]usize) usize {
     var n: usize = 0;
     // In command position a word with a `/` (or one starting `./`) is a
-    // script's path: complete it as a path.
-    if (first and std.mem.indexOfScalar(u8, word, '/') == null) {
-        for (command_names) |c| n = addCandidate(out, lens, n, c, word, "", false);
-        for (mshl.builtin_names) |c| n = addCandidate(out, lens, n, c, word, "", false);
-        return n;
+    // script's path: the library says `none` for it, and it is
+    // completed as a path below.
+    _ = first;
+    if (before.len + word.len <= complete_src.len) {
+        @memcpy(complete_src[0..before.len], before);
+        @memcpy(complete_src[before.len .. before.len + word.len], word);
+        const src = complete_src[0 .. before.len + word.len];
+        var fba = std.heap.FixedBufferAllocator.init(&complete_mem);
+        const C = mosslib.complete.For(mshl);
+        const programs: []const mosslib.complete.Program = switch (C.contextAt(src, src.len).context) {
+            .program => storePrograms(&program_list, &program_names),
+            else => &.{},
+        };
+        if (C.complete(fba.allocator(), src, src.len, .{ .programs = programs, .filter = .{ .ctx = undefined, .has = shellHas } })) |r| switch (r.context) {
+            .command, .variable, .program => {
+                // The line editor replaces its whole word (split at
+                // spaces): what of it is before the library's word (a
+                // `(`, a `$`) stays in front of each candidate.
+                const lead = src[before.len..@max(r.start, before.len)];
+                for (r.items) |c| n = addCandidate(out, lens, n, c.label, "", lead, false);
+                return n;
+            },
+            .none, .argument, .field => {},
+        } else |_| {}
     }
     var slash: ?usize = null;
     for (word, 0..) |c, i| {

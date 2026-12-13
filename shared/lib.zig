@@ -1605,9 +1605,22 @@ pub const CapTag = enum(u64) {
     /// with it, so a parser fault ends the checker, never the domain
     /// holding the unsaved text.
     check = 57,
+    /// A channel from init badged for this unit that asks one thing,
+    /// `InitRequest.reintroduce`: one of the unit's own `{ unit: ... }`
+    /// gives again, from the instance that is up now (started for it if
+    /// the last one died). Given by `{ tag: again, self: true }`: the
+    /// Editor asks for its checker again after the checker's domain
+    /// ended, and can ask init for nothing else.
+    again = 58,
+    /// A names-only view of a program store (`shared.derive_names`): its
+    /// folder's listing and nothing else, so the holder knows which
+    /// programs there are (`img/<name>.msh`) and can read none of them.
+    /// Index 0 the user's own store (img/ in the home), 1 the system's.
+    /// What the msh checker holds, to complete `run NAME` and `use NAME`.
+    programs = 59,
 };
 
-pub const cap_tag_count = 58;
+pub const cap_tag_count = 60;
 
 /// The display controller's driver (user/hvsdrv.zig), asked by the
 /// compositor over a `flip` cap. Three words a message.
@@ -2799,6 +2812,9 @@ pub const FsReq = union(enum(u64)) {
     list: struct { path_off: u64, path_len: u64 }, // names -> buf, '\n'-separated
     /// Derive a narrower view (readOnlyView and friends); the reply is
     /// `view { badge }` with a freshly minted badged channel cap attached.
+    /// `ro` is bits: `derive_ro`, and `derive_names` for a names-only
+    /// view (its folder's listing and nothing else: no file opened, no
+    /// deeper folder; read-only; and whatever it derives is the same).
     derive: struct { path_off: u64, path_len: u64, ro: u64 },
     /// Withdraw a view: from then on every call through it fails with
     /// bad_fd, whoever holds it. Allowed from the root view, or from the
@@ -2835,6 +2851,10 @@ pub const FsReq = union(enum(u64)) {
     /// under the volume's present one.
     rewrite: struct { fd: u64, off: u64, len: u64 },
 };
+
+/// `FsReq.derive`'s `ro` bits.
+pub const derive_ro: u64 = 1;
+pub const derive_names: u64 = 2;
 
 /// A volume's compression (mirrors mossfs.Compression).
 pub const FsCompression = enum(u64) { normal = 0, fast = 1, off = 2 };

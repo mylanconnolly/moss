@@ -800,7 +800,11 @@ pub fn build(b: *std.Build) void {
                 });
             }
         }.make;
-        const base_imports = [_]std.Build.Module.Import{ .{ .name = "mshtree", .module = tree_mod }, .{ .name = "mshl", .module = mshl_mod }, .{ .name = "shared", .module = shared_host_mod } };
+        // Completion (lib/complete.zig): the same library the Editor's
+        // checker and the shell complete with. It imports no interpreter
+        // of its own; a tool makes its analysis with `For(mshl)`.
+        const complete_mod = b.createModule(.{ .root_source_file = b.path("lib/complete.zig"), .target = host_target, .optimize = .Debug });
+        const base_imports = [_]std.Build.Module.Import{ .{ .name = "mshtree", .module = tree_mod }, .{ .name = "mshl", .module = mshl_mod }, .{ .name = "shared", .module = shared_host_mod }, .{ .name = "mshcomplete", .module = complete_mod } };
         const fmt_mod = toolModule(b, "mshfmt", host_target, &base_imports);
         const lint_mod = toolModule(b, "mshlint", host_target, &base_imports);
         const ls_mod = toolModule(b, "mshls", host_target, &(base_imports ++ [_]std.Build.Module.Import{ .{ .name = "mshfmt", .module = fmt_mod }, .{ .name = "mshlint", .module = lint_mod } }));

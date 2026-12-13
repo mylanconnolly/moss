@@ -251,8 +251,11 @@ output. An editor that starts it for `.msh` files gets:
   or a built-in's signature;
 - **go to definition**: from a use to its binding;
 - **document symbols**: the file's `def`s and `let`s;
-- **completion**: the names in scope and the built-ins; typing `$`
-  asks for it;
+- **completion**: by where the cursor is, from the same library the
+  Editor and the shell use (`lib/complete.zig`): where a command
+  starts, the language's words, the file's functions and every
+  command with its family and its page's summary; after `$`, the
+  names in scope there; typing `$` asks for it;
 - **formatting**: the whole document through `mshfmt`.
 
 It keeps each open file whole and analyses it again on every change.
@@ -291,8 +294,12 @@ Inside moss there is no tree-sitter: the Editor application colours a
 see [the desktop guide](desktop.md#editor)), so what it shows as a
 string, a comment or a variable is what `msh` will read as one. Its
 classes are coarser than the grammar's highlight queries (a word is a
-command by where it stands, not by a parse), and it has no
-diagnostics or completion yet.
+command by where it stands, not by a parse). Its problems come from
+the interpreter's own parser (`mshl.check`) and its completion from
+`lib/complete.zig`, both run in a domain of their own (the msh
+checker) so that nothing they meet can cost an unsaved edit. The
+deeper lints here (unused names, arity, a `match` that misses a case)
+are not in the Editor yet.
 
 ## In detail
 
@@ -303,9 +310,15 @@ diagnostics or completion yet.
   `statements.txt`). `tools/mshtree.zig` wraps the generated parser
   for the three tools.
 - **The linter's analysis is the server's.** `mshlint.analyze`
-  resolves every reference to its binding; hover, definition and
-  completion in `mshls` are read from that, and its diagnostics are
-  the linter's own, under the source name `mshlint`.
+  resolves every reference to its binding; hover and definition in
+  `mshls` are read from that, and its diagnostics are the linter's
+  own, under the source name `mshlint`. Completion is
+  `lib/complete.zig`'s, which reads scopes from the lexer instead, so
+  a line being typed that does not parse yet still completes.
+- **Commands and their summaries** come from the command reference:
+  `zig build cmdref` writes `lib/cmdindex.zig` (every command, its
+  family, its page's first line, and the language's words from the
+  table in [msh](msh.md)), and `zig build test` checks it is current.
 - **The unit keys the linter knows** are a list in `tools/mshlint.zig`
   (`unit_keys`) that mirrors what `parseUnit` in `user/init.zig`
   reads. A new unit key is added in both.

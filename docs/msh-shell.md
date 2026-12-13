@@ -260,10 +260,15 @@ http://example.test/other`.
 `Tab` completes the word the cursor is in.
 
 - **At the start of a statement** (the start of the line, or after
-  `|`, `(`, `;` or `{`) the word is completed as a name: the
-  language's built-ins and a fixed list of the shell's commands. A
-  word there with a `/` in it (`./`, `scripts/`) is a script's path,
-  and is completed as a path.
+  `|`, `(`, `;`, `{`, `=>` or `else`) the word is completed as a
+  name: the language's own words and built-ins, every command this
+  shell has, and the functions defined on the line. A word there with
+  a `/` in it (`./`, `scripts/`) is a script's path, and is completed
+  as a path.
+- **After `$`**, the names in scope on the line (`let`, `for`, a
+  function's parameters, `$in`, `$args`).
+- **After `run` or `use`**, the programs (and modules) in your store
+  and the system's.
 - **Anywhere else** it is completed as a path: the names in the
   folder the word names so far, through the shell's view. A folder
   gets a `/` after it. Paths into an accepted share (`@NAME/...`)
@@ -273,8 +278,9 @@ When one name fits, it is filled in, with a space after it unless it
 is a folder. When several fit, the part they share is filled in and
 they are listed under the line.
 
-Completion is the least finished part of the editor; what it misses
-is under [Known limits](#known-limits-and-bugs).
+Names are completed by the same library the Editor and `mshls` use
+(`lib/complete.zig`); what it misses is under
+[Known limits](#known-limits-and-bugs).
 
 ### The startup script
 
@@ -409,11 +415,11 @@ what the shell was:
   asked for each time a search starts (a cursor-position request from
   the right edge), and an answer narrower than 20 columns is ignored.
 - **Completion.** At most 32 candidates, each at most 64 bytes; a
-  folder's listing is read up to 4096 bytes of names. The shell's
-  list of command names for completion is `command_names` in
-  `user/shell.zig`: `ls tree cat open write save stat mkdir rm mv ln
-  readlink sync df ps mem svc start stop nodes rspawn rand run help
-  exit clear source install share unshare shares accept-share passwd`.
+  folder's listing is read up to 4096 bytes of names. The commands
+  offered are the command reference's (`lib/cmdindex.zig`, written
+  by `zig build cmdref`) that this shell has: those its families
+  answer a signature for, and its own (`command_names` in
+  `user/shell.zig`).
 - **Memory.** A line has 2 MB, reset before each line; a call's and
   a loop turn's temporaries are given back inside it as they end
   ([how](shell.md#the-interpreters-memory)). What
@@ -433,14 +439,17 @@ what the shell was:
 
 ## Known limits and bugs
 
-- **Completion knows a fraction of the commands.** In command position
-  it offers the built-ins and the 33 names listed above. It does not
-  offer the other commands the shell has (the network's, the system's,
-  the rest of the file commands), the functions you defined, the
-  updating commands, or variables after `$`. Not offering a name does
-  not mean the command is not there: `help commands` is the list.
-- **A word with a quote or a bracket in it is not understood** by
-  completion: a word is whatever lies between spaces.
+- **Completion reads only the line being typed.** The functions you
+  defined and the variables you set at earlier prompts are not
+  offered (they live in the session's interpreter, which completion
+  does not ask), nor are the updating commands the startup script
+  defines. Not offering a name does not mean it is not there: `help
+  commands` is the list.
+- **The line editor's word is whatever lies between spaces**; a
+  candidate keeps what is before the name in it (`(fil` becomes
+  `(filter`), but a path with a quote in it is not understood.
+- **No list appears as you type**: completion here is on `Tab`. The
+  Editor offers it by itself.
 - **`Escape` leaves a search only when the next key arrives**, and
   that key is swallowed. `Ctrl`+`G` leaves at once.
 - **No sign-out at the system's console.** `exit` shuts the machine

@@ -296,44 +296,96 @@ fn checkDue() bool {
     if (!diagnosing() or active.checked_edits == active.seen_edits) return false;
     return usys.nowMs() -| active.edits_at >= pause_ms;
 }
-/// Hand a copy of the text to the checker and pin what it found to the
-/// lines. The text never leaves this domain any other way, and nothing
-/// is parsed here: whatever the parser meets, a fault ends the
-/// checker's domain, not this one, which holds the unsaved edits.
+/// The check that is out: which tab, at which edit. An answer for any
+/// other is dropped (the text moved on; the next pause checks again).
+var check_req: ?struct { seq: u64, tab: *Tab, edits: u64 } = null;
+/// The checker's domain ended and has not answered since: said once.
+var checker_down = false;
+/// The checker has been slow to answer: said once per request.
+var told_slow = false;
+fn tabAlive(tab: *Tab) bool {
+    for (tabs.items) |t| if (t == tab) return true;
+    return false;
+}
+/// Hand a copy of the text to the checker. The text never leaves this
+/// domain any other way, and nothing is parsed here: whatever the
+/// parser meets, a fault ends the checker's domain, not this one, which
+/// holds the unsaved edits. The call is the checker worker's; this
+/// returns at once, and the answer is picked up by `serviceChecker`.
 fn runCheck() void {
     const tab = active;
     tab.marks.follow(tab.lines.sync(&tab.ed.buffer, ml.syntax.forName(tab.title())));
-    tab.checked_edits = tab.lines.edits;
     tab.seen_edits = tab.lines.edits;
-    if (checker.authority == 0 or checker.lost) {
+    if (!checker.available()) {
+        tab.checked_edits = tab.lines.edits;
         tab.marks.clear();
         if (!told_unavailable) {
             told_unavailable = true;
-            status(if (checker.lost) "Checking stopped: the msh checker ended. Your edits are safe." else "This Editor has no msh checker: problems are not shown.");
+            status("This Editor has no msh checker: problems are not shown.");
             warn("editor: no msh checker; diagnostics off", .{});
         }
         return;
     }
+    if (!checker.ready()) return; // one request at a time: asked again on a later turn
     const text = tab.ed.contentAlloc(pool.allocator()) catch return;
     defer pool.allocator().free(text);
-    const answer = checker.check(text) catch |e| {
+    tab.checked_edits = tab.lines.edits;
+    const seq = checker.submit(.check, text, 0) orelse {
         tab.marks.clear();
-        switch (e) {
-            error.CheckerLost => {
-                told_unavailable = true;
-                status("Checking stopped: the msh checker ended. Your edits are safe.");
-                warn("editor: the msh checker is gone; diagnostics off", .{});
-            },
-            error.TooLarge, error.OutOfMemory => status("This document is too large to check."),
-            else => warn("editor: check refused: {s}", .{@errorName(e)}),
-        }
+        status("This document is too large to check.");
         return;
     };
+    check_req = .{ .seq = seq, .tab = tab, .edits = tab.lines.edits };
+}
+/// Said when the checker's domain ended: the edits are the Editor's and
+/// are safe; a fresh checker is asked for at the next request.
+fn checkerLost(what: []const u8) void {
+    if (!checker_down) {
+        var b: [180]u8 = undefined;
+        status(std.fmt.bufPrint(&b, "{s} stopped: the msh checker ended. Your edits are safe; it is started again at the next request.", .{what}) catch "");
+        warn("editor: the msh checker is gone; it is asked for again at the next request", .{});
+    }
+    checker_down = true;
+}
+fn checkerBack() void {
+    if (!checker_down) return;
+    checker_down = false;
+    status("The msh checker is back: checking and completion again.");
+    log("editor: the msh checker was started again", .{});
+}
+/// A check's answer: pin what it found to the lines.
+fn checkAnswered(ans: *const checker.Answer) bool {
+    const req = check_req orelse return false;
+    if (ans.seq != req.seq) return false;
+    check_req = null;
+    if (!tabAlive(req.tab)) return false;
+    const tab = req.tab;
+    switch (ans.status) {
+        .ok => {},
+        .lost => {
+            tab.marks.clear();
+            checkerLost("Checking");
+            return true;
+        },
+        .too_large, .out_of_memory => {
+            tab.marks.clear();
+            status("This document is too large to check.");
+            return true;
+        },
+        .unavailable, .refused => {
+            warn("editor: check refused: {s}", .{@tagName(ans.status)});
+            return false;
+        },
+    }
+    checkerBack();
+    // The text moved on while the checker read it: its marks would land
+    // on other bytes. The pause after the edit checks again.
+    if (tab.lines.edits != req.edits) return false;
     tab.marks.clear();
-    var loc: ml.diag.Locator = .{ .text = text };
+    var loc: ml.diag.Locator = .{ .text = ans.text };
     // The checker is trusted with nothing: what it wrote is clamped to
     // the record, and a message that is not UTF-8 is not shown as text.
-    for (answer.records) |*r| {
+    for (ans.records) |*r| {
         const msg = r.msg[0..@min(r.len, r.msg.len)];
         _ = tab.marks.add(&loc, r.start, r.end, if (r.severity == 1) .warn else .err, if (std.unicode.utf8ValidateSlice(msg)) msg else "(the checker's message was not text)");
     }
@@ -345,12 +397,380 @@ fn runCheck() void {
             log("editor: problems {d} first={d}:{d} {s}", .{ tab.marks.count, m.line + 1, m.col + 1, m.text() });
         }
     }
+    return true;
+}
+
+// ------------------------------------------------------------- completion
+
+/// How long typing must stand still before completion is offered
+/// unasked: long enough that a word typed straight through never sees
+/// it, short enough to come while one is still deciding.
+const still_ms = 300;
+/// Rows of the popup shown at once.
+const pop_rows = 8;
+const Item = struct {
+    label: [shared.check.label_bytes]u8 = undefined,
+    label_len: u8 = 0,
+    doc: [shared.check.doc_bytes]u8 = undefined,
+    doc_len: u8 = 0,
+    kind: ml.complete.Kind = .keyword,
+    family: u8 = ml.complete.no_family,
+};
+/// The candidates of the last answer, copied out of the checker's
+/// buffer (so the next request may have it), and the ones the word as
+/// typed now still matches, in order (`complete.narrow`: bytes compared,
+/// nothing parsed).
+var items: [shared.check.max_candidates]Item = undefined;
+var item_count: usize = 0;
+var shown: [shared.check.max_candidates]ml.complete.Candidate = undefined;
+var shown_count: usize = 0;
+const Pop = struct {
+    open: bool = false,
+    tab: ?*Tab = null,
+    /// Where the word starts: its line, and its byte column there.
+    line: usize = 0,
+    col: usize = 0,
+    selected: usize = 0,
+    top: usize = 0,
+    explicit: bool = false,
+    rect: ui.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    row_h: usize = 0,
+    list_y: usize = 0,
+};
+var pop: Pop = .{};
+/// The completion that is out (one at a time, the newest wanted).
+var comp_req: ?struct { seq: u64, tab: *Tab, explicit: bool } = null;
+/// When a completion request is to go (null: none wanted), and whether
+/// it was asked for by key.
+var complete_due: ?u64 = null;
+var complete_explicit = false;
+/// The drill's text scale (test mode only; `k.complete` while the popup
+/// is open switches it between 1.0 and 1.5).
+var test_scaled = false;
+
+/// The byte offset of `p` in the text as `contentAlloc` makes it.
+fn offsetOf(tab: *const Tab, p: core.Pos) usize {
+    var off: usize = 0;
+    for (0..p.line) |i| off += tab.ed.buffer.lineSlice(i).len + tab.ed.buffer.eolAt(i).bytes().len;
+    return off + p.col;
+}
+fn completing() bool {
+    return diagnosing() and checker.available();
+}
+fn closePop() void {
+    if (pop.open) log("editor: completion closed", .{});
+    pop.open = false;
+    pop.tab = null;
+}
+/// What of the word is typed now, before the caret; null when the
+/// caret has left it.
+fn popPrefix() ?[]const u8 {
+    if (pop.tab != active or active.ed.cursor.line != pop.line or active.ed.cursor.col < pop.col) return null;
+    const s = active.ed.buffer.lineSlice(pop.line);
+    if (pop.col > s.len or active.ed.cursor.col > s.len) return null;
+    const p = s[pop.col..active.ed.cursor.col];
+    for (p) |ch| if (!ml.complete.isWordByte(ch)) return null;
+    return p;
+}
+/// Narrow the list to the word as typed now; close it when nothing is
+/// left, or when what is left is only the word itself (unasked).
+fn refilter() void {
+    if (!pop.open) return;
+    const prefix = popPrefix() orelse return closePop();
+    for (items[0..item_count], 0..) |*it, i| shown[i] = .{ .label = it.label[0..it.label_len], .kind = it.kind, .family = it.family, .doc = it.doc[0..it.doc_len] };
+    shown_count = ml.complete.narrow(shown[0..item_count], prefix).len;
+    if (shown_count == 0) return closePop();
+    if (!pop.explicit and shown_count == 1 and std.mem.eql(u8, shown[0].label, prefix)) return closePop();
+    pop.selected = @min(pop.selected, shown_count - 1);
+}
+fn moveSelection(by: isize) void {
+    if (shown_count == 0) return;
+    const n: isize = @intCast(shown_count);
+    pop.selected = @intCast(@mod(@as(isize, @intCast(pop.selected)) + by, n));
+}
+/// Would taking the selected candidate change anything? When it is the
+/// word already typed, Enter and Tab are the document's again.
+fn popWorth() bool {
+    if (!pop.open or shown_count == 0) return false;
+    const prefix = popPrefix() orelse return false;
+    return !std.mem.eql(u8, shown[pop.selected].label, prefix);
+}
+/// Put the selected candidate in place of the word at the caret, as one
+/// undo step.
+fn acceptPop() void {
+    if (!pop.open or shown_count == 0) return;
+    const c = shown[pop.selected];
+    const s = active.ed.buffer.lineSlice(pop.line);
+    var end = active.ed.cursor.col;
+    while (end < s.len and ml.complete.isWordByte(s[end])) end += 1;
+    active.ed.breakGroup();
+    active.ed.setCursor(.{ .line = pop.line, .col = pop.col }, false);
+    if (end > pop.col) active.ed.setCursor(.{ .line = pop.line, .col = end }, true);
+    if (!edit(active.ed.insert(c.label))) return closePop();
+    active.ed.breakGroup();
+    log("editor: completion accepted {s} {s}", .{ c.label, c.kind.word() });
+    pop.open = false;
+    pop.tab = null;
+    complete_due = null;
+    reveal();
+}
+/// Ask for completion: at once (`explicit`, by key) or once typing has
+/// stood still.
+fn wantCompletion(explicit: bool) void {
+    if (!completing()) return;
+    complete_explicit = explicit or complete_explicit;
+    complete_due = usys.nowMs() + @as(u64, if (explicit) 0 else still_ms);
+}
+fn sendCompletion() void {
+    const due = complete_due orelse return;
+    if (usys.nowMs() < due or !checker.ready()) return;
+    complete_due = null;
+    if (!completing()) return;
+    const text = active.ed.contentAlloc(pool.allocator()) catch return;
+    defer pool.allocator().free(text);
+    const seq = checker.submit(.complete, text, offsetOf(active, active.ed.cursor)) orelse return;
+    comp_req = .{ .seq = seq, .tab = active, .explicit = complete_explicit };
+    complete_explicit = false;
+}
+/// The line and byte column of offset `at` in `text`, splitting lines
+/// the way the buffer does (LF, CRLF, a lone CR).
+fn posIn(text: []const u8, at: usize) core.Pos {
+    var line: usize = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < at and i < text.len) : (i += 1) {
+        if (text[i] == '\n' or text[i] == '\r') {
+            if (text[i] == '\r' and i + 1 < text.len and text[i + 1] == '\n') i += 1;
+            line += 1;
+            start = i + 1;
+        }
+    }
+    return .{ .line = line, .col = @min(at, text.len) -| start };
+}
+/// A label goes into the document if taken: it must be text, one line.
+fn printable(s: []const u8) bool {
+    if (s.len == 0 or !std.unicode.utf8ValidateSlice(s)) return false;
+    for (s) |ch| if (ch < 0x20 or ch == 0x7f) return false;
+    return true;
+}
+fn completionAnswered(ans: *const checker.Answer) bool {
+    const req = comp_req orelse return false;
+    if (ans.seq != req.seq) return false;
+    comp_req = null;
+    if (req.tab != active) return false;
+    switch (ans.status) {
+        .ok => {},
+        .lost => {
+            closePop();
+            checkerLost("Completion");
+            return true;
+        },
+        else => return false,
+    }
+    checkerBack();
+    // Where the word starts, in the text as it was sent; still the word
+    // at the caret now, or the answer is for a place the caret has left.
+    const at = posIn(ans.text, ans.start);
+    const cur = active.ed.cursor;
+    const line_ok = at.line == cur.line and at.line < active.ed.buffer.lineCount() and at.col <= cur.col;
+    if (!line_ok) return false;
+    item_count = 0;
+    for (ans.candidates) |*c| {
+        const label = c.label[0..@min(c.label_len, c.label.len)];
+        const doc = c.doc[0..@min(c.doc_len, c.doc.len)];
+        if (!printable(label)) continue;
+        var it: Item = .{ .kind = std.enums.fromInt(ml.complete.Kind, c.kind) orelse continue, .family = c.family };
+        @memcpy(it.label[0..label.len], label);
+        it.label_len = @intCast(label.len);
+        const d = if (std.unicode.utf8ValidateSlice(doc)) doc else "";
+        @memcpy(it.doc[0..d.len], d);
+        it.doc_len = @intCast(d.len);
+        items[item_count] = it;
+        item_count += 1;
+    }
+    const was_open = pop.open;
+    pop = .{ .open = item_count > 0, .tab = active, .line = at.line, .col = at.col, .explicit = req.explicit };
+    refilter();
+    if (!pop.open) {
+        if (req.explicit) status("Nothing to complete here.");
+        if (was_open) log("editor: completion closed", .{});
+        if (test_mode) log("editor: completion none context={d}", .{ans.context});
+        return true;
+    }
+    if (test_mode) log("editor: completion open {d} first={s}:{s} prefix={s}", .{ shown_count, shown[0].label, shown[0].kind.word(), popPrefix() orelse "" });
+    return true;
+}
+/// Each turn of the window's loop: take the checker's answer if it has
+/// come, send what is due, and say when it is slow. True when something
+/// on the screen changed.
+fn serviceChecker() bool {
+    var changed = false;
+    if (checker.take()) |ans| {
+        changed = switch (ans.kind) {
+            .check => checkAnswered(ans),
+            .complete => completionAnswered(ans),
+        };
+        checker.release();
+        told_slow = false;
+    }
+    if (pending == .none and checker.ready()) {
+        sendCompletion();
+        if (checker.ready() and checkDue()) runCheck();
+    }
+    if (!told_slow and checker.outFor() > 4000) {
+        told_slow = true;
+        status("The msh checker is not answering. Checking and completion wait for it; your edits are safe.");
+        warn("editor: the msh checker has not answered for 4 s", .{});
+        changed = true;
+    }
+    // Answers and due requests are looked for on the window's tick: a
+    // short one while something is out or due, the usual one otherwise.
+    wf.tick_ms = if (checker.outFor() > 0 or complete_due != null) 40 else 250;
+    return changed;
+}
+/// The keys the popup takes while it is open; every other key goes to
+/// the document as ever. True when the key was the popup's.
+fn popKey(ch: u8) bool {
+    if (!pop.open) return false;
+    switch (ch) {
+        k.up, 16 => moveSelection(-1),
+        k.down, 14 => moveSelection(1),
+        0x1e => moveSelection(-pop_rows),
+        0x1f => moveSelection(pop_rows),
+        27 => {
+            closePop();
+            log("editor: completion dismissed", .{});
+        },
+        '\n', '\t' => {
+            if (!popWorth()) {
+                closePop();
+                return false;
+            }
+            acceptPop();
+        },
+        k.complete => if (test_mode) {
+            // The drill's way to see the popup at both text scales.
+            test_scaled = !test_scaled;
+            wf.applyUserLayer(if (test_scaled) "{ scale: 1.5 }" else "");
+            log("editor: test scale {s}", .{if (test_scaled) "1.5" else "1.0"});
+        },
+        else => return false,
+    }
+    return true;
+}
+/// After a key reached the document: a name typed asks for completion
+/// once typing stands still (or narrows the open list), a deletion
+/// narrows it the other way (and asks again, for what it had dropped),
+/// anything else closes it.
+fn afterKey(ch: u8) void {
+    if (pending != .none or active.finding or !completing()) return closePop();
+    const naming = (ch < 128 and ml.complete.isWordByte(ch)) or ch == '$';
+    if (naming) {
+        if (pop.open) {
+            refilter();
+            if (!pop.open) wantCompletion(false);
+        } else wantCompletion(false);
+        return;
+    }
+    if (ch == 8 or ch == 127) {
+        if (pop.open) {
+            refilter();
+            // The shorter word matches more than the list was cut to.
+            if (pop.open) complete_due = usys.nowMs();
+        }
+        return;
+    }
+    if (ch == k.complete or ch == 0) return;
+    closePop();
+    complete_due = null;
+}
+/// The popup, at the caret: the matching names, the selected one's
+/// line beneath them. In the window's own palette, sized by its fonts,
+/// so it is the same at any text scale.
+fn drawPop() void {
+    if (!pop.open or pop.tab != active or shown_count == 0) return;
+    const pad: usize = @max(6, line_h / 4);
+    const row_h = wf.lineOf(wf.R_UI) + pad;
+    const rows_shown = @min(shown_count, pop_rows);
+    if (pop.selected < pop.top) pop.top = pop.selected;
+    if (pop.selected >= pop.top + rows_shown) pop.top = pop.selected + 1 - rows_shown;
+    pop.top = @min(pop.top, shown_count - rows_shown);
+    // Widths: the longest name shown and its tag, and room for a line.
+    var name_w: usize = 0;
+    var tag_w: usize = 0;
+    for (shown[pop.top .. pop.top + rows_shown]) |c| {
+        name_w = @max(name_w, wf.strW(mono, c.label));
+        tag_w = @max(tag_w, wf.strW(wf.R_UI, tagOf(c)));
+    }
+    const doc_h = wf.lineOf(wf.R_UI) + pad * 2;
+    const min_w = cell * 40;
+    const max_w = wf.win_w -| 16;
+    const w = @min(max_w, @max(min_w, name_w + tag_w + pad * 6));
+    const h = rows_shown * row_h + doc_h + pad * 2;
+    const s = active.ed.buffer.lineSlice(pop.line);
+    const col = visualCol(s, @min(pop.col, s.len));
+    const caret_y = area.y + (pop.line -| active.top) * line_h;
+    var x = area.x + gutter + (col -| active.left) * cell -| pad;
+    if (x + w > wf.win_w -| 8) x = (wf.win_w -| 8) -| w;
+    // Below the caret's line, or above it when there is no room.
+    var y = caret_y + line_h + 2;
+    if (y + h > area.y + area.h and caret_y > area.y + h) y = caret_y -| (h + 2);
+    pop.rect = .{ .x = x, .y = y, .w = w, .h = h };
+    pop.row_h = row_h;
+    pop.list_y = y + pad;
+    wf.panel(x, y, w, h, @max(6, pad), wf.pal.surface, wf.pal.border, wf.pal.border_w);
+    for (shown[pop.top .. pop.top + rows_shown], 0..) |c, i| {
+        const ry = y + pad + i * row_h;
+        const selected = pop.top + i == pop.selected;
+        const bg = if (selected) wf.pal.primary else wf.pal.surface;
+        if (selected) wf.fillRoundRect(x + pad / 2, ry, w -| pad, row_h, @max(4, pad / 2), bg);
+        const ty = ry + (row_h -| wf.lineOf(mono)) / 2;
+        wf.drawStrTrunc(x + pad * 2, ty, mono, c.label, w -| (tag_w + pad * 6), if (selected) wf.pal.primary_ink else wf.pal.text, bg);
+        const tag = tagOf(c);
+        const uy = ry + (row_h -| wf.lineOf(wf.R_UI)) / 2;
+        wf.drawStr(x + w -| (pad * 2 + wf.strW(wf.R_UI, tag)), uy, wf.R_UI, tag, if (selected) wf.pal.primary_ink else wf.pal.text_muted, bg);
+    }
+    if (test_mode and logged_pop_line != row_h) {
+        logged_pop_line = row_h;
+        pop_drawn = true;
+    }
+    // The selected candidate's line, under a rule.
+    const dy = y + pad + rows_shown * row_h;
+    wf.fillRect(x + pad, dy + pad / 2, w -| pad * 2, wf.pal.border_w, wf.pal.border);
+    const doc = shown[pop.selected].doc;
+    wf.drawStrTrunc(x + pad * 2, dy + pad, wf.R_UI, if (doc.len > 0) doc else shown[pop.selected].kind.word(), w -| pad * 4, wf.pal.text_muted, wf.pal.surface);
+}
+/// The drill's proof the popup was drawn at a text size: said once the
+/// frame that drew it is committed, each time its row height changes.
+var logged_pop_line: usize = 0;
+var pop_drawn = false;
+/// A candidate's tag: its kind, and for a command its family.
+fn tagOf(c: ml.complete.Candidate) []const u8 {
+    if (c.kind == .command and c.family < ml.complete.index.families.len) return ml.complete.index.families[c.family];
+    return c.kind.word();
+}
+/// A press while the popup is open: on a row it takes that candidate;
+/// anywhere else it closes the popup (and goes on to do what it does).
+fn popPointer(x: usize, y: usize) bool {
+    if (!pop.open) return false;
+    if (!ui.contains(pop.rect, x, y)) {
+        closePop();
+        return false;
+    }
+    if (pop.row_h > 0 and y >= pop.list_y) {
+        const row = (y - pop.list_y) / pop.row_h;
+        if (pop.top + row < @min(shown_count, pop.top + pop_rows)) {
+            pop.selected = pop.top + row;
+            acceptPop();
+        }
+    }
+    return true;
 }
 /// F8 / Shift F8: the caret to the next or previous problem, said in the
 /// status line.
 fn gotoProblem(forward: bool) void {
     if (!diagnosing()) return status("Problems are shown for msh documents.");
-    if (checker.authority == 0 or checker.lost) return status("This Editor has no msh checker: problems are not shown.");
+    if (!checker.available()) return status("This Editor has no msh checker: problems are not shown.");
     const marks = &active.marks;
     const i = marks.step(active.ed.cursor.line, active.ed.cursor.col, forward) orelse return status("No problems found.");
     const m = &marks.slice()[i];
@@ -508,6 +928,7 @@ fn render() void {
     };
     const text = if (active.message_len > 0) active.message[0..active.message_len] else std.fmt.bufPrint(&foot, "{s}{s}Ln {d}, Col {d}   ·   UTF-8{s}   ·   {d} lines", .{ problem, if (read_only) "Read-only · " else "", active.ed.cursor.line + 1, visualCol(active.ed.buffer.lineSlice(active.ed.cursor.line), active.ed.cursor.col) + 1, eol, active.ed.buffer.lineCount() }) catch "UTF-8";
     wf.drawStrTrunc(pad, wf.win_h - status_h + 10, wf.R_UI, text, wf.win_w -| pad * 2, wf.pal.text_muted, wf.pal.bg);
+    if (pending == .none and !active.finding) drawPop();
     if (pending != .none) {
         const mw = @min(wf.win_w -| 32, @as(usize, 620));
         const mh = wf.lineOf(wf.R_UI) * 3 + h + 64;
@@ -523,6 +944,10 @@ fn render() void {
         }
     }
     _ = wf.commitSurface();
+    if (pop_drawn) {
+        pop_drawn = false;
+        log("editor: popup drawn row={d} line={d} at {d},{d} {d}x{d}", .{ pop.row_h, line_h, pop.rect.x, pop.rect.y, pop.rect.w, pop.rect.h });
+    }
 }
 fn digest(bytes: []const u8) void {
     if (!test_mode) return;
@@ -561,6 +986,9 @@ fn activate(index: usize) void {
     last_click = 0;
     click_run = 0;
     tab_close_pressed = null;
+    pop.open = false;
+    pop.tab = null;
+    complete_due = null;
     log("editor: tab {d}/{d} {s}", .{ index + 1, tabs.items.len, active.title() });
 }
 
@@ -663,6 +1091,13 @@ fn removeActive() void {
     const old = active;
     logged_inks.tab = null; // its address may come back as another tab's
     logged_underlines.tab = null;
+    // An answer for it is never applied to a tab that reuses its memory.
+    if (check_req) |r| if (r.tab == old) {
+        check_req = null;
+    };
+    if (comp_req) |r| if (r.tab == old) {
+        comp_req = null;
+    };
     _ = tabs.orderedRemove(active_index);
     _ = tab_items.orderedRemove(active_index);
     if (old.doc) |*d| d.deinit();
@@ -805,7 +1240,24 @@ fn edit(result: anyerror!void) bool {
     };
     return true;
 }
+/// A key: the completion popup's if it is open and the key is one of
+/// its own, else the document's (and then the popup follows the word).
 fn key(ch: u8) void {
+    if (pending == .none and !active.finding and ch != shared.menus.minimize) {
+        if (popKey(ch)) return;
+        if (ch == k.complete) {
+            if (!diagnosing()) {
+                status("Completion is offered in msh documents.");
+            } else if (!checker.available()) {
+                status("This Editor has no msh checker: completion is not offered.");
+            } else wantCompletion(true);
+            return;
+        }
+    }
+    documentKey(ch);
+    afterKey(ch);
+}
+fn documentKey(ch: u8) void {
     if (ch != 0) active.initial_placeholder = false;
     if (ch == shared.menus.minimize) {
         if (pending == .none) {
@@ -1042,6 +1494,7 @@ fn pointer(ev: wf.Event) void {
         },
         else => {},
     }
+    if (press and pending == .none and popPointer(ev.x, ev.y)) return;
     if (pending != .none) {
         if (press) for (confirm_buttons, 0..) |r, i| {
             if (ui.contains(r, ev.x, ev.y)) {
@@ -1123,7 +1576,12 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     receiver = setup.cap(.documents);
     clip.authority = setup.cap(.clip);
     checker.authority = setup.cap(.check);
-    if (checker.authority == 0) log("editor: no msh checker given; msh documents are not checked", .{});
+    checker.again = setup.cap(.again);
+    if (checker.authority == 0) {
+        log("editor: no msh checker given; msh documents are not checked", .{});
+    } else if (!checker.start()) {
+        warn("editor: the checker's worker would not start; msh documents are not checked", .{});
+    }
     if (test_mode) {
         document.probeQueueAuthority(authority) catch {
             warn("editor: handoff authority FAILED", .{});
@@ -1203,12 +1661,14 @@ export fn umain(log_cap: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             if (wf.refreshFontMetrics()) {
                 _ = wf.refreshAppearance();
                 for (tabs.items) |tab| tab.needs_reveal = true;
-            } else if (pending == .none and checkDue()) {
-                // The tick: an msh document whose text has stood still
-                // for a pause is checked (never per keystroke).
-                runCheck();
             } else repaint = false;
         } else if (ev.kind == 1) pointer(ev) else key(ev.ch);
+        // The checker's answers, and what is due to it: an msh document
+        // whose text has stood still for a pause is checked (never per
+        // keystroke), and completion asked for. Nothing here waits for
+        // the checker: a request goes to its worker thread, and an
+        // answer is taken on a later turn.
+        if (running and serviceChecker()) repaint = true;
         // Finish the event on its original tab before adopting a handoff. A
         // queued keystroke must never be applied to the newly arrived file.
         // Polling reserves a tab's model first, so it is done on the tick

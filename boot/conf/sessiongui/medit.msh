@@ -1,7 +1,9 @@
 # The native editor receives GUI services, a user-mediated file picker and
-# the msh checker (a copy of the text out, its problems back; optional: an
-# Editor whose checker cannot start edits without diagnostics, and says so).
-# Closing it ends the app, never the session. No spawner or global view.
+# the msh checker (a copy of the text out, its problems and completions
+# back; optional: an Editor whose checker cannot start edits without them,
+# and says so). `again` asks init for that same checker once more after
+# its domain ended, and for nothing else. Closing it ends the app, never
+# the session. No spawner or global view.
 {
   app:       { name: "Editor", description: "Create and edit text documents in tabs", icon: note-pencil, window: "Editor", dock: true, order: 50 }
   image:     medit
@@ -15,5 +17,6 @@
     { tag: font, session: true }
     { tag: picker, unit: filepicker }
     { tag: check, unit: mshcheck, optional: true }
+    { tag: again, self: true }
   ]
 }

@@ -29,6 +29,7 @@
 const std = @import("std");
 const ts = @import("mshtree");
 const mshl = @import("mshl");
+const mshcomplete = @import("mshcomplete");
 const shared = @import("shared");
 const c = ts.c;
 
@@ -46,11 +47,16 @@ pub const Diag = struct {
     msg: []const u8,
 };
 
-/// Names a block argument or a function gets without declaring them.
-const implicit_names = [_][]const u8{ "it", "in", "acc", "req" };
-/// Bound for a whole script by whatever runs it: `$args`, the words after
-/// the script's path (user/mshrun.zig; empty at a prompt's `source`).
-const script_names = [_][]const u8{"args"};
+/// Names a block argument or a function gets without declaring them, and
+/// those bound for a whole script by whatever runs it (`$args`): the one
+/// list completion has (lib/complete.zig), names only.
+const implicit_names = namesOf(&mshcomplete.implicit_names);
+const script_names = namesOf(&mshcomplete.script_names);
+fn namesOf(comptime list: []const mshcomplete.Implicit) [list.len][]const u8 {
+    var out: [list.len][]const u8 = undefined;
+    for (list, 0..) |i, k| out[k] = i.name;
+    return out;
+}
 
 /// The keys the unit loader (user/init.zig, `parseUnit`) reads.
 const unit_keys = [_][]const u8{ "image", "arg", "node", "cores", "budget", "grant", "give", "restart", "profiles", "after", "essential", "oneshot", "script", "certify", "run", "install", "partitions", "early", "once", "app", "named", "drill", "trial", "not_with", "display", "guard", "guard_note", "words", "instead" };

@@ -236,21 +236,25 @@ no 3D GPU work yet):
    match, unused `let`, ...) follow on it.
    **Stage A done 2026-12-12** (Landed: "The Editor checks msh"): parse
    errors with positions and recovery, marks, F8, the checker's domain.
-   Stages left, in order: **B** completion (proactive, as decided;
-   commands by family from `builtinSignature`/`builtin_names` and the
-   command families; names in scope; programs on the store through the
-   new read-only listing give), one completion library shared with the
-   shell's `edComplete` (user/shell.zig, user/lineedit.zig); **C**
-   unit files (the key list and refusals of `parseUnit` made a shared
-   table, checked in the Editor for `conf/units`/`conf/sessiongui`
-   documents and by mshlint); **D** the deeper lints and the unified
-   lint library, with tools/mshlint.zig moved onto it (it runs on
-   tree-sitter today, which does not run inside moss). Also left from
-   stage A: the checker call is synchronous, so a checker that hung
-   (it is bounded in depth and in tokens read, so only a lexer bug
-   could) would hold the Editor's window until it is stopped; and a
-   checker that died stays down for that Editor (its give was to the
-   instance that is gone) until the Editor is started again.
+   **Stage B done 2026-12-12** (Landed: "The Editor completes msh"):
+   one library (`lib/complete.zig`) for the Editor (run in the checker's
+   domain), the shell's Tab and mshls; commands by family with their
+   pages' summaries (`lib/cmdindex.zig`, written by `cmdref`); names in
+   scope from the lexer; programs through a names-only store view
+   (`programs`); the checker's call moved to a worker thread, and a
+   dead checker asked for again (`again`). Stages left, in order:
+   **C** unit files (the key list and refusals of `parseUnit` made a
+   shared table, checked in the Editor for `conf/units`/
+   `conf/sessiongui` documents and by mshlint; `complete.Context.field`
+   and `Kind.key` are the seam for completing their keys and record
+   fields); **D** the deeper lints and the unified lint library, with
+   tools/mshlint.zig moved onto it (it runs on tree-sitter today, which
+   does not run inside moss), and mshls's hover and definition with it.
+   Left from B: the shell completes from the line only (not the
+   session's own `def`s and `let`s, which live in its interpreter);
+   record fields after `$r.`; a checker that hangs is said after 4 s
+   but holds the worker until it is stopped (no way for the Editor to
+   stop it: that is init's, and its `again` end asks for nothing else).
 5. The Pi shows only 1920×1080 on a 4K monitor (the firmware's framebuffer,
    by hypothesis); real modes come with the display-controller driver.
 6. Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
@@ -6369,6 +6373,39 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The Editor completes msh (2026-12-12).** Queued item 4, stage
+  B, as the owner decided: proactive, every command tagged by family,
+  programs on the store through an explicit read-only listing, one
+  library. `lib/complete.zig` answers, for a text and an offset, what
+  the word there is and what could go there, best first, each with a
+  kind and a line; the lines are the command reference's own
+  (`lib/cmdindex.zig`, written and checked by `cmdref` from the pages
+  and docs/msh.md's table), names in scope are read from mshl's lexer
+  (so a line that does not parse yet completes). It runs in the
+  checker's domain (`check.Req.complete`); the Editor only narrows by
+  comparing bytes. The popup opens after 300 ms still on a name, at
+  once on Ctrl-Space (seat key 219), takes Up/Down/Enter/Tab/Esc and
+  a click, passes every other key to the document, and is drawn from
+  the palette and the fonts (drilled at 1.0x and 1.5x). Capabilities:
+  the filesystem service grew names-only views (`derive_names`:
+  the folder's listing and nothing else) and init `names: true`; the
+  checker holds two under the new tag `programs` (your `img/`, the
+  system store). The checker's call is now a worker thread's (an
+  answer the Editor no longer wants is dropped by sequence), and a
+  checker that died is given again at the next request through the
+  new `again` end (init answers it `reintroduce` and nothing else;
+  `reintroduce` now also re-gives a plain unit give). The shell's Tab
+  and mshls complete with the same library. Bugs found: mshls offered
+  nothing in scope while a file did not parse (its scopes are the
+  tree-sitter parse's) and variables where a command goes; the
+  shell's completion knew 33 commands of 282; a caret just inside a
+  string's `${` was read as inside the `${`. The `editor` drill takes a
+  builtin, a name in scope and a store program from the popup, sees it
+  at both scales, has the checker fault on a completion with typing
+  going on (saved to the byte), and sees a fresh checker answer; the
+  checker's own probe shows its store view opens nothing. DESIGN,
+  "The Editor completes msh".
 
 - ✅ **The standing display: the flip driver at every Pi boot (2026-12-12;
   drilled on the model, NOT YET RUN ON THE BOARD).** The user's switch,
