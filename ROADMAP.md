@@ -593,9 +593,15 @@ design below is part of each stage, not an extra).
       waits (`drm_vblank_get`). Later, if the cost shows.
     - **The driver's death**: if it dies without its revert, the
       kernel masks the line but INTEN keeps bit 7 (harmless, not undone).
-  - **The standing-use switch: BUILT, drilled on the model, NOT YET
-    RUN ON THE BOARD (2026-12-12; DESIGN, "The standing display"; a
-    locked decision, "Pi display").** `hvsflip` (the `hvsiommu`
+  - **The standing-use switch: built, drilled on the model, and RAN ON
+    THE BOARD (2026-12-12, build 0344-04bc7f7, a plain restart with no
+    flags; DESIGN, "The standing display"; a locked decision, "Pi
+    display"):** iommu@5200 on at the driver's ask (control 04090801, 5
+    read-only grants), 16 vertical-blank interrupts against 16 frames,
+    the first flip shown, 32 bits, the pointer's plane, and `hvs:
+    confirmed: flips running 3 s at xrgb8888, 17 taken, 202 vertical
+    blanks, no error bit, 0 refusals`, its marker removed; no notice,
+    no revert. `hvsflip` (the `hvsiommu`
     configuration, standing, no keep question) at every boot but one
     whose arguments say `display=firmware` or name a trial; its own
     guard file `state/display/unconfirmed.msh`, removed once its flips
@@ -669,10 +675,10 @@ design below is part of each stage, not an extra).
     overlaps a flip in flight and the copy it could hide is about a
     millisecond after the merge (DESIGN). Revisit only if the board's
     lines show presents waiting on the copy.
-  Remaining for the display, in order: run the standing display on
-  the board (built 2026-12-12, above: the confinement, the vertical
-  blank by interrupt and the refusal probe have each run there); a
-  present timed to the frame; mode setting (4K, stages 4
+  Remaining for the display, in order (the standing display, the
+  confinement, the vertical blank by interrupt and the refusal probe
+  have each run on the board, 2026-12-12); a present timed to the
+  frame; mode setting (4K, stages 4
   and 5 below).
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
   already at 3840x2160 with the HVS scaling.* Then the plane goes
