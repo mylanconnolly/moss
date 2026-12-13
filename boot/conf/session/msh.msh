@@ -5,7 +5,7 @@
 # replaces this template.
 {
   image:     shell
-  budget:    { user: 56mb }
+  budget:    { user: 64mb }
   grant:     [log, spawner]
   profiles:  [session]
   essential: true

@@ -1625,7 +1625,7 @@ fn cmdRun(it: *mshl.Interp, name: []const u8, path: []const u8, words: []const V
     if (ch.err != .ok) return it.fail("run: out of channels", .{});
     // Tools with spawners get a larger subtree budget. Plain tools still
     // need 12 MB for AMD64's mshrun image, stack and working allocations.
-    // Actual allocations also charge the shell's own 48 MB budget.
+    // Actual allocations also charge the shell's own budget (64 MB in its unit files).
     const child_mb: u64 = if (flags & shared.SpawnFlags.grant_spawner != 0) 24 << 10 else 12 << 10;
     // The last `run`'s child is reaped asynchronously and its memory is
     // charged until then: a refusal for room right after one is retried

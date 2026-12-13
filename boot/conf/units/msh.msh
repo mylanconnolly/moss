@@ -1,8 +1,12 @@
 # The shell: the console, the whole filesystem (rw), init's front channel,
 # and the fabric. Essential: when it exits, the system shuts down.
+# Its budget is its own image, three workers it keeps and a `run` beside
+# them; a program it starts is charged here. 56 MB held that until
+# AMD64's mshrun grew with binary downloads (2026-12-13: 48 MB in use
+# with three workers alive, and `run mshrun` refused for room).
 {
   image:     shell
-  budget:    { user: 56mb }
+  budget:    { user: 64mb }
   grant:     [log, spawner]
   profiles:  [system]
   essential: true

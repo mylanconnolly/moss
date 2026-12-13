@@ -16,7 +16,7 @@
 {
   image:     shell
   arg:       1
-  budget:    { user: 56mb }
+  budget:    { user: 64mb }
   grant:     [log, spawner]
   profiles:  [serial]
   essential: true
