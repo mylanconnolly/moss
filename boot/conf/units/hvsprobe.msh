@@ -14,7 +14,9 @@
 # who writes it and when), read-only.
 # The kernel maps the `hvs` and `pixelvalve` devices read-only for it
 # (mmio_read_only). The display driver's trials (hvs.msh, hvs565.msh,
-# hvsown.msh, hvsiommu.msh, hvsrefuse.msh, hvspoll.msh) hold `hvs`
+# hvsown.msh, hvsiommu.msh, hvsrefuse.msh, hvspoll.msh) and the standing
+# display (hvsflip.msh, up at every Pi boot but a display=firmware one:
+# probe at such a boot) hold `hvs`
 # read-write (and, but hvspoll, a pixel valve's interrupt bits), and init never has it up beside
 # them (their `not_with: [hvsprobe, ...]`, checked both ways); the firmware's
 # clocks and EDID are questions to the firmware's driver, which holds

@@ -9,7 +9,7 @@
   script:    scripts/flip-drill.msh
   grant:     [log, bootfs]
   budget:    { user: 24mb }
-  profiles:  [flipfake, flipbare]
+  profiles:  [flipfake, flipbare, flipstand, flipstandfail]
   essential: true
   give: [
     { tag: clip, unit: clipsvc }

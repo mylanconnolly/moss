@@ -4513,7 +4513,10 @@ pub fn Confinement(comptime D: type) type {
             };
             c.asked = true;
             c.on = true;
-            c.d.urgent("hvs: iommu@5200 switched on at this driver's ask (control {x:0>8}{s}), the firmware's frame buffer {x}+{d} granted read-only first; its list is read through it for {d} ms before anything is written", .{ r.ctrl, if (r.already) ", already on" else "", fb, fb_len, confine_settle_ms });
+            // Two lines: one was past the log's 256 bytes with a long
+            // address in it.
+            c.d.urgent("hvs: iommu@5200 switched on at this driver's ask (control {x:0>8}{s}), the firmware's frame buffer {x}+{d} granted read-only first", .{ r.ctrl, if (r.already) ", already on" else "", fb, fb_len });
+            c.d.say("hvs: the firmware's list is read through iommu@5200 for {d} ms before anything is written", .{confine_settle_ms});
             c.d.wait(confine_settle_ms);
             const now = c.d.refused() orelse Refused{ .count = base, .last = 0, .on = true };
             if (now.count > base) {
@@ -4808,8 +4811,13 @@ pub fn RefusalProbe(comptime Bus: type, comptime D: type) type {
                 return t;
             };
             var l: Look = .{ .f = f, .c = c, .t = &t, .count = r0.count };
-            f.bus.mark("hvs: REFUSAL PROBE: the pointer's plane is pointed next, for {d} frames, at {x}+{d}, a buffer of this driver's made before iommu@5200 was switched on and so never granted; {d} frames are counted before and {d} after the put-back", .{ probe.shown_frames, buf, len, probe.before_frames, probe.after_frames });
-            f.bus.say("hvs: refusal probe: on the screen, a 64x64 square at {d},{d} for about {d} ms (the pointer is gone meanwhile). IN THE PATH: {s}. BYPASSED: a magenta-and-green checkerboard, the buffer's own pixels", .{ probe.x, probe.y, probe.shown_frames * 17, probe.on_refusal });
+            // Each said in lines the log takes whole (256 bytes): the
+            // marked line and the screen's were past it on the board
+            // (2026-12-12, "a line too long to log" twice).
+            f.bus.say("hvs: refusal probe: {d} frames are counted before the plane is pointed and {d} after the put-back", .{ probe.before_frames, probe.after_frames });
+            f.bus.mark("hvs: REFUSAL PROBE: the pointer's plane is pointed next, for {d} frames, at {x}+{d}, a buffer of this driver's never granted (made before iommu@5200 was switched on)", .{ probe.shown_frames, buf, len });
+            f.bus.say("hvs: refusal probe: on the screen, a 64x64 square at {d},{d} for about {d} ms (the pointer is gone meanwhile); BYPASSED: a magenta-and-green checkerboard, the buffer's own pixels", .{ probe.x, probe.y, probe.shown_frames * 17 });
+            f.bus.say("hvs: refusal probe: IN THE PATH: {s}", .{probe.on_refusal});
             // Before: nothing changed, the refusals counted.
             const c0 = l.frameNow();
             var looks: u32 = 0;

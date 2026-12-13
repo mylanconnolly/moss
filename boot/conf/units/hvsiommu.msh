@@ -15,14 +15,16 @@
 # The marker stays once the IOMMU was switched on, Keep apart.
 # The frame buffer's device is given only to name that memory to the
 # kernel for its grant (dma_confine): this driver never maps it; the
-# screen (gpusvc) is its user. Every other boot leaves iommu@5200 as
-# the firmware left it (the kernel's boot line says so).
+# screen (gpusvc) is its user. The other trials leave iommu@5200 as
+# the firmware left it (the kernel's boot line says so); the standing
+# display (hvsflip.msh) is this trial's configuration with no keep
+# question, and this trial stays for diagnosis.
 # The vertical blank by the pixel valve's interrupt, as hvs.msh says.
 {
   image:    hvsdrv
   arg:      64
   trial:    hvsiommu
-  not_with: [hvsprobe, hvs, hvs565, hvsown, hvspoll, hvsrefuse]
+  not_with: [hvsprobe, hvs, hvs565, hvsown, hvspoll, hvsrefuse, hvsflip]
   budget:   { user: 4mb }
   give: [
     { tag: device, device: hvs }

@@ -228,9 +228,33 @@ const Unit = struct {
     /// `not_with: [NAME, ...]` (or one NAME): never up at the same time
     /// as those units (either is refused while the other runs): programs
     /// that must not hold one device at once (the display probe and the
-    /// display driver; the driver's two trials).
-    not_with: [4][]const u8 = @splat(""),
+    /// display driver; the driver's trials and its standing unit). A
+    /// trial this boot names wins over a unit it excludes: that unit is
+    /// not started at this boot, whichever is asked for first.
+    not_with: [8][]const u8 = @splat(""),
     n_not_with: usize = 0,
+    /// `display: NAME`: this unit is that display (`flip`, the Pi's
+    /// display driver): started only at a boot whose arguments choose
+    /// it (`display=NAME`) or choose none. `display=firmware` is the
+    /// explicit choice of the firmware's picture: no unit says it, so
+    /// no display driver starts.
+    display: []const u8 = "",
+    /// `guard: PATH` (a file under the filesystem's root, in a view the
+    /// unit is given): the unit writes it before what could leave the
+    /// machine unusable and removes it once it has confirmed that it
+    /// works. A start that finds it there means the last start never
+    /// confirmed: the unit is not started, the log and the
+    /// administrators are told, and it stays down until a person
+    /// removes the file. An explicit, recorded decision (DESIGN, "The
+    /// standing display"), not a fallback: what is used instead is
+    /// whatever needs no such unit (`guard_note` says what).
+    guard: []const u8 = "",
+    /// What the machine does without the unit, for the notice (`the
+    /// firmware's display is used`).
+    guard_note: []const u8 = "",
+    /// A refusal by `display`, a trial's `not_with` or `guard` said once.
+    display_said: bool = false,
+    guard_said: bool = false,
     /// `script: path`: handed over as the argument text (mshrun reads
     /// the script at that path in its view).
     script: []const u8 = "",
@@ -305,6 +329,8 @@ var n_debug_units: usize = 0;
 /// The trials this boot's arguments name (`try=NAME`).
 var try_units: [boot.max_try_units][24]u8 = @splat(@splat(0));
 var n_try_units: usize = 0;
+/// The display the boot's arguments choose (`display=NAME`), or empty.
+var display_choice: [24]u8 = @splat(0);
 /// The update service has said the standing arguments are back on the
 /// disk (null: not asked yet).
 var flags_settled: ?bool = null;
@@ -650,6 +676,9 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
         },
         else => {},
     };
+    if (r.get("display")) |a| u.display = poolDup(str(a) orelse "");
+    if (r.get("guard")) |a| u.guard = poolDup(str(a) orelse "");
+    if (r.get("guard_note")) |a| u.guard_note = poolDup(str(a) orelse "");
     if (r.get("script")) |sc| u.script = poolDup(str(sc) orelse "");
     if (r.get("install")) |e| u.install = e.asBool();
     if (r.get("partitions")) |e| u.partitions = e.asBool();
@@ -943,8 +972,37 @@ fn askSettled() bool {
     return std.mem.indexOf(u8, text, "pending: false") != null;
 }
 
-/// A unit that must not run beside another (`not_with`), either way.
-fn aloneAllowed(u: *const Unit) bool {
+/// Whether one unit's `not_with` names the other, either way round.
+fn excludes(a: *const Unit, b: *const Unit) bool {
+    for (a.not_with[0..a.n_not_with]) |name| if (std.mem.eql(u8, name, b.name)) return true;
+    for (b.not_with[0..b.n_not_with]) |name| if (std.mem.eql(u8, name, a.name)) return true;
+    return false;
+}
+
+/// Will this trial run at this boot (named, `once`, the standing
+/// arguments back on the disk)? Asks the update service once, as
+/// `trialAllowed` does.
+fn trialWillRun(o: *const Unit) bool {
+    if (o.trial.len == 0 or !tryNamed(o.trial) or !once_boot) return false;
+    if (flags_settled == null) flags_settled = askSettled();
+    return flags_settled.?;
+}
+
+/// A unit that must not run beside another (`not_with`), either way;
+/// and one a trial of this boot excludes, whether or not that trial is
+/// up yet: the trial is what this boot is for (the standing display
+/// driver is not started at a boot that tries one of the driver's
+/// trials, whichever is asked for first).
+fn aloneAllowed(u: *Unit) bool {
+    if (u.trial.len == 0) for (units[0..nunits]) |*o| {
+        if (o == u or !excludes(u, o) or !trialWillRun(o)) continue;
+        if (!u.display_said) {
+            logLine("init: not started at this boot: a trial its arguments name excludes it (not_with): ", u.name);
+            logLine("init:   the trial: ", o.name);
+        }
+        u.display_said = true;
+        return false;
+    };
     for (u.not_with[0..u.n_not_with]) |name| {
         if (unitByName(name)) |o| if (liveUp(o)) {
             warnLine("init: not started while a unit it excludes runs (not_with): ", u.name);
@@ -959,6 +1017,52 @@ fn aloneAllowed(u: *const Unit) bool {
         };
     }
     return true;
+}
+
+/// A display's unit (`display: NAME`) starts only at a boot whose
+/// arguments choose that display (`display=NAME`) or choose none.
+fn displayAllowed(u: *Unit) bool {
+    const chosen = std.mem.sliceTo(&display_choice, 0);
+    if (chosen.len == 0 or std.mem.eql(u8, chosen, u.display)) return true;
+    if (!u.display_said) {
+        var line: [160]u8 = undefined;
+        const text = std.fmt.bufPrint(&line, "init: not started: this boot's arguments choose display={s}, and the unit is display {s}: ", .{ chosen, u.display }) catch "init: not started: this boot's arguments choose another display: ";
+        logLine(text, u.name);
+    }
+    u.display_said = true;
+    return false;
+}
+
+/// A guarded unit (`guard: PATH`) starts only while its file is not
+/// there. Found, or not to be looked for (no filesystem, a read that
+/// fails other than "not found"): not started, said in the log, and
+/// the administrators told once (a machine notice, as a failure is).
+fn guardAllowed(u: *Unit) bool {
+    const found: ?bool = blk: {
+        if (session_mode) break :blk null;
+        const fs = unitByName("fs") orelse break :blk null;
+        if (!ensureUp(fs) or fs.buf_va == 0) break :blk null;
+        switch (fsc.fsOpen(fs.chan_b, @ptrFromInt(fs.buf_va), u.guard, 0)) {
+            .fd => |fd| {
+                fsc.fsClose(fs.chan_b, fd);
+                break :blk true;
+            },
+            .err => |e| break :blk if (e == .not_found) false else null,
+        }
+    };
+    if (found == false) return true;
+    if (!u.guard_said) {
+        u.guard_said = true;
+        if (found == null) {
+            warnLine("init: NOT STARTED: its guard file could not be looked for (no filesystem, or a read that failed): ", u.name);
+        } else {
+            warnLine("init: NOT STARTED: its last start was never confirmed (its guard file is still there): ", u.name);
+            warnLine("init:   remove the file to start it again (at the machine's shell, rm and the path): ", u.guard);
+            if (u.guard_note.len != 0) warnLine("init:   meanwhile ", u.guard_note);
+        }
+        tellHeld(u, found == true);
+    }
+    return false;
 }
 
 /// Is this unit for this machine: does every device it must be given
@@ -1008,7 +1112,9 @@ fn nameDomain(u: *const Unit) void {
 /// post-boot steps (certification, the store install).
 fn activate(u: *Unit) bool {
     if (u.trial.len != 0 and !trialAllowed(u)) return false;
+    if (u.display.len != 0 and !displayAllowed(u)) return false;
     if (!aloneAllowed(u)) return false;
+    if (u.guard.len != 0 and !guardAllowed(u)) return false;
     u.activating = true;
     defer u.activating = false;
     if (!stage.load(boot_va, boot_len, u.image)) {
@@ -1466,7 +1572,9 @@ fn giveApplies(g: Give) bool {
 // replaces its older one), and go when the hub comes up. A session's
 // init has no hub and posts nothing.
 
-const Failure = struct { unit: *Unit, exit: u64, down: bool };
+/// `held`: not a failure but a guarded unit left down (`guard`): its
+/// guard file was found (`down` true) or could not be looked for.
+const Failure = struct { unit: *Unit, exit: u64, down: bool, held: bool = false };
 var failures_queued: [8]Failure = undefined;
 var n_failures_queued: usize = 0;
 var hub_end: hubclient.End = .{ .pages = 1 };
@@ -1490,12 +1598,31 @@ fn hubReady() bool {
     return true;
 }
 
+/// A guarded unit left down (`guardAllowed`): queued as a failure is.
+fn tellHeld(u: *Unit, found: bool) void {
+    if (session_mode) return;
+    const f: Failure = .{ .unit = u, .exit = 0, .down = found, .held = true };
+    if (n_failures_queued == failures_queued.len) {
+        std.mem.copyForwards(Failure, failures_queued[0 .. n_failures_queued - 1], failures_queued[1..n_failures_queued]);
+        n_failures_queued -= 1;
+    }
+    failures_queued[n_failures_queued] = f;
+    n_failures_queued += 1;
+    // Unlike a failure (whose unit's dependents bring the hub up soon
+    // enough), a unit left down by its guard may be the only reason
+    // anything would post at this boot, and the notice is how an
+    // administrator learns what the machine chose: the hub is started
+    // for it (it is lazy, and starting it is its unit file's business).
+    if (hubUnit()) |h| _ = ensureUp(h);
+    flushFailures();
+}
+
 fn tellFailure(u: *Unit, down: bool) void {
     if (session_mode or u.last_exit == 0) return;
     u.failures += 1;
     const f: Failure = .{ .unit = u, .exit = u.last_exit, .down = down };
     for (failures_queued[0..n_failures_queued]) |*q| {
-        if (q.unit == u) {
+        if (q.unit == u and !q.held) {
             q.* = f;
             return flushFailures();
         }
@@ -1520,13 +1647,20 @@ fn flushFailures() void {
         var title_b: [notice.max_title]u8 = undefined;
         var body_b: [notice.max_body]u8 = undefined;
         var key_b: [notice.max_key]u8 = undefined;
-        const title = std.fmt.bufPrint(&title_b, "{s} stopped unexpectedly", .{f.unit.name}) catch "A service stopped unexpectedly";
-        const body = if (f.down)
+        const title = if (f.held)
+            std.fmt.bufPrint(&title_b, "{s} was not started", .{f.unit.name}) catch "A service was not started"
+        else
+            std.fmt.bufPrint(&title_b, "{s} stopped unexpectedly", .{f.unit.name}) catch "A service stopped unexpectedly";
+        const body = if (f.held and f.down)
+            std.fmt.bufPrint(&body_b, "Its last start never confirmed that it works: {s} is still there, so it stays stopped until that file is removed (rm {s} at the machine's shell).{s}{s}", .{ f.unit.guard, f.unit.guard, if (f.unit.guard_note.len != 0) " Meanwhile " else "", f.unit.guard_note }) catch ""
+        else if (f.held)
+            std.fmt.bufPrint(&body_b, "Its guard file ({s}) could not be looked for, so it was not started on this boot.", .{f.unit.guard}) catch ""
+        else if (f.down)
             std.fmt.bufPrint(&body_b, "It exited with code {d}. It has failed {d} times and is left stopped.", .{ f.exit, f.unit.failures }) catch ""
         else
             std.fmt.bufPrint(&body_b, "It exited with code {d} and was started again. Failures since the machine started: {d}.", .{ f.exit, f.unit.failures }) catch "";
-        const key = std.fmt.bufPrint(&key_b, "fail-{s}", .{f.unit.name}) catch "fail";
-        const spec: notice.Spec = .{ .title = title, .body = body, .icon = "activity", .key = key, .urgency = if (f.down) .critical else .normal };
+        const key = std.fmt.bufPrint(&key_b, "{s}-{s}", .{ if (f.held) "held" else "fail", f.unit.name }) catch "fail";
+        const spec: notice.Spec = .{ .title = title, .body = body, .icon = "activity", .key = key, .urgency = if (f.down and !f.held) .critical else .normal };
         switch (hubclient.post(&hub_end, spec, .admins)) {
             .seq => {},
             .gone => {
@@ -1537,7 +1671,7 @@ fn flushFailures() void {
             },
             .refused => |why| {
                 if (why == .too_fast) return;
-                warnLine("init: the notice hub refused a unit's failure notice: ", f.unit.name);
+                warnLine("init: the notice hub refused a unit's notice: ", f.unit.name);
             },
         }
         std.mem.copyForwards(Failure, failures_queued[0 .. n_failures_queued - 1], failures_queued[1..n_failures_queued]);
@@ -2090,6 +2224,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
     n_debug_units = setup.n_debug_units;
     try_units = setup.try_units;
     n_try_units = setup.n_try_units;
+    display_choice = setup.display_choice;
     _ = usys.capDrop(chan_h);
 
     const notif = usys.notifyCreate();

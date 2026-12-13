@@ -1,0 +1,48 @@
+# The Raspberry Pi 5's standing display (user/hvsdrv.zig, arg 2112:
+# 64, the HVS's reads confined by iommu@5200 as hvsiommu.msh says;
+# 2048, standing). DESIGN "The standing display". Every Pi boot runs
+# it unless its arguments say `display=firmware` (lib/bootflags; set
+# with `boot-flags-set "display=firmware"` for every boot, or
+# `boot-flags-next "display=firmware"` for the next one): `display:
+# flip` is that choice. The screen (screen.msh) gets its channel as a
+# late give, as it got the trials'.
+# What it does is the hvsiommu trial's (adopt the firmware's pipeline,
+# iommu@5200 on with the firmware's buffer granted first, the vertical
+# blank by pixel valve 1's interrupt, 32 bits, the pointer's own plane),
+# without the keep question: any doubt it has (a refused read, the
+# vertical blank lost, an error bit, a flip not taken, a pipeline it
+# does not adopt) puts the firmware's picture back for the boot, says
+# why in the log and posts it to the administrators.
+# The guard: before its first write it leaves
+# state/display/unconfirmed.msh and removes it once its flips have run
+# clean for 3 s (the 32-bit list shown, no error bit, no refusal, the
+# vertical blank coming): no person needed. A boot that finds the file
+# there (the last one went black, hung, or reverted before it
+# confirmed) does not start this unit at all (init's `guard:`), says so
+# in the log and to the administrators, and the firmware's display is
+# used; until a person removes the file (`rm state/display/unconfirmed.msh`
+# at the serial shell) every boot does the same. A recorded decision,
+# not a silent fallback.
+# Not up beside the probe or any trial (`not_with`); a boot that names
+# a trial (`try=hvsrefuse`, ...) runs the trial instead of this.
+# Exactly the hvsiommu trial's devices: the HVS read-write, the frame
+# buffer's device only to name that memory to the kernel for its grant
+# (never mapped), both pixel valves for the interrupt of the one behind
+# the adopted channel.
+{
+  image:      hvsdrv
+  arg:        2112
+  display:    flip
+  guard:      state/display/unconfirmed.msh
+  guard_note: "the firmware's display is used."
+  not_with:   [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvspoll, hvsrefuse]
+  budget:     { user: 4mb }
+  give: [
+    { tag: device, device: hvs }
+    { tag: device, device: framebuffer }
+    { tag: device, device: pixelvalve, optional: true }
+    { tag: device, device: pixelvalve, index: 1, optional: true }
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

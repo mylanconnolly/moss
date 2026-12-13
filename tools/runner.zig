@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, trial };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, trial };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -202,6 +202,10 @@ const specs = [_]Spec{
     // question is the built-in box, and the log says why (flipfakeDrive
     // checks which box by the drill's name, and its pixels).
     .{ .name = "flipbare", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gpu: the keep question in the built-in box (no font service was given to the compositor)", .extra3 = "hvs: DMA confined by iommu@5200 (at this driver's ask)", .extra4 = "hvs: at keep: iommu@5200 on, 0 refusals since it was switched on", .extra5 = "hvs: 170 ms (about 10 frames) of the firmware's list read through iommu@5200 with no refusal", .absent = "gfx: verify flip STALE", .append = "profile=flipbare debug=gfx", .timeout_s = 240 },
+    // The standing display (DESIGN, "The standing display"): four boots
+    // of one disk on the model, each pressing flip-drill's button to its
+    // end. See runFlipStand.
+    .{ .name = "flipstand", .kind = .flipstand, .pass = "gui-test: PASS", .append = "profile=flipstand", .timeout_s = 240 },
     // The one-boot trial (`try=NAME`, `trial: NAME`), three boots of one
     // disk with the runner as the firmware: each boot's arguments are
     // the boot partition's cmdline.txt. See runTrial.
@@ -782,6 +786,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .install) return runInstall(spec, bin, polls);
     if (spec.kind == .update or spec.kind == .updgui) return runUpdate(spec, bin, polls);
     if (spec.kind == .trial) return runTrial(spec, bin, polls);
+    if (spec.kind == .flipstand) return runFlipStand(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -1030,7 +1035,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         },
         .trial => try appendDisk(&args, disk),
         // The page-flip drill: a tablet too, for the pointer's plane.
-        .flipfake => {
+        .flipfake, .flipstand => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1232,6 +1237,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .flipfake) {
         if (!try flipfakeDrive(spec, log_path, polls)) return false;
+    }
+    if (spec.kind == .flipstand) {
+        if (!try flipstandDrive(spec, log_path, polls, run_no)) return false;
     }
     if (spec.kind == .gfx) {
         if (!try gfxDrive(spec, log_path, polls)) return false;
@@ -10268,6 +10276,116 @@ fn runTrial(spec: Spec, bin: []const u8, polls: *u64) !bool {
     s3.always_extra = not_named;
     s3.absent = "hvs: the display driver";
     return runOnce(s3, bin, disk, 3, "trial: boot 3: not tried again", polls);
+}
+
+/// The standing display drill: four boots of one disk (the marker's
+/// volume), the compositor presenting through the standing display's
+/// driver on the model (`hvsfake-stand`, `display: flip`, `guard:
+/// state/display/unconfirmed.msh`), each ended by pressing flip-drill's
+/// button twelve times.
+/// 1. `display=firmware`: the driver is not started, by the boot's own
+///    choice, and says nothing.
+/// 2. No display word: the standing display. No keep question; its
+///    flips confirmed with no person and the marker removed; a compact
+///    log: none of the trial's watch, marked lines, per-list dumps or
+///    5-second costs, and no line cut.
+/// 3. `flipstandfail`: the same guard, a model whose counter stops
+///    before the flips can be confirmed: reverted, said to the
+///    administrators, and the marker stays.
+/// 4. The standing profile again: init finds the marker and does not
+///    start the driver, says so in the log and posts it (as `init`).
+fn runFlipStand(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
+    try makeDisk(disk);
+
+    var s1 = spec;
+    s1.append = "profile=flipstand display=firmware";
+    s1.always_extra = "init: not started: this boot's arguments choose display=firmware, and the unit is display flip: hvsfake-stand";
+    s1.absent = "hvs: the display driver";
+    if (!try runOnce(s1, bin, disk, 1, "flip: done count=12", polls)) return false;
+
+    var s2 = spec;
+    s2.always_extra = "hvs: the display driver, standing, on the software model: its reads confined by iommu@5200";
+    s2.extra2 = "; the standing display, no keep question";
+    s2.extra3 = "hvs: the unconfirmed marker is written (state/display/unconfirmed.msh)";
+    s2.extra4 = "hvs: DMA confined by iommu@5200 (at this driver's ask)";
+    s2.extra5 = "hvs: adopted the firmware's pipeline: channel ";
+    s2.extra6 = "gpu: 32 bits a pixel through the flips";
+    s2.extra7 = "hvs: the pointer's plane runs with no error bits";
+    s2.absent = "gpu: keep this display?";
+    if (!try runOnce(s2, bin, disk, 2, "flip: done count=12", polls)) return false;
+    const log2 = try std.fmt.allocPrint(gpa, "{s}/{s}-2.log", .{ check_dir, spec.name });
+    {
+        const all = readLog(log2);
+        const confirmed = std.mem.indexOf(u8, all, "hvs: confirmed: flips running ") orelse return sfail(spec, log2, "the standing display never confirmed its flips");
+        const line_end = std.mem.indexOfScalarPos(u8, all, confirmed, '\n') orelse all.len;
+        const line = all[confirmed..line_end];
+        if (std.mem.indexOf(u8, line, " at xrgb8888, ") == null) return sfail(spec, log2, "the flips were confirmed at another format than 32 bits");
+        if (std.mem.indexOf(u8, line, ", 0 refusals; state/display/unconfirmed.msh removed") == null) return sfail(spec, log2, "the confirmation did not remove the marker with no refusal");
+        // Quiet: the trial's instrumentation is the debug level's.
+        for ([_][]const u8{ "hvs: watch during the trial", "hvs: flips: ", "gpu: flips: ", "hvs: vblank: 1 interrupts", "hvs: FIRST FLIP", "hvs: FIRST WRITE", "hvs: list ", "hvs: vblank: pixelvalve", " (cut)", "a line too long to log", "hvs: KEPT", "STANDING DISPLAY" }) |quiet| {
+            if (std.mem.indexOf(u8, all, quiet) != null) return sfail(spec, log2, try std.fmt.allocPrint(gpa, "the standing display said what it keeps quiet: {s}", .{quiet}));
+        }
+        // Compact: the start, the grants, the vertical blank, the
+        // confirmation and the pointer, not the trial's hundreds.
+        const said = countOccurrences(all, "hvs: ");
+        if (said > 24) return sfail(spec, log2, try std.fmt.allocPrint(gpa, "the standing display said {d} hvs: lines (a compact set is under 25)", .{said}));
+    }
+
+    var s3 = spec;
+    s3.append = "profile=flipstandfail";
+    s3.always_extra = "hvs: STANDING DISPLAY REVERTED (the channel's frame counter stopped for half a second)";
+    s3.extra2 = "hvs: the flips were never confirmed; state/display/unconfirmed.msh stays: the next boot starts no display driver until it is removed";
+    s3.extra3 = "noticehub: #";
+    s3.extra4 = "gpu: back on the screen as before (the driver put the firmware's picture back";
+    s3.absent = "hvs: confirmed:";
+    if (!try runOnce(s3, bin, disk, 3, "flip: done count=12", polls)) return false;
+    const log3 = try std.fmt.allocPrint(gpa, "{s}/{s}-3.log", .{ check_dir, spec.name });
+    if (std.mem.indexOf(u8, readLog(log3), " from hvsfake-standfail (admins, ") == null) return sfail(spec, log3, "the revert was not posted to the administrators");
+
+    var s4 = spec;
+    s4.always_extra = "init: NOT STARTED: its last start was never confirmed (its guard file is still there): hvsfake-stand";
+    s4.extra2 = "init:   remove the file to start it again (at the machine's shell, rm and the path): state/display/unconfirmed.msh";
+    s4.extra3 = "init:   meanwhile the firmware's display is used.";
+    s4.extra4 = "noticehub: #";
+    s4.absent = "hvs: the display driver";
+    if (!try runOnce(s4, bin, disk, 4, "flip: done count=12", polls)) return false;
+    const log4 = try std.fmt.allocPrint(gpa, "{s}/{s}-4.log", .{ check_dir, spec.name });
+    if (std.mem.indexOf(u8, readLog(log4), " from init (admins, ") == null) return sfail(spec, log4, "init did not post the unit it left down to the administrators");
+    return true;
+}
+
+/// One boot of the standing display drill: the window up, the boot's
+/// own line waited for, then flip-drill's button pressed to its end.
+fn flipstandDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool {
+    if (!try waitLogN(log_path, "gui: ready", 1, "the window never rendered", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    switch (run_no) {
+        1 => if (!try waitLogN(log_path, "init: not started: this boot's arguments choose display=firmware", 1, "the display=firmware boot did not decline the driver", spec, polls)) return false,
+        2 => {
+            if (!try waitLogN(log_path, "hvs: confirmed: flips running ", 1, "the standing display never confirmed its flips", spec, polls)) return false;
+            // The pointer's plane, as at a trial: tried at the first move.
+            if (!moveScanout(&q, 640, 512)) return sfail(spec, log_path, "move the pointer");
+            if (!try waitLogN(log_path, "hvs: the pointer's plane runs with no error bits", 1, "the driver never saw the pointer's plane run", spec, polls)) return false;
+        },
+        3 => if (!try waitLogN(log_path, "hvs: STANDING DISPLAY REVERTED", 1, "the standing display did not revert when its counter stopped", spec, polls)) return false,
+        else => if (!try waitLogN(log_path, "init: NOT STARTED: its last start was never confirmed", 1, "init started the driver with its guard file there", spec, polls)) return false,
+    }
+    var input = GuiInput{ .q = &q, .spec = spec, .log_path = log_path, .polls = polls };
+    if (!try input.settled()) return false;
+    for (0..11) |_| {
+        sleepMs(300);
+        if (!try input.key("ret")) return false;
+    }
+    sleepMs(300);
+    if (!q.sendKey("ret")) return sfail(spec, log_path, "press the button the last time");
+    return true;
 }
 
 /// The installer drill: see its Spec.

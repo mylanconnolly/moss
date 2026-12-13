@@ -552,6 +552,9 @@ var flip_pitch: [2]usize = .{ 0, 0 }; // [0] 5-6-5 rows, [1] 32-bit rows
 var flip_buf_px: [2]?u1 = .{ null, null }; // the format each buffer holds
 var flip_want_px: u1 = 0;
 var flip_deep = false; // the driver allows the 32-bit step
+/// The standing display (`FlipResp.adopted` flags bit 1): no keep
+/// question, and the costs' lines only under `debug=`.
+var flip_standing = false;
 var flip_front: ?u1 = null;
 var flip_owed: shared.display.Owed(2) = .{};
 var flip_pending = false;
@@ -623,7 +626,8 @@ fn flipStart() void {
     switch (rep) {
         .adopted => |a| {
             if (a.w != fb_w or a.h != fb_h) return flipGiveUp("the driver adopted another size");
-            flip_deep = a.deep != 0;
+            flip_deep = a.flags & 1 != 0;
+            flip_standing = a.flags & 2 != 0;
         },
         .failed => |f| {
             _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: the display driver declined ({s}); drawing as before", .{if (std.enums.fromInt(shared.FlipWhy, f.why)) |w| @tagName(w) else "?"}) catch "gpu: the display driver declined");
@@ -661,10 +665,13 @@ fn flipStart() void {
     flip_owed = .{};
     flip_want_px = 0;
     flip_pending = true;
-    _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: presenting by page flips through the display driver: two buffers, {d} bytes a row at 5-6-5{s}", .{ flip_pitch[0], if (flip_deep) ", then 32 bits" else "" }) catch "gpu: presenting by page flips");
+    _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: presenting by page flips through the display driver: two buffers, {d} bytes a row at 5-6-5{s}{s}", .{ flip_pitch[0], if (flip_deep) ", then 32 bits" else "", if (flip_standing) "; the standing display, no keep question" else "" }) catch "gpu: presenting by page flips");
     presentNow();
     if (!flip_on) return;
-    keepAsk();
+    // The standing display asks nothing: the driver confirms its flips
+    // itself, and any doubt it has puts the firmware's picture back as
+    // a No would (DESIGN, "The standing display").
+    if (!flip_standing) keepAsk();
 }
 
 /// The driver's bell (`FlipReq.bell`): when it sees flips taken at the
@@ -804,7 +811,9 @@ fn flipSettle(wait: bool) void {
                 flip_want_px = 1;
                 flip_pending = true;
             }
-            presentStatsLine(false);
+            // A trial's log says the costs every 5 s; the standing
+            // display's only under `debug=` (and once at its end).
+            if (!flip_standing or usys.debugOn()) presentStatsLine(false);
         },
         .refused => {
             // A format change set an error bit: the driver shows the
@@ -1130,6 +1139,8 @@ fn dragging() bool {
 fn dragSay() void {
     const d = &dstats;
     if (d.moves == 0 or !flip_on) return;
+    // The standing display says a drag's account only under `debug=`.
+    if (flip_standing and !usys.debugOn()) return;
     var line: [usys.log_line_max]u8 = undefined;
     var w: std.Io.Writer = .fixed(&line);
     const span = usys.nowMs() -| d.t0_ms;

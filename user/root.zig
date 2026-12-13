@@ -177,6 +177,15 @@ fn spawnInit(log_h: u64, arg: u64) u64 {
                 ok = ok and boot.give(b, .{ .try_unit = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
                 continue;
             }
+            // `display=NAME`: which display this boot uses (lib/bootflags).
+            // Passed on as a name; which unit that starts is init's.
+            if (std.mem.startsWith(u8, word, "display=")) {
+                const name = word["display=".len..];
+                if (name.len == 0 or name.len > 24) continue;
+                const w = shared.strToWords(name);
+                ok = ok and boot.give(b, .{ .display_choice = .{ .a = w[0], .b = w[1], .c = w[2] } }, 0);
+                continue;
+            }
             if (!std.mem.startsWith(u8, word, "debug=")) continue;
             var names = std.mem.tokenizeScalar(u8, word[6..], ',');
             while (names.next()) |name| {

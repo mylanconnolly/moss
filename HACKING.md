@@ -226,19 +226,30 @@ function of its own that boots both QEMUs on one segment (node 1
 listens, node 2 connects) and reads node 1's log; node 2's script is
 reached from node 1 by name through the fabric (`dial 2 NAME`), which
 is how one script sequences both machines.
-Three keys for hardware that is tried before it is trusted (the Pi's
-display driver, DESIGN "The Pi's display controller, stage 2"):
+Keys for hardware that is tried before it is trusted (the Pi's
+display driver, DESIGN "The Pi's display controller, stage 2" and "The
+standing display"):
 `trial: NAME` starts a unit only at a boot whose arguments say
 `try=NAME` and `once`, after the `once` unit (sysupdate) answers that
-the standing line is back on the disk; `not_with: [A, B]` keeps a unit
-from being up beside those (either way round); and a give marked
+the standing line is back on the disk; `not_with: [A, B]` (eight names
+at most) keeps a unit from being up beside those (either way round), and
+a trial this boot will run wins over any unit it excludes, up or not;
+`display: NAME` starts a unit only at a boot whose arguments choose
+that display (`display=NAME`, a settable flag in `lib/bootflags`, whose
+`displays` list a new name must join) or choose none; `guard: PATH`
+(with `guard_note:` for the notice) keeps a unit down while PATH
+exists under the filesystem's root, said in the log and posted to the
+administrators: the unit writes PATH before what could leave the
+machine unusable and removes it once it has confirmed it works; and a
+give marked
 `late: true` is made not at the receiver's start but once the system is
 up (and at each start after), over a channel only init can call
 (`CapTag.late`, read by a thread of the receiver's): for a dependency
 that must not hold up the receiver's own start. Each display trial
-unit (`hvs`, `hvs565`, `hvsown`, `hvsiommu`, `hvsrefuse`, `hvspoll`) needs its own optional late `flip`
-give in screen.msh, its name in the others' `not_with`, and its file in
-build.zig's unit list; a trial that may send the firmware anything is
+unit (`hvs`, `hvs565`, `hvsown`, `hvsiommu`, `hvsrefuse`, `hvspoll`)
+needs its own optional late `flip` give in screen.msh, its name in the
+others' and the standing unit's (`hvsflip`) `not_with`, `hvsflip` in
+its own, and its file in build.zig's unit list; a trial that may send the firmware anything is
 given `{ tag: firmware, control: true }` and the others are not. A
 trial that takes the vertical blank by interrupt (all but `hvspoll`)
 is given both pixel valves (`device: pixelvalve`, index 0 and 1,

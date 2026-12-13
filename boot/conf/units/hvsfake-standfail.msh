@@ -1,0 +1,19 @@
+# The standing display on the model whose frame counter stops after
+# two flips, before its flips can be confirmed (arg 133185: 2113 as
+# hvsfake-stand.msh, plus 2 << 16): the `flipstand` drill's third boot.
+# The watch reverts (the counter stalled), the firmware's picture is
+# back, the administrators are told, and state/display/unconfirmed.msh
+# stays, so the next boot starts no display driver (init's `guard:`,
+# the same file as hvsfake-stand's).
+{
+  image:      hvsdrv
+  arg:        133185
+  display:    flip
+  guard:      state/display/unconfirmed.msh
+  guard_note: "the firmware's display is used."
+  budget:     { user: 4mb }
+  give: [
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

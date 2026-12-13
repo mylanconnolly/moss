@@ -48,6 +48,8 @@ pub const Setup = struct {
     /// To init: the names the boot gave `try=` (a trial for this boot).
     try_units: [max_try_units][24]u8 = @splat(@splat(0)),
     n_try_units: usize = 0,
+    /// To init: the display the boot chose (`display=NAME`), or empty.
+    display_choice: [24]u8 = @splat(0),
     arg_len: usize = 0,
 
     pub fn cap(s: *const Setup, tag: shared.CapTag) u64 {
@@ -226,6 +228,9 @@ pub fn takeExport(chan_h: u64, exported: u64) Setup {
                     _ = shared.wordsToStr(&s.try_units[s.n_try_units], .{ u.a, u.b, u.c });
                     s.n_try_units += 1;
                 } else ok = false;
+            },
+            .display_choice => |u| {
+                _ = shared.wordsToStr(&s.display_choice, .{ u.a, u.b, u.c });
             },
         }
         _ = usys.replyTyped(shared.BootResp, chan_h, if (ok) .ok else .refused, 0);

@@ -10321,6 +10321,11 @@ translating, rather than "bypassed".)
   was changed ...`), so the owner can try again without a shell; every
   other end keeps it.
 - *Layer 3, the watchdog*, is not built (ROADMAP).
+- *Standing use* (2026-12-12, "The standing display" below): the
+  confined configuration at every boot with no keep question, its own
+  marker (`unconfirmed.msh`) removed by the driver once its flips are
+  confirmed, and init's `guard:` keeping it down at a boot that finds
+  the marker; `display=firmware` chooses the firmware's picture.
 
 **What changed from the ROADMAP's design, and why.** The marker lives
 on the system volume, whose passphrase the Pi asks for on this very
@@ -11619,6 +11624,133 @@ Phase 12), and this is the same proof for `@5200`.
   IOMMU refuses without setting the flags the kernel reads; the
   checkerboard on the screen tells those apart.
 
+**The standing display (as built, 2026-12-12; drilled on the model,
+NOT YET RUN ON THE BOARD).** The decision (the user's, once the board
+had kept a confined trial and the refusal probe said PROVEN: "once
+we're in good shape with IOMMU confinement we can go ahead and
+switch"): the flip driver is the Pi's display at every boot, and the
+firmware's picture is an explicit choice. ROADMAP's locked decisions
+record it ("Pi display").
+- *What runs.* `hvsflip.msh`: `hvsdrv` with arg 2112, the `hvsiommu`
+  trial's bit 64 plus bit 11 (standing), and exactly that trial's
+  devices (`hvs`; `framebuffer`, only to name the firmware's buffer to
+  the kernel for its grant; both pixel valves; its view of
+  state/display; a hub poster's end). No new kernel surface. Lazy, as
+  the trials are: the screen's late `flip` give starts it once the
+  system is up.
+- *How it is chosen: `display=` and `display:`.* A boot argument,
+  `display=firmware` or `display=flip`, is a settable flag in
+  `lib/bootflags` (`displayChoice`; any other name is refused when set,
+  so a typo is an `err`, not a quiet choice of nothing), standing
+  (`boot-flags-set`) or for one boot (`boot-flags-next`). Root passes
+  the name to init (`BootReq.display_choice`) as it passes `try=`. A
+  unit file's `display: flip` says the unit is that display: init
+  starts it only at a boot whose arguments choose it or choose none,
+  and otherwise says `init: not started: this boot's arguments choose
+  display=firmware, and the unit is display flip: hvsflip` and skips the
+  give as optional. No unit says `display: firmware`: the firmware's
+  picture is what the screen draws on when no driver arrives.
+- *The trials stay, and win.* `try=NAME` still starts its trial at
+  that one boot. Each trial's `not_with` names `hvsflip` (and `hvsflip`
+  names the probe and every trial: `not_with` holds 8 now, it held 4
+  and silently dropped the 5th and 6th of the trials' lists), and init
+  refuses a unit that a trial *this boot will run* excludes, whether or
+  not that trial is up yet (`trialWillRun`: named, `once`, the standing
+  line back on the disk): so a `try=` boot runs the trial and not the
+  standing driver, whichever of the screen's gives is made first. The
+  probe is refused while `hvsflip` runs: probe on a `display=firmware`
+  boot.
+- *No keep question.* `FlipResp.adopted` carries `flags` (bit 0 the
+  32-bit step, the old `deep`; bit 1 standing) and gpusvc does not ask;
+  `FlipReq.keep` is refused by a standing driver. Every check the
+  trials revert on still reverts (a refused read, the vertical blank
+  lost, an error bit, a flip not taken, a list that does not read back,
+  the counter stalled, the compositor leaving the flips), and so does
+  every decline before the first write (a pipeline not adopted, no
+  buffers, the confinement refused, no vertical blank): the firmware's
+  picture for this boot, one warning (`hvs: STANDING DISPLAY REVERTED
+  (why)` or `hvs: STANDING DISPLAY NOT IN USE (why)`), and a machine
+  notice to the administrators (key `hvs-standing`) saying why and what
+  the next boots do. The compositor going away (a shutdown, or its own
+  failure, which init posts) is said and not posted.
+- *The guard, instead of a person.* The driver writes
+  `state/display/unconfirmed.msh` (committed) before its first write,
+  as a trial writes `trying.msh`, and removes it itself once the flips
+  are confirmed: `confirm_ms` (3 s) from the first flip shown with the
+  32-bit list on the screen (or 10 s, if the 32-bit list was refused
+  and 5-6-5 runs), no flip pending and no pointer plane on trial.
+  Every 100 ms tick meanwhile looked at the error registers, the frame
+  counter, `lptrs` and the refusals, and the list shown was read back
+  each second, so "confirmed" is "ran ~180 frames with every check
+  clean", said in one line (`hvs: confirmed: flips running 3 s at
+  xrgb8888, N taken, N vertical blanks, no error bit, 0 refusals;
+  state/display/unconfirmed.msh removed`). A start that ends before
+  anything shown changed and before the IOMMU was asked removes it, as
+  a trial does; every other unconfirmed end (a revert, a decline after
+  the IOMMU went on, a hang, a black screen the user powers off) leaves
+  it. Init's new unit key `guard: PATH` (with `guard_note:`) is the
+  other half: before it starts the unit init opens PATH under the
+  filesystem's root (the `fs` unit's root view it already holds for
+  `stateRead`); found, the unit is not started, three warnings say so
+  and how to clear it (`init: NOT STARTED: its last start was never
+  confirmed (its guard file is still there): hvsflip`, the path, and
+  `meanwhile the firmware's display is used.`), and init posts it to the
+  administrators as it posts a unit's failure (`hvsflip was not
+  started`, key `held-hvsflip`; init starts the hub for it, which it
+  does not for a failure, since this may be the only notice of the
+  boot). A guard that cannot be looked for (no filesystem, a read that
+  fails other than not found) is the same refusal, said as such. It
+  stays so until a person removes the file (`rm
+  state/display/unconfirmed.msh` at the serial shell): a black screen
+  every boot would otherwise alternate with the firmware's picture.
+  This is the recorded, explicit decision the invariants ask for (the
+  unit file names the guard, init says what it did and why), not a
+  silent fallback; it is also why the driver checks the file itself at
+  start, should a unit without the key ever start it.
+  Why init and not the driver: the suggested design, and the right
+  owner. A driver that starts, maps the HVS and then decides not to
+  write it holds a capability it has chosen not to use; a unit init
+  does not start holds none.
+- *Quiet.* The trials' instrumentation stays in the trials. In standing
+  use `sayf` (and lib/hvs's `say`, through the bus types) is the debug
+  level (`debug=hvsflip` or `debug=hvsdrv` brings it all back); the
+  marked lines lose their 1.5 s pause and go to the debug level too (the
+  FIRST WRITE / FIRST FLIP pauses were for a human reading Logs before
+  a hang; the standing guard records the same thing); the whole-memory
+  watch thread is not started; the 5 s `hvs: flips:` / `hvs: vblank:`
+  lines and gpusvc's `gpu: flips:` (and a drag's account) only under
+  `debug=`; one `hvs: running:` summary every 30 minutes and at a
+  revert. What a plain standing boot says (the drill counts it: under
+  25 `hvs:` lines): the start line, `adopted the firmware's pipeline`,
+  the marker written, `iommu@5200 switched on`, `DMA confined ... each
+  granted read-only`, `vblank: N interrupts in 250 ms against N frames`,
+  `confirmed`, and the pointer's two lines; then only events.
+- *Boot time.* The standing path waits for nothing a human reads: from
+  the screen's attach to the first flip is the confinement's 170 ms
+  look, the vertical blank's 250 ms try and the lists' read-backs (about
+  0.6 s on the model).
+- *Lines too long.* The log takes 256 bytes a line; `sayf`/`warnf`
+  dropped a longer one whole for "hvs: (a line too long to log)", which
+  the board's log showed twice: the CONFINE marked line (about 290
+  bytes) right after the trying marker, and the REFUSAL PROBE marked
+  line. Both are split, with the iommu switch-on, the probe's screen
+  line (its `on_refusal` text alone is 200 bytes), the adopted line and
+  the DMA-confined line; and the formatter now cuts a long line and
+  ends it with ` (cut)` instead of losing it.
+- *Drilled* (`flipstand`, four boots of one disk on the model,
+  `hvsfake-stand` and `hvsfake-standfail` with hvsflip's `display:` and
+  `guard:`): `display=firmware` starts no driver; the standing display
+  flips with no question, confirms, removes its marker, and its log
+  holds none of the trial's watch, marked lines, list dumps, costs
+  lines or cut lines; a model whose counter stops before confirmation
+  reverts, posts, and leaves the marker; and the boot after that does
+  not start the driver, says so and posts it as `init`.
+- *Not proven until the board:* that 3 s is long enough to stand for a
+  person's Keep (the model cannot show a picture that is wrong but
+  error-free); the boot-time gap on the board; that the hub's notice
+  reaches the administrator's session at a boot with no one signed in
+  (it is kept and pulled at login, as any machine notice).
+
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver
 a dependency of the screen that asks for that volume's passphrase; it
@@ -11652,6 +11784,16 @@ owner for an interrupt controller, look for the event on a block
 already reachable. And the polling it replaced hid a choice of clock:
 "taken" kept its rule, only the moment it is looked at changed, which
 is what keeps the change small and the old drills meaningful.
+And from the standing switch: the trials' `not_with` lists had six
+names and the key held four, the last two dropped without a word; the
+exclusion still held only because it is checked both ways round. A
+fixed-capacity list in a unit file should refuse what does not fit, or
+fit what it is given (eight now). And the safety a person's Keep gave is
+only partly the driver's to give: it can confirm that the HVS ran its
+lists cleanly at every vertical blank, not that a monitor showed them;
+the guard covers the rest by making "never confirmed" the next boot's
+business, so the gap between the two is one boot on the firmware's
+picture, not a black screen until someone types.
 
 ### Time zones (as built, 2026-12-09)
 

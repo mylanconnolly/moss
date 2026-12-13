@@ -34,10 +34,11 @@
 //! granted, then or later: that is what the `hvsrefuse` trial's probe
 //! points the HVS at to see a refusal (its proof that the HVS reads
 //! through this IOMMU at all), with no surface of its own here. The
-//! ask is the display driver's trial's (`try=hvsiommu`, and
-//! `try=hvsrefuse`), not a boot's: whether this IOMMU is in the HVS's
-//! path at all, and sees the addresses the display list holds, only
-//! the board can say. The driver may switch it back off (its revert),
+//! ask is the display driver's (the standing display, `hvsflip`, at
+//! every Pi boot but a `display=firmware` one, since 2026-12-12; and
+//! the `try=hvsiommu` and `try=hvsrefuse` trials), never the kernel's
+//! own: the board's refusal probe showed this IOMMU is in the HVS's
+//! path (PROVEN, 2026-12-12). The driver may switch it back off (its revert),
 //! to the registers as they were found, said in the log.
 //!
 //! How this differs from the SMMU, and why:
@@ -253,7 +254,7 @@ fn findHvs(fdt: dt.Fdt, p: dt.Reg) void {
     hvs.master = first.base & ~@as(u64, 0xfff);
     hvs.regs = d.base;
     hvs.found = readRegs(d.base);
-    log.info("iommu: bcm2712 {s}: in front of the HVS ({x}), the one device the tree names behind it; left as the firmware left it (control {x:0>8}{s}), and switched on only when the display driver asks (the hvsiommu trial)", .{
+    log.info("iommu: bcm2712 {s}: in front of the HVS ({x}), the one device the tree names behind it; left as the firmware left it (control {x:0>8}{s}), and switched on only when the display driver asks (hvsflip, or its hvsiommu trial)", .{
         hvs.path, hvs.master, hvs.found.ctrl, if (hvs.found.ctrl & ctrl_enable == 0) ": not translating, the HVS's reads go to memory as addressed" else ": TRANSLATING as found",
     });
 }

@@ -20,12 +20,19 @@ the system's own words in the arguments are carried through untouched.
 
 | Argument | |
 |---|---|
-| `flags` | The flags for the next boot, as one string with spaces between: `quiet`, `debug=` followed by names separated by commas, and `try=NAME`, a trial (below). `""` for a boot with none. |
+| `flags` | The flags for the next boot, as one string with spaces between: `quiet`, `debug=` followed by names separated by commas, `display=firmware` or `display=flip` (the display: see [`boot-flags-set`](boot-flags-set.md)), and `try=NAME`, a trial (below). `""` for a boot with none. |
+
+`boot-flags-next "display=firmware"` is one boot on the firmware's
+picture (the Raspberry Pi 5's display driver not started); the boot
+after it has the standing flags again. With `display=firmware` standing,
+`boot-flags-next ""` is one boot with the driver.
 
 ## Trials
 
 `try=NAME` starts, at that one boot, the unit whose file says
-`trial: NAME`, and nothing else does: init starts it only at a boot
+`trial: NAME`, and nothing else does (on the Pi it runs instead of the
+standing display driver, `hvsflip`, which is not started at a boot that
+names one of its trials): init starts it only at a boot
 whose arguments are for that boot alone, and only after the update
 service has put the standing arguments back on the disk. So the boot
 after a trial is an ordinary one however the trial ends, a power cycle
@@ -43,7 +50,11 @@ included. The trials there are:
 A try that did not end with Keep leaves `state/display/trying.msh`
 behind, and the next try touches nothing until that file is removed
 (`rm state/display/trying.msh`) and says so in the log and to the
-administrators.
+administrators. The trials are for diagnosis: the standing display,
+`hvsflip`, is the `hvsiommu` trial's configuration with no keep
+question, and keeps its own marker (`state/display/unconfirmed.msh`,
+see [`boot-flags-set`](boot-flags-set.md)); the two never block each
+other.
 
 ## Answers
 
@@ -51,7 +62,7 @@ administrators.
 `next` is the flags just set and `pending` is `true`. See
 [`boot-flags`](boot-flags.md).
 
-`err a flag is quiet, debug=NAMES or try=NAME; ...` when any word given is not a
+`err a flag is quiet, debug=NAMES, display=firmware, display=flip or try=NAME; ...` when any word given is not a
 flag: the system's own words, such as `root=` and `profile=`, cannot be
 set here. `err the boot's arguments would be longer than this service
 writes` and `err the flags are too long` for too much text. `err writing
@@ -67,6 +78,11 @@ such file or it cannot be read.
 
 ```msh
 boot-flags-next "try=hvs"
+power restart
+```
+
+```msh
+boot-flags-next "display=firmware"
 power restart
 ```
 

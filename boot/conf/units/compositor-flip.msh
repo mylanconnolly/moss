@@ -7,7 +7,9 @@
 # system's look. Not under `flipbare`, the same drill with the
 # compositor given no font service, so the built-in box asks; and its
 # driver's model never stops its frame counter (hvsfake-bare), so the
-# runner's window drag runs through the flips from end to end.
+# runner's window drag runs through the flips from end to end. Under
+# `flipstand` and `flipstandfail` the driver is the standing display's
+# (hvsfake-stand, hvsfake-standfail): no keep question.
 {
   image:  gpusvc
   arg:    0
@@ -18,8 +20,13 @@
     { tag: ptr, unit: ptr }
     { tag: buf, shm: 1 }
     { secret: conf/trust.token }
-    { tag: flip, unit: hvsfake, late: true, except: [flipbare] }
-    { tag: flip, unit: hvsfake-bare, late: true, except: [flipfake] }
+    { tag: flip, unit: hvsfake, late: true, profiles: [flipfake] }
+    { tag: flip, unit: hvsfake-bare, late: true, profiles: [flipbare] }
+    # The `flipstand` drill: the standing display on the model, held by
+    # `display=firmware` or its guard file at some of its boots (so
+    # optional), and the one that reverts before it confirms.
+    { tag: flip, unit: hvsfake-stand, late: true, optional: true, profiles: [flipstand] }
+    { tag: flip, unit: hvsfake-standfail, late: true, optional: true, profiles: [flipstandfail] }
     { tag: font, unit: fontsvc, optional: true, except: [flipbare] }
   ]
 }

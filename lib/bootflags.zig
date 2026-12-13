@@ -5,7 +5,10 @@
 //! Most are the system's: `profile=`, `root=`, `interactive`,
 //! `unattended`, and anything else this file does not know. They are
 //! carried through untouched, in order. The rest are flags: `quiet`,
-//! `debug=NAMES` and `try=NAME` (`settable`). `try=NAME` names a trial
+//! `debug=NAMES`, `display=firmware` or `display=flip` (which display
+//! the machine uses: the Pi's display driver is the default, the
+//! firmware's picture the explicit choice; a unit file's `display:`)
+//! and `try=NAME` (`settable`). `try=NAME` names a trial
 //! (a unit file's `trial: NAME`, the display driver's first) and is for
 //! one boot only: it is never standing, so a boot that hangs in a trial
 //! is followed by one without it, however it ended. Nothing here can add, drop or
@@ -31,11 +34,13 @@ pub const Error = error{ NotAFlag, TooLong, OneBootOnly };
 const later = "later:";
 const once = "once";
 
-/// A word a person may set: `quiet`, or `debug=` and names (letters,
-/// digits, `-`, `_`, separated by commas).
+/// A word a person may set: `quiet`, `display=firmware`,
+/// `display=flip`, `try=NAME`, or `debug=` and names (letters, digits,
+/// `-`, `_`, separated by commas).
 pub fn settable(word: []const u8) bool {
     if (std.mem.eql(u8, word, "quiet")) return true;
     if (isTry(word)) return true;
+    if (displayChoice(word) != null) return true;
     if (!std.mem.startsWith(u8, word, "debug=")) return false;
     const names = word[6..];
     if (names.len == 0) return false;
@@ -43,6 +48,22 @@ pub fn settable(word: []const u8) bool {
         if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == ',')) return false;
     }
     return true;
+}
+
+/// The displays a boot may choose (`display=NAME`): the firmware's
+/// picture, or the display driver's flips (the default when the
+/// arguments name none, so `flip` is only ever said to be explicit).
+/// Any other name is not a flag, so a typo is refused when it is set
+/// instead of quietly choosing nothing.
+pub const displays = [_][]const u8{ "firmware", "flip" };
+
+/// The display a `display=NAME` word chooses, or null when the word is
+/// not one.
+pub fn displayChoice(word: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, word, "display=")) return null;
+    const name = word["display=".len..];
+    for (displays) |d| if (std.mem.eql(u8, d, name)) return d;
+    return null;
 }
 
 /// `try=NAME`: a trial, one name (letters, digits, `-`, `_`; at most 24).
@@ -185,6 +206,30 @@ test "what a person may set" {
     try testing.expect(!settable("once"));
     try testing.expect(!settable("later:quiet"));
     try testing.expect(!settable("debug=a b"));
+}
+
+test "the display is a flag: firmware or flip, standing or for one boot" {
+    try testing.expect(settable("display=firmware"));
+    try testing.expect(settable("display=flip"));
+    try testing.expect(!settable("display="));
+    try testing.expect(!settable("display=hdmi"));
+    try testing.expect(!settable("display=firmware,flip"));
+    try testing.expectEqualStrings("firmware", displayChoice("display=firmware").?);
+    try testing.expect(displayChoice("profile=firmware") == null);
+    var b: [256]u8 = undefined;
+    var s: [256]u8 = undefined;
+    const line = "profile=serial root=G\n";
+    const a = try setStanding(line, "display=firmware", &b);
+    try testing.expectEqualStrings("profile=serial root=G display=firmware\n", a);
+    try testing.expectEqualStrings("display=firmware", try standing(a, &s));
+    // For one boot: the standing choice set aside, and back after it.
+    var b2: [256]u8 = undefined;
+    const n = try setNext(a, "", &b2);
+    try testing.expectEqualStrings("profile=serial root=G once later:display=firmware\n", n);
+    var b3: [256]u8 = undefined;
+    try testing.expectEqualStrings(a, (try settle(n, &b3)).?);
+    var b4: [256]u8 = undefined;
+    try testing.expectEqualStrings("profile=serial root=G display=firmware once\n", try setNext(line, "display=firmware", &b4));
 }
 
 test "a trial is for the next boot only, and settling takes it out" {

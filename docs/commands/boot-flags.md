@@ -9,7 +9,10 @@ boot-flags
 
 `boot-flags` asks the update service to read the boot's arguments from
 the boot partition and answers the flags a person can set in them. A
-flag is `quiet` or `debug=NAMES`. Every other word of the arguments is
+flag is `quiet`, `debug=NAMES`, `display=firmware` or `display=flip`
+(which display a Raspberry Pi 5 uses: see
+[`boot-flags-set`](boot-flags-set.md)), or `try=NAME` for the next boot
+only. Every other word of the arguments is
 the system's and is not shown.
 
 Flags are standing, for every boot, or for the next boot only. Nothing

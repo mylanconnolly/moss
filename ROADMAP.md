@@ -48,6 +48,7 @@ list, followed by the story of what has **Landed** since.
 | The language (mshl v3, decided 2026-09-03; stage 1 built the same day) | **One small, regular syntax for programs and data; functional; pattern matching; capabilities as values.** Values are immutable; functions are values with closures over an immutable environment snapshot, recursion by *name* (never a self-pointer), so values form no cycles and memory is **reference counted, exact, deterministic** — no tracing, no pauses, and a capability held by a value drops at the last use, when the service can reclaim it. (As built: the one cycle is a *scope* — its slots hold its functions, its functions point at it to resolve names — and it is collected by a check the interpreter runs on unheld scopes at the end of every statement; values themselves stay acyclic.) Temporaries live in a per-evaluation arena; only what is bound escapes to counted storage; lists, records and tables share structure on update. Errors are values: `Result` (`ok` / `err`) with `?` propagation and `match` that must be exhaustive; `nothing` is absence, never failure; no tuples (a record is the grouping). Modules are files reached through views (`use` evaluates a file to a record of its exports); no global namespace; the standard library ships in the archive. Extensions are two tiers: services over typed channels (drivers, GUIs — a Zig program, a thin mshl binding) and in-process Zig host commands compiled into the runtime (parsing, hashing). No concurrency in the language: parallelism is spawning programs, here or on another node, and passing values and caps through channels. Config files stay the literal subset of the same syntax. **Strongly typed, not statically typed** (decided 2026-09-03): every value carries its type and nothing coerces — conditions take booleans, comparisons take matching types, `Result` and `match` never bend — checked when evaluated and at every boundary (a value read from a file or a message is checked against the shape a program states for it); host commands declare their signatures from the same protocol types the services use, so a pipeline's mistakes are reported as typed errors, never silently wrong; annotations are optional shapes, structural (`{ name: string, size: int }` matches any record with those fields), with enumerations as unions of bare words so `match` can be checked for exhaustiveness where it is evaluated; no mandatory annotations, no static checker. (As built, 2026-09-04: shapes, signatures and results landed together — see "mshl v3, stage 6".) **Strings are UTF-8 by guarantee** (decided 2026-09-03): validated at every boundary, `len` and indexing by code point; binary data is a distinct `bytes` type (socket payloads, images), never a string. **Two numbers** (built 2026-09-04): int and float, never mixed on their own, converted by name; a tower above them (big integers, decimals) only when a use case asks. | The shell already thinks in the OS's values; the language must keep the properties the OS gives — no ambient authority, failure in the vocabulary, deterministic release — rather than import a runtime that fights them. Go's discipline about smallness, with the two things it lacks. |
 | msh: one way out of a function (decided 2026-12-08) | **No `return`, `break` or `continue`; nothing but a name and its fields in a string's `${…}`.** A function's answer is its last statement's value and `if` and `match` are values (Elixir's way, the user's choice over Ruby's); `?` is the one early exit, and only with an `err`. Stopping early is a verb's work: `find`, `any`, `first`, `take-while`, and `collect` for a list of results. | A block given to `map` is a function. A `return` or `break` inside one means "this turn only", which surprises, or "the function around it", which makes `map` answer something other than a list (the user: "we would want all results of a map to be an iterable value"), needs a non-local exit through every verb, and ends the script from inside a `serve` or `gui` handler that is kept and called later. A calculation in a string is the same trade at a smaller size: a second place for code, for what a `let` on the line before says plainly. |
 | The web (decided 2026-09-18) | **A browser is a page's sandbox with a window around it.** The engine is pure Zig libraries with the standing of `lib/font` — `lib/web/` (URL, encoding, HTML, DOM, CSS, layout, paint), `lib/js/` (our own JavaScript engine), the image decoders — freestanding-safe, host-tested against the public conformance corpora (html5lib-tests, the URL and CSS parsing tests, test262, WPT reftests), so compliance is a number the tests print, never a claim. Untrusted content **runs** only in a **page domain** (`webpage`): a child of whoever opened it, holding exactly one capability — a channel to a **fetch broker** (`webfetch` for the session, the calling script for a headless render) that owns the network view, the trust roots, the cookies, the cache and the policy. A page has no filesystem, no network, no font service; it paints into a badged, viewport-sized pixel buffer its host clips under its own chrome, so the URL bar cannot be spoofed by construction; a page that exhausts its budget is killed by the kernel and its tab says so. Parsers run in the caller's process (bounded, fuzzed); execution — layout of a page, scripts — never does. The browser (`Web`) is an mshl application over the toolkit — tabs, history and bookmarks are data in its state, a tab is a `page` leaf whose lifetime is the tree's — and the shell's `fetch` / `html-parse` / `web-render` are the same libraries and the same domain shape. No C runtime, no vendored engine; JavaScript is off until ours lands, and a site's script never gains authority the page domain lacks. | A page holding only a channel to a broker is the sandbox the OS already gives every driver, and the interposition invariant makes filtering, auditing and a kiosk one unit-file line; the libraries-plus-domains split is what let TLS, fonts and the language be built here without importing a runtime that fights the OS. |
+| Pi display (decided 2026-12-12) | **The Raspberry Pi 5's display is its userspace flip driver, confined; the firmware's picture is an explicit choice.** Every Pi boot runs `hvsflip` (the HVS driven by `hvsdrv`: its reads confined by `iommu@5200` with read-only grants, the vertical blank by the pixel valve's interrupt, 32 bits, the pointer as a plane) unless its arguments say `display=firmware` (a settable flag: `boot-flags-set` standing, `boot-flags-next` for one boot) or name a trial (`try=NAME`, which wins for its boot). No keep question: every doubt the driver has reverts to the firmware's picture for the boot, said in the log and posted to the administrators. A start the driver never confirmed (its `state/display/unconfirmed.msh`, written before its first write and removed by the driver itself after its flips run clean for 3 s) keeps it down at every later boot (init's `guard:`) until a person removes the file; that is recorded and said, never silent. | The board kept a confined trial and the refusal probe proved `iommu@5200` is in the HVS's path (2026-12-12): the driver is better than the firmware's buffer (flips, no tearing, a hardware pointer) and holds no more authority than a trial did. A keep question at every boot asks the person for what the driver can check itself; the guard covers what it cannot (a picture it cannot see) by making an unconfirmed boot the next boot's business. |
 | JavaScript (decided 2026-09-24) | **An engine that is a library, hosts that are domains, and no machine code.** `lib/js/` is our own engine — ES2023, the specification's abstract operations under the specification's names, one implementation of each with fast paths only as cached results of them (shapes and inline caches) — freestanding-safe and allocation-explicit like `lib/web`, with no authority of its own: it knows no file, channel or DOM. Its embedding API (a realm, handles, host functions and classes declared once from a Zig table, a job queue, a budget hook) is what a host uses: `webpage` with the DOM and the HTML event loop, `jsrun` with the domain's capabilities offered as modules — a script gets exactly what its domain holds, never anything ambient. **No machine-code generation in a page domain, ever**: a page executes what the kernel mapped at spawn, so W^X is not a dance but the truth; the interpreter is where the speed goes (NaN-boxed values, hidden classes, inline caches, quickened bytecode, a generational precise collector over the page's own region). A JIT tier, if a benchmark on real hardware ever earns one, is a kernel `jit` capability off by default and never granted to a page. Compliance is test262's numbers per directory, fetched at a pinned commit and run by `zig build test262`, never a claim. | Edge measured nearly half of V8's CVEs in the JIT and shipped without one; a page that runs only what it was born with is the sandbox this OS already promises, and an interpreter with V8's runtime discipline is what the web actually needs. One engine for pages and for scripts is the V8-and-Node shape, done the capability way. |
 
 ### Non-goals (permanently, unless revisited here)
@@ -520,8 +521,8 @@ design below is part of each stage, not an extra).
     - **The frame buffer's capability is held twice** (the screen
       draws in it; the trial only names it to the kernel, never maps
       it): a narrower "names this memory" capability would be tighter.
-    - **Standing use** needs `try=hvs` itself to confine, once the
-      board has kept a confined trial; then `hvsiommu` goes.
+    - **Standing use**: built as `hvsflip` (the standing-use switch,
+      below); `hvsiommu` stays as a trial for diagnosis.
     - What else reads through `@5200` the tree does not say (the
       writeback blocks `mop`/`moplet` name no IOMMU; a second monitor
       on HDMI0 would be the firmware's list on channel 0): a refusal
@@ -558,8 +559,31 @@ design below is part of each stage, not an extra).
       waits (`drm_vblank_get`). Later, if the cost shows.
     - **The driver's death**: if it dies without its revert, the
       kernel masks the line but INTEN keeps bit 7 (harmless, not undone).
-  - **The standing-use switch** (a setting, and the keep question on a
-    standing boot): not built; every boot but a trial is the firmware's.
+  - **The standing-use switch: BUILT, drilled on the model, NOT YET
+    RUN ON THE BOARD (2026-12-12; DESIGN, "The standing display"; a
+    locked decision, "Pi display").** `hvsflip` (the `hvsiommu`
+    configuration, standing, no keep question) at every boot but one
+    whose arguments say `display=firmware` or name a trial; its own
+    guard file `state/display/unconfirmed.msh`, removed once its flips
+    run clean for 3 s, keeps it down at every later boot (init's
+    `guard:`) until removed. For the first standing boot (no flags; a
+    plain `power restart` once this build is installed): send every
+    `hvs:` line (about ten), the `gpu: presenting by page flips` line,
+    any `init: ... hvsflip` line, every `iommu: bcm2712` line and any
+    `STANDING DISPLAY` line. If the screen shows nothing: power off and
+    on (the next boot is the firmware's picture, unless the driver had
+    confirmed), or at the serial shell `boot-flags-set
+    "display=firmware"` and `power restart`, then send the log of the
+    black boot (Logs keeps it). Open from it:
+    - **3 s of clean frames stands in for a person's Keep**: it cannot
+      see a picture that is wrong without an error bit (the model
+      cannot show one either). The watchdog (layer 3) would close a
+      hang; a wrong-but-clean picture needs the person, who has
+      `display=firmware`.
+    - **The probe is refused beside the standing driver** (`not_with`):
+      probe at a `display=firmware` boot.
+    - **The standing summary is one line every 30 minutes**; "on
+      request" (a command that asks the driver) is not built.
   - **A driver-side revert reaches the screen only at the next present**:
     the firmware's buffer shows the last picture copied there until
     the compositor next draws (it learns of the revert by its next
@@ -611,11 +635,10 @@ design below is part of each stage, not an extra).
     overlaps a flip in flight and the copy it could hide is about a
     millisecond after the merge (DESIGN). Revisit only if the board's
     lines show presents waiting on the copy.
-  Remaining for the display, in order: confine the HVS by
-  `iommu@5200` (built as the `hvsiommu` trial: run it on the board);
-  vblank by interrupt (built in the trials: run it on the board; a
-  present timed to the frame is the step after); the standing-use
-  switch; mode setting (4K, stages 4
+  Remaining for the display, in order: run the standing display on
+  the board (built 2026-12-12, above: the confinement, the vertical
+  blank by interrupt and the refusal probe have each run there); a
+  present timed to the frame; mode setting (4K, stages 4
   and 5 below).
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
   already at 3840x2160 with the HVS scaling.* Then the plane goes
@@ -6328,6 +6351,37 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The standing display: the flip driver at every Pi boot (2026-12-12;
+  drilled on the model, NOT YET RUN ON THE BOARD).** The user's switch,
+  once the board had kept a confined trial and the refusal probe said
+  PROVEN (12 refusals in 12 looks, none before or after). `hvsflip`
+  is the `hvsiommu` trial's configuration and devices (arg 64 + 2048)
+  started by the screen's late give at every boot whose arguments do
+  not say `display=firmware` (a new settable flag, `lib/bootflags`,
+  passed by root as `BootReq.display_choice`; a unit's `display: flip`)
+  or name a trial (each trial's `not_with` names `hvsflip`, and init
+  refuses a unit a trial of this boot excludes before the trial is up).
+  No keep question (`FlipResp.adopted.flags` bit 1): every revert and
+  every decline is said in one warning and posted to the
+  administrators. Its marker, `state/display/unconfirmed.msh`, is
+  written before the first write and removed by the driver once its
+  flips have run clean 3 s at 32 bits; init's new `guard:` key does not
+  start a unit whose file is still there, says so in three lines and
+  posts it (as `init`, starting the hub for it), until a person removes
+  the file. Quiet in standing use: the trial's detail at the debug
+  level, the marked lines' 1.5 s pauses gone, no whole-memory watch,
+  the 5 s costs lines under `debug=` only, one summary every 30
+  minutes: about ten `hvs:` lines a boot (the `flipstand` drill holds
+  it under 25). Bugs found: `not_with` held 4 names and the trials
+  gave 6, the 5th and 6th dropped without a word (8 now, and the trials
+  give 7); two board log lines were "a line too long to log" (the
+  CONFINE and REFUSAL PROBE marked lines, about 290 and 260 bytes):
+  split, with four more near the limit, and the formatter now cuts
+  with ` (cut)` instead of dropping. Drilled: `flipstand`, four boots
+  of one disk (`display=firmware`; standing, confirmed, quiet; a model
+  stalled before confirmation, reverted and posted, the marker kept;
+  the boot after it held by init's guard and posted).
 
 - ✅ **The display's vertical blank by interrupt (2026-12-12; drilled
   on the model, NOT YET RUN ON THE BOARD).** The user's option A: the

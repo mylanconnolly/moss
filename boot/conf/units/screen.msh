@@ -24,11 +24,15 @@
     # theme. Optional: without it (or if it does not answer within a
     # quarter of a second) the question is the built-in 8x16 box.
     { tag: font, unit: fontsvc, optional: true }
-    # The display controller's driver, at a boot that tries it (try=hvs,
-    # try=hvs565, try=hvsown, try=hvsiommu, try=hvsrefuse or try=hvspoll;
-    # hvs.msh): handed over once the system is up, since it waits on the system
-    # volume this screen asks the passphrase for. At any other boot no
-    # trial starts and the give is skipped.
+    # The display controller's driver: the standing display (hvsflip,
+    # every boot but one whose arguments say display=firmware, or one
+    # that finds its guard file: then the give is skipped and this
+    # screen stays on the firmware's buffer), or at a boot that tries
+    # one of its trials (try=hvs, try=hvs565, try=hvsown, try=hvsiommu,
+    # try=hvsrefuse or try=hvspoll; hvs.msh) that trial instead. Handed
+    # over once the system is up, since it waits on the system volume
+    # this screen asks the passphrase for.
+    { tag: flip, unit: hvsflip, late: true, optional: true }
     { tag: flip, unit: hvs, late: true, optional: true }
     { tag: flip, unit: hvs565, late: true, optional: true }
     { tag: flip, unit: hvsown, late: true, optional: true }

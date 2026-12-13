@@ -21,7 +21,32 @@ change takes effect at the next boot.
 
 | Argument | |
 |---|---|
-| `flags` | The flags, as one string with spaces between: `quiet`, and `debug=` followed by names separated by commas, such as `debug=nvme,net` or `debug=all`. `""` for none. A trial, `try=NAME`, is never standing: see [`boot-flags-next`](boot-flags-next.md). |
+| `flags` | The flags, as one string with spaces between: `quiet`; `debug=` followed by names separated by commas, such as `debug=nvme,net` or `debug=all`; and `display=firmware` or `display=flip`, the display (below). `""` for none. A trial, `try=NAME`, is never standing: see [`boot-flags-next`](boot-flags-next.md). |
+
+## The display
+
+On a Raspberry Pi 5 the screen is shown by the display driver at every
+boot (`hvsflip`: page flips at 32 bits a pixel, the pointer as the
+display controller's own plane, its memory reads confined by
+`iommu@5200`). `display=firmware` chooses the firmware's picture instead:
+the driver is not started, and the screen draws into the frame buffer
+the firmware shows, as before the driver. `display=flip` says the
+default out loud. Set standing here, the choice holds for every boot
+until it is set again (`boot-flags-set ""` gives the driver back); for
+one boot, see [`boot-flags-next`](boot-flags-next.md).
+
+The driver also keeps itself off when it has to: it leaves
+`state/display/unconfirmed.msh` before its first write and removes it
+once its flips have run clean for a few seconds, and a boot that finds
+the file still there (the boot before went black, hung, or gave up
+before it was sure) starts no display driver, and says so in the log and
+to the administrators. That holds until the file is removed:
+`rm state/display/unconfirmed.msh` at the machine's shell, then a
+restart. A machine whose screen shows nothing with the driver can also
+be brought back without a shell: switch it off and on (the boot after
+finds the file, unless the driver had already confirmed its flips), or
+add `display=firmware` to `cmdline.txt` on the boot partition from
+another computer.
 
 ## Answers
 
@@ -29,7 +54,7 @@ change takes effect at the next boot.
 [`boot-flags`](boot-flags.md).
 
 `err try=NAME is for the next boot only ...` when a trial is given.
-`err a flag is quiet, debug=NAMES or try=NAME; ...` when any word given is not a
+`err a flag is quiet, debug=NAMES, display=firmware, display=flip or try=NAME; ...` when any word given is not a
 flag: the system's own words, such as `root=` and `profile=`, cannot be
 set here. `err the boot's arguments would be longer than this service
 writes` and `err the flags are too long` for too much text. `err writing
@@ -46,6 +71,7 @@ such file or it cannot be read.
 ```msh
 (boot-flags-set "quiet")?
 (boot-flags-set "quiet debug=net")?
+(boot-flags-set "display=firmware")?
 (boot-flags-set "")?
 ```
 

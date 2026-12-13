@@ -170,6 +170,25 @@
 //! trial; anything unexplained (a refusal before or after, a list not
 //! taken, error bits that stay, the vertical blank lost) reverts as
 //! that trial reverts. Reads only, of the driver's own memory.
+//!
+//! STANDING (arg bit 11; the `hvsflip` unit, DESIGN "The standing
+//! display"): the confined configuration (bit 6, the vertical blank by
+//! interrupt, 32 bits, the pointer's plane) as the Pi's display at
+//! every boot whose arguments do not choose `display=firmware`, with no
+//! keep question (`FlipResp.adopted`'s `flags` bit 1 tells the
+//! compositor so). In its place: every check above still reverts to the
+//! firmware's picture for the boot, said in the log and posted to the
+//! administrators (the notice hub); and its own marker,
+//! `unconfirmed.msh`, written before the first write and removed once
+//! the flips are confirmed (`confirm_ms` of the 32-bit list running
+//! with no error bit, no refusal, the vertical blank coming and no
+//! pointer plane on trial) with no person needed. A boot that finds it
+//! never starts this unit at all (init's `guard:`): the previous boot
+//! never confirmed. Quiet: the trial's detail (every `hvs:` line said
+//! here with `sayf`, the marked lines and their 1.5 s pauses) goes to
+//! the debug level (`debug=hvsflip` brings it back), the whole-memory
+//! watch is not run, and the costs are one line every
+//! `standing_summary_ms`; a compact set at start and each event stay.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -192,15 +211,50 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 }
 
 var glog: u64 = 0;
+/// The standing display (arg bit 11): no keep question, quiet.
+var standing = false;
 
+/// A line formatted into the log's 256 bytes; one longer is cut and
+/// says so at its end, never lost whole (it was "a line too long to
+/// log" until 2026-12-12).
+fn fmtLine(line: *[usys.log_line_max]u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    var w: std.Io.Writer = .fixed(line);
+    w.print(fmt, args) catch {
+        // What fit is what the writer holds; the mark goes after as
+        // much of it as leaves room.
+        const cut = " (cut)";
+        const n = @min(w.buffered().len, line.len - cut.len);
+        @memcpy(line[n..][0..cut.len], cut);
+        return line[0 .. n + cut.len];
+    };
+    return w.buffered();
+}
+
+/// The trial's detail: at the debug level in standing use.
 fn sayf(comptime fmt: []const u8, args: anytype) void {
     var line: [usys.log_line_max]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, fmt, args) catch "hvs: (a line too long to log)");
+    const text = fmtLine(&line, fmt, args);
+    _ = if (standing) usys.debug(glog, text) else usys.log(glog, text);
 }
 
 fn warnf(comptime fmt: []const u8, args: anytype) void {
     var line: [usys.log_line_max]u8 = undefined;
-    _ = usys.warn(glog, std.fmt.bufPrint(&line, fmt, args) catch "hvs: (a line too long to log)");
+    _ = usys.warn(glog, fmtLine(&line, fmt, args));
+}
+
+/// A line of the standing display's compact set (said in a trial too).
+fn notef(comptime fmt: []const u8, args: anytype) void {
+    var line: [usys.log_line_max]u8 = undefined;
+    _ = usys.log(glog, fmtLine(&line, fmt, args));
+}
+
+/// A marked line: a warning given time to reach the disk before what
+/// it says is done; in standing use, detail, without the pause.
+fn markf(comptime fmt: []const u8, args: anytype, pause_ms: u64) void {
+    if (standing) return sayf(fmt, args);
+    warnf(fmt, args);
+    usys.sleepMs(pause_ms);
+    vbResync();
 }
 
 /// The time a marked line is given to reach the disk: the log keeper
@@ -239,9 +293,7 @@ const Mmio = struct {
         sayf(fmt, args);
     }
     pub fn mark(_: *Mmio, comptime fmt: []const u8, args: anytype) void {
-        warnf(fmt, args);
-        usys.sleepMs(mark_ms);
-        vbResync();
+        markf(fmt, args, mark_ms);
     }
     pub fn urgent(_: *Mmio, comptime fmt: []const u8, args: anytype) void {
         warnf(fmt, args);
@@ -291,9 +343,7 @@ const Fake = struct {
         sayf(fmt, args);
     }
     pub fn mark(_: *Fake, comptime fmt: []const u8, args: anytype) void {
-        warnf(fmt, args);
-        usys.sleepMs(100);
-        vbResync();
+        markf(fmt, args, 100);
     }
     pub fn urgent(_: *Fake, comptime fmt: []const u8, args: anytype) void {
         warnf(fmt, args);
@@ -590,7 +640,7 @@ fn vblankFirst(a: hvs.Adopted) ?[]const u8 {
         var w: std.Io.Writer = .fixed(&line);
         w.print("hvs: vblank: pixelvalve{d} as found", .{pv_index}) catch {};
         for (pw) |x| w.print(" {x:0>8}", .{x}) catch {};
-        _ = usys.log(glog, w.buffered());
+        _ = if (standing) usys.debug(glog, w.buffered()) else usys.log(glog, w.buffered());
         const t = hvs.timing(&pw);
         sayf("hvs: vblank: pixelvalve{d}: {s}, video {s}, {d}x{d}, h total {d}, v total {d}; INTEN {x:0>8} INTSTAT {x:0>8} STAT {x:0>8}", .{ pv_index, if (t.enabled) "on" else "off", if (t.video) "on" else "off", t.hactive, t.vactive, t.htotal(), t.vtotal(), pw[hvs.pv_inten / 4], pw[hvs.pv_intstat / 4], pw[hvs.pv_stat / 4] });
     }
@@ -638,7 +688,8 @@ fn vblankFirst(a: hvs.Adopted) ?[]const u8 {
         vbEnd();
         return why;
     }
-    sayf("hvs: vblank: {d} interrupts in {d} ms against {d} frames of the HVS's counter ({d} missed, {d} not ours): by interrupt from here, a flip seen taken at the vertical blank after it and the compositor told by this driver's bell", .{ irqs, ms, frames, vb.s.missed, vb.s.not_ours });
+    notef("hvs: vblank: {d} interrupts in {d} ms against {d} frames of the HVS's counter ({d} missed, {d} not ours)", .{ irqs, ms, frames, vb.s.missed, vb.s.not_ours });
+    sayf("hvs: vblank: by interrupt from here, a flip seen taken at the vertical blank after it and the compositor told by this driver's bell", .{});
     vb.s = .{};
     vblank_on = true;
     return null;
@@ -648,11 +699,11 @@ fn vblankFirst(a: hvs.Adopted) ?[]const u8 {
 /// to the HVS, so the marker goes (but where the IOMMU was switched on).
 fn noVblank() shared.FlipResp {
     if (confAsked()) {
-        warnf("hvs: iommu@5200 stays on, the firmware's frame buffer granted for the boot; the trying marker stays", .{});
+        warnf("hvs: iommu@5200 stays on, the firmware's frame buffer granted for the boot; the {s} stays", .{mk_word});
     } else if (marker_written) {
         if (clearMarker()) {
-            warnf("hvs: the trying marker is removed: nothing shown was changed (no list written, lptrs never written)", .{});
-        } else warnf("hvs: nothing shown was changed, but the trying marker could not be removed; remove state/display/trying.msh to try again", .{});
+            warnf("hvs: the {s} is removed: nothing shown was changed (no list written, lptrs never written)", .{mk_word});
+        } else warnf("hvs: nothing shown was changed, but the {s} could not be removed; remove {s} to try again", .{ mk_word, mk_path });
     }
     warnf("hvs: the vertical blank is not polled for instead: a unit that means to poll says so (the hvspoll trial, try=hvspoll)", .{});
     return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_vblank) } };
@@ -815,7 +866,11 @@ var ptr_wrong: u32 = 0;
 var scr_w: u32 = 0;
 var scr_h: u32 = 0;
 
-const marker_path = "trying.msh";
+/// The marker in the view of state/display: a trial's, or the standing
+/// display's (`unconfirmed.msh`, the `hvsflip` unit's `guard:`).
+var marker_path: []const u8 = "trying.msh";
+var mk_path: []const u8 = "state/display/trying.msh";
+var mk_word: []const u8 = "trying marker";
 var marked = false;
 
 // ------------------------------------------------------------ marker
@@ -826,13 +881,19 @@ fn readMarker(out: []u8) ?[]const u8 {
     return fsc.readWhole(view, view_buf, marker_path, out);
 }
 
+/// The marker is on the disk now (written by this run, not yet removed).
+var marker_present = false;
+
 /// Leave the marker, committed, before the first write.
 fn writeMarker() bool {
     if (view == 0) return false;
     var text: [320]u8 = undefined;
     const c = usys.clockGet();
     const wall: u64 = if (c.source != .none) c.boot_epoch_ms + usys.nowMs() else 0;
-    const body = std.fmt.bufPrint(&text, "{{ stage: 2, trial: \"hvs\", started_ms: {d}, uptime_ms: {d}, note: \"a display trial began and was not kept; the next one touches nothing until this file is removed\" }}\n", .{ wall, usys.nowMs() }) catch return false;
+    const body = if (standing)
+        std.fmt.bufPrint(&text, "{{ standing: true, started_ms: {d}, uptime_ms: {d}, note: \"the display driver began and had not confirmed its flips; a boot that finds this file starts no display driver until it is removed\" }}\n", .{ wall, usys.nowMs() }) catch return false
+    else
+        std.fmt.bufPrint(&text, "{{ stage: 2, trial: \"hvs\", started_ms: {d}, uptime_ms: {d}, note: \"a display trial began and was not kept; the next one touches nothing until this file is removed\" }}\n", .{ wall, usys.nowMs() }) catch return false;
     const fd = switch (fsc.fsOpen(view, view_buf, marker_path, 1)) {
         .fd => |f| f,
         .err => return false,
@@ -840,20 +901,150 @@ fn writeMarker() bool {
     defer fsc.fsClose(view, fd);
     if (!fsc.fsTruncate(view, fd, 0)) return false;
     if (!fsc.fsWrite(view, view_buf, fd, body)) return false;
-    return fsc.fsSync(view);
+    if (!fsc.fsSync(view)) return false;
+    marker_present = true;
+    return true;
 }
 
 fn clearMarker() bool {
     if (view == 0) return false;
-    return switch (fsc.fsDelete(view, view_buf, marker_path)) {
+    const ok = switch (fsc.fsDelete(view, view_buf, marker_path)) {
         .ok => fsc.fsSync(view),
         .err => false,
     };
+    if (ok) marker_present = false;
+    return ok;
+}
+
+fn markerWrittenSay() void {
+    if (standing) {
+        notef("hvs: the unconfirmed marker is written ({s}): removed once the flips are confirmed; a boot that finds it starts no display driver", .{mk_path});
+    } else warnf("hvs: the trying marker is written (state/display/trying.msh); only Keep removes it", .{});
+}
+
+// ------------------------------------------------------------ standing use
+
+/// How long the flips run clean before they are confirmed (and the
+/// marker removed): the 32-bit list shown, no error bit, no refusal,
+/// the vertical blank coming, no pointer plane on trial. At 60 Hz that
+/// is ~180 vertical blanks and three checks of the list shown; every
+/// tick's watch looked at the error registers, the frame counter and
+/// lptrs meanwhile, and any doubt would have reverted first.
+const confirm_ms: u64 = 3000;
+/// The 32-bit step is waited for this long from the first flip shown;
+/// past it, 5-6-5 is confirmed as it runs (the compositor stays there
+/// when the 32-bit list is refused).
+const confirm_deep_wait_ms: u64 = 10_000;
+/// The standing display's one summary line, this often.
+const standing_summary_ms: u64 = 30 * 60 * 1000;
+var confirmed = false;
+var standing_end_said = false;
+
+fn showingPx() ?hvs.Pixels {
+    if (fake_mode) return if (flip_fake.showing) |s| s.px else null;
+    return if (flip_real.showing) |s| s.px else null;
+}
+
+/// From the tick, once the flips have run clean long enough: confirmed,
+/// the marker removed. No person is asked: what a trial's Keep stood
+/// for is what the driver can see for itself (the HVS runs our lists,
+/// at the vertical blank, with no error bit or refusal).
+fn confirmMaybe() void {
+    if (state() != .flipped or first_shown_ms == 0) return;
+    const pending = if (fake_mode) flip_fake.pending != null else flip_real.pending != null;
+    if (pending or ptrMode() == .trying) return;
+    const since = usys.nowMs() -| first_shown_ms;
+    if (since < confirm_ms) return;
+    const px = showingPx() orelse return;
+    if (deep_allowed and px != .xrgb8888 and since < confirm_deep_wait_ms) return;
+    confirmed = true;
+    const flips = if (fake_mode) flip_fake.taken_total else flip_real.taken_total;
+    if (clearMarker()) {
+        notef("hvs: confirmed: flips running {d} s at {s}, {d} taken, {d} vertical blanks, no error bit, {d} refusals; {s} removed", .{ since / 1000, @tagName(px), flips, vb.total, confSeen(), mk_path });
+    } else warnf("hvs: confirmed, but {s} could not be removed: the next boot starts no display driver until it is (rm {s})", .{ mk_path, mk_path });
+}
+
+/// What a standing decline or revert means for the next boots: the
+/// marker there (the next boot starts no display driver) or not.
+fn nextBoots() []const u8 {
+    return if (marker_present)
+        "The next boots will too, until state/display/unconfirmed.msh is removed (rm state/display/unconfirmed.msh at the machine's shell)."
+    else
+        "The next boot tries the display driver again.";
+}
+
+/// Told to the administrators (a machine notice), once a boot: the
+/// standing display is not in use, why, and what the next boots do.
+fn standingNotice(title: []const u8, why: []const u8) void {
+    if (hub_end.chan == 0) return;
+    var body_b: [notice.max_body]u8 = undefined;
+    const body = std.fmt.bufPrint(&body_b, "Why: {s}. This boot shows the firmware's display. {s} The log's hvs: lines say more.", .{ why, nextBoots() }) catch "This boot shows the firmware's display; the log's hvs: lines say why.";
+    const spec: notice.Spec = .{ .title = title, .body = body, .icon = "monitor", .key = "hvs-standing", .urgency = .normal };
+    switch (hubclient.post(&hub_end, spec, .admins)) {
+        .seq => sayf("hvs: said so to the administrators (a machine notice)", .{}),
+        else => warnf("hvs: the notice hub did not take the notice", .{}),
+    }
+}
+
+fn flipWhyText(why: u64) []const u8 {
+    const w = std.enums.fromInt(shared.FlipWhy, why) orelse return "it declined";
+    return switch (w) {
+        .marked => "the last start never confirmed its picture",
+        .not_adopted => "the firmware's display pipeline is not the one it adopts",
+        .no_buffers => "its buffers could not be had",
+        .no_marker => "its marker could not be written to state/display",
+        .bad_state => "it was asked out of order",
+        .readback => "its display lists did not read back as written",
+        .foreign => "list memory it does not own changed as it wrote its first list",
+        .not_confined => "the display controller's reads could not be confined by iommu@5200",
+        .no_vblank => "the display's vertical blank interrupt was not to be had",
+    };
+}
+
+/// A standing attach declined (nothing shown changed, or the IOMMU was
+/// switched on: the log said which, and whether the marker stays).
+fn standingDeclined(why: u64) void {
+    if (standing_end_said) return;
+    standing_end_said = true;
+    warnf("hvs: STANDING DISPLAY NOT IN USE ({s}); the firmware's picture stays for this boot; {s} {s}", .{ flipWhyText(why), mk_path, if (marker_present) "stays: the next boot starts no display driver" else "is not there: the next boot tries again" });
+    if (why != @intFromEnum(shared.FlipWhy.marked)) standingNotice("The display driver is not in use", flipWhyText(why));
+}
+
+/// A standing revert (the firmware's list is back): the marker removed
+/// when nothing shown was changed and the IOMMU never asked, kept when
+/// the flips were never confirmed, gone already once they were; said,
+/// and told to the administrators (but when the compositor went away:
+/// a shutdown, or its failure, which init tells).
+fn standingReverted(why: hvs.Doubt) void {
+    if (standing_end_said) return;
+    standing_end_said = true;
+    if (!confirmed and marker_present and untouched() and !confAsked()) _ = clearMarker();
+    if (why == .client_gone) {
+        notef("hvs: the compositor went away; the firmware's picture is back", .{});
+    } else warnf("hvs: STANDING DISPLAY REVERTED ({s}): the firmware's picture is back for this boot", .{why.text()});
+    if (!confirmed) warnf("hvs: the flips were never confirmed; {s} {s}", .{ mk_path, if (marker_present) "stays: the next boot starts no display driver until it is removed" else "is removed: nothing shown was changed" });
+    if (why != .client_gone) standingNotice("The display driver put the firmware's picture back", why.text());
+}
+
+fn standingSummary(force: bool, now: u64, span: u64) void {
+    if (!force and span < standing_summary_ms) return;
+    const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
+    notef("hvs: running: {d} flips and {d} pointer moves in {d} s; {d} vertical blanks ({d} missed); {d} refusals since iommu@5200 was switched on; the pointer's plane {s}", .{ st.flips, st.ptr_moves, span / 1000, vb.s.irqs, vb.s.missed, confSeen(), @tagName(ptrMode()) });
+    st.* = .{};
+    vb.s = .{};
+    _ = wstat_samples.swap(0, .monotonic);
+    stats_since_ms = now;
 }
 
 fn noticeMarked() void {
     if (hub_end.chan == 0) return;
-    const spec: notice.Spec = .{
+    const spec: notice.Spec = if (standing) .{
+        .title = "The display driver was not started",
+        .body = "The last boot's display driver never confirmed its picture (state/display/unconfirmed.msh is there), so this one touched nothing and the firmware's display is in use. To use the display driver again: rm state/display/unconfirmed.msh at the machine's shell.",
+        .icon = "monitor",
+        .key = "hvs-marked",
+        .urgency = .normal,
+    } else .{
         .title = "The display trial was not finished",
         .body = "An earlier try of the display driver (try=hvs) did not end with Keep, so this one touched nothing and the firmware's picture is in use. Its log says how far it got; to try again, remove state/display/trying.msh at the machine's shell.",
         .icon = "monitor",
@@ -870,7 +1061,7 @@ fn noticeMarked() void {
 
 fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     if (marked) {
-        warnf("hvs: not tried: the marker of an earlier try is there (state/display/trying.msh); the firmware's picture stays", .{});
+        warnf("hvs: not tried: the marker of an earlier start is there ({s}); the firmware's picture stays", .{mk_path});
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.marked) } };
     }
     if (adopted) return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.bad_state) } };
@@ -937,7 +1128,8 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
             return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
         },
     };
-    sayf("hvs: adopted channel {d}: list at word {d} (a {d}-word plane, then {d} disabled slots, END at word {d}), plane {s} {d}x{d} at {x}, {d} bytes a row; pointer 0 {x:0>8}; our lists end with END, as vc4's do", .{ a.channel, a.head, a.n, a.skipped, a.list_end, hvs.formatName(a.plane.format), a.plane.src_w, a.plane.src_h, a.plane.addr, a.plane.pitch, a.words[a.ptr_at] });
+    sayf("hvs: adopted channel {d}: list at word {d} (a {d}-word plane, then {d} disabled slots, END at word {d}); pointer 0 {x:0>8}; our lists end with END, as vc4's do", .{ a.channel, a.head, a.n, a.skipped, a.list_end, a.words[a.ptr_at] });
+    notef("hvs: adopted the firmware's pipeline: channel {d}, plane {s} {d}x{d} at {x}, {d} bytes a row", .{ a.channel, hvs.formatName(a.plane.format), a.plane.src_w, a.plane.src_h, a.plane.addr, a.plane.pitch });
     const base = hvs.freeSpace(snap, &mem, hvs.lists_words) orelse {
         warnf("hvs: NOT ADOPTED: the list memory from word {d} is in use; nothing was written", .{hvs.lists_from});
         return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.not_adopted) } };
@@ -1000,22 +1192,27 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         if (mp.err == .ok) fake.m.bind(bufs[i].dev, @as([*]const u8, @ptrFromInt(mp.data[0]))[0 .. bufs[i].pages * 4096]);
     };
     if (confOn()) {
-        warnf("hvs: DMA confined by iommu@5200 (at this driver's ask): the HVS may read only the firmware's buffer at {x}, buffers {x} and {x}, pointer images {x} and {x}, each granted read-only{s}", .{ adoptedPlane(a), bufs[0].dev, bufs[1].dev, ptr_bufs[0].dev, ptr_bufs[1].dev, if (fake_mode) " (the model's IOMMU)" else " (each in the kernel's iommu: lines)" });
+        const conf_say = "hvs: DMA confined by iommu@5200 (at this driver's ask): the HVS may read only the firmware's buffer at {x}, buffers {x} and {x}, pointer images {x} and {x}, each granted read-only";
+        if (standing) notef(conf_say, .{ adoptedPlane(a), bufs[0].dev, bufs[1].dev, ptr_bufs[0].dev, ptr_bufs[1].dev }) else warnf(conf_say, .{ adoptedPlane(a), bufs[0].dev, bufs[1].dev, ptr_bufs[0].dev, ptr_bufs[1].dev });
+        sayf("hvs: each grant {s}", .{if (fake_mode) "on the model's IOMMU" else "in the kernel's iommu: lines"});
         sayf("hvs: a refusal by iommu@5200 reverts the try and switches it back off", .{});
         if (!fake_mode) sayf("hvs: that the HVS's reads go through iommu@5200 at all is the devicetree's word (the hvs node's iommus); none of them is expected to be refused, and only a refusal would show it on the board", .{});
     } else if (!fake_mode) {
         warnf("hvs: DMA not confined by an IOMMU on this boot: iommu@5200 is left as the firmware left it (not translating); the hvsiommu trial (try=hvsiommu) confines it", .{});
     }
-    if (!fake_mode) warnf("hvs: the display list, written by this driver alone, is what directs the HVS: it names the firmware's buffer, these two and the pointer's two images only, and the HVS only reads them", .{});
+    if (!fake_mode) {
+        const list_say = "hvs: the display list, written by this driver alone, is what directs the HVS: it names the firmware's buffer, these two and the pointer's two images only, and the HVS only reads them";
+        if (standing) sayf(list_say, .{}) else warnf(list_say, .{});
+    }
 
     // The marker, before the first write.
     if (!marker_written) {
         if (!writeMarker()) {
-            warnf("hvs: NOT TRIED: the trying marker could not be written to state/display; nothing was written to the controller", .{});
+            warnf("hvs: NOT TRIED: the {s} could not be written to state/display; nothing was written to the controller", .{mk_word});
             return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_marker) } };
         }
         marker_written = true;
-        warnf("hvs: the trying marker is written (state/display/trying.msh); only Keep removes it", .{});
+        markerWrittenSay();
     }
 
     // The vertical blank, before any list: by the pixel valve's
@@ -1095,7 +1292,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         vb.last_count = null;
         vb.last_ms = usys.nowMs();
     }
-    return .{ .adopted = .{ .w = scr.w, .h = scr.h, .deep = @intFromBool(deep_allowed) } };
+    return .{ .adopted = .{ .w = scr.w, .h = scr.h, .flags = @as(u64, @intFromBool(deep_allowed)) | (@as(u64, @intFromBool(standing)) << 1) } };
 }
 
 // ------------------------------------------------------------ the hand-over
@@ -1131,7 +1328,8 @@ fn fwCall(req: shared.FwReq) ?shared.FwResp {
 /// again and held to what was adopted. False: stop (said why).
 fn handOver(a: hvs.Adopted, base: u32, first: hvs.Snapshot) bool {
     warnf("hvs: HAND-OVER (the hvsown trial): before any list is written, the display's clocks are marked as this system's and the firmware is told NOTIFY_DISPLAY_DONE, as Linux's vc4 does before it takes the display", .{});
-    warnf("hvs: what is at stake: after DISPLAY_DONE the firmware's display driver may no longer keep its list, the pixel valve or the HDMI encoder, and this driver sets none of them up; a revert points lptrs back at the firmware's list as it then stands", .{});
+    warnf("hvs: what is at stake: after DISPLAY_DONE the firmware's display driver may no longer keep its list, the pixel valve or the HDMI encoder, and this driver sets none of them up", .{});
+    warnf("hvs: a revert then points lptrs back at the firmware's list as it then stands", .{});
     warnf("hvs: if the screen goes black from here on, power off and on: the next boot is the firmware's. Once DISPLAY_DONE is sent the trying marker stays, whatever follows", .{});
     if (fake_mode) {
         sayf("hvs: (model) there is no firmware here; the hand-over is not made", .{});
@@ -1221,24 +1419,27 @@ fn confineFirst(a: hvs.Adopted, scr: hvs.Screen) bool {
     }
     if (fake_mode) fdma = .{ .md = .{ .m = &fake.m, .fb = fb, .fb_len = fb_len } };
     if (!writeMarker()) {
-        warnf("hvs: NOT TRIED: the trying marker could not be written to state/display; iommu@5200 was not touched and nothing was written to the controller", .{});
+        warnf("hvs: NOT TRIED: the {s} could not be written to state/display; iommu@5200 was not touched and nothing was written to the controller", .{mk_word});
         return false;
     }
     marker_written = true;
-    warnf("hvs: the trying marker is written (state/display/trying.msh); only Keep removes it", .{});
-    const say = "hvs: CONFINE (the hvsiommu trial): iommu@5200 is switched on next, the firmware's frame buffer {x}+{d} granted read-only first (the plane reads {x}+{d}); if the screen goes wrong from here, power off and on: the next boot is the firmware's, and this try's marker stays";
+    markerWrittenSay();
+    // Two lines: as one it was past the log's 256 bytes ("a line too
+    // long to log" on the board, 2026-12-12).
+    if (!standing) warnf("hvs: if the screen goes wrong from here, power off and on: the next boot is the firmware's, and this try's marker stays", .{});
+    const say = "hvs: CONFINE (the hvsiommu trial): iommu@5200 is switched on next, the firmware's frame buffer {x}+{d} granted read-only first (the plane reads {x}+{d})";
     if (fake_mode) fake.mark(say, .{ fb, fb_len, a.plane.addr, plane_len }) else mmio.mark(say, .{ fb, fb_len, a.plane.addr, plane_len });
     const got = if (fake_mode) conf_fake.begin(fb, fb_len) else conf_real.begin(fb, fb_len);
     switch (got) {
         .on => return true,
         .not_switched => {
             if (clearMarker()) {
-                warnf("hvs: the trying marker is removed: iommu@5200 was not switched on and nothing was written", .{});
-            } else warnf("hvs: iommu@5200 was not switched on and nothing was written, but the trying marker could not be removed; remove state/display/trying.msh to try again", .{});
+                warnf("hvs: the {s} is removed: iommu@5200 was not switched on and nothing was written", .{mk_word});
+            } else warnf("hvs: iommu@5200 was not switched on and nothing was written, but the {s} could not be removed; remove {s} to try again", .{ mk_word, mk_path });
             return false;
         },
         .refused => {
-            warnf("hvs: NOT TRIED: confinement was refused by the HVS's own reads (above); the trying marker stays, since what the HVS could read was changed for a moment", .{});
+            warnf("hvs: NOT TRIED: confinement was refused by the HVS's own reads (above); the {s} stays, since what the HVS could read was changed for a moment", .{mk_word});
             return false;
         },
     }
@@ -1368,7 +1569,7 @@ fn runProbe() void {
 
 fn noBuffers(pages: u64) shared.FlipResp {
     warnf("hvs: NOT TRIED: two buffers of {d} pages each could not be had; nothing was written", .{pages});
-    if (confAsked()) warnf("hvs: iommu@5200 stays on, the firmware's frame buffer granted for the boot; the trying marker stays", .{});
+    if (confAsked()) warnf("hvs: iommu@5200 stays on, the firmware's frame buffer granted for the boot; the {s} stays", .{mk_word});
     return .{ .failed = .{ .why = @intFromEnum(shared.FlipWhy.no_buffers) } };
 }
 
@@ -1512,7 +1713,7 @@ fn settleReq(wait: bool) shared.FlipResp {
 /// asked for.
 fn afterOutcome() void {
     if (state() == .flipped and first_shown_ms == 0) first_shown_ms = usys.nowMs();
-    if (state() == .flipped and !watching and !watch_done) watchStart();
+    if (state() == .flipped and !watching and !watch_done and !standing) watchStart();
     checkModelPointer();
     if (fake_mode and stall_after_flips != 0 and !model_stalled and flip_fake.taken_total >= stall_after_flips) {
         model_stalled = true;
@@ -1615,6 +1816,7 @@ fn revert(why: hvs.Doubt) void {
         statsLine(true);
         watchEnd();
     }
+    if (standing) return standingReverted(why);
     if (marker_settled) return;
     marker_settled = true;
     if (!untouched() or handed_over or confAsked()) {
@@ -1656,6 +1858,7 @@ fn tick() void {
         revert(d);
         return;
     }
+    if (standing and !confirmed) confirmMaybe();
     statsLine(false);
 }
 
@@ -1669,6 +1872,9 @@ fn statsLine(force: bool) void {
     const now = usys.nowMs();
     if (stats_since_ms == 0) stats_since_ms = now;
     const span = now -| stats_since_ms;
+    // Standing: the five-second lines only under `debug=`; one summary
+    // at a long interval otherwise (and at a revert, `force`).
+    if (standing and !usys.debugOn()) return standingSummary(force, now, span);
     if (!force and span < stats_every_ms) return;
     const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
     if (st.flips == 0 and st.latched == 0 and st.ptr_moves == 0) {
@@ -1715,6 +1921,12 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     confine_mode = arg & 64 != 0;
     probe_mode = arg & 512 != 0;
     model_bypass = arg & 1024 != 0;
+    standing = arg & 2048 != 0;
+    if (standing) {
+        marker_path = "unconfirmed.msh";
+        mk_path = "state/display/unconfirmed.msh";
+        mk_word = "unconfirmed marker";
+    }
     if (fake_mode) mark_ms = 100;
     const setup = boot.take(chan_h);
     view = setup.cap(.view);
@@ -1722,7 +1934,8 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     if (view != 0) view_buf = @ptrFromInt(fsc.attachBuf(view).va);
 
     fw = setup.cap(.firmware);
-    sayf("hvs: the display driver, {s}; the 32-bit step {s}{s}{s}", .{ if (fake_mode) "on the software model (no hardware)" else "for this boot only (a trial)", if (deep_allowed) "on" else "off (5-6-5 only)", if (handover) "; the firmware hand-over first (hvsown)" else "", if (confine_mode) "; the HVS's reads confined by iommu@5200 first (hvsiommu)" else "" });
+    if (standing) notef("hvs: the display driver, standing{s}: {s}the vertical blank by interrupt, 32 bits, the pointer's plane; no keep question (its marker is {s})", .{ if (fake_mode) ", on the software model" else "", if (confine_mode) "its reads confined by iommu@5200, " else "", mk_path });
+    if (!standing) sayf("hvs: the display driver, {s}; the 32-bit step {s}{s}{s}", .{ if (fake_mode) "on the software model (no hardware)" else "for this boot only (a trial)", if (deep_allowed) "on" else "off (5-6-5 only)", if (handover) "; the firmware hand-over first (hvsown)" else "", if (confine_mode) "; the HVS's reads confined by iommu@5200 first (hvsiommu)" else "" });
     if (!fake_mode) {
         hvs_dev = setup.device(.hvs);
         if (hvs_dev == 0) {
@@ -1758,12 +1971,19 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         probe_mode = false;
         warnf("hvs: refusal probe: NOT TRIED on this boot: it needs the reads confined (arg bit 6 with bit 9, as hvsrefuse.msh gives); without them a refusal cannot happen", .{});
     } else if (probe_mode) sayf("hvs: then the refusal probe (hvsrefuse): a deliberate read of a buffer never granted, {d} frames, to show the HVS reads through iommu@5200", .{hvs.probe.shown_frames});
-    if (view == 0) warnf("hvs: no view of state/display: there is no place for the trying marker, so nothing will be tried", .{});
+    if (view == 0) warnf("hvs: no view of state/display: there is no place for the {s}, so nothing will be tried", .{mk_word});
     var mb: [512]u8 = undefined;
     if (readMarker(&mb)) |text| {
         marked = true;
-        warnf("hvs: THE LAST TRY DID NOT FINISH: state/display/trying.msh is there ({d} bytes); this boot touches nothing and the firmware's picture stays", .{text.len});
-        warnf("hvs: the last try's hvs: lines are in Logs (the boot before); to try again, rm state/display/trying.msh at the machine's shell", .{});
+        if (standing) {
+            // Init's `guard:` keeps this unit down when the file is
+            // there; found here, the unit was started without it.
+            warnf("hvs: THE LAST START WAS NEVER CONFIRMED: {s} is there ({d} bytes); this boot touches nothing and the firmware's picture stays", .{ mk_path, text.len });
+            warnf("hvs: to use the display driver again, rm {s} at the machine's shell", .{mk_path});
+        } else {
+            warnf("hvs: THE LAST TRY DID NOT FINISH: state/display/trying.msh is there ({d} bytes); this boot touches nothing and the firmware's picture stays", .{text.len});
+            warnf("hvs: the last try's hvs: lines are in Logs (the boot before); to try again, rm state/display/trying.msh at the machine's shell", .{});
+        }
         noticeMarked();
     }
 
@@ -1812,6 +2032,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
         switch (req) {
             .attach => |q| {
                 const rep = attach(q.size, q.pitch, q.addr);
+                if (standing and rep == .failed) standingDeclined(rep.failed.why);
                 // The compositor's own end, badged: when its last cap
                 // goes (the compositor died, or was started again), the
                 // kernel says so here and the firmware's picture goes
@@ -1856,7 +2077,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
                 sayf("hvs: vblank: the compositor waits on this driver's bell: told at the vertical blank that shows each flip", .{});
             },
             .keep => {
-                if (!adopted or state() != .flipped) {
+                if (!adopted or state() != .flipped or standing) {
                     _ = usys.replyTypedTo(shared.FlipResp, chan_h, .refused, 0, r.token);
                     continue;
                 }

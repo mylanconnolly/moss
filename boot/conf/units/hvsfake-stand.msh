@@ -1,0 +1,19 @@
+# The standing display on the model, for the `flipstand` drill (arg
+# 2113: 1, lib/hvs.zig's Model; 64, its IOMMU confined; 2048,
+# standing): hvsflip.msh's unit with the model in the HVS's place. No
+# keep question; its flips confirmed after 3 s with no doubt, and
+# state/display/unconfirmed.msh removed then. The same `display:` and
+# `guard:` as hvsflip, so `display=firmware` and a file left behind
+# keep it down as they keep the board's.
+{
+  image:      hvsdrv
+  arg:        2113
+  display:    flip
+  guard:      state/display/unconfirmed.msh
+  guard_note: "the firmware's display is used."
+  budget:     { user: 4mb }
+  give: [
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

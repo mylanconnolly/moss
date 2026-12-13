@@ -1591,7 +1591,8 @@ pub const CapTag = enum(u64) {
     /// it (`FlipReq`): the driver holds the controller and its display
     /// list; the compositor composes into the buffers the driver hands
     /// it and asks for each to be shown. The Raspberry Pi 5's `hvs`
-    /// driver, tried for one boot (`try=hvs`).
+    /// driver: the standing display (`hvsflip`, unless the boot says
+    /// `display=firmware`), or one of its trials (`try=hvs` ...).
     flip = 55,
     /// A channel from init that only init holds the other end of: what
     /// a unit file marks `late: true` is handed over it once the unit
@@ -1633,7 +1634,8 @@ pub const FlipReq = union(enum(u64)) {
     /// be on the screen, and the new one is about to be.
     flip: struct { index: u64, px: u64 },
     /// The person said keep (the keep question, drawn through the new
-    /// path): the trying marker goes. -> `ok`
+    /// path): the trying marker goes. -> `ok`; `refused` by the
+    /// standing display, which asks no question.
     keep: void,
     /// The firmware's picture back, now; nothing more is written to the
     /// controller on this boot. -> `reverted`
@@ -1669,9 +1671,12 @@ pub const FlipReq = union(enum(u64)) {
 };
 
 pub const FlipResp = union(enum(u64)) {
-    /// Adopted: the screen's size, and whether the 32-bit step is
-    /// allowed on this run (`deep` 1) or held at 5-6-5.
-    adopted: struct { w: u64, h: u64, deep: u64 },
+    /// Adopted: the screen's size, and `flags`: bit 0, the 32-bit step
+    /// is allowed on this run (else held at 5-6-5); bit 1, the standing
+    /// display (`hvsflip`): no keep question is asked, the driver
+    /// confirms its flips itself and says any revert to the
+    /// administrators.
+    adopted: struct { w: u64, h: u64, flags: u64 },
     /// + the buffer's shm cap: its pages, and its rows' length in each
     /// format (5-6-5 low half, 32-bit high half).
     buffer: struct { pages: u64, pitch: u64 },
@@ -2118,6 +2123,12 @@ pub const BootReq = union(enum(u64)) {
     /// starts that unit only at a boot whose arguments are for it alone
     /// (`once`) and only once the standing ones are back on the disk.
     try_unit: struct { a: u64, b: u64, c: u64 },
+    /// To init, from the boot's arguments: the display they choose
+    /// (`display=NAME`, lib/bootflags: `firmware` or `flip`). A unit
+    /// file's `display: NAME` is started only at a boot that chooses
+    /// that display or names none. Not sent when the arguments name
+    /// none.
+    display_choice: struct { a: u64, b: u64, c: u64 },
     /// + cap: a shared buffer holding argument text that `arg` cannot
     /// carry (longer than 24 bytes, or more than one word): `len` bytes,
     /// words separated by NUL, the first the program's path argument.
@@ -3922,7 +3933,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with
