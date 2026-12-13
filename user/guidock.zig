@@ -164,7 +164,9 @@ pub fn runDock(it: *mshl.Interp, view: Value, update: Value, init_state: Value, 
             evaluated = false;
         }
         const output_changed = wf.refreshOutput();
-        if (wf.refreshFontMetrics() or output_changed) {
+        // Its height follows the palette too (the rule is `border_w`,
+        // thicker at high contrast): a contrast change alone re-declares.
+        if (wf.refreshFontMetrics() or output_changed or dockHeight() != wf.win_h) {
             // A new surface has no queue: a release queued for the old one
             // is gone with it, and a button believed held would ignore
             // every press after — the pill-click flake (2026-09-24).

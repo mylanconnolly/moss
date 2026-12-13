@@ -1091,6 +1091,11 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   token kept), every reply must name its token: a reply without one
   answers the oldest pending caller, which was the parked one. A hang
   whose dump shows the server in `recv` with `pending=1` is this.
+- A server that wakes "every parked caller" misses the ones between two
+  calls (busy with the last answer): owe them the wake and pay it when
+  they park again. The compositor's `appearance_changed` skipped a dock
+  caught mid-frame, which then re-declared its strut a second late
+  (`wake_owed`, 2026-12-13).
 - A cap named at `spawn` keeps its badge (a child spawned with a
   minted end is heard under that badge, and its death is that badge's
   `client_dead`); the syscall dropped it until 2026-09-18.

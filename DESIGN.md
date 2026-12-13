@@ -6224,7 +6224,26 @@ their metrics and re-declare within the round trip instead of on their
 own next tick (the dock's is a second away — a loaded parallel gate once
 exceeded the old 320 ms wait and Settings centred 8 px low). The
 backstop is 600 ms and logs `gui: work area unsettled` when it runs
-out; `gui: placed` logs the work area used. *Lesson:* when the same number is
+out; `gui: placed` logs the work area used. Two holes in that, found
+2026-12-13 when `guishellro+1x` failed once with "font geometry drifted
+after round trip" (Settings reopened 10 px shorter: the dock declared
+its 1.0x strut a second after the top bar, after the backstop had run
+out). (1) `appearance_changed` woke only the readers parked at that
+moment; a dock busy with a frame when the font push came was skipped,
+parked again with its old metrics, and re-declared on its own tick.
+The compositor now marks such a reader `wake_owed` and answers its
+next read at once with the tick it missed (`payWake`), so the wake
+cannot fall between two reads. (2) The bar's and the dock's heights
+include the palette's `border_w` (2 at high contrast, 1 otherwise),
+but they re-created their surfaces only when the font metrics
+changed: a contrast change alone left both a pixel off what they
+meant to declare, and Settings, knowing the right heights, waited the
+whole 600 ms and logged `work area unsettled` on every high-contrast
+toggle (every guishellro run, 12 of 12 under a loaded soak). They now
+re-create when their computed height differs from their surface's. The
+backstop stays and still says when it runs out; a window is not
+re-placed when the chrome settles later, because with both holes shut
+nothing is known to settle later. *Lesson:* when the same number is
 derived in four places, none of them is the source of truth; find who
 actually owns the fact and have everyone ask — and expect one ordering
 race the old lockstep hid.

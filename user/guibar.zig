@@ -688,7 +688,9 @@ pub fn runBar(it: *mshl.Interp, view: Value, update: Value, init_state: Value) m
     var clock_ticks: usize = 0;
     while (true) {
         const output_changed = wf.refreshOutput();
-        if (wf.refreshFontMetrics() or output_changed) {
+        // Its height follows the palette too (the rule is `border_w`,
+        // thicker at high contrast): a contrast change alone re-declares.
+        if (wf.refreshFontMetrics() or output_changed or barHeight() != wf.win_h) {
             dismissPopup(true);
             wf.ptr_down = false; // the old surface's queue went with it
             wf.win_w = wf.scanout_w;

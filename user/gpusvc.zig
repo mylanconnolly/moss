@@ -3046,7 +3046,10 @@ const max_readers = max_surfaces;
 /// `tick_ticks` is the period this reader asked for; `tick_elapsed` counts
 /// the timer's fires toward it, so a client asking for a second is woken
 /// once a second however fast the timer runs for a faster client.
-const Reader = struct { used: bool = false, badge: u64 = 0, token: u64 = 0, tick_ticks: u64 = 0, tick_elapsed: u64 = 0, tick_due: bool = false, yield_to_input: bool = false };
+/// `wake_owed`: an `appearance_changed` came while this reader was not
+/// parked (busy rendering); its next read is answered at once with the
+/// tick it missed.
+const Reader = struct { used: bool = false, badge: u64 = 0, token: u64 = 0, tick_ticks: u64 = 0, tick_elapsed: u64 = 0, tick_due: bool = false, yield_to_input: bool = false, wake_owed: bool = false };
 var readers: [max_readers]Reader = @splat(.{});
 
 // The tick timer rides the input doorbell (`key_bell`) with a distinct bit
@@ -3119,6 +3122,20 @@ fn dispatchTicks(chan_h: u64) void {
         }
     };
     dispatchDueTicks(chan_h, false);
+}
+
+/// A wake `appearance_changed` owed this badge's reader, paid as it
+/// parks: the tick that makes its loop re-read the font and palette.
+fn payWake(chan_h: u64, badge: u64) void {
+    for (&readers) |*rd| if (rd.used and rd.badge == badge) {
+        if (!rd.wake_owed or rd.token == 0) return;
+        const t = rd.token;
+        rd.token = 0;
+        rd.wake_owed = false;
+        rd.tick_due = false;
+        _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .input = .{ .surface = focused, .kind = 2, .arg = 0 } }, 0, t);
+        return;
+    };
 }
 
 fn dispatchDueTicks(chan_h: u64, before_input: bool) void {
@@ -4218,11 +4235,22 @@ fn serveSurfaces(chan_h: u64) noreturn {
                     _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = 25 } }, 0, token);
                     continue;
                 }
+                // A reader not parked (rendering, between two reads) is
+                // owed the wake and paid as it parks: until 2026-12-13
+                // it was skipped, and a dock caught mid-frame by a text
+                // scale change re-declared its strut only on its own
+                // tick a second later — after Settings, reopened
+                // meanwhile, had been placed in the old work area.
                 for (&readers) |*rd| {
-                    if (!rd.used or rd.token == 0) continue;
+                    if (!rd.used) continue;
+                    if (rd.token == 0) {
+                        rd.wake_owed = true;
+                        continue;
+                    }
                     const t = rd.token;
                     rd.token = 0;
                     rd.tick_due = false;
+                    rd.wake_owed = false;
                     _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .input = .{ .surface = focused, .kind = 2, .arg = 0 } }, 0, t);
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
@@ -4255,6 +4283,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 // stays free to handle every other client meanwhile.
                 parkReader(badge, token, 0);
                 payOwed(badge);
+                payWake(chan_h, badge);
                 // Keys first (the policy here), then the pointer ring —
                 // which flushes what was queued for a busy surface before
                 // and after it.
@@ -4272,6 +4301,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 const ticks = if (q.ms == 0) 0 else usys.msToTicks(q.ms);
                 parkReader(badge, token, ticks);
                 payOwed(badge);
+                payWake(chan_h, badge);
                 // Alternate an overdue refresh with queued input, so neither
                 // continuous motion nor a slow-rendering client starves the other.
                 dispatchDueTicks(chan_h, true);
