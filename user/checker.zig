@@ -75,6 +75,7 @@ var worker_stack: [64 * 1024]u8 align(16) = undefined;
 /// The request, written by the window's thread before it hands it over.
 var staging: [proto.text_max]u8 = undefined;
 var req_kind: Kind = .check;
+var req_lang: proto.Language = .msh;
 var req_len: usize = 0;
 var req_cursor: usize = 0;
 var req_seq: u64 = 0;
@@ -114,13 +115,15 @@ pub fn outFor() u64 {
     return usys.nowMs() -| submitted_at;
 }
 
-/// Hand the worker a request: a copy of `text`, and for `complete` the
-/// byte the cursor is at. Its sequence number, or null when one is
-/// already out (ask again later) or the text is too large.
-pub fn submit(kind: Kind, text: []const u8, cursor: usize) ?u64 {
+/// Hand the worker a request: a copy of `text`, what it is (msh, or a
+/// unit file: the Editor's to say, by the document's path), and for
+/// `complete` the byte the cursor is at. Its sequence number, or null
+/// when one is already out (ask again later) or the text is too large.
+pub fn submit(kind: Kind, lang: proto.Language, text: []const u8, cursor: usize) ?u64 {
     if (!ready() or text.len > proto.text_max) return null;
     @memcpy(staging[0..text.len], text);
     req_kind = kind;
+    req_lang = lang;
     req_len = text.len;
     req_cursor = @min(cursor, text.len);
     req_seq += 1;
@@ -238,7 +241,7 @@ fn run() void {
     if (answer.status != .ok) return;
     const buf: [*]u8 = @ptrFromInt(va);
     @memcpy(buf[0..req_len], staging[0..req_len]);
-    const lang = @intFromEnum(proto.Language.msh);
+    const lang = @intFromEnum(req_lang);
     const req: proto.Req = switch (req_kind) {
         .check => .{ .check = .{ .len = req_len, .lang = lang } },
         .complete => .{ .complete = .{ .len = req_len, .cursor = req_cursor, .lang = lang } },

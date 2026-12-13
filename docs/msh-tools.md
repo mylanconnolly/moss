@@ -132,7 +132,7 @@ A finding is an **error** when the line would fail if it ran, and a
 | def | warning | A `def` whose name is a built-in's. |
 | lazy block | warning | A `map`, `filter` or `skip-while` whose block does something, feeding a stage that stops early. |
 | endless | warning | A `range` with no end that is asked for whole. |
-| unit | warning | In a unit file, a key the unit loader does not read. |
+| unit | error or warning | In a unit file, by the unit table init reads it with: a key init does not read, a value of the wrong kind or outside its set, a give with nothing to give. An error where init refuses the unit file (or the give fails), a warning where it reads on without that part. |
 
 Some of these need saying more exactly.
 
@@ -233,11 +233,27 @@ A `match` whose subject carries a shape (`match $t: dir | file { ...
 shape where the `match` runs.
 
 **Unit files.** A file under `conf/units/`, `conf/session/` or
-`conf/sessiongui/` must be one record, and each top-level key must be
-one the loader reads. The loader ignores a key it does not know, so
-without this check `imgae: shell` is a unit that quietly never starts.
-An `app:` record in a unit is checked the same way, against the
-application metadata keys, and for the ones that are required.
+`conf/sessiongui/` must be one record, and is checked against the unit
+table (`shared/units.zig`), the one init reads its keys through:
+
+- a key init does not read, at the top level or in a record (`give:`,
+  `restart:`, `budget:`, `certify:`, `app:`), with the nearest key it
+  does read when one is close: init ignores a key it does not know, so
+  without this check `imgae: shell` is a unit that quietly never
+  starts (`app:` is stricter: init refuses the unit file);
+- a value of the wrong kind (`essential: yes`), or outside the closed
+  set its key takes: an image, a capability tag, a grant, a boot
+  profile, a device kind, a display (`flip`, `firmware`);
+- what init refuses or leaves out of the combinations: a unit file
+  with no `image`, a give with no `tag` or nothing to give, a give key
+  read only beside another (`pin` beside `unit`, `ro` beside `fs` or
+  `session`), a second source in one give, `words` with no `script`,
+  more than 20 gives, an `app:` missing a required key or too long for
+  its record, `hypervisor` granted in a session.
+
+What makes init refuse the file (or a give fail when the unit starts)
+is an error; what it reads on without is a warning. The Editor checks
+a unit file the same way, by its folder, from the same table.
 
 ### mshls: the language server
 
@@ -255,7 +271,9 @@ output. An editor that starts it for `.msh` files gets:
   Editor and the shell use (`lib/complete.zig`): where a command
   starts, the language's words, the file's functions and every
   command with its family and its page's summary; after `$`, the
-  names in scope there; typing `$` asks for it;
+  names in scope there; typing `$` asks for it. In a unit file (by its
+  folder, as the linter takes it) the keys of the record the cursor is
+  in and the words a key takes, from the unit table;
 - **formatting**: the whole document through `mshfmt`.
 
 It keeps each open file whole and analyses it again on every change.
@@ -297,9 +315,10 @@ classes are coarser than the grammar's highlight queries (a word is a
 command by where it stands, not by a parse). Its problems come from
 the interpreter's own parser (`mshl.check`) and its completion from
 `lib/complete.zig`, both run in a domain of their own (the msh
-checker) so that nothing they meet can cost an unsaved edit. The
-deeper lints here (unused names, arity, a `match` that misses a case)
-are not in the Editor yet.
+checker) so that nothing they meet can cost an unsaved edit; a unit
+file is also checked and completed against the unit table there, as
+the linter checks it. The deeper lints here (unused names, arity, a
+`match` that misses a case) are not in the Editor yet.
 
 ## In detail
 
@@ -319,9 +338,11 @@ are not in the Editor yet.
   `zig build cmdref` writes `lib/cmdindex.zig` (every command, its
   family, its page's first line, and the language's words from the
   table in [msh](msh.md)), and `zig build test` checks it is current.
-- **The unit keys the linter knows** are a list in `tools/mshlint.zig`
-  (`unit_keys`) that mirrors what `parseUnit` in `user/init.zig`
-  reads. A new unit key is added in both.
+- **The unit keys the linter knows** are the unit table,
+  `shared/units.zig`, which init reads its keys through (its build
+  fails when the table has a key it does not read). A new unit key is
+  added to the table and read in `parseUnit` (HACKING, "Adding a unit
+  file key"); the linter, mshls and the Editor follow.
 - **The built-ins the linter and the server know** come from the
   interpreter itself (`mshl.builtin_names`), so a new built-in needs
   nothing here. The commands a shell or a script is given are not

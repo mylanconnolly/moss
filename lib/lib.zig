@@ -67,6 +67,9 @@ test {
     _ = diag;
     _ = complete;
     _ = @import("complete_test.zig");
+    // The unit file table (shared/units.zig): only the host test module
+    // gives lib/ the shared module.
+    _ = @import("units_test.zig");
     _ = edid;
     _ = hvs;
     _ = ui;

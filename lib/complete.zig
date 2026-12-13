@@ -16,8 +16,11 @@
 //!   * programs on the store: handed in by the caller (`Options.programs`),
 //!     who holds the capability that lists them.
 //!
-//! Record fields and unit-file keys are a seam (`Context.field` is never
-//! answered yet; unit files are the Editor's stage C).
+//! A unit file completes from its own table (`unit`, given
+//! shared/units.zig): the keys of the record the cursor is in (a give's
+//! inside a give) and the words a key takes (tags, images, grants,
+//! booleans), each with the table's line. Record fields after `$r.` are
+//! a seam (`Context.field` is never answered yet).
 //!
 //! The data types and the ranking need no lexer and are plain
 //! declarations; the analysis is `For(mshl)`, made for whichever copy of
@@ -40,8 +43,11 @@ pub const Kind = enum(u8) {
     variable = 4,
     /// A program (or module) on a store, for `run` and `use`.
     program = 5,
-    /// A record key or a unit file's key (the seam; not offered yet).
+    /// A unit file's key (a record's, after `$r.`, is not offered yet).
     key = 6,
+    /// One of the words a unit file's key takes: a tag, an image, a
+    /// grant, `true`.
+    value = 7,
 
     pub fn word(k: Kind) []const u8 {
         return switch (k) {
@@ -52,6 +58,7 @@ pub const Kind = enum(u8) {
             .variable => "variable",
             .program => "program",
             .key => "key",
+            .value => "value",
         };
     }
 };
@@ -83,6 +90,10 @@ pub const Context = enum(u8) {
     argument = 4,
     /// After `$name.`: a record's field. The seam; not answered yet.
     field = 5,
+    /// In a unit file, where a key goes.
+    key = 6,
+    /// In a unit file, a key's value (or an item of its list).
+    value = 7,
 };
 
 pub const Program = struct {
@@ -188,6 +199,7 @@ pub fn rank(k: Kind) u8 {
         .command => 4,
         .program => 5,
         .key => 6,
+        .value => 7,
     };
 }
 
@@ -697,7 +709,7 @@ pub fn For(comptime mshl: type) type {
             const where = contextAt(src, cursor);
             var out: std.ArrayList(Candidate) = .empty;
             switch (where.context) {
-                .none, .argument, .field => {},
+                .none, .argument, .field, .key, .value => {},
                 .variable => {
                     const an = try analyze(a, src);
                     for (try an.visible(a, cursor)) |b| {
@@ -742,6 +754,47 @@ pub fn For(comptime mshl: type) type {
                 .start = where.start,
                 .end = where.end,
                 .prefix = where.prefix,
+                .items = kept[0..@min(kept.len, opts.max)],
+                .total = kept.len,
+            };
+        }
+
+        /// What could be written at `cursor` in a unit file: a key of the
+        /// record it is in, or a word of the key whose value it is, from
+        /// `Table` (shared/units.zig, handed in: this library imports no
+        /// shared module). Keys the record already has are not offered.
+        pub fn unit(a: std.mem.Allocator, src: []const u8, cursor: usize, comptime Table: type, opts: Options) error{OutOfMemory}!Result {
+            const place = Table.Reader(mshl).placeAt(src, cursor);
+            var out: std.ArrayList(Candidate) = .empty;
+            var context: Context = .none;
+            switch (place.what) {
+                .none => {},
+                .key => if (place.shape) |shape| {
+                    context = .key;
+                    keys: for (shape.keys) |k| {
+                        for (place.present[0..place.npresent]) |p| if (std.mem.eql(u8, p, k.name)) continue :keys;
+                        try out.append(a, .{ .label = k.name, .kind = .key, .doc = k.summary });
+                    }
+                },
+                .value => if (place.key) |k| {
+                    context = .value;
+                    const kind = k.kind.item();
+                    if (kind == .boolean or kind == .number_or_boolean or kind == .boolean_or_string) {
+                        for (Table.booleans.words) |w| {
+                            if (kind != .boolean and std.mem.eql(u8, w.name, "false")) continue;
+                            try out.append(a, .{ .label = w.name, .kind = .value, .doc = w.doc });
+                        }
+                    }
+                    if (k.words) |set| for (set.words) |w| try out.append(a, .{ .label = w.name, .kind = .value, .doc = if (w.doc.len > 0) w.doc else set.what });
+                },
+            }
+            const prefix = src[place.start..@min(@max(cursor, place.start), src.len)];
+            const kept = narrow(out.items, prefix);
+            return .{
+                .context = context,
+                .start = place.start,
+                .end = place.end,
+                .prefix = prefix,
                 .items = kept[0..@min(kept.len, opts.max)],
                 .total = kept.len,
             };

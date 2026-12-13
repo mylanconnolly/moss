@@ -13457,6 +13457,129 @@ empty): context at a token's end must look at the token it ends. A
 `-` part is a match worth having (`file` finds `edit-file`), and is
 ranked below every start, so it never comes before what was typed.
 
+**The Editor knows unit files (as built, 2026-12-12).** Stage C of
+ROADMAP's queued item 4: one table of what a unit file may say, read by
+init, the lint and the Editor, so the three cannot drift.
+
+*The table* (`shared/units.zig`). Every key, top level and in the
+records a unit file holds (`give`, `app`, `budget`, `restart`,
+`certify`), with the kind of value it takes (a word, a number, a
+boolean, a record, a list of words, numbers or records, and the few
+mixed ones init accepts: `not_with` a word or a list, `drill` a number
+or `true`, `cpu` a number or `"50%"`, `session` `true` or a tag), a
+one-line summary, its closed set of words where it has one, and what
+init does with a value it cannot use (`wrong`): it refuses the unit
+file, does not make the give, the give fails when the unit starts, or
+it reads on as if the value were not there. The closed sets are made
+from the enums they are: `CapTag` for `tag:` and a session's tag,
+`ImageId` for `image:`, `BootProfile` for `profiles:`/`except:`,
+`DeviceKind` (and `entropy`) for `device:`; `grant:`'s words are an
+enum init switches on exhaustively; `display:`'s are held to
+`lib/bootflags.zig`'s `displays` by a comptime check in init, `app:`'s
+keys to `shared.apps.metadata_keys` by one in the table. It is in
+shared/ and not lib/ because everything it closes over is (lib/ does
+not import shared/), and init, the checker and the lint already import
+shared; what needs the interpreter is `Reader(mshl)`, made for the
+caller's copy of it, as `complete.For(mshl)` is.
+
+*How init is held to it.* Init reads every unit file key through six
+accessors, `unitKey(r, .image)`, `giveKey(gr, .unit)`, `appKey`,
+`budgetKey`, `restartKey`, `certifyKey`, whose key is an enum made from
+the table's names (`@Enum`): a key the table lacks does not compile. A
+comptime block in init reads init's own source (`@embedFile`) and
+fails the build when the table has a name never read through its
+accessor (`units.unread`), and when `parseUnit` or `giveConditions`
+reads a key by a bare string. Init's behaviour did not change: the same
+keys are read in the same order with the same defaults; the grant chain
+of `if`s is now a `switch` on the table's `Grant`, and `max_gives` is
+the table's. A key init does not read it ignores without a word, as it
+always did (the lint and the Editor say so instead); a give it cannot
+make it passes over silently, as before. The checks cost init nothing
+at run time: the accessors are `Record.get` by a comptime name.
+
+*What is checked* (`Reader(mshl).check`). The text is parsed with
+`parseData`, exactly as init reads it, so what is a word, a number or
+a record is the interpreter's answer. Positions come from a second
+walk: the lexer's tokens (`LineTokens`), matched to the parsed value
+item by item (`spans`); if they ever disagree the problems are kept
+and put at the text's start. Every unit file in the tree matches
+(`lib/units_test.zig`). Then: a key the record's shape does not have,
+with the nearest one that it does when one is within two edits and
+less than half the word (`esential` is `essential`, `args` is `arg`);
+a value of the wrong kind; a word outside its set (with its nearest);
+a number outside its range (`order`, `cores`); an address or a
+percentage not of its form (`allow`, `cpu`); a required key missing
+(`image`, `app`'s four, `certify`'s `root`). And the combinations init
+refuses or leaves out today, written down from `parseUnit`: a give
+with no `tag` (and no `secret`/`file`), or with nothing to give; a
+second source in a give (only the first, in init's order, is read); a
+give key read only beside a source (`pin`, `part`, `reset`, `class`,
+`protocol`, `clock` beside `unit`; `ro`/`names` beside `fs` or
+`session`; `mkdir` beside `fs`; `allow`/`port` beside `netview`;
+`index`, `unlock`, `control`, `prefs`, `alarms` not beside a secret or
+a file); `words` with no `script`; more than 20 gives; an `app` that
+`apps.Record.init` refuses (lengths, the unit's name); `hypervisor`
+granted in a session's unit file. What makes init refuse the file, or
+a give fail when the unit starts, is an error; the rest are warnings.
+Two things init accepts on purpose that a first table called mistakes:
+`{ tag: store }` alone (mshrun's), which init makes nothing of but the
+shell's `run` reads from the program's manifest as asking for the
+system store; and `introspect` in a session's unit (Activity's), which
+init grants only in an administrator's session, something no file can
+know. The table says both. The icon catalog (`ui.icons`, which init
+checks `app.icon` against) is lib/'s and is not checked.
+
+*How the Editor knows a document is a unit file.* By its path, as the
+document broker reports it: the Editor already learns each document's
+path relative to the home (`document.Client.title()`, what the tab
+strip shows), and `units.isUnitPath` looks for a `conf/units/`,
+`conf/session/` or `conf/sessiongui/` folder in it, at its start or
+after a `/`: the rule the lint goes by. No capability was added or
+widened. The Editor says which in the request (`check.Language`:
+`msh`, `unit`, or `session_unit` for the two session folders, where a
+session's init refuses what the system's grants); the checker never
+guesses from the text. A unit file is first checked as msh (stage A's
+parse errors), and only a text that parses has its keys checked.
+Without a path (an untitled tab) a document is msh.
+
+*Completion* (`Reader(mshl).placeAt`, answered by `complete.For(mshl)
+.unit`). A walk of the tokens up to the cursor with a stack of open
+records and lists, each knowing its shape (a `{` after `give: [` is a
+give), says whether the cursor is at a key's place (the record's keys,
+less those it already has, each with its summary: `Kind.key`) or a
+value's (the key's words: tags after `tag:`, images after `image:`,
+grants in `grant: [...]`, profiles, device kinds, displays, and `true`
+and `false` for a boolean: `Kind.value`), or nowhere (a comment, a
+string, a value with no closed set). Unit names after `unit:`,
+`after:`, `not_with:`, `instead:`, `trial:` are not offered: the
+checker holds nothing that lists them (its `programs` views list the
+stores' `img/` manifests, which are programs, not units; the units are
+the boot archive's `conf/units/` and a home's, and no view of either
+is the checker's), and none was given for this. Images are offered
+because they need no capability: `image:` takes exactly the build's
+`ImageId`, the set init accepts, not what a store holds. mshls
+completes a unit file (by its path) from the same function; hover and
+definition wait for stage D.
+
+*The drill* (`editor`, after stage B's part): a new tab saved from the
+Save dialog as `unitdrill/conf/units/probe.msh` (three folders made
+there, in the home, where no init reads them); `{`, `image: shell`,
+`esential: true` typed; the problem is `` `esential` is not a key of a
+unit file (init ignores it); did you mean `essential`? `` at 3:5; the
+line is cleared, `ess` offers `essential` (`key`), Tab takes it, `:
+true` clears the problem; saved and reopened, the digest is that of
+`{\n    image: shell\n    essential: true\n}`. Screendumps
+`editor-unit-problem.ppm`, `editor-unit-complete.ppm`.
+
+Lessons. A list that mirrors another drifts because nothing makes it
+fail: the lint's `unit_keys` matched init only because people kept it
+so. Making the names an enum built from the table, and the reverse a
+check over init's own text, turns both directions into build failures.
+A file can be accepted on purpose by a reader that is not init (the
+shell reads `give` from a manifest copied out of the unit file):
+"init ignores it" and "nobody reads it" are different findings, and
+the table has to know the second reader.
+
 The editor has **no filesystem view**. The session's `filepicker` unit owns
 its home view and draws Open/Save dialogs with folder browsing and filename
 entry. `shared/filepicker.zig` exposes a register/attach/open/save/save-as

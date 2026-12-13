@@ -16,8 +16,12 @@
 //!              after a catch-all that can never match
 //!   record     the same key twice in one literal
 //!   def        a `def` that shadows a builtin command
-//!   unit       under conf/units/, conf/session/ and conf/sessiongui/, keys the
-//!              unit loader does not know (it ignores them silently)
+//!   unit       under conf/units/, conf/session/ and conf/sessiongui/, the
+//!              unit table's checks (shared/units.zig, which init reads
+//!              its keys through): a key init does not read (it ignores
+//!              it silently), a value of the wrong kind or outside its
+//!              set, and what init refuses or leaves out; and a session
+//!              shell without the system store
 //!
 //! Usage: mshlint FILE...  |  mshlint --stdin [NAME]. Diagnostics are
 //! `path:line:col: message`; the exit code is 1 if there were any.
@@ -58,8 +62,9 @@ fn namesOf(comptime list: []const mshcomplete.Implicit) [list.len][]const u8 {
     return out;
 }
 
-/// The keys the unit loader (user/init.zig, `parseUnit`) reads.
-const unit_keys = [_][]const u8{ "image", "arg", "node", "cores", "budget", "grant", "give", "restart", "profiles", "after", "essential", "oneshot", "script", "certify", "run", "install", "partitions", "early", "once", "app", "named", "drill", "trial", "not_with", "display", "guard", "guard_note", "words", "instead" };
+/// A unit file is read as init reads it, by the unit table
+/// (shared/units.zig) the Editor's checker uses too.
+const Units = shared.units.Reader(mshl);
 
 pub const Binding = struct {
     name: []const u8,
@@ -629,19 +634,29 @@ const Linter = struct {
         }
     }
 
-    /// A unit file is one record; its keys are the loader's.
+    /// A unit file, read as init reads it: the unit table's problems,
+    /// placed by byte (the table's reading has its own positions, from
+    /// the interpreter's lexer), and the session shell's store.
     fn unitKeys(l: *Linter, root: c.TSNode) Error!void {
         const rec = firstRecord(root) orelse return l.report(root, "unit: a record expected", .{});
-        var i: u32 = 0;
-        while (i < ts.childCount(rec)) : (i += 1) {
-            const f = ts.child(rec, i);
-            if (!ts.is(f, "record_field")) continue;
-            const key = ts.text(l.src, ts.field(f, "key").?);
-            const bare = key[0 .. key.len - 1];
-            var known = false;
-            for (unit_keys) |k| known = known or std.mem.eql(u8, k, bare);
-            if (!known) try l.warn(f, "unit: `{s}` is not a key the unit loader reads", .{key});
-            if (std.mem.eql(u8, bare, "app")) try l.appKeys(f);
+        const problems = Units.check(l.a, l.src, .{ .session = shared.units.isSessionPath(l.path), .name = shared.units.nameOf(l.path) }) catch return error.OutOfMemory;
+        for (problems) |p| {
+            var line: u32 = 1;
+            var col: u32 = 1;
+            for (l.src[0..@min(p.start, l.src.len)]) |ch| {
+                if (ch == '\n') {
+                    line += 1;
+                    col = 1;
+                } else col += 1;
+            }
+            try l.diags.append(l.a, .{
+                .line = line,
+                .col = col,
+                .start = @intCast(p.start),
+                .end = @intCast(p.end),
+                .severity = if (p.severity == .err) .err else .warn,
+                .msg = try std.fmt.allocPrint(l.a, "unit: {s}", .{p.msg}),
+            });
         }
         try l.sessionShellStore(rec);
     }
@@ -667,29 +682,6 @@ const Linter = struct {
         if (!std.mem.eql(u8, ts.text(l.src, img), "shell")) return;
         if (give) |g| if (givesTag(l.src, g, "store")) return;
         try l.warn(img, "unit: a session's shell without the system store cannot run programs: give it `{{ tag: store, session: true }}`", .{});
-    }
-
-    fn appKeys(l: *Linter, field: c.TSNode) Error!void {
-        const value = ts.field(field, "value") orelse return;
-        if (!ts.is(value, "record")) return l.warn(value, "unit app: a metadata record expected", .{});
-        const allowed = shared.apps.metadata_keys;
-        var seen: [shared.apps.required]bool = @splat(false);
-        var i: u32 = 0;
-        while (i < ts.childCount(value)) : (i += 1) {
-            const entry = ts.child(value, i);
-            if (!ts.is(entry, "record_field")) continue;
-            const key = ts.text(l.src, ts.field(entry, "key").?);
-            const bare = key[0 .. key.len - 1];
-            var known = false;
-            for (allowed, 0..) |name, index| if (std.mem.eql(u8, bare, name)) {
-                known = true;
-                if (index < seen.len) seen[index] = true;
-            };
-            if (!known) try l.warn(entry, "unit app: `{s}` is not an application metadata key", .{key});
-        }
-        for (seen, 0..) |present, index| if (!present) {
-            try l.warn(value, "unit app: missing `{s}`", .{allowed[index]});
-        };
     }
 
     /// Whether a give list holds a record whose `tag:` is `tag`.
@@ -963,9 +955,6 @@ fn boundName(node: c.TSNode) ?c.TSNode {
     return null;
 }
 
-fn isUnitPath(path: []const u8) bool {
-    return std.mem.indexOf(u8, path, "conf/units/") != null or std.mem.indexOf(u8, path, "conf/session/") != null or std.mem.indexOf(u8, path, "conf/sessiongui/") != null;
-}
 
 /// What the lint knows about a file: its diagnostics, its scopes with
 /// their bindings, and every reference resolved. Everything is in the
@@ -1033,7 +1022,7 @@ pub fn analyze(a: std.mem.Allocator, path: []const u8, src: []const u8) Error!An
         for (script_names) |n| try top.add(a, n, .implicit, null, null);
         try l.collect(root, top);
         try l.check(root, top);
-        if (isUnitPath(path)) try l.unitKeys(root);
+        if (shared.units.isUnitPath(path)) try l.unitKeys(root);
     }
     std.mem.sort(Diag, l.diags.items, {}, struct {
         fn lt(_: void, x: Diag, y: Diag) bool {
@@ -1245,7 +1234,17 @@ test "unit files: the loader's keys" {
         \\
     );
     try std.testing.expectEqual(@as(usize, 1), diags.len);
-    try std.testing.expectEqualStrings("unit: `args:` is not a key the unit loader reads", diags[0].msg);
+    try std.testing.expectEqualStrings("unit: `args` is not a key of a unit file (init ignores it); did you mean `arg`?", diags[0].msg);
+    try std.testing.expectEqual(@as(u32, 2), diags[0].line);
+    try std.testing.expectEqual(@as(u32, 14), diags[0].col);
+    // The table's kinds and closed sets: a wrong kind, a word outside
+    // its set, a give's key, each a warning or (a refusal) an error.
+    const more = try lint(arena.allocator(), "boot/conf/units/x.msh", "{ image: fss, essential: 1, give: [{ tag: viwe, fs: \"\" }] }\n");
+    try std.testing.expectEqual(@as(usize, 3), more.len);
+    try std.testing.expectEqualStrings("unit: `fss` is not an image in the boot archive (init refuses the unit file); did you mean `fs`?", more[0].msg);
+    try std.testing.expect(more[0].severity == .err);
+    try std.testing.expectEqualStrings("unit: `essential` takes `true` or `false`; init ignores it", more[1].msg);
+    try std.testing.expectEqualStrings("unit: `viwe` is not a capability tag (init does not make this give); did you mean `view`?", more[2].msg);
     const none = try lint(arena.allocator(), "boot/scripts/x.msh", "{ image: fs, args: 1 }\n");
     try std.testing.expectEqual(@as(usize, 0), none.len);
 }
@@ -1270,8 +1269,8 @@ test "application metadata unit keys are explicit and required" {
     try std.testing.expectEqual(@as(usize, 0), good.len);
     const bad = try lint(arena.allocator(), "boot/conf/units/editor.msh", "{ image: medit, app: { name: Editor, description: \"Edit text\", icon: file, windo: Editor } }\n");
     try std.testing.expectEqual(@as(usize, 2), bad.len);
-    try std.testing.expectEqualStrings("unit app: `windo:` is not an application metadata key", bad[1].msg);
-    try std.testing.expectEqualStrings("unit app: missing `window`", bad[0].msg);
+    try std.testing.expectEqualStrings("unit: `app` needs `window` (init refuses the unit file without it)", bad[0].msg);
+    try std.testing.expectEqualStrings("unit: `windo` is not a key of `app` (init refuses the unit file); did you mean `window`?", bad[1].msg);
 }
 
 test "analysis: references resolve, scopes nest, names are visible" {

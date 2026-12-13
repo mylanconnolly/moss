@@ -2948,6 +2948,7 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     defer gpa.free(after);
     if (!try waitLogN(log_path, after, 1, "an edit made around the checker's fault was lost", spec, polls)) return false;
     if (!try editorCompletion(spec, log_path, polls, &q)) return false;
+    if (!try editorUnitFile(spec, log_path, polls, &q)) return false;
     // Cmd-W closes one document; the remaining clean tabs stay in the same
     // process until Shift-Cmd-W explicitly closes the complete window.
     if (!q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}")) return false;
@@ -3045,6 +3046,59 @@ fn editorCompletion(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !boo
     const digest_line = try std.fmt.allocPrint(gpa, "editor: digest {s}", .{std.fmt.bytesToHex(sum, .lower)});
     defer gpa.free(digest_line);
     return try waitLogN(log_path, digest_line, 1, "the completed document's bytes differed after reopening", spec, polls);
+}
+
+/// A unit file in the Editor (ROADMAP's queued item 4, stage C): saved
+/// under a `conf/units/` folder (made from the Save dialog, inside the
+/// home where no init reads it), it is checked and completed against the
+/// unit table: a misspelt key is a problem naming the key meant, the key
+/// is taken from the popup, the problem goes, and the document saved and
+/// reopened has the bytes typed.
+fn editorUnitFile(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    const base = readLog(log_path);
+    const saves = countOccurrences(base, "chooser: save dialog");
+    const opens = countOccurrences(base, "chooser: open dialog");
+    const tabs = countOccurrences(base, "editor: tab ");
+    const folders = countOccurrences(base, "chooser: folder created");
+    if (!q.chord("meta_l", "n")) return false;
+    if (!try waitLogN(log_path, "editor: tab ", tabs + 1, "Cmd-N did not open a tab for the unit file", spec, polls)) return false;
+    if (!q.chord("meta_l", "s")) return false;
+    if (!try waitLogN(log_path, "chooser: save dialog", saves + 1, "the unit file did not ask where to save", spec, polls)) return false;
+    // unitdrill/conf/units: each folder is New Folder (back one stop from
+    // the name), its name, Enter; the dialog is then inside it.
+    for ([_][]const u8{ "unitdrill", "conf", "units" }, 1..) |name, k| {
+        if (!q.chord("shift", "tab") or !q.sendKey("ret") or !q.typeText(name) or !q.sendKey("ret")) return false;
+        if (!try waitLogN(log_path, "chooser: folder created", folders + k, "the Save dialog did not make the unit file's folder", spec, polls)) return false;
+    }
+    if (!q.chord("meta_l", "a") or !q.typeText("probe.msh") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "editor: saved unitdrill/conf/units/probe.msh bytes=0", 1, "the unit file did not save under conf/units", spec, polls)) return false;
+    // `{` pairs itself and Enter opens the block: four spaces a line.
+    const zeros = countOccurrences(readLog(log_path), "editor: problems 0 probe.msh");
+    if (!q.typeText("{") or !q.sendKey("ret") or !q.typeText("image: shell") or !q.sendKey("ret") or !q.typeText("esential: true")) return false;
+    if (!try waitLogN(log_path, "editor: problems 1 first=3:5 `esential` is not a key of a unit file (init ignores it); did you mean `essential`?", 1, "a misspelt key in a unit file was not a problem naming the key meant", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-unit-problem.ppm");
+    // The line again, its key from the popup.
+    if (!q.chord("shift", "home") or !q.sendKey("backspace") or !q.typeText("ess")) return false;
+    if (!try waitLogN(log_path, "editor: completion open 1 first=essential:key prefix=ess", 1, "`ess` in a unit file did not offer the key `essential`", spec, polls)) return false;
+    _ = q.screendump(check_dir ++ "/editor-unit-complete.ppm");
+    if (!q.sendKey("tab")) return false;
+    if (!try waitLogN(log_path, "editor: completion accepted essential key", 1, "Tab did not take the key `essential`", spec, polls)) return false;
+    if (!q.typeText(": true")) return false;
+    if (!try waitLogN(log_path, "editor: problems 0 probe.msh", zeros + 1, "the unit file's problem did not go once the key was right", spec, polls)) return false;
+    if (!q.chord("meta_l", "s")) return false;
+    const final = "{\n    image: shell\n    essential: true\n}";
+    const saved = try std.fmt.allocPrint(gpa, "editor: saved unitdrill/conf/units/probe.msh bytes={d}", .{final.len});
+    defer gpa.free(saved);
+    if (!try waitLogN(log_path, saved, 1, "the unit file did not save what was typed", spec, polls)) return false;
+    if (!q.chord("meta_l", "o")) return false;
+    if (!try waitLogN(log_path, "chooser: open dialog", opens + 1, "the unit file could not be reopened", spec, polls)) return false;
+    // The Open dialog starts at the home: the path from there.
+    if (!q.chord("meta_l", "a") or !q.typeText("unitdrill/conf/units/probe.msh") or !q.sendKey("ret")) return false;
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(final, &sum, .{});
+    const digest_line = try std.fmt.allocPrint(gpa, "editor: digest {s}", .{std.fmt.bytesToHex(sum, .lower)});
+    defer gpa.free(digest_line);
+    return try waitLogN(log_path, digest_line, 1, "the unit file's bytes differed after reopening", spec, polls);
 }
 
 /// Poll until the Editor's latest `editor: ink syntax=S colours=N TITLE`

@@ -391,15 +391,33 @@ token needs its `Leaf.Kind` and a `needSpace` rule, and a test in
 `tools/mshfmt.zig`; a new binding form or scope needs `collect`/`check`
 in `tools/mshlint.zig`, and the server's hover/definition/completion
 follow from its `Analysis` — a new binding kind needs a line in
-`describe`). Two lists in the lint mirror the OS: the
-implicit names a block gets (`it`, `in`, `acc`, `req` — a host that
-calls a block with new names adds them) and the unit keys
-`user/init.zig`'s `parseUnit` reads (a new key is added there and in
-`unit_keys`, or every unit using it lints as a typo). The `app:` record's
-keys are not a third list: the lint imports `shared.apps.metadata_keys`
-(the tools link the shared module for the host), so a new metadata key
-goes there once, with `required` counting the leading ones a record
-must carry. A settings record for a
+`describe`). The implicit names a block gets (`it`, `in`, `acc`, `req`) are
+`lib/complete.zig`'s list, which the lint and mshls read: a host that
+calls a block with new names adds them there.
+
+**Adding a unit file key** is the table first, then init. Every key a
+unit file may have, the kind of value it takes, its closed set of words
+(if any), a one-line summary and what init does with a value it cannot
+use are `shared/units.zig` (`unit` for the top level, `give`, `app`,
+`budget`, `restart`, `certify` for the records in it). Init reads every
+key through accessors that take the table's names (`unitKey(r,
+.image)`, `giveKey(gr, .unit)` ...: enums made from the table), and a
+comptime check over init's own source fails its build when the table
+has a name init never reads, or when `parseUnit` reads one by a bare
+string. So: add the key to the table (with its kind, summary, words and
+`wrong`), then read it in `parseUnit` through the accessor; the lint
+(`tools/mshlint.zig`), the Editor's checker (`user/mshcheck.zig`) and
+mshls check and complete it from then on with nothing more. A new
+closed set made from an enum (`CapTag`, `ImageId`, `BootProfile`,
+`DeviceKind`) follows the enum by itself; `display:`'s words are held
+to `lib/bootflags.zig`'s `displays` by init's check, and `app:`'s keys
+to `shared.apps.metadata_keys` by the table's (a new metadata key goes
+there and in `units.app`, with `required` counting the leading ones a
+record must carry). `zig build test` checks every unit file under
+`boot/conf/` against the table (`lib/units_test.zig`), and `zig build
+lint-test` lints them.
+
+A settings record for a
 service is a `.msh` file under `boot/conf/` named in `build.zig`'s
 archive list and given to the unit with `{ tag: buf, shm: 1 }` and
 `{ file: conf/name.msh }` (`setup.data()` is its text; parse it with

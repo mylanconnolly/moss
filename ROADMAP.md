@@ -242,19 +242,32 @@ no 3D GPU work yet):
    pages' summaries (`lib/cmdindex.zig`, written by `cmdref`); names in
    scope from the lexer; programs through a names-only store view
    (`programs`); the checker's call moved to a worker thread, and a
-   dead checker asked for again (`again`). Stages left, in order:
-   **C** unit files (the key list and refusals of `parseUnit` made a
-   shared table, checked in the Editor for `conf/units`/
-   `conf/sessiongui` documents and by mshlint; `complete.Context.field`
-   and `Kind.key` are the seam for completing their keys and record
-   fields); **D** the deeper lints and the unified lint library, with
+   dead checker asked for again (`again`). **Stage C done 2026-12-12**
+   (Landed: "The Editor knows unit files"): one table of what a unit
+   file may say (`shared/units.zig`) that init reads every key through
+   (its build fails when the two differ, either way), that mshlint
+   checks with in place of its own list, and that the Editor's checker
+   checks and completes unit files from (a document in a `conf/units/`,
+   `conf/session/` or `conf/sessiongui/` folder, by the path the broker
+   reports; the request says so); mshls completes their keys too. Stage
+   left: **D** the deeper lints and the unified lint library, with
    tools/mshlint.zig moved onto it (it runs on tree-sitter today, which
-   does not run inside moss), and mshls's hover and definition with it.
+   does not run inside moss), and mshls's hover and definition with it
+   (a unit key's summary on hover belongs there).
    Left from B: the shell completes from the line only (not the
    session's own `def`s and `let`s, which live in its interpreter);
    record fields after `$r.`; a checker that hangs is said after 4 s
    but holds the worker until it is stopped (no way for the Editor to
    stop it: that is init's, and its `again` end asks for nothing else).
+   Left from C: unit names after `unit:`, `after:`, `not_with:`,
+   `instead:` are not completed (nothing the checker holds lists the
+   units, and no capability was given for it); the icon catalog init
+   checks `app.icon` against is lib/'s and not in the table; the
+   checker is not told a unit file's name, so the Editor does not check
+   that an `app:` unit's name fits its record (the lint does); the
+   shell's `run` reads `grant`, `give` and `arg` from a program's
+   manifest (copied from its unit file) by its own rules, not the
+   table's.
 5. The Pi shows only 1920×1080 on a 4K monitor (the firmware's framebuffer,
    by hypothesis); real modes come with the display-controller driver.
 6. Drills at 1.0× text scale as routine: the Pi runs 1.0× at 1920×1080 and
@@ -6373,6 +6386,44 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The Editor knows unit files (2026-12-12).** Queued item 4,
+  stage C, as the owner decided: one shared key list and set of
+  refusals for init's `parseUnit`, the lint and the Editor.
+  `shared/units.zig` describes every key of a unit file and of the
+  records in it (`give`, `app`, `budget`, `restart`, `certify`): its
+  kind, a one-line summary, its closed set of words (tags, images,
+  boot profiles and device kinds from their enums; grants; displays,
+  held to `lib/bootflags.zig`), and what init does with a value it
+  cannot use (refuse the file, drop or fail the give, read on without
+  it). Init reads every key through accessors whose names are an enum
+  made from the table, and a comptime check over its own source fails
+  its build when the table has a key init never reads or `parseUnit`
+  reads one by a bare string; init's behaviour is unchanged (a key it
+  does not know it still ignores without a word). `Reader(mshl)` checks
+  a text as init reads it (`parseData`, with positions from a lexer
+  walk matched to the value): an unknown key with the nearest one
+  (`esential` is `essential`), a wrong kind, a word outside its set,
+  and the combinations `parseUnit` refuses or leaves out, each an
+  error where init refuses and a warning where it reads on. mshlint
+  uses it in place of `unit_keys` and its `app:` check; the Editor
+  tells its checker a document is a unit file by its path
+  (`check.Language.unit`/`session_unit`), and the checker adds the
+  table's problems to stage A's and completes keys (less those
+  present) and words with the table's lines (`Kind.key`, `Kind.value`);
+  mshls completes the same. No capability added. Found on the way, two
+  things the tree does on purpose that a stricter reading called
+  mistakes, now said in the table: mshrun's `{ tag: store }` (the
+  shell's `run` reads it; init makes nothing of it) and `introspect`
+  in a session unit (honoured in an administrator's session). No unit
+  file under `boot/` had a mistake by the table. Tests: the table, the
+  checks (unknown key and its suggestion, kinds, closed sets, a nested
+  give, `app:`, a session's grants), completion, `unread`, and every
+  unit file in the tree checked clean (`lib/units_test.zig`); mshlint
+  and mshls tests; the `editor` drill saves `unitdrill/conf/units/
+  probe.msh`, sees a misspelt key named with the right one, takes the
+  key from the popup and reopens the bytes. DESIGN, "The Editor knows
+  unit files".
 
 - ✅ **The Editor completes msh (2026-12-12).** Queued item 4, stage
   B, as the owner decided: proactive, every command tagged by family,

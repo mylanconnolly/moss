@@ -15,6 +15,8 @@ pub const dt = @import("dt");
 pub const picker = @import("filepicker.zig");
 pub const check = @import("check.zig");
 pub const apps = @import("apps.zig");
+/// What a unit file may say: init, the lint and the Editor read it.
+pub const units = @import("units.zig");
 pub const menus = @import("menus.zig");
 pub const keyboard = @import("keyboard.zig");
 pub const display = @import("display.zig");
@@ -23,6 +25,7 @@ pub const js = @import("js.zig");
 test {
     _ = picker;
     _ = apps;
+    _ = units;
     _ = menus;
     _ = keyboard;
     _ = display;

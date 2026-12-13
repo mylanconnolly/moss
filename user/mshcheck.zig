@@ -1,6 +1,10 @@
 //! mshcheck — reads a copy of a document's text and says what is wrong
 //! with it as msh (`mshl.check`), or what could be written at a place in
-//! it (`lib/complete.zig`), for the Editor. It is its own domain so that
+//! it (`lib/complete.zig`), for the Editor. A document the Editor says is
+//! a unit file (`Language.unit`, by its path) is also checked against the
+//! unit table (`shared.units`: keys init does not read, values of the
+//! wrong kind or outside their set) and completes from it (keys, tags,
+//! images, grants, booleans). It is its own domain so that
 //! whatever the reading meets cannot cost an unsaved edit: the text the
 //! Editor is holding lives only in the Editor's domain (the document
 //! service keeps nothing between saves), and before this the parse would
@@ -28,6 +32,7 @@ const boot = @import("boot.zig");
 const fsc = @import("fsclient.zig");
 const proto = shared.check;
 const C = ml.complete.For(mshl);
+const Units = shared.units.Reader(mshl);
 
 /// The parse nests by recursion: 64 levels cost 128 KB in a ReleaseSafe
 /// build and five times that in Debug (mshl's host test measures it).
@@ -75,16 +80,21 @@ fn faultOnPurpose(what: []const u8) void {
 }
 
 /// Check the client's text and write the records. The answer, or why not.
-fn checkText(c: *Client, len: usize) union(enum) { done: struct { count: usize, more: bool }, refused: proto.Error } {
+fn checkText(c: *Client, len: usize, lang: proto.Language) union(enum) { done: struct { count: usize, more: bool }, refused: proto.Error } {
     if (len > proto.text_max) return .{ .refused = .too_large };
     const buf: [*]u8 = @ptrFromInt(c.va);
     const text = buf[0..len];
     if (fault_drill and std.mem.indexOf(u8, text, "#!fault-drill") != null) faultOnPurpose("checking");
     var fba = std.heap.FixedBufferAllocator.init(&arena_mem);
-    const problems = mshl.check(fba.allocator(), text) catch |e| switch (e) {
+    var problems = mshl.check(fba.allocator(), text) catch |e| switch (e) {
         error.OutOfMemory => return .{ .refused = .out_of_memory },
         else => return .{ .refused = .bad_request },
     };
+    // A unit file that reads as msh is then read as init reads it. Its
+    // parse errors come first: what does not parse has no keys to check.
+    if (lang.isUnit() and problems.len == 0) {
+        problems = Units.check(fba.allocator(), text, .{ .session = lang == .session_unit }) catch return .{ .refused = .out_of_memory };
+    }
     const out: [*]proto.Record = @ptrCast(@alignCast(buf + proto.records_at));
     const n = @min(problems.len, proto.max_records);
     for (problems[0..n], 0..) |p, i| {
@@ -189,14 +199,20 @@ const Completed = union(enum) {
 
 /// What could be written at `cursor` in the client's text: candidates,
 /// best first, written as records.
-fn completeText(c: *Client, len: usize, cursor: usize) Completed {
+fn completeText(c: *Client, len: usize, cursor: usize, lang: proto.Language) Completed {
     if (len > proto.text_max or cursor > len) return .{ .refused = .too_large };
     const buf: [*]u8 = @ptrFromInt(c.va);
     const text = buf[0..len];
     if (fault_drill and std.mem.indexOf(u8, text, "#!fault-complete") != null) faultOnPurpose("completing");
-    const progs = listPrograms();
     var fba = std.heap.FixedBufferAllocator.init(&arena_mem);
-    const r = C.complete(fba.allocator(), text, cursor, .{ .programs = progs, .max = proto.max_candidates }) catch return .{ .refused = .out_of_memory };
+    // A unit file completes from the unit table alone: its keys and the
+    // words they take. Unit names (`unit:`, `after:`) are not offered:
+    // nothing this domain holds lists them (DESIGN, "The Editor knows
+    // unit files").
+    const r = if (lang.isUnit())
+        C.unit(fba.allocator(), text, cursor, shared.units, .{ .max = proto.max_candidates }) catch return .{ .refused = .out_of_memory }
+    else
+        C.complete(fba.allocator(), text, cursor, .{ .programs = listPrograms(), .max = proto.max_candidates }) catch return .{ .refused = .out_of_memory };
     const out: [*]proto.Candidate = @ptrCast(@alignCast(buf + proto.records_at));
     for (r.items, 0..) |cand, i| {
         var rec: proto.Candidate = .{ .label = undefined, .doc = undefined, .label_len = 0, .doc_len = 0, .kind = @intFromEnum(cand.kind), .family = cand.family };
@@ -293,11 +309,11 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                     fail(chan_h, .no_buffer);
                     continue;
                 }
-                if (q.lang != @intFromEnum(proto.Language.msh)) {
+                const lang = std.enums.fromInt(proto.Language, q.lang) orelse {
                     fail(chan_h, .unknown_language);
                     continue;
-                }
-                switch (checkText(c, q.len)) {
+                };
+                switch (checkText(c, q.len, lang)) {
                     .done => |d| _ = usys.replyTyped(proto.Resp, chan_h, .{ .checked = .{ .count = d.count, .more = @intFromBool(d.more) } }, 0),
                     .refused => |why| fail(chan_h, why),
                 }
@@ -311,11 +327,11 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                     fail(chan_h, .no_buffer);
                     continue;
                 }
-                if (q.lang != @intFromEnum(proto.Language.msh)) {
+                const lang = std.enums.fromInt(proto.Language, q.lang) orelse {
                     fail(chan_h, .unknown_language);
                     continue;
-                }
-                switch (completeText(c, q.len, q.cursor)) {
+                };
+                switch (completeText(c, q.len, q.cursor, lang)) {
                     .done => |d| _ = usys.replyTyped(proto.Resp, chan_h, .{ .completed = .{
                         .count = d.count,
                         .total = proto.packTotal(d.total, @intFromEnum(d.context)),

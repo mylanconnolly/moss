@@ -5,7 +5,8 @@ pub const running: u32 = 1;
 pub const dock: u32 = 2;
 /// The `app:` record's vocabulary. The first `required` are what a
 /// record must carry for init to admit it (`Record.init`); the rest are
-/// optional. The lint checks unit files against this same list.
+/// optional. The unit table (units.zig) holds `app:` to this same list,
+/// for init, the lint and the Editor.
 pub const metadata_keys = [_][]const u8{ "name", "description", "icon", "window", "dock", "order" };
 pub const required = 4;
 pub fn knownKey(key: []const u8) bool {

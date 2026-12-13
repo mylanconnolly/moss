@@ -61,8 +61,21 @@ pub const records_at: usize = text_max;
 const answer_bytes: usize = @max(max_records * @sizeOf(Record), max_candidates * @sizeOf(Candidate));
 pub const buf_pages: u64 = (text_max + answer_bytes + 4095) / 4096;
 
-/// The language a text is checked as. Only msh so far.
-pub const Language = enum(u64) { msh = 1 };
+/// The language a text is checked as: msh, or a unit file (msh data
+/// that init reads, checked and completed against shared/units.zig as
+/// well). Which one a document is, is the Editor's to say, from the
+/// document's path (`units.isUnitPath`); the checker never guesses from
+/// the text. A session's unit file is told apart (`session_unit`): a
+/// session's init refuses what the system's grants.
+pub const Language = enum(u64) {
+    msh = 1,
+    unit = 2,
+    session_unit = 3,
+
+    pub fn isUnit(l: Language) bool {
+        return l == .unit or l == .session_unit;
+    }
+};
 
 pub const Req = union(enum(u64)) {
     /// -> registered (+ a channel badged for this client).

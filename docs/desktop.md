@@ -267,6 +267,20 @@ click on a line takes it. Anything else you type goes into the
 document as ever and the list narrows to match; when what you have
 typed is already the whole name, Enter and Tab are the document's.
 
+A unit file (a `.msh` document in a `conf/units/`, `conf/session/` or
+`conf/sessiongui/` folder) is checked and completed as what it is: a
+key the system does not read is a problem that names the key you
+probably meant (`esential` is `essential`), and so is a value of the
+wrong kind (`essential: yes`) or one that is not among those a key
+takes (an image the system does not have, a capability tag that does
+not exist). An error is what makes the system refuse the unit file; a
+warning is what it reads but leaves out. Completion offers the keys
+of the record the caret is in (a give's keys inside a give), each with
+a line saying what it does, and the words a key takes: capability
+tags after `tag:`, images after `image:`, grants in `grant: [...]`,
+`true` and `false`. Unit names (after `unit:` or `after:`) are not
+offered.
+
 Checking and completion are done by a program of their own (the msh
 checker), which is lent a copy of the text. If it ever fails, your
 typing and your unsaved changes are not touched: the Editor says that

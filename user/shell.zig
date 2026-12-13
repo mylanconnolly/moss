@@ -952,7 +952,7 @@ fn edComplete(_: *anyopaque, before: []const u8, word: []const u8, first: bool, 
                 for (r.items) |c| n = addCandidate(out, lens, n, c.label, "", lead, false);
                 return n;
             },
-            .none, .argument, .field => {},
+            .none, .argument, .field, .key, .value => {},
         } else |_| {}
     }
     var slash: ?usize = null;

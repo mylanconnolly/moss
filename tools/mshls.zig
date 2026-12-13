@@ -22,6 +22,7 @@ const mshlint = @import("mshlint");
 const mshfmt = @import("mshfmt");
 const mshl = @import("mshl");
 const mshcomplete = @import("mshcomplete");
+const shared = @import("shared");
 const Complete = mshcomplete.For(mshl);
 const json = std.json;
 
@@ -83,6 +84,8 @@ const symbol_variable = 13;
 const completion_function = 3;
 const completion_variable = 6;
 const completion_module = 9;
+const completion_property = 10;
+const completion_enum_member = 20;
 const completion_keyword = 14;
 
 const Capabilities = struct {
@@ -325,14 +328,18 @@ pub const Server = struct {
         // The library the Editor and the shell complete with: by where the
         // cursor is (a command, after `$`, ...), from the lexer, so a
         // line being typed that does not parse yet still completes.
-        const r = try Complete.complete(a, d.text, at, .{});
+        // A unit file (by its path, as the lint takes it) completes from
+        // the unit table: its keys and the words they take.
+        const r = if (shared.units.isUnitPath(d.uri)) try Complete.unit(a, d.text, at, shared.units, .{}) else try Complete.complete(a, d.text, at, .{});
         var out: std.ArrayList(CompletionItem) = .empty;
         for (r.items) |c| try out.append(a, .{
             .label = c.label,
             .kind = switch (c.kind) {
                 .keyword => completion_keyword,
                 .builtin, .command, .function => completion_function,
-                .variable, .key => completion_variable,
+                .variable => completion_variable,
+                .key => completion_property,
+                .value => completion_enum_member,
                 .program => completion_module,
             },
             .detail = if (c.kind == .command and c.family < mshcomplete.index.families.len) mshcomplete.index.families[c.family] else if (c.kind == .builtin) (if (mshl.builtinSignature(c.label)) |sig| mshl.signatureText(a, c.label, sig) catch "builtin" else "builtin") else c.kind.word(),
@@ -583,6 +590,18 @@ test "hover, definition, symbols and completion from the scopes" {
         map_doc = it.object.get("documentation").?.string;
     };
     try testing.expectEqualStrings("Make a new list by doing something to every item.", map_doc.?);
+}
+
+test "completion in a unit file: its keys, from the unit table" {
+    var h = Harness.init();
+    defer h.deinit();
+    const uri = "file:///boot/conf/units/probe.msh";
+    _ = try h.open(uri, "{\n  image: shell\n  ess\n}\n");
+    const items = (try h.at(1, "textDocument/completion", uri, 2, 5)).array.items;
+    try testing.expect(items.len > 0);
+    try testing.expectEqualStrings("essential", items[0].object.get("label").?.string);
+    try testing.expectEqual(@as(i64, completion_property), items[0].object.get("kind").?.integer);
+    try testing.expect(items[0].object.get("documentation") != null);
 }
 
 test "formatting: one edit, or none when the text is already formatted" {

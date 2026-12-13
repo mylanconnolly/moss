@@ -243,6 +243,16 @@ fn markRoom() usize {
 fn diagnosing() bool {
     return active.lines.syntax == .msh;
 }
+/// What the checker is to read the tab's text as: a unit file when the
+/// document's path (as the broker reports it, relative to the home) is in
+/// a unit folder (`conf/units/`, `conf/sessiongui/` ...), the rule the
+/// lint goes by; msh otherwise. The checker is told, never left to guess.
+fn languageOf(tab: *const Tab) shared.check.Language {
+    const d = tab.doc orelse return .msh;
+    const path = d.title();
+    if (!shared.units.isUnitPath(path)) return .msh;
+    return if (shared.units.isSessionPath(path)) .session_unit else .unit;
+}
 fn diagInk(sev: ml.diag.Severity) u32 {
     return if (sev == .err) wf.pal.diag_err else wf.pal.diag_warn;
 }
@@ -330,7 +340,7 @@ fn runCheck() void {
     const text = tab.ed.contentAlloc(pool.allocator()) catch return;
     defer pool.allocator().free(text);
     tab.checked_edits = tab.lines.edits;
-    const seq = checker.submit(.check, text, 0) orelse {
+    const seq = checker.submit(.check, languageOf(tab), text, 0) orelse {
         tab.marks.clear();
         status("This document is too large to check.");
         return;
@@ -528,7 +538,7 @@ fn sendCompletion() void {
     if (!completing()) return;
     const text = active.ed.contentAlloc(pool.allocator()) catch return;
     defer pool.allocator().free(text);
-    const seq = checker.submit(.complete, text, offsetOf(active, active.ed.cursor)) orelse return;
+    const seq = checker.submit(.complete, languageOf(active), text, offsetOf(active, active.ed.cursor)) orelse return;
     comp_req = .{ .seq = seq, .tab = active, .explicit = complete_explicit };
     complete_explicit = false;
 }

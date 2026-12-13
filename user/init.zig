@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const unit_table = shared.units;
 const ui = @import("mosslib").ui;
 const usys = @import("usys.zig");
 const loader = @import("loader.zig");
@@ -58,7 +59,7 @@ const spawner: u64 = @bitCast(shared.Handle{ .slot = 2, .generation = 1 });
 
 // Includes lazy GUI services as well as the drill profiles in the archive.
 const max_units = 256;
-const max_gives = 20;
+const max_gives = unit_table.max_gives;
 
 const GiveKind = enum { unit, device, shm, secret, file, file_cap, view, netview, pin, clock, reset, part, usb_class, root, bootpart, self_init, session_cap };
 
@@ -118,11 +119,11 @@ const Give = struct {
 /// that read none of them, and a passphrase meant for unattended boots
 /// was handed over on every boot: 2026-12-02, found on the Pi.)
 fn giveConditions(give: *Give, gr: anytype) void {
-    if (gr.get("optional")) |ov| give.optional = ov.asBool();
-    if (gr.get("unattended")) |ov| give.when_unattended = ov.asBool();
-    give.only = profileMask(gr.get("profiles"));
-    give.except = profileMask(gr.get("except"));
-    if (gr.get("late")) |lv| give.late = lv.asBool();
+    if (giveKey(gr, .optional)) |ov| give.optional = ov.asBool();
+    if (giveKey(gr, .unattended)) |ov| give.when_unattended = ov.asBool();
+    give.only = profileMask(giveKey(gr, .profiles));
+    give.except = profileMask(giveKey(gr, .except));
+    if (giveKey(gr, .late)) |lv| give.late = lv.asBool();
 }
 
 /// A list of boot profile names as a bit per shared.BootProfile.
@@ -469,40 +470,80 @@ fn loadUnits() void {
     }
 }
 
+// A unit file's keys are read through the table (shared/units.zig) and
+// nowhere else: each accessor takes only a name the table has, and the
+// check below fails this build when the table has a name never read here
+// (a key the lint and the Editor would accept and init would ignore).
+fn unitKey(r: mshl.Record, comptime k: unit_table.Unit) ?Value {
+    return r.get(@tagName(k));
+}
+fn giveKey(r: mshl.Record, comptime k: unit_table.Give) ?Value {
+    return r.get(@tagName(k));
+}
+fn appKey(r: mshl.Record, comptime k: unit_table.App) ?Value {
+    return r.get(@tagName(k));
+}
+fn budgetKey(r: mshl.Record, comptime k: unit_table.Budget) ?Value {
+    return r.get(@tagName(k));
+}
+fn restartKey(r: mshl.Record, comptime k: unit_table.Restart) ?Value {
+    return r.get(@tagName(k));
+}
+fn certifyKey(r: mshl.Record, comptime k: unit_table.Certify) ?Value {
+    return r.get(@tagName(k));
+}
+comptime {
+    @setEvalBranchQuota(20_000_000);
+    const src = @embedFile("init.zig");
+    for (.{ .{ unit_table.Unit, "unitKey" }, .{ unit_table.Give, "giveKey" }, .{ unit_table.App, "appKey" }, .{ unit_table.Budget, "budgetKey" }, .{ unit_table.Restart, "restartKey" }, .{ unit_table.Certify, "certifyKey" } }) |pair| {
+        if (unit_table.unread(pair[0], src, pair[1])) |missing| @compileError("the unit table (shared/units.zig) has `" ++ missing ++ "`, which init never reads through " ++ pair[1]);
+    }
+    // And the reverse: the unit parser reads no key by a bare string.
+    for ([_][2][]const u8{ .{ "fn giveConditions(", "\n}\n" }, .{ "fn parseUnit(", "\nfn str(" } }) |region| {
+        const from = std.mem.indexOf(u8, src, region[0]).?;
+        const to = std.mem.indexOfPos(u8, src, from, region[1]).?;
+        if (std.mem.indexOf(u8, src[from..to], ".get(\"") != null) @compileError("a unit file key read by a bare string in " ++ region[0] ++ "...): read it through the unit table's accessors");
+    }
+    // `display:`'s words are the displays a boot may choose.
+    const bootflags = @import("mosslib").bootflags;
+    std.debug.assert(unit_table.displays.words.len == bootflags.displays.len);
+    for (unit_table.displays.words, bootflags.displays) |w, d| std.debug.assert(std.mem.eql(u8, w.name, d));
+}
+
 fn parseUnit(name: []const u8, v: Value) ?Unit {
     if (v != .record) return null;
     const r = v.record;
-    const image_name = str(r.get("image")) orelse return null;
+    const image_name = str(unitKey(r, .image)) orelse return null;
     const image = std.meta.stringToEnum(shared.ImageId, image_name) orelse return null;
     var u: Unit = .{ .name = name, .image = image };
-    if (r.get("app")) |app| {
+    if (unitKey(r, .app)) |app| {
         if (app != .record) return null;
         for (app.record.keys) |key| if (!shared.apps.knownKey(key)) return null;
-        const pinned = if (app.record.get("dock")) |value| blk: {
+        const pinned = if (appKey(app.record, .dock)) |value| blk: {
             if (value != .bool) return null;
             break :blk value.bool;
         } else false;
-        const order = if (app.record.get("order")) |value| blk: {
+        const order = if (appKey(app.record, .order)) |value| blk: {
             const number = int(value) orelse return null;
             if (number < 0 or number > 65535) return null;
             break :blk @as(u32, @intCast(number));
         } else @as(u32, 1000);
-        const icon = str(app.record.get("icon")) orelse return null;
+        const icon = str(appKey(app.record, .icon)) orelse return null;
         if (ui.icons.parse(icon) == null) return null; // a catalog name (lib/ui/icons)
-        u.app = shared.apps.Record.init(name, str(app.record.get("name")) orelse return null, str(app.record.get("description")) orelse return null, icon, str(app.record.get("window")) orelse return null, pinned, order) orelse return null;
+        u.app = shared.apps.Record.init(name, str(appKey(app.record, .name)) orelse return null, str(appKey(app.record, .description)) orelse return null, icon, str(appKey(app.record, .window)) orelse return null, pinned, order) orelse return null;
     }
-    if (r.get("arg")) |a| u.arg = @intCast(int(a) orelse 0);
+    if (unitKey(r, .arg)) |a| u.arg = @intCast(int(a) orelse 0);
     // `node: boot`: the program's node id is the boot's — arg becomes
     // role | node << 8 (netsvc's and fabsvc's shape), and a certify
     // block names this node.
     var node_boot = false;
-    if (r.get("node")) |nd| {
+    if (unitKey(r, .node)) |nd| {
         if (nd == .str and std.mem.eql(u8, nd.str, "boot")) {
             node_boot = true;
             u.arg = (u.arg & 0xff) | (nodeId() << 8);
         }
     }
-    if (r.get("cores")) |cs| {
+    if (unitKey(r, .cores)) |cs| {
         if (cs == .list) {
             for (cs.list) |c| {
                 if (int(c)) |n| {
@@ -511,12 +552,12 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             }
         }
     }
-    if (r.get("budget")) |b| {
+    if (unitKey(r, .budget)) |b| {
         if (b == .record) {
-            if (b.record.get("kobj")) |k| u.kobj_kb = @intCast(@divTrunc(int(k) orelse 0, 1024));
-            if (b.record.get("user")) |k| u.user_kb = @intCast(@divTrunc(int(k) orelse 0, 1024));
+            if (budgetKey(b.record, .kobj)) |k| u.kobj_kb = @intCast(@divTrunc(int(k) orelse 0, 1024));
+            if (budgetKey(b.record, .user)) |k| u.user_kb = @intCast(@divTrunc(int(k) orelse 0, 1024));
             // cpu: 500 (permille of one core) or "50%".
-            if (b.record.get("cpu")) |k| {
+            if (budgetKey(b.record, .cpu)) |k| {
                 if (int(k)) |n| {
                     u.cpu_permille = @intCast(@max(n, 0));
                 } else if (str(k)) |txt| {
@@ -531,26 +572,29 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             }
         }
     }
-    if (r.get("grant")) |g| {
+    if (unitKey(r, .grant)) |g| {
         if (g == .list) for (g.list) |item| {
-            const gn = str(item) orelse continue;
-            if (std.mem.eql(u8, gn, "log")) u.flags |= shared.SpawnFlags.grant_log;
-            if (std.mem.eql(u8, gn, "spawner")) u.flags |= shared.SpawnFlags.grant_spawner;
-            if (std.mem.eql(u8, gn, "bootfs")) u.flags |= shared.SpawnFlags.grant_bootfs;
-            // The machine's ledger (every domain's name and costs) is an
-            // administrator's to see: a session init grants it only when
-            // the session manager marked the session as an admin's.
-            if (std.mem.eql(u8, gn, "introspect")) {
-                if (!session_mode or session_admin) u.flags |= shared.SpawnFlags.grant_introspect else warnLine("init: introspect grant refused (not an administrator's session): ", name);
-            }
-            if (std.mem.eql(u8, gn, "clock")) u.flags |= shared.SpawnFlags.grant_clock;
-            // The hypervisor (a VMM unit): the machine's, never a session's.
-            if (std.mem.eql(u8, gn, "hypervisor")) {
-                if (!session_mode) u.flags |= shared.SpawnFlags.grant_hypervisor else warnLine("init: hypervisor grant refused (a session): ", name);
+            // A grant the table does not have is passed over, as ever.
+            const gn = std.meta.stringToEnum(unit_table.Grant, str(item) orelse continue) orelse continue;
+            switch (gn) {
+                .log => u.flags |= shared.SpawnFlags.grant_log,
+                .spawner => u.flags |= shared.SpawnFlags.grant_spawner,
+                .bootfs => u.flags |= shared.SpawnFlags.grant_bootfs,
+                // The machine's ledger (every domain's name and costs) is
+                // an administrator's to see: a session init grants it only
+                // when the session manager marked the session as an admin's.
+                .introspect => if (!session_mode or session_admin) {
+                    u.flags |= shared.SpawnFlags.grant_introspect;
+                } else warnLine("init: introspect grant refused (not an administrator's session): ", name),
+                .clock => u.flags |= shared.SpawnFlags.grant_clock,
+                // The hypervisor (a VMM unit): the machine's, never a session's.
+                .hypervisor => if (!session_mode) {
+                    u.flags |= shared.SpawnFlags.grant_hypervisor;
+                } else warnLine("init: hypervisor grant refused (a session): ", name),
             }
         };
     }
-    if (r.get("give")) |g| {
+    if (unitKey(r, .give)) |g| {
         if (g == .list) for (g.list) |item| {
             if (item != .record) continue;
             if (u.ngives == max_gives) {
@@ -561,16 +605,16 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             // A secret is bytes, not a capability: no tag. A file is the
             // same delivery for bytes that are not secret (a settings
             // record from the archive), kept rather than wiped.
-            if (gr.get("secret")) |x| {
+            if (giveKey(gr, .secret)) |x| {
                 u.gives[u.ngives] = .{ .tag = .buf, .kind = .secret, .name = poolDup(str(x) orelse continue) };
                 giveConditions(&u.gives[u.ngives], gr);
                 u.ngives += 1;
                 continue;
             }
-            if (gr.get("file")) |x| {
+            if (giveKey(gr, .file)) |x| {
                 // With a tag, the file is a capability of its own: a
                 // mapped buffer (any size) under that tag.
-                if (gr.get("tag")) |t| {
+                if (giveKey(gr, .tag)) |t| {
                     const tag = std.meta.stringToEnum(shared.CapTag, str(t) orelse continue) orelse continue;
                     u.gives[u.ngives] = .{ .tag = tag, .kind = .file_cap, .name = str(x) orelse continue };
                 } else u.gives[u.ngives] = .{ .tag = .buf, .kind = .file, .name = poolDup(str(x) orelse continue) };
@@ -578,23 +622,23 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 u.ngives += 1;
                 continue;
             }
-            const tag = std.meta.stringToEnum(shared.CapTag, str(gr.get("tag")) orelse continue) orelse continue;
-            var give: Give = .{ .tag = tag, .kind = .unit, .control = if (gr.get("control")) |cv| cv.asBool() else false, .prefs = if (gr.get("prefs")) |pv| pv.asBool() else false, .alarms = if (gr.get("alarms")) |av| av.asBool() else false };
-            if (gr.get("unit")) |x| {
+            const tag = std.meta.stringToEnum(shared.CapTag, str(giveKey(gr, .tag)) orelse continue) orelse continue;
+            var give: Give = .{ .tag = tag, .kind = .unit, .control = if (giveKey(gr, .control)) |cv| cv.asBool() else false, .prefs = if (giveKey(gr, .prefs)) |pv| pv.asBool() else false, .alarms = if (giveKey(gr, .alarms)) |av| av.asBool() else false };
+            if (giveKey(gr, .unit)) |x| {
                 give.name = poolDup(str(x) orelse continue);
                 // `pin: N` beside a unit: one pin of that pin driver.
-                if (gr.get("pin")) |pn| {
+                if (giveKey(gr, .pin)) |pn| {
                     give.kind = .pin;
                     give.port = @intCast(@max(int(pn) orelse continue, 0));
                 }
                 // `part: N` beside a unit: one partition of the disk
                 // that partition service reads.
-                if (gr.get("part")) |pn| {
+                if (giveKey(gr, .part)) |pn| {
                     give.kind = .part;
                     give.port = @intCast(@max(int(pn) orelse continue, 0));
                 }
                 // `reset: N` beside a unit: one line of that reset driver.
-                if (gr.get("reset")) |rn| {
+                if (giveKey(gr, .reset)) |rn| {
                     give.kind = .reset;
                     give.port = @intCast(@max(int(rn) orelse continue, 0));
                 }
@@ -603,17 +647,17 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 // and mice), or with 0 only what is plugged in, to read.
                 // `protocol: N` with it: only that protocol of the
                 // class (class 3's 1: keyboards, 2: mice).
-                if (gr.get("class")) |cn| {
+                if (giveKey(gr, .class)) |cn| {
                     give.kind = .usb_class;
                     give.port = @intCast(@max(int(cn) orelse continue, 0) & 0xff);
-                    if (gr.get("protocol")) |pn| give.port |= (@as(u64, @intCast(@max(int(pn) orelse continue, 0) & 0xff)) << 8) | (1 << 16);
+                    if (giveKey(gr, .protocol)) |pn| give.port |= (@as(u64, @intCast(@max(int(pn) orelse continue, 0) & 0xff)) << 8) | (1 << 16);
                 }
                 // `clock: N` beside a unit: one clock of that clock driver.
-                if (gr.get("clock")) |cn| {
+                if (giveKey(gr, .clock)) |cn| {
                     give.kind = .clock;
                     give.port = @intCast(@max(int(cn) orelse continue, 0));
                 }
-            } else if (gr.get("boot")) |x| {
+            } else if (giveKey(gr, .boot)) |x| {
                 // `boot: UNIT`: the firmware's boot partition on the
                 // disk that holds the system partition the boot named.
                 // UNIT is only what the give is written beside (the
@@ -621,31 +665,31 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 // named there is no such thing, and the give fails.
                 give.kind = .bootpart;
                 give.name = poolDup(str(x) orelse continue);
-            } else if (gr.get("root")) |x| {
+            } else if (giveKey(gr, .root)) |x| {
                 // `root: UNIT`: the partition the boot named as the
                 // system's; when it named none, UNIT's disk.
                 give.kind = .root;
                 give.name = poolDup(str(x) orelse continue);
-            } else if (gr.get("device")) |x| {
+            } else if (giveKey(gr, .device)) |x| {
                 give.kind = .device;
                 give.name = poolDup(str(x) orelse continue);
-            } else if (gr.get("shm")) |x| {
+            } else if (giveKey(gr, .shm)) |x| {
                 give.kind = .shm;
                 give.pages = @intCast(int(x) orelse 1);
-            } else if (gr.get("fs")) |x| {
+            } else if (giveKey(gr, .fs)) |x| {
                 give.kind = .view;
                 give.name = poolDup(str(x) orelse continue);
-                if (gr.get("ro")) |ro| give.ro = ro.asBool();
-                if (gr.get("mkdir")) |mk| give.mkdir = mk.asBool();
-                if (gr.get("names")) |nm| give.names = nm.asBool();
-            } else if (gr.get("netview")) |x| {
+                if (giveKey(gr, .ro)) |ro| give.ro = ro.asBool();
+                if (giveKey(gr, .mkdir)) |mk| give.mkdir = mk.asBool();
+                if (giveKey(gr, .names)) |nm| give.names = nm.asBool();
+            } else if (giveKey(gr, .netview)) |x| {
                 give.kind = .netview;
                 give.name = poolDup(str(x) orelse continue);
-                if (gr.get("allow")) |al| give.allow = parseV4(str(al) orelse "") orelse continue;
-                if (gr.get("port")) |pt| give.port = @intCast(int(pt) orelse 0);
-            } else if (gr.get("self") != null) {
+                if (giveKey(gr, .allow)) |al| give.allow = parseV4(str(al) orelse "") orelse continue;
+                if (giveKey(gr, .port)) |pt| give.port = @intCast(int(pt) orelse 0);
+            } else if (giveKey(gr, .self) != null) {
                 give.kind = .self_init;
-            } else if (gr.get("session")) |sv| {
+            } else if (giveKey(gr, .session)) |sv| {
                 give.kind = .session_cap;
                 // `session: true` hands on the session's capability of
                 // this tag; `session: staging` hands on its `staging`
@@ -656,36 +700,36 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
                 // that cannot write (a program that reads the system
                 // volume's size through the settings view, and is not
                 // to have the settings to change).
-                give.ro = if (gr.get("ro")) |rv| rv.asBool() else false;
+                give.ro = if (giveKey(gr, .ro)) |rv| rv.asBool() else false;
                 // `names: true`: a view of it that lists its folder and
                 // does nothing else (the checker, completing programs).
-                if (gr.get("names")) |nm| give.names = nm.asBool();
+                if (giveKey(gr, .names)) |nm| give.names = nm.asBool();
             } else continue;
-            if (gr.get("index")) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
-            if (gr.get("unlock")) |x| give.unlock = poolDup(str(x) orelse continue);
+            if (giveKey(gr, .index)) |ix| give.index = @intCast(@max(int(ix) orelse 0, 0));
+            if (giveKey(gr, .unlock)) |x| give.unlock = poolDup(str(x) orelse continue);
             giveConditions(&give, gr);
             u.gives[u.ngives] = give;
             u.ngives += 1;
         };
     }
-    if (r.get("restart")) |rs| {
+    if (unitKey(r, .restart)) |rs| {
         if (rs == .record) {
-            if (rs.record.get("max")) |m| u.max_restarts = @intCast(@max(int(m) orelse 0, 0));
-            if (rs.record.get("period")) |p| u.restart_period_ms = @as(u64, @intCast(@max(int(p) orelse 0, 0))) * 1000;
+            if (restartKey(rs.record, .max)) |m| u.max_restarts = @intCast(@max(int(m) orelse 0, 0));
+            if (restartKey(rs.record, .period)) |p| u.restart_period_ms = @as(u64, @intCast(@max(int(p) orelse 0, 0))) * 1000;
         }
     }
-    if (r.get("instead")) |a| u.instead = poolDup(str(a) orelse "");
-    if (r.get("profiles")) |pl| {
+    if (unitKey(r, .instead)) |a| u.instead = poolDup(str(a) orelse "");
+    if (unitKey(r, .profiles)) |pl| {
         if (pl == .list) for (pl.list) |item| {
             const pn = str(item) orelse continue;
             if (std.meta.stringToEnum(shared.BootProfile, pn)) |bp| u.profiles |= @as(u128, 1) << @intCast(@intFromEnum(bp));
         };
     }
-    if (r.get("essential")) |e| u.essential = e.asBool();
-    if (r.get("oneshot")) |e| u.oneshot = e.asBool();
-    if (r.get("after")) |a| u.after = poolDup(str(a) orelse "");
-    if (r.get("trial")) |a| u.trial = poolDup(str(a) orelse "");
-    if (r.get("not_with")) |a| switch (a) {
+    if (unitKey(r, .essential)) |e| u.essential = e.asBool();
+    if (unitKey(r, .oneshot)) |e| u.oneshot = e.asBool();
+    if (unitKey(r, .after)) |a| u.after = poolDup(str(a) orelse "");
+    if (unitKey(r, .trial)) |a| u.trial = poolDup(str(a) orelse "");
+    if (unitKey(r, .not_with)) |a| switch (a) {
         .str => |one| {
             u.not_with[0] = poolDup(one);
             u.n_not_with = 1;
@@ -697,13 +741,13 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
         },
         else => {},
     };
-    if (r.get("display")) |a| u.display = poolDup(str(a) orelse "");
-    if (r.get("guard")) |a| u.guard = poolDup(str(a) orelse "");
-    if (r.get("guard_note")) |a| u.guard_note = poolDup(str(a) orelse "");
-    if (r.get("script")) |sc| u.script = poolDup(str(sc) orelse "");
+    if (unitKey(r, .display)) |a| u.display = poolDup(str(a) orelse "");
+    if (unitKey(r, .guard)) |a| u.guard = poolDup(str(a) orelse "");
+    if (unitKey(r, .guard_note)) |a| u.guard_note = poolDup(str(a) orelse "");
+    if (unitKey(r, .script)) |sc| u.script = poolDup(str(sc) orelse "");
     // `words: [word, ...]`: words for the script (its `$args`), after
     // the path, NUL-separated as a shell hands a script its words.
-    if (r.get("words")) |al| if (al == .list and u.script.len > 0) {
+    if (unitKey(r, .words)) |al| if (al == .list and u.script.len > 0) {
         var line: [256]u8 = undefined;
         var n: usize = 0;
         if (u.script.len <= line.len) {
@@ -720,31 +764,31 @@ fn parseUnit(name: []const u8, v: Value) ?Unit {
             if (n > u.script.len and d.ptr != @as([*]const u8, &line)) u.script = d;
         }
     };
-    if (r.get("install")) |e| u.install = e.asBool();
-    if (r.get("partitions")) |e| u.partitions = e.asBool();
-    if (r.get("early")) |e| u.early = e.asBool();
-    if (r.get("once")) |e| u.once = e.asBool();
-    if (r.get("named")) |e| u.named = e.asBool();
-    if (r.get("drill")) |e| u.drill = switch (e) {
+    if (unitKey(r, .install)) |e| u.install = e.asBool();
+    if (unitKey(r, .partitions)) |e| u.partitions = e.asBool();
+    if (unitKey(r, .early)) |e| u.early = e.asBool();
+    if (unitKey(r, .once)) |e| u.once = e.asBool();
+    if (unitKey(r, .named)) |e| u.named = e.asBool();
+    if (unitKey(r, .drill)) |e| u.drill = switch (e) {
         .int => |n| @intCast(std.math.clamp(n, 0, 7)),
         else => @intFromBool(e.asBool()),
     };
-    if (r.get("certify")) |c| {
+    if (unitKey(r, .certify)) |c| {
         if (c == .record) {
             var flags: u64 = 0;
-            if (c.record.get("gossip")) |x| if (x.asBool()) {
+            if (certifyKey(c.record, .gossip)) |x| if (x.asBool()) {
                 flags |= shared.fab_flag_gossip;
             };
-            if (c.record.get("spawn")) |x| if (x.asBool()) {
+            if (certifyKey(c.record, .spawn)) |x| if (x.asBool()) {
                 flags |= shared.fab_flag_spawn;
             };
             u.certify = .{
-                .root = poolDup(str(c.record.get("root")) orelse return null),
-                .node = if (node_boot) nodeId() else @intCast(int(c.record.get("node")) orelse 1),
+                .root = poolDup(str(certifyKey(c.record, .root)) orelse return null),
+                .node = if (node_boot) nodeId() else @intCast(int(certifyKey(c.record, .node)) orelse 1),
                 .flags = flags,
-                .state = str(c.record.get("state")) orelse "state/fabric",
+                .state = str(certifyKey(c.record, .state)) orelse "state/fabric",
             };
-            if (c.record.get("seeds")) |sl| {
+            if (certifyKey(c.record, .seeds)) |sl| {
                 if (sl == .list) for (sl.list) |sv| {
                     if (u.certify.?.nseeds == 4) break;
                     if (int(sv)) |n| {
@@ -2753,9 +2797,9 @@ fn installImages(view: u64, buf: [*]u8) u64 {
         var mi = mshl.Interp.init(sfba.allocator(), sfba.allocator(), .{ .ctx = @ptrCast(&host_ctx), .call = noHost });
         const v = mi.parseData(e.data) catch continue;
         if (v != .record) continue;
-        const runnable = if (v.record.get("run")) |r| r.asBool() else false;
+        const runnable = if (unitKey(v.record, .run)) |r| r.asBool() else false;
         if (!runnable) continue;
-        const image_name = str(v.record.get("image")) orelse continue;
+        const image_name = str(unitKey(v.record, .image)) orelse continue;
         const id = std.meta.stringToEnum(shared.ImageId, image_name) orelse continue;
         if (std.mem.eql(u8, image_name, uname)) continue; // written above, under the image's own name
         const image = shared.marcFind(blob, shared.imagePath(id)) orelse continue;
@@ -2898,17 +2942,17 @@ fn writeManifest(view: u64, buf: [*]u8, name: []const u8, digest: *const [shared
         var mi = mshl.Interp.init(a, a, .{ .ctx = @ptrCast(&host_ctx), .call = noHost });
         if (mi.parseData(text)) |v| {
             if (v == .record) {
-                if (v.record.get("grant")) |g| {
+                if (unitKey(v.record, .grant)) |g| {
                     keys[n] = "grant";
                     vals[n] = g;
                     n += 1;
                 }
-                if (v.record.get("give")) |g| {
+                if (unitKey(v.record, .give)) |g| {
                     keys[n] = "give";
                     vals[n] = g;
                     n += 1;
                 }
-                if (v.record.get("arg")) |g| {
+                if (unitKey(v.record, .arg)) |g| {
                     keys[n] = "arg";
                     vals[n] = g;
                     n += 1;

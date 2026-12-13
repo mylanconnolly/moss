@@ -1873,6 +1873,9 @@ pub fn build(b: *std.Build) void {
         .target = host_target,
         .optimize = optimize,
     });
+    // The unit file table (shared/units.zig) is read with the interpreter:
+    // its tests are lib/units_test.zig's, which has both.
+    lib_test_mod.addImport("shared", shared_test_mod);
     const lib_tests = b.addTest(.{ .root_module = lib_test_mod });
     const mossfs_test_mod = b.createModule(.{
         .root_source_file = b.path("user/mossfs.zig"),
