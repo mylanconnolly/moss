@@ -2404,6 +2404,15 @@ pub const GpuReq = union(enum(u64)) {
     /// trusted surface (the login form) is up, the top layer is not shown
     /// at all: nothing may cover or imitate it.
     top_layer: struct { surface: u64 },
+    /// `surface` takes `old`'s place: its height in the stack, the focus
+    /// if `old` held it, its dialog's tie (both the caller's). How a
+    /// window that re-creates its surface for a new output size stays
+    /// where it was: created with `gpu_no_activate`, put in the old one's
+    /// place, the old one destroyed. A plain re-create lands on top with
+    /// the focus, and an output change re-creates every window at once,
+    /// so whichever came last took the front (the display drill's
+    /// terminal over Settings' "Keep this display?", 2026-12-12).
+    take_place: struct { surface: u64, old: u64 },
 };
 pub const GpuResp = union(enum(u64)) {
     menu: struct { token: u64, profile: u64, enabled: u64 },

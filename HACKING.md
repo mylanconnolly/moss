@@ -805,7 +805,25 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   same goes for a click: wait until nothing lies over the place, not
   only until the target says where it is. A banner on its way out
   still takes the press (`comp: press queued surface=N` names whose
-  surface got it).
+  surface got it). And never find a line by its neighbour: every
+  domain's lines meet in one serial log, and "the dots line just
+  before the terminal's grid line" was Settings' under load (the x86_64
+  `display` drill's "maximized screenshot width", 2026-12-12: it
+  clicked Settings' maximize dot, which lay on the terminal's text).
+  Read a line by its own domain's tag (`[term] gui: dots`). Machines
+  in one drill are not timed against each other either: the `fabric`
+  drill's node 2 powered off 120 ticks after joining, which under load
+  was before node 1 had finished calling it; it now powers off when
+  node 1 says it is done (a name published to the pool).
+- **The runner's `[ ok ] name 10.1s` is not the drill's time.** It
+  counts the runner's polls (100 ms each, in waits) and none of its
+  sleeps. A drill's real time is its log's, from `spawning root` to
+  `PASS`: the aarch64 `browser` drill printed 8 to 10 s while it ran
+  39 s on the x86_64 host, and its 60 s hang deadline, set on the
+  printed figure, cut it at a late step under the gate's load (its
+  step's words, "the redirect did not land on about.html", hid the
+  panic; a failure now says `[note] … the kernel panicked: …` too).
+  Size a guest deadline from the log, under load.
 - **Never wait without bound on another core while holding a lock
   with interrupts masked** — that core may be waiting on you, the same
   way (the scheduler's `switching` wait, 2026-11-30). Spin briefly,
@@ -1073,7 +1091,8 @@ debug.
 - The fabric check is a 3-node dynamic-membership drill: node 1's QEMU
   hosts the L2 hub (hubport netdevs bridging two socket listeners —
   mcast netdevs don't deliver cross-process on macOS), node 2 boots with
-  drill=1 and powers off, and the RUNNER relaunches it when node 1 logs
+  drill=1 and powers off once node 1 publishes `fin` to the pool (it
+  has finished calling node 2), and the RUNNER relaunches it when node 1 logs
   the death — the rejoin path is exercised on every check. Debug with
   the per-node logs in zig-out/check/fabric-node*.log plus pcap filters
   per netdev. A fourth node (node 9, badkey=1) is the imposter: its

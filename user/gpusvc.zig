@@ -3882,6 +3882,28 @@ fn serveSurfaces(chan_h: u64) noreturn {
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
             },
+            .take_place => |q| {
+                const sf = findSurface(q.surface);
+                const old = findSurface(q.old);
+                if (sf == null or old == null or sf.?.owner != badge or old.?.owner != badge or q.surface == q.old) {
+                    _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = 8 } }, 0, token);
+                    continue;
+                }
+                // Its height in the stack: the old one's, and the old one
+                // goes to the bottom for the moment it has left. Nothing
+                // is recomposed: the new surface has shown nothing yet.
+                sf.?.z = old.?.z;
+                old.?.z = 0;
+                if (focused == q.old) focused = q.surface;
+                if (old.?.dialog) {
+                    sf.?.dialog = true;
+                    sf.?.dialog_for = old.?.dialog_for;
+                }
+                for (&surfaces) |*o| if (o.used and o.dialog and o.dialog_for == q.old) {
+                    o.dialog_for = q.surface;
+                };
+                _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
+            },
             .move_surface => |q| {
                 const sf = findSurface(q.surface) orelse {
                     _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .gpu_err = .{ .code = 9 } }, 0, token);

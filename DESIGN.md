@@ -4432,6 +4432,24 @@ terminal content reflows, and desktop bars independently resize without
 stealing focus. Hidden windows remain hidden and saved zoom geometry is
 clamped before a later restore.
 
+**A window keeps its place across an output change (2026-12-12).** A
+frame re-creates its surface for the new size, and a plain re-create
+lands on top, with the focus if the window thought it had it. Every
+window re-creates at once, so the last one won the front. Under load on
+x86_64 the terminal came last: it had been handed the focus a moment
+earlier, when Settings closed its page to open the confirmation, so it
+took the front and the keyboard back from "Keep this display?", which
+then ran out its 15 s behind the terminal (one of the display drill's
+"maximized screenshot width" failures). The frame now creates the
+replacement with `gpu_no_activate` and asks `take_place`: the compositor,
+which owns stacking and focus, gives the new surface the old one's
+height in the stack, its focus if it held it, and its dialog's tie,
+before the old one is destroyed (`windowframe.replaceInPlace`). A
+maximize still re-creates in front with the focus: a click asked for it.
+Proved by widening the gap: with a 400 ms sleep in the terminal before
+it re-created, the old frame failed the drill every time and the new one
+passed.
+
 Validation includes mode bounds on the host, refusal of mode changes over an
 ordinary display cap in the GPU drill, and the composed desktop's real
 Settings flow: larger/smaller modes with a terminal still running, a Settings

@@ -1273,6 +1273,43 @@ fn recreateFocused(title: []const u8, activate: bool) bool {
     return true;
 }
 
+/// An output change's re-create: the new surface takes the old one's
+/// place in the stack and its focus (`take_place`), so the window stays
+/// where it was. Until 2026-12-12 it re-took the front and, if this
+/// window believed it had the focus, the focus: an output change
+/// re-creates every window, and the last to do so won. A window that
+/// had been given the focus a moment before (Settings closed its page
+/// for the confirmation) came back over Settings' new "Keep this
+/// display?", which then ran out its 15 s behind it.
+fn replaceInPlace(title: []const u8) bool {
+    const old_surf = surf;
+    const old_cap = surf_cap;
+    const old_va = surf_va;
+    const old_px = px;
+    surf = 0;
+    surf_cap = 0;
+    surf_va = 0;
+    if (!openSurfaceFocused(false, false)) {
+        if (surf != 0) closeSurface();
+        surf = old_surf;
+        surf_cap = old_cap;
+        surf_va = old_va;
+        px = old_px;
+        win_x = surf_geom.x;
+        win_y = surf_geom.y;
+        win_w = surf_geom.w;
+        win_h = surf_geom.h;
+        clipReset();
+        return false;
+    }
+    if (title.len > 0) setSurfaceTitle(title);
+    _ = usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .take_place = .{ .surface = surf, .old = old_surf } }, 0);
+    _ = usys.callTyped(shared.GpuReq, shared.GpuResp, chan, .{ .destroy_surface = .{ .surface = old_surf } }, 0);
+    if (old_va != 0) _ = usys.shmUnmap(old_va);
+    if (old_cap != 0) _ = usys.capDrop(old_cap);
+    return true;
+}
+
 /// Symbolic icons follow the same font snapshot as labels and controls.
 pub fn iconSize() usize {
     return scaledIconSize(20);
@@ -1327,7 +1364,7 @@ pub fn outputChanged(ev: Event, title: []const u8, hidden: bool) bool {
         win_w = area.w;
         win_h = area.h;
     }
-    if (!recreateFocused(title, win_focused and !hidden)) {
+    if (!replaceInPlace(title)) {
         // The old surface stays; keep it on the (possibly smaller) output.
         win_x = @min(win_x, scanout_w -| win_w);
         win_y = @min(win_y, scanout_h -| win_h);

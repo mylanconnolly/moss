@@ -1877,12 +1877,8 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "topbar: ready", 1, "the desktop top bar never came up", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
     if (!try waitLogN(log_path, "webfix: serving https", 1, "the TLS fixture never came up", spec, polls)) return false;
-    sleepMs(500);
     // Web is pill 5 (order 55, after Settings, Demo, Files, Terminal, Editor).
-    const pill = parseDockItem(readLog(log_path), 5) orelse {
-        reportFailure(spec.name, "could not parse the dock's Web pill", log_path);
-        return false;
-    };
+    const pill = try waitDockItem(spec, log_path, polls, 5, 1, "could not parse the dock's Web pill") orelse return false;
     if (!clickScanout(&q, pill[0], pill[1])) return sfail(spec, log_path, "click the Web pill");
     if (!try waitLogN(log_path, "dock: activate browser", 1, "the Web pill did not launch the browser", spec, polls)) return false;
     // The first tab opens blank (a home page is a setting in the home);
@@ -2046,17 +2042,27 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "a")) return false;
     if (!q.typeText("http://www.moss.test:8080/images.html")) return false;
     const go4 = widgetCenter(readLog(log_path), "go") orelse return false;
+    const done4 = countOccurrences(readLog(log_path), "page t2: load done") + 1;
     if (!clickScanout(&q, go4[0], go4[1])) return sfail(spec, log_path, "click Go for the images");
     if (!try waitLogN(log_path, "webpage: font-face loaded: Plex Serif", 1, "the web font did not load", spec, polls)) return false;
     if (!try waitLogN(log_path, "webpage: web face in use: Plex Serif", 1, "the paragraph was not set in the web font", spec, polls)) return false;
     if (!try waitLogN(log_path, "webpage: image /img/prog.jpg 64x48", 1, "the progressive JPEG did not decode", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: images\"", 1, "the images page never loaded", spec, polls)) return false;
-    sleepMs(900);
-    _ = q.screendump(check_dir ++ "/browser-images.ppm");
-    const pics = readPpm(check_dir ++ "/browser-images.ppm") orelse return sfail(spec, log_path, "read the images screendump");
-    const r4 = pageRect(readLog(log_path), "t2") orelse return false;
-    const orange = countRgbIn(pics, r4, 0xff, 0x88, 0x00);
-    const blue = countRgbIn(pics, r4, 0x22, 0x66, 0xff);
+    // The pictures are counted once the page has painted them (`load
+    // done`, after the title by the whole paint) and the window shows
+    // that paint: photographed until it does, a bounded while.
+    if (!try waitLogN(log_path, "page t2: load done", done4, "the images page never finished loading", spec, polls)) return false;
+    var orange: usize = 0;
+    var blue: usize = 0;
+    for (0..40) |_| {
+        sleepMs(250);
+        _ = q.screendump(check_dir ++ "/browser-images.ppm");
+        const pics = readPpm(check_dir ++ "/browser-images.ppm") orelse return sfail(spec, log_path, "read the images screendump");
+        const r4 = pageRect(readLog(log_path), "t2") orelse return false;
+        orange = countRgbIn(pics, r4, 0xff, 0x88, 0x00);
+        blue = countRgbIn(pics, r4, 0x22, 0x66, 0xff);
+        if (orange >= 2800 and blue >= 2800) break;
+    }
     if (orange < 2800 or blue < 2800) {
         var b: [96]u8 = undefined;
         reportFailure(spec.name, std.fmt.bufPrint(&b, "the pictures are not in the page rect (orange {d}, blue {d} of 3072)", .{ orange, blue }) catch "no pictures", log_path);
@@ -2070,16 +2076,26 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "a")) return false;
     if (!q.typeText("http://www.moss.test:8080/linked.html")) return false;
     const go5 = widgetCenter(readLog(log_path), "go") orelse return false;
+    const done5 = countOccurrences(readLog(log_path), "page t2: load done") + 1;
     if (!clickScanout(&q, go5[0], go5[1])) return sfail(spec, log_path, "click Go for the linked page");
     if (!try waitLogN(log_path, "webpage: sheet loaded: http://www.moss.test:8080/linked.css", 1, "the linked sheet did not load", spec, polls)) return false;
     if (!try waitLogN(log_path, "webpage: sheet loaded: http://www.moss.test:8080/css/imported.css", 1, "the imported sheet did not load", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: linked\"", 1, "the linked page never loaded", spec, polls)) return false;
-    sleepMs(900);
-    _ = q.screendump(check_dir ++ "/browser-linked.ppm");
-    const linked = readPpm(check_dir ++ "/browser-linked.ppm") orelse return sfail(spec, log_path, "read the linked screendump");
-    const r5 = pageRect(readLog(log_path), "t2") orelse return false;
-    const swatch = countRgbIn(linked, r5, 0xcc, 0x00, 0x66);
-    const imported = countRgbIn(linked, r5, 0x00, 0x88, 0x77);
+    // As the pictures: counted once painted. Under load (aarch64,
+    // 2026-12-12) the paint took 1065 ms after the title, and the old
+    // fixed 900 ms found the page still blank ("swatch 0 of 8000").
+    if (!try waitLogN(log_path, "page t2: load done", done5, "the linked page never finished loading", spec, polls)) return false;
+    var swatch: usize = 0;
+    var imported: usize = 0;
+    for (0..40) |_| {
+        sleepMs(250);
+        _ = q.screendump(check_dir ++ "/browser-linked.ppm");
+        const linked = readPpm(check_dir ++ "/browser-linked.ppm") orelse return sfail(spec, log_path, "read the linked screendump");
+        const r5 = pageRect(readLog(log_path), "t2") orelse return false;
+        swatch = countRgbIn(linked, r5, 0xcc, 0x00, 0x66);
+        imported = countRgbIn(linked, r5, 0x00, 0x88, 0x77);
+        if (swatch >= 7000 and imported >= 40) break;
+    }
     if (swatch < 7000 or imported < 40) {
         var b: [96]u8 = undefined;
         reportFailure(spec.name, std.fmt.bufPrint(&b, "the linked styles did not paint (swatch {d} of 8000, imported {d})", .{ swatch, imported }) catch "no linked styles", log_path);
@@ -3815,7 +3831,9 @@ fn parseDockItem(content: []const u8, idx: usize) ?[2]u32 {
     const key = std.fmt.bufPrint(&kb, "dock: item {d} cx=", .{idx}) catch return null;
     const at = std.mem.lastIndexOf(u8, content, key) orelse return null;
     var rest = content[at + key.len ..];
-    const eol = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    // A whole line only: the serial reaches the file a byte at a time,
+    // and "cy=99" read before its last digit is a place off the dock.
+    const eol = std.mem.indexOfScalar(u8, rest, '\n') orelse return null;
     rest = rest[0..eol];
     if (rest.len > 0 and rest[rest.len - 1] == '\r') rest = rest[0 .. rest.len - 1];
     // "X cy=Y …" — digits only, so the line may carry more after cy.
@@ -3823,6 +3841,28 @@ fn parseDockItem(content: []const u8, idx: usize) ?[2]u32 {
     const cx = std.fmt.parseInt(u32, rest[0..sp], 10) catch return null;
     const cy = parseAfter(rest, "cy=") orelse return null;
     return .{ cx, cy };
+}
+
+/// Pill `idx`'s place, waited for: at least `n` of its lines in the log
+/// and the last one whole. The dock logs `dock: ready` and then a line
+/// per pill, and a guest put off between the two (a loaded host) has
+/// logged none of them yet when `ready` is in: the browser drill read the
+/// log 500 ms after `ready` and found pills 0 and 1 of six (x86_64,
+/// 2026-12-12, "could not parse the dock's Web pill").
+fn waitDockItem(spec: Spec, log_path: []const u8, polls: *u64, idx: usize, n: usize, why: []const u8) !?[2]u32 {
+    var kb: [32]u8 = undefined;
+    const key = std.fmt.bufPrint(&kb, "dock: item {d} cx=", .{idx}) catch unreachable;
+    if (!try waitLogN(log_path, key, n, why, spec, polls)) return null;
+    var k: u64 = 0;
+    while (true) : (k += 1) {
+        if (parseDockItem(readLog(log_path), idx)) |at| return at;
+        if (overdue(spec, k)) {
+            reportFailure(spec.name, why, log_path);
+            return null;
+        }
+        sleepMs(poll_ms);
+        polls.* += 1;
+    }
 }
 
 /// The scanout centre of a traffic-light dot (`key` = "close=" / "min=" /
@@ -3874,11 +3914,7 @@ fn parseDot(content: []const u8, key: []const u8) ?[2]u32 {
 /// the session (the dock is essential, so the system shuts down clean).
 fn dockDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "dock: ready", 1, "the dock never came up", spec, polls)) return false;
-    sleepMs(300);
-    const item = parseDockItem(readLog(log_path), 0) orelse {
-        reportFailure(spec.name, "could not parse the dock's first pill geometry", log_path);
-        return false;
-    };
+    const item = try waitDockItem(spec, log_path, polls, 0, 1, "could not parse the dock's first pill geometry") orelse return false;
     var q = qmpConnect(qmpPort()) catch {
         reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
         return false;
@@ -7006,12 +7042,8 @@ fn bobSettingsOpen(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool
     if (!try desktopSignIn(spec, log_path, polls, q, "bob", "bob-pass")) return false;
     if (!try waitLogN(log_path, "topbar: ready", 1, "the desktop top bar never came up", spec, polls)) return false;
     if (!try waitLogN(log_path, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
-    sleepMs(500);
     // Launch settings from the dock; bob is not an admin.
-    const set = parseDockItem(readLog(log_path), 0) orelse {
-        reportFailure(spec.name, "could not parse the dock's Settings pill", log_path);
-        return false;
-    };
+    const set = try waitDockItem(spec, log_path, polls, 0, 1, "could not parse the dock's Settings pill") orelse return false;
     if (!clickScanout(q, set[0], set[1])) {
         reportFailure(spec.name, "QMP could not click the Settings pill", log_path);
         return false;
@@ -7712,18 +7744,25 @@ fn runCluster(spec: Spec, bin: []const u8, polls: *u64) !bool {
     defer if (c2b) |c| c.kill(io);
     const death_deadline = 600; // polls
     var seen_death = false;
+    var panicked = false;
     for (0..death_deadline) |_| {
         sleepMs(poll_ms);
         polls.* += 1;
         const content = readLog(log1);
-        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null) break;
+        if (std.mem.indexOf(u8, content, "KERNEL PANIC") != null) {
+            panicked = true;
+            break;
+        }
         if (std.mem.indexOf(u8, content, "node 2 death detected") != null) {
             seen_death = true;
             break;
         }
     }
     if (!seen_death) {
-        reportFailure(spec.name, "death never detected", log1);
+        // A panic is node 1's own verdict, said in its log: not a death
+        // that went unseen (what this said of every panic until
+        // 2026-12-12).
+        reportFailure(spec.name, if (panicked) "node 1 failed before node 2's death (its panic says why)" else "death never detected", log1);
         return false;
     }
     c2b = try startQemu(try joinerArgs(try std.fmt.allocPrint(gpa, "{s}-node2b", .{spec.name}), log2b, bin, clusterPort(), "node=2 drill=0"));
@@ -9028,12 +9067,8 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log1, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
     if (!try waitLogN(log2, "webnode: serving pages", 1, "node 2's page host never came up", spec, polls)) return false;
     if (!try waitLogN(log2, "webfix: serving http", 1, "node 2's fixture server never came up", spec, polls)) return false;
-    sleepMs(500);
     // Web is pill 5 (order 55, after Settings, Demo, Files, Terminal, Editor).
-    const pill = parseDockItem(readLog(log1), 5) orelse {
-        reportFailure(spec.name, "could not parse the dock's Web pill", log1);
-        return false;
-    };
+    const pill = try waitDockItem(spec, log1, polls, 5, 1, "could not parse the dock's Web pill") orelse return false;
     if (!clickScanout(&q, pill[0], pill[1])) return sfail(spec, log1, "click the Web pill");
     if (!try waitLogN(log1, "dock: activate browser", 1, "the Web pill did not launch the browser", spec, polls)) return false;
     if (!try waitLogN(log1, "gui: widget url-t1-0 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
@@ -9149,11 +9184,7 @@ fn runWebExit(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log1, "dock: ready", 1, "the desktop dock never came up", spec, polls)) return false;
     if (!try waitLogN(log2, "webexit: serving fetches", 1, "node 2's exit never came up", spec, polls)) return false;
     if (!try waitLogN(log2, "webfix: serving http", 1, "node 2's fixture server never came up", spec, polls)) return false;
-    sleepMs(500);
-    const pill = parseDockItem(readLog(log1), 5) orelse {
-        reportFailure(spec.name, "could not parse the dock's Web pill", log1);
-        return false;
-    };
+    const pill = try waitDockItem(spec, log1, polls, 5, 1, "could not parse the dock's Web pill") orelse return false;
     if (!clickScanout(&q, pill[0], pill[1])) return sfail(spec, log1, "click the Web pill");
     if (!try waitLogN(log1, "dock: activate browser", 1, "the Web pill did not launch the browser", spec, polls)) return false;
     if (!try waitLogN(log1, "gui: widget url-t1-0 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
@@ -9920,6 +9951,15 @@ fn reportFailure(name: []const u8, why: []const u8, log_path: []const u8) void {
         if (content[start] == '\n') lines += 1;
     }
     std.debug.print("------ last lines ------\n{s}\n------------------------\n", .{content[start..]});
+    // A panic stops the drill wherever it stood, and the step's own words
+    // are then only where it was: say the panic too, which the last
+    // lines may not hold (a hang's dump runs on past it). Until
+    // 2026-12-12 the aarch64 browser drill's 60 s hang deadline read as
+    // "the redirect did not land on about.html".
+    if (std.mem.indexOf(u8, content, "KERNEL PANIC: ")) |at| {
+        const eol = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse content.len;
+        std.debug.print("[note] {s}: the kernel panicked: {s}\n", .{ name, std.mem.trimEnd(u8, content[at + "KERNEL PANIC: ".len .. eol], "\r") });
+    }
 }
 
 /// The QMP connection of the drill being driven, if any: a failure then
@@ -10790,6 +10830,7 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
         const target = if (pass == 0) "gpu: output 1920x1080" else if (pass == 1) "gpu: output 1024x768" else "gpu: output 1280x1024";
         const changes = countOccurrences(readLog(log_path), target);
         const reflows_before = countOccurrences(readLog(log_path), "term: reflow");
+        const pills_before = countOccurrences(readLog(log_path), "dock: item 3 cx=");
         if (!q.sendKey("tab")) return false;
         sleepMs(100);
         if (!q.sendKey("ret")) return false;
@@ -10798,6 +10839,10 @@ fn outputSettingsDrive(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !
         height = if (pass == 0) 1080 else if (pass == 1) 768 else 1024;
         if (!try waitLogN(log_path, "gui: ready", ready + 1, "confirmation did not open", spec, polls)) return false;
         if (!try waitLogN(log_path, "term: reflow", reflows_before + 1, "existing terminal did not follow output resize", spec, polls)) return false;
+        // The dock lays its pills out again at the new output, and the
+        // pills below are clicked where it says they are now: wait for
+        // it to say so (pills 0 to 3 are logged by then).
+        _ = try waitDockItem(spec, log_path, polls, 3, pills_before + 1, "the dock did not lay its pills out again at the new output") orelse return false;
         sleepMs(500);
         _ = q.screendump(if (pass == 0) check_dir ++ "/display-1920.ppm" else if (pass == 1) check_dir ++ "/display-1024.ppm" else check_dir ++ "/display-restored.ppm");
         if (pass == 0) {
@@ -10947,15 +10992,23 @@ fn monitorId(content: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
-/// The terminal's traffic-light dots: it logs them just before each
-/// "term: grid" line, so the pair before the last grid line is its own
-/// (other windows log "gui: dots" too).
+/// The terminal's traffic-light dots: the last "gui: dots" line the
+/// terminal's own domain (`[term]`) logged. Other windows log the same
+/// line, and the log is the serial's, where every domain's lines meet:
+/// until 2026-12-12 this took the dots line just before the last "term:
+/// grid", which the terminal logs right after its dots, and under load
+/// Settings' dots came in between (the output change re-lays out both).
+/// The display drill then clicked Settings' maximize dot, which lay on
+/// the terminal's text ("term: copied 0 bytes"), nothing maximized, and
+/// the preview ran out its 15 s while the screenshots waited for 1920
+/// ("maximized screenshot width", three x86_64 gates).
 fn termDots(content: []const u8) ?[6]u32 {
-    const grid_at = std.mem.lastIndexOf(u8, content, "term: grid ") orelse return null;
-    const before = content[0..grid_at]; // parseDot reads the last dots line in what it is given
-    const close = parseDot(before, "close=") orelse return null;
-    const min = parseDot(before, "min=") orelse return null;
-    const max = parseDot(before, "max=") orelse return null;
+    const at = std.mem.lastIndexOf(u8, content, "[term] gui: dots ") orelse return null;
+    const eol = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse return null; // a whole line only
+    const line = content[at..eol]; // parseDot reads the last dots line in what it is given
+    const close = parseDot(line, "close=") orelse return null;
+    const min = parseDot(line, "min=") orelse return null;
+    const max = parseDot(line, "max=") orelse return null;
     return .{ close[0], close[1], min[0], min[1], max[0], max[1] };
 }
 

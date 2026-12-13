@@ -1546,13 +1546,20 @@ fn webpageTestWorker(_: u64) void {
 }
 
 fn browserTestWorker(_: u64) void {
-    // The default minute again. It was two and a half for a day: one
-    // run in four drew every frame four times slower and needed more
-    // than a minute, which was the scheduler placing each woken
-    // thread on the next core in rotation, so that the calls to the
-    // font service crossed cores or did not for a whole run (see
-    // `sched.enqueueOn`). A run takes eight seconds now, every time.
-    systemDrill("browser");
+    // Two and a half minutes, under the runner's three. It was given
+    // the default minute back on 2026-12-09, once the scheduler stopped
+    // sending each woken thread to the next core in rotation (one run
+    // in four drew every frame four times slower: `sched.enqueueOn`),
+    // on the word that a run took eight seconds. That was the runner's
+    // `[ ok ]` figure, which counts its polls and not its sleeps: from
+    // root's start to PASS a run takes 39 s on the x86_64 host's
+    // aarch64 emulation with nothing beside it, and past 60 under the
+    // gate's load, where the hang deadline cut it at whatever step it
+    // stood ("the page did not report the download", "the redirect did
+    // not land on about.html", 2026-12-12: both copies' first runs in
+    // two copies of a six-drill mix). A slow run again would show as
+    // its time, not as a hang.
+    systemDrillWithin("browser", 150);
 }
 
 /// The two-node browser drill: node 1 (profile webfab) is the desktop
@@ -2260,8 +2267,16 @@ fn fabricTestWorker(arg: u64) void {
                     }
                 }
             }
-            if (drill == 1 and t == 120) {
-                log.info("fabric-test: node {d} powering off mid-life (drill)", .{node});
+            // The death drill: node 2 powers off once node 1 says it is
+            // done with it, by publishing `fin` to the pool (the same
+            // lookup node 3 makes above). Until 2026-12-12 it went at
+            // t == 120, a second and a bit after joining, whatever node 1
+            // was doing: under load that was before node 1 had finished
+            // its calls through the placed child (which lands on node 2
+            // as often as not), and they failed ("concurrent call 0/5
+            // failed", "placement spawn failed").
+            if (drill == 1 and t % 10 == 0 and lookedUp(fab_ch, 1, "fin")) {
+                log.info("fabric-test: node {d} powering off mid-life (drill): node 1 is done with it", .{node});
                 stopOff();
             }
             // Node 3 keeps trying to come back once cut off: after its
@@ -2370,6 +2385,21 @@ fn fabricTestWorker(arg: u64) void {
         if (rep != .num or rep.num.n < 2)
             std.debug.panic("fabric-test: FAIL — exchanges never overlapped", .{});
         log.info("fabric-test: {d} exchanges in flight at once through one link", .{rep.num.n});
+    }
+
+    // Node 1 is done with node 2: `fin`, published to the pool, is what
+    // node 2's drill powers off on. A channel nobody serves: only its
+    // name is read.
+    {
+        const fin_ch = ipc.createChannel(1, 1) catch @panic("channel pool empty");
+        const fres = ipc.call(fab_ch, .{
+            .data = shared.encodeMsg(shared.FabReq, .{ .publish = .{ .a = shared.strToWords("fin")[0], .b = shared.strToWords("fin")[1] } }),
+            .cap_type = @intFromEnum(cap.CapType.channel_b),
+            .cap_obj = @intFromPtr(fin_ch),
+        }, 0);
+        const frep = if (fres.err == .ok) shared.decodeMsg(shared.FabResp, fres.msg.data) else null;
+        if (frep == null or frep.? != .ok) std.debug.panic("fabric-test: FAIL — publishing fin refused", .{});
+        log.info("fabric-test: done with node 2 (fin published)", .{});
     }
 
     // Stage C: node 2's drill poweroff must surface as membership, with no
@@ -2532,6 +2562,19 @@ fn waitMember(fab_ch: *ipc.Channel, pb: [*]u8, node: u64, want_up: bool, ticks: 
         }
     }
     return false;
+}
+
+/// Whether `node` has published `name` to the pool: a lookup through
+/// the fabric that finds it (the channel it hands over is let go).
+fn lookedUp(fab_ch: *ipc.Channel, node: u64, name: []const u8) bool {
+    const w = shared.strToWords(name);
+    const lres = ipc.call(fab_ch, .{
+        .data = shared.encodeMsg(shared.FabReq, .{ .lookup = .{ .node = node, .a = w[0], .b = w[1] } }),
+    }, 0);
+    if (lres.err != .ok or lres.msg.cap_type == 0) return false;
+    ipc.releaseCap(@enumFromInt(lres.msg.cap_type), lres.msg.cap_obj, lres.msg.cap_badge);
+    const rep = shared.decodeMsg(shared.FabResp, lres.msg.data) orelse return false;
+    return rep == .found;
 }
 
 var test_fab_ch: *ipc.Channel = undefined;

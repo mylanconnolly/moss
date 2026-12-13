@@ -5266,7 +5266,13 @@ Order (each step ends gate-green):
    Seen while gating this (2026-12-01): the x86_64 `display` row fails
    about one run in four ("maximized screenshot width"), with or
    without this change; `guishellro` stopped once on aarch64 without
-   an error and passed on the next run. Not looked into.
+   an error and passed on the next run. Not looked into. (The
+   `display` failure's last two causes were found 2026-12-12: the
+   runner took Settings' maximize dot for the terminal's when their
+   lines interleaved (HACKING), and a window re-created for the new
+   output took the front from Settings' confirmation (DESIGN, "A window
+   keeps its place across an output change"); either way the preview
+   ran out while the drill waited.)
    Residuals of this step:
    - RP1's interrupts (MSI-X through `brcm,bcm2712-mip`; the inbound
      window for the message page is closed in `pciebrcm` until then).
