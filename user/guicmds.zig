@@ -755,7 +755,12 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
     }
     // The header's widgets first: they come first in the focus order, as
     // they come first on the screen.
-    if (header_rect) |hr| paintHeader(header.?, hr);
+    if (header_rect) |hr| {
+        // A background window's header reads as inactive, as its title did.
+        const look = wf.beginHeaderLook();
+        defer wf.endHeaderLook(look);
+        paintHeader(header.?, hr);
+    }
     _ = paintViewport(body, pad, top + pad, wf.win_w -| (2 * pad), wf.win_h -| (top + 2 * pad), 0);
     focus_suppressed = false;
     sel_focus = saved_sel;

@@ -6783,8 +6783,16 @@ fn guishellDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!q.chord("meta_l", "a") or !q.typeText("Changed first document") or !q.chord("meta_l", "s")) return false;
     if (!try waitLogN(log_path, "editor: saved zz-one.txt", 1, "handed-off document could not save", spec, polls)) return false;
     // Restore Files in front, then open the other document into the same app.
+    const files_fronts = countOccurrences(readLog(log_path), "topbar: active Files");
     if (!clickScanout(&q, files[0], files[1])) return false;
     sleepMs(250);
+    // Files in front and the Editor behind it, each with a header (the
+    // path, the tabs): the one behind wears the muted look. Photographed
+    // for a person to look at, at the row's scale; nothing is counted.
+    if (try waitLogN(log_path, "topbar: active Files", files_fronts + 1, "Files did not come back to the front", spec, polls)) {
+        sleepMs(300);
+        _ = q.screendump(check_dir ++ "/files-front-editor-behind.ppm");
+    } else return false;
     if (!clickScanout(&q, fg[0], two_y)) return false;
     sleepMs(80);
     if (!clickScanout(&q, fg[0], two_y)) return false;

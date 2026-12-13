@@ -866,7 +866,12 @@ fn render() void {
     const strip_h = @min(strip.height(), header.h);
     tab_rect = .{ .x = header.x, .y = (header.h - strip_h) / 2, .w = header.w, .h = strip_h };
     for (tabs.items, tab_items.items) |tab, *item| item.* = .{ .label = tab.title(), .dirty = tab.ed.dirty() };
-    strip.drawInHeader(tab_rect, tab_items.items, active_index, &tab_state);
+    {
+        // Not in front: the tabs wear the muted look the title did.
+        const look = wf.beginHeaderLook();
+        defer wf.endHeaderLook(look);
+        strip.drawInHeader(tab_rect, tab_items.items, active_index, &tab_state);
+    }
     const selected_document: ?*Document = if (active.doc) |*d| (if (d.name_len > 0) d else null) else null;
     // The tab already names the document. Only a parent path adds context.
     if (selected_document) |d| {

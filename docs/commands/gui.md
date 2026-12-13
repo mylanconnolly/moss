@@ -159,7 +159,10 @@ row` or `under the title row (want N px, room M)`.
 The parts of the header no widget takes move the window when dragged
 and maximize it on a double click, as the title does. Its widgets take
 their own clicks and keys, and they come first when Tab moves the
-focus. Behind a `dialog` the header takes no input.
+focus. Behind a `dialog` the header takes no input. While the window
+is not in front, its header is drawn muted, as the title was: its text
+in the secondary colour and the selected tab's underline in the
+outline colour (the selected tab keeps its raised shape).
 
 A window with `trusted: true` has no header: a view that gives it one
 stops `gui` with an error.

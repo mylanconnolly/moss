@@ -301,7 +301,8 @@ no 3D GPU work yet):
    (Landed: "Window headers an application can fill"). Left: no
    application has a search field to put there (Files has none); the
    Terminal and the other msh applications (Users, the browser, Activity)
-   keep their title rows; Files' toolbar stays a row of its own.
+   keep their title rows; Files' toolbar stays a row of its own. A
+   header behind another window is muted as the title was (2026-12-13).
 8. Window widths that follow the text (found 2026-12-13 by the `+1x`
    rows, not urgent): a window's `width:` is pixels, so on the Pi's
    1920x1080 at 1.0x Settings and the Terminal (760 px) and Files (960)

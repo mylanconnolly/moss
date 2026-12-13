@@ -650,6 +650,22 @@ pub fn drawChromeHeader(title: []const u8) ?Rect {
     return header_rect;
 }
 
+/// The header's content takes the unfocused look the title had: while
+/// the window is not in front, everything painted between
+/// `beginHeaderLook` and `endHeaderLook` (the application's tabs, path,
+/// fields) wears `ui.palette.unfocused` — muted ink, a neutral underline
+/// on the selected tab. The palette is swapped, not the painters: every
+/// widget a header can hold reads its ink from `pal`, so none is missed.
+pub fn beginHeaderLook() ?ui.Palette {
+    if (win_focused) return null;
+    const saved = pal;
+    pal = ui.palette.unfocused(pal);
+    return saved;
+}
+pub fn endHeaderLook(saved: ?ui.Palette) void {
+    if (saved) |p| pal = p;
+}
+
 /// Claim part of the header for a widget: a press there is the
 /// application's (`.content`), not a drag. Clipped to the header, so a
 /// claim never reaches the dots; ignored without a header (and so on a

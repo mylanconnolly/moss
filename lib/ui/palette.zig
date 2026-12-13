@@ -158,6 +158,37 @@ pub fn resolve(theme: Theme, contrast: Contrast, cmode: ColorMode) Palette {
     return p;
 }
 
+/// The palette a window's title row wears while the window is not in
+/// front: what the frame did to its title (muted ink) done to every ink a
+/// header's widgets paint with, so a background window's tabs, path and
+/// fields read as inactive as its grey dots. The fills stay (a selected
+/// tab keeps its pill, a field its well) and the accent underline turns
+/// the outline colour, so what is selected is still told apart, by shape
+/// rather than colour; nothing in the row says "the keyboard is here".
+pub fn unfocused(p: Palette) Palette {
+    var q = p;
+    q.text = p.text_muted;
+    q.title = p.text_muted;
+    q.focus = p.border;
+    return q;
+}
+
+test "an unfocused header mutes its ink and keeps the selection's shape" {
+    inline for (.{ Theme.dark, Theme.light }) |theme| {
+        inline for (.{ Contrast.normal, Contrast.high }) |contrast| {
+            const p = resolve(theme, contrast, .default);
+            const q = unfocused(p);
+            try std.testing.expectEqual(p.text_muted, q.text);
+            try std.testing.expectEqual(p.text_muted, q.title);
+            // The muted title already met this bar on the title row.
+            try std.testing.expect(contrast100(q.text, q.surface) >= 450);
+            // The selected tab's underline is still a mark on the row.
+            try std.testing.expect(q.focus != q.surface);
+            try std.testing.expectEqual(p.surface_hi, q.surface_hi);
+        }
+    }
+}
+
 /// Perceived luminance, 0..255, for contrast checks.
 fn luma(c: u32) u32 {
     return (((c >> 16) & 0xff) * 299 + ((c >> 8) & 0xff) * 587 + (c & 0xff) * 114) / 1000;

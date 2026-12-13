@@ -14964,6 +14964,22 @@ the toolkit's strip in its `.header` look (`paint.tabStripAs`): no
 band of its own, the selected tab a raised pill with the focus
 underline, the rest plain text on the title row's colour.
 
+**A header behind another window is muted (2026-12-13).** The title
+was drawn in `text_muted` when its window lost the keyboard; a
+header's widgets were not, so a background window's tabs and path
+looked as live as the front one's. The frame now swaps the palette
+for the header's paint (`wf.beginHeaderLook`/`endHeaderLook`) to
+`ui.palette.unfocused`: every ink a header widget paints with (`text`,
+`title`) is `text_muted`, and `focus`, the selected tab's underline,
+is `border`; the fills stay, so the selected tab keeps its raised pill
+and a field its well. Swapping the palette rather than teaching each
+painter means no widget a header may hold is missed (msh headers and
+the Editor's tabs alike). In high contrast `text_muted` is near `text`,
+so the cue there is the dots and the underline's colour, as it was for
+the title. The guishell drill photographs Files in front of the Editor
+(`files-front-editor-behind.ppm`, and `+1x` at 1.0x) and the Editor in
+front of Files (`files-editor-tabs.ppm`).
+
 One more rule, found by looking: **a tab strip that would scroll in
 the header is worse than a row of its own.** Settings' five tabs fit
 its 760 px window's header at 1.0x with room to spare, and at 1.5x
