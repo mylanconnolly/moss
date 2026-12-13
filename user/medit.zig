@@ -844,22 +844,29 @@ fn commentStyle() ?core.Comment {
     return core.commentFor(active.title());
 }
 fn logFrame() void {
-    log("editor: frame x={d} y={d} w={d} h={d} title={d} maximized={}", .{ wf.win_x, wf.win_y, wf.win_w, wf.win_h, wf.title_h, wf.maximized });
+    // `grab=` is a spot of the title row no tab takes (scanout): where a
+    // host drags the window from or double-clicks it.
+    const grab = wf.grabPoint();
+    log("editor: frame x={d} y={d} w={d} h={d} title={d} maximized={} grab={d},{d}", .{ wf.win_x, wf.win_y, wf.win_w, wf.win_h, wf.title_h, wf.maximized, wf.win_x + grab[0], wf.win_y + grab[1] });
 }
 fn render() void {
     publishMenu();
     wf.clipReset();
     wf.fillAll(wf.pal.bg);
-    wf.drawChrome("Editor");
+    // The documents' tabs sit in the window's header, beside the dots:
+    // the title row is the tab row, so the window spends no row on
+    // either. The window is still named "Editor" (its surface title, what
+    // the top bar and the dock show); the selected tab names the document.
+    const header = wf.drawChromeHeader("Editor") orelse unreachable; // never trusted
     cell = @max(1, wf.strW(mono, "M"));
     line_h = wf.lineOf(mono);
     const pad: usize = 16;
     const h = ui.height();
     var y = wf.title_h;
-    tab_rect = .{ .x = 0, .y = y, .w = wf.win_w, .h = strip.height() };
+    const strip_h = @min(strip.height(), header.h);
+    tab_rect = .{ .x = header.x, .y = (header.h - strip_h) / 2, .w = header.w, .h = strip_h };
     for (tabs.items, tab_items.items) |tab, *item| item.* = .{ .label = tab.title(), .dirty = tab.ed.dirty() };
-    strip.draw(tab_rect, tab_items.items, active_index, &tab_state);
-    y += tab_rect.h;
+    strip.drawInHeader(tab_rect, tab_items.items, active_index, &tab_state);
     const selected_document: ?*Document = if (active.doc) |*d| (if (d.name_len > 0) d else null) else null;
     // The tab already names the document. Only a parent path adds context.
     if (selected_document) |d| {

@@ -5,6 +5,20 @@
 # it holds focus and routes the keyboard to it alone. A hostile client
 # cannot spoof the prompt or read the passphrase. The form itself is
 # still pure view/update; only `trusted: true` and the token differ.
+# A trusted window has no header (the title row is the frame's alone,
+# so nothing a script draws can sit beside the dots of the login): a
+# view that gives it one is refused before anything is shown.
+let header = (match (try {
+      gui {
+        title:   "moss"
+        trusted: true
+        view:    (fn [_state] { { kind: "column", header: { kind: "label", text: "Settings" }, children: [] } })
+        update:  (fn [state, _ev] { $state })
+      }
+    }) {
+    ok _ => "drawn"
+    err $why => ("refused: " + (str $why))
+  })
 let final = (gui {
     init:    { msg: "sign in to moss", who: "-" }
     title:   "moss"
@@ -33,4 +47,4 @@ let final = (gui {
         }
       })
   })
-"gui: tlogin who=" + (str $final.who)
+"gui: tlogin who=" + (str $final.who) + " header=" + $header

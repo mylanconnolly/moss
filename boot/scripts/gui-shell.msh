@@ -441,8 +441,13 @@ while $running {
       title: "Settings"
       width: 760
       view: (fn [state] {
-          { kind: "column", gap: 12, menus: (settings-menus $state), children: [
-              { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network", "Date & Time", "Notifications"], selected: $state.tab }
+          # The tabs are the window's header: in the title row beside the
+          # window dots, where the title was (the top bar still names it).
+          # `bar: true`: when the five do not all fit there whole (1.5x
+          # text in 760 px), they are the tab bar under the title instead.
+          { kind: "column", gap: 12, menus: (settings-menus $state),
+            header: { kind: "tabs", id: "tabs", bar: true, items: ["Personal", "Displays", "Network", "Date & Time", "Notifications"], selected: $state.tab },
+            children: [
               (match $state.tab {
                   1 => (displays-page $state)
                   2 => (network-page $state)

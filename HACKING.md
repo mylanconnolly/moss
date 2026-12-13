@@ -361,6 +361,25 @@ a key, map the byte to a semantic command there (`textkeys.textCommand`
 is the pattern: the one table the chrome's fields and a web page's form
 fields share, so a rule lands in both).
 
+**A window header** (tabs, a path, a field in the title row beside the
+dots): an msh application puts `header:` on its view's root
+(`docs/commands/gui.md`, "The header"; the fit rule is there). A Zig
+application on `user/windowframe.zig` calls `wf.drawChromeHeader(title)`
+in place of `wf.drawChrome(title)`: it draws the bar and the dots, sets
+`title_h`, keeps `title` as the surface's name and answers the rect to
+fill (null on a trusted window, which then has the plain frame). Paint
+into that rect, and each render call `wf.holdHeader(r)` for every part
+that is a widget: a press there comes back from `wf.onPointer` as
+`.content`, and everything else in the row drags the window and
+double-clicks to maximize it. Hold only what a widget takes
+(`ui.paint.tabStripUsed`, `tabstrip.drawInHeader`), not the rect, or
+the row cannot be dragged. Log `wf.grabPoint()` with the window's
+geometry (the Editor's `editor: frame … grab=X,Y`, the runtime's `gui:
+dots … grab=X,Y`): a drill that drags or double-clicks the title row
+grabs there, never at the row's middle, which may be a tab. A trusted
+surface (`passform`, the `trusted: true` runtime) never calls
+`drawChromeHeader`; the runtime refuses a trusted view with a header.
+
 **A service**: serve one channel; scope per-client state by **badge**
 (mint scoped caps with `chanMint`, hand them out in replies, drop your
 own copy). When the last cap carrying a badge dies, `recv` returns

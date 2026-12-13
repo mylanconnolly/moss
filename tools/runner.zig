@@ -142,7 +142,7 @@ const specs = [_]Spec{
     .{ .name = "readers", .kind = .readers, .pass = "readers-test: PASS", .extra = "mover: done", .extra2 = "mover: deferred tick retained", .append = "profile=readers" },
     .{ .name = "gui", .kind = .gui, .pass = "gui-test: PASS", .extra = "gui: done count=1", .append = "profile=gui" },
     .{ .name = "guilogin", .kind = .guilogin, .pass = "guilogin-test: PASS", .extra = "gui: login who=alice", .append = "profile=guilogin" },
-    .{ .name = "gtrust", .kind = .gtrust, .pass = "gtrust-test: PASS", .extra = "gui: tlogin who=alice", .append = "profile=gtrust" },
+    .{ .name = "gtrust", .kind = .gtrust, .pass = "gtrust-test: PASS", .extra = "gui: tlogin who=alice header=refused: gui: a trusted window has no header", .append = "profile=gtrust" },
     // The passphrase form, two boots of one disk: a new volume's
     // passphrase chosen at the form (typed twice); then a wrong one
     // refused there and the right one taken.
@@ -2809,8 +2809,11 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         }
     };
     const original = Frame.read(log_path) orelse return false;
-    const tx = original[0] + original[2] / 2;
-    const ty = original[1] + original[4] / 2;
+    // The title row holds the documents' tabs (the window's header): the
+    // spot to click is the one the Editor says no tab takes.
+    const grab = grabAfter(log_path, "editor: frame ") orelse return sfail(spec, log_path, "the Editor's frame line has no grab=");
+    const tx = grab[0];
+    const ty = grab[1];
     if (!clickScanout(&q, tx, ty)) return false;
     sleepMs(500); // Isolated title clicks must not zoom.
     if (countOccurrences(readLog(log_path), "editor: frame ") != 1) return sfail(spec, log_path, "single title click maximized Editor");
@@ -2820,7 +2823,8 @@ fn editorDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const expanded = Frame.read(log_path) orelse return false;
     if (expanded[0] != 0 or expanded[2] != screenW() or expanded[3] <= original[3]) return sfail(spec, log_path, "title maximize did not fill work area");
     _ = q.screendump(check_dir ++ "/editor-flush-maximized.ppm");
-    if (!clickScanout(&q, expanded[2] / 2, expanded[1] + expanded[4] / 2) or !clickScanout(&q, expanded[2] / 2, expanded[1] + expanded[4] / 2)) return false;
+    const egrab = grabAfter(log_path, "editor: frame ") orelse return sfail(spec, log_path, "the maximized Editor's frame line has no grab=");
+    if (!clickScanout(&q, egrab[0], egrab[1]) or !clickScanout(&q, egrab[0], egrab[1])) return false;
     if (!try waitLogN(log_path, "maximized=false", 2, "title double click did not restore Editor", spec, polls)) return false;
     const restored = Frame.read(log_path) orelse return false;
     if (!std.mem.eql(u32, &original, &restored)) return sfail(spec, log_path, "title restore lost original geometry");
@@ -7591,6 +7595,19 @@ fn frameAfter(path: []const u8, marker: []const u8) ?[5]u32 {
     const at = std.mem.lastIndexOf(u8, content, marker) orelse return null;
     const line = content[at..];
     return .{ parseAfter(line, "x=") orelse return null, parseAfter(line, "y=") orelse return null, parseAfter(line, "w=") orelse return null, parseAfter(line, "h=") orelse return null, parseAfter(line, "title=") orelse return null };
+}
+/// The "grab=X,Y" of the last "<marker>" line: a spot of a window's title
+/// row (scanout) that no header widget takes, where a drag or a double
+/// click is the frame's.
+fn grabAfter(path: []const u8, marker: []const u8) ?[2]u32 {
+    const content = readLog(path);
+    const at = std.mem.lastIndexOf(u8, content, marker) orelse return null;
+    var line = content[at..];
+    line = line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len];
+    const g = std.mem.indexOf(u8, line, "grab=") orelse return null;
+    const rest = line[g + 5 ..];
+    const comma = std.mem.indexOfScalar(u8, rest, ',') orelse return null;
+    return .{ parseAfter(rest, "") orelse return null, parseAfter(rest[comma..], ",") orelse return null };
 }
 const ChooserFrame = struct {
     fn read(path: []const u8) ?[5]u32 {

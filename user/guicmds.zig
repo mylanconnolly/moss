@@ -261,7 +261,7 @@ var content_h: usize = 0;
 // A focusable widget: its id, whether it is a text field (which eats
 // typing) or a button (which fires on Enter), and its clickable box on
 // the surface (so a pointer press can hit-test which widget it landed on).
-const Focus = struct { crumb: ?*Crumb = null, sy: isize = 0, cy0: usize = 0, cy1: usize = 0, cx0: usize = 0, cx1: usize = 0, owner: usize = 0, id: []const u8, is_field: bool, submit: []const u8 = "", is_list: bool = false, is_page: bool = false, is_button: bool = false, is_toggle: bool = false, page_slot: usize = 0, bx: usize = 0, by: usize = 0, bw: usize = 0, bh: usize = 0, holds: bool = false, live: bool = false, cancel: []const u8 = "" };
+const Focus = struct { crumb: ?*Crumb = null, sy: isize = 0, cy0: usize = 0, cy1: usize = 0, cx0: usize = 0, cx1: usize = 0, owner: usize = 0, id: []const u8, is_field: bool, submit: []const u8 = "", is_list: bool = false, is_page: bool = false, is_button: bool = false, is_toggle: bool = false, page_slot: usize = 0, bx: usize = 0, by: usize = 0, bw: usize = 0, bh: usize = 0, holds: bool = false, live: bool = false, cancel: []const u8 = "", header: bool = false };
 var focusables: [64]Focus = undefined;
 
 // Every window has an implicit viewport; explicit `scroll` nodes can nest.
@@ -394,6 +394,7 @@ fn recordFocus(f: Focus) void {
     }
     focusables[nfoc] = f;
     const out = &focusables[nfoc];
+    out.header = in_header;
     out.sy = wf.screenY(f.by);
     out.by = wf.clipY(f.by);
     out.cy0 = wf.clip_y0;
@@ -413,6 +414,7 @@ fn holderIndex(n: usize) ?usize {
 fn revealWidget(index: usize) bool {
     if (index >= nfoc) return false;
     const f = focusables[index];
+    if (f.header) return false; // the header does not scroll
     var owner = f.owner;
     var top = f.sy;
     var h = f.bh;
@@ -700,12 +702,21 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
     nlisthit = 0;
     ntabhit = 0;
     // The frame paints the titlebar (bar, traffic-light dots, title) and
-    // sets `wf.title_h` — the content area starts below it.
-    wf.drawChrome(title);
+    // sets `wf.title_h` — the content area starts below it. A view with a
+    // `header` has the title row's room beside the dots instead of the
+    // title, and fills it below (after the dialog's suppression is set,
+    // so a header behind a sheet takes no input either).
+    const chrome = chromeOf(tree);
+    const header = chrome.header;
+    const header_rect: ?wf.Rect = if (header != null) wf.drawChromeHeader(title) else blk: {
+        wf.drawChrome(title);
+        break :blk null;
+    };
     // A tab bar is chrome too: flush under the titlebar, edge to edge,
     // and the padded body — the selected tab's page — begins below it.
     tabbar_h = 0;
-    const body = if (topBar(tree)) |bar| paintTopBar(tree.record, bar) else tree;
+    if (chrome.bar) |bar| paintBar(bar);
+    const body = chrome.body;
     const top = wf.title_h + tabbar_h;
     // Content area below the chrome. Record the full height it wants so
     // the window can be sized to fit before its surface is created.
@@ -731,6 +742,9 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
         hovered = null;
         pressed = null;
     }
+    // The header's widgets first: they come first in the focus order, as
+    // they come first on the screen.
+    if (header_rect) |hr| paintHeader(header.?, hr);
     _ = paintViewport(body, pad, top + pad, wf.win_w -| (2 * pad), wf.win_h -| (top + 2 * pad), 0);
     focus_suppressed = false;
     sel_focus = saved_sel;
@@ -1136,6 +1150,140 @@ fn mkPageEvent(it: *mshl.Interp, pe: guipage.Event) mshl.Error!Value {
     return .{ .record = .{ .keys = keys, .vals = vals } };
 }
 
+// ------------------------------------------------------------ the header
+//
+// `header: NODE` on the view's root: what the window shows in its title
+// row, beside the dots, in place of the title (the frame's header, see
+// windowframe.zig). Usually a row of tabs, a path, a field, buttons or a
+// label. The row is laid out on one line in the room the frame gives:
+//
+//   1. Children without `flex` take their natural width. Children with
+//      `flex`, and tabs, breadcrumbs and fields (which are as wide as
+//      their place by nature), share what is left, each at least two
+//      control heights: tabs scroll with arrows, a trail of breadcrumbs
+//      gives its leading parts way to an ellipsis, a field scrolls its
+//      text, so none of them is ever cut.
+//   2. When that does not fit, children marked `optional: true` are left
+//      out one at a time, the first listed first, until it does (a title
+//      label beside the tabs is the usual one).
+//   3. When it still does not fit, the rest are laid out anyway, cut at
+//      the header's right edge; never over the dots. A button or a label
+//      cut that way is said as `gui: squeezed`, the layout fault the
+//      drills fail on: the window is too narrow for what it put there.
+//
+// Every part of the row that is not a widget drags the window and a
+// double click there maximizes it, as the title does. A trusted window
+// (`trusted: true`) has no header: a view that gives it one is an error.
+
+/// The view's header, if its root carries one.
+fn headerOf(tree: Value) ?Value {
+    if (tree != .record) return null;
+    const h = tree.record.get("header") orelse return null;
+    return if (h == .record) h else null;
+}
+/// True while the header is painted: widgets record themselves as the
+/// header's and take the header's look (tabs, a one-line trail).
+var in_header = false;
+var header_one: [1]Value = undefined;
+const max_header_children = 16;
+
+/// Whether a header child shares the leftover width (rule 1).
+fn headerFlex(child: Value) usize {
+    const w = flexWeight(child);
+    if (w > 0) return w;
+    if (child != .record) return 0;
+    const k = strField(child.record, "kind");
+    return if (std.mem.eql(u8, k, "tabs") or std.mem.eql(u8, k, "breadcrumbs") or std.mem.eql(u8, k, "field")) 1 else 0;
+}
+
+fn paintHeader(node: Value, hr: wf.Rect) void {
+    // Never reached for a trusted window (the frame answers no rect, and
+    // the loop refuses the view before anything is committed); said here
+    // so this painter cannot be the way in.
+    if (wf.win_trusted) return;
+    const is_row = node == .record and std.mem.eql(u8, strField(node.record, "kind"), "row");
+    header_one[0] = node;
+    const all: []const Value = if (is_row) nodeChildren(node.record) else header_one[0..1];
+    const kids = all[0..@min(all.len, max_header_children)];
+    if (all.len > max_header_children) warnLimit("header children", max_header_children, "header");
+    const g: usize = if (is_row) nodeGap(node.record) else 0;
+    const floor = 2 * ui.paint.controlHeight(wf.brush());
+    var shown: [max_header_children]bool = @splat(true);
+    var natural: [max_header_children]usize = @splat(0);
+    for (kids, 0..) |child, i| {
+        if (headerFlex(child) == 0) natural[i] = layoutNode(child, 0, 0, hr.w, 0, false).w;
+    }
+    // Rule 2: the optional children leave, the first listed first.
+    var fixed: usize = 0;
+    var weights: usize = 0;
+    while (true) {
+        fixed = 0;
+        weights = 0;
+        var count: usize = 0;
+        var floors: usize = 0;
+        for (kids, 0..) |child, i| if (shown[i]) {
+            count += 1;
+            const w = headerFlex(child);
+            weights += w;
+            if (w == 0) fixed += natural[i] else floors += floor;
+        };
+        fixed += g * (count -| 1);
+        if (fixed + floors <= hr.w) break;
+        const leave = for (kids, 0..) |child, i| {
+            if (shown[i] and child == .record and boolField(child.record, "optional", false)) break i;
+        } else break;
+        shown[leave] = false;
+    }
+    // Rule 1 and 3: lay out on one line, clipped to the header.
+    const saved_clip = [4]usize{ wf.clip_x0, wf.clip_y0, wf.clip_x1, wf.clip_y1 };
+    const saved_bg = content_bg;
+    wf.clip_x0 = hr.x;
+    wf.clip_y0 = hr.y;
+    wf.clip_x1 = hr.x + hr.w;
+    wf.clip_y1 = hr.y + hr.h;
+    content_bg = pal.surface;
+    in_header = true;
+    defer {
+        in_header = false;
+        content_bg = saved_bg;
+        wf.clip_x0 = saved_clip[0];
+        wf.clip_y0 = saved_clip[1];
+        wf.clip_x1 = saved_clip[2];
+        wf.clip_y1 = saved_clip[3];
+    }
+    const spare = hr.w -| fixed;
+    var before: usize = 0;
+    var x = hr.x;
+    const end = hr.x + hr.w;
+    for (kids, 0..) |child, i| {
+        if (!shown[i]) continue;
+        if (x >= end) {
+            // Nothing of it fits: said as the cut it is (rule 3).
+            if (headerFlex(child) == 0 and child == .record) noteSqueeze("header", headerName(child.record), natural[i], 0);
+            continue;
+        }
+        const weight = headerFlex(child);
+        const want = if (weight == 0) natural[i] else @max(floor, ui.flow.trackWidth(spare, weights, before, weight));
+        before += weight;
+        const w = @min(want, end - x);
+        const size = layoutNode(child, 0, 0, w, 0, false);
+        const y = hr.y + (hr.h -| size.h) / 2;
+        const first = nfoc;
+        _ = drawNode(child, x, y, w, 0);
+        // What the child recorded is the window's to press, not a drag.
+        // (A trail of breadcrumbs claimed only what it took, itself.)
+        for (focusables[first..nfoc]) |f| if (f.crumb == null) wf.holdHeader(.{ .x = f.bx, .y = f.by, .w = f.bw, .h = f.bh });
+        x += w + g;
+    }
+}
+fn headerName(rec: mshl.Record) []const u8 {
+    for ([_][]const u8{ "id", "label", "text" }) |k| {
+        const v = strField(rec, k);
+        if (v.len > 0) return v;
+    }
+    return strField(rec, "kind");
+}
+
 /// The height of the window's tab bar this render (0 without one): the
 /// body's viewport starts below the titlebar and it.
 var tabbar_h: usize = 0;
@@ -1163,14 +1311,9 @@ fn topBar(tree: Value) ?mshl.Record {
 var body_keys: [16][]const u8 = undefined;
 var body_vals: [16]Value = undefined;
 
-/// Paint `bar` flush under the titlebar, full width, with a rule beneath
-/// it, set `tabbar_h`, and return the tree's body: `root` without its first
-/// child (its other fields, gap and the like, kept).
-fn paintTopBar(root: mshl.Record, bar: mshl.Record) Value {
-    const y = wf.title_h + pal.border_w;
-    const size = layoutTabs(bar, 0, y, wf.win_w, !wf.measuring);
-    if (!wf.measuring) fillRect(0, y + size.h, wf.win_w, pal.border_w, pal.border);
-    tabbar_h = pal.border_w + size.h + pal.border_w;
+/// The tree's body beside a tab bar that is its first child: `root`
+/// without that child (its other fields, gap and the like, kept).
+fn topBarBody(root: mshl.Record) Value {
     const n = root.keys.len;
     for (root.keys, root.vals, 0..) |k, v, i| {
         body_keys[i] = k;
@@ -1179,14 +1322,61 @@ fn paintTopBar(root: mshl.Record, bar: mshl.Record) Value {
     return .{ .record = .{ .keys = body_keys[0..n], .vals = body_vals[0..n] } };
 }
 
+/// Paint `bar` flush under the titlebar, full width, with a rule beneath
+/// it, and set `tabbar_h`.
+fn paintBar(bar: mshl.Record) void {
+    const y = wf.title_h + pal.border_w;
+    const size = layoutTabs(bar, 0, y, wf.win_w, !wf.measuring);
+    if (!wf.measuring) fillRect(0, y + size.h, wf.win_w, pal.border_w, pal.border);
+    tabbar_h = pal.border_w + size.h + pal.border_w;
+}
+
+/// What a render puts in the chrome: the header to fill the title row
+/// with, if any, and the tab bar under the title row, if any. A header
+/// that is a tab strip with `bar: true` sits in the title row while all
+/// its tabs fit there whole, and is the tab bar under it when they do
+/// not (the window as it was before headers): a strip that would scroll
+/// in the header is no better than a row of its own.
+const Chrome = struct { header: ?Value = null, bar: ?mshl.Record = null, body: Value };
+var said_spill: ?bool = null;
+fn chromeOf(tree: Value) Chrome {
+    // A trusted window has no header (the loop refuses such a view
+    // before anything is committed): nothing of it is drawn, not even
+    // as a bar.
+    var c: Chrome = .{ .header = if (wf.win_trusted) null else headerOf(tree), .body = tree };
+    if (c.header) |h| if (std.mem.eql(u8, strField(h.record, "kind"), "tabs") and boolField(h.record, "bar", false)) {
+        var buf: [max_tabs]ui.paint.TabItem = undefined;
+        const items = tabItems(h.record, &buf);
+        const want = ui.paint.tabStripWant(wf.brush(), items, ui.paint.controlHeight(wf.brush()));
+        const room = wf.headerRoom();
+        const spill = want > room;
+        if (spill) {
+            c.header = null;
+            c.bar = h.record;
+        }
+        if (!wf.measuring and said_spill != spill) {
+            said_spill = spill;
+            var l: [128]u8 = undefined;
+            _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: header tabs {s} {s} (want {d} px, room {d})", .{ strField(h.record, "id"), if (spill) "under the title row" else "in the title row", want, room }) catch "gui: header tabs");
+        }
+    };
+    if (c.bar == null) if (topBar(tree)) |bar| {
+        c.bar = bar;
+        c.body = topBarBody(tree.record);
+    };
+    return c;
+}
+
 /// Lay the tree out without drawing, to find the window height its content
 /// needs (clamped to the scanout), and centre the window at it.
 fn sizeToContent(it: *mshl.Interp, view: Value, state: Value, title: []const u8) void {
     const tree = it.callValue(view, &.{state}, null, null) catch return;
     wf.measuring = true;
-    wf.drawChrome(title);
+    const chrome = chromeOf(tree);
+    if (chrome.header != null) _ = wf.drawChromeHeader(title) else wf.drawChrome(title);
     tabbar_h = 0;
-    const body = if (topBar(tree)) |bar| paintTopBar(tree.record, bar) else tree;
+    if (chrome.bar) |bar| paintBar(bar);
+    const body = chrome.body;
     content_h = wf.title_h + tabbar_h + 2 * pad + layoutNode(body, 0, 0, wf.win_w -| (2 * pad), 0, false).h;
     wf.measuring = false;
     // Centre inside the desktop work area the compositor publishes (between
@@ -1472,21 +1662,32 @@ fn layoutTabs(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool)
     if (!paint) return .{ .w = avail_w, .h = h };
     const id = strField(rec, "id");
     var hit: TabHit = .{ .id = id, .x = x, .y = y, .w = avail_w, .h = h, .offset_y = wf.draw_offset_y };
-    if (rec.get("items")) |iv| if (iv == .list) for (iv.list) |item| {
-        if (hit.n == max_tabs or item != .str) continue;
-        hit.items[hit.n] = .{ .label = item.str, .closable = false };
-        hit.n += 1;
-    };
+    hit.n = tabItems(rec, &hit.items).len;
     const selected: usize = @intCast(std.math.clamp(intField(rec, "selected", 0), 0, @as(i64, @intCast(hit.n -| 1))));
-    ui.paint.tabStrip(wf.brush(), .{ .x = x, .y = y, .w = avail_w, .h = h }, hit.items[0..hit.n], selected, &hit.state);
+    const strip: ui.Rect = .{ .x = x, .y = y, .w = avail_w, .h = h };
+    ui.paint.tabStripAs(wf.brush(), strip, hit.items[0..hit.n], selected, &hit.state, if (in_header) .header else .bar);
+    // In the header the tabs claim what they take; the rest of their
+    // place is the title row's, and drags the window.
+    const claimed = if (in_header) ui.paint.tabStripUsed(wf.brush(), strip, hit.items[0..hit.n], hit.state) else avail_w;
     if (ntabhit < max_tab_strips) {
         tab_hits[ntabhit] = hit;
         ntabhit += 1;
     } else {
         warn("tab strips; this one cannot be clicked", id);
     }
-    if (nfoc < focusables.len) recordFocus(.{ .id = id, .is_field = false, .bx = x, .by = y, .bw = avail_w, .bh = h });
+    if (nfoc < focusables.len) recordFocus(.{ .id = id, .is_field = false, .bx = x, .by = y, .bw = claimed, .bh = h });
     return .{ .w = avail_w, .h = h };
+}
+
+/// A tabs record's labels as the toolkit's items (no close glyphs).
+fn tabItems(rec: mshl.Record, out: *[max_tabs]ui.paint.TabItem) []ui.paint.TabItem {
+    var n: usize = 0;
+    if (rec.get("items")) |iv| if (iv == .list) for (iv.list) |item| {
+        if (n == max_tabs or item != .str) continue;
+        out[n] = .{ .label = item.str, .closable = false };
+        n += 1;
+    };
+    return out[0..n];
 }
 
 /// The tab under a click in strip `id`, as (index, label), or null.
@@ -1651,6 +1852,8 @@ const Crumb = struct {
     selected: usize = 0,
     can_lock: bool = false,
     can_leave: bool = false,
+    /// Painted in the header: one line, leading parts giving way.
+    one_line: bool = false,
     fn model(self: *const Crumb) ui.breadcrumbs.Model {
         return ui.breadcrumbs.Model.init(self.path[0..self.path_len]).?;
     }
@@ -1740,6 +1943,22 @@ fn layoutBreadcrumb(rec: mshl.Record, x: usize, y: usize, width: usize, paint: b
         if (files_bindings.location.is(strField(rec, "id"))) file_crumb = c;
     }
     const b = wf.brush();
+    if (in_header) {
+        // One line (the toolkit's `breadcrumbLine`): the header has no
+        // second; the record's box is the whole place, the claim on the
+        // title row only what the trail takes.
+        const h = ui.paint.crumbHeight(b);
+        if (paint) {
+            const c = state.?;
+            c.one_line = true;
+            const focused = wf.win_focused and nfoc == sel_focus;
+            const used = ui.paint.breadcrumbLine(b, .{ .x = x, .y = y, .w = width, .h = h }, labels, if (focused) c.selected else null, content_bg);
+            if (model.count > 1) recordFocus(.{ .id = strField(rec, "id"), .is_field = false, .crumb = state, .bx = x, .by = y, .bw = width, .bh = h });
+            wf.holdHeader(.{ .x = x, .y = y, .w = used.w, .h = h });
+        }
+        return .{ .w = width, .h = h };
+    }
+    if (state) |c| c.one_line = false;
     // Measure by placing the last crumb (the painter and the hit test use
     // the same flow); paint through the toolkit when asked.
     const last = ui.paint.crumbPlace(b, width, labels, labels.len -| 1);
@@ -1759,6 +1978,7 @@ fn crumbHit(f: Focus, x: usize, y: usize) ?usize {
     if (x < f.bx or yy < 0) return null;
     var buf: [max_crumb_parts][]const u8 = undefined;
     const labels = crumbLabels(model, c.root, &buf);
+    if (c.one_line) return ui.paint.breadcrumbLineHit(wf.brush(), f.bw, labels, x - f.bx, @intCast(yy));
     return ui.paint.breadcrumbHit(wf.brush(), f.bw, labels, x - f.bx, @intCast(yy));
 }
 
@@ -2686,6 +2906,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     }
 
     resetFields();
+    said_spill = null; // each window says where its header tabs went
     resetLists();
     scrolls = @splat(.{});
     scroll_dirty = false;
@@ -2846,6 +3067,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             reveal_focus = false;
         }
         if (layout_overflow) return it.fail("gui: a widget limit was hit; the log names it", .{});
+        if (want_trusted and headerOf(tree) != null) return it.fail("gui: a trusted window has no header", .{});
         if (nfocus > 0 and focus >= nfocus) {
             focus = nfocus - 1;
             nfocus = renderTree(tree, title, focus);
@@ -2859,7 +3081,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 const crumb_h = ui.paint.crumbHeight(wf.brush());
                 for (0..labels.len) |index| {
                     const last = index + 1 == labels.len;
-                    const place = ui.paint.crumbPlace(wf.brush(), f.bw, labels, index);
+                    const place = if (c.one_line) (ui.paint.crumbLinePlace(wf.brush(), f.bw, labels, index) orelse continue) else ui.paint.crumbPlace(wf.brush(), f.bw, labels, index);
                     if (last) continue;
                     const sy = f.sy + @as(isize, @intCast(place.y + crumb_h / 2));
                     if (sy < f.cy0 or sy >= f.cy1) continue;
@@ -2882,8 +3104,10 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         // render, and again after a resize (maximize) moves them.
         if (!announced or relog_geom) {
             relog_geom = false;
-            var dl: [96]u8 = undefined;
-            _ = usys.log(log_h, std.fmt.bufPrint(&dl, "gui: dots close={d},{d} min={d},{d} max={d},{d}", .{ wf.win_x + wf.dots_cx[0], wf.win_y + wf.dots_cy, wf.win_x + wf.dots_cx[1], wf.win_y + wf.dots_cy, wf.win_x + wf.dots_cx[2], wf.win_y + wf.dots_cy }) catch "gui: dots");
+            // `grab=`: a spot of the title row no header widget takes.
+            var dl: [128]u8 = undefined;
+            const grab = wf.grabPoint();
+            _ = usys.log(log_h, std.fmt.bufPrint(&dl, "gui: dots close={d},{d} min={d},{d} max={d},{d} grab={d},{d}", .{ wf.win_x + wf.dots_cx[0], wf.win_y + wf.dots_cy, wf.win_x + wf.dots_cx[1], wf.win_y + wf.dots_cy, wf.win_x + wf.dots_cx[2], wf.win_y + wf.dots_cy, wf.win_x + grab[0], wf.win_y + grab[1] }) catch "gui: dots");
         }
         saySqueezes();
         // The widgets change with the state (a confirm step's buttons appear

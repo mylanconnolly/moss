@@ -90,14 +90,15 @@ nothing.
 | `toggle`, `checkbox` | `id`, `label`, `on`, `disabled` | A switch or a box. Fires `{ id, fields }`; the script flips `on` in its state. |
 | `field` | `id`, `label`, `value`, `secret`, `submit`, `cancel`, `focus`, `live`, `caret`, `select`, `disabled` | A line of text to edit. `value` is its first content. `secret: true` shows dots, and its text is wiped from memory when a view leaves the field out and when the window ends. `disabled: true` shows the field muted with its text kept, and the focus passes it by. `submit` names a button that Enter presses, and `cancel` an id that Escape fires. `focus: true` holds the keyboard (above). `live: true` fires `{ id, fields, carets }` with the field's own id at every edit that changes its text. `caret: N` puts the caret after the Nth character of the first content, and `select: true` selects all of it, so typing replaces it; either only when the field first appears (a new `id` is a new field). A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
 | `list` | `id`, `key`, `rows`, `cols`, `h`, `lines`, `auto`, `selected`, `sort`, `tail`, `fit`, `empty`, `active` | A scrolling table. Each row is `{ id, cells }`, with an optional `icon`. Each of `cols` is `{ title, w, right }`. Fires `{ id, row, activated, col }`. `lines: N` in place of `h` makes it N rows tall (and its header) at the text scale in force. |
-| `tabs` | `id`, `items`, `selected`, `bar` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. |
+| `tabs` | `id`, `items`, `selected`, `bar` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. With `bar: true` as the first child of the root, the strip runs edge to edge under the title row; in the `header` it sits in the title row itself. |
 | `chart` | `title`, `caption`, `values`, `h` | A history graph. `values` is a list of numbers from 0 to 1000, the newest last. |
 | `meter` | `label`, `value`, or `labels`, `values` | One bar, or a bar for each of `values`, each from 0 to 1000. |
 | `breadcrumbs` | `id`, `path`, `root`, `can_lock`, `can_leave` | A path as a row of parts. A click on a part fires a list event with that part's path in `row`. |
 | `image` | `h`, `zoom`, `pan_x`, `pan_y` | The picture this program was handed (see [`picture-info`](picture-info.md)), in the room offered or `h` pixels tall (300 if left out). `zoom` is a percentage of its own size, or 0 for the whole picture, never enlarged. `pan_x` and `pan_y`, 0 to 1000, say where the view is over a picture larger than its place. With no picture it draws nothing. |
 | `page` | `id`, `url`, `nav`, `visible`, `h`, `scripts`, `zoom`, `find`, `find_nav`, `node`, `exit` | A web page in its own domain. Fires `{ id, kind, text, code }`. |
 
-Any child may also carry `flex` (its share of a row's width), `grow`
+Any child may also carry `flex` (its share of a row's width), `optional`
+(in a `header`, left out when the header is too narrow), `grow`
 (its share of a column's spare height) and `align` (`"center"`,
 `"end"` or `"top"`). `align` places a child narrower than its place;
 a wrapped label also aligns each of its lines that way.
@@ -113,11 +114,55 @@ whatever follows it to the bottom of the window. A `split` passes its
 height to both panes. With no `grow` anywhere, a larger window has its
 content at the top and nothing below it.
 
-The root of the tree may carry two more keys. `dialog` is a record
+The root of the tree may carry three more keys. `dialog` is a record
 `{ id, title, cancel, w, children }` drawn as a sheet over the
 window; while it is there only its widgets take input, and Escape
 fires the id in `cancel`. `menus` is a record like the spec's, and
-replaces the spec's menus for that render.
+replaces the spec's menus for that render. `header` is a widget, or a
+`row` of them, drawn in the window's title row beside the close,
+minimize and maximize buttons, where the title would be; the window
+then spends no row of its own on them.
+
+## The header
+
+A header holds what says where the window is: its tabs, a path of
+`breadcrumbs`, a search `field`, a few buttons, a label. The title is
+not drawn when there is a header. It is still the window's name: the
+top bar and the dock show it, and `restore-window` finds the window
+by it.
+
+The header is one line, laid out in the room right of the window's
+buttons:
+
+1. A child with no `flex` is as wide as its content. A child with
+   `flex`, and every `tabs`, `breadcrumbs` and `field`, shares what is
+   left, and is never narrower than twice a button's height. Tabs that
+   do not fit scroll, with arrows at their ends. A path that does not
+   fit shows "…" for its first folders, and the folder you are in
+   always. A field scrolls its text.
+2. When that does not fit, the children marked `optional: true` are
+   left out one at a time, the first listed first, until it does. A
+   label that repeats the window's name beside its tabs is the usual
+   one to mark.
+3. When it still does not fit, the rest are drawn anyway, cut at the
+   window's right edge. A button or a label cut this way is said in
+   the log as `gui: squeezed`, which the drills fail on.
+
+A header that is one `tabs` with `bar: true` is in the title row only
+while every tab fits there whole. When they do not (larger text, a
+narrower window), the title comes back and the tabs are the bar under
+it, edge to edge, as a `bar: true` strip at the top of the body is: a
+strip that scrolls in the title row is worse than a row of its own.
+The log says which, when it changes: `gui: header tabs ID in the title
+row` or `under the title row (want N px, room M)`.
+
+The parts of the header no widget takes move the window when dragged
+and maximize it on a double click, as the title does. Its widgets take
+their own clicks and keys, and they come first when Tab moves the
+focus. Behind a `dialog` the header takes no input.
+
+A window with `trusted: true` has no header: a view that gives it one
+stops `gui` with an error.
 
 A list event has `row`, the id of the selected row, and `activated`,
 true when the row was opened by Enter or a second click. A click on a
@@ -140,7 +185,9 @@ Everything that goes wrong stops the line with an error and not an
 `err` value. `gui: a record { init, update, view } expected` when
 there is no spec. ``gui: `view` (a fn) is required``, the same for
 `update`, and ``gui: `view` and `update` must be functions``. `gui:
-the trusted path was refused (no token, or the wrong one)`. `gui:
+the trusted path was refused (no token, or the wrong one)`. `gui: a
+trusted window has no header` for a trusted window whose view has a
+`header`. `gui:
 cannot open a surface` and `gui: commit failed` when the compositor
 refuses. `gui: a widget limit was hit; the log names it`. `gui: the
 display channel closed` when the compositor goes away. `gui: the

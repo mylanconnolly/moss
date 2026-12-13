@@ -289,7 +289,7 @@ no 3D GPU work yet):
    rows"). (The drills ran 1.5× on 1280×1024, not 1920×1200.) Left: the
    rows cover the session drills only; window widths are pixels that do
    not follow the text scale (see the entry).
-7. Window headers an application can fill (asked 2026-12-11, not urgent):
+7. ~~Window headers an application can fill (asked 2026-12-11, not urgent):
    tabs, a path bar or a search field in the row that is the title bar
    today, beside the window dots, so applications are more compact while
    the top menu bar keeps the full set of actions. The frame is already
@@ -297,7 +297,11 @@ no 3D GPU work yet):
    that library and the toolkit: a header area, dragging and double-click
    on its empty parts, the title folded in or dropped. Trusted surfaces
    (sign-in, passphrase) keep a plain frame nothing can draw into.
-   Settings, Files, Clock and the Editor first.
+   Settings, Files, Clock and the Editor first.~~ Done 2026-12-13
+   (Landed: "Window headers an application can fill"). Left: no
+   application has a search field to put there (Files has none); the
+   Terminal and the other msh applications (Users, the browser, Activity)
+   keep their title rows; Files' toolbar stays a row of its own.
 8. Window widths that follow the text (found 2026-12-13 by the `+1x`
    rows, not urgent): a window's `width:` is pixels, so on the Pi's
    1920x1080 at 1.0x Settings and the Terminal (760 px) and Files (960)
@@ -6476,6 +6480,48 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **Window headers an application can fill (2026-12-13).** Queued
+  item 7. The title row beside the window dots can hold an
+  application's own controls, so a window spends no row on its tabs or
+  its path; the window keeps its name for the top bar and the dock
+  (the surface title), and every action stays in the top bar's menus.
+  All of it is the window-frame library and the toolkit, on the
+  application's side: no kernel, service, capability or wire change.
+  The frame (`wf.drawChromeHeader`, `wf.holdHeader`,
+  `wf.grabPoint`) draws the bar and the dots, answers the room right
+  of them, and routes a press on a claimed part to the application and
+  every other press in the row to itself (drag, edge snap, double
+  click to maximize). msh applications say `header:` on the view's
+  root; the rule for a header that does not fit is one line, flexible
+  widgets (tabs, a trail, a field, `flex`) shrinking to two control
+  heights without losing anything, then `optional` children leaving
+  first-listed first, then a cut at the right edge said as `gui:
+  squeezed`. The toolkit gained the strip's header look
+  (`paint.tabStripAs`, `tabStripUsed`, `tabStripWant`) and a one-line
+  trail (`paint.breadcrumbLine`: leading folders give way to "…"),
+  host-tested. Trusted surfaces keep the plain frame by construction:
+  the frame answers a trusted window no header and takes no claims
+  from it, the runtime refuses a trusted view with one before its
+  first commit (`gtrust` asks and expects `header=refused`), `passform`
+  never asks, and "Keep this display?" is the compositor's own. The
+  header gives an application no pixel it did not own already (the
+  whole surface was always its to paint); who owns a window is still
+  said only outside it, by the top bar, the dock and the secure strip.
+  Adopted: Settings and the Clock (their tabs), Files (its path), the
+  Editor (its documents' tabs); each window a row shorter. Found by
+  looking: Settings' five tabs want 664 px of a 610 px header at 1.5x,
+  and the first picture had "Notifications" behind a scroll arrow
+  where the old full-width bar showed all five; a header that is a
+  `tabs` with `bar: true` is now in the title row only while every tab
+  fits whole and is the bar under it otherwise (`gui: header tabs …
+  under the title row`), so Settings at 1.5x and 3x looks as it did.
+  Drills: the Editor's title clicks grab at its logged `grab=` (the
+  row's middle may be a tab now), `gtrust` checks the refusal; every
+  other drill clicked by logged positions and needed nothing. Left:
+  Files' toolbar stays a row (five buttons beside a path that needs
+  the room); no application has a search field yet; the Terminal,
+  Users, Activity and the browser keep their title rows.
 
 - ✅ **The gate runs the Pi's desktop: `+1x` rows (2026-12-13).**
   Queued item 6. The Pi runs 1.0x text on 1920x1080; every GUI drill

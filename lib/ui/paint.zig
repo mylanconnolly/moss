@@ -618,6 +618,71 @@ pub fn breadcrumbHit(b: Brush, width: usize, labels: []const []const u8, x: usiz
     return null;
 }
 
+/// The trail kept to one line, for a place with one line's height (a
+/// window's header): when it does not fit, the leading ancestors give way
+/// to an ellipsis, one at a time from the root, until the rest does; the
+/// current place is always shown (cut with an ellipsis of its own when it
+/// alone is wider than the strip). `crumbLineFirst` is the first shown.
+const crumb_gap = 4;
+fn crumbEllipsisWidth(b: Brush) usize {
+    return b.width("…") + 20 + 24;
+}
+pub fn crumbLineFirst(b: Brush, width: usize, labels: []const []const u8) usize {
+    if (labels.len == 0) return 0;
+    var first: usize = 0;
+    while (first + 1 < labels.len) : (first += 1) {
+        var total: usize = if (first > 0) crumbEllipsisWidth(b) + crumb_gap else 0;
+        for (labels[first..], first..) |label, i| total += crumbWidth(b, label, i + 1 == labels.len, width) + (if (i + 1 < labels.len) @as(usize, crumb_gap) else 0);
+        if (total <= width) break;
+    }
+    return first;
+}
+/// Where crumb `index` sits on the one line, or null when it gave way.
+pub fn crumbLinePlace(b: Brush, width: usize, labels: []const []const u8, index: usize) ?geometry.Placement {
+    const first = crumbLineFirst(b, width, labels);
+    if (index < first or index >= labels.len) return null;
+    var x: usize = if (first > 0) crumbEllipsisWidth(b) + crumb_gap else 0;
+    for (labels[first..], first..) |label, i| {
+        const w = @min(crumbWidth(b, label, i + 1 == labels.len, width), width -| x);
+        if (i == index) return .{ .x = x, .y = 0, .w = w };
+        x += w + crumb_gap;
+    }
+    return null;
+}
+/// The one-line trail: as `breadcrumbs`, with an ellipsis (not a link)
+/// standing for the ancestors that gave way.
+pub fn breadcrumbLine(b: Brush, r: Rect, labels: []const []const u8, focused: ?usize, ground: u32) geometry.Size {
+    const p = b.pal;
+    const h = crumbHeight(b);
+    const first = crumbLineFirst(b, r.w, labels);
+    if (first > 0) {
+        const ew = crumbEllipsisWidth(b);
+        b.face.draw(b.canvas, r.x + 10, r.y + 8, .ui, "…", p.text_muted, ground);
+        b.face.draw(b.canvas, r.x + ew - 19, r.y + 8, .ui, "›", p.text_muted, ground);
+    }
+    var used: usize = 0;
+    for (labels[first..], first..) |label, i| {
+        const last = i + 1 == labels.len;
+        const place = crumbLinePlace(b, r.w, labels, i) orelse continue;
+        const label_w = place.w -| (if (last) @as(usize, 0) else 24);
+        if (focused == i and !last) b.canvas.panel(r.x + place.x, r.y, label_w, h, control.radius_small, p.surface_hi, p.focus, p.focus_w);
+        b.face.drawTrunc(b.canvas, r.x + place.x + 10, r.y + 8, .ui, label, label_w -| 20, if (last) p.text else p.focus, ground);
+        if (!last and place.w >= 24) b.face.draw(b.canvas, r.x + place.x + place.w - 19, r.y + 8, .ui, "›", p.text_muted, ground);
+        used = place.x + place.w;
+    }
+    return .{ .w = used, .h = h };
+}
+/// The ancestor under (x, y) on the one-line trail, or null.
+pub fn breadcrumbLineHit(b: Brush, width: usize, labels: []const []const u8, x: usize, y: usize) ?usize {
+    if (y >= crumbHeight(b)) return null;
+    for (labels, 0..) |_, i| {
+        if (i + 1 == labels.len) break;
+        const place = crumbLinePlace(b, width, labels, i) orelse continue;
+        if (x >= place.x and x < place.x + (place.w -| 24)) return i;
+    }
+    return null;
+}
+
 // -------------------------------------------------------- meters, charts
 
 /// One meter row: its label and its reading in permille.
@@ -773,6 +838,17 @@ fn tabArrow(b: Brush, r: Rect, span: tabs.Span, forward: bool, enabled: bool) vo
 /// overflow arrows. Scrolling state (`state.first`) is the caller's and
 /// is advanced here to keep the selection visible when it was.
 pub fn tabStrip(b: Brush, r: Rect, items: []const TabItem, selected: usize, state: *tabs.State) void {
+    tabStripAs(b, r, items, selected, state, .bar);
+}
+/// A tab strip's two looks. `.bar` is a strip of its own: a band in the
+/// raised surface colour, the selected tab cut into it. `.header` sits in
+/// a window's title row (the frame's header, beside the window dots): no
+/// band of its own, so the title row's colour shows between the tabs; the
+/// selected tab is a raised pill, the others plain text. Both keep the
+/// focus-coloured underline on the selected tab, the cue that does not
+/// depend on a fill (in high contrast the fills are one colour).
+pub const TabLook = enum { bar, header };
+pub fn tabStripAs(b: Brush, r: Rect, items: []const TabItem, selected: usize, state: *tabs.State, look: TabLook) void {
     state.resize(r.w, r.h, selected);
     state.first = boundedFirst(state.*, items.len);
     if (r.w == 0 or r.h == 0) return;
@@ -808,15 +884,25 @@ pub fn tabStrip(b: Brush, r: Rect, items: []const TabItem, selected: usize, stat
     state.reveal_pending = false;
     var row = tabLayout(b, r, items, state.*);
     const p = b.pal;
-    b.canvas.fillRect(r.x, r.y, r.w, r.h, p.surface_hi);
+    const header = look == .header;
+    if (!header) b.canvas.fillRect(r.x, r.y, r.w, r.h, p.surface_hi);
     var end = state.first;
     for (items[state.first..], state.first..) |item, index| {
         const tab = row.put(tabDesired(b, item, r.h), item.closable) orelse break;
         end = index + 1;
-        const bg = if (index == selected) p.surface else p.surface_hi;
         const ink = if (index == selected) p.text else p.text_muted;
-        b.canvas.fillRect(r.x + tab.body.x, r.y, tab.body.w, r.h, bg);
-        if (index == selected) b.canvas.fillRect(r.x + tab.body.x, r.y + r.h -| 2, tab.body.w, @min(2, r.h), p.focus);
+        const bg = if (header)
+            (if (index == selected) p.surface_hi else p.surface)
+        else if (index == selected) p.surface else p.surface_hi;
+        if (!header) {
+            b.canvas.fillRect(r.x + tab.body.x, r.y, tab.body.w, r.h, bg);
+            if (index == selected) b.canvas.fillRect(r.x + tab.body.x, r.y + r.h -| 2, tab.body.w, @min(2, r.h), p.focus);
+        } else if (index == selected and tab.body.w > 4) {
+            // A pill a little inside the tab's span, so two neighbours
+            // never touch; the underline sits inside its foot.
+            b.canvas.fillRoundRect(r.x + tab.body.x + 2, r.y, tab.body.w - 4, r.h, control.radius, bg);
+            b.canvas.fillRect(r.x + tab.body.x + 2 + control.radius, r.y + r.h -| 3, (tab.body.w - 4) -| (2 * control.radius), @min(2, r.h), p.focus);
+        }
         var inset: usize = @min(12, tab.body.w);
         if (item.dirty and tab.body.w > r.h) {
             const radius = @max(2, r.h / 14);
@@ -832,6 +918,25 @@ pub fn tabStrip(b: Brush, r: Rect, items: []const TabItem, selected: usize, stat
     tabArrow(b, r, row.previous, false, state.first > 0);
     tabArrow(b, r, row.next, true, end < items.len);
     state.selection_visible = selected >= state.first and selected < end;
+}
+
+/// The width the strip's tabs want, every one whole, at height `h`: a
+/// strip narrower than this scrolls.
+pub fn tabStripWant(b: Brush, items: []const TabItem, h: usize) usize {
+    var total: usize = 0;
+    for (items) |item| total +|= tabDesired(b, item, h);
+    return total;
+}
+/// How much of the strip's width its tabs take, from its left edge: the
+/// whole strip when it overflows (the arrows sit at both ends), else the
+/// tabs' own widths. What is right of it is empty, which a header gives
+/// back to the window (a drag there moves it).
+pub fn tabStripUsed(b: Brush, r: Rect, items: []const TabItem, state: tabs.State) usize {
+    const row = tabLayout(b, r, items, .{ .first = boundedFirst(state, items.len) });
+    if (row.previous.w > 0) return r.w;
+    var total: usize = 0;
+    for (items) |item| total +|= tabDesired(b, item, r.h);
+    return @min(total, r.w);
 }
 
 /// Where tab `index` sits in the strip (its body span, strip-relative),
@@ -1002,6 +1107,50 @@ test "a field whose text sits at its end moves it right while it fits, and scrol
     ed.move(0, false);
     field(b, r, &ed, .{ .end = true });
     try std.testing.expect(countColor(&bench.canvas, .{ .x = field_inset, .y = 4, .w = 8, .h = 16 }, b.pal.text) > 0);
+}
+
+test "a header's tab strip has no band of its own and says how much of its width it uses" {
+    var bench: Bench = .{};
+    const b = bench.brush();
+    bench.canvas.fillAll(b.pal.surface);
+    var state: tabs.State = .{};
+    const items = [_]TabItem{ .{ .label = "a", .closable = false }, .{ .label = "b", .closable = false } };
+    const r: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 28 };
+    tabStripAs(b, r, &items, 0, &state, .header);
+    const used = tabStripUsed(b, r, &items, state);
+    try std.testing.expect(used < r.w);
+    // Right of the tabs the title row's colour is untouched.
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, .{ .x = used, .y = 0, .w = r.w - used, .h = r.h }, b.pal.surface_hi));
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = 0, .y = 0, .w = used, .h = r.h }, b.pal.surface_hi) > 0); // the selected pill
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = 0, .y = 0, .w = used, .h = r.h }, b.pal.focus) > 0); // its underline
+    // Overflowing, the strip uses all of it (the arrows sit at both ends).
+    const many = [_]TabItem{.{ .label = "a long label" }} ** 6;
+    try std.testing.expectEqual(r.w, tabStripUsed(b, r, &many, .{}));
+}
+
+test "a one-line trail gives its leading ancestors way to an ellipsis and keeps the current place" {
+    var bench: Bench = .{};
+    const b = bench.brush();
+    const labels = [_][]const u8{ "Home", "documents", "work", "notes" };
+    // Wide enough: all four, the first at the left edge.
+    try std.testing.expectEqual(@as(usize, 0), crumbLineFirst(b, 600, &labels));
+    try std.testing.expectEqual(@as(usize, 0), crumbLinePlace(b, 600, &labels, 0).?.x);
+    // Narrow: the root and more give way, the current place stays.
+    const first = crumbLineFirst(b, 200, &labels);
+    try std.testing.expect(first > 0);
+    try std.testing.expect(crumbLinePlace(b, 200, &labels, 0) == null);
+    const last = crumbLinePlace(b, 200, &labels, 3).?;
+    try std.testing.expect(last.x + last.w <= 200);
+    // Never more than one line, and the ellipsis is not a link.
+    try std.testing.expectEqual(crumbHeight(b), breadcrumbLine(b, .{ .x = 0, .y = 0, .w = 200, .h = 40 }, &labels, null, b.pal.bg).h);
+    try std.testing.expectEqual(@as(?usize, null), breadcrumbLineHit(b, 200, &labels, 2, 4));
+    if (first < 3) {
+        const shown = crumbLinePlace(b, 200, &labels, first).?;
+        try std.testing.expectEqual(@as(?usize, first), breadcrumbLineHit(b, 200, &labels, shown.x + 2, 4));
+    }
+    // Too narrow for even the current place: it alone is shown, cut.
+    try std.testing.expectEqual(@as(usize, 3), crumbLineFirst(b, 30, &labels));
+    try std.testing.expect(crumbLinePlace(b, 30, &labels, 3).?.w <= 30);
 }
 
 test "the tab strip lifts and underlines the selected tab and hits its close target" {

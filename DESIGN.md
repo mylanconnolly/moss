@@ -14760,6 +14760,127 @@ scroll's height) would follow the scale; that is a change to every
 window's size and is left (ROADMAP Open). The Terminal draws its grid
 flush to the window's left edge with no inset, at both scales.
 
+### Window headers an application can fill (as built, 2026-12-13)
+
+ROADMAP queued item 7, asked 2026-12-11: tabs, a path or a search field
+in the row that was the title bar, beside the window dots, so a window
+spends no row of its own on them; the top menu bar keeps every action.
+
+**Whose row it is.** The frame is drawn on the application's side
+(`user/windowframe.zig`, linked into every graphical program), so this
+is that library and the toolkit, and no service, capability or wire
+message changed. The compositor never knew what a title bar was: it
+composites a surface the client painted whole, and what it is the
+authority for is untouched — which surface is in front and has the
+keyboard, the secure strip of the trusted path, and the window's name
+in the top bar and the dock, which is the surface's title
+(`set_title`), not anything painted. The row is still the frame's in
+the frame's own code: it draws the bar, the rule and the dots, sets
+`title_h`, routes every press in it, and keeps every pixel no widget
+claimed a drag handle. An application fills the rest.
+
+**For a Zig program**: `wf.drawChromeHeader(title) ?Rect` in place of
+`wf.drawChrome(title)`. It draws the bar and the dots without the
+title (which stays the surface's name) and answers the room right of
+the dots, inset from the right edge, the row's whole height; the row
+is made tall enough for a control with room above and below (at every
+scale the title line was already the taller). Each render the program
+paints there and calls `wf.holdHeader(r)` for each part that is a
+widget: `onPointer` answers a press there `.content`, as below the row,
+and treats the rest of the row as it treats a title — a drag, a fling
+to an edge, a double click to maximize. Claims are clipped to the
+header, so none reaches the dots, and cleared at the next
+`drawChrome*`. `wf.grabPoint()` is a spot of the row no widget claims
+(the middle of the widest free stretch): the Editor logs it in its
+`editor: frame` line and the runtime in `gui: dots … grab=X,Y`, and a
+drill that drags or double-clicks a title row grabs there. The Editor
+is the first: its documents' tabs (`tabstrip.drawInHeader`) are the
+header, claiming only what the tabs take (`paint.tabStripUsed`), so
+the empty rest of the row moves the window.
+
+**For an msh application**: `header:` on the view's root, a widget or
+a `row` of them (`docs/commands/gui.md`, "The header"). The runtime
+paints it into the frame's rect before the body, so its widgets come
+first in the Tab order as they come first on the screen, records each
+focusable's box as a claim, never scrolls the body to reveal one, and
+paints it under a dialog's suppression (behind a sheet the header is
+inert and its whole row drags). The rule for fitting, in order: (1)
+the row is one line; children without `flex` take their natural
+width, and `flex` children — and every `tabs`, `breadcrumbs` and
+`field`, which are as wide as their place by nature — share the rest,
+each at least two control heights, because each of them shrinks
+without losing anything (tabs scroll with arrows, a field scrolls its
+text, and a trail of breadcrumbs in a header is drawn on one line,
+`paint.breadcrumbLine`, its leading ancestors giving way to an "…"
+that is not a link, the current place always shown); (2) when that
+does not fit, children marked `optional: true` leave, the first listed
+first; (3) what still does not fit is cut at the header's right edge,
+never over the dots, and a button or label cut so is `gui: squeezed`,
+the layout fault every drill fails on. A tab strip in the header is
+the toolkit's strip in its `.header` look (`paint.tabStripAs`): no
+band of its own, the selected tab a raised pill with the focus
+underline, the rest plain text on the title row's colour.
+
+One more rule, found by looking: **a tab strip that would scroll in
+the header is worse than a row of its own.** Settings' five tabs fit
+its 760 px window's header at 1.0x with room to spare, and at 1.5x
+want 664 px of a 610 px header: the first picture showed
+"Notifications" behind an arrow, where the old full-width bar had shown
+all five. So a header that is a `tabs` with `bar: true` (the key that
+already meant "this strip is chrome") is in the title row while every
+tab fits whole there, and is the tab bar under the title row,
+the title back in its place, when they do not; the runtime measures
+before it draws (`wf.headerRoom()`, `paint.tabStripWant`) and says
+which in the log when it changes (`gui: header tabs <id> in the title
+row` / `under the title row (want N px, room M)`). Settings and the
+Clock use it; Files' trail and the Editor's documents do not need it
+(a trail shortens, and a document strip scrolls by design).
+
+**Trusted surfaces keep a plain frame.** The sign-in greeter and the
+first-boot form are the runtime with `trusted: true`; the passphrase
+form is `user/passform.zig` on the frame directly; "Keep this
+display?" is drawn by the compositor itself, over everything, and has
+no frame at all. `passform` calls `drawChrome` and nothing else. For
+the frame, a trusted window (`win_trusted`) has no header:
+`drawChromeHeader` draws the plain frame, title and all, and answers
+null, and `holdHeader` claims nothing without a header, so every press
+in a trusted window's title row is the frame's (and its dots are
+inert, as before). The runtime never asks: a trusted window's view is
+read with no header at all, and the loop refuses one that has a
+header (`gui: a trusted window has no header`) before its first
+commit, so nothing of it is ever shown. The `gtrust` drill asks for one
+first and its final line says `header=refused`.
+
+**Spoofing.** The header gives an application no pixel it did not have:
+the whole surface, title row included, was always its own to paint,
+and an application could already have drawn three coloured discs and
+another's name anywhere in its window. What tells a person whose
+window it is lies outside every surface: the top bar names the
+focused window's application, the dock lights its pill, and the
+compositor's secure strip is lit only while the trusted surface has
+the keyboard. What the frame does guarantee is that its own dots are
+never covered or moved by a header (the header's rect and every
+claim start right of them, and the runtime clips the header there),
+and the runtime's widgets draw nothing like them (no widget or icon is
+a filled disc in the dots' colours; a picture in an `image`, or a Zig
+program's own pixels, could look like anything, as they always could).
+The plain-frame rule for trusted surfaces is not about pixels: it is
+so that the login's title row has only the frame's behaviour in it.
+
+**What the four applications look like.** Settings at 1.0x: its tabs
+beside the dots, the title gone from the window (the top bar says
+"Settings"), the window a tab bar shorter; at 1.5x on 1280x1024 and at
+3x the tabs do not fit the header and the window is as it was. The
+Clock: "Clock · Timer · Alarms" in the title row at both scales, the
+inset strip that was the first row of its body gone. Files: the path
+("Home › data") in the title row, the row it had above the toolbar
+gone; the toolbar of Up, New Folder, Rename, Delete and Refresh stays a
+row of its own (moving it into the header would put five buttons
+beside a path that needs the room, and every one of them is also in
+the top bar's File and Go menus). The Editor: its documents' tabs in
+the title row, the strip below it gone; with many documents the strip
+scrolls in less width than before (the dots take about 130 px of it).
+
 ## The web
 
 The browser arc (ROADMAP, "A web browser") begins here; each stage adds

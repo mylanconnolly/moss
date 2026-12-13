@@ -602,15 +602,139 @@ var chrome_surface: u64 = 0;
 /// handle; the dots are close / minimize / maximize. Sets `title_h`,
 /// `dots_cx`/`dots_cy` for the input router and the geometry log.
 pub fn drawChrome(title: []const u8) void {
-    if (!measuring) chrome_surface = surf;
-    title_h = lineOf(R_TITLE) + 2 * 14;
-    fillRect(0, 0, win_w, title_h, pal.surface);
-    fillRect(0, title_h, win_w, pal.border_w, pal.border);
-    dots_cy = title_h / 2;
+    drawChromeAs(title, false);
+}
+
+// ------------------------------------------------------------ the header
+//
+// An application may fill the title row itself: tabs, a path, a search
+// field, beside the window dots (ROADMAP queued item 7). The row is still
+// the frame's: it draws the bar, the rule and the dots, sets `title_h`,
+// and keeps every pixel of the row that no widget claimed a drag handle
+// (a double click there maximizes). The application paints into the
+// rect `drawChromeHeader` answers and says, each render, which parts of
+// it are widgets (`holdHeader`): a press there comes back as `.content`,
+// like a press below the row. The window's name is not drawn (the
+// header says what the window shows) but it is still the surface's
+// title, set by `setSurfaceTitle`: the top bar and the dock name the
+// window by it, never by anything painted.
+//
+// A trusted window (the sign-in greeter, the passphrase form) has no
+// header: `drawChromeHeader` draws the plain frame and answers null, and
+// `holdHeader` is ignored, so nothing but the frame ever draws in that
+// row and every press there is the frame's.
+
+/// The room a header has: right of the dots, inset from the window's
+/// right edge, the title row's full height. Zero-wide when this render
+/// drew no header.
+var header_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+/// The parts of the header that are widgets, surface-local, this render.
+const max_holds = 16;
+var holds: [max_holds]Rect = undefined;
+var nholds: usize = 0;
+var header_refusal_said = false;
+
+/// The plain frame's bar with the title left out, and the header's rect
+/// for the application to fill; null (and the plain frame, title and
+/// all) for a trusted window, which has no header.
+pub fn drawChromeHeader(title: []const u8) ?Rect {
+    if (win_trusted) {
+        drawChrome(title);
+        if (!header_refusal_said and !measuring) {
+            header_refusal_said = true;
+            _ = usys.warn(log_h, "wf: a trusted window has no header; the plain frame is drawn");
+        }
+        return null;
+    }
+    drawChromeAs(title, true);
+    return header_rect;
+}
+
+/// Claim part of the header for a widget: a press there is the
+/// application's (`.content`), not a drag. Clipped to the header, so a
+/// claim never reaches the dots; ignored without a header (and so on a
+/// trusted window). Claims last until the next `drawChrome*`.
+pub fn holdHeader(r: Rect) void {
+    if (header_rect.w == 0 or measuring) return;
+    const x0 = @max(r.x, header_rect.x);
+    const x1 = @min(r.x + r.w, header_rect.x + header_rect.w);
+    const y1 = @min(r.y + r.h, header_rect.y + header_rect.h);
+    if (x1 <= x0 or y1 <= r.y) return;
+    if (nholds == max_holds) return;
+    holds[nholds] = .{ .x = x0, .y = r.y, .w = x1 - x0, .h = y1 - r.y };
+    nholds += 1;
+}
+
+fn held(x: usize, y: usize) bool {
+    for (holds[0..nholds]) |r| if (ui.geometry.contains(r, x, y)) return true;
+    return false;
+}
+
+/// A point in the title row (surface-local) that is a drag handle: the
+/// middle of the widest stretch of the header no widget claimed, or of
+/// the row right of the dots when there is no header. What a host that
+/// drives the pointer grabs to move the window or double-clicks to
+/// maximize it, rather than guessing a spot that may be a tab.
+pub fn grabPoint() [2]usize {
+    const left = dots_cx[2] + dot_r + 12;
+    const right = win_w -| 12;
+    var best_x0 = left;
+    var best_x1 = @max(left, right);
+    if (header_rect.w > 0) {
+        best_x1 = best_x0;
+        var x = left;
+        while (x < right) {
+            var next = right;
+            var blocked_until: ?usize = null;
+            for (holds[0..nholds]) |r| {
+                if (r.x <= x and x < r.x + r.w) blocked_until = @max(blocked_until orelse 0, r.x + r.w);
+                if (r.x > x) next = @min(next, r.x);
+            }
+            if (blocked_until) |b| {
+                x = b;
+                continue;
+            }
+            if (next - x > best_x1 - best_x0) {
+                best_x0 = x;
+                best_x1 = next;
+            }
+            x = next;
+        }
+    }
+    return .{ (best_x0 + best_x1) / 2, title_h / 2 };
+}
+
+/// The dots' size and centres, from the UI font snapshot.
+fn placeDots() void {
     dot_r = std.math.clamp(lineOf(R_UI), 20, 28) / 2 - 1;
     const dot_gap = 2 * (dot_r + 5) + 2;
     const first_cx = 16 + dot_r;
     for (0..3) |i| dots_cx[i] = first_cx + i * dot_gap;
+}
+fn headerLeft() usize {
+    return dots_cx[2] + dot_r + ui.space.large;
+}
+/// How wide a header would be at the window's present width and text
+/// scale: what an application that decides between a header and a row
+/// of its own measures against before it draws.
+pub fn headerRoom() usize {
+    placeDots();
+    return win_w -| (headerLeft() + ui.space.medium);
+}
+
+fn drawChromeAs(title: []const u8, header: bool) void {
+    if (!measuring) chrome_surface = surf;
+    nholds = 0;
+    header_rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    title_h = lineOf(R_TITLE) + 2 * 14;
+    // A header holds controls: the row is tall enough for one with room
+    // above and below (at every text scale the title line is the taller,
+    // but the rule is the control's, not the coincidence).
+    if (header) title_h = @max(title_h, ui.paint.controlHeight(brush()) + 2 * ui.space.small);
+    fillRect(0, 0, win_w, title_h, pal.surface);
+    fillRect(0, title_h, win_w, pal.border_w, pal.border);
+    dots_cy = title_h / 2;
+    placeDots();
     // Focused: the macOS red/amber/green. Unfocused: all three a uniform
     // grey, and the title muted — the window visibly does not hold the
     // keyboard, without a loud border. A trusted login window's controls
@@ -623,6 +747,10 @@ pub fn drawChrome(title: []const u8) void {
     fillDot(dots_cx[0], dots_cy, dot_r, c_close);
     fillDot(dots_cx[1], dots_cy, dot_r, c_min);
     fillDot(dots_cx[2], dots_cy, dot_r, c_max);
+    if (header) {
+        header_rect = .{ .x = headerLeft(), .y = 0, .w = headerRoom(), .h = title_h };
+        return;
+    }
     if (title.len > 0) {
         const tw = strW(R_TITLE, title);
         const after_dots = dots_cx[2] + dot_r + 12;
@@ -1144,6 +1272,10 @@ pub fn onPointer(ev: Event, title: []const u8) Ptr {
                 // A login greeter's controls are inert: swallow the press so
                 // it neither fires the dot nor drags.
                 if (!win_trusted) pending_dot = d; // fire on release if still on it
+            } else if (held(ev.x, ev.y)) {
+                // A widget in the header: the application's press.
+                title_click = null;
+                return .{ .content = ev };
             } else {
                 dragging = true; // grab the titlebar to move
                 drag_grab_x = ev.x;

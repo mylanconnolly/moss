@@ -202,7 +202,7 @@ why, and what else is refused.
 
 **Files** shows your home: places on the left (your home, other moss
 machines on the network), the folder you are in on the right, and
-the path above it, each part of it a way back. Open a folder with a
+its path in the title bar, each part of it a way back. Open a folder with a
 double-click or Enter; **Up**, Backspace or `Alt`+`Up` goes to the
 folder above. Click a column's header to order by it (name, kind,
 size, when it was changed); a second click turns the order round.
@@ -454,8 +454,21 @@ it while the window is already in front minimizes it.
 The three dots at a window's top left are close (red), minimize
 (yellow) and maximize (green). Drag a window by its title bar. Dragged
 to the left or right edge of the screen and let go, it takes that half;
-dragged to the top, it is maximized. The menus in the top bar belong
-to the window that has the keyboard, and change as you switch.
+dragged to the top, it is maximized. Double-click the title bar to
+maximize a window, and again to put it back. The menus in the top bar
+belong to the window that has the keyboard, and change as you switch.
+
+Some applications put what says where you are in the title bar
+itself, beside the three dots, where the window's name would be:
+Settings and the Clock their tabs, Files the path of the folder you
+are in, the Editor its documents' tabs. The window is then a row
+shorter. The top bar and the dock still show the application's name.
+The empty part of the title bar still moves the window and maximizes
+it on a double-click. Settings has too many tabs for its title bar at
+large text sizes; there they make a row of their own under the title,
+as before. A narrow Files window shows "…" for the first folders of a
+long path. The sign-in screen and the passphrase form never have
+anything but their own title in the title bar.
 
 ## Keys
 

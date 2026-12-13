@@ -460,9 +460,11 @@ let final = (gui {
           kind:   "column"
           gap:    16
           dialog: (sheet $state)
+          # The path is the window's header, beside the dots: one line,
+          # its leading folders giving way to "…" when the window is narrow.
+          header: { kind: "breadcrumbs", id: "location", root: (crumb $state), path: $state.path,
+            can_lock: ($state.node == 0), can_leave: ($state.depth > 0) }
           children: [
-            { kind: "breadcrumbs", id: "location", root: (crumb $state), path: $state.path,
-              can_lock: ($state.node == 0), can_leave: ($state.depth > 0) }
             { kind: "row", gap: 8, children: [
                 { kind: "button", id: "up", icon: "up", label: "Up", variant: "quiet", disabled: ($state.path == "") }
                 { kind: "button", id: "new", icon: "add", label: "New Folder", variant: "quiet", disabled: (not $can) }

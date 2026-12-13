@@ -188,8 +188,10 @@ let final = (gui {
         {
           kind: "column"
           gap:  12
+          # The pages' tabs are the window's header, beside the dots (or,
+          # `bar: true`, a bar under the title when they would not fit).
+          header: { kind: "tabs", id: "tabs", bar: true, items: ["Clock", "Timer", "Alarms"], selected: $state.tab }
           children: [
-            { kind: "tabs", id: "tabs", items: ["Clock", "Timer", "Alarms"], selected: $state.tab }
             {
               kind:  "scroll"
               id:    "page"
