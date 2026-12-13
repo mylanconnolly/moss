@@ -1684,6 +1684,18 @@ pub const FlipReq = union(enum(u64)) {
     /// unit chose so): ask `settle` as before. The notification is the
     /// driver's: the compositor waits on it, the driver signals it.
     bell: void,
+    /// The frame clock, for a present timed to the frame (DESIGN, "A
+    /// present timed to the frame"), offered only by a driver whose unit
+    /// says so (the `hvslate` trial, arg bit 12). -> `clock`: the
+    /// estimated time of the latest vertical blank and a frame's length,
+    /// in ticks of the system counter (`usys.cycles`, which the
+    /// compositor reads too), and the blank at which the last buffer
+    /// flip was seen taken (0: not known); `pending`: offered, but none
+    /// to give now (the interrupt was asleep and is woken by this ask,
+    /// or too few blanks seen yet): present as soon as due; `refused`:
+    /// not offered (the unit does not time presents, or the driver
+    /// polls): present as soon as due, as always.
+    clock: void,
 };
 
 pub const FlipResp = union(enum(u64)) {
@@ -1706,6 +1718,8 @@ pub const FlipResp = union(enum(u64)) {
     queued: struct { index: u64, px: u64 },
     /// The last flip still waits for its frame.
     pending: void,
+    /// The frame clock (`FlipReq.clock`): counter ticks.
+    clock: struct { at: u64, period: u64, taken: u64 },
 };
 
 /// Why the display driver declined (`FlipResp.failed`).
@@ -3976,7 +3990,7 @@ pub fn marcIter(blob: []const u8) MarcIter {
 /// `login` boots the multi-user system: a login prompt on every
 /// console; `session` is what a session's init starts (its units live in
 /// the user's home, else the archive's conf/session/ template).
-pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83 };
+pub const BootProfile = enum(u64) { system = 0, blk = 1, fs = 2, net = 3, guest = 4, users = 5, login = 6, session = 7, flogin = 8, fjoin = 9, dot = 10, gpu = 11, term = 12, input = 13, seat = 14, gseat = 15, comp = 16, focus = 17, trust = 18, readers = 19, gui = 20, guilogin = 21, gtrust = 22, gsession = 23, lconsole = 24, gisession = 25, gboom = 26, fontrescan = 27, ptr = 28, pointer = 29, guiclick = 30, fontscale = 31, guishell = 32, fabgui = 33, fabsig = 34, fabsigtx = 35, locale = 36, localeupd = 37, desktop = 38, topbar = 39, dock = 40, listdemo = 41, explorer = 42, browse = 43, browsehost = 44, netbrowse = 45, cascade = 46, terminal = 47, editor = 48, activity = 49, netconf = 50, console = 51, nodes = 52, nodevm = 53, web = 54, webpage = 55, browser = 56, jsrun = 57, acid3 = 58, webfab = 59, webnode = 60, webexithost = 61, serial = 62, install = 63, update = 64, updkey = 65, usb = 66, usbhid = 67, firstboot = 68, passform = 69, help = 70, updgui = 71, keptring = 72, notices = 73, noticeprefs = 74, noticehub = 75, noticefab = 76, noticefabtx = 77, noticetime = 78, flipfake = 79, trial = 80, flipbare = 81, flipstand = 82, flipstandfail = 83, fliplate = 84, fliplatelost = 85 };
 /// A session's unit template in the boot archive.
 pub const session_unit_dir = "conf/session/";
 /// The graphical session template: what a GUI session (a mode-3 init with

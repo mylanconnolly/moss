@@ -53,9 +53,39 @@
 //! refusal). Bit 9: the refusal probe, with bit 6 (the `hvsrefuse`
 //! trial, below). Bit 10 (the model only): the model's IOMMU is not in
 //! the HVS's path (switched on and granting, but refusing nothing), so
-//! the probe's "not proven" is drilled. Bits 16 and up (the model
-//! only): the frame counter stops after that many flips, to drill the
-//! watch's revert.
+//! the probe's "not proven" is drilled. Bit 11: standing (below). Bit
+//! 12: the frame clock offered to the compositor (`FlipReq.clock`), so
+//! it times its presents to the frame (the `hvslate` trial; DESIGN, "A
+//! present timed to the frame"); without it `clock` is refused and the
+//! compositor presents as soon as a frame is owed, as before. Bit 13:
+//! the vertical blank's interrupt sleeps while nobody needs it (the
+//! `hvslate` trial; DESIGN, "The interrupt sleeps"). Bit 14 (the model
+//! only): the HVS takes `lptrs` 4 ms before the pixel valve's
+//! interrupt, so a present timed too close to it misses its blank (the
+//! miss path drilled). Bit 15 (the model only): the pixel valve falls
+//! silent the first time its interrupt is woken from sleep (the
+//! vertical blank lost while one is expected, drilled). Bits 16 and up
+//! (the model only): the frame counter stops after that many flips, to
+//! drill the watch's revert.
+//!
+//! The frame clock (bit 12): the driver owns the interrupt, so it owns
+//! the clock. At each vertical blank's interrupt it reads the system
+//! counter, which every domain reads, and the HVS's frame count, and
+//! `hvs.FrameClock` estimates from them when the blanks come (the least
+//! delayed interrupts are the truest); `clock` answers the latest
+//! blank's time, a frame's length and the blank the last flip was taken
+//! at. The compositor reads nothing of the HVS or the pixel valve.
+//!
+//! The interrupt's sleep (bit 13): once the flips are confirmed (or, in
+//! a trial, once the first is shown), `hvs.vblank_idle_ms` with no flip,
+//! pointer move or clock ask and nothing pending puts INTEN's bit 7 off
+//! and INTSTAT's latch clear (`Vblank.sleep`); the next flip, pointer
+//! move or clock ask clears the latch the blanks slept through and turns
+//! the bit on again before anything is written (`Vblank.wake`), so the
+//! flip it brings is seen at the first blank after its write, as when
+//! awake. The frames slept through are not counted missed, and the lost
+//! interrupt's clock (`hvs.vblank_lost_ms`) runs only while awake: a
+//! blank that does not come while one is expected is a doubt as ever.
 //!
 //! The vertical blank (DESIGN, "Vblank by interrupt"): unless its unit
 //! chose to poll, this driver is given both pixel valves by device
@@ -520,10 +550,139 @@ fn pvRd(off: u32) u32 {
 
 /// After a marked line's pause (the driver chose not to look for a
 /// while, so the log reaches the disk): the frames meanwhile are not
-/// vertical blanks the flips missed.
+/// vertical blanks the flips missed, and the frame clock's count of
+/// frames is broken (a new span).
 fn vbResync() void {
     vb.last_count = null;
     vb.last_ms = usys.nowMs();
+    fclock.restart();
+}
+
+// ------------------------------------------------------------ the frame clock
+
+/// Arg bit 12: `FlipReq.clock` answered (the `hvslate` trial).
+var clock_mode = false;
+/// When the vertical blanks come, from this driver's own interrupts.
+var fclock: hvs.FrameClock = .{};
+var clock_asks: u32 = 0;
+var clock_pending: u32 = 0;
+var clock_woke: u32 = 0;
+
+/// The last buffer flip's outcome, resolved at this interrupt, is shown.
+fn resolvedShown() bool {
+    return if (fake_mode) flip_fake.resolved == .shown else flip_real.resolved == .shown;
+}
+
+fn vbAfter() [3]u32 {
+    return if (fake_mode) flip_fake.stats.vb_after else flip_real.stats.vb_after;
+}
+
+/// `FlipReq.clock`: the latest blank's time, a frame's length and the
+/// blank the last buffer flip was taken at, in the system counter's
+/// ticks. Asking counts as needing the interrupt (it wakes it); with no
+/// estimate to give (just woken, or too few blanks yet) `pending`.
+fn clockReq() shared.FlipResp {
+    if (!clock_mode or !adopted or !vblank_on or state() == .reverted) return .refused;
+    clock_asks +|= 1;
+    if (vb.asleep) clock_woke +|= 1;
+    vbUse(.clock);
+    if (state() == .reverted) return .{ .reverted = .{ .why = 0 } };
+    const now = usys.cycles();
+    const at = if (fclock.fresh(now, 3)) fclock.latest() else null;
+    if (at == null) {
+        clock_pending +|= 1;
+        return .pending;
+    }
+    return .{ .clock = .{ .at = at.?, .period = fclock.period, .taken = fclock.takenAt() } };
+}
+
+fn clockLine(span_ms: u64) void {
+    if (!clock_mode or clock_asks == 0) return;
+    const hz = @max(usys.cycleHz(), 1);
+    const per_us = fclock.period * 1_000_000 / hz;
+    const avg = if (fclock.late_count == 0) 0 else fclock.late_sum / fclock.late_count * 1_000_000 / hz;
+    const mx = fclock.late_max * 1_000_000 / hz;
+    sayf("hvs: frame clock: period {d}.{d:0>3} ms (over {d} frames); interrupts handled avg/max {d}/{d} us after the blank's estimate; {d} asks in {d}.{d} s, {d} pending ({d} woke the interrupt); {d} spans", .{ per_us / 1000, per_us % 1000, fclock.period_base, avg, mx, clock_asks, span_ms / 1000, span_ms % 1000 / 100, clock_pending, clock_woke, fclock.spans });
+    fclock.late_sum = 0;
+    fclock.late_max = 0;
+    fclock.late_count = 0;
+    clock_asks = 0;
+    clock_pending = 0;
+    clock_woke = 0;
+}
+
+// ------------------------------------------------------------ the interrupt's sleep
+
+/// Arg bit 13: the interrupt sleeps while nobody needs it.
+var sleep_mode = false;
+/// The last flip, pointer move or clock ask, or flip seen taken.
+var vb_used_ms: u64 = 0;
+/// When the current spell asleep began.
+var vb_slept_at: u64 = 0;
+var sstats: hvs.SleepStats = .{};
+/// The first buffer flip after a wake is yet to be seen taken.
+var wake_watch = false;
+
+const WakeWhy = enum { flip, ptr, clock };
+
+/// A flip, pointer move or clock ask: the interrupt is needed now (woken
+/// first, before anything is written, if it slept).
+fn vbUse(why: WakeWhy) void {
+    vb_used_ms = usys.nowMs();
+    if (vb.on and vb.asleep) vbWake(why);
+}
+
+fn vbWake(why: WakeWhy) void {
+    const now = usys.nowMs();
+    const slept = now -| vb_slept_at;
+    sstats.slept_ms +|= slept;
+    switch (why) {
+        .flip => sstats.by_flip +|= 1,
+        .ptr => sstats.by_ptr +|= 1,
+        .clock => sstats.by_clock +|= 1,
+    }
+    const ok = if (fake_mode) vb.wake(&fake_pv, now) else vb.wake(&pv_mmio, now);
+    fclock.restart();
+    wake_watch = true;
+    if (!ok) {
+        warnf("hvs: vblank: pixel valve {d}'s INTEN did not take bit 7 when woken from its sleep; the try ends", .{pv_index});
+        revert(.vblank_lost);
+        return;
+    }
+    sayf("hvs: vblank: awake again for {s} after {d} ms asleep: INTSTAT bit 7's latch cleared, then INTEN bit 7 on", .{ switch (why) {
+        .flip => "a flip",
+        .ptr => "a pointer move",
+        .clock => "a clock ask",
+    }, slept });
+}
+
+/// From the tick: asleep once nothing was asked for `hvs.vblank_idle_ms`
+/// and nothing waits for a blank (no list pending, no pointer plane on
+/// trial), the flips confirmed (standing) or shown (a trial), and no
+/// probe in this run.
+fn vbSleepMaybe() void {
+    if (!sleep_mode or !vblank_on or !vb.on or vb.asleep or probe_mode or probing) return;
+    if (state() != .flipped or first_shown_ms == 0) return;
+    if (standing and !confirmed) return;
+    const pending = if (fake_mode) flip_fake.pending != null else flip_real.pending != null;
+    if (pending or ptrMode() == .trying) return;
+    const now = usys.nowMs();
+    if (now -| vb_used_ms < hvs.vblank_idle_ms) return;
+    if (fake_mode) vb.sleep(&fake_pv) else vb.sleep(&pv_mmio);
+    vb_slept_at = now;
+    sstats.spells +|= 1;
+    sayf("hvs: vblank: asleep: nothing asked of the display for {d} ms; pixel valve {d}'s INTEN bit 7 off and INTSTAT bit 7 cleared until the next flip, pointer move or clock ask", .{ now -| vb_used_ms, pv_index });
+}
+
+fn sleepLine(span_ms: u64) void {
+    if (!sleep_mode) return;
+    if (sstats.spells == 0 and sstats.wakes() == 0) return;
+    var line: [usys.log_line_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    w.writeAll("hvs: vblank sleep: ") catch {};
+    sstats.write(&w, span_ms);
+    _ = usys.log(glog, w.buffered());
+    sstats = .{};
 }
 
 fn vbEnd() void {
@@ -577,7 +736,12 @@ fn ring() void {
 fn vblankIrq() void {
     const t0 = cycleUs();
     if (!vb.on) return lineAck();
+    // Signalled before the interrupt was put to sleep: nothing to count.
+    if (vb.asleep) return lineAck();
     const c = hvs.channel(0, 0, busRd(vb_status_reg), 0, 0);
+    // The frame clock's sample: the counter read after the HVS's frame
+    // count, so the frame it names had begun by then.
+    const t_irq = usys.cycles();
     const seen = if (fake_mode) vb.at(&fake_pv, c.frame_count, c.line, usys.nowMs()) else vb.at(&pv_mmio, c.frame_count, c.line, usys.nowMs());
     lineAck();
     if (!seen.ours) {
@@ -585,8 +749,21 @@ fn vblankIrq() void {
     } else if (vb.total <= 3) {
         sayf("hvs: vblank {d}: INTSTAT {x:0>8}; the HVS's channel {d} at frame {d}, line {d}, dl {x}, lptrs {x}", .{ vb.total, seen.stat, adopted_ch, c.frame_count, c.line, busRd(vb_dl_reg) & 0xfff, busRd(vb_lptrs_reg) & 0xfff });
     }
+    if (seen.ours) fclock.sample(t_irq, seen.moved);
     if (seen.ours and vblank_on and adopted and state() != .reverted and !probing) {
+        const before = vbAfter();
         const told = if (fake_mode) flip_fake.atVblank() else flip_real.atVblank();
+        if (told and resolvedShown()) {
+            fclock.markTaken();
+            vb_used_ms = usys.nowMs();
+            if (wake_watch) {
+                wake_watch = false;
+                const now_after = vbAfter();
+                for (0..3) |i| if (now_after[i] != before[i]) {
+                    sstats.first_after[i] +|= 1;
+                };
+            }
+        }
         afterOutcome();
         if (state() == .reverted) noteReverted();
         if (told) ring();
@@ -716,6 +893,8 @@ var stall_after_flips: u64 = 0;
 var model_readback = false;
 var model_strays = false;
 var model_glitch = false;
+var model_lead = false;
+var model_wake_silent = false;
 /// The `hvsown` trial: the firmware hand-over before the first write.
 var handover = false;
 /// The `hvsiommu` trial: the HVS's reads confined by `iommu@5200` first.
@@ -1029,7 +1208,20 @@ fn standingReverted(why: hvs.Doubt) void {
 fn standingSummary(force: bool, now: u64, span: u64) void {
     if (!force and span < standing_summary_ms) return;
     const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
-    notef("hvs: running: {d} flips and {d} pointer moves in {d} s; {d} vertical blanks ({d} missed); {d} refusals since iommu@5200 was switched on; the pointer's plane {s}", .{ st.flips, st.ptr_moves, span / 1000, vb.s.irqs, vb.s.missed, confSeen(), @tagName(ptrMode()) });
+    // With the interrupt's sleep: how long it slept (the spell under way
+    // counted to now).
+    var slept_b: [96]u8 = undefined;
+    const slept: []const u8 = if (sleep_mode) blk: {
+        const cur = if (vb.asleep) now -| vb_slept_at else 0;
+        const ms = sstats.slept_ms +| cur;
+        if (vb.asleep) {
+            sstats.slept_ms = 0;
+            vb_slept_at = now;
+        }
+        break :blk std.fmt.bufPrint(&slept_b, "; the vertical blank's interrupt asleep {d} s of them, in {d} spells", .{ ms / 1000, sstats.spells }) catch "";
+    } else "";
+    notef("hvs: running: {d} flips and {d} pointer moves in {d} s; {d} vertical blanks ({d} missed); {d} refusals since iommu@5200 was switched on; the pointer's plane {s}{s}", .{ st.flips, st.ptr_moves, span / 1000, vb.s.irqs, vb.s.missed, confSeen(), @tagName(ptrMode()), slept });
+    if (sleep_mode) sstats = .{};
     st.* = .{};
     vb.s = .{};
     _ = wstat_samples.swap(0, .monotonic);
@@ -1084,6 +1276,14 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         if (model_bypass) {
             fake.m.dma.bypass = true;
             sayf("hvs: (model) its IOMMU is not in the HVS's path: switched on and granting as asked, but the HVS's reads go to memory as addressed and nothing is refused", .{});
+        }
+        if (model_lead) {
+            fake.m.fault.latch_lead_ms = 4;
+            sayf("hvs: (model) the HVS takes lptrs 4 ms before the pixel valve's interrupt: a flip written in between is taken a frame later", .{});
+        }
+        if (model_wake_silent) {
+            fake.m.fault.silent_at_wake = true;
+            sayf("hvs: (model) the pixel valve falls silent the first time its interrupt is woken from sleep", .{});
         }
         if (model_glitch) {
             fake.m.fault.glitch = .{ .every = 500 };
@@ -1289,8 +1489,10 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
     // until handled): not frames missed by the flips. Counted from here.
     if (vblank_on) {
         vb.s = .{};
-        vb.last_count = null;
-        vb.last_ms = usys.nowMs();
+        vbResync();
+        vb_used_ms = usys.nowMs();
+        if (clock_mode) notef("hvs: the frame clock is offered to the compositor (a present timed to the frame: the hvslate trial)", .{});
+        if (sleep_mode) notef("hvs: the vertical blank's interrupt sleeps after {d} ms with nothing asked, once the flips are {s}", .{ hvs.vblank_idle_ms, if (standing) "confirmed" else "shown" });
     }
     return .{ .adopted = .{ .w = scr.w, .h = scr.h, .flags = @as(u64, @intFromBool(deep_allowed)) | (@as(u64, @intFromBool(standing)) << 1) } };
 }
@@ -1621,6 +1823,8 @@ fn pointerReq(x: u64, y: u64, flags: u64) shared.FlipResp {
         .shown = flags & 2 != 0,
     };
     const later = flags & 4 != 0;
+    vbUse(.ptr);
+    if (state() == .reverted) return .{ .reverted = .{ .why = 0 } };
     const out = if (fake_mode)
         (if (later) flip_fake.pointerWithFlip(p) else flip_fake.pointer(p))
     else
@@ -1693,6 +1897,10 @@ fn flip(index: u64, px_word: u64) shared.FlipResp {
     if (!adopted or index > 1 or px_word > 1) return .refused;
     const px: hvs.Pixels = @enumFromInt(px_word);
     if (px == .xrgb8888 and !deep_allowed) return .refused;
+    // The interrupt on (woken, if it slept) before `lptrs` is written:
+    // a blank after the write is then seen, whichever comes first.
+    vbUse(.flip);
+    if (state() == .reverted) return .{ .reverted = .{ .why = 0 } };
     const out = if (fake_mode) flip_fake.flipAsync(@intCast(index), px) else outOf(flip_real.flipAsync(@intCast(index), px));
     afterOutcome();
     if (out == .reverted) noteReverted();
@@ -1841,8 +2049,9 @@ fn tick() void {
         return;
     }
     // By interrupt, the vertical blank is how a flip is seen taken: its
-    // stopping ends the try (no polling takes its place).
-    if (vblank_on and usys.nowMs() -| vb.last_ms > hvs.vblank_lost_ms) {
+    // stopping ends the try (no polling takes its place). Asleep, none
+    // is expected; awake, every frame's is, needed or not.
+    if (vblank_on and !vb.asleep and usys.nowMs() -| vb.last_ms > hvs.vblank_lost_ms) {
         warnf("hvs: vblank: no interrupt from pixel valve {d} for {d} ms ({d} in all); the try ends", .{ pv_index, usys.nowMs() -| vb.last_ms, vb.total });
         revert(.vblank_lost);
         return;
@@ -1859,6 +2068,7 @@ fn tick() void {
         return;
     }
     if (standing and !confirmed) confirmMaybe();
+    vbSleepMaybe();
     statsLine(false);
 }
 
@@ -1877,6 +2087,9 @@ fn statsLine(force: bool) void {
     if (standing and !usys.debugOn()) return standingSummary(force, now, span);
     if (!force and span < stats_every_ms) return;
     const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
+    // The interrupt's sleep and the frame clock, each its own line.
+    sleepLine(span);
+    clockLine(span);
     if (st.flips == 0 and st.latched == 0 and st.ptr_moves == 0) {
         stats_since_ms = now;
         vb.s = .{};
@@ -1922,6 +2135,10 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     probe_mode = arg & 512 != 0;
     model_bypass = arg & 1024 != 0;
     standing = arg & 2048 != 0;
+    clock_mode = arg & 4096 != 0;
+    sleep_mode = arg & 8192 != 0;
+    model_lead = arg & 16384 != 0;
+    model_wake_silent = arg & 32768 != 0;
     if (standing) {
         marker_path = "unconfirmed.msh";
         mk_path = "state/display/unconfirmed.msh";
@@ -1953,6 +2170,11 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
     // The vertical blank: by the pixel valve's interrupt, the valve and
     // its interrupt given by capability, or polled when the unit says so.
     // Not given and not chosen: refused, said once, nothing tried.
+    if (!vblank_mode and (clock_mode or sleep_mode)) {
+        warnf("hvs: the frame clock and the interrupt's sleep (arg bits 12, 13) need the vertical blank by interrupt, which this unit does not take (arg bit 7): neither on this run; the compositor presents as soon as a frame is owed", .{});
+        clock_mode = false;
+        sleep_mode = false;
+    }
     if (!vblank_mode) {
         sayf("hvs: vblank: polled, as this unit chose (arg bit 7); no pixel valve is asked for", .{});
     } else if (fake_mode) {
@@ -2066,6 +2288,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64) callconv(.c) noreturn {
             .flip => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, flip(q.index, q.px), 0, r.token),
             .settle => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, settleReq(q.wait != 0), 0, r.token),
             .pointer => |q| _ = usys.replyTypedTo(shared.FlipResp, chan_h, pointerReq(q.x, q.y, q.flags), 0, r.token),
+            .clock => _ = usys.replyTypedTo(shared.FlipResp, chan_h, clockReq(), 0, r.token),
             .bell => {
                 // Only once the interrupt is the flips' clock: a polled
                 // driver has nothing to ring at, and says so.

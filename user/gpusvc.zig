@@ -660,6 +660,7 @@ fn flipStart() void {
     }
     if (key_bell == 0) return flipGiveUp("no doorbell for the keep question's clock");
     flipBell();
+    paceStart();
     hwPtrTake();
     flip_on = true;
     flip_owed = .{};
@@ -683,6 +684,8 @@ fn flipStart() void {
 /// tick as before.
 const shown_bit: u64 = 8;
 var flip_rings = false;
+/// The bell rang since the serve loop last looked.
+var flip_rang = false;
 var flip_shown_n: u64 = 0;
 var shown_reader_stack: [8 << 10]u8 align(16) = undefined;
 
@@ -717,6 +720,125 @@ fn flipBell() void {
     _ = usys.log(comp_log, "gpu: told by the display driver's bell at the vertical blank that shows each flip: no tick while one is in flight");
 }
 
+// ------------------------------------------- a present timed to the frame
+//
+// DESIGN, "A present timed to the frame". Without it a frame owed goes
+// out as soon as no flip is in flight: at the bell that says the last
+// was taken, just after a vertical blank, so what it shows is most of a
+// frame old when the HVS takes it at the next. When the display driver
+// offers its frame clock (`FlipReq.clock`: its unit's choice, the
+// `hvslate` trial) a frame owed waits, composed into the backing as
+// ever, until the last wake this loop can count on before its slot (the
+// next blank less a margin and the longest recent present,
+// `shared.display.Pacer`), so input that came during the frame is in it.
+// The wakes it counts on are its own 10 ms tick: user space has no finer
+// timer, so a present lands within the tick before the slot, not at it.
+// A driver that offers no clock (its unit's choice), a driver that polls
+// (no bell), the firmware's frame buffer and the virtio scanout present
+// as before, unchanged: `pace_on` is false and nothing below runs.
+
+var pace_on = false;
+var pacer: shared.display.Pacer = undefined;
+/// A frame is owed and waits for its slot (the tick is armed for it).
+var pace_waiting = false;
+/// When the last tick woke this loop (cycles), to predict the next.
+var pace_last_tick: u64 = 0;
+/// Misses said in their own line (the first three; counted after).
+var pace_missed_said: u32 = 0;
+
+/// Once the flips run: does the driver offer its clock? `pending` is an
+/// offer with nothing to give yet.
+fn paceStart() void {
+    pace_on = false;
+    pace_waiting = false;
+    if (!flip_rings) return;
+    const rep = flipCall(.clock) orelse return;
+    switch (rep) {
+        .clock, .pending => {
+            pacer = shared.display.Pacer.init(usys.cycleHz());
+            if (rep == .clock) pacer.setClock(rep.clock.at, rep.clock.period, usys.cycles());
+            pace_on = true;
+            _ = usys.log(comp_log, "gpu: presents timed to the frame: the display driver offers its frame clock; a frame owed goes out at the last tick before its slot (the next blank less a margin and the longest recent present)");
+        },
+        else => _ = usys.log(comp_log, "gpu: each present goes out as soon as a frame is owed: the display driver offers no frame clock (its unit does not time presents to the frame)"),
+    }
+}
+
+/// The driver's clock asked again. False: none to plan by now (the
+/// interrupt was asleep, or too few blanks seen since): present now.
+fn paceClock(now: u64) bool {
+    const rep = flipCall(.clock) orelse {
+        leaveFlips("the display driver did not answer");
+        return false;
+    };
+    switch (rep) {
+        .clock => |c| {
+            pacer.setClock(c.at, c.period, now);
+            return c.period != 0;
+        },
+        .pending => return false,
+        .reverted => {
+            leaveFlips("the driver put the firmware's picture back (its log says why)");
+            return false;
+        },
+        else => {
+            pace_on = false;
+            _ = usys.warn(comp_log, "gpu: the display driver no longer offers its frame clock; each present goes out as soon as a frame is owed");
+            return false;
+        },
+    }
+}
+
+/// The latest this loop can count on being woken again: its next tick
+/// (predicted from the last, when the tick runs every 10 ms), and a
+/// millisecond for the wake itself.
+fn paceNextWake(now: u64) u64 {
+    const per_ms = @max(usys.cycleHz() / 1000, 1);
+    const tick = per_ms * usys.tick_ms;
+    if (tick_armed == 1 and pace_last_tick != 0 and now -| pace_last_tick < tick + per_ms) return pace_last_tick + tick + per_ms;
+    return now + tick + per_ms;
+}
+
+/// A frame is owed and no flip is in flight: true to present now, false
+/// to wait for a later wake before the slot. Always true without the
+/// driver's clock, and for what wants out at once (the first picture,
+/// the 32-bit step, the pointer plane's trial).
+fn paceNow() bool {
+    pace_waiting = false;
+    if (!pace_on) return true;
+    const front = flip_front orelse return true;
+    if (flip_buf_px[front] != flip_want_px or hw_ptr == .asking) return true;
+    const now = usys.cycles();
+    if (!pacer.fresh(now) and !paceClock(now)) return true;
+    if (!flip_on or !pace_on) return true;
+    switch (pacer.plan(now, paceNextWake(now))) {
+        .now => return true,
+        .wait => {
+            pace_waiting = true;
+            return false;
+        },
+    }
+}
+
+/// The flip in flight seen taken: at the blank it aimed at, or later
+/// (the driver's clock says which blank took it).
+fn paceShown() void {
+    if (!pace_on or pacer.target == 0) return;
+    const rep = flipCall(.clock) orelse return leaveFlips("the display driver did not answer");
+    switch (rep) {
+        .clock => |c| {
+            pacer.setClock(c.at, c.period, usys.cycles());
+            if (pacer.shown(c.taken) == .missed and pace_missed_said < 3) {
+                pace_missed_said += 1;
+                var l: [160]u8 = undefined;
+                _ = usys.log(comp_log, std.fmt.bufPrint(&l, "gpu: a present timed to the frame missed its blank (shown a frame later, whole); the margin is now {d} us", .{pacer.toUs(pacer.margin)}) catch "gpu: a present timed to the frame missed its blank");
+            }
+        },
+        .reverted => leaveFlips("the driver put the firmware's picture back (its log says why)"),
+        else => pacer.target = 0,
+    }
+}
+
 fn flipGiveUp(why: []const u8) void {
     var l: [160]u8 = undefined;
     _ = usys.warn(comp_log, std.fmt.bufPrint(&l, "gpu: not presenting by flips: {s}; drawing as before", .{why}) catch "gpu: not presenting by flips");
@@ -741,6 +863,17 @@ fn flipDamage(r: Rect) void {
 /// or tick, so frames went out every second or third refresh, unevenly.
 fn presentDue() void {
     if (!flip_on) return;
+    // The driver's bell with no flip in flight: it rings so at a revert
+    // (a flip's outcome rings with one in flight, asked below). Asked
+    // now, the picture goes back to the firmware's buffer at once, not
+    // at the next present (until 2026-12-13 it waited for that).
+    if (flip_rang) {
+        flip_rang = false;
+        if (flip_inflight == null and hw_ptr != .asking) {
+            const rep = flipCall(.{ .settle = .{ .wait = 0 } }) orelse return leaveFlips("the display driver did not answer");
+            if (rep == .reverted) return leaveFlips("the driver put the firmware's picture back (its log says why)");
+        }
+    }
     // A drag's hold run out (no move for a while): the pointer is its own.
     if (drag_held and !dragHeld() and hw_ptr == .on) hwPtrMove();
     if (hw_ptr == .asking) {
@@ -774,6 +907,12 @@ fn presentDue() void {
         refreshTicks();
         return;
     }
+    // Timed to the frame (only with the driver's clock): the frame owed
+    // waits for the last wake before its slot.
+    if (!paceNow()) {
+        refreshTicks();
+        return;
+    }
     presentNow();
 }
 
@@ -804,6 +943,8 @@ fn flipSettle(wait: bool) void {
             if (dragging()) dstats.until_us.add(now_us -| flip_asked_us);
             if (flip_ptr_us != 0) pstats.ptp_us.add(now_us -| flip_ptr_us);
             flip_ptr_us = 0;
+            paceShown();
+            if (!flip_on) return;
             if (flip_count == 1) _ = usys.log(comp_log, "gpu: the first flip is shown");
             if (first_deep) _ = usys.log(comp_log, "gpu: 32 bits a pixel through the flips; no packing to 5-6-5 from here");
             // Step 5: once 5-6-5 runs, 32 bits (the driver allows it or not).
@@ -882,6 +1023,9 @@ fn presentNow() void {
     if (!flip_on) return;
     const rep = flipCall(.{ .flip = .{ .index = back, .px = px } }) orelse return leaveFlips("the display driver did not answer a flip");
     const t2 = usys.cycles();
+    // What a present costs, the copy and the call (the pacer's bound).
+    if (pace_on) pacer.cost(t2 - t0);
+    if (pace_on and rep != .queued) pacer.target = 0;
     pstats.presents +|= 1;
     pstats.compose_us.add(cyclesToUs(flip_compose_cyc));
     flip_compose_cyc = 0;
@@ -921,6 +1065,7 @@ fn leaveFlips(why: []const u8) void {
     if (!flip_on) return;
     flip_on = false;
     flip_inflight = null;
+    pace_waiting = false;
     const asked = keep_state == .asking;
     keep_state = if (keep_state == .kept) .kept else .gone;
     if (asked) {
@@ -928,6 +1073,7 @@ fn leaveFlips(why: []const u8) void {
         keepRelease();
     }
     presentStatsLine(true);
+    pace_on = false;
     // The pointer back in the picture (the composited arrow), before the
     // picture goes back to the firmware's buffer.
     const had_hw = hw_ptr == .on;
@@ -1328,6 +1474,16 @@ fn presentStatsLine(force: bool) void {
         mbWrite(&w, p.read);
     }
     _ = usys.log(comp_log, w.buffered());
+    // Timed to the frame: what the timing came to (asked to shown and
+    // pointer to shown above are the same numbers a boot without it
+    // says, to set beside them).
+    if ((flip_on or force) and pace_on) {
+        w = .fixed(&line);
+        w.writeAll("gpu: flips: paced: ") catch {};
+        pacer.write(&w);
+        _ = usys.log(comp_log, w.buffered());
+        pacer.s = .{};
+    }
     pstats = .{ .since_ms = now };
 }
 
@@ -2925,6 +3081,8 @@ fn refreshTicks() void {
     // goes out then: no tick for either.
     const flight = flip_pending or flip_inflight != null;
     if (flip_on and ((flight and !flip_rings) or hw_ptr == .asking or drag_held)) want = 1;
+    // A frame owed waiting for its slot: the tick is the wake it counts on.
+    if (flip_on and pace_waiting) want = 1;
     if (keep_state == .asking) {
         const t = usys.msToTicks(250);
         if (want == 0 or t < want) want = t;
@@ -3496,7 +3654,9 @@ fn serveSurfaces(chan_h: u64) noreturn {
             dispatchKeys(chan_h);
             dispatchPointer(chan_h);
             if (bits & late_bit != 0) flipStart();
+            if (bits & shown_bit != 0) flip_rang = true;
             if (bits & tick_bit != 0) {
+                pace_last_tick = usys.cycles();
                 dispatchTicks(chan_h);
                 keepTick();
             }

@@ -476,6 +476,10 @@ pub const vblank_try_ms: u64 = 250;
 /// While flipping, no vertical blank for this long ends the try (its
 /// interrupt is how a flip is seen taken).
 pub const vblank_lost_ms: u64 = 250;
+/// With the interrupt's sleep (the display driver's arg bit 13): nothing
+/// asked of the display and nothing pending for this long (thirty
+/// frames) puts it to sleep (`Vblank.sleep`).
+pub const vblank_idle_ms: u64 = 500;
 
 /// The vertical blanks since the last costs' line.
 pub const VblankStats = struct {
@@ -531,6 +535,8 @@ pub const Vblank = struct {
     found_stat: u32 = 0,
     /// INTEN holds our bit (and `end` puts it back).
     on: bool = false,
+    /// Ours, but put to sleep (`sleep`): INTEN as found until `wake`.
+    asleep: bool = false,
     /// Our interrupts in all.
     total: u64 = 0,
     /// The HVS's frame counter at the last one, and when it came.
@@ -569,8 +575,38 @@ pub const Vblank = struct {
     pub fn end(v: *Vblank, pv: anytype) void {
         if (!v.on) return;
         v.on = false;
+        v.asleep = false;
         pv.wr(pv_inten, v.found_inten);
         pv.wr(pv_intstat, pv_vblank_bit);
+    }
+
+    /// The interrupt put to sleep while nobody needs it (the display
+    /// driver's arg bit 13; DESIGN, "The interrupt sleeps"): INTEN as
+    /// found (our bit off) and our latch cleared, as `end` writes them,
+    /// but the valve stays ours and `wake` turns it on again. INTSTAT
+    /// goes on latching the vertical blank meanwhile (the hardware
+    /// latches an event whether or not it is enabled).
+    pub fn sleep(v: *Vblank, pv: anytype) void {
+        if (!v.on or v.asleep) return;
+        pv.wr(pv_inten, v.found_inten);
+        pv.wr(pv_intstat, pv_vblank_bit);
+        v.asleep = true;
+    }
+
+    /// Awake again: the latch the blanks slept through left cleared
+    /// first (else the line would rise at once, at no blank), then our
+    /// bit enabled and read back. The frames slept through are not
+    /// blanks missed: the next interrupt counts from itself
+    /// (`last_count` forgotten), and the lost-interrupt clock starts
+    /// now. False: INTEN did not take the write.
+    pub fn wake(v: *Vblank, pv: anytype, now_ms: u64) bool {
+        if (!v.on or !v.asleep) return true;
+        pv.wr(pv_intstat, pv_vblank_bit);
+        pv.wr(pv_inten, pv_vblank_bit);
+        v.asleep = false;
+        v.last_count = null;
+        v.last_ms = now_ms;
+        return pv.rd(pv_inten) == pv_vblank_bit;
     }
 
     /// `stat`: INTSTAT as read.
@@ -610,6 +646,212 @@ pub const Vblank = struct {
         if (irqs > frames + 2) return "more interrupts than frames (a storm)";
         if (irqs * 2 < frames) return "fewer than half as many interrupts as frames";
         return null;
+    }
+};
+
+/// The frame clock the display driver offers the compositor for a
+/// present timed to the frame (`FlipReq.clock`; DESIGN, "A present timed
+/// to the frame"). The driver owns the interrupt, so it owns the clock:
+/// at each vertical blank's interrupt it reads the system counter (the
+/// one every domain reads, `usys.cycles`, a clock and not an authority)
+/// and the HVS's frame count, and from those samples this estimates when
+/// the blanks come. The compositor reads the same counter, so the times
+/// it is told mean the same thing to it; it never reads the HVS or the
+/// pixel valve.
+///
+/// A sample is late by however long the interrupt took to reach the
+/// driver (the kernel's dispatch, the thread's wake), never early. So
+/// the blank's time is the lowest of the recent samples projected to
+/// the latest frame (the least delayed is the truest), and the period
+/// is taken between the least delayed samples near each end of a span,
+/// once the span is long enough for their delays to be small against
+/// it. A span is the run of interrupts with an unbroken frame count: it
+/// starts again when the driver looked away (a marked line's pause) or
+/// woke the interrupt from its sleep; the period, a property of the
+/// mode, is kept across spans from the longest baseline yet.
+pub const FrameClock = struct {
+    /// Recent samples the blank's time is drawn from, and early ones the
+    /// period is measured from.
+    pub const window = 16;
+    /// Samples in a span before a blank's time is offered.
+    pub const ready_samples = 8;
+    /// Frames of baseline before a period is trusted at all (about a
+    /// second at 60 Hz: a delay of 1 ms at each end errs 33 us a frame).
+    pub const period_frames = 60;
+
+    pub const Sample = struct { f: u64, t: u64 };
+
+    /// Samples in this span; the frame index of the last (from 0 at the
+    /// span's first sample) and its time.
+    n: u64 = 0,
+    f_now: u64 = 0,
+    t0: u64 = 0,
+    t_last: u64 = 0,
+    early: [window]Sample = undefined,
+    early_n: u32 = 0,
+    late: [window]Sample = undefined,
+    late_n: u64 = 0,
+    /// Counter ticks a frame (0: not known yet) and the baseline in
+    /// frames it was measured over.
+    period: u64 = 0,
+    period_base: u64 = 0,
+    /// The frame (this span's index) at which the last buffer flip was
+    /// seen taken, if in this span.
+    taken_f: ?u64 = null,
+    /// Spans started (for the driver's line).
+    spans: u32 = 0,
+    /// The handling delay above the estimate, a sample at a time
+    /// (counter ticks), since the driver's last line.
+    late_sum: u64 = 0,
+    late_max: u64 = 0,
+    late_count: u32 = 0,
+
+    /// A new span: the frame count was broken (a pause, or a wake).
+    pub fn restart(c: *FrameClock) void {
+        c.n = 0;
+        c.f_now = 0;
+        c.early_n = 0;
+        c.late_n = 0;
+        c.taken_f = null;
+    }
+
+    /// An interrupt at counter time `t`, the HVS's frame counter
+    /// `moved` frames on from the last (`Vblank.Seen.moved`; the first
+    /// of a span says 1). A counter that did not move places nothing.
+    pub fn sample(c: *FrameClock, t: u64, moved: u32) void {
+        if (moved == 0) return;
+        if (c.n == 0) {
+            c.f_now = 0;
+            c.t0 = t;
+            c.spans +|= 1;
+        } else {
+            if (t < c.t_last) return;
+            c.f_now += moved;
+        }
+        // The delay above the estimate before this one counts (stats).
+        if (c.latest()) |est| {
+            const want = est + (c.f_now - c.lastF()) * c.period;
+            const d = t -| want;
+            c.late_sum +|= d;
+            c.late_max = @max(c.late_max, d);
+            c.late_count +|= 1;
+        }
+        const s: Sample = .{ .f = c.f_now, .t = t };
+        if (c.early_n < window) {
+            c.early[c.early_n] = s;
+            c.early_n += 1;
+        }
+        c.late[c.late_n % window] = s;
+        c.late_n += 1;
+        c.n += 1;
+        c.t_last = t;
+        c.refine();
+    }
+
+    fn lastF(c: *const FrameClock) u64 {
+        return c.late[(c.late_n - 1) % window].f;
+    }
+
+    /// The sample of `set` lowest against a line of slope `p` from the
+    /// span's start.
+    fn lowest(c: *const FrameClock, set: []const Sample, p: u64) Sample {
+        var best = set[0];
+        var best_r: i64 = std.math.maxInt(i64);
+        for (set) |s| {
+            const r: i64 = @as(i64, @intCast(s.t - c.t0)) - @as(i64, @intCast(s.f * p));
+            if (r < best_r) {
+                best_r = r;
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    fn lateSlice(c: *const FrameClock) []const Sample {
+        return c.late[0..@min(c.late_n, window)];
+    }
+
+    /// The period, measured again once this span is longer than the
+    /// baseline it was last measured over: the least delayed sample of
+    /// the span's first `window` and of its last, found against a first
+    /// guess (the span's ends), then again against the period they give.
+    fn refine(c: *FrameClock) void {
+        if (c.f_now < period_frames or c.f_now <= c.period_base) return;
+        var p = (c.t_last - c.t0) / c.f_now;
+        var base: u64 = 0;
+        for (0..2) |_| {
+            const a = c.lowest(c.early[0..c.early_n], p);
+            const b = c.lowest(c.lateSlice(), p);
+            if (b.f <= a.f or b.t <= a.t) return;
+            p = (b.t - a.t) / (b.f - a.f);
+            base = b.f - a.f;
+        }
+        if (base < period_frames or p == 0) return;
+        c.period = p;
+        c.period_base = c.f_now;
+    }
+
+    /// The latest frame's blank (counter ticks), estimated: the lowest
+    /// of the recent samples, each projected to that frame. Null until
+    /// the period is known and the span has `ready_samples`.
+    pub fn latest(c: *const FrameClock) ?u64 {
+        if (c.period == 0 or c.n < ready_samples) return null;
+        var best: u64 = std.math.maxInt(u64);
+        for (c.lateSlice()) |s| best = @min(best, s.t + (c.lastF() - s.f) * c.period);
+        return best;
+    }
+
+    /// The blank of this span's frame `f` (counter ticks), estimated.
+    pub fn at(c: *const FrameClock, f: u64) ?u64 {
+        const l = c.latest() orelse return null;
+        const last = c.lastF();
+        return if (f <= last) l -| (last - f) * c.period else l + (f - last) * c.period;
+    }
+
+    /// The flip seen taken at the latest interrupt.
+    pub fn markTaken(c: *FrameClock) void {
+        if (c.n != 0) c.taken_f = c.f_now;
+    }
+
+    /// When the frame the last buffer flip was taken at began, as this
+    /// clock has it (0: not in this span).
+    pub fn takenAt(c: *const FrameClock) u64 {
+        const f = c.taken_f orelse return 0;
+        return c.at(f) orelse 0;
+    }
+
+    /// Fresh: the last interrupt came within `frames` periods of `now`
+    /// (the interrupt runs; asleep, or stopped, it is not).
+    pub fn fresh(c: *const FrameClock, now: u64, frames: u64) bool {
+        if (c.period == 0 or c.n == 0) return false;
+        return now -| c.t_last <= frames * c.period;
+    }
+};
+
+/// What the interrupt's sleep came to since the driver's last line
+/// (the display driver's arg bit 13; DESIGN, "The interrupt sleeps").
+pub const SleepStats = struct {
+    spells: u32 = 0,
+    slept_ms: u64 = 0,
+    by_flip: u32 = 0,
+    by_ptr: u32 = 0,
+    by_clock: u32 = 0,
+    /// The first buffer flip after each wake, seen taken at the 1st,
+    /// 2nd, 3rd or later vertical blank after its `lptrs` write.
+    first_after: [3]u32 = @splat(0),
+
+    /// "N spells begun in S.s s, asleep A.a s in those that ended;
+    /// woken F/P/C (by a flip, the pointer, a clock ask); the first flip
+    /// after a wake seen at the 1st/2nd/3rd+ vertical blank a/b/c".
+    /// Short: under 256 bytes.
+    pub fn write(s: *const SleepStats, out: *std.Io.Writer, span_ms: u64) void {
+        out.print("{d} spells begun in {d}.{d} s, asleep {d}.{d} s in those that ended; woken {d}/{d}/{d} (by a flip, the pointer, a clock ask); the first flip after a wake seen at the 1st/2nd/3rd+ vertical blank {d}/{d}/{d}", .{
+            s.spells, span_ms / 1000, span_ms % 1000 / 100, s.slept_ms / 1000, s.slept_ms % 1000 / 100, s.by_flip, s.by_ptr, s.by_clock, s.first_after[0], s.first_after[1], s.first_after[2],
+        }) catch {};
+    }
+
+    pub fn wakes(s: *const SleepStats) u32 {
+        return s.by_flip +| s.by_ptr +| s.by_clock;
     }
 };
 
@@ -4024,6 +4266,11 @@ pub const Model = struct {
     /// Writes to the pixel valve's words other than INTEN and INTSTAT
     /// (the firmware's timing: the driver must never make one).
     pv_other_writes: u32 = 0,
+    /// When the pixel valve's events of the frame just started come
+    /// (`Fault.latch_lead_ms`), and whether INTEN was ever cleared after
+    /// being set (`Fault.silent_at_wake`).
+    pv_due: ?u64 = null,
+    pv_inten_cleared: bool = false,
     /// For the tests: every line said, kept.
     log: ?*std.ArrayList(u8) = null,
     log_gpa: std.mem.Allocator = undefined,
@@ -4083,6 +4330,16 @@ pub const Model = struct {
         /// The pixel valve raises no vertical event (its interrupt never
         /// comes).
         pv_silent: bool = false,
+        /// The HVS takes `lptrs` this many milliseconds before the pixel
+        /// valve's vertical events (less than a frame): a flip written in
+        /// between is taken at the frame after (a present timed too close
+        /// to the interrupt misses its blank). 0: at the same moment, as
+        /// vc4's page flip check assumes.
+        latch_lead_ms: u64 = 0,
+        /// The pixel valve falls silent the first time INTEN is enabled
+        /// again after it was cleared (the vertical blank's interrupt
+        /// woken from its sleep and never coming).
+        silent_at_wake: bool = false,
         counted: u32 = 0,
         frames: u64 = 0,
         /// The frame channel 1 first ran a list other than the
@@ -4295,6 +4552,11 @@ pub const Model = struct {
             return;
         }
         if (off != pv_inten) m.pv_other_writes += 1;
+        if (off == pv_inten) {
+            const was = m.pv[off / 4];
+            if (was != 0 and v == 0) m.pv_inten_cleared = true;
+            if (was == 0 and v != 0 and m.pv_inten_cleared and m.fault.silent_at_wake) m.fault.pv_silent = true;
+        }
         m.pv[off / 4] = v;
     }
 
@@ -4315,10 +4577,27 @@ pub const Model = struct {
     pub fn advance(m: *Model, ms: u64) void {
         m.now += ms;
         m.ticks +%= ms;
-        while (m.now >= m.next_frame) {
-            m.next_frame += m.frame_ms;
-            m.frameStart();
+        // Frame starts and the pixel valve's events in the order they
+        // come (the events trail a frame start by `latch_lead_ms`).
+        while (true) {
+            const pv_at = m.pv_due orelse std.math.maxInt(u64);
+            if (m.next_frame <= m.now and m.next_frame <= pv_at) {
+                const t = m.next_frame;
+                m.next_frame += m.frame_ms;
+                m.frameStart();
+                if (m.fault.latch_lead_ms == 0) m.pvEvent() else m.pv_due = t + @min(m.fault.latch_lead_ms, m.frame_ms - 1);
+            } else if (pv_at <= m.now) {
+                m.pv_due = null;
+                m.pvEvent();
+            } else break;
         }
+    }
+
+    /// The pixel valve's vertical events of a frame, latched in INTSTAT
+    /// (whether enabled or not, as the hardware latches them).
+    fn pvEvent(m: *Model) void {
+        if (m.fault.pv_silent) return;
+        m.pv[pv_intstat / 4] |= pv_int_vsync_start | pv_int_vbp_start | pv_int_vact_start | pv_int_vfp_start | pv_int_vfp_end;
     }
 
     /// Bring the model's clock to `ms` (the fake driver's wall clock).
@@ -4330,10 +4609,8 @@ pub const Model = struct {
         m.fault.frames += 1;
         m.strayWrites();
         // The pixel valve keeps its own time: its events go on when the
-        // HVS's counter stops (raised below, after the HVS's frame start).
-        defer if (!m.fault.pv_silent) {
-            m.pv[pv_intstat / 4] |= pv_int_vsync_start | pv_int_vbp_start | pv_int_vact_start | pv_int_vfp_start | pv_int_vfp_end;
-        };
+        // HVS's counter stops (raised by `advance` after the HVS's frame
+        // start, `pvEvent`).
         const stalled = if (m.fault.stall_after) |n| m.fault.frames > n else false;
         if (stalled) return;
         for (0..2) |ci| {
@@ -6535,4 +6812,190 @@ test "flips by the vertical blank while the pointer moves faster than frames: a 
     try T.expectEqual(presents, f.stats.at_vblank);
     try T.expectEqual(@as(u32, 0), f.stats.waited);
     try T.expectEqual(@as(u32, 0), f.repairs);
+}
+
+test "the frame clock: the blank from the least delayed interrupts, the period from a span's ends, kept across spans" {
+    const P: u64 = 903_000; // 54 MHz at 59.8 Hz
+    const t0: u64 = 1_000_000_000;
+    var c: FrameClock = .{};
+    // Delays of up to 50,000 ticks (about a millisecond), none early, a
+    // few of them none at all.
+    var rng = std.Random.DefaultPrng.init(7);
+    const r = rng.random();
+    var k: u64 = 0;
+    while (k < 100) : (k += 1) {
+        const d: u64 = if (k % 7 == 0) 0 else r.uintLessThan(u64, 50_000);
+        c.sample(t0 + k * P + d, 1);
+        if (k < 59) try T.expectEqual(@as(?u64, null), c.latest());
+    }
+    // The period from the least delayed samples near each end: exact
+    // (to the integer division), and the latest blank exact too.
+    try T.expect(c.period + 20 >= P and c.period <= P + 20);
+    const l = c.latest().?;
+    try T.expect(l + 2000 >= t0 + 99 * P and l <= t0 + 99 * P + 2000);
+    try T.expect(c.at(98).? + 2000 >= t0 + 98 * P and c.at(98).? <= t0 + 98 * P + 2000);
+    try T.expect(c.fresh(t0 + 100 * P, 3));
+    try T.expect(!c.fresh(t0 + 104 * P, 3));
+    // A flip taken at the latest interrupt: its blank's time.
+    c.markTaken();
+    try T.expectEqual(c.latest().?, c.takenAt());
+    // A new span (the interrupt slept): the period kept, a blank offered
+    // after `ready_samples`, a missed interrupt (two frames) placed right.
+    c.restart();
+    try T.expectEqual(@as(u64, 0), c.takenAt());
+    k = 500;
+    var n: u32 = 0;
+    while (n < FrameClock.ready_samples) : (n += 1) {
+        try T.expectEqual(@as(?u64, null), c.latest());
+        const step: u32 = if (n == 3) 2 else 1;
+        if (n != 0) k += step;
+        c.sample(t0 + k * P + 30_000, if (n == 0) 1 else step);
+    }
+    const l2 = c.latest().?;
+    try T.expect(l2 + 2000 >= t0 + k * P + 30_000 and l2 <= t0 + k * P + 30_000 + 2000);
+    // A counter that did not move places nothing.
+    const before = c.n;
+    c.sample(t0 + k * P + 40_000, 0);
+    try T.expectEqual(before, c.n);
+    // Big delays now and then do not move the estimate: it is the lowest.
+    k += 1;
+    c.sample(t0 + k * P + 800_000, 1);
+    try T.expect(c.latest().? <= t0 + k * P + 30_000 + 2000);
+}
+
+test "the vertical blank asleep: off when nobody needs it, on for the next flip, that flip seen at the blank after it, nothing counted missed" {
+    var m = Model.fromBoard();
+    var f = try flipperOn(&m);
+    f.check_period_ms = 1 << 40;
+    f.vblank_mode = true;
+    var pv: TestPv = .{ .m = &m };
+    var v: Vblank = .{};
+    try T.expectEqual(Vblank.Begin.ok, v.begin(&pv));
+    try T.expectEqual(Out.queued, f.flipAsync(0, .rgb565));
+    try T.expect(vblankFor(&m, &pv, &v, &f, 17));
+    try T.expectEqual(Out.shown, f.report(false));
+    // Asleep: INTEN as found, our latch cleared; the frames go on, the
+    // blank latches in INTSTAT, and nothing is raised.
+    v.sleep(&pv);
+    try T.expect(v.asleep and v.on);
+    try T.expectEqual(@as(u32, 0), m.pv[pv_inten / 4]);
+    m.advance(300);
+    try T.expect(m.pv[pv_intstat / 4] & pv_vblank_bit != 0);
+    try T.expect(!m.pvLine());
+    try T.expect(!vblankFor(&m, &pv, &v, &f, 100));
+    // Awake for a flip: the stale latch cleared before the bit is
+    // enabled (no rise at no blank), the flip written after, seen at the
+    // first blank after it; the frames slept through are not missed.
+    const missed0 = v.s.missed;
+    try T.expect(v.wake(&pv, m.now));
+    try T.expect(!m.pvLine());
+    try T.expectEqual(pv_vblank_bit, m.pv[pv_inten / 4]);
+    const vb_first = f.stats.vb_after[0];
+    try T.expectEqual(Out.queued, f.flipAsync(1, .rgb565));
+    try T.expect(vblankFor(&m, &pv, &v, &f, 17));
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expectEqual(buf_b, m.scanout(1).?.addr);
+    try T.expectEqual(vb_first + 1, f.stats.vb_after[0]);
+    try T.expectEqual(missed0, v.s.missed);
+    // The race: woken, and a blank comes before the flip's write (its
+    // interrupt handled after the write). Not taken at that one (the
+    // counter has not moved since the write), taken at the next.
+    v.sleep(&pv);
+    m.advance(200);
+    try T.expect(v.wake(&pv, m.now));
+    while (!m.pvLine()) m.advance(1);
+    try T.expectEqual(Out.queued, f.flipAsync(0, .rgb565));
+    const c = channel(0, 0, m.rd(chanReg(.c, 1, .status)), 0, 0);
+    try T.expect(v.at(&pv, c.frame_count, c.line, m.now).ours);
+    try T.expect(!f.atVblank());
+    try T.expectEqual(Out.pending, f.report(false));
+    try T.expectEqual(buf_b, m.scanout(1).?.addr);
+    try T.expect(vblankFor(&m, &pv, &v, &f, 17));
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expectEqual(buf_a, m.scanout(1).?.addr);
+    try T.expectEqual(missed0, v.s.missed);
+    try T.expectEqual(@as(u32, 0), m.pv_other_writes);
+    // The end while asleep: INTEN as found.
+    v.sleep(&pv);
+    v.end(&pv);
+    try T.expect(!v.on and !v.asleep);
+    try T.expectEqual(@as(u32, 0), m.pv[pv_inten / 4]);
+    // A valve that falls silent when woken: nothing comes (the driver's
+    // tick calls that the vertical blank lost, a doubt as ever).
+    var m2 = Model.fromBoard();
+    m2.fault.silent_at_wake = true;
+    var pv2: TestPv = .{ .m = &m2 };
+    var v2: Vblank = .{};
+    try T.expectEqual(Vblank.Begin.ok, v2.begin(&pv2));
+    m2.advance(40);
+    try T.expect(m2.pvLine());
+    _ = v2.at(&pv2, 0, 0, m2.now);
+    v2.sleep(&pv2);
+    m2.advance(100);
+    try T.expect(v2.wake(&pv2, m2.now));
+    m2.advance(250);
+    try T.expect(!m2.pvLine());
+    // The sleep's line fits the log's 256 bytes at its widest.
+    var line: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    w.writeAll("hvs: vblank sleep: ") catch {};
+    const big: SleepStats = .{ .spells = 99999, .slept_ms = 99_999_999, .by_flip = 99999, .by_ptr = 99999, .by_clock = 99999, .first_after = .{ 99999, 99999, 99999 } };
+    big.write(&w, 99_999_999);
+    try T.expect(w.buffered().len < line.len);
+    try T.expect(std.mem.endsWith(u8, w.buffered(), "99999/99999/99999"));
+}
+
+test "a present that misses its blank costs one frame: the HVS takes lptrs before the interrupt, a flip written between is shown whole at the next" {
+    var m = Model.fromBoard();
+    m.fault.latch_lead_ms = 4;
+    var f = try flipperOn(&m);
+    f.check_period_ms = 1 << 40;
+    f.vblank_mode = true;
+    var pv: TestPv = .{ .m = &m };
+    var v: Vblank = .{};
+    try T.expectEqual(Vblank.Begin.ok, v.begin(&pv));
+    try T.expectEqual(Out.queued, f.flipAsync(0, .rgb565));
+    try T.expect(vblankFor(&m, &pv, &v, &f, 40));
+    try T.expectEqual(Out.shown, f.report(false));
+    // The interrupt comes 4 ms after the HVS's frame start.
+    const frameNow = struct {
+        fn count(mm: *Model) u32 {
+            return channel(0, 0, mm.rd(chanReg(.c, 1, .status)), 0, 0).frame_count;
+        }
+    }.count;
+    // Made: written 2 ms before a frame starts, taken at that frame and
+    // told at its interrupt, 6 ms after the write.
+    while (m.next_frame - m.now != 2) m.advance(1);
+    try T.expectEqual(Out.queued, f.flipAsync(1, .rgb565));
+    const t_made = m.now;
+    try T.expect(vblankFor(&m, &pv, &v, &f, 6));
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expectEqual(t_made + 6, m.now);
+    try T.expectEqual(buf_b, m.scanout(1).?.addr);
+    // Missed: written 1 ms after a frame started (before its interrupt).
+    // The buffer before stays on the screen, whole, through that frame;
+    // the new one is taken at the next frame start and told at its
+    // interrupt: one frame late, no more.
+    const second0 = f.stats.vb_after[1];
+    const c0 = frameNow(&m);
+    while (frameNow(&m) == c0) m.advance(1);
+    m.advance(1);
+    try T.expectEqual(Out.queued, f.flipAsync(0, .rgb565));
+    const t_miss = m.now;
+    var told_at: ?u64 = null;
+    var t: u64 = 0;
+    while (t < 40) : (t += 1) {
+        m.advance(1);
+        // Until the frame after, the screen is the buffer before.
+        if (m.now < t_miss + 15) try T.expectEqual(buf_b, m.scanout(1).?.addr);
+        if (!m.pvLine()) continue;
+        const c = channel(0, 0, m.rd(chanReg(.c, 1, .status)), 0, 0);
+        if (v.at(&pv, c.frame_count, c.line, m.now).ours and f.atVblank() and told_at == null) told_at = m.now;
+    }
+    try T.expectEqual(Out.shown, f.report(false));
+    try T.expectEqual(buf_a, m.scanout(1).?.addr);
+    // Its own frame's interrupt (3 ms after the write) did not tell; the
+    // next one (a frame later) did.
+    try T.expectEqual(t_miss + 3 + m.frame_ms, told_at.?);
+    try T.expectEqual(second0 + 1, f.stats.vb_after[1]);
 }

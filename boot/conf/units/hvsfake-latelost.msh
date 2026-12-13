@@ -1,0 +1,21 @@
+# The hvslate trial on the model whose pixel valve falls silent the
+# first time its interrupt is woken from sleep (arg 47105: 1, the model;
+# 64, confined; 2048, standing; 4096, the frame clock; 8192, the
+# interrupt's sleep; 32768, the valve silent at its first wake): the
+# `fliplate` drill's second boot. The flips are confirmed, the
+# interrupt sleeps, the next flip wakes it and no blank comes: the
+# vertical blank lost while one is expected is a doubt as ever, so the
+# firmware's picture is back for the boot, said and posted. Confirmed
+# first, so its marker is already gone and the next boot is not held.
+{
+  image:      hvsdrv
+  arg:        47105
+  display:    flip
+  guard:      state/display/unconfirmed.msh
+  guard_note: "the firmware's display is used."
+  budget:     { user: 4mb }
+  give: [
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

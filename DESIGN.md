@@ -10200,6 +10200,8 @@ firmware's clock report says the HVS's clock is off; every read worked.
 | The one-boot flag | `sysupdate` writes it, init decides | `try=NAME`, `trial: NAME` |
 | The pixel valve behind the adopted channel: INTEN's vertical blank bit and INTSTAT's, and its interrupt (since 2026-12-12) | the driver (every trial but `hvspoll`) | the `pixelvalve` device caps (index 0 and 1, optional) and the device's interrupt, `irq_bind` to the driver's notification; see "Vblank by interrupt" |
 | "A flip was seen taken" to the compositor | a notification of the driver's, the compositor waits on it | `FlipReq.bell` hands it over (`ok` + the cap; `refused` when polled) |
+| The frame clock (when the vertical blanks come), since 2026-12-13 | the driver, from its own interrupts and the system counter | `FlipReq.clock` on the compositor's flip channel, answered only when the unit's arg says so (the `hvslate` trial); see "A present timed to the frame" |
+| When a frame is sent (the present's deadline) | gpusvc, from its own costs and the driver's clock | nothing new: its own tick and the answer above |
 
 **The driver, step by step (each step said in the log first).**
 1. *Adopt, write nothing.* A snapshot through a `Bus` (the version, the
@@ -11528,7 +11530,8 @@ its unit file, and a flip is seen taken at the vertical blank.
   start of the next active line, by which the HVS must have begun),
   not a change of design. Also: the interrupt comes every frame, idle
   or not (60 wakes a second for the driver); Linux turns it off when
-  no one waits, which is left for later.
+  no one waits. Built since as the `hvslate` trial's sleep ("The
+  interrupt sleeps", below).
 
 **The refusal probe: the `hvsrefuse` trial (as built, 2026-12-12;
 drilled on the model, NOT YET RUN ON THE BOARD).** The `hvsiommu`
@@ -11781,6 +11784,236 @@ record it ("Pi display").
   reaches the administrator's session at a boot with no one signed in
   (it is kept and pulled at login, as any machine notice).
 
+**A present timed to the frame (as built, 2026-12-13; drilled on the
+model, NOT YET RUN ON THE BOARD; the `hvslate` trial).** On the board
+the standing display flips every frame and each flip is taken at the
+first vertical blank after it, but what a flip shows is old: a frame
+owed went out at the driver's bell, which rings at the vertical blank
+that took the last flip, so the next picture was composed just after
+one blank and shown at the next, and input that came during the frame
+waited for the bell after that (`asked to shown` 15.4 ms average,
+pointer to shown while dragging about 28 ms). The aim: send a frame as
+late as is safe before the blank that will take it.
+- *Who knows what.* The driver owns the interrupt, so it owns the frame
+  clock; the compositor owns composition and knows what a present
+  costs it, so it owns the deadline. The compositor reads neither the
+  HVS nor the pixel valve: it asks the driver on its flip channel
+  (`FlipReq.clock` -> `clock { at, period, taken }`: the latest
+  blank's time, a frame's length, and the blank at which the last
+  buffer flip was seen taken), in ticks of the system counter
+  (`usys.cycles`, the virtual counter or the TSC), which every domain
+  reads and which is a clock, not an authority. No new capability: the
+  flip channel the compositor already holds carries it.
+- *Whose timestamp.* Two were possible: the compositor's own clock at
+  the bell, or a time the driver takes at the interrupt. The bell
+  reaches the compositor after three hops (the kernel to the driver's
+  thread, the driver's signal to the compositor's waiting thread, that
+  thread to the serve loop's doorbell), each late and never early, and
+  by a variable amount under load; a blank estimated late puts the
+  slot late, and a late slot is a miss. So the driver timestamps: it
+  reads the counter in its handler, right after the HVS's frame count
+  (so the frame that count names had begun), one hop from the
+  interrupt. Even that is late by the kernel's dispatch and the
+  thread's wake, never early, so `hvs.FrameClock` takes the blank's
+  time as the lowest of the last sixteen samples, each projected to the
+  latest frame (the least delayed is the truest), and the period from
+  the least delayed samples near each end of a span of unbroken frame
+  count, once the span is 60 frames long (a 1 ms delay at each end then
+  errs 33 us a frame). A span starts again when the driver looked away
+  (a marked line's pause) or woke the interrupt; the period, a property
+  of the mode, is kept from the longest baseline yet. On the board the
+  handling delay is said in `hvs: frame clock:` (`interrupts handled
+  avg/max ... us after the blank's estimate`).
+- *The deadline* (`shared.display.Pacer`, host-tested). The slot is the
+  next blank less a margin and the bound: the bound is the longest of
+  the last 32 presents (from the copy's start to the flip's answer:
+  the copy into the buffer off the screen, the pointer carried with a
+  dragged window, the call), 4 ms until four have been timed; the
+  margin starts at 2 ms (for what the bound does not see: the HVS
+  taking `lptrs` some lines before the pixel valve's interrupt, unknown
+  on the board, and a wake that comes late), widens 1 ms at each miss
+  to 8 ms, and narrows 0.25 ms after 600 blanks made in a row, to 1 ms.
+  A present whose bound and margin pass a frame is not timed (it goes
+  at once, as without a clock). Composition itself is not moved: it
+  goes into the backing as commits arrive, as before, and the present
+  copies what the backing holds at the moment it goes; so input that
+  reached a client in time to commit before the present is in it.
+- *The timer: the honest limit.* User space has `timer_arm`, a periodic
+  signal in the kernel's 10 ms ticks (kernel/timer.zig: the tick is
+  fixed at 10 ms on every core), and nothing finer: a wake at the slot
+  itself is not to be had by sleeping, and spinning is not acceptable.
+  Considered: (1) a second event from the driver earlier in the frame:
+  the pixel valve's vertical interrupt sources (VSYNC_START, VBP_START,
+  VACT_START, VFP_START, VFP_END) all fall inside the vertical blanking
+  interval (45 lines of 1125 at the board's 1080p60, about 0.6 ms), and
+  the horizontal ones come every line (67,500 a second); the HVS's own
+  per-line interrupt lines are behind the display's L2 interrupt
+  controller at 0x7c502000, which nothing here drives (a new owner,
+  shared with the other display blocks' lines), and the register that
+  would name the line is not one this tree can confirm without vc4's
+  source. Not available. (2) A finer one-shot timer by capability: the
+  kernel offers none, and adding it is kernel work (below), not done.
+  (3) What was built uses the wakes there are. A deadline "no later
+  than the slot" can be met by sleeping, because the armed tick
+  guarantees a wake in every 10 ms: a frame owed goes out at a wake if
+  the slot has passed or the next tick (predicted from the last one
+  seen, plus a millisecond) would come after it, and otherwise waits
+  with the tick armed (`pace_waiting`). What cannot be met is "as late
+  as the slot": a present lands somewhere in the 10 ms before it,
+  uniformly as the tick drifts against the frame. The expected gain is
+  therefore about half a frame, not a whole one: the picture is about
+  margin + bound + 5 ms old at the blank (on the board about 9 ms)
+  where it was about a frame old (16.7 ms). The board's lines say
+  (`ahead of the blank avg/max` in `gpu: flips: paced:`).
+- *The kernel facility a whole frame would need (described, not built,
+  no kernel change in this round):* a one-shot timer on a notification
+  at a counter deadline, `timer_at(notification, deadline, bits)`, gated
+  by the notification capability as `timer_arm` is. In kernel/timer.zig
+  each core's generic timer compare value would be programmed for the
+  earlier of its next tick and the earliest deadline armed on it (the
+  10 ms tick unchanged; a deadline fires on that core's timer interrupt
+  between ticks; on x86_64 the LAPIC timer in TSC-deadline mode the
+  same), with a small per-core list of armed deadlines and the usual
+  care for a notification that dies with one armed. With it the
+  compositor arms the slot and `Pacer.plan`'s `next_wake` is the slot
+  itself; nothing else here changes. That is a decision for the
+  ROADMAP's kernel arcs, not a side effect of a display trial.
+- *A miss costs one frame, never a tear, never a stall.* The buffer a
+  present copies into is the one the HVS neither runs nor is pointed at
+  (no flip is in flight when a present starts: the compositor writes
+  neither buffer until the last flip is seen taken), and `lptrs` is
+  written only after the copy. A flip written after the HVS took
+  `lptrs` for the blank it aimed at is simply taken at the next frame
+  start, whole, by the same rule as every flip; the frame between shows
+  the buffer before, also whole. The flip is in flight one frame longer,
+  so the next present is planned from that blank: exactly one frame
+  repeats. A wake that comes late presents late (counted `past the
+  slot`), never not at all; a clock not to be had (`pending`, `refused`,
+  stale) presents at once. Each miss is said for the first three (`gpu:
+  a present timed to the frame missed its blank (shown a frame later,
+  whole); the margin is now N us`) and counted after (`missed`, and
+  `by 2+ frames` apart). The host test drives the model with the HVS
+  taking `lptrs` 4 ms before the interrupt (`Fault.latch_lead_ms`): a
+  flip written 2 ms before a frame start is told 6 ms later; one
+  written 1 ms after it is not taken at its own frame's interrupt, the
+  screen showing the buffer before throughout, and is told exactly one
+  frame later.
+- *Without a frame clock, exactly as before.* The clock is offered only
+  by a driver whose unit says so (arg bit 12): the `hvslate` trial.
+  Every other unit's driver refuses `clock`, the compositor says once
+  `gpu: each present goes out as soon as a frame is owed: the display
+  driver offers no frame clock (its unit does not time presents to the
+  frame)`, and `pace_on` stays false, so no line of the timing runs. A
+  driver that polls (`hvspoll`) has no bell and is not asked; the
+  firmware's frame buffer and the virtio scanout have no driver to ask.
+  Not timed even with a clock: the first picture, the 32-bit step and
+  the pointer plane's trial (each wants out at once).
+- *The pointer.* Its plane moves without a present, as before: a move is
+  still sent at once (and wakes the interrupt, below). While a window is
+  dragged it goes with the flip (`FlipReq.pointer` bit 2) at the
+  window's grab point as composed in that present, so a later present
+  carries both the window and the arrow from later in the frame:
+  pointer to shown should fall by what `ahead of the blank` saves.
+- *Said* (under `debug=gfx` on the standing display, always in a
+  trial): `gpu: flips: paced: N presents, M made the blank, K missed (L
+  by 2+ frames), J past the slot, W waits, X too long to time; ahead of
+  the blank avg/max A/B ms; margin X ms (widened V), bound Y ms, period
+  P ms` beside the existing `gpu: flips:` lines, whose `asked to shown`
+  and `pointer to shown` are the before/after numbers (the same lines a
+  boot without the trial says); `hvs: frame clock: period P ms (over N
+  frames); interrupts handled avg/max A/B us after the blank's
+  estimate; C asks in S s, P pending (W woke the interrupt); S spans`
+  from the driver.
+- *Default: an opt-in trial.* `try=hvslate` (`hvslate.msh`, arg 14400 =
+  hvsflip's 2112 + 4096 + 8192) is hvsflip with the clock offered and
+  the interrupt's sleep (below), for one boot, with hvsflip's guard and
+  quiet. The model drills show the miss path safe, but safe is not
+  better: the gain is bounded by the tick (half a frame on average,
+  above), the HVS's lead before the interrupt is unknown on the board
+  (a large one would mean misses until the margin has grown, each a
+  frame no worse than before), and the sleep changes the standing
+  display's interrupt path, whose failure reverts the boot to the
+  firmware's picture. What would justify making both the default (one
+  line: hvsflip.msh's arg to 14400), from a `try=hvslate
+  debug=gfx,hvslate` boot set beside a `debug=gfx,hvsflip` one: in
+  `gpu: flips: paced:` nearly every present made (missed under 1 in
+  100 once the first few seconds are past, none `by 2+ frames`), the
+  margin settling at 4 ms or less; `asked to shown` average about 10 ms
+  or less against the plain boot's 15; `pointer to shown` in a drag at
+  least 5 ms below the plain boot's; `hvs: vblank sleep:` spells while
+  idle with the first flip after each wake at the 1st blank, `missed 0`
+  in the `hvs: vblank:` lines, and no revert.
+
+**The interrupt sleeps (as built, 2026-12-13; drilled on the model, NOT
+YET RUN ON THE BOARD; the `hvslate` trial, arg bit 13).** The pixel
+valve's interrupt ran 60 times a second for the whole boot, idle or
+not (Linux enables it only while someone waits, `drm_vblank_get`).
+- *The rule.* Once the flips are confirmed (standing; in a trial, once
+  the first is shown), `hvs.vblank_idle_ms` (500 ms, thirty frames)
+  with no flip, pointer move or clock ask, no list pending (a flip or
+  a pointer move not yet seen taken) and no pointer plane on trial puts
+  it to sleep from the driver's 100 ms tick (`Vblank.sleep`): INTEN as
+  found (bit 7 off) and INTSTAT's bit 7 cleared, the same two writes
+  as the end of a try, the valve still the driver's. The next flip,
+  pointer move or clock ask wakes it before anything is written
+  (`vbUse`, `Vblank.wake`): INTSTAT's bit 7 cleared first (the hardware
+  latched the blanks slept through, and enabling over that latch would
+  raise the line at no blank), then INTEN's bit 7, read back (a bit
+  that does not take is the vertical blank lost: a revert). A flip seen
+  taken counts as use. Not with the refusal probe in the run (its
+  clock is the interrupt).
+- *The race.* The flip that wakes it is written after the bit is on.
+  If the blank comes after the write, its interrupt resolves the flip
+  as when awake. If a blank comes between the wake and the write, its
+  interrupt is latched and handled after the write (the serve loop is
+  one thread): the flip's own frame count was read at its write, after
+  that blank, so the counter has not moved since and the flip stays
+  pending; the next blank takes it, which is the first blank after its
+  write. Either way the flip is seen at the first blank after it,
+  never lost. Host-tested (the blank between the wake and the write,
+  on the model).
+- *The accounting.* At a wake the last frame count is forgotten
+  (`last_count`), so the first interrupt after counts from itself: the
+  frames slept through are not `missed`. The lost interrupt's clock
+  (`hvs.vblank_lost_ms`) is restarted at the wake and runs only while
+  awake: asleep no blank is expected; awake every frame's is, needed or
+  not, and one not coming for 250 ms ends the try as ever
+  (`Doubt.vblank_lost`). A signal already in flight when it went to
+  sleep is acked and not counted (`not ours` would have been wrong).
+  The frame clock starts a new span at each wake (offered after eight
+  blanks: the presents just after a wake go at once).
+- *Said.* `hvs: vblank sleep: N spells begun in S s, asleep A s in
+  those that ended; woken F/P/C (by a flip, the pointer, a clock ask);
+  the first flip after a wake seen at the 1st/2nd/3rd+ vertical blank
+  a/b/c` beside the 5 s lines, and the standing display's half-hourly
+  `hvs: running:` line ends `; the vertical blank's interrupt asleep N
+  s of them, in M spells`. Each sleep and wake at the debug level.
+- *Drilled* (`fliplate`, two boots of one disk on the model,
+  `hvsfake-late` and `hvsfake-latelost`, hvslate's configuration with
+  the model's HVS taking `lptrs` 4 ms before its interrupt): the
+  compositor takes the clock; a window dragged 80 moves; presents made
+  (at least five) and missed (at least one, the margin widened), the
+  screen checks (`debug=gfx`) finding nothing stale and the model no
+  wrong pointer pixel; the interrupt asleep after the drag, woken by the
+  button's flip, that flip seen taken; then a model whose pixel valve
+  falls silent at its first wake (`Fault.silent_at_wake`): confirmed,
+  asleep, woken by a flip, no blank, `STANDING DISPLAY REVERTED (the
+  pixel valve's vertical blank interrupt stopped coming ...)`, posted
+  to the administrators, and the compositor back on the firmware's
+  buffer. `flipbare` now requires the no-clock line.
+- *A driver-side revert reaches the screen at once (closed with this
+  round).* The driver's bell rang at a revert, but the compositor asked
+  `settle` only with a flip in flight, so the firmware's buffer kept
+  the last picture copied there until the next present. Now a ring with
+  no flip in flight is asked about at once (`flip_rang`), and a
+  `reverted` answer copies the picture out (`leaveFlips`). A polling
+  driver has no bell: there it is still the next present.
+- *Unverified on the board:* the HVS's lead before the interrupt (the
+  margin's job; `missed` says), the interrupt's handling delay (`hvs:
+  frame clock:`), that INTEN re-enabled takes at once and the first
+  interrupt after comes at the next blank (`first flip after a wake
+  seen at the 1st`), and the gain itself.
+
 **Lessons.** A recovery design can put its own safety net behind the
 thing it protects: the marker on the encrypted volume made the driver
 a dependency of the screen that asks for that volume's passphrase; it
@@ -11824,6 +12057,19 @@ lists cleanly at every vertical blank, not that a monitor showed them;
 the guard covers the rest by making "never confirmed" the next boot's
 business, so the gap between the two is one boot on the firmware's
 picture, not a black screen until someone types.
+And from the present timed to the frame: "a deadline inside a 16.7 ms
+frame cannot be met by sleeping on a 10 ms tick" is true of "at the
+slot" and false of "no later than the slot", since a periodic tick
+guarantees a wake in every 10 ms. Telling the two apart said how much
+of the gain is reachable without kernel work (about half of it) and
+made the kernel's one-shot timer a described decision of its own, not
+a reason to stop or a quiet addition. Whose clock was the other
+choice that mattered: every hop between the event and the reader
+makes the reading late and never early, so the owner of the interrupt
+timestamps it and the estimate is the lowest of its samples, not
+their average. And a drill's boot profile is a word in an enum
+(`BootProfile`) as well as in its units' lists: one missing boots the
+`system` profile and the drill waits for a window that never comes.
 
 ### Time zones (as built, 2026-12-09)
 

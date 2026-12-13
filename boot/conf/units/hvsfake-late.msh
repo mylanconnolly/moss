@@ -1,0 +1,23 @@
+# The hvslate trial on the model, for the `fliplate` drill's first boot
+# (arg 30785: 1, lib/hvs.zig's Model; 64, its IOMMU confined; 2048,
+# standing; 4096, the frame clock offered to the compositor; 8192, the
+# vertical blank's interrupt asleep while nobody needs it; 16384, the
+# model's HVS takes lptrs 4 ms before its pixel valve's interrupt, so a
+# present timed by the margin it starts with misses its blank until the
+# margin has widened). The compositor times its presents to the frame:
+# some made, the first few missed (each shown a frame late, whole), the
+# margin widened; after half a second with nothing asked the interrupt
+# sleeps, and the next flip wakes it and is seen at the blank after it.
+# The same `display:` and `guard:` as hvsflip.
+{
+  image:      hvsdrv
+  arg:        30785
+  display:    flip
+  guard:      state/display/unconfirmed.msh
+  guard_note: "the firmware's display is used."
+  budget:     { user: 4mb }
+  give: [
+    { tag: view, fs: state/display, ro: false, mkdir: true }
+    { tag: hubpost, unit: noticehub, optional: true }
+  ]
+}

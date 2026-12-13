@@ -343,6 +343,271 @@ test "a window dragged: what a buffer is owed is about the window, not a stack o
     try std.testing.expectEqual(@as(usize, (700 + 6 + 7 * 6) * (770 + 4 + 7 * 4)), worst);
 }
 
+/// A present timed to the frame (DESIGN, "A present timed to the
+/// frame"): the compositor's half. The display driver owns the frame
+/// clock (its vertical blank interrupt) and says, on asking
+/// (`FlipReq.clock`), when the last blank came and how long a frame is,
+/// in the system counter's ticks, which the compositor reads too. The
+/// compositor owns composition and knows what a present costs it (the
+/// copy into the buffer off the screen and the flip call), so it holds
+/// the deadline: the slot is the next blank less a margin and the
+/// longest of its last presents (`bound`), and a present goes out at
+/// the last wake it can count on before the slot, rather than as soon
+/// as a frame is owed. It cannot be woken at the slot itself: user
+/// space has the kernel's 10 ms tick and no finer timer, so the wake it
+/// counts on is that tick (`next_wake`, the compositor's prediction of
+/// its next tick), and a present lands somewhere in the tick before the
+/// slot. A miss (the flip taken a frame after the blank it aimed at) is
+/// safe by construction (the buffer drawn into is one the controller
+/// neither shows nor is pointed at until the flip, so a late flip only
+/// shows a frame later, whole) and widens the margin. Pure: the times
+/// are passed in; host-tested below.
+pub const Pacer = struct {
+    /// Counter ticks a second.
+    hz: u64,
+    /// The driver's clock: a blank's time and the frame's length, and
+    /// when it was had (counter ticks; `period` 0: none).
+    at: u64 = 0,
+    period: u64 = 0,
+    got: u64 = 0,
+    margin: u64 = 0,
+    costs: [cost_n]u64 = @splat(0),
+    cost_len: u32 = 0,
+    cost_i: u32 = 0,
+    /// The blank the present in flight aims at (0: none, or not timed).
+    target: u64 = 0,
+    hits_row: u32 = 0,
+    s: Stats = .{},
+
+    /// Presents the bound is the longest of.
+    pub const cost_n = 32;
+    pub const margin_start_us: u64 = 2000;
+    pub const margin_floor_us: u64 = 1000;
+    pub const margin_step_us: u64 = 1000;
+    pub const margin_max_us: u64 = 8000;
+    /// Blanks made in a row before the margin narrows a step.
+    pub const narrow_after: u32 = 600;
+    pub const narrow_us: u64 = 250;
+    /// The bound until a few presents have been timed.
+    pub const bound_start_us: u64 = 4000;
+    /// The clock is asked again when older than this.
+    pub const stale_ms: u64 = 250;
+
+    pub const Stats = struct {
+        paced: u32 = 0,
+        made: u32 = 0,
+        missed: u32 = 0,
+        missed_more: u32 = 0,
+        past_slot: u32 = 0,
+        waits: u32 = 0,
+        widened: u32 = 0,
+        /// Presents not timed: one costs more than a frame.
+        too_long: u32 = 0,
+        ahead_sum_us: u64 = 0,
+        ahead_max_us: u64 = 0,
+    };
+
+    pub fn init(hz: u64) Pacer {
+        var p: Pacer = .{ .hz = @max(hz, 1) };
+        p.margin = p.ticks(margin_start_us);
+        return p;
+    }
+
+    pub fn ticks(p: *const Pacer, us: u64) u64 {
+        return @intCast(@as(u128, us) * p.hz / 1_000_000);
+    }
+
+    pub fn toUs(p: *const Pacer, t: u64) u64 {
+        return @intCast(@as(u128, t) * 1_000_000 / p.hz);
+    }
+
+    /// The driver's answer to `clock`, had at `now`.
+    pub fn setClock(p: *Pacer, at: u64, period: u64, now: u64) void {
+        p.at = at;
+        p.period = period;
+        p.got = now;
+    }
+
+    /// A clock recent enough to plan by.
+    pub fn fresh(p: *const Pacer, now: u64) bool {
+        return p.period != 0 and now -| p.got < p.ticks(stale_ms * 1000);
+    }
+
+    /// The first blank after `now`, projected from the clock.
+    pub fn nextBlank(p: *const Pacer, now: u64) u64 {
+        if (now < p.at) return p.at;
+        return p.at + ((now - p.at) / p.period + 1) * p.period;
+    }
+
+    /// The longest of the last presents (`bound_start_us` at least
+    /// until four have been timed).
+    pub fn bound(p: *const Pacer) u64 {
+        var b: u64 = 0;
+        for (p.costs[0..p.cost_len]) |c| b = @max(b, c);
+        if (p.cost_len < 4) b = @max(b, p.ticks(bound_start_us));
+        return b;
+    }
+
+    /// What a present cost, from the decision to the flip's answer.
+    pub fn cost(p: *Pacer, t: u64) void {
+        p.costs[p.cost_i] = t;
+        p.cost_i = (p.cost_i + 1) % cost_n;
+        p.cost_len = @min(p.cost_len + 1, cost_n);
+    }
+
+    pub const Plan = enum { now, wait };
+
+    /// A frame is owed and no flip is in flight, at `now`; the
+    /// compositor will be woken again by `next_wake` at the latest (its
+    /// tick, predicted). `now`: present (aimed at the next blank, kept
+    /// in `target`); `wait`: the slot is later than the next wake.
+    pub fn plan(p: *Pacer, now: u64, next_wake: u64) Plan {
+        const t = p.nextBlank(now);
+        const lead = p.margin + p.bound();
+        if (lead >= p.period) {
+            // A present costs more than a frame: timing it gains
+            // nothing; it goes now, as without a clock.
+            p.target = 0;
+            p.s.too_long +|= 1;
+            return .now;
+        }
+        const slot = t - lead;
+        if (now < slot and next_wake < slot) {
+            p.s.waits +|= 1;
+            return .wait;
+        }
+        p.target = t;
+        p.s.paced +|= 1;
+        if (now >= slot) p.s.past_slot +|= 1;
+        const ahead = p.toUs(t - now);
+        p.s.ahead_sum_us +|= ahead;
+        p.s.ahead_max_us = @max(p.s.ahead_max_us, ahead);
+        return .now;
+    }
+
+    pub const Outcome = enum { none, made, missed };
+
+    /// The flip in flight was seen taken at the blank `taken` (the
+    /// driver's clock; 0: not known). Made: the blank aimed at. Missed:
+    /// a later one; the margin widens a step (to `margin_max_us`).
+    /// After `narrow_after` made in a row it narrows a little (to
+    /// `margin_floor_us`).
+    pub fn shown(p: *Pacer, taken: u64) Outcome {
+        const tgt = p.target;
+        p.target = 0;
+        if (tgt == 0 or taken == 0 or p.period == 0) return .none;
+        const half = p.period / 2;
+        if (taken + half >= tgt and taken <= tgt + half) {
+            p.s.made +|= 1;
+            p.hits_row += 1;
+            if (p.hits_row >= narrow_after) {
+                p.hits_row = 0;
+                p.margin = @max(p.ticks(margin_floor_us), p.margin -| p.ticks(narrow_us));
+            }
+            return .made;
+        }
+        if (taken < tgt) return .none;
+        const frames = (taken - tgt + half) / p.period;
+        p.s.missed +|= 1;
+        if (frames > 1) p.s.missed_more +|= 1;
+        p.hits_row = 0;
+        const wider = @min(p.ticks(margin_max_us), p.margin + p.ticks(margin_step_us));
+        if (wider != p.margin) p.s.widened +|= 1;
+        p.margin = wider;
+        return .missed;
+    }
+
+    /// "N presents, M made the blank, K missed (L by 2+ frames), J past
+    /// the slot, W waits, X too long to time; ahead of the blank avg/max
+    /// A/B ms; margin X ms (widened V), bound Y ms, period P ms". Under
+    /// 256 bytes with its prefix.
+    pub fn write(p: *const Pacer, w: *std.Io.Writer) void {
+        const s = &p.s;
+        const avg = if (s.paced == 0) 0 else s.ahead_sum_us / s.paced;
+        const per = p.toUs(p.period);
+        const mg = p.toUs(p.margin);
+        const bd = p.toUs(p.bound());
+        w.print("{d} presents, {d} made the blank, {d} missed ({d} by 2+ frames), {d} past the slot, {d} waits, {d} too long to time; ahead of the blank avg/max {d}.{d}/{d}.{d} ms; margin {d}.{d} ms (widened {d}), bound {d}.{d} ms, period {d}.{d:0>2} ms", .{
+            s.paced,   s.made,          s.missed,  s.missed_more, s.past_slot,     s.waits,    s.too_long,      avg / 1000, avg % 1000 / 100, s.ahead_max_us / 1000, s.ahead_max_us % 1000 / 100,
+            mg / 1000, mg % 1000 / 100, s.widened, bd / 1000,     bd % 1000 / 100, per / 1000, per % 1000 / 10,
+        }) catch {};
+    }
+};
+
+test "a present timed to the frame: the slot, the wake it waits for, a miss widening the margin" {
+    const T = std.testing;
+    const hz: u64 = 54_000_000;
+    var p = Pacer.init(hz);
+    const ms = hz / 1000;
+    const period: u64 = 902_000; // 16.7 ms
+    const at: u64 = 1_000 * ms;
+    p.setClock(at, period, at);
+    try T.expect(p.fresh(at + 100 * ms));
+    try T.expect(!p.fresh(at + 300 * ms));
+    // The next blank, projected many frames on.
+    try T.expectEqual(at + period, p.nextBlank(at));
+    try T.expectEqual(at + 101 * period, p.nextBlank(at + 100 * period + 5));
+    // Before four presents were timed the bound is 4 ms: lead 6 ms.
+    try T.expectEqual(p.ticks(4000), p.bound());
+    const t1 = at + period;
+    const slot = t1 - p.ticks(6000);
+    // Just after a blank, the next tick (10 ms on) still before the slot:
+    // wait for it.
+    try T.expectEqual(Pacer.Plan.wait, p.plan(at + ms / 2, at + ms / 2 + 10 * ms));
+    try T.expectEqual(@as(u64, 0), p.target);
+    // At that tick the one after is past the slot: present, aimed at t1.
+    try T.expectEqual(Pacer.Plan.now, p.plan(at + 10 * ms, at + 20 * ms));
+    try T.expectEqual(t1, p.target);
+    try T.expect(at + 10 * ms < slot);
+    try T.expectEqual(@as(u32, 0), p.s.past_slot);
+    // Taken at t1: made, the margin as it was.
+    try T.expectEqual(Pacer.Outcome.made, p.shown(t1));
+    try T.expectEqual(p.ticks(2000), p.margin);
+    // A wake past the slot still presents (it may miss).
+    try T.expectEqual(Pacer.Plan.now, p.plan(slot + ms, slot + 11 * ms));
+    try T.expectEqual(@as(u32, 1), p.s.past_slot);
+    // Taken a frame late: missed, the margin a step wider.
+    try T.expectEqual(Pacer.Outcome.missed, p.shown(t1 + period));
+    try T.expectEqual(p.ticks(3000), p.margin);
+    try T.expectEqual(@as(u32, 0), p.s.missed_more);
+    // Misses widen it to the cap and no further.
+    for (0..10) |_| {
+        _ = p.plan(slot + ms, slot + 11 * ms);
+        _ = p.shown(p.target + 2 * period);
+    }
+    try T.expectEqual(p.ticks(8000), p.margin);
+    try T.expect(p.s.missed_more > 0);
+    // The bound is the longest of the last presents.
+    for (0..Pacer.cost_n) |i| p.cost(if (i == 5) 3 * ms else ms);
+    try T.expectEqual(3 * ms, p.bound());
+    for (0..Pacer.cost_n) |_| p.cost(ms);
+    try T.expectEqual(ms, p.bound());
+    // Made in a row: the margin narrows, to its floor and no further.
+    for (0..Pacer.narrow_after * 40) |_| {
+        try T.expectEqual(Pacer.Plan.now, p.plan(at + ms, at + 20 * ms));
+        try T.expectEqual(Pacer.Outcome.made, p.shown(p.target));
+    }
+    try T.expectEqual(p.ticks(1000), p.margin);
+    // A present that costs more than a frame is not timed.
+    for (0..Pacer.cost_n) |_| p.cost(20 * ms);
+    try T.expectEqual(Pacer.Plan.now, p.plan(at + ms, at + 2 * ms));
+    try T.expectEqual(@as(u64, 0), p.target);
+    try T.expectEqual(Pacer.Outcome.none, p.shown(t1));
+    // A blank not known: nothing counted.
+    for (0..Pacer.cost_n) |_| p.cost(ms);
+    _ = p.plan(at + 15 * ms, at + 25 * ms);
+    try T.expectEqual(Pacer.Outcome.none, p.shown(0));
+    // The line fits the log's 256 bytes at its widest.
+    var big = p;
+    big.s = .{ .paced = 99999, .made = 99999, .missed = 99999, .missed_more = 99999, .past_slot = 99999, .waits = 99999, .widened = 99999, .too_long = 99999, .ahead_sum_us = 99999 * 16_000, .ahead_max_us = 16_999 };
+    var line: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    w.writeAll("gpu: flips: paced: ") catch {};
+    big.write(&w);
+    try T.expect(w.buffered().len < line.len);
+    try T.expect(std.mem.endsWith(u8, w.buffered(), " ms"));
+}
+
 pub fn offered(w: u32, h: u32, preferred: Mode) bool {
     if (!valid(w, h)) return false;
     if (w == preferred.w and h == preferred.h) return true;

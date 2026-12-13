@@ -602,9 +602,19 @@ design below is part of each stage, not an extra).
       one-constant change.
     - **INTEN as the firmware leaves it** was never logged; a set bit
       declines the try (not shared).
-    - **The interrupt never sleeps**: 60 wakes a second while the
-      trial runs, idle or not; Linux enables it only while someone
-      waits (`drm_vblank_get`). Later, if the cost shows.
+    - **The interrupt never sleeps**: BUILT IN THE `hvslate` TRIAL,
+      drilled on the model, NOT YET RUN ON THE BOARD (2026-12-13;
+      DESIGN, "The interrupt sleeps"). After 500 ms with nothing asked
+      (no flip, pointer move or clock ask, nothing pending) and once the
+      flips are confirmed, INTEN's bit 7 off and INTSTAT's latch
+      cleared; the next request clears the latch the blanks slept
+      through, turns the bit on and only then writes, so its flip is
+      seen at the first blank after it (the race host-tested); slept
+      frames not counted missed; the lost interrupt still a doubt while
+      awake (drilled: a valve silent at its wake reverts). The standing
+      display (`hvsflip`) still never sleeps until the board's lines
+      say the trial's sleep is right (the lines and numbers under "A
+      present timed to the frame", below).
     - **The driver's death**: if it dies without its revert, the
       kernel masks the line but INTEN keeps bit 7 (harmless, not undone).
   - **The standing-use switch: built, drilled on the model, and RAN ON
@@ -639,11 +649,12 @@ design below is part of each stage, not an extra).
     - **The standing summary is one line every 30 minutes**; "on
       request" (a command that asks the driver) is not built.
   - **A driver-side revert reaches the screen only at the next present**:
-    the firmware's buffer shows the last picture copied there until
-    the compositor next draws (it learns of the revert by its next
-    flip). The driver's bell now rings at a revert, but the compositor
-    asks `settle` only with a flip in flight; asking on any ring would
-    close it.
+    CLOSED for every driver with a bell (2026-12-13, drilled on the
+    model: `fliplate`'s second boot reverts with no present asked for
+    and the compositor goes back at once): a ring with no flip in
+    flight is now asked about (`flip_rang`) and a `reverted` answer
+    copies the picture to the firmware's buffer then. A polling driver
+    (`hvspoll`) has no bell: there it is still the next present.
   - The keep question's timeout and Escape paths are drilled only by
     reasoning (the drill presses Enter); the revert path itself is
     drilled through the model's stalled counter.
@@ -691,9 +702,42 @@ design below is part of each stage, not an extra).
     lines show presents waiting on the copy.
   Remaining for the display, in order (the standing display, the
   confinement, the vertical blank by interrupt and the refusal probe
-  have each run on the board, 2026-12-12); a present timed to the
-  frame; mode setting (4K, stages 4
-  and 5 below).
+  have each run on the board, 2026-12-12): a present timed to the
+  frame and the interrupt's sleep, BUILT AS THE `hvslate` TRIAL,
+  drilled on the model, NOT YET RUN ON THE BOARD (2026-12-13; DESIGN,
+  "A present timed to the frame" and "The interrupt sleeps"; Landed
+  below): the board run, then (if its lines say so) hvsflip's arg to
+  14400 as a recorded decision; mode setting (4K, stages 4 and 5
+  below). Open from it:
+  - **A present lands in the tick before its slot, not at it**: user
+    space has the kernel's 10 ms tick and no finer timer, so the gain
+    is about half a frame on average, not a whole one. The whole frame
+    needs a one-shot timer at a counter deadline (`timer_at` on a
+    notification, each core's compare value set for the earlier of its
+    next tick and its earliest deadline; DESIGN describes it): kernel
+    work, a decision of its own, not done.
+  - **The HVS's lead before the interrupt** is unknown: the margin
+    (2 ms, widened 1 ms a miss to 8) carries it; the board's `missed`
+    and `margin` say how big it is. A margin pinned at 8 ms with misses
+    going on would mean `lptrs` is taken well before VFP_START (the
+    "which bit" question above).
+  - **For the run, at the serial shell:** `boot-flags-next "try=hvslate
+    debug=gfx,hvslate"`, `power restart`; idle 10 s, drag Settings 10
+    s, idle 10 s, type a line in a terminal. Send every `gpu: flips:`
+    line (with the new `gpu: flips: paced:`), every `gpu: flips: a
+    window dragged:` line, the `gpu: presents timed to the frame` line
+    and any `gpu: a present timed to the frame missed its blank`, every
+    `hvs: vblank:`, `hvs: vblank sleep:` and `hvs: frame clock:` line,
+    `hvs: confirmed`, and any `STANDING DISPLAY` line. Then the same
+    with `boot-flags-next "debug=gfx,hvsflip"` (the standing display as
+    it is) for the comparison. It worked if: `paced:` shows nearly all
+    presents `made the blank` (missed under 1 in 100 after the first
+    seconds, none `by 2+ frames`) with the margin at 4 ms or less;
+    `asked to shown` averages about 10 ms or less against the plain
+    boot's ~15; `pointer to shown` during the drag is at least 5 ms
+    below the plain boot's ~28; `hvs: vblank sleep:` shows spells while
+    idle and the first flip after each wake at the 1st blank; the
+    `hvs: vblank:` lines keep `missed 0`; nothing reverts.
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
   already at 3840x2160 with the HVS scaling.* Then the plane goes
   3840x2160 unscaled and nothing below the HVS changes. Needs the
@@ -6412,6 +6456,58 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **A present timed to the frame, and the interrupt asleep while
+  idle (2026-12-13; drilled on the model, NOT YET RUN ON THE BOARD;
+  the `hvslate` trial).** The display's queued refinement: the
+  standing display flipped every frame, but a frame went out at the
+  bell just after one blank and was shown at the next, a frame old.
+  The driver owns the interrupt, so it owns the clock: at each
+  interrupt it reads the system counter after the HVS's frame count,
+  and `hvs.FrameClock` takes the blank as the least delayed of the
+  recent samples (the handling delay is never negative) and the period
+  from the least delayed samples near each end of a 60-frame span;
+  `FlipReq.clock` answers the latest blank, the period and the blank
+  the last flip was taken at, in the counter's ticks, which the
+  compositor reads too (no new capability: the flip channel). The
+  compositor owns the deadline (`shared.display.Pacer`): the slot is
+  the next blank less a margin (2 ms, 1 ms wider a miss to 8, narrower
+  after 600 made) and the longest of its last 32 presents, and a frame
+  owed goes out at the last wake before the slot. That wake is its 10
+  ms tick: user space has no finer timer, so a present lands within
+  the tick before its slot, about half a frame's gain on average, not
+  a whole frame; the kernel's one-shot deadline timer it would take is
+  described in DESIGN and not built. A miss is a frame late and whole
+  (the buffer copied into is neither shown nor pointed at until the
+  flip), said and widening the margin; with no clock (any unit but
+  `hvslate`, a polling driver, the firmware's buffer, virtio) nothing
+  of it runs and the compositor says so. The interrupt's sleep: 500 ms
+  with nothing asked and nothing pending, once confirmed, turns INTEN's
+  bit 7 off; the next flip, pointer move or clock ask clears the latch
+  the blanks slept through and turns it on before writing, so that
+  flip is seen at the first blank after it; slept frames are not
+  counted missed; the lost interrupt is a doubt while awake as ever.
+  Both are arg bits (12, 13) in one trial, `try=hvslate` (hvsflip's
+  configuration and guard), not the default: safe on the model is not
+  yet better on the board; the run and the numbers that would make it
+  the default are under "Remaining for the display". Closed on the way:
+  a driver-side revert now reaches the screen at once (the bell's ring
+  with no flip in flight is asked about). Found while drilling: a new
+  drill's boot profile is an enum in shared/lib.zig
+  (`BootProfile`) besides its units, and a profile not in it boots
+  `system` and hangs quietly at "system up"; and the model's
+  pixel-valve event was raised in the same step as the HVS's frame
+  start, so a lead between the two could not be drilled (the model
+  now orders the two events in time, `Fault.latch_lead_ms`). Tests:
+  host (the clock's estimates under delays and across spans; the
+  pacer's slot, waits, misses, margin, bound and line; the sleep and
+  wake on the model, the blank between the wake and the write, a valve
+  silent at its wake; a miss on the model costing exactly one frame
+  with the screen whole throughout); the `fliplate` drill (two boots:
+  presents made and missed with the margin widened while a window is
+  dragged, the screen checks clean, the interrupt asleep after the
+  drag and woken by a flip seen taken; then a valve silent at its wake
+  reverting, posted); `flipbare` requires the no-clock line.
 
 - ✅ **The lint is one library, in the Editor too (2026-12-13).**
   Queued item 4, stage D, as the owner decided: one lint library for

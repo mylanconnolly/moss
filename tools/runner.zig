@@ -16,7 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, trial };
+const Kind = enum { usb, usbhid, firstboot, passform, plain, blk, net, cluster, shell, vmnode, login, flogin, dot, gpu, term, input, seat, gseat, comp, focus, trust, readers, gui, guilogin, gtrust, gsession, lconsole, gisession, gboom, ptr, pointer, guiclick, guishell, guishellro, display, largetext, fabgui, fabsignal, localeupd, desktop, topbar, dock, listdemo, explorer, browse, netbrowse, cascade, terminal, editor, power, restart, activity, netconf, console, nodes, nodevm, web, browser, webfab, webexit, serial, sysvol, install, update, help, updgui, keptring, notices, noticeprefs, noticehub, noticefab, noticetime, gfx, flipfake, flipstand, fliplate, trial };
 
 /// The system partition's own GUID on the sysvol row's disk.
 const sysvol_root = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
@@ -201,11 +201,16 @@ const specs = [_]Spec{
     // The same drill with the compositor given no font service: the keep
     // question is the built-in box, and the log says why (flipfakeDrive
     // checks which box by the drill's name, and its pixels).
-    .{ .name = "flipbare", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gpu: the keep question in the built-in box (no font service was given to the compositor)", .extra3 = "hvs: DMA confined by iommu@5200 (at this driver's ask)", .extra4 = "hvs: at keep: iommu@5200 on, 0 refusals since it was switched on", .extra5 = "hvs: 170 ms (about 10 frames) of the firmware's list read through iommu@5200 with no refusal", .absent = "gfx: verify flip STALE", .append = "profile=flipbare debug=gfx", .timeout_s = 240 },
+    .{ .name = "flipbare", .kind = .flipfake, .pass = "gui-test: PASS", .extra = "flip: done count=12", .always_extra = "hvs: KEPT", .extra2 = "gpu: the keep question in the built-in box (no font service was given to the compositor)", .extra3 = "hvs: DMA confined by iommu@5200 (at this driver's ask)", .extra4 = "hvs: at keep: iommu@5200 on, 0 refusals since it was switched on", .extra5 = "hvs: 170 ms (about 10 frames) of the firmware's list read through iommu@5200 with no refusal", .extra6 = "gpu: each present goes out as soon as a frame is owed: the display driver offers no frame clock", .absent = "gfx: verify flip STALE", .append = "profile=flipbare debug=gfx", .timeout_s = 240 },
     // The standing display (DESIGN, "The standing display"): four boots
     // of one disk on the model, each pressing flip-drill's button to its
     // end. See runFlipStand.
     .{ .name = "flipstand", .kind = .flipstand, .pass = "gui-test: PASS", .append = "profile=flipstand", .timeout_s = 240 },
+    // A present timed to the frame and the vertical blank's interrupt
+    // asleep while idle (DESIGN, "A present timed to the frame", "The
+    // interrupt sleeps"): two boots of one disk on the model (the
+    // hvslate trial's configuration). See runFlipLate.
+    .{ .name = "fliplate", .kind = .fliplate, .pass = "gui-test: PASS", .append = "profile=fliplate debug=gfx,hvsfake-late", .timeout_s = 240 },
     // The one-boot trial (`try=NAME`, `trial: NAME`), three boots of one
     // disk with the runner as the firmware: each boot's arguments are
     // the boot partition's cmdline.txt. See runTrial.
@@ -787,6 +792,7 @@ fn runSpec(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (spec.kind == .update or spec.kind == .updgui) return runUpdate(spec, bin, polls);
     if (spec.kind == .trial) return runTrial(spec, bin, polls);
     if (spec.kind == .flipstand) return runFlipStand(spec, bin, polls);
+    if (spec.kind == .fliplate) return runFlipLate(spec, bin, polls);
     if (spec.kind == .login) return runLogin(spec, bin, polls);
     if (spec.kind == .flogin) return runFlogin(spec, bin, polls);
     if (spec.kind == .fabgui) return runFabGui(spec, bin, polls);
@@ -1035,7 +1041,7 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
         },
         .trial => try appendDisk(&args, disk),
         // The page-flip drill: a tablet too, for the pointer's plane.
-        .flipfake, .flipstand => {
+        .flipfake, .flipstand, .fliplate => {
             try args.appendSlice(gpa, &.{
                 "-device", gpu_device,
                 "-device", "virtio-keyboard-pci,disable-legacy=on,iommu_platform=on",
@@ -1240,6 +1246,9 @@ fn runOnce(spec: Spec, bin: []const u8, disk: []const u8, run_no: u32, extra: ?[
     }
     if (spec.kind == .flipstand) {
         if (!try flipstandDrive(spec, log_path, polls, run_no)) return false;
+    }
+    if (spec.kind == .fliplate) {
+        if (!try fliplateDrive(spec, log_path, polls, run_no)) return false;
     }
     if (spec.kind == .gfx) {
         if (!try gfxDrive(spec, log_path, polls)) return false;
@@ -10711,6 +10720,154 @@ fn flipstandDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !b
     var input = GuiInput{ .q = &q, .spec = spec, .log_path = log_path, .polls = polls };
     if (!try input.settled()) return false;
     for (0..11) |_| {
+        sleepMs(300);
+        if (!try input.key("ret")) return false;
+    }
+    sleepMs(300);
+    if (!q.sendKey("ret")) return sfail(spec, log_path, "press the button the last time");
+    return true;
+}
+
+/// A present timed to the frame and the interrupt's sleep: two boots of
+/// one disk, the compositor presenting through the hvslate trial's
+/// configuration on the model (`hvsfake-late`: standing, the frame
+/// clock offered, the interrupt asleep while idle, and the model's HVS
+/// taking `lptrs` 4 ms before its interrupt).
+/// 1. `fliplate`: presents timed to the frame while a window is
+///    dragged, some made and the first ones missed (each a frame late,
+///    whole: the screen checks find nothing stale), the margin widened;
+///    the interrupt asleep after the drag, woken by the next flip, which
+///    is seen at the blank after it; nothing reverts.
+/// 2. `fliplatelost`: its pixel valve silent at the first wake: the
+///    vertical blank lost while one is expected reverts, said, posted.
+/// The board-free half of the "no frame clock" case is flipbare's and
+/// flipstand's: their drivers offer none, and the compositor says so.
+fn runFlipLate(spec: Spec, bin: []const u8, polls: *u64) !bool {
+    const disk = try std.fmt.allocPrint(gpa, "{s}/{s}.img", .{ check_dir, spec.name });
+    try makeDisk(disk);
+
+    var s1 = spec;
+    s1.always_extra = "hvs: the frame clock is offered to the compositor";
+    s1.extra2 = "gpu: presents timed to the frame: the display driver offers its frame clock";
+    s1.extra3 = "hvs: the vertical blank's interrupt sleeps after 500 ms with nothing asked, once the flips are confirmed";
+    s1.extra4 = "gpu: a present timed to the frame missed its blank (shown a frame later, whole)";
+    s1.extra5 = "gfx: verify flip clean";
+    s1.extra6 = "hvs: vblank: awake again for ";
+    s1.absent = "gfx: verify flip STALE";
+    if (!try runOnce(s1, bin, disk, 1, "flip: done count=12", polls)) return false;
+    const log1 = try std.fmt.allocPrint(gpa, "{s}/{s}-1.log", .{ check_dir, spec.name });
+    {
+        const all = readLog(log1);
+        for ([_][]const u8{ "STANDING DISPLAY REVERTED", "(WRONG,", "gpu: back on the" }) |bad| {
+            if (std.mem.indexOf(u8, all, bad) != null) return sfail(spec, log1, try std.fmt.allocPrint(gpa, "the timed presents' boot said: {s}", .{bad}));
+        }
+        // What the timing came to, summed over its lines.
+        var made: u32 = 0;
+        var missed: u32 = 0;
+        var widened: u32 = 0;
+        var rest = all;
+        while (std.mem.indexOf(u8, rest, "gpu: flips: paced: ")) |at| {
+            const line_end = std.mem.indexOfScalarPos(u8, rest, at, '\n') orelse rest.len;
+            const line = rest[at..line_end];
+            made += parseAfter(line, " presents, ") orelse 0;
+            missed += parseAfter(line, " made the blank, ") orelse 0;
+            widened += parseAfter(line, "(widened ") orelse 0;
+            rest = rest[line_end..];
+        }
+        if (made < 5) return sfail(spec, log1, try std.fmt.allocPrint(gpa, "only {d} timed presents made their blank", .{made}));
+        if (missed == 0 or widened == 0) return sfail(spec, log1, "no timed present missed its blank and widened the margin (the model's HVS takes lptrs 4 ms early)");
+    }
+
+    var s2 = spec;
+    s2.append = "profile=fliplatelost debug=gfx,hvsfake-latelost";
+    s2.always_extra = "hvs: STANDING DISPLAY REVERTED (the pixel valve's vertical blank interrupt stopped coming";
+    s2.extra2 = "hvs: vblank: awake again for ";
+    s2.extra3 = "gpu: back on the screen as before (the driver put the firmware's picture back";
+    s2.extra4 = "noticehub: #";
+    s2.extra5 = "hvs: confirmed: flips running ";
+    if (!try runOnce(s2, bin, disk, 2, "flip: done count=12", polls)) return false;
+    const log2 = try std.fmt.allocPrint(gpa, "{s}/{s}-2.log", .{ check_dir, spec.name });
+    if (std.mem.indexOf(u8, readLog(log2), " from hvsfake-latelost (admins, ") == null) return sfail(spec, log2, "the revert was not posted to the administrators");
+    return true;
+}
+
+/// The first flip after a wake, seen taken (`hvs: vblank sleep:`'s last
+/// three counts: at the 1st, 2nd, 3rd or later blank after its write).
+fn wakeFlipSeen(content: []const u8) bool {
+    var rest = content;
+    const key = "the first flip after a wake seen at the 1st/2nd/3rd+ vertical blank ";
+    while (std.mem.indexOf(u8, rest, key)) |at| {
+        const r = rest[at + key.len ..];
+        var it = std.mem.tokenizeAny(u8, r, "/\n");
+        var sum: u32 = 0;
+        for (0..3) |_| sum += std.fmt.parseInt(u32, it.next() orelse "0", 10) catch 0;
+        if (sum != 0) return true;
+        rest = r;
+    }
+    return false;
+}
+
+/// One boot of the timed presents' drill: see runFlipLate.
+fn fliplateDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !bool {
+    if (!try waitLogN(log_path, "gui: ready", 1, "the window never rendered", spec, polls)) return false;
+    var q = qmpConnect(qmpPort()) catch {
+        reportFailure(spec.name, "could not reach QEMU's QMP port", log_path);
+        return false;
+    };
+    defer q.close();
+    fail_qmp = &q;
+    defer fail_qmp = null;
+    if (!try waitLogN(log_path, "hvs: confirmed: flips running ", 1, "the flips were never confirmed", spec, polls)) return false;
+    var input = GuiInput{ .q = &q, .spec = spec, .log_path = log_path, .polls = polls };
+    if (run_no == 1) {
+        if (!try waitLogN(log_path, "gpu: presents timed to the frame", 1, "the compositor did not take the driver's frame clock", spec, polls)) return false;
+        if (!moveScanout(&q, 640, 512)) return sfail(spec, log_path, "move the pointer");
+        if (!try waitLogN(log_path, "hvs: the pointer's plane runs with no error bits", 1, "the driver never saw the pointer's plane run", spec, polls)) return false;
+        // A window dragged by its titlebar, a move every 15 ms: a frame
+        // owed nearly every frame, each timed to the frame.
+        const dots = parseDot(readLog(log_path), "max=") orelse return sfail(spec, log_path, "find the window's titlebar (gui: dots)");
+        const fx = dots[0] + 80;
+        const fy = dots[1];
+        const ax = struct {
+            fn f(v: i64, span: u64) u32 {
+                return @intCast(@as(u64, @intCast(v)) * 32768 / span);
+            }
+        }.f;
+        if (!q.sendPointer(ax(fx, scanout_w), ax(fy, scanout_h))) return sfail(spec, log_path, "move to the titlebar");
+        sleepMs(100);
+        if (!q.sendClick(true)) return sfail(spec, log_path, "press the titlebar");
+        const steps: i64 = 80;
+        var i: i64 = 1;
+        while (i <= steps) : (i += 1) {
+            const dx: i64 = if (i <= steps / 2) 4 * i else 4 * (steps - i);
+            if (!q.sendPointer(ax(@as(i64, fx) + dx, scanout_w), ax(@as(i64, fy) + @divTrunc(dx, 2), scanout_h))) return sfail(spec, log_path, "drag the window");
+            sleepMs(15);
+        }
+        sleepMs(200);
+        if (!q.sendClick(false)) return sfail(spec, log_path, "let go of the titlebar");
+        if (!try waitLogN(log_path, "gpu: flips: a window dragged: ", 1, "the compositor gave no account of the drag", spec, polls)) return false;
+        // Idle: the interrupt sleeps (counted from before, so the sleep
+        // waited for is one after the drag).
+        const asleep = "hvs: vblank: asleep: nothing asked of the display";
+        const before = countOccurrences(readLog(log_path), asleep);
+        if (!try waitLogN(log_path, asleep, before + 1, "the interrupt did not sleep after the drag", spec, polls)) return false;
+        // The next flip (the button's render) wakes it and is seen.
+        if (!try input.settled()) return false;
+        if (!try input.key("ret")) return false;
+        var n: u64 = 0;
+        while (!wakeFlipSeen(readLog(log_path))) {
+            sleepMs(poll_ms);
+            n += 1;
+            polls.* += 1;
+            if (overdue(spec, n)) return sfail(spec, log_path, "the first flip after the interrupt's wake was not seen taken");
+        }
+    } else {
+        if (!try waitLogN(log_path, "hvs: vblank: asleep: nothing asked of the display", 1, "the interrupt did not sleep", spec, polls)) return false;
+        if (!try input.settled()) return false;
+        if (!try input.key("ret")) return false;
+        if (!try waitLogN(log_path, "hvs: STANDING DISPLAY REVERTED", 1, "the vertical blank lost at the wake did not revert", spec, polls)) return false;
+    }
+    for (0..10) |_| {
         sleepMs(300);
         if (!try input.key("ret")) return false;
     }

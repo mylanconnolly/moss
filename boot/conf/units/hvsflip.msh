@@ -35,7 +35,7 @@
   display:    flip
   guard:      state/display/unconfirmed.msh
   guard_note: "the firmware's display is used."
-  not_with:   [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvspoll, hvsrefuse]
+  not_with:   [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvspoll, hvsrefuse, hvslate]
   budget:     { user: 4mb }
   give: [
     { tag: device, device: hvs }

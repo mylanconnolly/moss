@@ -12,7 +12,7 @@
   image:    hvsdrv
   arg:      128
   trial:    hvspoll
-  not_with: [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvsrefuse, hvsflip]
+  not_with: [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvsrefuse, hvsflip, hvslate]
   budget:   { user: 4mb }
   give: [
     { tag: device, device: hvs }

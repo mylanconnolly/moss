@@ -256,10 +256,14 @@ give marked
 up (and at each start after), over a channel only init can call
 (`CapTag.late`, read by a thread of the receiver's): for a dependency
 that must not hold up the receiver's own start. Each display trial
-unit (`hvs`, `hvs565`, `hvsown`, `hvsiommu`, `hvsrefuse`, `hvspoll`)
+unit (`hvs`, `hvs565`, `hvsown`, `hvsiommu`, `hvsrefuse`, `hvspoll`,
+`hvslate`)
 needs its own optional late `flip` give in screen.msh, its name in the
 others' and the standing unit's (`hvsflip`) `not_with`, `hvsflip` in
-its own, and its file in build.zig's unit list; a trial that may send the firmware anything is
+its own, and its file in build.zig's unit list (`not_with` holds
+eight names and the trials' lists are full: a ninth trial means
+raising init's `not_with` capacity first, since a name past it is
+dropped); a trial that may send the firmware anything is
 given `{ tag: firmware, control: true }` and the others are not. A
 trial that takes the vertical blank by interrupt (all but `hvspoll`)
 is given both pixel valves (`device: pixelvalve`, index 0 and 1,
