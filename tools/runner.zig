@@ -10162,6 +10162,13 @@ fn qmpConnect(port: u16) !Qmp {
         break;
     }
     var q = Qmp{ .stream = conn orelse return error.QmpConnect };
+    // No send or read on this socket waits for ever. A gate stood five
+    // hours (2026-12-13) with a worker asleep in a socket wait on a
+    // guest that had panicked and halted; which call it was is not
+    // known, the stack being unreadable, so every one is bounded.
+    const tv = std.posix.timeval{ .sec = 10, .usec = 0 };
+    std.posix.setsockopt(q.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    std.posix.setsockopt(q.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
     if (!q.execute("{\"execute\":\"qmp_capabilities\"}")) {
         q.close();
         return error.QmpHandshake;
@@ -10769,8 +10776,10 @@ fn appendBaseX86(args: *std.ArrayList([]const u8), log_path: []const u8, bin: []
         // in 512 MB its one large region holds the kernel and its
         // archive (73 MB, the guest's archive inside), and a megabyte
         // more of archive (2026-12-11, the notices round 6) left less
-        // than 128 MB of it free: `vm_create` said `no_space`.
-        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm")) "768M" else "512M",
+        // than 128 MB of it free: `vm_create` said `no_space`. `vmnode` and `guest`
+        // ask for the same guest and met the same wall three megabytes
+        // of archive later (2026-12-13, binary downloads).
+        if (std.mem.endsWith(u8, label, "+6g")) "6G" else if (std.mem.startsWith(u8, label, "nodevm") or std.mem.startsWith(u8, label, "vmnode") or std.mem.eql(u8, label, "guest")) "768M" else "512M",
         "-display",
         "none",
         "-monitor",
