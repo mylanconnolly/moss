@@ -162,6 +162,46 @@ pub const Client = struct {
             .err => return error.Unavailable,
         }
     }
+    /// A staged Save As (`begin_as`): the dialog, offering `suggest`;
+    /// true once the user chose a name (`title()`), with nothing under
+    /// it yet; false when the dialog was cancelled. The parts then go
+    /// with `appendBuffered`, the last renaming the staging file over
+    /// the name; `abandon` drops it.
+    pub fn beginAs(self: *Client, suggest: []const u8) !bool {
+        if (self.chan == 0 or self.va == 0) return error.DocumentUnavailable;
+        const k = @min(suggest.len, 56);
+        const bytes: [*]u8 = @ptrFromInt(self.va);
+        @memcpy(bytes[p.name_offset..][0..k], suggest[0..k]);
+        return (try self.request(.{ .begin_as = .{ .name_len = k } })) != null;
+    }
+
+    /// The shared buffer's data area: a part is written here, in place,
+    /// and sent with `appendBuffered`.
+    pub fn buffer(self: *Client) []u8 {
+        return @as([*]u8, @ptrFromInt(self.va))[0..p.max_bytes];
+    }
+
+    /// The `len` bytes already at the start of `buffer()` as the next
+    /// part (after `beginAs`, or a first `save`); `last` commits.
+    pub fn appendBuffered(self: *Client, len: usize, last: bool) !void {
+        if (len > p.max_bytes) return error.FileTooLarge;
+        if (self.chan == 0 or self.va == 0) return error.DocumentUnavailable;
+        switch (usys.callTyped(p.Req, p.Resp, self.chan, .{ .append = .{ .len = len, .last = @intFromBool(last) } }, 0)) {
+            .ok => |v| switch (v) {
+                .ok => {},
+                .failed => |f| return fail(f.code),
+                else => return error.InvalidReply,
+            },
+            .err => return error.Unavailable,
+        }
+    }
+
+    /// The staged save is not wanted: its staging file goes.
+    pub fn abandon(self: *Client) void {
+        if (self.chan == 0) return;
+        _ = usys.callTyped(p.Req, p.Resp, self.chan, .abandon, 0);
+    }
+
     pub fn save(self: *Client, text: []const u8, save_as: bool) !bool {
         if (text.len > p.max_bytes) return error.FileTooLarge;
         const bytes: [*]u8 = @ptrFromInt(self.va);

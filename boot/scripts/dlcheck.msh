@@ -1,0 +1,59 @@
+# The browser drill's download checker (unit dlcheck, drill set 6): it
+# reads the user's home read-only, as any program given it would, and
+# says what the Browser's downloads left there. The Browser itself
+# never writes the home for a download: the document broker writes the
+# file the user chose. So this looks from outside both.
+#
+# First the completed download, dl-big.txt: its size, and the fixture's
+# first line counted (80 copies were sent), and whether slow-a.txt,
+# cancelled by then, is absent. Then, once the Browser has closed (its
+# two downloads still running are cancelled with it), that no staging
+# file (`.saving-…`) is left and no slow file was ever saved.
+
+def names [] {
+  match (ls) {
+    ok $rows => ([] + ($rows | map { $it.name }))
+    _ => []
+  }
+}
+
+def present [name] {
+  (names) | any (fn [n] { $n == $name })
+}
+
+def staging [] {
+  (names) | filter (fn [n] { ($n | split ".saving-" | len) > 1 })
+}
+
+let n = 0
+while (not (present "dl-big.txt")) and $n < 600 {
+  sleep 250
+  let n = ($n + 1)
+}
+if not (present "dl-big.txt") {
+  log "dlcheck: verdict: FAIL: dl-big.txt never appeared"
+} else {
+  let size = (match (stat "dl-big.txt") { ok $s => $s.size; _ => -1 })
+  let copies = (match (cat "dl-big.txt") {
+      ok $t => {
+        log ("dlcheck: read " + (str (len $t)) + " characters")
+        (($t | split "== moss download fixture: UTF-8 text in parts ==" | len) - 1)
+      }
+      err $e => {
+        log ("dlcheck: dl-big.txt could not be read: " + (str $e))
+        -1
+      }
+    })
+  log ("dlcheck: dl-big.txt " + (str $size) + " bytes, " + (str $copies) + " copies of the fixture")
+  log ("dlcheck: the home holds " + ((names) | join " "))
+  log ("dlcheck: slow-a.txt " + (match (present "slow-a.txt") { true => "present"; _ => "absent" }) + " after its cancel")
+  let m = 0
+  while (len (staging)) > 0 and $m < 600 {
+    sleep 250
+    let m = ($m + 1)
+  }
+  let left = (staging)
+  let slow = ((names) | filter (fn [x] { ($x | split "slow-" | len) > 1 }))
+  log ("dlcheck: " + (str (len $left)) + " staging files left, " + (str (len $slow)) + " slow files saved")
+}
+""

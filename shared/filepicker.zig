@@ -44,6 +44,22 @@ pub const Req = union(enum(u64)) {
     /// in the chooser's buffer) or cancelled (path_len 0). The reply is
     /// the next job, as for chooser_ready.
     chooser_done: struct { path_len: u64 },
+    /// Save As for a document that arrives in parts and must not be
+    /// seen half-written (a download): the dialog, as for `save_as`,
+    /// offering the basename of `name_len` bytes at name_offset (a name
+    /// that is not a plain basename is not offered); the reply is `document`
+    /// (length 0, the chosen name) or `cancelled`. Nothing is written
+    /// under the chosen name yet: the broker makes an empty staging
+    /// file beside it, the parts go there with `append`, and the last
+    /// one (`last` non-zero) renames it over the name. A failed part
+    /// removes the staging file, as do `abandon` and the client's end;
+    /// the file under the name, if there was one, is untouched until
+    /// the commit. No reach beyond `save_as`: the one name the user
+    /// chose, and a sibling the broker names itself.
+    begin_as: struct { name_len: u64 },
+    /// The staged save this client began is not wanted: its staging
+    /// file goes. `ok` whether or not one was there.
+    abandon: void,
 };
 pub const Resp = union(enum(u64)) {
     registered: void,

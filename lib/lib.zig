@@ -56,8 +56,11 @@ pub const notice = @import("notice.zig");
 pub const noticeview = @import("noticeview.zig");
 pub const noticetime = @import("noticetime.zig");
 pub const hub = @import("hub.zig");
+/// A browser download's pure parts (text parts, names, sentences).
+pub const download = @import("download.zig");
 
 test {
+    _ = download;
     _ = rnghealth;
     _ = logkeep;
     _ = notice;

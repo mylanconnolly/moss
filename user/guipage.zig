@@ -175,6 +175,12 @@ pub fn setStorageDir(view_chan: u64, buf: [*]u8, dir: []const u8) void {
     host.setStorageDir(view_chan, buf, dir);
 }
 
+/// Whether the broker is up (a page has been hosted): a download is a
+/// job of the same broker (`guidownload`).
+pub fn hostReady() bool {
+    return host_ready;
+}
+
 /// Whether this program can host pages at all (a spawner and a net view).
 pub fn available() bool {
     if (spawner == 0) return false;

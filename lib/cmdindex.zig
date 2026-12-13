@@ -75,6 +75,8 @@ pub const commands = [_]Entry{
     .{ .name = "display-preview", .family = 11, .summary = "Switch the display to a resolution for 15 seconds." },
     .{ .name = "display-revert", .family = 11, .summary = "Give up a previewed resolution and go back." },
     .{ .name = "domain-rows", .family = 4, .summary = "Every domain on the machine, as rows for a list widget." },
+    .{ .name = "download-cancel", .family = 11, .summary = "Stop a download that is under way." },
+    .{ .name = "download-start", .family = 11, .summary = "Start a download beside the window: the Save dialog, then the bytes." },
     .{ .name = "each", .family = 0, .summary = "Does something for every item, and answers nothing." },
     .{ .name = "eager", .family = 0, .summary = "Has a list made now, all of it, and passes it on." },
     .{ .name = "echo", .family = 0, .summary = "Join its arguments into one string, with spaces between." },

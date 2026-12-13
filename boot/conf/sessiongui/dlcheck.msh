@@ -1,0 +1,18 @@
+# The browser drill's download checker (scripts/dlcheck.msh): a unit of
+# the session template only in a session of drill set 6 (profile
+# browser), eager and not essential. It holds the user's home read-only
+# and nothing else, and says what the Browser's downloads left there:
+# the completed one whole, the cancelled ones absent, no staging file.
+{
+  image:     mshrun
+  script:    scripts/dlcheck.msh
+  budget:    { user: 16mb }
+  grant:     [log, bootfs]
+  profiles:  [session]
+  essential: false
+  oneshot:   true
+  drill:     6
+  give: [
+    { tag: view, fs: "", ro: true }
+  ]
+}

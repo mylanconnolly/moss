@@ -12495,7 +12495,131 @@ in this shape that is the same small change: Software Update and
 network page's `net-configure` answers at once, Disks only reads; the
 browser's download and the Nodes window's Check and Run (ROADMAP)
 wait in `update` for a fetch or a remote line, but a busy window there
-is not the right shape.
+is not the right shape. (The browser's download is now a job of its
+own: the next section.)
+
+### A download beside the window (as built, 2026-12-13)
+
+The browser's download was a turn of `update`: `fetch` (the whole body
+into the window's domain, over the GUI thread, sharing one network
+buffer with the page thread that the GUI thread does not lock), then
+`save-as` (the dialog, the bytes in one buffer, 256 KiB at most). The
+window was frozen from the click to the save, and a page's report of a
+download was enough to start both. Freezing it behind a busy line was
+the wrong fix: a download should go on while the pages work.
+
+**Who owns what.** Nothing new holds the network or the user's files.
+
+- *The bytes are fetched by the window's broker*, the one that fetches
+  for its pages (`webhost`, in the browser's own `mshrun`, over the
+  network view, trust roots and policy it already holds: `http`/`https`
+  only, ten redirects, the 24 MB cap, the 10 s stall). A download is a
+  broker client of its own (`webhost.Client`), opened with the same
+  `brokerOpen` a page's resource is. The plan's session-wide `webfetch`
+  unit is not built; the window's broker is what stands for it today,
+  and a download is its job, not a second holder of the network.
+- *The bytes are written by the document broker* (`filepicker`), the
+  only domain holding the home view for documents, to the one file the
+  user chose in its Save dialog. The capability that reaches the file
+  is the same as `save-as`'s: a registered, badged document endpoint
+  (`Document`, `picker.Req`), whose authority is "the document this
+  endpoint selected". The new request `begin_as` is Save As for a
+  document that arrives in parts: the dialog, then an empty staging
+  file beside the chosen name (`.saving-…`, made exclusively by the
+  broker), the parts appended to it with the existing `append`, and the
+  last renaming it over the name (`editorfile.stage`/`commitStaged`,
+  the editor's flush-rename-flush). A failed part, `abandon`, or the
+  endpoint's death (client_dead) removes the staging file. No path
+  crosses from the application; the reach is the chosen name and a
+  sibling the broker names. The browser's unit also gives it a
+  writable home view (`view: fs ""`, for its own state: bookmarks,
+  history, page storage); the download does not use it, and narrowing
+  that view to `state/browser` is left (ROADMAP).
+- *Streamed, bounded.* The job reads from the broker into the document
+  endpoint's own shared buffer and sends a part every 64 KiB, so no
+  domain holds a whole body; the total is the broker's 24 MB cap,
+  unchanged. A part never ends inside a character: the document broker
+  checks each part is UTF-8 (`lib/download.zig` `textCut` holds back
+  an incomplete sequence for the next part). A download is text, as
+  everything that broker saves is; a binary file ends "not UTF-8 text"
+  and is not kept. A bytes save in the picker is what binary downloads
+  wait for.
+
+**How the window stays live.** `guidownload.zig` in the GUI runtime: a
+job runs on a thread of its own in the browser's domain (three slots,
+each a thread started with its first job and kept, asleep on a
+notification between jobs, its stack and broker client in memory mapped
+with the slot, never static). The network is touched only under the
+host's lock and only for what is to hand (`brokerReadReady`: the bytes
+that came with the head, then a receive only when a poll says the
+connection has something; the job keeps its own stall clock and sleeps
+20 ms outside the lock), so a slow server holds up neither the pages'
+thread nor the GUI thread's blits; the Save dialog's wait and every
+part's write are outside the lock. The job's state lives in its slot;
+the GUI loop takes it on a tick (`take`), as it takes a page's news,
+and hands `update` `{ id, kind: "transfer", state, got, total, name,
+text }`, coalesced: at most one report waiting per slot, progress at
+most twice a second, a change of state at once and never dropped (the
+page events' queue drops when full; this cannot). The loop ticks while
+a job is live. Nothing in msh needed a background primitive: the job
+is the runtime's, like a page, and the app stays pure.
+
+**What the person sees.** A page's report of a download is an offer
+row under the page — its name, the site — with Save… and Dismiss in the
+window's own chrome. Nothing is fetched and no dialog opens until Save…
+is pressed, so a page (a script setting `location`, a link it fakes)
+cannot start one; one offer per tab, the newest. Save… calls
+`download-start` (`ok d3`, or a sentence: the fourth while three run,
+"Three downloads are running; wait for one, or cancel one.", shown
+in the offer's row); the row says "choose where to save it", then "1.2 MB of
+8 MB" with Cancel, then "Saved as NAME." or "NAME: Not saved: the site
+answered 404." with Dismiss. The rows sit in a place of one height
+(three show, more scroll) that the page gives up while there are any:
+the window is sized once, when it opens, and the first cut's rows grew
+below its bottom edge, where the drill's click landed on nothing.
+Closing a tab leaves its downloads running (they are the window's);
+closing the window cancels them (`stopAll`, a moment for each to
+remove its staging file; one waiting on the dialog ends with the
+program, and the document broker writes nothing for an asker that is
+gone). No notice is posted when one finishes behind another window:
+the browser holds no notice poster, and adding one is a follow-up.
+
+**The drill.** `browser`: notes.download is offered, and neither the
+dialog nor a fetch happens until Save…; saved through a staged save. A
+slow fixture (`webslow`, `serve` workers sending 8 MB at 40 KB/s) gives
+slow-a, which runs while the window shows the first tab and the second
+again (a progress line after the switch); slow-b and slow-c join it;
+dl-big.txt is refused at the bound with no dialog; Cancel on slow-a
+removes its staging file; dl-big.txt (80 copies of a UTF-8 text, five
+parts, two cut mid-character) is then saved and its digest is the
+fixture's, computed by the runner. A session checker (`dlcheck`, the
+home read-only) finds dl-big.txt whole and slow-a.txt absent; closing
+the second tab leaves slow-b running; closing the window cancels slow-b
+and slow-c, and the checker finds no staging file and no slow file.
+
+**Found on the way.** (1) The first cut wrote the suggested name past
+the slice it had made of the document buffer (its data area only), and
+the browser died of an index out of bounds on the first Save…. (2) A
+`serve` server needs the system store to load its workers' image
+(`err unreadable` otherwise). (3) The old path's `fetch` on the GUI
+thread and the page thread's broker shared the program's one `Net`
+buffer with no lock between them; a download is now under the host's
+lock like every other broker fetch. (4) The broker read a head with
+receives of up to 32 KB into a 24 KB head buffer, so a server whose
+head and the start of its body were already queued at the first
+receive (the slow fixture, a slow receive under three drills at once:
+twice in eight runs, for a page's look and for a download alike) was
+refused as "the head is longer than 24 KB". A head's receive now asks
+for no more than the room left; the refusal line says how the bytes
+began, which is how the empty start (`got` 0) gave it away.
+
+*Lessons.* (1) A long request from a window is not always a busy
+window: when the work is a job, give it a thread beside the loop and a
+coalesced report the loop takes on its tick. (2) A save that arrives in
+parts must not be seen under its name until it is whole; a staging file
+the broker names keeps the reach to the one file the user chose. (3) A
+window sized once must give room to what appears in it, not grow under
+its own edge.
 
 ### GUIs in mshl
 
@@ -15364,7 +15488,10 @@ queries. A download is the page declining: a resource whose type it
 will not show is left unread and reported, the app fetches it over
 its own network view, and `save-as` opens the picker's Save dialog —
 the same text-document broker the editor saves through, so a download
-is the user's grant and, for now, UTF-8 text. History is two lists per
+is the user's grant and, for now, UTF-8 text. (Since 2026-12-13 the
+page's report is only an offer, and the window's broker fetches it as a
+job beside the window, streamed into a staged save: "A download beside
+the window".) History is two lists per
 tab and a file; bookmarks are data in the home.
 
 The drill drove the form from the keyboard, and the second bug was in

@@ -208,6 +208,99 @@ def status-line [state, tab] {
   }
 }
 
+# Downloads. A page only proposes one: a resource it will not show is
+# reported, and the window lists it as an offer — the page's tab, its
+# name and the site it comes from — with Save… and Dismiss in this
+# window's own chrome, which a page cannot paint or press. Save… hands
+# it to the window's broker (`download-start`): the Save dialog, then
+# the bytes, beside the window, whose `transfer` events say how far it
+# has got and how it ended. A row is { id, url, name, state, got,
+# total, text }; an offer's id is "o" and its tab's (one per tab, the
+# newest), a running download's the broker's ("d3").
+def site-of [url] {
+  $url | split "/" | first 3 | last 1 | join ""
+}
+
+def name-of [url] {
+  let tail = ($url | split "?" | first 1 | join "" | split "#" | first 1 | join "" | split "/" | last 1 | join "")
+  match $tail { "" => "download"; $n => $n }
+}
+
+def download-text [d] {
+  match $d.state {
+    "offered" => (match $d.text {
+        "" => ($d.name + " from " + (site-of $d.url))
+        $why => ($d.name + ": " + $why)
+      })
+    "asking" => ($d.name + ": choose where to save it")
+    "fetching" => ($d.name + ": " + (fmt-size $d.got) + (match ($d.total >= 0) { true => (" of " + (fmt-size $d.total)); _ => "" }))
+    "saved" => $d.text
+    _ => ($d.name + ": " + $d.text)
+  }
+}
+
+def download-row [d] {
+  let buttons = (match $d.state {
+      "offered" => [
+        { kind: "button", id: ("save-" + $d.id), label: "Save…", variant: "primary" }
+        { kind: "button", id: ("dismiss-" + $d.id), label: "Dismiss", icon: "x", icon_only: true }
+      ]
+      "asking" => [{ kind: "button", id: ("cancel-" + $d.id), label: "Cancel" }]
+      "fetching" => [{ kind: "button", id: ("cancel-" + $d.id), label: "Cancel" }]
+      _ => [{ kind: "button", id: ("dismiss-" + $d.id), label: "Dismiss", icon: "x", icon_only: true }]
+    })
+  { kind: "row", gap: 6, children: ([{ kind: "label", flex: 1, wrap: true, muted: ($d.state != "offered"), text: (download-text $d) }] + $buttons) }
+}
+
+def set-download [state, id, changes] {
+  $state | merge { downloads: ($state.downloads | map (fn [d] {
+          match ($d.id == $id) {
+            true => ($d | merge $changes)
+            _ => $d
+          }
+        })) }
+}
+
+def drop-download [state, id] {
+  $state | merge { downloads: ($state.downloads | filter (fn [d] { $d.id != $id })) }
+}
+
+# The user pressed Save… on an offer: the broker takes it, or says why
+# not (three at once is its bound) and the offer stays.
+def save-offer [state, id] {
+  match ($state.downloads | find (fn [d] { $d.id == $id })) {
+    nothing => $state
+    $o => (match (download-start $o.url) {
+        ok $job => {
+          log ("browser: download " + $job + " started for " + $o.url)
+          set-download ($state | merge { note: "" }) $id { id: $job, state: "asking", got: 0, total: -1, text: "" }
+        }
+        err $why => {
+          log ("browser: download refused: " + $why)
+          set-download $state $id { text: $why }
+        }
+      })
+  }
+}
+
+# A download's news: progress quietly, an ending in the log.
+def on-transfer [state, ev] {
+  match ($state.downloads | find (fn [d] { $d.id == $ev.id })) {
+    nothing => $state
+    $d => {
+      if $ev.state != $d.state {
+        match $ev.state {
+          "saved" => { log ("browser: saved " + $ev.name + " " + (str $ev.got)) }
+          "failed" => { log ("browser: download not saved: " + $ev.text) }
+          "cancelled" => { log ("browser: download " + $ev.name + " cancelled: " + $ev.text) }
+          _ => ""
+        }
+      }
+      set-download $state $ev.id { state: $ev.state, got: $ev.got, total: $ev.total, name: $ev.name, text: $ev.text }
+    }
+  }
+}
+
 def site-panel [state, tab] {
   let info = (page-info $tab.id)
   let origin = ($tab.url | split "/" | first 3 | join "/")
@@ -230,7 +323,7 @@ def site-panel [state, tab] {
 }
 
 let final = (gui {
-    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy) }
+    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy), downloads: [] }
     title: "Web"
     width: 1000
     view: (fn [state] {
@@ -267,12 +360,26 @@ let final = (gui {
           })
         let policy = $state.policy
         let noscript = $state.noscript
-        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, visible: ($t.id == $state.active), h: 520, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit } }))
+        # The downloads have a place of one height while there are any
+        # (three rows show; more scroll), and the page gives it up: the
+        # window is sized once, when it opens, and what grew under the
+        # page went below its bottom edge.
+        let strip = (match (len $state.downloads) { 0 => 0; _ => 160 })
+        let page_h = (match $strip { 0 => 520; _ => (520 - $strip - 6) })
+        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit } }))
         let status = [{ kind: "label", muted: true, text: (status-line $state $cur) }]
+        # The downloads, a row each, between the page and the status
+        # line: offers first (Save… is what the user is asked), then
+        # those under way in the order they began, then those ended.
+        let ordered = ([] + ($state.downloads | filter (fn [d] { $d.state == "offered" })) + ($state.downloads | filter (fn [d] { $d.state == "asking" or $d.state == "fetching" })) + ($state.downloads | filter (fn [d] { $d.state != "offered" and $d.state != "asking" and $d.state != "fetching" })))
+        let downloads = (match $strip {
+            0 => []
+            _ => [{ kind: "scroll", id: "downloads", h: $strip, child: { kind: "column", gap: 6, children: ([] + ($ordered | map (fn [d] { download-row $d }))) } }]
+          })
         # The pages share one gap-less column: a hidden tab's leaf takes no
         # room at all, so the window's height is the shown page's. (`map`
         # yields a table; adding a list makes the list `children` wants.)
-        { kind: "column", gap: 6, children: ($chrome + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $status) }
+        { kind: "column", gap: 6, children: ($chrome + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $downloads + $status) }
       })
     update: (fn [state, ev] {
         match $ev.id {
@@ -385,48 +492,53 @@ let final = (gui {
           "find" => ($state | merge { find: ($ev.fields | get ("find-" + (str $state.fgen))), find_nav: ($state.find_nav + 1), note: "" })
           "zoomin" => ($state | merge { zoom: (match (($state.zoom + 25) > 300) { true => 300; _ => ($state.zoom + 25) }) })
           "zoomout" => ($state | merge { zoom: (match (($state.zoom - 25) < 50) { true => 50; _ => ($state.zoom - 25) }) })
-          _ => (match $ev.kind {
-              "title" => (set-tab $state $ev.id { title: $ev.text })
-              "url" => {
-                let t = ($state.tabs | find (fn [t] { $t.id == $ev.id }))
-                # The same URL reported again (a failed load reports it
-                # on every retry) keeps the address field as it is: a
-                # renumbering resets what the user is typing into it.
-                match ($t.url == $ev.text) {
-                  true => (set-tab $state $ev.id { skip: false })
-                  _ => {
-                    note-history $ev.text
-                    match $t.skip {
-                      true => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), skip: false })
-                      _ => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), back: ($t.back + [$t.url]), fwd: [] })
+          _ => (match ($ev.id | split "-") {
+              # A download row's buttons: save-ID, cancel-ID, dismiss-ID.
+              ["save", $r] => (save-offer $state $r)
+              ["cancel", $r] => {
+                match (download-cancel $r) {
+                  true => { log ("browser: cancelling download " + $r) }
+                  _ => ""
+                }
+                $state
+              }
+              ["dismiss", $r] => (drop-download $state $r)
+              _ => (match $ev.kind {
+                  "transfer" => (on-transfer $state $ev)
+                  "title" => (set-tab $state $ev.id { title: $ev.text })
+                  "url" => {
+                    let t = ($state.tabs | find (fn [t] { $t.id == $ev.id }))
+                    # The same URL reported again (a failed load reports it
+                    # on every retry) keeps the address field as it is: a
+                    # renumbering resets what the user is typing into it.
+                    match ($t.url == $ev.text) {
+                      true => (set-tab $state $ev.id { skip: false })
+                      _ => {
+                        note-history $ev.text
+                        match $t.skip {
+                          true => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), skip: false })
+                          _ => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), back: ($t.back + [$t.url]), fwd: [] })
+                        }
+                      }
                     }
                   }
-                }
-              }
-              "load" => (set-tab $state $ev.id { state: $ev.text, code: $ev.code })
-              "hover" => (set-tab $state $ev.id { hover: $ev.text })
-              "crashed" => (set-tab $state $ev.id { state: "crashed" })
-              "unavailable" => (set-tab $state $ev.id { state: ("No page host: " + $ev.text) })
-              "found" => ($state | merge { note: (match $ev.code { 0 => "Not found"; _ => ("Match " + (str ((int $ev.text)? + 1)) + " of " + (str $ev.code)) }) })
-              "selection" => ($state | merge { note: ("Selected " + (str (len $ev.text)) + " characters; Copy takes them") })
-              "focus" => $state
-              "download" => {
-                let name = ($ev.text | split "/" | last 1 | join "")
-                match (fetch $ev.text) {
-                  ok $r => (match (save-as $name $r.body) {
-                      ok $s => {
-                        log ("browser: saved " + $s.name + " " + (str $s.bytes))
-                        $state | merge { note: ("Saved " + $s.name) }
-                      }
-                      err $e => {
-                        log ("browser: download not saved: " + $e)
-                        $state | merge { note: ("Download not saved: " + $e) }
-                      }
-                    })
-                  err $e => ($state | merge { note: ("Download failed: " + $e) })
-                }
-              }
-              _ => $state
+                  "load" => (set-tab $state $ev.id { state: $ev.text, code: $ev.code })
+                  "hover" => (set-tab $state $ev.id { hover: $ev.text })
+                  "crashed" => (set-tab $state $ev.id { state: "crashed" })
+                  "unavailable" => (set-tab $state $ev.id { state: ("No page host: " + $ev.text) })
+                  "found" => ($state | merge { note: (match $ev.code { 0 => "Not found"; _ => ("Match " + (str ((int $ev.text)? + 1)) + " of " + (str $ev.code)) }) })
+                  "selection" => ($state | merge { note: ("Selected " + (str (len $ev.text)) + " characters; Copy takes them") })
+                  "focus" => $state
+                  "download" => {
+                    # An offer, nothing more: the tab's newest replaces its
+                    # last, and nothing is fetched until Save… is pressed.
+                    let id = ("o" + $ev.id)
+                    let offer = { id: $id, url: $ev.text, name: (name-of $ev.text), state: "offered", got: 0, total: -1, text: "" }
+                    log ("browser: download offered: " + $ev.text)
+                    $state | merge { downloads: (($state.downloads | filter (fn [d] { $d.id != $id })) + [$offer]) }
+                  }
+                  _ => $state
+                })
             })
         }
       })

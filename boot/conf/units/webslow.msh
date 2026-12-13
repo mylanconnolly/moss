@@ -1,0 +1,7 @@
+# The browser drill's slow fixture server (scripts/webslow.msh): plain
+# HTTP on 8081 over loopback, every answer 8 MB of text at 40 KB/s, a
+# worker per connection. A spawner for the workers and the system store
+# their image is loaded from; its budget is its own image and four
+# workers'.
+{ image: mshrun, script: scripts/webslow.msh, grant: [log, bootfs, spawner], budget: { user: 56mb }, profiles: [browser],
+  give: [{ tag: net, netview: net }, { tag: store, fs: img, ro: true }] }

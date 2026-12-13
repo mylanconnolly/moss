@@ -146,30 +146,10 @@ pub fn load(chan: u64, buf: [*]u8, path: []const u8, dst: []u8) Error![]const u8
 pub fn save(chan: u64, buf: [*]u8, path: []const u8, data: []const u8) Error!void {
     try validatePath(path);
     try validateText(data);
-    if (chan == 0) return error.Unavailable;
-    const volume = fs.fsStatfs(chan) orelse return error.Unavailable;
-    if (volume.read_only) return error.ReadOnly;
-    switch (fs.fsStatR(chan, buf, path)) {
-        .ok => |st| if (st.typ != @intFromEnum(shared.FsType.file)) return error.NotFile,
-        .err => |err| if (err != .not_found) return convert(err),
-    }
-    const parent_len = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0;
     var temporary: [max_path]u8 = undefined;
-    @memcpy(temporary[0..parent_len], path[0..parent_len]);
-    const token = usys.cycles();
-    var fd: u64 = 0;
-    var temp: []const u8 = undefined;
-    for (0..16) |attempt| {
-        const suffix = std.fmt.bufPrint(temporary[parent_len..], ".medit-{x}-{x}", .{ token, attempt }) catch return error.BadPath;
-        temp = temporary[0 .. parent_len + suffix.len];
-        switch (fs.fsOpen(chan, buf, temp, 3)) {
-            .fd => |value| {
-                fd = value;
-                break;
-            },
-            .err => |err| if (err != .exists) return convert(err),
-        }
-    } else return error.TemporaryFileBusy;
+    const reserved = try reserve(chan, buf, path, ".medit-", &temporary);
+    const fd = reserved.fd;
+    const temp = reserved.temp;
     defer fs.fsClose(chan, fd);
     var replaced = false;
     defer if (!replaced) {
@@ -201,6 +181,70 @@ pub fn save(chan: u64, buf: [*]u8, path: []const u8, data: []const u8) Error!voi
         .ok => {},
         .err => return error.CommitUncertain,
     }
+}
+
+/// An exclusive new sibling of `path`, named `prefix` and a token, in
+/// `out`: the file a save writes before it is renamed over the name.
+/// The volume must be writable and `path`, if it is there, a file.
+fn reserve(chan: u64, buf: [*]u8, path: []const u8, prefix: []const u8, out: *[max_path]u8) Error!struct { fd: u64, temp: []const u8 } {
+    if (chan == 0) return error.Unavailable;
+    const volume = fs.fsStatfs(chan) orelse return error.Unavailable;
+    if (volume.read_only) return error.ReadOnly;
+    switch (fs.fsStatR(chan, buf, path)) {
+        .ok => |st| if (st.typ != @intFromEnum(shared.FsType.file)) return error.NotFile,
+        .err => |err| if (err != .not_found) return convert(err),
+    }
+    const parent_len = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0;
+    @memcpy(out[0..parent_len], path[0..parent_len]);
+    const token = usys.cycles();
+    for (0..16) |attempt| {
+        const suffix = std.fmt.bufPrint(out[parent_len..], "{s}{x}-{x}", .{ prefix, token, attempt }) catch return error.BadPath;
+        const temp = out[0 .. parent_len + suffix.len];
+        switch (fs.fsOpen(chan, buf, temp, 3)) {
+            .fd => |value| return .{ .fd = value, .temp = temp },
+            .err => |err| if (err != .exists) return convert(err),
+        }
+    }
+    return error.TemporaryFileBusy;
+}
+
+/// A save written in parts whose name is taken only at the end: an
+/// empty exclusive sibling of `path` (its name into `out`), which the
+/// parts are added to with `append` and which `commitStaged` renames
+/// over `path` — so a save stopped in the middle (cancelled, failed,
+/// its writer gone) leaves nothing under the name, and `discard`
+/// removes the sibling. The prefix says whose it is.
+pub fn stage(chan: u64, buf: [*]u8, path: []const u8, out: *[max_path]u8) Error![]const u8 {
+    try validatePath(path);
+    const reserved = try reserve(chan, buf, path, ".saving-", out);
+    fs.fsClose(chan, reserved.fd);
+    return reserved.temp;
+}
+
+/// The staged file becomes `path`, durably: flushed, renamed over the
+/// name (replacing a file there, which the user confirmed in the
+/// dialog), flushed again. A failed rename leaves the sibling for the
+/// caller to discard; a failed last flush is CommitUncertain.
+pub fn commitStaged(chan: u64, buf: [*]u8, temp: []const u8, path: []const u8) Error!void {
+    try validatePath(path);
+    switch (fs.fsSyncR(chan)) {
+        .ok => {},
+        .err => |err| return convert(err),
+    }
+    switch (fs.fsRenameR(chan, buf, temp, path)) {
+        .ok => {},
+        .err => |err| return convert(err),
+    }
+    switch (fs.fsSyncR(chan)) {
+        .ok => {},
+        .err => return error.CommitUncertain,
+    }
+}
+
+/// Remove a staged file that will not be committed.
+pub fn discard(chan: u64, buf: [*]u8, temp: []const u8) bool {
+    if (chan == 0 or temp.len == 0) return false;
+    return fs.fsDelete(chan, buf, temp) == .ok;
 }
 
 /// Add text to the end of an existing document (a large save's later

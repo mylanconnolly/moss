@@ -282,10 +282,21 @@ scale), and the session's dark or high-contrast appearance reaches the
 page's media queries. Back and Forward keep a history per tab (every
 URL also goes to `state/browser/history.msh`); Bookmark and the
 Bookmarks list keep `state/browser/bookmarks.msh`. A download is a
-resource the page will not show: it reports it, the app fetches it
-over its own network view, and the Save dialog asks where — the same
-picker the editor saves through, so a download is a grant the user
-makes and, for now, UTF-8 text. The Site panel shows the origin, the
+resource the page will not show. The page can only report it: the
+window lists it as an offer under the page (its name and the site it
+comes from) with **Save…** and **Dismiss**, in the window's own chrome,
+and nothing is fetched until Save… is pressed. Then the Save dialog
+asks where — the same picker the editor saves through, so a download
+is a grant the user makes — and the window's broker, the one that
+fetches for its pages, fetches it beside the window: the row says how
+much has come of how much, with **Cancel**, and then "Saved as NAME"
+or why not in a sentence, while the tabs, the pages and the window go
+on working. Nothing appears under the chosen name until the last byte
+is in (the parts go to a staging file beside it, renamed over the name
+at the end), so a cancelled or failed download leaves nothing behind.
+Three run at once at most; closing a tab leaves its downloads running,
+closing the window cancels them. A download is UTF-8 text for now, and
+24 MB at most, the broker's limit for anything it fetches. The Site panel shows the origin, the
 page domain's memory against its budget, and what it holds.
 
 Pictures and web fonts are the page's own work. The cascade collects a
@@ -366,7 +377,9 @@ Hangul come from the fallback face); bold is synthesized and there is
 no italic; no cache, no cookie jar, and one parked connection per
 page rather than a pool (the session's `webfetch` unit of the plan); no content coding in the page;
 no stop button; a select cycles its options rather than opening a
-list; binary downloads wait for a bytes save in the picker. A page on
+list; binary downloads wait for a bytes save in the picker, and a
+download leaves through this machine's network even when its tab
+fetches through another node's exit. A page on
 another node streams a resource one 32 KB chunk per poll and shows no
 memory figure in the Site panel; an exit node fetches for its clients
 one at a time. Menus

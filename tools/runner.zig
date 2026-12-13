@@ -2190,8 +2190,10 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, std.fmt.bufPrint(&b, "the linked styles did not paint (swatch {d} of 8000, imported {d})", .{ swatch, imported }) catch "no linked styles", log_path);
         return false;
     }
-    // A download: the page reports a resource it will not show, the app
-    // fetches it and the Save dialog asks where; type a name.
+    // A download: the page reports a resource it will not show, and the
+    // window offers it in its own chrome. Nothing is fetched and no
+    // dialog opens until Save… there is pressed; then the Save dialog
+    // asks where, and the window's broker fetches it beside the window.
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the download");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
@@ -2199,10 +2201,15 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const go3 = widgetCenter(readLog(log_path), "go") orelse return false;
     if (!clickScanout(&q, go3[0], go3[1])) return sfail(spec, log_path, "click Go for the download");
     if (!try waitLogN(log_path, "page t2: download http://www.moss.test:8080/notes.download", 1, "the page did not report the download", spec, polls)) return false;
-    if (!try waitLogN(log_path, "chooser: save dialog", 1, "the Save dialog did not open for the download", spec, polls)) return false;
-    sleepMs(300);
-    if (!q.chord("meta_l", "a") or !q.typeText("moss-notes.txt") or !q.sendKey("ret")) return false;
-    if (!try waitLogN(log_path, "browser: saved moss-notes.txt", 1, "the download was not saved through the picker", spec, polls)) return false;
+    if (!try waitLogN(log_path, "browser: download offered: http://www.moss.test:8080/notes.download", 1, "the window did not offer the download", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: widget save-ot2 at", 1, "the offer's Save button never appeared", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "chooser: save dialog") != 0 or countOccurrences(readLog(log_path), "download d1: started") != 0) {
+        reportFailure(spec.name, "a page's download report opened the Save dialog or fetched before Save was pressed", log_path);
+        return false;
+    }
+    if (!try browserSaveOffer(spec, log_path, polls, &q, "moss-notes.txt", 1)) return false;
+    if (!try waitLogN(log_path, "browser: saved moss-notes.txt 197", 1, "the download was not saved through the picker", spec, polls)) return false;
+    if (!try waitLogN(log_path, "filepicker: staged save committed", 1, "the download's staged save was not committed", spec, polls)) return false;
     // A redirect, then a link: /r1 lands on about.html through two more
     // hops, and its "Back" link (Tab, Enter) goes to index.html — once.
     // Until 2026-09-24 a page reached by a redirect and then navigated
@@ -2235,10 +2242,91 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, "the page kept reloading after the link", log_path);
         return false;
     }
+    // Downloads beside the window. slow-a (the slow fixture, 40 KB/s)
+    // runs while the window switches tabs; slow-b and slow-c join it;
+    // a fourth is refused at the bound of three; slow-a is cancelled,
+    // which frees a place for dl-big.txt (316 KB of UTF-8 in five
+    // parts), whose bytes are checked by their digest and, by the
+    // session's checker, on the disk.
+    if (!try browserOffer(spec, log_path, polls, &q, field, "http://www.moss.test:8081/slow-a.txt")) return false;
+    if (!try browserSaveOffer(spec, log_path, polls, &q, "slow-a.txt", 2)) return false;
+    if (!try waitLogN(log_path, "download d2: saving as slow-a.txt, 8388608 bytes coming", 1, "slow-a did not begin to download", spec, polls)) return false;
+    if (!try waitLogN(log_path, "download d2 progress: ", 1, "slow-a's progress was not logged", spec, polls)) return false;
+    // The window is live while it runs: the first tab is shown and the
+    // second again, and slow-a goes on meanwhile.
+    {
+        const tabs_before = countOccurrences(readLog(log_path), "gui: action tabs");
+        const first = tabCenter(readLog(log_path), "tabs", 0) orelse return sfail(spec, log_path, "find the first tab");
+        if (!clickScanout(&q, first[0], first[1])) return sfail(spec, log_path, "click the first tab");
+        if (!try waitLogN(log_path, "gui: action tabs", tabs_before + 1, "the window did not switch tabs while slow-a ran", spec, polls)) return false;
+        const progress = countOccurrences(readLog(log_path), "download d2 progress: ");
+        if (!try waitLogN(log_path, "download d2 progress: ", progress + 1, "slow-a stopped while the window switched tabs", spec, polls)) return false;
+        const second = tabCenter(readLog(log_path), "tabs", 1) orelse return sfail(spec, log_path, "find the second tab");
+        if (!clickScanout(&q, second[0], second[1])) return sfail(spec, log_path, "click the second tab");
+        if (!try waitLogN(log_path, "gui: action tabs", tabs_before + 2, "the window did not switch back while slow-a ran", spec, polls)) return false;
+        sleepMs(300); // the switch's re-render settles before the address field is clicked
+    }
+    if (!try browserOffer(spec, log_path, polls, &q, field, "http://www.moss.test:8081/slow-b.txt")) return false;
+    if (!try browserSaveOffer(spec, log_path, polls, &q, "slow-b.txt", 3)) return false;
+    if (!try waitLogN(log_path, "download d3 progress: ", 1, "slow-b did not run beside slow-a", spec, polls)) return false;
+    if (!try browserOffer(spec, log_path, polls, &q, field, "http://www.moss.test:8081/slow-c.txt")) return false;
+    if (!try browserSaveOffer(spec, log_path, polls, &q, "slow-c.txt", 4)) return false;
+    if (!try waitLogN(log_path, "download d4 progress: ", 1, "slow-c did not run beside the other two", spec, polls)) return false;
+    // A fourth while three run: refused in a sentence, no dialog.
+    if (!try browserOffer(spec, log_path, polls, &q, field, "http://www.moss.test:8080/dl-big.txt")) return false;
+    {
+        const save = widgetCenter(readLog(log_path), "save-ot2") orelse return sfail(spec, log_path, "find the fourth offer's Save button");
+        if (!clickScanout(&q, save[0], save[1])) return sfail(spec, log_path, "click Save on the fourth offer");
+        if (!try waitLogN(log_path, "browser: download refused: Three downloads are running; wait for one, or cancel one.", 1, "a fourth download was not refused at the bound", spec, polls)) return false;
+        if (countOccurrences(readLog(log_path), "chooser: save dialog") != 4) {
+            reportFailure(spec.name, "the refused download opened the Save dialog", log_path);
+            return false;
+        }
+    }
+    // Cancel slow-a: its staging file goes, and nothing is saved under
+    // its name (the checker looks below).
+    {
+        const cancel = widgetCenter(readLog(log_path), "cancel-d2") orelse return sfail(spec, log_path, "find slow-a's Cancel button");
+        if (!clickScanout(&q, cancel[0], cancel[1])) return sfail(spec, log_path, "click slow-a's Cancel");
+        if (!try waitLogN(log_path, "browser: download slow-a.txt cancelled", 1, "slow-a was not cancelled", spec, polls)) return false;
+        if (!try waitLogN(log_path, "filepicker: staged save abandoned (asked)", 1, "slow-a's staging file was not removed", spec, polls)) return false;
+    }
+    // With a place free, the waiting offer is saved (it is still the
+    // top row: offers come first); its digest is the fixture's
+    // (utf8.txt sent 80 times over).
+    if (!try waitLogN(log_path, "gui: action cancel-d2", 1, "the cancel's re-render was not committed", spec, polls)) return false;
+    if (!try browserSaveOffer(spec, log_path, polls, &q, "dl-big.txt", 5)) return false;
+    if (!try waitLogN(log_path, "browser: saved dl-big.txt 323840", 1, "dl-big.txt was not saved", spec, polls)) return false;
+    {
+        const needle = "saved as dl-big.txt, 323840 bytes, sha256 ";
+        const log = readLog(log_path);
+        const at = std.mem.indexOf(u8, log, needle) orelse return sfail(spec, log_path, "find dl-big.txt's digest");
+        if (at + needle.len + 64 > log.len) return sfail(spec, log_path, "read dl-big.txt's digest");
+        const got = log[at + needle.len ..][0..64];
+        const one = cwd.readFileAlloc(io, "boot/web/utf8.txt", gpa, .limited(1 << 20)) catch return sfail(spec, log_path, "read the fixture boot/web/utf8.txt");
+        defer gpa.free(one);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        for (0..80) |_| h.update(one);
+        var sum: [32]u8 = undefined;
+        h.final(&sum);
+        const want = std.fmt.bytesToHex(sum, .lower);
+        if (!std.mem.eql(u8, got, &want)) {
+            var b: [200]u8 = undefined;
+            reportFailure(spec.name, std.fmt.bufPrint(&b, "dl-big.txt's digest is {s}, the fixture's {s}", .{ got, &want }) catch "the digests differ", log_path);
+            return false;
+        }
+    }
+    if (!try waitLogN(log_path, "dlcheck: dl-big.txt 323840 bytes, 80 copies of the fixture", 1, "the checker did not find dl-big.txt whole on the disk", spec, polls)) return false;
+    if (!try waitLogN(log_path, "dlcheck: slow-a.txt absent after its cancel", 1, "the cancelled slow-a left a file under its name", spec, polls)) return false;
     // Close the second tab: its page domain is reaped with its leaf.
+    // The two downloads it started go on: they are the window's.
     const closetab = widgetCenter(readLog(log_path), "closetab") orelse return false;
     if (!clickScanout(&q, closetab[0], closetab[1])) return sfail(spec, log_path, "click Close Tab");
     if (!try waitLogN(log_path, "page t2: reaped", 1, "closing the tab did not reap its page", spec, polls)) return false;
+    {
+        const progress = countOccurrences(readLog(log_path), "download d3 progress: ");
+        if (!try waitLogN(log_path, "download d3 progress: ", progress + 1, "closing the tab stopped its download", spec, polls)) return false;
+    }
     sleepMs(300);
     // The session's two network checkers (scripts/netcheck.msh), asking
     // the fixture beside each other and the Browser: each request read
@@ -2259,8 +2347,43 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, c[0], c[1])) return sfail(spec, log_path, "click close");
     if (!try waitLogN(log_path, "browser: closed tabs=1", 1, "the browser never closed", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t1: reaped", 1, "the window's exit did not reap its page", spec, polls)) return false;
+    // Closing the window cancelled the two still running, and their
+    // staging files went: nothing slow was ever saved.
+    if (!try waitLogN(log_path, "download d3: cancelled: ", 1, "closing the browser did not cancel slow-b", spec, polls)) return false;
+    if (!try waitLogN(log_path, "download d4: cancelled: ", 1, "closing the browser did not cancel slow-c", spec, polls)) return false;
+    if (!try waitLogN(log_path, "dlcheck: 0 staging files left, 0 slow files saved", 1, "the downloads left a staging file or a slow file in the home", spec, polls)) return false;
     sleepMs(300);
     return try desktopLogout(spec, log_path, polls, &q);
+}
+
+/// Type `url` into the browser's address field (`field`) and go; the
+/// page declines it and the window offers it: the offer's Save button
+/// is laid out anew (the drill clicks where it was last logged).
+fn browserOffer(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32, url: []const u8) !bool {
+    var nb: [160]u8 = undefined;
+    const offered = std.fmt.bufPrint(&nb, "browser: download offered: {s}", .{url}) catch return false;
+    const n_offered = countOccurrences(readLog(log_path), offered);
+    const n_save = countOccurrences(readLog(log_path), "gui: widget save-ot2 at");
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for a download");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    if (!q.typeText(url)) return sfail(spec, log_path, "type a download's address");
+    const go = widgetCenter(readLog(log_path), "go") orelse return sfail(spec, log_path, "find Go");
+    if (!clickScanout(q, go[0], go[1])) return sfail(spec, log_path, "click Go for a download");
+    if (!try waitLogN(log_path, offered, n_offered + 1, "the window did not offer the download", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: widget save-ot2 at", n_save + 1, "the offer's Save button was not laid out", spec, polls)) return false;
+    return true;
+}
+
+/// Press Save… on the second tab's offer and name the file in the
+/// Save dialog (the `n_dialog`th of the boot).
+fn browserSaveOffer(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, name: []const u8, n_dialog: usize) !bool {
+    const save = widgetCenter(readLog(log_path), "save-ot2") orelse return sfail(spec, log_path, "find the offer's Save button");
+    if (!clickScanout(q, save[0], save[1])) return sfail(spec, log_path, "click Save on the offer");
+    if (!try waitLogN(log_path, "chooser: save dialog", n_dialog, "the Save dialog did not open for the download", spec, polls)) return false;
+    sleepMs(300); // the dialog takes the keyboard as it opens
+    if (!q.chord("meta_l", "a") or !q.typeText(name) or !q.sendKey("ret")) return false;
+    return true;
 }
 
 fn explorerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {

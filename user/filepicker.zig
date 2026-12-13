@@ -33,6 +33,10 @@ const Client = struct {
     sender: u64 = 0,
     queued: bool = false,
     offered_at: u64 = 0, // cycles when the sender committed (enqueue)
+    /// A staged save (`begin_as`) under way: the sibling its parts go
+    /// to, renamed over `path` by the last one. Empty: none.
+    staging: [file.max_path]u8 = undefined,
+    staging_len: usize = 0,
 };
 const receiver_badge: u64 = 1;
 /// The second kind of broker (`arg` bit 1): its documents are pictures,
@@ -89,6 +93,9 @@ fn release(badge: u64) void {
     var link = &clients;
     while (link.*) |slab| {
         for (&slab.clients) |*c| if (c.badge == badge) {
+            // A staged save whose writer is gone is not finished: the
+            // name stays as it was, and the staging file goes.
+            if (c.staging_len > 0) abandonStaged(c, "its writer is gone");
             if (c.va != 0) _ = usys.shmUnmap(c.va);
             dropSelectedView(c);
             if (c.held_cap != 0) _ = usys.capDrop(c.held_cap);
@@ -109,6 +116,15 @@ fn documentView(c: *Client) u64 {
 fn documentBuffer(c: *Client) [*]u8 {
     return if (c.view_va != 0) @ptrFromInt(c.view_va) else buffer;
 }
+/// Remove a client's staging file and forget it; logged with why.
+fn abandonStaged(c: *Client, why: []const u8) void {
+    if (c.staging_len == 0) return;
+    const gone = file.discard(documentView(c), documentBuffer(c), c.staging[0..c.staging_len]);
+    c.staging_len = 0;
+    var l: [128]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&l, "filepicker: staged save abandoned ({s}){s}", .{ why, if (gone) "" else "; its staging file could not be removed" }) catch "filepicker: staged save abandoned");
+}
+
 fn dropSelectedView(c: *Client) void {
     if (c.view_va != 0) _ = usys.shmUnmap(c.view_va);
     if (c.selected_view != 0) _ = usys.capDrop(c.selected_view);
@@ -241,6 +257,8 @@ const Job = struct {
     badge: u64 = 0, // the application client; 0 = an orphan (it died meanwhile)
     token: u64 = 0,
     saving: bool = false,
+    /// begin_as: the chosen name gets a staging file, not the bytes.
+    staged: bool = false,
     len: usize = 0, // save_as: bytes to write, read from the client's buffer at completion
     name: [256]u8 = undefined,
     name_len: usize = 0,
@@ -346,6 +364,24 @@ fn completeJob(chan_h: u64, path: []const u8) void {
         return;
     }
     const data: [*]u8 = @ptrFromInt(c.va);
+    if (j.staged) {
+        // The name is the user's; the staging file beside it is ours.
+        // A staged save begun earlier and never finished goes first.
+        abandonStaged(c, "a new one began");
+        var temp: [file.max_path]u8 = undefined;
+        const staged = file.stage(view, buffer, path, &temp) catch |err| {
+            _ = usys.replyTypedTo(p.Resp, chan_h, failure(err), 0, j.token);
+            return;
+        };
+        dropSelectedView(c);
+        @memcpy(c.staging[0..staged.len], staged);
+        c.staging_len = staged.len;
+        @memcpy(c.path[0..path.len], path);
+        c.len = path.len;
+        _ = usys.log(glog, "filepicker: staged save begun");
+        _ = usys.replyTypedTo(p.Resp, chan_h, metadata(c, 0), 0, j.token);
+        return;
+    }
     const len = if (j.saving) blk: {
         // Read once, now, into our own scratch: the bytes the client's
         // buffer holds at the moment of the user's decision.
@@ -608,6 +644,31 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             }
             const data: [*]u8 = @ptrFromInt(c.va);
             @memcpy(scratch[0..n], data[0..n]);
+            if (c.staging_len > 0) {
+                // A staged save: the part goes to the staging file, and
+                // the last renames it over the name. A part that fails
+                // ends the save, so nothing half-written is kept.
+                const staging = c.staging[0..c.staging_len];
+                file.append(documentView(c), documentBuffer(c), staging, scratch[0..n], false) catch |err| {
+                    abandonStaged(c, @errorName(err));
+                    _ = usys.replyTypedTo(p.Resp, chan_h, failure(err), 0, r.token);
+                    continue;
+                };
+                if (req.append.last != 0) {
+                    file.commitStaged(documentView(c), documentBuffer(c), staging, c.path[0..c.len]) catch |err| {
+                        // Renamed but not flushed: the file is there and
+                        // whole, its durability uncertain; anything else
+                        // left the name as it was.
+                        if (err == error.CommitUncertain) c.staging_len = 0 else abandonStaged(c, @errorName(err));
+                        _ = usys.replyTypedTo(p.Resp, chan_h, failure(err), 0, r.token);
+                        continue;
+                    };
+                    c.staging_len = 0;
+                    _ = usys.log(glog, "filepicker: staged save committed");
+                }
+                _ = usys.replyTypedTo(p.Resp, chan_h, .ok, 0, r.token);
+                continue;
+            }
             file.append(documentView(c), documentBuffer(c), c.path[0..c.len], scratch[0..n], req.append.last != 0) catch |err| {
                 _ = usys.replyTypedTo(p.Resp, chan_h, failure(err), 0, r.token);
                 continue;
@@ -615,12 +676,17 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             _ = usys.replyTypedTo(p.Resp, chan_h, .ok, 0, r.token);
             continue;
         }
-        if (pictures or (req != .open and req != .load and req != .save and req != .save_as)) {
+        if (req == .abandon) {
+            if (!pictures) abandonStaged(c, "asked");
+            _ = usys.replyTypedTo(p.Resp, chan_h, .ok, 0, r.token);
+            continue;
+        }
+        if (pictures or (req != .open and req != .load and req != .save and req != .save_as and req != .begin_as)) {
             _ = usys.replyTypedTo(p.Resp, chan_h, failure(error.Unavailable), 0, r.token);
             continue;
         }
         const data: [*]u8 = @ptrFromInt(c.va);
-        const saving = req == .save or req == .save_as;
+        const saving = req == .save or req == .save_as or req == .begin_as;
         const n: usize = switch (req) {
             .save => |v| v.len,
             .save_as => |v| v.len,
@@ -630,15 +696,24 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
             _ = usys.replyTypedTo(p.Resp, chan_h, failure(error.TooLarge), 0, r.token);
             continue;
         }
-        if (req == .open or req == .save_as) {
+        if (req == .open or req == .save_as or req == .begin_as) {
             // A dialog: queue the job and answer when the chooser reports.
             if (job_count == max_jobs or !ensureChooser(chan_h)) {
                 _ = usys.replyTypedTo(p.Resp, chan_h, failure(error.TemporaryFileBusy), 0, r.token);
                 continue;
             }
-            var j: Job = .{ .badge = r.badge, .token = r.token, .saving = saving, .len = n };
+            var j: Job = .{ .badge = r.badge, .token = r.token, .saving = saving, .staged = req == .begin_as, .len = n };
             @memcpy(j.name[0..c.len], c.path[0..c.len]);
             j.name_len = c.len;
+            if (req == .begin_as and c.len == 0 and req.begin_as.name_len > 0 and req.begin_as.name_len <= 56) {
+                // The application's suggestion, offered in the dialog
+                // when it is a plain basename; the user names the file.
+                const k: usize = @intCast(req.begin_as.name_len);
+                @memcpy(j.name[0..k], data[p.name_offset..][0..k]);
+                if (file.validatePath(j.name[0..k])) |_| {
+                    if (std.mem.indexOfScalar(u8, j.name[0..k], '/') == null) j.name_len = k;
+                } else |_| {}
+            }
             jobs[job_count] = j;
             job_count += 1;
             dispatchJob(chan_h);

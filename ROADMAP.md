@@ -356,13 +356,20 @@ frozen through `wifi-scan` and `wifi-join`, the Users app through
 `passwd` and `user-add`) closed the same day ("The other forms say
 what they wait for"). Left from that: the network step's "Looking for
 networks…" and "Joining…" are not drilled (QEMU has no Wi-Fi card, so
-the step is never asked there) and want a run on the board; two
-windows still wait in `update` without saying so, and are not the
-same small change: the browser's download (`fetch` then `save-as`; a
-busy browser is the wrong fix, the download wants to go on while the
-pages work, as a job of its own) and the Nodes window's Check and Run
-(`remote`, as long as the line run or a peer's timeout; `again` would
-fit, but nothing slow has been seen there yet). (3) The down page says to
+the step is never asked there) and want a run on the board; the
+browser's download, which waited in `update` too, is a job of its own
+since 2026-12-13 (Landed: "A download beside the window"), which left:
+binary downloads (the document broker saves UTF-8 text only; a bytes
+save there, its reach unchanged, is what they wait for); a notice when
+one ends behind another window (the browser holds no notice poster:
+adding one is the owner's call); a tab fetching through another node's
+exit still downloads through this machine; the browser's unit's
+writable whole-home view (`view: fs ""`, used only for its own
+`state/browser`) could be narrowed to that folder; `log-save` could use
+the staged save too, so a stopped save leaves no part-file. Still
+waiting in `update`: the Nodes window's Check and Run (`remote`, as
+long as the line run or a peer's timeout; `again` would fit, but
+nothing slow has been seen there yet). (3) The down page says to
 restart the machine and offers no button: nothing on that screen holds
 the power to (init's front channel is far more than that). (4) No
 drill kills a unit from outside, because nothing but init can; the
@@ -6836,6 +6843,32 @@ What medit has that the Editor does not, after the editing core
   network step passed by on a machine with no Wi-Fi card. The sweep's
   findings are in the residual. DESIGN, "The sign-in form stays up
   while it checks" (its last part).
+- ✅ **A download beside the window (2026-12-13).** The browser's
+  download was `fetch` then `save-as` inside `update`: the window froze
+  from the click to the save, the body was held whole, and a page's
+  report alone opened the dialog. Now a report is only an offer row
+  (Save… and Dismiss, in the window's chrome); Save… hands the URL to
+  the window's own broker (`download-start`), which runs it as a job on
+  a thread of its own beside the pages and the window (`guidownload`,
+  three at once, a fourth refused in a sentence): the Save dialog
+  first, then the bytes through a broker client of its own under every
+  rule a page's fetch has, streamed in 64 KiB parts (cut on character
+  boundaries) into the document endpoint's buffer. The document broker
+  gains `begin_as`/`abandon`: Save As whose parts go to a staging file
+  beside the chosen name, renamed over it by the last; a failed part,
+  a cancel or the writer's end removes it, so nothing half-written is
+  ever under the name. The reach is `save-as`'s (the one file the user
+  chose); nothing new holds the network or the home. Progress reaches
+  `update` as coalesced `transfer` events the loop takes on its tick;
+  Cancel; closing a tab leaves its downloads running, closing the
+  window cancels them. Gate row `browser`: the offer opens nothing until
+  Save…; a slow fixture (`webslow`) runs while tabs switch; three at
+  once and the fourth refused; Cancel leaves no file and no staging; a
+  five-part UTF-8 download's digest is the fixture's and a session
+  checker (`dlcheck`) finds it whole on disk; the window's close
+  cancels the rest and leaves nothing. Found: the old path's GUI-thread
+  `fetch` shared the program's network buffer unlocked with the page
+  thread. DESIGN, "A download beside the window".
 
 - ✅ **The display's vertical blank by interrupt (2026-12-12; drilled
   on the model, NOT YET RUN ON THE BOARD).** The user's option A: the

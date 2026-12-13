@@ -7,7 +7,8 @@
 # as-is with its coding declared (/gz), and a large body streamed from
 # a small file sent many times over (/big: index.html × 8192), and one
 # larger than a page domain's arena (/boom: × 40000, 23.8 MB — under
-# the broker's cap, over what a page can hold), and /submit, which
+# the broker's cap, over what a page can hold), /dl-big.txt (a text
+# download larger than one part), and /submit, which
 # answers a form with the method, query and body it received. Serves
 # until the boot ends.
 let pages = [
@@ -43,6 +44,9 @@ def page [req] {
     "/gz" => { status: 200, headers: { content-encoding: gzip, content-type: "text/plain; charset=utf-8" }, body: { file: "hello.txt.gz" } }
     "/big" => { status: 200, body: { file: "index.html", repeat: 8192 } }
     "/notes.download" => { status: 200, headers: { content-type: "application/octet-stream" }, body: { file: "notes.txt" } }
+    # A download in several parts: 80 copies of a UTF-8 text (316 KB),
+    # its characters falling across the parts' edges.
+    "/dl-big.txt" => { status: 200, headers: { content-type: "application/octet-stream" }, body: { file: "utf8.txt", repeat: 80 } }
     "/submit" => { status: 200, headers: { content-type: "text/html; charset=utf-8" }, body: ("<!DOCTYPE html><title>moss fixture: submitted</title><h1>Submitted</h1><p>method " + $req.method + "</p><p>query " + $req.query + "</p><p>body " + $req.body + "</p>") }
     "/boom" => { status: 200, body: { file: "index.html", repeat: 40000 } }
     _ => (match ($req.path | split "/acid3/") {

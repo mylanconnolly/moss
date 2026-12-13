@@ -99,6 +99,14 @@ const Conn = union(enum) {
             .tls => |t| tlscmds.recvSomeFor(t, ms),
         };
     }
+    /// `recvFor` taking no more than `max` bytes (a TLS read is one
+    /// record's worth, 4 KB at most, already).
+    fn recvUpTo(c: Conn, n: *Net, max: usize, ms: u64) Net.RecvFor {
+        return switch (c) {
+            .plain => |s| n.recvUpToFor(s, max, ms),
+            .tls => |t| tlscmds.recvSomeFor(t, ms),
+        };
+    }
     fn close(c: Conn, n: *Net) void {
         switch (c) {
             .plain => |s| n.closeRaw(s),
@@ -2316,11 +2324,15 @@ pub const Host = struct {
             var head: http.Head = undefined;
             var closed = false;
             while (true) {
-                switch (conn.recvFor(h.net, stall_ms)) {
+                // No more than the head buffer has room for: a server whose
+                // head and the start of its body were queued together (a
+                // slow first receive under load) once came in one 32 KB
+                // receive and read as a head longer than 24 KB.
+                switch (conn.recvUpTo(h.net, head_buf.len - got, stall_ms)) {
                     .data => |bytes| {
                         if (got + bytes.len > head_buf.len) {
                             conn.close(h.net);
-                            logf(h.log, "webhost: {s}: {s}: the head is longer than {f}", .{ tag, url, shared.sizes.fmt(head_buf.len) });
+                            logf(h.log, "webhost: {s}: {s}: the head is longer than {f}; it began \"{s}\"", .{ tag, url, shared.sizes.fmt(head_buf.len), std.mem.trimEnd(u8, head_buf[0..@min(got, 48)], "\r\n") });
                             return .{ .refused = .protocol };
                         }
                         @memcpy(head_buf[got .. got + bytes.len], bytes);
@@ -2482,14 +2494,36 @@ pub const Host = struct {
             return .{ .len = n, .end = if (n == left.len) .done else .more };
         }
         if (c.exit) |*x| return h.exitRead(x, out, tag);
+        return h.readBody(c, out, tag, false);
+    }
+
+    /// The body of `c`'s open resource into `out`. `ready_only`: never
+    /// wait for the wire — receive only when a poll says the connection
+    /// has something (or has closed), at most once, and stop when what
+    /// is in hand is spent (`brokerReadReady`).
+    fn readBody(h: *Host, c: *Client, out: []u8, tag: []const u8, ready_only: bool) ReadOut {
         const res: *Resource = if (c.open) |*r| r else return .{ .len = 0, .end = .failed };
         var produced: usize = 0;
+        var received = false;
         // Fill the chunk: a page reading a document in 256 KB pieces
         // makes a hundred calls for a large one, not ten thousand.
         while (produced < out.len and !res.done) {
             // Bytes in hand first, then the wire.
             var in: []const u8 = res.stash[res.stash_off..res.stash_len];
+            if (in.len == 0 and ready_only) {
+                if (received) break;
+                const ready = switch (res.conn) {
+                    .plain => |s| h.net.pollRaw(s),
+                    .tls => |t| tlscmds.poll(t),
+                } orelse {
+                    logf(h.log, "webhost: {s}: the body's connection is gone", .{tag});
+                    h.finish(c);
+                    return .{ .len = 0, .end = .failed };
+                };
+                if (!ready.readable and !ready.closed) break;
+            }
             if (in.len == 0) {
+                received = true;
                 switch (res.conn.recvFor(h.net, stall_ms)) {
                     .data => |bytes| {
                         @memcpy(res.stash[0..bytes.len], bytes);
@@ -2563,6 +2597,30 @@ pub const Host = struct {
         const end: wire.ChunkEnd = if (res.done) .done else .more;
         if (res.done) h.finish(c);
         return .{ .len = produced, .end = end };
+    }
+
+    /// The body's length when the head gave one (`Content-Length`), for
+    /// a download's "so much of so much"; null for chunked or unframed.
+    pub fn openLength(c: *const Client) ?u64 {
+        const res = if (c.open) |*r| r else return null;
+        return switch (res.framing) {
+            .length => |n| n,
+            else => null,
+        };
+    }
+
+    /// `brokerRead` for a client that must not hold the host's lock
+    /// while a slow server makes up its mind (a download, beside the
+    /// pages and the window): only what is to hand now — the bytes that
+    /// came with the head, then whatever the connection already holds
+    /// (asked with a poll, read with the usual stall limit, since a
+    /// read begun on a readable connection finishes its record) — and
+    /// `.more` with nothing when nothing is. The caller waits outside
+    /// the lock and keeps its own stall clock. Every limit of
+    /// `brokerRead` holds: the framing, the size cap, a cut-short body.
+    pub fn brokerReadReady(h: *Host, c: *Client, out: []u8, tag: []const u8) ReadOut {
+        if (c.local_left != null or c.exit != null) return h.brokerRead(c, out, tag);
+        return h.readBody(c, out, tag, true);
     }
 
     /// A finished response: its connection is parked for the next

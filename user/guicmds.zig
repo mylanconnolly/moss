@@ -41,6 +41,7 @@ const widgets = @import("widgets.zig");
 const textkeys = @import("textkeys.zig");
 const guipicture = @import("guipicture.zig");
 const guipage = @import("guipage.zig");
+const guidownload = @import("guidownload.zig");
 
 // The window frame — the chrome, the compositor surface, the drawing
 // primitives and the system font — lives in windowframe.zig, shared with
@@ -140,6 +141,7 @@ var fab_chan: u64 = 0;
 pub fn setup(display_cap: u64, log: u64, secret: []const u8, font_cap: u64, fabric_cap: u64) void {
     log_h = log;
     fab_chan = fabric_cap;
+    guidownload.setup(log);
     wf.setup(display_cap, log, secret, font_cap);
 }
 
@@ -170,6 +172,10 @@ pub fn on() bool {
     return wf.display != 0;
 }
 
+/// `download-start`'s answer: `ok` with the job's id, or `err` with why
+/// in a sentence.
+const download_started = mshl.resultShape(.string, .string);
+
 pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "apps")) return .{ .ret = .list };
     // `page-info ID`: what the page domain behind a `page` leaf holds —
@@ -177,6 +183,11 @@ pub fn signature(name: []const u8) ?mshl.Signature {
     if (std.mem.eql(u8, name, "page-info")) return .{ .params = &.{.{ .name = "id", .shape = .string }}, .ret = .record };
     // `picture-info`: the picture this program was last handed.
     if (std.mem.eql(u8, name, "picture-info")) return .{ .ret = .record };
+    // `download-start URL`: a download as a job of the window's broker
+    // (guidownload.zig) — the Save dialog, then the bytes, beside the
+    // window; `download-cancel ID` stops one.
+    if (std.mem.eql(u8, name, "download-start")) return .{ .params = &.{.{ .name = "url", .shape = .string }}, .ret = download_started };
+    if (std.mem.eql(u8, name, "download-cancel")) return .{ .params = &.{.{ .name = "id", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "copy-text")) return .{ .params = &.{.{ .name = "text", .shape = .string }}, .ret = .bool };
     if (std.mem.eql(u8, name, "display-info")) return .{ .ret = .record };
     if (std.mem.eql(u8, name, "display-modes")) return .{ .ret = .list };
@@ -1282,6 +1293,23 @@ fn headerName(rec: mshl.Record) []const u8 {
         if (v.len > 0) return v;
     }
     return strField(rec, "kind");
+}
+
+/// A download's news for `update`: `{ id, kind: "transfer", state, got,
+/// total, name, text }` — `state` one of asking, fetching, saved,
+/// failed, cancelled; `total` -1 when the site gave no length; `name`
+/// the file's (the suggestion until the user names it); `text` the
+/// ending's sentence.
+fn mkDownloadEvent(it: *mshl.Interp, de: guidownload.Event) mshl.Error!Value {
+    return try mshl.toValue(it.arena, .{
+        .id = try it.arena.dupe(u8, de.idText()),
+        .kind = @as([]const u8, "transfer"),
+        .state = @as([]const u8, @tagName(de.state)),
+        .got = @as(i64, @intCast(de.got)),
+        .total = if (de.total) |t| @as(i64, @intCast(t)) else @as(i64, -1),
+        .name = try it.arena.dupe(u8, de.nameText()),
+        .text = try it.arena.dupe(u8, de.msgText()),
+    });
 }
 
 /// The height of the window's tab bar this render (0 without one): the
@@ -2626,6 +2654,20 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     // copied with the keyboard is. False where the program was handed
     // no clipboard.
     if (std.mem.eql(u8, name, "copy-text")) return .{ .bool = @import("clipboard.zig").set(args[0].str) };
+    if (std.mem.eql(u8, name, "download-start")) {
+        if (args.len < 1 or args[0] != .str) return it.fail("download-start: an address is needed", .{});
+        return switch (guidownload.start(args[0].str)) {
+            .id => |n| try it.mkResult(true, .{ .str = try std.fmt.allocPrint(it.arena, "d{d}", .{n}) }),
+            .refused => |why| try it.mkResult(false, .{ .str = why }),
+        };
+    }
+    if (std.mem.eql(u8, name, "download-cancel")) {
+        if (args.len < 1 or args[0] != .str) return it.fail("download-cancel: a download's id is needed", .{});
+        const id = args[0].str;
+        if (id.len < 2 or id[0] != 'd') return .{ .bool = false };
+        const n = std.fmt.parseInt(u64, id[1..], 10) catch return .{ .bool = false };
+        return .{ .bool = guidownload.cancel(n) };
+    }
     if (std.mem.eql(u8, name, "picture-info")) {
         const i = &guipicture.info;
         return try mshl.toValue(it.arena, .{
@@ -2839,6 +2881,9 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     page_it = it;
     defer page_it = null;
     defer guipage.reapAll();
+    // A window's downloads end with it (before its pages go): what is
+    // under way is cancelled and its staging removed.
+    defer guidownload.stopAll();
     // `bar: true` is the resident top menu bar — a distinct render/loop
     // (pinned, chrome-less, with dropdown menus), not a window.
     if (boolField(spec, "bar", false)) {
@@ -3020,7 +3065,8 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         dialog_was = dialog_shown;
         // With a page alive the loop ticks fast: its commits are blitted
         // and its events delivered from the tick.
-        wf.tick_ms = if (guipage.live()) (if (app_tick_ms == 0) page_tick_ms else @min(app_tick_ms, page_tick_ms)) else app_tick_ms;
+        // So does a download's: its news is taken from the tick.
+        wf.tick_ms = if (guipage.live() or guidownload.live()) (if (app_tick_ms == 0) page_tick_ms else @min(app_tick_ms, page_tick_ms)) else app_tick_ms;
         if (!want_trusted) {
             var enabled = shared.menus.offered(menu_profile);
             if (menu_profile == .files) {
@@ -3168,6 +3214,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
         var fired_activated = false;
         var fired_col: ?usize = null; // a column-header click, by index
         var fired_page: ?guipage.Event = null;
+        var fired_download: ?guidownload.Event = null;
         var ticked = false;
         var closed = false;
         // A state that says `again: true` is not waited on: what it
@@ -3231,6 +3278,12 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 if (guipage.take()) |pe| {
                     fired_page = pe;
                     fired = pe.idText();
+                    break :input;
+                }
+                // A download's news: its state, its bytes so far.
+                if (guidownload.take()) |de| {
+                    fired_download = de;
+                    fired = fired_download.?.idText();
                     break :input;
                 }
                 if (guipage.dirty() and !minimized and !wf.dragging) break :input;
@@ -3691,9 +3744,12 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             evaluated = true;
             reveal_focus = true;
             want_hold = true;
-            action_len = @min(id.len, action_id.len);
+            // A download's news is not an action worth a line: its
+            // progress comes twice a second (the runtime logs it more
+            // sparingly, and the app logs how each ends).
+            action_len = if (fired_download != null) 0 else @min(id.len, action_id.len);
             @memcpy(action_id[0..action_len], id[0..action_len]);
-            const ev = if (fired_page) |pe| try mkPageEvent(it, pe) else if (fired_list) try mkListEvent(it, id, fired_row, fired_activated, fired_col) else try mkEvent(it, id);
+            const ev = if (fired_page) |pe| try mkPageEvent(it, pe) else if (fired_download) |de| try mkDownloadEvent(it, de) else if (fired_list) try mkListEvent(it, id, fired_row, fired_activated, fired_col) else try mkEvent(it, id);
             if (remote_node != 0) {
                 // The app runs on the fabric: ship the event, render the
                 // tree that comes back. A dropped round trip keeps the last

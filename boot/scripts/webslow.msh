@@ -1,0 +1,28 @@
+# The browser drill's slow fixture server: plain HTTP on 8081, every
+# answer the same 8 MB of text sent 4 KB at a time ten times a second
+# (40 KB/s, three and a half minutes), so a download is still running
+# while the drill switches tabs, starts two more and cancels it. Typed
+# as a download, so a page declines it. Each connection gets a worker
+# of its own (`serve`, four at once), which ends when the client goes:
+# a page's look at the head, and a download cancelled. The path only
+# names the download.
+let srv = (listen 8081)?
+echo "webslow: serving http"
+(serve $srv {
+    # The request: one receive holds it, and nothing in it matters.
+    let req = (recv $in)?
+    # A 64-byte line, 64 times: one piece of 4096 bytes.
+    let line = "moss slow fixture: this line is sent slowly, on purpose. 012345\n"
+    let piece = $line
+    while (len $piece) < 4096 {
+      let piece = ($piece + $piece)
+    }
+    (send $in "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 8388608\r\nConnection: close\r\n\r\n")?
+    let sent = 0
+    while $sent < 8388608 {
+      (send $in $piece)?
+      let sent = ($sent + 4096)
+      sleep 100
+    }
+    "sent"
+  })?
