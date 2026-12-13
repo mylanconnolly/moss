@@ -5701,7 +5701,9 @@ fn noticePrefsDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
 /// stopped; the door is introduced to it again and posts; bob's session
 /// (not an administrator) subscribes to the new hub through the session
 /// manager, which init introduces again, and sees no notice for
-/// administrators.
+/// administrators. alice's third session, whose history names the hub's
+/// last start, drops what it kept of it and says so as that, not as a
+/// hub it saw start again (the first sign-in of every boot is the same).
 fn noticeHubDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     var q = qmpConnect(qmpPort()) catch return sfail(spec, log_path, "could not reach QEMU's QMP port");
     defer q.close();
@@ -5800,8 +5802,23 @@ fn noticeHubDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         .{ .line = "hubcheck: bob sees no notice for administrators: 0", .why = "an administrators' notice reached bob" },
         .{ .line = "hubcheck: bob sees nothing of the hub's last start", .why = "bob's session listed a notice of the hub's last start" },
         .{ .line = "noticehub-door: session ended for bob", .why = "bob's session did not end" },
+        // alice once more: her history names the hub's last start, which
+        // her session's service never saw end. It drops what it kept of
+        // that start, and says so as that (on the Pi on 2026-12-12 the
+        // first sign-in of a boot said "the machine's notice hub started
+        // again", of a hub up since the boot).
+        .{ .line = "machine notices kept from an earlier start of the hub dropped, reading afresh", .why = "alice's third session did not drop what she kept of the hub's last start" },
+        .{ .line = "hubcheck: alice after the restart sees After a restart from system noticehub-door", .why = "alice's third session did not list the new start's notice" },
+        .{ .line = "hubcheck: alice after the restart sees nothing of the hub's last start", .why = "alice's third session kept a notice of the hub's last start" },
+        .{ .line = "hubcheck: alice after the restart sees the new start's notice for administrators", .why = "alice's third session did not list the new start's notice for administrators" },
+        .{ .line = "noticehub-door: session ended for alice", .n = 3, .why = "alice's third session did not end" },
     };
-    return try noticesSteps(spec, log_path, polls, &rest);
+    if (!try noticesSteps(spec, log_path, polls, &rest)) return false;
+    // No session's service watched the hub stop: none may say it saw it
+    // start again.
+    if (std.mem.indexOf(u8, readLog(log_path), "noticesvc: the machine's notice hub started again") != null)
+        return sfail(spec, log_path, "a session's notice service said the hub started again, of a start it never watched");
+    return true;
 }
 
 /// Notices across the fabric (`noticefab`, the notices kernel with two

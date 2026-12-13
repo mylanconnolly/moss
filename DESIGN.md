@@ -8815,7 +8815,19 @@ of every sender match now).
 pool is seeded, mixed with the clocks; it need only differ). A session
 that sees another nonce drops every machine notice it holds
 (`dropMachine`) and reads from 0: a number reused by a later start is
-never taken for one already seen. When the hub is started again every
+never taken for one already seen. That holds for a start the history
+names too: the hub's rows do not outlive a boot, so the first sign-in
+of every boot finds its kept machine notices of another start, and
+drops them (a live one would never be withdrawn, since no source of the
+new start knows its number). What it may not do is say the hub started
+again: until 2026-12-12 it did, on the Pi, of a hub up since the boot.
+The store tells the two apart (`Store.meetHub`): a cursor met at the
+hub in this run of the service and then answered with another nonce is
+a hub *started again*; one only read from the history is of *an earlier
+start* (an earlier boot, or a restart nobody watched: the store cannot
+tell which, and its line does not say). The noticehub drill's fourth
+session, alice's after the hub's restart with nobody signed in, is that
+case. When the hub is started again every
 end of the old one is dead, and two paths bring them back, both through
 init, which alone may introduce:
 

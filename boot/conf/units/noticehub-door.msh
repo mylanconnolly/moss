@@ -4,7 +4,7 @@
 # (to read every row), a network view (so the network service starts
 # and says it is connected), this init (to start a unit that fails, and
 # to be introduced to the hub again after stopping it), and the session
-# manager, through which it signs in alice twice and bob once.
+# manager, through which it signs in alice, alice, bob and alice.
 # Essential: when it is done, the boot is.
 {
   image:     mshrun

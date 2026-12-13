@@ -700,6 +700,10 @@ pub const Store = struct {
     /// kept here so the history keeps them).
     hub_nonce: u64 = 0,
     hub_serial: u64 = 0,
+    /// The hub has answered with `hub_nonce` since this store was made:
+    /// the cursor is not only the history's word. Never kept: a store
+    /// read back from the file has not met the hub (`meetHub`).
+    hub_met: bool = false,
 
     pub fn find(s: *Store, id: u64) ?*Notice {
         for (s.notices[0..s.n]) |*n| if (n.id == id) return n;
@@ -1049,6 +1053,37 @@ pub const Store = struct {
         }
         if (k > 0) s.serial += 1;
         return k;
+    }
+
+    /// What a look at the hub found of its start (`meetHub`).
+    pub const HubStart = enum {
+        /// The start the cursor names: read on from it.
+        same,
+        /// The first hub this store has a cursor for (a history without
+        /// one, or none): nothing was held of another.
+        first,
+        /// Another start than the one this store met: the hub was
+        /// started again while it was watched.
+        restarted,
+        /// Another start than the one the history named, before this
+        /// store met any: an earlier boot's hub (its rows do not outlive
+        /// a boot), or one started again while nobody was watching.
+        /// Which, the store cannot tell, and does not say.
+        earlier,
+    };
+
+    /// The hub answered `changes` with `nonce`. Another start than the
+    /// cursor's drops every machine notice held (`dropMachine`) and puts
+    /// the cursor at 0 of the new one; `dropped` is how many went.
+    pub fn meetHub(s: *Store, nonce: u64) struct { start: HubStart, dropped: usize } {
+        const met = s.hub_met;
+        s.hub_met = true;
+        if (nonce == s.hub_nonce) return .{ .start = .same, .dropped = 0 };
+        const start: HubStart = if (s.hub_nonce == 0) .first else if (met) .restarted else .earlier;
+        const k = s.dropMachine();
+        s.hub_nonce = nonce;
+        s.hub_serial = 0;
+        return .{ .start = start, .dropped = k };
     }
 
     /// Another start of the hub: every machine notice goes, in any
@@ -1888,9 +1923,31 @@ test "machine notices: taken once, replaced by key, cleared when withdrawn, drop
     try testing.expectEqual(@as(u64, 99), back.hub_nonce);
     try testing.expectEqual(@as(u64, 7), back.hub_serial);
     try testing.expectEqual(@as(u64, 7), back.find(id).?.hub);
-    // A new start of the hub: every machine notice goes, the app's stays.
-    try testing.expectEqual(@as(usize, 2), back.dropMachine());
+    // Read back, the cursor is the history's word: the hub's start it
+    // names has not been met. The same start (this service started again
+    // while the hub ran on) keeps everything.
+    try testing.expect(!back.hub_met);
+    var same = back;
+    try testing.expectEqual(Store.HubStart.same, same.meetHub(99).start);
+    try testing.expectEqual(back.n, same.n);
+    try testing.expectEqual(@as(u64, 7), same.hub_serial);
+    // Another start before any was met: the history's is an earlier one
+    // (an earlier boot's hub, on the Pi on 2026-12-12), not a hub seen
+    // starting again. Every machine notice goes, the app's stays.
+    const kept = back.meetHub(123);
+    try testing.expectEqual(Store.HubStart.earlier, kept.start);
+    try testing.expectEqual(@as(usize, 2), kept.dropped);
     try testing.expectEqual(@as(usize, 1), back.n);
+    try testing.expectEqual(@as(u64, 123), back.hub_nonce);
+    try testing.expectEqual(@as(u64, 0), back.hub_serial);
+    try testing.expect(back.hub_met);
+    // Met, and then another start: that one was started again.
+    try testing.expectEqual(Store.HubStart.same, back.meetHub(123).start);
+    try testing.expectEqual(Store.HubStart.restarted, back.meetHub(124).start);
+    // A store with no cursor meets its first hub.
+    var fresh: Store = .{};
+    try testing.expectEqual(Store.HubStart.first, fresh.meetHub(5).start);
+    try testing.expectEqual(Store.HubStart.restarted, fresh.meetHub(6).start);
     // An app's notice cannot claim a hub number in a file.
     const forged = try std.mem.replaceOwned(u8, a, out.items, "hub: 0", "hub: 4");
     try testing.expectError(error.Invalid, back.load(try it.parseData(forged)));

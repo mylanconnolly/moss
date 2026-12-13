@@ -7,7 +7,10 @@
 # alice's first session (do not disturb off, the administrators' notice
 # there): the whole exercise, ending with do not disturb on. Her second
 # (do not disturb on): what the first left and what changed while she
-# was away. bob's (no administrators' notice may ever reach it): look.
+# was away; it ends muting the network's notices, which is how her third
+# knows itself. bob's (no administrators' notice may ever reach it):
+# look. alice's third, after the hub was started again with nobody
+# signed in: what her history kept is of the hub's last start, and goes.
 
 def machine [] {
   notice-rows | filter { $it.origin.kind == "system" }
@@ -104,6 +107,7 @@ def look-back [] {
   expect "the one she dismissed stays dismissed" (not (has "A quiet one"))
   expect "the administrators' notice is still here" (has "Administrators see this")
   notice-quiet off
+  notice-mute "net"
   sleep 3000
   log "hubcheck: done"
 }
@@ -120,6 +124,19 @@ def bob [] {
   log "hubcheck: done"
 }
 
+def after-restart [] {
+  # Her history's list is there at once, from the hub's last start; the
+  # first look at the new start drops it and reads afresh.
+  match (wait-for "After a restart" 30) {
+    nothing => (log "hubcheck: FAIL alice's third session never heard from the hub started again")
+    $r => (log ("hubcheck: alice after the restart sees " + (line $r)))
+  }
+  expect "alice after the restart sees nothing of the hub's last start" ((not (has "A critical one")) and (not (has "Administrators see this")))
+  expect "alice after the restart sees the new start's notice for administrators" (has "For administrators, again")
+  sleep 3000
+  log "hubcheck: done"
+}
+
 # The machine notices come within a tick or two of the session's start,
 # all of them at once: wait for the first (or half a minute).
 let w = 0
@@ -131,8 +148,11 @@ let p = (notice-prefs)
 log ("hubcheck: a session, quiet " + (str $p.quiet) + ", " + (str (len (machine))) + " machine notices")
 match $p.quiet {
   true => (look-back)
-  _ => (match (has "Administrators see this") {
-      true => (exercise)
-      _ => (bob)
+  _ => (match ((len $p.muted) > 0) {
+      true => (after-restart)
+      _ => (match (has "Administrators see this") {
+          true => (exercise)
+          _ => (bob)
+        })
     })
 }

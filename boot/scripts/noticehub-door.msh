@@ -1,8 +1,9 @@
 # The machine notice hub drill's front door (profile noticehub): a
 # system unit that posts to the hub as itself, reads every row through
-# the issuer end, and signs in three graphical sessions in a row (alice,
-# alice again, bob), each ended by its drill unit (hubcheck). Lines the
-# runner reads say what it did and found; ": FAIL" fails the drill.
+# the issuer end, and signs in four graphical sessions in a row (alice,
+# alice again, bob, alice once more), each ended by its drill unit
+# (hubcheck). Lines the runner reads say what it did and found; ": FAIL"
+# fails the drill.
 
 def ok-of [what, r] {
   match $r {
@@ -77,4 +78,10 @@ let again = (ok-of "a notice after the hub started again" (hub-send "After a res
 log ("noticehub-door: posted after the hub started again: #" + (str $again))
 let a6 = (ok-of "a notice for administrators, again" (hub-send "For administrators, again" "Still not for bob" { key: "admins2", audience: "admins" }))
 session "bob" "bob-pass"
+
+# alice again: her history is of the hub's last start, which her
+# session's service never saw end (so it may not say the hub started
+# again: on a new boot's first sign-in, nothing did). It drops what it
+# kept of that start and reads the new one.
+session "alice" "alice-pass"
 log "noticehub-door: done"

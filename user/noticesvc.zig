@@ -930,15 +930,20 @@ fn hubSync() void {
         else => return,
     };
     var feed: hub.Feed = .{ .nonce = store.hub_nonce, .serial = store.hub_serial };
-    switch (feed.observe(st.nonce, st.serial)) {
+    const step = feed.observe(st.nonce, st.serial);
+    // Which start of the hub the cursor was of, and what this service
+    // knows of it: a cursor read from the history and never met here
+    // is of an earlier start, which is not a hub seen starting again
+    // (a new boot's hub, every time a user first signs in).
+    const met = store.meetHub(st.nonce);
+    switch (met.start) {
+        .same, .first => {},
+        .restarted => logf("noticesvc: the machine's notice hub started again; {d} machine notices dropped, reading afresh", .{met.dropped}),
+        .earlier => if (met.dropped > 0) logf("noticesvc: {d} machine notices kept from an earlier start of the hub dropped, reading afresh", .{met.dropped}),
+    }
+    switch (step) {
         .none => return,
-        .reset => {
-            const k = store.dropMachine();
-            if (store.hub_nonce != 0) logf("noticesvc: the machine's notice hub started again; {d} machine notices dropped, reading afresh", .{k});
-            store.hub_nonce = feed.nonce;
-            store.hub_serial = 0;
-            dirty = true;
-        },
+        .reset => dirty = true,
         .read => {},
     }
     const text = hubclient.rows(&sub, feed.serial) orelse {
