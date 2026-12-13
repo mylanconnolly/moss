@@ -566,7 +566,11 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   missing log forever). Two runs on one machine need a lane each but
   one (`-Dlane=N`); the runner refuses to start when a port of its slots
   is already listened on, and a drill refuses the same before its QEMU
-  starts.
+  starts. A lane takes `-Dcopies=K` too (up to 6, lanes 1 to 9): copy
+  0 is `zig-out/soak/laneN`, copy k `zig-out/soak/laneN-k`, each with
+  slots of its own. Before 2026-12-12 every copy of a lane was given
+  `laneN` and the same slots, so `-Dlane=5 -Dcopies=3` ran one copy
+  and failed on `ln: File exists`.
 - A kernel fault dump prints the top 0x120 bytes of the current thread's
   stack after the registers. An SPSR-looking word (`0x60000345`) there,
   or a stack pointer below the thread's stack, is a stack overflow — a
@@ -718,6 +722,20 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   same message twice is not the same cause twice: on 2026-11-30 one
   drill name hid a scheduler deadlock and a test race, and fixing the
   first only unmasked the second.
+- **A runner waits for the line it reads, never for the line before
+  it.** A guest logs one thing as several lines, and between two of
+  them it can be put off for milliseconds under load; reading the
+  log "now that the first line is in" finds the rest only when some
+  sleep happened to cover the gap (the `notices` drill's `find a row
+  of the list`, 2026-12-12: the passes that took a picture first never
+  failed). Wait for the line itself, and for the whole of it
+  (`noticesWaitFrom` only answers once a newline follows): the serial
+  reaches the file a byte at a time. To prove such a race, widen the
+  guest's gap with a sleep and watch the old runner fail at once. The
+  same goes for a click: wait until nothing lies over the place, not
+  only until the target says where it is. A banner on its way out
+  still takes the press (`comp: press queued surface=N` names whose
+  surface got it).
 - **Never wait without bound on another core while holding a lock
   with interrupts masked** — that core may be waiting on you, the same
   way (the scheduler's `switching` wait, 2026-11-30). Spin briefly,

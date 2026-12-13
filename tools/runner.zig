@@ -597,12 +597,24 @@ fn runCopies(argv: []const []const u8, copies: u16, lane: u16) !u8 {
         \\done
         \\cd "$d"; exec "$@"
     ;
+    // A lane's copies (`--lane N --copies K`) are copies of their own:
+    // until 2026-12-12 every one of them was handed `laneN` and the
+    // lane's slots, and they raced each other's `rm -rf` and `ln` and
+    // ports, so one ran and the run failed. Copy 0 keeps the lane's
+    // slots (block 16 + N); copy k > 0 has block 33 + 5(N - 1) + k - 1,
+    // past every lane's first (17..32) and plain copies' (0..15), up to
+    // six copies for each of lanes 1 to 9: the far ports end at 32767,
+    // which is block 79.
+    if (lane > 0 and copies > 1 and (copies > 6 or lane > 9)) {
+        std.debug.print("runner: a lane runs at most 6 copies, and only lanes 1 to 9 have room for more than one (the ports would pass 32767)\n", .{});
+        return 1;
+    }
     const started = Io.Clock.awake.now(io);
     const kids = try gpa.alloc(?std.process.Child, copies);
     for (kids, 0..) |*kid, k| {
         var args: std.ArrayList([]const u8) = .empty;
-        const dir = if (lane > 0) try std.fmt.allocPrint(gpa, "lane{d}", .{lane}) else try std.fmt.allocPrint(gpa, "{d}", .{k});
-        const base = if (lane > 0) (16 + lane) * max_jobs else k * max_jobs;
+        const dir = if (lane > 0 and k == 0) try std.fmt.allocPrint(gpa, "lane{d}", .{lane}) else if (lane > 0) try std.fmt.allocPrint(gpa, "lane{d}-{d}", .{ lane, k }) else try std.fmt.allocPrint(gpa, "{d}", .{k});
+        const base = if (lane > 0 and k == 0) (16 + lane) * max_jobs else if (lane > 0) (33 + 5 * (lane - 1) + @as(u16, @intCast(k)) - 1) * max_jobs else @as(u16, @intCast(k)) * max_jobs;
         try args.appendSlice(gpa, &.{ "sh", "-c", farm, "sh", dir, argv[0] });
         try args.appendSlice(gpa, &.{ "--slot-base", try std.fmt.allocPrint(gpa, "{d}", .{base}) });
         var a: usize = 1;
@@ -626,14 +638,17 @@ fn runCopies(argv: []const []const u8, copies: u16, lane: u16) !u8 {
         } else false;
         if (!ok) {
             failed += 1;
-            if (lane == 0) std.debug.print("copies: copy {d} FAILED (its logs: zig-out/soak/{d}/zig-out/check)\n", .{ k, k });
+            if (lane == 0) {
+                std.debug.print("copies: copy {d} FAILED (its logs: zig-out/soak/{d}/zig-out/check)\n", .{ k, k });
+            } else if (k == 0) {
+                std.debug.print("lane {d}: its logs are in zig-out/soak/lane{d}/zig-out/check\n", .{ lane, lane });
+            } else {
+                std.debug.print("lane {d}: copy {d} FAILED (its logs: zig-out/soak/lane{d}-{d}/zig-out/check)\n", .{ lane, k, lane, k });
+            }
         }
     }
     const wall = started.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
-    if (lane > 0) {
-        if (failed != 0) std.debug.print("lane {d}: its logs are in zig-out/soak/lane{d}/zig-out/check\n", .{ lane, lane });
-        return @intFromBool(failed != 0);
-    }
+    if (lane > 0) return @intFromBool(failed != 0);
     if (failed == 0) {
         std.debug.print("copies: all {d} passed ({d}s wall)\n", .{ copies, @divTrunc(wall, 1000) });
         return 0;
@@ -5065,7 +5080,10 @@ fn readLogOwned(path: []const u8) ?[]u8 {
     return raw[0 .. n - skip];
 }
 
-/// The index of `needle` at or after `from`, waited for.
+/// The index of `needle` at or after `from`, waited for, in a whole
+/// line: the guest's serial reaches the file a byte at a time, so a
+/// line read as it is being written ends short, and the numbers a
+/// caller parses out of it would be cut off too.
 fn noticesWaitFrom(spec: Spec, log_path: []const u8, polls: *u64, from: usize, needle: []const u8, why: []const u8) !?usize {
     var n: u64 = 0;
     while (true) {
@@ -5080,7 +5098,9 @@ fn noticesWaitFrom(spec: Spec, log_path: []const u8, polls: *u64, from: usize, n
             continue;
         };
         defer gpa.free(content);
-        if (from <= content.len) if (std.mem.indexOfPos(u8, content, from, needle)) |at| return at;
+        if (from <= content.len) if (std.mem.indexOfPos(u8, content, from, needle)) |at| {
+            if (std.mem.indexOfScalarPos(u8, content, at, '\n') != null) return at;
+        };
         if (std.mem.indexOf(u8, content, ": FAIL") != null) {
             _ = sfail(spec, log_path, "a drill unit reported FAIL");
             return null;
@@ -5169,8 +5189,14 @@ fn noticesBarPass(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, pass: 
         var pb: [64]u8 = undefined;
         _ = q.screendump(std.fmt.bufPrint(&pb, check_dir ++ "/notices-list-{s}x.ppm", .{scale}) catch return false);
     }
+    // The list logs its place, then Clear all, then each row, one line
+    // at a time: its rows are waited for, not looked for in the log as
+    // it stood when the first line came (2026-12-12: bob's passes take
+    // no picture, so nothing slept here; under the gate's load the bar
+    // was put off 7 ms after `list open`, and the log was read with
+    // Clear all in it and no row yet).
+    const row = try noticesWaitFrom(spec, log_path, polls, open, "topbar: list #", "the open list logged no row") orelse return false;
     content = readLog(log_path);
-    const row = std.mem.indexOfPos(u8, content, open, "topbar: list #") orelse return sfail(spec, log_path, "find a row of the list");
     const row_id_end = std.mem.indexOfScalarPos(u8, content, row + "topbar: list #".len, ' ') orelse return false;
     const clear_at = noticesPairAfter(content, row, " clear ") orelse return sfail(spec, log_path, "parse a row's clear control");
     if (!clickScanout(q, clear_at[0], clear_at[1])) return sfail(spec, log_path, "click a row's clear control");
@@ -5312,6 +5338,13 @@ fn noticePrefsDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // and prefcheck muted, and the bar follows.
     if (!try waitLogN(log_path, "prefcheck: settings at 1.5", 1, "the drill did not open Settings", spec, polls)) return false;
     const opened = std.mem.indexOf(u8, readLog(log_path), "prefcheck: settings at 1.5").?;
+    // The loud notice's banner lies over Settings' tabs (769,63 496x142
+    // at 1.5, the Notifications tab at 848,151) until the bar has seen
+    // prefcheck clear it: a click before that is the banner's, and it
+    // goes with the banner (2026-12-12, x86_64 under load: the press
+    // queued for the banner's surface the millisecond it hid, and
+    // Settings never had it).
+    _ = try noticesWaitFrom(spec, log_path, polls, 0, std.fmt.bufPrint(&kb, "topbar: banner #{d} hidden", .{lid}) catch unreachable, "the loud notice's banner did not go when prefcheck cleared it") orelse return false;
     if (!try noticePrefsSettings(spec, log_path, polls, &q, "1.5", opened)) return false;
     const by_settings = [_]NStep{
         .{ .line = "prefcheck: Settings turned do not disturb on", .why = "Settings' switch did not turn do not disturb on" },
@@ -5378,8 +5411,13 @@ fn noticePrefsDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const fin = try noticesWaitFrom(spec, log_path, polls, 0, "msh: a long command ended unwatched (", "a long command in an unfocused Terminal posted no notice") orelse return false;
     content = readLog(log_path);
     const fid = idAfter(content[fin..], "notice #") orelse return sfail(spec, log_path, "parse the Terminal's notice id");
+    // The service's line is a domain of its own's, a line either side
+    // of the shell's: waited for, not looked for in the log as the
+    // shell's line left it (2026-12-12, x86_64 under load: read 1 ms
+    // before it came).
+    _ = try noticesWaitFrom(spec, log_path, polls, 0, std.fmt.bufPrint(&kb, "noticesvc: #{d} from terminal (normal", .{fid}) catch unreachable, "the Terminal's notice was not stamped terminal") orelse return false;
+    content = readLog(log_path);
     if (countOccurrences(content, "noticesvc: #") != before + 1) return sfail(spec, log_path, "the Terminal posted other than one notice for the two commands");
-    if (std.mem.indexOf(u8, content, std.fmt.bufPrint(&kb, "noticesvc: #{d} from terminal (normal", .{fid}) catch unreachable) == null) return sfail(spec, log_path, "the Terminal's notice was not stamped terminal");
     const banner = try noticesWaitFrom(spec, log_path, polls, 0, std.fmt.bufPrint(&kb, "topbar: banner #{d} close ", .{fid}) catch unreachable, "the Terminal's notice showed no banner") orelse return false;
     content = readLog(log_path);
     const body_at = noticesPairAfter(content, banner, " body ") orelse return sfail(spec, log_path, "parse the Terminal banner's body");

@@ -8584,6 +8584,19 @@ let either go, and the notices drill's long log, polled beside it, ran
 the runner short until a read came back empty. The raw copy is freed
 now, and the notices drill's polling reads free their own.
 
+And `find a row of the list` (2026-12-12, twice in a row in the whole
+gate, never alone): the bar logs the open list as five lines, its place,
+Clear all, Do not disturb, then a line per row, and the runner waited
+for the first and looked for a row in the log as it then stood. Passes
+1 and 2 take a picture first and so slept 300 ms; bob's passes take
+none, and under load the bar was put off between two lines (7 ms
+between `list open` and `list clear-all` in the failing log, which
+ends there, with no row). Made certain by a 200 ms sleep in the bar
+between those lines: the old runner failed at once on bob's first pass,
+the same way. The rows are waited for now, and `noticesWaitFrom` only
+answers with a whole line, since the serial reaches the file a byte at
+a time and a line cut short would cut a parsed place short with it.
+
 ### Notices: do not disturb, muting, and the Terminal's long command (as built, 2026-12-10)
 
 Round 3 of the notification system: preferences, and the first notice
@@ -8729,6 +8742,15 @@ manager had the default 1 MB of kernel memory, measured with `ps` at
 968 KB used before this round and 976 after (each session's init one
 page-table page more, from the larger tables of tags), and the child
 needs about 50. The manager's unit now says `kobj: 2mb`.
+
+Two races in the runner, both found on 2026-12-12 under load on x86_64
+while chasing `notices`' (above): the Terminal's notice was looked for
+in the log the moment the shell said it had posted it, and the
+service's line came a millisecond later; and Settings' Notifications
+tab was clicked while prefcheck's loud banner, already cleared, still
+lay over it (the bar hid it the same millisecond, and the press went
+with the banner's surface). The runner waits for the service's line
+and for the banner's `hidden` now.
 
 Not built (later rounds): quiet hours on a schedule; a hub for the
 machine's own notices (round 4, below); notices across the fabric;
