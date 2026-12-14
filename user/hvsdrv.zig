@@ -267,6 +267,12 @@ fn sayf(comptime fmt: []const u8, args: anytype) void {
     _ = if (standing) usys.debug(glog, text) else usys.log(glog, text);
 }
 
+/// A line said at the ordinary level whatever the display's standing.
+fn logf(comptime fmt: []const u8, args: anytype) void {
+    var line: [usys.log_line_max]u8 = undefined;
+    _ = usys.log(glog, fmtLine(&line, fmt, args));
+}
+
 fn warnf(comptime fmt: []const u8, args: anytype) void {
     var line: [usys.log_line_max]u8 = undefined;
     _ = usys.warn(glog, fmtLine(&line, fmt, args));
@@ -602,7 +608,7 @@ fn clockLine(span_ms: u64) void {
     const per_us = fclock.period * 1_000_000 / hz;
     const avg = if (fclock.late_count == 0) 0 else fclock.late_sum / fclock.late_count * 1_000_000 / hz;
     const mx = fclock.late_max * 1_000_000 / hz;
-    sayf("hvs: frame clock: period {d}.{d:0>3} ms (over {d} frames); interrupts handled avg/max {d}/{d} us after the blank's estimate; {d} asks in {d}.{d} s, {d} pending ({d} woke the interrupt); {d} spans", .{ per_us / 1000, per_us % 1000, fclock.period_base, avg, mx, clock_asks, span_ms / 1000, span_ms % 1000 / 100, clock_pending, clock_woke, fclock.spans });
+    logf("hvs: frame clock: period {d}.{d:0>3} ms (over {d} frames); interrupts handled avg/max {d}/{d} us after the blank's estimate; {d} asks in {d}.{d} s, {d} pending ({d} woke the interrupt); {d} spans", .{ per_us / 1000, per_us % 1000, fclock.period_base, avg, mx, clock_asks, span_ms / 1000, span_ms % 1000 / 100, clock_pending, clock_woke, fclock.spans });
     fclock.late_sum = 0;
     fclock.late_max = 0;
     fclock.late_count = 0;
@@ -2084,7 +2090,11 @@ fn statsLine(force: bool) void {
     const span = now -| stats_since_ms;
     // Standing: the five-second lines only under `debug=`; one summary
     // at a long interval otherwise (and at a revert, `force`).
-    if (standing and !usys.debugOn()) return standingSummary(force, now, span);
+    // A trial that stands (the late present, the interrupt's sleep) says
+    // them too: it is run to be compared, and `debug=` brings a line a
+    // frame from every program that draws, which pushed the boot's own
+    // lines out of the owner's terminal (2026-12-14).
+    if (standing and !usys.debugOn() and !(clock_mode or sleep_mode)) return standingSummary(force, now, span);
     if (!force and span < stats_every_ms) return;
     const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
     // The interrupt's sleep and the frame clock, each its own line.

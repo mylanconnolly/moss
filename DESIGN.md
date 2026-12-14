@@ -11965,8 +11965,9 @@ late as is safe before the blank that will take it.
   frame no worse than before), and the sleep changes the standing
   display's interrupt path, whose failure reverts the boot to the
   firmware's picture. What would justify making both the default (one
-  line: hvsflip.msh's arg to 14400), from a `try=hvslate
-  debug=gfx,hvslate` boot set beside a `debug=gfx,hvsflip` one: in
+  line: hvsflip.msh's arg to 14400), from a `try=hvslate`
+  boot (it says its costs every five seconds without a `debug=`) set
+  beside a `debug=gpusvc,hvsflip` one: in
   `gpu: flips: paced:` nearly every present made (missed under 1 in
   100 once the first few seconds are past, none `by 2+ frames`), the
   margin settling at 4 ms or less; `asked to shown` average about 10 ms

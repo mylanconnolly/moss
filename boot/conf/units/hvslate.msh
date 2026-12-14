@@ -20,9 +20,11 @@
 #   boot-flags-next "try=hvslate"
 #   power restart
 # then the boot after is hvsflip's again. Its lines are hvsflip's quiet
-# set; the costs' lines (gpu: flips:, hvs: flips:, hvs: vblank:, the new
-# gpu: flips: paced: and hvs: vblank sleep: and hvs: frame clock:) are
-# said with `debug=gfx,hvslate` in the same boot-flags-next.
+# set and, every five seconds while something is shown, the costs'
+# (gpu: flips:, hvs: flips:, hvs: vblank:, and the new gpu: flips:
+# paced:, hvs: vblank sleep: and hvs: frame clock:): eight lines, with
+# no `debug=`, so a whole run fits a terminal's scrollback. Each sleep
+# and wake is a line of its own only with `debug=hvslate`.
 {
   image:      hvsdrv
   arg:        14400

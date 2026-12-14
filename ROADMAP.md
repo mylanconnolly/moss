@@ -757,15 +757,17 @@ design below is part of each stage, not an extra).
     and `margin` say how big it is. A margin pinned at 8 ms with misses
     going on would mean `lptrs` is taken well before VFP_START (the
     "which bit" question above).
-  - **For the run, at the serial shell:** `boot-flags-next "try=hvslate
-    debug=gfx,hvslate"`, `power restart`; idle 10 s, drag Settings 10
+  - **For the run, at the serial shell:** `boot-flags-next "try=hvslate"`
+    (no `debug=`: the trial says its costs itself, eight lines every
+    five seconds; `debug=gfx` was a line a frame from every program and
+    pushed the boot out of the scrollback, 2026-12-14), `power restart`; idle 10 s, drag Settings 10
     s, idle 10 s, type a line in a terminal. Send every `gpu: flips:`
     line (with the new `gpu: flips: paced:`), every `gpu: flips: a
     window dragged:` line, the `gpu: presents timed to the frame` line
     and any `gpu: a present timed to the frame missed its blank`, every
     `hvs: vblank:`, `hvs: vblank sleep:` and `hvs: frame clock:` line,
     `hvs: confirmed`, and any `STANDING DISPLAY` line. Then the same
-    with `boot-flags-next "debug=gfx,hvsflip"` (the standing display as
+    with `boot-flags-next "debug=gpusvc,hvsflip"` (the standing display as
     it is) for the comparison. It worked if: `paced:` shows nearly all
     presents `made the blank` (missed under 1 in 100 after the first
     seconds, none `by 2+ frames`) with the margin at 4 ms or less;
