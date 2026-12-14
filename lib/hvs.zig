@@ -3294,6 +3294,9 @@ pub fn Flipper(comptime Bus: type) type {
             len: usize = 0,
             lines: u32 = 0,
             left_out: u32 = 0,
+            /// Said whatever the level: the words of a doubt that ends the
+            /// display's run are the evidence, not a debugging aid.
+            loud: bool = false,
             const max_lines = 5;
 
             fn add(l: *Lines, f: *Self, comptime fmt: []const u8, args: anytype) void {
@@ -3318,7 +3321,7 @@ pub fn Flipper(comptime Bus: type) type {
             }
             fn flush(l: *Lines, f: *Self) void {
                 if (l.len == 0) return;
-                f.bus.say("hvs: {s}", .{l.buf[0..l.len]});
+                if (l.loud) f.bus.urgent("hvs: {s}", .{l.buf[0..l.len]}) else f.bus.say("hvs: {s}", .{l.buf[0..l.len]});
                 l.lines += 1;
                 l.len = 0;
             }
@@ -3412,7 +3415,7 @@ pub fn Flipper(comptime Bus: type) type {
             }
             f.foreign_changed = true;
             f.bus.urgent("hvs: LIST MEMORY THIS DRIVER DOES NOT OWN CHANGED " ++ when ++ ": {d} words of 0..{d} and the live list at {d}..{d}; putting them back as they were", .{ count, guard_low - 1, f.a.head, f.a.head + f.a.n });
-            var l: Lines = .{};
+            var l: Lines = .{ .loud = true };
             for (g.idx[0..g.len], 0..) |w, k| {
                 if (changed[k]) l.add(f, " {d} was {x:0>8} now {x:0>8};", .{ w, g.val[k], now[k] });
             }
