@@ -392,6 +392,21 @@ path as a fault. The first-boot setup's own retry (`restart: { max:
 builtins whose input rules stop the line (`user-add`'s lengths are
 caught by the Users app's `try`; others not audited one by one).
 
+**The world's scripts: right-to-left text (2026-12-15).** The user
+wants moss to display the world's languages. Landed: the Unicode
+Bidirectional Algorithm as a library, `lib/bidi.zig` (Landed: "The
+bidirectional algorithm, as a library"), every case of both UCD 18.0.0
+conformance files agreeing. Open, in order: (1) **integration** into
+the web engine's inline layout (a paragraph string with `unicode-bidi`/
+`direction` mapped to controls, shaping split at level boundaries, a
+line's runs placed in display order) and into the line editor (visual
+Left/Right, a caret bias, selection pieces), with mirroring at draw
+time — DESIGN, "Bidirectional text: the algorithm as a library", says
+where each call goes; (2) Arabic joining forms (ArabicShaping.txt is
+installed; nothing shapes yet) and keeping a base with its marks when
+a run is drawn backwards (L3); (3) faces with Hebrew and Arabic glyphs
+in the font service; (4) grapheme-cluster caret stops.
+
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
 keys (Shift Cmd N, F2, Delete, Backspace/Alt Up, arrows, Enter). Not
@@ -6587,6 +6602,28 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The bidirectional algorithm, as a library (2026-12-15).** The
+  first piece of right-to-left support: `lib/bidi.zig`, UAX #9 at the
+  system UCD's 18.0.0 — P2–P3 with `ltr|rtl|auto`, X1–X10 to depth 125,
+  W1–W7, N0 with canonical bracket equivalents, N1–N2, I1–I2, L1 per
+  line, L2 as visual runs, L4 as `displayCodepoint` — over UTF-8 with
+  byte offsets and a level per byte, because the line editor and the
+  web engine both hold UTF-8 and byte positions. Lines are cut after
+  resolving (a paragraph resolved once, each line's L1 and runs
+  separately); a `Line` maps code points between logical and display
+  order, a caret (offset and bias) to a display edge and back, moves it
+  visually, and splits a logical selection into display pieces. The
+  caller owns every output; scratch is an allocator parameter, freed
+  before `resolve` returns; lines never allocate. Text with no RTL or
+  formatting character is one scan and a memset. Tables by `zig build
+  ucdgen -- bidi` from `/usr/share/unicode-data`: 10,520 bytes.
+  `BidiTest.txt` 770241/770241 and `BidiCharacterTest.txt` 91707/91707
+  agree (the second through the UTF-8 API). The one bug the suite found:
+  I1–I2 applied per sequence raised the levels X10 reads for the next
+  sequence's `sos`/`eos`. Not integrated anywhere yet (Open: "The
+  world's scripts"). DESIGN, "Bidirectional text: the algorithm as a
+  library".
 
 - ✅ **The browser tries HTTPS first (2026-12-15).** As Firefox and
   Chrome do: an address typed without a scheme, a link, a form's GET

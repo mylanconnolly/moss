@@ -16,6 +16,9 @@ pub const ui = @import("ui.zig");
 pub const brotli = @import("brotli.zig");
 pub const dns = @import("dns.zig");
 pub const fabcert = @import("fabcert.zig");
+/// The Unicode Bidirectional Algorithm (UAX #9): levels, visual runs,
+/// caret and selection maps for right-to-left text.
+pub const bidi = @import("bidi.zig");
 pub const font = @import("font.zig");
 pub const http = @import("http.zig");
 pub const json = @import("json.zig");
@@ -83,6 +86,7 @@ test {
     _ = brotli;
     _ = dns;
     _ = fabcert;
+    _ = bidi;
     _ = font;
     _ = http;
     _ = json;

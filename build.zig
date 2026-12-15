@@ -1859,13 +1859,15 @@ pub fn build(b: *std.Build) void {
     }
 
     // ucdgen: distill the Unicode Character Database (tools/fetch-ucd.sh)
-    // into lib/js/unicode.bin, the vendored tables the engine reads.
+    // into lib/js/unicode.bin, the vendored tables the engine reads;
+    // `zig build ucdgen -- bidi` writes lib/bidi_tables.zig (the
+    // bidirectional algorithm's) from the system's /usr/share/unicode-data.
     {
         const umod = b.createModule(.{ .root_source_file = b.path("tools/ucdgen.zig"), .target = host_target, .optimize = .ReleaseSafe });
         const uexe = b.addExecutable(.{ .name = "ucdgen", .root_module = umod });
         const urun = b.addRunArtifact(uexe);
         if (b.args) |args| urun.addArgs(args);
-        b.step("ucdgen", "Regenerate lib/js/unicode.bin from tools/testdata/ucd").dependOn(&urun.step);
+        b.step("ucdgen", "Regenerate lib/js/unicode.bin from tools/testdata/ucd (`-- bidi`: lib/bidi_tables.zig)").dependOn(&urun.step);
     }
 
     // js: run JavaScript files on the host with the engine: `zig build js -- file.js`.

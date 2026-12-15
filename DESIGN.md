@@ -15430,6 +15430,179 @@ glyph. *Lesson:* the first real use of a widget in a new place is its
 test; the header had held a field for two rounds and nothing had put
 text in one long enough to see the cut.
 
+### Bidirectional text: the algorithm as a library (as built, 2026-12-15)
+
+moss could not show right-to-left text: Hebrew came out backwards and
+Arabic in the wrong order. The first piece of the world-scripts arc is
+`lib/bidi.zig`, the Unicode Bidirectional Algorithm (UAX #9) at the
+version of the system's UCD, **18.0.0**, as a pure library: nothing in
+`lib/ui`, `lib/web`, the font service or an application calls it yet
+(integration is the next step, below).
+
+**What it implements.** P2–P3 with the base direction given or found
+(`Direction.ltr | rtl | auto`: HTML's `dir`, CSS `direction`); X1–X10
+(embeddings, overrides and isolates to depth 125, with the overflow
+counters); W1–W7; N0 (bracket pairs, BD16's 63-deep stack, matched by
+canonical equivalence so U+2329 pairs with U+3009); N1–N2; I1–I2; L1
+per line; L2 as visual runs; L4 as data (`mirrorOf`,
+`displayCodepoint`). P1 is the caller's loop over `paragraphEnd` (CR LF
+is one separator). L3 is the renderer's (below).
+
+**Why UTF-8 and byte offsets.** Both callers hold UTF-8 and byte
+positions: the line editor (`lib/ui/text.zig`) keeps its buffer and
+caret as bytes on code-point boundaries, and the web engine's text is
+byte slices of DOM text. So `resolve` takes UTF-8 and writes one level
+*per byte* (each byte of a code point carries its level): a caller
+indexes levels with the offsets it already has, and every run is a
+byte range it can slice, measure and shape. The rules run over code
+points inside; `resolveClasses` / `resolveCodepoints` expose that level
+(the conformance suites use it, and a caller that has classes). Bad
+UTF-8 is one U+FFFD (ON) per byte, as the editor's own decoder does.
+
+**The API.**
+
+```zig
+pub fn resolve(gpa, text: []const u8, dir: Direction, levels: []Level) Error!Paragraph
+pub fn needsResolution(text: []const u8) bool        // the fast path's test
+pub fn firstStrong(text: []const u8) ?Direction      // P2–P3, isolates skipped
+pub fn paragraphEnd(text: []const u8, start: usize) usize   // P1
+Paragraph{ text, levels, base, simple }
+  .runEnd(start) usize            // logical same-level run: shape/measure per run
+  .line(start, end, levels_out, runs_out) Line      // L1 + L2, no allocation
+Line{ text, start, end, base, levels, runs }        // runs: display order, left to right
+  .cellCount() / .cellOf(offset) / .offsetOf(cell)  // logical <-> visual, per code point
+  .edgeOf(Caret) usize / .caretAt(edge) Caret       // caret <-> display edge (inverse pair)
+  .move(Caret, .left | .right) Caret                // visual caret movement
+  .selection(a, b, out) []Run                       // a logical selection as display pieces
+Caret{ offset, bias: .next | .prev }                // which side of a direction boundary
+pub fn visualRuns(levels, offset, out) []Run        // L2 over any level slice
+pub fn applyL1(classes, levels, base) void          // L1 over code points
+pub fn classOf(cp) Class / mirrorOf(cp) ?u21 / bracketOf(cp) ?Bracket
+pub fn displayCodepoint(cp, level) u21             // L4
+```
+
+A caret is a byte offset and a bias: at a direction boundary one
+logical offset is drawn in two places, and the bias says which
+character it belongs to (`next`: the one starting there; `prev`: the
+one ending there; a caret after typing has `prev`). Display edges are
+numbered 0 (left of the leftmost cell) to `cellCount()`; `caretAt`
+picks the character right of an edge (left of the last), so
+`edgeOf(caretAt(e)) == e` for every edge and `move` visits each edge
+once. A selection is logical (`[a, b)`), drawn as the visual runs
+clipped to it: one rectangle per piece, adjacent ones mergeable.
+
+**Memory.** The caller owns every output: the level buffer (one byte per
+text byte), the line's level and run buffers (`end - start` entries
+each always suffice). Resolving takes scratch from the allocator
+parameter, about 29 bytes per code point (code points, classes, the
+working types, matching-PDI links, the kept positions, level runs, one
+isolating run sequence at a time, bracket pairs), all freed before
+`resolve` returns; the line functions never allocate. BD16's stack and
+the embedding stack are fixed arrays (63 and 127 entries).
+
+**The fast path.** A paragraph with no R, AL, AN or explicit formatting
+character, in an LTR or auto paragraph, is one pass over its bytes and
+a `memset` of the levels to 0, with no allocation and no rule run;
+`Paragraph.simple` says so, and its lines are one level-0 run without a
+second look. The pass skips every byte below 0xD6 (ASCII, continuation
+bytes, leads below U+0580) and judges a three-byte lead by the 256-code-
+point block its first two bytes name (a 256-entry table built at
+comptime from the generated bounds), so Latin and CJK text never
+decode; only leads are judged, so a malformed sequence can cost a
+needless resolve but cannot hide a real RTL letter. Measured on the
+Framework (ReleaseFast): about 0.5–0.9 ns per byte for English, about
+2.7 ns per byte for CJK; the full algorithm on mixed Hebrew/Arabic/
+English text about 40–60 ns per byte. An RTL paragraph always runs the
+rules (Latin in it is level 2).
+
+**Tables.** `zig build ucdgen -- bidi [dir] [out]` (a mode of
+`tools/ucdgen.zig`) reads `extracted/DerivedBidiClass.txt` (its
+`@missing` lines give unassigned code points their block defaults: R
+for Hebrew's, AL for Arabic's, ET for the currency block),
+`BidiBrackets.txt`, `BidiMirroring.txt` and `UnicodeData.txt` (the
+brackets' canonical singletons) from `/usr/share/unicode-data` — the
+same directory the conformance files come from, so the two always
+agree on the version — and writes Zig source, `lib/bidi_tables.zig`:
+Bidi_Class as 1,272 maximal runs packed `start << 5 | class` in a u32
+(5,088 bytes, binary-searched, ASCII from a 128-entry comptime table);
+the fast path's set as 122 flip points (488 bytes); 130 paired brackets
+and 438 mirroring pairs as packed u64s (1,040 and 3,504 bytes); 2
+canonical bracket equivalents. **10,520 bytes of rodata** in all
+(`bidi.table_bytes`, asserted under 16 KB). Python's `unicodedata`
+(16.0.0 here) disagrees on three code points, U+1B3A, U+1B3C and
+U+1B42, which Unicode re-classed after 16.0; the tables follow the
+18.0.0 files. The JavaScript engine's `unicode.bin` stays at its own
+pinned 17.0.0 (test262's), from `tools/fetch-ucd.sh`.
+
+**Conformance.** The tests read `BidiTest.txt` and
+`BidiCharacterTest.txt` from `/usr/share/unicode-data` (or
+`tools/testdata/ucd`) and skip with a line saying so when neither has
+them:
+
+    bidi: 770241/770241 of BidiTest.txt agree (Unicode 18.0.0)
+    bidi: 91707/91707 of BidiCharacterTest.txt agree (Unicode 18.0.0)
+
+`BidiTest.txt` runs through `resolveClasses` (classes only, with L1
+over the whole line); `BidiCharacterTest.txt` through the UTF-8 API
+the callers will use — `resolve`, `Paragraph.line`, the levels read at
+each code point's first byte and the display order read back through
+`offsetOf`/`cellOf` — so the byte layer and the maps are checked by
+the same 91,707 cases. A failure is counted by rule family (isolates,
+embeddings, numbers, brackets, neutrals) for the report. Unit tests
+with readable cases sit beside them: Hebrew in English, English in
+Hebrew, numbers and punctuation at boundaries, brackets and mirroring,
+isolates, an RTL paragraph's trailing spaces across a line break,
+caret movement over a direction boundary, the cell maps and a
+selection's pieces, depth overflow, P1, bad UTF-8.
+
+*Lesson (the one real bug, which the suite found at once):* I1–I2 were
+applied as each isolating run sequence was resolved, and X10's `sos`
+and `eos` of the *next* sequence read its neighbour's level — by then
+raised. `AN RLE NSM` came out 2 2 2 instead of 2 x 1, among others. The explicit levels must stay as X1–X8 left them until
+every sequence has its types; I1–I2 now run once, after all of them.
+
+**For the integrators.** What each caller does, and what stays theirs:
+
+- *Inline layout (`lib/web/layout.zig`).* Per bidi paragraph (a block
+  container's inline content; css-writing-modes-3 §2.4 says what ends
+  one, including forced breaks), build one UTF-8 string of its text in
+  order, with U+FFFC for an atomic inline, and with the controls CSS
+  maps `unicode-bidi` and `direction` to inserted at element
+  boundaries (§2.4.2: `embed` → LRE/RLE … PDF; `isolate` → LRI/RLI …
+  PDI; `bidi-override` → LRO/RLO … PDF; `isolate-override` → LRI LRO …
+  PDF PDI (RLI RLO for rtl); `plaintext` → FSI … PDI; HTML's `<bdi>` and
+  `dir=auto` are `isolate` with the direction found as HTML says). Keep
+  a map from string offsets back to DOM text positions; the inserted
+  controls have none. Call `resolve` once, with the block's `direction`
+  as the base (`auto` for `unicode-bidi: plaintext`). Shape and measure
+  per `runEnd` run (split further at font and style changes: a shaped
+  run never crosses a level boundary), break lines in logical order on
+  those widths, then for each line call `Paragraph.line` and place the
+  line's runs left to right in `runs` order, each odd-level run's
+  content right to left. `text-align: start/end` follow the paragraph's
+  `base`.
+- *The line editor (`lib/ui/text.zig` and the widget that draws it).*
+  On each change, `resolve` the buffer (the field's direction, or
+  `auto`; a field may keep its last direction when `firstStrong` finds
+  none) and take the whole buffer as one line. Draw `runs`; hit-test a
+  click to a display edge and take `caretAt(edge)`; draw the caret at
+  `edgeOf(caret)`; Left/Right are `move` (visual), while
+  Backspace/Delete and word motion stay logical; the selection
+  highlights are `selection(low, high)` measured piece by piece. The
+  caret's bias is new state beside its offset. `simple` skips all of
+  it for the usual field.
+- *Theirs, not the library's.* Mirroring at draw time
+  (`displayCodepoint(cp, level)`, for each code point of an odd-level
+  run). Combining marks (L3): drawing an RTL run backwards must keep
+  each base and the marks after it together, base first; the unit to
+  reverse is a cluster, not a code point. Arabic's joining forms and
+  any shaping happen per run in logical order (ArabicShaping.txt is
+  installed; no shaper reads it yet). Caret stops should be grapheme
+  boundaries; the maps here are per code point, which is the editor's
+  unit today. Removed characters (BN, the embedding controls) get the
+  level of the character before them, so they never split a run; they
+  draw nothing.
+
 ## The web
 
 The browser arc (ROADMAP, "A web browser") begins here; each stage adds
