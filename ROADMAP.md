@@ -2290,20 +2290,29 @@ not fix, each verified by reading:
   proves the TLS-failure fallback, not a refused connect or a black
   hole (the 3 s bound is read, not drilled).
 
-- **Scrolling a page: what is left after 2026-12-15's pass** (DESIGN,
-  "Scrolling a page with a fixed or sticky box"). Each repainted rect
-  walks the whole layout — the painter keeps no subtree bounds to skip
-  by, so a band costs a third of a whole paint, not its share of the
-  pixels (subtree bounds belong in `lib/web/layout.zig`/`paint.zig`).
-  Three full-viewport copies a step remain (the page's kept rows, the
-  window's blit, the compositor's): a compositor that could scroll a
-  surface's rect in place would make them one. A rotated or scaled
-  pinned box, or a viewport-attached background, still paints whole; a
-  stuck sticky box is repainted each step though its pixels have not
-  moved on the screen. A scroll container's wheel still paints the
-  page whole. The Pi's own numbers are unread: its `webpage: scrolled`
-  lines on Wikipedia's main page at 1880×980 are the evidence to take
-  next.
+- **Scrolling a page: what is left after 2026-12-15's two passes**
+  (DESIGN, "Scrolling a page with a fixed or sticky box" and "Scrolling,
+  round two"). Three full-viewport copies a step remain (the page's
+  kept rows, the window's blit, the compositor's) and are now most of a
+  step's cost on the host: a compositor that could scroll a surface's
+  rect in place would make them one. A rotated or scaled pinned box, or
+  a viewport-attached background, still paints whole; a pinned box
+  inside a positioned, clipping, floated or translucent box, or under a
+  focus ring or a highlight, is repainted rather than kept; a kept pin
+  still repaints its 4 px edge each step. A hover on a page with
+  `:hover` rules restyles and lays out the whole page (Wikipedia: ~20 ms
+  on the host, of the order of 100 ms on the Pi) — outside a scroll now,
+  but every pointer move across the page still pays it: restyling only
+  the elements whose `:hover` match changed is the fix. A scroll
+  container's wheel still paints the page whole. Seen while testing
+  the inks, not changed: `layout.clipAncestor` clips an absolutely
+  positioned box by an overflow box between it and its containing
+  block and not by one above that block, which reads as the reverse of
+  CSS 2.1 §11.1.1 (the inks follow the painter either way).
+  Smooth scrolling waits for the Pi's numbers: its next `webpage:
+  scrolled` / `that scroll` lines on Wikipedia's main page (a step's
+  time, boxes entered, px kept, whole paints by size, events to the
+  app) say whether a step holds 60 fps.
 
 - **Web engine residuals from Wikipedia's portal (2026-12-15; DESIGN,
   "Wikipedia's portal, lower half").** Fixed that round: positioned

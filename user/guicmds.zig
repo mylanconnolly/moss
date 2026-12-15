@@ -372,6 +372,10 @@ fn logEvict(what: []const u8, old: []const u8, new: []const u8) void {
     _ = usys.warn(log_h, std.fmt.bufPrint(&lb, "gui: {s} {s} evicted for {s}", .{ what, old, new }) catch "gui: evicted");
 }
 var scroll_dirty = false;
+/// When a page's news was handed to `update`, and when `view` was done
+/// with it (cycles; 0: no page news this turn), for its `gui: action`.
+var page_event_began: u64 = 0;
+var page_event_viewed: u64 = 0;
 fn containsScroll(node: Value, id: []const u8) bool {
     if (node != .record) return false;
     const rec = node.record;
@@ -3477,8 +3481,16 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             };
         }
         if (action_len > 0) {
-            var line: [96]u8 = undefined;
-            _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: action {s}", .{action_id[0..action_len]}) catch "gui: action");
+            var line: [128]u8 = undefined;
+            // A page's news says what answering it cost: the app's
+            // `update` and `view`, then drawing and committing the window
+            // (on the Pi a hover a wheel notch made this the scroll's
+            // price, 2026-12-15).
+            if (page_event_began != 0) {
+                const hz = @max(usys.cycleHz() / 1_000_000, 1);
+                _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: action {s} (page news: script {d} us, drawn {d} us)", .{ action_id[0..action_len], (page_event_viewed -| page_event_began) / hz, (usys.cycles() -| page_event_viewed) / hz }) catch "gui: action");
+                page_event_began = 0;
+            } else _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: action {s}", .{action_id[0..action_len]}) catch "gui: action");
             action_len = 0;
         }
         if (scroll_dirty) {
@@ -4107,6 +4119,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             // sparingly, and the app logs how each ends).
             action_len = if (fired_download != null) 0 else @min(id.len, action_id.len);
             @memcpy(action_id[0..action_len], id[0..action_len]);
+            page_event_began = if (fired_page != null and remote_node == 0) usys.cycles() else 0;
             const ev = if (fired_page) |pe| try mkPageEvent(it, pe) else if (fired_download) |de| try mkDownloadEvent(it, de, wf.win_focused and !minimized) else if (fired_list) try mkListEvent(it, id, fired_row, fired_activated, fired_col) else try mkEvent(it, id);
             if (remote_node != 0) {
                 // The app runs on the fabric: ship the event, render the
@@ -4119,6 +4132,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             } else {
                 state = try callUpdate(it, update, state, ev);
                 tree = try it.callValue(view, &.{state}, null, null);
+                page_event_viewed = usys.cycles();
                 if (isDone(state)) break;
                 // A busy run is over (`again` answered, and the state no
                 // longer asks for it): what was typed and clicked while

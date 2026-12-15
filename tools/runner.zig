@@ -1939,10 +1939,31 @@ fn pageRect(content: []const u8, id: []const u8) ?[4]u32 {
 /// scrolls, pictures and tables) is wheeled down twenty notches over
 /// its text. The page says what the gesture cost on the idle after it
 /// (`webpage: scrolled …`, printed here: the drill's numbers for
-/// DESIGN's table), and no step may have been painted whole — a fixed
-/// or sticky box once made every step a whole paint. The sticky menu
+/// DESIGN's table), and no step may have been painted whole but for its
+/// size — a fixed or sticky box once made every step a whole paint. The
+/// pointer moves a little between notches, as a hand does: the moves
+/// are held until the scroll is over, so the app hears nothing in it
+/// (on the Pi a hover a notch redrew the window). The sticky menu
 /// must still be at the top of the page's rect, painted where it
 /// stuck, and the text beside it.
+/// The number just before `key` in a line ("3" in "… 3 painted whole").
+fn numberBefore(line: []const u8, key: []const u8) ?u64 {
+    const at = std.mem.indexOf(u8, line, key) orelse return null;
+    var start = at;
+    while (start > 0 and std.ascii.isDigit(line[start - 1])) start -= 1;
+    if (start == at) return null;
+    return std.fmt.parseInt(u64, line[start..at], 10) catch null;
+}
+
+/// The number just after `key` in a line.
+fn numberAfter(line: []const u8, key: []const u8) ?u64 {
+    const at = (std.mem.indexOf(u8, line, key) orelse return null) + key.len;
+    var end = at;
+    while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+    if (end == at) return null;
+    return std.fmt.parseInt(u64, line[at..end], 10) catch null;
+}
+
 fn browserScroll(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32) !bool {
     if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the long page");
     sleepMs(200);
@@ -1954,18 +1975,34 @@ fn browserScroll(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: 
     const r = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "parse the long page's rect");
     if (!moveScanout(q, r[0] + r[2] * 2 / 3, r[1] + r[3] / 2)) return false;
     sleepMs(1000); // the idle after the load: the pictures in view arrive
-    const said = countOccurrences(readLog(log_path), " painted whole");
-    for (0..20) |_| {
+    const said = countOccurrences(readLog(log_path), " pointer moves held");
+    const px = r[0] + r[2] * 2 / 3;
+    const py = r[1] + r[3] / 2;
+    for (0..20) |i| {
         if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
+        // A hand on the mouse moves it a little as it wheels: the page
+        // holds those moves until the scroll is over.
+        if (i % 4 == 1 and !moveScanout(q, px + @as(u32, @intCast(i % 3)) * 3, py + 2)) return false;
         sleepMs(40);
     }
     // The whole line: a log read mid-write ends early.
-    if (!try waitLogN(log_path, " painted whole", said + 1, "the page never said what the scroll cost", spec, polls)) return false;
+    if (!try waitLogN(log_path, " pointer moves held", said + 1, "the page never said what the scroll cost", spec, polls)) return false;
     const log = readLog(log_path);
     const at = std.mem.lastIndexOf(u8, log, "webpage: scrolled ").?;
     const line = log[at .. std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len];
-    std.debug.print("{s}: {s}\n", .{ spec.name, line });
-    if (std.mem.indexOf(u8, line, ", 0 painted whole") == null) return sfail(spec, log_path, "a scroll step over the fixed and sticky boxes was painted whole");
+    const at2 = std.mem.lastIndexOf(u8, log, "webpage: that scroll ") orelse return sfail(spec, log_path, "the scroll's second line is missing");
+    const line2 = log[at2 .. std.mem.indexOfScalarPos(u8, log, at2, '\n') orelse log.len];
+    std.debug.print("{s}: {s}\n{s}: {s}\n", .{ spec.name, line, spec.name, line2 });
+    // A step may be painted whole only for its size (notches folded
+    // while the page was busy, as under emulation): `K painted whole
+    // (by size K)`.
+    const whole = numberBefore(line, " painted whole") orelse return sfail(spec, log_path, "parse the scroll line");
+    const by_size = numberAfter(line, "(by size ") orelse return sfail(spec, log_path, "parse the scroll line");
+    if (whole != by_size) return sfail(spec, log_path, "a scroll step over the fixed and sticky boxes was painted whole");
+    // The sticky menu stays put once stuck and keeps its pixels.
+    if (std.mem.indexOf(u8, line, " 0 px kept") != null) return sfail(spec, log_path, "the stuck sticky menu was painted again every step");
+    if (std.mem.indexOf(u8, line2, " 0 events to the app") == null) return sfail(spec, log_path, "the scroll sent the app events (a hover in the middle of a scroll)");
+    if (std.mem.indexOf(u8, line2, " 0 pointer moves held") != null) return sfail(spec, log_path, "the pointer moves in the scroll were not held for its end");
     sleepMs(500);
     _ = q.screendump(check_dir ++ "/browser-scroll.ppm");
     const img = readPpm(check_dir ++ "/browser-scroll.ppm") orelse return sfail(spec, log_path, "read the scroll screendump");

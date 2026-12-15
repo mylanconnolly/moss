@@ -392,23 +392,42 @@ right for (`lib/web/scroll.zig`): the band that came in, and where a
 `position: fixed` box and a sticky box whose offset changed were and
 are — a page with a fixed header or a sticky menu is banded too (a
 background attached to the viewport, or a pinned box turned or scaled
-by a transform, still paints whole). A wheel notch is 100 pixels at
-the user's scale; notches the page has not taken yet add up in the
-host's queue rather than being dropped, and the hit test that finds a
-scroll container under the pointer runs only when one that can
-scroll is there. The frame reaches the window at once (the page's
-thread wakes the window's loop, `GpuReq.wake_reader`, rather than
-waiting for its 40 ms tick) and is blitted alone, without the window
-rendered again. On the idle after a gesture the page says what it
-cost: `webpage: scrolled D px in N steps at WxH: T us a step (worst
-W; hit test H, paint P), X px painted a step in R rects, K painted
-whole`; one step slower than 40 ms logs `webpage: scroll repaint T ms
-(pixels, glyphs rasterized, commit)`; under `debug=gfx` the window
-logs each page frame (`page ID: frame WxH: page T us, waited W us,
-blit B us`, and `gui: page frame alone` when no render came with it).
-`WEBSHOT_STEPS=N` (with `WEBSHOT_VH`) runs the same scroll on the host
-through `zig build webshot`, whole against banded, and checks the
-last banded frame against a whole paint.
+by a transform, still paints whole). A pinned box that stays where it
+is on the screen keeps its pixels when nothing else paints where it can
+be (a stuck side menu over an empty column) or when its own ground is
+opaque and nothing is painted above it (a fixed header with a solid
+background): its rect is left out of the move and only its edge and
+what the move carried out of it are painted. Each rect is painted by a
+walk that skips every box whose ink — what it and everything in it can
+touch, found once a layout (`lib/web/cull.zig`) — misses the rect, so a
+band costs what is in it. A wheel notch is 100 pixels at the user's
+scale; notches the page has not taken yet add up in the host's queue
+rather than being dropped, and the hit test that finds a scroll
+container under the pointer runs only when one that can scroll is
+there. In a scroll — from its first step to the `idle` after it — a
+pointer move only says where the pointer is: what it is over (the
+`:hover` restyle, the link the status line shows) is found once, on the
+`idle`, so the app is told nothing while the wheel turns. The frame
+reaches the window at once (the page's thread wakes the window's loop,
+`GpuReq.wake_reader`, rather than waiting for its 40 ms tick) and is
+blitted alone, without the window rendered again. On the idle after a
+gesture the page says what it cost in two lines: `webpage: scrolled D
+px in N steps at WxH: T us a step (worst W; hit test H, paint P), X px
+painted a step in R rects, B boxes entered, K px kept, J painted whole
+(by size S)` — S of the J were steps of three quarters of the viewport
+or more, notches folded while the page was busy — and `webpage: that
+scroll moved M px both ways; its worst step painted P px for Q px
+(whole: WHY); E events to the app, H pointer moves held`. One step
+slower than 40 ms logs `webpage: scroll repaint T ms (pixels in rects,
+boxes entered, the step's size, why it was whole; glyphs rasterized,
+commit)`; the window's `gui: action ID (page news: script S us, drawn
+D us)` says what answering a page's news cost the app; under
+`debug=gfx` the window logs each page frame (`page ID: frame WxH: page T
+us, waited W us, blit B us`, and `gui: page frame alone` when no render
+came with it). `WEBSHOT_STEPS=N` (with `WEBSHOT_VH`) runs the same
+scroll on the host through `zig build webshot`, whole, as round one
+banded (no inks, nothing kept) and as now, with the pins and what each
+keeps, and checks the last banded frame against a whole paint.
 
 Three host commands serve the app: `save-as NAME DATA` (the Save
 dialog; answers with the chosen name), `page-info ID` (a page

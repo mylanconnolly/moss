@@ -15,11 +15,22 @@
 //! per layout; a layout with the third, or with a pinned box turned or
 //! scaled by a transform (whose reach the painter alone knows), is
 //! painted whole, as before.
+//!
+//! A pinned box that stays where it is on the screen keeps its pixels
+//! (since round two, the same day): when nothing but it and plain
+//! backgrounds paints where it can be (a sticky side column over an
+//! empty column), or when it is opaque over its border box and nothing
+//! the painter puts above it reaches there (a fixed header with a solid
+//! ground, content passing under it), its `keep` rect is left out of the
+//! move and copied from the shown frame, and only what the moved rows
+//! carried out of it is painted. A stuck sticky column then costs
+//! nothing a step.
 const std = @import("std");
 const ui = @import("../ui.zig");
 const layout = @import("layout.zig");
 const paint = @import("paint.zig");
 const style = @import("style.zig");
+const cull = @import("cull.zig");
 
 const Layout = layout.Layout;
 const BoxId = layout.BoxId;
@@ -35,14 +46,36 @@ pub const Pins = struct {
     /// The scroll containers that can scroll (a wheel over one may be
     /// its, not the page's); none means a wheel is always the page's.
     scrollers: []const BoxId = &.{},
+    /// Every box's ink (`cull`), for the painter to skip by.
+    ink: []const cull.Ink = &.{},
 
     /// A pinned subtree: its box, and the rows its pixels may cover in
     /// the coordinates it was laid out in (the viewport's for a fixed
     /// box, the document's for a sticky one, before its offset): its
     /// boxes and lines, a fixed descendant aside (that is a pin of its
     /// own), widened by the largest vertical translation in it and a
-    /// few pixels for a focus ring or a caret.
-    pub const Pin = struct { box: BoxId, left: f64, top: f64, right: f64, bottom: f64 };
+    /// few pixels for a focus ring or a caret. `keep`, in the same
+    /// coordinates, is what of it may be kept while it stays put on the
+    /// screen (see the file's comment), and why.
+    pub const Pin = struct {
+        box: BoxId,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        /// The same without the slack: its boxes and lines.
+        tight: Area = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+        keep: ?Area = null,
+        why: Keep = .no,
+        /// The first box found painting where it can be (why it is not
+        /// kept alone), for a host's log.
+        blocked_by: ?BoxId = null,
+    };
+    pub const Area = struct { left: f64, top: f64, right: f64, bottom: f64 };
+    /// `alone`: nothing but the pin and plain backgrounds paints where
+    /// it can be; `covers`: it is opaque over its border box and
+    /// nothing above it reaches there.
+    pub const Keep = enum { no, alone, covers };
 
     /// Rings and carets reach a few pixels past a border box.
     const slack: f64 = 4;
@@ -52,7 +85,9 @@ pub const Pins = struct {
         var sticky: std.ArrayList(Pin) = .empty;
         var scrollers: std.ArrayList(BoxId) = .empty;
         var stack: std.ArrayList(BoxId) = .empty;
+        defer stack.deinit(a);
         var whole = false;
+        const ink = try cull.compute(a, l);
         var bi: usize = 0;
         while (bi < l.boxes.len) {
             const run = l.boxes.slice(bi);
@@ -66,30 +101,39 @@ pub const Pins = struct {
                 if (st.background_attachment == .fixed and st.background_image != .none) whole = true;
                 if (layout.isScrollContainer(b) and b.laid_out and layout.scrollMax(l, id) > 0) try scrollers.append(a, id);
                 const list = if (st.position == .fixed) &fixed else if (st.position == .sticky and !layout.inFixed(l, id)) &sticky else continue;
-                const pin = try pinOf(a, l, id, &stack) orelse {
+                var pin = try pinOf(a, l, id, &stack) orelse {
                     whole = true;
                     continue;
                 };
+                try keepOf(a, l, ink, &pin, &stack);
                 try list.append(a, pin);
             }
         }
-        stack.deinit(a);
-        return .{ .fixed = fixed.items, .sticky = sticky.items, .whole = whole, .scrollers = scrollers.items };
+        return .{ .fixed = fixed.items, .sticky = sticky.items, .whole = whole, .scrollers = scrollers.items, .ink = ink };
     }
 
     /// A pinned subtree's rows; null when a transform other than a
     /// translation is in it (where it reaches is the painter's to know).
+    /// What a box that clips its overflow holds counts only inside it (a
+    /// sticky menu that scrolls holds a list many viewports long), but
+    /// for an absolutely positioned box, which may be painted past it.
     fn pinOf(a: std.mem.Allocator, l: *const Layout, id: BoxId, stack: *std.ArrayList(BoxId)) error{OutOfMemory}!?Pin {
         const root = l.get(id);
         var left = root.x;
         var top = root.y;
         var right = root.x + root.w;
         var bottom = root.y + root.h;
-        var reach: f64 = slack;
-        var reach_x: f64 = slack;
+        var reach: f64 = 0;
+        var reach_x: f64 = 0;
+        const inf = std.math.inf(f64);
+        const Clip = struct { x0: f64, y0: f64, x1: f64, y1: f64 };
+        var clips: std.ArrayList(Clip) = .empty;
+        defer clips.deinit(a);
         stack.clearRetainingCapacity();
         try stack.append(a, id);
+        try clips.append(a, .{ .x0 = -inf, .y0 = -inf, .x1 = inf, .y1 = inf });
         while (stack.pop()) |cid| {
+            const c = clips.pop().?;
             const b = l.get(cid);
             if (cid != id and b.style.position == .fixed) continue;
             for (b.style.transform_fns) |f| switch (f) {
@@ -100,20 +144,40 @@ pub const Pins = struct {
                 else => return null,
             };
             if (b.laid_out and b.kind != .text and b.kind != .inline_box) {
-                left = @min(left, b.x);
-                top = @min(top, b.y);
-                right = @max(right, b.x + b.w);
-                bottom = @max(bottom, b.y + b.h);
+                left = @min(left, @max(c.x0, b.x));
+                top = @min(top, @max(c.y0, b.y));
+                right = @max(right, @min(c.x1, b.x + b.w));
+                bottom = @max(bottom, @min(c.y1, b.y + b.h));
             }
             for (b.lines.items) |ln| {
-                left = @min(left, ln.x);
-                top = @min(top, ln.y);
-                right = @max(right, ln.x + ln.w);
-                bottom = @max(bottom, ln.y + ln.h);
+                left = @min(left, @max(c.x0, ln.x));
+                top = @min(top, @max(c.y0, ln.y));
+                right = @max(right, @min(c.x1, ln.x + ln.w));
+                bottom = @max(bottom, @min(c.y1, ln.y + ln.h));
             }
-            try stack.appendSlice(a, b.children.items);
+            // What its children may paint in.
+            var inner = c;
+            if (b.kind != .text and layout.clipsOverflow(b)) {
+                const ox = b.style.overflow_x;
+                const oy = b.style.overflow_y;
+                const m = if (ox == .clip or oy == .clip) @max(0, b.style.overflow_clip_margin) else 0;
+                if (ox != .visible or (oy != .visible and oy != .clip)) {
+                    inner.x0 = @max(inner.x0, b.x - m);
+                    inner.x1 = @min(inner.x1, b.x + b.w + m);
+                }
+                if (oy != .visible or (ox != .visible and ox != .clip)) {
+                    inner.y0 = @max(inner.y0, b.y - m);
+                    inner.y1 = @min(inner.y1, b.y + b.h + m);
+                }
+            }
+            for (b.children.items) |ch| {
+                const cb = l.get(ch);
+                try stack.append(a, ch);
+                try clips.append(a, if (cb.kind != .text and cb.style.position == .absolute) .{ .x0 = -inf, .y0 = -inf, .x1 = inf, .y1 = inf } else inner);
+            }
         }
-        return .{ .box = id, .left = left - reach_x, .top = top - reach, .right = right + reach_x, .bottom = bottom + reach };
+        const tight: Area = .{ .left = left - reach_x, .top = top - reach, .right = right + reach_x, .bottom = bottom + reach };
+        return .{ .box = id, .left = tight.left - slack, .top = tight.top - slack, .right = tight.right + slack, .bottom = tight.bottom + slack, .tight = tight };
     }
 
     fn resolveLP(lp: style.LengthPercent, of: f64) f64 {
@@ -122,6 +186,178 @@ pub const Pins = struct {
             .percent => |pc| of * pc / 100,
             .calc => |c| c.of(of),
         };
+    }
+
+    /// Whether, and what of, a pin may keep its pixels while it stays
+    /// put on the screen. Never under a box that clips it, composites it
+    /// or moves it (an overflow box, a layer, a sticky or fixed box
+    /// above it), and never when it is turned or translucent itself.
+    /// `covers` asks more: that the root's positioned layer paints it
+    /// (no positioned or floated box above it either), so its place in
+    /// the painting order is known; `alone` does not care about order
+    /// (Vector's sticky column is inside a relatively positioned page).
+    fn keepOf(a: std.mem.Allocator, l: *const Layout, ink: []const cull.Ink, pin: *Pin, stack: *std.ArrayList(BoxId)) error{OutOfMemory}!void {
+        const p = l.get(pin.box);
+        const fixed = p.style.position == .fixed;
+        if (layout.isLayerBox(p)) return;
+        var ordered = true;
+        var up = p.parent;
+        while (up) |u| : (up = l.get(u).parent) {
+            const ub = l.get(u);
+            if (ub.kind == .root) break;
+            if (layout.isLayerBox(ub) or layout.clipsOverflow(ub) or ub.style.position == .sticky or ub.style.position == .fixed) return;
+            if (ub.style.position != .static or ub.isFloat() or (!fixed and !ub.isBlockLevel())) ordered = false;
+        }
+        // Where it can be, in the coordinates the page's boxes are laid
+        // out in: a sticky box's travel (its ink holds it), or for a
+        // fixed box its columns over every row (the page passes under
+        // it), and its own rows for another fixed box.
+        const inf = std.math.inf(f64);
+        const t = pin.tight;
+        const tr = cull.travel(l, pin.box);
+        const zone: cull.Ink = if (fixed) .{ .x0 = t.left, .y0 = -inf, .x1 = t.right, .y1 = inf } else .{ .x0 = t.left, .y0 = t.top + tr[0], .x1 = t.right, .y1 = t.bottom + tr[1] };
+        const zone_fixed: cull.Ink = .{ .x0 = t.left, .y0 = t.top, .x1 = t.right, .y1 = t.bottom };
+        var alone = true;
+        var above = false;
+        stack.clearRetainingCapacity();
+        try stack.append(a, l.root);
+        while (stack.pop()) |id| {
+            if (id == pin.box) continue;
+            const b = l.get(id);
+            if (b.kind == .text) continue;
+            if (b.style.display == .none) continue;
+            const anc = isAncestor(l, id, pin.box);
+            const z = zone;
+            if (!anc and b.style.position == .fixed) {
+                // Another fixed subtree, in the viewport's coordinates:
+                // over a fixed pin it is tested by the pin's own rect;
+                // over a sticky one, each step asks (`scrollTo`).
+                if (fixed and ink[id].meets(zone_fixed.x0, zone_fixed.y0, zone_fixed.x1, zone_fixed.y1)) {
+                    alone = false;
+                    if (pin.blocked_by == null) pin.blocked_by = id;
+                    if (isAbove(l, id, pin.box)) above = true;
+                }
+                continue;
+            }
+            if (anc) {
+                if (!plainOver(l, id, z)) {
+                    alone = false;
+                    if (pin.blocked_by == null) pin.blocked_by = id;
+                }
+                try stack.appendSlice(a, b.children.items);
+                continue;
+            }
+            // A subtree whose pixels move other than with its rows (a
+            // translation, its own scroll, a sticky offset): its whole
+            // ink stands for it.
+            if (b.style.transform_fns.len > 0 or layout.isScrollContainer(b) or b.style.position == .sticky) {
+                const r = if (layout.isScrollContainer(b)) cull.Ink{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h } else ink[id];
+                if (r.meets(z.x0, z.y0, z.x1, z.y1)) {
+                    alone = false;
+                    if (pin.blocked_by == null) pin.blocked_by = id;
+                    if (isAbove(l, id, pin.box)) above = true;
+                }
+                continue;
+            }
+            if (paintsAt(l, id, z)) {
+                alone = false;
+                if (pin.blocked_by == null) pin.blocked_by = id;
+                if (isAbove(l, id, pin.box)) above = true;
+            }
+            if (!alone and above) return;
+            try stack.appendSlice(a, b.children.items);
+        }
+        if (alone) {
+            pin.keep = t;
+            pin.why = .alone;
+            return;
+        }
+        if (above or !ordered) return;
+        // Opaque over its border box: what is under it never shows.
+        const st = p.style;
+        if (st.background_color.a < 1 or st.mask_image != .none or st.opacity < 1) return;
+        for (st.border_radius) |r| if (r != .px or r.px != 0) return;
+        pin.keep = .{ .left = p.x, .top = p.y, .right = p.x + p.w, .bottom = p.y + p.h };
+        pin.why = .covers;
+    }
+
+    fn isAncestor(l: *const Layout, id: BoxId, of: BoxId) bool {
+        var up = l.get(of).parent;
+        while (up) |u| : (up = l.get(u).parent) if (u == id) return true;
+        return false;
+    }
+
+    fn zOf(l: *const Layout, id: BoxId) i32 {
+        return l.get(id).style.z_index orelse 0;
+    }
+
+    /// Whether the painter may put the box above the pin (a pin the
+    /// root's positioned layer paints): when it, or a box above it, is
+    /// positioned or a layer, and later in that layer's order. In-flow
+    /// content paints before that layer.
+    fn isAbove(l: *const Layout, id: BoxId, pin: BoxId) bool {
+        const pz = zOf(l, pin);
+        var cur: ?BoxId = id;
+        while (cur) |c| : (cur = l.get(c).parent) {
+            const b = l.get(c);
+            if (b.kind == .root) break;
+            if (b.style.position == .static and !layout.isLayerBox(b)) continue;
+            const z = zOf(l, c);
+            if (z > pz or (z == pz and c > pin)) return true;
+        }
+        return false;
+    }
+
+    /// Whether a box paints anything of its own (not its children's)
+    /// inside the zone.
+    fn paintsAt(l: *const Layout, id: BoxId, z: cull.Ink) bool {
+        const b = l.get(id);
+        const st = b.style;
+        for (b.lines.items) |ln| {
+            // A glyph stands past a line box only by what a line-height
+            // under the face's own height leaves out.
+            const s = @max(0, (st.font_size * 1.25 - ln.h) / 2) + 2;
+            if ((cull.Ink{ .x0 = ln.x, .y0 = ln.y - s, .x1 = ln.x + ln.w, .y1 = ln.y + ln.h + s }).meets(z.x0, z.y0, z.x1, z.y1)) return true;
+        }
+        if (b.kind == .inline_box) return false; // its spans are its block's lines
+        const r: cull.Ink = .{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h };
+        if (!r.meets(z.x0, z.y0, z.x1, z.y1)) return false;
+        if (st.visibility != .visible and st.background_color.a == 0) return false;
+        if (st.background_color.a > 0 or st.background_image != .none or st.mask_image != .none) return true;
+        for (0..4) |side| if (b.border[side] > 0 and st.borderColor(side).a > 0) return true;
+        if (b.node) |n| {
+            const doc = l.doc;
+            for ([_][]const u8{ "img", "object", "input", "textarea", "select", "button", "canvas", "video", "iframe" }) |name| if (doc.isHtml(n, name)) return true;
+            if (doc.get(n).namespace == .svg) return true;
+        }
+        return false;
+    }
+
+    /// Whether an ancestor's own painting is the same at every place of
+    /// the zone, so a pin moving through it (or the page moving under
+    /// it) shows the same ground: no picture, gradient, border, corner
+    /// or text there, and a background that covers the zone or misses it.
+    fn plainOver(l: *const Layout, id: BoxId, z: cull.Ink) bool {
+        const b = l.get(id);
+        const st = b.style;
+        if (b.kind == .root) return true;
+        if (layout.isScrollContainer(b) or layout.isLayerBox(b)) return false;
+        for (b.lines.items) |ln| {
+            // A glyph stands past a line box only by what a line-height
+            // under the face's own height leaves out.
+            const s = @max(0, (st.font_size * 1.25 - ln.h) / 2) + 2;
+            if ((cull.Ink{ .x0 = ln.x, .y0 = ln.y - s, .x1 = ln.x + ln.w, .y1 = ln.y + ln.h + s }).meets(z.x0, z.y0, z.x1, z.y1)) return false;
+        }
+        const r: cull.Ink = .{ .x0 = b.x, .y0 = b.y, .x1 = b.x + b.w, .y1 = b.y + b.h };
+        if (!r.meets(z.x0, z.y0, z.x1, z.y1)) return true;
+        if (st.background_image != .none or st.mask_image != .none) return false;
+        for (0..4) |side| if (b.border[side] > 0 and st.borderColor(side).a > 0) return false;
+        if (st.background_color.a == 0) return true;
+        for (st.border_radius) |rr| if (rr != .px or rr.px != 0) return false;
+        // html and body hand their ground to the canvas, which is the
+        // whole viewport.
+        if (b.node) |n| if (l.doc.isHtml(n, "html") or l.doc.isHtml(n, "body")) return true;
+        return b.x <= z.x0 and b.x + b.w >= z.x1 and b.y <= z.y0 and b.y + b.h >= z.y1;
     }
 
     /// Whether a scroll container that can scroll is under a viewport
@@ -148,14 +384,35 @@ pub const Frame = struct {
     ground: u32 = 0xffffff,
 };
 
+/// Why a step was painted whole.
+pub const Whole = enum {
+    no,
+    /// The caller painted whole (`paintWhole`).
+    asked,
+    /// A viewport or more: nothing kept is still in view.
+    jump,
+    /// Three quarters of the viewport needed painting anyway.
+    most,
+    /// The layout forbids moving rows (a background attached to the
+    /// viewport, a pinned box turned or scaled).
+    layout,
+    /// A step of a fraction of a pixel.
+    fraction,
+    /// More separate rects than are kept apart.
+    rects,
+};
+
 pub const Result = struct {
     /// Painted whole (the step was a viewport or more, or the layout
-    /// forbids moving rows).
+    /// forbids moving rows), and why.
     whole: bool = false,
+    why: Whole = .no,
     /// Pixels painted, and in how many rects (each a walk of the
-    /// layout).
+    /// layout, skipping what is outside it).
     pixels: usize = 0,
     rects: usize = 0,
+    /// Pixels a pinned box kept from the shown frame.
+    kept: usize = 0,
 };
 
 /// Paint the viewport whole at `y`.
@@ -163,10 +420,17 @@ pub fn paintWhole(l: *const Layout, f: Frame, y: f64, opts: paint.Options) paint
     const canvas = ui.Canvas.init(f.dst, f.w, f.h);
     canvas.fillAll(f.ground);
     try paint.paintWith(l, &canvas, y, opts);
-    return .{ .whole = true, .pixels = f.w * f.h, .rects = 1 };
+    return .{ .whole = true, .why = .asked, .pixels = f.w * f.h, .rects = 1 };
+}
+
+fn paintWholeFor(l: *const Layout, f: Frame, y: f64, opts: paint.Options, why: Whole) paint.Error!Result {
+    var r = try paintWhole(l, f, y, opts);
+    r.why = why;
+    return r;
 }
 
 const max_rects = 16;
+const max_keeps = 4;
 /// A rect of viewport pixels, [x0, x1) × [y0, y1).
 const Rect = struct {
     x0: usize,
@@ -180,25 +444,67 @@ const Rect = struct {
     fn hull(r: Rect, o: Rect) Rect {
         return .{ .x0 = @min(r.x0, o.x0), .y0 = @min(r.y0, o.y0), .x1 = @max(r.x1, o.x1), .y1 = @max(r.y1, o.y1) };
     }
+    fn empty(r: Rect) bool {
+        return r.x1 <= r.x0 or r.y1 <= r.y0;
+    }
+    fn meets(r: Rect, o: Rect) bool {
+        return r.x0 < o.x1 and o.x0 < r.x1 and r.y0 < o.y1 and o.y0 < r.y1;
+    }
+
+    /// A span of the viewport (fractional, unclamped), rounded out.
+    fn out(w: usize, h: usize, x0: f64, y0: f64, x1: f64, y1: f64) Rect {
+        const wf: f64 = @floatFromInt(w);
+        const hf: f64 = @floatFromInt(h);
+        return .{
+            .x0 = @intFromFloat(@min(wf, @max(0, @floor(x0)))),
+            .y0 = @intFromFloat(@min(hf, @max(0, @floor(y0)))),
+            .x1 = @intFromFloat(@min(wf, @max(0, @ceil(x1)))),
+            .y1 = @intFromFloat(@min(hf, @max(0, @ceil(y1)))),
+        };
+    }
+    /// The same, rounded in: only whole pixels inside it.
+    fn in(w: usize, h: usize, x0: f64, y0: f64, x1: f64, y1: f64) Rect {
+        const wf: f64 = @floatFromInt(w);
+        const hf: f64 = @floatFromInt(h);
+        return .{
+            .x0 = @intFromFloat(@min(wf, @max(0, @ceil(x0)))),
+            .y0 = @intFromFloat(@min(hf, @max(0, @ceil(y0)))),
+            .x1 = @intFromFloat(@min(wf, @max(0, @floor(x1)))),
+            .y1 = @intFromFloat(@min(hf, @max(0, @floor(y1)))),
+        };
+    }
 };
 const Rects = struct {
     items: [max_rects]Rect = undefined,
     n: usize = 0,
     w: usize,
     h: usize,
+    /// Kept rects: what is added is added less these, and no join
+    /// reaches into one.
+    keeps: []const Rect = &.{},
 
     /// A span of the viewport (fractional, unclamped); false when the
     /// list is full even after joining.
     fn add(rs: *Rects, x0: f64, y0: f64, x1: f64, y1: f64) bool {
-        const wf: f64 = @floatFromInt(rs.w);
-        const hf: f64 = @floatFromInt(rs.h);
-        const r: Rect = .{
-            .x0 = @intFromFloat(@min(wf, @max(0, @floor(x0)))),
-            .y0 = @intFromFloat(@min(hf, @max(0, @floor(y0)))),
-            .x1 = @intFromFloat(@min(wf, @max(0, @ceil(x1)))),
-            .y1 = @intFromFloat(@min(hf, @max(0, @ceil(y1)))),
-        };
-        if (r.x1 <= r.x0 or r.y1 <= r.y0) return true; // off the viewport
+        return rs.addLess(Rect.out(rs.w, rs.h, x0, y0, x1, y1), 0);
+    }
+
+    /// A rect less the kept ones from the `k`th on.
+    fn addLess(rs: *Rects, r: Rect, k: usize) bool {
+        if (r.empty()) return true;
+        if (k == rs.keeps.len) return rs.put(r);
+        const c = rs.keeps[k];
+        if (!r.meets(c)) return rs.addLess(r, k + 1);
+        // Above, below, then left and right of it in its rows.
+        const mid_y0 = @max(r.y0, c.y0);
+        const mid_y1 = @min(r.y1, c.y1);
+        return rs.addLess(.{ .x0 = r.x0, .y0 = r.y0, .x1 = r.x1, .y1 = mid_y0 }, k + 1) and
+            rs.addLess(.{ .x0 = r.x0, .y0 = mid_y1, .x1 = r.x1, .y1 = r.y1 }, k + 1) and
+            rs.addLess(.{ .x0 = r.x0, .y0 = mid_y0, .x1 = @max(r.x0, @min(r.x1, c.x0)), .y1 = mid_y1 }, k + 1) and
+            rs.addLess(.{ .x0 = @min(r.x1, @max(r.x0, c.x1)), .y0 = mid_y0, .x1 = r.x1, .y1 = mid_y1 }, k + 1);
+    }
+
+    fn put(rs: *Rects, r: Rect) bool {
         if (rs.n == max_rects) {
             rs.join();
             if (rs.n == max_rects) return false;
@@ -209,7 +515,8 @@ const Rects = struct {
     }
 
     /// Join rects whose hull costs little more than the two (each rect
-    /// is a walk of the layout, which costs more than a few pixels).
+    /// is a walk of the layout, which costs more than a few pixels) and
+    /// does not reach into a kept rect.
     fn join(rs: *Rects) void {
         var changed = true;
         while (changed) {
@@ -219,7 +526,11 @@ const Rects = struct {
                 var j = i + 1;
                 while (j < rs.n) {
                     const u = rs.items[i].hull(rs.items[j]);
-                    if (u.area() <= (rs.items[i].area() + rs.items[j].area()) * 5 / 4 + 32 * rs.w) {
+                    var into_keep = false;
+                    for (rs.keeps) |c| if (u.meets(c)) {
+                        into_keep = true;
+                    };
+                    if (!into_keep and u.area() <= (rs.items[i].area() + rs.items[j].area()) * 5 / 4 + 32 * rs.w) {
                         rs.items[i] = u;
                         rs.items[j] = rs.items[rs.n - 1];
                         rs.n -= 1;
@@ -237,46 +548,128 @@ const Rects = struct {
     }
 };
 
+/// A pin that stays put on the screen this step: where it may paint,
+/// and what of that it keeps (none when it may not).
+const Still = struct { at: Rect, keep: ?Rect, ink: Rect = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 } };
+
 /// Show the page at `new_y` where `src` showed it at `old_y`: the rows
 /// move, and the rects nothing moved into correctly are painted.
-pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y: f64, opts: paint.Options) paint.Error!Result {
+pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y: f64, opts_in: paint.Options) paint.Error!Result {
+    var opts = opts_in;
+    if (opts.ink == null and pins.ink.len > 0) opts.ink = pins.ink;
     const moved_f = new_y - old_y;
     const hf: f64 = @floatFromInt(f.h);
     const wf: f64 = @floatFromInt(f.w);
-    if (pins.whole or moved_f != @round(moved_f) or @abs(moved_f) >= hf) return paintWhole(l, f, new_y, opts);
+    if (pins.whole) return paintWholeFor(l, f, new_y, opts, .layout);
+    if (moved_f != @round(moved_f)) return paintWholeFor(l, f, new_y, opts, .fraction);
+    if (@abs(moved_f) >= hf) return paintWholeFor(l, f, new_y, opts, .jump);
     if (moved_f == 0) {
         if (f.dst != f.src) @memcpy(f.dst[0 .. f.w * f.h], f.src[0 .. f.w * f.h]);
         return .{};
     }
-    var rs: Rects = .{ .w = f.w, .h = f.h };
-    // The band that came into view.
-    _ = if (moved_f > 0) rs.add(0, hf - moved_f, wf, hf) else rs.add(0, 0, wf, -moved_f);
-    // A fixed box: where its old pixels were carried, and where it is.
+    // The pins that stay put on the screen, and what each keeps: a
+    // focus ring (drawn over everything, at the focus's place in the
+    // document) or a highlight across a kept rect, or a fixed box over
+    // a kept sticky one, keeps nothing this step.
+    var still_buf: [max_rects]Still = undefined;
+    var n_still: usize = 0;
+    var keeps_buf: [max_keeps]Rect = undefined;
+    var n_keeps: usize = 0;
     for (pins.fixed) |p| {
-        if (!rs.add(p.left, p.top, p.right, p.bottom)) return paintWhole(l, f, new_y, opts);
-        if (!rs.add(p.left, p.top - moved_f, p.right, p.bottom - moved_f)) return paintWhole(l, f, new_y, opts);
+        if (n_still == still_buf.len) return paintWholeFor(l, f, new_y, opts, .rects);
+        still_buf[n_still] = .{ .at = Rect.out(f.w, f.h, p.left, p.top, p.right, p.bottom), .keep = if (p.keep) |k| Rect.in(f.w, f.h, k.left, k.top, k.right, k.bottom) else null, .ink = Rect.out(f.w, f.h, p.tight.left, p.tight.top, p.tight.right, p.tight.bottom) };
+        n_still += 1;
     }
-    // A sticky box whose offset changed with the scroll: the same.
+    const n_fixed = n_still;
+    var rs: Rects = .{ .w = f.w, .h = f.h };
     for (pins.sticky) |p| {
         const off_old = layout.flowOffset(l, p.box, old_y);
         const off_new = layout.flowOffset(l, p.box, new_y);
         if (off_old == off_new) continue; // carried along with its rows
-        if (!rs.add(p.left, p.top + off_old - new_y, p.right, p.bottom + off_old - new_y)) return paintWhole(l, f, new_y, opts);
-        if (!rs.add(p.left, p.top + off_new - new_y, p.right, p.bottom + off_new - new_y)) return paintWhole(l, f, new_y, opts);
+        const at_old = off_old - old_y;
+        const at_new = off_new - new_y;
+        if (@abs(at_old - at_new) < 1e-6) {
+            if (n_still == still_buf.len) return paintWholeFor(l, f, new_y, opts, .rects);
+            still_buf[n_still] = .{ .at = Rect.out(f.w, f.h, p.left, p.top + at_new, p.right, p.bottom + at_new), .keep = if (p.keep) |k| Rect.in(f.w, f.h, k.left, k.top + at_new, k.right, k.bottom + at_new) else null };
+            n_still += 1;
+            continue;
+        }
+        // It moved on the screen: where it was, carried along by the
+        // move, and where it is now.
+        if (!rs.add(p.left, p.top + off_old - new_y, p.right, p.bottom + off_old - new_y)) return paintWholeFor(l, f, new_y, opts, .rects);
+        if (!rs.add(p.left, p.top + off_new - new_y, p.right, p.bottom + off_new - new_y)) return paintWholeFor(l, f, new_y, opts, .rects);
+    }
+    const still = still_buf[0..n_still];
+    for (still, 0..) |*s, i| {
+        const k = s.keep orelse continue;
+        var ok = !k.empty() and opts.focus == null and n_keeps < max_keeps;
+        for (opts.highlights) |hl| {
+            for ([_]f64{ old_y, new_y }) |y| if (Rect.out(f.w, f.h, hl.x, hl.y - y, hl.x + hl.w, hl.y - y + hl.h).meets(k)) {
+                ok = false;
+            };
+        }
+        if (i >= n_fixed) for (still[0..n_fixed]) |fx| if (fx.ink.meets(k)) {
+            ok = false;
+        };
+        // Moving rects (another sticky box) cross it: not kept.
+        for (rs.items[0..rs.n]) |r| if (r.meets(k)) {
+            ok = false;
+        };
+        if (!ok) {
+            s.keep = null;
+            continue;
+        }
+        keeps_buf[n_keeps] = k;
+        n_keeps += 1;
+    }
+    const keeps = keeps_buf[0..n_keeps];
+    // The moving rects were added before any keep was known; none of
+    // them meets a keep (checked above).
+    rs.keeps = keeps;
+    // The band that came into view.
+    _ = if (moved_f > 0) rs.add(0, hf - moved_f, wf, hf) else rs.add(0, 0, wf, -moved_f);
+    // A pin that stays put: what the move carried out of it, and what
+    // of it is not kept (its edges, where it blends with what moves).
+    const mi: isize = @intFromFloat(moved_f);
+    for (still) |s| {
+        const a = s.at;
+        const y0: isize = @as(isize, @intCast(a.y0)) - mi;
+        const y1: isize = @as(isize, @intCast(a.y1)) - mi;
+        const hi: isize = @intCast(f.h);
+        const carried: Rect = .{ .x0 = a.x0, .x1 = a.x1, .y0 = @intCast(std.math.clamp(y0, 0, hi)), .y1 = @intCast(std.math.clamp(y1, 0, hi)) };
+        if (!rs.addLess(carried, 0)) return paintWholeFor(l, f, new_y, opts, .rects);
+        if (!rs.addLess(a, 0)) return paintWholeFor(l, f, new_y, opts, .rects);
     }
     rs.join();
     const painted = rs.area();
     // Most of the viewport anyway: one walk beats several.
-    if (painted * 4 >= f.w * f.h * 3) return paintWhole(l, f, new_y, opts);
+    if (painted * 4 >= f.w * f.h * 3) return paintWholeFor(l, f, new_y, opts, .most);
     // The rows that stay, from the shown frame (overlapping when it is
-    // the same buffer: the direction of the copy matters).
+    // the same buffer: the direction of the copy matters), around the
+    // kept rects; those are copied as they are.
     const nm: usize = @intFromFloat(@abs(moved_f));
-    const keep = f.h - nm;
-    if (moved_f > 0) {
-        std.mem.copyForwards(u32, f.dst[0 .. keep * f.w], f.src[nm * f.w .. f.h * f.w]);
+    const keep_rows = f.h - nm;
+    if (keeps.len == 0) {
+        if (moved_f > 0) {
+            std.mem.copyForwards(u32, f.dst[0 .. keep_rows * f.w], f.src[nm * f.w .. f.h * f.w]);
+        } else {
+            std.mem.copyBackwards(u32, f.dst[nm * f.w .. f.h * f.w], f.src[0 .. keep_rows * f.w]);
+        }
     } else {
-        std.mem.copyBackwards(u32, f.dst[nm * f.w .. f.h * f.w], f.src[0 .. keep * f.w]);
+        var k: usize = 0;
+        while (k < keep_rows) : (k += 1) {
+            // Down: rows top to bottom; up: bottom to top.
+            const row = if (moved_f > 0) k else f.h - 1 - k;
+            const from = if (moved_f > 0) row + nm else row - nm;
+            moveRow(f, row, from, keeps);
+        }
+        if (f.dst != f.src) for (keeps) |c| {
+            var y = c.y0;
+            while (y < c.y1) : (y += 1) @memcpy(f.dst[y * f.w + c.x0 .. y * f.w + c.x1], f.src[y * f.w + c.x0 .. y * f.w + c.x1]);
+        };
     }
+    var kept: usize = 0;
+    for (keeps) |c| kept += c.area();
     var canvas = ui.Canvas.init(f.dst, f.w, f.h);
     for (rs.items[0..rs.n]) |r| {
         canvas.clip_x0 = r.x0;
@@ -286,7 +679,27 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
         canvas.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, f.ground);
         try paint.paintWith(l, &canvas, new_y, opts);
     }
-    return .{ .pixels = painted, .rects = rs.n };
+    return .{ .pixels = painted, .rects = rs.n, .kept = kept };
+}
+
+/// One row of the shown frame into its new place, less the kept rects'
+/// columns in that row (their pixels stay where they are).
+fn moveRow(f: Frame, row: usize, from: usize, keeps: []const Rect) void {
+    const d = f.dst + row * f.w;
+    const s = f.src + from * f.w;
+    var x: usize = 0;
+    while (x < f.w) {
+        // The next kept span in this row at or after x.
+        var cut_at: usize = f.w;
+        var cut_end: usize = f.w;
+        for (keeps) |c| if (row >= c.y0 and row < c.y1 and c.x1 > x and c.x0 < cut_at) {
+            cut_at = @max(x, c.x0);
+            cut_end = c.x1;
+        };
+        if (cut_at > x) std.mem.copyForwards(u32, d[x..cut_at], s[x..cut_at]);
+        if (cut_at >= f.w) break;
+        x = @max(cut_end, cut_at + 1);
+    }
 }
 
 // ------------------------------------------------------------------ tests
@@ -310,34 +723,47 @@ fn layOut(a: std.mem.Allocator, src: []const u8, w: usize, h: usize) !Rendered {
 /// each step through `scrollTo` from the frame before, and see every
 /// frame equal a whole paint at the same place.
 fn expectScrollsLikeWhole(src: []const u8, steps: []const f64, double: bool) !void {
+    _ = try scrollsLikeWhole(src, steps, double, 160, 240, .{});
+}
+
+const Tally = struct { banded: usize = 0, pixels: usize = 0, kept: usize = 0, steps: usize = 0 };
+
+fn scrollsLikeWhole(src: []const u8, steps: []const f64, double: bool, w: usize, h: usize, opts: paint.Options) !Tally {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r = try layOut(a, src, 160, 240);
+    const r = try layOut(a, src, w, h);
     const pins = try Pins.collect(a, r.l);
     const bufs = [2][]u32{ try a.alloc(u32, r.w * r.h), try a.alloc(u32, r.w * r.h) };
     const want = try a.alloc(u32, r.w * r.h);
     var shown: usize = 0;
-    _ = try paintWhole(r.l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = r.w, .h = r.h }, 0, .{});
+    _ = try paintWhole(r.l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = r.w, .h = r.h }, 0, opts);
     var y: f64 = 0;
     const max_y = @max(0, @floor(r.l.height - @as(f64, @floatFromInt(r.h))));
-    var banded: usize = 0;
+    var t: Tally = .{};
     for (steps) |dy| {
         const ny = @min(max_y, @max(0, y + dy));
         const dst: usize = if (double) shown ^ 1 else shown;
-        const res = try scrollTo(r.l, &pins, .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = r.w, .h = r.h }, y, ny, .{});
-        if (!res.whole and res.pixels > 0) banded += 1;
+        const res = try scrollTo(r.l, &pins, .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = r.w, .h = r.h }, y, ny, opts);
+        if (!res.whole and res.pixels > 0) t.banded += 1;
+        if (ny != y) t.steps += 1;
+        t.pixels += res.pixels;
+        t.kept += res.kept;
         shown = dst;
         y = ny;
-        _ = try paintWhole(r.l, .{ .dst = want.ptr, .src = want.ptr, .w = r.w, .h = r.h }, y, .{});
+        // The reference paints every box (no inks).
+        var plain = opts;
+        plain.ink = null;
+        _ = try paintWhole(r.l, .{ .dst = want.ptr, .src = want.ptr, .w = r.w, .h = r.h }, y, plain);
         for (bufs[shown], want, 0..) |g, wv, i| if (g != wv) {
             std.debug.print("scroll to {d}: first difference at ({d}, {d}): {x:0>6} vs {x:0>6}\n", .{ y, i % r.w, i / r.w, g & 0xffffff, wv & 0xffffff });
             return error.TestExpectedEqual;
         };
     }
     // The steps were banded, not painted whole behind the test's back.
-    if (banded * 2 < steps.len) std.debug.print("only {d} of {d} steps banded\n", .{ banded, steps.len });
-    try std.testing.expect(banded * 2 >= steps.len);
+    if (t.banded * 2 < steps.len) std.debug.print("only {d} of {d} steps banded\n", .{ t.banded, steps.len });
+    try std.testing.expect(t.banded * 2 >= steps.len);
+    return t;
 }
 
 const long_page =
@@ -399,4 +825,176 @@ test "scroll: a scroll container that can scroll is found under the point" {
     try std.testing.expect(pins.scrollerAt(r.l, 10, 10, 0));
     try std.testing.expect(!pins.scrollerAt(r.l, 10, 60, 0));
     try std.testing.expect(!pins.scrollerAt(r.l, 10, 10, 100));
+}
+
+/// A page with something of everything the inks must bound: floats,
+/// absolutes and fixed boxes, relative ones with a z-index, a scrolled
+/// container, a sticky box in a sticky box, translations, a rotation,
+/// a translucent box, a tight line-height and a big font.
+const mixed_page = mixed_head ++
+    \\<p style="font-size:40px;line-height:10px;margin:0">Big tight text over two lines</p>
+++ mixed_tail;
+/// The same without the tight text: the test faces draw no glyph whose
+/// top is above the canvas, so text that crosses the top edge is not
+/// the same pixels at every scroll, and the whole paint is not a
+/// reference for it.
+const mixed_scroll_page = mixed_head ++ mixed_tail;
+const mixed_head =
+    \\<!DOCTYPE html><body style="margin:0;background:#fafafa">
+    \\<div style="position:fixed;top:0;left:0;width:160px;height:10px;background:#123456"></div>
+    \\<div style="height:30px;background:#eee;position:relative;z-index:2"><span style="position:absolute;top:50px;left:5px;width:20px;height:40px;background:#909"></span></div>
+    \\<div style="float:left;width:30px;height:70px;background:#c60"></div>
+    \\<div style="opacity:0.9"><div style="margin-left:40px;height:20px;overflow:hidden;background:#ccc"><div style="height:200px;background:#06c"></div><div style="position:relative"><div style="position:absolute;top:-150px;left:0;width:30px;height:30px;background:#f80"></div></div></div></div>
+;
+const mixed_tail =
+    \\<div style="height:80px;overflow:auto;background:#ddd" id=sc><div style="height:300px;background:linear-gradient(#0f0,#00f)"></div></div>
+    \\<div style="position:relative;top:-20px;left:10px;height:40px;background:#a00;transform:translateY(30px)"></div>
+    \\<div style="height:50px;background:#0a0;transform:rotate(10deg)"></div>
+    \\<div style="height:60px;background:#00a;opacity:0.5">faded <b>text</b></div>
+    \\<div style="height:400px"><div style="position:sticky;top:15px;height:120px;background:#ff0"><div style="position:sticky;top:20px;height:30px;background:#f0f"></div></div></div>
+    \\<div style="position:relative;height:40px"><div style="position:absolute;bottom:-60px;right:0;width:50px;height:50px;background:#0ff"></div></div>
+    \\<div style="height:300px;background:linear-gradient(#fff,#000)">tail <i>text</i> here</div>
+    \\</body>
+;
+
+test "cull: bands painted skipping what is outside them equal bands painted whole" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ long_page, mixed_page }) |src| {
+        const r = try layOut(a, src, 160, 240);
+        // The scrolled container keeps an offset, as a host sets it.
+        for (0..r.l.boxes.len) |i| {
+            const b = r.l.boxes.at(i);
+            if (layout.isScrollContainer(b) and b.laid_out) {
+                b.scroll_top = 37;
+                r.l.has_scrolled = true;
+            }
+        }
+        const ink = try cull.compute(a, r.l);
+        const got = try a.alloc(u32, r.w * r.h);
+        const want = try a.alloc(u32, r.w * r.h);
+        var with: usize = 0;
+        var without: usize = 0;
+        const ref = try a.alloc(u32, r.w * r.h);
+        var y: f64 = 0;
+        while (y < 900) : (y += 29) {
+            // The reference: the viewport painted whole, every box.
+            const whole = ui.Canvas.init(ref.ptr, r.w, r.h);
+            whole.fillAll(0xffffff);
+            try paint.paintWith(r.l, &whole, y, .{});
+            var y0: usize = 0;
+            while (y0 < r.h) : (y0 += 7) {
+                const y1 = @min(r.h, y0 + 9);
+                // A band of it painted again over the reference, with the
+                // inks and without: each must leave it as it was (a glyph
+                // standing past its line box above or below the band
+                // included).
+                for ([_]?[]const cull.Ink{ ink, null }, [_]*usize{ &with, &without }, [_][]u32{ got, want }) |k, count, buf| {
+                    @memcpy(buf, ref);
+                    var c = ui.Canvas.init(buf.ptr, r.w, r.h);
+                    c.clip_y0 = y0;
+                    c.clip_y1 = y1;
+                    c.clip_x0 = 20;
+                    c.clip_x1 = 150;
+                    c.fillRect(20, y0, 130, y1 - y0, 0xffffff);
+                    try paint.paintWith(r.l, &c, y, .{ .ink = k, .visits = count });
+                    for (buf, ref, 0..) |g, wv, i| if (g != wv) {
+                        std.debug.print("scroll {d}, band {d}..{d} ({s} inks): first difference at ({d}, {d}): {x:0>6} vs {x:0>6}\n", .{ y, y0, y1, if (k != null) "with" else "without", i % r.w, i / r.w, g & 0xffffff, wv & 0xffffff });
+                        return error.TestExpectedEqual;
+                    };
+                }
+            }
+        }
+        // And it skipped much of the page.
+        if (with * 3 > without * 2) std.debug.print("entered {d} boxes with inks, {d} without\n", .{ with, without });
+        try std.testing.expect(with * 3 <= without * 2);
+    }
+    // Scrolling through it banded, over the inks, equals whole paints.
+    const steps = [_]f64{ 7, 13, 1, 40, 25, 60, 3, 90, 119, 33, -5, -48, -1, -100, -20, -77, -200, 300, -64 };
+    _ = try scrollsLikeWhole(mixed_scroll_page, &steps, false, 160, 240, .{});
+    _ = try scrollsLikeWhole(mixed_scroll_page, &steps, true, 160, 240, .{});
+}
+
+/// A sticky side column over an empty column, the page's text beside it
+/// (Vector's pinned menus).
+const column_page =
+    \\<!DOCTYPE html><body style="margin:0;background:#fff">
+    \\<div style="display:flex">
+    \\<div style="width:40px"><div style="position:sticky;top:0;height:150px"><div style="height:20px;background:#00a"></div>menu <a>one</a><div style="height:20px;margin-top:30px;background:#0a0"></div></div></div>
+    \\<div style="flex:1">
+    \\<div style="height:300px;background:linear-gradient(#f00,#00f)"></div><p>text and more text</p>
+    \\<div style="height:300px;background:linear-gradient(#ff0,#0ff)"></div><p>text and more text</p>
+    \\<div style="height:300px;background:linear-gradient(#0f0,#f0f)"></div>
+    \\</div></div>
+    \\</body>
+;
+
+test "scroll: a stuck sticky column alone in its column keeps its pixels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try layOut(arena.allocator(), column_page, 160, 240);
+    const pins = try Pins.collect(arena.allocator(), r.l);
+    try std.testing.expectEqual(@as(usize, 1), pins.sticky.len);
+    try std.testing.expectEqual(Pins.Keep.alone, pins.sticky[0].why);
+    const steps = [_]f64{ 10, 10, 10, 25, 3, 50, 10, -10, -7, -30, 100, 10, 10 };
+    for ([_]bool{ false, true }) |double| {
+        const t = try scrollsLikeWhole(column_page, &steps, double, 160, 240, .{});
+        // Every step kept the column and painted the band beside it, and
+        // the few pixels round the column where a ring of it could be
+        // (4 px: about 1,300 a step), not the column (6,000).
+        try std.testing.expect(t.kept > 0);
+        var dist: usize = 0;
+        for (steps) |s| dist += @intFromFloat(@abs(s));
+        if (t.pixels > dist * 160 + steps.len * 1400) std.debug.print("painted {d} px for {d} rows of 160\n", .{ t.pixels, dist });
+        try std.testing.expect(t.pixels <= dist * 160 + steps.len * 1400);
+    }
+    // Inside a relatively positioned page (Vector's), as alone.
+    const wrapped = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='position:relative;margin-top:10px'>" ++ column_page["<!DOCTYPE html><body style=\"margin:0;background:#fff\">".len..];
+    const rw = try layOut(arena.allocator(), wrapped, 160, 240);
+    const pw = try Pins.collect(arena.allocator(), rw.l);
+    try std.testing.expectEqual(Pins.Keep.alone, pw.sticky[0].why);
+    const tw = try scrollsLikeWhole(wrapped, &steps, true, 160, 240, .{});
+    try std.testing.expect(tw.kept > 0);
+    // With a highlight across it it is painted, and right.
+    _ = try scrollsLikeWhole(column_page, &steps, true, 160, 240, .{ .highlights = &.{.{ .x = 0, .y = 100, .w = 160, .h = 400, .color = 0xffe066 }} });
+}
+
+const header_page =
+    \\<!DOCTYPE html><body style="margin:0;background:#fff">
+    \\<div style="position:fixed;top:0;left:0;right:0;height:30px;background:#123456;color:#fff">a header</div>
+    \\<div style="height:3000px;background:linear-gradient(#f00,#00f)">text under it</div>
+    \\</body>
+;
+
+test "scroll: an opaque fixed header keeps its pixels as the page passes under it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try layOut(a, header_page, 160, 240);
+    const pins = try Pins.collect(a, r.l);
+    try std.testing.expectEqual(Pins.Keep.covers, pins.fixed[0].why);
+    const steps = [_]f64{ 10, 20, 30, 1, 50, -20, -10, 77 };
+    for ([_]bool{ false, true }) |double| {
+        const t = try scrollsLikeWhole(header_page, &steps, double, 160, 240, .{});
+        try std.testing.expect(t.kept > 0);
+        // The band and the few rows at the header's edge, not the header.
+        var dist: usize = 0;
+        for (steps) |s| dist += @intFromFloat(@abs(s));
+        if (t.pixels > (dist + steps.len * 6) * 160) std.debug.print("painted {d} px for {d} rows of 160\n", .{ t.pixels, dist });
+        try std.testing.expect(t.pixels <= (dist + steps.len * 6) * 160);
+    }
+    // A positioned box later in the order, over its columns, paints
+    // above it: then nothing is kept, and the frames are still right.
+    const above = "<!DOCTYPE html><body style='margin:0'><div style='position:fixed;top:0;left:0;right:0;height:30px;background:#123456'></div><div style='height:3000px;background:linear-gradient(#f00,#00f)'><div style='position:relative;left:20px;width:30px;height:2000px;background:#0f0'></div></div></body>";
+    const r2 = try layOut(a, above, 160, 240);
+    const pins2 = try Pins.collect(a, r2.l);
+    try std.testing.expectEqual(Pins.Keep.no, pins2.fixed[0].why);
+    _ = try scrollsLikeWhole(above, &steps, true, 160, 240, .{});
+    // A transparent sticky bar with the page moving under it: repainted.
+    const bar = "<!DOCTYPE html><body style='margin:0'><div style='position:sticky;top:0;height:20px'>a bar</div><div style='height:3000px;background:linear-gradient(#f00,#00f)'></div></body>";
+    const r3 = try layOut(a, bar, 160, 240);
+    const pins3 = try Pins.collect(a, r3.l);
+    try std.testing.expectEqual(Pins.Keep.no, pins3.sticky[0].why);
+    _ = try scrollsLikeWhole(bar, &steps, false, 160, 240, .{});
 }

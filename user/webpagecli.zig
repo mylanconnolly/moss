@@ -237,6 +237,19 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     // 2. Scroll the strip down the page (a commit follows), then find the
     // link by hovering down the strip, and click it.
     scrollAndCommit(a, 100);
+    // The scroll is over when the input goes quiet: until the `idle` a
+    // pointer move only says where the pointer is (a hover in the
+    // middle of a scroll restyled the page and redrew the app's window).
+    demand(host.send(a, .idle), "send idle", 181);
+    var settle: usize = 0;
+    while (settle < 100) : (settle += 1) {
+        switch (host.step()) {
+            .dead => fail("the page died on idle", 182),
+            .failed, .idle => fail("the host stopped", 37),
+            .served => if (pa.parked != null) break,
+            .event, .stale => {},
+        }
+    }
     var link_y: ?u32 = null;
     var y: u32 = 0;
     while (y < 100 and link_y == null) : (y += 3) {

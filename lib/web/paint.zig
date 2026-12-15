@@ -12,6 +12,7 @@ const ui = @import("../ui.zig");
 const layout = @import("layout.zig");
 const style = @import("style.zig");
 const color = @import("color.zig");
+const cull = @import("cull.zig");
 
 const Layout = layout.Layout;
 const Box = layout.Box;
@@ -58,6 +59,11 @@ pub const Options = struct {
     accent: u32 = 0x2f6fde,
     frame: u32 = 0x8a8a8a,
     face: u32 = 0xe4e4e4,
+    /// Each box's ink (`cull.compute`, by box id): a box whose ink is
+    /// wholly outside the clip is not entered. None: every box is.
+    ink: ?[]const cull.Ink = null,
+    /// Counts the boxes the painter entered (for a host's log).
+    visits: ?*usize = null,
 };
 
 /// Paint the whole layout, scrolled by `scroll_y` document pixels
@@ -193,7 +199,31 @@ const Painter = struct {
         return .{ .x = b.x + b.border[3], .y = b.y + b.border[0], .w = b.w - b.border[1] - b.border[3], .h = b.h - b.border[0] - b.border[2] };
     }
 
+    /// Whether the box's ink is wholly outside the clip, so nothing it
+    /// or anything inside it paints can show (`cull`); else it counts
+    /// as entered.
+    fn culled(p: *const Painter, id: BoxId) bool {
+        if (p.inkOutside(id, p.scroll)) return true;
+        if (p.opts.visits) |v| v.* += 1;
+        return false;
+    }
+
+    /// The test alone, at a scroll: the lists the painter gathers before
+    /// entering anything test a fixed box at 0, the viewport's origin.
+    fn inkOutside(p: *const Painter, id: BoxId, scroll: f64) bool {
+        const ink = p.opts.ink orelse return false;
+        if (id >= ink.len or id == p.l.root) return false;
+        const c = p.canvas;
+        return cull.outside(ink[id], scroll, p.dx, c.clip_x0, c.clip_y0, @min(c.clip_x1, c.w), @min(c.clip_y1, c.h));
+    }
+
+    fn gathered(p: *const Painter, id: BoxId) bool {
+        if (p.opts.ink == null) return true;
+        return !p.inkOutside(id, if (layout.inFixed(p.l, id)) 0 else p.scroll);
+    }
+
     fn paintBox(p: *Painter, id: BoxId) Error!void {
+        if (p.culled(id)) return;
         const b = p.l.get(id);
         if (b.style.visibility != .visible or b.style.opacity == 0) return;
         if (layout.isLayerBox(b) and (p.layer_root == null or p.layer_root.? != id)) return p.paintLayered(id);
@@ -472,8 +502,14 @@ const Painter = struct {
     fn paintInlineUnit(p: *Painter, id: BoxId) Error!void {
         var holder = p.l.get(id).parent orelse return;
         while (p.l.get(holder).kind == .inline_box) holder = p.l.get(holder).parent orelse return;
+        // Its outline reaches past its line (the portal's button: 25 px),
+        // and a band may hold the outline alone.
+        const ust = p.l.get(id).style;
+        const reach = if (ust.outlineWidth() == 0) 0 else ust.outlineWidth() + @max(0, ust.outline_offset);
         for (p.l.get(holder).lines.items) |ln| {
-            if (ln.y + ln.h - p.scroll <= @as(f64, @floatFromInt(p.canvas.clip_y0)) or ln.y - p.scroll >= @as(f64, @floatFromInt(p.canvas.clip_y1))) continue;
+            if (ln.y + ln.h + reach - p.scroll <= @as(f64, @floatFromInt(p.canvas.clip_y0)) or ln.y - reach - p.scroll >= @as(f64, @floatFromInt(p.canvas.clip_y1))) {
+                if (!p.glyphsReach(ln)) continue;
+            }
             const lo = ln.first_frag;
             const hi = ln.first_frag + ln.frag_count;
             for (lo..hi) |fi| {
@@ -545,9 +581,9 @@ const Painter = struct {
         var layer: std.ArrayList(Layered) = .empty;
         try p.collectLayer(id, &layer);
         if (b.kind == .root) {
-            for (p.l.absolutes.items) |ab| if (layout.clipAncestor(p.l, ab.box) == null) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
+            for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == null) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
         } else if (layout.clipsOverflow(b) or layout.isLayerBox(b)) {
-            for (p.l.absolutes.items) |ab| if (layout.clipAncestor(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
+            for (p.l.absolutes.items) |ab| if (p.gathered(ab.box) and layout.clipAncestor(p.l, ab.box) == id) try layer.append(p.l.a, .{ .box = ab.box, .z = zOf(p.l, ab.box) });
         }
         std.mem.sort(Layered, layer.items, {}, layerBelow);
         var i: usize = 0;
@@ -578,6 +614,7 @@ const Painter = struct {
             if (!seen) try out.append(p.l.a, .{ .box = u, .z = zOf(p.l, u) });
         };
         for (p.l.get(id).children.items) |c| {
+            if (p.inkOutside(c, p.scroll)) continue;
             const cb = p.l.get(c);
             if (cb.isOutOfFlow() or !cb.isBlockLevel()) continue;
             if (cb.style.position == .relative or cb.style.position == .sticky or layout.isLayerBox(cb)) {
@@ -689,6 +726,7 @@ const Painter = struct {
     fn paintFlow(p: *Painter, id: BoxId, phase: Phase) Error!void {
         const b = p.l.get(id);
         for (b.children.items) |c| {
+            if (p.culled(c)) continue;
             const cb = p.l.get(c);
             if (cb.isFloat()) {
                 if (phase == .floats) try p.paintBox(c);
@@ -725,7 +763,9 @@ const Painter = struct {
         // line wholly outside the clip band paints nothing (a band
         // repaint walks every box of the page).
         for (b.lines.items) |ln| {
-            if (ln.y + ln.h - p.scroll <= @as(f64, @floatFromInt(p.canvas.clip_y0)) or ln.y - p.scroll >= @as(f64, @floatFromInt(p.canvas.clip_y1))) continue;
+            if (ln.y + ln.h - p.scroll <= @as(f64, @floatFromInt(p.canvas.clip_y0)) or ln.y - p.scroll >= @as(f64, @floatFromInt(p.canvas.clip_y1))) {
+                if (!p.glyphsReach(ln)) continue;
+            }
             // What a relatively positioned inline box holds paints with
             // it, in the layer (`paintInlineUnit`), not with the flow.
             for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
@@ -747,6 +787,25 @@ const Painter = struct {
                 if (f.kind == .inline_span and positionedInline(p.l, f.box) == null) p.outline(f.x, f.y, f.w, f.h, .{ 0, 0, 0, 0 }, p.l.get(f.box).style);
             }
         }
+    }
+
+    /// Whether a line outside the clip still reaches into it: a glyph
+    /// can stand a font size past its line box (a tight line-height),
+    /// and a band that missed it left a cut glyph behind (2026-12-15).
+    fn glyphsReach(p: *const Painter, ln: layout.Line) bool {
+        for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
+            const f = p.l.fragments.get(fi);
+            if (f.kind != .text and f.kind != .marker) continue;
+            if (p.glyphRows(f.*)) return true;
+        }
+        return false;
+    }
+
+    /// Whether a text fragment's glyphs may meet the clip's rows.
+    fn glyphRows(p: *const Painter, f: layout.Fragment) bool {
+        const fs = p.l.get(f.box).style.font_size;
+        const top = f.y - p.scroll;
+        return top - fs < @as(f64, @floatFromInt(p.canvas.clip_y1)) and top + f.h + fs > @as(f64, @floatFromInt(p.canvas.clip_y0));
     }
 
     fn isHtmlOrBody(l: *const Layout, id: BoxId) bool {
@@ -1382,8 +1441,7 @@ const Painter = struct {
         if (st.color.a <= 0) return;
         font.alpha = @intFromFloat(@round(@min(1, st.color.a) * 255));
         // Outside the clip: nothing to draw, and no glyph to rasterize.
-        const top = f.y - p.scroll;
-        if (top >= @as(f64, @floatFromInt(p.canvas.clip_y1)) or top + f.h <= @as(f64, @floatFromInt(p.canvas.clip_y0))) return;
+        if (!p.glyphRows(f)) return;
         if (f.x >= @as(f64, @floatFromInt(p.canvas.clip_x1)) or f.x + f.w <= @as(f64, @floatFromInt(p.canvas.clip_x0))) return;
         // Text takes its box's visibility (a hidden header link inside a
         // visible heading).

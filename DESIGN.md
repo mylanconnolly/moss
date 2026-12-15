@@ -16565,6 +16565,110 @@ a serial write of a millisecond or more, so time spans that do not
 contain one (the first frame timings here counted the timing line
 itself).
 
+**Scrolling, round two: what a step costs is what it shows (as built, 2026-12-15).**
+The user tried round one on the Pi (1920×1080, the page 1920×902) on
+Wikipedia's main page: "still a bit sluggish". Its log was the
+evidence: 37 `gui: action t1` lines in 15 s of wheeling, irregular, 80
+ms to over a second apart; `scrolled 2500 px in 85 steps … 10079 us a
+step (worst 187956 …), 409952 px painted a step in 1 rects, 3 painted
+whole`. Five findings, each measured. (1) The app's events in a
+scroll were hovers. The page never sends one for a scroll; it answers
+a pointer move with the link under the pointer when that changed, and
+a hand on the mouse moves it as it wheels — the content moves under
+it, so nearly every move finds a new link. Each is news the app answers
+by running `browser.msh`'s `update` and `view` and drawing its window
+again: 0.1–0.4 ms of script and 1.2–4.9 ms of drawing under KVM (the
+action line now says so, `gui: action t2 (page news: script N us,
+drawn M us)`). Worse, on a page whose sheets have `:hover` rules
+(Wikipedia's have 56) a move that changed the hovered element restyled,
+laid out and painted the whole page — 20–25 ms on this host, so of the
+order of 100 ms on the Pi — queued in front of the wheel's next step,
+whose notches then folded into a jump big enough to paint whole: the
+irregular gaps, and the three whole paints. Now a move in a scroll
+(from its first step until the `idle` after it) only records where the
+pointer is; the `idle` finds what it is over once (and the page's next
+load ends a scroll's count at once). The browser drill now moves the
+pointer a few pixels four times among its twenty notches: before, two
+of the moves found a new link and the app drew its window twice in the
+gesture; now 25 pointer events are held and none reaches the app.
+(2) The 410,000 px a step: the cached main page here (no scripts run
+to fill its menus) paints only the band, 189,528 px a 100 px step, so
+the rest is what the Pi's page has and this copy lacks — most likely
+Vector's pinned Appearance menu, a sticky column 248 px wide filled by
+its scripts, stuck under the header and repainted where it was and is
+every step (about 200,000 px), with steps larger than a notch where
+notches folded (the line's `dy` is the net of a gesture down and up;
+the line now gives the distance both ways, the boxes entered and the
+worst step's size, and the window's slow-step line why it was whole).
+A pinned box that stays where it is on the screen now keeps its
+pixels: `Pins.collect` decides, once a layout, whether a pin may keep
+`alone` — nothing but it and plain backgrounds paints anywhere its
+travel takes it (a sticky side column over an empty column, Vector's
+pinned menus, the fixture's menu) — or `covers` — its own ground is
+opaque over its border box and nothing the painter puts above it
+(a positioned box later in the root's layer or with a higher z-index)
+reaches its columns (a fixed header with a solid ground, the page
+passing under it). No pin under a box that clips, composites or moves
+it keeps anything; `covers` also needs the root's positioned layer to
+paint it (no positioned or floated box above it), so its place in the
+painting order is known, while `alone` does not care about order —
+Vector's sticky column sits in a relatively positioned page, and the
+first version, which asked that of both, kept nothing there. In a step where it is
+still on the screen, its keep rect is left out of the row move (each
+row is copied around it; in a double buffer the rect is copied from
+the shown frame) and only what the move carried out of it and its few
+pixels of edge are painted; a highlight or a focus over it, or a fixed
+box over a kept sticky one, keeps nothing that step. Long fixture at
+1880×980, 100 px steps: 357,752 → 208,848 px painted a step, 154,064
+kept. (3) Every rect walked the whole layout. `lib/web/cull.zig`
+computes, once a layout, each box's ink — what painting it and
+everything inside it can touch: its border box, its lines and their
+fragments widened by a font size (a glyph stands past a tight line
+box), its children's inks, clipped by a box that clips its overflow
+but for the absolutely positioned boxes that escape it, a sticky box's
+whole travel, a translation's reach; a fixed descendant or a rotation
+makes it unbounded — and the painter skips a box whose ink misses the
+clip (`paint.Options.ink`; also in the lists it gathers: a unit's
+positioned layer and absolutes). Boxes entered a 100 px step: 28,803 →
+366 on the long fixture (where the kept menu splits the band in
+four), 4,652 → 126 on Wikipedia's cached main page at 1920×902; host
+time a step 1.91 → 1.09 ms and 1.00 → 0.75 ms (a whole paint: 3.9 and
+3.4 ms). What a step costs now is mostly pixels: the move of the kept
+rows and the band's fills. The first band test
+found a real bug the bands had always had: a line was skipped when its
+box missed the clip though its glyphs did not (40 px text on a 10 px
+line) — the painter now asks the fragments' glyph rows of a line it
+would skip. (4) The page domain is ReleaseSafe like every user program
+(build.zig's `user_optimize`; the Pi image too), and the engine with
+it: ReleaseFast paints Wikipedia whole in 3.5 ms where ReleaseSafe
+takes 5.7 on this host, a band 1.05 against 1.5 — a factor of 1.4–1.6,
+not the order of magnitude a 188 ms step needs, so the build mode is
+unchanged. The 188 ms step painted 758,400 px (395 rows: four notches
+folded); Wikipedia's whole paint here is 3.7–5.7 ms, so that step was
+not the painter's work alone — a step folded behind a hover's relayout
+is the likeliest story; the next board log says (the slow-step line
+gives rects, boxes entered, the step's size and why it was whole).
+(5) A notch: the USB mouse's boot report carries the wheel as one
+signed byte, a detent each (no high-resolution wheel), the window turns
+it into 100 px at the user's scale, and notches the page has not taken
+fold in the host's queue, so a busy page takes them as one larger
+step; each step commits once and the window shows the latest. Smooth
+scrolling is not added: a step must hold 60 fps on the Pi first, which
+its next numbers will say. The browser drill now allows a whole paint
+only for its size (`K painted whole (by size K)`: under TCG, aarch64's
+gate folded notches into jumps and failed at round one's commit),
+requires something kept, no events to the app and the moves held; it
+measures, under KVM at 986×472 and 1.5x, 150 px a step: 2.26 → 1.16
+ms a step, 280,228 → 138,142 px painted and 106,339 kept (at 1x, 100
+px a step: 2.08 → 1.01 ms, 190,848 → 104,390 px); 224 boxes entered a
+step; under TCG (aarch64) 85.6 ms a step with 3 of 11 painted whole
+→ 8.1 ms and none.
+*Lessons:* a pointer is input even when the wheel is what the hand
+means — whatever runs on a move must not run in a scroll; a pixel
+that has not changed on the screen is the cheapest pixel there is, and
+saying when it has not takes knowing who paints above and below it; a
+band is only as cheap as the walk that finds what is in it.
+
 **The reload loop (2026-09-24).** The user typed wikipedia.org, clicked
 English, and watched the two pages load in turn forever. Reproduced in
 the headless desktop with that exact URL (typing

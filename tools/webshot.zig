@@ -513,7 +513,27 @@ fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
     _ = pins.scrollerAt(l, @floatFromInt(vw / 2), @floatFromInt(vh / 2), 1000);
     const at_us = @divTrunc(ts.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
     std.debug.print("webshot: a hit test {d} us; the scrollers' check {d} us\n", .{ hit_us, at_us });
-    for ([_]bool{ false, true }) |banded| {
+    for (pins.fixed, 0..) |pin, i| std.debug.print("webshot: fixed pin {d}: box {d} at {d:.0},{d:.0}..{d:.0},{d:.0}, keeps: {s}\n", .{ i, pin.box, pin.left, pin.top, pin.right, pin.bottom, @tagName(pin.why) });
+    for (pins.sticky, 0..) |pin, i| std.debug.print("webshot: sticky pin {d}: box {d} at {d:.0},{d:.0}..{d:.0},{d:.0}, keeps: {s}\n", .{ i, pin.box, pin.left, pin.top, pin.right, pin.bottom, @tagName(pin.why) });
+    for ([_][]const web.scroll.Pins.Pin{ pins.fixed, pins.sticky }) |list| for (list) |pin| if (pin.blocked_by) |bb| {
+        const bx = l.get(bb);
+        const node_name = if (bx.node) |nd| l.doc.get(nd).name else "(anonymous)";
+        const cls = if (bx.node) |nd| (l.doc.getAttr(nd, "class") orelse "") else "";
+        std.debug.print("webshot: pin {d} not alone: box {d} <{s} class=\"{s}\"> at {d:.0},{d:.0} {d:.0}x{d:.0}\n", .{ pin.box, bb, node_name, cls, bx.x, bx.y, bx.w, bx.h });
+    };
+    // Round one's banding, for comparison: no inks, nothing kept.
+    var plain = pins;
+    plain.ink = &.{};
+    var plain_fixed = try gpa.dupe(web.scroll.Pins.Pin, pins.fixed);
+    var plain_sticky = try gpa.dupe(web.scroll.Pins.Pin, pins.sticky);
+    for (plain_fixed) |*pin| pin.keep = null;
+    for (plain_sticky) |*pin| pin.keep = null;
+    plain.fixed = plain_fixed;
+    plain.sticky = plain_sticky;
+    _ = &plain_fixed;
+    _ = &plain_sticky;
+    const Mode = enum { whole, round_one, banded };
+    for ([_]Mode{ .whole, .round_one, .banded }) |mode| {
         var y: f64 = 0;
         var shown: usize = 0;
         _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = vw, .h = vh }, 0, .{});
@@ -523,31 +543,38 @@ fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
         var pixels: usize = 0;
         var rects: usize = 0;
         var wholes: usize = 0;
+        var visits: usize = 0;
+        var kept: usize = 0;
         while (y < max_y) {
             const ny = @min(max_y, y + step);
             const dst = shown ^ 1;
             const f: web.scroll.Frame = .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = vw, .h = vh };
             const t = Clock.awake.now(io);
-            const r = if (banded) try web.scroll.scrollTo(l, &pins, f, y, ny, .{}) else try web.scroll.paintWhole(l, f, ny, .{});
+            const r = switch (mode) {
+                .whole => try web.scroll.paintWhole(l, f, ny, .{ .visits = &visits }),
+                .round_one => try web.scroll.scrollTo(l, &plain, f, y, ny, .{ .visits = &visits }),
+                .banded => try web.scroll.scrollTo(l, &pins, f, y, ny, .{ .visits = &visits }),
+            };
             const us: i64 = @intCast(@divTrunc(t.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
             total_us += us;
             worst_us = @max(worst_us, us);
             pixels += r.pixels;
             rects += r.rects;
+            kept += r.kept;
             if (r.whole) wholes += 1;
             n += 1;
             shown = dst;
             y = ny;
         }
         if (n == 0) return;
-        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels in {d} rects a step, {d} painted whole\n", .{ if (banded) "banded" else "whole", n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, wholes });
-        if (banded) {
+        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels in {d} rects a step, {d} boxes entered a step, {d} px kept a step, {d} painted whole\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, visits / n, kept / n, wholes });
+        if (mode != .whole) {
             _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
             var diff: usize = 0;
             for (bufs[shown], want) |g, w| if (g != w) {
                 diff += 1;
             };
-            std.debug.print("webshot: the last banded frame differs from a whole paint in {d} pixels\n", .{diff});
+            std.debug.print("webshot: the last {s} frame differs from a whole paint in {d} pixels\n", .{ @tagName(mode), diff });
         }
     }
 }

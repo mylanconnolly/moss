@@ -687,6 +687,9 @@ fn callCap(req: wire.PageReq) struct { rep: wire.HostResp, cap: u64 } {
 }
 
 fn event(kind: wire.Event, a: u64, b: u64) void {
+    // News for the app in the middle of a scroll (each runs the app's
+    // script and draws its window again): counted for the gesture's line.
+    if (scroll_stats.steps > 0 and kind != .commit and kind != .want_idle) scroll_stats.events += 1;
     _ = call(.{ .event = .{ .kind = @intFromEnum(kind), .a = a, .b = b } });
 }
 
@@ -1071,6 +1074,10 @@ fn load(url_text: []const u8, post: bool, body_text: []const u8) void {
     const bn = @min(body_text.len, body_keep.len);
     @memcpy(body_keep[0..bn], body_text[0..bn]);
     const body = body_keep[0..bn];
+    // A scroll of the page going away is over: its line now, and the
+    // pointer's moves are the new page's at once.
+    sayScrollStats();
+    hover_stale = false;
     event(.load, @intFromEnum(wire.LoadState.loading), 0);
     load_t0 = usys.nowMs();
     const status: u64 = switch (openNav(target, post, body)) {
@@ -1745,7 +1752,7 @@ fn scriptElementScroll(_: *anyopaque, id: dom.NodeId, set: ?f64) f64 {
 /// never during one, so the scratch is free then).
 fn paintOpts() web.paint.Options {
     picture_scratch_fba.reset();
-    return .{ .highlights = highlightsNow(), .focus = page.focus, .caret = caretOpts(), .scratch = picture_scratch_fba.allocator() };
+    return .{ .highlights = highlightsNow(), .focus = page.focus, .caret = caretOpts(), .scratch = picture_scratch_fba.allocator(), .ink = if (page.pins.ink.len > 0) page.pins.ink else null };
 }
 
 /// What scrolling cost since the input last went quiet, said once on
@@ -1763,6 +1770,22 @@ const ScrollStats = struct {
     pixels: u64 = 0,
     rects: u64 = 0,
     whole: u64 = 0,
+    /// Of those painted whole, the steps of a viewport or more, and of
+    /// three quarters of one (folded notches): the rest the layout forced.
+    whole_jump: u64 = 0,
+    whole_most: u64 = 0,
+    /// The distance both ways (`dy` is the net), the boxes the painter
+    /// entered, the pixels pinned boxes kept, the app's events sent and
+    /// the pointer moves held back for the idle.
+    dist: u64 = 0,
+    visits: u64 = 0,
+    kept: u64 = 0,
+    events: u64 = 0,
+    moves_held: u64 = 0,
+    /// The worst step's own numbers.
+    worst_px: u64 = 0,
+    worst_dy: u64 = 0,
+    worst_why: web.scroll.Whole = .no,
 };
 var scroll_stats: ScrollStats = .{};
 /// When the command being served arrived (cycles; 0: none timed): its
@@ -1780,15 +1803,28 @@ fn timedStep(steps_before: u64) void {
     cmd_began = 0;
     if (scroll_stats.steps == steps_before) return;
     scroll_stats.total_us += us;
-    scroll_stats.worst_us = @max(scroll_stats.worst_us, us);
+    if (us >= scroll_stats.worst_us) {
+        scroll_stats.worst_us = us;
+        scroll_stats.worst_px = last_step.px;
+        scroll_stats.worst_dy = last_step.dy;
+        scroll_stats.worst_why = last_step.why;
+    }
 }
+
+/// The last scroll step's paint, for the worst step's numbers.
+var last_step: struct { px: u64 = 0, dy: u64 = 0, why: web.scroll.Whole = .no } = .{};
 
 fn sayScrollStats() void {
     const st = scroll_stats;
     scroll_stats = .{};
     if (st.steps == 0) return;
     var line: [256]u8 = undefined;
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit test {d}, paint {d}), {d} px painted a step in {d} rects, {d} painted whole", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.whole }) catch "webpage: scrolled");
+    // `painted whole (by size J)`: J of them were a step of three
+    // quarters of the viewport or more (notches folded while the page
+    // was busy); the rest the layout forced. Two lines: a log line is
+    // at most 256 bytes.
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit test {d}, paint {d}), {d} px painted a step in {d} rects, {d} boxes entered, {d} px kept, {d} painted whole (by size {d})", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.visits / st.steps, st.kept / st.steps, st.whole, st.whole_jump + st.whole_most }) catch "webpage: scrolled");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll moved {d} px both ways; its worst step painted {d} px for {d} px (whole: {s}); {d} events to the app, {d} pointer moves held", .{ st.dist, st.worst_px, st.worst_dy, @tagName(st.worst_why), st.events, st.moves_held }) catch "webpage: that scroll");
 }
 
 /// Scroll: the pixels already painted move by the distance, and only
@@ -1804,6 +1840,8 @@ fn scrollBy(dy: f64) void {
     const moved: i64 = @intFromFloat(@round(page.scroll_y - before));
     scroll_stats.steps += 1;
     scroll_stats.dy += moved;
+    scroll_stats.dist += @abs(moved);
+    last_step = .{ .dy = @abs(moved) };
     const t_paint = usys.cycles();
     defer {
         scroll_stats.paint_us += usSince(t_paint);
@@ -1817,16 +1855,25 @@ fn scrollBy(dy: f64) void {
     const t0 = usys.nowMs();
     web.fonts.rasterized = 0;
     const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
-    const r = web.scroll.scrollTo(l, &page.pins, frame, before, page.scroll_y, paintOpts()) catch outOfMemory();
+    var visits: usize = 0;
+    var opts = paintOpts();
+    opts.visits = &visits;
+    const r = web.scroll.scrollTo(l, &page.pins, frame, before, page.scroll_y, opts) catch outOfMemory();
     last_glyphs = web.fonts.rasterized;
     last_paint_ms = usys.nowMs() - t0;
     scroll_stats.pixels += r.pixels;
     scroll_stats.rects += r.rects;
+    scroll_stats.visits += visits;
+    scroll_stats.kept += r.kept;
+    last_step.px = r.pixels;
+    last_step.why = r.why;
     if (r.whole) scroll_stats.whole += 1;
+    if (r.why == .jump) scroll_stats.whole_jump += 1;
+    if (r.why == .most) scroll_stats.whole_most += 1;
     commitAll();
     if (last_paint_ms > 40) {
-        var line: [128]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scroll repaint {d} ms ({d} px of {d}, {d} glyphs rasterized, commit {d} ms)", .{ last_paint_ms, r.pixels, vw * vh, last_glyphs, last_commit_ms }) catch "webpage: scroll");
+        var line: [192]u8 = undefined;
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scroll repaint {d} ms ({d} px of {d} in {d} rects, {d} boxes entered, a step of {d} px, whole: {s}; {d} glyphs rasterized, commit {d} ms)", .{ last_paint_ms, r.pixels, vw * vh, r.rects, visits, last_step.dy, @tagName(r.why), last_glyphs, last_commit_ms }) catch "webpage: scroll");
     }
 }
 
@@ -2511,6 +2558,20 @@ fn selectionText(out: []u8) usize {
     return n;
 }
 
+/// A pointer move held back in a scroll: the `idle` after it looks.
+var hover_stale = false;
+
+/// What the pointer is over: the hovered element (a restyle when a
+/// sheet cares) and the link, told to the app only when it changed.
+fn hoverAt(x: u64, y: u64) void {
+    hoverChanged(hitNode(x, y));
+    const link = linkAt(x, y) orelse "";
+    if (std.mem.eql(u8, link, page.hover_buf[0..page.hover_len])) return;
+    page.hover_len = @min(link.len, page.hover_buf.len);
+    @memcpy(page.hover_buf[0..page.hover_len], link[0..page.hover_len]);
+    eventText(.hover, page.hover_buf[0..page.hover_len]);
+}
+
 fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
     page.ptr_x = x;
     page.ptr_y = y;
@@ -2537,12 +2598,19 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
                 };
                 return;
             }
-            hoverChanged(hitNode(x, y));
-            const link = linkAt(x, y) orelse "";
-            if (std.mem.eql(u8, link, page.hover_buf[0..page.hover_len])) return;
-            page.hover_len = @min(link.len, page.hover_buf.len);
-            @memcpy(page.hover_buf[0..page.hover_len], link[0..page.hover_len]);
-            eventText(.hover, page.hover_buf[0..page.hover_len]);
+            // In a scroll (since its first step, until the `idle` after
+            // it) a move only says where the pointer is: a hovered element
+            // that changed restyles and lays out the page on a sheet with
+            // `:hover` rules, and a link that changed is news the app
+            // answers by drawing its window again — on the Pi a hand on
+            // the mouse while wheeling made both, dozens of times a
+            // gesture. The `idle` finds what the pointer is over once.
+            if (scroll_stats.steps > 0) {
+                hover_stale = true;
+                scroll_stats.moves_held += 1;
+                return;
+            }
+            hoverAt(x, y);
         },
         .down => {
             page.pressed = hitNode(x, y);
@@ -2710,7 +2778,14 @@ fn serve() noreturn {
             },
             .paste => |t| pasteText(data[0..@min(t.len, data_len)]),
             .idle => {
+                const scrolled = scroll_stats.steps > 0;
                 sayScrollStats();
+                // The content moved under the pointer: what it is over
+                // is found once, now the scroll is over (`pointer`).
+                if (scrolled or hover_stale) {
+                    hover_stale = false;
+                    hoverAt(page.ptr_x, page.ptr_y);
+                }
                 loadPictures(idle_picture_budget);
             },
             .tick => tick(),
