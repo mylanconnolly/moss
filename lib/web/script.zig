@@ -91,7 +91,14 @@ pub const Host = struct {
     submit: ?*const fn (ctx: *anyopaque, form: NodeId) void = null,
     /// `el.click()` not prevented: the host does what a click does.
     activate: ?*const fn (ctx: *anyopaque, id: NodeId) void = null,
+    /// A document's script element ran: what fetching, compiling and
+    /// running it took (by `clock`; nothing is timed without one), for
+    /// the host's log — a load's "scripts N ms" says nothing of where.
+    ran: ?*const fn (ctx: *anyopaque, name: []const u8, t: ScriptTimes) void = null,
 };
+
+/// One script element's cost, in milliseconds of the host's clock.
+pub const ScriptTimes = struct { fetch_ms: u64 = 0, compile_ms: u64 = 0, run_ms: u64 = 0, bytes: usize = 0 };
 
 pub const Changed = enum { url, title };
 
@@ -860,6 +867,10 @@ pub const Page = struct {
     fake_now: f64 = 0,
     scripts_run: u32 = 0,
     script_errors: u32 = 0,
+    /// The last classic script's compile and run, by the host's clock
+    /// (`runSource`), for `Host.ran`.
+    last_compile_ms: u64 = 0,
+    last_run_ms: u64 = 0,
     /// A line per compile (a tool's diagnosis of a site's scripts).
     verbose: bool = false,
     /// The parser-inserted script running now: `document.write` puts
@@ -1728,11 +1739,15 @@ pub const Page = struct {
                 break :blk u.href(sa) catch src;
             };
             const inline_data = url.decodeData(sa, abs) catch null;
+            const t0 = p.clockMs();
             const text: []const u8 = if (inline_data) |d| d.bytes else (fetch(p.host.ctx, abs) orelse {
                 p.logf(.err, "script: could not load {s}", .{abs});
                 return;
             });
+            const fetched = p.clockMs();
+            p.last_compile_ms = 0;
             if (module) p.runModule(text, abs) else p.runSource(text, abs);
+            p.reportRan(abs, text.len, fetched - t0, fetched);
             // The compile copied what it keeps: the body goes back.
             if (inline_data == null) if (p.host.release) |rel| rel(p.host.ctx, text);
             return;
@@ -1740,6 +1755,8 @@ pub const Page = struct {
         var scratch = std.heap.ArenaAllocator.init(p.a);
         defer scratch.deinit();
         const text = doc.textContent(id, scratch.allocator()) catch return;
+        const t0 = p.clockMs();
+        p.last_compile_ms = 0;
         if (module) {
             // An inline module is named after the document, so its
             // imports resolve against it; a fragment keeps each distinct.
@@ -1747,6 +1764,20 @@ pub const Page = struct {
             const name = std.fmt.allocPrint(scratch.allocator(), "{s}#module{d}", .{ p.url, p.modules_run }) catch return;
             p.runModule(text, name);
         } else p.runSource(text, "inline script");
+        p.reportRan("inline script", text.len, 0, t0);
+    }
+
+    fn clockMs(p: *const Page) u64 {
+        return if (p.host.clock) |c| c() else 0;
+    }
+
+    /// A script element ran from `since` (its fetch, if any, before):
+    /// its times to the host. A module's compile is in its run.
+    fn reportRan(p: *Page, name: []const u8, bytes: usize, fetch_ms: u64, since: u64) void {
+        const ran = p.host.ran orelse return;
+        const total = p.clockMs() -| since;
+        const compile = @min(p.last_compile_ms, total);
+        ran(p.host.ctx, name, .{ .fetch_ms = fetch_ms, .compile_ms = compile, .run_ms = total - compile, .bytes = bytes });
     }
 
     /// Run a module script: link its graph through the host loader,
@@ -1778,6 +1809,7 @@ pub const Page = struct {
         // page's layout stack held the document and the layout too, and
         // a big bundle's compile ran it out on the device (2026-09-28).
         vm.compile_scratch = null;
+        const t_compile = p.clockMs();
         const code = js.compiler.compile(vm.meta, &vm.heap, &vm.strings, source, .{ .name = name }) catch |e| switch (e) {
             error.OutOfMemory => {
                 p.log(.err, "script: out of memory compiling");
@@ -1789,6 +1821,7 @@ pub const Page = struct {
                 return;
             },
         };
+        p.last_compile_ms = p.clockMs() -| t_compile;
         p.scripts_run += 1;
         if (p.verbose) {
             var t: CodeTally = .{};

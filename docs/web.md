@@ -418,11 +418,18 @@ painted a step in R rects, B boxes entered, K px kept, J painted whole
 (by size S)` — S of the J were steps of three quarters of the viewport
 or more, notches folded while the page was busy — and `webpage: that
 scroll moved M px both ways; its worst step painted P px for Q px
-(whole: WHY); E events to the app, H pointer moves held`. One step
+(whole: WHY); commits C us a step (worst W); L relayouts between
+steps; E events to the app, H pointer moves held` — the commits are
+the calls that hand each frame to the host (they wait while the host
+is busy), the relayouts what ran between the steps (a transition's
+frames), and the events only what the window hands its app (a commit,
+a wake, the extent are the window's own). One step
 slower than 40 ms logs `webpage: scroll repaint T ms (pixels in rects,
 boxes entered, the step's size, why it was whole; glyphs rasterized,
 commit)`; the window's `gui: action ID (page news: script S us, drawn
-D us)` says what answering a page's news cost the app; under
+D us: waited for the pages W, commit C)` says what answering a page's
+news cost the app, and of the drawing how long it waited for the pages'
+host (its lock) and for the compositor; under
 `debug=gfx` the window logs each page frame (`page ID: frame WxH: page T
 us, waited W us, blit B us`, and `gui: page frame alone` when no render
 came with it). `WEBSHOT_STEPS=N` (with `WEBSHOT_VH`) runs the same
@@ -432,6 +439,34 @@ keeps, and checks the last banded frame against a whole paint;
 `WEBSHOT_DIFF=PATH` checks every step and writes the first that differs
 to `PATH.MODE.ppm` (the banded frame, the whole one, the difference in
 red).
+
+What else a page does is timed the same way, one line each, and only
+when there is something to say. A script element that took 10 ms or
+more: `webpage: script NAME (K KB): fetch F ms, compile C, run R; in it
+L forced layouts (T ms), S storage calls (T ms), Q requests (T ms)` —
+the layouts its reads of sizes and computed styles forced, the
+`localStorage` calls through the host, its own requests. A click that
+reached the page's scripts: `webpage: click on <TAG #ID>: press P us,
+release R, script S (storage and forced layouts in it), then T us: N
+restyles (sheets, styles, layout, paint); an animation began | nothing
+animates`. A run of CSS transitions or animations, when the last one
+ends: `webpage: animation ran T ms in F frames at WxH: a frame U us
+(worst W; styles, layout, paint), X px painted a frame, J whole, K
+showed nothing new; R restyles in it`. A frame keeps the cascade's
+styles and lays out with the animated values over them, and paints only
+where the layout or the painted styles changed (`lib/web/damage.zig`):
+a list growing below the viewport paints nothing and commits nothing.
+The same comparison paints a `:hover` or `:active` restyle, which
+happens at all only when some rule's `:hover` or `:active` compound can
+meet an element whose state changed. A layout a script's read forces
+is not painted (the task's end paints), and the load reuses it when
+nothing changed after it. A page's `localStorage` writes reach the
+disk when a page next waits for a command, not inside the call
+(`webhost: storage: kept` the first time); and a page's fetch waits on
+the network holding only the broker's lock, so the window shows pages
+and takes input meanwhile. `WEBSHOT_FRAMES=CLASS` runs a class's
+transitions on the host frame by frame, both ways, and checks each
+damaged frame against a whole paint.
 
 Three host commands serve the app: `save-as NAME DATA` (the Save
 dialog; answers with the chosen name), `page-info ID` (a page

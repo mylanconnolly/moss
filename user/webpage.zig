@@ -186,7 +186,9 @@ fn layoutArena() std.mem.Allocator {
 }
 
 fn resetLayout() void {
+    dropKeptSnapshot();
     setHi(region.len);
+    style_mark = 0;
     web.layout.in_progress = null; // a failed layout's struct lived here
     // What lived there is gone with it (the styles pointer outlived a
     // reset on the load path and the animation engine's snapshot read
@@ -221,6 +223,57 @@ fn scriptLog(_: *anyopaque, level: script.Level, text: []const u8) void {
         .warn => "console warn",
         .err => "console error",
     }, text }) catch "webpage: console: (a line too long to log)");
+}
+
+/// Where the page's time goes, in microseconds, as running totals:
+/// the work a script's reads force, its storage and requests, and each
+/// relayout's parts. A span's share is the difference of two snapshots
+/// (`Costs.since`) — a script's, a click's — so one log line says where
+/// its milliseconds went.
+const Costs = struct {
+    relayouts: u64 = 0,
+    sheets_us: u64 = 0,
+    style_us: u64 = 0,
+    layout_us: u64 = 0,
+    paint_us: u64 = 0,
+    /// Relayouts a script's read forced (`getBoundingClientRect`,
+    /// `getComputedStyle`, offsets) and what they cost in all.
+    forced: u64 = 0,
+    forced_us: u64 = 0,
+    storage: u64 = 0,
+    storage_us: u64 = 0,
+    requests: u64 = 0,
+    request_us: u64 = 0,
+
+    fn since(now: Costs, then: Costs) Costs {
+        var d: Costs = .{};
+        inline for (std.meta.fields(Costs)) |f| @field(d, f.name) = @field(now, f.name) -| @field(then, f.name);
+        return d;
+    }
+};
+var costs: Costs = .{};
+/// The totals when the last script element finished (`scriptRan`).
+var costs_at_script: Costs = .{};
+
+/// One line for a script element that took 10 ms or more — of fetching,
+/// compiling or running, and of that the relayouts its reads forced, its
+/// storage and its requests: a load's "scripts N ms" did not say which
+/// (Wikipedia's portal, 750 ms of them on the board, 2026-12-15).
+fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
+    const d = costs.since(costs_at_script);
+    costs_at_script = costs;
+    if (t.fetch_ms + t.compile_ms + t.run_ms < 10) return;
+    const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |i| name[i + 1 ..] else name;
+    var line: [320]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: script {s} ({d} KB): fetch {d} ms, compile {d}, run {d}; in it {d} forced layouts ({d} ms), {d} storage calls ({d} ms), {d} requests ({d} ms)", .{ base[0..@min(base.len, 80)], t.bytes / 1024, t.fetch_ms, t.compile_ms, t.run_ms, d.forced, d.forced_us / 1000, d.storage, d.storage_us / 1000, d.requests, d.request_us / 1000 }) catch "webpage: script ran");
+}
+
+/// A relayout a script's read forced: timed as one.
+fn forcedRelayout() void {
+    const t = usys.cycles();
+    restyle(sheetsStale(), .later);
+    costs.forced += 1;
+    costs.forced_us += usSince(t);
 }
 
 fn scriptFetch(_: *anyopaque, abs_url: []const u8) ?[]const u8 {
@@ -284,7 +337,7 @@ fn scriptClock() u64 {
 /// first (a browser flushes layout on such a read), then the box in CSS
 /// pixels relative to the viewport.
 fn scriptRect(_: *anyopaque, id: dom.NodeId) ?[4]f64 {
-    if (scripts_up and scripts.takeDirty()) relayout(sheetsStale());
+    if (scripts_up and scripts.takeDirty()) forcedRelayout();
     const r = nodeRect(id) orelse return null;
     const s = zoomScale();
     return .{ r[0] / s, (r[1] - page.scroll_y) / s, r[2] / s, r[3] / s };
@@ -297,7 +350,7 @@ fn scriptScratch(_: *anyopaque) std.mem.Allocator {
 }
 
 fn scriptComputed(_: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[]const u8 {
-    if (scripts_up and scripts.takeDirty()) relayout(sheetsStale());
+    if (scripts_up and scripts.takeDirty()) forcedRelayout();
     const styles = page.styles orelse return null;
     if (id >= styles.computed.len) return null;
     return web.style.propertyText(styles.get(id), name, buf);
@@ -306,6 +359,9 @@ fn scriptComputed(_: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[
 /// A script's request: the resource whole through the host's broker,
 /// any status (a 404 is an answer, not a refusal), capped at 4 MB.
 fn scriptRequest(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, out: *script.Response) bool {
+    const t = usys.cycles();
+    costs.requests += 1;
+    defer costs.request_us += usSince(t);
     switch (openUrlFrom(url_text, post, body, origin)) {
         .ok => |st| out.status = @intCast(@min(st, 999)),
         .refused => |code| {
@@ -403,6 +459,9 @@ fn scriptActivate(_: *anyopaque, id: dom.NodeId) void {
 /// `localStorage`: the host keeps it per origin; one call per operation.
 fn scriptStorage(_: *anyopaque, op: script.StorageOp, k: []const u8, v: []const u8, buf: []u8) script.StorageResult {
     if (k.len + v.len > data_len) return .quota;
+    const t_call = usys.cycles();
+    costs.storage += 1;
+    defer costs.storage_us += usSince(t_call);
     const wop: wire.StorageOp = switch (op) {
         .get => .get,
         .set => .set,
@@ -479,12 +538,13 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
     scripts.setViewport(@intCast(vw), @intCast(vh));
     scripts.setUrl(page.url()) catch {};
+    costs_at_script = costs;
     scripts.runScripts();
     scheduleWake();
 }
@@ -505,7 +565,12 @@ fn afterScript() void {
     // never read: a script running before the first layout): a relayout
     // that recollects them parses them into the document arena (Acid3's
     // thousand mutations grew it to 40 MB, 2026-09-26).
-    if (scripts.takeDirty()) relayout(sheetsStale());
+    if (scripts.takeDirty()) relayout(sheetsStale()) else if (paint_owed) {
+        // A read forced a layout and nothing changed after it: the
+        // paint it put off.
+        paint_owed = false;
+        paintAll();
+    }
     scheduleWake();
     runPendingNavigation();
 }
@@ -561,13 +626,20 @@ fn traverse(delta: i64) void {
 
 /// The host's `tick`: run what is due, then what follows from it.
 fn tick() void {
+    relayouts_at_tick = costs.relayouts;
     if (scripts_up) {
         _ = scripts.runDue(@floatFromInt(usys.nowMs()));
         maybeReclaim();
         afterScript();
     }
-    // A frame of what animates: the restyle applies this moment's values.
-    if (anim.running()) relayout(false);
+    // A frame of what animates: this moment's values over the styles
+    // the cascade gave (a script that changed the document restyled
+    // above, and that applied this moment's values already).
+    if (anim.running()) {
+        if (run_stats.began_ms == 0) run_stats.began_ms = usys.nowMs();
+        if (costs.relayouts == relayouts_at_tick) animFrame() else run_stats.restyles += 1;
+        if (!anim.running()) sayRun();
+    } else if (run_stats.frames > 0) sayRun();
     // The caret's turn: shown or hidden for the next half second.
     if (has_pixels) if (focusedField()) |id| {
         const now = usys.nowMs();
@@ -579,6 +651,10 @@ fn tick() void {
     };
     scheduleWake();
 }
+
+/// The relayouts done when this tick began: one since is a restyle the
+/// tick's scripts made, which applied the animations' values already.
+var relayouts_at_tick: u64 = 0;
 
 /// Rasterized glyphs, kept across navigations.
 var glyph_heap: [2 << 20]u8 = undefined;
@@ -689,8 +765,20 @@ fn callCap(req: wire.PageReq) struct { rep: wire.HostResp, cap: u64 } {
 fn event(kind: wire.Event, a: u64, b: u64) void {
     // News for the app in the middle of a scroll (each runs the app's
     // script and draws its window again): counted for the gesture's line.
-    if (scroll_stats.steps > 0 and kind != .commit and kind != .want_idle) scroll_stats.events += 1;
+    if (scroll_stats.steps > 0 and appNews(kind)) scroll_stats.events += 1;
     _ = call(.{ .event = .{ .kind = @intFromEnum(kind), .a = a, .b = b } });
+}
+
+/// Whether the window hands this event to its app's script (which
+/// then draws the window again): a commit, a wake, the extent and a
+/// request for idle are the window's own business. The scroll line's
+/// "events to the app" counted them all, so the portal's transition
+/// frames — an extent and a wake each — read as app news (2026-12-15).
+fn appNews(kind: wire.Event) bool {
+    return switch (kind) {
+        .commit, .want_idle, .wake, .extent => false,
+        else => true,
+    };
 }
 
 fn eventText(kind: wire.Event, text: []const u8) void {
@@ -1126,7 +1214,11 @@ var fetch_ms: u64 = 0;
 
 /// Everything of the old page goes.
 fn fresh() void {
+    // In the document heap, which goes now.
+    kept_snap = null;
     stopScripts();
+    extent_sent = std.math.maxInt(u64);
+    run_stats = .{};
     nav_pending = false;
     page = .{};
     sheet_wanted = null;
@@ -1178,14 +1270,28 @@ fn present(markup: []const u8, failure: u64) void {
     };
     eventText(.title, std.mem.trim(u8, title, " \t\r\n"));
     phase = "collecting its style sheets";
-    page.sheets = collectSheets(doc);
-    page.interactive = web.style.sheetsInteractive(page.sheets);
+    // A script's read may have laid the page out already, sheets and
+    // all (the portal's did, and its sheets were read twice): again
+    // only when a script changed what they say or need since.
+    var reread = false;
+    if (!scripts_up or sheetsStale()) {
+        page.sheets = collectSheets(doc);
+        page.interactive = web.style.sheetsInteractive(page.sheets);
+        reread = true;
+    }
     const t_sheets = usys.nowMs();
     phase = "loading its web fonts";
+    const faces_before = page_fonts.n_web;
     loadFontFaces();
     const t_fonts = usys.nowMs();
     phase = "laying it out";
-    relayout(false);
+    // And the layout that read forced is the page as it is, unless
+    // something changed after it: then only its paint is owed.
+    if (paint_owed and page.layout != null and !reread and page_fonts.n_web == faces_before and !(scripts_up and scripts.takeDirty())) {
+        paint_owed = false;
+        last_layout_ms = 0;
+        paintAll();
+    } else relayout(false);
     const t_laid = usys.nowMs();
     phase = "loading its pictures";
     loadPictures(std.math.maxInt(usize));
@@ -1539,7 +1645,32 @@ fn imagesProvider() web.layout.Images {
 /// the document's sheets too (the appearance changed, so `@media` may
 /// decide differently).
 fn relayout(recollect: bool) void {
+    restyle(recollect, .whole);
+}
+
+/// How a restyle's new layout reaches the screen: painted whole, painted
+/// where it differs from the layout before (`web.damage`), or not yet —
+/// a layout a script's read forced is for the script, and the paint
+/// waits for the task's end (`paint_owed`).
+const Show = enum { whole, damage, later };
+
+/// A forced layout was not painted: the task's end paints.
+var paint_owed = false;
+
+/// A restyle whose cause changed no document content — the element
+/// under the pointer or pressed changed, so `:hover` or `:active` may
+/// match differently — painted only where the boxes' places or their
+/// painted styles changed (`web.damage`): a press on Wikipedia's
+/// portal button repainted the 1920x902 viewport twice, for a
+/// button's background (2026-12-15).
+fn restyleState() void {
+    restyle(false, .damage);
+}
+
+fn restyle(recollect: bool, show: Show) void {
     const doc = page.doc orelse return;
+    // A layout owed its paint is not on the screen: no damage against it.
+    const snap = if (show == .damage and !paint_owed) takeSnapshot() else null;
     // What the cascade gave the elements with transitions, before the
     // arena goes.
     if (page.base_styles) |old| anim.snapshot(doc, old);
@@ -1547,36 +1678,201 @@ fn relayout(recollect: bool) void {
     page.layout = null;
     page.styles = null;
     if (recollect) {
+        const t_sheets = usys.cycles();
         page.sheets = collectSheets(doc);
         page.interactive = web.style.sheetsInteractive(page.sheets);
+        costs.sheets_us += usSince(t_sheets);
     }
     const a = layoutArena();
     web.style.px_scale = zoomScale();
     const t_layout = usys.nowMs();
+    const t_style = usys.cycles();
     const base = a.create(web.style.Styles) catch outOfMemory();
     base.* = web.style.compute(a, doc, page.sheets, env()) catch outOfMemory();
     // Transitions start from the change; animations from their names;
     // then this frame's values go into a copy the layout reads.
     const now_ms: f64 = @floatFromInt(usys.nowMs());
     anim.onRestyle(a, doc, page.sheets, base, now_ms);
+    page.base_styles = base;
+    // Everything above stays for the animation frames that follow
+    // (`animFrame`): the cascade's styles and what a retargeted
+    // transition started from.
+    style_mark = reg_hi;
+    const styles = animated(base, now_ms);
+    costs.style_us += usSince(t_style);
+    layoutAndShow(styles, snap, show == .later);
+    last_layout_ms = usys.nowMs() - t_layout -| last_paint_ms;
+    // A transition or animation a restyle started wants its frames.
+    if (anim.running()) scheduleWake();
+}
+
+/// Where the layout arena stood once the last restyle's cascade was
+/// done: an animation frame starts over from there. 0: no restyle yet.
+var style_mark: usize = 0;
+
+/// This moment's animated values over the cascade's, in a copy the
+/// layout reads.
+fn animated(base: *const web.style.Styles, now_ms: f64) *web.style.Styles {
+    const a = layoutArena();
     const styles = a.create(web.style.Styles) catch outOfMemory();
     styles.* = .{ .computed = a.dupe(*const web.style.Computed, base.computed) catch outOfMemory() };
-    _ = anim.apply(a, doc, page.sheets, styles, env(), now_ms) catch outOfMemory();
-    page.base_styles = base;
+    _ = anim.apply(a, page.doc.?, page.sheets, styles, env(), now_ms) catch outOfMemory();
     page.styles = styles;
+    return styles;
+}
+
+/// The layout as it is, for `web.damage.between` once it is laid out
+/// again; in the document heap, which frees.
+fn takeSnapshot() ?web.damage.Snapshot {
+    if (kept_snap) |k| {
+        kept_snap = null;
+        return k;
+    }
+    const l = page.layout orelse return null;
+    if (!has_pixels) return null;
+    return web.damage.snapshot(arena(), l, page.pins.ink) catch null;
+}
+
+/// The last damage paint's comparison left the layout on the screen in
+/// a snapshot: the next frame starts from it instead of hashing every
+/// box's style again. In the document heap; gone with any other layout.
+var kept_snap: ?web.damage.Snapshot = null;
+
+fn dropKeptSnapshot() void {
+    if (kept_snap) |k| k.deinit(arena());
+    kept_snap = null;
+}
+
+/// Lay out with `styles` and show it: painted where it changed against
+/// `snap` when there is one and it can say, else whole. The snapshot is
+/// this one's to keep (for the next frame) or free.
+fn layoutAndShow(styles: *const web.style.Styles, snap_in: ?web.damage.Snapshot, later: bool) void {
+    var snap = snap_in;
+    defer if (snap) |sn| sn.deinit(arena());
+    const doc = page.doc.?;
+    const a = layoutArena();
+    const t_layout = usys.cycles();
     const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch outOfMemory();
     page.layout = l;
     page.pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
     applyContainerScrolls();
     page.extent = l.get(l.root).h;
     const max_y = @max(0, page.extent - @as(f64, @floatFromInt(vh)));
+    const scroll_before = page.scroll_y;
     page.scroll_y = @min(page.scroll_y, max_y);
-    event(.extent, @intFromFloat(@max(0, page.extent)), 0);
+    // The window wants the extent when it changes, not every layout.
+    const extent_px: u64 = @intFromFloat(@max(0, page.extent));
+    if (extent_px != extent_sent) {
+        extent_sent = extent_px;
+        event(.extent, extent_px, 0);
+    }
     if (page.find_len > 0) collectMatches();
-    last_layout_ms = usys.nowMs() - t_layout;
+    costs.layout_us += usSince(t_layout);
+    costs.relayouts += 1;
+    if (later) {
+        paint_owed = true;
+        return;
+    }
+    paint_owed = false;
+    const t_paint = usys.cycles();
+    defer costs.paint_us += usSince(t_paint);
+    if (snap) |sn| if (has_pixels and page.scroll_y == scroll_before) {
+        var rs: web.damage.Rects = .{};
+        if (web.damage.between(sn, l, page.pins.ink, &rs, true)) |rects| {
+            // The snapshot is this layout's now.
+            kept_snap = sn;
+            snap = null;
+            const t0 = usys.nowMs();
+            const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
+            web.fonts.rasterized = 0;
+            const r = web.scroll.paintRects(l, frame, page.scroll_y, rects, paintOpts()) catch outOfMemory();
+            last_glyphs = web.fonts.rasterized;
+            last_paint_ms = usys.nowMs() - t0;
+            shown_stats.pixels += r.pixels;
+            if (r.whole) shown_stats.whole += 1;
+            // Nothing on the screen changed: the frame shown is right.
+            if (r.pixels == 0 and !r.whole) {
+                shown_stats.unseen += 1;
+                return;
+            }
+            commitAll();
+            return;
+        }
+    };
     paintAll();
-    // A transition or animation a restyle started wants its frames.
-    if (anim.running()) scheduleWake();
+    shown_stats.pixels += vw * vh;
+    shown_stats.whole += 1;
+}
+
+/// The extent last told the window.
+var extent_sent: u64 = std.math.maxInt(u64);
+
+/// What the relayouts since the last read of it painted: pixels in all,
+/// how many painted whole, and how many changed nothing on the screen
+/// (a frame of a list growing below the viewport).
+var shown_stats: struct { pixels: u64 = 0, whole: u64 = 0, unseen: u64 = 0 } = .{};
+
+/// A frame of what animates: nothing the cascade reads changed, so its
+/// styles stay (the arena back to `style_mark`) and only this moment's
+/// values go over them; laid out, and painted where that changed. A
+/// frame was a whole restyle, layout and paint — on the portal's
+/// 9,600 px page with its list opening, the cascade was a third of it
+/// and the paint another, every frame, for an edge moving below the
+/// viewport (2026-12-15).
+fn animFrame() void {
+    const base = page.base_styles orelse return relayout(false);
+    if (page.layout == null or style_mark == 0) return relayout(false);
+    const t = usys.cycles();
+    const before = costs;
+    const shown_before = shown_stats;
+    const snap = takeSnapshot();
+    setHi(style_mark);
+    web.layout.in_progress = null;
+    page.layout = null;
+    page.pins = .{};
+    page.styles = null;
+    const t_style = usys.cycles();
+    const styles = animated(base, @floatFromInt(usys.nowMs()));
+    costs.style_us += usSince(t_style);
+    layoutAndShow(styles, if (paint_owed) blk: {
+        if (snap) |sn| sn.deinit(arena());
+        break :blk null;
+    } else snap, false);
+    const d = costs.since(before);
+    run_stats.frames += 1;
+    run_stats.style_us += d.style_us;
+    run_stats.layout_us += d.layout_us;
+    run_stats.paint_us += d.paint_us;
+    run_stats.pixels += shown_stats.pixels - shown_before.pixels;
+    run_stats.unseen += shown_stats.unseen - shown_before.unseen;
+    run_stats.whole += shown_stats.whole - shown_before.whole;
+    run_stats.worst_us = @max(run_stats.worst_us, usSince(t));
+}
+
+/// A run of animation frames, said in one line when nothing runs any
+/// more (`sayRun`): how many, what one cost (the cascade's share, the
+/// layout's, the paint's) and what they painted.
+const RunStats = struct {
+    began_ms: u64 = 0,
+    frames: u64 = 0,
+    style_us: u64 = 0,
+    layout_us: u64 = 0,
+    paint_us: u64 = 0,
+    worst_us: u64 = 0,
+    pixels: u64 = 0,
+    whole: u64 = 0,
+    unseen: u64 = 0,
+    /// Whole restyles inside the run (a script's change, a hover).
+    restyles: u64 = 0,
+};
+var run_stats: RunStats = .{};
+
+fn sayRun() void {
+    const st = run_stats;
+    run_stats = .{};
+    if (st.frames == 0) return;
+    var line: [320]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: animation ran {d} ms in {d} frames at {d}x{d}: a frame {d} us (worst {d}; styles {d}, layout {d}, paint {d}), {d} px painted a frame, {d} whole, {d} showed nothing new; {d} restyles in it", .{ usys.nowMs() -| st.began_ms, st.frames, vw, vh, (st.style_us + st.layout_us + st.paint_us) / st.frames, st.worst_us, st.style_us / st.frames, st.layout_us / st.frames, st.paint_us / st.frames, st.pixels / st.frames, st.whole, st.unseen, st.restyles }) catch "webpage: animation ran");
 }
 
 /// The last relayout's layout time and the last paint's, for the log.
@@ -1648,15 +1944,37 @@ fn paintAll() void {
 fn hoverChanged(now: ?dom.NodeId) void {
     const doc = page.doc orelse return;
     if (doc.hovered == now) return;
+    const was = doc.hovered;
     doc.hovered = now;
-    if (page.interactive) relayout(false);
+    if (page.interactive and stateMatters(doc, was, now)) restyleState();
 }
 
 fn activeChanged(now: ?dom.NodeId) void {
     const doc = page.doc orelse return;
     if (doc.active == now) return;
+    const was = doc.active;
     doc.active = now;
-    if (page.interactive) relayout(false);
+    if (page.interactive and stateMatters(doc, was, now)) restyleState();
+}
+
+/// Whether any `:hover` or `:active` rule can match differently now the
+/// state moved from `was` to `now`: the elements whose state changed
+/// are those two and their ancestors (`web.style.stateMatters`). Most
+/// moves across a page change no rule's match, and each was a restyle
+/// and layout of the whole page (on the board, of the order of 100 ms
+/// on Wikipedia's main page, 2026-12-15).
+fn stateMatters(doc: *const dom.Document, was: ?dom.NodeId, now: ?dom.NodeId) bool {
+    var chain: [256]dom.NodeId = undefined;
+    var n: usize = 0;
+    for ([_]?dom.NodeId{ was, now }) |start| {
+        var q = start;
+        while (q) |id| : (q = doc.get(id).parent) {
+            if (n == chain.len) return true;
+            chain[n] = id;
+            n += 1;
+        }
+    }
+    return web.style.stateMatters(page.sheets, doc, chain[0..n]);
 }
 
 /// A wheel: the innermost scroll container under the pointer takes it
@@ -1782,6 +2100,13 @@ const ScrollStats = struct {
     kept: u64 = 0,
     events: u64 = 0,
     moves_held: u64 = 0,
+    /// The steps' commits: the call to the host that shows the frame
+    /// (it waits while the host is busy), and the worst one.
+    commit_us: u64 = 0,
+    worst_commit_us: u64 = 0,
+    /// Animation frames and other relayouts the page ran between steps
+    /// (a transition running under a scroll).
+    relayouts: u64 = 0,
     /// The worst step's own numbers.
     worst_px: u64 = 0,
     worst_dy: u64 = 0,
@@ -1824,7 +2149,7 @@ fn sayScrollStats() void {
     // was busy); the rest the layout forced. Two lines: a log line is
     // at most 256 bytes.
     _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit test {d}, paint {d}), {d} px painted a step in {d} rects, {d} boxes entered, {d} px kept, {d} painted whole (by size {d})", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.visits / st.steps, st.kept / st.steps, st.whole, st.whole_jump + st.whole_most }) catch "webpage: scrolled");
-    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll moved {d} px both ways; its worst step painted {d} px for {d} px (whole: {s}); {d} events to the app, {d} pointer moves held", .{ st.dist, st.worst_px, st.worst_dy, @tagName(st.worst_why), st.events, st.moves_held }) catch "webpage: that scroll");
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: that scroll moved {d} px both ways; its worst step painted {d} px for {d} px (whole: {s}); commits {d} us a step (worst {d}); {d} relayouts between steps; {d} events to the app, {d} pointer moves held", .{ st.dist, st.worst_px, st.worst_dy, @tagName(st.worst_why), st.commit_us / st.steps, st.worst_commit_us, costs.relayouts -| st.relayouts, st.events, st.moves_held }) catch "webpage: that scroll");
 }
 
 /// Scroll: the pixels already painted move by the distance, and only
@@ -1838,6 +2163,7 @@ fn scrollBy(dy: f64) void {
     if (!scrollTo(page.scroll_y + dy)) return;
     if (scripts_up) scripts.setScroll(0, page.scroll_y / zoomScale());
     const moved: i64 = @intFromFloat(@round(page.scroll_y - before));
+    if (scroll_stats.steps == 0) scroll_stats.relayouts = costs.relayouts;
     scroll_stats.steps += 1;
     scroll_stats.dy += moved;
     scroll_stats.dist += @abs(moved);
@@ -1870,7 +2196,11 @@ fn scrollBy(dy: f64) void {
     if (r.whole) scroll_stats.whole += 1;
     if (r.why == .jump) scroll_stats.whole_jump += 1;
     if (r.why == .most) scroll_stats.whole_most += 1;
+    const t_commit = usys.cycles();
     commitAll();
+    const commit_us = usSince(t_commit);
+    scroll_stats.commit_us += commit_us;
+    scroll_stats.worst_commit_us = @max(scroll_stats.worst_commit_us, commit_us);
     if (last_paint_ms > 40) {
         var line: [192]u8 = undefined;
         _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scroll repaint {d} ms ({d} px of {d} in {d} rects, {d} boxes entered, a step of {d} px, whole: {s}; {d} glyphs rasterized, commit {d} ms)", .{ last_paint_ms, r.pixels, vw * vh, r.rects, visits, last_step.dy, @tagName(r.why), last_glyphs, last_commit_ms }) catch "webpage: scroll");
@@ -2572,6 +2902,35 @@ fn hoverAt(x: u64, y: u64) void {
     eventText(.hover, page.hover_buf[0..page.hover_len]);
 }
 
+/// What the last press's `:active` restyle cost, for the click's line.
+var press_us: u64 = 0;
+
+/// One line a click that reached the page's scripts or took 20 ms or
+/// more: the press and the release (each a restyle when the sheets have
+/// `:active` rules), the script's listeners (with the storage calls and
+/// layouts they made), the restyle the change needed, and the focus and
+/// what the element does; and whether it started an animation, whose own
+/// line follows when it ends. Wikipedia's portal's language button felt
+/// "comically slow" on the board and nothing said where (2026-12-15).
+/// An element for the log: `<tag #id>`.
+fn describe(doc: *const dom.Document, id: dom.NodeId, buf: []u8) []const u8 {
+    const n = doc.get(id);
+    const tag = if (n.kind == .element) n.name else "#text";
+    const idv: ?[]const u8 = if (n.kind == .element) doc.getAttr(id, "id") else null;
+    const idt: []const u8 = idv orelse "";
+    const hash: []const u8 = if (idv != null) " #" else "";
+    return std.fmt.bufPrint(buf, "<{s}{s}{s}>", .{ tag[0..@min(tag.len, 32)], hash, idt[0..@min(idt.len, 40)] }) catch "<?>";
+}
+
+fn sayClick(name: []const u8, release_us: u64, script_us: u64, c0: Costs, t0: u64, running_before: bool) void {
+    const total = usSince(t0);
+    const d = costs.since(c0);
+    if (!scripts_up and total + press_us + release_us < 20_000) return;
+    var line: [360]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: click on {s}: press {d} us, release {d}, script {d} ({d} storage calls {d} us, {d} forced layouts {d} us), then {d} us: {d} restyles (sheets {d}, styles {d}, layout {d}, paint {d}); {s}", .{ name[0..@min(name.len, 60)], press_us, release_us, script_us, d.storage, d.storage_us, d.forced, d.forced_us, total -| script_us, d.relayouts, d.sheets_us, d.style_us, d.layout_us, d.paint_us, if (anim.running() and !running_before) "an animation began" else "nothing animates" }) catch "webpage: click");
+    press_us = 0;
+}
+
 fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
     page.ptr_x = x;
     page.ptr_y = y;
@@ -2613,11 +2972,13 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             hoverAt(x, y);
         },
         .down => {
+            const t_down = usys.cycles();
             page.pressed = hitNode(x, y);
             page.press_x = x;
             page.press_y = y;
             page.dragging = true;
             activeChanged(page.pressed);
+            press_us = usSince(t_down);
             const had = page.sel_from != null;
             page.sel_from = null;
             page.sel_to = null;
@@ -2631,11 +2992,13 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             if (had) paintAll();
         },
         .up => {
+            const t_up = usys.cycles();
             field_drag = false;
             const was = page.pressed;
             page.pressed = null;
             page.dragging = false;
             activeChanged(null);
+            const release_us = usSince(t_up);
             if (page.sel_to != null and page.sel_from != null) {
                 // A drag: the selection is the news, not a click.
                 var text: [2048]u8 = undefined;
@@ -2650,8 +3013,17 @@ fn pointer(kind: wire.PointerKind, x: u64, y: u64) void {
             const doc = page.doc orelse return;
             // The script sees the click first: a listener that prevents
             // the default keeps the link unfollowed and the box untoggled.
+            const c0 = costs;
+            const t_script = usys.cycles();
+            var script_us: u64 = 0;
+            const running_before = anim.running();
+            // Named now: the click may load another document.
+            var what_buf: [96]u8 = undefined;
+            const what = describe(doc, now.?, &what_buf);
+            defer sayClick(what, release_us, script_us, c0, t_script, running_before);
             if (scripts_up) {
                 const go_on = scripts.click(now.?);
+                script_us = usSince(t_script);
                 afterScript();
                 if (!go_on) return;
             }

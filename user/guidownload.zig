@@ -376,7 +376,7 @@ fn job(s: *Slot) void {
     const h = &guipage.host;
     const c = s.client();
     c.* = .{ .limit = dl.max_bytes };
-    h.lock.acquire();
+    h.broker_lock.acquire();
     const opened = h.brokerOpen(c, url, false, "", tag);
     var status: u64 = 0;
     var refused: ?shared.web.RefuseCode = null;
@@ -386,16 +386,16 @@ fn job(s: *Slot) void {
     }
     const total = webhost.Host.openLength(c);
     if (refused == null and (status < 200 or status > 299)) h.brokerCancel(c);
-    h.lock.release();
+    h.broker_lock.release();
     if (refused) |code| {
         doc.abandon();
         return finish(s, .failed, "Not saved: {s}", .{dl.refusalSentence(@tagName(code))});
     }
     if (status < 200 or status > 299) {
         doc.abandon();
-        h.lock.acquire();
+        h.broker_lock.acquire();
         h.dropParked(c);
-        h.lock.release();
+        h.broker_lock.release();
         return finish(s, .failed, "Not saved: the site answered {d}.", .{status});
     }
     s.lock.acquire();
@@ -412,17 +412,17 @@ fn job(s: *Slot) void {
     var last_log = last_bytes;
     while (true) {
         if (s.cancel.load(.acquire)) {
-            h.lock.acquire();
+            h.broker_lock.acquire();
             h.brokerCancel(c);
             h.dropParked(c);
-            h.lock.release();
+            h.broker_lock.release();
             doc.abandon();
             return finish(s, .cancelled, "Cancelled after {d} bytes.", .{got});
         }
-        h.lock.acquire();
+        h.broker_lock.acquire();
         const r = h.brokerReadReady(c, buf[have..part_bytes], tag);
         if (r.end != .more) h.dropParked(c);
-        h.lock.release();
+        h.broker_lock.release();
         if (r.end == .failed) {
             doc.abandon();
             if (c.over) return finish(s, .failed, "Not saved: {s}", .{dl.too_large});
@@ -453,10 +453,10 @@ fn job(s: *Slot) void {
             if (done) break;
         } else if (r.len == 0) {
             if (now - last_bytes >= stall_ms) {
-                h.lock.acquire();
+                h.broker_lock.acquire();
                 h.brokerCancel(c);
                 h.dropParked(c);
-                h.lock.release();
+                h.broker_lock.release();
                 doc.abandon();
                 return finish(s, .failed, "Not saved: the site sent nothing for {d} seconds.", .{stall_ms / 1000});
             }

@@ -61,6 +61,10 @@ pub const page_kobj_kb: u64 = 2 << 10;
 /// The storage buffer per host and each origin's share of it.
 pub const storage_bytes: usize = 128 << 10;
 pub const storage_quota: usize = 32 << 10;
+/// Origins whose storage waits to be written at once, and the longest
+/// origin text kept for one (a longer one is written at once).
+const max_dirty = 4;
+const dirty_origin_max = 256;
 /// Relay mode: the records a page produces between the window's polls
 /// (events, its fetch and storage requests) wait here.
 const out_bytes: usize = 16 << 10;
@@ -563,7 +567,30 @@ pub const Host = struct {
     store_dir_made: bool = false,
     loaded: [32]u64 = @splat(0),
     n_loaded: usize = 0,
+    /// The storage buffer's own lock, under `lock` where both are held:
+    /// a write to the disk holds only this one, so the window's thread
+    /// (which takes `lock` to show a page) never waits on the disk.
+    store_lock: Lock = .{},
+    /// Origins changed since their files were last written: written when
+    /// a page next waits for a command (`flushStorage`), not inside the
+    /// call that changed them — a page's `setItem` waited for its
+    /// origin's file to be rewritten on the board's disk, inside the
+    /// portal's click listener (2026-12-15).
+    dirty: [max_dirty][dirty_origin_max]u8 = undefined,
+    dirty_len: [max_dirty]usize = @splat(0),
+    n_dirty: usize = 0,
+    /// A page is waiting for a command: a good moment to write.
+    flush_ready: bool = false,
     lock: Lock = .{},
+    /// The broker's own lock: its connections, the parked ones and its
+    /// scratch, and every client's state. Taken after `lock` when both
+    /// are held; a page's open or read holds only this one while it
+    /// waits on the network (`ioUnlocked`), so the window's thread —
+    /// which takes `lock` to show a page, to tick it, to send it input —
+    /// is not held up by a server. Until 2026-12-15 a page's fetch held
+    /// `lock` for its whole handshake and body, and on the board the
+    /// window's draw for a page's news waited 110-311 ms behind one.
+    broker_lock: Lock = .{},
     /// A hop's head, its request, and the URL work a redirect to a long
     /// URL needs (parse, resolve, href of 2 KB each: Google's bot wall
     /// redirects to a 2026-byte path, 2026-10-09).
@@ -661,6 +688,34 @@ pub const Host = struct {
             at += size;
         }
         logf(h.log, "webhost: storage: loaded {s} ({d} bytes)", .{ origin, kept });
+    }
+
+    /// An origin's storage changed: its file is written when a page next
+    /// waits for a command (or at once, with no room to remember it).
+    /// Called under `store_lock`.
+    fn storageChanged(h: *Host, origin: []const u8) void {
+        if (h.store_view == 0) return;
+        for (h.dirty[0..h.n_dirty], h.dirty_len[0..h.n_dirty]) |*d, n| if (std.mem.eql(u8, d[0..n], origin)) return;
+        if (h.n_dirty == max_dirty or origin.len > dirty_origin_max) return h.storageSave(origin);
+        @memcpy(h.dirty[h.n_dirty][0..origin.len], origin);
+        h.dirty_len[h.n_dirty] = origin.len;
+        h.n_dirty += 1;
+    }
+
+    /// Write every changed origin's file. Holds only `store_lock`: the
+    /// page that changed it has its answer already, and the window can
+    /// show pages meanwhile. Also before a page goes (`destroy`).
+    pub fn flushStorage(h: *Host) void {
+        h.store_lock.acquire();
+        defer h.store_lock.release();
+        h.flush_ready = false;
+        while (h.n_dirty > 0) {
+            h.n_dirty -= 1;
+            const n = h.dirty_len[h.n_dirty];
+            var o: [dirty_origin_max]u8 = undefined;
+            @memcpy(o[0..n], h.dirty[h.n_dirty][0..n]);
+            h.storageSave(o[0..n]);
+        }
     }
 
     /// The origin's records to its file (rewritten whole).
@@ -872,6 +927,8 @@ pub const Host = struct {
 
     /// Destroy a page's domain and drop everything held for it.
     pub fn destroy(h: *Host, id: PageId) void {
+        // What its storage changed reaches the disk before it goes.
+        if (h.n_dirty > 0) h.flushStorage();
         h.lock.acquire();
         defer h.lock.release();
         const badge = h.pages[id].badge;
@@ -899,9 +956,11 @@ pub const Host = struct {
             h.remoteClose(id);
             return;
         }
+        h.broker_lock.acquire();
         h.brokerCancel(&p.client);
         h.dropParked(&p.client);
         h.clearExitLocked(&p.client);
+        h.broker_lock.release();
         if (p.ctl != 0) {
             _ = usys.domainDestroy(p.ctl);
             // Its memory comes back when the kernel reaps it, which is
@@ -1115,6 +1174,9 @@ pub const Host = struct {
     /// posted for a remote page, which the pump's notification wakes
     /// this thread for.
     pub fn step(h: *Host) Step {
+        // A page is idle and storage is waiting to be written: now,
+        // holding no lock the window takes.
+        if (h.flush_ready and h.n_dirty > 0) h.flushStorage();
         if (h.takePosted()) |e| return e;
         var live = false;
         for (h.pages) |p| if (p.used and !p.dead) {
@@ -1136,8 +1198,10 @@ pub const Host = struct {
             const id = h.byBadge(r.badge) orelse return .stale;
             warnf(h.log, "webhost: page {d} died (badge {d})", .{ id, r.badge });
             h.pages[id].dead = true;
+            h.broker_lock.acquire();
             h.brokerCancel(&h.pages[id].client);
             h.dropParked(&h.pages[id].client); // a dead page keeps no socket open
+            h.broker_lock.release();
             return .{ .dead = id };
         }
         if (r.err != .ok) {
@@ -1162,12 +1226,25 @@ pub const Host = struct {
             .attach_back => if (p.back_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h } }, p.back_shm) else h.reply(.none, 0),
             .attach_fonts => if (h.fonts_shm != 0) h.reply(.{ .fonts = .{ .len = h.fonts_len } }, h.fonts_shm) else h.reply(.none, 0),
             .next => {
+                h.flush_ready = true;
                 if (p.qlen > 0) h.answerNext(id, r.token) else p.parked = r.token;
             },
-            .open => |o| if (h.relay) h.relayOpen(id, o.off, o.len, o.flags) else h.open(id, o.off, o.len, o.flags),
-            .read => |rd| if (h.relay) h.relayRead(p, rd.max) else h.read(id, rd.max),
+            .open => |o| if (h.relay) h.relayOpen(id, o.off, o.len, o.flags) else {
+                h.ioUnlocked();
+                defer h.ioDone();
+                h.open(id, o.off, o.len, o.flags);
+            },
+            .read => |rd| if (h.relay) h.relayRead(p, rd.max) else {
+                h.ioUnlocked();
+                defer h.ioDone();
+                h.read(id, rd.max);
+            },
             .cancel => {
-                if (h.relay) _ = h.outPut(p, .cancel, "", "") else h.brokerCancel(&p.client);
+                if (h.relay) _ = h.outPut(p, .cancel, "", "") else {
+                    h.broker_lock.acquire();
+                    defer h.broker_lock.release();
+                    h.brokerCancel(&p.client);
+                }
                 h.reply(.ok, 0);
             },
             .storage => |s| if (h.relay) h.relayStorage(p, s.op, s.key_len, s.value_len) else h.storageReq(p, s.op, s.key_len, s.value_len),
@@ -1184,6 +1261,21 @@ pub const Host = struct {
             },
         }
         return .{ .served = id };
+    }
+
+    /// Within `step`, holding `lock`: trade it for the broker's for a
+    /// page's open or read, which may wait on the network. The page's
+    /// slot cannot go meanwhile (`destroy` takes the broker's lock too).
+    fn ioUnlocked(h: *Host) void {
+        h.broker_lock.acquire();
+        h.lock.release();
+    }
+
+    /// And back: the broker's let go before `lock` is taken again (the
+    /// order everywhere else is `lock`, then the broker's).
+    fn ioDone(h: *Host) void {
+        h.broker_lock.release();
+        h.lock.acquire();
     }
 
     // ------------------------------------------------------- storage
@@ -1305,6 +1397,8 @@ pub const Host = struct {
     fn storageOp(h: *Host, origin_opt: ?[]const u8, op_raw: u64, key_len_raw: u64, key: []const u8, value: []const u8, out: []u8) StorageOut {
         const origin = origin_opt orelse return .{ .refused = .policy };
         const op = std.enums.fromInt(wire.StorageOp, op_raw) orelse return .{ .refused = .bad_url };
+        h.store_lock.acquire();
+        defer h.store_lock.release();
         h.storageLoad(origin);
         switch (op) {
             .get => {
@@ -1328,13 +1422,13 @@ pub const Host = struct {
                 @memcpy(r[Rec.head + origin.len .. Rec.head + origin.len + key.len], key);
                 @memcpy(r[Rec.head + origin.len + key.len ..], value);
                 h.storage_len += size;
-                h.storageSave(origin);
+                h.storageChanged(origin);
                 return .ok;
             },
             .remove => {
                 if (h.storageFind(origin, key)) |at| {
                     h.storageDrop(at);
-                    h.storageSave(origin);
+                    h.storageChanged(origin);
                 }
                 return .ok;
             },
@@ -1344,7 +1438,7 @@ pub const Host = struct {
                     const r = h.storage[at..h.storage_len];
                     if (std.mem.eql(u8, Rec.origin(r), origin)) h.storageDrop(at) else at += Rec.size(r);
                 }
-                h.storageSave(origin);
+                h.storageChanged(origin);
                 return .ok;
             },
             .key_at => {
@@ -1918,9 +2012,11 @@ pub const Host = struct {
         if (p.remote == null) return;
         const r = &p.remote.?;
         std.debug.assert(!r.pumping);
+        h.broker_lock.acquire();
         h.brokerCancel(&p.client);
         h.dropParked(&p.client);
         h.clearExitLocked(&p.client);
+        h.broker_lock.release();
         if (!r.dead) _ = usys.callTyped(wire.RelayReq, wire.RelayResp, r.chan, .{ .bye = .{ .page = r.page_id, .key = r.key } }, 0);
         if (r.chan != 0) _ = usys.capDrop(r.chan);
         if (r.buf_va != 0) _ = usys.shmUnmap(r.buf_va);
@@ -2003,7 +2099,9 @@ pub const Host = struct {
             const n: usize = @intCast(@min(max, w.room() -| 1));
             if (n >= 1024 or n >= max) {
                 const out = w.begin(.chunk, 1 + n).?;
+                h.broker_lock.acquire();
                 const rd = h.brokerRead(&p.client, out[1..], tag);
+                h.broker_lock.release();
                 out[0] = @intCast(@intFromEnum(rd.end));
                 w.shrink(1 + rd.len);
                 r.want_read = null;
@@ -2191,6 +2289,8 @@ pub const Host = struct {
                 const origin = pl[12 + url_len + body_len ..];
                 h.lock.acquire();
                 defer h.lock.release();
+                h.broker_lock.acquire();
+                defer h.broker_lock.release();
                 p.client.look = flags & wire.open_look != 0;
                 switch (h.brokerOpenFrom(&p.client, url, flags & 1 != 0, body, origin, tag)) {
                     .refused => |code| r.feed = .{ .refused = code },
@@ -2210,7 +2310,9 @@ pub const Host = struct {
             },
             .cancel => {
                 h.lock.acquire();
+                h.broker_lock.acquire();
                 h.brokerCancel(&p.client);
+                h.broker_lock.release();
                 r.want_read = null;
                 h.lock.release();
             },
@@ -2656,12 +2758,16 @@ pub const Host = struct {
     pub fn setHttpsMode(h: *Host, id: PageId, mode: web.https_first.Mode) void {
         h.lock.acquire();
         defer h.lock.release();
+        h.broker_lock.acquire();
+        defer h.broker_lock.release();
         h.pages[id].client.https_mode = mode;
     }
 
     pub fn setExactNext(h: *Host, id: PageId, exact: bool) void {
         h.lock.acquire();
         defer h.lock.release();
+        h.broker_lock.acquire();
+        defer h.broker_lock.release();
         h.pages[id].client.exact_next = exact;
     }
 
@@ -2670,6 +2776,8 @@ pub const Host = struct {
     pub fn takeFallback(h: *Host, id: PageId, out: []u8) []const u8 {
         h.lock.acquire();
         defer h.lock.release();
+        h.broker_lock.acquire();
+        defer h.broker_lock.release();
         const c = &h.pages[id].client;
         const n = @min(c.fallback_len, out.len);
         @memcpy(out[0..n], c.fallback[0..n]);
@@ -2888,6 +2996,8 @@ pub const Host = struct {
     pub fn setExit(h: *Host, id: PageId, fab: u64, node: u64) bool {
         h.lock.acquire();
         defer h.lock.release();
+        h.broker_lock.acquire();
+        defer h.broker_lock.release();
         const p = &h.pages[id];
         if (!p.used) return false;
         h.clearExitLocked(&p.client);

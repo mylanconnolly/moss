@@ -1547,7 +1547,10 @@ fn webTestWorker(_: u64) void {
 }
 
 fn webpageTestWorker(_: u64) void {
-    systemDrill("webpage");
+    // Two minutes: the portal step (2026-12-15) opens an 8,700 px list
+    // through its 1.2 s transition and scrolls it, which under TCG took
+    // the drill past one.
+    systemDrillWithin("webpage", 120);
 }
 
 fn browserTestWorker(_: u64) void {

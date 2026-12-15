@@ -19,6 +19,9 @@ pub const max_web = 8;
 /// Rasterizations since the counter was last read: what a paint cost
 /// in glyphs it had not seen at that size.
 pub var rasterized: usize = 0;
+/// How many times the glyph cache was started over (its table or its
+/// heap full): each is every glyph on the screen rasterized again.
+pub var dropped: usize = 0;
 
 pub const FaceFonts = struct {
     /// Sans first, mono second, then the fallbacks; null where absent.
@@ -99,7 +102,8 @@ pub const FaceFonts = struct {
         self.dropCache();
     }
 
-    fn dropCache(self: *FaceFonts) void {
+    pub fn dropCache(self: *FaceFonts) void {
+        dropped += 1;
         for (&self.cache) |*e| e.key = empty_key;
         self.cache_len = 0;
         self.glyph_fba.reset();

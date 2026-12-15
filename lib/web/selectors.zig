@@ -456,6 +456,63 @@ pub fn isInteractive(c: Complex) bool {
     return false;
 }
 
+/// Whether the pointer's state moving onto or off the elements in
+/// `chain` (every element whose `:hover` or `:active` match changes: the
+/// old and new targets and their ancestors) can change what `c`
+/// matches: some compound of it that asks for `:hover` or `:active` has
+/// an element in the chain that meets the rest of that compound (its
+/// type, id, classes and attributes; any other pseudo-class is taken to
+/// match). False is a promise; true may be wrong. Asked before a restyle
+/// for a press or a hover: on Wikipedia's portal only a handful of its
+/// 60 such rules can care about a given button, and none about most of
+/// the page a pointer crosses (2026-12-15).
+pub fn stateCouldMatch(doc: *const Document, c: Complex, chain: []const NodeId) bool {
+    for (c.compounds) |comp| {
+        var asks = false;
+        for (comp.simples) |sm| if (sm == .pseudo) switch (sm.pseudo) {
+            .hover, .active => asks = true,
+            // Nested: not worth the care.
+            .not, .is, .where, .has => |list| for (list) |inner| if (isInteractive(inner)) return true,
+            else => {},
+        };
+        if (!asks) continue;
+        for (chain) |id| {
+            if (doc.get(id).kind != .element) continue;
+            const meets = for (comp.simples) |sm| {
+                if (sm == .pseudo) continue;
+                if (!matchSimple(doc, id, sm)) break false;
+            } else true;
+            if (meets) return true;
+        }
+    }
+    return false;
+}
+
+test "selectors: a press can change only rules whose state compound meets the chain" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try @import("html.zig").parse(a, "<div class=menu><button id=b class=btn>x</button></div><p class=other>y</p>", .{});
+    var chain: std.ArrayList(NodeId) = .empty;
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| if (doc.isHtml(id, "button")) {
+        var q: ?NodeId = id;
+        while (q) |qq| : (q = doc.get(qq).parent) try chain.append(a, qq);
+    };
+    const yes = [_][]const u8{ ".btn:active", "button:hover", ".menu:hover .btn", "#b:active", ":hover", "div:active > button" };
+    const no = [_][]const u8{ ".other:hover", "a:hover", ".menu .other:active", "p:active" };
+    for (yes) |t| {
+        const sel = try Selector.parse(a, t);
+        var any = false;
+        for (sel.list) |cx| any = any or stateCouldMatch(doc, cx, chain.items);
+        try std.testing.expect(any);
+    }
+    for (no) |t| {
+        const sel = try Selector.parse(a, t);
+        for (sel.list) |cx| try std.testing.expect(!stateCouldMatch(doc, cx, chain.items));
+    }
+}
+
 fn countBefore(doc: *const Document, id: NodeId, of_type: bool) i32 {
     var n: i32 = 0;
     var s = prevElement(doc, id);

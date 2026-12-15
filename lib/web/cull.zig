@@ -185,20 +185,41 @@ fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink, frags:
     if (kids.x0 <= kids.x1 and kids.y0 <= kids.y1) r.join(kids);
     if (esc.x0 <= esc.x1 and esc.y0 <= esc.y1) r.join(esc);
     if (r.y1 < r.y0) return .{ .ink = r, .loose = esc };
-    // A translation moves the whole subtree; any other transform takes
-    // it where only the painter knows.
-    for (st.transform_fns) |f| switch (f) {
-        .translate => |t| {
-            const dx = @abs(resolveLP(t[0], b.w));
-            const dy = @abs(resolveLP(t[1], b.h));
-            r.x0 -= dx;
-            r.x1 += dx;
-            r.y0 -= dy;
-            r.y1 += dy;
-            if (esc.y0 <= esc.y1) esc = r;
-        },
-        else => return .{ .ink = Ink.all, .loose = Ink.all },
-    };
+    // A translation moves the whole subtree; a rotation or a scale about
+    // the transform origin keeps it within the circle round the origin
+    // through its farthest corner (scaled), applied innermost first —
+    // the portal's arrow turns as its list opens, and an unbounded ink
+    // made each frame of that a whole paint (2026-12-15); a skew or a
+    // matrix takes it where only the painter knows.
+    const ox = b.x + resolveLP(st.transform_origin[0], b.w);
+    const oy = b.y + resolveLP(st.transform_origin[1], b.h);
+    var fi = st.transform_fns.len;
+    while (fi > 0) {
+        fi -= 1;
+        switch (st.transform_fns[fi]) {
+            .translate => |t| {
+                const dx = @abs(resolveLP(t[0], b.w));
+                const dy = @abs(resolveLP(t[1], b.h));
+                r.x0 -= dx;
+                r.x1 += dx;
+                r.y0 -= dy;
+                r.y1 += dy;
+            },
+            .rotate, .scale => {
+                const k: f64 = switch (st.transform_fns[fi]) {
+                    .scale => |sc| @max(@abs(sc[0]), @abs(sc[1])),
+                    else => 1,
+                };
+                const far_x = @max(@abs(r.x0 - ox), @abs(r.x1 - ox));
+                const far_y = @max(@abs(r.y0 - oy), @abs(r.y1 - oy));
+                const rad = @sqrt(far_x * far_x + far_y * far_y) * k + 1;
+                if (!std.math.isFinite(rad)) return .{ .ink = Ink.all, .loose = Ink.all };
+                r = .{ .x0 = ox - rad, .y0 = oy - rad, .x1 = ox + rad, .y1 = oy + rad };
+            },
+            else => return .{ .ink = Ink.all, .loose = Ink.all },
+        }
+        if (esc.y0 <= esc.y1) esc = r;
+    }
     // A sticky box is moved within its containing block's content box
     // (`layout.stickyOffset`): from where the flow put it as far as
     // that lets it go, either way.

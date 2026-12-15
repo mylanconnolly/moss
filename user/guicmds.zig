@@ -3462,7 +3462,9 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             focus = nfocus - 1;
             nfocus = renderTree(tree, title, focus);
         }
+        const t_commit = usys.cycles();
         if (!wf.commitSurface()) return it.fail("gui: commit failed", .{});
+        const commit_cycles = usys.cycles() -| t_commit;
         if (!announced or action_len > 0) {
             for (focusables[0..nfocus]) |f| if (f.crumb) |c| {
                 const model = c.model();
@@ -3481,14 +3483,17 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             };
         }
         if (action_len > 0) {
-            var line: [128]u8 = undefined;
+            var line: [192]u8 = undefined;
             // A page's news says what answering it cost: the app's
             // `update` and `view`, then drawing and committing the window
             // (on the Pi a hover a wheel notch made this the scroll's
             // price, 2026-12-15).
             if (page_event_began != 0) {
                 const hz = @max(usys.cycleHz() / 1_000_000, 1);
-                _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: action {s} (page news: script {d} us, drawn {d} us)", .{ action_id[0..action_len], (page_event_viewed -| page_event_began) / hz, (usys.cycles() -| page_event_viewed) / hz }) catch "gui: action");
+                // Of the drawing: waiting for the pages' host (its lock,
+                // held while it serves a page) and the commit to the
+                // compositor (the board's 110-311 ms draws, 2026-12-15).
+                _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: action {s} (page news: script {d} us, drawn {d} us: waited for the pages {d}, commit {d})", .{ action_id[0..action_len], (page_event_viewed -| page_event_began) / hz, (usys.cycles() -| page_event_viewed) / hz, guipage.takeLockWait() / hz, commit_cycles / hz }) catch "gui: action");
                 page_event_began = 0;
             } else _ = usys.log(log_h, std.fmt.bufPrint(&line, "gui: action {s}", .{action_id[0..action_len]}) catch "gui: action");
             action_len = 0;

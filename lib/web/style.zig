@@ -689,6 +689,17 @@ pub fn sheetsInteractive(sheets: []const Sheet) bool {
     return false;
 }
 
+/// Whether a `:hover` or `:active` change over the elements in `chain`
+/// (`selectors.stateCouldMatch`) can change any rule's match: false
+/// means a restyle for it would compute the same styles.
+pub fn stateMatters(sheets: []const Sheet, doc: *const Document, chain: []const dom.NodeId) bool {
+    for (sheets) |sh| {
+        if (!sh.interactive) continue;
+        for (sh.rules) |r| if (selectors.stateCouldMatch(doc, r.selector, chain)) return true;
+    }
+    return false;
+}
+
 /// A deep copy of a sheet into `a`: parse a sheet through a scratch
 /// arena — its tokens, blocks and re-flattened token lists are ten
 /// times the rules that come out (Wikipedia's 198 KB bundle held

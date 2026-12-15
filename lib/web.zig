@@ -11,7 +11,9 @@
 //! boxes and lines from those, and `paint` draws them into the toolkit's
 //! canvas, and `scroll` moves a painted viewport, painting only what
 //! came into view and what does not move with the page, skipping the
-//! boxes `cull` finds wholly outside what it paints; `fonts` sets the text in real faces with fallback;
+//! boxes `cull` finds wholly outside what it paints, and `damage` finds
+//! where two layouts of one document differ, so a restyle or an animation
+//! frame paints only that; `fonts` sets the text in real faces with fallback;
 //! `https_first` decides which `http://` navigations a browser tries
 //! over https first.
 pub const url = @import("web/url.zig");
@@ -29,6 +31,7 @@ pub const layout = @import("web/layout.zig");
 pub const paint = @import("web/paint.zig");
 pub const scroll = @import("web/scroll.zig");
 pub const cull = @import("web/cull.zig");
+pub const damage = @import("web/damage.zig");
 pub const fonts = @import("web/fonts.zig");
 pub const store = @import("web/store.zig");
 pub const script = @import("web/script.zig");
@@ -55,6 +58,7 @@ test {
     _ = paint;
     _ = scroll;
     _ = cull;
+    _ = damage;
     _ = fonts;
     _ = https_first;
 }

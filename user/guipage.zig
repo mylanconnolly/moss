@@ -620,6 +620,7 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
     if (s.w == 0 or s.h == 0) return false;
     const t0 = usys.cycles();
     host.lock.acquire();
+    lock_wait +%= usys.cycles() -| t0;
     const p = host.page(s.page);
     if (p.commits == 0) {
         host.lock.release();
@@ -644,6 +645,16 @@ pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: u
         webhost.logf(log_h, "page {s}: frame {d}x{d}: page {d} us, waited {d} us, blit {d} us", .{ s.idText(), s.w, s.h, work, (t0 -| at) / hz, (usys.cycles() - t0) / hz });
     }
     return true;
+}
+
+/// Cycles the window's thread waited for the host's lock to blit a
+/// page, since the last `takeLockWait` (for the `gui: action` line).
+var lock_wait: u64 = 0;
+
+pub fn takeLockWait() u64 {
+    const w = lock_wait;
+    lock_wait = 0;
+    return w;
 }
 
 /// Why the last `slotFor` gave nothing (for the app's event).

@@ -16879,6 +16879,119 @@ only if every rounding is done where the thing is, before any clip —
 round(clip + round(rest)) is not round(start) + round(size), and
 rounding half away from zero is not the same on both sides of zero.
 
+**The portal's language list: where a click's time went (2026-12-15).**
+The user opened the language list on Wikipedia's portal on the Pi
+(1920x902): "it looks like JS execution may be comically slow, there's a
+very noticeable delay in rendering the dropdown". The board's log said
+`scripts 756` of a 1552 ms load (and 718 on another), a scroll over the
+open list with a 245 ms step and "11 events to the app", and window
+draws of 110 and 311 ms for a page's news — and nothing about where any
+of it went. Measured first. **The script engine is not it.** On the
+host (`webshot`, the cached page, a curl that refuses the network) the
+portal's 27 KB `index` script compiles in 4 ms and runs in 7, plus 9-17
+ms of a layout its `offsetHeight` read forces; Wikipedia's 69 KB
+startup module compiles in 6 and runs in 10. The board's engine setup
+(17 ms) against the host's (5-6) puts the board at about three times
+the host: some 35-50 ms of the 756 were JavaScript. The rest was the
+page domain's own work inside the scripts' calls, which nothing timed:
+the two scripts' fetches through the broker; a forced layout that also
+read the sheets (the load then read them again, 21 ms on the board),
+painted the half-made page whole and committed it; and `localStorage`:
+the portal sets its test group's expiry on every load (and its session
+id on the first), and every `setItem` was a call to the host that
+rewrote the origin's file before answering — on the board's encrypted
+SD card, inside the load and inside the click's listener
+(`lang-list-active`). **The click** then cost, before the list moved:
+a whole restyle, layout and paint for the press (`:active`) and again
+for the release; the listener and its storage write; a restyle that
+read the sheets again (the rule for `lang-list-active` had been dropped
+at load, no element having it — 212ef2e); a whole paint for the focus.
+**The opening** is the portal's own CSS: `max-height` from 0 to 10000px
+over 1 s, ease-in, after 0.2 s, on an 8,500 px list — and every frame
+was a whole cascade, layout and paint of the 9,600 px page. The host
+measures a frame of the real page (`WEBSHOT_FRAMES=lang-list-active`) at
+4.2 ms of cascade, 1.8-4.2 of layout and 1.7-3.6 of whole paint, so of
+the order of 30-40 ms on the board, at the 40 ms tick: a slideshow,
+whose first visible change comes 0.36 s after the click (ease-in), and
+whose frames after the list's edge leaves the viewport (0.45 s) change
+nothing on the screen. **The scroll's "events to the app"** were the
+transition's own frames: the page counted every event it sent in a
+scroll as the app's, and each frame sends an extent and a wake, which
+the window keeps to itself; and the transition was still running under
+the wheel, each frame a whole restyle and paint between the steps
+(whose commits waited behind them). **The draws**: a page's open and
+read held the host's lock for the whole handshake and body, and the
+window takes that lock to blit a page, tick its timers and send it
+input — so its draw for a page's news waited for the server.
+What changed. (1) Each script element that takes 10 ms or more logs
+`webpage: script NAME: fetch, compile, run; in it the forced layouts,
+storage calls and requests` (`script.Host.ran`, the times by the
+host's clock). (2) A layout a script's read forces is not painted: the
+task's end paints it (`paint_owed`), and the load lays out again only
+if something changed after it — the forced layout is the first
+layout, and the sheets are read once. (3) `localStorage` writes are
+write-behind: the host answers at once and writes the changed origins'
+files when a page next waits for a command (`flushStorage`, before a
+page goes too), under a storage lock of its own rather than the host's.
+(4) A page's open or read trades the host's lock for the broker's
+(`ioUnlocked`): the broker's connections, its scratch and every
+client's state are the broker's lock's, taken after the host's where
+both are held; a download takes only the broker's. The window's draw
+line now says how long it waited for the pages and for the compositor.
+(5) An animation frame keeps the cascade: the restyle leaves a mark in
+the layout arena after its styles (`style_mark`), and a frame goes back
+to it, puts this moment's values over the cascade's and lays out. (6)
+`lib/web/damage.zig`: two layouts of one unchanged document compared
+box by box and fragment by fragment (place, sizes, a hash of the
+painted part of the computed style — the values, not the addresses, two
+cascades making equal styles apart), giving the rects where pixels may
+differ: a changed box's old and new inks, a moved fragment's rects,
+and for a box that only changed height with nothing on it depending on
+its height, the rows between its two bottom edges; `scroll.paintRects`
+paints those over the shown frame, or nothing at all, and nothing is
+committed when none is on the screen. A frame's comparison leaves the
+snapshot for the next one. A rotation or a scale now has a bounded ink
+(the circle round its origin) — the portal's arrow turns as the list
+opens, and an unbounded ink made every frame whole. (7) `:hover` and
+`:active` restyle only when a rule's compound that asks for one meets
+an element whose state changed (`selectors.stateCouldMatch`; a press
+on the portal's button still does, a move across most of a page does
+not), and paint through the damage comparison. (8) The scroll's line
+counts only the app's news, and says what the steps' commits waited
+and how many relayouts ran between the steps; a click logs its stages
+(`webpage: click on <button #id>: press, release, script, then the
+restyles' sheets, styles, layout and paint`), and a run of animation
+frames one line when it ends. Measured on the drill's portal, now as
+long as the real list with the portal's transitions, its storage and a
+forced read (`webpage`, x86_64 under KVM, 1000x600): a frame 7,265 us
+(styles 3,079, layout 2,666, paint 1,518; 600,000 px, 40 of 40 whole)
+→ 4,077 us (styles 10, layout 3,584 — 2,700-4,100 across runs on a
+loaded host — paint 483; 39,461 px a frame, 0 whole, 44 of 52 showed
+nothing new and committed nothing); the press and the release, which
+the button's own `:active` and `:hover` rules do concern, 5.5 and 5.2
+ms each, painted only round the button. The real portal on the host at 1920x902: 25 of 31
+frames paint nothing, 121,625 px a frame against 1,731,840, and every
+damaged frame equals a whole paint (`WEBSHOT_FRAMES` checks each). The
+animation keeps the page's 1.2 s: it was the page's choice, and a frame
+is now its layout (of the order of 6-12 ms on the board) — inside the
+40 ms tick, so 25 frames a second rather than a slideshow; one frame to
+the end would have been prompt but not what the page asked for.
+Checked: damage's own tests (the same layout twice differs nowhere; a
+growing box paints only its edge; a colour paints its box; another tree
+is whole; the hash sees values); frames laid out and shown through
+`paintRects` equal whole paints — a list opening (scrolled and not),
+a hover's colour, a growing box's bottom border (fails with the strip
+cut to the edge rows), an arrow turning; the selector test of which
+rules a press can change. The `webpage` drill wants the click's and
+the animation's lines, and its limit is two minutes now (the portal
+step took its aarch64 run past one under TCG). Not checked on the board: every number above
+for the Pi is an estimate from the host's ratio; the next board log
+says. *Lessons:* time the calls a script makes, not only the script —
+the engine was a twentieth of "scripts"; a frame is a diff, not a page:
+what an animation changes is known before it lays out, and what it
+painted is known after; a lock held across a wait on the network is the
+network's latency on every thread that takes it.
+
 **The reload loop (2026-09-24).** The user typed wikipedia.org, clicked
 English, and watched the two pages load in turn forever. Reproduced in
 the headless desktop with that exact URL (typing

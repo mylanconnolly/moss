@@ -2324,10 +2324,12 @@ not fix, each verified by reading:
   inside a positioned, clipping, floated or translucent box, or under a
   focus ring or a highlight, is repainted rather than kept; a kept pin
   still repaints its 4 px edge each step. A hover on a page with
-  `:hover` rules restyles and lays out the whole page (Wikipedia: ~20 ms
-  on the host, of the order of 100 ms on the Pi) — outside a scroll now,
-  but every pointer move across the page still pays it: restyling only
-  the elements whose `:hover` match changed is the fix. A scroll
+  `:hover` rules restyles and lays out the whole page — now only when
+  some `:hover`/`:active` rule's compound meets an element whose state
+  changed, and painted only where it changed (DESIGN, "The portal's
+  language list") — but a hover that does matter still restyles and
+  lays out everything: restyling only the elements whose match changed
+  is the rest. A scroll
   container's wheel still paints the page whole. Seen while testing
   the inks, not changed: `layout.clipAncestor` clips an absolutely
   positioned box by an overflow box between it and its containing
@@ -2337,6 +2339,27 @@ not fix, each verified by reading:
   scrolled` / `that scroll` lines on Wikipedia's main page (a step's
   time, boxes entered, px kept, whole paints by size, events to the
   app) say whether a step holds 60 fps.
+
+- **A page's frames and clicks: what is left after the portal's
+  language list (2026-12-15; DESIGN, "The portal's language list").**
+  A transition frame keeps the cascade and paints only what changed, but
+  still lays the whole document out (on the portal's 9,600 px page,
+  1.8-4 ms on the host, the most of a frame now): laying out only the
+  subtree whose size changed and moving what follows is the next step.
+  A change a script makes (a class) restyles, lays out and paints whole;
+  damage needs the document unchanged (a picture or a field's value
+  paints without a box moving), so the paint of a DOM change waits for a
+  record of what the DOM change touched. A page's fetches are one
+  connection at a time through one serving thread: a page with several
+  scripts waits for each in turn (the portal's two came after its
+  579 ms document on the board). A first touch of an origin's storage
+  still reads its file under the host's lock, and a download's open
+  holds the broker's lock for its handshake (a page's fetch waits behind
+  it, holding the host's). The window's blit copies a page's pixels
+  under the host's lock. Not measured on the board yet: the new lines
+  (`webpage: script …`, `webpage: click on …`, `webpage: animation ran
+  …`, the scroll's commits and relayouts, `gui: action … waited for the
+  pages …, commit …`) say which of these is the board's next cost.
 
 - **Web engine residuals from Wikipedia's portal (2026-12-15; DESIGN,
   "Wikipedia's portal, lower half").** Fixed that round: positioned

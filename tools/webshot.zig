@@ -26,6 +26,15 @@
 //! (`prefers-color-scheme: dark`); WEBSHOT_VH sets the viewport's
 //! height (800); WEBSHOT_CLICK=x,y (with scripts) clicks there once the
 //! timers settle, as the page domain would, and settles them again.
+//!
+//! WEBSHOT_OPEN=CLASS adds the class to <body> before the sheets are
+//! read (Wikipedia's portal's `lang-list-active`: the language list
+//! open); WEBSHOT_FRAMES=CLASS adds it and runs the transitions it
+//! starts frame by frame, each frame timed (styles, layout, a whole
+//! paint, and the paint `web.damage` asks for, checked against the
+//! whole one; WEBSHOT_TRACE=1 names each damaged box); WEBSHOT_FRESH=1
+//! starts each scroll-bench mode with no glyph rasterized, and
+//! WEBSHOT_GLYPH_KB sizes the glyph heap (the page's is 2048).
 const std = @import("std");
 const mosslib = @import("mosslib");
 const web = mosslib.web;
@@ -207,7 +216,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     // The system faces, as the host packs them for a page.
     var glyph_heap: [8 << 20]u8 = undefined;
-    var faces = web.fonts.FaceFonts.init(&glyph_heap);
+    // WEBSHOT_GLYPH_KB: the glyph heap's size (the page domain's is 2 MB).
+    const glyph_kb: usize = if (std.c.getenv("WEBSHOT_GLYPH_KB")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 8 << 10;
+    var faces = web.fonts.FaceFonts.init(glyph_heap[0..@min(glyph_heap.len, glyph_kb << 10)]);
     for (system_faces, 0..) |path, i| {
         const bytes = cwd.readFileAlloc(io, path, gpa, .limited(32 << 20)) catch continue;
         faces.setSystem(i, font.Font.parse(bytes) catch null);
@@ -244,6 +255,15 @@ pub fn main(init: std.process.Init) !u8 {
     const env: web.style.Env = .{ .width = @as(f64, @floatFromInt(vw)) / zoom, .height = @as(f64, @floatFromInt(vh)) / zoom, .dark = std.c.getenv("WEBSHOT_DARK") != null };
     const ua = try web.style.parseSheet(gpa, web.style.ua_sheet, .user_agent, env);
     if (scripts_on) try runPageScripts(doc, &ua, env, &faces, vw, vh);
+    // WEBSHOT_OPEN=CLASS: the class added to <body> before the sheets
+    // are read (the portal's language list, opened).
+    if (std.c.getenv("WEBSHOT_OPEN")) |oz| {
+        var w = doc.walk(dom.document_id);
+        while (w.next()) |id| if (doc.isHtml(id, "body")) {
+            try doc.setAttr(id, "class", try std.fmt.allocPrint(gpa, "{s} {s} ", .{ doc.getAttr(id, "class") orelse "", std.mem.span(oz) }));
+            break;
+        };
+    }
     var dummy: u8 = 0;
     const loader: web.style.Loader = .{ .ctx = @ptrCast(&dummy), .fetch = sheetFetch };
     // WEBSHOT_PAGE=1: the page domain's memory — sheets parsed through a
@@ -481,7 +501,12 @@ pub fn main(init: std.process.Init) !u8 {
     // way the page domain shows each step: whole (as it did whenever a
     // fixed or sticky box existed) and banded (`web.scroll`), each step
     // timed, then the last banded frame checked against a whole paint.
-    if (std.c.getenv("WEBSHOT_STEPS")) |sz| try scrollBench(l, vw, vh, try std.fmt.parseFloat(f64, std.mem.span(sz)));
+    if (std.c.getenv("WEBSHOT_STEPS")) |sz| try scrollBench(l, &faces, vw, vh, try std.fmt.parseFloat(f64, std.mem.span(sz)));
+    // WEBSHOT_FRAMES=CLASS: the class toggled on <body> (as the portal's
+    // button does), and the transitions it starts run frame by frame as
+    // the page domain runs them, each frame's cascade, layout and paint
+    // timed.
+    if (std.c.getenv("WEBSHOT_FRAMES")) |fz| try framesBench(doc, sheets, env, faces.fonts(), images, vw, vh, std.mem.span(fz));
     const ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
     std.debug.print("webshot: {s}: {d} nodes, extent {d}px, {d} ms\n", .{ doc_f.url, doc.nodes.len, extent, ms });
 
@@ -493,12 +518,112 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+// ------------------------------------------------------------ frames
+
+fn usNow(t: std.Io.Timestamp) i64 {
+    return @intCast(@divTrunc(t.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
+}
+
+fn traceDamage(id: u32, why: u8, r: web.damage.Rect) void {
+    if (r.y0 < 902) std.debug.print("webshot: damage box {d} why {d}: {d:.0},{d:.0}..{d:.0},{d:.0}\n", .{ id, why, r.x0, r.y0, r.x1, r.y1 });
+}
+
+fn framesBench(doc: *dom.Document, sheets_then: []const web.style.Sheet, env: web.style.Env, fonts: web.layout.Fonts, images: web.layout.Images, vw: usize, vh: usize, class: []const u8) !void {
+    const Clock = std.Io.Clock;
+    var body: dom.NodeId = 0;
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| if (doc.isHtml(id, "body")) {
+        body = id;
+        break;
+    };
+    const was = doc.getAttr(body, "class") orelse "";
+    const off = try gpa.dupe(u8, was);
+    const on = try std.fmt.allocPrint(gpa, "{s} {s} ", .{ was, class });
+    // The sheets read with the class there: a rule for a class no
+    // element had is dropped at reading (`style.Wanted`).
+    try doc.setAttr(body, "class", on);
+    var dummy: u8 = 0;
+    const loader: web.style.Loader = .{ .ctx = @ptrCast(&dummy), .fetch = sheetFetch };
+    const ua = try web.style.parseSheet(gpa, web.style.ua_sheet, .user_agent, env);
+    const sheets = try web.style.collectDocumentSheetsLoading(gpa, doc, env, ua, loader);
+    std.debug.print("webshot: frames: {d} sheets then, {d} now\n", .{ sheets_then.len, sheets.len });
+    try doc.setAttr(body, "class", off);
+    const px = try gpa.alloc(u32, vw * vh);
+    const canvas = ui.Canvas.init(px.ptr, vw, vh);
+    var engine: web.animate.Engine = .{};
+    const old = try gpa.create(web.style.Styles);
+    old.* = try web.style.compute(gpa, doc, sheets, env);
+    engine.snapshot(doc, old);
+    try doc.setAttr(body, "class", on);
+    const t0 = Clock.awake.now(io);
+    const base = try gpa.create(web.style.Styles);
+    base.* = try web.style.compute(gpa, doc, sheets, env);
+    const cascade_us = usNow(t0);
+    engine.onRestyle(gpa, doc, sheets, base, 0);
+    std.debug.print("webshot: frames: the class restyle {d} us; running={}\n", .{ cascade_us, engine.running() });
+    // Each frame both ways: painted whole, as the page domain did until
+    // 2026-12-15, and painted where `web.damage` says it changed over the
+    // frame before — checked against the whole paint pixel for pixel.
+    const shown = try gpa.alloc(u32, vw * vh);
+    const next = try gpa.alloc(u32, vw * vh);
+    if (std.c.getenv("WEBSHOT_TRACE") != null) web.damage.trace = traceDamage;
+    var prev: ?*web.layout.Layout = null;
+    var prev_ink: []const web.cull.Ink = &.{};
+    var now: f64 = 0;
+    var n: usize = 0;
+    var tot = [4]i64{ 0, 0, 0, 0 };
+    var px_total: usize = 0;
+    var unseen: usize = 0;
+    var differ: usize = 0;
+    while (n < 200) : (n += 1) {
+        const ta = Clock.awake.now(io);
+        const st = try gpa.create(web.style.Styles);
+        st.* = .{ .computed = try gpa.dupe(*const web.style.Computed, base.computed) };
+        const more = try engine.apply(gpa, doc, sheets, st, env, now);
+        const tb = Clock.awake.now(io);
+        const l = try web.layout.layoutDocumentWith(gpa, doc, st, fonts, images, @floatFromInt(vw), @floatFromInt(vh));
+        const ink = try web.cull.compute(gpa, l);
+        const tc = Clock.awake.now(io);
+        canvas.fillAll(0xffffff);
+        try web.paint.paint(l, &canvas, 0);
+        const td = Clock.awake.now(io);
+        var painted: usize = vw * vh;
+        if (prev) |pl| {
+            const snap = try web.damage.snapshot(gpa, pl, prev_ink);
+            var rs: web.damage.Rects = .{};
+            const f: web.scroll.Frame = .{ .dst = next.ptr, .src = shown.ptr, .w = vw, .h = vh };
+            const r = if (web.damage.between(snap, l, ink, &rs, false)) |rects| try web.scroll.paintRects(l, f, 0, rects, .{ .ink = ink }) else try web.scroll.paintWhole(l, f, 0, .{ .ink = ink });
+            painted = r.pixels;
+            if (r.pixels == 0 and !r.whole) {
+                unseen += 1;
+                @memcpy(next, shown);
+            }
+        } else _ = try web.scroll.paintWhole(l, .{ .dst = next.ptr, .src = next.ptr, .w = vw, .h = vh }, 0, .{ .ink = ink });
+        const damage_us = usNow(td);
+        @memcpy(shown, next);
+        for (shown, px) |g, wv| if (g != wv) {
+            differ += 1;
+        };
+        prev = l;
+        prev_ink = ink;
+        px_total += painted;
+        const us = [4]i64{ @intCast(@divTrunc(ta.durationTo(tb).nanoseconds, 1000)), @intCast(@divTrunc(tb.durationTo(tc).nanoseconds, 1000)), @intCast(@divTrunc(tc.durationTo(td).nanoseconds, 1000)), damage_us };
+        for (&tot, us) |*t, u| t.* += u;
+        std.debug.print("webshot: frame {d} at {d} ms: styles {d} us, layout {d} us, paint whole {d} us, damaged {d} us ({d} px); extent {d:.0}\n", .{ n, now, us[0], us[1], us[2], us[3], painted, l.get(l.root).h });
+        if (!more) break;
+        now += 40;
+    }
+    n += 1;
+    const ni: i64 = @intCast(n);
+    std.debug.print("webshot: frames: {d} frames, a frame: styles {d} us, layout {d} us, paint whole {d} us, damaged {d} us ({d} px a frame, {d} frames painted nothing); {d} pixels differ from whole paints\n", .{ n, @divTrunc(tot[0], ni), @divTrunc(tot[1], ni), @divTrunc(tot[2], ni), @divTrunc(tot[3], ni), px_total / n, unseen, differ });
+}
+
 // ------------------------------------------------------------ scrolling
 
 /// A step of the scroll bench already said to differ (`WEBSHOT_DIFF`).
 var diff_said = false;
 
-fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
+fn scrollBench(l: *web.layout.Layout, faces: *web.fonts.FaceFonts, vw: usize, vh: usize, step: f64) !void {
     const Clock = std.Io.Clock;
     const max_y = @max(0, @floor(l.get(l.root).h - @as(f64, @floatFromInt(vh))));
     const bufs = [2][]u32{ try gpa.alloc(u32, vw * vh), try gpa.alloc(u32, vw * vh) };
@@ -537,6 +662,11 @@ fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
     _ = &plain_sticky;
     const Mode = enum { whole, round_one, banded };
     for ([_]Mode{ .whole, .round_one, .banded }) |mode| {
+        // WEBSHOT_FRESH=1: each mode starts with no glyph rasterized, as
+        // a page's first scroll through new text does.
+        if (std.c.getenv("WEBSHOT_FRESH") != null) faces.dropCache();
+        const glyphs0 = web.fonts.rasterized;
+        const drops0 = web.fonts.dropped;
         var y: f64 = 0;
         var shown: usize = 0;
         _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = vw, .h = vh }, 0, .{});
@@ -607,7 +737,7 @@ fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
         }
         diff_said = false;
         if (n == 0) return;
-        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels in {d} rects a step, {d} boxes entered a step, {d} px kept a step, {d} painted whole\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, visits / n, kept / n, wholes });
+        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels in {d} rects a step, {d} boxes entered a step, {d} px kept a step, {d} painted whole; {d} glyphs rasterized, the cache started over {d} times\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, visits / n, kept / n, wholes, web.fonts.rasterized - glyphs0, web.fonts.dropped - drops0 });
         if (mode != .whole) {
             _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
             var diff: usize = 0;
@@ -895,6 +1025,12 @@ fn scriptScratch(_: *anyopaque) std.mem.Allocator {
     return gpa;
 }
 
+/// Each script element's fetch, compile and run, as the page domain logs
+/// them (in the host's milliseconds).
+fn scriptRan(_: *anyopaque, name: []const u8, t: script.ScriptTimes) void {
+    std.debug.print("webshot: script {s} ({d} KB): fetch {d} ms, compile {d}, run {d}\n", .{ name[0..@min(name.len, 100)], t.bytes / 1024, t.fetch_ms, t.compile_ms, t.run_ms });
+}
+
 /// The wall clock for the page host's setup line (the page's own clock is faked).
 fn hostClock() u64 {
     return @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
@@ -931,7 +1067,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // see what the scan keeps alive; unsafe under natives).
     if (std.c.getenv("WEBSHOT_NOSCAN") != null) vm.heap.stack_hi = 0;
     vm.step_limit = steps_mb * 1_000_000;
-    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .request = scriptRequest, .navigate = scriptNavigate, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock }) catch {
+    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .request = scriptRequest, .navigate = scriptNavigate, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
         std.debug.print("webshot: the bindings did not fit\n", .{});
         return;
     };

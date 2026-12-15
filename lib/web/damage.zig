@@ -1,0 +1,423 @@
+//! What changed on the screen between two layouts of one document whose
+//! tree did not change — a frame of a transition or an animation, a
+//! restyle for `:hover` or `:active` — so the host paints only that
+//! (with `scroll.paintRects`) or nothing, instead of the viewport whole.
+//!
+//! Before laying out again the host takes a `Snapshot` of the layout it
+//! has (each box's place, sizes and a hash of what of its computed style
+//! paints, each fragment's place and text, each box's ink); after, it
+//! asks `between` for the rects in document coordinates where pixels may
+//! differ. Two layouts are compared box by box and fragment by fragment
+//! by index: the same document laid out twice makes its boxes and
+//! fragments in the same order, and when the counts or a box's node
+//! differ, the answer is "whole". A box that changed adds where it
+//! painted and where it paints now (its ink, `cull`, which holds its
+//! subtree); one that only grew or shrank in height, with nothing on it
+//! that depends on its height (a background picture or gradient, rounded
+//! bottom corners, a transform, a clip path), adds only the rows between
+//! its old and new bottom edge and its bottom border — the portal's
+//! language list opening is a box whose max-height grows each frame, and
+//! its rows above the moving edge never change. A moved fragment adds
+//! its old and new rects, widened by a font size (a glyph stands past
+//! its line box).
+//!
+//! What this does not see, so a host must not use it for: a change of
+//! the document (text, attributes, a picture that arrived, a field's
+//! value), which paints without any box moving. The host paints whole
+//! then.
+const std = @import("std");
+const layout = @import("layout.zig");
+const style = @import("style.zig");
+const cull = @import("cull.zig");
+const dom = @import("dom.zig");
+
+const Layout = layout.Layout;
+const Computed = style.Computed;
+
+pub const BoxGeom = struct {
+    node: ?dom.NodeId,
+    kind: u8,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    rel_dx: f64,
+    rel_dy: f64,
+    scroll_top: f64,
+    border: [4]f64,
+    padding: [4]f64,
+    /// A hash of its text and its list marker's.
+    text: u64,
+    text_len: usize,
+    marker_len: usize,
+    paint_hash: u64,
+    /// The box's height alone may change what it paints (see `strip`).
+    height_paints: bool,
+    bottom_reach: f64,
+    font_size: f64,
+    ink: cull.Ink,
+};
+
+pub const FragGeom = struct {
+    box: u32,
+    dead: bool,
+    kind: u8,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    baseline: f64,
+    text: u64,
+    text_len: usize,
+};
+
+pub const Snapshot = struct {
+    boxes: []BoxGeom,
+    frags: []FragGeom,
+
+    pub fn deinit(s: Snapshot, a: std.mem.Allocator) void {
+        a.free(s.boxes);
+        a.free(s.frags);
+    }
+};
+
+/// The geometry of `l`, with each box's ink (`ink`, one per box, as
+/// `cull.compute` makes them), into `a`.
+pub fn snapshot(a: std.mem.Allocator, l: *const Layout, ink: []const cull.Ink) error{OutOfMemory}!Snapshot {
+    const boxes = try a.alloc(BoxGeom, l.boxes.len);
+    errdefer a.free(boxes);
+    const frags = try a.alloc(FragGeom, l.fragments.len);
+    var hashes: HashCache = .{};
+    for (boxes, 0..) |*g, i| g.* = geomOf(l, @intCast(i), if (i < ink.len) ink[i] else cull.Ink.all, &hashes);
+    for (frags, 0..) |*g, i| g.* = fragOf(l.fragments.get(i));
+    return .{ .boxes = boxes, .frags = frags };
+}
+
+/// Where pixels may differ between the layout the snapshot was taken of
+/// and `l` (with `ink` its boxes' inks), as rects in document
+/// coordinates, into `out`; null when that cannot be said (the layouts
+/// do not pair up, a changed box paints everywhere, more rects than
+/// `out` holds after joining): paint whole. With `keep`, the snapshot
+/// becomes `l`'s as it is compared (a frame's snapshot is the next
+/// frame's, without hashing every box's style twice) — when the answer
+/// is null it is half one and half the other: drop it.
+pub fn between(old: Snapshot, l: *const Layout, ink: []const cull.Ink, out: *Rects, keep: bool) ?[]const Rect {
+    out.n = 0;
+    if (old.boxes.len != l.boxes.len or old.frags.len != l.fragments.len) {
+        if (trace) |t| t(@intCast(l.boxes.len), 9, .{ .x0 = @floatFromInt(old.boxes.len), .y0 = @floatFromInt(old.frags.len), .x1 = @floatFromInt(l.boxes.len), .y1 = @floatFromInt(l.fragments.len) });
+        return null;
+    }
+    var hashes: HashCache = .{};
+    for (old.boxes, 0..) |*slot, i| {
+        const o = slot.*;
+        const n = geomOf(l, @intCast(i), if (i < ink.len) ink[i] else cull.Ink.all, &hashes);
+        if (keep) slot.* = n;
+        if (o.node != n.node or o.kind != n.kind) return null;
+        if (sameBox(o, n)) continue;
+        if (strip(o, n)) |r| {
+            if (trace) |t| t(@intCast(i), 0, r);
+            if (!out.add(r)) return null;
+            continue;
+        }
+        if (o.ink.isAll() or n.ink.isAll()) {
+            if (trace) |t| t(@intCast(i), 7, .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 });
+            return null;
+        }
+        if (trace) |t| t(@intCast(i), 1, .{ .x0 = @min(o.ink.x0, n.ink.x0), .y0 = @min(o.ink.y0, n.ink.y0), .x1 = @max(o.ink.x1, n.ink.x1), .y1 = @max(o.ink.y1, n.ink.y1) });
+        if (!out.addInk(o.ink) or !out.addInk(n.ink)) return null;
+    }
+    for (old.frags, 0..) |*slot, i| {
+        const o = slot.*;
+        const n = fragOf(l.fragments.get(i));
+        if (keep) slot.* = n;
+        if (std.meta.eql(o, n)) continue;
+        if (o.box != n.box) return null;
+        const s = (if (n.box < old.boxes.len) old.boxes[n.box].font_size else 16) + 2;
+        if (!o.dead and !out.add(.{ .x0 = o.x - s, .y0 = o.y - s, .x1 = o.x + o.w + s, .y1 = o.y + o.h + s })) return null;
+        if (!n.dead and !out.add(.{ .x0 = n.x - s, .y0 = n.y - s, .x1 = n.x + n.w + s, .y1 = n.y + n.h + s })) return null;
+    }
+    return out.items[0..out.n];
+}
+
+fn sameBox(o: BoxGeom, n: BoxGeom) bool {
+    var a = o;
+    var b = n;
+    // The inks follow from the rest.
+    a.ink = cull.Ink.empty;
+    b.ink = cull.Ink.empty;
+    return std.meta.eql(a, b);
+}
+
+/// A box that only changed height, with nothing on it that depends on
+/// its height: the rows between its old and new bottom edges, with its
+/// bottom border and outline, across its ink's width.
+fn strip(o: BoxGeom, n: BoxGeom) ?Rect {
+    if (o.height_paints or n.height_paints) return null;
+    var a = o;
+    var b = n;
+    a.h = 0;
+    b.h = 0;
+    a.ink = cull.Ink.empty;
+    b.ink = cull.Ink.empty;
+    if (!std.meta.eql(a, b)) return null;
+    const top = @min(o.y + o.h, n.y + n.h) - n.bottom_reach - 1;
+    const bottom = @max(o.y + o.h, n.y + n.h) + n.bottom_reach + 1;
+    // A box whose subtree reaches anywhere (a fixed or turned box in
+    // it: the root, often) still paints its own edge in these rows; what
+    // moved inside it is each box's own business. Across everything.
+    if (o.ink.isAll() or n.ink.isAll()) return .{ .x0 = -1e9, .y0 = top, .x1 = 1e9, .y1 = bottom };
+    return .{ .x0 = @min(o.ink.x0, n.ink.x0), .y0 = top, .x1 = @max(o.ink.x1, n.ink.x1), .y1 = bottom };
+}
+
+pub const Rect = struct { x0: f64, y0: f64, x1: f64, y1: f64 };
+
+/// A tool's look at what `between` adds and why (0: a strip, 1: a
+/// changed box's old and new inks, 2: a moved fragment).
+pub var trace: ?*const fn (id: u32, why: u8, r: Rect) void = null;
+
+/// A few rects, joined when one is full.
+pub const Rects = struct {
+    items: [max]Rect = undefined,
+    n: usize = 0,
+    pub const max = 16;
+
+    fn addInk(rs: *Rects, r: cull.Ink) bool {
+        if (r.x1 <= r.x0 or r.y1 <= r.y0) return true; // paints nothing
+        return rs.add(.{ .x0 = r.x0, .y0 = r.y0, .x1 = r.x1, .y1 = r.y1 });
+    }
+
+    pub fn add(rs: *Rects, r: Rect) bool {
+        if (r.x1 <= r.x0 or r.y1 <= r.y0) return true;
+        // Inside or overlapping one already there: the hull.
+        for (rs.items[0..rs.n]) |*e| if (r.x0 <= e.x1 and e.x0 <= r.x1 and r.y0 <= e.y1 and e.y0 <= r.y1) {
+            e.* = hull(e.*, r);
+            return true;
+        };
+        if (rs.n == max) {
+            // Full: the two nearest in y become one.
+            std.mem.sort(Rect, rs.items[0..rs.n], {}, byTop);
+            var best: usize = 0;
+            var gap: f64 = std.math.inf(f64);
+            for (0..rs.n - 1) |i| {
+                const g = rs.items[i + 1].y0 - rs.items[i].y1;
+                if (g < gap) {
+                    gap = g;
+                    best = i;
+                }
+            }
+            rs.items[best] = hull(rs.items[best], rs.items[best + 1]);
+            std.mem.copyForwards(Rect, rs.items[best + 1 .. rs.n - 1], rs.items[best + 2 .. rs.n]);
+            rs.n -= 1;
+        }
+        rs.items[rs.n] = r;
+        rs.n += 1;
+        return true;
+    }
+
+    fn byTop(_: void, a: Rect, b: Rect) bool {
+        return a.y0 < b.y0;
+    }
+};
+
+fn hull(a: Rect, b: Rect) Rect {
+    return .{ .x0 = @min(a.x0, b.x0), .y0 = @min(a.y0, b.y0), .x1 = @max(a.x1, b.x1), .y1 = @max(a.y1, b.y1) };
+}
+
+fn fragOf(f: *const layout.Fragment) FragGeom {
+    return .{ .box = f.box, .dead = f.dead, .kind = @intFromEnum(f.kind), .x = f.x, .y = f.y, .w = f.w, .h = f.h, .baseline = f.baseline, .text = std.hash.Wyhash.hash(0, f.text), .text_len = f.text.len };
+}
+
+fn geomOf(l: *const Layout, id: layout.BoxId, ink: cull.Ink, hashes: *HashCache) BoxGeom {
+    const b = l.get(id);
+    const st = b.style;
+    const radius_bottom = st.border_radius[2] != .px or st.border_radius[2].px != 0 or st.border_radius[3] != .px or st.border_radius[3].px != 0;
+    return .{
+        .node = b.node,
+        .kind = @intFromEnum(b.kind),
+        .x = b.x,
+        .y = b.y,
+        .w = b.w,
+        .h = b.h,
+        .rel_dx = b.rel_dx,
+        .rel_dy = b.rel_dy,
+        .scroll_top = b.scroll_top,
+        .border = b.border,
+        .padding = b.padding,
+        .text = std.hash.Wyhash.hash(0, b.text) ^ std.hash.Wyhash.hash(1, b.marker_text),
+        .text_len = b.text.len,
+        .marker_len = b.marker_text.len,
+        .paint_hash = hashes.of(st),
+        .height_paints = st.background_image != .none or st.mask_image != .none or radius_bottom or st.has_transform or st.clip_path != .none or b.kind == .text,
+        .bottom_reach = b.border[2] + st.outlineWidth() + @abs(st.outline_offset),
+        .font_size = st.font_size,
+        .ink = ink,
+    };
+}
+
+/// What of a computed style can change pixels when the box's geometry
+/// has not: everything but the properties that act only through the
+/// geometry (sizes, margins, offsets, flex and grid placement — their
+/// effect is the box's place, compared on its own), the transitions'
+/// and animations' own settings, and the custom properties (they act
+/// only through what they computed into). Hashed through the values,
+/// slices included: two cascades make equal styles at new addresses.
+const geometry_only = [_][]const u8{
+    "width",                 "height",              "min_width",          "min_height",
+    "max_width",             "max_height",          "margin",             "inset",
+    "flex_grow",             "flex_shrink",         "flex_basis",         "order",
+    "align_self",            "justify_self",        "grid_place",         "transition_property",
+    "transition_none",       "transition_duration", "transition_delay",   "transition_timing",
+    "animation_name",        "animation_duration",  "animation_delay",    "animation_timing",
+    "animation_iterations",  "animation_direction", "animation_fill",     "animation_paused",
+    "customs",
+};
+
+fn isGeometryOnly(comptime name: []const u8) bool {
+    @setEvalBranchQuota(100_000);
+    for (geometry_only) |g| if (std.mem.eql(u8, g, name)) return true;
+    return false;
+}
+
+/// A layout's boxes share computed styles (equal ones are one, per
+/// cascade): each is hashed once.
+const HashCache = struct {
+    keys: [1024]usize = @splat(0),
+    vals: [1024]u64 = undefined,
+
+    fn of(c: *HashCache, st: *const Computed) u64 {
+        const k = @intFromPtr(st);
+        const slot = (k >> 4) % c.keys.len;
+        if (c.keys[slot] == k) return c.vals[slot];
+        const h = paintHash(st);
+        c.keys[slot] = k;
+        c.vals[slot] = h;
+        return h;
+    }
+};
+
+pub fn paintHash(st: *const Computed) u64 {
+    var h = std.hash.Wyhash.init(0x6461_6d61);
+    inline for (std.meta.fields(Computed)) |f| {
+        if (comptime !isGeometryOnly(f.name)) deepHash(&h, @field(st.*, f.name));
+    }
+    return h.final();
+}
+
+fn deepHash(h: *std.hash.Wyhash, v: anytype) void {
+    const T = @TypeOf(v);
+    switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum" => h.update(std.mem.asBytes(&v)),
+        .optional => if (v) |x| {
+            h.update(&.{1});
+            deepHash(h, x);
+        } else h.update(&.{0}),
+        .array => for (v) |x| deepHash(h, x),
+        .@"struct" => |s| inline for (s.fields) |f| deepHash(h, @field(v, f.name)),
+        .@"union" => |u| {
+            if (u.tag_type) |_| {
+                h.update(std.mem.asBytes(&@intFromEnum(std.meta.activeTag(v))));
+                switch (v) {
+                    inline else => |payload| deepHash(h, payload),
+                }
+            } else h.update(std.mem.asBytes(&v));
+        },
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                h.update(std.mem.asBytes(&v.len));
+                if (p.child == u8) h.update(v) else for (v) |x| deepHash(h, x);
+            },
+            // A pointer to one: the thing it points at (none of a
+            // style's own point back into it).
+            .one => deepHash(h, v.*),
+            else => h.update(std.mem.asBytes(&@intFromPtr(v))),
+        },
+        .void => {},
+        else => h.update(std.mem.asBytes(&v)),
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+const html = @import("html.zig");
+
+const Laid = struct { l: *Layout, ink: []cull.Ink };
+
+fn layOut(a: std.mem.Allocator, src: []const u8, w: f64, h: f64) !Laid {
+    const doc = try html.parse(a, src, .{});
+    const env: style.Env = .{ .width = w, .height = h };
+    const sheets = try style.collectDocumentSheets(a, doc, env);
+    const st = try a.create(style.Styles);
+    st.* = try style.compute(a, doc, sheets, env);
+    const fx = try a.create(layout.FixedFonts);
+    fx.* = .{};
+    const l = try layout.layoutDocument(a, doc, st, fx.fonts(), w, h);
+    return .{ .l = l, .ink = try cull.compute(a, l) };
+}
+
+test "damage: the same layout twice differs nowhere" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "<style>p { color: red; padding: 4px }</style><p>one</p><p>two</p>";
+    const x = try layOut(a, src, 300, 200);
+    const y = try layOut(a, src, 300, 200);
+    const snap = try snapshot(a, x.l, x.ink);
+    var rs: Rects = .{};
+    const d = between(snap, y.l, y.ink, &rs, false) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), d.len);
+}
+
+test "damage: a box that grows paints only its moving edge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = try layOut(a, "<style>body{margin:0} .list { overflow: hidden; max-height: 100px; background: #224 } .tall { height: 3000px }</style><div class=list><div class=tall>x</div></div><p>after</p>", 300, 200);
+    const y = try layOut(a, "<style>body{margin:0} .list { overflow: hidden; max-height: 160px; background: #224 } .tall { height: 3000px }</style><div class=list><div class=tall>x</div></div><p>after</p>", 300, 200);
+    const snap = try snapshot(a, x.l, x.ink);
+    var rs: Rects = .{};
+    const d = between(snap, y.l, y.ink, &rs, false) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(d.len > 0);
+    // Nothing above the list's old bottom (100) but its edge's row.
+    for (d) |r| try std.testing.expect(r.y0 >= 98);
+}
+
+test "damage: a colour that changed paints that box, not the page" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = try layOut(a, "<style>body{margin:0} div { height: 50px } #b { background: blue }</style><div>a</div><div id=b>b</div><div>c</div>", 300, 200);
+    const y = try layOut(a, "<style>body{margin:0} div { height: 50px } #b { background: red }</style><div>a</div><div id=b>b</div><div>c</div>", 300, 200);
+    const snap = try snapshot(a, x.l, x.ink);
+    var rs: Rects = .{};
+    const d = between(snap, y.l, y.ink, &rs, false) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(d.len > 0);
+    for (d) |r| {
+        try std.testing.expect(r.y0 >= 50 - 20);
+        try std.testing.expect(r.y1 <= 100 + 20);
+    }
+}
+
+test "damage: a different tree is whole" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = try layOut(a, "<p>one</p>", 300, 200);
+    const y = try layOut(a, "<p>one</p><p>two</p>", 300, 200);
+    const snap = try snapshot(a, x.l, x.ink);
+    var rs: Rects = .{};
+    try std.testing.expect(between(snap, y.l, y.ink, &rs, false) == null);
+}
+
+test "damage: the paint hash sees values, not addresses" {
+    var p: Computed = .{};
+    var q: Computed = .{};
+    const fam_a = [_][]const u8{"serif"};
+    const fam_b = [_][]const u8{"serif"};
+    p.font_family = &fam_a;
+    q.font_family = &fam_b;
+    try std.testing.expectEqual(paintHash(&p), paintHash(&q));
+    q.max_height = .{ .px = 10 };
+    try std.testing.expectEqual(paintHash(&p), paintHash(&q));
+    q.color = @import("color.zig").Color.rgb(1, 2, 3);
+    try std.testing.expect(paintHash(&p) != paintHash(&q));
+}

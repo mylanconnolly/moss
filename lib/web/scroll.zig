@@ -31,6 +31,7 @@ const layout = @import("layout.zig");
 const paint = @import("paint.zig");
 const style = @import("style.zig");
 const cull = @import("cull.zig");
+const damage = @import("damage.zig");
 
 const Layout = layout.Layout;
 const BoxId = layout.BoxId;
@@ -682,6 +683,36 @@ pub fn scrollTo(l: *const Layout, pins: *const Pins, f: Frame, old_y: f64, new_y
     return .{ .pixels = painted, .rects = rs.n, .kept = kept };
 }
 
+/// Show `l` at `y` where `f.src` shows the same document at the same
+/// place laid out before a restyle (a transition's frame, a `:hover`):
+/// only `rects` — where `damage.between` says pixels may differ, in
+/// document coordinates — are painted, over the shown frame's pixels.
+/// Nothing of them on the screen: nothing painted (`pixels` 0, not
+/// whole), `dst` untouched, and nothing to commit.
+pub fn paintRects(l: *const Layout, f: Frame, y: f64, rects: []const damage.Rect, opts: paint.Options) paint.Error!Result {
+    const wf: f64 = @floatFromInt(f.w);
+    var rs: Rects = .{ .w = f.w, .h = f.h };
+    // Three pixels round each: the focus ring stands two outside its box.
+    for (rects) |r| if (!rs.add(@max(0, r.x0 - 3), r.y0 - y - 3, @min(wf, r.x1 + 3), r.y1 - y + 3)) return paintWholeFor(l, f, y, opts, .rects);
+    rs.join();
+    // Nothing of it on the screen: `dst` is left as it is (the caller
+    // shows `src` still).
+    if (rs.n == 0) return .{};
+    const painted = rs.area();
+    if (painted * 4 >= f.w * f.h * 3) return paintWholeFor(l, f, y, opts, .most);
+    if (f.dst != f.src) @memcpy(f.dst[0 .. f.w * f.h], f.src[0 .. f.w * f.h]);
+    var canvas = ui.Canvas.init(f.dst, f.w, f.h);
+    for (rs.items[0..rs.n]) |r| {
+        canvas.clip_x0 = r.x0;
+        canvas.clip_x1 = r.x1;
+        canvas.clip_y0 = r.y0;
+        canvas.clip_y1 = r.y1;
+        canvas.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, f.ground);
+        try paint.paintWith(l, &canvas, y, opts);
+    }
+    return .{ .pixels = painted, .rects = rs.n };
+}
+
 /// One row of the shown frame into its new place, less the kept rects'
 /// columns in that row (their pixels stay where they are).
 fn moveRow(f: Frame, row: usize, from: usize, keeps: []const Rect) void {
@@ -1044,4 +1075,71 @@ test "scroll: a box a band cuts ends on the row a whole paint ends it" {
     }
     const steps = [_]f64{ 3, 7, 11, 5, 17, 2, 9, -4, -13, -6, 30, -25 };
     _ = try scrollsLikeWhole(page, &steps, false, 100, 120, .{});
+}
+
+/// Lay `frames` out one after another (the same tree, its styles
+/// changed), each shown over the last through `damage.between` and
+/// `paintRects`, and see every frame equal a whole paint.
+fn framesLikeWhole(frames: []const []const u8, y: f64, w: usize, h: usize) !usize {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r = try layOut(a, frames[0], w, h);
+    var ink = try cull.compute(a, r.l);
+    const bufs = [2][]u32{ try a.alloc(u32, w * h), try a.alloc(u32, w * h) };
+    const want = try a.alloc(u32, w * h);
+    var shown: usize = 0;
+    _ = try paintWhole(r.l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = w, .h = h }, y, .{ .ink = ink });
+    var painted: usize = 0;
+    for (frames[1..]) |src| {
+        const snap = try damage.snapshot(a, r.l, ink);
+        r = try layOut(a, src, w, h);
+        ink = try cull.compute(a, r.l);
+        var rs: damage.Rects = .{};
+        const rects = damage.between(snap, r.l, ink, &rs, false) orelse return error.TestUnexpectedResult;
+        const f: Frame = .{ .dst = bufs[shown ^ 1].ptr, .src = bufs[shown].ptr, .w = w, .h = h };
+        const res = try paintRects(r.l, f, y, rects, .{ .ink = ink });
+        try std.testing.expect(!res.whole);
+        painted += res.pixels;
+        if (res.pixels > 0) shown ^= 1;
+        _ = try paintWhole(r.l, .{ .dst = want.ptr, .src = want.ptr, .w = w, .h = h }, y, .{});
+        for (bufs[shown], want, 0..) |g, wv, i| if (g != wv) {
+            std.debug.print("frame {s}: first difference at ({d}, {d}): {x:0>6} vs {x:0>6}\n", .{ src[src.len - @min(src.len, 300) ..][0..60], i % w, i / w, g & 0xffffff, wv & 0xffffff });
+            return error.TestExpectedEqual;
+        };
+    }
+    return painted;
+}
+
+test "scroll: a list opening frame by frame paints its edge and equals whole paints" {
+    const head = "<!DOCTYPE html><style>body{margin:0;background:#101418;color:#eee;font:14px sans-serif} .btn{display:block;height:30px;background:#202122} .list{overflow:hidden;background:#223;border-bottom:2px solid #789;max-height:";
+    const tail = "px} .tall{height:600px;background:linear-gradient(#a2c,#2ac)} p{margin:0}</style><div class=btn>languages</div><div class=list><div class=tall><p>one</p><p>two</p><p>three</p></div></div><p>after the list</p><p>and more</p>";
+    const frames = [_][]const u8{ head ++ "0" ++ tail, head ++ "12" ++ tail, head ++ "40.5" ++ tail, head ++ "90" ++ tail, head ++ "170" ++ tail, head ++ "300" ++ tail, head ++ "700" ++ tail };
+    const painted = try framesLikeWhole(&frames, 0, 160, 240);
+    // Each frame is its moving edge and what moved below it, never the
+    // viewport whole (six frames of 160x240).
+    try std.testing.expect(painted < 6 * 160 * 240 / 2);
+    // Scrolled so the list's top is above the viewport: the same.
+    _ = try framesLikeWhole(&frames, 20, 160, 240);
+}
+
+test "scroll: a colour changing on hover repaints that box alone, as a whole paint would" {
+    const a = "<!DOCTYPE html><style>body{margin:0} a{display:block;height:20px;color:#00f;background:#eee} #h{background:#eee}</style><a>one</a><a id=h>two</a><a>three</a><p>text below</p>";
+    const b = "<!DOCTYPE html><style>body{margin:0} a{display:block;height:20px;color:#00f;background:#eee} #h{background:#fc0;color:#000}</style><a>one</a><a id=h>two</a><a>three</a><p>text below</p>";
+    const painted = try framesLikeWhole(&.{ a, b, a }, 0, 120, 100);
+    // Its rows and a glyph's reach around them, not the viewport.
+    try std.testing.expect(painted > 0 and painted < 2 * 120 * 70);
+}
+
+test "scroll: a growing box's bottom border is repainted where it was" {
+    const head = "<!DOCTYPE html><style>body{margin:0;background:#fff} .list{overflow:hidden;background:#223;border-bottom:6px solid #e33;max-height:";
+    const tail = "px} .tall{height:600px}</style><div class=list><div class=tall></div></div>";
+    _ = try framesLikeWhole(&.{ head ++ "10" ++ tail, head ++ "30" ++ tail, head ++ "31.5" ++ tail, head ++ "20" ++ tail }, 0, 80, 120);
+}
+
+test "scroll: an arrow turning frame by frame repaints around itself, as a whole paint would" {
+    const head = "<!DOCTYPE html><style>body{margin:0} p{margin:0;height:20px} i{display:inline-block;width:16px;height:6px;background:#36c;border-bottom:4px solid #c33;transform:rotate(";
+    const tail = "deg)}</style><p>above</p><p>left <i></i> right</p><p>below</p><p>more</p><p>and more</p><p>the end</p>";
+    const painted = try framesLikeWhole(&.{ head ++ "0" ++ tail, head ++ "30" ++ tail, head ++ "95" ++ tail, head ++ "180" ++ tail }, 0, 120, 160);
+    try std.testing.expect(painted < 3 * 120 * 160 / 2);
 }

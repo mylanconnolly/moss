@@ -486,7 +486,11 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     // icons from a tall SVG sprite drawn through ten clip paths, within
     // the page's own picture scratch; and a button whose script adds a
     // class to the body, which must open the hidden list below it — the
-    // page restyled, laid out again, taller, and painted.
+    // page restyled, laid out again, taller, and painted — through the
+    // portal's own transitions over a list as long as its (8,700 px),
+    // to the end; then a scroll through the open list. The page's log
+    // says what the click, the animation and the scroll cost (the
+    // drill's runner wants the click's and the animation's lines).
     {
         const d = host.spawn(stage.handle, 1000, 600) orelse fail("spawn refused for the portal", 180);
         loadPage(d, "http://www.moss.test:8080/portal.html");
@@ -513,6 +517,28 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         }
         webhost.logf(glog, "webpagecli: portal: after the click, extent {d}, {d} list pixels", .{ pd.extent, countColour(d, 0xaa22cc) });
         demand(opened, "the portal's button did not open its list", 183);
+        // The rest of the opening: the list's whole height, then no
+        // frame wanted (the animation's line is said then).
+        const t_full = usys.nowMs();
+        var commits_open = pd.commits;
+        while (usys.nowMs() - t_full < 6000 and !(pd.extent > extent0 + 8000 and host.wakeDelay(d) == null)) {
+            if (host.wakeDelay(d)) |w| if (w > 0) usys.sleepMs(@min(w, 30));
+            host.tickWakes();
+            if (pd.parked == null) serveUntilParked(d);
+            if (host.wakeDelay(d) == null) usys.sleepMs(20);
+        }
+        commits_open = pd.commits - commits_open;
+        webhost.logf(glog, "webpagecli: portal: opened to extent {d} in {d} ms after the click, {d} commits after the first", .{ pd.extent, usys.nowMs() - t_open, commits_open });
+        demand(pd.extent > extent0 + 8000, "the portal's list did not open to its length", 184);
+        // A scroll through the open list, the way a wheel does it; the
+        // gesture's line comes with the idle after it.
+        var k: usize = 0;
+        while (k < 12) : (k += 1) {
+            demand(host.send(d, .{ .scroll = 100 }), "send scroll", 185);
+            serveUntilParked(d);
+        }
+        demand(host.send(d, .idle), "send idle", 186);
+        serveUntilParked(d);
         host.destroy(d);
         _ = usys.log(glog, "webpagecli: the portal's sprite drew and its button opened the list");
     }
