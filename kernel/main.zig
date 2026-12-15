@@ -1453,8 +1453,13 @@ fn guiRunWorker(_: u64) void {
     stopOff();
 }
 
+/// The hang deadline is for a system that will never finish, and costs
+/// nothing when one does. 120 s since 2026-12-15, 60 before: at eight
+/// drills a port at once beside other builds (load 20 on 16 threads)
+/// the editor drill on x86_64 was cut as init said "exited cleanly;
+/// done", a second late.
 fn systemDrill(comptime name: []const u8) void {
-    systemDrillWithin(name, 60);
+    systemDrillWithin(name, 120);
 }
 
 /// `systemDrill` with its own hang deadline: a drill that waits on a

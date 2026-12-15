@@ -5169,7 +5169,7 @@ wall time was the sum of its drill times — 337 s of drills, 337 s of wall
 one QEMU at a time. Now `main` collects the jobs, sorts them longest
 first (a spec's timeout is the only duration hint), and a pool of worker
 threads takes them from a shared cursor; `--jobs N` (build: `-Djobs=N`)
-sets the width, default a quarter of the host's cores, at most 4 — a
+sets the width, default half the host's idle cores (cores less the one-minute load), 3 to 8 (a quarter of the cores, at most 4, until 2026-12-15: both ports' gates side by side on the 16-thread dev machine took 505 s at 4 each and about 295 s at 8 each, three runs green on a quiet machine; beside other builds three gates at 8 lost one drill each to its clock, so the width gives way to the load; the default hang deadline went from 60 s to 120 the same day) — a
 QEMU is 4 vCPUs of TCG. What pinned the runner to one at a time was
 host state, not the drills: every host TCP port (QMP, the cluster hub,
 console sockets, the net drill's port forwards and openssl servers) was

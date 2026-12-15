@@ -12,12 +12,12 @@ pub fn build(b: *std.Build) void {
     // check: `-Dsoak=N` runs every OS test N times (intermittent failures
     // surface under repetition); `-Donly=a,b` runs only those tests (the
     // `+rs` rows are the ReleaseSafe kernel pass, e.g. `ipc+rs`);
-    // `-Djobs=N` runs N drills at once (default a quarter of the cores,
-    // at most 4; `-Djobs=1` is the sequential flake-hunt mode).
+    // `-Djobs=N` runs N drills at once (default half the idle cores, 3 to
+    // 8; `-Djobs=1` is the sequential flake-hunt mode).
     const soak = b.option(u32, "soak", "check: run each OS test this many times") orelse 1;
     const copies = b.option(u16, "copies", "check: the whole run this many times at once, each in zig-out/soak/N (with -Donly and -Dsoak: a flaky hunt, in parallel)") orelse 1;
     const lane = b.option(u16, "lane", "check: run in zig-out/soak/laneN with ports of its own, beside another check started separately (the other architecture's)") orelse 0;
-    const jobs = b.option(u16, "jobs", "check: run this many OS tests at once (default cores/4, at most 4; 1 = sequential)") orelse 0;
+    const jobs = b.option(u16, "jobs", "check: run this many OS tests at once (default half the idle cores, 3 to 8; 1 = sequential)") orelse 0;
     const only = b.option([]const u8, "only", "check: run only these OS tests (comma-separated; `name+rs` = ReleaseSafe pass)");
     const host_tests = b.option(bool, "host-tests", "check: run the host unit tests first (default: yes for the whole gate, no with -Donly)") orelse (only == null);
     const force_tcg = b.option(bool, "tcg", "check (x86_64): software emulation even where KVM exists — QEMU's full `max` CPU (PCIDs) instead of the host's") orelse false;

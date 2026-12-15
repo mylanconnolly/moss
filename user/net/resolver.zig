@@ -267,13 +267,27 @@ pub fn dnsInput(src: addr.Addr, sport: u16, msg: []const u8) void {
     }
 }
 
+/// How long a lookup waits for its resolver before the next try. A
+/// resolver on this machine is a forwarder (dotd: every answer of its
+/// costs a TLS handshake upstream, 500 ms and more on the board's
+/// network), so its waits double: asked at 0, 250, 750 and 1750 ms and
+/// given until 3750, where a name server on the wire has a second. At
+/// a second, the forwarder under load lost its lookups to the next
+/// resolver in the list, in the clear, or answered half of one (the dot
+/// drill at eight drills at once, 2026-12-15: AAAA without A, then
+/// NXDOMAIN from slirp's resolver).
+fn lookupWait(l: *const Lookup) i64 {
+    if (l.resolver < n_resolvers and isLoopback(resolvers[l.resolver])) return lookup_wait_ms << @intCast(@min(l.tries, 3));
+    return lookup_wait_ms;
+}
+
 /// On the tick: resend what is overdue, move on to the next resolver,
 /// give up.
 pub fn lookupScan() void {
     const now = nowMs();
     for (&lookups) |*l| {
         if (!l.used or l.done) continue;
-        if (now - l.sent_at < lookup_wait_ms) continue;
+        if (now - l.sent_at < lookupWait(l)) continue;
         l.tries += 1;
         // Every resolver gets its tries, loopback too: the dot drill's
         // forwarder there answers over TLS in 330 ms, which one try of

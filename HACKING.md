@@ -18,7 +18,7 @@ done without rediscovering the sharp edges.
 - `zig build check` is the gate: every drill in build.zig's `variants` list under QEMU plus host unit
   tests, then the kernel-heavy drills once more under a **ReleaseSafe
   kernel** (the `+rs` rows), several drills at a time (`-Djobs=N`,
-  default cores/4; `-Djobs=1` for flake hunts). Run it before
+  default half the idle cores, 3 to 8; `-Djobs=1` for flake hunts). Run it before
   committing. Logs land in `zig-out/check/` (`<name>-1.log`,
   `<name>+rs-1.log`). `-Donly=fs,ipc+rs` runs just those; `-Dsoak=10`
   runs each test ten times and stops at the first failure, leaving its

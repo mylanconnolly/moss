@@ -2262,6 +2262,15 @@ not fix, each verified by reading:
 
 **Arcs**
 
+- **A local forwarder that stays silent still loses its lookups to the
+  next resolver (2026-12-15; the owner's to decide).** `user/net/resolver.zig`
+  gives a resolver on this machine (dotd) doubling waits, 3.75 s in
+  all, where it had one second and lost lookups under load (the `dot`
+  drill at eight drills at once) to the next resolver in the list, in
+  the clear. Past that it still moves on. Whether a machine set up for
+  DNS over TLS may ever ask a plain resolver is policy: a unit or
+  setting saying "this forwarder only", refusing rather than falling
+  through, is not built.
 - **An app switcher (asked 2026-12-15, "at some point"; not designed).**
   Today Alt-Tab is the compositor's and walks windows in the order they
   opened, with nothing on screen. Wanted: a visible switcher (the

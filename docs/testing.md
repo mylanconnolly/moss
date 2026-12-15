@@ -29,7 +29,7 @@ sockets), points the serial port at a log file, and watches that file.
 The `net` drill also needs `openssl` on the host's PATH (LibreSSL's or
 OpenSSL's): the runner serves TLS with it at `127.0.0.1:31910` for the
 script's `https` steps. Drills run several at a time (`-Djobs=N`,
-default a quarter of the cores, at most 4): each worker thread is a
+default half the cores idle as the run starts, 3 to 8): each worker thread is a
 *port slot*, slot 0 with the historical ports (31901..31914) and slot s
 adding s×20, so concurrent drills never share a host port, log, disk
 or screenshot. The two ports the *guest* dials (the TLS server at

@@ -725,9 +725,27 @@ const Job = struct {
 /// the host's cores, at least one, at most `max_jobs`. `--jobs 1` is the
 /// sequential mode for flake hunts, where contention must not be a factor.
 const max_jobs = 8;
+/// Half of the cores that are idle as the run starts, between 3 and
+/// `max_jobs`. A quarter of the cores, at most 4, until 2026-12-15: the
+/// drills mostly wait (boots, sleeps, timeouts), and on the 16-thread
+/// dev machine both architectures' gates side by side took 505 s at 4
+/// each and 301, 293 and 289 s at 8 each, all green, with nothing else
+/// running. With other builds beside them (load 15 to 20) three gates
+/// at 8 each lost one drill apiece to its clock, a different one each
+/// time (dot, editor, nodevm), so the count gives way to the load: the
+/// one-minute average from /proc/loadavg counts as cores taken. Half,
+/// because a gate is two runs at once and each reads the same load.
 fn defaultJobs() u16 {
-    const cpus = std.Thread.getCpuCount() catch 4;
-    return @intCast(@min(@max(cpus / 4, 1), 4));
+    const cpus: f64 = @floatFromInt(std.Thread.getCpuCount() catch 4);
+    const idle = @max(cpus - hostLoad(), 0);
+    return @intFromFloat(@min(@max(@floor(idle / 2), 3), @as(f64, max_jobs)));
+}
+
+/// The host's one-minute load average, 0 where it cannot be read.
+fn hostLoad() f64 {
+    const text = cwd.readFileAlloc(io, "/proc/loadavg", gpa, .limited(256)) catch return 0;
+    const end = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
+    return std.fmt.parseFloat(f64, text[0..end]) catch 0;
 }
 
 /// The worker pool: threads take the next job from a shared cursor; each
@@ -5798,7 +5816,9 @@ fn restartDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !boo
     // not kept (those after its last write: init's last words, the
     // kernel's reset line), as a clean stop, unmarked.
     if (!try waitLogN(log_path, "previous ring: found ", 1, "the kernel did not find the first boot's ring after the reset", spec, polls)) return false;
-    if (std.mem.indexOf(u8, readLog(log_path), "stopped cleanly") == null) return sfail(spec, log_path, "see the first boot's ring say it stopped cleanly");
+    // Waited for: the line's start had been seen and its end not yet
+    // written, once (x86_64 in a gate on a loaded host, 2026-12-15).
+    if (!try waitLogN(log_path, "stopped cleanly", 1, "see the first boot's ring say it stopped cleanly", spec, polls)) return false;
     if (!try waitLogN(log_path, "logkeep: previous ring: ", 1, "the log keeper did not read the first boot's ring", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "records added to boot 1 (") == null) return sfail(spec, log_path, "add the first boot's last lines to boot 1");
     if (!try waitLogN(log_path, "logkeep: keeping this boot's log as boot 2 in state/log (1 earlier kept", 1, "the log keeper did not begin the second boot after the first", spec, polls)) return false;
@@ -10527,8 +10547,34 @@ fn readLog(path: []const u8) []const u8 {
     return all[@min(log_skip, all.len)..];
 }
 
+/// A file QEMU is still writing, read whole. Not `readFileAlloc`: std's
+/// reader takes the file's size once and subtracts its position from it
+/// (Io/Writer.zig `sendFile`), and a log that grew between the two made
+/// that an integer overflow and the runner a core dump, with every
+/// drill beside it (a gate on a loaded host, 2026-12-15).
+fn readGrowing(path: []const u8, max: usize) ?[]u8 {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch return null;
+    defer _ = std.os.linux.close(fd);
+    var buf = gpa.alloc(u8, 64 << 10) catch return null;
+    var n: usize = 0;
+    while (true) {
+        if (n == buf.len) {
+            if (buf.len >= max) break;
+            buf = gpa.realloc(buf, @min(buf.len * 2, max)) catch break;
+        }
+        const got = std.posix.read(fd, buf[n..]) catch break;
+        if (got == 0) break;
+        n += got;
+    }
+    // Shrunk to what was read: the caller frees it by this length.
+    return gpa.realloc(buf, n) catch {
+        gpa.free(buf);
+        return null;
+    };
+}
+
 fn readLogAll(path: []const u8) []const u8 {
-    const raw = cwd.readFileAlloc(io, path, gpa, .limited(4 << 20)) catch return "";
+    const raw: []u8 = readGrowing(path, 4 << 20) orelse return "";
     var out = gpa.alloc(u8, raw.len) catch return raw;
     // The raw text is copied, stamps stripped, into `out`: it goes. (The
     // answer is still never freed: callers hold it across reads. Every
@@ -10988,8 +11034,13 @@ fn readTail(path: []const u8, max: usize) []const u8 {
 
 /// A wait's `n` polls are past the spec's time, or the drill's machines
 /// are gone (`machinesGone`): either way, nothing more is coming.
+/// The spec's time is what the drill takes with room; `load_slack_s`
+/// more is for a host busy with other drills and builds, and keeps the
+/// runner's patience past the kernel's own hang deadline (whose dump is
+/// the better report).
+const load_slack_s = 60;
 fn overdue(spec: Spec, n: u64) bool {
-    return n * poll_ms / 1000 > spec.timeout_s or machinesGone();
+    return n * poll_ms / 1000 > spec.timeout_s + load_slack_s or machinesGone();
 }
 
 /// The host ports a drill in this slot binds or dials (`hostPort`'s
