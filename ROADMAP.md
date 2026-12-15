@@ -2262,6 +2262,18 @@ not fix, each verified by reading:
 
 **Arcs**
 
+- **An app switcher (asked 2026-12-15, "at some point"; not designed).**
+  Today Alt-Tab is the compositor's and walks windows in the order they
+  opened, with nothing on screen. Wanted: a visible switcher (the
+  running applications, icon and name, the choice moving while the
+  modifier is held, the switch on its release) in most-recently-used
+  order. What it needs first is the residual above ("window switching:
+  what the round of 2026-12-10 left"): the seat telling the compositor
+  when a modifier is let go. To decide with the user when it is taken
+  up: by application or by window, which chord (Alt-Tab, Cmd-Tab), who
+  draws it (the compositor's top layer, or resident chrome like the
+  dock given the window list), and whether the dock's list and its
+  order are the same thing.
 - **Browser settings: none yet; when they exist, the HTTPS mode
   (upgrade / strict / off) is a setting there (asked 2026-12-15).**
   Until then the mode is one value read in one place (`https-mode` in
