@@ -369,6 +369,11 @@ pub fn main(init: std.process.Init) !u8 {
         // A one-shot run: the arena is freed wholesale at exit.
         return genBidi(init.arena.allocator(), bdir, args.next() orelse "lib/bidi_tables.zig");
     }
+    if (first != null and std.mem.eql(u8, first.?, "shape")) {
+        const sdir = args.next() orelse "/usr/share/unicode-data";
+        const sout = args.next() orelse "lib/shape/ucd.zig";
+        return shapeMain(gpa, sdir, sout);
+    }
     const dir = first orelse "tools/testdata/ucd";
     const out_path = args.next() orelse "lib/js/unicode.bin";
     var g = Gen{ .gpa = gpa, .dir = dir };
@@ -670,5 +675,234 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = blob.items });
     std.debug.print("ucdgen: {d} names, {d} bytes → {s}\n", .{ names.items.len, blob.items.len, out_path });
+    return 0;
+}
+
+// ------------------------------------------------------------ shape mode
+//
+// `zig build ucdgen -- shape <ucd dir> <out.zig>` distills what the text
+// shaper (lib/shape.zig) reads into a Zig source file: one packed
+// property word per code point range (a coarse general category, the
+// canonical combining class, the joining type, the Indic syllabic and
+// positional categories, Default_Ignorable_Code_Point), the canonical
+// two-code-point decompositions (with their composition exclusion) and
+// the Bidi_Mirroring_Glyph pairs. Code points whose word would be zero
+// (an ordinary letter, digit or symbol of no shaping interest) are not
+// stored: the table is a sorted list of runs of equal non-zero words.
+
+const shape_gc_names = [_][]const u8{ "Other", "Mn", "Mc", "Me", "Zs", "Cf", "Nd" };
+
+fn fieldsOf(line: []const u8, out: [][]const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, line, ';');
+    while (it.next()) |f| : (n += 1) {
+        if (n == out.len) break;
+        out[n] = std.mem.trim(u8, f, " \t\r");
+    }
+    return n;
+}
+
+const ValueNames = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    fn index(v: *ValueNames, gpa: std.mem.Allocator, name: []const u8) !u32 {
+        for (v.names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) return @intCast(i);
+        try v.names.append(gpa, try gpa.dupe(u8, name));
+        return @intCast(v.names.items.len - 1);
+    }
+};
+
+/// Read "range ; Value # ..." lines of `sub` into field `shift`/`bits`
+/// of `props`, value names numbered in `names` (index 0 the default).
+fn shapeEnumFile(g: *Gen, sub: []const u8, props: []u32, names: *ValueNames, shift: u5, bits: u5) !void {
+    const text = try g.read(sub);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = if (std.mem.indexOfScalar(u8, raw, '#')) |i| raw[0..i] else raw;
+        var f: [4][]const u8 = undefined;
+        if (fieldsOf(line, &f) < 2) continue;
+        const r = Gen.parseRange(f[0]) orelse continue;
+        const v = try names.index(g.gpa, f[1]);
+        if (v >= (@as(u32, 1) << bits)) return error.TooManyValues;
+        const mask = ((@as(u32, 1) << bits) - 1) << shift;
+        var cp = r.lo;
+        while (cp <= r.hi) : (cp += 1) props[cp] = (props[cp] & ~mask) | (v << shift);
+    }
+}
+
+fn emit(l: *std.ArrayList(u8), a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+    try l.appendSlice(a, try std.fmt.allocPrint(a, fmt, args));
+}
+
+fn shapeMain(gpa: std.mem.Allocator, dir: []const u8, out_path: []const u8) !u8 {
+    var g = Gen{ .gpa = gpa, .dir = dir };
+    const props = try gpa.alloc(u32, 0x110000);
+    @memset(props, 0);
+    // Bits: gc 0..2, ccc 3..10, jt 11..13, isc 14..19, ipc 20..24, di 25.
+    var version: []const u8 = "?";
+    {
+        const text = try g.read("UnicodeData.txt");
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var range_lo: ?u32 = null;
+        while (lines.next()) |line| {
+            var f: [16][]const u8 = undefined;
+            if (fieldsOf(line, &f) < 6) continue;
+            const cp = std.fmt.parseInt(u32, f[0], 16) catch continue;
+            var gc: u32 = 0;
+            for (shape_gc_names, 0..) |n, i| if (std.mem.eql(u8, n, f[2])) {
+                gc = @intCast(i);
+            };
+            const ccc = std.fmt.parseInt(u32, f[3], 10) catch 0;
+            const word = gc | (ccc << 3);
+            if (std.mem.endsWith(u8, f[1], "First>")) {
+                range_lo = cp;
+                continue;
+            }
+            const lo = if (std.mem.endsWith(u8, f[1], "Last>")) range_lo orelse cp else cp;
+            range_lo = null;
+            var c = lo;
+            while (c <= cp) : (c += 1) props[c] |= word;
+        }
+    }
+    {
+        const head = try g.read("ArabicShaping.txt");
+        if (std.mem.indexOf(u8, head, "ArabicShaping-")) |i| {
+            const rest = head[i + 14 ..];
+            version = rest[0 .. std.mem.indexOf(u8, rest, ".txt") orelse 0];
+        }
+    }
+    // Joining type: the derived file carries the T default of Mn/Me/Cf.
+    var jt = ValueNames{};
+    for ([_][]const u8{ "U", "R", "D", "C", "L", "T" }) |n| _ = try jt.index(gpa, n);
+    try shapeEnumFile(&g, "extracted/DerivedJoiningType.txt", props, &jt, 11, 3);
+    var isc = ValueNames{};
+    _ = try isc.index(gpa, "Other");
+    try shapeEnumFile(&g, "IndicSyllabicCategory.txt", props, &isc, 14, 6);
+    var ipc = ValueNames{};
+    _ = try ipc.index(gpa, "NA");
+    try shapeEnumFile(&g, "IndicPositionalCategory.txt", props, &ipc, 20, 5);
+    {
+        const text = try g.read("DerivedCoreProperties.txt");
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const line = if (std.mem.indexOfScalar(u8, raw, '#')) |i| raw[0..i] else raw;
+            var f: [4][]const u8 = undefined;
+            if (fieldsOf(line, &f) < 2) continue;
+            if (!std.mem.eql(u8, f[1], "Default_Ignorable_Code_Point")) continue;
+            const r = Gen.parseRange(f[0]) orelse continue;
+            var cp = r.lo;
+            while (cp <= r.hi) : (cp += 1) props[cp] |= 1 << 25;
+        }
+    }
+    // Runs of equal non-zero words. A run is (lo: 21 bits, len-1: 11 bits).
+    var keys: std.ArrayList(u32) = .empty;
+    var words: std.ArrayList(u32) = .empty;
+    {
+        var cp: u32 = 0;
+        while (cp < 0x110000) {
+            const word = props[cp];
+            if (word == 0) {
+                cp += 1;
+                continue;
+            }
+            var end = cp;
+            while (end + 1 < 0x110000 and props[end + 1] == word and end + 1 - cp < 2047) end += 1;
+            try keys.append(gpa, cp | ((end - cp) << 21));
+            try words.append(gpa, word);
+            cp = end + 1;
+        }
+    }
+    // Word dictionary: runs index into the distinct words.
+    var dict: std.ArrayList(u32) = .empty;
+    var run_word: std.ArrayList(u16) = .empty;
+    for (words.items) |word| {
+        var idx: ?usize = null;
+        for (dict.items, 0..) |d, i| if (d == word) {
+            idx = i;
+        };
+        if (idx == null) {
+            try dict.append(gpa, word);
+            idx = dict.items.len - 1;
+        }
+        try run_word.append(gpa, @intCast(idx.?));
+    }
+    // Canonical decompositions into exactly two code points.
+    var excluded: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    {
+        const text = try g.read("DerivedNormalizationProps.txt");
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const line = if (std.mem.indexOfScalar(u8, raw, '#')) |i| raw[0..i] else raw;
+            var f: [4][]const u8 = undefined;
+            if (fieldsOf(line, &f) < 2) continue;
+            if (!std.mem.eql(u8, f[1], "Full_Composition_Exclusion")) continue;
+            const r = Gen.parseRange(f[0]) orelse continue;
+            var cp = r.lo;
+            while (cp <= r.hi) : (cp += 1) try excluded.put(gpa, cp, {});
+        }
+    }
+    var decomp: std.ArrayList(u64) = .empty;
+    {
+        const text = try g.read("UnicodeData.txt");
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            var f: [16][]const u8 = undefined;
+            if (fieldsOf(line, &f) < 6) continue;
+            const cp = std.fmt.parseInt(u32, f[0], 16) catch continue;
+            const d = f[5];
+            if (d.len == 0 or d[0] == '<') continue; // compatibility: not canonical
+            var parts: [4]u32 = undefined;
+            var n: usize = 0;
+            var it = std.mem.tokenizeScalar(u8, d, ' ');
+            while (it.next()) |p| : (n += 1) {
+                if (n == 4) break;
+                parts[n] = try std.fmt.parseInt(u32, p, 16);
+            }
+            if (n != 2) continue; // singletons only map one letter to another
+            const ex: u64 = if (excluded.contains(cp)) 1 else 0;
+            try decomp.append(gpa, @as(u64, cp) | (@as(u64, parts[0]) << 21) | (@as(u64, parts[1]) << 42) | (ex << 63));
+        }
+    }
+    var mirror: std.ArrayList(u32) = .empty;
+    {
+        const text = try g.read("BidiMirroring.txt");
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const line = if (std.mem.indexOfScalar(u8, raw, '#')) |i| raw[0..i] else raw;
+            var f: [4][]const u8 = undefined;
+            if (fieldsOf(line, &f) < 2) continue;
+            const a = std.fmt.parseInt(u32, f[0], 16) catch continue;
+            const b = std.fmt.parseInt(u32, f[1], 16) catch continue;
+            if (a > 0xffff or b > 0xffff) continue;
+            try mirror.append(gpa, a << 16 | b);
+        }
+    }
+    if (dict.items.len > 256) return error.TooManyWords;
+    var o: std.ArrayList(u8) = .empty;
+    try emit(&o, gpa, "//! Generated by `zig build ucdgen -- shape {s}` (tools/ucdgen.zig)\n", .{dir});
+    try emit(&o, gpa, "//! from Unicode {s}: do not edit. The shaper's view of the UCD.\n\n", .{version});
+    try emit(&o, gpa, "pub const unicode_version = \"{s}\";\n\n", .{version});
+    try emit(&o, gpa, "/// The coarse general category the shaper distinguishes.\npub const Gc = enum(u3) {{", .{});
+    for (shape_gc_names) |n| try emit(&o, gpa, " {s},", .{n});
+    try emit(&o, gpa, " _ }};\n/// Joining type (DerivedJoiningType.txt).\npub const Jt = enum(u3) {{", .{});
+    for (jt.names.items) |n| try emit(&o, gpa, " {s},", .{n});
+    try emit(&o, gpa, " _ }};\n/// Indic_Syllabic_Category.\npub const Isc = enum(u6) {{", .{});
+    for (isc.names.items) |n| try emit(&o, gpa, " {s},", .{n});
+    try emit(&o, gpa, " _ }};\n/// Indic_Positional_Category.\npub const Ipc = enum(u5) {{", .{});
+    for (ipc.names.items) |n| try emit(&o, gpa, " {s},", .{n});
+    try emit(&o, gpa, " _ }};\n\n", .{});
+    try emit(&o, gpa, "/// Runs of code points sharing a property word: lo in bits 0..20, the\n/// run's length minus one in bits 21..31. Sorted by lo; absent = word 0.\npub const run_keys = [_]u32{{", .{});
+    for (keys.items, 0..) |k, i| try emit(&o, gpa, "{s}0x{x},", .{ if (i % 8 == 0) "\n    " else " ", k });
+    try emit(&o, gpa, "\n}};\n/// Each run's index into `words`.\npub const run_word = [_]u8{{", .{});
+    for (run_word.items, 0..) |k, i| try emit(&o, gpa, "{s}{d},", .{ if (i % 20 == 0) "\n    " else " ", k });
+    try emit(&o, gpa, "\n}};\n/// Property words: gc bits 0..2, ccc 3..10, jt 11..13, isc 14..19,\n/// ipc 20..24, Default_Ignorable_Code_Point bit 25.\npub const words = [_]u32{{", .{});
+    for (dict.items, 0..) |k, i| try emit(&o, gpa, "{s}0x{x},", .{ if (i % 8 == 0) "\n    " else " ", k });
+    try emit(&o, gpa, "\n}};\n\n/// Canonical decompositions into two code points, sorted by the\n/// composed one: composed bits 0..20, first 21..41, second 42..62, bit 63\n/// set when the composed one is excluded from composition.\npub const decomp = [_]u64{{", .{});
+    for (decomp.items, 0..) |k, i| try emit(&o, gpa, "{s}0x{x},", .{ if (i % 4 == 0) "\n    " else " ", k });
+    try emit(&o, gpa, "\n}};\n\n/// Bidi_Mirroring_Glyph pairs inside the BMP, (from << 16 | to), sorted.\npub const mirror = [_]u32{{", .{});
+    for (mirror.items, 0..) |k, i| try emit(&o, gpa, "{s}0x{x},", .{ if (i % 8 == 0) "\n    " else " ", k });
+    try emit(&o, gpa, "\n}};\n", .{});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = o.items });
+    const bytes = keys.items.len * 4 + run_word.items.len + dict.items.len * 4 + decomp.items.len * 8 + mirror.items.len * 4;
+    std.debug.print("ucdgen shape: {d} runs, {d} words, {d} decompositions, {d} mirror pairs: {d} bytes of rodata -> {s}\n", .{ keys.items.len, dict.items.len, decomp.items.len, mirror.items.len, bytes, out_path });
     return 0;
 }

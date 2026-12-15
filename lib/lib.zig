@@ -20,6 +20,8 @@ pub const fabcert = @import("fabcert.zig");
 /// caret and selection maps for right-to-left text.
 pub const bidi = @import("bidi.zig");
 pub const font = @import("font.zig");
+/// Text shaping: OpenType layout and the script shapers.
+pub const shape = @import("shape.zig");
 pub const http = @import("http.zig");
 pub const json = @import("json.zig");
 pub const locale = @import("locale.zig");
@@ -88,6 +90,7 @@ test {
     _ = fabcert;
     _ = bidi;
     _ = font;
+    _ = shape;
     _ = http;
     _ = json;
     _ = locale;

@@ -323,6 +323,26 @@ pub const Font = struct {
         return 0;
     }
 
+    /// The bytes of table `tag` (e.g. 0x47535542 'GSUB'), or empty when the
+    /// font has none or its directory entry is out of bounds. For readers
+    /// beyond the rasterizer's own tables (the shaper's GDEF/GSUB/GPOS).
+    pub fn table(f: *const Font, tag: u32) []const u8 {
+        const d = f.data;
+        if (d.len < 12) return &.{};
+        const n = u16be(d, 4);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const rec = 12 + i * 16;
+            if (rec + 16 > d.len) return &.{};
+            if (u32be(d, rec) != tag) continue;
+            const off: usize = u32be(d, rec + 8);
+            const len: usize = u32be(d, rec + 12);
+            if (off > d.len or len > d.len - off) return &.{};
+            return d[off .. off + len];
+        }
+        return &.{};
+    }
+
     /// Whether this font carries a TrueType hint program worth running
     /// (glyf outlines with a prep or fpgm). CFF fonts never do.
     pub fn hasHints(f: *const Font) bool {
