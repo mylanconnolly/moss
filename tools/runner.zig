@@ -2115,10 +2115,15 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     // open the Site panel: the window re-renders with both and neither
     // the page nor the app minds.
     if (!try waitLogN(log_path, "topbar: menu View cx=", 1, "the browser's View menu was not published", spec, polls)) return false;
+    const dimmed = std.mem.count(u8, readLog(log_path), "gui: unfocused");
     if (!try openAppMenu(spec, log_path, polls, &q, "View", screenW(), screenH())) return false;
     if (!q.sendKey("ret")) return false; // Zoom In, the first item
     if (!try waitLogN(log_path, "gui: action zoomin", 1, "View > Zoom In did not reach the app", spec, polls)) return false;
     sleepMs(400);
+    // The bar's menu has the keys while it is open, and the window whose
+    // menu it is stays lit: told it lost focus, it dimmed and lit its
+    // whole chrome at every menu opened or crossed (the board, 2026-12-15).
+    if (std.mem.count(u8, readLog(log_path), "gui: unfocused") != dimmed) return sfail(spec, log_path, "the window dimmed while its own menu was open");
     // The Site panel by View > Site Information, the menu's last item:
     // at 1.5x and 125% the title row is short, and its Site glyph and
     // the zoom are the optional ones that leave it (the log says

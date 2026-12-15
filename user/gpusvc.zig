@@ -3176,8 +3176,17 @@ fn wakeReader(chan_h: u64, badge: u64, surface: u64, kind: u64) void {
 /// window losing focus and the one gaining it. A parked reader delivering
 /// a focus event is consumed, so the client re-issues `next_input`, exactly
 /// as for a key or tick.
+///
+/// The keyboard going to resident chrome (the top bar's menu, the dock:
+/// titleless, never an application) does not unfocus the application
+/// whose menus the bar shows: that window stays lit, as it was when
+/// the bar was clicked. Until 2026-12-15 it was told it lost focus, and
+/// moving from one menu to the next (one closes, the window has the
+/// keys for an instant, the next opens) flashed its whole chrome bright
+/// and dim, once a menu crossed.
 fn pumpFocus(chan_h: u64) void {
     syncMenuApp();
+    const chrome_keys = if (findSurface(focused)) |f| f.title_len == 0 and !f.trusted else false;
     for (&surfaces, 0..) |*sf, i| {
         if (!sf.used) continue;
         if (sf.menu_key != 0) {
@@ -3201,7 +3210,7 @@ fn pumpFocus(chan_h: u64) void {
             }
             continue;
         }
-        const desired = focused == i + 1 and !sf.hidden;
+        const desired = !sf.hidden and (focused == i + 1 or (chrome_keys and menu_app == i + 1 and sf.incarnation == menu_incarnation));
         if (sf.notified_focus == desired) continue;
         var delivered = false;
         for (&readers) |*rd| if (rd.used and rd.badge == sf.owner and rd.token != 0) {
