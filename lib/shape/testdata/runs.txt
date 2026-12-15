@@ -18,3 +18,24 @@ urdu-noto noto-arabic Arab rtl urdu.txt URD_:ur
 urdu-nastaliq noto-nastaliq Arab rtl urdu.txt URD_:ur
 arabic-other-naskh noto-naskh Arab rtl arabic-other.txt
 arabic-other-noto noto-arabic Arab rtl arabic-other.txt
+devanagari-noto noto-devanagari Deva ltr devanagari.txt
+devanagari-plex plex-devanagari Deva ltr devanagari.txt
+marathi-noto noto-devanagari Deva ltr devanagari.txt MAR_:mr
+bengali-noto noto-bengali Beng ltr bengali.txt
+gurmukhi-noto noto-gurmukhi Guru ltr gurmukhi.txt
+gujarati-noto noto-gujarati Gujr ltr gujarati.txt
+oriya-noto noto-oriya Orya ltr oriya.txt
+tamil-noto noto-tamil Taml ltr tamil.txt
+telugu-noto noto-telugu Telu ltr telugu.txt
+kannada-noto noto-kannada Knda ltr kannada.txt
+malayalam-noto noto-malayalam Mlym ltr malayalam.txt
+stress-devanagari-noto noto-devanagari Deva ltr stress-devanagari.txt
+stress-devanagari-plex plex-devanagari Deva ltr stress-devanagari.txt
+stress-bengali-noto noto-bengali Beng ltr stress-bengali.txt
+stress-gurmukhi-noto noto-gurmukhi Guru ltr stress-gurmukhi.txt
+stress-gujarati-noto noto-gujarati Gujr ltr stress-gujarati.txt
+stress-oriya-noto noto-oriya Orya ltr stress-oriya.txt
+stress-tamil-noto noto-tamil Taml ltr stress-tamil.txt
+stress-telugu-noto noto-telugu Telu ltr stress-telugu.txt
+stress-kannada-noto noto-kannada Knda ltr stress-kannada.txt
+stress-malayalam-noto noto-malayalam Mlym ltr stress-malayalam.txt

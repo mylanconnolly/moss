@@ -215,6 +215,12 @@ fn decompose(cp: u32) ?Decomp {
     return null;
 }
 
+/// The canonical composite of a + b, unless excluded from composition.
+pub fn composeCanonical(a: u32, b: u32) ?u32 {
+    const c = compose(a, b) orelse return null;
+    return if (c.excluded) null else c.a;
+}
+
 /// The primary composite of a + b (linear: composition is rare enough).
 fn compose(a: u32, b: u32) ?Decomp {
     for (ucd.decomp) |e| {
@@ -329,6 +335,7 @@ pub const Plan = struct {
     global_mask: u32 = 1,
     next_bit: u5 = 1,
     script_tag: [2]u32 = .{ 0, 0 }, // the script tag chosen in GSUB, GPOS
+    gsub_langsys: []const u8 = &.{}, // the GSUB LangSys in use (for shapers asking the font)
     has_gpos_mark: bool = false,
 
     pub fn add(p: *Plan, t: u32, flags: u8) void {
@@ -581,6 +588,7 @@ pub const Shaping = struct {
                 break :blk l.findScript(tag("DFLT")) orelse l.findScript(tag("dflt")) orelse l.findScript(tag("latn"));
             };
             const ls: []const u8 = if (script) |sc| ot.Layout.langSys(sc, s.opts.language) else &.{};
+            if (ti == 0) p.gsub_langsys = ls;
             const nstages = @as(usize, p.stage[ti]) + 1;
             var ne: usize = 0;
             for (0..nstages) |st| {
@@ -695,7 +703,8 @@ pub const Shaping = struct {
     }
 
     fn decomposeInto(s: *Shaping, cp: u32, out: *[8]u32, n: *usize) bool {
-        if (s.kind == .indic or s.kind == .khmer or s.kind == .myanmar or s.kind == .use) {
+        if (indic.keepWhole(s, cp)) return false;
+        if (s.kind == .khmer or s.kind == .myanmar or s.kind == .use) {
             if (indic.decompose(s, cp, out, n)) return true;
         }
         const d = decompose(cp) orelse return false;

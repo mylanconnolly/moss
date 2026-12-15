@@ -963,12 +963,15 @@ fn applyGsub(c: *Ctx, kind: u16, t: []const u8) bool {
             }
             if (!b.have_output) return false;
             if (!b.ensure(b.out_len + n + (b.len - b.idx))) return false;
-            const lig_props = b.cur().props & LIGATURE;
+            // A glyph that is (part of) a ligature keeps that identity;
+            // otherwise each output is numbered as a component of the
+            // sequence (so marks attach to its first glyph).
+            const in_lig = ligId(b.cur().*);
             for (0..n) |k| {
                 const ng = rd16(seq, 2 + k * 2);
                 var i = b.info[b.idx];
                 c.setGlyph(&i, ng, MULTIPLIED);
-                if (lig_props == 0) setLigForMark(&i, 0, k); // component k of the sequence
+                if (in_lig == 0) setLigForMark(&i, 0, k);
                 b.out[b.out_len] = i;
                 b.out_len += 1;
             }
@@ -1559,6 +1562,87 @@ fn markMark(c: *Ctx, t: []const u8, g: u16) bool {
     const ba = anchor(at(m2, rd16(m2, 2 + (@as(usize, m2i) * ncls + m.class) * 2))) orelse return false;
     attachMark(c, m.anchor, ba, j);
     return true;
+}
+
+// --- asking the font
+
+/// Whether GSUB lookup `li` would substitute exactly `glyphs`, with
+/// nothing before or after them: how a shaper asks the font which
+/// consonants have below-base, post-base or pre-base forms, and whether
+/// Ra + virama makes a reph, before it reorders a syllable.
+pub fn wouldApply(l: Layout, li: usize, glyphs: []const u16) bool {
+    if (glyphs.len == 0 or glyphs.len > max_context) return false;
+    const lk = l.lookup(li);
+    for (0..@min(lk.n_sub, 256)) |i| {
+        const s = lk.resolved(i, 7);
+        if (subWouldApply(s.kind, s.t, glyphs)) return true;
+    }
+    return false;
+}
+
+fn seqMatches(m: Matcher, values: []const u8, glyphs: []const u16) bool {
+    for (glyphs, 0..) |g, k| if (!m.matches(rd16(values, k * 2), g)) return false;
+    return true;
+}
+
+fn subWouldApply(kind: u16, t: []const u8, glyphs: []const u16) bool {
+    const g0 = glyphs[0];
+    switch (kind) {
+        1, 2, 3, 8 => return glyphs.len == 1 and coverage(at(t, rd16(t, 2)), g0) != null,
+        4 => {
+            if (rd16(t, 0) != 1) return false;
+            const ci = coverage(at(t, rd16(t, 2)), g0) orelse return false;
+            if (ci >= clampCount(t, 4, 6, 2)) return false;
+            const set = at(t, rd16(t, 6 + @as(usize, ci) * 2));
+            for (0..clampCount(set, 0, 2, 2)) |k| {
+                const lig = at(set, rd16(set, 2 + k * 2));
+                if (rd16(lig, 2) != glyphs.len) continue;
+                if (seqMatches(.{}, at(lig, 4), glyphs[1..])) return true;
+            }
+            return false;
+        },
+        5, 6 => {
+            const chained = kind == 6;
+            switch (rd16(t, 0)) {
+                1, 2 => {
+                    _ = coverage(at(t, rd16(t, 2)), g0) orelse return false;
+                    var m = Matcher{};
+                    var key: u16 = g0;
+                    var sets_off: usize = 4;
+                    if (rd16(t, 0) == 1) {
+                        key = coverage(at(t, rd16(t, 2)), g0).?;
+                    } else {
+                        const cd = at(t, rd16(t, if (chained) 6 else 4));
+                        m = .{ .kind = .class, .data = cd };
+                        key = classOf(cd, g0);
+                        sets_off = if (chained) 10 else 6;
+                    }
+                    if (key >= clampCount(t, sets_off, sets_off + 2, 2)) return false;
+                    const set = at(t, rd16(t, sets_off + 2 + @as(usize, key) * 2));
+                    for (0..clampCount(set, 0, 2, 2)) |k| {
+                        const rt = at(set, rd16(set, 2 + k * 2));
+                        const r = if (chained) chainRule(rt) else plainRule(rt);
+                        if (r.nback != 0 or r.nahead != 0 or r.ninput != glyphs.len) continue;
+                        if (seqMatches(m, r.input, glyphs[1..])) return true;
+                    }
+                    return false;
+                },
+                3 => {
+                    const m = Matcher{ .kind = .coverage, .data = t };
+                    if (!chained) {
+                        if (rd16(t, 2) != glyphs.len) return false;
+                        return seqMatches(m, at(t, 6), glyphs);
+                    }
+                    if (rd16(t, 2) != 0) return false;
+                    if (rd16(t, 4) != glyphs.len) return false;
+                    if (rd16(t, 6 + glyphs.len * 2) != 0) return false;
+                    return seqMatches(m, at(t, 6), glyphs);
+                },
+                else => return false,
+            }
+        },
+        else => return false,
+    }
 }
 
 /// Resolve attachment chains into offsets relative to each glyph's own
