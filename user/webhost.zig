@@ -2334,7 +2334,7 @@ pub const Host = struct {
             const headers_get = [_]http.Header{
                 .{ .name = "Accept", .value = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5" },
                 .{ .name = "Accept-Encoding", .value = "identity" },
-                .{ .name = "User-Agent", .value = "moss/0.0 (webpage)" },
+                .{ .name = "User-Agent", .value = web.agent.user_agent },
             };
             const headers_post = headers_get ++ [_]http.Header{.{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" }};
             const origin_hdr = [_]http.Header{.{ .name = "Origin", .value = origin }};

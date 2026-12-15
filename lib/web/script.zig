@@ -1251,7 +1251,7 @@ pub const Page = struct {
             try vm.defineValue(g, "location", p.location_obj.asValue(), .hidden);
         }
         const nav = try vm.newObject();
-        try vm.defineValue(nav, "userAgent", try vm.str("Mozilla/5.0 (moss) moss/0.1"), .default);
+        try vm.defineValue(nav, "userAgent", try vm.str(@import("agent.zig").user_agent), .default);
         try vm.defineValue(nav, "language", try vm.str("en"), .default);
         try vm.defineValue(nav, "languages", (try vm.arrayFromList(&.{try vm.str("en")})).asValue(), .default);
         try vm.defineValue(nav, "platform", try vm.str("moss"), .default);

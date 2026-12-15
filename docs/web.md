@@ -463,7 +463,9 @@ is the scripts' execution budget in millions of steps (300 by default):
 a script that never ends stops with a RangeError, and the log carries
 the frames it was in, innermost first, and the compile tallies (how
 many bodies the parser dropped and why the rest stayed). Headless
-Chrome with the page's User-Agent (`moss/0.0 (webpage)`) makes the
+Chrome with the page's User-Agent (`Mozilla/5.0 (moss; aarch64) Moss/0.1`,
+`x86_64` on that port; `lib/web/agent.zig`, the one string requests
+carry and `navigator.userAgent` reads) makes the
 reference.
 
 On the device, `tools/guidrive.py LOG PORT URL...` drives a headless

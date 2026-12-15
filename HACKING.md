@@ -951,7 +951,7 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   `WEBSHOT_PAGE=1` reproduces the page domain's memory limits. The
   reference is headless Chrome with the page's User-Agent:
   `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  --headless=new --window-size=W,H --user-agent="moss/0.0 (webpage)"
+  --headless=new --window-size=W,H --user-agent="Mozilla/5.0 (moss; aarch64) Moss/0.1"
   --screenshot=out.png URL`.
 - Budgets: the kernel charges a child's *image* (text, data, BSS,
   stack) to the parent chain at spawn and refuses when the parent's room

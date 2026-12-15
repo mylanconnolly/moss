@@ -32,7 +32,7 @@ const script = web.script;
 const js = mosslib.js;
 
 const cache_dir = "zig-out/webshot-cache";
-const user_agent = "moss/0.0 (webpage)";
+const user_agent = mosslib.web.agent.user_agent;
 
 var io: std.Io = undefined;
 var gpa: std.mem.Allocator = undefined;

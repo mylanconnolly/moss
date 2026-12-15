@@ -26,6 +26,7 @@ pub const paint = @import("web/paint.zig");
 pub const fonts = @import("web/fonts.zig");
 pub const store = @import("web/store.zig");
 pub const script = @import("web/script.zig");
+pub const agent = @import("web/agent.zig");
 pub const animate = @import("web/animate.zig");
 
 test {
@@ -41,6 +42,7 @@ test {
     _ = media;
     _ = style;
     _ = script;
+    _ = agent;
     _ = layout;
     _ = store;
     _ = paint;
