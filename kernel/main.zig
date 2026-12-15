@@ -1558,8 +1558,11 @@ fn browserTestWorker(_: u64) void {
     // stood ("the page did not report the download", "the redirect did
     // not land on about.html", 2026-12-12: both copies' first runs in
     // two copies of a six-drill mix). A slow run again would show as
-    // its time, not as a hang.
-    systemDrillWithin("browser", 150);
+    // its time, not as a hang. 240 since 2026-12-15: with the HTTPS
+    // steps a run alone takes about 130 s, and one in a gate beside
+    // another agent's drills was cut at 150 on its last download step
+    // ("slow-a was not cancelled").
+    systemDrillWithin("browser", 240);
 }
 
 /// The two-node browser drill: node 1 (profile webfab) is the desktop
