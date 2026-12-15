@@ -2570,6 +2570,24 @@ fn explorerDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     fail_qmp = &q;
     defer fail_qmp = null;
     _ = q.screendump(check_dir ++ "/explorer-polish.ppm");
+    // The toolbar is the title row (the window's header): what the
+    // frame keeps of it still moves the window. Dragged by the spot the
+    // runtime says no widget takes, down and back to where it was.
+    {
+        if (countOccurrences(readLog(log_path), "gui: header row toolbar in the title row") == 0) return sfail(spec, log_path, "Files' toolbar is not in the title row");
+        const grab = grabAfter(log_path, "gui: dots ") orelse return sfail(spec, log_path, "Files' dots line has no grab=");
+        if (!dragScanout(&q, grab[0], grab[1], grab[0], grab[1] + 60)) return sfail(spec, log_path, "drag Files by its title row");
+        if (!try waitLogN(log_path, "gui: Files moved to", 1, "a drag at the title row's grab did not move Files", spec, polls)) return false;
+        sleepMs(300);
+        if (!dragScanout(&q, grab[0], grab[1] + 60, grab[0], grab[1])) return false;
+        if (!try waitLogN(log_path, "gui: Files moved to", 2, "Files did not move back", spec, polls)) return false;
+        const log = readLog(log_path);
+        const first = std.mem.indexOf(u8, log, "gui: Files moved to ") orelse return false;
+        const down = parseAfter(log[first..], ",") orelse return false;
+        const back = parseAfter(log[std.mem.lastIndexOf(u8, log, "gui: Files moved to ").?..], ",") orelse return false;
+        if (down != back + 60) return sfail(spec, log_path, "the title-row drag did not follow the pointer");
+        sleepMs(300);
+    }
     if (!try filesBasicsDrive(spec, log_path, polls, &q)) return false;
     // Click the first row (a directory), then Enter to open it.
     if (!clickScanout(&q, cx, rows_top + row_h / 2)) {

@@ -731,6 +731,9 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
     // and the padded body — the selected tab's page — begins below it.
     tabbar_h = 0;
     if (chrome.bar) |bar| paintBar(bar);
+    // A header with no room in the title row is the row under it, painted
+    // with the header below (first in the focus order, as in the row).
+    if (chrome.strip != null) tabbar_h = pal.border_w + stripHeight() + pal.border_w;
     const body = chrome.body;
     const top = wf.title_h + tabbar_h;
     // Content area below the chrome. Record the full height it wants so
@@ -763,8 +766,9 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
         // A background window's header reads as inactive, as its title did.
         const look = wf.beginHeaderLook();
         defer wf.endHeaderLook(look);
-        paintHeader(header.?, hr);
+        paintHeader(header.?, hr, wf.headerGrab());
     }
+    if (chrome.strip) |strip| paintStrip(strip);
     _ = paintViewport(body, pad, top + pad, wf.win_w -| (2 * pad), wf.win_h -| (top + 2 * pad), 0);
     focus_suppressed = false;
     sel_focus = saved_sel;
@@ -1175,21 +1179,31 @@ fn mkPageEvent(it: *mshl.Interp, pe: guipage.Event) mshl.Error!Value {
 // `header: NODE` on the view's root: what the window shows in its title
 // row, beside the dots, in place of the title (the frame's header, see
 // windowframe.zig). Usually a row of tabs, a path, a field, buttons or a
-// label. The row is laid out on one line in the room the frame gives:
+// label. The row is laid out on one line in the room the frame gives,
+// less the frame's grab (`wf.headerGrab()`, three control heights) that
+// no widget takes, so a title row full of controls can still be dragged:
 //
 //   1. Children without `flex` take their natural width. Children with
 //      `flex`, and tabs, breadcrumbs and fields (which are as wide as
 //      their place by nature), share what is left, each at least two
 //      control heights: tabs scroll with arrows, a trail of breadcrumbs
 //      gives its leading parts way to an ellipsis, a field scrolls its
-//      text, so none of them is ever cut.
+//      text, so none of them is ever cut. The grab sits right after the
+//      last of them (at the row's end when there is none), so what
+//      follows a path or a field stays at the right edge.
 //   2. When that does not fit, children marked `optional: true` are left
 //      out one at a time, the first listed first, until it does (a title
 //      label beside the tabs is the usual one).
-//   3. When it still does not fit, the rest are laid out anyway, cut at
-//      the header's right edge; never over the dots. A button or a label
-//      cut that way is said as `gui: squeezed`, the layout fault the
-//      drills fail on: the window is too narrow for what it put there.
+//   3. When it still does not fit, the header is not in the title row:
+//      the title comes back and the header is the row under it (a tab
+//      strip with `bar: true` as the tab bar; anything else as a strip
+//      in the title row's colour laid out by these same rules across the
+//      window's width, with no grab). The log says which when it changes
+//      (`gui: header KIND NAME in the title row` / `under the title row
+//      (want N px, room M)`). In that row, what still does not fit is
+//      cut at its right edge, and a button or a label cut that way is
+//      said as `gui: squeezed`, the layout fault the drills fail on: the
+//      window is too narrow for what it put there.
 //
 // Every part of the row that is not a widget drags the window and a
 // double click there maximizes it, as the title does. A trusted window
@@ -1216,44 +1230,74 @@ fn headerFlex(child: Value) usize {
     return if (std.mem.eql(u8, k, "tabs") or std.mem.eql(u8, k, "breadcrumbs") or std.mem.eql(u8, k, "field")) 1 else 0;
 }
 
-fn paintHeader(node: Value, hr: wf.Rect) void {
+/// How a header's children fit a width: which are shown (rule 2), each
+/// fixed child's natural width, and what the shown ones need at the
+/// least (fixed widths, gaps, each flex child at its floor). `need` over
+/// the width is a header that does not fit even without its optional
+/// children: in the title row that sends it under the title row.
+const HeaderFit = struct {
+    kids: []const Value,
+    gap: usize,
+    shown: [max_header_children]bool = @splat(true),
+    natural: [max_header_children]usize = @splat(0),
+    fixed: usize = 0,
+    weights: usize = 0,
+    need: usize = 0,
+    /// More children than a header holds (the rest are not drawn).
+    over: bool = false,
+};
+fn headerFit(node: Value, width: usize) HeaderFit {
+    const is_row = node == .record and std.mem.eql(u8, strField(node.record, "kind"), "row");
+    header_one[0] = node;
+    const all: []const Value = if (is_row) nodeChildren(node.record) else header_one[0..1];
+    var f: HeaderFit = .{ .kids = all[0..@min(all.len, max_header_children)], .gap = if (is_row) nodeGap(node.record) else 0, .over = all.len > max_header_children };
+    const floor = 2 * ui.paint.controlHeight(wf.brush());
+    for (f.kids, 0..) |child, i| {
+        if (headerFlex(child) == 0) f.natural[i] = layoutNode(child, 0, 0, width, 0, false).w;
+    }
+    // Rule 2: the optional children leave, the first listed first.
+    while (true) {
+        f.fixed = 0;
+        f.weights = 0;
+        var count: usize = 0;
+        var floors: usize = 0;
+        for (f.kids, 0..) |child, i| if (f.shown[i]) {
+            count += 1;
+            const w = headerFlex(child);
+            f.weights += w;
+            if (w == 0) f.fixed += f.natural[i] else floors += floor;
+        };
+        f.fixed += f.gap * (count -| 1);
+        f.need = f.fixed + floors;
+        if (f.need <= width) break;
+        const leave = for (f.kids, 0..) |child, i| {
+            if (f.shown[i] and child == .record and boolField(child.record, "optional", false)) break i;
+        } else break;
+        f.shown[leave] = false;
+    }
+    return f;
+}
+
+/// Lay the header's children out on one line in `hr`, clipped to it.
+/// `grab` is the stretch left to the frame (`wf.headerGrab()` in the
+/// title row, 0 in a row of its own): no widget is laid out there, and
+/// it sits right after the last flex child, so what follows a path or a
+/// field stays at the row's right end and the free stretch is beside
+/// the part that shrinks.
+fn paintHeader(node: Value, hr: wf.Rect, grab: usize) void {
     // Never reached for a trusted window (the frame answers no rect, and
     // the loop refuses the view before anything is committed); said here
     // so this painter cannot be the way in.
     if (wf.win_trusted) return;
-    const is_row = node == .record and std.mem.eql(u8, strField(node.record, "kind"), "row");
-    header_one[0] = node;
-    const all: []const Value = if (is_row) nodeChildren(node.record) else header_one[0..1];
-    const kids = all[0..@min(all.len, max_header_children)];
-    if (all.len > max_header_children) warnLimit("header children", max_header_children, "header");
-    const g: usize = if (is_row) nodeGap(node.record) else 0;
+    const room = hr.w -| grab;
+    const fit = headerFit(node, room);
+    const kids = fit.kids;
+    if (fit.over) warnLimit("header children", max_header_children, "header");
     const floor = 2 * ui.paint.controlHeight(wf.brush());
-    var shown: [max_header_children]bool = @splat(true);
-    var natural: [max_header_children]usize = @splat(0);
-    for (kids, 0..) |child, i| {
-        if (headerFlex(child) == 0) natural[i] = layoutNode(child, 0, 0, hr.w, 0, false).w;
-    }
-    // Rule 2: the optional children leave, the first listed first.
-    var fixed: usize = 0;
-    var weights: usize = 0;
-    while (true) {
-        fixed = 0;
-        weights = 0;
-        var count: usize = 0;
-        var floors: usize = 0;
-        for (kids, 0..) |child, i| if (shown[i]) {
-            count += 1;
-            const w = headerFlex(child);
-            weights += w;
-            if (w == 0) fixed += natural[i] else floors += floor;
-        };
-        fixed += g * (count -| 1);
-        if (fixed + floors <= hr.w) break;
-        const leave = for (kids, 0..) |child, i| {
-            if (shown[i] and child == .record and boolField(child.record, "optional", false)) break i;
-        } else break;
-        shown[leave] = false;
-    }
+    var last_flex: ?usize = null;
+    for (kids, 0..) |child, i| if (fit.shown[i] and headerFlex(child) > 0) {
+        last_flex = i;
+    };
     // Rule 1 and 3: lay out on one line, clipped to the header.
     const saved_clip = [4]usize{ wf.clip_x0, wf.clip_y0, wf.clip_x1, wf.clip_y1 };
     const saved_bg = content_bg;
@@ -1271,19 +1315,19 @@ fn paintHeader(node: Value, hr: wf.Rect) void {
         wf.clip_x1 = saved_clip[2];
         wf.clip_y1 = saved_clip[3];
     }
-    const spare = hr.w -| fixed;
+    const spare = room -| fit.fixed;
     var before: usize = 0;
     var x = hr.x;
     const end = hr.x + hr.w;
     for (kids, 0..) |child, i| {
-        if (!shown[i]) continue;
+        if (!fit.shown[i]) continue;
         if (x >= end) {
             // Nothing of it fits: said as the cut it is (rule 3).
-            if (headerFlex(child) == 0 and child == .record) noteSqueeze("header", headerName(child.record), natural[i], 0);
+            if (headerFlex(child) == 0 and child == .record) noteSqueeze("header", headerName(child.record), fit.natural[i], 0);
             continue;
         }
         const weight = headerFlex(child);
-        const want = if (weight == 0) natural[i] else @max(floor, ui.flow.trackWidth(spare, weights, before, weight));
+        const want = if (weight == 0) fit.natural[i] else @max(floor, ui.flow.trackWidth(spare, fit.weights, before, weight));
         before += weight;
         const w = @min(want, end - x);
         const size = layoutNode(child, 0, 0, w, 0, false);
@@ -1293,8 +1337,28 @@ fn paintHeader(node: Value, hr: wf.Rect) void {
         // What the child recorded is the window's to press, not a drag.
         // (A trail of breadcrumbs claimed only what it took, itself.)
         for (focusables[first..nfoc]) |f| if (f.crumb == null) wf.holdHeader(.{ .x = f.bx, .y = f.by, .w = f.bw, .h = f.bh });
-        x += w + g;
+        x += w + fit.gap;
+        if (last_flex == i) x += grab;
     }
+}
+
+/// The height of a header that went under the title row: a row of
+/// controls with the title row's room above and below.
+fn stripHeight() usize {
+    return ui.paint.controlHeight(wf.brush()) + 2 * ui.space.small;
+}
+
+/// A header with no room in the title row, painted as the row under it:
+/// the title row's colour, edge to edge, a rule beneath, its widgets laid
+/// out by the header's rules across the window's inset width. Nothing of
+/// it is a drag handle (it is below the title row), so it keeps no grab.
+fn paintStrip(node: Value) void {
+    const y = wf.title_h + pal.border_w;
+    const h = stripHeight();
+    if (wf.measuring) return;
+    fillRect(0, y, wf.win_w, h, pal.surface);
+    fillRect(0, y + h, wf.win_w, pal.border_w, pal.border);
+    paintHeader(node, .{ .x = pad, .y = y, .w = wf.win_w -| (2 * pad), .h = h }, 0);
 }
 fn headerName(rec: mshl.Record) []const u8 {
     for ([_][]const u8{ "id", "label", "text" }) |k| {
@@ -1372,34 +1436,43 @@ fn paintBar(bar: mshl.Record) void {
 }
 
 /// What a render puts in the chrome: the header to fill the title row
-/// with, if any, and the tab bar under the title row, if any. A header
-/// that is a tab strip with `bar: true` sits in the title row while all
-/// its tabs fit there whole, and is the tab bar under it when they do
-/// not (the window as it was before headers): a strip that would scroll
-/// in the header is no better than a row of its own.
-const Chrome = struct { header: ?Value = null, bar: ?mshl.Record = null, body: Value };
+/// with, if any, the tab bar under the title row, if any, and the header
+/// that went under the title row (`strip`), if any. A header is in the
+/// title row while it fits there beside the frame's grab
+/// (`wf.headerGrab()`): a tab strip with `bar: true` while all its tabs
+/// fit whole (a strip that would scroll in the header is no better than
+/// a row of its own), anything else while its children fit by the
+/// header's rules with the optional ones left out. One that does not is
+/// the row under the title row, the title back in its place: a tab
+/// strip as the tab bar, anything else as a strip laid out by the same
+/// rules across the window's width.
+const Chrome = struct { header: ?Value = null, bar: ?mshl.Record = null, strip: ?Value = null, body: Value };
 var said_spill: ?bool = null;
 fn chromeOf(tree: Value) Chrome {
     // A trusted window has no header (the loop refuses such a view
     // before anything is committed): nothing of it is drawn, not even
     // as a bar.
     var c: Chrome = .{ .header = if (wf.win_trusted) null else headerOf(tree), .body = tree };
-    if (c.header) |h| if (std.mem.eql(u8, strField(h.record, "kind"), "tabs") and boolField(h.record, "bar", false)) {
-        var buf: [max_tabs]ui.paint.TabItem = undefined;
-        const items = tabItems(h.record, &buf);
-        const want = ui.paint.tabStripWant(wf.brush(), items, ui.paint.controlHeight(wf.brush()));
-        const room = wf.headerRoom();
+    if (c.header) |h| {
+        const kind = strField(h.record, "kind");
+        const tab_bar = std.mem.eql(u8, kind, "tabs") and boolField(h.record, "bar", false);
+        const room = wf.headerRoom() -| wf.headerGrab();
+        const want = if (tab_bar) blk: {
+            var buf: [max_tabs]ui.paint.TabItem = undefined;
+            const items = tabItems(h.record, &buf);
+            break :blk ui.paint.tabStripWant(wf.brush(), items, ui.paint.controlHeight(wf.brush()));
+        } else headerFit(h, room).need;
         const spill = want > room;
         if (spill) {
             c.header = null;
-            c.bar = h.record;
+            if (tab_bar) c.bar = h.record else c.strip = h;
         }
         if (!wf.measuring and said_spill != spill) {
             said_spill = spill;
-            var l: [128]u8 = undefined;
-            _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: header tabs {s} {s} (want {d} px, room {d})", .{ strField(h.record, "id"), if (spill) "under the title row" else "in the title row", want, room }) catch "gui: header tabs");
+            var l: [160]u8 = undefined;
+            _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: header {s} {s} {s} (want {d} px, room {d})", .{ if (kind.len > 0) kind else "column", headerName(h.record), if (spill) "under the title row" else "in the title row", want, room }) catch "gui: header");
         }
-    };
+    }
     if (c.bar == null) if (topBar(tree)) |bar| {
         c.bar = bar;
         c.body = topBarBody(tree.record);
@@ -1416,6 +1489,7 @@ fn sizeToContent(it: *mshl.Interp, view: Value, state: Value, title: []const u8)
     if (chrome.header != null) _ = wf.drawChromeHeader(title) else wf.drawChrome(title);
     tabbar_h = 0;
     if (chrome.bar) |bar| paintBar(bar);
+    if (chrome.strip != null) tabbar_h = pal.border_w + stripHeight() + pal.border_w;
     const body = chrome.body;
     content_h = wf.title_h + tabbar_h + 2 * pad + layoutNode(body, 0, 0, wf.win_w -| (2 * pad), 0, false).h;
     wf.measuring = false;

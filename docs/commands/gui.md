@@ -133,29 +133,46 @@ top bar and the dock show it, and `restore-window` finds the window
 by it.
 
 The header is one line, laid out in the room right of the window's
-buttons:
+buttons. However full it is, a stretch three buttons' heights wide is
+left to the window, to be dragged by:
 
 1. A child with no `flex` is as wide as its content. A child with
    `flex`, and every `tabs`, `breadcrumbs` and `field`, shares what is
    left, and is never narrower than twice a button's height. Tabs that
    do not fit scroll, with arrows at their ends. A path that does not
    fit shows "…" for its first folders, and the folder you are in
-   always. A field scrolls its text.
+   always. A field scrolls its text. The stretch left to the window
+   comes right after the last of these (at the end of the row when
+   there is none), so the children after a path or a field stay at the
+   window's right edge.
 2. When that does not fit, the children marked `optional: true` are
    left out one at a time, the first listed first, until it does. A
    label that repeats the window's name beside its tabs is the usual
    one to mark.
-3. When it still does not fit, the rest are drawn anyway, cut at the
-   window's right edge. A button or a label cut this way is said in
-   the log as `gui: squeezed`, which the drills fail on.
+3. When it still does not fit (larger text, a narrower window), the
+   header is not in the title row: the title comes back, and the
+   header is a row of its own under it, in the title row's colour,
+   laid out by the same rules across the window's width. What does not
+   fit even there is cut at the window's right edge, and a button or a
+   label cut this way is said in the log as `gui: squeezed`, which the
+   drills fail on.
 
 A header that is one `tabs` with `bar: true` is in the title row only
-while every tab fits there whole. When they do not (larger text, a
-narrower window), the title comes back and the tabs are the bar under
-it, edge to edge, as a `bar: true` strip at the top of the body is: a
-strip that scrolls in the title row is worse than a row of its own.
-The log says which, when it changes: `gui: header tabs ID in the title
-row` or `under the title row (want N px, room M)`.
+while every tab fits there whole. When they do not, the title comes
+back and the tabs are the bar under it, edge to edge, as a `bar: true`
+strip at the top of the body is: a strip that scrolls in the title row
+is worse than a row of its own.
+
+The log says where the header is whenever that changes: `gui: header
+KIND NAME in the title row` or `under the title row`, with `(want N
+px, room M)`, where KIND is the header's `kind`, NAME its `id` (or
+label), `want` what it needs at the least and `room` what the title
+row has for it once the window's stretch is left out.
+
+A header can hold any widget that is one line tall: `button`s (with
+`icon_only: true` a glyph, its `label` still its name), `tabs`,
+`breadcrumbs`, a `field` (an address or a search: it takes the keyboard
+as anywhere, and Enter presses its `submit`), `label` and `icon`.
 
 The parts of the header no widget takes move the window when dragged
 and maximize it on a double click, as the title does. Its widgets take

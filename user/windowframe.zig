@@ -623,6 +623,11 @@ pub fn drawChrome(title: []const u8) void {
 // header: `drawChromeHeader` draws the plain frame and answers null, and
 // `holdHeader` is ignored, so nothing but the frame ever draws in that
 // row and every press there is the frame's.
+//
+// A header full of controls still leaves the window something to grab:
+// `headerGrab()` of the row is never a widget's (the program lays out in
+// `headerRoom() - headerGrab()`, and goes under the title row when that
+// is too little).
 
 /// The room a header has: right of the dots, inset from the window's
 /// right edge, the title row's full height. Zero-wide when this render
@@ -736,6 +741,17 @@ fn headerLeft() usize {
 pub fn headerRoom() usize {
     placeDots();
     return win_w -| (headerLeft() + ui.space.medium);
+}
+
+/// The least of the header a program leaves to the frame: however full
+/// a title row is of controls, this much of it stays a drag handle (and
+/// a double click there maximizes), three control heights at the text
+/// scale in force. A program that fills its header measures against
+/// `headerRoom() - headerGrab()`, and puts what does not fit in a row of
+/// its own under the title row instead (the runtime does: `gui: header
+/// … under the title row`).
+pub fn headerGrab() usize {
+    return 3 * ui.paint.controlHeight(brush());
 }
 
 fn drawChromeAs(title: []const u8, header: bool) void {

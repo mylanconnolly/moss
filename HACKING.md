@@ -362,7 +362,10 @@ fields share, so a rule lands in both).
 
 **A window header** (tabs, a path, a field in the title row beside the
 dots): an msh application puts `header:` on its view's root
-(`docs/commands/gui.md`, "The header"; the fit rule is there). A Zig
+(`docs/commands/gui.md`, "The header"; the fit rule is there: the
+runtime keeps `wf.headerGrab()` of the row free to drag by, and puts a
+header that does not fit under the title row, saying so in the log).
+A Zig program filling a header leaves `wf.headerGrab()` unclaimed too. A Zig
 application on `user/windowframe.zig` calls `wf.drawChromeHeader(title)`
 in place of `wf.drawChrome(title)`: it draws the bar and the dots, sets
 `title_h`, keeps `title` as the surface's name and answers the rect to

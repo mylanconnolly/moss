@@ -15243,9 +15243,56 @@ inset strip that was the first row of its body gone. Files: the path
 gone; the toolbar of Up, New Folder, Rename, Delete and Refresh stays a
 row of its own (moving it into the header would put five buttons
 beside a path that needs the room, and every one of them is also in
-the top bar's File and Go menus). The Editor: its documents' tabs in
+the top bar's File and Go menus; it moved after all, below). The Editor: its documents' tabs in
 the title row, the strip below it gone; with many documents the strip
 scrolls in less width than before (the dots take about 130 px of it).
+
+**Files' toolbar in the title row (as built, 2026-12-14).** The
+toolbar row moved into the header after all, so Files' list starts
+under the title bar as Settings' page does: `header: { kind: "row",
+id: "toolbar" }` holding Up and Refresh as glyph buttons
+(`icon_only: true`, their labels still their names, as the browser's
+back and reload beside its address), the trail, then New Folder,
+Rename and Delete. Two rules in the runtime made that safe for any
+header, not only Files':
+
+- *A header always leaves the window a grab.* A title row full of
+  controls is a window that cannot be moved. The frame publishes
+  `wf.headerGrab()`, three control heights at the scale in force, and
+  the runtime lays a header out in `headerRoom() - headerGrab()`,
+  leaving the stretch empty right after the last flexible child (a
+  trail, a field, tabs, `flex`) or at the row's end when there is
+  none: what follows a path or a field stays at the right edge, and the
+  free stretch is beside the part that shrinks (where Firefox puts its
+  flexible space). Files at 1.0x: want 588 px, room 723, `grab=` between
+  the trail and New Folder. The `tabs` + `bar: true` rule measures
+  against the same room, so Settings at 1.0x says `want 488 px, room
+  523` where it said 634; it still fits.
+- *A header that does not fit goes under the title row whole.* The
+  old rule 3 cut a header at the right edge and called it `squeezed`;
+  the tab strip alone had the better answer, the title back and the
+  strip as the row under it. Every header has it now: when its children
+  do not fit with the optional ones gone (`headerFit`, measured before
+  the frame is drawn, as the tabs were), the title comes back and the
+  header is a strip under the title row (`paintStrip`: the title row's
+  colour, a rule beneath, the same one-line rules across the window's
+  inset width, no grab, since it is not the title row), first in the
+  focus order still. The log line is the tabs' one made general: `gui:
+  header KIND NAME in the title row` / `under the title row (want N px,
+  room M)`. Files at 1.5x on 1280x1024 wants 750 of 669 and shows its
+  toolbar as that strip, the window as it was before headers but in one
+  colour with the title bar; `squeezed` is now only for a window too
+  narrow even for the strip.
+
+The header can hold any one-line widget the runtime has — buttons
+(glyph or labelled), `tabs`, `breadcrumbs`, a `field` (it takes the
+keyboard as anywhere, Enter presses its `submit`; nothing puts one
+there yet: the browser's address is the next to move), labels, icons —
+and the program says nothing about where it goes: the runtime decides,
+says so, and the program's widget ids and events are the same in
+either place. The explorer drill now drags Files by its logged `grab=`
+down 60 px and back, and fails if the toolbar is not in the title row
+at 1.0x; the guishell drill's `files-15x.ppm` shows the strip.
 
 ## The web
 
