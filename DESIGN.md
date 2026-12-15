@@ -10435,7 +10435,8 @@ never sticks (not used, `untouched`, the paced list after it written
 for the comparison), an aliasing fault (memory of 2048 words repeated:
 the read-back alone cannot see it; the guard does, puts 31 words back,
 and nothing more is written), a context word the HVS writes by itself
-(left out of the guard, not a fault), a list changed between its check
+(never in the guard, whether or not it moved between the guard's two
+reads: see below), a list changed between its check
 and its flip (never flipped to; once flipped, back to the firmware's),
 and the run-length lines. `flipfake` runs the driver with the board's
 readback fault on (`hvsfake.msh` arg bit 2) and requires the repair's
@@ -10527,6 +10528,21 @@ the memory on its side too), and whether all of the 4096 words are
 plain memory to the CPU on stepping C. (vc4's `drm_mm_init(start 32,
 size cxm)` covers words 32..4127, 32 past the end, a quirk of vc4's,
 not ours.)
+
+**The guard's false alarm (2026-12-15, build c6d8b4f).** A boot of the
+standing display kept the firmware's picture: `LIST MEMORY THIS DRIVER
+DOES NOT OWN CHANGED around the first write: 1 words`, word 356 `was
+80000007 now 800000cd`. Word 356 is the live list's context word (head
+352, +4), which the HVS writes itself. The guard left a word out only
+if it differed between two reads a frame apart, and this word read the
+same both times and moved 40 ms later. Lesson: a word known to be the
+device's own is left out by what it is, not by whether a sample
+happened to catch it moving. The guard now never takes the live list's
+context word (the adoption check and the list verify already skipped
+it); the sampling stays for words nobody has named (45, say). The
+model's `context_still` holds the word for a frame and then moves it.
+The marker rule is unchanged: that boot's `unconfirmed.msh` stayed and
+had to be removed by hand.
 
 **The board's second trial (2026-12-11, build cc6e443): the flip
 works.** The lists went in clean (the slot read `b0b0b0b0 x33` before

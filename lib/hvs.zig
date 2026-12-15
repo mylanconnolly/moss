@@ -3358,8 +3358,12 @@ pub fn Flipper(comptime Bus: type) type {
         }
 
         /// List memory outside our slots, read twice a frame apart
-        /// before the first write: words the HVS changes by itself (a
-        /// context word, say) are left out of the comparison after.
+        /// before the first write: words the HVS changes by itself are
+        /// left out of the comparison after. The live list's context
+        /// word is the HVS's and is never in it: it can hold one value
+        /// across those two reads and change after (the board,
+        /// 2026-12-15: 80000007 twice, then 800000cd, and a boot lost
+        /// its display to a write that was not ours).
         const Guard = struct {
             idx: [guard_low + slot_max]u32 = undefined,
             val: [guard_low + slot_max]u32 = undefined,
@@ -3376,7 +3380,10 @@ pub fn Flipper(comptime Bus: type) type {
             var i: u32 = 0;
             while (i < guard_low) : (i += 1) if (i < at or i >= at + n) g.add(i);
             i = f.a.head;
-            while (i <= f.a.head + f.a.n) : (i += 1) if (i < at or i >= at + n) g.add(i);
+            while (i <= f.a.head + f.a.n) : (i += 1) {
+                if (i == f.a.head + f.a.ctx_at) continue;
+                if (i < at or i >= at + n) g.add(i);
+            }
             for (g.idx[0..g.len], 0..) |w, k| g.val[k] = f.settled(memOff(w)).value;
             f.waitMs(frame_wait_ms);
             var moved: u32 = 0;
@@ -4306,6 +4313,10 @@ pub const Model = struct {
         /// The HVS writes the shown list's context word (position 3)
         /// at each frame, as vc4 says it does.
         live_context: bool = false,
+        /// ...but not for its first frames: it holds still that many,
+        /// then moves (the board, 2026-12-15: the same value a frame
+        /// apart, another 40 ms on).
+        context_still: u32 = 0,
         /// Words something other than the driver writes into list
         /// memory (the board's second trial, 2026-12-11, saw them):
         /// each lands at a frame's start, see `Stray`.
@@ -4626,7 +4637,7 @@ pub const Model = struct {
             const head = m.regs[chanReg(.c, c, .lptrs) / 4] & 0xfff;
             m.regs[chanReg(.c, c, .dl) / 4] = head;
             m.dmaFrame(head);
-            if (m.fault.live_context and m.mem[head] & ctl0_valid != 0 and head + 4 < m.mem.len) m.mem[head + 4] +%= 1;
+            if (m.fault.live_context and m.fault.frames > m.fault.context_still and m.mem[head] & ctl0_valid != 0 and head + 4 < m.mem.len) m.mem[head + 4] +%= 1;
             if (m.fault.error_on_8888) {
                 const wk = walk(&m.mem, head);
                 var deep = false;
@@ -6275,7 +6286,18 @@ test "a context word the HVS writes by itself is left out of the aliasing check"
     l.attach();
     var f = l.flipper();
     try T.expect(f.install(0, .rgb565, buf_a, 3840));
-    try l.expect("hvs: words that changed by themselves in a frame (left out of the aliasing check): 356 ");
+    try l.expect("unchanged");
+    try T.expect(!f.foreign_changed);
+}
+
+test "a context word that holds still for the guard's two reads and moves after is not a fault" {
+    var l = Logged.init(Model.fromBoard());
+    defer l.deinit();
+    l.m.fault.live_context = true;
+    l.m.fault.context_still = 1;
+    l.attach();
+    var f = l.flipper();
+    try T.expect(f.install(0, .rgb565, buf_a, 3840));
     try l.expect("unchanged");
     try T.expect(!f.foreign_changed);
 }
