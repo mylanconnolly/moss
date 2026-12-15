@@ -96,7 +96,7 @@ nothing.
 | `meter` | `label`, `value`, or `labels`, `values` | One bar, or a bar for each of `values`, each from 0 to 1000. |
 | `breadcrumbs` | `id`, `path`, `root`, `can_lock`, `can_leave` | A path as a row of parts. A click on a part fires a list event with that part's path in `row`. |
 | `image` | `h`, `zoom`, `pan_x`, `pan_y` | The picture this program was handed (see [`picture-info`](picture-info.md)), in the room offered or `h` pixels tall (300 if left out). `zoom` is a percentage of its own size, or 0 for the whole picture, never enlarged. `pan_x` and `pan_y`, 0 to 1000, say where the view is over a picture larger than its place. With no picture it draws nothing. |
-| `page` | `id`, `url`, `nav`, `visible`, `h`, `scripts`, `zoom`, `find`, `find_nav`, `node`, `exit` | A web page in its own domain. Fires `{ id, kind, text, code }`. |
+| `page` | `id`, `url`, `nav`, `step`, `step_nav`, `visible`, `h`, `scripts`, `zoom`, `find`, `find_nav`, `node`, `exit` | A web page in its own domain. It loads `url` the first time and whenever `nav` changes, never because `url` did: a `url` the page reported, taken back into the leaf, is where it already is. A change of `step_nav` steps the page `step` entries (-1 back, 1 forward) through its own document's history: `popstate`, no load. Fires `{ id, kind, text, code }`; a `url` event's `code` says how it came, in its low byte (0 a document loaded, 1 an entry pushed, 2 the entry rewritten, 3 a step through the entries), and the page's place in its document's entries above (`code / 256`). |
 
 Any child may also carry `flex` (its share of a row's width), `optional`
 (in a `header`, left out when the header is too narrow), `grow`

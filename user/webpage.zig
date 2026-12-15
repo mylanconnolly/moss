@@ -369,13 +369,23 @@ fn runPendingNavigation() void {
 }
 
 /// The document's URL or title changed under script: the host's chrome
-/// follows (the address bar, the tab's title).
+/// follows (the address bar, the tab's title). A URL says how it came
+/// (an entry pushed, rewritten or stepped to) and where in the
+/// document's entries the page is: the window's history is built of
+/// them, and none of them is a load.
 fn scriptChanged(_: *anyopaque, what: script.Changed, text: []const u8) void {
     switch (what) {
         .url => {
             page.url_len = @min(text.len, page.url_buf.len);
             @memcpy(page.url_buf[0..page.url_len], text[0..page.url_len]);
-            eventText(.url, page.url());
+            const kind: wire.UrlKind = switch (scripts.url_change) {
+                .push => .push,
+                .replace => .replace,
+                .traverse => .traverse,
+            };
+            const n = @min(page.url().len, data_len);
+            @memcpy(data[0..n], page.url()[0..n]);
+            event(.url, n, wire.packUrlKind(kind, scripts.history_index));
         },
         .title => eventText(.title, text),
     }
@@ -510,6 +520,21 @@ fn scheduleWake() void {
     const at = due orelse return;
     const delay: u64 = if (at > now) @intFromFloat(at - now) else 0;
     event(.wake, delay, 0);
+}
+
+/// The window's Back or Forward over this document's own entries:
+/// `popstate` and no load, as a browser does. A page with no entry there
+/// (its scripts are off, or it is a new document since the window
+/// counted) says so and does nothing: the window's history is out of
+/// step, and loading something in its place would hide that.
+fn traverse(delta: i64) void {
+    const moved = scripts_up and (scripts.traverse(delta) catch false);
+    if (!moved) {
+        var line: [160]u8 = undefined;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: no entry {d} away in this document's history; nothing done", .{delta}) catch "webpage: no such entry in the document's history");
+        return;
+    }
+    afterScript();
 }
 
 /// The host's `tick`: run what is due, then what follows from it.
@@ -2614,6 +2639,7 @@ fn serve() noreturn {
                 relayout(true);
             },
             .stop => usys.exit(0),
+            .traverse => |t| traverse(@bitCast(t.delta)),
             else => {},
         }
     }

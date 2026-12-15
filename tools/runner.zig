@@ -2206,6 +2206,49 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "webhost: storage: kept http://www.moss.test:8080", 1, "the visits page's localStorage was not kept on the disk", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: load done", visits_done, "the visits page never finished loading", spec, polls)) return false;
     if (std.mem.indexOf(u8, readLog(log_path), "webhost: storage: cannot open") != null) return sfail(spec, log_path, "the page storage could not be written in the Browser's folder");
+    // A page's own history is not a load: app.html's script pushes
+    // `?step=1` and goes back, and the page reports both URLs. Until
+    // 2026-12-14 the window loaded each reported URL it had not seen
+    // the page settle on — the app takes one event a tick, so the
+    // pushed URL reached the leaf after the page had gone back — and
+    // the script ran again, for ever (550 loads a minute). Then Forward
+    // and Back step through the document's two entries with the page:
+    // popstate each time, and still no load.
+    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the app page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    if (!q.typeText("http://www.moss.test:8080/app.html")) return false;
+    const go_hist = widgetCenter(readLog(log_path), "go") orelse return false;
+    const hist_done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    if (!clickScanout(&q, go_hist[0], go_hist[1])) return sfail(spec, log_path, "click Go for the app page");
+    if (!try waitLogN(log_path, "page t2: url \"http://www.moss.test:8080/app.html?step=1\"", 1, "the app page's pushState was not reported", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: load done", hist_done, "the app page never finished loading", spec, polls)) return false;
+    {
+        const loads = countOccurrences(readLog(log_path), "page t2: the leaf loads");
+        sleepMs(3000); // the loop's next turn came within a second
+        const again = countOccurrences(readLog(log_path), "page t2: the leaf loads") - loads;
+        if (again != 0) {
+            var b: [96]u8 = undefined;
+            reportFailure(spec.name, std.fmt.bufPrint(&b, "the app page was loaded {d} more times after its own pushState and back", .{again}) catch "the app page reloaded", log_path);
+            return false;
+        }
+        const fwd = widgetCenter(readLog(log_path), "forward") orelse return sfail(spec, log_path, "find Forward");
+        if (!clickScanout(&q, fwd[0], fwd[1])) return sfail(spec, log_path, "click Forward over the app page's entry");
+        if (!try waitLogN(log_path, "webpage: console: app: popstate 1 /app.html?step=1", 1, "Forward did not step the page to its pushed entry", spec, polls)) return false;
+        if (!try waitLogN(log_path, "page t2: url \"http://www.moss.test:8080/app.html?step=1\" (traverse 1)", 1, "the page did not report its step forward", spec, polls)) return false;
+        sleepMs(500); // the app takes the report; Back is enabled by it
+        const back = widgetCenter(readLog(log_path), "back") orelse return sfail(spec, log_path, "find Back");
+        if (!clickScanout(&q, back[0], back[1])) return sfail(spec, log_path, "click Back over the app page's entry");
+        if (!try waitLogN(log_path, "webpage: console: app: popstate null /app.html", 2, "Back did not step the page to its first entry", spec, polls)) return false;
+        if (!try waitLogN(log_path, "page t2: url \"http://www.moss.test:8080/app.html\" (traverse 0)", 2, "the page did not report its step back", spec, polls)) return false;
+        sleepMs(1000);
+        const stepped = countOccurrences(readLog(log_path), "page t2: the leaf loads") - loads;
+        if (stepped != 0) {
+            var b: [96]u8 = undefined;
+            reportFailure(spec.name, std.fmt.bufPrint(&b, "Forward and Back within the app page loaded it {d} times", .{stepped}) catch "the app page reloaded", log_path);
+            return false;
+        }
+    }
     // A download: the page reports a resource it will not show, and the
     // window offers it in its own chrome. Nothing is fetched and no
     // dialog opens until Save… there is pressed; then the Save dialog

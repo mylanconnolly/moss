@@ -223,6 +223,8 @@ pub const Command = union(enum) {
     /// Scripts on or off for the loads that follow.
     scripts: bool,
     stop,
+    /// Back or Forward within the document's own entries.
+    traverse: i64,
 };
 
 /// A queued command. The text a `load` or `find` carries lives in the
@@ -1049,6 +1051,7 @@ pub const Host = struct {
             .tick => .tick,
             .scripts => |on| .{ .scripts = .{ .on = if (on) 1 else 0 } },
             .stop => .stop,
+            .traverse => |d| .{ .traverse = .{ .delta = @bitCast(d) } },
         };
         // Shift the queue.
         for (1..p.qlen) |i| p.queue[i - 1] = p.queue[i];
@@ -1598,6 +1601,9 @@ pub const Host = struct {
                 .scripts => if (pl.len >= 1) {
                     _ = h.sendLocked(id, .{ .scripts = pl[0] != 0 });
                 },
+                .traverse => if (pl.len >= 8) {
+                    _ = h.sendLocked(id, .{ .traverse = @bitCast(wire.getU64(pl)) });
+                },
                 .stop => _ = h.sendLocked(id, .stop),
                 .opened => if (p.pending == .open and pl.len >= 4) {
                     const d = p.data();
@@ -2069,6 +2075,11 @@ pub const Host = struct {
             .tick => w.put(.tick, ""),
             .scripts => |on| w.put(.scripts, &[_]u8{if (on) 1 else 0}),
             .stop => w.put(.stop, ""),
+            .traverse => |d| blk: {
+                var b: [8]u8 = undefined;
+                wire.putU64(&b, @bitCast(d));
+                break :blk w.put(.traverse, &b);
+            },
         };
         if (!ok) return false;
         for (1..p.qlen) |i| p.queue[i - 1] = p.queue[i];

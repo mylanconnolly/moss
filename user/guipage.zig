@@ -66,6 +66,8 @@ pub const Slot = struct {
     find_len: usize = 0,
     find_nav: i64 = 0,
     find_sent: bool = false,
+    /// The last Back/Forward within the document sent (`step_nav`).
+    step_nav: i64 = 0,
     /// When the page was last commanded, and whether it has been told
     /// the input went quiet since (once).
     last_cmd_ms: u64 = 0,
@@ -270,8 +272,12 @@ fn serve(_: u64) callconv(.c) void {
                         if (slotOfPage(e.page)) |i| webhost.logf(log_h, "page {s}: title \"{s}\"", .{ slots[i].idText(), p.titleText() });
                     },
                     .url => {
-                        push(e.page, .url, 0, p.urlText());
-                        if (slotOfPage(e.page)) |i| webhost.logf(log_h, "page {s}: url \"{s}\"", .{ slots[i].idText(), p.urlText() });
+                        // The code says how the URL came (`UrlKind` in the
+                        // low byte, the page's index in its own entries
+                        // above): the app builds its history of them.
+                        push(e.page, .url, e.b, p.urlText());
+                        const how = std.enums.fromInt(wire.UrlKind, @as(u8, @truncate(e.b))) orelse .document;
+                        if (slotOfPage(e.page)) |i| webhost.logf(log_h, "page {s}: url \"{s}\" ({s} {d})", .{ slots[i].idText(), p.urlText(), @tagName(how), e.b >> 8 });
                     },
                     .load => {
                         push(e.page, .load, e.b | (e.a << 32), "");
@@ -455,6 +461,10 @@ pub const Extras = struct {
     theme: u64 = 0,
     find: []const u8 = "",
     find_nav: i64 = 0,
+    /// A step through the document's own entries (-1 Back, 1 Forward),
+    /// sent when `step_nav` changes: popstate, no load.
+    step: i64 = 0,
+    step_nav: i64 = 0,
 };
 
 /// The rest of a leaf's word, after `sync`.
@@ -475,6 +485,14 @@ pub fn syncExtras(s: *Slot, x: Extras) void {
         s.find_sent = true;
         _ = host.send(s.page, .{ .find = .{ .text = s.find[0..s.find_len], .index = @intCast(@max(0, x.find_nav)) } });
         s.touched(); // a find scrolls to its match: pictures there follow on idle
+    }
+    if (x.step_nav != s.step_nav) {
+        s.step_nav = x.step_nav;
+        if (x.step != 0) {
+            webhost.logf(log_h, "page {s}: steps {d} through its own history", .{ s.idText(), x.step });
+            _ = host.send(s.page, .{ .traverse = x.step });
+            s.touched();
+        }
     }
 }
 
@@ -527,31 +545,32 @@ pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, 
             s.blitted = 0;
         }
     }
-    // A leaf whose URL is what the page already reports (the app took
-    // the page's final URL into its state) asks for nothing new — and
-    // that URL is the commanded one from here on. Without that, a page
-    // reached by a redirect and then navigated by a link reloaded
-    // forever: the app takes one page event a tick, so the render for
-    // the `title` before the `url` event found a leaf matching neither
-    // the page's new URL nor the URL typed, and loaded the old one; the
-    // app then adopted the new one, and the same test loaded that
-    // (wikipedia.org → English, 2026-09-24).
-    host.lock.acquire();
-    const shown = std.mem.eql(u8, host.page(s.page).urlText(), url);
-    host.lock.release();
-    if (shown and !std.mem.eql(u8, s.urlText(), url)) {
+    // The `nav` nonce is the load command; the URL is where it goes. A
+    // leaf whose URL changed and whose `nav` did not is the app taking
+    // in a URL the page reported (a redirect's final one, a clicked
+    // link's, a script's `pushState` or `history.back()`): the page's
+    // own, never a reason to load. The URL alone once decided, matched
+    // against the one URL the page reports now — but the app takes one
+    // page event a tick, so a leaf lags the page by every report not yet
+    // taken: a redirect then a link loaded the old page again
+    // (wikipedia.org → English, 2026-09-24, patched by matching the
+    // latest report), and a script's pushState then back reported two
+    // URLs inside one render, the leaf reached the first after the page
+    // had left it, and each load ran the script again, for ever (app.html,
+    // 2026-12-13: 550 loads a minute). Every app that drives a page —
+    // the browser, Help — bumps `nav` for each load it means.
+    const first = !s.loaded_once;
+    if (url.len > 0 and (nav != s.nav or first)) {
         s.url_len = @min(url.len, s.url.len);
         @memcpy(s.url[0..s.url_len], url[0..s.url_len]);
-    }
-    const changed = (!std.mem.eql(u8, s.urlText(), url) and !shown) or nav != s.nav;
-    if (url.len > 0 and (changed or !s.loaded_once)) {
-        s.url_len = @min(url.len, s.url.len);
-        @memcpy(s.url[0..s.url_len], url[0..s.url_len]);
+        webhost.logf(log_h, "page {s}: the leaf loads (nav {d}>{d} first={} url {d} bytes) {s}", .{ s.idText(), s.nav, nav, first, url.len, s.urlText() });
         s.nav = nav;
         s.loaded_once = true;
-        webhost.logf(log_h, "page {s}: the leaf loads (shown={} changed={} nav {d}>{d} first={} url {d} bytes) {s}", .{ s.idText(), shown, changed, s.nav, nav, !s.loaded_once, url.len, s.urlText() });
         _ = host.send(s.page, .{ .load = s.urlText() });
         s.touched();
+    } else if (!std.mem.eql(u8, s.urlText(), url)) {
+        s.url_len = @min(url.len, s.url.len);
+        @memcpy(s.url[0..s.url_len], url[0..s.url_len]);
     }
 }
 

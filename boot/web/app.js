@@ -51,7 +51,10 @@ xhr.send();
 // History and forms from script: an entry pushed and popped, a submit
 // the script keeps for itself.
 var pops = [];
-window.addEventListener('popstate', function (e) { pops.push((e.state && e.state.n) + ':' + location.pathname); });
+window.addEventListener('popstate', function (e) {
+  pops.push((e.state && e.state.n) + ':' + location.pathname);
+  console.log('app: popstate ' + (e.state && e.state.n) + ' ' + location.pathname + location.search);
+});
 history.pushState({ n: 1 }, '', '/app.html?step=1');
 document.body.setAttribute('data-pushed', location.search);
 history.back();

@@ -222,11 +222,15 @@ title, URL, load state, hover or death — is a coarse record to
 ```
 
 A `page` leaf is a page domain. The runtime spawns one the first time it
-sees the id, navigates it when `url` (or the `nav` nonce) changes — a
-`url` the page itself reports (a redirect's final one, a clicked
-link's), once the app has taken it into the leaf, is the leaf's
-navigation from then on, never a reason to load it again (a redirect
-followed by a link looped between the two pages until 2026-09-24) —
+sees the id, loads its `url` then and whenever the `nav` nonce changes
+— never because `url` alone did: a `url` the page itself reports (a
+redirect's final one, a clicked link's, a script's `pushState` or
+`history.back()`), taken into the leaf, is where the page already is
+(a redirect followed by a link looped between the two pages until
+2026-09-24, and a script's pushState then back until 2026-12-14); a
+change of `step_nav` steps the page `step` entries through its own
+document's history (Back and Forward over a script's entries: a
+`popstate`, no load) —
 gives it a pixel buffer the size of the leaf's rect while it is visible
 and takes it back when it is not (a hidden tab keeps its document and
 holds no pixels), blits its pixels inside the rect on every render,

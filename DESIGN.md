@@ -12598,10 +12598,10 @@ the wrong fix: a download should go on while the pages work.
   waits for `webhost: storage: kept`, and the session's checker lists
   the folder from outside (`bookmarks.msh`, `history.msh`, `storage`).
   The fixture app (`app.html`) was the first choice and showed another
-  bug, left open (ROADMAP): its script's `history.pushState` then
-  `history.back()` are reported as URLs, and the window reloads the
-  page for each, which runs the script again — the app reloaded 550
-  times in a minute.
+  bug: its script's `history.pushState` then `history.back()` are
+  reported as URLs, and the window reloaded the page for each, which
+  ran the script again — the app reloaded 550 times in a minute.
+  Fixed 2026-12-14 ("A page's own history is not a load", below).
 - *Streamed, bounded.* The job reads from the broker into the document
   endpoint's own shared buffer and sends a part every 64 KiB, so no
   domain holds a whole body; the total is the broker's 24 MB cap,
@@ -16339,6 +16339,53 @@ old runtime). *Lesson:* a widget with two sources of truth for the
 same value — what the app says and what the thing reports — must
 record which it is following, or a one-event lag between them is a
 loop.
+
+**A page's own history is not a load (2026-12-14).** `app.html`'s
+script pushes `?step=1` and goes straight back; loaded in the browser
+window it was loaded again for ever. The drill step that loads it
+(`browser`, after the visits page) showed the sequence in the serial
+log: the page reports `url …/app.html`, `…?step=1`, `…/app.html` within
+two milliseconds; the app takes one page event a tick, so the render
+after it adopted `?step=1` synced a leaf saying `?step=1` against a
+page already reporting `/app.html` — the 2026-09-24 rule ("a leaf
+whose URL the page reports is the commanded URL") matched the latest
+report only — and loaded `?step=1`; that load ran the script, which
+reported again, and the next render loaded `/app.html`. The fix
+removes the guess rather than widening it: in `guipage.sync` the `nav`
+nonce is the load command and the URL is only where it goes. A leaf
+whose URL changed while `nav` did not is the app taking in what the
+page reported (whatever the lag), and both apps that drive a page —
+the browser and Help — already bumped `nav` for every load they meant.
+Then the history itself, as a browser keeps it: a `url` event's code
+says how the URL came (`wire.UrlKind`: a document loaded, an entry
+pushed, the entry rewritten, a step through the entries) and the
+page's index in its document's entries (`script.Page.url_change`,
+`history_index`); a fragment change is an entry of its own now, as on
+the web (`history.length` counts it). The browser keeps the
+document's own entries in its `back`/`fwd` lists like any other and
+counts how many nearest the page are the shown document's
+(`here_back`, `here_fwd`); Back or Forward over one of those sets the
+leaf's `step`/`step_nav`, and the runtime sends the page `traverse`
+(a new host command, relayed to a remote page as record 15): the page
+steps through its entries, fires `popstate`, and reports the step,
+which moves the lists. Nothing loads. A page asked to step where it
+has no entry (scripts off, or a new document the window had not
+counted yet) logs it and does nothing: loading something else in its
+place would hide that the window's history is out of step. Gate row
+`browser`: after app.html settles, three seconds with no `the leaf
+loads`; Forward then Back step it between `?step=1` and `/app.html`
+(the fixture's popstate logs each, the page reports `traverse 1` and
+`traverse 0`) with no load; host test: the script's history reports
+each change's kind and index, and `traverse` stays inside the
+document's entries. Not done: a fragment link followed with scripts
+off still loads the document (the page's history lives in its script
+runtime), and the Back of a page restored from a later document does
+not bring back its entries' states (a load starts a new history, as
+before). *Lesson:* where a widget's input is both the app's command
+and the echo of what the thing reported, give the command its own
+field — a nonce — and never infer it from the echo; the 2026-09-24
+fix narrowed the inference to one event of lag, and a page that
+reports two URLs in one frame was all it took.
 
 **A 1.2 MB article, and where a page's memory went (2026-09-24).**
 Persona (series) on Wikipedia killed its page: `out of memory while

@@ -143,12 +143,18 @@ pub const HostResp = union(enum(u64)) {
     /// contrast (the page's `prefers-color-scheme` and forced colours).
     theme: struct { flags: u64 },
     stop: void,
+    /// Back or Forward over the document's own entries: a step of
+    /// `delta` (an i64) within them fires `popstate` and loads nothing;
+    /// the page answers with a `url` event (`UrlKind.traverse`), or with
+    /// none when it has no entry there.
+    traverse: struct { delta: u64 },
 };
 
 pub const Event = enum(u64) {
     /// The document's title, as text.
     title = 1,
-    /// The document's URL (the final one), as text.
+    /// The document's URL (the final one), as text; `b` is a `UrlKind`
+    /// in its low byte and the page's index in its own entries above.
     url = 2,
     /// `a` is a `LoadState`; for `failed`, `b` is a `RefuseCode` or an
     /// HTTP status.
@@ -202,6 +208,17 @@ pub fn unpackRect(v: u64) [4]u64 {
 }
 
 pub const LoadState = enum(u64) { loading = 0, done = 1, failed = 2 };
+
+/// How a reported URL came: a document loaded (a redirect's final URL
+/// with it), or a change within the document — an entry pushed (a
+/// script's `pushState`, a fragment), the current one rewritten
+/// (`replaceState`), a step through its entries (`history.back()`, the
+/// host's `traverse`). Only `document` is a new page; none is a load.
+pub const UrlKind = enum(u8) { document = 0, push = 1, replace = 2, traverse = 3 };
+
+pub fn packUrlKind(kind: UrlKind, index: u64) u64 {
+    return @as(u64, @intFromEnum(kind)) | (index << 8);
+}
 
 pub const PointerKind = enum(u64) { move = 0, down = 1, up = 2 };
 
@@ -333,6 +350,7 @@ pub const Rec = enum(u8) {
     scripts = 12, // on u8
     stop = 13,
     paste = 14, // text
+    traverse = 15, // delta i64
     // host → relay: the broker's answers to the page's requests
     opened = 20, // status u16, url_len u16, url, content type
     refused = 21, // code u8

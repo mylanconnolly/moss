@@ -8,13 +8,17 @@
 # to `update`.
 #
 # State: { tabs: [{ id, url, title, state, code, hover, gen, nav, back, node,
-# fwd, skip }], active: the shown tab's id, next: the next tab number,
+# fwd, skip, here_back, here_fwd, step, step_nav }], active: the shown tab's id, next: the next tab number,
 # bookmarks: [{ url, title }], show: "" | "bookmarks" | "site", find,
 # find_nav, fgen, zoom, note }. A tab's `gen` renumbers its address
 # field when the page reports its final URL (a field keeps its own text
 # by id); `nav` is a nonce that makes the page reload the same URL;
 # `back`/`fwd` are its history, `skip` marks a history move so the URL
-# the page reports for it is not pushed again. Bookmarks persist as
+# the page reports for it is not pushed again; `here_back`/`here_fwd`
+# count the entries nearest the page in `back`/`fwd` that are the shown
+# document's own (a script's pushState, a fragment), which Back and
+# Forward step through with the page (`step`, sent when `step_nav`
+# changes: popstate, no load). Bookmarks persist as
 # data; history lines go to history.msh. This app's view is its own
 # folder, the home's state/browser/ (the unit's give), and nothing else
 # of the home: every name below is in that folder, and the pages'
@@ -37,7 +41,7 @@ let home = (load-home)
 # `node` is the fabric node that hosts the tab's page, `exit` the node
 # whose network its fetches leave through (0: this machine, for both).
 def new-tab [id, url, node, exit] {
-  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", gen: 0, nav: 0, back: [], fwd: [], skip: false, node: $node, exit: $exit }
+  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", gen: 0, nav: 0, back: [], fwd: [], skip: false, here_back: 0, here_fwd: 0, step: 0, step_nav: 0, node: $node, exit: $exit }
 }
 
 # The policy's default node for a key (`render`, `exit`), else this
@@ -87,7 +91,64 @@ def normalize [url] {
 # joins the back list, and forward is forgotten.
 def go [state, url] {
   let cur = (active-tab $state)
-  set-tab $state $cur.id { url: (normalize $url), nav: ($cur.nav + 1), state: "loading", hover: "", back: ($cur.back + [$cur.url]), fwd: [], skip: false }
+  set-tab $state $cur.id { url: (normalize $url), nav: ($cur.nav + 1), state: "loading", hover: "", back: ($cur.back + [$cur.url]), fwd: [], skip: false, here_back: 0, here_fwd: 0 }
+}
+
+# A page's URL, as it reports it: how it came is the code's low byte
+# (0 a document loaded, 1 an entry pushed, 2 the entry rewritten, 3 a
+# step through the document's entries), the page's index in its own
+# entries above. None of them is a reason to load: the page is already
+# there. Until 2026-12-14 every report was a new entry, and the page
+# leaf loaded the ones it had not seen the page settle on (app.html's
+# pushState then back, for ever).
+def on-url [state, ev] {
+  let t = ($state.tabs | find (fn [t] { $t.id == $ev.id }))
+  match ($ev.code % 256) {
+    1 => {
+      note-history $ev.text
+      set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), back: ($t.back + [$t.url]), fwd: [], here_back: ($t.here_back + 1), here_fwd: 0, skip: false }
+    }
+    2 => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1) })
+    3 => (step-to $state $t $ev.text (($ev.code / 256) - $t.here_back))
+    _ => (match ($t.url == $ev.text) {
+        # The same URL reported again (a failed load reports it on
+        # every retry) keeps the address field as it is: a renumbering
+        # resets what the user is typing into it.
+        true => (set-tab $state $ev.id { skip: false, here_back: 0, here_fwd: 0 })
+        _ => {
+          note-history $ev.text
+          match $t.skip {
+            true => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), skip: false, here_back: 0, here_fwd: 0 })
+            _ => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), back: ($t.back + [$t.url]), fwd: [], here_back: 0, here_fwd: 0 })
+          }
+        }
+      })
+  }
+}
+
+# The page stepped `d` entries through its own history (its script's
+# `history.back()`, or Back/Forward here): that many entries cross
+# between `back` and `fwd`, as a load's Back would move them.
+def step-to [state, t, url, d] {
+  match ($d < 0) {
+    true => {
+      let n = (0 - $d)
+      match ($n > (len $t.back)) {
+        true => (set-tab $state $t.id { url: $url, gen: ($t.gen + 1) })
+        _ => {
+          let moved = ($t.back | last $n)
+          set-tab $state $t.id { url: $url, gen: ($t.gen + 1), back: ($t.back | first ((len $t.back) - $n)), fwd: (($moved | last ($n - 1)) + [$t.url] + $t.fwd), here_back: ($t.here_back - $n), here_fwd: ($t.here_fwd + $n) }
+        }
+      }
+    }
+    _ => (match (($d == 0) or ($d > (len $t.fwd))) {
+        true => (set-tab $state $t.id { url: $url, gen: ($t.gen + 1) })
+        _ => {
+          let moved = ($t.fwd | first $d)
+          set-tab $state $t.id { url: $url, gen: ($t.gen + 1), back: ($t.back + [$t.url] + ($moved | first ($d - 1))), fwd: ($t.fwd | last ((len $t.fwd) - $d)), here_back: ($t.here_back + $d), here_fwd: ($t.here_fwd - $d) }
+        }
+      })
+  }
 }
 
 def load-bookmarks [] {
@@ -385,7 +446,7 @@ let final = (gui {
         # page went below its bottom edge.
         let strip = (match (len $state.downloads) { 0 => 0; _ => 160 })
         let page_h = (match $strip { 0 => 520; _ => (520 - $strip - 6) })
-        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit } }))
+        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit } }))
         let status = [{ kind: "label", muted: true, text: (status-line $state $cur) }]
         # The downloads, a row each, between the page and the status
         # line: offers first (Save… is what the user is asked), then
@@ -415,18 +476,26 @@ let final = (gui {
             let typed = (match $hit { nothing => $cur.url; $k => ($ev.fields | get $k) })
             go ($state | merge { note: "" }) $typed
           }
+          # An entry of the document shown is the page's to step to
+          # (popstate, no load); the page's report moves the lists.
           "back" => {
             let cur = (active-tab $state)
-            match ((len $cur.back) == 0) {
-              true => $state
-              _ => (set-tab $state $cur.id { url: ($cur.back | last 1 | join ""), back: ($cur.back | first ((len $cur.back) - 1)), fwd: ([$cur.url] + $cur.fwd), nav: ($cur.nav + 1), state: "loading", skip: true })
+            match ($cur.here_back > 0) {
+              true => (set-tab $state $cur.id { step: -1, step_nav: ($cur.step_nav + 1) })
+              _ => (match ((len $cur.back) == 0) {
+                  true => $state
+                  _ => (set-tab $state $cur.id { url: ($cur.back | last 1 | join ""), back: ($cur.back | first ((len $cur.back) - 1)), fwd: ([$cur.url] + $cur.fwd), nav: ($cur.nav + 1), state: "loading", skip: true, here_back: 0, here_fwd: 0 })
+                })
             }
           }
           "forward" => {
             let cur = (active-tab $state)
-            match ((len $cur.fwd) == 0) {
-              true => $state
-              _ => (set-tab $state $cur.id { url: ($cur.fwd | first 1 | join ""), fwd: ($cur.fwd | last ((len $cur.fwd) - 1)), back: ($cur.back + [$cur.url]), nav: ($cur.nav + 1), state: "loading", skip: true })
+            match ($cur.here_fwd > 0) {
+              true => (set-tab $state $cur.id { step: 1, step_nav: ($cur.step_nav + 1) })
+              _ => (match ((len $cur.fwd) == 0) {
+                  true => $state
+                  _ => (set-tab $state $cur.id { url: ($cur.fwd | first 1 | join ""), fwd: ($cur.fwd | last ((len $cur.fwd) - 1)), back: ($cur.back + [$cur.url]), nav: ($cur.nav + 1), state: "loading", skip: true, here_back: 0, here_fwd: 0 })
+                })
             }
           }
           "reload" => {
@@ -527,22 +596,7 @@ let final = (gui {
               _ => (match $ev.kind {
                   "transfer" => (on-transfer $state $ev)
                   "title" => (set-tab $state $ev.id { title: $ev.text })
-                  "url" => {
-                    let t = ($state.tabs | find (fn [t] { $t.id == $ev.id }))
-                    # The same URL reported again (a failed load reports it
-                    # on every retry) keeps the address field as it is: a
-                    # renumbering resets what the user is typing into it.
-                    match ($t.url == $ev.text) {
-                      true => (set-tab $state $ev.id { skip: false })
-                      _ => {
-                        note-history $ev.text
-                        match $t.skip {
-                          true => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), skip: false })
-                          _ => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), back: ($t.back + [$t.url]), fwd: [] })
-                        }
-                      }
-                    }
-                  }
+                  "url" => (on-url $state $ev)
                   "load" => (set-tab $state $ev.id { state: $ev.text, code: $ev.code })
                   "hover" => (set-tab $state $ev.id { hover: $ev.text })
                   "crashed" => (set-tab $state $ev.id { state: "crashed" })

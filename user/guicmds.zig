@@ -1113,7 +1113,7 @@ fn pageExtras(rec: mshl.Record) guipage.Extras {
     var theme: u64 = 0;
     if (shared.apTheme(flags) == .dark) theme |= shared.web.ThemeFlags.dark;
     if (shared.apContrast(flags) == .high) theme |= shared.web.ThemeFlags.high_contrast;
-    return .{ .zoom = @intCast(@max(25, leaf_zoom * seed / 100)), .theme = theme, .find = strField(rec, "find"), .find_nav = if (rec.get("find_nav")) |n| (if (n == .int) n.int else 0) else 0 };
+    return .{ .zoom = @intCast(@max(25, leaf_zoom * seed / 100)), .theme = theme, .find = strField(rec, "find"), .find_nav = if (rec.get("find_nav")) |n| (if (n == .int) n.int else 0) else 0, .step = intField(rec, "step", 0), .step_nav = intField(rec, "step_nav", 0) };
 }
 
 const BlitCtx = struct { x: usize, y: usize };

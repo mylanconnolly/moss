@@ -368,10 +368,10 @@ drilled; a download is not resumed. Still open: a tab fetching through
 another node's exit still downloads through this machine. (The
 browser's view is its own `state/browser` since 2026-12-13, and
 `log-save` is staged too.)
-A page whose script calls `history.pushState`/`history.back()` (the
-fixture `app.html`) is reloaded by the browser window for each URL it
-reports, forever: the window should take a reported URL that it did
-not navigate to as the page's own, not as a load (found 2026-12-13). Still
+A page's own history reloaded it for ever (`app.html`, found
+2026-12-13) until 2026-12-14 (Landed: "A page's own history is not a
+load"), which left: a fragment link with scripts off still loads, and
+a document come back to by Back starts a new history. Still
 waiting in `update`: the Nodes window's Check and Run (`remote`, as
 long as the line run or a peer's timeout; `again` would fit, but
 nothing slow has been seen there yet). (3) The down page says to
@@ -6483,6 +6483,24 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **A page's own history is not a load (2026-12-14).** The browser
+  window loaded `app.html` again for ever: its script pushes an entry
+  and goes back, the page reports both URLs inside one frame, and the
+  page leaf's runtime loaded any leaf URL that was not the page's
+  latest report — the app takes one event a tick, so it lagged by one.
+  `guipage.sync` now loads only when `nav` changes (or the leaf is
+  new); a URL taken from the page is never a load. And Back/Forward
+  over a script's entries are the web's: a `url` event says how it came
+  (`wire.UrlKind`) and the page's index in its entries; the browser
+  counts the shown document's own entries in its lists and steps
+  through them with the page (leaf `step`/`step_nav`, host command
+  `traverse`, relay record 15): `popstate`, no load. A fragment change
+  is an entry of its own, as on the web. Everything is the page domain,
+  the window runtime and the browser app: no kernel or capability
+  change. Gate row `browser`: app.html settles (three seconds, no load)
+  and Forward/Back step it with no load; host test in `script.zig`.
+  DESIGN, "A page's own history is not a load".
 
 - ✅ **Window headers an application can fill (2026-12-13).** Queued
   item 7. The title row beside the window dots can hold an

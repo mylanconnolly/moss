@@ -95,6 +95,14 @@ pub const Host = struct {
 
 pub const Changed = enum { url, title };
 
+/// How the document's URL last changed under script, for the host's
+/// `changed(.url, …)` to read off the page (`url_change`, with
+/// `history_index` saying where in the document's entries it is now):
+/// a new entry (`pushState`, a fragment), the current entry rewritten
+/// (`replaceState`), or a step through the entries (`back`, `go`, the
+/// host's own `traverse`). None of them is a load.
+pub const UrlChange = enum(u8) { push = 1, replace = 2, traverse = 3 };
+
 pub const StorageOp = enum { get, set, remove, clear, key_at, length };
 pub const StorageResult = union(enum) { ok, none, text: []const u8, count: u32, quota };
 
@@ -870,6 +878,8 @@ pub const Page = struct {
     /// and where the page is in them (the host keeps the real history).
     history: std.ArrayList(HistoryEntry) = .empty,
     history_index: usize = 0,
+    /// What the last URL change was (see `UrlChange`).
+    url_change: UrlChange = .push,
     modules_run: u32 = 0,
     /// `sessionStorage`: the page's own, gone with the document.
     session_items: std.ArrayList(SessionItem) = .empty,
@@ -1434,9 +1444,47 @@ pub const Page = struct {
 
     /// The document's URL changed under script (a hash, `pushState`):
     /// `location` follows and the host is told.
-    fn urlChanged(p: *Page, abs: []const u8) Error!void {
+    fn urlChanged(p: *Page, abs: []const u8, how: UrlChange) Error!void {
         try p.setUrl(abs);
+        p.url_change = how;
         if (p.host.changed) |f| f(p.host.ctx, .url, p.url);
+    }
+
+    /// A new entry, or the current one rewritten, at `next_url` (same
+    /// document): `pushState`/`replaceState`, and a fragment, which is a
+    /// new entry with no state. The host hears of every push, even to
+    /// the same URL (the entry is new all the same), and of a replace
+    /// that changed the URL.
+    fn historyEntry(p: *Page, next_url: []const u8, state: Value, replace: bool) Error!void {
+        try p.historySeed();
+        const kept = try p.a.dupe(u8, next_url);
+        errdefer p.a.free(kept);
+        const entry: HistoryEntry = .{ .url = kept, .state = state };
+        if (replace) {
+            p.a.free(p.history.items[p.history_index].url);
+            p.history.items[p.history_index] = entry;
+            if (!std.mem.eql(u8, next_url, p.url)) try p.urlChanged(next_url, .replace);
+        } else {
+            // Entries after the current one go, as in every browser.
+            while (p.history.items.len > p.history_index + 1) {
+                const last = p.history.pop().?;
+                p.a.free(last.url);
+            }
+            try p.history.append(p.a, entry);
+            p.history_index = p.history.items.len - 1;
+            try p.urlChanged(next_url, .push);
+        }
+    }
+
+    /// The host's Back or Forward over this document's own entries: a
+    /// step of `delta` within them fires `popstate` and loads nothing.
+    /// False when no entry is there (the host's history, not ours).
+    pub fn traverse(p: *Page, delta: i64) Error!bool {
+        try p.historySeed();
+        const target: i64 = @as(i64, @intCast(p.history_index)) + delta;
+        if (delta == 0 or target < 0 or target >= @as(i64, @intCast(p.history.items.len))) return false;
+        try p.historyGo(delta);
+        return true;
     }
 
     /// A script's navigation: resolved against the document, handed to
@@ -1453,7 +1501,7 @@ pub const Page = struct {
             const here = try b.serialize(sa, true);
             const there = try u.serialize(sa, true);
             if (std.mem.eql(u8, here, there) and u.fragment != null) {
-                try p.urlChanged(abs);
+                try p.historyEntry(abs, Value.null_, false);
                 _ = p.fireSimple(p.vm.global.asValue(), "hashchange", false, false);
                 return;
             }
@@ -1475,7 +1523,7 @@ pub const Page = struct {
         if (target < 0 or target >= @as(i64, @intCast(p.history.items.len))) return; // past the page's own entries: the host's history, not ours
         p.history_index = @intCast(target);
         const e = p.history.items[p.history_index];
-        try p.urlChanged(e.url);
+        try p.urlChanged(e.url, .traverse);
         const ev = try p.newEvent(I.event, "popstate", false, false, true);
         try p.setEventProp(ev, "state", e.state);
         _ = p.dispatch(p.vm.global.asValue(), ev) catch |err| p.reportError(err, "popstate");
@@ -5393,14 +5441,13 @@ fn locationSetHash(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Value
     const base = if (std.mem.indexOfScalar(u8, p.url, '#')) |i| p.url[0..i] else p.url;
     const next = try std.fmt.allocPrint(sc.a(), "{s}#{s}", .{ base, frag });
     if (std.mem.eql(u8, next, p.url)) return Value.undefined_;
-    try p.urlChanged(next);
+    try p.historyEntry(next, Value.null_, false);
     _ = p.fireSimple(vm.global.asValue(), "hashchange", false, false);
     return Value.undefined_;
 }
 
 fn historyPush(vm: *Vm, args: []const Value, replace: bool) Error!Value {
     const p = pageOf(vm);
-    try p.historySeed();
     var sc = Scratch.init(vm);
     defer sc.deinit();
     var next_url: []const u8 = p.url;
@@ -5409,22 +5456,7 @@ fn historyPush(vm: *Vm, args: []const Value, replace: bool) Error!Value {
         const raw = try strArg(vm, u, sc.a());
         next_url = sameOriginUrl(p, raw, sc.a()) orelse return vm.throwError(.TypeError, "SecurityError: a history entry must be same-origin");
     }
-    const kept = try p.a.dupe(u8, next_url);
-    errdefer p.a.free(kept);
-    const entry: HistoryEntry = .{ .url = kept, .state = arg(args, 0) };
-    if (replace) {
-        p.a.free(p.history.items[p.history_index].url);
-        p.history.items[p.history_index] = entry;
-    } else {
-        // Entries after the current one go, as in every browser.
-        while (p.history.items.len > p.history_index + 1) {
-            const last = p.history.pop().?;
-            p.a.free(last.url);
-        }
-        try p.history.append(p.a, entry);
-        p.history_index = p.history.items.len - 1;
-    }
-    if (!std.mem.eql(u8, next_url, p.url)) try p.urlChanged(next_url);
+    try p.historyEntry(next_url, arg(args, 0), replace);
     return Value.undefined_;
 }
 
@@ -8285,6 +8317,8 @@ const TestHost = struct {
     scrolled_to: [2]f64 = .{ 0, 0 },
     navigated: std.ArrayList(u8) = .empty,
     changes: std.ArrayList(u8) = .empty,
+    /// The page, for how a URL changed (`url_change`, `history_index`).
+    page: ?*const Page = null,
     submitted: ?NodeId = null,
     activated: ?NodeId = null,
     /// A tiny in-memory store: key/value pairs per test host.
@@ -8378,6 +8412,11 @@ const TestHost = struct {
     fn changed(ctx: *anyopaque, what: Changed, text: []const u8) void {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
         h.changes.appendSlice(h.a, @tagName(what)) catch {};
+        if (what == .url) if (h.page) |p| {
+            const how = std.fmt.allocPrint(h.a, "({s} {d})", .{ @tagName(p.url_change), p.history_index }) catch "";
+            defer h.a.free(how);
+            h.changes.appendSlice(h.a, how) catch {};
+        };
         h.changes.append(h.a, '=') catch {};
         h.changes.appendSlice(h.a, text) catch {};
         h.changes.append(h.a, ';') catch {};
@@ -8526,6 +8565,7 @@ const TestPage = struct {
         tp.ua = try stylelib.parseSheet(tp.arena.allocator(), stylelib.ua_sheet, .user_agent, .{ .width = 1024, .height = 768 });
         tp.host.doc = tp.doc;
         tp.host.ua = &tp.ua;
+        tp.host.page = &tp.page;
         try tp.page.init(tp.vm, tp.doc, ta, .{ .ctx = tp.host, .log = TestHost.log, .rect = TestHost.rect, .computed = TestHost.computed, .scroll = TestHost.scroll, .request = TestHost.request, .fetch = TestHost.fetch, .navigate = TestHost.navigate, .changed = TestHost.changed, .submit = TestHost.submit, .activate = TestHost.activate, .storage = TestHost.storage, .ua_sheet = &tp.ua });
         try tp.page.setUrl("http://example.test:8080/dir/page.html?q=1#top");
         return tp;
@@ -8794,12 +8834,22 @@ test "script: module scripts run deferred through the loader, location and histo
     try std.testing.expect(std.mem.indexOf(u8, tp.host.lines.items, "does not provide an export named 'nothing'") != null);
     const last = std.mem.lastIndexOf(u8, tp.host.lines.items, "log:").?;
     try std.testing.expectEqualStrings(
-        \\log:classic-first:undefined hash:#sec len:3:2:/two pop:{"n":1}:/one?a=1 pop:null:/dir/page.html?q=1 pop:{"n":1}:/one?a=1 state:9:/nine xo:true modules:hi moss:42:string|second:hi moss:42:string|late
+        \\log:classic-first:undefined hash:#sec len:4:2:/two pop:{"n":1}:/one?a=1 pop:null:/dir/page.html?q=1 pop:{"n":1}:/one?a=1 state:9:/nine xo:true modules:hi moss:42:string|second:hi moss:42:string|late
         \\
     , tp.host.lines.items[last..]);
     // Relative to the document's URL as pushState left it (/nine).
     try std.testing.expectEqualStrings("http://example.test:8080/next.html?q;http://example.test:8080/abs;", tp.host.navigated.items);
-    try std.testing.expectEqualStrings("url=http://example.test:8080/dir/page.html?q=1#sec;url=http://example.test:8080/one?a=1;url=http://example.test:8080/two;url=http://example.test:8080/one?a=1;url=http://example.test:8080/dir/page.html?q=1#sec;url=http://example.test:8080/one?a=1;url=http://example.test:8080/nine;title=New  Title;", tp.host.changes.items);
+    // A fragment is an entry of its own, as pushState's are; every
+    // change says what it was and where in the entries it left the page.
+    try std.testing.expectEqualStrings("url(push 1)=http://example.test:8080/dir/page.html?q=1#sec;url(push 2)=http://example.test:8080/one?a=1;url(push 3)=http://example.test:8080/two;url(traverse 2)=http://example.test:8080/one?a=1;url(traverse 1)=http://example.test:8080/dir/page.html?q=1#sec;url(traverse 2)=http://example.test:8080/one?a=1;url(replace 2)=http://example.test:8080/nine;title=New  Title;", tp.host.changes.items);
+    // The host's Back over the document's own entries: popstate, no load;
+    // past them it is the host's history, and nothing happens here.
+    tp.host.changes.clearRetainingCapacity();
+    try std.testing.expect(try tp.page.traverse(-1));
+    try std.testing.expect(!try tp.page.traverse(-2));
+    try std.testing.expect(!try tp.page.traverse(3));
+    try std.testing.expectEqualStrings("url(traverse 1)=http://example.test:8080/dir/page.html?q=1#sec;", tp.host.changes.items);
+    try std.testing.expectEqualStrings("http://example.test:8080/next.html?q;http://example.test:8080/abs;", tp.host.navigated.items);
 }
 
 test "script: forms fire submit, input and change, and a script can submit or reset one" {
