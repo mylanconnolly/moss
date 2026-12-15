@@ -427,7 +427,10 @@ us, waited W us, blit B us`, and `gui: page frame alone` when no render
 came with it). `WEBSHOT_STEPS=N` (with `WEBSHOT_VH`) runs the same
 scroll on the host through `zig build webshot`, whole, as round one
 banded (no inks, nothing kept) and as now, with the pins and what each
-keeps, and checks the last banded frame against a whole paint.
+keeps, and checks the last banded frame against a whole paint;
+`WEBSHOT_DIFF=PATH` checks every step and writes the first that differs
+to `PATH.MODE.ppm` (the banded frame, the whole one, the difference in
+red).
 
 Three host commands serve the app: `save-as NAME DATA` (the Save
 dialog; answers with the chosen name), `page-info ID` (a page

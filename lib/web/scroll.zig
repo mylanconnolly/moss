@@ -848,6 +848,9 @@ const mixed_head =
 ;
 const mixed_tail =
     \\<div style="height:80px;overflow:auto;background:#ddd" id=sc><div style="height:300px;background:linear-gradient(#0f0,#00f)"></div></div>
+    \\<p style="margin:10px 0;line-height:20px"><span style="position:relative;top:3px;outline:9px solid #f0f;outline-offset:2px;background:#ff0;color:rgba(0,0,255,0.5)">an outlined positioned span</span></p>
+    \\<div style="margin-top:0.4px;height:30.4px;background:#555"></div>
+    \\<div style="line-height:12px"><span style="display:inline-block;height:6px;vertical-align:top"><div style="height:70px;width:40px;background:#0a0"></div></span></div>
     \\<div style="position:relative;top:-20px;left:10px;height:40px;background:#a00;transform:translateY(30px)"></div>
     \\<div style="height:50px;background:#0a0;transform:rotate(10deg)"></div>
     \\<div style="height:60px;background:#00a;opacity:0.5">faded <b>text</b></div>
@@ -997,4 +1000,47 @@ test "scroll: an opaque fixed header keeps its pixels as the page passes under i
     const pins3 = try Pins.collect(a, r3.l);
     try std.testing.expectEqual(Pins.Keep.no, pins3.sticky[0].why);
     _ = try scrollsLikeWhole(bar, &steps, false, 160, 240, .{});
+}
+
+test "scroll: a box a band cuts ends on the row a whole paint ends it" {
+    // A box from 10.4 to 40.8: a whole paint rounds where it starts and
+    // its height (rows 10 to 40); a band from row 20 rounded the rest of
+    // it from the band's top and filled row 40 too — one stale row a
+    // step under the portal's language list (2026-12-15). And its line
+    // of text in an inline-block taller than its line: a band below the
+    // line box still paints what stands out of it.
+    const page =
+        \\<!DOCTYPE html><body style="margin:0;background:#fff">
+        \\<div style="height:10.4px"></div><div style="height:30.4px;background:#555"></div>
+        \\<div style="line-height:12px"><span style="display:inline-block;height:6px;vertical-align:top"><div style="height:70px;width:40px;background:#0a0"></div></span></div>
+        \\<div style="height:400px"></div>
+        \\</body>
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try layOut(a, page, 100, 120);
+    const ink = try cull.compute(a, r.l);
+    const want = try a.alloc(u32, r.w * r.h);
+    const got = try a.alloc(u32, r.w * r.h);
+    const whole = ui.Canvas.init(want.ptr, r.w, r.h);
+    whole.fillAll(0xffffff);
+    try paint.paintWith(r.l, &whole, 0, .{});
+    for ([_]?[]const cull.Ink{ null, ink }) |k| {
+        var y0: usize = 0;
+        while (y0 < r.h) : (y0 += 5) {
+            @memcpy(got, want);
+            var c = ui.Canvas.init(got.ptr, r.w, r.h);
+            c.clip_y0 = y0;
+            c.clip_y1 = @min(r.h, y0 + 13);
+            c.fillRect(0, y0, r.w, c.clip_y1 - y0, 0xffffff);
+            try paint.paintWith(r.l, &c, 0, .{ .ink = k });
+            for (got, want, 0..) |g, wv, i| if (g != wv) {
+                std.debug.print("band {d}: first difference at ({d}, {d}): {x:0>6} vs {x:0>6}\n", .{ y0, i % r.w, i / r.w, g & 0xffffff, wv & 0xffffff });
+                return error.TestExpectedEqual;
+            };
+        }
+    }
+    const steps = [_]f64{ 3, 7, 11, 5, 17, 2, 9, -4, -13, -6, 30, -25 };
+    _ = try scrollsLikeWhole(page, &steps, false, 100, 120, .{});
 }

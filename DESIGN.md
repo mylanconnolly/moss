@@ -16669,6 +16669,43 @@ that has not changed on the screen is the cheapest pixel there is, and
 saying when it has not takes knowing who paints above and below it; a
 band is only as cheap as the walk that finds what is in it.
 
+**A band paints what a whole paint paints (2026-12-15).** On
+Wikipedia's portal (dark, 1920×902, 37 px steps) the last scrolled
+frame differed from a whole paint in 20,457 pixels — also on round
+one's path, with no inks — so every band since bands began could leave
+stale pixels. `WEBSHOT_DIFF=PATH` now checks each step of webshot's
+scroll bench against a whole paint and writes the first that differs
+(banded, whole, the difference in red); it found four causes, one at a
+time. (1) A positioned inline box (`paintInlineUnit`, new that day) has
+no geometry of its own — its fragments sit in its block's lines — so
+its ink was empty and a band skipped it: the "1,000,000+ articles"
+heading went missing. Each box's ink now holds its own fragments. (2) A
+fill rounded after the clip cut it: the language list, bottom at 871.4
+on the screen, filled row 871 in a whole paint (start and height
+rounded) and stopped at 870 in a band from 865 (the rest rounded from
+the band's top). A fill now rounds the rect where it is and then clips.
+(3) The line skip ("a line wholly outside the band paints nothing")
+skipped a line whose inline-block stands past it (the project links: an
+icon and two lines of text in a box taller than its line); a line is
+skipped only when its atomics' inks miss the band too (without inks,
+never). (4) A glyph's baseline was rounded half away from zero: at
+10.5 on the canvas to 11, at -1.5 to -2, so a descender stood a row
+higher once its line crossed the top edge. Glyphs, fills and pictures
+round halves up now. After: 0 differing pixels at every step on the
+portal (13, 37 and 7 px steps, dark and light), Wikipedia's main page
+and the long fixture. The published round-one build has causes 2–4
+(they are older than it); cause 1 needed 632d2df's positioned inlines
+and this round's inks together. Checked: a test paints bands over a
+box from 10.4 to 40.8 and an inline-block taller than its line and
+compares each with the whole paint; one sets a line at 10.5 and at
+-1.5 and compares the glyphs' rows; the mixed page gained an outlined,
+translucent, relatively positioned span (each fails without its fix).
+Not covered by a test: an SVG sprite background (the test layouts have
+no pictures). *Lesson:* a band and a whole paint are the same function
+only if every rounding is done where the thing is, before any clip —
+round(clip + round(rest)) is not round(start) + round(size), and
+rounding half away from zero is not the same on both sides of zero.
+
 **The reload loop (2026-09-24).** The user typed wikipedia.org, clicked
 English, and watched the two pages load in turn forever. Reproduced in
 the headless desktop with that exact URL (typing

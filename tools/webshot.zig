@@ -495,6 +495,9 @@ pub fn main(init: std.process.Init) !u8 {
 
 // ------------------------------------------------------------ scrolling
 
+/// A step of the scroll bench already said to differ (`WEBSHOT_DIFF`).
+var diff_said = false;
+
 fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
     const Clock = std.Io.Clock;
     const max_y = @max(0, @floor(l.get(l.root).h - @as(f64, @floatFromInt(vh))));
@@ -565,7 +568,44 @@ fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
             n += 1;
             shown = dst;
             y = ny;
+            // WEBSHOT_DIFF=PATH: every step checked against a whole paint
+            // at the same place; the first that differs is said (where,
+            // which step) and written to PATH.MODE.ppm: the banded frame, the whole
+            // one, and the differing pixels in red, side by side.
+            if (mode != .whole and !diff_said) if (std.c.getenv("WEBSHOT_DIFF")) |dp| {
+                _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
+                var nd: usize = 0;
+                var bx0: usize = vw;
+                var by0: usize = vh;
+                var bx1: usize = 0;
+                var by1: usize = 0;
+                for (bufs[shown], want, 0..) |g, w, i| if (g != w) {
+                    nd += 1;
+                    bx0 = @min(bx0, i % vw);
+                    bx1 = @max(bx1, i % vw + 1);
+                    by0 = @min(by0, i / vw);
+                    by1 = @max(by1, i / vw + 1);
+                };
+                if (nd > 0) {
+                    diff_said = true;
+                    std.debug.print("webshot: {s}: step {d} ({d} px at {d}) first differs: {d} pixels in {d},{d}..{d},{d} (r={d} rects, whole={})\n", .{ @tagName(mode), n, step, y, nd, bx0, by0, bx1, by1, r.rects, r.whole });
+                    var out: std.ArrayList(u8) = .empty;
+                    try out.print(gpa, "P6\n{d} {d}\n255\n", .{ vw * 3, vh });
+                    for (0..vh) |row| for (0..3) |panel| for (0..vw) |col| {
+                        const i = row * vw + col;
+                        const q: u32 = switch (panel) {
+                            0 => bufs[shown][i],
+                            1 => want[i],
+                            else => if (bufs[shown][i] != want[i]) 0xff0000 else (want[i] >> 2) & 0x3f3f3f,
+                        };
+                        try out.appendSlice(gpa, &.{ @truncate(q >> 16), @truncate(q >> 8), @truncate(q) });
+                    };
+                    const dpath = try std.fmt.allocPrint(gpa, "{s}.{s}.ppm", .{ std.mem.span(dp), @tagName(mode) });
+                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dpath, .data = out.items });
+                }
+            };
         }
+        diff_said = false;
         if (n == 0) return;
         std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels in {d} rects a step, {d} boxes entered a step, {d} px kept a step, {d} painted whole\n", .{ @tagName(mode), n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, visits / n, kept / n, wholes });
         if (mode != .whole) {

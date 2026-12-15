@@ -78,11 +78,30 @@ pub fn compute(a: std.mem.Allocator, l: *const Layout) error{OutOfMemory}![]Ink 
         try order.append(a, id);
         for (l.get(id).children.items) |c| if (c < n) try stack.append(a, c);
     }
+    // Each box's own fragments, wherever its lines are: an inline box's
+    // geometry is only these (they sit in its block's lines), and the
+    // painter enters a relatively positioned inline box from its unit's
+    // layer, not through that block (until 2026-12-15 such a box had an
+    // empty ink and a band skipped it: the portal's "1,000,000+
+    // articles" heading went missing where a band crossed it).
+    const frag = try a.alloc(Ink, n);
+    defer a.free(frag);
+    @memset(frag, Ink.empty);
+    for (0..l.fragments.len) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.dead or f.box >= n) continue;
+        // A glyph can reach past its line box (a tight line-height, an
+        // italic's overhang, a bullet drawn before its marker); an
+        // outline is drawn outside the span.
+        const st = l.get(f.box).style;
+        const s = st.font_size + 2 + outlineReach(st);
+        frag[f.box].add(f.x - s, f.y - s, f.x + f.w + s, f.y + f.h + s);
+    }
     var i = order.items.len;
     while (i > 0) {
         i -= 1;
         const id = order.items[i];
-        const two = own(l, id, ink, loose);
+        const two = own(l, id, ink, loose, frag[id]);
         ink[id] = two.ink;
         loose[id] = two.loose;
     }
@@ -101,10 +120,11 @@ fn outlineReach(st: anytype) f64 {
 /// One box's ink from its own geometry and its children's inks, and
 /// what of it is loose (absolutely positioned, maybe painted outside a
 /// clip in it).
-fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink) Two {
+fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink, frags: Ink) Two {
     const b = l.get(id);
-    if (b.kind == .text) return .{ .ink = Ink.empty, .loose = Ink.empty };
+    if (b.kind == .text) return .{ .ink = frags, .loose = Ink.empty };
     var r = Ink.empty;
+    if (frags.y0 <= frags.y1) r.join(frags);
     // Its border box (an inline box's geometry is its fragments, in its
     // block's lines); a pixel of slack for rounding at the edges.
     // An outline is drawn outside it, by its width and offset.

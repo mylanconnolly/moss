@@ -242,10 +242,16 @@ pub const FaceFonts = struct {
             if (pen >= @as(f64, @floatFromInt(canvas.clip_x1))) break;
             const p = self.pick(want, cp);
             if (cp != ' ' and cp != 0xa0) if (self.glyph(p.idx, p.gid, f.size)) |g| {
-                const gx: i64 = @as(i64, @intFromFloat(@round(pen))) + g.left;
+                // Halves round up, never away from zero: a baseline at
+                // -1.5 on the canvas (a line scrolled half out of view)
+                // rounded to -2 where the same line at 10.5 rounded to
+                // 11, so a glyph stood a row higher once its line crossed
+                // the top edge, and a scrolled frame kept the other row
+                // (2026-12-15).
+                const gx: i64 = @as(i64, @intFromFloat(@floor(pen + 0.5))) + g.left;
                 // `top` is the bitmap's top from the baseline, downward
                 // (negative above it), as the toolkit reads it.
-                const gy: i64 = @as(i64, @intFromFloat(@round(baseline))) + g.top;
+                const gy: i64 = @as(i64, @intFromFloat(@floor(baseline + 0.5))) + g.top;
                 // Wholly outside the clip: not a pixel to blend.
                 const off = gy + canvas.offset_y;
                 const inside = gx < @as(i64, @intCast(canvas.clip_x1)) and gx + @as(i64, @intCast(g.w + smear)) > @as(i64, @intCast(canvas.clip_x0)) and off < @as(i64, @intCast(canvas.clip_y1)) and off + @as(i64, @intCast(g.h)) > @as(i64, @intCast(canvas.clip_y0));
@@ -307,4 +313,37 @@ test "fonts: invisible format characters take no room" {
     try std.testing.expect(invisible(0xad));
     try std.testing.expect(!invisible('a'));
     try std.testing.expect(!invisible(0x3042));
+}
+
+test "fonts: a line half out of the canvas sets its glyphs where it does in view" {
+    // A scrolled frame keeps rows painted when the line was in view, and
+    // paints a band where the same line is half above the canvas: the
+    // glyphs must land on the same document rows either way. A baseline
+    // at 10.5 rounded to 11 and one at -1.5 to -2 (half away from zero),
+    // so a descender stood a row off once its line crossed the top
+    // (the portal's slogan, 2026-12-15).
+    const heap = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try std.testing.allocator.create(FaceFonts);
+    defer std.testing.allocator.destroy(ff);
+    ff.initIn(heap);
+    ff.setSystem(0, try font.Font.parse(@embedFile("../tthint/plexmono.ttf")));
+    ff.setSystem(1, try font.Font.parse(@embedFile("../tthint/plexmono.ttf")));
+    const fs = ff.fonts();
+    var a: [40 * 40]u32 = undefined;
+    var b: [40 * 40]u32 = undefined;
+    const ca = ui.Canvas.init(&a, 40, 40);
+    const cb = ui.Canvas.init(&b, 40, 40);
+    ca.fillAll(0xffffff);
+    cb.fillAll(0xffffff);
+    const f: layout.Font = .{ .size = 24 };
+    // The same line, scrolled 12 rows further in the second canvas.
+    fs.draw(&ca, f, 2.5, 10.5, "gyp", 0);
+    fs.draw(&cb, f, 2.5, -1.5, "gyp", 0);
+    var inked: usize = 0;
+    for (0..28) |r| for (0..40) |x| {
+        try std.testing.expectEqual(a[(r + 12) * 40 + x], b[r * 40 + x]);
+        if (b[r * 40 + x] != 0xffffff) inked += 1;
+    };
+    try std.testing.expect(inked > 0);
 }

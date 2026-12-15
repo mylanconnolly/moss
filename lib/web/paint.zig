@@ -168,14 +168,29 @@ const Painter = struct {
     /// is one of these, and a band repaint that let it cover the whole
     /// viewport erased the rows a scroll had just moved (2026-09-24).
     fn fill(p: *const Painter, x: f64, y: f64, w: f64, h: f64, word: u32) void {
-        const y0 = y - p.scroll;
         if (w <= 0 or h <= 0) return;
-        const x0 = @max(@as(f64, @floatFromInt(p.canvas.clip_x0)), x - p.dx);
-        const yy = @max(@as(f64, @floatFromInt(p.canvas.clip_y0)), y0);
-        const x1 = @min(@as(f64, @floatFromInt(p.canvas.clip_x1)), x + w - p.dx);
-        const y1 = @min(@as(f64, @floatFromInt(p.canvas.clip_y1)), y0 + h);
-        if (x1 <= x0 or y1 <= yy) return;
-        p.canvas.fillRect(px(x0), px(yy), px(x1 - x0), px(y1 - yy), word);
+        // The rows and columns are the rect's own, rounded where it is,
+        // and only then cut by the clip: a rect rounded after the cut
+        // ended a row early or late in a band that cut its top (the
+        // portal's language list, bottom at 871.4 on the screen: a
+        // whole paint filled row 871, a band from 865 stopped at 870,
+        // and every scroll step left a stale row, 2026-12-15). Halves
+        // round up, as for a glyph (`fonts.draw`): the same on both
+        // sides of the canvas's top edge.
+        const x0 = @floor(x - p.dx + 0.5);
+        const y0 = @floor(y - p.scroll + 0.5);
+        const x1 = x0 + @round(w);
+        const y1 = y0 + @round(h);
+        const cx0: f64 = @floatFromInt(p.canvas.clip_x0);
+        const cy0: f64 = @floatFromInt(p.canvas.clip_y0);
+        const cx1: f64 = @floatFromInt(@min(p.canvas.clip_x1, p.canvas.w));
+        const cy1: f64 = @floatFromInt(@min(p.canvas.clip_y1, p.canvas.h));
+        const fx0 = @max(cx0, x0);
+        const fy0 = @max(cy0, y0);
+        const fx1 = @min(cx1, x1);
+        const fy1 = @min(cy1, y1);
+        if (fx1 <= fx0 or fy1 <= fy0) return;
+        p.canvas.fillRect(@intFromFloat(fx0), @intFromFloat(fy0), @intFromFloat(fx1 - fx0), @intFromFloat(fy1 - fy0), word);
     }
 
     /// A positioned box from the global list: a fixed one (or one inside
@@ -795,8 +810,21 @@ const Painter = struct {
     fn glyphsReach(p: *const Painter, ln: layout.Line) bool {
         for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
             const f = p.l.fragments.get(fi);
-            if (f.kind != .text and f.kind != .marker) continue;
-            if (p.glyphRows(f.*)) return true;
+            switch (f.kind) {
+                .text, .marker => if (p.glyphRows(f.*)) return true,
+                // An inline-block's content is its own and may stand past
+                // the line (the portal's project links: an icon and two
+                // lines of text in a box taller than its line; a band
+                // below the line box left them unpainted, 2026-12-15).
+                // Its ink says how far, else it is painted.
+                .atomic => {
+                    const ink = p.opts.ink orelse return true;
+                    if (f.box >= ink.len) return true;
+                    const c = p.canvas;
+                    if (!cull.outside(ink[f.box], p.scroll, p.dx, c.clip_x0, c.clip_y0, @min(c.clip_x1, c.w), @min(c.clip_y1, c.h))) return true;
+                },
+                else => {},
+            }
         }
         return false;
     }
@@ -1257,8 +1285,8 @@ const Painter = struct {
         const dw: usize = px(w);
         const dh: usize = px(h);
         if (dw == 0 or dh == 0 or bm.w == 0 or bm.h == 0) return;
-        const ox: i64 = @intFromFloat(@round(x - p.dx));
-        const oy: i64 = @intFromFloat(@round(y));
+        const ox: i64 = @intFromFloat(@floor(x - p.dx + 0.5));
+        const oy: i64 = @intFromFloat(@floor(y + 0.5));
         const exact = @abs(sw - w) < 0.01 and @abs(sh - h) < 0.01;
         const fx = sw / @as(f64, @floatFromInt(dw));
         const fy = sh / @as(f64, @floatFromInt(dh));
