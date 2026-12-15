@@ -7,12 +7,15 @@
 # `nodeN.moss.test` from fabsvc's membership (10.77.0.N/fdcc::N when up,
 # NXDOMAIN when a known member is down), so those names track the mesh
 # instead of a hardcoded list. The plain net-drill dnsd has no fabric and
-# serves only what is written here.
+# serves only what is written here. `plain` is the browser drill's site
+# with no https of its own: the fixture on 443 there presents www's
+# certificate, so the browser's https try fails TLS and falls back.
 {
   zone: moss.test
   ttl:  300
   names: {
     www:   [::1]
+    plain: [::1]
     node1: [10.77.0.1, fdcc::1]
     tls:   [10.0.2.2]
   }

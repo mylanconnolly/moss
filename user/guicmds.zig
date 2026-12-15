@@ -1040,15 +1040,30 @@ var page_refusal_logged: []const u8 = "";
 /// The interpreter of the running `gui`, for staging the page image.
 var page_it: ?*mshl.Interp = null;
 
-/// `{ kind: "page", id, url, nav, visible, h, node, exit }`: a page
+/// A page leaf's HTTPS mode: absent is `off`, so no other app's page
+/// is upgraded unless it asks.
+fn pageHttps(rec: mshl.Record) mosslib.web.https_first.Mode {
+    const name = strField(rec, "https");
+    if (name.len == 0) return .off;
+    return mosslib.web.https_first.Mode.parse(name);
+}
+
+/// `{ kind: "page", id, url, nav, visible, h, node, exit, https,
+/// exact }`: a page
 /// domain's viewport. The leaf takes the height offered (or `h`, 300
 /// by default); a `visible: false` leaf takes no room and its page
 /// keeps its document without a pixel buffer; `node` (0, the default:
 /// this machine) hosts the page on that fabric node, this window its
 /// broker; `exit` (0: this machine) sends the page's fetches out
-/// through that node's network. The page's pixels are blitted
+/// through that node's network; `https` ("upgrade", "strict" or "off",
+/// the default when absent) has the broker try the page's `http://`
+/// navigations over https first and report a fallback as a `fallback`
+/// event (lib/web/https_first.zig), and `exact` marks the load `nav`
+/// commands as the user's explicit `http://`, which `upgrade` loads as
+/// asked. The page's pixels are blitted
 /// inside the rect and nowhere else — the chrome above it is this
 /// window's, whatever the page paints.
+
 fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usize, paint: bool) Size {
     const id = strField(rec, "id");
     const visible = boolField(rec, "visible", true);
@@ -1057,7 +1072,7 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     const node: u64 = @intCast(std.math.clamp(intField(rec, "node", 0), 0, 0xffff));
     const exit: u64 = @intCast(std.math.clamp(intField(rec, "exit", 0), 0, 0xffff));
     if (!visible) {
-        if (paint) if (page_it) |it| if (guipage.slotFor(it, id, node)) |s| guipage.sync(s, url, nav, 0, 0, boolField(rec, "scripts", true), exit);
+        if (paint) if (page_it) |it| if (guipage.slotFor(it, id, node)) |s| guipage.sync(s, url, nav, 0, 0, boolField(rec, "scripts", true), exit, pageHttps(rec), boolField(rec, "exact", false));
         return .{};
     }
     const h = @max(@as(usize, @intCast(std.math.clamp(intField(rec, "h", 300), 40, 4000))), avail_h);
@@ -1078,7 +1093,7 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     s.x = x;
     s.y = y;
     s.sy = wf.screenY(y);
-    guipage.sync(s, url, nav, @intCast(avail_w), @intCast(h), boolField(rec, "scripts", true), exit);
+    guipage.sync(s, url, nav, @intCast(avail_w), @intCast(h), boolField(rec, "scripts", true), exit, pageHttps(rec), boolField(rec, "exact", false));
     guipage.syncExtras(s, pageExtras(rec));
     if (s.sy >= 0 and (s.logged_x != wf.win_x + x or s.logged_y != wf.win_y + @as(usize, @intCast(s.sy)) or s.logged_w != avail_w or s.logged_h != h)) {
         s.logged_x = wf.win_x + x;
@@ -1184,7 +1199,9 @@ fn pageOf(f: Focus) *guipage.Slot {
 
 /// The event for a page: `{ id, kind, text, code }` — `kind` one of
 /// title, url, load (text: loading / done / failed; code: why), hover
-/// (text: the link under the pointer, or empty), crashed, unavailable.
+/// (text: the link under the pointer, or empty), crashed, unavailable,
+/// fallback (text: the host whose https try failed; the page is loading
+/// its http URL).
 fn mkPageEvent(it: *mshl.Interp, pe: guipage.Event) mshl.Error!Value {
     const keys = try it.arena.alloc([]const u8, 4);
     keys[0] = "id";

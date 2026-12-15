@@ -3,7 +3,8 @@
 # the unit's own network view. The page table is explicit — a request
 # names a page or gets a 404 — so nothing about the view leaks past the
 # pages that are meant to be served. Beside the pages: a redirect chain
-# (/r1 → /r2 → /r3 → /about.html, one of each kind), a gzip body served
+# (/r1 → /r2 → /r3 → /about.html, one of each kind; /up to the default
+# port's index.html, for the browser's HTTPS first), a gzip body served
 # as-is with its coding declared (/gz), and a large body streamed from
 # a small file sent many times over (/big: index.html × 8192), and one
 # larger than a page domain's arena (/boom: × 40000, 23.8 MB — under
@@ -11,7 +12,9 @@
 # download larger than one part), /bytes.bin (a binary one), and
 # /submit, which
 # answers a form with the method, query and body it received. Serves
-# until the boot ends.
+# until the boot ends. A port as the unit's word serves there instead
+# (the browser drill's HTTPS-first fixture serves on 80, the default
+# port, which the browser's https try is made for).
 let pages = [
   { path: "/", file: "index.html" }
   { path: "/index.html", file: "index.html" }
@@ -43,6 +46,8 @@ def page [req] {
     "/r1" => { status: 301, headers: { location: "/r2" }, body: "moved" }
     "/r2" => { status: 302, headers: { location: "r3" }, body: "found" }
     "/r3" => { status: 303, headers: { location: "/about.html" }, body: "see other" }
+    # To the default port over http: the browser tries the hop as https.
+    "/up" => { status: 302, headers: { location: "http://www.moss.test/index.html" }, body: "found" }
     "/gz" => { status: 200, headers: { content-encoding: gzip, content-type: "text/plain; charset=utf-8" }, body: { file: "hello.txt.gz" } }
     "/big" => { status: 200, body: { file: "index.html", repeat: 8192 } }
     "/notes.download" => { status: 200, headers: { content-type: "application/octet-stream" }, body: { file: "notes.txt" } }
@@ -73,6 +78,24 @@ def page [req] {
       })
   }
 }
-let srv = (listen 8080)?
-echo "webfix: serving http"
-(http-serve $srv $page)?
+let port = (match ($args | len) {
+    0 => 8080
+    _ => (match (int ($args | first 1 | join "")) { ok $n => $n; _ => 8080 })
+  })
+let srv = (listen $port)?
+match $port {
+  8080 => { echo "webfix: serving http" }
+  _ => { echo ("webfix: serving http on " + (str $port)) }
+}
+# A second word is how many requests to answer before the unit ends,
+# giving its memory back (the browser drill's slow downloads need it).
+match (match ($args | len) {
+    2 => (int ($args | last 1 | join ""))
+    _ => (int "none")
+  }) {
+  ok $n => {
+    (http-serve $srv $page $n)?
+    echo ("webfix: port " + (str $port) + " done after " + (str $n) + " requests")
+  }
+  _ => { (http-serve $srv $page)? }
+}

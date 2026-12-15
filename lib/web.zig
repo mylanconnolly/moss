@@ -9,7 +9,9 @@
 //! syntax, colours and media queries, and `style` is the cascade that
 //! turns them into every element's computed values; `layout` places
 //! boxes and lines from those, and `paint` draws them into the toolkit's
-//! canvas; `fonts` sets the text in real faces with fallback.
+//! canvas; `fonts` sets the text in real faces with fallback;
+//! `https_first` decides which `http://` navigations a browser tries
+//! over https first.
 pub const url = @import("web/url.zig");
 pub const encoding = @import("web/encoding.zig");
 pub const dom = @import("web/dom.zig");
@@ -28,6 +30,7 @@ pub const store = @import("web/store.zig");
 pub const script = @import("web/script.zig");
 pub const agent = @import("web/agent.zig");
 pub const animate = @import("web/animate.zig");
+pub const https_first = @import("web/https_first.zig");
 
 test {
     _ = url;
@@ -47,4 +50,5 @@ test {
     _ = store;
     _ = paint;
     _ = fonts;
+    _ = https_first;
 }

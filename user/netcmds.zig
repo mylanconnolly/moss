@@ -427,6 +427,14 @@ pub const Net = struct {
     /// address in turn — a bounded attempt each while others remain,
     /// the last as long as the stack tries.
     pub fn connectHost(n: *Net, host: []const u8, port: u64) Outcome {
+        return n.connectHostFor(host, port, null);
+    }
+
+    /// `connectHost` with every address's attempt bounded by `ms`, the
+    /// last one's too (null: as `connectHost`). A try that must not cost
+    /// the stack's whole retransmission run — the browser's https try
+    /// before an http fallback — names its bound.
+    pub fn connectHostFor(n: *Net, host: []const u8, port: u64, ms: ?u64) Outcome {
         const r = switch (n.addressesOf(host)) {
             .addresses => |x| x,
             .failed => |m| return .{ .failed = m },
@@ -434,7 +442,8 @@ pub const Net = struct {
         var last: []const u8 = "refused";
         for (r.words[0..r.n], 0..) |w, i| {
             const bounded = i + 1 < r.n;
-            switch (n.connectRawFor(w, port, if (bounded) attempt_ms else null)) {
+            const bound: ?u64 = if (ms) |t| (if (bounded) @min(t, attempt_ms) else t) else if (bounded) attempt_ms else null;
+            switch (n.connectRawFor(w, port, bound)) {
                 .sock => |s| return .{ .sock = s },
                 .failed => |m| last = m,
             }

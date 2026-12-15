@@ -1018,6 +1018,7 @@ pub fn build(b: *std.Build) void {
         "conf/units/webfix.msh",             "scripts/webfix.msh",
         "conf/units/acid3-script.msh",       "scripts/acid3-drill.msh",
         "conf/units/webfix-tls.msh",         "scripts/webfix-tls.msh",
+        "conf/units/webfix-std.msh",         "conf/units/webfix-tls-std.msh",
         "conf/units/web-script.msh",         "scripts/web-drill.msh",
         "conf/units/jsrun-script.msh",       "scripts/jsrun-drill.msh",
         "conf/units/webpagecli.msh",         "conf/units/usersvc-browser.msh",

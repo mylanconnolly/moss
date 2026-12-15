@@ -94,7 +94,8 @@ gives a page a new viewport (none for a hidden one). The broker is
 deliberately plain: one connection per open, redirects followed on the
 host's side, `http` and `https` only (TLS verified against the host's
 trust roots), no content coding requested, a 24 MB cap, a 10 s stall
-limit. A host that serves pages from one thread while another commands
+limit; for a window that asks, a navigation's `http://` hops are tried
+over https first (see "HTTPS first" below). A host that serves pages from one thread while another commands
 them (a window) takes the host's lock around its state.
 
 ### Scripts
@@ -145,7 +146,8 @@ shows the verdict and a button to block or allow scripts there (the
 list is `state/browser/noscript.msh` in the home), and an
 administrator's `conf/app/web.msh` rules above it: `{ scripts: "on" |
 "off", allow: [origins], deny: [origins] }`, deny first, then allow,
-then the user's list, then the default. A page told scripts are off
+then the user's list, then the default. (The same file's `https:` is
+the HTTPS mode, below.) A page told scripts are off
 shows its `<noscript>` content and runs nothing. `localStorage`
 persists under `state/browser/storage/` in the home, one file per
 origin. Keys reach the script first (`keydown`, `keypress`, `keyup`;
@@ -293,6 +295,31 @@ keyboard, Enter finds the next match, and Escape or its X closes it.
 The line under the page says where a link goes while the pointer is on
 it, else whether the connection is secure and the last thing the window
 said (a find's count, a bookmark).
+
+**HTTPS first.** As Firefox and Chrome do, the browser tries an
+`http://` navigation over https before loading it as it is: an address
+typed without a scheme (`example.com/news`), a link, a form's GET, and
+every redirect a navigation follows. If the https try fails to connect
+(within 3 s), fails TLS (a certificate that does not verify included)
+or gets no answer, the http URL is loaded instead — never silently: the
+address shows `http://…`, the line under the page says "example.com has
+no working HTTPS; loaded without it", and the log says why the try
+failed (`webhost: page N: https://… failed (WHY); loading http://…
+without HTTPS`). An HTTP status over https (a 404, a 500) is the site's
+answer, not a reason to fall back. A host that fell back is remembered
+while the window is open, so the next visit goes to http at once;
+nothing is written down. Exempt, loaded as they are: IP addresses,
+`localhost` and `*.localhost`, names of one label (`intranet`), and any
+port written out other than 80. The mode is one value: `upgrade` (the
+default) loads an `http://` you type out (or a bookmark of one) as
+written — that is the way to ask for http; `strict` tries that one too;
+`off` tries nothing. There are no browser settings yet, so an
+administrator chooses it with `https: "upgrade" | "strict" | "off"` in
+`conf/app/web.msh`. Only the top-level document is upgraded: a page's
+pictures, scripts, sheets and requests go where they say. The broker
+does the trying for the window that asked (its `page` leaf's `https`
+and `exact`); `web-render`, `fetch` and every other client of a broker
+are never upgraded.
 
 Forms work inside the page: the painter draws text and password
 fields, check boxes and radios, buttons, selects and text areas

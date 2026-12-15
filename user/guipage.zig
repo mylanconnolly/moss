@@ -58,8 +58,9 @@ pub const Slot = struct {
     /// The page's commit count at the last blit: a newer one is dirty.
     blitted: usize = 0,
     /// What the page was last told: its zoom, the appearance, the find,
-    /// whether scripts run.
+    /// whether scripts run, its navigations' HTTPS mode.
     scripts: ?bool = null,
+    https: ?mosslib.web.https_first.Mode = null,
     zoom: u32 = 0,
     theme: u64 = std.math.maxInt(u64),
     find: [256]u8 = undefined,
@@ -110,7 +111,9 @@ pub const Event = struct {
 
     /// `picture` is not a page's: a viewer was handed one (`guipicture`),
     /// and the news travels the same way.
-    pub const Kind = enum { title, url, load, hover, crashed, unavailable, download, found, selection, focus, picture };
+    /// `fallback` is the broker's, not the page's: the host a
+    /// navigation's https try failed for, loaded over http instead.
+    pub const Kind = enum { title, url, load, hover, crashed, unavailable, download, found, selection, focus, picture, fallback };
 
     pub fn idText(e: *const Event) []const u8 {
         return e.id[0..e.id_len];
@@ -266,6 +269,16 @@ fn serve(_: u64) callconv(.c) void {
             .idle, .failed => usys.sleepMs(20),
             .event => |e| {
                 const p = host.page(e.page);
+                // A navigation the broker loaded over http because its
+                // https try failed: said before the page's own news of
+                // it (its URL, its load), so the app has the reason
+                // when the http URL arrives. Never silent.
+                var fb_buf: [256]u8 = undefined;
+                const fb = host.takeFallback(e.page, &fb_buf);
+                if (fb.len > 0) {
+                    push(e.page, .fallback, 0, fb);
+                    if (slotOfPage(e.page)) |i| webhost.logf(log_h, "page {s}: {s} has no working HTTPS; loaded without it", .{ slots[i].idText(), fb });
+                }
                 switch (std.enums.fromInt(wire.Event, @intFromEnum(e.kind)) orelse .commit) {
                     .title => {
                         push(e.page, .title, 0, p.titleText());
@@ -522,7 +535,10 @@ pub fn info(s: *Slot) Info {
 /// Bring a page to what its leaf says: the exit its fetches leave
 /// through, the viewport (a hidden leaf has none), then the URL and
 /// `nav` nonce.
-pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, exit: u64) void {
+/// `https`: the app's HTTPS mode for the page's navigations (see
+/// `webhost.Client.https_mode`); `exact`: the load `nav` commands is
+/// the user's explicit `http://` (under `upgrade`, loaded as asked).
+pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, exit: u64, https: mosslib.web.https_first.Mode, exact: bool) void {
     // The exit goes before the load that fetches through it. A dial
     // that fails leaves the page fetching from here, and says so.
     if (s.exit != exit) {
@@ -537,6 +553,10 @@ pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, 
     if (s.scripts != scripts) {
         s.scripts = scripts;
         _ = host.send(s.page, .{ .scripts = scripts });
+    }
+    if (s.https != https) {
+        s.https = https;
+        host.setHttpsMode(s.page, https);
     }
     if (s.w != w or s.h != h) {
         if (host.resize(s.page, w, h)) {
@@ -566,6 +586,7 @@ pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, 
         webhost.logf(log_h, "page {s}: the leaf loads (nav {d}>{d} first={} url {d} bytes) {s}", .{ s.idText(), s.nav, nav, first, url.len, s.urlText() });
         s.nav = nav;
         s.loaded_once = true;
+        host.setExactNext(s.page, exact);
         _ = host.send(s.page, .{ .load = s.urlText() });
         s.touched();
     } else if (!std.mem.eql(u8, s.urlText(), url)) {

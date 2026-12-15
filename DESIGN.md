@@ -16546,6 +16546,83 @@ field — a nonce — and never infer it from the echo; the 2026-09-24
 fix narrowed the inference to one event of lag, and a page that
 reports two URLs in one frame was all it took.
 
+**HTTPS first (as built, 2026-12-15).** The browser tries an `http://`
+navigation over https before loading it as it is, as Firefox's and
+Chrome's HTTPS upgrades do. *Who owns what.* The policy is the
+browser's: `browser.msh` reads the mode in one place (`https-mode`: the
+administrator's `https:` in `conf/app/web.msh`, else `upgrade`) and
+puts it on each tab's `page` leaf as `https`, with `exact` when the
+load `nav` commands is an `http://` the user wrote out (typed, or a
+bookmark). The broker performs it: the window's `webhost`, which
+already holds the only capability involved — the session's network
+view and trust roots — and already follows a navigation's redirects.
+The runtime hands the leaf's word to the broker's `Client`
+(`https_mode`, `exact_next`, under the host's lock); nothing reaches
+the page domain, the kernel or a new syscall, and every other broker
+client (`web-render`, `webpagecli`, the exit's own broker, Help's
+pages) has `off` and is fetched exactly as before. *The decision* is
+pure, `lib/web/https_first.zig`: `decideFor(mode, explicit, url)` gives
+the https URL (scheme swapped, `:80` dropped) or why not — the mode
+(`off`; `explicit` under `upgrade`) or the URL (not http, malformed,
+an IP literal including a host whose last label is a number, which the
+URL standard reads as IPv4, `localhost`/`*.localhost`, a single label,
+a port other than 80). *The try.* In `brokerOpenFrom`, a look (a
+navigation, `open_look`) that is a GET of the page's own (no POST: a
+form must never be sent twice; no `Origin`: a script's request) has
+each hop decided before it connects — the first (unless explicit under
+`upgrade`) and every redirect — and a hop that upgrades remembers its
+http URL in `plain_buf` and goes on as an https hop with its TCP
+connect and each handshake receive bounded by 3 s
+(`tlscmds.openFor`, `Net.connectHostFor`; the head keeps the usual
+10 s). A failed connect, a TLS failure (an unverifiable certificate
+included), a send that fails, a head that never comes, does not parse
+or is cut off, or an https answer that redirects back to http on the
+same host (Chrome's loop rule) falls back on the same hop to the http
+URL; a name that does not resolve does not (it is the same name over
+http: one wait, not two), and an HTTP status is an answer. Through an
+exit node only the first hop is tried (the exit follows redirects with
+its own broker); a `connect` or `protocol` refusal from it falls back.
+*Never silent.* A fallback writes a warning (`webhost: page N:
+https://… failed (WHY); loading http://… without HTTPS`), adds the
+host to the broker's `fell_back` list (16 hosts, the window's life,
+memory only: the next navigation there goes to http with no try), and
+leaves the host on the client; the runtime's serving thread takes it
+at the page's next event and queues a `fallback` event to the app ahead
+of it, so the browser has the reason before the page's `url` (now
+`http://…`, which the address field follows) and `load done`. The app
+clears it on the next `load loading` and, while it stands, the status
+line reads "HOST has no working HTTPS; loaded without it" in place of
+"Not secure (http)"; it logs the same words. Gate row `browser`, after
+the redirect-and-link step: the fixtures also serve on the default
+ports (units `webfix-std` on 80, `webfix-tls-std` on 443 with
+www.moss.test's certificate — `webfix.msh` and `webfix-tls.msh` take a
+port as the unit's word), and `plain.moss.test` (conf/dns.msh) is the
+same address, so its https try presents the wrong name and fails TLS.
+The drill types `plain.moss.test/about.html` (tried, fails TLS with
+`host_mismatch`, logged with its reason, loaded over http, the
+window's words in the log), `plain.moss.test/index.html` (no second
+try), `www.moss.test/about.html` (tried, lands on https),
+`http://www.moss.test:8080/up` (exempt by its port; its redirect to
+the default port is tried and lands on https), and
+`http://www.moss.test/about.html` (loaded as written). Every earlier
+step uses an explicit port and loads as before. The bug the drill
+found was the fixtures' own: two more mshrun units for the whole boot
+left init's 392 MB budget 2 MB short when the slow-download step
+asked webslow for a 12 MB worker, and every spawn was refused until
+the boot's hang deadline (361 refusals; the feature had passed its
+steps a minute earlier). The fixtures now take a request count as a
+second word (`http-serve`'s `count`) and end once they have answered
+the drill's requests (443 two, 80 three — a failed handshake is not a
+request), so the order of the drill's steps is the fixtures': plain's
+try first, while 443 still listens. *Lesson:* a drill row's units
+share one budget for the whole boot; a fixture that is only needed for
+one step should end after it, or it is a tax on every step after. Host tests: the
+decision for each exemption and each mode, the fallback host, the
+remembered list. Not done: subresources are not upgraded; the drill
+covers the TLS-failure fallback, not a refused connect or a silent
+443 (the 3 s bound is read, not drilled); the remembered hosts are
+per window.
+
 **A 1.2 MB article, and where a page's memory went (2026-09-24).**
 Persona (series) on Wikipedia killed its page: `out of memory while
 laying it out (document 20538 KB and layout 2451 KB of 24576 KB)`. The

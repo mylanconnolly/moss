@@ -1,0 +1,10 @@
+# The browser drill's HTTPS-first fixtures, TLS half: the same pages as
+# webfix-tls, served on port 443, the default, as www.moss.test — the
+# https twin the browser's try finds for www.moss.test, and the wrong
+# certificate for plain.moss.test (same address), whose try then fails
+# (a failed handshake is not a request). It answers the drill's two
+# requests here (www's about, typed without a scheme, and the redirect's
+# index) and ends, as webfix-std does, for init's budget.
+{ image: mshrun, script: scripts/webfix-tls.msh, words: ["443", "2"], grant: [log, bootfs], budget: { user: 16mb }, profiles: [browser],
+  give: [{ tag: net, netview: net }, { tag: view, fs: boot/web, ro: true }, { tag: buf, shm: 1 },
+    { tag: cert, file: tls/moss-web-server.pem }, { secret: tls/moss-web-server.key }] }

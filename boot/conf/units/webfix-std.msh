@@ -1,0 +1,12 @@
+# The browser drill's HTTPS-first fixtures, plain half: the same pages
+# as webfix, served on port 80, the default — so an address typed
+# without a scheme (www.moss.test/about.html) is one the browser tries
+# over https first. plain.moss.test is this server too, and has no
+# certificate of its own: its https try fails TLS and the browser falls
+# back here, and says so. It answers the drill's three requests here
+# (plain's about and index, then www's about typed as http://) and
+# ends: init's budget has no room for it beside the slow downloads
+# that come later (the first cut kept it, and webslow's workers were
+# refused for the rest of the boot, 2026-12-15).
+{ image: mshrun, script: scripts/webfix.msh, words: ["80", "3"], grant: [log, bootfs], budget: { user: 16mb }, profiles: [browser],
+  give: [{ tag: net, netview: net }, { tag: view, fs: boot/web, ro: true }] }

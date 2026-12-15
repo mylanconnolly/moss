@@ -5,7 +5,8 @@
 # The page table is explicit — a request names a page or gets a 404 —
 # so nothing about the view leaks past the pages that are meant to be
 # served; /big is the large body, streamed over TLS. Serves until the
-# boot ends.
+# boot ends. A port as the unit's word serves there instead (443 for
+# the browser drill's HTTPS first).
 let pages = [
   { path: "/", file: "index.html" }
   { path: "/index.html", file: "index.html" }
@@ -21,6 +22,24 @@ def page [req] {
       })
   }
 }
-let srv = (tls-listen 8443)?
-echo "webfix: serving https"
-(http-serve $srv $page)?
+let port = (match ($args | len) {
+    0 => 8443
+    _ => (match (int ($args | first 1 | join "")) { ok $n => $n; _ => 8443 })
+  })
+let srv = (tls-listen $port)?
+match $port {
+  8443 => { echo "webfix: serving https" }
+  _ => { echo ("webfix: serving https on " + (str $port)) }
+}
+# A second word is how many requests to answer before the unit ends,
+# giving its memory back (the browser drill's slow downloads need it).
+match (match ($args | len) {
+    2 => (int ($args | last 1 | join ""))
+    _ => (int "none")
+  }) {
+  ok $n => {
+    (http-serve $srv $page $n)?
+    echo ("webfix: port " + (str $port) + " done after " + (str $n) + " requests")
+  }
+  _ => { (http-serve $srv $page)? }
+}

@@ -2310,6 +2310,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, "the page kept reloading after the link", log_path);
         return false;
     }
+    if (!try browserHttpsFirst(spec, log_path, polls, &q, field)) return false;
     // Bytes, a name from the network, the download limit and a notice
     // (three downloads, d2 to d4, before the slow ones). The first tab
     // is shown and offers huge.bin, and the second is shown again; then
@@ -2578,6 +2579,64 @@ fn browserTitleRow(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool
 /// is laid out anew (the drill clicks where it was last logged).
 fn browserOffer(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32, url: []const u8) !bool {
     return browserOfferIn(spec, log_path, polls, q, field, url, "t2");
+}
+
+/// Type `url` into the second tab's address field and press Enter.
+fn browserType(spec: Spec, log_path: []const u8, q: *Qmp, field: [2]u32, url: []const u8) bool {
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    if (!q.typeText(url) or !q.sendKey("ret")) return sfail(spec, log_path, "type an address and Enter");
+    return true;
+}
+
+/// HTTPS first (2026-12-15), in the second tab. The drill's fixtures
+/// serve the same pages on the default ports too (webfix-std on 80,
+/// webfix-tls-std on 443 as www.moss.test), and plain.moss.test is
+/// the same address with no certificate of its own. (b) A site whose
+/// https fails TLS is loaded over http, with the log line that says
+/// why and the window's words, and (c) a second visit pays no second
+/// try; (a) an address typed without a scheme, and an http redirect,
+/// end on https where the site has it; (d) an `http://` the user writes
+/// out is loaded as written. The order is the fixtures': each answers
+/// its requests here and ends (443's two, 80's three), so the memory
+/// is init's again before the slow downloads, and plain's try must
+/// meet 443 still listening. Every earlier step of the drill uses an
+/// explicit port, which HTTPS first exempts — they load as they did.
+fn browserHttpsFirst(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32) !bool {
+    if (!try waitLogN(log_path, "webfix: serving https on 443", 1, "the HTTPS-first TLS fixture never came up", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webfix: serving http on 80", 1, "the HTTPS-first plain fixture never came up", spec, polls)) return false;
+    // (b) No working https: the try fails TLS (www's certificate), and
+    // the http page loads, said in the log and by the window.
+    if (!browserType(spec, log_path, q, field, "plain.moss.test/about.html")) return false;
+    if (!try waitLogN(log_path, ": http://plain.moss.test/about.html: trying https://plain.moss.test/about.html first", 1, "a schemeless address was not tried over https first", spec, polls)) return false;
+    if (!try waitLogN(log_path, "https://plain.moss.test/about.html failed (", 1, "the failed https try was not logged with its reason", spec, polls)) return false;
+    if (!try waitLogN(log_path, "loading http://plain.moss.test/about.html without HTTPS", 1, "the fallback did not name the http URL", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: url \"http://plain.moss.test/about.html\"", 1, "the fallback did not load the http page", spec, polls)) return false;
+    if (!try waitLogN(log_path, "browser: plain.moss.test has no working HTTPS; loaded without it", 1, "the window did not say the page was loaded without HTTPS", spec, polls)) return false;
+    // (c) The host is remembered: the next visit goes to http at once.
+    const tries = countOccurrences(readLog(log_path), "trying https://plain.moss.test/");
+    if (!browserType(spec, log_path, q, field, "plain.moss.test/index.html")) return false;
+    if (!try waitLogN(log_path, "page t2: url \"http://plain.moss.test/index.html\"", 1, "the remembered host's page did not load", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "trying https://plain.moss.test/") != tries) return sfail(spec, log_path, "a host that fell back was tried over https again");
+    // (a) Schemeless where the site has https: it ends there.
+    if (!browserType(spec, log_path, q, field, "www.moss.test/about.html")) return false;
+    if (!try waitLogN(log_path, ": http://www.moss.test/about.html: trying https://www.moss.test/about.html first", 1, "a schemeless address was not tried over https first", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: url \"https://www.moss.test/about.html\"", 1, "a schemeless address did not end on https", spec, polls)) return false;
+    // An http redirect of a navigation (the fixture on 8080, exempt by
+    // its port, sends it to the default port): tried as https.
+    if (!browserType(spec, log_path, q, field, "http://www.moss.test:8080/up")) return false;
+    if (!try waitLogN(log_path, ": http://www.moss.test/index.html: trying https://www.moss.test/index.html first", 1, "an http redirect was not tried over https first", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: url \"https://www.moss.test/index.html\"", 1, "an http redirect did not end on https", spec, polls)) return false;
+    // (d) The user's own http:// is loaded as written.
+    const www_tries = countOccurrences(readLog(log_path), "trying https://www.moss.test/about.html first");
+    if (!browserType(spec, log_path, q, field, "http://www.moss.test/about.html")) return false;
+    if (!try waitLogN(log_path, "page t2: url \"http://www.moss.test/about.html\"", 1, "an explicit http:// did not load as written", spec, polls)) return false;
+    if (countOccurrences(readLog(log_path), "trying https://www.moss.test/about.html first") != www_tries) return sfail(spec, log_path, "an explicit http:// was upgraded");
+    // The fixtures have answered all they were asked, and are gone.
+    if (!try waitLogN(log_path, "webfix: port 443 done after 2 requests", 1, "the 443 fixture answered other than the drill's two requests", spec, polls)) return false;
+    if (!try waitLogN(log_path, "webfix: port 80 done after 3 requests", 1, "the port-80 fixture answered other than the drill's three requests", spec, polls)) return false;
+    return true;
 }
 
 /// `browserOffer` in the tab `tab` (the one showing).

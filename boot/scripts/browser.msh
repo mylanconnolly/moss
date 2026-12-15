@@ -10,7 +10,7 @@
 # the tabs are the bar under it, and the page starts below them.
 #
 # State: { tabs: [{ id, url, title, state, code, hover, nav, back, node,
-# fwd, skip, here_back, here_fwd, step, step_nav }], active: the shown tab's id, next: the next tab number,
+# fwd, skip, here_back, here_fwd, step, step_nav, exact, insecure }], active: the shown tab's id, next: the next tab number,
 # bookmarks: [{ url, title }], show: "" | "bookmarks" | "site", finding,
 # find, find_nav, fgen (the find field's number), zoom, note }. A tab's address field follows its `url`
 # (`follow: true`: the field takes the URL the page reports unless the
@@ -20,7 +20,10 @@
 # count the entries nearest the page in `back`/`fwd` that are the shown
 # document's own (a script's pushState, a fragment), which Back and
 # Forward step through with the page (`step`, sent when `step_nav`
-# changes: popstate, no load). Bookmarks persist as
+# changes: popstate, no load). `exact` marks the tab's load as the
+# user's explicit `http://` (loaded as asked); `insecure` is the host
+# the last navigation fell back to http for (see HTTPS first, below).
+# Bookmarks persist as
 # data; history lines go to history.msh. This app's view is its own
 # folder, the home's state/browser/ (the unit's give), and nothing else
 # of the home: every name below is in that folder, and the pages'
@@ -43,7 +46,7 @@ let home = (load-home)
 # `node` is the fabric node that hosts the tab's page, `exit` the node
 # whose network its fetches leave through (0: this machine, for both).
 def new-tab [id, url, node, exit] {
-  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", nav: 0, back: [], fwd: [], skip: false, here_back: 0, here_fwd: 0, step: 0, step_nav: 0, node: $node, exit: $exit }
+  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", nav: 0, back: [], fwd: [], skip: false, here_back: 0, here_fwd: 0, step: 0, step_nav: 0, node: $node, exit: $exit, exact: false, insecure: "" }
 }
 
 # The policy's default node for a key (`render`, `exit`), else this
@@ -98,6 +101,17 @@ def close-tab [state, index] {
   }
 }
 
+# HTTPS first. The pages' leaves carry the mode (`https`, see
+# `https-mode`): under `upgrade` (the default) the window's broker
+# tries every `http://` navigation over https first — an address typed
+# without a scheme (made `http://` here), a link, a form's GET, a
+# redirect — unless the URL is exempt (an IP address, `localhost`, a
+# name of one label, a port of its own: lib/web/https_first.zig), and
+# loads the http URL only when the try fails to connect, fails TLS or
+# does not answer; it says so (a `fallback` event, a log line) and
+# remembers the host while the window is open. An `http://` the user
+# wrote out is the escape hatch: `exact`, loaded as asked — except
+# under `strict`, which tries it too; `off` tries nothing.
 def normalize [url] {
   match ($url | split "://" | len) {
     1 => ("http://" + $url)
@@ -105,11 +119,19 @@ def normalize [url] {
   }
 }
 
+def explicit-http [url] {
+  let parts = ($url | split "://")
+  match ((len $parts) > 1) {
+    true => (match ($parts | first 1 | join "") { "http" => true; "HTTP" => true; "Http" => true; _ => false })
+    _ => false
+  }
+}
+
 # Navigate the active tab to a URL the user chose: the page it shows
 # joins the back list, and forward is forgotten.
 def go [state, url] {
   let cur = (active-tab $state)
-  set-tab $state $cur.id { url: (normalize $url), nav: ($cur.nav + 1), state: "loading", hover: "", back: ($cur.back + [$cur.url]), fwd: [], skip: false, here_back: 0, here_fwd: 0 }
+  set-tab $state $cur.id { url: (normalize $url), exact: (explicit-http $url), nav: ($cur.nav + 1), state: "loading", hover: "", back: ($cur.back + [$cur.url]), fwd: [], skip: false, here_back: 0, here_fwd: 0 }
 }
 
 # A page's URL, as it reports it: how it came is the code's low byte
@@ -185,10 +207,11 @@ def save-bookmarks [marks] {
 # Scripts per site: the user's list of origins with scripts off
 # (noscript.msh in this app's folder) under the administrator's
 # policy (conf/app/web.msh: { scripts: "on" | "off", allow: [origins],
-# deny: [origins], render: node, exit: node }; deny wins, then allow,
+# deny: [origins], render: node, exit: node, https: mode }; deny wins, then allow,
 # then the user's list, then the default, which is on; `render` is the
 # fabric node new tabs' pages are hosted on and `exit` the node their
-# fetches leave through, 0 or absent for this machine). The page leaf carries the verdict, and the
+# fetches leave through, 0 or absent for this machine; `https` is the
+# HTTPS mode, see `https-mode`). The page leaf carries the verdict, and the
 # page domain honours it from its next load.
 def load-noscript [] {
   match (cat "noscript.msh") {
@@ -239,6 +262,17 @@ def ruled-by-policy [policy, origin] {
   (in-list (list-of $policy "deny") $origin) or (in-list (list-of $policy "allow") $origin)
 }
 
+# The HTTPS mode, read here and nowhere else: the administrator's
+# `https` ("upgrade", "strict" or "off"), else `upgrade`. There are no
+# browser settings yet; when there are, the mode is one of them.
+def https-mode [policy] {
+  match (field-or $policy "https" "upgrade") {
+    "strict" => "strict"
+    "off" => "off"
+    _ => "upgrade"
+  }
+}
+
 def scripts-for [policy, noscript, url] {
   let origin = (origin-of $url)
   let default_on = (match (field-or $policy "scripts" "on") { "off" => false; _ => true })
@@ -263,9 +297,14 @@ def status-line [state, tab] {
   let verdict = (match $tab.state {
       "loading" => "Loading…"
       "empty" => "Type an address and press Enter"
-      "done" => (match ($tab.url | split "https://" | len) {
-          2 => "Secure connection"
-          _ => "Not secure (http)"
+      # A page loaded over http because its https try failed says so
+      # in plain words: the fallback is never silent.
+      "done" => (match $tab.insecure {
+          "" => (match ($tab.url | split "https://" | len) {
+              2 => "Secure connection"
+              _ => "Not secure (http)"
+            })
+          $host => ($host + " has no working HTTPS; loaded without it")
         })
       "failed" => ("Could not load the page (" + (str $tab.code) + ")")
       "crashed" => "The page crashed; reload to try again"
@@ -525,7 +564,7 @@ let final = (gui {
         let strip = (match (len $state.downloads) { 0 => 0; _ => 160 })
         let above = ((match $state.finding { true => 64; _ => 0 }) + (match $state.show { "bookmarks" => 128; "site" => 340; _ => 0 }))
         let page_h = (match $strip { 0 => (520 - $above); _ => (520 - $above - $strip - 8) })
-        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit } }))
+        let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit, https: (https-mode $policy), exact: $t.exact } }))
         let status = [{ kind: "label", muted: true, text: (status-line $state $cur) }]
         # The downloads, a row each, between the page and the status
         # line: offers first (Save… is what the user is asked), then
@@ -562,7 +601,7 @@ let final = (gui {
               true => (set-tab $state $cur.id { step: -1, step_nav: ($cur.step_nav + 1) })
               _ => (match ((len $cur.back) == 0) {
                   true => $state
-                  _ => (set-tab $state $cur.id { url: ($cur.back | last 1 | join ""), back: ($cur.back | first ((len $cur.back) - 1)), fwd: ([$cur.url] + $cur.fwd), nav: ($cur.nav + 1), state: "loading", skip: true, here_back: 0, here_fwd: 0 })
+                  _ => (set-tab $state $cur.id { url: ($cur.back | last 1 | join ""), back: ($cur.back | first ((len $cur.back) - 1)), fwd: ([$cur.url] + $cur.fwd), nav: ($cur.nav + 1), state: "loading", skip: true, here_back: 0, here_fwd: 0, exact: false })
                 })
             }
           }
@@ -572,7 +611,7 @@ let final = (gui {
               true => (set-tab $state $cur.id { step: 1, step_nav: ($cur.step_nav + 1) })
               _ => (match ((len $cur.fwd) == 0) {
                   true => $state
-                  _ => (set-tab $state $cur.id { url: ($cur.fwd | first 1 | join ""), fwd: ($cur.fwd | last ((len $cur.fwd) - 1)), back: ($cur.back + [$cur.url]), nav: ($cur.nav + 1), state: "loading", skip: true, here_back: 0, here_fwd: 0 })
+                  _ => (set-tab $state $cur.id { url: ($cur.fwd | first 1 | join ""), fwd: ($cur.fwd | last ((len $cur.fwd) - 1)), back: ($cur.back + [$cur.url]), nav: ($cur.nav + 1), state: "loading", skip: true, here_back: 0, here_fwd: 0, exact: false })
                 })
             }
           }
@@ -680,7 +719,16 @@ let final = (gui {
                   "transfer" => (on-transfer $state $ev)
                   "title" => (set-tab $state $ev.id { title: $ev.text })
                   "url" => (on-url $state $ev)
-                  "load" => (set-tab $state $ev.id { state: $ev.text, code: $ev.code })
+                  # A new load starts with no fallback said; the broker's
+                  # word for this one, if any, follows.
+                  "load" => (match $ev.text {
+                      "loading" => (set-tab $state $ev.id { state: $ev.text, code: $ev.code, insecure: "" })
+                      _ => (set-tab $state $ev.id { state: $ev.text, code: $ev.code })
+                    })
+                  "fallback" => {
+                    log ("browser: " + $ev.text + " has no working HTTPS; loaded without it")
+                    set-tab $state $ev.id { insecure: $ev.text }
+                  }
                   "hover" => (set-tab $state $ev.id { hover: $ev.text })
                   "crashed" => (set-tab $state $ev.id { state: "crashed" })
                   "unavailable" => (set-tab $state $ev.id { state: ("No page host: " + $ev.text) })

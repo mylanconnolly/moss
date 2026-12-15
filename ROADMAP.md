@@ -2262,6 +2262,18 @@ not fix, each verified by reading:
 
 **Arcs**
 
+- **Browser settings: none yet; when they exist, the HTTPS mode
+  (upgrade / strict / off) is a setting there (asked 2026-12-15).**
+  Until then the mode is one value read in one place (`https-mode` in
+  `boot/scripts/browser.msh`): the administrator's `https:` in
+  `conf/app/web.msh`, else `upgrade`. HTTPS first's own residuals:
+  subresources (pictures, scripts, sheets, `fetch`/XHR) are not
+  upgraded; through an exit node only a navigation's first hop is tried
+  (the exit follows redirects with its own broker); the remembered
+  fallbacks are the window's (a new window tries again); and the drill
+  proves the TLS-failure fallback, not a refused connect or a black
+  hole (the 3 s bound is read, not drilled).
+
 - **A web browser** (arc planned 2026-09-18; the decision row "The web"
   in the table above). The next application, and the largest arc here:
   an engine that powers the shell (`fetch` a site, parse it, pull the
@@ -6491,6 +6503,27 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The browser tries HTTPS first (2026-12-15).** As Firefox and
+  Chrome do: an address typed without a scheme, a link, a form's GET
+  and every redirect of a navigation to an `http://` URL is tried over
+  https first, and loaded over http only when the try fails to connect
+  (3 s), fails TLS (a certificate that does not verify included) or
+  does not answer; an HTTP status over https is an answer. Exempt: IP
+  literals, `localhost`, single-label names, explicit ports. The
+  fallback is never silent: the address shows `http://…`, the status
+  line says "HOST has no working HTTPS; loaded without it", the log
+  says why the try failed, and the host is remembered for the window's
+  life. The mode is `upgrade` (an `http://` the user writes out is
+  loaded as written), `strict` (that one is tried too) or `off`, from
+  the administrator's `https:` in `conf/app/web.msh`. The policy is the
+  browser's — its page leaf's `https` and `exact` — and the window's
+  broker (`webhost`, the capability it already holds: the session's
+  network view) performs the try; the decision is pure
+  (`lib/web/https_first.zig`). No kernel, syscall or capability change;
+  no other broker client is upgraded. Gate row `browser`: fixtures on
+  the default ports and a `plain.moss.test` with the wrong certificate.
+  DESIGN, "HTTPS first".
 
 - ✅ **A page's own history is not a load (2026-12-14).** The browser
   window loaded `app.html` again for ever: its script pushes an entry

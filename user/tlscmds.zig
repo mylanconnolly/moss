@@ -237,6 +237,14 @@ pub fn warmRoots() void {
 }
 
 pub fn open(n: *Net, host: []const u8, port: u64, name: []const u8) OpenOut {
+    return openFor(n, host, port, name, null);
+}
+
+/// `open` within a bound: the TCP connect waits at most `ms`, and each
+/// receive of the handshake too (null: the usual waits). The browser's
+/// https try names one, so a site with nothing on 443 costs seconds,
+/// not the stack's retransmission run, before its http fallback.
+pub fn openFor(n: *Net, host: []const u8, port: u64, name: []const u8, ms: ?u64) OpenOut {
     const st = stateNow() orelse return .{ .failed = "no_memory" };
     const now = usys.wallMs() orelse return .{ .failed = "no_clock" };
     const rt = switch (rootsNow(st, now)) {
@@ -246,7 +254,7 @@ pub fn open(n: *Net, host: []const u8, port: u64, name: []const u8) OpenOut {
     const idx = freeSlot(st) orelse return .{ .failed = "too_many" };
     const sl = &st.slots[idx];
     const t_connect = usys.nowMs();
-    sl.sock = switch (n.connectHost(host, port)) {
+    sl.sock = switch (n.connectHostFor(host, port, ms)) {
         .sock => |s| s,
         .failed => |m| return .{ .failed = m },
     };
@@ -254,7 +262,7 @@ pub fn open(n: *Net, host: []const u8, port: u64, name: []const u8) OpenOut {
     sl.net = n;
     sl.used = true;
     sl.gen +%= 1;
-    sl.wait_ms = wire_wait_ms;
+    sl.wait_ms = ms orelse wire_wait_ms;
     sl.role = .client;
     sl.conn = .{ .client = .{} };
     var entropy: [tls.entropy_len]u8 = undefined;
@@ -270,6 +278,7 @@ pub fn open(n: *Net, host: []const u8, port: u64, name: []const u8) OpenOut {
         return .{ .failed = why };
     };
     last_open_ms = .{ .resolve_connect = t_connected - t_connect, .handshake = usys.nowMs() - t_connected };
+    sl.wait_ms = wire_wait_ms;
     return .{ .conn = connOf(st, idx) };
 }
 

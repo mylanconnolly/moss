@@ -459,7 +459,34 @@ pub const Client = struct {
     /// `limit` refuses such an open only for a document. Cleared by the
     /// open it is for.
     look: bool = false,
+    /// HTTPS first, the browser's mode for this client (its page leaf's
+    /// `https`): a navigation to an `http://` URL that
+    /// `web.https_first.decideFor` does not exempt — the first hop and
+    /// every redirect — is tried over https first, and loaded as it is
+    /// only when the try fails to connect, fails TLS or does not
+    /// answer; the fallback is logged, remembered for the host's life,
+    /// and left in `fallback` for the app to say. `off` for every other
+    /// client: nothing else that fetches through a broker is upgraded.
+    https_mode: web.https_first.Mode = .off,
+    /// The next navigation's first hop is the user's explicit `http://`
+    /// (typed, a bookmark): under `upgrade` loaded as asked, never
+    /// upgraded (`strict` tries it too). Its redirects are upgraded as
+    /// any. Consumed by the next look.
+    exact_next: bool = false,
+    /// The host whose https try failed in the last navigation (empty:
+    /// none), for the app's status line; cleared by the next look.
+    fallback: [256]u8 = undefined,
+    fallback_len: usize = 0,
+
+    pub fn fallbackHost(c: *const Client) []const u8 {
+        return c.fallback[0..c.fallback_len];
+    }
 };
+
+/// The bound on an https try's TCP connect and on each receive of its
+/// handshake (the browser's HTTPS first): a site with nothing on 443
+/// costs this, not the stack's retransmission run, before its http.
+pub const https_try_ms: u64 = 3_000;
 
 /// An event of a remote page, posted by the pump for `step`; `kind`
 /// null means the page died.
@@ -503,6 +530,15 @@ pub const Host = struct {
     url_buf: [2048]u8 = undefined,
     /// A script request's origin, copied out of the page's buffer.
     origin_buf: [512]u8 = undefined,
+    /// HTTPS first's working URLs: the http URL an https try falls back
+    /// to, and the https URL being made of it.
+    plain_buf: [2048]u8 = undefined,
+    plain_len: usize = 0,
+    up_buf: [2048]u8 = undefined,
+    /// The hosts whose https try failed while this host lives (a
+    /// browser window's session): the next navigation to one goes to
+    /// http at once. Memory only.
+    fell_back: web.https_first.Remembered(16, 255) = .{},
     /// An exit's content type for the open just answered.
     ct_buf: [256]u8 = undefined,
     /// Per-origin storage for every page of this host (`localStorage`):
@@ -2260,6 +2296,16 @@ pub const Host = struct {
         // A look is for this open only: whoever wants one sets it each time.
         const look = c.look;
         c.look = false;
+        // HTTPS first applies to a navigation (a look) that is a GET of
+        // the page's own: never a form's POST (it must not be sent
+        // twice), never a script's request or a subresource.
+        const mode = c.https_mode;
+        const upgrading = mode != .off and look and !post_in and origin.len == 0;
+        const exact = look and c.exact_next;
+        if (look) {
+            c.exact_next = false;
+            c.fallback_len = 0;
+        }
         if (local) |serve| if (serve(url_in)) |l| {
             if (c.open) |*res| {
                 res.conn.close(h.net);
@@ -2272,7 +2318,30 @@ pub const Host = struct {
             return .{ .opened = .{ .status = l.status, .url = h.url_buf[0..url_in.len], .ct = l.ct } };
         };
         c.over = false;
-        if (c.exit) |*x| return h.exitOpen(x, url_in, post_in, body_in, origin, look, tag);
+        if (c.exit) |*x| {
+            // Through an exit the try is the first hop's only: the exit
+            // follows the redirects with its own broker.
+            if (upgrading and url_in.len <= h.plain_buf.len) switch (web.https_first.decideFor(mode, exact, url_in, &h.up_buf)) {
+                .upgrade => |u| if (!h.fell_back.has(web.https_first.hostOf(url_in))) {
+                    @memcpy(h.plain_buf[0..url_in.len], url_in);
+                    h.plain_len = url_in.len;
+                    const plain = h.plain_buf[0..url_in.len];
+                    logf(h.log, "webhost: {s}: {s}: trying {s} first", .{ tag, plain, u });
+                    switch (h.exitOpen(x, u, false, "", "", look, tag)) {
+                        .opened => |op| return .{ .opened = op },
+                        .refused => |code| switch (code) {
+                            .connect, .protocol => {
+                                h.noteFallback(c, tag, u, "the exit could not reach it over TLS");
+                                return h.exitOpen(x, h.plain_buf[0..h.plain_len], false, "", "", look, tag);
+                            },
+                            else => return .{ .refused = code },
+                        },
+                    }
+                },
+                .exempt => {},
+            };
+            return h.exitOpen(x, url_in, post_in, body_in, origin, look, tag);
+        }
         if (c.open) |*res| {
             res.conn.close(h.net);
             c.open = null;
@@ -2285,6 +2354,10 @@ pub const Host = struct {
         var body: []const u8 = body_in;
         var fba = std.heap.FixedBufferAllocator.init(&h.scratch);
         var hops: usize = 0;
+        // HTTPS first: this hop is the https try of the http URL in
+        // `plain_buf` (`trying`), or its try already failed (`fell`).
+        var trying = false;
+        var fell = false;
         // A parked connection is tried first; when it turns out dead (the
         // server closed it), the request goes again on a fresh one — the
         // same hop, not a redirect (counting it down from zero was the
@@ -2294,6 +2367,17 @@ pub const Host = struct {
             if (hops > max_redirects) return .{ .refused = .redirects };
             fba.reset();
             const a = fba.allocator();
+            if (upgrading and !trying and !fell) switch (web.https_first.decideFor(mode, hops == 0 and exact, url, &h.up_buf)) {
+                .upgrade => |u| if (!h.fell_back.has(web.https_first.hostOf(url))) {
+                    @memcpy(h.plain_buf[0..url.len], url);
+                    h.plain_len = url.len;
+                    @memcpy(h.url_buf[0..u.len], u);
+                    url = h.url_buf[0..u.len];
+                    trying = true;
+                    logf(h.log, "webhost: {s}: {s}: trying {s} first", .{ tag, h.plain_buf[0..h.plain_len], url });
+                },
+                .exempt => {},
+            };
             const target = http.parseUrl(url) orelse return .{ .refused = if (std.mem.indexOf(u8, url, "://") == null) .bad_url else .scheme };
             if (!h.net.attach()) return .{ .refused = .connect };
             var key_buf: [conn_key_max]u8 = undefined;
@@ -2312,10 +2396,16 @@ pub const Host = struct {
                 c.kept = null;
                 c.kept_key_len = 0;
                 break :blk kept;
-            } else if (target.tls) switch (tlscmds.open(h.net, target.host, target.port, target.host)) {
+            } else if (target.tls) switch (tlscmds.openFor(h.net, target.host, target.port, target.host, if (trying) https_try_ms else null)) {
                 .conn => |tc| .{ .tls = tc },
                 .failed => |why| {
                     logf(h.log, "webhost: {s}: {s}: {s}", .{ tag, url, why });
+                    // A name that does not resolve is the same name over
+                    // http: no fallback, no second wait.
+                    if (trying and !isResolveFailure(why)) {
+                        url = h.fallBack(c, tag, url, &trying, &fell, why);
+                        continue;
+                    }
                     return .{ .refused = if (isResolveFailure(why)) .resolve else .connect };
                 },
             } else switch (h.net.connectHost(target.host, target.port)) {
@@ -2349,6 +2439,10 @@ pub const Host = struct {
                     retry_fresh = true;
                     continue;
                 }
+                if (trying) {
+                    url = h.fallBack(c, tag, url, &trying, &fell, "the request could not be sent");
+                    continue;
+                }
                 return .{ .refused = .connect };
             }
             // The head, from as many receives as it takes.
@@ -2380,6 +2474,11 @@ pub const Host = struct {
                             break;
                         }
                         logf(h.log, "webhost: {s}: {s}: no head after {d} bytes (the connection failed)", .{ tag, url, got });
+                        if (trying) {
+                            url = h.fallBack(c, tag, url, &trying, &fell, "the connection failed before an answer");
+                            retry_fresh = true;
+                            break;
+                        }
                         return .{ .refused = .connect };
                     },
                     .timeout => {
@@ -2394,6 +2493,11 @@ pub const Host = struct {
                             break;
                         }
                         logf(h.log, "webhost: {s}: {s}: no head after {d} bytes (the connection stalled)", .{ tag, url, got });
+                        if (trying) {
+                            url = h.fallBack(c, tag, url, &trying, &fell, "no answer in time");
+                            retry_fresh = true;
+                            break;
+                        }
                         return .{ .refused = .connect };
                     },
                 }
@@ -2407,6 +2511,11 @@ pub const Host = struct {
                 const parsed = http.parseHead(a, head_buf[0..got]) catch |e| {
                     conn.close(h.net);
                     logf(h.log, "webhost: {s}: {s}: the head does not parse: {s}", .{ tag, url, @errorName(e) });
+                    if (trying) {
+                        url = h.fallBack(c, tag, url, &trying, &fell, "the answer was not HTTP");
+                        retry_fresh = true;
+                        break;
+                    }
                     return .{ .refused = .protocol };
                 };
                 if (parsed) |hd| {
@@ -2416,6 +2525,11 @@ pub const Host = struct {
                 if (closed) {
                     conn.close(h.net);
                     logf(h.log, "webhost: {s}: {s}: closed before the head ({d} bytes)", .{ tag, url, got });
+                    if (trying) {
+                        url = h.fallBack(c, tag, url, &trying, &fell, "the connection closed before an answer");
+                        retry_fresh = true;
+                        break;
+                    }
                     return .{ .refused = .protocol };
                 }
             }
@@ -2439,6 +2553,17 @@ pub const Host = struct {
                     logf(h.log, "webhost: {s}: {s}: redirect to a {d}-byte URL (the most is {d})", .{ tag, url, text.len, h.url_buf.len });
                     return .{ .refused = .bad_url };
                 }
+                // An https try sent back over http to the host it was
+                // made for is a site without working HTTPS (Chrome's loop
+                // rule): the http URL, as it was asked for.
+                if (trying and std.ascii.startsWithIgnoreCase(text, "http://") and
+                    std.ascii.eqlIgnoreCase(web.https_first.hostOf(text), web.https_first.hostOf(h.plain_buf[0..h.plain_len])))
+                {
+                    url = h.fallBack(c, tag, url, &trying, &fell, "it redirects back to http");
+                    continue;
+                }
+                trying = false;
+                fell = false;
                 @memcpy(h.url_buf[0..text.len], text);
                 url = h.url_buf[0..text.len];
                 // A redirected POST is followed as a GET, as browsers do.
@@ -2494,6 +2619,55 @@ pub const Host = struct {
             if (closed and res.framing == .chunked) res.done = rest.len == 0;
             return .{ .opened = .{ .status = head.status, .url = url, .ct = http.headerValue(head.headers, "content-type") orelse "" } };
         }
+    }
+
+    /// An https try failed for a reason a site without HTTPS gives: say
+    /// so in the log, remember the host, leave it for the app, and go
+    /// back to the http URL in `plain_buf` — the same hop, never
+    /// upgraded again (`fell`).
+    fn fallBack(h: *Host, c: *Client, tag: []const u8, tried: []const u8, trying: *bool, fell: *bool, why: []const u8) []const u8 {
+        h.noteFallback(c, tag, tried, why);
+        trying.* = false;
+        fell.* = true;
+        @memcpy(h.url_buf[0..h.plain_len], h.plain_buf[0..h.plain_len]);
+        return h.url_buf[0..h.plain_len];
+    }
+
+    /// The fallback's word: the log line that says why, the host kept
+    /// for the session, the host left on the client for its app.
+    fn noteFallback(h: *Host, c: *Client, tag: []const u8, tried: []const u8, why: []const u8) void {
+        const plain = h.plain_buf[0..h.plain_len];
+        const host = web.https_first.hostOf(plain);
+        warnf(h.log, "webhost: {s}: {s} failed ({s}); loading {s} without HTTPS", .{ tag, tried, why, plain });
+        h.fell_back.add(host);
+        c.fallback_len = @min(host.len, c.fallback.len);
+        @memcpy(c.fallback[0..c.fallback_len], host[0..c.fallback_len]);
+    }
+
+    /// The browser's HTTPS mode for a page (its leaf's word), and
+    /// whether its next navigation is the user's explicit `http://`.
+    pub fn setHttpsMode(h: *Host, id: PageId, mode: web.https_first.Mode) void {
+        h.lock.acquire();
+        defer h.lock.release();
+        h.pages[id].client.https_mode = mode;
+    }
+
+    pub fn setExactNext(h: *Host, id: PageId, exact: bool) void {
+        h.lock.acquire();
+        defer h.lock.release();
+        h.pages[id].client.exact_next = exact;
+    }
+
+    /// The host a page's last navigation fell back to http for, taken
+    /// once (empty: none) into `out`.
+    pub fn takeFallback(h: *Host, id: PageId, out: []u8) []const u8 {
+        h.lock.acquire();
+        defer h.lock.release();
+        const c = &h.pages[id].client;
+        const n = @min(c.fallback_len, out.len);
+        @memcpy(out[0..n], c.fallback[0..n]);
+        c.fallback_len = 0;
+        return out[0..n];
     }
 
     fn open(h: *Host, id: PageId, off: u64, len: u64, flags: u64) void {
