@@ -1,0 +1,58 @@
+# Khmer: language name and everyday words
+ខ្មែរ
+ភាសាខ្មែរ
+កម្ពុជា
+សួស្តី
+អរគុណ
+ភ្នំពេញ
+ខ្ញុំ
+# coeng stacks
+ស្ត្រី
+ក្ស
+ក្សត្រ
+ស្ត
+ង្ក
+ន្ទ
+ប៉ុន្តែ
+# coeng ro (pre-base subscript ro)
+ក្រ
+ក្រុង
+ប្រទេស
+ស្រី
+ស្រុក
+ព្រះ
+ព្រឹក
+# coeng + coeng ro (ស + coeng ត + coeng រ)
+ស្ត្រ
+# pre-base vowels េ ែ ៃ
+កេ
+កែ
+កៃ
+ថ្ងៃ
+ពេលវេលា
+# split vowels ើ ៀ ឿ ោ ៅ
+កើ
+កៀ
+កឿ
+កោ
+កៅ
+ធ្វើ
+ទៀត
+រឿង
+សៅ
+កៅអី
+# robat (U+17CC)
+ធម៌
+សួគ៌
+# register shifters (៉ ៊) with vowels
+ម៉ោង
+ស៊ី
+ម៉ែ
+ប៊ិច
+# nikahit, reahmuk, bantoc, toandakhiat
+សំ
+ចាប់
+ពិត
+ពោធិ៍
+# Khmer digits
+១២៣

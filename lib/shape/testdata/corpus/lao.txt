@@ -1,0 +1,50 @@
+# Lao: language name and everyday words
+ລາວ
+ພາສາລາວ
+ສະບາຍດີ
+ຂອບໃຈ
+ວຽງຈັນ
+ປະເທດລາວ
+# sara am (U+0EB3), after a tone mark
+ນ້ຳ
+ທຳ
+ຄຳ
+ກຳລັງ
+# sara am decomposed: niggahita U+0ECD + sara aa U+0EB2 (compatibility form)
+ນໍາ
+# tone marks over upper vowels (upper vowel stored before tone)
+ປີ່
+ທີ່
+ນີ້
+ດື່ມ
+ພີ່
+ຕັ້ງ
+# tall consonants with upper vowels
+ປີ
+ຝົນ
+ຟ້າ
+# below vowels
+ຄຸນ
+ຄູ
+ສຸກ
+# ho-no and ho-mo ligature letters ໜ ໝ
+ໜ້າ
+ໝາ
+ໝູ
+# subscript lo (U+0EBC)
+ຫຼາຍ
+ຫຼວງ
+# leading vowels (stored before the consonant)
+ເດັກ
+ແມ່
+ໃໝ່
+ໄປ
+ໂຮງຮຽນ
+# mai kan, mai kon
+ກັນ
+ຄົນ
+# repetition mark, ellipsis
+ຕ່າງໆ
+ຯ
+# Lao digits
+໑໒໓

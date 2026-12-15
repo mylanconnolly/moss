@@ -1,0 +1,60 @@
+# Thai: language name and everyday words
+ไทย
+ภาษาไทย
+สวัสดี
+ขอบคุณ
+กรุงเทพมหานคร
+ประเทศไทย
+สวัสดีครับ
+# sara am (U+0E33), after a tone mark
+น้ำ
+ทำ
+คำ
+ซ้ำ
+ต่ำ
+กำลัง
+# sara am decomposed: nikhahit U+0E4D + sara aa U+0E32 (compatibility form)
+นํา
+# stacked tone marks over upper vowels (upper vowel stored before tone)
+ปี่
+ที่
+นี้
+ดื่ม
+ชื่อ
+พี่
+ตั้ง
+สั้น
+# tall consonants (ป ฝ ฟ ฬ) with upper vowels and tones
+ป่า
+ปี
+ฝน
+ฝั่ง
+ฟ้า
+ฟิล์ม
+ปิ่น
+ฬา
+# below vowels with ญ ฐ (descender removal)
+ญุ
+ฐุ
+กตัญญู
+# consonants with descenders ฎ ฏ, and below vowels
+ฎีกา
+ปฏิบัติ
+คุณ
+ครู
+# leading vowels (stored before the consonant)
+เด็ก
+แม่
+ใหม่
+ไม้
+โรงเรียน
+# mai taikhu, thanthakhat, mai yamok, paiyannoi
+ก็
+การ์ตูน
+ต่าง ๆ
+ฯลฯ
+# rare tone marks (mai tri, mai chattawa)
+จ๊ะ
+เก๋
+# Thai digits
+๑๒๓

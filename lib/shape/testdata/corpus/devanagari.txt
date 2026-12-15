@@ -1,0 +1,85 @@
+# Devanagari: language names and everyday words
+हिन्दी
+नमस्ते
+भारत
+धन्यवाद
+मराठी
+नेपाली
+संस्कृतम्
+पानी
+किताब
+# reph
+कर्म
+धर्म
+सूर्य
+पूर्व
+अर्थ
+र्क र्म
+वर्ष
+आशीर्वाद
+# reph with i-matra and anusvara on the same cluster
+कर्मों
+निर्मित
+# half forms and conjuncts
+क्ष त्र ज्ञ
+द्ध श्र ह्म
+क्त प्त स्थ
+न्द द्व ट्ट
+# conjunct words
+क्षमा
+पत्र
+ज्ञान
+शुद्ध
+श्रम
+ब्रह्म
+विद्यालय
+# explicit halant: ZWNJ (U+200C) after virama
+क्‌ष
+द्‌ध
+# half form requested: ZWJ (U+200D) after virama
+क्‍ष
+# i-matra reordering before a cluster
+कि
+स्त्रि
+स्त्री
+प्रिय
+स्थिति
+क्षिति
+# eyelash ra: ra + virama + ZWJ (U+200D)
+र्‍य
+# eyelash ra with RRA (U+0931), Marathi
+ऱ्या
+# nukta letters precomposed (U+0958 U+095B U+095E)
+क़ ज़ फ़
+# nukta letters decomposed (base + U+093C)
+क़ ज़ फ़
+ज़िंदगी
+# flap letters (ड़ ढ़, typed decomposed)
+पढ़ना
+लड़का
+# candrabindu, anusvara, visarga, om
+हँसना
+माँ
+अंग
+दुःख
+अतः
+ॐ
+# vocalic r and ra + u special forms
+कृष्ण
+हृदय
+रु रू
+द्रु
+# Marathi
+महाराष्ट्र
+बाळ
+# Nepali
+नेपाल
+# Sanskrit with long conjuncts
+कार्त्स्न्य
+तत्त्वम्
+ज्योत्स्ना
+उज्ज्वल
+द्वन्द्व
+लक्ष्म्यै
+आकाङ्क्षा
+ॐ नमः शिवाय।

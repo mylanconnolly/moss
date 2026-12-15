@@ -1,0 +1,74 @@
+# Bengali: language names and everyday words
+বাংলা
+অসমীয়া
+ধন্যবাদ
+ভারত
+বাংলাদেশ
+কলকাতা
+আমার সোনার বাংলা
+# ya-phala
+ব্যাংক
+ন্যায়
+বাক্য
+সত্য
+# ra-phala
+প্রথম
+গ্রাম
+ক্রমে
+শ্রী
+# reph
+কর্ম
+ধর্ম
+সূর্য
+পূর্ব
+# reph with ya-phala (ra + ZWJ U+200D + virama + ya: র‍্য as written in র‍্যাব)
+র‍্যাব
+# khanda ta
+ৎ
+হঠাৎ
+উৎসব
+বিদ্যুৎ
+# split vowels precomposed ো ৌ
+কো
+কৌ
+বোন
+মৌমাছি
+# split vowels decomposed (U+09C7 + U+09BE, U+09C7 + U+09D7)
+কো
+কৌ
+বোন
+# pre-base e / ai
+কে
+কৈ
+# i-matra before a cluster
+কি
+স্থিতি
+শিক্ষা
+স্ত্রী
+# conjuncts
+ক্ষ জ্ঞ ন্ত
+ক্ষমা
+জ্ঞান
+অন্ত
+স্ত্র
+ঙ্ক
+ঞ্চ
+ন্ধ
+ব্রাহ্মণ
+উজ্জ্বল
+# Assamese ৰ ৱ
+ৰ ৱ
+ভাৰত
+দেৱতা
+অসম
+# candrabindu, visarga
+চাঁদ
+দুঃখ
+# nukta letters precomposed (U+09DC U+09DD U+09DF)
+ড় ঢ় য়
+# nukta letters decomposed (base + U+09BC)
+ড় ঢ় য়
+পড়া
+বড়
+# Bengali digits
+১২৩

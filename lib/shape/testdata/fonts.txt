@@ -1,0 +1,28 @@
+# The faces the shaping tests read, one place: `key path`. Absent files
+# skip their runs (the test prints which). Repoint at assets/fonts/ once
+# the font set is vendored there.
+noto-sans /usr/share/fonts/noto/NotoSans-Regular.ttf
+plex-sans /usr/share/fonts/ibm-plex/IBM-Plex-Sans/fonts/complete/ttf/IBMPlexSans-Regular.ttf
+noto-hebrew /usr/share/fonts/noto/NotoSansHebrew-Regular.ttf
+plex-hebrew /usr/share/fonts/ibm-plex/IBM-Plex-Sans-Hebrew/fonts/complete/ttf/IBMPlexSansHebrew-Regular.ttf
+noto-arabic /usr/share/fonts/noto/NotoSansArabic-Regular.ttf
+noto-naskh /usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf
+noto-nastaliq /usr/share/fonts/noto/NotoNastaliqUrdu-Regular.ttf
+plex-arabic /usr/share/fonts/ibm-plex/IBM-Plex-Sans-Arabic/fonts/complete/ttf/IBMPlexSansArabic-Regular.ttf
+noto-devanagari /usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf
+plex-devanagari /usr/share/fonts/ibm-plex/IBM-Plex-Sans-Devanagari/fonts/complete/ttf/IBMPlexSansDevanagari-Regular.ttf
+noto-bengali /usr/share/fonts/noto/NotoSansBengali-Regular.ttf
+noto-gurmukhi /usr/share/fonts/noto/NotoSansGurmukhi-Regular.ttf
+noto-gujarati /usr/share/fonts/noto/NotoSansGujarati-Regular.ttf
+noto-oriya /usr/share/fonts/noto/NotoSansOriya-Regular.ttf
+noto-tamil /usr/share/fonts/noto/NotoSansTamil-Regular.ttf
+noto-telugu /usr/share/fonts/noto/NotoSansTelugu-Regular.ttf
+noto-kannada /usr/share/fonts/noto/NotoSansKannada-Regular.ttf
+noto-malayalam /usr/share/fonts/noto/NotoSansMalayalam-Regular.ttf
+noto-sinhala /usr/share/fonts/noto/NotoSansSinhala-Regular.ttf
+noto-meetei /usr/share/fonts/noto/NotoSansMeeteiMayek-Regular.ttf
+noto-thai /usr/share/fonts/noto/NotoSansThai-Regular.ttf
+plex-thai /usr/share/fonts/ibm-plex/IBM-Plex-Sans-Thai/fonts/complete/ttf/IBMPlexSansThai-Regular.ttf
+noto-lao /usr/share/fonts/noto/NotoSansLao-Regular.ttf
+noto-khmer /usr/share/fonts/noto/NotoSansKhmer-Regular.ttf
+noto-myanmar /usr/share/fonts/noto/NotoSansMyanmar-Regular.ttf

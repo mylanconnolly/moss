@@ -1,0 +1,55 @@
+# Gurmukhi: language name and everyday words
+ਪੰਜਾਬੀ
+ਸਤ ਸ੍ਰੀ ਅਕਾਲ
+ਧੰਨਵਾਦ
+ਗੁਰਮੁਖੀ
+ਪਾਣੀ
+ਘਰ
+ਪਿਆਰ
+ਕਿਤਾਬ
+ਕਿਹਾ
+ੴ ਸਤਿ ਨਾਮੁ
+# tippi
+ਪੰਜ
+ਮੁੰਡਾ
+ਸੰਤ
+ਕੁੰਜੀ
+# bindi
+ਮੈਂ
+ਹਾਂ
+ਸਾਂਝ
+ਨਹੀਂ
+ਗਾਂ
+# addak
+ਪੱਕਾ
+ਸੱਚ
+ਇੱਕ
+ਬੱਚਾ
+ਅੱਖ
+# subjoined ra (੍ਰ)
+ਪ੍ਰੇਮ
+ਪ੍ਰਕਾਸ਼
+ਕ੍ਰਿਪਾ
+ਸ੍ਰੀ
+# subjoined ha (੍ਹ)
+ਪੜ੍ਹਨਾ
+ਚੜ੍ਹਦਾ
+ਨ੍ਹੇਰਾ
+# subjoined va (੍ਵ)
+ਸ੍ਵਰ
+ਸ੍ਵਾਮੀ
+# udaat (U+0A51, rare)
+ਕੑ
+# yakash (U+0A75, rare)
+ਸੵ
+# nukta letters precomposed (U+0A36 U+0A59 U+0A5A U+0A5B U+0A5E U+0A33)
+ਸ਼ ਖ਼ ਗ਼ ਜ਼ ਫ਼ ਲ਼
+# nukta letters decomposed (base + U+0A3C)
+ਸ਼ ਖ਼ ਗ਼ ਜ਼ ਫ਼ ਲ਼
+# words with nukta letters
+ਸ਼ਬਦ
+ਜ਼ਿੰਦਗੀ
+ਖ਼ਬਰ
+ਫ਼ਾਰਸੀ
+# Gurmukhi digits
+੧੨੩

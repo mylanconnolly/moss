@@ -1,0 +1,45 @@
+# Kannada: language name and everyday words
+ಕನ್ನಡ
+ನಮಸ್ಕಾರ
+ಧನ್ಯವಾದಗಳು
+ಬೆಂಗಳೂರು
+ಕರ್ನಾಟಕ
+ಭಾರತ
+# reph (arkavattu)
+ಕರ್ಮ
+ಧರ್ಮ
+ಸೂರ್ಯ
+ಕಾರ್ಯ
+ಪೂರ್ವ
+ಅರ್ಥ
+# conjuncts and below-base forms
+ಕ್ಷ ಜ್ಞ ತ್ರ
+ಶ್ರೀ
+ಸ್ತ್ರೀ
+ಕ್ಷಮೆ
+ಜ್ಞಾನ
+ಪ್ರೀತಿ
+ವಿದ್ಯಾ
+ಅಕ್ಕ
+# vowel signs with subscripted consonants
+ಕ್ಕಿ
+ರಸ್ತೆ
+ಕ್ರೂರ
+ಸ್ತ್ರೀಯರು
+# two-part vowel signs precomposed
+ಕೀ ಕೇ ಕೈ ಕೊ ಕೋ ಕೌ
+# two-part vowel signs decomposed (U+0CBF + U+0CD5, U+0CC6 + U+0CD6, U+0CC6 + U+0CC2)
+ಕೀ
+ಕೈ
+ಕೊ
+# U+0CC6 + U+0CC2 + U+0CD5 (decomposed oo)
+ಕೋ
+# all vowel signs on one consonant
+ಕಿ ಕು ಕೂ ಕೃ ಕೆ
+# anusvara, visarga
+ಸಂತೋಷ
+ದುಃಖ
+# explicit halant: ZWNJ (U+200C) after virama
+ಕ್‌ಷ
+# Kannada digits
+೧೨೩

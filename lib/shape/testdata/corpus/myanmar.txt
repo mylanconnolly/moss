@@ -1,0 +1,66 @@
+# Myanmar (Burmese): language name and everyday words
+မြန်မာဘာသာ
+မြန်မာ
+မင်္ဂလာပါ
+ကျေးဇူးတင်ပါတယ်
+ရန်ကုန်
+နေပြည်တော်
+# single medials ျ ြ ွ ှ
+ကျ
+ကြ
+ကွ
+မှ
+# medial combinations in Unicode order (ျ ြ before ွ before ှ)
+ကျွ
+ကြွ
+မျှ
+လွှ
+မြှ
+# words with medials
+ကျောင်း
+ကြက်
+ရွာ
+မှန်
+လျှာ
+ကျွန်တော်
+မြွေ
+မြှင့်
+ချွေး
+# kinzi (nga + asat + virama + consonant)
+မင်္ဂလာ
+သင်္ချိုင်း
+အင်္ဂလိပ်
+# asat
+ကိုယ်
+ပါတယ်
+# stacked consonants (virama U+1039)
+ဗုဒ္ဓ
+ကမ္ဘာ
+သတ္တဝါ
+မန္တလေး
+ပစ္စည်း
+# pre-base vowel ေ (stored after the consonant and medials)
+နေ
+ကြေး
+မေမေ
+# tall aa, dot below, visarga
+ပေါ့
+ဒေါ်
+သည်။
+# ZWNJ (U+200C) and ZWJ (U+200D) between syllables (format controls)
+မြန်‌မာ
+မြန်‍မာ
+# Shan: language name and words
+တႆး
+လိၵ်ႈတႆး
+ၵႂၢမ်းတႆး
+မႂ်ႇသုင်ၶႃႈ
+ၼမ်ႉ
+ႁိူၼ်း
+ၽူႈ
+# Shan letters
+ၵ ၶ ၷ ၸ ၺ ၼ ၽ ၾ ႁ
+# Shan tone marks ႇ ႈ ႉ ႊ on one syllable
+ၵႃႇ ၵႃႈ ၵႃႉ ၵႃႊ
+# Myanmar digits
+၁၂၃

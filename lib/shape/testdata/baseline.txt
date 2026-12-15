@@ -1,0 +1,9 @@
+# Runs of each corpus that agree exactly with hb-shape (glyphs, clusters,
+# positions): the shaping test fails if a run falls below its count.
+# Raise a count when the shaper improves; never lower one silently.
+latin-noto 34
+latin-plex 34
+cyrillic-noto 25
+greek-noto 21
+hebrew-noto 41
+hebrew-plex 41

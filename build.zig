@@ -1870,6 +1870,18 @@ pub fn build(b: *std.Build) void {
         b.step("ucdgen", "Regenerate lib/js/unicode.bin from tools/testdata/ucd (`-- bidi`: lib/bidi_tables.zig)").dependOn(&urun.step);
     }
 
+    // shapediff: the shaper against hb-shape's expected runs, printing
+    // what differs: `zig build shapediff -- [run-name-substring]`.
+    {
+        const slib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        const smod = b.createModule(.{ .root_source_file = b.path("tools/shapediff.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        smod.addImport("mosslib", slib);
+        const sexe = b.addExecutable(.{ .name = "shapediff", .root_module = smod });
+        const srun = b.addRunArtifact(sexe);
+        if (b.args) |args| srun.addArgs(args);
+        b.step("shapediff", "Compare the shaper with hb-shape's expected runs (lib/shape/testdata)").dependOn(&srun.step);
+    }
+
     // js: run JavaScript files on the host with the engine: `zig build js -- file.js`.
     {
         const jlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });

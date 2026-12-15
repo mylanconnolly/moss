@@ -1,0 +1,51 @@
+# Persian: language name and everyday words
+فارسی
+سلام
+ایران
+تهران
+کتاب
+دانشگاه
+زبان فارسی
+خداحافظ
+متشکرم
+# Persian letters پ چ ژ گ ک ی
+پدر
+چای
+ژاله
+گربه
+کوچک
+یک
+پیچ
+# ZWNJ (U+200C) inside words
+می‌خواهم
+نامه‌ها
+کتاب‌ها
+خانه‌ای
+می‌روم
+بی‌نهایت
+# same word typed without ZWNJ (joins through)
+میخواهم
+# non-joining letters mid-word
+درود
+آزاد
+روز
+ژرژ
+# lam-alef
+لاله
+فلات
+# Persian digits (U+06F0 block) with text
+۱۴۰۵ سال
+۱۲ دی
+۴۵۶
+# vowelled
+کِتاب
+دَرْس
+# ezafe: heh + hamza above (U+0654)
+خانهٔ من
+# tatweel
+گـل
+# yeh/kaf forms in isolation and final position
+ی ک گ پ چ ژ
+کی
+# ZWJ after a letter (initial form forced)
+گ‍

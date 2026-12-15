@@ -1,0 +1,45 @@
+# Tamil: language name and everyday words
+தமிழ்
+வணக்கம்
+நன்றி
+தமிழ்நாடு
+இந்தியா
+சென்னை
+அம்மா
+# pulli
+க் ங் ச்
+பள்ளி
+எழுத்து
+# split vowels precomposed ொ ோ ௌ
+கொ
+கோ
+கௌ
+பொருள்
+தோழர்
+கௌரவம்
+# split vowels decomposed (U+0BC6 + U+0BBE, U+0BC7 + U+0BBE, U+0BC6 + U+0BD7)
+கொ
+கோ
+கௌ
+பொருள்
+# pre-base e / ee / ai
+கெ கே கை
+தெரு
+வேலை
+# க்ஷ and ஸ்ரீ (with ஸ U+0BB8, and with ஶ U+0BB6)
+க்ஷ
+க்ஷேத்திரம்
+ஸ்ரீ
+ஶ்ரீ
+ஸ்ரீலங்கா
+# grantha letters
+ஜ ஷ ஸ ஹ
+ஜனவரி
+# i / ii / u / uu ligatures with consonants
+கி கீ கு கூ
+டி டீ
+ணு ணூ
+# aytham
+அஃது
+# Tamil digits
+௧௨௩

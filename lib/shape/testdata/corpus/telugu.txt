@@ -1,0 +1,42 @@
+# Telugu: language name and everyday words
+తెలుగు
+నమస్కారం
+ధన్యవాదాలు
+భారతదేశం
+హైదరాబాద్
+తెలంగాణ
+ఆంధ్ర
+# reph (ra + virama + consonant)
+కర్మ
+ధర్మం
+సూర్యుడు
+పూర్వం
+# conjuncts and subscript consonants
+క్ష జ్ఞ త్ర
+శ్ర
+స్త్రీ
+క్షమ
+జ్ఞానం
+ప్రేమ
+విద్య
+ద్వారం
+# vowel signs with subscripted consonants
+క్కి
+వస్తువు
+క్రొత్త
+బ్రతుకు
+స్త్రీలు
+# split vowel ai precomposed, then decomposed (U+0C46 + U+0C56)
+కై
+కై
+# all vowel signs on one consonant
+కి కీ కు కూ
+కె కే కొ కో కౌ
+# anusvara, visarga, candrabindu (arasunna)
+సంతోషం
+దుఃఖం
+వాఁడు
+# explicit halant: ZWNJ (U+200C) after virama
+క్‌ష
+# Telugu digits
+౧౨౩

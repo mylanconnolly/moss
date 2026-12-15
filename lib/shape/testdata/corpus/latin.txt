@@ -1,0 +1,41 @@
+# Latin: everyday words and language names
+hello world
+English
+Français
+Deutsch
+Español
+Português
+Polski
+Łódź Kraków
+Ærøskøbing
+Straße
+İstanbul ılık
+# precomposed vs decomposed: first precomposed, then base + U+0301 / U+0308
+café
+café
+naïve
+naïve
+Zoë Zoë
+# stacked combining marks (decomposed, canonical order)
+ä́
+ộ
+x̣̂́
+q̌́̀
+# Vietnamese stacked diacritics (precomposed)
+Tiếng Việt
+bệnh viện
+ở đây
+những người
+Hà Nội
+# Vietnamese decomposed (e + dot below U+0323 + circumflex U+0302)
+Việt
+# fi/fl/ffi/ffl ligature words
+office official
+affluent waffle
+flight difficult
+fjord afflict
+# kerning pairs
+AVATAR
+Type
+WAVE
+LT AV To Yo

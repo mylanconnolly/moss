@@ -1,0 +1,51 @@
+# Oriya (Odia): language name (as on Wikipedia: ଡ + nukta U+0B3C) and everyday words
+ଓଡ଼ିଆ
+ଓଡ଼ିଶା
+ଧନ୍ୟବାଦ
+ନମସ୍କାର
+ଭାରତ
+ଭାଷା
+ପାଣି
+ମୁଁ
+ସମୟ
+# reph
+କର୍ମ
+ଧର୍ମ
+ସୂର୍ଯ୍ୟ
+ପୂର୍ବ
+# conjuncts and below-base forms
+କ୍ଷ ଜ୍ଞ ତ୍ର
+ଶ୍ର ଦ୍ଧ ନ୍ତ
+କ୍ଷମା
+ଜ୍ଞାନ
+ପ୍ରେମ
+ସ୍ତ୍ରୀ
+ଯୁକ୍ତ
+# ya-phala: virama + YYA (U+0B5F, common in real text), then virama + YA (U+0B2F)
+ବ୍ୟବସାୟ
+ବ୍ଯ
+# split vowels precomposed ୈ ୋ ୌ
+କୈ
+କୋ
+କୌ
+ଦୋଷ
+ଗୌରବ
+ଚୈତନ୍ୟ
+# split vowels decomposed (U+0B47 + U+0B56, U+0B47 + U+0B3E, U+0B47 + U+0B57)
+କୈ
+କୋ
+କୌ
+# pre-base e
+କେ
+# i-matra and cluster
+କି
+ଶିକ୍ଷା
+# nukta letters precomposed (U+0B5C U+0B5D), then decomposed (base + U+0B3C)
+ଡ଼ ଢ଼
+ଡ଼ ଢ଼
+# wa, anusvara, visarga
+ୱ
+ସଂସାର
+ଦୁଃଖ
+# Oriya digits
+୧୨୩

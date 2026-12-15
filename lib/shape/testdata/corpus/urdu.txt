@@ -1,0 +1,46 @@
+# Urdu: language name and everyday words
+اردو
+پاکستان
+شکریہ
+خوش آمدید
+کہاں
+کیا حال ہے
+السلام علیکم
+# retroflex letters ٹ ڈ ڑ
+ٹوپی
+ڈاکٹر
+گاڑی
+پہاڑ
+بڑا
+# noon ghunna ں
+میں
+ہیں
+نہیں
+ماں
+# bari ye ے
+ہے
+کے
+لے
+# do-chashmi he ھ vs gol he ہ
+بھائی
+کھانا
+گھر
+تھا
+ہم
+یہ
+# hamza forms
+گائے
+آئیے
+جرأت
+# lam-alef
+لاہور
+# ZWNJ (U+200C) inside a compound
+ٹیلی‌فون
+# Urdu digits (extended Arabic-Indic)
+۱۲۳
+# long joining chains (hard for nastaliq-style cursive)
+مستقبل
+بہتر
+تحقیقات
+# isolated Urdu letters
+ٹ ڈ ڑ ں ے ھ ہ

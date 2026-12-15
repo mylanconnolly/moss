@@ -1,0 +1,11 @@
+# Shaping comparison runs: `name font-key script direction corpus [language]`.
+# script is ISO 15924, direction ltr|rtl, corpus a file under corpus/,
+# language `OTTG:bcp47`: the OpenType language tag (`_` for a space) the
+# shaper gets, and the BCP 47 code hb-shape gets (e.g. URD_:ur).
+# Expected runs: expect/<name>.txt, made by tools/shape-expect.sh with hb-shape.
+latin-noto noto-sans Latn ltr latin.txt
+latin-plex plex-sans Latn ltr latin.txt
+cyrillic-noto noto-sans Cyrl ltr cyrillic.txt
+greek-noto noto-sans Grek ltr greek.txt
+hebrew-noto noto-hebrew Hebr rtl hebrew.txt
+hebrew-plex plex-hebrew Hebr rtl hebrew.txt

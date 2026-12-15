@@ -1,0 +1,46 @@
+# Meetei Mayek: language name and everyday words
+ꯃꯤꯇꯩ ꯂꯣꯟ
+ꯃꯤꯇꯩꯂꯣꯟ
+ꯃꯅꯤꯄꯨꯔ
+ꯈꯨꯔꯨꯃꯖꯔꯤ
+ꯊꯥꯒꯠꯆꯔꯤ
+ꯏꯃꯥ
+ꯏꯄꯥ
+ꯃꯆꯥ
+ꯑꯩ
+ꯅꯪ
+ꯌꯨꯝ
+ꯏꯁꯤꯡ
+ꯆꯥꯛ
+ꯂꯩꯕꯥꯛ
+ꯃꯇꯝ
+ꯂꯥꯏꯔꯤꯛ
+ꯁꯥꯟ
+ꯅꯨꯡꯁꯤ
+ꯁꯪꯒꯣꯝ
+# letters
+ꯀ ꯁ ꯂ ꯃ ꯄ ꯅ ꯆ ꯇ ꯈ
+ꯉ ꯊ ꯋ ꯌ ꯍ ꯎ ꯏ ꯐ ꯑ
+ꯒ ꯓ ꯔ ꯕ ꯖ ꯗ ꯘ ꯙ ꯚ
+# lonsum (final) letters
+ꯛ ꯜ ꯝ ꯞ ꯟ ꯠ ꯡ ꯢ
+ꯀꯛ ꯀꯜ ꯀꯝ ꯀꯞ
+ꯀꯟ ꯀꯠ ꯀꯡ ꯀꯢ
+# vowel signs on one consonant
+ꯀꯣ ꯀꯤ ꯀꯥ ꯀꯦ
+ꯀꯧ ꯀꯨ ꯀꯩ ꯀꯪ
+# apun iyek (virama U+ABED) conjuncts
+ꯀ꯭ꯔ
+ꯁ꯭ꯇ
+ꯄ꯭ꯔꯗꯦꯁ
+ꯁ꯭ꯀꯨꯜ
+ꯄ꯭ꯔ ꯇ꯭ꯔ ꯕ꯭ꯔ
+# apun iyek conjunct with a vowel sign
+ꯄ꯭ꯔꯤ
+ꯀ꯭ꯔꯣ
+# lum iyek tone mark (U+ABEC, rare)
+ꯂꯩ꯬
+# cheikhei (full stop)
+ꯑꯩ ꯆꯥꯛ ꯆꯥꯏ꯫
+# Meetei Mayek digits
+꯱꯲꯳

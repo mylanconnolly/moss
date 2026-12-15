@@ -1,0 +1,45 @@
+# Sinhala: language name and everyday words
+සිංහල
+ආයුබෝවන්
+ස්තූතියි
+කොළඹ
+අම්මා
+ලංකාව
+# Sri Lanka: sha + al-lakuna + ZWJ (U+200D) + ra + ii
+ශ්‍රී ලංකාව
+ශ්‍රී
+# al-lakuna (visible virama)
+ක් න්
+# rakaransaya: al-lakuna + ZWJ (U+200D) + ra
+ප්‍ර
+ප්‍රශ්නය
+ක්‍රමය
+# yansaya: al-lakuna + ZWJ (U+200D) + ya
+ක්‍ය
+වාක්‍යය
+විද්‍යාව
+# repaya: ra + al-lakuna + ZWJ (U+200D) + consonant
+ධර්‍මය
+කර්‍ම
+# touching letters: consonant + ZWJ (U+200D) + al-lakuna + consonant
+ක‍්ව
+ද‍්ධ
+බුද‍්ධ
+# split vowels precomposed ො ෝ ෞ
+කො කෝ කෞ
+බෝධි
+කෞතුක
+# split vowels decomposed (U+0DD9 + U+0DCF, + U+0DCA, U+0DD9 + U+0DDF)
+කො
+කෝ
+කෞ
+# ee decomposed (U+0DD9 + U+0DCA)
+කේ
+# pre-base e / ai
+කෙ කෛ
+# u / uu signs (special forms with ra)
+කු කූ රු රූ
+# vocalic r sign
+කෘ
+# anusvara
+සංස්කෘතිය

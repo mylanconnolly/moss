@@ -1,0 +1,56 @@
+# Hebrew: language name and everyday words
+עברית
+שלום
+תודה רבה
+ירושלים
+ספר
+בוקר טוב
+מה שלומך
+# final forms (ך ם ן ף ץ)
+מלך
+ארץ
+שמים
+אמן
+סוף
+# pointed text (niqqud)
+שָׁלוֹם
+בְּרֵאשִׁית
+אֱלֹהִים
+הָאָרֶץ
+יִשְׂרָאֵל
+מֶלֶךְ
+# shin dot vs sin dot
+שָׁמַיִם
+שָׂרָה
+עֲשָׂרָה
+# shin dot then qamats (typing order), then qamats then shin dot (canonical order)
+שָׁ
+שָׁ
+# dagesh
+בַּיִת
+סֻכָּה
+שַׁבָּת
+# dagesh then patah (typing order), then patah then dagesh (canonical order)
+בַּ
+בַּ
+# shin + dagesh + shin dot + vowel
+שִּׁ
+# holam male (vav + holam)
+טוֹב
+אוֹר
+# holam haser for vav (U+05BA)
+מִצְוֺת
+# hataf vowels
+חֲלוֹם
+אֳנִיָּה
+# cantillation (tipeha, munah, etnahta)
+בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים
+# meteg
+הָֽאָדָם
+# maqaf, geresh, gershayim
+כָּל־הָעָם
+צה״ל
+ג׳ירפה
+# Yiddish ligatures and pointed letters
+ײַ
+פֿון

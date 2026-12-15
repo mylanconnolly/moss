@@ -1,0 +1,53 @@
+# Malayalam: language name and everyday words
+മലയാളം
+നമസ്കാരം
+നന്ദി
+കേരളം
+ഇന്ത്യ
+തിരുവനന്തപുരം
+വെള്ളം
+എന്റെ
+# split vowels precomposed ൊ ോ ൌ
+കൊ കോ കൌ
+കൊച്ചി
+കോഴിക്കോട്
+കൌമാരം
+# split vowels decomposed (U+0D46 + U+0D3E, U+0D47 + U+0D3E, U+0D46 + U+0D57)
+കൊ
+കോ
+കൌ
+# reformed au: au length mark only
+പൗരൻ
+# pre-base e / ee / ai
+കെ കേ കൈ
+# chillu letters (atomic, U+0D7A..U+0D7F)
+ൻ ർ ൽ ൾ ൺ
+അവൻ
+അവർ
+കാൽ
+അവൾ
+കൂൺ
+# chillu in old encoding: consonant + virama + ZWJ (U+200D)
+അവന്‍
+അവര്‍
+# conjuncts
+ക്ക ങ്ങ ന്ത
+ക്ഷ ജ്ഞ ത്ത
+മ്മ പ്പ ന്ന
+സ്ത്രീ
+# post-base ya, ra, va
+ക്യ ക്ര ക്വ
+പ്രകാശം
+വിദ്യ
+# dot reph (U+0D4E) before the consonant, old orthography
+കൎമ്മം
+ധൎമ്മം
+# reformed orthography: chillu r
+കർമ്മം
+ധർമ്മം
+# u / uu signs (ligated in old orthography, detached in reformed)
+കു കൂ തു രു
+# virama with ZWNJ (U+200C)
+ക്‌ക
+# Malayalam digits
+൧൨൩

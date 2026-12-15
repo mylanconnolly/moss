@@ -1,0 +1,33 @@
+# Cyrillic: language names
+Русский
+Українська
+Српски
+Беларуская
+Български
+Македонски
+Қазақ тілі
+# everyday words
+здравствуйте
+спасибо
+привіт
+ґанок їжак
+љубав њива
+џеп ћерка
+# stress marks: combining acute U+0301 after the stressed vowel
+мо́локо
+за́мок
+замо́к
+по́ле
+# ё precomposed, then е + U+0308
+ёлка
+ёлка
+# й precomposed, then и + U+0306
+йод
+йод
+# letters with localized forms (Serbian/Bulgarian italics)
+бгдпт
+# stacked marks on Cyrillic (decomposed)
+а́̈
+# kerning
+ТУТ ГАГ
+УДАР

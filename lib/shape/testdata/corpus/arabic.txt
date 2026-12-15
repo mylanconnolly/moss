@@ -1,0 +1,70 @@
+# Arabic: language name and everyday words
+العربية
+مرحبا
+شكرا
+السلام عليكم
+كتاب
+مدرسة
+القاهرة
+بسم الله الرحمن الرحيم
+# lam-alef ligatures
+لا
+لأ
+لإ
+لآ
+الآن
+سلام
+إسلام
+الأسد
+# fully vowelled (harakat)
+كَتَبَ
+مُحَمَّدٌ
+عَرَبِيٌّ
+اَلْعَرَبِيَّةُ
+بِسْمِ اللَّهِ
+# shadda with fatha / kasra / damma, tanwin
+شَدَّة
+مُدَرِّسٌ
+قُوَّةٌ
+رَبِّ
+# fatha before shadda (canonical order U+064E U+0651; typing order is shadda first)
+مُحَمَّدٌ
+# tatweel (kashida)
+كـتـاب
+ســلام
+مـحـمـد
+# non-joining letters mid-word (و ر د ذ ز ا)
+وردة
+دار
+زرزور
+مذاق
+رود
+# isolated letters
+ا ب ت ث ج ح خ
+د ذ ر ز س ش ص
+ض ط ظ ع غ ف ق
+ك ل م ن ه و ي
+# hamza forms
+سؤال
+بئر
+ماء
+مسؤول
+شيء
+# ta marbuta and alef maqsura
+مدينة
+على
+# Arabic-Indic digits with text
+١٢٣ كتاب
+سنة ٢٠٢٦
+# ZWJ after a letter (initial form), ZWJ before a letter (final form)
+ع‍
+‍ع
+# ZWJ on both sides (medial form)
+‍ه‍
+# ZWNJ breaking a join inside a word
+ع‌لم
+# Quranic text: alef wasla, superscript alef, small high marks
+ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَٰلَمِينَ
+بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
+ذَٰلِكَ ٱلْكِتَٰبُ لَا رَيْبَ ۛ فِيهِ ۛ
+مِنۢ بَعْدِ

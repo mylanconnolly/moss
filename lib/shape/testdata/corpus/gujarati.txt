@@ -1,0 +1,46 @@
+# Gujarati: language name and everyday words
+ગુજરાતી
+નમસ્તે
+આભાર
+ભારત
+અમદાવાદ
+ગુજરાત
+પાણી
+કમળ
+# reph
+કર્મ
+ધર્મ
+સૂર્ય
+પૂર્વ
+વર્ષ
+આશીર્વાદ
+# conjuncts
+ક્ષ જ્ઞ ત્ર
+શ્ર દ્ધ દ્ય
+ક્ષમા
+જ્ઞાન
+પત્ર
+વિદ્યા
+શ્રી
+સ્ત્રી
+શુદ્ધ
+# below-base ra and ra + u special forms
+પ્રેમ
+ક્રમ
+ટ્રેન
+દ્ર
+રુ રૂ
+હૃદય
+# i-matra reordering before a cluster
+કિ
+સ્થિતિ
+ક્ષિતિજ
+પ્રિય
+# explicit halant: ZWNJ (U+200C) after virama
+ક્‌ષ
+# anusvara, visarga
+અંગ
+હંસ
+દુઃખ
+# Gujarati digits
+૧૨૩

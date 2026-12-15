@@ -27,6 +27,8 @@ const std = @import("std");
 pub const font = @import("font.zig");
 pub const ot = @import("shape/ot.zig");
 pub const ucd = @import("shape/ucd.zig");
+/// The hb-shape comparison (tests and `zig build shapediff`).
+pub const corpus = @import("shape/corpus.zig");
 const arabic = @import("shape/arabic.zig");
 const indic = @import("shape/indic.zig");
 const sea = @import("shape/sea.zig");

@@ -1,0 +1,30 @@
+# Greek: language name and everyday words
+Ελληνικά
+καλημέρα
+ευχαριστώ
+Αθήνα
+ψυχή
+# final sigma
+λόγος
+σοφός
+# polytonic (precomposed)
+ἄνθρωπος
+ἀρχή
+Ὅμηρος
+ᾠδή
+τῷ λόγῳ
+ἐν ἀρχῇ ἦν ὁ λόγος
+# polytonic decomposed (epsilon + psili U+0313 + acute U+0301)
+ἔν
+# alpha + psili + perispomeni + ypogegrammeni, decomposed
+ᾆ
+# monotonic tonos precomposed vs alpha + U+0301
+ά ά
+# diaeresis with tonos
+ϊ ΐ Ϊ
+προϊόν
+# capitals with tonos
+Ά Έ Ή
+# kerning
+ΑΥΤΟ
+ΤΑΥΤΑ
