@@ -75,8 +75,8 @@ pub const ButtonStyle = struct {
 };
 
 /// A raised button: a rounded panel with a soft highlight along its top
-/// edge, an optional leading icon, a centred (or icon-led) label
-/// ellipsized to fit. Primary and danger give it semantic colour;
+/// edge, an optional leading icon, the icon and label centred as one
+/// group (an icon alone centred), the label ellipsized to fit. Primary and danger give it semantic colour;
 /// disabled keeps the shape and mutes the ink; focus thickens the
 /// outline in the focus colour — never the only cue, the label still
 /// says what it is; hover lifts the fill and a press sinks it.
@@ -100,10 +100,16 @@ pub fn button(b: Brush, r: Rect, label: []const u8, icon: ?icons.Icon, style: Bu
     const size = b.icon_px;
     const has_icon = icon != null and r.w >= size + 16 + (if (label.len > 0) b.width(label) + @as(usize, 8) else 0);
     const inset: usize = if (has_icon) size + 8 else 0;
-    if (has_icon) b.icon(icon.?, size, r.x + 8, r.y + (r.h -| size) / 2, ink);
-    const w = @min(b.width(label), r.w -| (inset + 16));
-    const x = if (has_icon) r.x + 8 + inset else r.x + (r.w -| w) / 2;
-    b.face.drawTrunc(b.canvas, x, r.y + (r.h -| b.line()) / 2, .ui, label, r.w -| (inset + 16), ink, bg);
+    // The icon, its gap and the label are one group, centred in the
+    // button as a label alone is. The icon sat 8 px from the left edge
+    // whatever the padding (`control.button_x` is 16): an icon with no
+    // label was 8 px left of centre, and an icon with a label had 8 px
+    // before it and 24 after (2026-12-15).
+    const room = r.w -| (inset + 16);
+    const w = @min(b.width(label), room);
+    const start = r.x + (r.w -| (inset + w)) / 2;
+    if (has_icon) b.icon(icon.?, size, if (label.len == 0) r.x + (r.w -| size) / 2 else start, r.y + (r.h -| size) / 2, ink);
+    b.face.drawTrunc(b.canvas, start + inset, r.y + (r.h -| b.line()) / 2, .ui, label, room, ink, bg);
 }
 
 pub const FieldStyle = struct {
@@ -1040,7 +1046,22 @@ test "a button with an icon leads with it and a narrow button drops it" {
     const b = bench.brush();
     const wide: Rect = .{ .x = 0, .y = 0, .w = 160, .h = 32 };
     button(b, wide, "Up", .up, .{});
-    try std.testing.expect(countColor(&bench.canvas, .{ .x = 8, .y = 6, .w = 20, .h = 20 }, b.pal.text) > 0); // icon ink at the left
+    // The icon, its gap and the label are one group centred in the box:
+    // the icon starts the group, and nothing is inked left of it.
+    const group = b.icon_px + 8 + b.width("Up");
+    const gx = (wide.w - group) / 2;
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = gx, .y = 6, .w = b.icon_px, .h = 20 }, b.pal.text) > 0);
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, .{ .x = 4, .y = 6, .w = gx - 6, .h = 20 }, b.pal.text));
+    // An icon alone is centred: as much ink left of the middle as right
+    // of it would be for a symmetric glyph; here, none outside the
+    // icon's centred box.
+    bench.canvas.fillAll(0x010101);
+    const solo = buttonSize(b, "", .refresh);
+    button(b, .{ .x = 0, .y = 0, .w = solo.w, .h = solo.h }, "", .refresh, .{});
+    const ix = (solo.w - b.icon_px) / 2;
+    try std.testing.expect(countColor(&bench.canvas, .{ .x = ix, .y = 0, .w = b.icon_px, .h = solo.h }, b.pal.text) > 0);
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, .{ .x = 3, .y = 3, .w = ix - 3, .h = solo.h - 6 }, b.pal.text));
+    try std.testing.expectEqual(@as(usize, 0), countColor(&bench.canvas, .{ .x = ix + b.icon_px, .y = 3, .w = solo.w - ix - b.icon_px - 3, .h = solo.h - 6 }, b.pal.text));
     bench.canvas.fillAll(0x010101);
     button(b, .{ .x = 0, .y = 0, .w = 30, .h = 32 }, "", .up, .{});
     // Too narrow for the icon: nothing but the panel is painted.
