@@ -48,3 +48,5 @@ thai-plex plex-thai Thai ltr thai.txt
 lao-noto noto-lao Laoo ltr lao.txt
 khmer-noto noto-khmer Khmr ltr khmer.txt
 stress-khmer-noto noto-khmer Khmr ltr stress-khmer.txt
+myanmar-noto noto-myanmar Mymr ltr myanmar.txt
+stress-myanmar-noto noto-myanmar Mymr ltr stress-myanmar.txt

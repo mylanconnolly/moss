@@ -46,3 +46,5 @@ thai-plex 49
 lao-noto 38
 khmer-noto 48
 stress-khmer-noto 160
+myanmar-noto 52
+stress-myanmar-noto 158

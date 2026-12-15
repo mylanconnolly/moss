@@ -1470,8 +1470,10 @@ fn attachMark(c: *Ctx, mark_anchor: [2]i32, base_anchor: [2]i32, j: usize) void 
 }
 
 /// Search back from the mark at the cursor for the glyph it sits on,
-/// skipping marks (whatever the lookup's own flags).
-fn findBase(c: *Ctx) ?usize {
+/// skipping marks (whatever the lookup's own flags). Of a multiple
+/// substitution's sequence the first glyph is the base, unless the
+/// subtable's base coverage (`cov`) names a later one itself.
+fn findBase(c: *Ctx, cov: []const u8) ?usize {
     const b = c.buf;
     var s = Skippy.init(c, b.idx, 1, false);
     s.lookup_props = @as(u32, @intCast(IGNORE_FLAGS & MARK));
@@ -1480,10 +1482,11 @@ fn findBase(c: *Ctx) ?usize {
         if (!s.prev()) return null;
         const j = s.i;
         const gi = b.info[j];
-        // Of a multiple substitution's sequence, attach to the first glyph.
         if (gi.props & MULTIPLIED != 0 and ligComp(gi) != 0 and j > 0) {
             const pv = b.info[j - 1];
-            if (pv.props & MARK == 0 and pv.props & MULTIPLIED != 0 and ligId(pv) == ligId(gi) and ligComp(pv) + 1 == ligComp(gi)) {
+            if (pv.props & MARK == 0 and pv.props & MULTIPLIED != 0 and ligId(pv) == ligId(gi) and ligComp(pv) + 1 == ligComp(gi) and
+                coverage(cov, gi.gid) == null)
+            {
                 s.num_items = 1;
                 continue;
             }
@@ -1496,7 +1499,7 @@ fn markBase(c: *Ctx, t: []const u8, g: u16) bool {
     if (rd16(t, 0) != 1) return false;
     const b = c.buf;
     const mi = coverage(at(t, rd16(t, 2)), g) orelse return false;
-    const j = findBase(c) orelse return false;
+    const j = findBase(c, at(t, rd16(t, 4))) orelse return false;
     const bi = coverage(at(t, rd16(t, 4)), b.info[j].gid) orelse return false;
     const ncls: usize = rd16(t, 6);
     const m = markRecord(at(t, rd16(t, 8)), mi) orelse return false;
@@ -1513,7 +1516,7 @@ fn markLig(c: *Ctx, t: []const u8, g: u16) bool {
     if (rd16(t, 0) != 1) return false;
     const b = c.buf;
     const mi = coverage(at(t, rd16(t, 2)), g) orelse return false;
-    const j = findBase(c) orelse return false;
+    const j = findBase(c, at(t, rd16(t, 4))) orelse return false;
     const li = coverage(at(t, rd16(t, 4)), b.info[j].gid) orelse return false;
     const ncls: usize = rd16(t, 6);
     const m = markRecord(at(t, rd16(t, 8)), mi) orelse return false;
