@@ -724,17 +724,14 @@ const Painter = struct {
     }
 
     /// How much of the pixel at (px_, py_) a rounded rect covers: exact
-    /// inside, a one-pixel feather across a corner's arc.
+    /// inside, a one-pixel feather across a corner's arc. The arcs are
+    /// asked first, also of a pixel whose centre is outside the rect: a
+    /// box ending at a fractional x (Google's pill button at 1829.3) had
+    /// its last, partly covered column filled at its whole height, a
+    /// faint line beside the pill (2026-12-15).
     fn roundCover(x: f64, y: f64, w: f64, h: f64, r: [4]f64, px_: f64, py_: f64) f64 {
         const cx = px_ + 0.5;
         const cy = py_ + 0.5;
-        if (cx < x or cy < y or cx > x + w or cy > y + h) {
-            // Partly covered edge pixels.
-            const ox = @max(0, @min(1, @min(cx - x + 0.5, x + w - cx + 0.5)));
-            const oy = @max(0, @min(1, @min(cy - y + 0.5, y + h - cy + 0.5)));
-            if (ox <= 0 or oy <= 0) return 0;
-            return ox * oy;
-        }
         const corners = [_][3]f64{ .{ x + r[0], y + r[0], r[0] }, .{ x + w - r[1], y + r[1], r[1] }, .{ x + w - r[2], y + h - r[2], r[2] }, .{ x + r[3], y + h - r[3], r[3] } };
         for (corners, 0..) |c, i| {
             if (c[2] <= 0) continue;
@@ -1473,6 +1470,35 @@ test "paint: a clipped repaint leaves the rows outside the clip alone" {
     try paint(l, &canvas, 0);
     for (px[0 .. w * (h / 2)]) |v| try std.testing.expectEqual(@as(u32, 0x123456), v);
     try std.testing.expectEqual(@as(u32, 0xabcdef), px[w * (h / 2) + 1]);
+}
+
+// Google's Sign in pill ended at x = 1829.3: its last column, a third
+// covered, was filled at the pill's whole height, corners and all.
+test "paint: a rounded box's partly covered last column keeps its corners" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='margin-left:10.3px;width:40px;height:20px;border-radius:10px;background:#000'></div>";
+    const w: usize = 80;
+    const h: usize = 30;
+    const doc = try html.parse(a, src, .{});
+    const env: style.Env = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    const sheets = try style.collectDocumentSheets(a, doc, env);
+    const styles = try a.create(style.Styles);
+    styles.* = try style.compute(a, doc, sheets, env);
+    var fixed: layout.FixedFonts = .{};
+    const l = try layout.layoutDocument(a, doc, styles, fixed.fonts(), @floatFromInt(w), @floatFromInt(h));
+    const px = try a.alloc(u32, w * h);
+    var canvas = Canvas.init(px.ptr, w, h);
+    try paint(l, &canvas, 0);
+    // Column 50 holds the right edge (50.3); in the top and bottom rows
+    // the arc is pixels away from it.
+    try std.testing.expectEqual(@as(u32, 0xffffff), px[50] & 0xffffff);
+    try std.testing.expectEqual(@as(u32, 0xffffff), px[19 * w + 50] & 0xffffff);
+    // Column 10 holds the left edge (10.3), the same.
+    try std.testing.expectEqual(@as(u32, 0xffffff), px[10] & 0xffffff);
+    // The middle row reaches it, partly.
+    try std.testing.expect(px[10 * w + 50] & 0xffffff != 0xffffff);
 }
 
 test "paint: the reftests, counted" {

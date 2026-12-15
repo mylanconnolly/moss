@@ -1221,7 +1221,18 @@ fn layoutBlockAt(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64)
         const avail = cb_w - (margins[3] orelse 0) - (margins[1] orelse 0) - extras;
         break :blk @max(min_c, @min(tw.max - extras, avail));
     } else null;
-    if (replaced_w orelse (if (resolveLA(st.width, cb_w)) |w| constrainWidth(b, if (st.box_sizing == .border_box) w - extras else w, cb_w) else null)) |cw| {
+    var fixed_w: ?f64 = replaced_w orelse (if (resolveLA(st.width, cb_w)) |w| constrainWidth(b, if (st.box_sizing == .border_box) w - extras else w, cb_w) else null);
+    if (fixed_w == null) {
+        // `width: auto` that min-width or max-width changes is solved
+        // again as that width (CSS 2.1 §10.4), so auto margins share
+        // what is left: Wikipedia's `max-width: 99.75rem; margin: 0
+        // auto` page sat at the left of a wide window under its
+        // centred header (2026-12-15).
+        const tentative = cb_w - (ml orelse 0) - (mr orelse 0) - extras;
+        const c = constrainWidth(b, tentative, cb_w);
+        if (@abs(c - tentative) > 0.001 and !(tentative < 0 and c == 0)) fixed_w = c;
+    }
+    if (fixed_w) |cw| {
         content_w = cw;
         const rest = cb_w - content_w - extras;
         if (ml == null and mr == null) {
@@ -2405,7 +2416,7 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
     }
     if (st.width == .px and !contents_only) {
         const w = if (st.box_sizing == .border_box) st.width.px else st.width.px + extras;
-        return .{ .min = w, .max = w };
+        return clampWidths(b, .{ .min = w, .max = w });
     }
     var min: f64 = 0;
     var max: f64 = 0;
@@ -2480,7 +2491,34 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
             max = @max(max, cw.max + cm);
         }
     }
-    return .{ .min = min + extras, .max = max + extras };
+    const w: Widths = .{ .min = min + extras, .max = max + extras };
+    return if (contents_only) w else clampWidths(b, w);
+}
+
+/// A box's contributions are its sizes under its own `min-width` and
+/// `max-width` (CSS Sizing 3, §5.1): Google's Sign in button is
+/// `min-width: 85px` over 72px of text, and the float holding it was
+/// sized 13px short of it, so the button wrapped under the apps grid
+/// (2026-12-15). Only lengths: a percentage of the width being found
+/// is cyclic, and behaves as its initial value here.
+fn clampWidths(b: *const Box, w: Widths) Widths {
+    const st = b.style;
+    // (Min and max widths on table cells are undefined in CSS 2.1 and
+    // browsers leave them out of the column widths.)
+    if (st.display == .table_cell) return w;
+    const extras = horizontalExtras(b);
+    var out = w;
+    if (st.max_width == .px) {
+        const hi = if (st.box_sizing == .border_box) @max(st.max_width.px, extras) else st.max_width.px + extras;
+        out.min = @min(out.min, hi);
+        out.max = @min(out.max, hi);
+    }
+    if (st.min_width == .px) {
+        const lo = if (st.box_sizing == .border_box) st.min_width.px else st.min_width.px + extras;
+        out.min = @max(out.min, lo);
+        out.max = @max(out.max, lo);
+    }
+    return out;
 }
 
 // ------------------------------------------------------ inline layout
@@ -2990,9 +3028,20 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
                 consumed += 1;
                 continue;
             }
+            // Before an atomic inline (or an ideograph) is a soft wrap
+            // opportunity when the white-space around it wraps; inline
+            // boxes opening just before it go to the next line with it.
+            if (pending.items.len > 0 and wrapsBefore(l, it)) {
+                var k = pending.items.len;
+                while (k > 0 and pending.items[k - 1].item.kind == .inline_open) k -= 1;
+                if (k > 0) last_break = k - 1;
+            }
             const fits = x - line_x + it.w <= avail + 0.001;
-            if (!fits and pending.items.len > 0 and (it.kind == .text or it.kind == .atomic or (it.kind == .space and it.no_break))) {
-                // Break at the last opportunity, or before this item.
+            if (!fits and pending.items.len > 0 and last_break != null and (it.kind == .text or it.kind == .atomic or (it.kind == .space and it.no_break))) {
+                // Break at the last opportunity. With none on the line
+                // the content overflows: `nowrap` text, a word split by
+                // markup and the atomics of a `nowrap` box stay on one
+                // line (they wrapped before each item until 2026-12-15).
                 if (last_break) |lb| {
                     // Inline boxes closing right after the break close on
                     // this line (else `<a>word </a>` spans to the line's
@@ -3007,7 +3056,7 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
                         if (pi.item.kind == .inline_open) try line_open.append(sa(l), pi.item.box);
                         if (pi.item.kind == .inline_close and line_open.items.len > 0) line_open.items.len -= 1;
                     }
-                } else break;
+                }
                 break;
             }
             if (!fits and pending.items.len == 0 and it.kind == .text) {
@@ -3021,7 +3070,8 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
             try pending.append(sa(l), .{ .item = it, .x = x, .item_index_after = consumed + 1 });
             x += it.w;
             if (it.kind == .space and !it.no_break) last_break = pending.items.len - 1;
-            if (it.kind == .text and endsWithCjk(it.text)) last_break = pending.items.len - 1;
+            if (it.kind == .text and !it.no_break and endsWithCjk(it.text)) last_break = pending.items.len - 1;
+            if (it.kind == .atomic and atomicWraps(l, it.box)) last_break = pending.items.len - 1;
             if (it.kind == .inline_open) try line_open.append(sa(l), it.box);
             if (it.kind == .inline_close) {
                 if (line_open.items.len > 0) line_open.items.len -= 1;
@@ -3259,6 +3309,33 @@ fn splitAncestorOffset(l: *const Layout, id: BoxId, cb_w: f64) [2]f64 {
         }
     }
     return off;
+}
+
+/// Whether the white-space around an atomic inline lets a line wrap
+/// beside it: its parent's (CSS Text 3 §5.1 gives the choice to the
+/// nearest common ancestor of the two sides; Google's Sign in button is
+/// `white-space: normal` inside a `nowrap` bar).
+fn atomicWraps(l: *const Layout, id: BoxId) bool {
+    const p = l.get(id).parent orelse return true;
+    const ws = l.get(p).style.white_space;
+    return ws != .nowrap and ws != .pre;
+}
+
+/// Whether a line may wrap just before this item: an atomic inline in
+/// wrapping white-space, or a word that starts with an ideograph.
+fn wrapsBefore(l: *const Layout, it: Item) bool {
+    return switch (it.kind) {
+        .atomic => atomicWraps(l, it.box),
+        .text => !it.no_break and startsWithCjk(it.text),
+        else => false,
+    };
+}
+
+fn startsWithCjk(text: []const u8) bool {
+    if (text.len == 0) return false;
+    const cl = ui.typeface.utf8Len(text[0]);
+    const cp = std.unicode.utf8Decode(text[0..@min(cl, text.len)]) catch return false;
+    return isCjk(cp);
 }
 
 fn endsWithCjk(text: []const u8) bool {
@@ -3973,10 +4050,15 @@ pub fn scrollExtent(l: *const Layout, id: BoxId) f64 {
 }
 
 /// How far a container can scroll: its extent past its padding box.
+/// Less than half a pixel is the arithmetic's, not the page's: summed
+/// fractional heights came 1e-14 past Wikipedia's Appearance panel
+/// (`overflow-y: auto`), whose thumb then filled its whole height, a
+/// grey bar beside it (2026-12-15).
 pub fn scrollMax(l: *const Layout, id: BoxId) f64 {
     const b = l.get(id);
     const inner = b.h - b.border[0] - b.border[2];
-    return @max(0, scrollExtent(l, id) - inner);
+    const over = scrollExtent(l, id) - inner;
+    return if (over < 0.5) 0 else over;
 }
 
 /// A box the painter renders as a layer of its own (a stacking
@@ -4233,6 +4315,48 @@ test "layout: center and align=center centre a narrower block, not only lines" {
     try std.testing.expectEqual(@as(f64, 450), boxOf(l, doc, "#a").x);
     // Plain `text-align: center` moves lines only.
     try std.testing.expectEqual(@as(f64, 0), boxOf(l, doc, "#n").x);
+}
+
+// Wikipedia's Appearance panel (2026-12-15): `overflow-y: auto` around
+// content exactly its height, summed in fractions where it was laid out
+// and measured where the grid moved it, scrolled by 1e-14 and showed a
+// thumb as tall as itself.
+test "layout: a container whose content fits but for rounding does not scroll" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div style='display:grid;grid-template-rows:110.05px auto'><div></div><div><div id=s style='overflow:hidden auto;width:248px'><nav><div style='height:30px;margin-bottom:32px'></div></nav></div></div></div><div id=t style='overflow:auto;height:20px'><div style='height:30px'></div></div>", 400);
+    var s: ?BoxId = null;
+    var t: ?BoxId = null;
+    for (0..l.boxes.len) |i| {
+        if (l.boxes.get(i) == boxOf(l, l.doc, "#s")) s = @intCast(i);
+        if (l.boxes.get(i) == boxOf(l, l.doc, "#t")) t = @intCast(i);
+    }
+    try std.testing.expectEqual(@as(f64, 0), scrollMax(l, s.?));
+    try std.testing.expectEqual(@as(f64, 10), scrollMax(l, t.?));
+}
+
+// Wikipedia in a wide window (2026-12-15): the page container, `max-width:
+// 99.75rem; margin: 0 auto`, sat at the left under its centred header —
+// the auto margins were taken as 0 before max-width cut the width.
+test "layout: auto margins centre a block that max-width narrows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div id=c style='max-width:500px;margin:0 auto;padding:0 20px;box-sizing:border-box'>x</div><div id=r style='max-width:300px;margin-left:auto'>y</div><div id=m style='max-width:300px;margin-left:10px'>z</div><div id=n style='min-width:600px;width:auto;margin:0 auto;padding-right:10px'>n</div><center><div id=w style='max-width:200px'>w</div></center>", 1000);
+    const doc = l.doc;
+    const c = boxOf(l, doc, "#c");
+    try std.testing.expectEqual(@as(f64, 500), c.w);
+    try std.testing.expectEqual(@as(f64, 250), c.x);
+    // One auto margin takes all that is left.
+    try std.testing.expectEqual(@as(f64, 700), boxOf(l, doc, "#r").x);
+    // None: the box stays at its left margin.
+    try std.testing.expectEqual(@as(f64, 10), boxOf(l, doc, "#m").x);
+    // A min-width under the container's width changes nothing.
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, doc, "#n").x);
+    try std.testing.expectEqual(@as(f64, 1000), boxOf(l, doc, "#n").w);
+    // Inside <center>, a width max-width gives is centred too.
+    try std.testing.expectEqual(@as(f64, 400), boxOf(l, doc, "#w").x);
 }
 
 // Wikipedia's globe (2026-09-23): an absolutely positioned picture took
@@ -4563,4 +4687,44 @@ test "layout: a column item's automatic minimum height is its content" {
     try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#c").h);
     // Not so for one that clips its overflow.
     try std.testing.expectEqual(@as(f64, 0), boxOf(l, l.doc, "#n").h);
+}
+
+// Google's bar: a float holding the apps grid and a Sign in button of
+// `min-width: 85px` was sized from the button's text alone, so the
+// button wrapped below and the grid rose out of the bar.
+test "layout: min-width and max-width bound a box's intrinsic widths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'><div id=f style='float:right;white-space:nowrap'><span id=g style='display:inline-block;width:40px;height:10px'></span><a id=b style='display:inline-block;min-width:85px;white-space:normal'>ab</a></div><div id=m style='float:left'><span style='display:inline-block;max-width:30px;padding:0 5px'>abcdefgh</span></div>", 400);
+    const f = boxOf(l, l.doc, "#f");
+    try std.testing.expectEqual(@as(f64, 125), f.w);
+    try std.testing.expectEqual(@as(f64, 400 - 125), f.x);
+    // The button sits on the grid's line, after it.
+    try std.testing.expectEqual(f.x + 40, boxOf(l, l.doc, "#b").x);
+    // max-width: 30px of content and 10px of padding.
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#m").w);
+}
+
+// A line with no wrap opportunity overflows: the engine broke before any
+// item that did not fit, so `nowrap` text wrapped at its spaces, a word
+// wrapped where markup split it, and Google's bar put its button under
+// the apps grid.
+test "layout: nowrap and a word split by markup do not wrap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'>" ++
+        "<div id=t style='width:50px;white-space:nowrap'>aaaa bbbb cccc</div>" ++
+        "<div id=w style='width:40px'>aaaa<b>bbbb</b> cc</div>" ++
+        "<div id=n style='width:50px;white-space:nowrap'><span id=n1 style='display:inline-block;width:40px;height:10px'></span><span id=n2 style='display:inline-block;width:40px;height:10px;white-space:normal'></span></div>" ++
+        "<div style='width:50px'><span id=o1 style='display:inline-block;width:40px;height:10px'></span><span id=o2 style='display:inline-block;width:40px;height:10px'></span></div>", 400);
+    try std.testing.expectEqual(@as(f64, 20), boxOf(l, l.doc, "#t").h);
+    // "aaaabbbb" overflows its line; the space after it is where it wraps.
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#w").h);
+    try std.testing.expectEqual(boxOf(l, l.doc, "#n1").y, boxOf(l, l.doc, "#n2").y);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#n2").x);
+    // In wrapping white-space an atomic inline may start a line.
+    try std.testing.expect(boxOf(l, l.doc, "#o2").y > boxOf(l, l.doc, "#o1").y);
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, l.doc, "#o2").x);
 }

@@ -17948,6 +17948,62 @@ indefinite heights, relative inline boxes moving their fragments and
 split-out blocks, `overflow-clip-margin`), and the run ends at 61/64,
 8/17 and 4/8 with each miss named.
 
+**Google's bar and Wikipedia's container, ours not theirs (2026-12-15).**
+Photographed on the board in a maximised 1920×1080 window (a page about
+1880 wide), three faults the user asked about — the site's or ours? All
+four causes were the engine's, each a CSS rule it did not follow;
+`webshot` with `WEBSHOT_AT`/`WEBSHOT_SUB` found the boxes, the cached
+sheets the rules, and each reduced to a few lines of HTML.
+
+- *Google's "•••" over Images* was the apps grid (`#gbwa`, an inline
+  SVG of nine dots), drawn 26 px above the page with its top two rows
+  off it. Its float (`.gb_2d .gb_1d { float: right }`, `nowrap`) holds
+  the grid and the Sign in button, `min-width: 85px` over 72 px of
+  text; the float's shrink-to-fit width came from the button's text,
+  as intrinsic widths never applied `min-width`/`max-width` (CSS Sizing
+  3 §5.1: a box's contributions are its size under its own limits). So
+  the float was 13 px short, the button wrapped under the grid, the
+  float grew 112 px tall, and the bar's `align-items: center` raised it.
+  `clampWidths` bounds the contributions by length limits (a percentage
+  of the width being found is cyclic, and table cells are left out, as
+  browsers do). The button should not have wrapped anyway: the line
+  breaker broke before any item that did not fit, opportunity or not,
+  so `white-space: nowrap` text wrapped at its spaces, a word split by
+  markup (`aaaa<b>bbbb</b>`) wrapped inside itself, and atomics in a
+  `nowrap` box wrapped between them. A line with no opportunity now
+  overflows; atomic inlines are opportunities on both sides when their
+  parent's white-space wraps (CSS Text 3 §5.1 gives the choice to the
+  nearest common ancestor — the button itself is `white-space: normal`),
+  and so is the start of an ideograph.
+- *The faint line right of Sign in* was the pill's own edge: it ended
+  at x = 1829.3, and `roundCover` answered a pixel whose centre lies
+  outside the rect with the straight-edge coverage before asking the
+  corner arcs, so the last column, a third covered, was painted at the
+  pill's whole height. The arcs are asked first now. (Fixing the wrap
+  moved the pill to a whole pixel, which hid it on this page; the test
+  pins the arithmetic.)
+- *Wikipedia's content outside the header's centred column* was
+  `.mw-page-container { max-width: 99.75rem; margin: 0 auto }`: for
+  `width: auto` the engine took the auto margins as 0, then cut the
+  width to `max-width`, and never solved the margins again (CSS 2.1
+  §10.4 says to run the rules again with `max-width` as the width).
+  The header is a flex item, centred by flexbox's auto margins, so the
+  two disagreed by 142 px at 1880 and agreed below 1596 + padding: the
+  "two faint rectangles" were the container's white over the body's
+  grey, and the tabs' and logo's x differed by the same 142. Since
+  stage 4, and hidden by every window narrower than a site's max width.
+- *The tall grey bar beside Appearance* was a scrollbar thumb as tall as
+  its box: `.vector-sticky-pinned-container` is `overflow-y: auto`, its
+  content exactly its height — summed where it was laid out (34.2 + 32)
+  and measured where the grid moved it (111.85 + 34.2 + 32 − 111.85),
+  1.4e-14 apart. `scrollMax` counts less than half a pixel as nothing.
+
+Tests: "min-width and max-width bound a box's intrinsic widths", "nowrap
+and a word split by markup do not wrap", "auto margins centre a block
+that max-width narrows", "a container whose content fits but for
+rounding does not scroll" (layout), "a rounded box's partly covered last
+column keeps its corners" (paint) — each fails without its fix.
+
 ## JavaScript
 
 The decision row "JavaScript" (2026-09-24) fixes the shape: `lib/js/` is

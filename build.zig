@@ -1833,7 +1833,7 @@ pub fn build(b: *std.Build) void {
     // resources cached under zig-out/webshot-cache.
     {
         const wlib = b.createModule(.{ .root_source_file = b.path("lib/lib.zig"), .target = host_target, .optimize = .ReleaseSafe });
-        const wmod = b.createModule(.{ .root_source_file = b.path("tools/webshot.zig"), .target = host_target, .optimize = .ReleaseSafe });
+        const wmod = b.createModule(.{ .root_source_file = b.path("tools/webshot.zig"), .target = host_target, .optimize = .ReleaseSafe, .link_libc = true });
         wmod.addImport("mosslib", wlib);
         const wexe = b.addExecutable(.{ .name = "webshot", .root_module = wmod });
         const wrun = b.addRunArtifact(wexe);
