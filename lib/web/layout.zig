@@ -17,7 +17,9 @@
 //! so the whole engine runs on the host. Coordinates are document
 //! pixels as `f64`; the painter rounds.
 //!
-//! Grid (Level 1's core) lays out too.
+//! Grid (Level 1's core) lays out too, and multi-column layout (laid
+//! out in one strip, then moved into balanced columns: see
+//! `layoutMulticol`).
 //!
 //! Not built (the arc's stage 9): subgrid, `position: sticky` beyond
 //! relative, merged collapsed table borders, bidi and complex shaping,
@@ -249,6 +251,13 @@ pub const Box = struct {
     first_baseline: ?f64 = null,
     last_baseline: ?f64 = null,
     laid_out: bool = false,
+    /// Broken across the columns of a multicol container: its geometry
+    /// above is the union of its fragments, which are its entries in
+    /// `Layout.column_pieces` (`columnPieces`).
+    col_split: bool = false,
+    /// A multicol container: its column rows (for the rules) are its
+    /// entries in `Layout.column_rows` (`columnRows`).
+    multicol: bool = false,
 
     pub fn contentX(b: *const Box) f64 {
         return b.x + b.border[3] + b.padding[3];
@@ -328,6 +337,11 @@ pub const Layout = struct {
     absolutes: std.ArrayList(Absolute) = .empty,
     /// Every float placed, in the coordinates of the document.
     floats: std.ArrayList(FloatRec) = .empty,
+    /// Multi-column layout's records (`layoutMulticol`): the fragments
+    /// of the boxes broken across columns, and every multicol
+    /// container's rows of columns.
+    column_pieces: std.ArrayList(ColumnPiece) = .empty,
+    column_rows: std.ArrayList(ColumnRow) = .empty,
     root_style: Computed = .{},
 
     pub fn box(l: *Layout, id: BoxId) *Box {
@@ -925,6 +939,8 @@ const Margin = struct {
 
 fn isBfcRoot(b: *const Box) bool {
     if (b.kind == .root or b.kind == .inline_block) return true;
+    // A multicol container (CSS Multicol 1 §2: it establishes one).
+    if (b.kind == .block and hasColumns(b)) return true;
     if (b.isOutOfFlow()) return true;
     if (b.style.overflow_x != .visible or b.style.overflow_y != .visible) return true;
     return b.style.display == .flow_root or b.style.display == .table or b.style.display == .table_cell or b.style.display == .grid or b.style.display == .inline_grid;
@@ -1313,6 +1329,8 @@ fn layoutBlockContents(l: *Layout, id: BoxId, bfc: *Bfc, cb_w: f64) Error!void {
         content_h = try layoutGridContents(l, id, cb_w);
     } else if (isFlexContainer(b)) {
         content_h = try layoutFlexContents(l, id, cb_w);
+    } else if (isMulticol(l, b)) {
+        content_h = try layoutMulticol(l, id, bfc);
     } else if (hasInlineContent(l, id)) {
         content_h = try layoutInlineContent(l, id, bfc);
     } else {
@@ -1411,6 +1429,567 @@ fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
     b.y = if (top) |t| cb_y + t + b.margin[0] else if (bottom != null) cb_y else cb_y + b.margin[0];
     try layoutBlockContents(l, id, &inner, cb_w);
     if (top == null and bottom != null) try moveBox(l, id, 0, cb_y + cb_h - bottom.? - b.margin[2] - l.get(id).h - l.get(id).y);
+}
+
+// ------------------------------------------------- multi-column layout
+//
+// CSS Multicol 1 by layout-then-translate: a multicol container's
+// content is laid out once, at the column width, in one tall strip;
+// the strip is cut into units a column break may fall between (a line,
+// or a box no break may enter) and the units are dealt into columns by
+// arithmetic on their positions — balancing tries column heights, not
+// layouts. Each unit is then moved into its column with `moveBox` (a
+// box) or `moveLine` (a line and its fragments), so every box, line and
+// fragment ends where it is painted and every reader of positions —
+// paint, hit testing, the cull inks, script geometry, find, focus —
+// agrees without knowing about columns. A box the walk entered and a
+// break cut (a `ul` whose items fill three columns) gets one fragment
+// per column in `Layout.column_pieces`, its own geometry the union of
+// them; the painter draws its background and borders per fragment.
+
+/// One fragment of a box broken across columns: its border box, as an
+/// offset from the box's own (the union of the fragments, so a later
+/// `moveBox` of anything above carries them), and which of its edges
+/// it has (`box-decoration-break: slice`).
+pub const ColumnPiece = struct { box: BoxId, dx: f64, dy: f64, w: f64, h: f64, first: bool, last: bool };
+
+/// One row of a multicol container's columns (one, or one before and
+/// after each spanner): the first column's top left as an offset from
+/// the container's border box, the columns' height, width and gap, and
+/// how many hold content (a rule is drawn between two that both do).
+pub const ColumnRow = struct { box: BoxId, dx: f64, dy: f64, h: f64, col_w: f64, gap: f64, count: u32 };
+
+fn hasColumns(b: *const Box) bool {
+    return b.style.column_count != null or b.style.column_width != null;
+}
+
+/// A block container with `column-count` or `column-width`: a multicol
+/// container. A table, flex or grid container, or a picture, is not.
+pub fn isMulticol(l: *const Layout, b: *const Box) bool {
+    if (!hasColumns(b)) return false;
+    if (b.kind != .block and b.kind != .inline_block) return false;
+    return !isReplacedBox(l, b) and !isTableBox(b) and !isFlexContainer(b) and !isGridContainer(b);
+}
+
+/// The fragments of a box broken across columns (empty for any other).
+pub fn columnPieces(l: *const Layout, id: BoxId) []const ColumnPiece {
+    if (!l.get(id).col_split) return &.{};
+    return recordsOf(ColumnPiece, l.column_pieces.items, id);
+}
+
+/// A multicol container's rows of columns.
+pub fn columnRows(l: *const Layout, id: BoxId) []const ColumnRow {
+    if (!l.get(id).multicol) return &.{};
+    return recordsOf(ColumnRow, l.column_rows.items, id);
+}
+
+/// A box's records: appended together, so one run of the list.
+fn recordsOf(comptime T: type, items: []const T, id: BoxId) []const T {
+    var i: usize = 0;
+    while (i < items.len and items[i].box != id) i += 1;
+    var j = i;
+    while (j < items.len and items[j].box == id) j += 1;
+    return items[i..j];
+}
+
+/// Whether a document point is in one of a broken box's fragments.
+fn inColumnPieces(l: *const Layout, id: BoxId, x: f64, y: f64) bool {
+    const b = l.get(id);
+    for (columnPieces(l, id)) |pc| {
+        const px = b.x + pc.dx;
+        const py = b.y + pc.dy;
+        if (x >= px and x < px + pc.w and y >= py and y < py + pc.h) return true;
+    }
+    return false;
+}
+
+/// The gap between columns: `normal` is 1em (§4.1); a percentage is of
+/// the content box's width.
+fn columnGap(st: *const Computed, content_w: f64) f64 {
+    if (st.column_gap_normal) return st.font_size;
+    return @max(0, resolveLP(st.column_gap, content_w));
+}
+
+/// The used column count and width (§3.4's pseudo-algorithm, for a
+/// definite available width): `column-width` is the least a column
+/// may be, `column-count` the most columns there may be.
+fn usedColumns(st: *const Computed, avail_in: f64, gap: f64) struct { n: u32, w: f64 } {
+    const avail = @max(0, avail_in);
+    if (st.column_width) |cw_in| {
+        const cw = @max(cw_in, 1);
+        var n: f64 = @max(1, @floor((avail + gap) / (cw + gap)));
+        if (st.column_count) |c| n = @min(n, @as(f64, @floatFromInt(c)));
+        return .{ .n = @intFromFloat(n), .w = @max(0, (avail + gap) / n - gap) };
+    }
+    const n = st.column_count orelse 1;
+    const nf: f64 = @floatFromInt(n);
+    return .{ .n = n, .w = @max(0, (avail - gap * (nf - 1)) / nf) };
+}
+
+/// A multicol container's intrinsic widths from its content's (the
+/// outline browsers share; the spec leaves it open): with a
+/// `column-width`, the content's minimum but no more than a column, and
+/// the columns at that width; with only a count, the content's sizes
+/// that many times over.
+fn multicolWidths(st: *const Computed, content: Widths) Widths {
+    const gap: f64 = if (st.column_gap_normal) st.font_size else switch (st.column_gap) {
+        .px => |x| x,
+        else => 0,
+    };
+    if (st.column_width) |cw| {
+        const n: f64 = if (st.column_count) |c| @floatFromInt(c) else 1;
+        const min = @min(content.min, cw);
+        return .{ .min = min, .max = @max(min, cw * n + gap * (n - 1)) };
+    }
+    const n: f64 = @floatFromInt(st.column_count orelse 1);
+    return .{ .min = content.min * n + gap * (n - 1), .max = content.max * n + gap * (n - 1) };
+}
+
+/// A unit of the strip no column break falls inside: a line of `owner`
+/// (`line` its index), or the box `owner` whole. `top` is where a column
+/// that begins with it begins — the top of the outermost box it is the
+/// first content of, so a break before an item carries the item's top
+/// edge along — and `bottom` where it ends.
+const ColUnit = struct {
+    top: f64,
+    bottom: f64,
+    owner: BoxId,
+    line: u32 = no_line,
+    /// A forced break before it (`break-before: column` or the previous
+    /// box's `break-after: column`).
+    forced: bool = false,
+    /// A break before it is to be avoided (`break-before`/`-after:
+    /// avoid`, or orphans and widows: two lines of a block each side).
+    avoid: bool = false,
+    /// The outermost `break-inside: avoid` box it is in (1-based index
+    /// into `ColFlat.groups`, 0 for none).
+    group: u32 = 0,
+};
+
+const no_line = std.math.maxInt(u32);
+
+/// A box the walk entered: its units, and its border box in the strip.
+const ColSpan = struct { box: BoxId, first: usize, last: usize, x: f64, y: f64, w: f64, h: f64 };
+
+/// The strip cut into units, and what the walk carries between them.
+const ColFlat = struct {
+    units: std.ArrayList(ColUnit) = .empty,
+    spans: std.ArrayList(ColSpan) = .empty,
+    /// The heights of the `break-inside: avoid` boxes entered.
+    groups: std.ArrayList(f64) = .empty,
+    lead: ?f64 = null,
+    forced: bool = false,
+    avoid: bool = false,
+    group: u32 = 0,
+};
+
+/// The orphans and widows a block keeps together (the initial `2`; the
+/// properties are not read).
+const col_orphans: u32 = 2;
+
+fn colEmit(l: *Layout, f: *ColFlat, unit: ColUnit) Error!void {
+    var u = unit;
+    if (f.lead) |ld| u.top = @min(u.top, ld);
+    u.forced = f.forced;
+    u.avoid = u.avoid or f.avoid;
+    u.group = f.group;
+    f.lead = null;
+    f.forced = false;
+    f.avoid = false;
+    try f.units.append(sa(l), u);
+}
+
+fn colFlattenLines(l: *Layout, f: *ColFlat, id: BoxId) Error!void {
+    const n: u32 = @intCast(l.get(id).lines.items.len);
+    for (0..n) |k| {
+        const ln = l.get(id).lines.items[k];
+        const kk: u32 = @intCast(k);
+        try colEmit(l, f, .{ .top = ln.y, .bottom = ln.y + ln.h, .owner = id, .line = kk, .avoid = kk > 0 and (kk < col_orphans or n - kk < col_orphans) });
+    }
+}
+
+/// Whether the walk may enter a box and break between what is in it: a
+/// plain block in the container's flow. A formatting context of its own
+/// (a float, an overflow box, a nested multicol, a table, flex or grid
+/// container), a picture, a layer or a sticky box is a unit whole.
+fn colBreakable(l: *const Layout, id: BoxId) bool {
+    const b = l.get(id);
+    if (b.kind != .block and b.kind != .anon_block) return false;
+    if (b.isOutOfFlow() or isBfcRoot(b) or hasColumns(b)) return false;
+    if (isReplacedBox(l, b) or isTableBox(b) or isFlexContainer(b) or isGridContainer(b)) return false;
+    const st = b.style;
+    return !isLayerBox(b) and !st.has_transform and st.position != .sticky;
+}
+
+fn colFlattenBlocks(l: *Layout, f: *ColFlat, children: []const BoxId) Error!void {
+    for (children) |c| {
+        const cb = l.get(c);
+        if (cb.isOutOfFlow()) continue; // floats: by where they are (`colFloats`)
+        const st = cb.style;
+        if (st.break_before == .column) f.forced = true;
+        if (st.break_before == .avoid or st.break_before == .avoid_column) f.avoid = true;
+        const start = f.units.items.len;
+        if (colBreakable(l, c)) {
+            const lead_was = f.lead;
+            if (f.lead == null) f.lead = cb.y;
+            const group_was = f.group;
+            if (f.group == 0 and (st.break_inside == .avoid or st.break_inside == .avoid_column)) {
+                try f.groups.append(sa(l), cb.h);
+                f.group = @intCast(f.groups.items.len);
+            }
+            if (hasInlineContent(l, c)) try colFlattenLines(l, f, c) else try colFlattenBlocks(l, f, l.get(c).children.items);
+            f.group = group_was;
+            if (f.units.items.len > start) {
+                try f.spans.append(sa(l), .{ .box = c, .first = start, .last = f.units.items.len - 1, .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h });
+            } else {
+                // Nothing in it to break between: a unit itself.
+                f.lead = lead_was;
+                try colEmit(l, f, .{ .top = cb.y, .bottom = cb.y + cb.h, .owner = c });
+            }
+        } else {
+            try colEmit(l, f, .{ .top = cb.y, .bottom = cb.y + cb.h, .owner = c });
+        }
+        if (st.break_after == .column) f.forced = true;
+        if (st.break_after == .avoid or st.break_after == .avoid_column) f.avoid = true;
+    }
+}
+
+const col_eps: f64 = 0.01;
+
+/// Whether the break before unit `j` is one to avoid at column height
+/// `c` (a `break-inside: avoid` box counts only while it fits a column).
+fn colAvoided(f: *const ColFlat, j: usize, c: f64) bool {
+    const u = f.units.items[j];
+    if (u.avoid) return true;
+    if (u.group != 0 and f.units.items[j - 1].group == u.group and f.groups.items[u.group - 1] <= c + col_eps) return true;
+    return false;
+}
+
+const ColFit = struct { cols: u32, stretch: f64 };
+
+/// Deal the units into columns `c` tall, filling each in turn: a unit
+/// that would end past its column's bottom starts the next column (at
+/// the latest break before it that is not to be avoided, else right
+/// before it) unless it is the column's first, which overflows. With
+/// `cols`, each unit's column; with `tops`, where each column begins in
+/// the strip. Returns the columns used and the least extra height that
+/// would have moved any break (what balancing adds next).
+fn colAssign(l: *Layout, f: *const ColFlat, run_top: f64, c: f64, cols: ?[]u32, tops: ?*std.ArrayList(f64)) Error!ColFit {
+    const units = f.units.items;
+    var col: u32 = 0;
+    var top = run_top;
+    var start: usize = 0;
+    var stretch = std.math.inf(f64);
+    if (tops) |t| try t.append(sa(l), top);
+    var i: usize = 0;
+    while (i < units.len) {
+        const u = units[i];
+        var brk: ?usize = null;
+        if (i > start and u.forced) {
+            brk = i;
+        } else if (u.bottom - top > c + col_eps) {
+            stretch = @min(stretch, u.bottom - top - c);
+            if (i > start) {
+                var j = i;
+                while (j > start and !units[j].forced and colAvoided(f, j, c)) j -= 1;
+                brk = if (j == start) i else j;
+            }
+        }
+        if (brk) |j| {
+            col += 1;
+            top = units[j].top;
+            start = j;
+            i = j;
+            if (tops) |t| try t.append(sa(l), top);
+            continue;
+        }
+        if (cols) |cs| cs[i] = col;
+        i += 1;
+    }
+    return .{ .cols = col + 1, .stretch = stretch };
+}
+
+/// The column height for a row: the cap itself when the columns fill in
+/// turn (`column-fill: auto` under a definite height), else the least
+/// height at which the content fits the columns — from the content over
+/// the count (and no less than its tallest unit), raised each round by
+/// the least stretch that moves a break, so a few rounds of arithmetic
+/// settle it — and never past the cap.
+fn colHeight(l: *Layout, f: *const ColFlat, run_top: f64, n: u32, cap: ?f64, fill_auto: bool) Error!f64 {
+    const units = f.units.items;
+    if (units.len == 0) return 0;
+    if (fill_auto) if (cap) |h| return @max(0, h);
+    var bottom = run_top;
+    var tallest: f64 = 0;
+    var forced: u32 = 1;
+    for (units, 0..) |u, i| {
+        bottom = @max(bottom, u.bottom);
+        tallest = @max(tallest, u.bottom - u.top);
+        if (i > 0 and u.forced) forced += 1;
+    }
+    const total = bottom - run_top;
+    const target = @max(n, forced);
+    var c = @max(total / @as(f64, @floatFromInt(n)), tallest);
+    var rounds: u32 = 0;
+    var fits = false;
+    while (rounds < 64) : (rounds += 1) {
+        if (cap) |h| if (c >= h) return @max(0, h);
+        const r = try colAssign(l, f, run_top, c, null, null);
+        if (r.cols <= target) {
+            fits = true;
+            break;
+        }
+        if (r.stretch == std.math.inf(f64)) break;
+        c += r.stretch;
+    }
+    if (!fits) {
+        // Not settled in 64 rounds: halve between it and the whole.
+        var lo = c;
+        var hi = @max(total, tallest);
+        for (0..30) |_| {
+            const mid = (lo + hi) / 2;
+            if ((try colAssign(l, f, run_top, mid, null, null)).cols <= target) hi = mid else lo = mid;
+        }
+        c = hi;
+    }
+    if (cap) |h| c = @min(c, h);
+    return @max(0, c);
+}
+
+/// Move a line of `owner` and its fragments (an atomic inline's box
+/// with its fragment) by `dx`, `dy`.
+fn moveLine(l: *Layout, owner: BoxId, idx: u32, dx: f64, dy: f64) Error!void {
+    if (dx == 0 and dy == 0) return;
+    const ln = &l.box(owner).lines.items[idx];
+    ln.x += dx;
+    ln.y += dy;
+    ln.baseline += dy;
+    for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
+        const fr = l.fragments.at(fi);
+        fr.x += dx;
+        fr.y += dy;
+        fr.baseline += dy;
+        if (fr.kind == .atomic) try moveBox(l, fr.box, dx, dy);
+    }
+}
+
+/// Forget the column records of a subtree about to be laid out again.
+fn forgetColumns(l: *Layout, id: BoxId) void {
+    if (l.column_pieces.items.len == 0 and l.column_rows.items.len == 0) return;
+    var i: usize = 0;
+    while (i < l.column_pieces.items.len) {
+        if (isDescendant(l, l.column_pieces.items[i].box, id)) {
+            l.box(l.column_pieces.items[i].box).col_split = false;
+            _ = l.column_pieces.orderedRemove(i);
+        } else i += 1;
+    }
+    i = 0;
+    while (i < l.column_rows.items.len) {
+        if (isDescendant(l, l.column_rows.items[i].box, id)) {
+            _ = l.column_rows.orderedRemove(i);
+        } else i += 1;
+    }
+}
+
+/// A float of the container's own formatting context, where the strip
+/// put it.
+const ColFloat = struct { box: BoxId, x: f64, y: f64 };
+
+/// What a row of columns is dealt with.
+const ColRowCtx = struct {
+    id: BoxId,
+    /// The content box's left edge and the row's top, final.
+    x0: f64,
+    base_y: f64,
+    /// Where the row's content starts and ends in the strip.
+    run_top: f64,
+    run_end: f64,
+    n: u32,
+    col_w: f64,
+    gap: f64,
+    cap: ?f64,
+    fill_auto: bool,
+    floats: []const ColFloat,
+};
+
+/// Deal one row's units into its columns and move everything there:
+/// the units, the boxes the walk entered (broken ones get fragments),
+/// and the container's floats by the column their top fell in. Returns
+/// the row's height.
+fn colRow(l: *Layout, f: *ColFlat, r: ColRowCtx) Error!f64 {
+    const c = try colHeight(l, f, r.run_top, r.n, r.cap, r.fill_auto);
+    const units = f.units.items;
+    const cols = try sa(l).alloc(u32, units.len);
+    var tops: std.ArrayList(f64) = .empty;
+    const fit = try colAssign(l, f, r.run_top, c, cols, &tops);
+    const pitch = r.col_w + r.gap;
+    for (units, 0..) |u, i| {
+        const k = cols[i];
+        const dx = @as(f64, @floatFromInt(k)) * pitch;
+        const dy = r.base_y - tops.items[k];
+        if (u.line == no_line) try moveBox(l, u.owner, dx, dy) else try moveLine(l, u.owner, u.line, dx, dy);
+    }
+    // The boxes entered: moved with their first unit's column, or, cut
+    // by a break, made one fragment per column they reach.
+    for (f.spans.items) |sp| {
+        const k0 = cols[sp.first];
+        const k1 = cols[sp.last];
+        const dx0 = @as(f64, @floatFromInt(k0)) * pitch;
+        const dy0 = r.base_y - tops.items[k0];
+        // A list item's outside marker beside block content is a line
+        // of its own, not a unit.
+        if (!hasInlineContent(l, sp.box)) for (0..l.get(sp.box).lines.items.len) |li| try moveLine(l, sp.box, @intCast(li), dx0, dy0);
+        const b = l.box(sp.box);
+        if (k0 == k1) {
+            b.x += dx0;
+            b.y += dy0;
+            if (b.first_baseline) |*fb| fb.* += dy0;
+            if (b.last_baseline) |*lb| lb.* += dy0;
+            continue;
+        }
+        const first = l.column_pieces.items.len;
+        var ux0 = std.math.inf(f64);
+        var uy0 = std.math.inf(f64);
+        var ux1 = -std.math.inf(f64);
+        var uy1 = -std.math.inf(f64);
+        var k = k0;
+        while (k <= k1) : (k += 1) {
+            const s0 = if (k == k0) sp.y else tops.items[k];
+            const s1 = if (k == k1) sp.y + sp.h else tops.items[k + 1];
+            const px = sp.x + @as(f64, @floatFromInt(k)) * pitch;
+            const py = s0 + r.base_y - tops.items[k];
+            const ph = @max(0, s1 - s0);
+            try l.column_pieces.append(l.a, .{ .box = sp.box, .dx = px, .dy = py, .w = sp.w, .h = ph, .first = k == k0, .last = k == k1 });
+            ux0 = @min(ux0, px);
+            uy0 = @min(uy0, py);
+            ux1 = @max(ux1, px + sp.w);
+            uy1 = @max(uy1, py + ph);
+        }
+        for (l.column_pieces.items[first..]) |*pc| {
+            pc.dx -= ux0;
+            pc.dy -= uy0;
+        }
+        b.x = ux0;
+        b.y = uy0;
+        b.w = ux1 - ux0;
+        b.h = uy1 - uy0;
+        b.col_split = true;
+        if (b.first_baseline) |*fb| fb.* += dy0;
+        if (b.last_baseline) |*lb| lb.* += r.base_y - tops.items[k1];
+    }
+    // The container's floats in this row, by the column their top is
+    // in — those a moved unit did not carry already.
+    for (r.floats) |fl| {
+        if (fl.y < r.run_top or fl.y >= r.run_end) continue;
+        const rec = for (l.floats.items) |rec| {
+            if (rec.box == fl.box) break rec;
+        } else continue;
+        if (rec.x != fl.x or rec.y != fl.y) continue;
+        var k: usize = 0;
+        while (k + 1 < tops.items.len and tops.items[k + 1] <= fl.y) k += 1;
+        try moveBox(l, fl.box, @as(f64, @floatFromInt(k)) * pitch, r.base_y - tops.items[k]);
+    }
+    if (units.len > 0) {
+        const cb = l.get(r.id);
+        try l.column_rows.append(l.a, .{ .box = r.id, .dx = r.x0 - cb.x, .dy = r.base_y - cb.y, .h = c, .col_w = r.col_w, .gap = r.gap, .count = fit.cols });
+    }
+    return c;
+}
+
+/// A multicol container's content: laid out in the strip at the column
+/// width, then dealt into rows of columns — one row, or one before and
+/// after each spanner (`column-span: all`, a child of the container,
+/// laid out again across the whole width). Returns the content height.
+fn layoutMulticol(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
+    forgetColumns(l, id);
+    const b = l.box(id);
+    const st = b.style;
+    const full_w = b.contentW();
+    const gap = columnGap(st, full_w);
+    const used = usedColumns(st, full_w, gap);
+    const x0 = b.contentX();
+    const y0 = b.contentY();
+    const inline_content = hasInlineContent(l, id);
+    // The strip: the content at the column width.
+    const saved_w = b.w;
+    b.w = used.w + horizontalExtras(b);
+    if (inline_content) {
+        _ = try layoutInlineContent(l, id, bfc);
+    } else {
+        _ = try layoutBlockChildren(l, id, bfc);
+    }
+    b.w = saved_w;
+    b.multicol = true;
+    const mark = l.scratch_fba.end_index;
+    defer l.scratch_fba.end_index = mark;
+    var floats: std.ArrayList(ColFloat) = .empty;
+    for (l.floats.items) |fl| if (fl.bfc == id) {
+        try floats.append(sa(l), .{ .box = fl.box, .x = fl.x, .y = fl.y });
+    };
+    // How tall the columns may be: a definite height (or max-height) caps
+    // them, and under `column-fill: auto` they fill to it in turn.
+    const parent_h: ?f64 = if (b.parent) |p| (if (l.get(p).style.height == .auto and l.get(p).kind != .root) null else l.get(p).contentH()) else null;
+    const bs_extra: f64 = if (st.box_sizing == .border_box) verticalExtras(b) else 0;
+    var cap: ?f64 = null;
+    if (st.height == .px or ((st.height == .percent or st.height == .calc) and parent_h != null)) cap = resolveLA(st.height, parent_h orelse 0).? - bs_extra;
+    switch (st.max_height) {
+        .none => {},
+        .px => |x| cap = @min(cap orelse x - bs_extra, x - bs_extra),
+        .percent, .calc => if (parent_h) |h| {
+            const m = (switch (st.max_height) {
+                .percent => |pc| h * pc / 100,
+                .calc => |cm| cm.of(h),
+                else => unreachable,
+            }) - bs_extra;
+            cap = @min(cap orelse m, m);
+        },
+    }
+    const fill_auto = st.column_fill == .auto;
+    var row: ColRowCtx = .{ .id = id, .x0 = x0, .base_y = y0, .run_top = y0, .run_end = std.math.inf(f64), .n = used.n, .col_w = used.w, .gap = gap, .cap = cap, .fill_auto = fill_auto, .floats = floats.items };
+    if (inline_content) {
+        var f: ColFlat = .{};
+        try colFlattenLines(l, &f, id);
+        const h = try colRow(l, &f, row);
+        const lines = l.get(id).lines.items;
+        if (lines.len > 0) {
+            l.box(id).first_baseline = lines[0].baseline;
+            l.box(id).last_baseline = lines[lines.len - 1].baseline;
+        }
+        return h;
+    }
+    const children = try sa(l).dupe(BoxId, l.get(id).children.items);
+    var cursor = y0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= children.len) : (i += 1) {
+        const spanner: ?BoxId = if (i < children.len) blk: {
+            const cb = l.get(children[i]);
+            break :blk if (cb.style.column_span == .all and cb.isBlockLevel() and !cb.isOutOfFlow()) children[i] else null;
+        } else null;
+        if (i < children.len and spanner == null) continue;
+        // A row: the children since the last spanner.
+        var f: ColFlat = .{};
+        try colFlattenBlocks(l, &f, children[start..i]);
+        row.base_y = cursor;
+        row.run_end = if (spanner) |s| l.get(s).y - l.get(s).margin[0] else std.math.inf(f64);
+        // Only the last row fills to the height; the rows before a
+        // spanner balance.
+        row.cap = if (spanner == null) (if (cap) |h| h - (cursor - y0) else null) else null;
+        row.fill_auto = spanner == null and fill_auto;
+        cursor += try colRow(l, &f, row);
+        const s = spanner orelse break;
+        // The spanner, across the whole width below the row.
+        const sb = l.box(s);
+        const strip_after = sb.y - sb.rel_dy + sb.h + sb.margin[2];
+        try purgeSubtree(l, s);
+        const mt = resolveEdges(l.box(s), full_w)[0] orelse 0;
+        try layoutBlockAt(l, s, bfc, x0, cursor + mt, full_w);
+        const laid = l.get(s);
+        cursor = laid.y - laid.rel_dy + laid.h + laid.margin[2];
+        row.run_top = strip_after;
+        start = i + 1;
+    }
+    return cursor - y0;
 }
 
 // -------------------------------------------------------------- grid
@@ -2498,6 +3077,11 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
             min = @max(min, cw.min + cm);
             max = @max(max, cw.max + cm);
         }
+    }
+    if (isMulticol(l, b)) {
+        const mw = multicolWidths(st, .{ .min = min, .max = max });
+        min = mw.min;
+        max = mw.max;
     }
     const w: Widths = .{ .min = min + extras, .max = max + extras };
     return if (contents_only) w else clampWidths(b, w);
@@ -4238,6 +4822,9 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
             const id: BoxId = @intCast(base + k);
             const yy = (if (inFixed(l, id)) y - scroll_y else y) - flowOffset(l, id, scroll_y);
             if (!(yy >= b.y and yy < b.y + b.h)) continue;
+            // A box broken across columns is where its fragments are, not
+            // the gaps of the union around them.
+            if (b.col_split and !inColumnPieces(l, id, x, yy)) continue;
             if (!hittable(l, id, x, y, scroll_y)) continue;
             const depth = boxDepth(l, id);
             if (best == null or depth >= best_depth) {
@@ -4363,6 +4950,225 @@ test "layout: a float's clear puts it below the earlier floats" {
     try std.testing.expect(boxOf(l, doc, "#n").y < 20);
     // `clear: both` clears the left floats as well.
     try std.testing.expectEqual(@as(f64, 85), boxOf(l, doc, "#c").y);
+}
+
+// ------------------------------------------------- multi-column layout
+
+fn expectNear(want: f64, got: f64) !void {
+    try std.testing.expectApproxEqAbs(want, got, 0.01);
+}
+
+const h20 = "<div style='height:20px'></div>";
+
+// Wikipedia's portal (2026-12-15): the language list is a `ul` with
+// `column-width: 11.2rem`; with no multicol layout it was one column
+// 9,000 px long.
+test "layout: multicol: the used count and width from column-count, column-width or both" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'>" ++
+        "<div id=m1 style='column-count:3;column-gap:20px'><div id=c1 style='height:20px'></div><div style='height:20px'></div><div id=c3 style='height:20px'></div><div style='height:20px'></div><div id=c5 style='height:20px'></div><div style='height:20px'></div></div>" ++
+        "<div id=m2 style='-webkit-column-width:100px;column-gap:20px'>" ++ h20 ++ h20 ++ h20 ++ "<div id=d4 style='height:20px'></div>" ++ h20 ++ h20 ++ "</div>" ++
+        "<div id=m3 style='columns:2 50px;column-gap:20px'>" ++ h20 ++ h20 ++ h20 ++ "<div id=e4 style='height:20px'></div>" ++ h20 ++ h20 ++ "</div>", 320);
+    const doc = l.doc;
+    // Three columns of (320 - 2×20) / 3, two items each.
+    try expectNear(93.333, boxOf(l, doc, "#c1").w);
+    try expectNear(113.333, boxOf(l, doc, "#c3").x);
+    try expectNear(0, boxOf(l, doc, "#c3").y);
+    try expectNear(226.667, boxOf(l, doc, "#c5").x);
+    try expectNear(40, boxOf(l, doc, "#m1").h);
+    // `column-width: 100px` fits two columns of 150 (the width is a
+    // minimum); `columns: 2 50px` would fit four, the count caps it.
+    try expectNear(170, boxOf(l, doc, "#d4").x);
+    try expectNear(40, boxOf(l, doc, "#d4").y);
+    try expectNear(60, boxOf(l, doc, "#m2").h);
+    try expectNear(170, boxOf(l, doc, "#e4").x);
+    try expectNear(100, boxOf(l, doc, "#e4").y);
+    try expectNear(150, boxOf(l, doc, "#e4").w);
+}
+
+test "layout: multicol: gap normal is 1em, and the rule's row records the columns with content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px'><div id=m style='column-count:3;column-rule:4px solid red'>" ++ h20 ++ "<div id=b style='height:20px'></div></div>", 320);
+    const doc = l.doc;
+    // (320 - 2×16) / 3 = 96: the second item heads the second column.
+    try expectNear(112, boxOf(l, doc, "#b").x);
+    try expectNear(0, boxOf(l, doc, "#b").y);
+    var id: BoxId = 0;
+    for (0..l.boxes.len) |i| if (l.boxes.get(i).node == boxOf(l, doc, "#m").node) {
+        id = @intCast(i);
+    };
+    const rows = columnRows(l, id);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    // Two of the three columns hold content: one rule.
+    try std.testing.expectEqual(@as(u32, 2), rows[0].count);
+    try expectNear(16, rows[0].gap);
+    try expectNear(96, rows[0].col_w);
+    try expectNear(20, rows[0].h);
+}
+
+test "layout: multicol: unequal items balance to the least height that fits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div id=m style='column-count:2;column-gap:0'><div style='height:10px'></div><div style='height:50px'></div><div id=u3 style='height:20px'></div><div id=u4 style='height:20px'></div><div style='height:10px'></div><div id=u6 style='height:30px'></div></div><p id=after style='margin:0;height:5px'></p>", 320);
+    const doc = l.doc;
+    // 140 over two columns: 70 leaves the third item over the first
+    // column's bottom and the last over the second's; 80 fits.
+    try expectNear(80, boxOf(l, doc, "#m").h);
+    try expectNear(0, boxOf(l, doc, "#u3").x);
+    try expectNear(60, boxOf(l, doc, "#u3").y);
+    try expectNear(160, boxOf(l, doc, "#u4").x);
+    try expectNear(0, boxOf(l, doc, "#u4").y);
+    try expectNear(30, boxOf(l, doc, "#u6").y);
+    // What follows the container follows its balanced height.
+    try expectNear(80, boxOf(l, doc, "#after").y);
+}
+
+test "layout: multicol: break-inside avoid keeps an item whole, forced breaks start a column" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = "<div style='height:20px'></div><div style='height:20px'></div><div id=b3 style='height:20px'></div>";
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'>" ++
+        "<div style='column-count:2;column-gap:0'><div style='height:30px'></div><div id=free>" ++ items ++ "</div><div style='height:30px'></div></div>" ++
+        "<div id=m style='column-count:2;column-gap:0'><div style='height:30px'></div><div id=kept style='page-break-inside:avoid'>" ++ items ++ "</div><div id=c style='height:30px'></div></div>" ++
+        "<div id=f style='column-count:3;column-gap:0'><div style='height:20px'></div><div id=fb style='break-before:column;height:20px'></div><div style='height:20px'></div><div id=fd style='height:20px'></div></div>", 320);
+    const doc = l.doc;
+    // Free to break: 70 tall, the item's last child heads column two.
+    try std.testing.expect(boxOf(l, doc, "#free").col_split);
+    try expectNear(160, boxOf(l, doc, "#b3").x);
+    try expectNear(0, boxOf(l, doc, "#b3").y);
+    // Kept whole: the item stays in column one, 90 tall, what follows
+    // heads column two.
+    const m = boxOf(l, doc, "#m");
+    try std.testing.expect(!boxOf(l, doc, "#kept").col_split);
+    try expectNear(90, m.h);
+    try expectNear(m.y + 30, boxOf(l, doc, "#kept").y);
+    try expectNear(0, boxOf(l, doc, "#kept").x);
+    try expectNear(160, boxOf(l, doc, "#c").x);
+    try expectNear(m.y, boxOf(l, doc, "#c").y);
+    // `break-before: column`: the second item heads column two, and the
+    // fourth goes on to the third at the balanced height of 40.
+    const f = boxOf(l, doc, "#f");
+    try expectNear(40, f.h);
+    try expectNear(106.667, boxOf(l, doc, "#fb").x);
+    try expectNear(f.y, boxOf(l, doc, "#fb").y);
+    try expectNear(213.333, boxOf(l, doc, "#fd").x);
+}
+
+test "layout: multicol: a constrained height overflows sideways, column-fill auto fills in turn" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const six = "<div style='height:20px'></div><div style='height:20px'></div><div style='height:20px'></div><div style='height:20px'></div><div class=five style='height:20px'></div><div class=six style='height:20px'></div>";
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div id=m style='column-count:2;column-gap:0;height:40px'>" ++ six ++ "</div><div id=n style='column-count:2;column-gap:0;height:100px;column-fill:auto'>" ++ six ++ "</div>", 320);
+    const doc = l.doc;
+    // 40 tall: three columns, the third outside the box to the right.
+    try expectNear(40, boxOf(l, doc, "#m").h);
+    try expectNear(320, boxOf(l, doc, "#m .five").x);
+    try expectNear(0, boxOf(l, doc, "#m .five").y);
+    // Filled in turn: five in the first column, the sixth heads the next.
+    try expectNear(0, boxOf(l, doc, "#n .five").x);
+    try expectNear(120, boxOf(l, doc, "#n .five").y);
+    try expectNear(160, boxOf(l, doc, "#n .six").x);
+    try expectNear(40, boxOf(l, doc, "#n .six").y);
+}
+
+test "layout: multicol: lines break between columns, a nested multicol is one unit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 19 cells of 8px a word, one word a line in a 160px column.
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'>" ++
+        "<div id=t style='column-count:2;column-gap:0'>aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbb ccccccccccccccccccc ddddddddddddddddddd</div>" ++
+        "<div id=o style='column-count:2;column-gap:0'><div style='height:20px'></div><div id=i style='column-count:2'><div style='height:20px'></div><div style='height:20px'></div><div id=i3 style='height:20px'></div><div style='height:20px'></div></div><div id=b style='height:20px'></div></div>", 320);
+    const doc = l.doc;
+    const t = boxOf(l, doc, "#t");
+    try std.testing.expectEqual(@as(usize, 4), t.lines.items.len);
+    try expectNear(40, t.h);
+    try expectNear(160, t.lines.items[2].x);
+    try expectNear(0, t.lines.items[2].y);
+    try expectNear(160, l.fragments.get(t.lines.items[3].first_frag).x);
+    // (The glyph cell sits 2px into its 20px line.)
+    try expectNear(22, l.fragments.get(t.lines.items[3].first_frag).y);
+    // The inner container is laid out in its own columns and moved whole.
+    const o = boxOf(l, doc, "#o");
+    const i = boxOf(l, doc, "#i");
+    try std.testing.expect(!i.col_split);
+    try expectNear(o.y + 20, i.y);
+    try expectNear(40, i.h);
+    // Its columns: (160 - 16) / 2 = 72 wide.
+    try expectNear(88, boxOf(l, doc, "#i3").x);
+    try expectNear(o.y + 20, boxOf(l, doc, "#i3").y);
+    try expectNear(160, boxOf(l, doc, "#b").x);
+    try expectNear(o.y, boxOf(l, doc, "#b").y);
+    try expectNear(60, o.h);
+}
+
+test "layout: multicol: hit testing and geometry in the second column, a broken list's fragments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'><div id=m style='column-count:2;column-gap:0'><ul id=u style='margin:0;padding:0;list-style:none'><li><a href=x1>aaaa</a><li><a href=x2>aaaa</a><li><a href=x3>aaaa</a><li id=l4><a href=x4>aaaa</a><li><a href=x5>aaaa</a></ul></div>", 320);
+    const doc = l.doc;
+    // Five lines balance at 60: three, then two.
+    const u = boxOf(l, doc, "#u");
+    try std.testing.expect(u.col_split);
+    // A script's rect for the list is the union of its fragments.
+    try expectNear(0, u.x);
+    try expectNear(0, u.y);
+    try expectNear(320, u.w);
+    try expectNear(60, u.h);
+    try expectNear(160, boxOf(l, doc, "#l4").x);
+    try expectNear(0, boxOf(l, doc, "#l4").y);
+    var uid: BoxId = 0;
+    for (0..l.boxes.len) |k| if (l.boxes.get(k).node == u.node) {
+        uid = @intCast(k);
+    };
+    const pieces = columnPieces(l, uid);
+    try std.testing.expectEqual(@as(usize, 2), pieces.len);
+    try expectNear(60, pieces[0].h);
+    try expectNear(160, pieces[1].dx);
+    try expectNear(40, pieces[1].h);
+    // The link in the second column is under the pointer there.
+    const hit = hitTest(l, 170, 30, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(doc.isHtml(hit, "a"));
+    try std.testing.expectEqualStrings("x5", doc.getAttr(hit, "href").?);
+    // Below the second column's two items the list is not: the
+    // container is hit, not the union around the list's fragments.
+    const below = hitTest(l, 200, 50, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("m", doc.getAttr(below, "id").?);
+}
+
+test "layout: multicol: a spanner splits the columns into rows above and below it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div id=m style='column-count:2;column-gap:0'><div style='height:20px'></div><div id=b style='height:20px'></div><h2 id=s style='column-span:all;margin:0;height:10px'></h2><div id=c style='height:20px'></div><div id=d style='height:20px'></div></div>", 320);
+    const doc = l.doc;
+    try expectNear(160, boxOf(l, doc, "#b").x);
+    try expectNear(0, boxOf(l, doc, "#b").y);
+    // The spanner across the whole width below the first row.
+    try expectNear(20, boxOf(l, doc, "#s").y);
+    try expectNear(320, boxOf(l, doc, "#s").w);
+    try expectNear(0, boxOf(l, doc, "#c").x);
+    try expectNear(30, boxOf(l, doc, "#c").y);
+    try expectNear(160, boxOf(l, doc, "#d").x);
+    try expectNear(30, boxOf(l, doc, "#d").y);
+    try expectNear(50, boxOf(l, doc, "#m").h);
+}
+
+test "layout: multicol: a shrink-to-fit parent takes the columns' intrinsic width" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The text is 72px at most: two columns and a 10px gap are 154.
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'><div id=f style='float:left'><div style='column-count:2;column-gap:10px'>aaaa bbbb</div></div>", 320);
+    try expectNear(154, boxOf(l, l.doc, "#f").w);
 }
 
 /// A stand-in picture provider: every `img` is a `w`×`h` bitmap.

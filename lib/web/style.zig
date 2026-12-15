@@ -192,6 +192,15 @@ pub const BorderCollapse = enum { separate, collapse };
 pub const BackgroundRepeat = enum { repeat, repeat_x, repeat_y, no_repeat };
 pub const FillPaint = union(enum) { none, current, color: Color };
 
+/// Multi-column layout (CSS Multicol 1): how a column row is filled,
+/// whether a box spans every column, and the breaks of CSS
+/// Fragmentation 3 (`break-before`/`-after`/`-inside`; the legacy
+/// `page-break-*` and `-webkit-column-break-*` map onto them).
+pub const ColumnFill = enum { balance, auto, balance_all };
+pub const ColumnSpan = enum { none, all };
+pub const BreakBetween = enum { auto, avoid, avoid_page, page, left, right, recto, verso, avoid_column, column, always, all, avoid_region, region };
+pub const BreakInside = enum { auto, avoid, avoid_page, avoid_column, avoid_region };
+
 /// A gradient's colour stop: its colour and, when given, where it sits
 /// along the line (a fraction; percentages and lengths alike are taken
 /// against the line when painted).
@@ -282,6 +291,23 @@ pub const Computed = struct {
     order: i32 = 0,
     row_gap: LengthPercent = .{ .px = 0 },
     column_gap: LengthPercent = .{ .px = 0 },
+    /// `column-gap: normal`, the initial value: no gap between flex or
+    /// grid tracks, 1em between a multicol container's columns.
+    column_gap_normal: bool = true,
+    /// Multi-column layout: `column-count` and `column-width` (null is
+    /// `auto`; a block container with either is a multicol container),
+    /// the rule drawn in each gap, how the columns fill, and whether a
+    /// box spans them all.
+    column_count: ?u32 = null,
+    column_width: ?f64 = null,
+    column_rule_width: f64 = 3,
+    column_rule_style: BorderStyle = .none,
+    column_rule_color: ?Color = null, // null: currentcolor
+    column_fill: ColumnFill = .balance,
+    column_span: ColumnSpan = .none,
+    break_before: BreakBetween = .auto,
+    break_after: BreakBetween = .auto,
+    break_inside: BreakInside = .auto,
     /// Tables: the spacing between cells (horizontal, vertical) and
     /// whether adjacent borders collapse into one. Inherited.
     border_spacing_x: f64 = 0,
@@ -370,6 +396,14 @@ pub const Computed = struct {
         return switch (c.outline_style) {
             .none, .hidden => 0,
             else => c.outline_width,
+        };
+    }
+
+    /// The column rule's used width: zero unless its style draws.
+    pub fn columnRuleWidth(c: *const Computed) f64 {
+        return switch (c.column_rule_style) {
+            .none, .hidden => 0,
+            else => c.column_rule_width,
         };
     }
 
@@ -508,6 +542,16 @@ pub const Prop = enum {
     grid_column_end,
     justify_items,
     justify_self,
+    column_count,
+    column_width,
+    column_rule_width,
+    column_rule_style,
+    column_rule_color,
+    column_fill,
+    column_span,
+    break_before,
+    break_after,
+    break_inside,
 
     pub fn inherited(p: Prop) bool {
         return switch (p) {
@@ -1329,7 +1373,7 @@ fn expand(a: std.mem.Allocator, d: css.Declaration, decls: *std.ArrayList(Declar
     const eq = std.ascii.eqlIgnoreCase;
     // `-webkit-mask…` is `mask…`, as every engine now takes it; a
     // logical property is its physical one (left to right, top down).
-    const name = logicalToPhysical(if (std.ascii.startsWithIgnoreCase(d.name, "-webkit-mask")) d.name[8..] else d.name);
+    const name = columnAlias(logicalToPhysical(if (std.ascii.startsWithIgnoreCase(d.name, "-webkit-mask")) d.name[8..] else d.name));
     const vals = try nonWs(a, d.value);
     // A custom property: any value, even none, kept for `var()`.
     if (name.len > 2 and name[0] == '-' and name[1] == '-') {
@@ -1857,6 +1901,93 @@ fn expand(a: std.mem.Allocator, d: css.Declaration, decls: *std.ArrayList(Declar
         try push(a, decls, .column_gap, if (vals.len == 2) vals[1..2] else vals[0..1], d.important);
         return;
     }
+    if (eq(name, "columns")) return expandColumns(a, vals, d.important, decls);
+    if (eq(name, "column-rule")) return expandColumnRule(a, vals, d.important, decls);
+    if (legacyBreak(name)) |lb| {
+        // `page-break-*` and `-webkit-column-break-*`: one keyword, mapped
+        // onto `break-*` (CSS Fragmentation 3 §3.1's table).
+        if (vals.len != 1) return;
+        if (wideKeyword(vals) != null) return push(a, decls, lb.prop, vals, d.important);
+        const w = ident(vals[0]) orelse return;
+        const mapped: []const u8 = if (eq(w, "always")) (if (lb.column) "column" else "page") else if (eq(w, "avoid")) (if (lb.column) "avoid-column" else "avoid") else if (eq(w, "auto") or (!lb.column and (eq(w, "left") or eq(w, "right")))) w else return;
+        if (lb.prop == .break_inside and !eq(mapped, "auto") and !eq(mapped, "avoid") and !eq(mapped, "avoid-column")) return;
+        return push(a, decls, lb.prop, try single(a, .{ .token = .{ .ident = mapped } }), d.important);
+    }
+}
+
+/// `-webkit-column-*` and `-moz-column-*` (and `-…-columns`) are the
+/// unprefixed properties, as every engine takes them now — except the
+/// `-webkit-column-break-*` trio, whose values differ (`legacyBreak`).
+fn columnAlias(name: []const u8) []const u8 {
+    const sw = std.ascii.startsWithIgnoreCase;
+    for ([_][]const u8{ "-webkit-", "-moz-" }) |pre| {
+        if (!sw(name, pre)) continue;
+        const rest = name[pre.len..];
+        if (sw(rest, "column-break-")) return name;
+        if (sw(rest, "column-") or std.ascii.eqlIgnoreCase(rest, "columns")) return rest;
+    }
+    return name;
+}
+
+const LegacyBreak = struct { prop: Prop, column: bool };
+
+fn legacyBreak(name: []const u8) ?LegacyBreak {
+    const eq = std.ascii.eqlIgnoreCase;
+    const table = [_]struct { n: []const u8, lb: LegacyBreak }{
+        .{ .n = "page-break-before", .lb = .{ .prop = .break_before, .column = false } },
+        .{ .n = "page-break-after", .lb = .{ .prop = .break_after, .column = false } },
+        .{ .n = "page-break-inside", .lb = .{ .prop = .break_inside, .column = false } },
+        .{ .n = "-webkit-column-break-before", .lb = .{ .prop = .break_before, .column = true } },
+        .{ .n = "-webkit-column-break-after", .lb = .{ .prop = .break_after, .column = true } },
+        .{ .n = "-webkit-column-break-inside", .lb = .{ .prop = .break_inside, .column = true } },
+    };
+    for (table) |t| if (eq(name, t.n)) return t.lb;
+    return null;
+}
+
+/// `columns: [column-width] [column-count]`, either order, `auto` for
+/// either; what it does not give is `auto`.
+fn expandColumns(a: std.mem.Allocator, vals: []const css.Value, important: bool, decls: *std.ArrayList(Declaration)) Error!void {
+    if (wideKeyword(vals) != null) {
+        for ([_]Prop{ .column_width, .column_count }) |p| try push(a, decls, p, vals, important);
+        return;
+    }
+    if (vals.len == 0 or vals.len > 2) return;
+    var width: ?css.Value = null;
+    var count: ?css.Value = null;
+    for (vals) |v| {
+        if (ident(v)) |w| {
+            if (!std.ascii.eqlIgnoreCase(w, "auto")) return;
+        } else if (v == .token and v.token == .number and v.token.number.value != 0) {
+            if (count != null) return;
+            count = v;
+        } else {
+            if (width != null or lengthPx(v, 16, .{ .width = 0, .height = 0 }) == null) return;
+            width = v;
+        }
+    }
+    try push(a, decls, .column_width, if (width) |w| try single(a, w) else &.{}, important);
+    try push(a, decls, .column_count, if (count) |c| try single(a, c) else &.{}, important);
+}
+
+/// `column-rule: [width] [style] [color]`, any order, as `outline`.
+fn expandColumnRule(a: std.mem.Allocator, vals: []const css.Value, important: bool, decls: *std.ArrayList(Declaration)) Error!void {
+    const props = [_]Prop{ .column_rule_width, .column_rule_style, .column_rule_color };
+    if (wideKeyword(vals) != null) {
+        for (props) |p| try push(a, decls, p, vals, important);
+        return;
+    }
+    var got: [3]?css.Value = .{ null, null, null };
+    for (vals) |v| {
+        if (got[1] == null and borderStyleOf(v) != null) {
+            got[1] = v;
+        } else if (got[2] == null and color.parseValue(v) != null) {
+            got[2] = v;
+        } else if (got[0] == null and borderWidthOf(v, 16, .{ .width = 0, .height = 0 }) != null) {
+            got[0] = v;
+        } else return;
+    }
+    for (props, got) |p, g| try push(a, decls, p, if (g) |v| try single(a, v) else &.{}, important);
 }
 
 /// A `url()` in either spelling: the tokenizer's url token, or the
@@ -3710,7 +3841,20 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         .flex_basis => out.flex_basis = from.flex_basis,
         .order => out.order = from.order,
         .row_gap => out.row_gap = from.row_gap,
-        .column_gap => out.column_gap = from.column_gap,
+        .column_gap => {
+            out.column_gap = from.column_gap;
+            out.column_gap_normal = from.column_gap_normal;
+        },
+        .column_count => out.column_count = from.column_count,
+        .column_width => out.column_width = from.column_width,
+        .column_rule_width => out.column_rule_width = from.column_rule_width,
+        .column_rule_style => out.column_rule_style = from.column_rule_style,
+        .column_rule_color => out.column_rule_color = from.column_rule_color,
+        .column_fill => out.column_fill = from.column_fill,
+        .column_span => out.column_span = from.column_span,
+        .break_before => out.break_before = from.break_before,
+        .break_after => out.break_after = from.break_after,
+        .break_inside => out.break_inside = from.break_inside,
         .border_spacing_x => out.border_spacing_x = from.border_spacing_x,
         .border_spacing_y => out.border_spacing_y = from.border_spacing_y,
         .border_collapse => out.border_collapse = from.border_collapse,
@@ -4468,9 +4612,49 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
         .justify_self => out.justify_self = keyword(AlignSelf, v) orelse return error.Invalid,
         .background_image, .background_size, .background_repeat, .background_attachment, .background_position_x, .background_position_y, .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => unreachable,
         .row_gap, .column_gap => {
-            const lp: LengthPercent = if (ident(v) != null and std.ascii.eqlIgnoreCase(ident(v).?, "normal")) .{ .px = 0 } else lengthPercent(v, font_size, env) orelse return error.Invalid;
-            if (p == .row_gap) out.row_gap = lp else out.column_gap = lp;
+            const normal = ident(v) != null and std.ascii.eqlIgnoreCase(ident(v).?, "normal");
+            const lp: LengthPercent = if (normal) .{ .px = 0 } else lengthPercent(v, font_size, env) orelse return error.Invalid;
+            if (p == .row_gap) out.row_gap = lp else {
+                out.column_gap = lp;
+                out.column_gap_normal = normal;
+            }
         },
+        .column_count => {
+            if (ident(v)) |w| {
+                if (!std.ascii.eqlIgnoreCase(w, "auto")) return error.Invalid;
+                out.column_count = null;
+                return true;
+            }
+            if (v != .token or v.token != .number or !v.token.number.integer or v.token.number.value < 1) return error.Invalid;
+            out.column_count = @intFromFloat(@min(v.token.number.value, 1000));
+        },
+        .column_width => {
+            if (ident(v)) |w| {
+                if (!std.ascii.eqlIgnoreCase(w, "auto")) return error.Invalid;
+                out.column_width = null;
+                return true;
+            }
+            const x = lengthPx(v, font_size, env) orelse return error.Invalid;
+            if (x < 0) return error.Invalid;
+            out.column_width = x;
+        },
+        .column_rule_width => out.column_rule_width = borderWidthOf(v, font_size, env) orelse return error.Invalid,
+        .column_rule_style => out.column_rule_style = borderStyleOf(v) orelse return error.Invalid,
+        .column_rule_color => out.column_rule_color = switch (color.parseValue(v) orelse return error.Invalid) {
+            .color => |c| c,
+            .current => null,
+        },
+        .column_fill => out.column_fill = keyword(ColumnFill, v) orelse return error.Invalid,
+        .column_span => out.column_span = keyword(ColumnSpan, v) orelse blk: {
+            // Level 2's `<integer>`: 1 is `none`, the only one there is.
+            if (v == .token and v.token == .number and v.token.number.integer and v.token.number.value == 1) break :blk .none;
+            return error.Invalid;
+        },
+        .break_before, .break_after => {
+            const k = keyword(BreakBetween, v) orelse return error.Invalid;
+            if (p == .break_before) out.break_before = k else out.break_after = k;
+        },
+        .break_inside => out.break_inside = keyword(BreakInside, v) orelse return error.Invalid,
         .z_index => {
             if (ident(v)) |w| {
                 if (!std.ascii.eqlIgnoreCase(w, "auto")) return error.Invalid;

@@ -18302,7 +18302,8 @@ so a bench with scripts on set both.)
   padding box of any ancestor that clips its overflow, with an absolute
   box escaping the clips between it and its containing block and a
   fixed one every clip, as the painter does. Clicked anywhere on the
-  button, the list opens (in one column: `column-width` is not built).
+  button, the list opens (in one column: `column-width` was not built
+  until "Multi-column layout", below).
 - *فارسی as boxes* (the ring's bottom-left link, `lang="fa"`, with its
   Extended Arabic-Indic digits): Persian in Arabic script. No face we
   ship covers it and there is no shaper; deferred in ROADMAP with the
@@ -18390,6 +18391,135 @@ dropped for a class no element had comes back when a script adds it"
 (style), and the `webpage` drill's step 7 (the portal fixture: sprite
 pixels drawn inside the page's limits, then a click whose script adds a
 class and the page growing), which fails on both faults.
+
+### Multi-column layout (as built, 2026-12-15)
+
+The portal's opened language list is `.langlist > ul { column-width:
+11.2rem }` with `break-inside: avoid` (and its legacy spellings) on
+every item; with no multicol layout it was one column 9,000 px long,
+where Firefox shows ten columns of links side by side. Wikipedia's
+articles put their reference lists in columns the same way
+(`.reflist { column-width: 30em }`, `columns: 2`). CSS Multicol 1 is
+built now, by laying out and then translating rather than by true
+fragmented layout.
+
+*The approach.* A multicol container (a block container with
+`column-count` or `column-width`; a table, flex or grid container is
+not one) is a formatting context root. `layoutMulticol` takes the
+used count and width from §3.4's pseudo-algorithm (`column-width` the
+least a column may be, `column-count` the most columns; the gap is
+`column-gap`, whose `normal` is 1em here and still 0 between flex and
+grid tracks — `Computed.column_gap_normal`), narrows the container to
+one column's width and lays its content out once, in one tall strip.
+Then it cuts the strip into *units* a column break may fall between: a
+line, or a box the walk does not enter (a float, an overflow box, a
+nested multicol, a table, flex or grid container, a picture, a layer,
+a sticky box). A plain block is entered and its contents become units;
+a unit's `top` is the top of the outermost box it is the first content
+of, so a break before a list item takes the item's top edge with it.
+Dealing the units into columns of a given height is arithmetic on
+their positions (`colAssign`): fill each column in turn, and when a
+unit would end past the bottom, start the next column at the latest
+earlier break that is not to be avoided (else right there; a unit at
+the top of a column that is too tall overflows its bottom). Balancing
+(`colHeight`) starts at the content over the count, no less than the
+tallest unit, and raises the height each round by the least stretch
+that would move any break — so it settles in a few rounds of
+arithmetic, with no layout repeated (64 rounds at most, then a
+halving search). A definite `height` or `max-height` caps the columns;
+`column-fill: auto` under one fills them in turn; content past the
+count makes more columns, off to the side. Then each unit is moved
+into its column — `moveBox` for a box, `moveLine` for a line with its
+fragments and the atomic inlines on it — and a float of the
+container's own context goes with the column its top is in.
+
+*The data.* Because the boxes, lines and fragments are moved, every
+reader of positions — paint, hit testing, the cull inks, the script's
+rects, find-in-page highlights, the focus ring, the band repaints —
+agrees with the columns without knowing about them. The one thing a
+move cannot say is a box the walk entered that a break cut (the `ul`
+itself, its items in three columns). Such a box gets one
+`ColumnPiece` per column it reaches in `Layout.column_pieces` (its
+border box in that column, as an offset from the box's own, and which
+edges it has), its own geometry becomes the union of the pieces, and
+`Box.col_split` says so. Offsets rather than positions, so a later
+`moveBox` of anything above (a float placed, an inline-block set on its
+line, relative positioning) carries them. The painter draws such a
+box's background and borders once per piece with the top edge on the
+first and the bottom on the last (`box-decoration-break: slice`), and
+its outline per piece; the hit test takes a point inside the union
+only where a piece is (the gap below a short last column falls to the
+container); a script's `getBoundingClientRect` is the union, as
+browsers give it. Each row of columns is a `ColumnRow` in
+`Layout.column_rows` (`Box.multicol`) for the rules: `column-rule`
+(width, style, colour, shorthand) is drawn in the middle of each gap
+between two columns that both hold content, the columns' height, over
+the container's background and under its content; the cull ink of the
+container covers them, overflow columns included. Nothing is copied
+per column; the records are a few per broken box.
+
+*Breaks.* `break-before`/`-after: column` force one; `avoid` and
+`avoid-column` there, `break-inside: avoid`/`avoid-column` (while the
+box fits a column; taller, it breaks), and orphans and widows (two
+lines each side, the initial value; the properties are not read) are
+avoided where the content allows. `page-break-*` and
+`-webkit-column-break-*` map onto `break-*` by Fragmentation 3's table
+(`always` is `page` or `column`), and `-webkit-`/`-moz-column-*` are
+the unprefixed properties. A page break forces nothing (there are no
+pages on screen).
+
+*Spanners.* `column-span: all` on a child of the container ends the row
+of columns above it: that row balances, the spanner is laid out again
+across the whole width below it, and the content after it is a new
+row. A spanner deeper than a child of the container spans nothing.
+
+*Intrinsic sizes.* A multicol container's minimum is its content's but
+no more than `column-width`, or with a count alone the content's
+minimum that many times with the gaps; its maximum is `column-width`
+(or the content's maximum) times the count, with the gaps — what
+Firefox does, so a shrink-to-fit parent holds the columns.
+
+*Limits.* A unit is never split: a box the walk does not enter (a
+nested multicol, a table, an overflow box, a float) taller than a
+column overflows that column rather than continuing in the next. A
+float stays in the column its top is in and may hang past its bottom.
+An absolutely positioned box keeps its containing block (one inside a
+broken box sees the union). A broken box's corners are not rounded
+and its background image is placed per piece. A box broken by columns
+has one client rect, not one per piece. Content in overflow columns
+widens nothing (the page has no horizontal scroll). The strip is laid
+out once, before any break is known, so a float narrows the lines
+beside it in the strip even when a break then sends those lines to the
+next column. A relayout
+of a subtree inside a multicol container that does not go through the
+container would lose its column; every relayout today starts at the
+container or above it.
+
+*Lesson.* The approach of laying out in a strip and moving is only as
+good as the moves are complete: a move must take a line's fragments
+and the atomic inlines on it, a broken box's records must be relative
+to something that moves with it, and the container's own floats are
+not inside any unit, so they need a pass of their own. Tests that
+compare a band repaint with a whole paint (`cull`, the mixed page now
+has a multicol list with a rule, a broken bordered list, an
+inline-block and `break-inside: avoid`) check that ink and paint agree
+on every one of them.
+
+Pictures: the portal at 1900 wide, dark, the list opened, before (one
+column) and after (ten); a reference list fixture of our own
+(`column-width: 30em` over an `ol`, `columns: 2` with a rule, a
+`break-inside: avoid` note and a spanner). Tests (each fails without
+the feature): the used count and width from each pair of properties,
+the gap and the rule's row, balancing unequal items, `break-inside:
+avoid` against a free break, a forced break, a constrained height
+overflowing sideways and `column-fill: auto`, lines broken between
+columns and a nested multicol moved whole, hit testing and a broken
+list's pieces and union, a spanner, a shrink-to-fit parent (layout);
+rules only between columns with content and a broken box's background
+per piece (paint); the `multicol` and `multicol-rule-span` reftests
+against hand-placed boxes; and the mixed page of the cull and scroll
+tests. A WPT `css-multicol` subset would have measured more; it is not
+fetched.
 
 ## JavaScript
 

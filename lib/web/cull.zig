@@ -130,6 +130,16 @@ fn own(l: *const Layout, id: BoxId, ink: []const Ink, loose: []const Ink, frags:
     // An outline is drawn outside it, by its width and offset.
     const o = 1 + outlineReach(b.style);
     if (b.kind != .inline_box and (b.laid_out or (b.w > 0 and b.h > 0))) r.add(b.x - o, b.y - o, b.x + b.w + o, b.y + b.h + o);
+    // A multicol container's rules, in its gaps as tall as its columns:
+    // columns that overflow its box sideways take theirs along. (A box
+    // broken across columns has the union of its fragments as its box.)
+    if (b.multicol) {
+        const rw = b.style.columnRuleWidth();
+        if (rw > 0) for (layout.columnRows(l, id)) |row| {
+            const x1 = b.x + row.dx + @as(f64, @floatFromInt(row.count)) * (row.col_w + row.gap);
+            r.add(b.x + row.dx - 1, b.y + row.dy - 1, x1 + rw + 1, b.y + row.dy + row.h + 1);
+        };
+    }
     var kids = Ink.empty;
     for (b.lines.items) |ln| {
         kids.add(ln.x - 1, ln.y - 1, ln.x + ln.w + 1, ln.y + ln.h + 1);

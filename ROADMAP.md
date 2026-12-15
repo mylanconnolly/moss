@@ -2331,8 +2331,7 @@ not fix, each verified by reading:
   content (parsed, matching nothing — every clearfix fails, so floats
   hang out of their containers); CSS `filter` (the dark sheet's
   `filter: url(data:…#filter)` inverts the wordmark and the Wikimedia
-  logo; they stay black); multi-column layout (`column-width`: the
-  opened language list is one long column); a hit test by box depth
+  logo; they stay black); a hit test by box depth
   rather than paint order, with no `pointer-events` and no transforms;
   `objectBoundingBox` clip paths in `lib/svg`; transitions of
   `visibility` (it switches at once, so a collapsing list vanishes
@@ -2344,6 +2343,20 @@ not fix, each verified by reading:
   its centred column after 6182453, and the host does not reproduce it
   under any viewport, zoom, appearance or script setting tried (DESIGN,
   same entry); it wants the Pi's screendump and log, or today's page.
+
+- **Multi-column layout residuals (2026-12-15; DESIGN, "Multi-column
+  layout").** Built by laying the content out once in a strip at the
+  column width and moving lines and boxes into balanced columns. Not
+  built: true fragmentation *inside* a box the walk does not enter — a
+  nested multicol, a table, a flex or grid container, an overflow box,
+  a float or a picture taller than a column overflows its column
+  instead of continuing in the next; `column-span: all` deeper than a
+  child of the container; the `orphans`/`widows` properties (2 each is
+  applied, not read); `column-fill: balance-all` (as `balance`);
+  per-piece client rects (`getClientRects` of a broken box is its
+  union); rounded corners on a broken box's pieces; horizontal
+  scrolling to overflow columns; and a WPT `css-multicol` subset to
+  measure all this against (not fetched).
 
 - **A web browser** (arc planned 2026-09-18; the decision row "The web"
   in the table above). The next application, and the largest arc here:

@@ -856,6 +856,7 @@ const mixed_tail =
     \\<div style="height:60px;background:#00a;opacity:0.5">faded <b>text</b></div>
     \\<div style="height:400px"><div style="position:sticky;top:15px;height:120px;background:#ff0"><div style="position:sticky;top:20px;height:30px;background:#f0f"></div></div></div>
     \\<div style="position:relative;height:40px"><div style="position:absolute;bottom:-60px;right:0;width:50px;height:50px;background:#0ff"></div></div>
+    \\<div style="column-count:3;column-gap:6px;column-rule:2px solid #333;background:#cfc;line-height:16px"><ul style="margin:0;padding:0 2px;list-style:none;background:#9cf;border:1px solid #036"><li>one <a>two</a></li><li style="break-inside:avoid">three four five six</li><li>seven</li><li><span style="display:inline-block;width:20px;height:30px;background:#c39"></span> eight</li><li style="outline:2px solid #f00">nine ten</li></ul></div>
     \\<div style="height:300px;background:linear-gradient(#fff,#000)">tail <i>text</i> here</div>
     \\</body>
 ;

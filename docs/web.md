@@ -36,8 +36,9 @@ of what its parse needs, cascade layers, custom properties and
 `var()`, `calc()`, logical properties, masks, HTML's
 presentational hints, and the page zoom as `px_scale`, device pixels
 per CSS pixel); `fonts` sets text in real faces with fallback across
-them and synthesized bold; `layout` places boxes and lines (tables and
-flexbox and grid included, quirks mode's line heights too)
+them and synthesized bold; `layout` places boxes and lines (tables,
+flexbox, grid and multi-column layout included — balanced columns,
+rules, spanners and `break-*` — quirks mode's line heights too)
 (CSS 2.1's visual formatting model, with a `Fonts` vtable for text and an
 `Images` provider for pictures), and `paint` draws them into the
 toolkit's canvas (backgrounds, gradients and rounded corners

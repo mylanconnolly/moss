@@ -506,7 +506,7 @@ const Painter = struct {
         };
         // The outline over the content, outside the box's own clip.
         p.canvas = saved;
-        if (b.kind != .root and b.kind != .anon_block) p.outline(b.x, b.y, b.w, b.h, p.radiiOf(b), b.style);
+        if (b.kind != .root and b.kind != .anon_block) p.boxOutline(b, id);
     }
 
     /// A relatively positioned (or sticky) inline box as a unit of its
@@ -662,6 +662,8 @@ const Painter = struct {
 
     /// A box's own background and borders.
     fn paintSelf(p: *Painter, b: *const Box, id: BoxId) void {
+        if (b.col_split) return p.paintPieces(b, id);
+        defer if (b.multicol) p.columnRules(b, id);
         const radii = p.radiiOf(b);
         const rounded = radii[0] > 0 or radii[1] > 0 or radii[2] > 0 or radii[3] > 0;
         if (!(isHtmlOrBody(p.l, id) and rootBackground(p.l) != null) and !p.maskedBackground(b)) {
@@ -672,6 +674,48 @@ const Painter = struct {
             p.backgroundImage(b);
         }
         if (rounded) p.roundBorders(b, radii) else p.borders(b);
+    }
+
+    /// A box broken across columns: its background and borders on each
+    /// fragment, the top edge on the first and the bottom on the last
+    /// (`box-decoration-break: slice`; corners are not rounded).
+    fn paintPieces(p: *Painter, b: *const Box, id: BoxId) void {
+        for (layout.columnPieces(p.l, id)) |pc| {
+            var piece = b.*;
+            piece.col_split = false;
+            piece.x = b.x + pc.dx;
+            piece.y = b.y + pc.dy;
+            piece.w = pc.w;
+            piece.h = pc.h;
+            if (!pc.first) piece.border[0] = 0;
+            if (!pc.last) piece.border[2] = 0;
+            p.paintSelf(&piece, id);
+        }
+    }
+
+    /// A box's outline: around each fragment when columns broke it.
+    fn boxOutline(p: *const Painter, b: *const Box, id: BoxId) void {
+        if (!b.col_split) return p.outline(b.x, b.y, b.w, b.h, p.radiiOf(b), b.style);
+        for (layout.columnPieces(p.l, id)) |pc| p.outline(b.x + pc.dx, b.y + pc.dy, pc.w, pc.h, .{ 0, 0, 0, 0 }, b.style);
+    }
+
+    /// A multicol container's column rules (CSS Multicol 1 §4.2): in the
+    /// middle of each gap between two columns that both hold content,
+    /// the columns' height, over the container's background and under
+    /// its content. Dotted and dashed draw solid, as borders do.
+    fn columnRules(p: *const Painter, b: *const Box, id: BoxId) void {
+        const st = b.style;
+        const w = st.columnRuleWidth();
+        if (w <= 0) return;
+        const c = st.column_rule_color orelse st.color;
+        if (c.a <= 0) return;
+        for (layout.columnRows(p.l, id)) |row| {
+            var k: u32 = 1;
+            while (k < row.count) : (k += 1) {
+                const mid = b.x + row.dx + @as(f64, @floatFromInt(k)) * (row.col_w + row.gap) - row.gap / 2;
+                p.fill(mid - w / 2, b.y + row.dy, w, row.h, c.word());
+            }
+        }
     }
 
     /// Narrow the canvas's clip to the box's padding box when its
@@ -1673,6 +1717,33 @@ fn reftestSize(src: []const u8) [2]usize {
     const w = std.fmt.parseInt(usize, rest[0..x], 10) catch return .{ 320, 240 };
     const h = std.fmt.parseInt(usize, rest[x + 1 .. end], 10) catch return .{ 320, 240 };
     return .{ w, h };
+}
+
+test "paint: multicol rules between columns with content, a broken box's background per fragment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Three columns of 93.3 with 20px gaps; two items fill two of them,
+    // so one rule, at 103.3 ± 2. The list's background is painted in
+    // the two fragments it has, not across the gap between them.
+    const src = "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='column-count:3;column-gap:20px;column-rule:4px solid #f00'><div style='height:20px'></div><div style='height:20px'></div></div>" ++
+        "<div style='column-count:2;column-gap:20px'><div style='background:#00f;border-top:3px solid #0f0;border-bottom:3px solid #0f0'><div style='height:20px'></div><div style='height:20px'></div></div></div>";
+    const px = try renderForTest(a, src, 320, 100);
+    const at = struct {
+        fn f(p: []const u32, x: usize, y: usize) u32 {
+            return p[y * 320 + x] & 0xffffff;
+        }
+    }.f;
+    try std.testing.expectEqual(@as(u32, 0xff0000), at(px, 103, 10));
+    try std.testing.expectEqual(@as(u32, 0xffffff), at(px, 99, 10));
+    try std.testing.expectEqual(@as(u32, 0xffffff), at(px, 216, 10));
+    // The second container, 20px down: 46 of content over two columns
+    // of 150 — the top border in the first, the bottom in the second.
+    try std.testing.expectEqual(@as(u32, 0x00ff00), at(px, 10, 21));
+    try std.testing.expectEqual(@as(u32, 0x0000ff), at(px, 10, 30));
+    try std.testing.expectEqual(@as(u32, 0xffffff), at(px, 160, 30));
+    try std.testing.expectEqual(@as(u32, 0x0000ff), at(px, 180, 21));
+    try std.testing.expectEqual(@as(u32, 0x00ff00), at(px, 180, 21 + 21));
 }
 
 // The reftests: every `NAME.html` under tools/testdata/web/reftests
