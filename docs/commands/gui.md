@@ -116,6 +116,19 @@ whatever follows it to the bottom of the window. A `split` passes its
 height to both panes. With no `grow` anywhere, a larger window has its
 content at the top and nothing below it.
 
+The window keeps an inset of its own ground around its content. A
+child of the root column with `bleed: true` does not: it runs the
+window's whole width, directly under the title row (or the tab bar)
+when it is first, to the bottom edge when it is last, and with no gap
+above or below it. `bleed: N` is the same with an inset of N pixels
+of its own on every side (a status line's few). The other children
+keep the window's inset: a run of them between bleeding ones is inset
+on every side, as a whole window's content is, with the root's `gap`
+between them. The browser's page bleeds, and so does its status line
+(`bleed: 4`); its find bar, panels and downloads keep the inset. The
+word means nothing below the root column, and a window without it is
+laid out as it always was.
+
 The root of the tree may carry three more keys. `dialog` is a record
 `{ id, title, cancel, w, children }` drawn as a sheet over the
 window; while it is there only its widgets take input, and Escape

@@ -5574,6 +5574,35 @@ both account for its height. The body is the root record with its
 first child dropped, built in place for the render (a record is two
 slices, so no allocation).
 
+**A child that bleeds (as built, 2026-12-15).** The browser's page sat
+in a frame of the window's ground — the window's inset (24 px) left,
+right and above, the root column's gap below, the status line inside
+the same frame — which read as a page in a box rather than a window
+on the page. A child of the root column may say `bleed: true` (or
+`bleed: N`, an inset of N pixels of its own): when one does, the
+runtime lays the body out edge to edge under the chrome
+(`bleedingRoot`) and the toolkit's column keeps the window's inset
+itself (`edgeColumn` in lib/ui/layout.zig, reached through two
+optional tree methods, `edgeInset` and `bleed`, so no other tree had
+to change): a bleeding child runs the whole width with no gap above
+or below; a run of ordinary children between bleeding ones is inset
+on every side, as a window's content is, with the root's gap between
+them; growth is shared as in a plain column. A column with no edge —
+every other column, and the root of any window without the word — is
+laid out by the unchanged code, so no other app moved. The browser's
+page column bleeds, and its status line bleeds by 4 px (a slim line,
+no band of ground below it); the find bar, the panels and the
+downloads keep the inset. The window's border is drawn over the
+content at commit, so a page at the edge keeps the rounded corners
+and the rule (checked in the `browser` and `browser+1x` screendumps);
+the browser drill asserts the page's logged rect starts at the
+window's x and is its width (`gui: placed` now says `x=` and `w=`).
+The browser's page heights, which give way to the find bar and the
+panels so the window sized when it opened still holds the status
+line, now give way to the inset kept around them and to the tab bar
+too: with two tabs the body overflowed the window by the tab bar
+before, the status line under the edge behind a scrollbar.
+
 **Quit before Force Quit (same day).** A task manager that can only
 kill is a blunt one: an editor with unsaved work deserves to be asked.
 The compositor gained `close_titled`: the window with that title has its

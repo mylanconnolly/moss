@@ -135,6 +135,10 @@ pub fn Engine(comptime Tree: type) type {
         /// A column stacks its children with the gap between; a section
         /// is a column inset inside a panel.
         fn column(t: *Tree, n: Node, x: usize, y: usize, avail_w: usize, avail_h: usize, do_paint: bool, section: bool) Size {
+            if (!section) {
+                const e = edgeOf(t, n);
+                if (e > 0) return edgeColumn(t, n, x, y, avail_w, avail_h, do_paint, e);
+            }
             const children = t.children(n);
             const g = t.gap(n);
             const inset: usize = if (section) @min(section_inset, avail_w / 2) else 0;
@@ -185,6 +189,78 @@ pub fn Engine(comptime Tree: type) type {
                 }
             }
             return .{ .w = avail_w, .h = total };
+        }
+
+        /// The edge a column keeps around what does not bleed (0: none;
+        /// the window's root column, laid out edge to edge because a
+        /// child bleeds, keeps the window's inset here).
+        fn edgeOf(t: *Tree, n: Node) usize {
+            return if (comptime @hasDecl(Tree, "edgeInset")) t.edgeInset(n) else 0;
+        }
+        fn bleedOf(t: *Tree, n: Node) ?usize {
+            return if (comptime @hasDecl(Tree, "bleed")) t.bleed(n) else null;
+        }
+
+        /// The room above child `i` of an edge column: between two
+        /// children that keep the edge, the gap; between one that does
+        /// and one that bleeds, the edge (a run of ordinary children is
+        /// inset on every side, as a whole window's content is); between
+        /// two that bleed, nothing.
+        fn edgeAbove(t: *Tree, children: []const Node, i: usize, g: usize, e: usize) usize {
+            const here = bleedOf(t, children[i]) != null;
+            if (i == 0) return if (here) 0 else e;
+            const prev = bleedOf(t, children[i - 1]) != null;
+            if (here and prev) return 0;
+            if (!here and !prev) return g;
+            return e;
+        }
+
+        /// A column whose children keep an edge `e` on every side, but
+        /// for those that bleed: they run its whole width with no gap
+        /// above or below, inset by their own amount if they name one
+        /// (a status line's few pixels). Growth is shared as in `column`.
+        fn edgeColumn(t: *Tree, n: Node, x: usize, y: usize, avail_w: usize, avail_h: usize, do_paint: bool, e: usize) Size {
+            const children = t.children(n);
+            const g = t.gap(n);
+            const inner = avail_w -| 2 * e;
+            var fixed: usize = 0;
+            var grow_total: usize = 0;
+            for (children, 0..) |child, i| {
+                fixed += edgeAbove(t, children, i, g, e);
+                const b = bleedOf(t, child);
+                const w = if (b) |bi| avail_w -| 2 * bi else inner;
+                if (b) |bi| fixed += 2 * bi;
+                const weight = t.grow(child);
+                if (weight == 0) fixed += layout(t, child, 0, 0, w, 0, false).h else grow_total += weight;
+            }
+            if (children.len > 0 and bleedOf(t, children[children.len - 1]) == null) fixed += e;
+            const spare = if (grow_total > 0 and avail_h > fixed) avail_h - fixed else 0;
+            var height: usize = 0;
+            var before: usize = 0;
+            var yy = y;
+            for (children, 0..) |child, i| {
+                const above = edgeAbove(t, children, i, g, e);
+                height += above;
+                yy += above;
+                const b = bleedOf(t, child);
+                const pad = b orelse 0;
+                const cx = if (b != null) x + pad else x + e;
+                const w = if (b) |bi| avail_w -| 2 * bi else inner;
+                const weight = t.grow(child);
+                const share = if (weight == 0) 0 else flow.trackWidth(spare, grow_total, before, weight);
+                before += weight;
+                const h = if (do_paint) blk: {
+                    const dx = switch (t.alignOf(child)) {
+                        .start => 0,
+                        else => |a| shift(a, w, layout(t, child, 0, 0, w, share, false).w),
+                    };
+                    break :blk t.childPaint(child, cx + dx, yy + pad, w - dx, share).h;
+                } else layout(t, child, 0, 0, w, share, false).h;
+                height += h + 2 * pad;
+                yy += h + 2 * pad;
+            }
+            if (children.len > 0 and bleedOf(t, children[children.len - 1]) == null) height += e;
+            return .{ .w = avail_w, .h = @max(height, avail_h) };
         }
 
         /// A fixed-width left pane, a rule, and a right pane filling the
@@ -337,6 +413,8 @@ const TestNode = struct {
     left: ?*const TestNode = null,
     right: ?*const TestNode = null,
     left_w: usize = 0,
+    edge: usize = 0,
+    bleed: ?usize = null,
 };
 const Paint = struct { node: *const TestNode, x: usize, y: usize, w: usize };
 const TestTree = struct {
@@ -370,6 +448,12 @@ const TestTree = struct {
     }
     fn gap(_: *TestTree, n: Node) usize {
         return n.gap;
+    }
+    fn edgeInset(_: *TestTree, n: Node) usize {
+        return n.edge;
+    }
+    fn bleed(_: *TestTree, n: Node) ?usize {
+        return n.bleed;
     }
     fn flex(_: *TestTree, n: Node) usize {
         return n.flex;
@@ -661,4 +745,35 @@ test "a grid that grows shares the extra height among its rows and offers each c
     var v = TestTree{};
     try std.testing.expectEqual(Size{ .w = 200, .h = 50 }, E.paint(&v, &fixed, 0, 0, 200, 110));
     try std.testing.expectEqual(@as(usize, 30), v.paints[3].y);
+}
+
+test "an edge column insets its ordinary children and lets the bleeding ones run its width" {
+    // A find bar, a page that bleeds and grows, a status line that bleeds
+    // with a 4-pixel inset of its own: the window's root, laid out edge
+    // to edge with the window's inset (24) kept around the find bar.
+    const find = TestNode{ .w = 500, .h = 30 };
+    const page = TestNode{ .w = 600, .h = 100, .grow = 1, .bleed = 0 };
+    const status = TestNode{ .w = 600, .h = 16, .bleed = 4 };
+    const root = TestNode{ .kind = .column, .gap = 8, .edge = 24, .children = &.{ &find, &page, &status } };
+    var t = TestTree{};
+    // Natural: 24 + 30 + 24 (the find bar's run, edged), the page, the
+    // status line and its 4 above and below.
+    try std.testing.expectEqual(Size{ .w = 600, .h = 24 + 30 + 24 + 100 + 4 + 16 + 4 }, E.measure(&t, &root, 600, 0));
+    _ = E.paint(&t, &root, 0, 50, 600, 400);
+    try std.testing.expectEqual(Paint{ .node = &find, .x = 24, .y = 74, .w = 552 }, t.paints[0]);
+    // The page: the whole width, under the find bar's edge, and what is
+    // left of 400 after the others (400 - 78 - 24 = 298).
+    try std.testing.expectEqual(Paint{ .node = &page, .x = 0, .y = 128, .w = 600 }, t.paints[1]);
+    try std.testing.expectEqual(Paint{ .node = &status, .x = 4, .y = 128 + 298 + 4, .w = 592 }, t.paints[2]);
+    // Nothing ordinary first: the page alone at the top, flush.
+    const flush = TestNode{ .kind = .column, .gap = 8, .edge = 24, .children = &.{ &page, &status } };
+    var u = TestTree{};
+    _ = E.paint(&u, &flush, 0, 0, 600, 0);
+    try std.testing.expectEqual(@as(usize, 0), u.paints[0].y);
+    try std.testing.expectEqual(@as(usize, 104), u.paints[1].y);
+    // Without an edge a column is as it always was, `bleed` or not.
+    const plain = TestNode{ .kind = .column, .gap = 8, .children = &.{ &find, &status } };
+    var v = TestTree{};
+    _ = E.paint(&v, &plain, 0, 0, 600, 0);
+    try std.testing.expectEqual(Paint{ .node = &status, .x = 0, .y = 38, .w = 600 }, v.paints[1]);
 }

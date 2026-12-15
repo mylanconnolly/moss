@@ -560,12 +560,22 @@ let final = (gui {
         # page went below its bottom edge.
         # The find bar and the bookmarks take their room from the page
         # too (a row of controls at the session's 1.5x, and the list);
-        # at a smaller scale the page grows into what is left over.
+        # at a smaller scale the page grows into what is left over. So
+        # do the tab bar, once there are two tabs, and the window's inset
+        # kept around the find bar and the panels above the page and the
+        # downloads below it (the page itself bleeds: 2026-12-15). What
+        # did not fit went below the window's edge with the status line,
+        # behind a scrollbar.
         let strip = (match (len $state.downloads) { 0 => 0; _ => 160 })
-        let above = ((match $state.finding { true => 64; _ => 0 }) + (match $state.show { "bookmarks" => 128; "site" => 340; _ => 0 }))
-        let page_h = (match $strip { 0 => (520 - $above); _ => (520 - $above - $strip - 8) })
+        let run = (match ($state.finding or $state.show != "") { true => 40; _ => 0 })
+        let bar = (match $many { true => 48; _ => 0 })
+        let above = ((match $state.finding { true => 64; _ => 0 }) + (match $state.show { "bookmarks" => 128; "site" => 340; _ => 0 }) + $run + $bar)
+        let page_h = (match $strip { 0 => (520 - $above); _ => (520 - $above - $strip - 48) })
         let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit, https: (https-mode $policy), exact: $t.exact } }))
-        let status = [{ kind: "label", muted: true, text: (status-line $state $cur) }]
+        # The status line runs under the page edge to edge, a slim line
+        # inset by a few pixels of its own (`bleed: 4`), not the
+        # window's whole inset.
+        let status = [{ kind: "label", muted: true, bleed: 4, text: (status-line $state $cur) }]
         # The downloads, a row each, between the page and the status
         # line: offers first (Save… is what the user is asked), then
         # those under way in the order they began, then those ended.
@@ -577,7 +587,11 @@ let final = (gui {
         # The pages share one gap-less column: a hidden tab's leaf takes no
         # room at all, so the window's height is the shown page's. (`map`
         # yields a table; adding a list makes the list `children` wants.)
-        { kind: "column", gap: 8, header: $toolbar, menus: (browser-menus $state $cur), children: ((match $many { true => [$tabs]; _ => [] }) + $findbar + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $downloads + $status) }
+        # It bleeds: the page runs edge to edge of the window, directly
+        # under the title row (or the tab bar), with no frame of the
+        # window's ground around it; the find bar, the panels and the
+        # downloads keep the window's inset.
+        { kind: "column", gap: 8, header: $toolbar, menus: (browser-menus $state $cur), children: ((match $many { true => [$tabs]; _ => [] }) + $findbar + $panel + [{ kind: "column", gap: 0, grow: true, bleed: true, children: ([] + $pages) }] + $downloads + $status) }
       })
     # The pages' localStorage: the storage/ folder of this app's view.
     storage: "storage"

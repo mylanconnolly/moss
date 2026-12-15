@@ -810,7 +810,15 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
     }
     if (chrome.strip) |strip| paintStrip(strip);
     if (chrome.bar) |bar| paintBar(bar, rows.bar_y);
-    _ = paintViewport(body, pad, top + pad, wf.win_w -| (2 * pad), wf.win_h -| (top + 2 * pad), 0);
+    // A body with a child that bleeds runs edge to edge under the chrome
+    // and keeps the inset itself, around the children that do not.
+    if (bleedingRoot(body)) {
+        bleed_root = body.record.keys.ptr;
+        _ = paintViewport(body, 0, top, wf.win_w, wf.win_h -| top, 0);
+    } else {
+        bleed_root = null;
+        _ = paintViewport(body, pad, top + pad, wf.win_w -| (2 * pad), wf.win_h -| (top + 2 * pad), 0);
+    }
     focus_suppressed = false;
     sel_focus = saved_sel;
     hovered = saved_hover;
@@ -1636,7 +1644,13 @@ fn sizeToContent(it: *mshl.Interp, view: Value, state: Value, title: []const u8)
     const rows = chromeRows(chrome);
     tabbar_h = if (chrome.bar != null or chrome.strip != null) rows.h else 0;
     const body = chrome.body;
-    content_h = wf.title_h + tabbar_h + 2 * pad + layoutNode(body, 0, 0, wf.win_w -| (2 * pad), 0, false).h;
+    if (bleedingRoot(body)) {
+        bleed_root = body.record.keys.ptr;
+        content_h = wf.title_h + tabbar_h + layoutNode(body, 0, 0, wf.win_w, 0, false).h;
+    } else {
+        bleed_root = null;
+        content_h = wf.title_h + tabbar_h + 2 * pad + layoutNode(body, 0, 0, wf.win_w -| (2 * pad), 0, false).h;
+    }
     wf.measuring = false;
     // Centre inside the desktop work area the compositor publishes (between
     // the bar and the dock). Using the whole scanout placed tall windows
@@ -1649,8 +1663,8 @@ fn sizeToContent(it: *mshl.Interp, view: Value, state: Value, title: []const u8)
     wf.win_y = work_top + (available - wf.win_h) / 2;
     // How the window was sized and where it went, so a drill that finds a
     // window somewhere unexpected can see which work area it centred in.
-    var l: [96]u8 = undefined;
-    _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: placed y={d} h={d} content={d} work={d}+{d}", .{ wf.win_y, wf.win_h, content_h, wa.y, wa.h }) catch "gui: placed");
+    var l: [128]u8 = undefined;
+    _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: placed y={d} h={d} content={d} work={d}+{d} x={d} w={d}", .{ wf.win_y, wf.win_h, content_h, wa.y, wa.h, wf.win_x, wf.win_w }) catch "gui: placed");
 }
 
 /// Children remain ordinary mshl data, shared by measurement and painting.
@@ -1698,6 +1712,34 @@ fn tableChildren(t: mshl.Table) []const Value {
     return out;
 }
 
+/// A node's `bleed`: null when it keeps the window's inset; else its
+/// own inset in pixels (0 for `bleed: true`).
+fn bleedOf(n: Value) ?usize {
+    if (n != .record) return null;
+    const v = n.record.get("bleed") orelse return null;
+    return switch (v) {
+        .bool => |b| if (b) 0 else null,
+        .int => |i| @intCast(std.math.clamp(i, 0, 64)),
+        else => null,
+    };
+}
+
+/// The body this render lays out edge to edge (its keys, as identity),
+/// when a child of it bleeds; null: the body is inset as ever.
+var bleed_root: ?[*]const []const u8 = null;
+
+/// The window's body is a column with a child that says `bleed`: it is
+/// laid out across the whole window below the chrome, and keeps the
+/// window's inset around the children that do not bleed (`edgeColumn`
+/// in lib/ui/layout.zig). A window with no such child is laid out as
+/// it always was.
+fn bleedingRoot(body: Value) bool {
+    if (body != .record) return false;
+    if (MshlTree.kind(undefined, body) != .column) return false;
+    for (nodeChildren(body.record)) |c| if (bleedOf(c) != null) return true;
+    return false;
+}
+
 fn nodeGap(rec: mshl.Record) usize {
     return @intCast(std.math.clamp(intField(rec, "gap", gap), 0, 64));
 }
@@ -1738,6 +1780,19 @@ const MshlTree = struct {
     }
     pub fn gap(_: *MshlTree, n: Node) usize {
         return nodeGap(n.record);
+    }
+    /// The window's root column keeps the window's inset itself when a
+    /// child of it bleeds (see `bleedingRoot`); every other column has
+    /// no edge of its own.
+    pub fn edgeInset(_: *MshlTree, n: Node) usize {
+        const root = bleed_root orelse return 0;
+        return if (n == .record and n.record.keys.ptr == root) pad else 0;
+    }
+    /// `bleed: true` (or a number of pixels) on a child of the root
+    /// column: it runs the window's whole width with no inset and no gap
+    /// above or below, inset by that many pixels of its own if a number.
+    pub fn bleed(_: *MshlTree, n: Node) ?usize {
+        return bleedOf(n);
     }
     pub fn alignTop(_: *MshlTree, n: Node) bool {
         return n == .record and std.mem.eql(u8, strField(n.record, "align"), "top");

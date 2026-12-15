@@ -1954,12 +1954,13 @@ fn browserScroll(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: 
     const r = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "parse the long page's rect");
     if (!moveScanout(q, r[0] + r[2] * 2 / 3, r[1] + r[3] / 2)) return false;
     sleepMs(1000); // the idle after the load: the pictures in view arrive
-    const said = countOccurrences(readLog(log_path), "webpage: scrolled ");
+    const said = countOccurrences(readLog(log_path), " painted whole");
     for (0..20) |_| {
         if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
         sleepMs(40);
     }
-    if (!try waitLogN(log_path, "webpage: scrolled ", said + 1, "the page never said what the scroll cost", spec, polls)) return false;
+    // The whole line: a log read mid-write ends early.
+    if (!try waitLogN(log_path, " painted whole", said + 1, "the page never said what the scroll cost", spec, polls)) return false;
     const log = readLog(log_path);
     const at = std.mem.lastIndexOf(u8, log, "webpage: scrolled ").?;
     const line = log[at .. std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len];
@@ -2054,6 +2055,20 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, "could not parse the first page's rect", log_path);
         return false;
     };
+    // The page bleeds (2026-12-15): it runs the window's whole width,
+    // no inset of the window's ground beside it.
+    {
+        const log = readLog(log_path);
+        const at = std.mem.lastIndexOf(u8, log, "[browser] gui: placed y=") orelse return sfail(spec, log_path, "find the browser's placement");
+        const line = log[at .. std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len];
+        const wx = parseAfter(line, " x=") orelse return sfail(spec, log_path, "parse the browser's x");
+        const ww = parseAfter(line, " w=") orelse return sfail(spec, log_path, "parse the browser's width");
+        if (r1[0] != wx or r1[2] != ww) {
+            var b: [128]u8 = undefined;
+            reportFailure(spec.name, std.fmt.bufPrint(&b, "the page does not run the window's width: page at x={d} w={d}, window x={d} w={d}", .{ r1[0], r1[2], wx, ww }) catch "page inset", log_path);
+            return false;
+        }
+    }
     var heading: usize = 0;
     var waited_ms: u64 = 0;
     while (true) {
@@ -2083,13 +2098,22 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const field = widgetCenter(readLog(log_path), "url-t2") orelse return false;
     if (!q.typeText("http://www.moss.test:8080/spoof.html") or !q.sendKey("ret")) return sfail(spec, log_path, "type the URL into the new tab's field");
     if (!try waitLogN(log_path, "page t2: load done", 1, "the new tab's address field did not take the keyboard, or Enter did not load the spoof page", spec, polls)) return false;
-    sleepMs(700);
-    _ = q.screendump(check_dir ++ "/browser-spoof.ppm");
-    const spoof = readPpm(check_dir ++ "/browser-spoof.ppm") orelse return sfail(spec, log_path, "read the spoof screendump");
-    const r2 = pageRect(readLog(log_path), "t2") orelse {
-        reportFailure(spec.name, "could not parse the second page's rect", log_path);
-        return false;
-    };
+    // Photographed until the page shows, a bounded while: once under
+    // four drills at once the window was still taking the page's news
+    // (url, title, load: a render each) 700 ms after its `load done`
+    // (2026-12-15).
+    var spoof: Ppm = undefined;
+    var r2: [4]u32 = undefined;
+    for (0..40) |_| {
+        sleepMs(250);
+        _ = q.screendump(check_dir ++ "/browser-spoof.ppm");
+        spoof = readPpm(check_dir ++ "/browser-spoof.ppm") orelse return sfail(spec, log_path, "read the spoof screendump");
+        r2 = pageRect(readLog(log_path), "t2") orelse {
+            reportFailure(spec.name, "could not parse the second page's rect", log_path);
+            return false;
+        };
+        if (eqRgb(pixelAt(spoof, r2[0] + 10, r2[1] + 10), 0xdd, 0x22, 0x22)) break;
+    }
     // The fake bar is red inside the page's rect...
     if (!eqRgb(pixelAt(spoof, r2[0] + 10, r2[1] + 10), 0xdd, 0x22, 0x22)) {
         reportFailure(spec.name, "the spoof page's fake address bar was not painted inside its rect", log_path);
