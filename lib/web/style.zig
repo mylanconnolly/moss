@@ -104,7 +104,9 @@ pub const Float = enum { none, left, right };
 pub const Clear = enum { none, left, right, both };
 pub const BorderStyle = enum { none, hidden, solid, dashed, dotted, double, groove, ridge, inset, outset };
 pub const FontStyle = enum { normal, italic, oblique };
-pub const TextAlign = enum { left, right, center, justify, start, end };
+/// `_webkit_center` (written `-webkit-center`) is `center` that also
+/// centres block children: what `<center>` and `align=center` mean.
+pub const TextAlign = enum { left, right, center, justify, start, end, _webkit_center };
 pub const TextTransform = enum { none, uppercase, lowercase, capitalize };
 pub const WhiteSpace = enum { normal, nowrap, pre, pre_wrap, pre_line, break_spaces };
 pub const ListStyleType = enum { disc, circle, square, decimal, lower_alpha, upper_alpha, lower_roman, upper_roman, none };
@@ -2736,7 +2738,7 @@ pub fn propertyText(c: *const Computed, name: []const u8, buf: []u8) ?[]const u8
         .number => |n| std.fmt.allocPrint(a, "{d}", .{n}) catch null,
         .px => |v| P.px(a, v),
     };
-    if (eq(u8, name, "text-align")) return @tagName(c.text_align);
+    if (eq(u8, name, "text-align")) return if (c.text_align == ._webkit_center) "-webkit-center" else @tagName(c.text_align);
     if (eq(u8, name, "text-decoration") or eq(u8, name, "text-decoration-line")) return if (c.text_decoration.underline) "underline" else if (c.text_decoration.line_through) "line-through" else if (c.text_decoration.overline) "overline" else "none";
     if (eq(u8, name, "text-transform")) return @tagName(c.text_transform);
     if (eq(u8, name, "white-space")) return P.kebab(a, @tagName(c.white_space));
@@ -3427,7 +3429,7 @@ fn presentationalHints(a: std.mem.Allocator, doc: *const Document, id: NodeId) E
             if (ieq(v, "left")) w.writeAll("margin-left:0;margin-right:auto;") catch {};
             if (ieq(v, "right")) w.writeAll("margin-left:auto;margin-right:0;") catch {};
         } else if (ieq(v, "left") or ieq(v, "right") or ieq(v, "center") or ieq(v, "justify") or ieq(v, "middle")) {
-            w.print("text-align:{s};", .{if (ieq(v, "middle")) "center" else if (ieq(v, "left")) "left" else if (ieq(v, "right")) "right" else if (ieq(v, "center")) "center" else "justify"}) catch {};
+            w.print("text-align:{s};", .{if (ieq(v, "middle") or ieq(v, "center")) "-webkit-center" else if (ieq(v, "left")) "left" else if (ieq(v, "right")) "right" else "justify"}) catch {};
         }
     }
     if (eq(u8, name, "td") or eq(u8, name, "th") or eq(u8, name, "tr") or eq(u8, name, "thead") or eq(u8, name, "tbody") or eq(u8, name, "tfoot")) {
@@ -4431,7 +4433,7 @@ pub const ua_sheet =
     \\dialog { position: absolute; left: 0; right: 0; margin: auto; border: solid; padding: 1em; background-color: #ffffff; color: #000000 }
     \\details:not([open]) > :not(summary:first-of-type) { display: none }
     \\textarea { white-space: pre-wrap }
-    \\center { text-align: center }
+    \\center { text-align: -webkit-center }
     \\iframe { border: 2px inset }
     \\br { display: inline }
     \\ruby { display: inline } rt { display: inline; font-size: 50% }

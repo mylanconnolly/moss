@@ -1190,6 +1190,14 @@ fn containingBlockFor(l: *const Layout, id: BoxId) BoxId {
     return l.root;
 }
 
+/// Whether `b`'s containing block centres its block children as well
+/// as its lines: `text-align: -webkit-center`, what `<center>` and
+/// `align=center` mean (HTML's rendering section: "align descendants").
+fn centresBlocks(l: *Layout, b: *const Box) bool {
+    const p = b.parent orelse return false;
+    return l.box(p).style.text_align == ._webkit_center;
+}
+
 /// Lay out a block-level box with its border box's top at `y`, inside
 /// a containing block of content width `cb_w` at `cb_x`.
 fn layoutBlockAt(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64) Error!void {
@@ -1222,6 +1230,11 @@ fn layoutBlockAt(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64)
         } else if (ml == null) {
             ml = rest - mr.?;
         } else if (mr == null) {
+            mr = rest - ml.?;
+        } else if (centresBlocks(l, b) and rest - ml.? - mr.? > 0) {
+            // Inside `<center>` or `align=center`: a block narrower
+            // than its container is centred, margins or not.
+            ml = ml.? + (rest - ml.? - mr.?) / 2;
             mr = rest - ml.?;
         } else {
             // Over-constrained: the right margin gives (ltr).
@@ -3111,7 +3124,7 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         const last_line = i >= items.len or forced;
         switch (st.text_align) {
             .right, .end => shift_x = @max(0, avail - used),
-            .center => shift_x = @max(0, (avail - used) / 2),
+            .center, ._webkit_center => shift_x = @max(0, (avail - used) / 2),
             .justify => if (!last_line) {
                 var spaces: f64 = 0;
                 for (pending.items) |p| if (p.item.kind == .space) {
@@ -4201,6 +4214,25 @@ fn layoutWithImages(a: std.mem.Allocator, src: []const u8, w: f64, imgs: *TestIm
     styles.* = try style.compute(a, doc, sheets, env);
     var fixed: FixedFonts = .{};
     return layoutDocumentWith(a, doc, styles, fixed.fonts(), imgs.images(), w, 300);
+}
+
+// Google's home page on the board (2026-12-15): the search table sat at
+// the left of a full-width window, under a centred logo. `<center>`
+// centres block children as well as lines.
+test "layout: center and align=center centre a narrower block, not only lines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><center><form><table id=t cellpadding=0 cellspacing=0><tr><td style='width:100px'>x</td></tr></table></form><div id=d style='width:200px'>y</div><div id=l style='width:200px;text-align:left'><p id=p style='width:50px'>z</p></div></center><div align=center><div id=a style='width:100px'>w</div></div><div style='text-align:center'><div id=n style='width:100px'>v</div></div>", 1000);
+    const doc = l.doc;
+    try std.testing.expectEqual(@as(f64, 450), boxOf(l, doc, "#t").x);
+    try std.testing.expectEqual(@as(f64, 400), boxOf(l, doc, "#d").x);
+    try std.testing.expectEqual(@as(f64, 400), boxOf(l, doc, "#l").x);
+    // Its own text-align ends it for what is inside.
+    try std.testing.expectEqual(@as(f64, 400), boxOf(l, doc, "#p").x);
+    try std.testing.expectEqual(@as(f64, 450), boxOf(l, doc, "#a").x);
+    // Plain `text-align: center` moves lines only.
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, doc, "#n").x);
 }
 
 // Wikipedia's globe (2026-09-23): an absolutely positioned picture took

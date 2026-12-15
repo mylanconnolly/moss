@@ -16148,7 +16148,12 @@ under every author rule, so `height: auto` beats them as it does in
 every browser — with `bgcolor`, `align`, `valign`, `nowrap`, `<body
 text>`, `<font color size face>`, an image's `border`/`hspace`/`vspace`
 and a table's `border`; an attribute's value reaches a declaration only
-when it cannot close one. (2) *Gmail ×4*: measuring a container's
+when it cannot close one. `<center>` and `align=center` are
+`text-align: -webkit-center`, which centres a narrower block child as
+well as the lines (HTML's "align descendants"): as plain `center` they
+left Google's search table at the left of a full-width window, under a
+centred logo (the board, 2026-12-15; a narrower window hid it, the
+table filling the width). (2) *Gmail ×4*: measuring a container's
 preferred widths collects its inline items, which lays each atomic
 child out for real — and each measurement appended another set of line
 boxes to it. Laying out an atomic that was laid out before now purges
