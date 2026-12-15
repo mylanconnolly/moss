@@ -727,7 +727,7 @@ fn flipBell() void {
 // was taken, just after a vertical blank, so what it shows is most of a
 // frame old when the HVS takes it at the next. When the display driver
 // offers its frame clock (`FlipReq.clock`: its unit's choice, the
-// `hvslate` trial) a frame owed waits, composed into the backing as
+// standing display, hvsflip) a frame owed waits, composed into the backing as
 // ever, until the last wake this loop can count on before its slot (the
 // next blank less a margin and the longest recent present,
 // `shared.display.Pacer`), so input that came during the frame is in it.
@@ -954,7 +954,7 @@ fn flipSettle(wait: bool) void {
             }
             // A trial's log says the costs every 5 s; the standing
             // display's only under `debug=` (and once at its end).
-            if (!flip_standing or pace_on or usys.debugOn()) presentStatsLine(false);
+            if (!flip_standing or usys.debugOn()) presentStatsLine(false);
         },
         .refused => {
             // A format change set an error bit: the driver shows the
@@ -1286,7 +1286,7 @@ fn dragSay() void {
     const d = &dstats;
     if (d.moves == 0 or !flip_on) return;
     // The standing display says a drag's account only under `debug=`.
-    if (flip_standing and !pace_on and !usys.debugOn()) return;
+    if (flip_standing and !usys.debugOn()) return;
     var line: [usys.log_line_max]u8 = undefined;
     var w: std.Io.Writer = .fixed(&line);
     const span = usys.nowMs() -| d.t0_ms;

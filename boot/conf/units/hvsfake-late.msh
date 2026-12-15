@@ -1,4 +1,4 @@
-# The hvslate trial on the model, for the `fliplate` drill's first boot
+# The standing display's timed presents and sleep (hvsflip) on the model, for the `fliplate` drill's first boot
 # (arg 30785: 1, lib/hvs.zig's Model; 64, its IOMMU confined; 2048,
 # standing; 4096, the frame clock offered to the compositor; 8192, the
 # vertical blank's interrupt asleep while nobody needs it; 16384, the

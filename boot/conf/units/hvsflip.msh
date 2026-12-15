@@ -1,6 +1,12 @@
-# The Raspberry Pi 5's standing display (user/hvsdrv.zig, arg 2112:
+# The Raspberry Pi 5's standing display (user/hvsdrv.zig, arg 14400:
 # 64, the HVS's reads confined by iommu@5200 as hvsiommu.msh says;
-# 2048, standing). DESIGN "The standing display". Every Pi boot runs
+# 2048, standing; 4096, the frame clock offered to the compositor, so
+# each present goes out at the last 10 ms tick before the next vertical
+# blank less a margin, not as soon as a frame is owed; 8192, the
+# vertical blank's interrupt off after half a second with nothing
+# asked and on again before the next flip, pointer move or clock ask.
+# The last two since 2026-12-14, after the board run in DESIGN "A
+# present timed to the frame"). DESIGN "The standing display". Every Pi boot runs
 # it unless its arguments say `display=firmware` (lib/bootflags; set
 # with `boot-flags-set "display=firmware"` for every boot, or
 # `boot-flags-next "display=firmware"` for the next one): `display:
@@ -31,11 +37,11 @@
 # the adopted channel.
 {
   image:      hvsdrv
-  arg:        2112
+  arg:        14400
   display:    flip
   guard:      state/display/unconfirmed.msh
   guard_note: "the firmware's display is used."
-  not_with:   [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvspoll, hvsrefuse, hvslate]
+  not_with:   [hvsprobe, hvs, hvs565, hvsown, hvsiommu, hvspoll, hvsrefuse]
   budget:     { user: 4mb }
   give: [
     { tag: device, device: hvs }

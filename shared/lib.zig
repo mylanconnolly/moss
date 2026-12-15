@@ -1686,7 +1686,7 @@ pub const FlipReq = union(enum(u64)) {
     bell: void,
     /// The frame clock, for a present timed to the frame (DESIGN, "A
     /// present timed to the frame"), offered only by a driver whose unit
-    /// says so (the `hvslate` trial, arg bit 12). -> `clock`: the
+    /// says so (the standing display, hvsflip, arg bit 12). -> `clock`: the
     /// estimated time of the latest vertical blank and a frame's length,
     /// in ticks of the system counter (`usys.cycles`, which the
     /// compositor reads too), and the blank at which the last buffer

@@ -638,9 +638,9 @@ design below is part of each stage, not an extra).
       one-constant change.
     - **INTEN as the firmware leaves it** was never logged; a set bit
       declines the try (not shared).
-    - **The interrupt never sleeps**: BUILT IN THE `hvslate` TRIAL,
-      drilled on the model, NOT YET RUN ON THE BOARD (2026-12-13;
-      DESIGN, "The interrupt sleeps"). After 500 ms with nothing asked
+    - **The interrupt never sleeps**: CLOSED: built 2026-12-13, run
+      on the board and the standing display's default since 2026-12-14
+      (DESIGN, "The interrupt sleeps"). After 500 ms with nothing asked
       (no flip, pointer move or clock ask, nothing pending) and once the
       flips are confirmed, INTEN's bit 7 off and INTSTAT's latch
       cleared; the next request clears the latch the blanks slept
@@ -739,12 +739,15 @@ design below is part of each stage, not an extra).
   Remaining for the display, in order (the standing display, the
   confinement, the vertical blank by interrupt and the refusal probe
   have each run on the board, 2026-12-12): a present timed to the
-  frame and the interrupt's sleep, BUILT AS THE `hvslate` TRIAL,
-  drilled on the model, NOT YET RUN ON THE BOARD (2026-12-13; DESIGN,
-  "A present timed to the frame" and "The interrupt sleeps"; Landed
-  below): the board run, then (if its lines say so) hvsflip's arg to
-  14400 as a recorded decision; mode setting (4K, stages 4 and 5
-  below). Open from it:
+  frame and the interrupt's sleep were built as the `hvslate` trial
+  (2026-12-13), run on the board beside the plain standing display
+  (2026-12-14: a dragged window about one frame behind the hand in
+  place of two, every timed present in the drag making its blank, no
+  interrupt missed, half the interrupts while idle; the numbers are in
+  DESIGN, "A present timed to the frame") and are the standing
+  display's default since: hvsflip's arg is 14400 and the trial unit
+  is gone. What remains: mode setting (4K, stages 4 and 5 below). Open
+  from it:
   - **A present lands in the tick before its slot, not at it**: user
     space has the kernel's 10 ms tick and no finer timer, so the gain
     is about half a frame on average, not a whole one. The whole frame
@@ -757,25 +760,11 @@ design below is part of each stage, not an extra).
     and `margin` say how big it is. A margin pinned at 8 ms with misses
     going on would mean `lptrs` is taken well before VFP_START (the
     "which bit" question above).
-  - **For the run, at the serial shell:** `boot-flags-next "try=hvslate"`
-    (no `debug=`: the trial says its costs itself, eight lines every
-    five seconds; `debug=gfx` was a line a frame from every program and
-    pushed the boot out of the scrollback, 2026-12-14), `power restart`; idle 10 s, drag Settings 10
-    s, idle 10 s, type a line in a terminal. Send every `gpu: flips:`
-    line (with the new `gpu: flips: paced:`), every `gpu: flips: a
-    window dragged:` line, the `gpu: presents timed to the frame` line
-    and any `gpu: a present timed to the frame missed its blank`, every
-    `hvs: vblank:`, `hvs: vblank sleep:` and `hvs: frame clock:` line,
-    `hvs: confirmed`, and any `STANDING DISPLAY` line. Then the same
-    with `boot-flags-next "debug=gpusvc,hvsflip"` (the standing display as
-    it is) for the comparison. It worked if: `paced:` shows nearly all
-    presents `made the blank` (missed under 1 in 100 after the first
-    seconds, none `by 2+ frames`) with the margin at 4 ms or less;
-    `asked to shown` averages about 10 ms or less against the plain
-    boot's ~15; `pointer to shown` during the drag is at least 5 ms
-    below the plain boot's ~28; `hvs: vblank sleep:` shows spells while
-    idle and the first flip after each wake at the 1st blank; the
-    `hvs: vblank:` lines keep `missed 0`; nothing reverts.
+  - **To see its costs again:** `boot-flags-next "debug=gpusvc,hvsflip"`,
+    `power restart`: every five seconds `gpu: flips:` (with `paced:`),
+    `hvs: flips:`, `hvs: vblank:`, `hvs: vblank sleep:` and
+    `hvs: frame clock:`. Not `debug=gfx`: a line a frame from every
+    program that draws.
 - *Stage 4: a 4K desktop by adoption, if the probe shows the HDMI
   already at 3840x2160 with the HVS scaling.* Then the plane goes
   3840x2160 unscaled and nothing below the HVS changes. Needs the
@@ -6578,8 +6567,9 @@ What medit has that the Editor does not, after the editing core
   when tried); the Terminal's grid has no inset from the window edge.
 
 - ✅ **A present timed to the frame, and the interrupt asleep while
-  idle (2026-12-13; drilled on the model, NOT YET RUN ON THE BOARD;
-  the `hvslate` trial).** The display's queued refinement: the
+  idle (2026-12-13; drilled on the model; run on the board and made the
+  standing display's default 2026-12-14, the `hvslate` trial unit
+  gone).** The display's queued refinement: the
   standing display flipped every frame, but a frame went out at the
   bell just after one blank and was shown at the next, a frame old.
   The driver owns the interrupt, so it owns the clock: at each
@@ -6600,17 +6590,16 @@ What medit has that the Editor does not, after the editing core
   described in DESIGN and not built. A miss is a frame late and whole
   (the buffer copied into is neither shown nor pointed at until the
   flip), said and widening the margin; with no clock (any unit but
-  `hvslate`, a polling driver, the firmware's buffer, virtio) nothing
+  `hvsflip`, a polling driver, the firmware's buffer, virtio) nothing
   of it runs and the compositor says so. The interrupt's sleep: 500 ms
   with nothing asked and nothing pending, once confirmed, turns INTEN's
   bit 7 off; the next flip, pointer move or clock ask clears the latch
   the blanks slept through and turns it on before writing, so that
   flip is seen at the first blank after it; slept frames are not
   counted missed; the lost interrupt is a doubt while awake as ever.
-  Both are arg bits (12, 13) in one trial, `try=hvslate` (hvsflip's
-  configuration and guard), not the default: safe on the model is not
-  yet better on the board; the run and the numbers that would make it
-  the default are under "Remaining for the display". Closed on the way:
+  Both are arg bits (12, 13), built as one trial (`try=hvslate`) and,
+  after the board run, hvsflip's own (arg 14400; DESIGN has the
+  numbers). Closed on the way:
   a driver-side revert now reaches the screen at once (the bell's ring
   with no flip in flight is asked about). Found while drilling: a new
   drill's boot profile is an enum in shared/lib.zig

@@ -27,7 +27,7 @@
     # optional), and the one that reverts before it confirms.
     { tag: flip, unit: hvsfake-stand, late: true, optional: true, profiles: [flipstand] }
     { tag: flip, unit: hvsfake-standfail, late: true, optional: true, profiles: [flipstandfail] }
-    # The `fliplate` drill: the hvslate trial on the model (a present
+    # The `fliplate` drill: the standing display (hvsflip) on the model (a present
     # timed to the frame, the interrupt asleep while idle), and the
     # same with the pixel valve silent at its first wake.
     { tag: flip, unit: hvsfake-late, late: true, optional: true, profiles: [fliplate] }

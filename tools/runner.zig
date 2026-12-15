@@ -11191,7 +11191,7 @@ fn flipstandDrive(spec: Spec, log_path: []const u8, polls: *u64, run_no: u32) !b
 }
 
 /// A present timed to the frame and the interrupt's sleep: two boots of
-/// one disk, the compositor presenting through the hvslate trial's
+/// one disk, the compositor presenting through the standing display (hvsflip)'s
 /// configuration on the model (`hvsfake-late`: standing, the frame
 /// clock offered, the interrupt asleep while idle, and the model's HVS
 /// taking `lptrs` 4 ms before its interrupt).

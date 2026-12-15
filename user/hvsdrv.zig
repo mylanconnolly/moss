@@ -55,7 +55,7 @@
 //! the HVS's path (switched on and granting, but refusing nothing), so
 //! the probe's "not proven" is drilled. Bit 11: standing (below). Bit
 //! 12: the frame clock offered to the compositor (`FlipReq.clock`), so
-//! it times its presents to the frame (the `hvslate` trial; DESIGN, "A
+//! it times its presents to the frame (the standing display, hvsflip; DESIGN, "A
 //! present timed to the frame"); without it `clock` is refused and the
 //! compositor presents as soon as a frame is owed, as before. Bit 13:
 //! the vertical blank's interrupt sleeps while nobody needs it (the
@@ -566,7 +566,7 @@ fn vbResync() void {
 
 // ------------------------------------------------------------ the frame clock
 
-/// Arg bit 12: `FlipReq.clock` answered (the `hvslate` trial).
+/// Arg bit 12: `FlipReq.clock` answered (the standing display, hvsflip).
 var clock_mode = false;
 /// When the vertical blanks come, from this driver's own interrupts.
 var fclock: hvs.FrameClock = .{};
@@ -1497,7 +1497,7 @@ fn attach(size: u64, pitch: u64, addr: u64) shared.FlipResp {
         vb.s = .{};
         vbResync();
         vb_used_ms = usys.nowMs();
-        if (clock_mode) notef("hvs: the frame clock is offered to the compositor (a present timed to the frame: the hvslate trial)", .{});
+        if (clock_mode) notef("hvs: the frame clock is offered to the compositor (a present timed to the frame)", .{});
         if (sleep_mode) notef("hvs: the vertical blank's interrupt sleeps after {d} ms with nothing asked, once the flips are {s}", .{ hvs.vblank_idle_ms, if (standing) "confirmed" else "shown" });
     }
     return .{ .adopted = .{ .w = scr.w, .h = scr.h, .flags = @as(u64, @intFromBool(deep_allowed)) | (@as(u64, @intFromBool(standing)) << 1) } };
@@ -2090,11 +2090,7 @@ fn statsLine(force: bool) void {
     const span = now -| stats_since_ms;
     // Standing: the five-second lines only under `debug=`; one summary
     // at a long interval otherwise (and at a revert, `force`).
-    // A trial that stands (the late present, the interrupt's sleep) says
-    // them too: it is run to be compared, and `debug=` brings a line a
-    // frame from every program that draws, which pushed the boot's own
-    // lines out of the owner's terminal (2026-12-14).
-    if (standing and !usys.debugOn() and !(clock_mode or sleep_mode)) return standingSummary(force, now, span);
+    if (standing and !usys.debugOn()) return standingSummary(force, now, span);
     if (!force and span < stats_every_ms) return;
     const st = if (fake_mode) &flip_fake.stats else &flip_real.stats;
     // The interrupt's sleep and the frame clock, each its own line.

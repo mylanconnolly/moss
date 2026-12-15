@@ -11561,7 +11561,7 @@ its unit file, and a flip is seen taken at the vertical blank.
   start of the next active line, by which the HVS must have begun),
   not a change of design. Also: the interrupt comes every frame, idle
   or not (60 wakes a second for the driver); Linux turns it off when
-  no one waits. Built since as the `hvslate` trial's sleep ("The
+  no one waits. Built since as the interrupt's sleep ("The
   interrupt sleeps", below).
 
 **The refusal probe: the `hvsrefuse` trial (as built, 2026-12-12;
@@ -11816,7 +11816,8 @@ record it ("Pi display").
   (it is kept and pulled at login, as any machine notice).
 
 **A present timed to the frame (as built, 2026-12-13; drilled on the
-model, NOT YET RUN ON THE BOARD; the `hvslate` trial).** On the board
+model; run on the board and the standing display's default since
+2026-12-14).** On the board
 the standing display flips every frame and each flip is taken at the
 first vertical blank after it, but what a flip shows is old: a frame
 owed went out at the driver's bell, which rings at the vertical blank
@@ -11930,7 +11931,7 @@ late as is safe before the blank that will take it.
   screen showing the buffer before throughout, and is told exactly one
   frame later.
 - *Without a frame clock, exactly as before.* The clock is offered only
-  by a driver whose unit says so (arg bit 12): the `hvslate` trial.
+  by a driver whose unit says so (arg bit 12): hvsflip, since 2026-12-14.
   Every other unit's driver refuses `clock`, the compositor says once
   `gpu: each present goes out as soon as a frame is owed: the display
   driver offers no frame clock (its unit does not time presents to the
@@ -11955,29 +11956,44 @@ late as is safe before the blank that will take it.
   frames); interrupts handled avg/max A/B us after the blank's
   estimate; C asks in S s, P pending (W woke the interrupt); S spans`
   from the driver.
-- *Default: an opt-in trial.* `try=hvslate` (`hvslate.msh`, arg 14400 =
-  hvsflip's 2112 + 4096 + 8192) is hvsflip with the clock offered and
-  the interrupt's sleep (below), for one boot, with hvsflip's guard and
-  quiet. The model drills show the miss path safe, but safe is not
-  better: the gain is bounded by the tick (half a frame on average,
-  above), the HVS's lead before the interrupt is unknown on the board
-  (a large one would mean misses until the margin has grown, each a
-  frame no worse than before), and the sleep changes the standing
-  display's interrupt path, whose failure reverts the boot to the
-  firmware's picture. What would justify making both the default (one
-  line: hvsflip.msh's arg to 14400), from a `try=hvslate`
-  boot (it says its costs every five seconds without a `debug=`) set
-  beside a `debug=gpusvc,hvsflip` one: in
-  `gpu: flips: paced:` nearly every present made (missed under 1 in
-  100 once the first few seconds are past, none `by 2+ frames`), the
-  margin settling at 4 ms or less; `asked to shown` average about 10 ms
-  or less against the plain boot's 15; `pointer to shown` in a drag at
-  least 5 ms below the plain boot's; `hvs: vblank sleep:` spells while
-  idle with the first flip after each wake at the 1st blank, `missed 0`
-  in the `hvs: vblank:` lines, and no revert.
+- *Default: the standing display, since 2026-12-14.* It was built as an
+  opt-in trial (`try=hvslate`, hvsflip's 2112 + 4096 + 8192 = 14400)
+  because safe on the model is not better on the board. The board run
+  (2026-12-14, one boot each, 1920x1080 at 60 Hz, the same script:
+  idle, drag Settings, idle, type in a terminal) set the trial beside
+  the plain standing display under `debug=gpusvc,hvsflip`:
+  - a window dragged: 487 presents in 8.2 s against 534 in 8.8 s (59
+    and 61 a second; a full five-second window was 300 flips at
+    consecutive frames on both); `asked to shown` avg/max 8.2/14.8 ms
+    against 15.5/17.3; `pointer to shown` 14 to 19 ms avg (30 max)
+    against 29.4 (33.8 max). About one frame behind the hand in place
+    of two.
+  - `gpu: flips: paced:` 237 of 237 and 252 of 252 made the blank in
+    the drag; one miss in the run (a terminal opening), shown a frame
+    later, whole, the margin 2 ms to 3 and no further. Presents go out
+    about 9 ms ahead of the blank: the 10 ms tick's bound, as designed.
+  - the interrupt: `missed 0`, `not ours 0` in every line of both
+    boots; every first flip after a wake seen at the 1st blank; idle
+    with a terminal open about 155 interrupts in 5 s against 300 (the
+    top bar's clock presents once a second, so half of each second is
+    awake by the 500 ms rule).
+  - typing: 7 to 9 ms against 8 to 12; no revert in either.
+  The owner's eye found nothing against it. So hvsflip.msh's arg is
+  14400 and the `hvslate` unit is gone: one fewer thing to keep in
+  step. The five-second cost lines are again `debug=`'s only
+  (`debug=gpusvc,hvsflip`). There is no unit for the display as it was
+  (presents at once, the interrupt always on): the model's `flipstand`
+  drill still runs that path, and on the board it is arg 2112 and a
+  rebuild. Not learned from the run: the misread rate under the timed
+  presents (its line is `debug=`'s; the plain boot said 2,000 to 2,300
+  per million reads, each caught by the re-reads), and why one earlier
+  trial boot's aliasing check found a word of 0..63 changed and
+  reverted before its first flip (not seen again; the check is the
+  standing display's own, and its words are now said at any level).
 
-**The interrupt sleeps (as built, 2026-12-13; drilled on the model, NOT
-YET RUN ON THE BOARD; the `hvslate` trial, arg bit 13).** The pixel
+**The interrupt sleeps (as built, 2026-12-13; drilled on the model; run
+on the board and the standing display's default since 2026-12-14; arg
+bit 13).** The pixel
 valve's interrupt ran 60 times a second for the whole boot, idle or
 not (Linux enables it only while someone waits, `drm_vblank_get`).
 - *The rule.* Once the flips are confirmed (standing; in a trial, once
@@ -12021,7 +12037,7 @@ not (Linux enables it only while someone waits, `drm_vblank_get`).
   `hvs: running:` line ends `; the vertical blank's interrupt asleep N
   s of them, in M spells`. Each sleep and wake at the debug level.
 - *Drilled* (`fliplate`, two boots of one disk on the model,
-  `hvsfake-late` and `hvsfake-latelost`, hvslate's configuration with
+  `hvsfake-late` and `hvsfake-latelost`, hvsflip's configuration with
   the model's HVS taking `lptrs` 4 ms before its interrupt): the
   compositor takes the clock; a window dragged 80 moves; presents made
   (at least five) and missed (at least one, the margin widened), the

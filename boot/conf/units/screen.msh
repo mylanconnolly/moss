@@ -29,7 +29,7 @@
     # that finds its guard file: then the give is skipped and this
     # screen stays on the firmware's buffer), or at a boot that tries
     # one of its trials (try=hvs, try=hvs565, try=hvsown, try=hvsiommu,
-    # try=hvsrefuse, try=hvspoll or try=hvslate; hvs.msh) that trial
+    # try=hvsrefuse or try=hvspoll; hvs.msh) that trial
     # instead. Handed
     # over once the system is up, since it waits on the system volume
     # this screen asks the passphrase for.
@@ -40,6 +40,5 @@
     { tag: flip, unit: hvsiommu, late: true, optional: true }
     { tag: flip, unit: hvspoll, late: true, optional: true }
     { tag: flip, unit: hvsrefuse, late: true, optional: true }
-    { tag: flip, unit: hvslate, late: true, optional: true }
   ]
 }
