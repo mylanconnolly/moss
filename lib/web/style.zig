@@ -835,21 +835,63 @@ const DocKeys = struct {
     /// Whether a selector could match anything here: each compound's
     /// ids, classes, tags and attribute names must occur somewhere.
     fn couldMatch(k: *const DocKeys, c: selectors.Complex) bool {
+        return k.missing(c) == null;
+    }
+
+    /// The first key a selector needs that the document lacks (its
+    /// kind and name, as `put` keys it), or null when it could match.
+    fn missing(k: *const DocKeys, c: selectors.Complex) ?Missing {
         for (c.compounds) |comp| for (comp.simples) |sm| switch (sm) {
-            .id => |v| if (!k.has('#', v, k.fold)) return false,
-            .class => |v| if (!k.has('.', v, k.fold)) return false,
-            .type => |v| if (!std.mem.eql(u8, v, "*") and !k.has('t', v, true)) return false,
+            .id => |v| if (!k.has('#', v, k.fold)) return .{ .kind = '#', .name = v, .lower = k.fold },
+            .class => |v| if (!k.has('.', v, k.fold)) return .{ .kind = '.', .name = v, .lower = k.fold },
+            .type => |v| if (!std.mem.eql(u8, v, "*") and !k.has('t', v, true)) return .{ .kind = 't', .name = v, .lower = true },
             .attr => |at| {
-                if (!k.has('a', at.name, true)) return false;
+                if (!k.has('a', at.name, true)) return .{ .kind = 'a', .name = at.name, .lower = true };
                 if (at.op == .eq and !at.insensitive and at.value.len < 128 and at.name.len < 64) {
                     var buf: [200]u8 = undefined;
-                    const nv = std.fmt.bufPrint(&buf, "{s}={s}", .{ at.name, at.value }) catch return true;
-                    if (!k.has('v', nv, false)) return false;
+                    const nv = std.fmt.bufPrint(&buf, "{s}={s}", .{ at.name, at.value }) catch return null;
+                    if (!k.has('v', nv, false)) return .{ .kind = 'v', .name = at.name, .value = at.value, .lower = false };
                 }
             },
             else => {},
         };
-        return true;
+        return null;
+    }
+
+    /// (`v`: an attribute's name and value, keyed `name=value`.)
+    const Missing = struct { kind: u8, name: []const u8, value: []const u8 = "", lower: bool };
+};
+
+/// The keys the rules left out of a document's sheets were waiting for
+/// (a class, an id, a tag or an attribute name no element had when the
+/// sheets were read). A script that adds one makes a rule that was
+/// dropped able to match: the host reads the sheets again when one has
+/// `appeared`. Wikipedia's portal opens its language list by adding
+/// `lang-list-active` to the body; the one rule that shows the list was
+/// dropped at load, so the click changed nothing (2026-12-15).
+pub const Wanted = struct {
+    keys: DocKeys = .{},
+    a: std.mem.Allocator,
+
+    pub fn init(a: std.mem.Allocator) Wanted {
+        return .{ .a = a };
+    }
+
+    fn add(w: *Wanted, m: DocKeys.Missing) Error!void {
+        if (m.kind != 'v') return w.keys.put(w.a, m.kind, m.name, m.lower);
+        var buf: [200]u8 = undefined;
+        const nv = std.fmt.bufPrint(&buf, "{s}={s}", .{ m.name, m.value }) catch return;
+        try w.keys.put(w.a, 'v', nv, false);
+    }
+
+    /// Whether the document now has any key a dropped rule needs.
+    /// `scratch` holds the document's keys for the question.
+    pub fn appeared(w: *const Wanted, scratch: std.mem.Allocator, doc: *const Document) Error!bool {
+        if (w.keys.set.count() == 0) return false;
+        const now = try DocKeys.of(scratch, doc);
+        var it = w.keys.set.keyIterator();
+        while (it.next()) |k| if (now.set.contains(k.*)) return true;
+        return false;
     }
 };
 
@@ -858,6 +900,7 @@ const DocKeys = struct {
 const Filter = struct {
     has: DocKeys,
     inner: ?Keep,
+    wanted: ?*Wanted = null,
 
     fn keepFn(ctx: *anyopaque, sheet: Sheet) Error!Sheet {
         const f: *Filter = @ptrCast(@alignCast(ctx));
@@ -868,7 +911,10 @@ const Filter = struct {
         for (rules) |r| {
             // Custom properties on the root go wherever the root does;
             // everything else is judged by its selector.
-            if (!f.has.couldMatch(r.selector)) continue;
+            if (f.has.missing(r.selector)) |m| {
+                if (f.wanted) |w| try w.add(m);
+                continue;
+            }
             rules[n] = r;
             n += 1;
         }
@@ -4592,12 +4638,20 @@ pub fn collectDocumentSheetsLoading(a: std.mem.Allocator, doc: *const Document, 
 /// `@import`s before it — after the user-agent sheet. Without a loader
 /// the links are left out and the page paints as its inline styles.
 pub fn collectDocumentSheetsKept(a: std.mem.Allocator, doc: *const Document, env: Env, ua: Sheet, loader: ?Loader, keep_in: ?Keep) Error![]const Sheet {
+    return collectDocumentSheetsWatched(a, doc, env, ua, loader, keep_in, null);
+}
+
+/// The same, noting in `wanted` what each rule left out was waiting
+/// for: a host whose scripts change the tree asks it after a change
+/// whether the sheets must be read again.
+pub fn collectDocumentSheetsWatched(a: std.mem.Allocator, doc: *const Document, env: Env, ua: Sheet, loader: ?Loader, keep_in: ?Keep, wanted: ?*Wanted) Error![]const Sheet {
     var sheets: std.ArrayList(Sheet) = .empty;
     const list_a = if (keep_in) |k| k.a else a;
     // What the document has, so rules that can never match it are not
-    // kept (the tree does not change: there is no script yet).
+    // kept — as it is now: a script may add what a dropped rule needs,
+    // which `wanted` records.
     const has = try DocKeys.of(list_a, doc);
-    var filter: Filter = .{ .has = has, .inner = keep_in };
+    var filter: Filter = .{ .has = has, .inner = keep_in, .wanted = wanted };
     const keep: ?Keep = .{ .ctx = @ptrCast(&filter), .a = list_a, .keep = Filter.keepFn };
     try sheets.append(list_a, ua);
     // A document in quirks mode: the rules the HTML Standard keeps for it.
@@ -5058,4 +5112,43 @@ test "style: rules that cannot match the document are not kept, and equal styles
     };
     try std.testing.expect(styles.get(ps[0]) == styles.get(ps[1]));
     try std.testing.expectEqual(@as(f64, 255), styles.get(ps[0]).color.b);
+}
+
+// Wikipedia's portal on the board (2026-12-15): its script opens the
+// language list by adding `lang-list-active` to the body, and the rule
+// for that class had been dropped when the sheets were read, as no
+// element had it yet; the page never read them again, so the click
+// changed nothing. What a dropped rule waits for is noted, and its
+// appearing says to read the sheets again.
+test "style: a rule dropped for a class no element had comes back when a script adds it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    const doc = try html.parse(a, "<!DOCTYPE html><style>.list { max-height: 0 } .open .list { max-height: 100px } [aria-expanded=true] { color: red }</style><body><button aria-expanded=false>b</button><div class=list></div></body>", .{});
+    const ua = try parseSheet(a, ua_sheet, .user_agent, env);
+    var wanted = Wanted.init(a);
+    const sheets = try collectDocumentSheetsWatched(a, doc, env, ua, null, null, &wanted);
+    var body: NodeId = 0;
+    var list: NodeId = 0;
+    var button: NodeId = 0;
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| {
+        if (doc.isHtml(id, "body")) body = id;
+        if (doc.isHtml(id, "div")) list = id;
+        if (doc.isHtml(id, "button")) button = id;
+    }
+    try std.testing.expect(!try wanted.appeared(a, doc));
+    // An attribute's value a dropped rule names, appearing, counts too.
+    try doc.setAttr(button, "aria-expanded", "true");
+    try std.testing.expect(try wanted.appeared(a, doc));
+    try doc.setAttr(button, "aria-expanded", "false");
+    try doc.setAttr(body, "class", " open ");
+    try std.testing.expect(try wanted.appeared(a, doc));
+    // The old sheets lack the rule; read again, they have it.
+    try std.testing.expect((try compute(a, doc, sheets, env)).get(list).max_height.px == 0);
+    var again = Wanted.init(a);
+    const sheets2 = try collectDocumentSheetsWatched(a, doc, env, ua, null, null, &again);
+    try std.testing.expectEqual(@as(f64, 100), (try compute(a, doc, sheets2, env)).get(list).max_height.px);
+    try std.testing.expect(!try again.appeared(a, doc));
 }

@@ -789,9 +789,9 @@ const Raster = struct {
     /// The viewport clip in device pixels (x0, y0, x1, y1): a nested
     /// `<svg>` clips what it draws to itself.
     clip: [4]f64 = .{ 0, 0, 1e9, 1e9 },
-    /// The clip paths in force, as one coverage per pixel (w*h, 0 to 1):
-    /// what a shape covers is scaled by it.
-    mask: ?[]f32 = null,
+    /// The clip paths in force, as a coverage per pixel over their
+    /// bounding box (0 outside it): what a shape covers is scaled by it.
+    mask: ?Mask = null,
 
     const sub = 5;
 
@@ -910,7 +910,7 @@ const Raster = struct {
         const cx1: usize = @intFromFloat(std.math.clamp(@round(r.clip[2]), 0, @as(f64, @floatFromInt(r.w))));
         const cy1: usize = @intFromFloat(std.math.clamp(@round(r.clip[3]), 0, @as(f64, @floatFromInt(r.h))));
         for (@max(bounds[1], cy0)..@max(@min(bounds[3], cy1), @max(bounds[1], cy0))) |y| for (@max(bounds[0], cx0)..@max(@min(bounds[2], cx1), @max(bounds[0], cx0))) |x| {
-            const c = @min(1, r.cov[y * r.w + x]) * (if (r.mask) |mk| mk[y * r.w + x] else 1);
+            const c = @min(1, r.cov[y * r.w + x]) * (if (r.mask) |mk| mk.at(x, y) else 1);
             if (c <= 0) continue;
             const s = c * al;
             const o = (y * r.w + x) * 4;
@@ -1011,7 +1011,7 @@ fn drawNode(ctx: *Ctx, id: u32, parent_m: Mat, parent_st: Style, vw: f64, vh: f6
     if (st.clip) |ref| if (clipPathOf(ctx.tree, ref)) |cp| {
         const saved = ctx.r.mask;
         defer ctx.r.mask = saved;
-        ctx.r.mask = try clipMask(ctx, cp, m, st, vw, vh);
+        if (try clipMask(ctx, cp, m, st, vw, vh)) |mk| ctx.r.mask = mk;
         return drawElement(ctx, n, m, st, vw, vh);
     };
     return drawElement(ctx, n, m, st, vw, vh);
@@ -1027,24 +1027,42 @@ fn clipPathOf(tree: *const Tree, ref: []const u8) ?u32 {
     return cp;
 }
 
+/// A clip path's coverage: one value per pixel of its bounding box in
+/// device pixels, nothing outside it. Bounded by what it covers, not
+/// the canvas: a page renders a picture in a fixed scratch (6 MB), and
+/// a mask the size of a 176×811 sprite per clipped `use` took
+/// Wikipedia's whole sprite past it, so no icon of the portal drew
+/// (2026-12-15).
+const Mask = struct {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    v: []f32,
+
+    fn at(m: Mask, x: usize, y: usize) f32 {
+        if (x < m.x0 or x >= m.x1 or y < m.y0 or y >= m.y1) return 0;
+        return m.v[(y - m.y0) * (m.x1 - m.x0) + (x - m.x0)];
+    }
+};
+
 /// A clip path's coverage under `m` (the referencing element's user
 /// space: `clipPathUnits="userSpaceOnUse"`, the default), the union of
 /// its shapes (and the shapes its `use`s name), each by its own
-/// `clip-rule`, times the mask already in force. `objectBoundingBox`
-/// units are not built: such a clip path clips nothing away.
-fn clipMask(ctx: *Ctx, cp: u32, m_in: Mat, parent_st: Style, vw: f64, vh: f64) Error![]f32 {
+/// `clip-rule`, times the mask already in force; null when it clips
+/// nothing away (`objectBoundingBox` units are not built).
+fn clipMask(ctx: *Ctx, cp: u32, m_in: Mat, parent_st: Style, vw: f64, vh: f64) Error!?Mask {
     const r = ctx.r;
-    const out = try ctx.a.alloc(f32, r.w * r.h);
     const cn = &ctx.tree.nodes.items[cp];
     const units_bbox = if (cn.get("clipPathUnits")) |u| std.mem.eql(u8, std.mem.trim(u8, u, " "), "objectBoundingBox") else false;
-    if (units_bbox) {
-        if (r.mask) |old| @memcpy(out, old) else @memset(out, 1);
-        return out;
-    }
-    @memset(out, 0);
+    if (units_bbox) return null;
     var m = m_in;
     if (cn.get("transform")) |tf| m = m.mul(parseTransform(tf));
     const cst = styleOf(ctx.tree, ctx.a, cn, parent_st);
+    // The shapes first, for the box they cover together.
+    const Shape = struct { poly: Poly, even_odd: bool };
+    var shapes: std.ArrayList(Shape) = .empty;
+    var box: [4]f64 = .{ std.math.inf(f64), std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
     for (cn.children.items) |c| {
         var n = &ctx.tree.nodes.items[c];
         var sm = m;
@@ -1061,14 +1079,42 @@ fn clipMask(ctx: *Ctx, cp: u32, m_in: Mat, parent_st: Style, vw: f64, vh: f64) E
         }
         var poly: Poly = .{};
         if (!try shapePoly(ctx.a, n, sm, vw, vh, &poly)) continue;
-        const bounds = try r.edgeCover(ctx.a, &poly, st.clip_even_odd) orelse continue;
-        for (bounds[1]..bounds[3]) |y| for (bounds[0]..bounds[2]) |x| {
-            const i = y * r.w + x;
-            out[i] = @max(out[i], @min(1, r.cov[i]));
+        for (poly.pts.items) |pt| {
+            box = .{ @min(box[0], pt[0]), @min(box[1], pt[1]), @max(box[2], pt[0]), @max(box[3], pt[1]) };
+        }
+        try shapes.append(ctx.a, .{ .poly = poly, .even_odd = st.clip_even_odd });
+    }
+    const fw: f64 = @floatFromInt(r.w);
+    const fh: f64 = @floatFromInt(r.h);
+    var x0: usize = @intFromFloat(std.math.clamp(@floor(box[0]), 0, fw));
+    var y0: usize = @intFromFloat(std.math.clamp(@floor(box[1]), 0, fh));
+    var x1: usize = @intFromFloat(std.math.clamp(@ceil(box[2]), 0, fw));
+    var y1: usize = @intFromFloat(std.math.clamp(@ceil(box[3]), 0, fh));
+    if (shapes.items.len == 0) {
+        x1 = x0;
+        y1 = y0;
+    }
+    if (r.mask) |old| {
+        x0 = @max(x0, old.x0);
+        y0 = @max(y0, old.y0);
+        x1 = @min(x1, old.x1);
+        y1 = @min(y1, old.y1);
+    }
+    x1 = @max(x1, x0);
+    y1 = @max(y1, y0);
+    const mw = x1 - x0;
+    const out: Mask = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .v = try ctx.a.alloc(f32, mw * (y1 - y0)) };
+    @memset(out.v, 0);
+    if (mw == 0) return out;
+    for (shapes.items) |*sh| {
+        const bounds = try r.edgeCover(ctx.a, &sh.poly, sh.even_odd) orelse continue;
+        for (@max(bounds[1], y0)..@max(@min(bounds[3], y1), @max(bounds[1], y0))) |y| for (@max(bounds[0], x0)..@max(@min(bounds[2], x1), @max(bounds[0], x0))) |x| {
+            const i = (y - y0) * mw + (x - x0);
+            out.v[i] = @max(out.v[i], @min(1, r.cov[y * r.w + x]));
         };
     }
-    if (r.mask) |old| for (out, old) |*o, v| {
-        o.* *= v;
+    if (r.mask) |old| for (y0..y1) |y| for (x0..x1) |x| {
+        out.v[(y - y0) * mw + (x - x0)] *= old.at(x, y);
     };
     return out;
 }
@@ -1256,11 +1302,20 @@ fn sizeOf(t: *const Tree) [2]f64 {
 /// Render a document at `scale` device pixels per CSS pixel of its
 /// natural size into RGBA (at most 4096 pixels a side).
 pub fn render(a: std.mem.Allocator, src: []const u8, scale: f64) Error!image.Image {
+    var size: [2]usize = undefined;
+    return renderSized(a, src, scale, &size);
+}
+
+/// `render`, saying the pixel size it rasterizes at (0×0 until the
+/// document parsed): what a failure line names.
+pub fn renderSized(a: std.mem.Allocator, src: []const u8, scale: f64, size_out: *[2]usize) Error!image.Image {
+    size_out.* = .{ 0, 0 };
     const t = try parse(a, src);
     const size = sizeOf(&t);
     const s = @max(0.01, scale);
     const w: usize = @intFromFloat(std.math.clamp(@round(size[0] * s), 1, 4096));
     const h: usize = @intFromFloat(std.math.clamp(@round(size[1] * s), 1, 4096));
+    size_out.* = .{ w, h };
     return draw(a, &t, w, h, .{ 0, 0, 0, 1 });
 }
 
@@ -1355,6 +1410,30 @@ test "svg: arcs, even-odd, use and a symbol, compact numbers" {
     try std.testing.expectEqual(@as(u8, 0), pixel(img, 25, 25)[3]);
     // The symbol drawn through `use`, scaled into its 20×20 box.
     try std.testing.expectEqual([4]u8{ 0x12, 0x34, 0x56, 255 }, pixel(img, 70, 20));
+}
+
+// Wikipedia's sprite on the board (2026-12-15): ten clipped `use`s in
+// a 176×811 sheet, a mask the canvas's size each, ran the page's 6 MB
+// picture scratch out, and the whole sprite failed to draw. A clip
+// costs what it covers now.
+test "svg: clipped uses fit a small fixed scratch" {
+    var buf: [3 << 20]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const a = fba.allocator();
+    const src =
+        \\<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="176" height="811">
+        \\  <defs><clipPath id="c"><circle cx="20" cy="20" r="10"/></clipPath></defs>
+        \\  <g id="g" clip-path="url(#c)"><rect width="40" height="40" fill="red"/></g>
+        \\  <use xlink:href="#g" y="80"/><use xlink:href="#g" y="160"/><use xlink:href="#g" y="240"/>
+        \\  <use xlink:href="#g" y="320"/><use xlink:href="#g" y="400"/><use xlink:href="#g" y="480"/>
+        \\  <use xlink:href="#g" y="560"/><use xlink:href="#g" y="640"/><use xlink:href="#g" y="720"/>
+        \\</svg>
+    ;
+    const img = try render(a, src, 1);
+    for (0..10) |k| {
+        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixel(img, 20, 20 + 80 * k));
+        try std.testing.expectEqual(@as(u8, 0), pixel(img, 35, 35 + 80 * k)[3]);
+    }
 }
 
 // Wikipedia's sprite (2026-12-15): the Wikiquote logo is three rings

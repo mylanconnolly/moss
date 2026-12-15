@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="176" height="811" viewBox="0 0 176 811">
+<!-- A sprite sheet shaped like Wikipedia's portal's: tall, its icons in
+     nested viewports, some drawn through clip paths, one clipped group
+     used again and again. Ten clipped draws; a coverage mask the sheet's
+     size for each is more than the page's picture scratch. -->
+<svg width="47" height="47" viewBox="-50 -50 100 100" y="0">
+  <defs><clipPath id="disc"><circle r="40"/></clipPath></defs>
+  <g id="spoke" clip-path="url(#disc)"><rect x="-10" y="-60" width="20" height="120" fill="#22aa44"/></g>
+  <use xlink:href="#spoke" transform="rotate(45)"/>
+  <use xlink:href="#spoke" transform="rotate(90)"/>
+  <use xlink:href="#spoke" transform="rotate(135)"/>
+</svg>
+<svg width="42" height="42" viewBox="-60 -60 120 120" y="100">
+  <defs><clipPath id="half"><path d="M0-80h80v160H0z"/></clipPath></defs>
+  <circle r="20" fill="#22aa44"/>
+  <g clip-path="url(#half)" fill="none" stroke="#22aa44" stroke-width="8"><circle r="32"/><circle r="46"/></g>
+</svg>
+<svg width="42" height="42" viewBox="0 0 42 42" y="200">
+  <defs><clipPath id="sq"><rect x="4" y="4" width="34" height="34"/></clipPath></defs>
+  <g clip-path="url(#sq)"><rect width="42" height="42" fill="#22aa44"/></g>
+  <g clip-path="url(#sq)"><circle cx="21" cy="21" r="8" fill="#115522"/></g>
+</svg>
+<svg width="124" height="38" viewBox="0 0 124 38" y="300">
+  <defs><clipPath id="badge"><rect width="124" height="38" rx="6"/></clipPath></defs>
+  <g clip-path="url(#badge)"><rect width="124" height="38" fill="#22aa44"/></g>
+  <g clip-path="url(#badge)"><rect x="8" y="8" width="20" height="22" fill="#115522"/></g>
+  <g clip-path="url(#badge)"><rect x="36" y="12" width="80" height="14" fill="#115522"/></g>
+</svg>
+</svg>

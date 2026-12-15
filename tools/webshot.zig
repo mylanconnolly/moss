@@ -160,20 +160,29 @@ fn histoFree(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) 
 }
 const histo_vtable: std.mem.Allocator.VTable = .{ .alloc = histoAlloc, .resize = histoResize, .remap = histoRemap, .free = histoFree };
 
+/// The page domain's picture scratch (`user/webpage.zig`, 6 MB, reset
+/// per picture), which decodes under WEBSHOT_PAGE=1: a picture too big
+/// for it fails here as it does there.
+var picture_scratch: ?std.heap.FixedBufferAllocator = null;
+
 /// A picture's pixels, as the page decodes them: SVG at the zoom.
 fn decodePicture(bytes: []const u8, href: []const u8) ?web.layout.Bitmap {
+    const pa = if (picture_scratch) |*ps| blk: {
+        ps.reset();
+        break :blk ps.allocator();
+    } else gpa;
     if (mosslib.svg.sniff(bytes)) {
-        const img = mosslib.svg.render(gpa, bytes, zoom) catch |e| {
+        const img = mosslib.svg.render(pa, bytes, zoom) catch |e| {
             std.debug.print("webshot: svg not drawn ({s}): {s}\n", .{ @errorName(e), href });
             return null;
         };
-        return .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = zoom };
+        return .{ .w = img.w, .h = img.h, .rgba = gpa.dupe(u8, img.rgba) catch return null, .density = zoom };
     }
-    const img = mosslib.image.decode(gpa, bytes) catch |e| {
+    const img = mosslib.image.decode(pa, bytes) catch |e| {
         std.debug.print("webshot: image not decoded ({s}): {s}\n", .{ @errorName(e), href });
         return null;
     };
-    return .{ .w = img.w, .h = img.h, .rgba = img.rgba };
+    return .{ .w = img.w, .h = img.h, .rgba = gpa.dupe(u8, img.rgba) catch return null };
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -212,6 +221,7 @@ pub fn main(init: std.process.Init) !u8 {
     // shows (a list that doubles inside a bump allocator leaves its old
     // buffers behind).
     const page_mode = std.c.getenv("WEBSHOT_PAGE") != null;
+    if (page_mode) picture_scratch = std.heap.FixedBufferAllocator.init(try gpa.alloc(u8, 6 << 20));
     const region_mb: usize = if (std.c.getenv("WEBSHOT_REGION")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 24;
     var dom_fba = std.heap.FixedBufferAllocator.init(if (page_mode) try gpa.alloc(u8, region_mb << 20) else &[_]u8{});
     const scripts_on = std.c.getenv("WEBSHOT_SCRIPTS") != null;

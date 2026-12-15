@@ -469,6 +469,41 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     demand(copied, "Copy sent no selection", 101);
     _ = usys.log(glog, "webpagecli: the field edits by the chrome's rules and its caret blinks");
 
+    // 7. Wikipedia's portal on the board (2026-12-15), written small:
+    // icons from a tall SVG sprite drawn through ten clip paths, within
+    // the page's own picture scratch; and a button whose script adds a
+    // class to the body, which must open the hidden list below it — the
+    // page restyled, laid out again, taller, and painted.
+    {
+        const d = host.spawn(stage.handle, 1000, 600) orelse fail("spawn refused for the portal", 180);
+        loadPage(d, "http://www.moss.test:8080/portal.html");
+        const pd = host.page(d);
+        const green = countColour(d, 0x22aa44);
+        webhost.logf(glog, "webpagecli: portal: {d} sprite pixels, extent {d}", .{ green, pd.extent });
+        demand(green > 500, "the portal's sprite icons were not drawn", 181);
+        const extent0 = pd.extent;
+        demand(host.send(d, .{ .key = .{ .code = '\t', .ch = '\t' } }), "send tab", 182);
+        const btn = waitFocus(d, "button");
+        // Its lower half: where the hidden list's links lay over it.
+        click(d, btn[0] + btn[2] / 2, btn[1] + btn[3] - 4);
+        var opened = false;
+        const t_open = usys.nowMs();
+        while (usys.nowMs() - t_open < 4000) {
+            if (pd.extent > extent0 + 2000 and countColour(d, 0xaa22cc) > 1000) {
+                opened = true;
+                break;
+            }
+            if (host.wakeDelay(d)) |w| if (w > 0) usys.sleepMs(@min(w, 30));
+            host.tickWakes();
+            if (pd.parked == null) serveUntilParked(d);
+            if (host.wakeDelay(d) == null) usys.sleepMs(20);
+        }
+        webhost.logf(glog, "webpagecli: portal: after the click, extent {d}, {d} list pixels", .{ pd.extent, countColour(d, 0xaa22cc) });
+        demand(opened, "the portal's button did not open its list", 183);
+        host.destroy(d);
+        _ = usys.log(glog, "webpagecli: the portal's sprite drew and its button opened the list");
+    }
+
     _ = usys.log(glog, "webpagecli: page domains ok");
     host.deinit();
     usys.exit(0);

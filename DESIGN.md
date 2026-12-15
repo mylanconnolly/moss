@@ -18195,6 +18195,61 @@ under it", "transparent text draws nothing" (paint), "clip paths clip,
 through a transform and a use, nested" (svg) — each fails without its
 fix.
 
+**The portal on the board, after that round (2026-12-15).** The layout
+was right on the machine, but two faults remained that the host did not
+show, and both were the host tool not doing what the page domain does.
+Both were reproduced in QEMU first, in the `webpage` drill: a fixture
+written to have the same shapes (`boot/web/portal.html`, `portal.js`,
+`img/sprite.svg` — moss's own markup, not the site's: a 176×811 sprite
+with ten clipped draws, one clipped group used again by `use`, a button
+whose script adds ` open ` to the body to open a `visibility: hidden;
+max-height: 0` list).
+
+- *No sprite icon anywhere.* The board logged `webpage: svg not drawn:
+  OutOfMemory`. The page renders a picture in a fixed 6 MB scratch, and
+  the clip paths' masks were one `f32` per pixel of the whole canvas,
+  one per clipped draw: about 570 KB each for the sprite at 100 %, more
+  at a larger zoom. Ten of them and the canvas did not fit, so the whole
+  sheet failed and every icon with it. webshot rendered pictures through
+  its unlimited allocator, even under `WEBSHOT_PAGE=1`, so it could not
+  see this. A mask now covers only the clip's bounding box in device
+  pixels (intersected with the clips in force) and is 0 outside it, so a
+  clip costs what it covers (a few KB for an icon). In QEMU with the
+  old full-canvas mask put back for the run: `webpage: svg not drawn
+  (OutOfMemory): …/img/sprite.svg at 176x811 px (zoom 100%; 5759 KB of
+  the 6144 KB picture scratch used, 1 KB of file)` and 0 sprite pixels;
+  with the fix, 5057. That line is also new. A failed picture names its
+  URL, the size it was rasterized at and how much of which budget it
+  had used, and a picture the store cannot keep says so too (it had
+  been silent). `WEBSHOT_PAGE=1` now decodes pictures in a 6 MB scratch
+  reset per picture, as the page does, and shows the real sprite fail
+  before the fix and draw after it.
+- *The button doing nothing.* The click reached the button and its
+  listener ran (`console: portal: body class " open "`); the page did
+  not change (`extent 600, 0 list pixels`). A document's sheets are
+  read with the rules that cannot match it dropped: a class no element
+  has, an id, a tag. That was a memory measure for big sites, written
+  when there were no scripts ("the tree does not change"). The page
+  reads its sheets once and again only when a script touches a sheet,
+  so `.lang-list-active .lang-list-container` was gone for good, no
+  element having had that class at load. webshot reads the sheets again
+  for every layout, which is why its click worked. Now the reading
+  notes what each dropped rule waited for (`style.Wanted`: a class, id,
+  tag, attribute name, or `name=value`), and after a script changes the
+  tree the page (`sheetsStale`) reads the sheets again when any of those
+  has appeared. In QEMU the list opens: `extent 2613, 403501 list
+  pixels` part-way through its transition.
+
+The board's `gt-ie9-…js` showed as "script 0 KB fetched": it is 580
+bytes, and the line rounds down; it ran.
+
+Tests: "clipped uses fit a small fixed scratch" (svg: ten clipped uses
+in a 3 MB fixed buffer; out of memory with full-canvas masks), "a rule
+dropped for a class no element had comes back when a script adds it"
+(style), and the `webpage` drill's step 7 (the portal fixture: sprite
+pixels drawn inside the page's limits, then a click whose script adds a
+class and the page growing), which fails on both faults.
+
 ## JavaScript
 
 The decision row "JavaScript" (2026-09-24) fixes the shape: `lib/js/` is

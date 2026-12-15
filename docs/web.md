@@ -502,7 +502,8 @@ by allocating source line; `WEBSHOT_META_MB` and `WEBSHOT_HEAP_MB`
 change the two heaps (32 and 16, the page's). This is how a real
 site's script failures are found in a second rather than a boot.
 `WEBSHOT_PAGE=1` runs the parse, sheets, cascade and layout in the page
-domain's memory and prints a census — node, box and fragment counts and
+domain's memory, decodes each picture in a 6 MB scratch as the page
+does (a picture too big for it fails here too), and prints a census — node, box and fragment counts and
 record sizes, list capacities, text and attribute buffers, and a
 histogram of the layout's allocations by size, the layout arena's
 bytes by allocating source line, and the inline layouts' counts

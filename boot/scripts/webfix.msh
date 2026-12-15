@@ -34,6 +34,9 @@ let pages = [
   { path: "/scroll.html", file: "scroll.html" }
   { path: "/long.html", file: "long.html" }
   { path: "/anim.html", file: "anim.html" }
+  { path: "/portal.html", file: "portal.html" }
+  { path: "/portal.js", file: "portal.js" }
+  { path: "/img/sprite.svg", file: "img/sprite.svg" }
 
   { path: "/churn.html", file: "churn.html" }
   { path: "/app.js", file: "app.js" }

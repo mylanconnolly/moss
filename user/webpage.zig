@@ -284,7 +284,7 @@ fn scriptClock() u64 {
 /// first (a browser flushes layout on such a read), then the box in CSS
 /// pixels relative to the viewport.
 fn scriptRect(_: *anyopaque, id: dom.NodeId) ?[4]f64 {
-    if (scripts_up and scripts.takeDirty()) relayout(scripts.takeSheetsDirty() or page.sheets.len == 0);
+    if (scripts_up and scripts.takeDirty()) relayout(sheetsStale());
     const r = nodeRect(id) orelse return null;
     const s = zoomScale();
     return .{ r[0] / s, (r[1] - page.scroll_y) / s, r[2] / s, r[3] / s };
@@ -297,7 +297,7 @@ fn scriptScratch(_: *anyopaque) std.mem.Allocator {
 }
 
 fn scriptComputed(_: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[]const u8 {
-    if (scripts_up and scripts.takeDirty()) relayout(scripts.takeSheetsDirty() or page.sheets.len == 0);
+    if (scripts_up and scripts.takeDirty()) relayout(sheetsStale());
     const styles = page.styles orelse return null;
     if (id >= styles.computed.len) return null;
     return web.style.propertyText(styles.get(id), name, buf);
@@ -500,13 +500,34 @@ fn stopScripts() void {
 /// again; and if a timer is pending, ask the host for the wake.
 fn afterScript() void {
     if (!scripts_up) return;
-    // The sheets are read again only when a script touched one (or they
-    // were never read: a script running before the first layout): a
-    // relayout that recollects them parses them into the document arena
-    // (Acid3's thousand mutations grew it to 40 MB, 2026-09-26).
-    if (scripts.takeDirty()) relayout(scripts.takeSheetsDirty() or page.sheets.len == 0);
+    // The sheets are read again only when a script touched one, or gave
+    // the document a key a rule left out was waiting for (or they were
+    // never read: a script running before the first layout): a relayout
+    // that recollects them parses them into the document arena (Acid3's
+    // thousand mutations grew it to 40 MB, 2026-09-26).
+    if (scripts.takeDirty()) relayout(sheetsStale());
     scheduleWake();
     runPendingNavigation();
+}
+
+/// What the rules dropped when the sheets were last read wait for (a
+/// class, id, tag or attribute no element had then): in the document
+/// arena, made again with each reading.
+var sheet_wanted: ?web.style.Wanted = null;
+
+/// Whether the document's sheets must be read again before the next
+/// layout: a script changed one, they were never read, or the tree now
+/// has what a rule dropped at the last reading needs. Wikipedia's
+/// portal adds `lang-list-active` to the body when its button is
+/// clicked; the rule that opens the list had been dropped, no element
+/// having that class at load, and the click changed nothing on the
+/// board (2026-12-15). Asked only when the tree changed, just before a
+/// relayout resets the scratch its keys are gathered in.
+fn sheetsStale() bool {
+    if (scripts.takeSheetsDirty() or page.sheets.len == 0) return true;
+    const doc = page.doc orelse return false;
+    const w = &(sheet_wanted orelse return false);
+    return w.appeared(layoutArena(), doc) catch true;
 }
 
 /// The page cannot wait on a clock and its host at once, so the host
@@ -1101,6 +1122,7 @@ fn fresh() void {
     stopScripts();
     nav_pending = false;
     page = .{};
+    sheet_wanted = null;
     field_node = null;
     field_drag = false;
     anim.reset();
@@ -1245,7 +1267,8 @@ fn collectSheets(doc: *dom.Document) []const web.style.Sheet {
     resetLayout();
     const scratch = layoutArena();
     const keep: web.style.Keep = .{ .ctx = @ptrCast(&region), .a = arena(), .keep = keepSheet };
-    const kept = web.style.collectDocumentSheetsKept(scratch, doc, env(), uaSheet(env()), sheetLoader(), keep) catch outOfMemory();
+    sheet_wanted = web.style.Wanted.init(arena());
+    const kept = web.style.collectDocumentSheetsWatched(scratch, doc, env(), uaSheet(env()), sheetLoader(), keep, &sheet_wanted.?) catch outOfMemory();
     resetLayout();
     return kept;
 }
@@ -1274,25 +1297,35 @@ fn pictureOf(node: dom.NodeId) ?*Picture {
 
 /// A picture's pixels from its file: SVG rasterized at the zoom (so it
 /// paints pixel for pixel; its density says so), anything else decoded.
-fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8) ?web.layout.Bitmap {
+/// A failure says which picture, at what size, and how much of the
+/// picture scratch it had used: Wikipedia's sprite failed on the board
+/// as "svg not drawn: OutOfMemory" and nothing more (2026-12-15).
+fn decodePicture(scratch: std.mem.Allocator, bytes: []const u8, href: []const u8) ?web.layout.Bitmap {
+    var line: [320]u8 = undefined;
     if (mosslib.svg.sniff(bytes)) {
-        const img = mosslib.svg.render(scratch, bytes, zoomScale()) catch |e| {
-            logLine("webpage: svg not drawn: ", @errorName(e));
+        var size: [2]usize = .{ 0, 0 };
+        const img = mosslib.svg.renderSized(scratch, bytes, zoomScale(), &size) catch |e| {
+            _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: svg not drawn ({s}): {s} at {d}x{d} px (zoom {d}%; {d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], size[0], size[1], zoom_pct, picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: svg not drawn");
             return null;
         };
         return .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = zoomScale() };
     }
     const img = mosslib.image.decode(scratch, bytes) catch |e| {
-        logLine("webpage: image not decoded: ", @errorName(e));
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: image not decoded ({s}): {s} ({d} KB of the {d} KB picture scratch used, {d} KB of file)", .{ @errorName(e), href[0..@min(href.len, 120)], picture_scratch_fba.end_index / 1024, picture_scratch.len / 1024, bytes.len / 1024 }) catch "webpage: image not decoded");
         return null;
     };
     return .{ .w = img.w, .h = img.h, .rgba = img.rgba };
 }
 
-/// Keep a decoded picture's pixels in the store, within its budget.
-fn keepPixels(bm: web.layout.Bitmap) ?web.layout.Bitmap {
+/// Keep a decoded picture's pixels in the store, within its budget; a
+/// picture the store cannot take says so.
+fn keepPixels(bm: web.layout.Bitmap, href: []const u8) ?web.layout.Bitmap {
     const len = @as(usize, bm.w) * bm.h * 4;
-    if (page.picture_bytes + len > max_picture_bytes) return null;
+    if (page.picture_bytes + len > max_picture_bytes) {
+        var line: [320]u8 = undefined;
+        _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: picture not kept: {s} {d}x{d} wants {d} KB, the store has {d} KB of {d} KB used", .{ href[0..@min(href.len, 120)], bm.w, bm.h, len / 1024, page.picture_bytes / 1024, max_picture_bytes / 1024 }) catch "webpage: picture not kept");
+        return null;
+    }
     const kept = picture_fba.allocator().dupe(u8, bm.rgba[0..len]) catch return null;
     page.picture_bytes += kept.len;
     return .{ .w = bm.w, .h = bm.h, .rgba = kept, .density = bm.density };
@@ -1373,8 +1406,8 @@ fn loadPictures(budget: usize) void {
             const u = web.url.resolve(scratch, src, base) catch continue;
             const href = u.href(scratch) catch continue;
             const bytes = fetchResourceInto(scratch, href, 2 << 20) orelse continue;
-            const bm = decodePicture(scratch, bytes) orelse continue;
-            slot.bm = keepPixels(bm) orelse continue;
+            const bm = decodePicture(scratch, bytes, href) orelse continue;
+            slot.bm = keepPixels(bm, href) orelse continue;
             slot.state = .loaded;
             var line: [200]u8 = undefined;
             _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: image {s} {d}x{d}", .{ src[0..@min(src.len, 120)], bm.w, bm.h }) catch "webpage: image");
@@ -1422,7 +1455,7 @@ fn inlineSvg(doc: *const dom.Document, node: dom.NodeId, b: *const web.layout.Bo
     // Its density makes its size in CSS pixels the box's: a relayout
     // keeps the box as it was.
     const bm: web.layout.Bitmap = .{ .w = img.w, .h = img.h, .rgba = img.rgba, .density = @as(f64, @floatFromInt(img.w)) / cw * zoomScale() };
-    slot.bm = keepPixels(bm) orelse return false;
+    slot.bm = keepPixels(bm, "an inline svg") orelse return false;
     slot.state = .loaded;
     return true;
 }
@@ -1449,8 +1482,8 @@ fn loadBackground(url_text: []const u8, base_text: ?[]const u8) bool {
     slot.base_ptr = if (base_text) |bt| @intFromPtr(bt.ptr) else 0;
     page.n_backgrounds += 1;
     const bytes = fetchResourceInto(scratch, href, 2 << 20) orelse return false;
-    const bm = decodePicture(scratch, bytes) orelse return false;
-    slot.bm = keepPixels(bm) orelse return false;
+    const bm = decodePicture(scratch, bytes, href) orelse return false;
+    slot.bm = keepPixels(bm, href) orelse return false;
     slot.state = .loaded;
     logLine("webpage: background ", href[0..@min(href.len, 100)]);
     return true;
