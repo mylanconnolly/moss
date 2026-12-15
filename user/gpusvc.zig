@@ -1072,7 +1072,10 @@ fn leaveFlips(why: []const u8) void {
         recompose(keepRect(), .top);
         keepRelease();
     }
-    presentStatsLine(true);
+    // The standing display keeps its cost lines for the debug level, at
+    // its end too: a shutdown that reached here before the compositor
+    // was stopped said one (flipstand on x86_64, 2026-12-15, once).
+    if (!flip_standing or usys.debugOn()) presentStatsLine(true);
     pace_on = false;
     // The pointer back in the picture (the composited arrow), before the
     // picture goes back to the firmware's buffer.
