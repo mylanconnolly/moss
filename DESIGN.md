@@ -15602,6 +15602,192 @@ every sequence has its types; I1–I2 now run once, after all of them.
   unit today. Removed characters (BN, the embedding controls) get the
   level of the character before them, so they never split a run; they
   draw nothing.
+## Shaping: OpenType layout and the script shapers
+
+(As built, 2026-12-15; a library, not yet called by the toolkit, the web
+engine or the font service: text runs, font fallback and `lib/bidi.zig`
+were being reworked beside it, and integration follows them.)
+
+moss drew one glyph per code point with its advance. That is Latin's
+model and no other script's: Arabic letters join, Brahmic scripts
+reorder, form conjuncts and stack marks, Thai stacks tone marks over
+vowels. `lib/shape.zig` turns text into a glyph run the way every
+modern system does, with HarfBuzz's model of a run so its output can be
+compared with `hb-shape` glyph for glyph.
+
+### The interface
+
+```zig
+pub fn shape(a: std.mem.Allocator, f: *const font.Font, opts: Options, text: []const u8) error{OutOfMemory}![]Glyph;
+
+pub const Options = struct {
+    script: Script,             // ISO 15924, e.g. .arabic, Script.fromIso("Deva")
+    direction: Direction,       // .ltr or .rtl
+    language: ?u32 = null,      // an OpenType language tag, tag("URD ")
+    features: []const Feature = &.{},
+};
+pub const Feature = struct { tag: u32, value: u32 = 1, start: u32 = 0, end: u32 = maxInt(u32) };
+pub const Glyph = struct {
+    glyph_id: u16,
+    cluster: u32,               // byte offset in `text` of the first character it came from
+    x_advance: i32, y_advance: i32,
+    x_offset: i32, y_offset: i32, // font units
+};
+```
+
+The result is in visual order for the direction and owned by the caller.
+**What the caller guarantees:** `text` is one run — one script (Common
+and Inherited characters inside it are fine), one resolved direction
+(an RTL run is passed in logical order; the shaper reverses), one face.
+Itemizing text into such runs (bidi, script, font fallback) is the
+caller's job: the shaper never splits a run, never reorders across
+runs and never substitutes another face; a code point the face lacks
+becomes glyph 0. A feature with value 0 turns a default off; a value
+above 1 picks an alternate; `start`/`end` limit it to a byte range.
+
+**Memory.** No global state, no caches across calls: all memory comes
+from the allocator handed in and is freed before `shape` returns, except
+the result. The working set is two glyph arrays (GSUB streams one into
+the other) of 24-byte entries plus 20-byte positions, first sized
+n + n/2 + 16 for n code points — about 90 bytes per code point, ~90 KB
+for a 1,000-character run — and grown only by multiple substitution, to
+at most 4n + 16 glyphs (`max_growth`; past it a multiple substitution
+does not apply). `scratchBound(text.len) + resultBound(text.len)` is the
+worst case, for a page domain's fixed budget: a `FixedBufferAllocator`
+of that size never fails for that text (tested; the bound allows for
+an allocator that cannot resize in place, ~10x the typical use). The shaping state with its feature plan (~19 KB)
+is allocated too, so the caller's stack carries none of it.
+
+**Bounded work on hostile fonts.** Font files are untrusted input to a
+domain with no MMU inside itself, so `lib/shape/ot.zig` reads every
+table through `rd16`/`rd32`/`at`, which return zero or an empty slice
+past the end of the table being read: a bad offset makes an empty
+subtable, never a read outside GSUB/GPOS/GDEF. Every count used as a
+loop bound is clamped to the records actually present; lookup nesting
+stops at 8, a context at 64 glyphs, and a run carries an operation
+budget (256 per code point, at least 65,536) spent by every lookup pass
+step, subtable attempt and rule match — when it runs out the run is
+returned as far as it got. The tests corrupt four real fonts' layout
+tables 576 ways and truncate a hand-built GSUB at every length, under
+the Debug build where any out-of-bounds read panics.
+
+### The pipeline
+
+UTF-8 decode (an invalid byte is U+FFFD, its cluster the byte) →
+Unicode properties → grapheme clusters (a mark or ZWJ joins the cluster
+before it) → the feature plan → normalization → mirroring (RTL) → cmap
+→ the shaper's masks → GSUB stages → default advances → GPOS stages →
+zero-width marks → attachment offsets → hidden default ignorables →
+visual order.
+
+**The plan** is a list of stages per table. A shaper adds features
+(global or masked, with manual-joiner and per-syllable flags) and
+pauses (a callback between stages, where a shaper reorders); repeated
+tags merge (last value, earliest stage). Within a stage the lookups of
+all its features run in **lookup-list order**, as the OpenType spec
+says, each over the whole buffer under the mask of the features that
+named it. Script selection tries the script's tags newest first (`dev2`
+before `deva`, ...), then `DFLT`, `dflt`, `latn`; the language system is
+the requested one if the script has it, else the default.
+
+**Normalization** is what fonts expect, not NFC: a character the font
+has whole stays whole, one it lacks is decomposed if the font has the
+pieces (Indic and Southeast Asian shapers decompose always, so split
+vowels reach the font as their parts); marks are then stably sorted by a
+*shaping* combining class (`shapingCcc`: Hebrew shin/sin dot, dagesh and
+rafe before the vowels, Arabic shadda before the vowels, Thai below
+vowels before tone marks — canonical order puts them where no font
+expects them), and base + mark recompose where the font has the result
+and the composition is not excluded. Hebrew without GPOS marks also
+composes to the presentation forms U+FB1D–FB4F.
+
+**Ligatures and marks.** A ligature remembers which component each mark
+it skipped over sat on (a 3-bit ligature id and a component number per
+glyph), so mark-to-ligature puts a vowel on the right part of a lam-alef
+or a conjunct. Mark and cursive attachments are chains (an index delta
+per glyph) resolved once after GPOS, in logical order with the run's
+direction, into offsets from each glyph's own pen position.
+
+**ZWJ and ZWNJ.** Default ignorables are skipped by context matching
+unless a lookup names them; ZWNJ blocks a ligature's input, ZWJ does
+not (features flagged manual-ZWJ see it). After positioning they become
+the space glyph with no advance, keeping their cluster.
+
+### Unicode data
+
+`zig build ucdgen -- shape /usr/share/unicode-data` (tools/ucdgen.zig's
+shape mode) writes `lib/shape/ucd.zig` from the local UCD (Unicode
+18.0.0): 1,653 runs of code points sharing one packed property word
+(coarse general category, combining class, joining type, Indic
+syllabic and positional category, Default_Ignorable) over 188 distinct
+words, 1,046 canonical pair decompositions with their composition
+exclusion, 430 BMP mirroring pairs — **19,105 bytes of rodata**. Zig
+links what is referenced, so a program that imports `mosslib` but never
+calls `shape` pays nothing; one that shapes pays those 19 KB plus the
+code.
+
+### The shapers
+
+| Shaper | Scripts | Model |
+|---|---|---|
+| default | Latin, Cyrillic, Greek, Armenian, Georgian, CJK, and every script without its own | rvrn; ltra ltrm / rtla rtlm; ccmp locl rlig calt clig liga rclt; curs dist kern mark mkmk abvm blwm |
+| Hebrew | Hebrew | the default's, with the shaping mark order and presentation-form composition when GPOS has no `mark` |
+| Arabic | Arabic, Syriac, N'Ko | joining state machine → isol/fina/medi/init masks, each form its own stage; rlig, calt, then rclt liga clig mset; marks zeroed after GPOS; Arabic Mark Transient Reordering |
+
+**Arabic** (`lib/shape/arabic.zig`). Each character's joining type (R,
+D, L, C, U, T from DerivedJoiningType) drives a single pass in logical
+order: a letter joins the previous joinable letter if that one joins
+forward (D, L, C) and this one joins backward (R, D, C); joining
+upgrades the previous form (isolated → initial, final → medial) and
+makes this one final. Transparent characters (marks, and default
+ignorables other than ZWNJ) are stepped over; ZWJ and tatweel (C) join
+both sides and take no form; ZWNJ (U) separates. The features run in
+the order the Arabic OpenType spec gives: `stch`, `ccmp locl`, `isol`,
+`fina`, `fin2`, `fin3`, `medi`, `med2`, `init` each in a stage of its
+own, `rlig`, `calt`, then `rclt liga clig mset` together, then GPOS
+`curs kern mark mkmk`. Before that, normalization's mark sort applies
+the Arabic Mark Transient Reordering Algorithm (UTR #53): modifier
+combining marks of class 220 or 230 (hamza above/below, small high/low
+marks) move to the front of their run of marks, next to the letter, so
+a font's hamza ligatures and anchors see them first. Nastaliq
+(Noto Nastaliq Urdu) runs on the same code: its words are cursive
+chains of entry/exit anchors with marks on dots split off by multiple
+substitution, and they come out exact.
+
+### Agreement with hb-shape
+
+`lib/shape/testdata/` holds per-script corpora (common words, the
+language's name as Wikipedia's portal writes it, each script's known
+hard cases, labelled), `runs.txt` (corpus × face × script × direction ×
+language), `fonts.txt` (the face paths, one place; today the system's
+Noto and IBM Plex faces, to repoint at `assets/fonts/`; an absent face
+skips its runs with a line saying so) and `expect/`: hb-shape's output
+for every line (`--utf8-clusters`, font units), with the HarfBuzz
+version, made by `tools/shape-expect.sh`. The unit test shapes every run
+and counts **exact** agreement — glyph ids, clusters, offsets and
+advances all equal — and fails if a run falls below its count in
+`baseline.txt`; `zig build shapediff -- <run> [n]` prints the lines
+that differ. HarfBuzz 12.3.2 is the oracle; none of its code is used.
+
+| Run | Face | Exact |
+|---|---|---|
+| latin | Noto Sans, IBM Plex Sans | 34/34, 34/34 |
+| cyrillic, greek | Noto Sans | 25/25, 21/21 |
+| hebrew | Noto Sans Hebrew, IBM Plex Sans Hebrew | 41/41, 41/41 |
+| arabic | Noto Sans Arabic, Noto Naskh Arabic, IBM Plex Sans Arabic | 55/55 each |
+| persian | Noto Sans Arabic, Noto Naskh Arabic (FAR) | 39/39 each |
+| urdu | Noto Sans Arabic, Noto Nastaliq Urdu (URD) | 35/35 each |
+| Kurdish, Pashto, Sindhi, Uyghur, Kashmiri | Noto Naskh Arabic, Noto Sans Arabic | 40/40 each |
+
+*Lessons.* (1) Canonical combining order is for comparing strings, not
+for drawing them: the first Hebrew comparison failed on 17 of 41 lines,
+every one a qamats drawn before the shin dot that the font's anchors
+expect first. (2) HarfBuzz's default `hb-shape` clusters are code point
+indices; byte offsets (`--utf8-clusters`) are what a caller holding
+UTF-8 wants, and what the expected files use. (3) The OpenType spec's
+"lookups in lookup-list order" holds only within a stage; the Arabic
+forms work because each is a stage of its own, so a font's `init`
+lookup cannot run before its `fina` lookup has seen the letter.
 
 ## The web
 

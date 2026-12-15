@@ -7,3 +7,12 @@ cyrillic-noto 25
 greek-noto 21
 hebrew-noto 41
 hebrew-plex 41
+arabic-noto 55
+arabic-naskh 55
+arabic-plex 55
+persian-noto 39
+persian-naskh 39
+urdu-noto 35
+urdu-nastaliq 35
+arabic-other-naskh 40
+arabic-other-noto 40

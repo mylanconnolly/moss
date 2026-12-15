@@ -77,6 +77,20 @@ test "shape: Hebrew points compose to presentation forms when the font has no GP
     try testing.expectEqual(shin_dot, run[0].glyph_id);
 }
 
+test "shape: a fixed buffer of scratchBound + resultBound is enough" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = loadFont(a, "/usr/share/fonts/noto/NotoNastaliqUrdu-Regular.ttf") orelse return;
+    const f = try shape.font.Font.parse(data);
+    for ([_][]const u8{ "پ", "پاکستان", "اردو " ** 40 }) |text| {
+        const mem = try a.alloc(u8, shape.scratchBound(text.len) + shape.resultBound(text.len));
+        var fba = std.heap.FixedBufferAllocator.init(mem);
+        const run = try shape.shape(fba.allocator(), &f, .{ .script = .arabic, .direction = .rtl }, text);
+        try testing.expect(run.len > 0);
+    }
+}
+
 comptime {
     _ = @import("test_ot.zig");
 }

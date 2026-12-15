@@ -128,19 +128,30 @@ pub const Error = error{OutOfMemory};
 pub const max_growth = 4;
 
 /// Bytes of scratch `shape` may allocate at its peak for `text_len` bytes
-/// of text (the result itself is `out_glyphs * @sizeOf(Glyph)` more,
-/// at most `text_len * max_growth + 16` glyphs). In practice a run stays
+/// of text; the result is at most `resultBound(text_len)` more, so a
+/// fixed buffer of the two sums never runs out. In practice a run stays
 /// within its first allocation: (n + n/2 + 16) glyphs × 2 × @sizeOf(Info)
 /// plus the positions, ~90 bytes per code point.
 pub fn scratchBound(text_len: usize) usize {
-    const glyphs = text_len * max_growth + 16;
-    return glyphs * (2 * @sizeOf(Info) + @sizeOf(ot.Pos)) + 4096;
+    const glyphs = @max(text_len * max_growth + 16, 32);
+    // Growing doubles the two arrays; an allocator that cannot resize in
+    // place holds the old ones until the copy is done: twice the final.
+    return 2 * glyphs * 2 * @sizeOf(Info) + glyphs * @sizeOf(ot.Pos) + @sizeOf(Shaping) + 4096;
+}
+
+/// Bytes of the result for `text_len` bytes of text, at most.
+pub fn resultBound(text_len: usize) usize {
+    return @max(text_len * max_growth + 16, 32) * @sizeOf(Glyph);
 }
 
 /// Shape `text` (UTF-8; invalid bytes become U+FFFD) with `f`. The result
 /// is allocated from `a` and owned by the caller.
 pub fn shape(a: std.mem.Allocator, f: *const Font, opts: Options, text: []const u8) Error![]Glyph {
-    var s = try Shaping.init(a, f, opts, text);
+    // The shaping state (its feature plan is ~19 KB) lives in the
+    // allocator, not on the caller's stack.
+    const s = try a.create(Shaping);
+    defer a.destroy(s);
+    s.* = try Shaping.init(a, f, opts, text);
     defer s.deinit();
     try s.run();
     return s.result(a);

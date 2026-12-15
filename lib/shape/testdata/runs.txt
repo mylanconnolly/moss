@@ -9,3 +9,12 @@ cyrillic-noto noto-sans Cyrl ltr cyrillic.txt
 greek-noto noto-sans Grek ltr greek.txt
 hebrew-noto noto-hebrew Hebr rtl hebrew.txt
 hebrew-plex plex-hebrew Hebr rtl hebrew.txt
+arabic-noto noto-arabic Arab rtl arabic.txt
+arabic-naskh noto-naskh Arab rtl arabic.txt
+arabic-plex plex-arabic Arab rtl arabic.txt
+persian-noto noto-arabic Arab rtl persian.txt FAR_:fa
+persian-naskh noto-naskh Arab rtl persian.txt FAR_:fa
+urdu-noto noto-arabic Arab rtl urdu.txt URD_:ur
+urdu-nastaliq noto-nastaliq Arab rtl urdu.txt URD_:ur
+arabic-other-naskh noto-naskh Arab rtl arabic-other.txt
+arabic-other-noto noto-arabic Arab rtl arabic-other.txt
