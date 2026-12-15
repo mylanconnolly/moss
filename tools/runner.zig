@@ -733,7 +733,8 @@ const max_jobs = 8;
 /// running. With other builds beside them (load 15 to 20) three gates
 /// at 8 each lost one drill apiece to its clock, a different one each
 /// time (dot, editor, nodevm), so the count gives way to the load: the
-/// one-minute average from /proc/loadavg counts as cores taken. Half,
+/// greater of the one- and five-minute averages from /proc/loadavg
+/// counts as cores taken. Half,
 /// because a gate is two runs at once and each reads the same load.
 fn defaultJobs() u16 {
     const cpus: f64 = @floatFromInt(std.Thread.getCpuCount() catch 4);
@@ -744,8 +745,13 @@ fn defaultJobs() u16 {
 /// The host's one-minute load average, 0 where it cannot be read.
 fn hostLoad() f64 {
     const text = cwd.readFileAlloc(io, "/proc/loadavg", gpa, .limited(256)) catch return 0;
-    const end = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
-    return std.fmt.parseFloat(f64, text[0..end]) catch 0;
+    // The greater of the one- and five-minute averages: builds beside a
+    // gate come in bursts, and a gate that started in a lull took eight
+    // (2026-12-15: load 7 then, 20 over the five minutes before).
+    var it = std.mem.tokenizeScalar(u8, text, ' ');
+    const one = std.fmt.parseFloat(f64, it.next() orelse return 0) catch 0;
+    const five = std.fmt.parseFloat(f64, it.next() orelse return one) catch 0;
+    return @max(one, five);
 }
 
 /// The worker pool: threads take the next job from a shared cursor; each
