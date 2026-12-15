@@ -192,6 +192,7 @@ fn resetLayout() void {
     // reset on the load path and the animation engine's snapshot read
     // the poisoned arena, 2026-10-07).
     page.layout = null;
+    page.pins = .{};
     page.styles = null;
     page.base_styles = null;
 }
@@ -789,6 +790,10 @@ const Page = struct {
     /// frame converged and never arrived, 2026-10-07).
     base_styles: ?*web.style.Styles = null,
     layout: ?*web.layout.Layout = null,
+    /// What does not move with a scroll in this layout (fixed and
+    /// sticky boxes), and the scroll containers that can take a wheel:
+    /// found once per layout, read on every scroll step.
+    pins: web.scroll.Pins = .{},
     base: ?web.url.Url = null,
     scroll_y: f64 = 0,
     extent: f64 = 0,
@@ -1521,6 +1526,7 @@ fn relayout(recollect: bool) void {
     page.styles = styles;
     const l = web.layout.layoutDocumentWith(a, doc, styles, page_fonts.fonts(), imagesProvider(), @floatFromInt(vw), @floatFromInt(vh)) catch outOfMemory();
     page.layout = l;
+    page.pins = web.scroll.Pins.collect(a, l) catch outOfMemory();
     applyContainerScrolls();
     page.extent = l.get(l.root).h;
     const max_y = @max(0, page.extent - @as(f64, @floatFromInt(vh)));
@@ -1597,10 +1603,6 @@ fn paintAll() void {
     commitAll();
 }
 
-/// Scroll: the pixels already painted move by the distance, and only
-/// the band that came into view is painted (a whole viewport a wheel
-/// notch was 50 ms under emulation, and the pictures it fetched 700).
-/// Pictures wait for `idle`.
 /// The element under the pointer changed: `:hover` may match
 /// differently, so the document restyles when a sheet cares.
 fn hoverChanged(now: ?dom.NodeId) void {
@@ -1620,7 +1622,12 @@ fn activeChanged(now: ?dom.NodeId) void {
 /// A wheel: the innermost scroll container under the pointer takes it
 /// while it can move that way; else the page scrolls.
 fn scrollWheel(dy: f64) void {
-    if (page.layout) |l| if (hitNode(page.ptr_x, page.ptr_y)) |hit| {
+    const t_hit = usys.cycles();
+    // The hit test walks every fragment (a seventh of a step's time on
+    // a long page): only when a container that can scroll is under the
+    // pointer may the wheel be anyone's but the page's.
+    const over_scroller = if (page.layout) |l| page.pins.scrollerAt(l, @floatFromInt(page.ptr_x), @floatFromInt(page.ptr_y), page.scroll_y) else false;
+    if (page.layout) |l| if (!over_scroller) {} else if (hitNode(page.ptr_x, page.ptr_y)) |hit| {
         const doc = page.doc.?;
         var cur: ?dom.NodeId = hit;
         while (cur) |n| : (cur = doc.get(n).parent) {
@@ -1632,12 +1639,14 @@ fn scrollWheel(dy: f64) void {
             const top = containerScroll(n);
             const want = @floor(@min(max, @max(0, top + dy)));
             if (want == top) continue; // at its end: the wheel goes on up
+            scroll_stats.hit_us += usSince(t_hit);
             setContainerScroll(n, want);
             applyContainerScrolls();
             paintAll();
             return;
         }
     };
+    scroll_stats.hit_us += usSince(t_hit);
     scrollBy(dy);
 }
 
@@ -1706,36 +1715,85 @@ fn paintOpts() web.paint.Options {
     return .{ .highlights = highlightsNow(), .focus = page.focus, .caret = caretOpts(), .scratch = picture_scratch_fba.allocator() };
 }
 
+/// What scrolling cost since the input last went quiet, said once on
+/// the `idle` that follows (one line a gesture): steps, the time from
+/// each command's arrival to its commit, the part spent finding whether
+/// a scroll container under the pointer takes the wheel, the part
+/// painting, and how much was painted.
+const ScrollStats = struct {
+    steps: u64 = 0,
+    dy: i64 = 0,
+    total_us: u64 = 0,
+    worst_us: u64 = 0,
+    hit_us: u64 = 0,
+    paint_us: u64 = 0,
+    pixels: u64 = 0,
+    rects: u64 = 0,
+    whole: u64 = 0,
+};
+var scroll_stats: ScrollStats = .{};
+/// When the command being served arrived (cycles; 0: none timed): its
+/// commit carries the microseconds since, for the window's log.
+var cmd_began: u64 = 0;
+
+fn usSince(c: u64) u64 {
+    const hz = @max(usys.cycleHz() / 1_000_000, 1);
+    return (usys.cycles() -| c) / hz;
+}
+
+/// A command served: if it scrolled the page, its time is a step's.
+fn timedStep(steps_before: u64) void {
+    const us = usSince(cmd_began);
+    cmd_began = 0;
+    if (scroll_stats.steps == steps_before) return;
+    scroll_stats.total_us += us;
+    scroll_stats.worst_us = @max(scroll_stats.worst_us, us);
+}
+
+fn sayScrollStats() void {
+    const st = scroll_stats;
+    scroll_stats = .{};
+    if (st.steps == 0) return;
+    var line: [256]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scrolled {d} px in {d} steps at {d}x{d}: {d} us a step (worst {d}; hit test {d}, paint {d}), {d} px painted a step in {d} rects, {d} painted whole", .{ st.dy, st.steps, vw, vh, st.total_us / st.steps, st.worst_us, st.hit_us / st.steps, st.paint_us / st.steps, st.pixels / st.steps, st.rects / st.steps, st.whole }) catch "webpage: scrolled");
+}
+
+/// Scroll: the pixels already painted move by the distance, and only
+/// the band that came into view is painted, with where a fixed or
+/// sticky box was and is (a whole viewport a wheel notch was 50 ms
+/// under emulation, and the pictures it fetched 700; until 2026-12-15
+/// any fixed or sticky box on the page made every step a whole paint).
+/// Pictures wait for `idle`.
 fn scrollBy(dy: f64) void {
     const before = page.scroll_y;
     if (!scrollTo(page.scroll_y + dy)) return;
     if (scripts_up) scripts.setScroll(0, page.scroll_y / zoomScale());
     const moved: i64 = @intFromFloat(@round(page.scroll_y - before));
-    // A fixed or sticky box stays put while the rows move: the viewport
-    // is painted whole rather than shifted and banded.
-    const rigid = if (page.layout) |l| !l.has_fixed and !l.has_sticky else true;
-    if (!has_pixels or moved == 0 or !rigid or @abs(moved) >= @as(i64, @intCast(vh))) {
-        paintAll();
-    } else {
-        const n: usize = @intCast(@abs(moved));
-        const rows = vh - n;
-        // The rows that stay come from the shown frame — the same buffer
-        // when there is only one, so the moves overlap.
-        const fb = paintTarget();
-        const shown = shownBuffer();
-        const canvas = ui.Canvas.init(fb, vw, vh);
-        if (moved > 0) {
-            // Down: rows move up; the bottom band is new.
-            std.mem.copyForwards(u32, fb[0 .. rows * vw], shown[n * vw .. vh * vw]);
-            paintBand(rows, vh, &canvas);
-        } else {
-            std.mem.copyBackwards(u32, fb[n * vw .. vh * vw], shown[0 .. rows * vw]);
-            paintBand(0, n, &canvas);
-        }
+    scroll_stats.steps += 1;
+    scroll_stats.dy += moved;
+    const t_paint = usys.cycles();
+    defer {
+        scroll_stats.paint_us += usSince(t_paint);
     }
+    const l = page.layout orelse return;
+    if (!has_pixels) return;
+    // The shown frame's rows move into the one painted (the same buffer
+    // when there is only one), and only what they cannot be right for
+    // is painted: the band that came into view, and where a fixed or
+    // sticky box was and is (lib/web/scroll.zig).
+    const t0 = usys.nowMs();
+    web.fonts.rasterized = 0;
+    const frame: web.scroll.Frame = .{ .dst = paintTarget(), .src = shownBuffer(), .w = vw, .h = vh };
+    const r = web.scroll.scrollTo(l, &page.pins, frame, before, page.scroll_y, paintOpts()) catch outOfMemory();
+    last_glyphs = web.fonts.rasterized;
+    last_paint_ms = usys.nowMs() - t0;
+    scroll_stats.pixels += r.pixels;
+    scroll_stats.rects += r.rects;
+    if (r.whole) scroll_stats.whole += 1;
+    commitAll();
     if (last_paint_ms > 40) {
         var line: [128]u8 = undefined;
-        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scroll repaint {d} ms ({d} of {d} rows, {d} glyphs rasterized, commit {d} ms)", .{ last_paint_ms, @min(@abs(moved), vh), vh, last_glyphs, last_commit_ms }) catch "webpage: scroll");
+        _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: scroll repaint {d} ms ({d} px of {d}, {d} glyphs rasterized, commit {d} ms)", .{ last_paint_ms, r.pixels, vw * vh, last_glyphs, last_commit_ms }) catch "webpage: scroll");
     }
 }
 
@@ -1749,23 +1807,9 @@ fn commitAll() void {
     // The frame just painted is the one to show; the next paint goes
     // into the other buffer.
     if (has_back) front ^= 1;
-    event(.commit, shared.packPair(front, 0), shared.packPair(@intCast(vw), @intCast(vh)));
+    const work: u32 = if (cmd_began != 0) @intCast(@min(usSince(cmd_began), std.math.maxInt(u32))) else 0;
+    event(.commit, shared.packPair(front, work), shared.packPair(@intCast(vw), @intCast(vh)));
     last_commit_ms = usys.nowMs() - t;
-}
-
-/// Paint the viewport's rows [y0, y1) and commit them.
-fn paintBand(y0: usize, y1: usize, canvas_in: *const ui.Canvas) void {
-    const l = page.layout orelse return;
-    const t_paint = usys.nowMs();
-    defer last_paint_ms = usys.nowMs() - t_paint;
-    var canvas = canvas_in.*;
-    canvas.clip_y0 = y0;
-    canvas.clip_y1 = y1;
-    canvas.fillRect(0, y0, vw, y1 - y0, 0xffffff);
-    web.fonts.rasterized = 0;
-    web.paint.paintWith(l, &canvas, page.scroll_y, paintOpts()) catch outOfMemory();
-    last_glyphs = web.fonts.rasterized;
-    commitAll();
 }
 
 fn highlightsNow() []const web.paint.Highlight {
@@ -2605,9 +2649,19 @@ fn serve() noreturn {
                 const len = @min(c.len, data_len - off);
                 load(data[off .. off + len], false, "");
             },
-            .scroll => |s| scrollWheel(@floatFromInt(@as(i64, @bitCast(s.dy)))),
+            .scroll => |s| {
+                const steps = scroll_stats.steps;
+                cmd_began = usys.cycles();
+                scrollWheel(@floatFromInt(@as(i64, @bitCast(s.dy))));
+                timedStep(steps);
+            },
             .pointer => |p| pointer(std.enums.fromInt(wire.PointerKind, p.kind) orelse .move, p.x, p.y),
-            .key => |k| key(@truncate(k.ch)),
+            .key => |k| {
+                const steps = scroll_stats.steps;
+                cmd_began = usys.cycles();
+                key(@truncate(k.ch));
+                timedStep(steps);
+            },
             .dump => |d| {
                 var sel: [512]u8 = undefined;
                 const n = @min(@min(d.len, data_len), sel.len);
@@ -2622,7 +2676,10 @@ fn serve() noreturn {
                 find(text[0..n], f.index);
             },
             .paste => |t| pasteText(data[0..@min(t.len, data_len)]),
-            .idle => loadPictures(idle_picture_budget),
+            .idle => {
+                sayScrollStats();
+                loadPictures(idle_picture_budget);
+            },
             .tick => tick(),
             .scripts => |s| scripting = s.on != 0,
             .zoom => |z| {

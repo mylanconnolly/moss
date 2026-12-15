@@ -273,6 +273,11 @@ pub const Page = struct {
     load_code: u64 = 0,
     extent: u64 = 0,
     commits: usize = 0,
+    /// The last commit: what the page said its command cost it (us,
+    /// from the command's arrival; 0 when it did not time one) and when
+    /// it arrived here (cycles), for the window's frame log.
+    commit_work_us: u32 = 0,
+    commit_at: u64 = 0,
     dumped_len: usize = 0,
     dumped_cut: bool = false,
     /// The last download's URL and type, a selection's text, the focused
@@ -1383,6 +1388,8 @@ pub const Host = struct {
             },
             .commit => {
                 p.commits += 1;
+                p.commit_work_us = shared.unpackLo(a);
+                p.commit_at = usys.cycles();
                 // A page names the buffer its frame is in; a remote page's
                 // pieces land in the one buffer its window-side record has.
                 if (p.remote == null) p.front = @intCast(shared.unpackHi(a) & 1);

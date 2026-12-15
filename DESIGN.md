@@ -16475,6 +16475,67 @@ do slow work on — fetches belong to idle time, never to an input
 handler; and a queue that drops input under load must fold it instead,
 because the wheel has already moved.
 
+**Scrolling a page with a fixed or sticky box (as built, 2026-12-15).**
+The user called scrolling Wikipedia's main page in a maximised window
+on the Pi "slow and sluggish". Measured end to end (the browser drill
+now wheels `boot/web/long.html` — 14,000 px of text, pictures,
+tables, a fixed header parked above the viewport as Vector's is, a
+sticky side menu that scrolls — twenty notches, under KVM with
+`debug=gfx`; and `WEBSHOT_STEPS` on the host at the Pi's 1880×980):
+(1) every step painted the page whole, because `scrollBy` gave up its
+band whenever the layout had *any* fixed or sticky box, which every
+modern site has: 2.05 ms of 2.39 ms a step at 938×520, 3.7 ms a step
+at 1880×980 on the host. (2) The wheel first ran the page's hit test
+over every fragment to find a scroll container under the pointer:
+0.33 ms a step. (3) The frame then waited for the window's next tick
+— 1 to 38 ms, frames 80 ms apart — because the page's thread had no
+way to wake the window's loop. (4) The window rendered itself whole
+for each frame (every widget, its chrome, the page's 0.3 ms blit; a
+render of this window is 1.1–1.9 ms under KVM), then hashed it for
+damage. Now: `lib/web/scroll.zig` lists the pinned boxes once a
+layout (`Pins`: each fixed box, each sticky one, with the rows and
+columns its subtree covers, widened by any translation in it) and
+`scrollTo` moves the rows, then paints only the band that came in
+plus, for each pinned box, where its old pixels were carried and
+where it is now — rects, not rows, so a sticky column 200 px wide is
+not a band across the page; rects that nearly touch are joined (each
+is a walk of the layout), and three quarters of the viewport or more
+is one whole paint. A rotation or scale in a pinned subtree, or a
+background attached to the viewport, still paints whole. The wheel
+checks the pinned list's scroll containers by rectangle first (1 µs)
+and runs the hit test only over one. The page's commit wakes the
+window (`GpuReq.wake_reader`: the compositor answers the caller's own
+parked reader with a tick, or owes it one — the `appearance_changed`
+mechanism, for one badge), and a frame that came between renders is
+blitted alone where the last render put the page, under its clip
+(`blitPagesOnly`; not over a dialog), the window's other pixels
+untouched. A notch is 100 px at the user's scale (it was three UI
+lines, 63 px at 1.0x). Numbers, same page: host 1880×980, 100 px a
+step: 3.76 → 1.52 ms a step (63 px: 3.70 → 1.37); drill 938×520,
+1.5x: 2.39 ms → 1.96 ms in the page (hit test 331 µs → 1, 0 of 20
+steps painted whole), the wait 1–38 ms → 36 µs, the window's share
+a render (1–2 ms) → a 0.09 ms blit. Checked: `scroll.zig`'s tests
+scroll a page with fixed, translated-fixed and sticky boxes down and
+up in odd steps, one buffer and two, and compare every frame with a
+whole paint (a mutation dropping either pinned rect fails them); the
+webpage drill scrolls the long page in fifteen steps and compares the
+hash with a whole paint at the same place; webshot's bench does the
+same at 1880×980. The find highlights and a selection are tints in
+document coordinates painted by the same walk, so a band carries
+them like any text. What remains: each rect walks the whole layout
+(4,450 boxes on the fixture), since the painter has no subtree bounds
+to skip by — a band costs about a third of a whole paint, not a
+twentieth; the memmove of the kept rows and the window's copy and
+the compositor's are three full-viewport copies a step; what the Pi
+spends on each of these is to be read from its log (`webpage:
+scrolled …`). *Lessons:* a fast path with a blanket exception is
+the slow path for every page that matters — measure which pages take
+the exception; a frame produced on another thread must be able to
+wake the thread that shows it; and under `debug=` every log line is
+a serial write of a millisecond or more, so time spans that do not
+contain one (the first frame timings here counted the timing line
+itself).
+
 **The reload loop (2026-09-24).** The user typed wikipedia.org, clicked
 English, and watched the two pages load in turn forever. Reproduced in
 the headless desktop with that exact URL (typing

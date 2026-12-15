@@ -343,6 +343,33 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     demand(countColour(a, 0x000080) == 0, "the sticky header outlived its containing block", 67);
     _ = usys.log(glog, "webpagecli: the container scrolled and the header stuck");
 
+    // 4b. A long page with a fixed header and a sticky side menu that
+    // scrolls, in a viewport of its own: scrolled down in steps (each
+    // moves the shown rows and paints what came into view and what
+    // does not move with the page), it shows exactly what a whole
+    // paint at the same place shows — the same page scrolled back up
+    // and down again a viewport and more at a time, which paints whole.
+    {
+        const c = host.spawn(stage.handle, 800, 480) orelse fail("spawn refused for the long page", 175);
+        loadPage(c, "http://www.moss.test:8080/long.html");
+        demand(host.page(c).extent > 4000, "the long page is not long", 176);
+        demand(host.send(c, .{ .pointer = .{ .kind = .move, .x = 600, .y = 240 } }), "send move over the long page", 177);
+        serveUntilParked(c);
+        var total: i64 = 0;
+        for (0..15) |i| {
+            const dy: i64 = 23 + @as(i64, @intCast(i % 4)) * 11;
+            scrollAndCommit(c, dy);
+            total += dy;
+        }
+        const banded = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(host.page(c).pixels()));
+        scrollAndCommit(c, -total);
+        scrollAndCommit(c, total);
+        const whole = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(host.page(c).pixels()));
+        demand(banded == whole, "a page scrolled in steps does not show what a whole paint shows", 178);
+        host.destroy(c);
+        webhost.logf(glog, "webpagecli: the long page scrolled {d} px in steps, as painted whole", .{total});
+    }
+
     // 5. `:hover` restyles the page, and a transition runs on the host's
     // ticks: the box grows from 100 to 200 px over a second of wakes,
     // seen part-way and at its end.

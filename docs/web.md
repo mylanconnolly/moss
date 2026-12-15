@@ -387,10 +387,28 @@ NAME`. Under emulation a first page is under a second and a cached host
 under half; a page's resources on one host share its kept-alive
 connection (`reused connection, head N ms`; a parked connection is
 dropped after 8 s, and one the server let go is retried fresh). A
-scroll moves the rows it keeps and paints only the band that came in;
-one slower than 40 ms logs `webpage: scroll repaint T ms (rows,
-glyphs rasterized, commit)`, and wheel notches the page has not taken
-yet add up in the host's queue rather than being dropped.
+scroll moves the rows it keeps and paints only what they cannot be
+right for (`lib/web/scroll.zig`): the band that came in, and where a
+`position: fixed` box and a sticky box whose offset changed were and
+are — a page with a fixed header or a sticky menu is banded too (a
+background attached to the viewport, or a pinned box turned or scaled
+by a transform, still paints whole). A wheel notch is 100 pixels at
+the user's scale; notches the page has not taken yet add up in the
+host's queue rather than being dropped, and the hit test that finds a
+scroll container under the pointer runs only when one that can
+scroll is there. The frame reaches the window at once (the page's
+thread wakes the window's loop, `GpuReq.wake_reader`, rather than
+waiting for its 40 ms tick) and is blitted alone, without the window
+rendered again. On the idle after a gesture the page says what it
+cost: `webpage: scrolled D px in N steps at WxH: T us a step (worst
+W; hit test H, paint P), X px painted a step in R rects, K painted
+whole`; one step slower than 40 ms logs `webpage: scroll repaint T ms
+(pixels, glyphs rasterized, commit)`; under `debug=gfx` the window
+logs each page frame (`page ID: frame WxH: page T us, waited W us,
+blit B us`, and `gui: page frame alone` when no render came with it).
+`WEBSHOT_STEPS=N` (with `WEBSHOT_VH`) runs the same scroll on the host
+through `zig build webshot`, whole against banded, and checks the
+last banded frame against a whole paint.
 
 Three host commands serve the app: `save-as NAME DATA` (the Save
 dialog; answers with the chosen name), `page-info ID` (a page

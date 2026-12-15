@@ -57,6 +57,13 @@ pub const Slot = struct {
     sy: isize = 0,
     /// The page's commit count at the last blit: a newer one is dirty.
     blitted: usize = 0,
+    /// Where the last render blitted the page: the clip it was blitted
+    /// under and the scroll offset of its viewport, and the render it
+    /// was in. A frame the page commits between renders is blitted
+    /// there alone (`guicmds`), the window's other pixels as they are.
+    blit_render: u32 = 0,
+    blit_clip: [4]usize = .{ 0, 0, 0, 0 },
+    blit_offset_y: isize = 0,
     /// What the page was last told: its zoom, the appearance, the find,
     /// whether scripts run, its navigations' HTTPS mode.
     scripts: ?bool = null,
@@ -324,6 +331,9 @@ fn serve(_: u64) callconv(.c) void {
                         slots[i].idle_sent = false;
                         slots[i].last_cmd_ms = 0;
                     },
+                    // A frame of a page on screen: the window is woken to
+                    // show it now, not at its next tick.
+                    .commit => if (slotOfPage(e.page)) |i| if (slots[i].w > 0) if (on_frame) |wake| wake(),
                     else => {},
                 }
             },
@@ -335,6 +345,10 @@ fn serve(_: u64) callconv(.c) void {
         }
     }
 }
+
+/// Called on the serving thread when a shown page commits a frame: the
+/// runtime wakes its own loop with it (`GpuReq.wake_reader`).
+pub var on_frame: ?*const fn () void = null;
 
 fn push(page: webhost.PageId, kind: Event.Kind, code: u64, text: []const u8) void {
     const slot = slotOfPage(page) orelse return;
@@ -383,13 +397,17 @@ pub fn live() bool {
 
 /// A page whose commit is newer than its last blit.
 pub fn dirty() bool {
-    for (slots) |s| if (s.used and s.w > 0) {
-        host.lock.acquire();
-        const c = host.page(s.page).commits;
-        host.lock.release();
-        if (c != s.blitted) return true;
-    };
+    for (&slots) |*s| if (slotDirty(s)) return true;
     return false;
+}
+
+/// This slot's page, shown, has committed since its last blit.
+pub fn slotDirty(s: *const Slot) bool {
+    if (!s.used or s.w == 0) return false;
+    host.lock.acquire();
+    const c = host.page(s.page).commits;
+    host.lock.release();
+    return c != s.blitted;
 }
 
 pub fn slotById(id: []const u8) ?*Slot {
@@ -600,14 +618,31 @@ pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, 
 /// the runtime shows its own background instead of a black buffer.
 pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: usize, src: []const u32) void) bool {
     if (s.w == 0 or s.h == 0) return false;
+    const t0 = usys.cycles();
     host.lock.acquire();
-    defer host.lock.release();
     const p = host.page(s.page);
-    if (p.commits == 0) return false;
+    if (p.commits == 0) {
+        host.lock.release();
+        return false;
+    }
     const px = p.pixels();
-    if (px.len < @as(usize, s.w) * s.h) return false;
+    if (px.len < @as(usize, s.w) * s.h) {
+        host.lock.release();
+        return false;
+    }
     for (0..s.h) |index| row(ctx, index, px[index * s.w .. index * s.w + s.w]);
+    const fresh = s.blitted != p.commits;
     s.blitted = p.commits;
+    const work = p.commit_work_us;
+    const at = p.commit_at;
+    host.lock.release();
+    // Under `debug` (`debug=gfx` names every window): a new frame of the
+    // page's, what it cost the page, how long it waited for this render
+    // and what the copy into the window cost.
+    if (fresh and usys.debugOn()) {
+        const hz = @max(usys.cycleHz() / 1_000_000, 1);
+        webhost.logf(log_h, "page {s}: frame {d}x{d}: page {d} us, waited {d} us, blit {d} us", .{ s.idText(), s.w, s.h, work, (t0 -| at) / hz, (usys.cycles() - t0) / hz });
+    }
     return true;
 }
 

@@ -2436,6 +2436,15 @@ pub const GpuReq = union(enum(u64)) {
     /// queued for another client's surface, and no focus, restore or
     /// output news. -> `dropped`.
     drop_input: void,
+    /// Answer the caller's own parked reader with a tick now, or its
+    /// next read at once if it is busy: the caller has something new to
+    /// draw that did not come as input — a web page's frame, committed
+    /// by the page's thread while the window's thread waits here. Until
+    /// 2026-12-15 such a frame waited for the window's next periodic
+    /// tick (40 ms), and a scrolled page moved at a tick's pace. The
+    /// caller's reader only (its badge): no other window is woken.
+    /// -> ok.
+    wake_reader: void,
 };
 pub const GpuResp = union(enum(u64)) {
     menu: struct { token: u64, profile: u64, enabled: u64 },

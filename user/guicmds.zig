@@ -1063,7 +1063,6 @@ fn pageHttps(rec: mshl.Record) mosslib.web.https_first.Mode {
 /// asked. The page's pixels are blitted
 /// inside the rect and nowhere else — the chrome above it is this
 /// window's, whatever the page paints.
-
 fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usize, paint: bool) Size {
     const id = strField(rec, "id");
     const visible = boolField(rec, "visible", true);
@@ -1113,6 +1112,9 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     wf.clip_x1 = @min(wf.clip_x1, x + avail_w);
     wf.clip_y1 = @min(wf.clip_y1, wf.clipY(y + h));
     var ctx: BlitCtx = .{ .x = x, .y = y };
+    s.blit_render = render_serial;
+    s.blit_clip = .{ wf.clip_x0, wf.clip_y0, wf.clip_x1, wf.clip_y1 };
+    s.blit_offset_y = wf.draw_offset_y;
     if (!guipage.blit(s, @ptrCast(&ctx), blitRow)) fillRect(x, y, avail_w, h, pal.bg);
     wf.clip_x0 = sx0;
     wf.clip_y0 = sy0;
@@ -1190,7 +1192,59 @@ fn blitRow(ctx: *anyopaque, index: usize, src: []const u32) void {
     const x1 = @min(@min(c.x + src.len, wf.clip_x1), wf.win_w);
     if (x1 <= x0) return;
     const row = wf.px[yy * wf.win_w .. yy * wf.win_w + wf.win_w];
-    for (x0..x1) |xx| row[xx] = src[xx - c.x];
+    @memcpy(row[x0..x1], src[x0 - c.x .. x1 - c.x]);
+}
+
+/// A page's frame that came between renders, shown alone: each shown
+/// page with a newer frame is blitted where the last render put it,
+/// under the clip it had there, and the rest of the window is left as
+/// it is — nothing else changed, since nothing else ran. Until
+/// 2026-12-15 every frame of a scrolling page re-rendered the whole
+/// window (its chrome, its text, every widget: 5 ms a frame of the
+/// browser at 1000×678 under KVM, against 0.3 ms for the page's
+/// blit). False when a full render is needed instead: a dialog over
+/// the body (the page would be drawn over it), or a page the last
+/// render did not draw.
+fn blitPagesOnly() bool {
+    if (dialog_shown) return false;
+    var any = false;
+    for (&guipage.slots) |*s| if (guipage.slotDirty(s)) {
+        if (s.blit_render != render_serial) return false;
+        any = true;
+    };
+    if (!any) return false;
+    const saved = .{ wf.clip_x0, wf.clip_y0, wf.clip_x1, wf.clip_y1, wf.draw_offset_y };
+    defer {
+        wf.clip_x0 = saved[0];
+        wf.clip_y0 = saved[1];
+        wf.clip_x1 = saved[2];
+        wf.clip_y1 = saved[3];
+        wf.draw_offset_y = saved[4];
+    }
+    for (&guipage.slots) |*s| if (guipage.slotDirty(s)) {
+        wf.clip_x0 = s.blit_clip[0];
+        wf.clip_y0 = s.blit_clip[1];
+        wf.clip_x1 = s.blit_clip[2];
+        wf.clip_y1 = s.blit_clip[3];
+        wf.draw_offset_y = s.blit_offset_y;
+        var ctx: BlitCtx = .{ .x = s.x, .y = s.y };
+        _ = guipage.blit(s, @ptrCast(&ctx), blitRow);
+    };
+    return true;
+}
+
+/// The serving thread saw a shown page commit a frame: wake this
+/// window's loop (its reader parked in the compositor) to show it.
+fn wakeForFrame() void {
+    if (wf.chan == 0) return;
+    _ = usys.callTyped(shared.GpuReq, shared.GpuResp, wf.chan, .wake_reader, 0);
+}
+
+/// How far one wheel notch scrolls a page: 100 pixels at the user's
+/// scale (a common browser's notch). It was three of the window's text
+/// lines (63 px at 1.0x), and a long page took many notches to cross.
+fn pageNotch() i64 {
+    return @intCast(wf.scaledIconSize(100));
 }
 
 fn pageOf(f: Focus) *guipage.Slot {
@@ -3092,6 +3146,9 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
     // folder of this program's view (the browser's is its own
     // state/browser, so the folder is `storage`).
     if (spec.get("storage")) |s| if (s == .str and s.str.len > 0 and storage_view != 0) guipage.setStorageDir(storage_view, storage_view_buf, s.str);
+    // A page's frame wakes the loop at once (it was the next tick).
+    guipage.on_frame = wakeForFrame;
+    defer guipage.on_frame = null;
     page_it = it;
     defer page_it = null;
     defer guipage.reapAll();
@@ -3522,7 +3579,16 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                     fired = fired_download.?.idText();
                     break :input;
                 }
-                if (guipage.dirty() and !minimized and !wf.dragging) break :input;
+                if (guipage.dirty() and !minimized and !wf.dragging) {
+                    if (blitPagesOnly()) {
+                        // Under `debug=gfx` the page's own line said what
+                        // the blit cost; this says no render came with it.
+                        if (usys.debugOn()) _ = usys.log(log_h, "gui: page frame alone");
+                        if (!wf.commitSurface()) return it.fail("gui: commit failed", .{});
+                        continue :input;
+                    }
+                    break :input;
+                }
                 // The appearance tick reaches every parked window: a theme
                 // or contrast change repaints an open window live, not
                 // when it is next opened.
@@ -3547,7 +3613,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 if (wheel != 0 and dialog_shown) continue :input; // the body is behind a sheet
                 if (wheel != 0) {
                     if (hitWidget(nfocus, ev.x, ev.y)) |wi| if (focusables[wi].is_page) {
-                        guipage.scroll(pageOf(focusables[wi]), -@as(i64, wheel) * 3 * @as(i64, @intCast(lineOf(R_UI))));
+                        guipage.scroll(pageOf(focusables[wi]), -@as(i64, wheel) * pageNotch());
                         continue :input;
                     };
                     if (hitWidget(nfocus, ev.x, ev.y)) |wi| if (focusables[wi].is_list) {

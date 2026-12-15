@@ -2278,6 +2278,21 @@ not fix, each verified by reading:
   proves the TLS-failure fallback, not a refused connect or a black
   hole (the 3 s bound is read, not drilled).
 
+- **Scrolling a page: what is left after 2026-12-15's pass** (DESIGN,
+  "Scrolling a page with a fixed or sticky box"). Each repainted rect
+  walks the whole layout — the painter keeps no subtree bounds to skip
+  by, so a band costs a third of a whole paint, not its share of the
+  pixels (subtree bounds belong in `lib/web/layout.zig`/`paint.zig`).
+  Three full-viewport copies a step remain (the page's kept rows, the
+  window's blit, the compositor's): a compositor that could scroll a
+  surface's rect in place would make them one. A rotated or scaled
+  pinned box, or a viewport-attached background, still paints whole; a
+  stuck sticky box is repainted each step though its pixels have not
+  moved on the screen. A scroll container's wheel still paints the
+  page whole. The Pi's own numbers are unread: its `webpage: scrolled`
+  lines on Wikipedia's main page at 1880×980 are the evidence to take
+  next.
+
 - **A web browser** (arc planned 2026-09-18; the decision row "The web"
   in the table above). The next application, and the largest arc here:
   an engine that powers the shell (`fetch` a site, parse it, pull the

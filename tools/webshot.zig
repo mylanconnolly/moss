@@ -187,7 +187,9 @@ pub fn main(init: std.process.Init) !u8 {
     const vw: usize = if (args.items.len > 3) try std.fmt.parseInt(usize, args.items[3], 10) else 1280;
     const max_h: usize = if (args.items.len > 4) try std.fmt.parseInt(usize, args.items[4], 10) else 6000;
     zoom = if (args.items.len > 5) @as(f64, @floatFromInt(try std.fmt.parseInt(usize, args.items[5], 10))) / 100 else 1;
-    const vh: usize = 800;
+    // WEBSHOT_VH: the viewport's height (800), what `vh` units and the
+    // scroll bench measure against.
+    const vh: usize = if (std.c.getenv("WEBSHOT_VH")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 800;
 
     // The system faces, as the host packs them for a page.
     var glyph_heap: [8 << 20]u8 = undefined;
@@ -458,6 +460,11 @@ pub fn main(init: std.process.Init) !u8 {
         const scroll_path = try std.fmt.allocPrint(gpa, "{s}.scroll.ppm", .{out_path});
         try cwd.writeFile(io, .{ .sub_path = scroll_path, .data = spm.items });
     }
+    // WEBSHOT_STEPS=N: the page scrolled through, N rows a step, the
+    // way the page domain shows each step: whole (as it did whenever a
+    // fixed or sticky box existed) and banded (`web.scroll`), each step
+    // timed, then the last banded frame checked against a whole paint.
+    if (std.c.getenv("WEBSHOT_STEPS")) |sz| try scrollBench(l, vw, vh, try std.fmt.parseFloat(f64, std.mem.span(sz)));
     const ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
     std.debug.print("webshot: {s}: {d} nodes, extent {d}px, {d} ms\n", .{ doc_f.url, doc.nodes.len, extent, ms });
 
@@ -467,6 +474,65 @@ pub fn main(init: std.process.Init) !u8 {
     for (px) |p| ppm.appendSliceAssumeCapacity(&.{ @truncate(p >> 16), @truncate(p >> 8), @truncate(p) });
     try cwd.writeFile(io, .{ .sub_path = out_path, .data = ppm.items });
     return 0;
+}
+
+// ------------------------------------------------------------ scrolling
+
+fn scrollBench(l: *web.layout.Layout, vw: usize, vh: usize, step: f64) !void {
+    const Clock = std.Io.Clock;
+    const max_y = @max(0, @floor(l.get(l.root).h - @as(f64, @floatFromInt(vh))));
+    const bufs = [2][]u32{ try gpa.alloc(u32, vw * vh), try gpa.alloc(u32, vw * vh) };
+    const want = try gpa.alloc(u32, vw * vh);
+    const tc = Clock.awake.now(io);
+    const pins = try web.scroll.Pins.collect(gpa, l);
+    const collect_us = @divTrunc(tc.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    std.debug.print("webshot: scroll bench {d}x{d}, extent {d}, {d} px a step; {d} boxes, {d} fragments; pins: {d} fixed, {d} sticky, whole={}, {d} scrollers (collected in {d} us); layout says fixed={} sticky={}\n", .{ vw, vh, l.get(l.root).h, step, l.boxes.len, l.fragments.len, pins.fixed.len, pins.sticky.len, pins.whole, pins.scrollers.len, collect_us, l.has_fixed, l.has_sticky });
+    // A hit test at the viewport's centre: what a wheel paid before it
+    // knew whether any scroll container was under the pointer.
+    const th = Clock.awake.now(io);
+    _ = web.layout.hitTest(l, @floatFromInt(vw / 2), @as(f64, @floatFromInt(vh / 2)) + 1000, 1000);
+    const hit_us = @divTrunc(th.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    const ts = Clock.awake.now(io);
+    _ = pins.scrollerAt(l, @floatFromInt(vw / 2), @floatFromInt(vh / 2), 1000);
+    const at_us = @divTrunc(ts.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us);
+    std.debug.print("webshot: a hit test {d} us; the scrollers' check {d} us\n", .{ hit_us, at_us });
+    for ([_]bool{ false, true }) |banded| {
+        var y: f64 = 0;
+        var shown: usize = 0;
+        _ = try web.scroll.paintWhole(l, .{ .dst = bufs[0].ptr, .src = bufs[0].ptr, .w = vw, .h = vh }, 0, .{});
+        var n: usize = 0;
+        var total_us: i64 = 0;
+        var worst_us: i64 = 0;
+        var pixels: usize = 0;
+        var rects: usize = 0;
+        var wholes: usize = 0;
+        while (y < max_y) {
+            const ny = @min(max_y, y + step);
+            const dst = shown ^ 1;
+            const f: web.scroll.Frame = .{ .dst = bufs[dst].ptr, .src = bufs[shown].ptr, .w = vw, .h = vh };
+            const t = Clock.awake.now(io);
+            const r = if (banded) try web.scroll.scrollTo(l, &pins, f, y, ny, .{}) else try web.scroll.paintWhole(l, f, ny, .{});
+            const us: i64 = @intCast(@divTrunc(t.durationTo(Clock.awake.now(io)).nanoseconds, std.time.ns_per_us));
+            total_us += us;
+            worst_us = @max(worst_us, us);
+            pixels += r.pixels;
+            rects += r.rects;
+            if (r.whole) wholes += 1;
+            n += 1;
+            shown = dst;
+            y = ny;
+        }
+        if (n == 0) return;
+        std.debug.print("webshot: {s}: {d} steps, {d} us a step on average, worst {d} us; {d} pixels in {d} rects a step, {d} painted whole\n", .{ if (banded) "banded" else "whole", n, @divTrunc(total_us, @as(i64, @intCast(n))), worst_us, pixels / n, rects / n, wholes });
+        if (banded) {
+            _ = try web.scroll.paintWhole(l, .{ .dst = want.ptr, .src = want.ptr, .w = vw, .h = vh }, y, .{});
+            var diff: usize = 0;
+            for (bufs[shown], want) |g, w| if (g != w) {
+                diff += 1;
+            };
+            std.debug.print("webshot: the last banded frame differs from a whole paint in {d} pixels\n", .{diff});
+        }
+    }
 }
 
 // ------------------------------------------------------------ scripts

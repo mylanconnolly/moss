@@ -1934,6 +1934,63 @@ fn pageRect(content: []const u8, id: []const u8) ?[4]u32 {
     return out;
 }
 
+/// The browser's scroll, by the wheel: a long page (boot/web/long.html:
+/// a fixed header parked above the viewport, a sticky side menu that
+/// scrolls, pictures and tables) is wheeled down twenty notches over
+/// its text. The page says what the gesture cost on the idle after it
+/// (`webpage: scrolled …`, printed here: the drill's numbers for
+/// DESIGN's table), and no step may have been painted whole — a fixed
+/// or sticky box once made every step a whole paint. The sticky menu
+/// must still be at the top of the page's rect, painted where it
+/// stuck, and the text beside it.
+fn browserScroll(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field: [2]u32) !bool {
+    if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the long page");
+    sleepMs(200);
+    if (!q.chord("meta_l", "a")) return false;
+    const done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
+    if (!q.typeText("http://www.moss.test:8080/long.html") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: title \"moss fixture: long\"", 1, "the long page never loaded", spec, polls)) return false;
+    if (!try waitLogN(log_path, "page t2: load done", done, "the long page never finished loading", spec, polls)) return false;
+    const r = pageRect(readLog(log_path), "t2") orelse return sfail(spec, log_path, "parse the long page's rect");
+    if (!moveScanout(q, r[0] + r[2] * 2 / 3, r[1] + r[3] / 2)) return false;
+    sleepMs(1000); // the idle after the load: the pictures in view arrive
+    const said = countOccurrences(readLog(log_path), "webpage: scrolled ");
+    for (0..20) |_| {
+        if (!q.sendButton("wheel-down", true) or !q.sendButton("wheel-down", false)) return false;
+        sleepMs(40);
+    }
+    if (!try waitLogN(log_path, "webpage: scrolled ", said + 1, "the page never said what the scroll cost", spec, polls)) return false;
+    const log = readLog(log_path);
+    const at = std.mem.lastIndexOf(u8, log, "webpage: scrolled ").?;
+    const line = log[at .. std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len];
+    std.debug.print("{s}: {s}\n", .{ spec.name, line });
+    if (std.mem.indexOf(u8, line, ", 0 painted whole") == null) return sfail(spec, log_path, "a scroll step over the fixed and sticky boxes was painted whole");
+    sleepMs(500);
+    _ = q.screendump(check_dir ++ "/browser-scroll.ppm");
+    const img = readPpm(check_dir ++ "/browser-scroll.ppm") orelse return sfail(spec, log_path, "read the scroll screendump");
+    const r2 = pageRect(readLog(log_path), "t2") orelse return false;
+    // Text is blended at its edges: the menu's links counted as any
+    // clearly blue pixel, the article's text as any dark one.
+    var menu: usize = 0;
+    var text: usize = 0;
+    var yy: usize = r2[1];
+    while (yy < r2[1] + r2[3] and yy < img.h) : (yy += 1) {
+        var xx: usize = r2[0];
+        while (xx < r2[0] + r2[2] and xx < img.w) : (xx += 1) {
+            const p = pixelAt(img, xx, yy);
+            if (xx < r2[0] + 220 and yy < r2[1] + 400) {
+                if (@as(u16, p[2]) > @as(u16, p[0]) + 60) menu += 1;
+            } else if (xx >= r2[0] + 220 and @as(u16, p[0]) + p[1] + p[2] < 200) text += 1;
+        }
+    }
+    if (menu < 200 or text < 2000) {
+        var b: [112]u8 = undefined;
+        reportFailure(spec.name, std.fmt.bufPrint(&b, "after the scroll the sticky menu ({d} px) or the text ({d} px) is not painted", .{ menu, text }) catch "scroll paint", log_path);
+        return false;
+    }
+    return true;
+}
+
 /// How many pixels of a colour lie inside a rect of a screendump.
 fn countRgbIn(img: Ppm, rect: [4]u32, r: u8, g: u8, b: u8) usize {
     var n: usize = 0;
@@ -2207,6 +2264,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, std.fmt.bufPrint(&b, "the linked styles did not paint (swatch {d} of 8000, imported {d})", .{ swatch, imported }) catch "no linked styles", log_path);
         return false;
     }
+    if (!try browserScroll(spec, log_path, polls, &q, field)) return false;
     // A page's localStorage reaches the disk, in the Browser's own
     // folder (its view is state/browser, nothing else of the home):
     // visits.html counts its visits there. Until 2026-12-13 the host was

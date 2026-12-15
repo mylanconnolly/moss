@@ -3719,7 +3719,7 @@ fn serveSurfaces(chan_h: u64) noreturn {
         // badge and a second holder's parked read would overwrite the
         // first's token — the shared-buffer race, by another name.
         const surface_op = switch (req) {
-            .create_surface, .next_input, .next_input_tick, .register, .attach_trusted, .drop_input => true,
+            .create_surface, .next_input, .next_input_tick, .register, .attach_trusted, .drop_input, .wake_reader => true,
             else => false,
         };
         if (surface_op and badge == control_badge) {
@@ -4111,6 +4111,25 @@ fn serveSurfaces(chan_h: u64) noreturn {
                     }
                 }
                 _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .dropped = .{ .keys = nkeys, .pointer = nptr } }, 0, token);
+            },
+            .wake_reader => {
+                // The caller's other thread has drawn something (a page's
+                // frame): its parked reader gets a tick now, or the
+                // read it is about to make is answered at once — the
+                // owed wake `appearance_changed` uses, for one badge.
+                _ = usys.replyTypedTo(shared.GpuResp, chan_h, .ok, 0, token);
+                for (&readers) |*rd| if (rd.used and rd.badge == badge) {
+                    if (rd.token == 0) {
+                        rd.wake_owed = true;
+                        break;
+                    }
+                    const t = rd.token;
+                    rd.token = 0;
+                    rd.tick_due = false;
+                    rd.wake_owed = false;
+                    _ = usys.replyTypedTo(shared.GpuResp, chan_h, .{ .input = .{ .surface = focused, .kind = 2, .arg = 0 } }, 0, t);
+                    break;
+                };
             },
             .move_surface => |q| {
                 const sf = findSurface(q.surface) orelse {
