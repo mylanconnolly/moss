@@ -426,6 +426,7 @@ pub const Shaping = struct {
         try s.decode();
         s.setUnicodeProps();
         s.formClusters();
+        if (s.kind == .thai) sea.preprocessThai(s);
         s.buildPlan();
         if (s.kind == .indic or s.kind == .khmer or s.kind == .myanmar or s.kind == .use) {
             indic.preNormalize(s);
@@ -704,8 +705,9 @@ pub const Shaping = struct {
 
     fn decomposeInto(s: *Shaping, cp: u32, out: *[8]u32, n: *usize) bool {
         if (indic.keepWhole(s, cp)) return false;
-        if (s.kind == .khmer or s.kind == .myanmar or s.kind == .use) {
-            if (indic.decompose(s, cp, out, n)) return true;
+        if (s.kind == .khmer and indic.decompose(s, cp, out, n)) {
+            for (out[0..n.*]) |part| if (!s.hasGlyph(part)) return false;
+            return true;
         }
         const d = decompose(cp) orelse return false;
         if (s.kind == .hebrew and cp >= 0xFB1D and cp <= 0xFB4F) {

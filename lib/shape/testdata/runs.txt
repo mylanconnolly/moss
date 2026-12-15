@@ -43,3 +43,8 @@ sinhala-noto noto-sinhala Sinh ltr sinhala.txt
 meeteimayek-noto noto-meetei Mtei ltr meeteimayek.txt
 stress-sinhala-noto noto-sinhala Sinh ltr stress-sinhala.txt
 stress-meeteimayek-noto noto-meetei Mtei ltr stress-meeteimayek.txt
+thai-noto noto-thai Thai ltr thai.txt
+thai-plex plex-thai Thai ltr thai.txt
+lao-noto noto-lao Laoo ltr lao.txt
+khmer-noto noto-khmer Khmr ltr khmer.txt
+stress-khmer-noto noto-khmer Khmr ltr stress-khmer.txt

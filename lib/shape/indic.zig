@@ -210,27 +210,19 @@ pub fn preNormalize(s: *Shaping) void {
     s.norm = .composed_no_short_circuit;
 }
 
+/// Script-specific decompositions beyond the canonical ones (Khmer's
+/// split vowels), before the font is asked for the parts.
 pub fn decompose(s: *Shaping, cp: u32, out: *[8]u32, n: *usize) bool {
-    _ = n;
-    _ = out;
-    switch (s.kind) {
-        .indic => switch (cp) {
-            // These stay whole: decomposed they would read as a reph
-            // or a different vowel (as Uniscribe and HarfBuzz keep them).
-            0x0931, 0x09DC, 0x09DD, 0x0B94 => return blockDecomposition(),
-            else => {},
-        },
-        else => {},
-    }
-    return false;
+    return switch (s.kind) {
+        .khmer => khmer.decompose(cp, out, n),
+        else => false,
+    };
 }
 
-/// A sentinel the caller tests: `true` from decompose with n == 0 means
-/// "keep this code point whole".
-fn blockDecomposition() bool {
-    return false;
-}
-
+/// These stay whole in an Indic run: decomposed, DEVANAGARI RRA would
+/// read as Ra + nukta (a reph candidate), the Bengali RRA/RHA and Tamil
+/// AU as their parts, which fonts do not expect (as Uniscribe and
+/// HarfBuzz keep them).
 pub fn keepWhole(s: *const Shaping, cp: u32) bool {
     return s.kind == .indic and (cp == 0x0931 or cp == 0x09DC or cp == 0x09DD or cp == 0x0B94);
 }

@@ -41,3 +41,8 @@ sinhala-noto 31
 meeteimayek-noto 37
 stress-sinhala-noto 158
 stress-meeteimayek-noto 160
+thai-noto 49
+thai-plex 49
+lao-noto 38
+khmer-noto 48
+stress-khmer-noto 160
