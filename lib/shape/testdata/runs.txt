@@ -39,3 +39,7 @@ stress-tamil-noto noto-tamil Taml ltr stress-tamil.txt
 stress-telugu-noto noto-telugu Telu ltr stress-telugu.txt
 stress-kannada-noto noto-kannada Knda ltr stress-kannada.txt
 stress-malayalam-noto noto-malayalam Mlym ltr stress-malayalam.txt
+sinhala-noto noto-sinhala Sinh ltr sinhala.txt
+meeteimayek-noto noto-meetei Mtei ltr meeteimayek.txt
+stress-sinhala-noto noto-sinhala Sinh ltr stress-sinhala.txt
+stress-meeteimayek-noto noto-meetei Mtei ltr stress-meeteimayek.txt

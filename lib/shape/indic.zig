@@ -305,7 +305,7 @@ const Gram = struct {
     start: usize,
     limit: usize,
 
-    fn step(g: Gram, set: Ends, mask: u32) Ends {
+    pub fn step(g: Gram, set: Ends, mask: u32) Ends {
         var out: Ends = 0;
         var rest = set;
         while (rest != 0) {
@@ -313,14 +313,15 @@ const Gram = struct {
             rest &= rest - 1;
             const i = g.start + k;
             if (k == max_syllable or i >= g.limit) continue;
-            if (mask & bit(catOf(g.cats[i])) != 0) out |= @as(Ends, 1) << (k + 1);
+            // (Categories are raw: each shaper has its own set, all < 32.)
+            if (g.cats[i].cat < 32 and mask & (@as(u32, 1) << @as(u5, @intCast(g.cats[i].cat))) != 0) out |= @as(Ends, 1) << (k + 1);
         }
         return out;
     }
-    fn opt(g: Gram, set: Ends, mask: u32) Ends {
+    pub fn opt(g: Gram, set: Ends, mask: u32) Ends {
         return set | g.step(set, mask);
     }
-    fn star(g: Gram, set: Ends, comptime f: fn (Gram, Ends) Ends) Ends {
+    pub fn star(g: Gram, set: Ends, comptime f: fn (Gram, Ends) Ends) Ends {
         var acc = set;
         var frontier = set;
         while (frontier != 0) {

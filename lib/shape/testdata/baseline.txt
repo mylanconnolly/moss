@@ -37,3 +37,7 @@ stress-tamil-noto 160
 stress-telugu-noto 157
 stress-kannada-noto 159
 stress-malayalam-noto 160
+sinhala-noto 31
+meeteimayek-noto 37
+stress-sinhala-noto 158
+stress-meeteimayek-noto 160
