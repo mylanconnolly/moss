@@ -2266,7 +2266,11 @@ not fix, each verified by reading:
   (upgrade / strict / off) is a setting there (asked 2026-12-15).**
   Until then the mode is one value read in one place (`https-mode` in
   `boot/scripts/browser.msh`): the administrator's `https:` in
-  `conf/app/web.msh`, else `upgrade`. HTTPS first's own residuals:
+  `conf/app/web.msh`, else `upgrade`. The user agent is a setting
+  there too (asked the same day): an override of `lib/web/agent.zig`'s
+  one string, for requests and `navigator.userAgent` both; today it is
+  a constant. With one tab the page's title is shown nowhere in the
+  window (the tab bar is hidden; 2026-12-15). HTTPS first's own residuals:
   subresources (pictures, scripts, sheets, `fetch`/XHR) are not
   upgraded; through an exit node only a navigation's first hop is tried
   (the exit follows redirects with its own broker); the remembered
