@@ -253,11 +253,13 @@ script engine's two heaps). `Web` is 168 MB for two.
 
 ### Using it
 
-The first tab opens blank ("Type an address and press Enter"); a home
-page is a URL as data in `state/browser/home.msh` in the home. Enter
-in the address field goes, as the arrow button does (until 2026-09-23
-only the button did, and a blank tab said "Loading" — the user waited a
-minute for a load that was never asked for). A real site opens over
+The first tab opens blank ("Type an address and press Enter") with the
+keyboard in its address field, as every new tab's does; a home page is
+a URL as data in `state/browser/home.msh` in the home. Enter in the
+address field goes (until 2026-09-23 only an arrow button beside it
+did, and a blank tab said "Loading" — the user waited a minute for a
+load that was never asked for; the button went in 2026-12-15, Enter
+being what everyone presses). A real site opens over
 http or https — the system's trust roots are the drills' test CA followed by
 the Mozilla bundle — through the session's network view, which in the
 desktop is the cluster stack with its leased NIC as the way out. A
@@ -266,12 +268,30 @@ broker and join the cascade, and flexbox lays its rows and columns
 out, and grid, tables and SVG are built; what a real site still lacks
 is in "What is not built".
 
-The chrome's buttons are Phosphor glyphs (hover shows nothing yet; the
-labels are the buttons' names for the keyboard and the drills): carets
-for back and forward, a refresh arrow, the accent arrow to go, plus and
-X for tabs, a bookmark and the bookmarks list with its count, a
-magnifier to find, the zoom pair around the percentage, and an info
-glyph for the site panel.
+The window's controls are its title row, beside the close, minimize
+and maximize dots, as Settings' and Files' are: Back and Forward
+(carets) and Reload (a refresh arrow), the address field, which takes
+what the row has left, then a bookmark, the bookmarks list, an info
+glyph for the Site panel, the zoom while it is not 100% (a press puts
+it back), a magnifier for Find and a plus for a new tab. The glyphs'
+labels are their names for the keyboard and the drills (hover shows
+nothing yet). The address field follows the page: a redirect, a link
+or a form's result shows there as the page reports it, except while
+you are typing in it. Under the title row are the tabs, each with an X
+to close it while there is another; the page starts below them. The
+row keeps a stretch beside the address field free to drag the window
+by; when it is short (larger text, a narrow window) the bookmark
+glyphs, the Site glyph and the zoom leave it first, and when even the
+rest does not fit the whole row is the strip under the title row, above
+the tabs. Everything the row holds is also in the window's menus in the
+top bar: File (New Tab, Close Tab, Find… with Cmd F), View (Zoom In,
+Zoom Out, Actual Size, Reload, Site Information), History (Back,
+Forward) and Bookmarks (Bookmark This Page, Show Bookmarks). Find is a
+bar of its own over the page while it is open: its field takes the
+keyboard, Enter finds the next match, and Escape or its X closes it.
+The line under the page says where a link goes while the pointer is on
+it, else whether the connection is secure and the last thing the window
+said (a find's count, a bookmark).
 
 Forms work inside the page: the painter draws text and password
 fields, check boxes and radios, buttons, selects and text areas

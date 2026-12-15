@@ -15294,6 +15294,97 @@ either place. The explorer drill now drags Files by its logged `grab=`
 down 60 px and back, and fails if the toolbar is not in the title row
 at 1.0x; the guishell drill's `files-15x.ppm` shows the strip.
 
+**The browser's title row (as built, 2026-12-15).** The Web window
+spent four rows above its page: the title, the tab bar, Back, Forward,
+Reload, the address, an accent Go and the tab buttons, then a second
+row of bookmark, bookmarks-with-count, an unlabelled find field, Find,
+the zoom pair around "100%" and Site; under the page a status line
+that said "Secure: the connection was verified against the trust
+roots" on every https page. Now its `header` is the toolbar: Back,
+Forward and Reload as glyphs, the address field (`min: 8`,
+`follow: true`), then Bookmark, Bookmarks and Site (`optional`), the
+zoom while it is not 100% (`optional`), Find and New Tab. The tabs are
+the bar under the title row, each with a close glyph while there is
+another, and the page starts under them. Go is gone (Enter goes), and
+so are the zoom buttons and the always-there find field: Find is a bar
+of its own over the page while it is open (the magnifier, Cmd F or
+File > Find…), its field taking the keyboard, Enter for the next match,
+Escape or its X to close; zoom is View > Zoom In / Zoom Out / Actual
+Size and the page's own `+`/`-`. The window publishes menus (File,
+View, History, Bookmarks) holding everything the title row holds, so
+an optional glyph that leaves a short row is never out of reach. The
+status line is the hovered link's address, else "Secure connection" /
+"Not secure (http)" / "Loading…" and the window's last word, joined by
+" · " as Files' is. The Site panel's two node lists sit side by side,
+and the find bar, the bookmarks and the Site panel take their room
+from the page (the window is sized once, at open; what grew under the
+page used to scroll the whole body). At 1.0x on 1920x1080: `want 624
+px, room 763`, everything shown. At the session's 1.5x on 1280x1024:
+`want 682, room 709`, the two bookmark glyphs left to the menu (and at
+125% the Site glyph and the zoom too). Under 600 px wide the whole row
+is the strip under the title row, the tabs under it (seen by hand at 600 px).
+
+Being the first header with a field in it, the browser found what the
+toolkit lacked, all fixed in the runtime and the toolkit, not for the
+browser:
+
+- *A field held 64 bytes.* The runtime's fields were the chrome's
+  `ui.text.Editor`: the form drill's result URL showed as
+  `…&agree=yes&colo`, and Enter there went to the cut address. They
+  are `ui.text.LineEditor` now, 2048 bytes (a page's URL, guipage's
+  bound) with four undo steps instead of thirty-two (a snapshot is the
+  whole line), about 330 KB of fields per GUI script rather than 93.
+- *A field could not follow its app.* `value` was the first content
+  only, so the browser renumbered its address field (`url-t2-1`, `-2`
+  …) on every URL a page reported, which reset the field, its caret
+  and the focus (kept by id) under the person's hands, and the "go"
+  handler hunted for the newest of twelve possible ids. `follow: true`
+  takes a changed `value` unless the person is typing (the field has
+  the focus and its text is neither what the view last gave nor what
+  the app last saw in an event's `fields`); every event a person causes
+  hands the typing over (`commitFields`), a page's or a download's
+  does not, so an address half typed survives the page's reports and an
+  address Entered is replaced by the URL the page lands on. It says
+  `gui: field ID follows the view`.
+- *Nothing could give a field the focus once.* `focus: true` holds the
+  keyboard for good (a calculator's display); `autofocus: true` takes
+  it when the field first appears: a new tab's address, the find bar's
+  field.
+- *A glyph-only button was a labelled button with no label*: as wide
+  as icon plus two label insets, its glyph at the left end. It is a
+  square key with its glyph centred (`buttonSize`, `paint.button`);
+  the browser's eight glyphs gave 128 px back to its address, and
+  Files' Up and Refresh look the same as before but centred.
+- *A flexible header child's floor was two control heights*, so beside
+  eight glyphs the address field at 1.5x was 184 px, a dozen
+  characters, while the glyphs the menus also hold stayed. `min: N`
+  sets the floor (in control heights); the optional children leave
+  before the field shrinks under it, and in the strip under the title
+  row, where nothing else can give, it relaxes back to two rather than
+  cut the row.
+- *A header in the strip and a tab bar were painted at the same
+  place.* No window had both; now the strip is under the title row and
+  the bar under the strip, and both are painted after the header in
+  screen order, which is the focus order (the bar had been first, and
+  took input behind a `dialog`).
+- *Tabs had no close glyph in a script's window.* The toolkit's strip
+  drew one; the runtime never asked. `close: ID` on a `tabs` gives each
+  tab its glyph, a press firing ID with the tab's index in `col`, and
+  the log line names it (`gui: tab tabs 1 at X,Y close=X,Y`).
+
+The browser drill now fails if the toolbar is not in the title row at
+1.0x (a `browser+1x` row, on the Pi's 1920x1080), checks the address
+field is on the dots' line and drags the window by its `grab=` down
+and back; it types its first URL into the title row's field and
+presses Enter, types the second tab's with no click (`autofocus`),
+waits for `gui: field url-t2 follows the view` after the form submits
+where it waited for `url-t2-1`, finds from the find bar by Enter,
+closes it with Escape, bookmarks, zooms and opens Site through the
+menus (at 1.5x the glyphs may have left), and closes the tab by its
+glyph. *Lesson:* the first real use of a widget in a new place is its
+test; the header had held a field for two rounds and nothing had put
+text in one long enough to see the cut.
+
 ## The web
 
 The browser arc (ROADMAP, "A web browser") begins here; each stage adds

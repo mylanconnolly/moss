@@ -1972,15 +1972,20 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "dock: activate browser", 1, "the Web pill did not launch the browser", spec, polls)) return false;
     // The first tab opens blank (a home page is a setting in the home);
     // the fixture's TLS front page is typed into it.
-    if (!try waitLogN(log_path, "gui: widget url-t1-0 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: widget url-t1 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
     sleepMs(500);
-    const field1 = widgetCenter(readLog(log_path), "url-t1-0") orelse return false;
+    // The window's controls are its title row (2026-12-15): the address
+    // field's centre is on the dots' line, above the page, and the
+    // runtime said so. At 1.0x (the `+1x` row) it must be there; at the
+    // session's 1.5x the runtime may put the row under the title row
+    // (its log says which), and the field is then below the dots.
+    if (!try browserTitleRow(spec, log_path, polls, &q)) return false;
+    const field1 = widgetCenter(readLog(log_path), "url-t1") orelse return false;
     if (!clickScanout(&q, field1[0], field1[1])) return sfail(spec, log_path, "click the first address field");
     sleepMs(200);
-    if (!q.typeText("https://www.moss.test:8443/")) return sfail(spec, log_path, "type the home URL");
-    const go1 = widgetCenter(readLog(log_path), "go") orelse return false;
-    if (!clickScanout(&q, go1[0], go1[1])) return sfail(spec, log_path, "click Go for the home page");
-    if (!try waitLogN(log_path, "page t1: load done", 1, "the first tab never loaded the fixture over TLS", spec, polls)) return false;
+    // Enter in the title row's field goes (there is no Go button).
+    if (!q.typeText("https://www.moss.test:8443/") or !q.sendKey("ret")) return sfail(spec, log_path, "type the home URL and Enter");
+    if (!try waitLogN(log_path, "page t1: load done", 1, "Enter in the title row's address field did not load the fixture over TLS", spec, polls)) return false;
     // The page's commit reaches the window on the next tick. Poll the
     // screendump for the heading rather than sleeping a fixed time: a
     // slow arrival is reported with its delay, and one that never comes
@@ -2009,20 +2014,18 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         waited_ms += step;
     }
     if (waited_ms > 700) std.debug.print("[note] {s}: the front page's heading took {d} ms to reach the window after load done\n", .{ spec.name, waited_ms });
-    // A second tab: type a URL into its address field and go.
+    // A second tab: its address field takes the keyboard as it opens
+    // (`autofocus`), so the URL is typed with no click, and Enter goes.
     const newtab = widgetCenter(readLog(log_path), "newtab") orelse {
         reportFailure(spec.name, "could not find the New Tab button", log_path);
         return false;
     };
     if (!clickScanout(&q, newtab[0], newtab[1])) return sfail(spec, log_path, "click New Tab");
-    if (!try waitLogN(log_path, "gui: widget url-t2-0 at", 1, "the second tab's address field never appeared", spec, polls)) return false;
-    const field = widgetCenter(readLog(log_path), "url-t2-0") orelse return false;
-    if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field");
-    sleepMs(200);
-    if (!q.typeText("http://www.moss.test:8080/spoof.html")) return sfail(spec, log_path, "type the URL");
-    const go = widgetCenter(readLog(log_path), "go") orelse return false;
-    if (!clickScanout(&q, go[0], go[1])) return sfail(spec, log_path, "click Go");
-    if (!try waitLogN(log_path, "page t2: load done", 1, "the second tab never loaded the spoof page", spec, polls)) return false;
+    if (!try waitLogN(log_path, "gui: widget url-t2 at", 1, "the second tab's address field never appeared", spec, polls)) return false;
+    sleepMs(300);
+    const field = widgetCenter(readLog(log_path), "url-t2") orelse return false;
+    if (!q.typeText("http://www.moss.test:8080/spoof.html") or !q.sendKey("ret")) return sfail(spec, log_path, "type the URL into the new tab's field");
+    if (!try waitLogN(log_path, "page t2: load done", 1, "the new tab's address field did not take the keyboard, or Enter did not load the spoof page", spec, polls)) return false;
     sleepMs(700);
     _ = q.screendump(check_dir ++ "/browser-spoof.ppm");
     const spoof = readPpm(check_dir ++ "/browser-spoof.ppm") orelse return sfail(spec, log_path, "read the spoof screendump");
@@ -2035,10 +2038,9 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         reportFailure(spec.name, "the spoof page's fake address bar was not painted inside its rect", log_path);
         return false;
     }
-    // ...and nowhere above it: the real address field (its number stays:
-    // the page reported the URL that was typed) and the strip just above
-    // the page keep their colours.
-    const real = widgetCenter(readLog(log_path), "url-t2-0") orelse {
+    // ...and nowhere above it: the real address field and the strip just
+    // above the page keep their colours.
+    const real = widgetCenter(readLog(log_path), "url-t2") orelse {
         reportFailure(spec.name, "could not find the second tab's address field after its load", log_path);
         return false;
     };
@@ -2061,9 +2063,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field again");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
-    if (!q.typeText("http://www.moss.test:8080/form.html")) return sfail(spec, log_path, "type the form URL");
-    const go2 = widgetCenter(readLog(log_path), "go") orelse return false;
-    if (!clickScanout(&q, go2[0], go2[1])) return sfail(spec, log_path, "click Go for the form");
+    if (!q.typeText("http://www.moss.test:8080/form.html") or !q.sendKey("ret")) return sfail(spec, log_path, "type the form URL and Enter");
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: form\"", 1, "the form page never loaded", spec, polls)) return false;
     sleepMs(500);
     _ = q.screendump(check_dir ++ "/browser-form.ppm");
@@ -2084,44 +2084,60 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: submitted\"", 1, "the form did not submit", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: url \"http://www.moss.test:8080/submit?name=Moss+Reader&agree=yes&colour=green&go=Send\"", 1, "the submitted query is not what was filled in", spec, polls)) return false;
     // The app takes the page's URL into its state on a tick (page events
-    // arrive one per tick): its address field is renumbered when it has.
-    // The submit's query is a URL the tab did not have: the field renumbers.
-    if (!try waitLogN(log_path, "gui: widget url-t2-1 at", 1, "the app did not take the submitted URL", spec, polls)) return false;
-    // Bookmark the result, then find a word on it.
-    const bm = widgetCenter(readLog(log_path), "bookmark") orelse return false;
-    if (!clickScanout(&q, bm[0], bm[1])) return sfail(spec, log_path, "click Bookmark");
+    // arrive one per tick), and the address field follows it: the
+    // submit's query is a URL the tab did not have. (Until 2026-12-15
+    // the field was renumbered, `url-t2-1`, and held 64 bytes: this URL
+    // showed as `…&agree=yes&colo`.)
+    if (!try waitLogN(log_path, "gui: field url-t2 follows the view", 1, "the address field did not follow the submitted URL", spec, polls)) return false;
+    // Bookmark the result (Bookmarks > Bookmark This Page: the title
+    // row's glyph is optional, and at 1.5x the row leaves it to the
+    // menu), then find a word on it.
+    if (!try waitLogN(log_path, "topbar: menu Bookmarks cx=", 1, "the browser's Bookmarks menu was not published", spec, polls)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "Bookmarks", screenW(), screenH())) return false;
+    if (!q.sendKey("ret")) return false; // Bookmark This Page, the first item
     if (!try waitLogN(log_path, "browser: bookmarked http://www.moss.test:8080/submit?", 1, "the page was not bookmarked", spec, polls)) return false;
-    // The bookmark's event re-renders the window; the find field is
-    // clicked once that has settled, or the click's focus is lost to it.
+    // Find is a bar of its own, opened from the title row's magnifier:
+    // its field takes the keyboard as it opens, and Enter finds.
     if (!try waitLogN(log_path, "gui: action bookmark", 1, "the bookmark event did not reach the app", spec, polls)) return false;
     sleepMs(400);
-    const fld = widgetCenter(readLog(log_path), "find-0") orelse return false;
-    if (!clickScanout(&q, fld[0], fld[1])) return sfail(spec, log_path, "click the find field");
+    const fbar = widgetCenter(readLog(log_path), "findbar") orelse return sfail(spec, log_path, "find the title row's Find glyph");
+    if (!clickScanout(&q, fbar[0], fbar[1])) return sfail(spec, log_path, "click the Find glyph");
+    if (!try waitLogN(log_path, "gui: widget find-1 at", 1, "the find bar did not open", spec, polls)) return false;
     sleepMs(300);
-    if (!q.typeText("submitted")) return false;
-    sleepMs(200);
-    const fb = widgetCenter(readLog(log_path), "find") orelse return false;
-    if (!clickScanout(&q, fb[0], fb[1])) return sfail(spec, log_path, "click Find");
-    if (!try waitLogN(log_path, "page t2: found 1", 1, "Find did not report its match", spec, polls)) return false;
-    // Zoom the page and open the Site panel: the window re-renders with
-    // both and neither the page nor the app minds.
-    const zi = widgetCenter(readLog(log_path), "zoomin") orelse return false;
-    if (!clickScanout(&q, zi[0], zi[1])) return sfail(spec, log_path, "click zoom in");
-    if (!try waitLogN(log_path, "gui: action zoomin", 1, "zoom did not reach the app", spec, polls)) return false;
+    if (!q.typeText("submitted") or !q.sendKey("ret")) return false;
+    if (!try waitLogN(log_path, "page t2: found 1", 1, "Find did not report its match (did its field take the keyboard?)", spec, polls)) return false;
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/browser-find.ppm");
+    // Escape in it closes the bar.
+    if (!q.sendKey("esc")) return false;
+    if (!try waitLogN(log_path, "gui: action closefind", 1, "Escape did not close the find bar", spec, polls)) return false;
+    // Zoom the page (View > Zoom In, the menu the window publishes) and
+    // open the Site panel: the window re-renders with both and neither
+    // the page nor the app minds.
+    if (!try waitLogN(log_path, "topbar: menu View cx=", 1, "the browser's View menu was not published", spec, polls)) return false;
+    if (!try openAppMenu(spec, log_path, polls, &q, "View", screenW(), screenH())) return false;
+    if (!q.sendKey("ret")) return false; // Zoom In, the first item
+    if (!try waitLogN(log_path, "gui: action zoomin", 1, "View > Zoom In did not reach the app", spec, polls)) return false;
     sleepMs(400);
-    const site = widgetCenter(readLog(log_path), "site") orelse return false;
-    if (!clickScanout(&q, site[0], site[1])) return sfail(spec, log_path, "click Site");
+    // The Site panel by View > Site Information, the menu's last item:
+    // at 1.5x and 125% the title row is short, and its Site glyph and
+    // the zoom are the optional ones that leave it (the log says
+    // `want`/`room`); the menu always has them.
+    if (!try openAppMenu(spec, log_path, polls, &q, "View", screenW(), screenH())) return false;
+    if (!q.sendKey("end") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "gui: action site", 1, "the Site panel did not open", spec, polls)) return false;
     sleepMs(600);
     _ = q.screendump(check_dir ++ "/browser-site.ppm");
-    if (!clickScanout(&q, site[0], site[1])) return sfail(spec, log_path, "click Site again");
+    if (!try openAppMenu(spec, log_path, polls, &q, "View", screenW(), screenH())) return false;
+    if (!q.sendKey("end") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "gui: action site", 2, "the Site panel did not close", spec, polls)) return false;
     sleepMs(300);
-    // Back to 100%: zoom is the page's, pictures included, and the
-    // pictures below are counted at their unzoomed places.
-    const zo = widgetCenter(readLog(log_path), "zoomout") orelse return false;
-    if (!clickScanout(&q, zo[0], zo[1])) return sfail(spec, log_path, "click zoom out");
-    if (!try waitLogN(log_path, "gui: action zoomout", 1, "zoom out did not reach the app", spec, polls)) return false;
+    // Back to 100% (View > Zoom Out): zoom is the page's, pictures
+    // included, and the pictures below are counted at their unzoomed
+    // places.
+    if (!try openAppMenu(spec, log_path, polls, &q, "View", screenW(), screenH())) return false;
+    if (!q.sendKey("down") or !q.sendKey("ret")) return false; // Zoom Out, the second item
+    if (!try waitLogN(log_path, "gui: action zoomout", 1, "View > Zoom Out did not reach the app", spec, polls)) return false;
     sleepMs(400);
     // Pictures and a web font: the page fetches four images and a WOFF
     // through its broker and decodes them itself; the solid ones are
@@ -2129,10 +2145,8 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the images");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
-    if (!q.typeText("http://www.moss.test:8080/images.html")) return false;
-    const go4 = widgetCenter(readLog(log_path), "go") orelse return false;
     const done4 = countOccurrences(readLog(log_path), "page t2: load done") + 1;
-    if (!clickScanout(&q, go4[0], go4[1])) return sfail(spec, log_path, "click Go for the images");
+    if (!q.typeText("http://www.moss.test:8080/images.html") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "webpage: font-face loaded: Plex Serif", 1, "the web font did not load", spec, polls)) return false;
     if (!try waitLogN(log_path, "webpage: web face in use: Plex Serif", 1, "the paragraph was not set in the web font", spec, polls)) return false;
     if (!try waitLogN(log_path, "webpage: image /img/prog.jpg 64x48", 1, "the progressive JPEG did not decode", spec, polls)) return false;
@@ -2163,10 +2177,8 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the linked page");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
-    if (!q.typeText("http://www.moss.test:8080/linked.html")) return false;
-    const go5 = widgetCenter(readLog(log_path), "go") orelse return false;
     const done5 = countOccurrences(readLog(log_path), "page t2: load done") + 1;
-    if (!clickScanout(&q, go5[0], go5[1])) return sfail(spec, log_path, "click Go for the linked page");
+    if (!q.typeText("http://www.moss.test:8080/linked.html") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "webpage: sheet loaded: http://www.moss.test:8080/linked.css", 1, "the linked sheet did not load", spec, polls)) return false;
     if (!try waitLogN(log_path, "webpage: sheet loaded: http://www.moss.test:8080/css/imported.css", 1, "the imported sheet did not load", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: linked\"", 1, "the linked page never loaded", spec, polls)) return false;
@@ -2198,10 +2210,8 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the visits page");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
-    if (!q.typeText("http://www.moss.test:8080/visits.html")) return false;
-    const go_app = widgetCenter(readLog(log_path), "go") orelse return false;
     const visits_done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
-    if (!clickScanout(&q, go_app[0], go_app[1])) return sfail(spec, log_path, "click Go for the visits page");
+    if (!q.typeText("http://www.moss.test:8080/visits.html") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: visits\"", 1, "the visits page never loaded", spec, polls)) return false;
     if (!try waitLogN(log_path, "webhost: storage: kept http://www.moss.test:8080", 1, "the visits page's localStorage was not kept on the disk", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: load done", visits_done, "the visits page never finished loading", spec, polls)) return false;
@@ -2217,10 +2227,8 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the app page");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
-    if (!q.typeText("http://www.moss.test:8080/app.html")) return false;
-    const go_hist = widgetCenter(readLog(log_path), "go") orelse return false;
     const hist_done = countOccurrences(readLog(log_path), "page t2: load done") + 1;
-    if (!clickScanout(&q, go_hist[0], go_hist[1])) return sfail(spec, log_path, "click Go for the app page");
+    if (!q.typeText("http://www.moss.test:8080/app.html") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "page t2: url \"http://www.moss.test:8080/app.html?step=1\"", 1, "the app page's pushState was not reported", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: load done", hist_done, "the app page never finished loading", spec, polls)) return false;
     {
@@ -2256,9 +2264,7 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     if (!clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field for the download");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
-    if (!q.typeText("http://www.moss.test:8080/notes.download")) return false;
-    const go3 = widgetCenter(readLog(log_path), "go") orelse return false;
-    if (!clickScanout(&q, go3[0], go3[1])) return sfail(spec, log_path, "click Go for the download");
+    if (!q.typeText("http://www.moss.test:8080/notes.download") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "page t2: download http://www.moss.test:8080/notes.download", 1, "the page did not report the download", spec, polls)) return false;
     if (!try waitLogN(log_path, "browser: download offered: http://www.moss.test:8080/notes.download", 1, "the window did not offer the download", spec, polls)) return false;
     if (!try waitLogN(log_path, "gui: widget save-ot2 at", 1, "the offer's Save button never appeared", spec, polls)) return false;
@@ -2281,10 +2287,8 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     sleepMs(300);
     if (!clickScanout(&q, field[0], field[1]) or !clickScanout(&q, field[0], field[1])) return sfail(spec, log_path, "click the address field again");
     if (!try waitLogN(log_path, "click 3 selected 0..", 1, "the triple-click did not select the address line", spec, polls)) return false;
-    if (!q.typeText("http://www.moss.test:8080/r1")) return false;
     const about_urls = countOccurrences(readLog(log_path), "page t2: url \"http://www.moss.test:8080/about.html\"") + 1;
-    const go6 = widgetCenter(readLog(log_path), "go") orelse return false;
-    if (!clickScanout(&q, go6[0], go6[1])) return sfail(spec, log_path, "click Go for the redirect");
+    if (!q.typeText("http://www.moss.test:8080/r1") or !q.sendKey("ret")) return false;
     if (!try waitLogN(log_path, "page t2: url \"http://www.moss.test:8080/about.html\"", about_urls, "the redirect did not land on about.html", spec, polls)) return false;
     if (!try waitLogN(log_path, "page t2: title \"moss fixture: about\"", 1, "the about page never loaded", spec, polls)) return false;
     sleepMs(500);
@@ -2355,8 +2359,9 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (!try waitLogN(log_path, "browser: download not saved: Not saved: the file is larger than the browser downloads (4 GB).", 1, "a download past the limit was not refused with its sentence", spec, polls)) return false;
         if (!try waitLogN(log_path, "filepicker: staged save abandoned (asked)", 1, "the refused download's staging file was not removed", spec, polls)) return false;
         // Its tab was not the one showing: a notice too. The two banners
-        // stand over the window's chrome (Go among it) for their five
-        // seconds; the drill clicks there next, so it waits them out.
+        // stand over the window's title row (the address field among
+        // it) for their five seconds; the drill clicks there next, so it
+        // waits them out.
         if (!try waitLogN(log_path, "browser: notice #", 2, "the browser posted no notice for a download whose tab was not showing", spec, polls)) return false;
         const after = readLog(log_path);
         const second = std.mem.lastIndexOf(u8, after, "browser: notice #") orelse return false;
@@ -2439,10 +2444,11 @@ fn browserDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
         if (!try waitLogN(log_path, std.fmt.bufPrint(&cb, "dlcheck: bytes.bin 245760 bytes, sha256 {s}", .{&bytes_want}) catch unreachable, 1, "the checker did not find bytes.bin whole on the disk", spec, polls)) return false;
     }
     if (!try waitLogN(log_path, "dlcheck: huge.bin absent after its refusal", 1, "the refused huge.bin left a file under its name", spec, polls)) return false;
-    // Close the second tab: its page domain is reaped with its leaf.
-    // The two downloads it started go on: they are the window's.
-    const closetab = widgetCenter(readLog(log_path), "closetab") orelse return false;
-    if (!clickScanout(&q, closetab[0], closetab[1])) return sfail(spec, log_path, "click Close Tab");
+    // Close the second tab by its close glyph in the tab bar: its page
+    // domain is reaped with its leaf. The two downloads it started go
+    // on: they are the window's.
+    const closetab = tabClose(readLog(log_path), "tabs", 1) orelse return sfail(spec, log_path, "find the second tab's close glyph");
+    if (!clickScanout(&q, closetab[0], closetab[1])) return sfail(spec, log_path, "click the second tab's close glyph");
     if (!try waitLogN(log_path, "page t2: reaped", 1, "closing the tab did not reap its page", spec, polls)) return false;
     {
         const progress = countOccurrences(readLog(log_path), "download d6 progress: ");
@@ -2515,6 +2521,53 @@ fn logDigestIs(spec: Spec, log_path: []const u8, needle: []const u8, want: *cons
     return true;
 }
 
+/// The browser's controls are in its title row: the runtime says where
+/// its header went, the address field's centre is on the dots' line
+/// when it says the title row (below it when it says the row under),
+/// and at 1.0x (a `+1x` row) it must say the title row. Then the
+/// window is dragged by the stretch the header leaves it (`grab=`),
+/// 60 px down and back: a title row full of controls still moves it.
+fn browserTitleRow(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp) !bool {
+    if (!try waitLogN(log_path, "gui: header row toolbar ", 1, "the browser did not say where its header went", spec, polls)) return false;
+    const content = readLog(log_path);
+    const at = std.mem.lastIndexOf(u8, content, "gui: header row toolbar ").?;
+    const in_row = std.mem.startsWith(u8, content[at + "gui: header row toolbar ".len ..], "in the title row");
+    if (onex and !in_row) return sfail(spec, log_path, "at 1.0x the browser's controls are not in its title row");
+    const dots = unitDots(content, "browser") orelse return sfail(spec, log_path, "parse the browser's dots");
+    const field = widgetCenter(content, "url-t1") orelse return sfail(spec, log_path, "find the address field");
+    const dy: u32 = if (field[1] > dots[1]) field[1] - dots[1] else dots[1] - field[1];
+    if (in_row and dy > 4) return sfail(spec, log_path, "the address field is not on the title row's line");
+    if (!in_row and field[1] <= dots[1] + 8) return sfail(spec, log_path, "the address field is not under the title row");
+    // Back, Forward and Reload are disabled on a blank tab (not focusable,
+    // so not logged); the two actions at the right edge are.
+    for ([_][]const u8{ "findbar", "newtab" }) |id| {
+        const w = widgetCenter(content, id) orelse {
+            var b: [64]u8 = undefined;
+            return sfail(spec, log_path, std.fmt.bufPrint(&b, "the title row has no {s}", .{id}) catch "a control is missing");
+        };
+        if (w[1] != field[1]) return sfail(spec, log_path, "a title row control is not on the address field's line");
+    }
+    // Drag by the grab and back (as the explorer drill drags Files).
+    const grab = grabAfter(log_path, "[browser] gui: dots ") orelse return sfail(spec, log_path, "the browser's dots line has no grab=");
+    const moves = countOccurrences(content, "gui: Web moved to ");
+    if (!dragScanout(q, grab[0], grab[1], grab[0], grab[1] + 60)) return sfail(spec, log_path, "drag the browser by its title row");
+    if (!try waitLogN(log_path, "gui: Web moved to ", moves + 1, "dragging the browser by its title row's grab did not move it", spec, polls)) return false;
+    sleepMs(300);
+    if (!dragScanout(q, grab[0], grab[1] + 60, grab[0], grab[1])) return false;
+    if (!try waitLogN(log_path, "gui: Web moved to ", moves + 2, "dragging the browser back did not move it", spec, polls)) return false;
+    {
+        const log = readLog(log_path);
+        const first = std.mem.lastIndexOf(u8, log[0..std.mem.lastIndexOf(u8, log, "gui: Web moved to ").?], "gui: Web moved to ") orelse return false;
+        const down = parseAfter(log[first..], ",") orelse return false;
+        const back = parseAfter(log[std.mem.lastIndexOf(u8, log, "gui: Web moved to ").?..], ",") orelse return false;
+        if (down != back + 60) return sfail(spec, log_path, "the title-row drag did not follow the pointer");
+    }
+    // Where it was: the widgets are announced again at their old places.
+    sleepMs(300);
+    _ = q.screendump(check_dir ++ "/browser-titlerow.ppm");
+    return true;
+}
+
 /// Type `url` into the browser's address field (`field`) and go; the
 /// page declines it and the window offers it: the offer's Save button
 /// is laid out anew (the drill clicks where it was last logged).
@@ -2533,9 +2586,7 @@ fn browserOfferIn(spec: Spec, log_path: []const u8, polls: *u64, q: *Qmp, field:
     if (!clickScanout(q, field[0], field[1])) return sfail(spec, log_path, "click the address field for a download");
     sleepMs(200);
     if (!q.chord("meta_l", "a")) return false;
-    if (!q.typeText(url)) return sfail(spec, log_path, "type a download's address");
-    const go = widgetCenter(readLog(log_path), "go") orelse return sfail(spec, log_path, "find Go");
-    if (!clickScanout(q, go[0], go[1])) return sfail(spec, log_path, "click Go for a download");
+    if (!q.typeText(url) or !q.sendKey("ret")) return sfail(spec, log_path, "type a download's address and Enter");
     if (!try waitLogN(log_path, offered, n_offered + 1, "the window did not offer the download", spec, polls)) return false;
     if (!try waitLogN(log_path, save_at, n_save + 1, "the offer's Save button was not laid out", spec, polls)) return false;
     return true;
@@ -2997,6 +3048,20 @@ fn tabCenter(content: []const u8, id: []const u8, index: usize) ?[2]u32 {
     var end = comma + 1;
     while (end < seg.len and seg[end] >= '0' and seg[end] <= '9') end += 1;
     const y = std.fmt.parseInt(u32, seg[comma + 1 .. end], 10) catch return null;
+    return .{ x, y };
+}
+
+/// A closable tab's close glyph, from the `close=X,Y` its line carries.
+fn tabClose(content: []const u8, id: []const u8, index: usize) ?[2]u32 {
+    var kb: [64]u8 = undefined;
+    const key = std.fmt.bufPrint(&kb, "gui: tab {s} {d} at ", .{ id, index }) catch return null;
+    const at = std.mem.lastIndexOf(u8, content, key) orelse return null;
+    const eol = std.mem.indexOfScalarPos(u8, content, at, '\n') orelse content.len;
+    const line = content[at..eol];
+    const c = std.mem.indexOf(u8, line, "close=") orelse return null;
+    const x = parseAfter(line[c..], "close=") orelse return null;
+    const comma = std.mem.indexOfScalarPos(u8, line, c, ',') orelse return null;
+    const y = parseAfter(line[comma..], ",") orelse return null;
     return .{ x, y };
 }
 
@@ -9607,7 +9672,7 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const pill = try waitDockItem(spec, log1, polls, 5, 1, "could not parse the dock's Web pill") orelse return false;
     if (!clickScanout(&q, pill[0], pill[1])) return sfail(spec, log1, "click the Web pill");
     if (!try waitLogN(log1, "dock: activate browser", 1, "the Web pill did not launch the browser", spec, polls)) return false;
-    if (!try waitLogN(log1, "gui: widget url-t1-0 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
+    if (!try waitLogN(log1, "gui: widget url-t1 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
     sleepMs(500);
     // The Site panel's "Render on" list: this machine, then the live
     // peers. Node 2 appears once membership has gossiped; the panel is
@@ -9623,12 +9688,11 @@ fn runWebFab(spec: Spec, bin: []const u8, polls: *u64) !bool {
     if (!try waitLogN(log2, "webnode: page 0 spawned", 1, "node 2 never spawned the page", spec, polls)) return false;
     // The fixture node 2 serves, typed into the tab: the page on node 2
     // asks node 1's broker, which fetches across the hub and feeds it back.
-    const field1 = widgetCenter(readLog(log1), "url-t1-0") orelse return sfail(spec, log1, "find the address field");
+    const field1 = widgetCenter(readLog(log1), "url-t1") orelse return sfail(spec, log1, "find the address field");
     if (!clickScanout(&q, field1[0], field1[1])) return sfail(spec, log1, "click the address field");
     sleepMs(200);
     if (!q.typeText("http://node2.moss.test:8080/")) return sfail(spec, log1, "type the fixture URL");
-    const go1 = widgetCenter(readLog(log1), "go") orelse return sfail(spec, log1, "find Go");
-    if (!clickScanout(&q, go1[0], go1[1])) return sfail(spec, log1, "click Go");
+    if (!q.sendKey("ret")) return sfail(spec, log1, "press Enter in the address field");
     if (!try waitLogN(log1, "page t1: load done", 1, "the remote page never loaded the fixture", spec, polls)) return false;
     if (!try waitLogN(log1, "page t1: title \"moss fixture: home\"", 1, "the remote page never reported the fixture's title", spec, polls)) return false;
     // The rows cross the fabric in pieces behind the load; give them a moment.
@@ -9723,16 +9787,15 @@ fn runWebExit(spec: Spec, bin: []const u8, polls: *u64) !bool {
     const pill = try waitDockItem(spec, log1, polls, 5, 1, "could not parse the dock's Web pill") orelse return false;
     if (!clickScanout(&q, pill[0], pill[1])) return sfail(spec, log1, "click the Web pill");
     if (!try waitLogN(log1, "dock: activate browser", 1, "the Web pill did not launch the browser", spec, polls)) return false;
-    if (!try waitLogN(log1, "gui: widget url-t1-0 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
+    if (!try waitLogN(log1, "gui: widget url-t1 at", 1, "the first tab's address field never appeared", spec, polls)) return false;
     sleepMs(500);
     // Direct first: the name resolves here to loopback, where nothing
     // listens, so the load fails.
-    const field1 = widgetCenter(readLog(log1), "url-t1-0") orelse return sfail(spec, log1, "find the address field");
+    const field1 = widgetCenter(readLog(log1), "url-t1") orelse return sfail(spec, log1, "find the address field");
     if (!clickScanout(&q, field1[0], field1[1])) return sfail(spec, log1, "click the address field");
     sleepMs(200);
     if (!q.typeText("http://www.moss.test:8080/")) return sfail(spec, log1, "type the fixture URL");
-    const go1 = widgetCenter(readLog(log1), "go") orelse return sfail(spec, log1, "find Go");
-    if (!clickScanout(&q, go1[0], go1[1])) return sfail(spec, log1, "click Go");
+    if (!q.sendKey("ret")) return sfail(spec, log1, "press Enter in the address field");
     if (!try waitLogN(log1, "page t1: load failed", 1, "the direct load did not fail as it should", spec, polls)) return false;
     // Through node 2: the Site panel's "Fetch via" list, second row.
     if (!openSiteList(spec, log1, &q, "exit", "the Fetch-via list never listed node 2")) return false;

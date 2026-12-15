@@ -45,6 +45,11 @@ pub fn controlHeight(b: Brush) usize {
 /// insets (the icon, its gap, the horizontal padding), so a layout never
 /// re-derives them.
 pub fn buttonSize(b: Brush, label: []const u8, icon: ?icons.Icon) geometry.Size {
+    // A glyph alone is a square key, its glyph in the middle (a
+    // toolbar's Back or Reload). Until 2026-12-15 it was a label's width
+    // with no label, the glyph at its left end and the rest of it empty:
+    // the browser's eight glyphs took 128 px of its address field.
+    if (label.len == 0 and icon != null) return .{ .w = controlHeight(b), .h = controlHeight(b) };
     const inset: usize = if (icon != null) b.icon_px + (if (label.len > 0) @as(usize, 8) else 0) else 0;
     return .{ .w = b.width(label) + inset + 2 * control.button_x, .h = controlHeight(b) };
 }
@@ -142,14 +147,14 @@ pub fn fieldRoom(w: usize) usize {
 /// editor's text scrolled so the caret stays in view (`ed.first` is
 /// advanced here and remembered), the selection as an inverted run, and
 /// a caret bar when focused.
-pub fn field(b: Brush, r: Rect, ed: *text.Editor, style: FieldStyle) void {
+pub fn field(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
     const p = b.pal;
     const focused = style.focused and !style.disabled;
     const bg = if (style.disabled) p.surface else p.field_bg;
     const ink = if (style.disabled) p.text_muted else p.text;
     b.canvas.panel(r.x, r.y, r.w, r.h, control.radius, bg, if (focused) p.focus else p.border, if (focused) p.focus_w else p.border_w);
     const room = fieldRoom(r.w);
-    var dots: [text.Editor.capacity]u8 = @splat('*');
+    var dots: [@TypeOf(ed.*).capacity]u8 = @splat('*');
     const shown: []const u8 = if (style.secret) dots[0..ed.len] else ed.buf[0..ed.len];
     ed.first = @min(ed.first, ed.cursor);
     while (ed.first < ed.cursor and b.width(shown[ed.first..ed.cursor]) > room) ed.first = ed.next(ed.first);
@@ -1486,7 +1491,8 @@ test "a button's size is the painter's own insets and a menu row's width its own
     try std.testing.expectEqual(controlHeight(b), plain.h);
     try std.testing.expectEqual(b.width("Open") + 2 * control.button_x, plain.w);
     try std.testing.expectEqual(plain.w + b.icon_px + 8, buttonSize(b, "Open", .up).w);
-    try std.testing.expectEqual(b.icon_px + 2 * control.button_x, buttonSize(b, "", .up).w); // icon only: no gap
+    try std.testing.expectEqual(controlHeight(b), buttonSize(b, "", .up).w); // icon only: a square key
+    try std.testing.expect(controlHeight(b) >= b.icon_px + 16); // with room around the glyph
     try std.testing.expect(menuItemWidth(b, "Save", "Cmd S", false) > menuItemWidth(b, "Save", "", false));
     try std.testing.expect(menuItemWidth(b, "More", "", true) > menuItemWidth(b, "More", "", false));
     // A viewport scrollbar: track on the surface, thumb at the top for offset 0.

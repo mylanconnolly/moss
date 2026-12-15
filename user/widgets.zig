@@ -29,14 +29,14 @@ pub const textCommand = textkeys.textCommand;
 /// A key byte for a focused field: clipboard shortcuts here (they need the
 /// session clipboard), everything else through `textCommand`. True when
 /// the field consumed the key.
-pub fn fieldKey(ed: *ui.text.Editor, ch: u8) bool {
+pub fn fieldKey(ed: anytype, ch: u8) bool {
     return fieldKeyOpts(ed, ch, .{});
 }
 pub const FieldOptions = struct {
     /// A password field: paste yes, copy and cut never.
     secret: bool = false,
 };
-pub fn fieldKeyOpts(ed: *ui.text.Editor, ch: u8, opts: FieldOptions) bool {
+pub fn fieldKeyOpts(ed: anytype, ch: u8, opts: FieldOptions) bool {
     if (textkeys.isClipboardKey(ch)) {
         ed.typing = false;
         if (textkeys.isPasteKey(ch)) {

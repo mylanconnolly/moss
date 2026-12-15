@@ -40,13 +40,27 @@ pub const Command = union(enum) {
     redo,
 };
 
-/// The chrome's fields: a line of a URL, a name, a search.
+/// The chrome's fields: a name, a search, a passphrase.
 pub const Editor = EditorOf(64);
+
+/// The fields of a script's window (the mshl `gui` runtime): any line an
+/// app asks for, an address among them, so as long as a page's URL can
+/// be (guipage's 2048). Until 2026-12-15 they were `Editor`s, and the
+/// browser's address field cut a URL at 64 bytes: a form's result showed
+/// as `…&agree=yes&colo`, and Enter there went to the cut one. Four
+/// undo steps (a snapshot is the whole line), not thirty-two.
+pub const LineEditor = EditorSized(2048, 4);
 
 /// An editor holding at most `capacity` bytes. The chrome's fields are
 /// `Editor`; a web page's form fields, which hold a query or a message,
 /// are a larger one with the same rules (2026-10-09).
 pub fn EditorOf(comptime capacity_: usize) type {
+    return EditorSized(capacity_, 32);
+}
+
+/// An editor of `capacity` bytes that keeps `depth` undo (and redo)
+/// snapshots.
+pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
     return struct {
         const Self = @This();
         /// The most text the field holds.
@@ -63,8 +77,8 @@ pub fn EditorOf(comptime capacity_: usize) type {
         /// single-line field flattens them to spaces.
         multiline: bool = false,
 
-        undo_items: [32]Snapshot = undefined,
-        redo_items: [32]Snapshot = undefined,
+        undo_items: [depth]Snapshot = undefined,
+        redo_items: [depth]Snapshot = undefined,
         undo_len: usize = 0,
         redo_len: usize = 0,
         typing: bool = false,
@@ -74,7 +88,7 @@ pub fn EditorOf(comptime capacity_: usize) type {
         fn snapshot(self: *const Self) Snapshot {
             return .{ .buf = self.buf, .len = self.len, .cursor = self.cursor, .anchor = self.anchor };
         }
-        fn push(items: *[32]Snapshot, len: *usize, value: Snapshot) void {
+        fn push(items: *[depth]Snapshot, len: *usize, value: Snapshot) void {
             if (len.* == items.len) {
                 std.mem.copyForwards(Snapshot, items[0 .. items.len - 1], items[1..]);
                 len.* -= 1;

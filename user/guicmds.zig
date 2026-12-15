@@ -596,13 +596,19 @@ const FieldBuf = struct {
     last_seen: u32 = 0,
     id: [32]u8 = undefined,
     id_len: usize = 0,
-    edit: ui.text.Editor = .{},
+    edit: ui.text.LineEditor = .{},
     secret: bool = false,
     /// `align: "end"`: the text sits at the right end (`paint.fieldShift`).
     end: bool = false,
     /// Made this render: the view's `caret` and `select` place the
     /// caret once, on the field's first sight, and never again.
     fresh: bool = true,
+    /// `follow: true`: the hash of the view's `value` the field last
+    /// took, and of its text then or as the app last saw it in an
+    /// event's `fields` (`commitFields`). Text still hashing to `seen` is
+    /// a field nobody has typed into since.
+    taken: u64 = 0,
+    seen: u64 = 0,
 };
 var field_bufs: [max_fields]FieldBuf = @splat(.{});
 
@@ -654,8 +660,27 @@ fn fieldFor(id: []const u8, seed: []const u8) *FieldBuf {
     f.id_len = @min(id.len, f.id.len);
     @memcpy(f.id[0..f.id_len], id[0..f.id_len]);
     f.edit.seed(seed);
+    f.taken = std.hash.Wyhash.hash(0, seed);
+    f.seen = std.hash.Wyhash.hash(0, f.edit.buf[0..f.edit.len]);
     return f;
 }
+
+/// What the person typed is the app's once it has been handed over in
+/// an event's `fields`: every field's text becomes what it last saw, so
+/// a `follow` field takes the app's next `value` even while it has the
+/// focus (an address typed and Entered is replaced by the URL the page
+/// reports). Only for what the person did: a page's or a download's
+/// news is not the app seeing the typing, and an address half typed
+/// stays while the page goes on reporting.
+fn commitFields() void {
+    for (&field_bufs) |*f| if (f.used) {
+        f.seen = std.hash.Wyhash.hash(0, f.edit.buf[0..f.edit.len]);
+    };
+}
+
+/// `autofocus: true` on a field seen for the first time this render: its
+/// id, for the loop to move the focus to once the render is done.
+var autofocus_id: ?[]const u8 = null;
 
 var field_drag: ?usize = null;
 /// Clicks on one field in quick succession: the second selects the word
@@ -664,7 +689,7 @@ var field_clicks: ui.pointer.MultiClick = .{};
 fn fieldClick(focus: Focus, x: usize, select: bool) void {
     const f = fieldFor(focus.id, "");
     const ed = &f.edit;
-    var dots: [64]u8 = @splat('*');
+    var dots: [ui.text.LineEditor.capacity]u8 = @splat('*');
     const shown = if (f.secret) dots[0..ed.len] else ed.buf[0..ed.len];
     const room = ui.paint.fieldRoom(focus.bw);
     const shift = if (ed.first == 0 and strW(R_UI, shown) <= room) ui.paint.fieldShift(wf.brush(), focus.bw, shown, f.end) else 0;
@@ -727,13 +752,14 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
         wf.drawChrome(title);
         break :blk null;
     };
-    // A tab bar is chrome too: flush under the titlebar, edge to edge,
-    // and the padded body — the selected tab's page — begins below it.
-    tabbar_h = 0;
-    if (chrome.bar) |bar| paintBar(bar);
-    // A header with no room in the title row is the row under it, painted
-    // with the header below (first in the focus order, as in the row).
-    if (chrome.strip != null) tabbar_h = pal.border_w + stripHeight() + pal.border_w;
+    // A tab bar is chrome too: flush under the titlebar (or under a
+    // header that went under it), edge to edge, and the padded body —
+    // the selected tab's page — begins below it. A header with no room
+    // in the title row is the row under it. Both are painted with the
+    // header below, in the order they are on the screen, which is the
+    // focus order: the header first, wherever it is, then the tabs.
+    const rows = chromeRows(chrome);
+    tabbar_h = if (chrome.bar != null or chrome.strip != null) rows.h else 0;
     const body = chrome.body;
     const top = wf.title_h + tabbar_h;
     // Content area below the chrome. Record the full height it wants so
@@ -769,6 +795,7 @@ fn renderTree(tree: Value, title: []const u8, focus: usize) usize {
         paintHeader(header.?, hr, wf.headerGrab());
     }
     if (chrome.strip) |strip| paintStrip(strip);
+    if (chrome.bar) |bar| paintBar(bar, rows.bar_y);
     _ = paintViewport(body, pad, top + pad, wf.win_w -| (2 * pad), wf.win_h -| (top + 2 * pad), 0);
     focus_suppressed = false;
     sel_focus = saved_sel;
@@ -1186,7 +1213,7 @@ fn mkPageEvent(it: *mshl.Interp, pe: guipage.Event) mshl.Error!Value {
 //   1. Children without `flex` take their natural width. Children with
 //      `flex`, and tabs, breadcrumbs and fields (which are as wide as
 //      their place by nature), share what is left, each at least two
-//      control heights: tabs scroll with arrows, a trail of breadcrumbs
+//      control heights (`min: N` says N): tabs scroll with arrows, a trail of breadcrumbs
 //      gives its leading parts way to an ellipsis, a field scrolls its
 //      text, so none of them is ever cut. The grab sits right after the
 //      last of them (at the row's end when there is none), so what
@@ -1221,6 +1248,22 @@ var in_header = false;
 var header_one: [1]Value = undefined;
 const max_header_children = 16;
 
+/// The least a flexible header child takes (rule 1): `min: N` control
+/// heights, two when it says nothing. An address field asks for more
+/// than a tab strip: with two control heights it showed a dozen
+/// characters, and the glyphs beside it, which the menus also hold,
+/// should leave first (2026-12-15).
+/// In a row of its own a `min` is a wish: when even the strip under the
+/// title row cannot give it (a narrow window), the child takes two
+/// control heights like any other rather than cut the row's right end.
+var header_floor_relaxed = false;
+fn headerFloor(child: Value) usize {
+    const ch = ui.paint.controlHeight(wf.brush());
+    if (child != .record or header_floor_relaxed) return 2 * ch;
+    const n = intField(child.record, "min", 2);
+    return @as(usize, @intCast(std.math.clamp(n, 1, 40))) * ch;
+}
+
 /// Whether a header child shares the leftover width (rule 1).
 fn headerFlex(child: Value) usize {
     const w = flexWeight(child);
@@ -1251,9 +1294,11 @@ fn headerFit(node: Value, width: usize) HeaderFit {
     header_one[0] = node;
     const all: []const Value = if (is_row) nodeChildren(node.record) else header_one[0..1];
     var f: HeaderFit = .{ .kids = all[0..@min(all.len, max_header_children)], .gap = if (is_row) nodeGap(node.record) else 0, .over = all.len > max_header_children };
-    const floor = 2 * ui.paint.controlHeight(wf.brush());
     for (f.kids, 0..) |child, i| {
         if (headerFlex(child) == 0) f.natural[i] = layoutNode(child, 0, 0, width, 0, false).w;
+        // A `min` relaxed (a narrow strip): the optional children are
+        // gone already, the room is the field's.
+        if (header_floor_relaxed and child == .record and boolField(child.record, "optional", false)) f.shown[i] = false;
     }
     // Rule 2: the optional children leave, the first listed first.
     while (true) {
@@ -1265,7 +1310,7 @@ fn headerFit(node: Value, width: usize) HeaderFit {
             count += 1;
             const w = headerFlex(child);
             f.weights += w;
-            if (w == 0) f.fixed += f.natural[i] else floors += floor;
+            if (w == 0) f.fixed += f.natural[i] else floors += headerFloor(child);
         };
         f.fixed += f.gap * (count -| 1);
         f.need = f.fixed + floors;
@@ -1290,10 +1335,14 @@ fn paintHeader(node: Value, hr: wf.Rect, grab: usize) void {
     // so this painter cannot be the way in.
     if (wf.win_trusted) return;
     const room = hr.w -| grab;
-    const fit = headerFit(node, room);
+    var fit = headerFit(node, room);
+    defer header_floor_relaxed = false;
+    if (grab == 0 and fit.need > room) {
+        header_floor_relaxed = true;
+        fit = headerFit(node, room);
+    }
     const kids = fit.kids;
     if (fit.over) warnLimit("header children", max_header_children, "header");
-    const floor = 2 * ui.paint.controlHeight(wf.brush());
     var last_flex: ?usize = null;
     for (kids, 0..) |child, i| if (fit.shown[i] and headerFlex(child) > 0) {
         last_flex = i;
@@ -1327,7 +1376,7 @@ fn paintHeader(node: Value, hr: wf.Rect, grab: usize) void {
             continue;
         }
         const weight = headerFlex(child);
-        const want = if (weight == 0) fit.natural[i] else @max(floor, ui.flow.trackWidth(spare, fit.weights, before, weight));
+        const want = if (weight == 0) fit.natural[i] else @max(headerFloor(child), ui.flow.trackWidth(spare, fit.weights, before, weight));
         before += weight;
         const w = @min(want, end - x);
         const size = layoutNode(child, 0, 0, w, 0, false);
@@ -1426,13 +1475,11 @@ fn topBarBody(root: mshl.Record) Value {
     return .{ .record = .{ .keys = body_keys[0..n], .vals = body_vals[0..n] } };
 }
 
-/// Paint `bar` flush under the titlebar, full width, with a rule beneath
-/// it, and set `tabbar_h`.
-fn paintBar(bar: mshl.Record) void {
-    const y = wf.title_h + pal.border_w;
+/// Paint `bar` full width at `y` (flush under the titlebar, or under a
+/// header that went under it), with a rule beneath it.
+fn paintBar(bar: mshl.Record, y: usize) void {
     const size = layoutTabs(bar, 0, y, wf.win_w, !wf.measuring);
     if (!wf.measuring) fillRect(0, y + size.h, wf.win_w, pal.border_w, pal.border);
-    tabbar_h = pal.border_w + size.h + pal.border_w;
 }
 
 /// What a render puts in the chrome: the header to fill the title row
@@ -1447,6 +1494,20 @@ fn paintBar(bar: mshl.Record) void {
 /// strip as the tab bar, anything else as a strip laid out by the same
 /// rules across the window's width.
 const Chrome = struct { header: ?Value = null, bar: ?mshl.Record = null, strip: ?Value = null, body: Value };
+/// The rows the chrome takes under the title row, top down: a header
+/// that went under it (`paintStrip`), then a tab bar. Both may be there
+/// at once (the browser: its address row too wide for the title row at
+/// a larger text scale, and its tabs). Until 2026-12-15 a strip and a
+/// bar were painted at the same place, the strip over the bar's tabs;
+/// no window had had both. `bar_y` is where the bar starts.
+const ChromeRows = struct { h: usize, bar_y: usize };
+fn chromeRows(chrome: Chrome) ChromeRows {
+    var y = wf.title_h + pal.border_w;
+    if (chrome.strip != null) y += stripHeight() + pal.border_w;
+    const bar_y = y;
+    if (chrome.bar != null) y += ui.paint.controlHeight(wf.brush()) + pal.border_w;
+    return .{ .h = y - wf.title_h, .bar_y = bar_y };
+}
 var said_spill: ?bool = null;
 fn chromeOf(tree: Value) Chrome {
     // A trusted window has no header (the loop refuses such a view
@@ -1487,9 +1548,8 @@ fn sizeToContent(it: *mshl.Interp, view: Value, state: Value, title: []const u8)
     wf.measuring = true;
     const chrome = chromeOf(tree);
     if (chrome.header != null) _ = wf.drawChromeHeader(title) else wf.drawChrome(title);
-    tabbar_h = 0;
-    if (chrome.bar) |bar| paintBar(bar);
-    if (chrome.strip != null) tabbar_h = pal.border_w + stripHeight() + pal.border_w;
+    const rows = chromeRows(chrome);
+    tabbar_h = if (chrome.bar != null or chrome.strip != null) rows.h else 0;
     const body = chrome.body;
     content_h = wf.title_h + tabbar_h + 2 * pad + layoutNode(body, 0, 0, wf.win_w -| (2 * pad), 0, false).h;
     wf.measuring = false;
@@ -1761,6 +1821,10 @@ const TabHit = struct {
     items: [max_tabs]ui.paint.TabItem = undefined,
     n: usize = 0,
     state: ui.tabs.State = .{},
+    /// `close: ID` on the strip: each tab carries the toolkit's close
+    /// glyph, and a press on it fires ID (the strip's own id is for a
+    /// press on the tab).
+    close: []const u8 = "",
 };
 var tab_hits: [max_tab_strips]TabHit = undefined;
 var ntabhit: usize = 0;
@@ -1775,7 +1839,7 @@ fn layoutTabs(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool)
     const h = ui.paint.controlHeight(wf.brush());
     if (!paint) return .{ .w = avail_w, .h = h };
     const id = strField(rec, "id");
-    var hit: TabHit = .{ .id = id, .x = x, .y = y, .w = avail_w, .h = h, .offset_y = wf.draw_offset_y };
+    var hit: TabHit = .{ .id = id, .x = x, .y = y, .w = avail_w, .h = h, .offset_y = wf.draw_offset_y, .close = strField(rec, "close") };
     hit.n = tabItems(rec, &hit.items).len;
     const selected: usize = @intCast(std.math.clamp(intField(rec, "selected", 0), 0, @as(i64, @intCast(hit.n -| 1))));
     const strip: ui.Rect = .{ .x = x, .y = y, .w = avail_w, .h = h };
@@ -1793,24 +1857,28 @@ fn layoutTabs(rec: mshl.Record, x: usize, y: usize, avail_w: usize, paint: bool)
     return .{ .w = avail_w, .h = h };
 }
 
-/// A tabs record's labels as the toolkit's items (no close glyphs).
+/// A tabs record's labels as the toolkit's items, each with a close
+/// glyph when the strip names a `close` event.
 fn tabItems(rec: mshl.Record, out: *[max_tabs]ui.paint.TabItem) []ui.paint.TabItem {
     var n: usize = 0;
+    const closable = strField(rec, "close").len > 0;
     if (rec.get("items")) |iv| if (iv == .list) for (iv.list) |item| {
         if (n == max_tabs or item != .str) continue;
-        out[n] = .{ .label = item.str, .closable = false };
+        out[n] = .{ .label = item.str, .closable = closable };
         n += 1;
     };
     return out[0..n];
 }
 
-/// The tab under a click in strip `id`, as (index, label), or null.
-fn tabClick(id: []const u8, x: usize, screen_y: usize) ?struct { index: usize, label: []const u8 } {
+/// The tab under a click in strip `id`, as (index, label) and the event
+/// it fires (the strip's id, or its `close` id on a close glyph), or null.
+fn tabClick(id: []const u8, x: usize, screen_y: usize) ?struct { index: usize, label: []const u8, fires: []const u8 } {
     for (tab_hits[0..ntabhit]) |*th| {
         if (!std.mem.eql(u8, th.id, id)) continue;
         const y: usize = @intCast(@max(0, @as(isize, @intCast(screen_y)) - th.offset_y));
         switch (ui.paint.tabStripHit(wf.brush(), .{ .x = th.x, .y = th.y, .w = th.w, .h = th.h }, th.items[0..th.n], th.state, x, y)) {
-            .select => |i| return .{ .index = i, .label = th.items[i].label },
+            .select => |i| return .{ .index = i, .label = th.items[i].label, .fires = th.id },
+            .close => |i| return .{ .index = i, .label = th.items[i].label, .fires = th.close },
             else => return null,
         }
     }
@@ -2180,6 +2248,31 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
     if (fb.fresh) {
         fb.fresh = false;
         seedCaret(&fb.edit, rec);
+        if (boolField(rec, "autofocus", false) and !focus_suppressed) autofocus_id = id;
+    } else if (boolField(rec, "follow", false)) {
+        // `follow: true`: the view's `value` is the field's text whenever
+        // it changes (the page's URL in the browser's address field),
+        // unless the person is typing there: it has the focus and its
+        // text is not what the app last gave or saw. Then it waits, and
+        // is taken when the focus goes or the typing is handed over.
+        // Until 2026-12-15 a field's `value` was its first content only,
+        // and the browser renumbered its address field's id on every
+        // URL it reported, which reset the field (and its caret, and
+        // the focus by id) under the person's hands.
+        const value = strField(rec, "value");
+        const vh = std.hash.Wyhash.hash(0, value);
+        if (vh != fb.taken) {
+            const typing = nfoc == sel_focus and std.hash.Wyhash.hash(0, fb.edit.buf[0..fb.edit.len]) != fb.seen;
+            if (!typing) {
+                fb.edit.seed(value);
+                fb.taken = vh;
+                fb.seen = std.hash.Wyhash.hash(0, fb.edit.buf[0..fb.edit.len]);
+                if (!wf.measuring) {
+                    var l: [96]u8 = undefined;
+                    _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: field {s} follows the view", .{id}) catch "gui: field follows the view");
+                }
+            }
+        }
     }
     // `disabled: true`: shown, its text kept, and not a stop for the
     // focus, so nothing types into it (a form while what it sent is
@@ -2199,7 +2292,7 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
 /// A new field's caret: `select: true` selects its first content (so
 /// typing replaces it), `caret: N` puts the caret after its Nth
 /// character; otherwise it is at the end, as `seed` left it.
-fn seedCaret(ed: *ui.text.Editor, rec: mshl.Record) void {
+fn seedCaret(ed: *ui.text.LineEditor, rec: mshl.Record) void {
     if (boolField(rec, "select", false)) {
         ed.selectLine();
         return;
@@ -3188,6 +3281,20 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                 break;
             };
         }
+        // A field with `autofocus` that appeared this render takes the
+        // focus (a new tab's address field, a find bar's field), once.
+        if (autofocus_id) |aid| {
+            autofocus_id = null;
+            for (focusables[0..nfocus], 0..) |f, i| if (std.mem.eql(u8, f.id, aid)) {
+                focus_len = @min(f.id.len, focus_id.len);
+                @memcpy(focus_id[0..focus_len], f.id[0..focus_len]);
+                if (focus != i) {
+                    focus = i;
+                    nfocus = renderTree(tree, title, focus);
+                }
+                break;
+            };
+        }
         if (want_hold) {
             want_hold = false;
             if (holderIndex(nfocus)) |h| if (focus != h) {
@@ -3273,8 +3380,16 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             for (tab_hits[0..ntabhit]) |*th| {
                 for (0..th.n) |i| {
                     const span = ui.paint.tabSpan(wf.brush(), .{ .x = th.x, .y = th.y, .w = th.w, .h = th.h }, th.items[0..th.n], th.state, i) orelse continue;
-                    var l: [96]u8 = undefined;
-                    _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: tab {s} {d} at {d},{d}", .{ th.id, i, wf.win_x + th.x + span.x + span.w / 2, wf.win_y + th.y + th.h / 2 }) catch continue);
+                    var l: [128]u8 = undefined;
+                    const cy = wf.win_y + th.y + th.h / 2;
+                    // A closable tab: its label's centre (left of the
+                    // glyph, which takes a control height at the right
+                    // end when the tab is wide enough), and the glyph's.
+                    const glyph: usize = if (th.close.len > 0 and span.w >= 2 * th.h) th.h else 0;
+                    const cx = wf.win_x + th.x + span.x + (span.w - glyph) / 2;
+                    if (glyph > 0) {
+                        _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: tab {s} {d} at {d},{d} close={d},{d}", .{ th.id, i, cx, cy, wf.win_x + th.x + span.x + span.w - glyph / 2, cy }) catch continue);
+                    } else _ = usys.log(log_h, std.fmt.bufPrint(&l, "gui: tab {s} {d} at {d},{d}", .{ th.id, i, cx, cy }) catch continue);
                 }
             }
             // Each list's row geometry in scanout coordinates, so a host can
@@ -3489,7 +3604,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
                                 break :input;
                             }
                             if (tabClick(focusables[wi].id, cev.x, cev.y)) |tc| {
-                                fired = focusables[wi].id;
+                                fired = tc.fires;
                                 fired_list = true;
                                 fired_row = tc.label;
                                 fired_col = tc.index;
@@ -3834,6 +3949,7 @@ pub fn call(it: *mshl.Interp, name: []const u8, args: []const Value, input: ?Val
             evaluated = true;
             reveal_focus = true;
             want_hold = true;
+            if (fired_page == null and fired_download == null) commitFields();
             // A download's news is not an action worth a line: its
             // progress comes twice a second (the runtime logs it more
             // sparingly, and the app logs how each ends).

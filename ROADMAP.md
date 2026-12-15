@@ -305,8 +305,12 @@ no 3D GPU work yet):
    title was (2026-12-13). Files' toolbar is in its title row since
    2026-12-14, and every header now keeps a grab of three control
    heights and goes under the title row whole when it does not fit
-   (DESIGN, "Files' toolbar in the title row"); the browser's address
-   field is next.
+   (DESIGN, "Files' toolbar in the title row"); the browser's controls
+   and address field are in its title row since 2026-12-15 (DESIGN,
+   "The browser's title row"). Left: the Terminal, Users and Activity
+   keep their title rows; the browser has no Stop (a page leaf cannot
+   be told to stop a load yet), and no Cmd L or Cmd T (the keyboard
+   registry has neither chord).
 8. Window widths that follow the text (found 2026-12-13 by the `+1x`
    rows, not urgent): a window's `width:` is pixels, so on the Pi's
    1920x1080 at 1.0x Settings and the Terminal (760 px) and Files (960)

@@ -3,16 +3,18 @@
 # broker and paints into a buffer the runtime blits inside the leaf's
 # rect; the address bar above it is this window's pixels, whatever the
 # page paints. The app is pure: its state is the tab list, and every
-# event — a button, the tab strip, a page's title, URL, load state,
-# hover, selection, focus, a download or death — is a coarse record
-# to `update`.
+# event — a button, a menu item, the tab strip, a page's title, URL,
+# load state, hover, selection, focus, a download or death — is a
+# coarse record to `update`. The window's controls are its title row
+# (the `header`): Back, Forward, Reload, the address, and the actions;
+# the tabs are the bar under it, and the page starts below them.
 #
-# State: { tabs: [{ id, url, title, state, code, hover, gen, nav, back, node,
+# State: { tabs: [{ id, url, title, state, code, hover, nav, back, node,
 # fwd, skip, here_back, here_fwd, step, step_nav }], active: the shown tab's id, next: the next tab number,
-# bookmarks: [{ url, title }], show: "" | "bookmarks" | "site", find,
-# find_nav, fgen, zoom, note }. A tab's `gen` renumbers its address
-# field when the page reports its final URL (a field keeps its own text
-# by id); `nav` is a nonce that makes the page reload the same URL;
+# bookmarks: [{ url, title }], show: "" | "bookmarks" | "site", finding,
+# find, find_nav, fgen (the find field's number), zoom, note }. A tab's address field follows its `url`
+# (`follow: true`: the field takes the URL the page reports unless the
+# person is typing there); `nav` is a nonce that makes the page reload the same URL;
 # `back`/`fwd` are its history, `skip` marks a history move so the URL
 # the page reports for it is not pushed again; `here_back`/`here_fwd`
 # count the entries nearest the page in `back`/`fwd` that are the shown
@@ -41,7 +43,7 @@ let home = (load-home)
 # `node` is the fabric node that hosts the tab's page, `exit` the node
 # whose network its fetches leave through (0: this machine, for both).
 def new-tab [id, url, node, exit] {
-  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", gen: 0, nav: 0, back: [], fwd: [], skip: false, here_back: 0, here_fwd: 0, step: 0, step_nav: 0, node: $node, exit: $exit }
+  { id: $id, url: $url, title: "", state: (match $url { "" => "empty"; _ => "loading" }), code: 0, hover: "", nav: 0, back: [], fwd: [], skip: false, here_back: 0, here_fwd: 0, step: 0, step_nav: 0, node: $node, exit: $exit }
 }
 
 # The policy's default node for a key (`render`, `exit`), else this
@@ -80,6 +82,22 @@ def set-tab [state, id, changes] {
         })) }
 }
 
+# Close the tab at `index` (the strip's close glyph, or the menu's item
+# for the one shown). The one shown goes to its neighbour, the next if
+# there is one, else the one before.
+def close-tab [state, index] {
+  match ((len $state.tabs) < 2) {
+    true => $state
+    _ => {
+      let id = (tab-at $state.tabs $index)
+      let rest = ($state.tabs | filter (fn [t] { $t.id != $id }))
+      let last = ((len $rest) - 1)
+      let next = (match ($index > $last) { true => $last; _ => $index })
+      $state | merge { tabs: $rest, active: (match ($id == $state.active) { true => (tab-at $rest $next); _ => $state.active }), note: "" }
+    }
+  }
+}
+
 def normalize [url] {
   match ($url | split "://" | len) {
     1 => ("http://" + $url)
@@ -106,20 +124,19 @@ def on-url [state, ev] {
   match ($ev.code % 256) {
     1 => {
       note-history $ev.text
-      set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), back: ($t.back + [$t.url]), fwd: [], here_back: ($t.here_back + 1), here_fwd: 0, skip: false }
+      set-tab $state $ev.id { url: $ev.text, back: ($t.back + [$t.url]), fwd: [], here_back: ($t.here_back + 1), here_fwd: 0, skip: false }
     }
-    2 => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1) })
+    2 => (set-tab $state $ev.id { url: $ev.text })
     3 => (step-to $state $t $ev.text (($ev.code / 256) - $t.here_back))
     _ => (match ($t.url == $ev.text) {
         # The same URL reported again (a failed load reports it on
-        # every retry) keeps the address field as it is: a renumbering
-        # resets what the user is typing into it.
+        # every retry) changes nothing.
         true => (set-tab $state $ev.id { skip: false, here_back: 0, here_fwd: 0 })
         _ => {
           note-history $ev.text
           match $t.skip {
-            true => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), skip: false, here_back: 0, here_fwd: 0 })
-            _ => (set-tab $state $ev.id { url: $ev.text, gen: ($t.gen + 1), back: ($t.back + [$t.url]), fwd: [], here_back: 0, here_fwd: 0 })
+            true => (set-tab $state $ev.id { url: $ev.text, skip: false, here_back: 0, here_fwd: 0 })
+            _ => (set-tab $state $ev.id { url: $ev.text, back: ($t.back + [$t.url]), fwd: [], here_back: 0, here_fwd: 0 })
           }
         }
       })
@@ -134,18 +151,18 @@ def step-to [state, t, url, d] {
     true => {
       let n = (0 - $d)
       match ($n > (len $t.back)) {
-        true => (set-tab $state $t.id { url: $url, gen: ($t.gen + 1) })
+        true => (set-tab $state $t.id { url: $url })
         _ => {
           let moved = ($t.back | last $n)
-          set-tab $state $t.id { url: $url, gen: ($t.gen + 1), back: ($t.back | first ((len $t.back) - $n)), fwd: (($moved | last ($n - 1)) + [$t.url] + $t.fwd), here_back: ($t.here_back - $n), here_fwd: ($t.here_fwd + $n) }
+          set-tab $state $t.id { url: $url, back: ($t.back | first ((len $t.back) - $n)), fwd: (($moved | last ($n - 1)) + [$t.url] + $t.fwd), here_back: ($t.here_back - $n), here_fwd: ($t.here_fwd + $n) }
         }
       }
     }
     _ => (match (($d == 0) or ($d > (len $t.fwd))) {
-        true => (set-tab $state $t.id { url: $url, gen: ($t.gen + 1) })
+        true => (set-tab $state $t.id { url: $url })
         _ => {
           let moved = ($t.fwd | first $d)
-          set-tab $state $t.id { url: $url, gen: ($t.gen + 1), back: ($t.back + [$t.url] + ($moved | first ($d - 1))), fwd: ($t.fwd | last ((len $t.fwd) - $d)), here_back: ($t.here_back + $d), here_fwd: ($t.here_fwd - $d) }
+          set-tab $state $t.id { url: $url, back: ($t.back + [$t.url] + ($moved | first ($d - 1))), fwd: ($t.fwd | last ((len $t.fwd) - $d)), here_back: ($t.here_back + $d), here_fwd: ($t.here_fwd - $d) }
         }
       })
   }
@@ -239,25 +256,27 @@ def note-history [url] {
   save "history.msh" ($old + $url + "\n")
 }
 
+# The line under the page: where a link goes while the pointer is on
+# it, else how the page stands and the window's last word (a find's
+# count, a bookmark), joined as the other apps join theirs.
 def status-line [state, tab] {
   let verdict = (match $tab.state {
-      "loading" => "Loading"
+      "loading" => "Loading…"
       "empty" => "Type an address and press Enter"
       "done" => (match ($tab.url | split "https://" | len) {
-          2 => "Secure: the connection was verified against the trust roots"
-          _ => "Not secure: plain http"
+          2 => "Secure connection"
+          _ => "Not secure (http)"
         })
       "failed" => ("Could not load the page (" + (str $tab.code) + ")")
       "crashed" => "The page crashed; reload to try again"
       _ => $tab.state
     })
-  let with_note = (match $state.note {
-      "" => $verdict
-      _ => ($verdict + "  |  " + $state.note)
-    })
   match $tab.hover {
-    "" => $with_note
-    _ => ($with_note + "  ->  " + $tab.hover)
+    "" => (match $state.note {
+        "" => $verdict
+        _ => ($verdict + " · " + $state.note)
+      })
+    _ => $tab.hover
   }
 }
 
@@ -397,42 +416,97 @@ def site-panel [state, tab] {
       # it fetches goes through this window's broker — which may itself
       # leave through another node's network (the exit).
       { kind: "label", text: ("Page domain: " + (match $info.alive { true => "alive"; _ => "gone" }) + (match $info.node { 0 => (", " + (str $info.used_kb) + " KB of " + (str $info.limit_kb) + " KB"); $n => (", hosted on node " + (str $n)) }) + (match $info.exit { 0 => ""; $n => (", fetching through node " + (str $n)) })) }
-      { kind: "list", id: "render", key: ("render-" + (str $tab.node)), h: 130, cols: [{ title: "Render on", w: 2 } { title: "Free", w: 1 }], rows: ([{ id: "0", cells: ["This machine", ""] }] + (net-rows)), empty: "" }
-      { kind: "list", id: "exit", key: ("exit-" + (str $tab.exit)), h: 130, cols: [{ title: "Fetch via", w: 2 } { title: "Free", w: 1 }], rows: ([{ id: "0", cells: ["This machine", ""] }] + (net-rows)), empty: "" }
+      # The two node lists side by side: the panel takes its room from
+      # the page, and one list over the other took most of it.
+      { kind: "row", gap: 12, children: [
+          { kind: "list", id: "render", flex: 1, key: ("render-" + (str $tab.node)), h: 130, cols: [{ title: "Render on", w: 2 } { title: "Free", w: 1 }], rows: ([{ id: "0", cells: ["This machine", ""] }] + (net-rows)), empty: "" }
+          { kind: "list", id: "exit", flex: 1, key: ("exit-" + (str $tab.exit)), h: 130, cols: [{ title: "Fetch via", w: 2 } { title: "Free", w: 1 }], rows: ([{ id: "0", cells: ["This machine", ""] }] + (net-rows)), empty: "" }
+        ] }
     ] }
 }
 
+# The window's menus, carried by the view so they follow the state:
+# everything the title row holds is here too, so what the title row
+# leaves out when it is short (the `optional` glyphs) is never out of
+# reach, and Zoom, which has no glyph, lives only here (and in the
+# page's own `+` and `-`). Items fire the ids the buttons do.
+def browser-menus [state, cur] {
+  {
+    File: [
+      { text: "New Tab", id: "newtab" }
+      { text: "Close Tab", id: "closetab", disabled: ((len $state.tabs) < 2) }
+      "-"
+      { text: "Find…", id: "findbar", shortcut: "Cmd F" }
+    ]
+    View: [
+      { text: "Zoom In", id: "zoomin", disabled: ($state.zoom >= 300) }
+      { text: "Zoom Out", id: "zoomout", disabled: ($state.zoom <= 50) }
+      { text: "Actual Size", id: "zoomreset", disabled: ($state.zoom == 100) }
+      "-"
+      { text: "Reload", id: "reload" }
+      { text: (match ($state.show == "site") { true => "Hide Site Information"; _ => "Site Information" }), id: "site" }
+    ]
+    History: [
+      { text: "Back", id: "back", disabled: ((len $cur.back) == 0) }
+      { text: "Forward", id: "forward", disabled: ((len $cur.fwd) == 0) }
+    ]
+    Bookmarks: [
+      { text: "Bookmark This Page", id: "bookmark", disabled: ($cur.url == "") }
+      { text: (match ($state.show == "bookmarks") { true => "Hide Bookmarks"; _ => "Show Bookmarks" }), id: "bookmarks" }
+    ]
+  }
+}
+
 let final = (gui {
-    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy), downloads: [] }
+    init:  { tabs: [(new-tab "t1" $home (node-default (load-policy) "render") (node-default (load-policy) "exit"))], active: "t1", next: 2, bookmarks: (load-bookmarks), show: "", finding: false, find: "", find_nav: 0, fgen: 0, zoom: 100, note: "", noscript: (load-noscript), policy: (load-policy), downloads: [] }
     title: "Web"
     width: 1000
     view: (fn [state] {
         let cur = (active-tab $state)
         let idx = (tab-index $state.tabs $state.active)
-        # The chrome's buttons are Phosphor glyphs (icon_only keeps the
-        # label as the button's name, which the drill clicks by id).
-        let chrome = [
-          { kind: "tabs", id: "tabs", bar: true, items: ($state.tabs | map { match $it.title { "" => "New Tab"; _ => $it.title } }), selected: $idx }
-          { kind: "row", gap: 6, children: [
-              { kind: "button", id: "back", label: "Back", icon: "caret-left", icon_only: true, disabled: ((len $cur.back) == 0) }
-              { kind: "button", id: "forward", label: "Forward", icon: "caret-right", icon_only: true, disabled: ((len $cur.fwd) == 0) }
-              { kind: "button", id: "reload", label: "Reload", icon: "arrow-clockwise", icon_only: true }
-              { kind: "field", id: ("url-" + $cur.id + "-" + (str $cur.gen)), flex: 1, value: $cur.url, submit: "go" }
-              { kind: "button", id: "go", label: "Go", icon: "arrow-right", icon_only: true, variant: "primary" }
-              { kind: "button", id: "newtab", label: "New Tab", icon: "plus", icon_only: true }
-              { kind: "button", id: "closetab", label: "Close Tab", icon: "x", icon_only: true, disabled: ((len $state.tabs) < 2) }
-            ] }
-          { kind: "row", gap: 6, children: [
-              { kind: "button", id: "bookmark", label: "Bookmark", icon: "bookmark-simple", icon_only: true }
-              { kind: "button", id: "bookmarks", label: (str (len $state.bookmarks)), icon: "bookmarks-simple" }
-              { kind: "field", id: ("find-" + (str $state.fgen)), flex: 1, value: $state.find, submit: "find" }
-              { kind: "button", id: "find", label: "Find", icon: "magnifying-glass", icon_only: true }
-              { kind: "button", id: "zoomout", label: "Zoom out", icon: "magnifying-glass-minus", icon_only: true }
-              { kind: "label", text: ((str $state.zoom) + "%") }
-              { kind: "button", id: "zoomin", label: "Zoom in", icon: "magnifying-glass-plus", icon_only: true }
-              { kind: "button", id: "site", label: "Site", icon: "info", icon_only: true }
-            ] }
-        ]
+        let many = ((len $state.tabs) > 1)
+        # The title row: Back, Forward and Reload, the address (it takes
+        # what is left, less the stretch the frame keeps to drag the
+        # window by), then the actions at the right edge. The glyphs keep
+        # their labels as their names (the keyboard's, the drills'); the
+        # ones marked `optional` leave first when the row is short, and
+        # are in the menus all the same. Too narrow even without them,
+        # the whole row is the strip under the title row instead.
+        # The zoom, while it is not the page's own size: a press puts it
+        # back (View > Actual Size does too).
+        let zoom = (match ($state.zoom == 100) {
+            true => []
+            _ => [{ kind: "button", id: "zoomreset", label: ((str $state.zoom) + "%"), variant: "quiet", optional: true }]
+          })
+        let toolbar = { kind: "row", id: "toolbar", gap: 4, children: ([
+              { kind: "button", id: "back", label: "Back", icon: "caret-left", icon_only: true, variant: "quiet", disabled: ((len $cur.back) == 0) }
+              { kind: "button", id: "forward", label: "Forward", icon: "caret-right", icon_only: true, variant: "quiet", disabled: ((len $cur.fwd) == 0) }
+              { kind: "button", id: "reload", label: "Reload", icon: "arrow-clockwise", icon_only: true, variant: "quiet", disabled: ($cur.url == "") }
+              # The address follows the tab's URL as the page reports it,
+              # but not under the person's hands; a new tab's takes the
+              # keyboard. Enter goes (there is no Go button: Enter is it).
+              { kind: "field", id: ("url-" + $cur.id), min: 8, value: $cur.url, follow: true, autofocus: ($cur.url == ""), submit: "go" }
+              { kind: "button", id: "bookmark", label: "Bookmark", icon: "bookmark-simple", icon_only: true, variant: "quiet", optional: true, disabled: ($cur.url == "") }
+              { kind: "button", id: "bookmarks", label: "Bookmarks", icon: "bookmarks-simple", icon_only: true, variant: "quiet", optional: true }
+              { kind: "button", id: "site", label: "Site", icon: "info", icon_only: true, variant: "quiet", optional: true }
+            ] + $zoom + [
+              { kind: "button", id: "findbar", label: "Find", icon: "magnifying-glass", icon_only: true, variant: "quiet" }
+              { kind: "button", id: "newtab", label: "New Tab", icon: "plus", icon_only: true, variant: "quiet" }
+            ]) }
+        # The tabs are the bar under the title row, edge to edge, each
+        # with its close glyph while there is another to show.
+        let tabs = { kind: "tabs", id: "tabs", bar: true, items: ($state.tabs | map { match $it.title { "" => "New Tab"; _ => $it.title } }), selected: $idx, close: (match $many { true => "closetab"; _ => "" }) }
+        # Find is a bar of its own while it is open (the glyph, Cmd F or
+        # File > Find…), its field taking the keyboard as it opens; Enter
+        # finds the next match, Escape or the X closes it.
+        let findbar = (match $state.finding {
+            true => [{ kind: "row", gap: 6, children: [
+                  { kind: "field", id: ("find-" + (str $state.fgen)), flex: 1, value: $state.find, autofocus: true, select: true, submit: "find", cancel: "closefind" }
+                  { kind: "button", id: "find", label: "Find", icon: "magnifying-glass", icon_only: true, variant: "quiet" }
+                  { kind: "button", id: "closefind", label: "Close Find", icon: "x", icon_only: true, variant: "quiet" }
+                ] }]
+            _ => []
+          })
         let panel = (match $state.show {
             "bookmarks" => [{ kind: "list", id: "bmlist", key: "bookmarks", h: 120, cols: [{ title: "Title", w: 2 } { title: "URL", w: 3 }], rows: ($state.bookmarks | map { { id: $it.url, cells: [$it.title, $it.url] } }), empty: "No bookmarks yet." }]
             "site" => [(site-panel $state $cur)]
@@ -444,8 +518,12 @@ let final = (gui {
         # (three rows show; more scroll), and the page gives it up: the
         # window is sized once, when it opens, and what grew under the
         # page went below its bottom edge.
+        # The find bar and the bookmarks take their room from the page
+        # too (a row of controls at the session's 1.5x, and the list);
+        # at a smaller scale the page grows into what is left over.
         let strip = (match (len $state.downloads) { 0 => 0; _ => 160 })
-        let page_h = (match $strip { 0 => 520; _ => (520 - $strip - 6) })
+        let above = ((match $state.finding { true => 64; _ => 0 }) + (match $state.show { "bookmarks" => 128; "site" => 340; _ => 0 }))
+        let page_h = (match $strip { 0 => (520 - $above); _ => (520 - $above - $strip - 8) })
         let pages = ($state.tabs | map (fn [t] { { kind: "page", id: $t.id, url: $t.url, nav: $t.nav, step: $t.step, step_nav: $t.step_nav, visible: ($t.id == $state.active), h: $page_h, grow: true, zoom: $state.zoom, find: $state.find, find_nav: $state.find_nav, scripts: (scripts-for $policy $noscript $t.url), node: $t.node, exit: $t.exit } }))
         let status = [{ kind: "label", muted: true, text: (status-line $state $cur) }]
         # The downloads, a row each, between the page and the status
@@ -459,22 +537,21 @@ let final = (gui {
         # The pages share one gap-less column: a hidden tab's leaf takes no
         # room at all, so the window's height is the shown page's. (`map`
         # yields a table; adding a list makes the list `children` wants.)
-        { kind: "column", gap: 6, children: ($chrome + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $downloads + $status) }
+        { kind: "column", gap: 8, header: $toolbar, menus: (browser-menus $state $cur), children: ([$tabs] + $findbar + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $downloads + $status) }
       })
     # The pages' localStorage: the storage/ folder of this app's view.
     storage: "storage"
     update: (fn [state, ev] {
         match $ev.id {
           "go" => {
-            # The field the event carries was rendered before any page
-            # event that renumbered it (a failing load bumps `gen` on
-            # every report), so the value is looked up by the newest
-            # numbering the event knows; none known, the address stands.
+            # The address as typed (the field is the tab's, by its id);
+            # none, the address stands.
             let cur = (active-tab $state)
-            let known = ($ev.fields | keys)
-            let hit = (range 0 12 | map { "url-" + $cur.id + "-" + (str ($cur.gen - $it)) } | find (fn [c] { $known | any (fn [k] { $k == $c }) }))
-            let typed = (match $hit { nothing => $cur.url; $k => ($ev.fields | get $k) })
-            go ($state | merge { note: "" }) $typed
+            let typed = (field-or $ev.fields ("url-" + $cur.id) $cur.url)
+            match $typed {
+              "" => $state
+              _ => (go ($state | merge { note: "" }) $typed)
+            }
           }
           # An entry of the document shown is the page's to step to
           # (popstate, no load); the page's report moves the lists.
@@ -506,13 +583,12 @@ let final = (gui {
             let id = ("t" + (str $state.next))
             $state | merge { tabs: ($state.tabs + [(new-tab $id "" (node-default $state.policy "render") (node-default $state.policy "exit"))]), active: $id, next: ($state.next + 1), note: "" }
           }
-          "closetab" => (match ((len $state.tabs) < 2) {
-              true => $state
-              _ => {
-                let rest = ($state.tabs | filter (fn [t] { $t.id != $state.active }))
-                $state | merge { tabs: $rest, active: (tab-at $rest 0) }
-              }
-            })
+          # A tab's close glyph says which (`col`); the menu's item is
+          # for the one shown.
+          "closetab" => {
+            let col = (field-or $ev "col" -1)
+            close-tab $state (match ($col < 0) { true => (tab-index $state.tabs $state.active); _ => $col })
+          }
           "tabs" => (match ($ev.col >= 0) {
               true => ($state | merge { active: (tab-at $state.tabs $ev.col), note: "" })
               _ => $state
@@ -579,7 +655,13 @@ let final = (gui {
             }
             set-tab ($state | merge { noscript: $list }) $cur.id { nav: ($cur.nav + 1), state: "loading", skip: true }
           }
-          "find" => ($state | merge { find: ($ev.fields | get ("find-" + (str $state.fgen))), find_nav: ($state.find_nav + 1), note: "" })
+          # Opening it again (Cmd F with the bar open) makes its field
+          # anew: the keyboard is back in it, what it held selected.
+          "findbar" => ($state | merge { finding: true, fgen: ($state.fgen + 1), note: "" })
+          "find" => ($state | merge { find: (field-or $ev.fields ("find-" + (str $state.fgen)) $state.find), find_nav: ($state.find_nav + 1), note: "" })
+          # Closing the find bar takes the highlights with it.
+          "closefind" => ($state | merge { finding: false, find: "", find_nav: ($state.find_nav + 1), note: "" })
+          "zoomreset" => ($state | merge { zoom: 100 })
           "zoomin" => ($state | merge { zoom: (match (($state.zoom + 25) > 300) { true => 300; _ => ($state.zoom + 25) }) })
           "zoomout" => ($state | merge { zoom: (match (($state.zoom - 25) < 50) { true => 50; _ => ($state.zoom - 25) }) })
           _ => (match ($ev.id | split "-") {
@@ -601,7 +683,11 @@ let final = (gui {
                   "hover" => (set-tab $state $ev.id { hover: $ev.text })
                   "crashed" => (set-tab $state $ev.id { state: "crashed" })
                   "unavailable" => (set-tab $state $ev.id { state: ("No page host: " + $ev.text) })
-                  "found" => ($state | merge { note: (match $ev.code { 0 => "Not found"; _ => ("Match " + (str ((int $ev.text)? + 1)) + " of " + (str $ev.code)) }) })
+                  # A find's count; a cleared find (the bar closed) says nothing.
+                  "found" => (match $state.find {
+                      "" => ($state | merge { note: "" })
+                      _ => ($state | merge { note: (match $ev.code { 0 => "Not found"; _ => ("Match " + (str ((int $ev.text)? + 1)) + " of " + (str $ev.code)) }) })
+                    })
                   "selection" => ($state | merge { note: ("Selected " + (str (len $ev.text)) + " characters; Copy takes them") })
                   "focus" => $state
                   "download" => {

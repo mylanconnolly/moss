@@ -2045,8 +2045,11 @@ pub fn build(b: *std.Build) void {
     // `editor`, `explorer` and `terminal` boot no session (they run at
     // 1.0 already, so a row adds only the screen size), and `gfx` counts
     // costs, not layout; all four pass as `+1x` rows and are left out.
+    // `browser` is here for its title row: at 1.0x its controls must be
+    // in it (at the session's 1.5x the runtime may put them under it).
     const onex_variants = [_][]const u8{
         "guishell", "display", "guishellro", "firstboot", "desktop",
+        "browser",
     };
     const Variant = struct {
         fn add(

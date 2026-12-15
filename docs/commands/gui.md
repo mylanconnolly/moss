@@ -87,11 +87,11 @@ nothing.
 | `split` | `left`, `right`, `left_w` | Two panes with a divider. `left_w` is the left pane's width (220 if left out). |
 | `label` | `text`, `muted`, `role`, `wrap`, `shrink` | A line of text. `role: "title"` is the heading style, `role: "display"` the large figures of a readout. `wrap: true` breaks it over lines. `shrink: true` draws text too wide for one line in its role in the next smaller one that holds it (display, title, then body text, wrapped if `wrap`), and keeps the height of one line of the role it was given, its text on the bottom of it, so a readout does not move what is below it. |
 | `icon` | `name`, `size` | A named icon. `size` is from 12 to 64. |
-| `button` | `id`, `label`, `icon`, `icon_only`, `variant`, `disabled`, `fill` | Fires `{ id, fields }`. `variant` is `"primary"` (the accent fill), `"danger"`, `"quiet"` (flat, a step below a raised button: secondary keys) or `"accent"` (raised, its label in the accent colour: a keypad's operators). `fill: true` makes it as wide as its place (a grid cell, a row's `flex` share, a column's width) and as tall as any height it is offered beyond its own. |
+| `button` | `id`, `label`, `icon`, `icon_only`, `variant`, `disabled`, `fill` | Fires `{ id, fields }`. With `icon_only: true` it is a square key with its glyph in the middle, and `label` is still its name. `variant` is `"primary"` (the accent fill), `"danger"`, `"quiet"` (flat, a step below a raised button: secondary keys) or `"accent"` (raised, its label in the accent colour: a keypad's operators). `fill: true` makes it as wide as its place (a grid cell, a row's `flex` share, a column's width) and as tall as any height it is offered beyond its own. |
 | `toggle`, `checkbox` | `id`, `label`, `on`, `disabled` | A switch or a box. Fires `{ id, fields }`; the script flips `on` in its state. |
-| `field` | `id`, `label`, `value`, `secret`, `submit`, `cancel`, `focus`, `live`, `caret`, `select`, `disabled` | A line of text to edit. `value` is its first content. `secret: true` shows dots, and its text is wiped from memory when a view leaves the field out and when the window ends. `disabled: true` shows the field muted with its text kept, and the focus passes it by. `submit` names a button that Enter presses, and `cancel` an id that Escape fires. `focus: true` holds the keyboard (above). `live: true` fires `{ id, fields, carets }` with the field's own id at every edit that changes its text. `caret: N` puts the caret after the Nth character of the first content, and `select: true` selects all of it, so typing replaces it; either only when the field first appears (a new `id` is a new field). A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
+| `field` | `id`, `label`, `value`, `secret`, `submit`, `cancel`, `focus`, `autofocus`, `follow`, `live`, `caret`, `select`, `disabled` | A line of text to edit, of up to 2048 bytes. `value` is its first content; with `follow: true` it is its content whenever it changes, except while the person is typing there (the field has the focus and its text is not what the view last gave or what the script last saw in an event's `fields`): then the field waits, and takes it when the focus goes or the typing is handed over (an address field following the page's URL). `autofocus: true` gives it the focus when it first appears (a new `id` is a new field), once, as a new tab's address field takes the keyboard. `secret: true` shows dots, and its text is wiped from memory when a view leaves the field out and when the window ends. `disabled: true` shows the field muted with its text kept, and the focus passes it by. `submit` names a button that Enter presses, and `cancel` an id that Escape fires. `focus: true` holds the keyboard (above). `live: true` fires `{ id, fields, carets }` with the field's own id at every edit that changes its text. `caret: N` puts the caret after the Nth character of the first content, and `select: true` selects all of it, so typing replaces it; either only when the field first appears (a new `id` is a new field). A field is always as wide as its place; `align: "end"` keeps its text at the right end while it fits. |
 | `list` | `id`, `key`, `rows`, `cols`, `h`, `lines`, `auto`, `selected`, `sort`, `tail`, `fit`, `empty`, `active` | A scrolling table. Each row is `{ id, cells }`, with an optional `icon`. Each of `cols` is `{ title, w, right }`. Fires `{ id, row, activated, col }`. `lines: N` in place of `h` makes it N rows tall (and its header) at the text scale in force. |
-| `tabs` | `id`, `items`, `selected`, `bar` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. With `bar: true` as the first child of the root, the strip runs edge to edge under the title row; in the `header` it sits in the title row itself. |
+| `tabs` | `id`, `items`, `selected`, `bar`, `close` | A strip of up to 8 tabs, each a string. A click fires `{ id, row, activated, col }` with the tab's label in `row` and its index in `col`. With `close: ID` each tab carries a close glyph, and a click on it fires the same record with ID as its `id`. With `bar: true` as the first child of the root, the strip runs edge to edge under the title row; in the `header` it sits in the title row itself. |
 | `chart` | `title`, `caption`, `values`, `h` | A history graph. `values` is a list of numbers from 0 to 1000, the newest last. |
 | `meter` | `label`, `value`, or `labels`, `values` | One bar, or a bar for each of `values`, each from 0 to 1000. |
 | `breadcrumbs` | `id`, `path`, `root`, `can_lock`, `can_leave` | A path as a row of parts. A click on a part fires a list event with that part's path in `row`. |
@@ -99,7 +99,8 @@ nothing.
 | `page` | `id`, `url`, `nav`, `step`, `step_nav`, `visible`, `h`, `scripts`, `zoom`, `find`, `find_nav`, `node`, `exit` | A web page in its own domain. It loads `url` the first time and whenever `nav` changes, never because `url` did: a `url` the page reported, taken back into the leaf, is where it already is. A change of `step_nav` steps the page `step` entries (-1 back, 1 forward) through its own document's history: `popstate`, no load. Fires `{ id, kind, text, code }`; a `url` event's `code` says how it came, in its low byte (0 a document loaded, 1 an entry pushed, 2 the entry rewritten, 3 a step through the entries), and the page's place in its document's entries above (`code / 256`). |
 
 Any child may also carry `flex` (its share of a row's width), `optional`
-(in a `header`, left out when the header is too narrow), `grow`
+(in a `header`, left out when the header is too narrow), `min` (in a
+`header`, the least a flexible child takes, in button heights), `grow`
 (its share of a column's spare height) and `align` (`"center"`,
 `"end"` or `"top"`). `align` places a child narrower than its place;
 a wrapped label also aligns each of its lines that way.
@@ -138,7 +139,8 @@ left to the window, to be dragged by:
 
 1. A child with no `flex` is as wide as its content. A child with
    `flex`, and every `tabs`, `breadcrumbs` and `field`, shares what is
-   left, and is never narrower than twice a button's height. Tabs that
+   left, and is never narrower than twice a button's height (`min: N`
+   says N times: an address field asks for more). Tabs that
    do not fit scroll, with arrows at their ends. A path that does not
    fit shows "…" for its first folders, and the folder you are in
    always. A field scrolls its text. The stretch left to the window
@@ -172,7 +174,11 @@ row has for it once the window's stretch is left out.
 A header can hold any widget that is one line tall: `button`s (with
 `icon_only: true` a glyph, its `label` still its name), `tabs`,
 `breadcrumbs`, a `field` (an address or a search: it takes the keyboard
-as anywhere, and Enter presses its `submit`), `label` and `icon`.
+as anywhere, and Enter presses its `submit`), `label` and `icon`. The
+browser's title row is the example: Back, Forward and Reload, its
+address field (`min: 8`, `follow: true`), its actions, the tabs as
+the bar under the title row (a header and a bar can both be there,
+and when the header goes under the title row the bar goes under it).
 
 The parts of the header no widget takes move the window when dragged
 and maximize it on a double click, as the title does. Its widgets take

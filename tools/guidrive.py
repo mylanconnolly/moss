@@ -65,14 +65,14 @@ wait('gui: ready'); time.sleep(0.5)
 typetext('alice'); time.sleep(0.1); tap('tab'); time.sleep(0.1); typetext('alice-pass'); time.sleep(0.1); tap('tab'); time.sleep(0.1); tap('ret')
 wait('topbar: ready'); wait('dock: ready'); time.sleep(1.0)
 p = dock(5); print('pill', p); click(*p)
-wait('dock: activate browser'); wait('gui: widget go at', 30); time.sleep(1.5)
+wait('dock: activate browser'); wait('gui: widget url-t1 at', 30); time.sleep(1.5)
 for u in urls:
-    fld = None
-    for m in re.finditer(r'gui: widget (url-t1-\d+) at', readlog()): fld = m.group(1)
+    # The address field is in the title row, `url-t1` (2026-12-15).
+    fld = 'url-t1'
     xy = widget(fld); print('field', fld, xy)
     click(*xy); time.sleep(0.3); chord('meta_l', 'a'); typetext(u); time.sleep(0.2)
     before = count('page t1: load failed') + count('page t1: load done')
-    g = widget('go'); click(*g)
+    tap('ret')  # Enter goes (there is no Go button)
     t0 = time.time()
     while time.time() - t0 < 40 and count('page t1: load failed') + count('page t1: load done') == before: time.sleep(0.3)
     time.sleep(0.5)
