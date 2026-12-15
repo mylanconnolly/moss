@@ -229,6 +229,7 @@ pub const FaceFonts = struct {
 
     fn draw(ctx: *anyopaque, canvas: *const ui.Canvas, f: layout.Font, x: f64, baseline: f64, text: []const u8, color: u32) void {
         const self: *FaceFonts = @ptrCast(@alignCast(ctx));
+        if (f.alpha == 0) return;
         const want = self.chosen(f);
         const bold = emboldening(f);
         const smear: usize = @intFromFloat(bold);
@@ -263,7 +264,7 @@ pub const FaceFonts = struct {
                             if (col < d or col - d >= g.w) continue;
                             cov = @max(cov, g.cov[row * g.w + col - d]);
                         }
-                        canvas.blend(@intCast(xx), @intCast(y), color, cov);
+                        canvas.blend(@intCast(xx), @intCast(y), color, if (f.alpha == 255) cov else (@as(u32, cov) * f.alpha + 127) / 255);
                     }
                 }
             };

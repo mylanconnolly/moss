@@ -82,6 +82,39 @@ pub fn paintWith(l: *const Layout, canvas: *const Canvas, scroll_y: f64, opts: O
     if (opts.focus) |f| p.focusRing(f);
 }
 
+/// The outermost relatively positioned (or sticky) inline-level box a
+/// line fragment of `box` lies in, up to the block holding the line:
+/// the unit of the positioned layer that paints it (CSS 2.1 Appendix E
+/// paints a positioned inline as positioned boxes are, not with the
+/// flow). Null when it paints with the flow.
+fn positionedInline(l: *const Layout, box: BoxId) ?BoxId {
+    var found: ?BoxId = null;
+    var cur: ?BoxId = box;
+    var first = true;
+    while (cur) |c| : (first = false) {
+        const b = l.get(c);
+        // A text box shares its parent's style: the parent decides. The
+        // fragment's own box (an atomic's) counts, whatever it is; above
+        // it, only inline boxes are still in the line.
+        if (b.kind != .text) {
+            if (!first and b.kind != .inline_box) break;
+            if (b.style.position == .relative or b.style.position == .sticky) found = c;
+        }
+        cur = b.parent;
+    }
+    return found;
+}
+
+/// Whether `box` is `unit` or inside it.
+fn within(l: *const Layout, box: BoxId, unit: BoxId) bool {
+    var cur: ?BoxId = box;
+    while (cur) |c| : (cur = l.get(c).parent) {
+        if (c == unit) return true;
+        if (l.get(c).kind != .inline_box and l.get(c).kind != .text and c != box) return false;
+    }
+    return false;
+}
+
 fn zOf(l: *const Layout, id: BoxId) i32 {
     return l.get(id).style.z_index orelse 0;
 }
@@ -388,8 +421,12 @@ const Painter = struct {
         // face is its style and whose content is laid out like any box's.
         if (b.node) |n| if (controlOf(p.l.doc, n)) |kind| if (!p.l.doc.isHtml(n, "button")) {
             p.control(b, n, kind);
+            p.outline(b.x, b.y, b.w, b.h, p.radiiOf(b), b.style);
             return;
         };
+        // A relatively positioned inline box, painted from its unit's
+        // layer: its fragments in the lines of the block that holds it.
+        if (b.kind == .inline_box) return p.paintInlineUnit(id);
         // A picture (an `img`, an `object` whose data decoded, an inline
         // `svg`): its background and borders as any box's, then the
         // picture in its content box, and no children.
@@ -413,12 +450,84 @@ const Painter = struct {
         if (b.kind != .root and (b.kind != .inline_box or picture_bm != null) and b.kind != .anon_block) p.paintSelf(b, id);
         if (picture_bm) |bm| {
             p.picture(b, bm);
+            p.outline(b.x, b.y, b.w, b.h, p.radiiOf(b), b.style);
             return;
         }
         const saved = p.canvas;
         p.clipTo(b);
-        defer p.canvas = saved;
-        try p.paintContent(id);
+        p.paintContent(id) catch |e| {
+            p.canvas = saved;
+            return e;
+        };
+        // The outline over the content, outside the box's own clip.
+        p.canvas = saved;
+        if (b.kind != .root and b.kind != .anon_block) p.outline(b.x, b.y, b.w, b.h, p.radiiOf(b), b.style);
+    }
+
+    /// A relatively positioned (or sticky) inline box as a unit of its
+    /// block's positioned layer (CSS 2.1 Appendix E, step 8): its
+    /// backgrounds, then the text and atomics inside it, then its
+    /// outlines — the fragments of the holding block's lines that are
+    /// it or inside it, which the flow passed over.
+    fn paintInlineUnit(p: *Painter, id: BoxId) Error!void {
+        var holder = p.l.get(id).parent orelse return;
+        while (p.l.get(holder).kind == .inline_box) holder = p.l.get(holder).parent orelse return;
+        for (p.l.get(holder).lines.items) |ln| {
+            if (ln.y + ln.h - p.scroll <= @as(f64, @floatFromInt(p.canvas.clip_y0)) or ln.y - p.scroll >= @as(f64, @floatFromInt(p.canvas.clip_y1))) continue;
+            const lo = ln.first_frag;
+            const hi = ln.first_frag + ln.frag_count;
+            for (lo..hi) |fi| {
+                const f = p.l.fragments.get(fi);
+                if (f.kind == .inline_span and within(p.l, f.box, id)) p.inlineSpan(f.*);
+            }
+            for (lo..hi) |fi| {
+                const f = p.l.fragments.get(fi);
+                if (!within(p.l, f.box, id)) continue;
+                switch (f.kind) {
+                    .text, .marker => p.text(f.*),
+                    .atomic => try p.paintBox(f.box),
+                    else => {},
+                }
+            }
+            for (lo..hi) |fi| {
+                const f = p.l.fragments.get(fi);
+                if (f.kind == .inline_span and within(p.l, f.box, id)) p.outline(f.x, f.y, f.w, f.h, .{ 0, 0, 0, 0 }, p.l.get(f.box).style);
+            }
+        }
+    }
+
+    /// A box's outline (CSS UI 4 §4.1): a band `outline-width` wide
+    /// outside its border box, `outline-offset` away, over everything
+    /// the box painted; it takes no room. Rounded with the box's corners
+    /// (the radii grown by the distance), as browsers draw it; dotted and
+    /// dashed draw solid, as borders do here.
+    fn outline(p: *const Painter, x: f64, y: f64, w: f64, h: f64, radii: [4]f64, st: *const style.Computed) void {
+        const ow = st.outlineWidth();
+        if (ow <= 0) return;
+        const c = st.outline_color orelse st.color;
+        if (c.a <= 0) return;
+        const o = st.outline_offset;
+        const ix = x - o;
+        const iy = y - o;
+        const iw = w + 2 * o;
+        const ih = h + 2 * o;
+        if (iw <= 0 or ih <= 0) return;
+        const rounded = radii[0] > 0 or radii[1] > 0 or radii[2] > 0 or radii[3] > 0;
+        if (!rounded and c.a >= 1) {
+            const word = c.word();
+            p.fill(ix - ow, iy - ow, iw + 2 * ow, ow, word);
+            p.fill(ix - ow, iy + ih, iw + 2 * ow, ow, word);
+            p.fill(ix - ow, iy, ow, ih, word);
+            p.fill(ix + iw, iy, ow, ih, word);
+            return;
+        }
+        var outer: [4]f64 = undefined;
+        var inner: [4]f64 = undefined;
+        for (0..4) |k| {
+            outer[k] = if (radii[k] > 0) @max(0, radii[k] + o + ow) else 0;
+            inner[k] = if (radii[k] > 0) @max(0, radii[k] + o) else 0;
+        }
+        p.roundRect(ix - ow, iy - ow, iw + 2 * ow, ih + 2 * ow, outer, .{ ix, iy, iw, ih, inner[0], inner[1], inner[2], inner[3] }, c);
     }
 
     /// A box's content, as a unit: its positioned layer's negative
@@ -455,6 +564,19 @@ const Painter = struct {
     /// unit's flow: the subtree, not entering another unit (a float, a
     /// clipping box, or a positioned box, each painting its own).
     fn collectLayer(p: *Painter, id: BoxId, out: *std.ArrayList(Layered)) Error!void {
+        // The relatively positioned inline-level boxes of its lines (each
+        // once, the outermost: what is inside paints with it).
+        var last: ?BoxId = null;
+        for (p.l.get(id).lines.items) |ln| for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
+            const f = p.l.fragments.get(fi);
+            const u = positionedInline(p.l, f.box) orelse continue;
+            if (last == u) continue;
+            last = u;
+            const seen = for (out.items) |it| {
+                if (it.box == u) break true;
+            } else false;
+            if (!seen) try out.append(p.l.a, .{ .box = u, .z = zOf(p.l, u) });
+        };
         for (p.l.get(id).children.items) |c| {
             const cb = p.l.get(c);
             if (cb.isOutOfFlow() or !cb.isBlockLevel()) continue;
@@ -604,17 +726,25 @@ const Painter = struct {
         // repaint walks every box of the page).
         for (b.lines.items) |ln| {
             if (ln.y + ln.h - p.scroll <= @as(f64, @floatFromInt(p.canvas.clip_y0)) or ln.y - p.scroll >= @as(f64, @floatFromInt(p.canvas.clip_y1))) continue;
+            // What a relatively positioned inline box holds paints with
+            // it, in the layer (`paintInlineUnit`), not with the flow.
             for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
                 const f = p.l.fragments.get(fi);
-                if (f.kind == .inline_span) p.inlineSpan(f.*);
+                if (f.kind == .inline_span and positionedInline(p.l, f.box) == null) p.inlineSpan(f.*);
             }
             for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
                 const f = p.l.fragments.get(fi);
+                if (f.kind != .text and f.kind != .marker and f.kind != .atomic) continue;
+                if (positionedInline(p.l, f.box) != null) continue;
                 switch (f.kind) {
                     .text, .marker => p.text(f.*),
                     .atomic => try p.paintBox(f.box),
                     else => {},
                 }
+            }
+            for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
+                const f = p.l.fragments.get(fi);
+                if (f.kind == .inline_span and positionedInline(p.l, f.box) == null) p.outline(f.x, f.y, f.w, f.h, .{ 0, 0, 0, 0 }, p.l.get(f.box).style);
             }
         }
     }
@@ -1242,9 +1372,15 @@ const Painter = struct {
     fn text(p: *const Painter, f: layout.Fragment) void {
         const b = p.l.get(f.box);
         const st = b.style;
-        const font = layout.fontOf(st);
+        var font = layout.fontOf(st);
         const word = st.color.word();
         if (f.text.len == 0) return;
+        // A transparent colour draws nothing — the image-replacement
+        // idiom (`color: transparent` over a sprite) — and a translucent
+        // one blends (Wikipedia's app badges had their labels painted
+        // black over them, 2026-12-15).
+        if (st.color.a <= 0) return;
+        font.alpha = @intFromFloat(@round(@min(1, st.color.a) * 255));
         // Outside the clip: nothing to draw, and no glyph to rasterize.
         const top = f.y - p.scroll;
         if (top >= @as(f64, @floatFromInt(p.canvas.clip_y1)) or top + f.h <= @as(f64, @floatFromInt(p.canvas.clip_y0))) return;
@@ -1256,9 +1392,16 @@ const Painter = struct {
         p.l.fonts.draw(&p.canvas, font, f.x - p.dx, f.baseline - p.scroll, f.text, word);
         // Decorations: one pixel lines, or thicker with the font.
         const thick = @max(1, @round(st.font_size / 16));
-        if (st.text_decoration.underline) p.fill(f.x, f.baseline + 1, f.w, thick, word);
-        if (st.text_decoration.line_through) p.fill(f.x, f.baseline - st.font_size * 0.3, f.w, thick, word);
-        if (st.text_decoration.overline) p.fill(f.x, f.y, f.w, thick, word);
+        if (st.text_decoration.underline) p.decoration(f.x, f.baseline + 1, f.w, thick, st.color);
+        if (st.text_decoration.line_through) p.decoration(f.x, f.baseline - st.font_size * 0.3, f.w, thick, st.color);
+        if (st.text_decoration.overline) p.decoration(f.x, f.y, f.w, thick, st.color);
+    }
+
+    /// A text decoration's line: solid on whole pixels, blended when the
+    /// colour is translucent.
+    fn decoration(p: *const Painter, x: f64, y: f64, w: f64, h: f64, c: color.Color) void {
+        if (c.a >= 1) return p.fill(x, y, w, h, c.word());
+        p.roundRect(@round(x), @round(y), @round(w), h, .{ 0, 0, 0, 0 }, null, c);
     }
 };
 
@@ -1499,6 +1642,73 @@ test "paint: a rounded box's partly covered last column keeps its corners" {
     try std.testing.expectEqual(@as(u32, 0xffffff), px[10] & 0xffffff);
     // The middle row reaches it, partly.
     try std.testing.expect(px[10 * w + 50] & 0xffffff != 0xffffff);
+}
+
+/// Lay out and paint `src` into a `w`×`h` canvas: its pixels, and the
+/// layout for finding boxes.
+fn paintSource(a: std.mem.Allocator, src: []const u8, w: usize, h: usize) !struct { px: []u32, l: *Layout } {
+    const doc = try html.parse(a, src, .{});
+    const env: style.Env = .{ .width = @floatFromInt(w), .height = @floatFromInt(h) };
+    const sheets = try style.collectDocumentSheets(a, doc, env);
+    const styles = try a.create(style.Styles);
+    styles.* = try style.compute(a, doc, sheets, env);
+    var fixed: layout.FixedFonts = .{};
+    const l = try layout.layoutDocument(a, doc, styles, fixed.fonts(), @floatFromInt(w), @floatFromInt(h));
+    const px = try a.alloc(u32, w * h);
+    var canvas = Canvas.init(px.ptr, w, h);
+    canvas.fillAll(0xffffff);
+    try paint(l, &canvas, 0);
+    return .{ .px = px, .l = l };
+}
+
+// Wikipedia's portal (2026-12-15): "Read Wikipedia in your language" is
+// an inline `position: relative; z-index: 1` button with a wide outline
+// in the page's colour, centred on a rule that a later relatively
+// positioned block draws. The rule crossed the button: a positioned
+// inline painted with the flow, beneath the positioned blocks, and the
+// outline was not drawn at all.
+test "paint: a positioned inline paints in the layer, and its outline over what is under it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: usize = 200;
+    const got = try paintSource(a, "<!DOCTYPE html><body style='margin:0;background:#fff'><div style='text-align:center;height:24px;line-height:24px'><span id=b style='position:relative;z-index:1;background:#0000ff;color:#0000ff;padding:4px 0;outline:6px solid #00ff00'>XXXX</span></div><div style='position:relative;height:2px;background:#ff0000;margin-top:-13px'></div>", w, 40);
+    const px = got.px;
+    const l = got.l;
+    // The span's box, from its fragment.
+    var fx: f64 = 0;
+    var fw: f64 = 0;
+    for (0..l.fragments.len) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.kind == .inline_span) {
+            fx = f.x;
+            fw = f.w;
+        }
+    }
+    try std.testing.expect(fw > 20);
+    const row: usize = 12; // the rule's top row
+    const mid: usize = @intFromFloat(fx + fw / 2);
+    const out: usize = @intFromFloat(fx - 3); // inside the outline band
+    // The rule where nothing covers it, the button over it, and the
+    // outline over it beside the button.
+    try std.testing.expectEqual(@as(u32, 0xff0000), px[row * w + 2] & 0xffffff);
+    try std.testing.expectEqual(@as(u32, 0x0000ff), px[row * w + mid] & 0xffffff);
+    try std.testing.expectEqual(@as(u32, 0x00ff00), px[row * w + out] & 0xffffff);
+}
+
+// Wikipedia's app badges (2026-12-15): `.app-badge a { color:
+// transparent }` hides the label over the badge's sprite; the painter
+// dropped the colour's alpha and drew it black.
+test "paint: transparent text draws nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: usize = 100;
+    const got = try paintSource(a, "<!DOCTYPE html><body style='margin:0;background:#fff;font-size:16px;line-height:20px'><p style='margin:0;color:transparent;text-decoration:underline'>XXXX</p><p style='margin:0;color:rgba(0,0,0,0.9)'>XXXX</p>", w, 40);
+    for (got.px[0 .. 20 * w]) |v| try std.testing.expectEqual(@as(u32, 0xffffff), v & 0xffffff);
+    var inked = false;
+    for (got.px[20 * w .. 40 * w]) |v| inked = inked or v & 0xffffff != 0xffffff;
+    try std.testing.expect(inked);
 }
 
 test "paint: the reftests, counted" {

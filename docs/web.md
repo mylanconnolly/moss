@@ -453,10 +453,16 @@ boxes work vertically only; transforms sample nearest (a rotation's
 edge is stairs) and the hit test ignores them, no merged `border-collapse` borders,
 no subgrid or masonry, no `transitionend`/`animationend` events, no WebP,
 animated GIF (the first frame shows) or `srcset`; SVG draws its shapes,
-paths, strokes and `use`s but not gradients (their mean colour), clips,
-masks, filters or text; the scripts that need shaping or bidi (Arabic,
+paths, strokes, `use`s and user-space clip paths but not gradients
+(their mean colour), masks, filters or text; no `::before`/`::after`
+generated content (so a clearfix does not contain its floats); the
+hit test takes the deepest box under the pointer, not the topmost
+painted one, and knows `visibility` and overflow clips but not
+`pointer-events`; outlines draw solid whatever their style; the
+scripts that need shaping or bidi (Arabic,
 Hebrew, the Indic scripts) show as boxes, and emoji too (Han, kana and
-Hangul come from the fallback face); bold is synthesized and there is
+Hangul come from the fallback face; no face holds Arabic script, so
+Wikipedia's portal shows فارسی as boxes); bold is synthesized and there is
 no italic; no cache, no cookie jar, and one parked connection per
 page rather than a pool (the session's `webfetch` unit of the plan); no content coding in the page;
 no stop button; a select cycles its options rather than opening a
@@ -503,11 +509,18 @@ bytes by allocating source line, and the inline layouts' counts
 (lines made, appends that grew a list, the scratch stack's peak and
 how often a pass fell back to the arena) — and `WEBSHOT_REGION=MB`
 sizes the region it probes (default 40). `WEBSHOT_NOSCAN=1` turns the
-collector's stack scan off (unsafe; for comparison). `WEBSHOT_STEPS=N`
+collector's stack scan off (unsafe; for comparison). `WEBSHOT_BUDGET=N`
 is the scripts' execution budget in millions of steps (300 by default):
 a script that never ends stops with a RangeError, and the log carries
 the frames it was in, innermost first, and the compile tallies (how
-many bodies the parser dropped and why the rest stayed). Headless
+many bodies the parser dropped and why the rest stayed).
+`WEBSHOT_DARK=1` renders as the session's dark appearance does
+(`prefers-color-scheme: dark`), `WEBSHOT_VH=N` sets the viewport's
+height (800) for `vh` and media queries, and `WEBSHOT_CLICK=x,y` (with
+scripts) clicks there once the timers settle — the element the page's
+hit test finds gets the `click` event, the timers settle again, and the
+picture is what the page's script made of it; the line it prints names
+the element hit. Headless
 Chrome with the page's User-Agent (`Mozilla/5.0 (moss; aarch64) Moss/0.1`,
 `x86_64` on that port; `lib/web/agent.zig`, the one string requests
 carry and `navigator.userAgent` reads) makes the

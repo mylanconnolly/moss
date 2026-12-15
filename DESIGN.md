@@ -18094,6 +18094,107 @@ that max-width narrows", "a container whose content fits but for
 rounding does not scroll" (layout), "a rounded box's partly covered last
 column keeps its corners" (paint) — each fails without its fix.
 
+**Wikipedia's portal, lower half (2026-12-15).** Photographed on the
+board on www.wikipedia.org in a maximised window (about 1900 by 1000)
+in the dark appearance: six faults. Five were the engine's, one a face
+we do not have; the site was right every time. `webshot` gained what
+the hunt needed: `WEBSHOT_DARK=1` (the page's `prefers-color-scheme:
+dark` sheet) and `WEBSHOT_CLICK=x,y`, which clicks where the user did
+after the scripts settle and names the element the page's own hit test
+gave. The page and its four subresources were fetched once and
+everything after ran from the cache. (The scripts' step budget is
+`WEBSHOT_BUDGET` now: it shared `WEBSHOT_STEPS` with the scroll bench,
+so a bench with scripts on set both.)
+
+- *A rule through "Read Wikipedia in your language".* The button is
+  `display: inline; position: relative; z-index: 1` with `outline:
+  1.6rem solid` the page's background colour; the rule is the next
+  sibling, `.lang-list-border`, a relatively positioned 1 px block
+  pulled up by `margin-top: -1.6rem`. Two gaps. The positioned layer
+  held only block-level boxes, so a relatively positioned *inline* box
+  painted with the flow, beneath every positioned block (CSS 2.1
+  Appendix E paints it in the layer by z-index, like any positioned
+  box); and `outline` was not a property at all, so nothing covered the
+  rule beside the button. A unit's layer now collects the outermost
+  relatively positioned (or sticky) inline-level box of each of its
+  lines' fragments (`positionedInline`); the flow passes over what such
+  a box holds and `paintInlineUnit` paints it there — its spans, then
+  its text and atomics, then its outlines. `outline-width/-style/-color/
+  -offset` and the shorthand are computed (`auto` draws solid, `invert`
+  is `currentcolor`) and painted as a band outside the border box, over
+  the box's content and outside its own clip, rounded with its corners.
+- *The other projects running off the right.* The footer floats two
+  sidebars `float: left; clear: left; width: 35%` and then an
+  `inline-block` nav 65% wide. `placeFloat` never read a float's own
+  `clear` (CSS 2.1 §9.5.2 moves it below the earlier floats it names),
+  so the app block sat beside the Wikimedia blurb and the nav started at
+  70% of the width, 65% wide. One line. *The Wikiquote logo* is a sprite
+  (`sprite-e49fbf32.svg`, 42×42 at `0 -336px`): three rings under
+  `clip-path="url(#ib)"`, a diamond that keeps their right halves.
+  `lib/svg` did not build clip paths, so the whole rings showed — larger
+  and cut by the sprite cell. It does now: a `clipPath` in user space
+  (its shapes and the shapes its `use`s name, each by its `clip-rule`)
+  is a coverage mask the raster scales every shape by, nested clips
+  multiplied; `objectBoundingBox` units still clip nothing away. The
+  Commons, Wikimedia and Wikispecies logos of the sprite are clipped
+  too (the Wikimedia mark had been a plain black disc).
+- *Black text over the store badges.* `.app-badge a { color: transparent
+  }` over a sprite (image replacement); the painter drew text with
+  `Color.word()`, which drops alpha, so transparent was black. Text
+  with no alpha draws nothing now and translucent text blends:
+  `layout.Font` carries the colour's alpha and the face blends each
+  glyph's coverage by it (the cell font of the tests draws at half or
+  more); decorations follow.
+- *Other languages' links under the pointer over the app block*, and
+- *the button doing nothing when clicked.* One cause. The language list
+  is `.js-enabled .lang-list-container { visibility: hidden }` in a
+  `max-height: 0; overflow: hidden` box right under the button; its
+  content, 8500 px of links, overflowed down the page. `hitTest` took
+  the deepest box under the point with no regard for either, so the
+  hidden links took the pointer over the footer, and over the lower
+  half of the button (`WEBSHOT_CLICK=950,574` hit `#js-lang-lists`), so
+  the click went to the list and the button's listener never ran. The
+  script itself was fine (no errors; `addEventListener("click")`
+  toggling `lang-list-active` on the body); a click on the button's
+  label always worked. `hittable` now refuses a box whose
+  `visibility` is not visible (CSS 2.1 §11.2) and a point outside the
+  padding box of any ancestor that clips its overflow, with an absolute
+  box escaping the clips between it and its containing block and a
+  fixed one every clip, as the painter does. Clicked anywhere on the
+  button, the list opens (in one column: `column-width` is not built).
+- *فارسی as boxes* (the ring's bottom-left link, `lang="fa"`, with its
+  Extended Arabic-Indic digits): Persian in Arabic script. No face we
+  ship covers it and there is no shaper; deferred in ROADMAP with the
+  other complex scripts, not a bug of this round.
+
+- *en.wikipedia.org's Main Page on the board, after 6182453* (header
+  centred, content not in the same column, Appearance misplaced): not
+  reproduced on the host. From the earlier round's cache, with this
+  tree rebased on `main` (the edge-to-edge page, the banded scroll):
+  1920×900 with and without the page's scripts, dark and light, page
+  zoom 67, 80, 90, 110, 125, 150 and 200 %, `WEBSHOT_PAGE=1`'s memory,
+  and the scroll bench (26 banded steps down, the last frame equal to
+  a whole paint) — the container is centred under the header every
+  time and Appearance sits in the right column. What the board has
+  that the host does not: the live page of the day (the cache is the
+  earlier round's) and the page domain's own load order (pictures
+  arriving, hover restyles). The next evidence is the Pi's screendump
+  with its `webpage:` lines, or one fetch of today's page.
+
+Not chased, seen on the page: `filter: url(data:…svg#filter)` (the
+dark sheet inverts the black wordmark and the Wikimedia logo with an
+SVG filter; both stay black), `::before`/`::after` (the badges' `ul`
+clearfix makes no box, so the floated badges hang below the grey
+panel), multi-column layout for the opened list, and a hit test by
+depth rather than paint order.
+
+Tests: "hit testing skips what visibility hides and overflow clips",
+"a float's clear puts it below the earlier floats" (layout), "a
+positioned inline paints in the layer, and its outline over what is
+under it", "transparent text draws nothing" (paint), "clip paths clip,
+through a transform and a use, nested" (svg) — each fails without its
+fix.
+
 ## JavaScript
 
 The decision row "JavaScript" (2026-09-24) fixes the shape: `lib/js/` is

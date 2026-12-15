@@ -21,6 +21,11 @@
 //! 3000 by default) before laying out what the scripts left. Every
 //! console line and script error prints, with the time each took: the
 //! rough edges of a real site's JavaScript, found in a second.
+//!
+//! WEBSHOT_DARK=1 renders as the session's dark appearance does
+//! (`prefers-color-scheme: dark`); WEBSHOT_VH sets the viewport's
+//! height (800); WEBSHOT_CLICK=x,y (with scripts) clicks there once the
+//! timers settle, as the page domain would, and settles them again.
 const std = @import("std");
 const mosslib = @import("mosslib");
 const web = mosslib.web;
@@ -224,7 +229,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("webshot: page memory: markup {d} KB, dom {d} KB for {d} nodes (node {d} B, list capacity {d} = {d} KB, text buffers {d} KB, attribute lists {d} KB for {d} attrs)\n", .{ text.len / 1024, dom_fba.end_index / 1024, doc.nodes.len, @sizeOf(web.dom.Node), doc.nodes.capacity(), doc.nodes.capacity() * @sizeOf(web.dom.Node) / 1024, text_bytes / 1024, attr_bytes / 1024, attrs_n });
     }
     web.style.px_scale = zoom;
-    const env: web.style.Env = .{ .width = @as(f64, @floatFromInt(vw)) / zoom, .height = @as(f64, @floatFromInt(vh)) / zoom };
+    // WEBSHOT_DARK=1: the session's dark appearance, as the page domain
+    // passes it (`prefers-color-scheme: dark`).
+    const env: web.style.Env = .{ .width = @as(f64, @floatFromInt(vw)) / zoom, .height = @as(f64, @floatFromInt(vh)) / zoom, .dark = std.c.getenv("WEBSHOT_DARK") != null };
     const ua = try web.style.parseSheet(gpa, web.style.ua_sheet, .user_agent, env);
     if (scripts_on) try runPageScripts(doc, &ua, env, &faces, vw, vh);
     var dummy: u8 = 0;
@@ -834,9 +841,9 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     js_meta = mosslib.heapalloc.Allocator.init(js_meta_buf);
     const meta = metaAllocator();
     // A budget (backward jumps and calls), so a script that never ends
-    // names itself instead of running the tool forever: `WEBSHOT_STEPS`
+    // names itself instead of running the tool forever: `WEBSHOT_BUDGET`
     // in millions, 300 by default.
-    const steps_mb: u64 = if (std.c.getenv("WEBSHOT_STEPS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 300 else 300;
+    const steps_mb: u64 = if (std.c.getenv("WEBSHOT_BUDGET")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch 300 else 300;
     defer vm.step_limit = std.math.maxInt(u64);
     vm.initWith(js_region, meta, .{ .stack_values = 1 << 16, .max_frames = 4000, .meta_stride = js_meta_buf.len / 8 }) catch {
         std.debug.print("webshot: the script engine did not fit its heap\n", .{});
@@ -880,6 +887,30 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
             last_report = fake_now;
             std.debug.print("webshot: scripts: {d} ms of page time, {d} timers pending, heap {d} KB, meta {d} KB\n", .{ @as(u64, @intFromFloat(fake_now)), page.pendingTimers(), vm.heap.live_bytes / 1024, js_meta.live / 1024 });
         }
+    }
+    // WEBSHOT_CLICK=x,y: then a click there, as the page domain gives
+    // one (the element `hitTest` finds, the script's `click` event), and
+    // the timers settled again for as long.
+    if (std.c.getenv("WEBSHOT_CLICK")) |cz| {
+        const at = std.mem.span(cz);
+        const comma = std.mem.indexOfScalar(u8, at, ',') orelse 0;
+        const cx = std.fmt.parseFloat(f64, at[0..comma]) catch 0;
+        const cy = std.fmt.parseFloat(f64, at[comma + 1 ..]) catch 0;
+        ctx.layout = null;
+        ctx.layoutNow();
+        if (ctx.layout) |cl| if (web.layout.hitTest(cl, cx, cy, 0)) |hit| {
+            const n = doc.get(hit);
+            std.debug.print("webshot: click at {d},{d} hits <{s} class=\"{s}\" id=\"{s}\">\n", .{ cx, cy, n.name, doc.getAttr(hit, "class") orelse "", doc.getAttr(hit, "id") orelse "" });
+            const go_on = page.click(hit);
+            std.debug.print("webshot: click default {s}\n", .{if (go_on) "goes on" else "prevented"});
+            const end = fake_now + settle_ms;
+            while (page.nextDue()) |due| : (ticks += 1) {
+                const t = @max(fake_now + 1, due);
+                if (t > end or ticks > 40_000) break;
+                fake_now = t;
+                _ = page.runDue(t);
+            }
+        } else std.debug.print("webshot: click at {d},{d} hits nothing\n", .{ cx, cy });
     }
     const t_settle = std.Io.Clock.awake.now(io);
     var rbuf: [1024]u8 = undefined;

@@ -7,12 +7,16 @@
 //! (of `symbol`s and elements, by id), `defs`; transforms; fill and
 //! stroke with their opacities, `fill-rule`, `opacity`, `display` and
 //! `visibility`; presentation attributes, `style` attributes and simple
-//! `<style>` sheets (`.class`, `#id`, `tag` and `tag.class` rules).
+//! `<style>` sheets (`.class`, `#id`, `tag` and `tag.class` rules);
+//! `clip-path` naming a `clipPath` in user space (its shapes and the
+//! shapes its `use`s name, each by its `clip-rule`, nested clips
+//! intersected) as a per-pixel coverage mask.
 //! Paint is anti-aliased: 5 sub-scanlines a pixel with exact horizontal
 //! coverage. A stroke is its segments as quads with round joins, filled
 //! non-zero. Not built: gradients (a gradient fill paints its stops'
-//! mean colour), patterns, clip paths and masks (the content paints
-//! unclipped), filters, text, images, markers, dashes.
+//! mean colour), patterns, `objectBoundingBox` clip paths and masks
+//! (the content paints unclipped), filters, text, images, markers,
+//! dashes.
 const std = @import("std");
 const color = @import("web/color.zig");
 const image = @import("image.zig");
@@ -242,9 +246,12 @@ const Style = struct {
     even_odd: bool = false,
     color: [4]f64 = .{ 0, 0, 0, 1 },
     visible: bool = true,
+    clip_even_odd: bool = false,
     // Not inherited.
     opacity: f64 = 1,
     display: bool = true,
+    /// `clip-path: url(#id)`: the `clipPath` the element draws through.
+    clip: ?[]const u8 = null,
 };
 
 fn parseColor(tree: *const Tree, a: std.mem.Allocator, v_raw: []const u8) ?Paint {
@@ -364,6 +371,11 @@ fn applyProp(tree: *const Tree, a: std.mem.Allocator, st: *Style, name: []const 
             .rgba => |c| st.color = c,
             else => {},
         };
+    } else if (eq(u8, name, "clip-path")) {
+        const w = std.mem.trim(u8, v, " ");
+        st.clip = if (std.mem.startsWith(u8, w, "url(")) w else null;
+    } else if (eq(u8, name, "clip-rule")) {
+        st.clip_even_odd = eq(u8, std.mem.trim(u8, v, " "), "evenodd");
     } else if (eq(u8, name, "display")) {
         st.display = !eq(u8, std.mem.trim(u8, v, " "), "none");
     } else if (eq(u8, name, "visibility")) {
@@ -383,7 +395,7 @@ fn applyDecls(tree: *const Tree, a: std.mem.Allocator, st: *Style, decls: []cons
     }
 }
 
-const presentation = [_][]const u8{ "fill", "stroke", "stroke-width", "fill-opacity", "stroke-opacity", "opacity", "fill-rule", "color", "display", "visibility" };
+const presentation = [_][]const u8{ "fill", "stroke", "stroke-width", "fill-opacity", "stroke-opacity", "opacity", "fill-rule", "color", "display", "visibility", "clip-path", "clip-rule" };
 
 /// An element's style: inherited from its parent's, then its
 /// presentation attributes, the sheet's rules by specificity, its
@@ -392,6 +404,7 @@ fn styleOf(tree: *const Tree, a: std.mem.Allocator, n: *const Node, parent: Styl
     var st = parent;
     st.opacity = 1;
     st.display = true;
+    st.clip = null;
     for (presentation) |p| if (n.get(p)) |v| applyProp(tree, a, &st, p, v);
     var best: [64]u32 = undefined;
     var nb: usize = 0;
@@ -776,6 +789,9 @@ const Raster = struct {
     /// The viewport clip in device pixels (x0, y0, x1, y1): a nested
     /// `<svg>` clips what it draws to itself.
     clip: [4]f64 = .{ 0, 0, 1e9, 1e9 },
+    /// The clip paths in force, as one coverage per pixel (w*h, 0 to 1):
+    /// what a shape covers is scaled by it.
+    mask: ?[]f32 = null,
 
     const sub = 5;
 
@@ -894,7 +910,7 @@ const Raster = struct {
         const cx1: usize = @intFromFloat(std.math.clamp(@round(r.clip[2]), 0, @as(f64, @floatFromInt(r.w))));
         const cy1: usize = @intFromFloat(std.math.clamp(@round(r.clip[3]), 0, @as(f64, @floatFromInt(r.h))));
         for (@max(bounds[1], cy0)..@max(@min(bounds[3], cy1), @max(bounds[1], cy0))) |y| for (@max(bounds[0], cx0)..@max(@min(bounds[2], cx1), @max(bounds[0], cx0))) |x| {
-            const c = @min(1, r.cov[y * r.w + x]);
+            const c = @min(1, r.cov[y * r.w + x]) * (if (r.mask) |mk| mk[y * r.w + x] else 1);
             if (c <= 0) continue;
             const s = c * al;
             const o = (y * r.w + x) * 4;
@@ -990,6 +1006,75 @@ fn drawNode(ctx: *Ctx, id: u32, parent_m: Mat, parent_st: Style, vw: f64, vh: f6
     if (!st.display) return;
     var m = parent_m;
     if (n.get("transform")) |tf| m = m.mul(parseTransform(tf));
+    // Through a clip path: its shapes' coverage, intersected with the
+    // clips already in force, scales everything the element draws.
+    if (st.clip) |ref| if (clipPathOf(ctx.tree, ref)) |cp| {
+        const saved = ctx.r.mask;
+        defer ctx.r.mask = saved;
+        ctx.r.mask = try clipMask(ctx, cp, m, st, vw, vh);
+        return drawElement(ctx, n, m, st, vw, vh);
+    };
+    return drawElement(ctx, n, m, st, vw, vh);
+}
+
+/// The `clipPath` element a `url(#id)` names, if there is one.
+fn clipPathOf(tree: *const Tree, ref: []const u8) ?u32 {
+    const close = std.mem.indexOfScalar(u8, ref, ')') orelse return null;
+    var id = std.mem.trim(u8, ref[4..close], " \"'");
+    if (id.len > 0 and id[0] == '#') id = id[1..];
+    const cp = tree.byId(id) orelse return null;
+    if (!std.mem.eql(u8, tree.nodes.items[cp].name, "clipPath")) return null;
+    return cp;
+}
+
+/// A clip path's coverage under `m` (the referencing element's user
+/// space: `clipPathUnits="userSpaceOnUse"`, the default), the union of
+/// its shapes (and the shapes its `use`s name), each by its own
+/// `clip-rule`, times the mask already in force. `objectBoundingBox`
+/// units are not built: such a clip path clips nothing away.
+fn clipMask(ctx: *Ctx, cp: u32, m_in: Mat, parent_st: Style, vw: f64, vh: f64) Error![]f32 {
+    const r = ctx.r;
+    const out = try ctx.a.alloc(f32, r.w * r.h);
+    const cn = &ctx.tree.nodes.items[cp];
+    const units_bbox = if (cn.get("clipPathUnits")) |u| std.mem.eql(u8, std.mem.trim(u8, u, " "), "objectBoundingBox") else false;
+    if (units_bbox) {
+        if (r.mask) |old| @memcpy(out, old) else @memset(out, 1);
+        return out;
+    }
+    @memset(out, 0);
+    var m = m_in;
+    if (cn.get("transform")) |tf| m = m.mul(parseTransform(tf));
+    const cst = styleOf(ctx.tree, ctx.a, cn, parent_st);
+    for (cn.children.items) |c| {
+        var n = &ctx.tree.nodes.items[c];
+        var sm = m;
+        var st = styleOf(ctx.tree, ctx.a, n, cst);
+        if (!st.display or !st.visible) continue;
+        if (n.get("transform")) |tf| sm = sm.mul(parseTransform(tf));
+        if (std.mem.eql(u8, n.name, "use")) {
+            const href = n.get("href") orelse continue;
+            const ref = ctx.tree.byId(if (href.len > 0 and href[0] == '#') href[1..] else href) orelse continue;
+            sm = sm.mul(.{ .e = attrLen(n, "x", vw), .f = attrLen(n, "y", vh) });
+            n = &ctx.tree.nodes.items[ref];
+            st = styleOf(ctx.tree, ctx.a, n, st);
+            if (n.get("transform")) |tf| sm = sm.mul(parseTransform(tf));
+        }
+        var poly: Poly = .{};
+        if (!try shapePoly(ctx.a, n, sm, vw, vh, &poly)) continue;
+        const bounds = try r.edgeCover(ctx.a, &poly, st.clip_even_odd) orelse continue;
+        for (bounds[1]..bounds[3]) |y| for (bounds[0]..bounds[2]) |x| {
+            const i = y * r.w + x;
+            out[i] = @max(out[i], @min(1, r.cov[i]));
+        };
+    }
+    if (r.mask) |old| for (out, old) |*o, v| {
+        o.* *= v;
+    };
+    return out;
+}
+
+fn drawElement(ctx: *Ctx, n: *const Node, m: Mat, st: Style, vw: f64, vh: f64) Error!void {
+    const eq = std.mem.eql;
     if (eq(u8, n.name, "g") or eq(u8, n.name, "a") or eq(u8, n.name, "switch")) {
         for (n.children.items) |c| try drawNode(ctx, c, m, st, vw, vh);
         return;
@@ -1031,15 +1116,26 @@ fn drawNode(ctx: *Ctx, id: u32, parent_m: Mat, parent_st: Style, vw: f64, vh: f6
     }
     if (!st.visible) return;
     var poly: Poly = .{};
-    var b: Builder = .{ .a = ctx.a, .m = m, .poly = &poly };
+    if (!try shapePoly(ctx.a, n, m, vw, vh, &poly)) return;
+    // A line has no inside.
+    var shape_st = st;
+    if (eq(u8, n.name, "line")) shape_st.fill = .none;
+    try drawShape(ctx, &poly, shape_st, m);
+}
+
+/// A basic shape's outline under `m`, into `poly`; false for an element
+/// that is not one (or draws nothing).
+fn shapePoly(a: std.mem.Allocator, n: *const Node, m: Mat, vw: f64, vh: f64, poly: *Poly) Error!bool {
+    const eq = std.mem.eql;
+    var b: Builder = .{ .a = a, .m = m, .poly = poly };
     if (eq(u8, n.name, "path")) {
-        try pathData(&b, n.get("d") orelse return);
+        try pathData(&b, n.get("d") orelse return false);
     } else if (eq(u8, n.name, "rect")) {
         const x = attrLen(n, "x", vw);
         const y = attrLen(n, "y", vh);
         const w = attrLen(n, "width", vw);
         const h = attrLen(n, "height", vh);
-        if (w <= 0 or h <= 0) return;
+        if (w <= 0 or h <= 0) return false;
         var rx = attrLen(n, "rx", vw);
         var ry = attrLen(n, "ry", vh);
         if (n.get("rx") == null) rx = ry;
@@ -1073,7 +1169,7 @@ fn drawNode(ctx: *Ctx, id: u32, parent_m: Mat, parent_st: Style, vw: f64, vh: f6
             if (n.get("rx") == null) rx = ry;
             if (n.get("ry") == null) ry = rx;
         }
-        if (rx <= 0 or ry <= 0) return;
+        if (rx <= 0 or ry <= 0) return false;
         try b.move(.{ cx + rx, cy });
         try b.arc(rx, ry, 0, false, true, .{ cx - rx, cy });
         try b.arc(rx, ry, 0, false, true, .{ cx + rx, cy });
@@ -1082,12 +1178,9 @@ fn drawNode(ctx: *Ctx, id: u32, parent_m: Mat, parent_st: Style, vw: f64, vh: f6
         try b.move(.{ attrLen(n, "x1", vw), attrLen(n, "y1", vh) });
         try b.line(.{ attrLen(n, "x2", vw), attrLen(n, "y2", vh) });
     } else if (eq(u8, n.name, "polyline") or eq(u8, n.name, "polygon")) {
-        try pointList(&b, n.get("points") orelse return, eq(u8, n.name, "polygon"));
-    } else return;
-    // A line has no inside.
-    var shape_st = st;
-    if (eq(u8, n.name, "line")) shape_st.fill = .none;
-    try drawShape(ctx, &poly, shape_st, m);
+        try pointList(&b, n.get("points") orelse return false, eq(u8, n.name, "polygon"));
+    } else return false;
+    return true;
 }
 
 const ViewBox = struct { m: Mat, vw: f64, vh: f64 };
@@ -1262,4 +1355,30 @@ test "svg: arcs, even-odd, use and a symbol, compact numbers" {
     try std.testing.expectEqual(@as(u8, 0), pixel(img, 25, 25)[3]);
     // The symbol drawn through `use`, scaled into its 20×20 box.
     try std.testing.expectEqual([4]u8{ 0x12, 0x34, 0x56, 255 }, pixel(img, 70, 20));
+}
+
+// Wikipedia's sprite (2026-12-15): the Wikiquote logo is three rings
+// clipped by a diamond to their right halves; drawn unclipped, the
+// whole rings showed and the logo looked bigger and cut off.
+test "svg: clip paths clip, through a transform and a use, nested" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40" height="40">
+        \\  <defs><clipPath id="left"><rect width="20" height="40"/></clipPath>
+        \\  <rect id="top" width="40" height="10"/><clipPath id="t"><use xlink:href="#top"/></clipPath></defs>
+        \\  <g clip-path="url(#left)"><rect width="40" height="20" fill="red"/></g>
+        \\  <g transform="translate(0,20)" style="clip-path: url(#left)"><g clip-path="url(#t)"><rect width="40" height="20" fill="blue"/></g></g>
+        \\</svg>
+    ;
+    const img = try render(a, src, 1);
+    // The left half of the red rect, nothing of its right.
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixel(img, 5, 5));
+    try std.testing.expectEqual(@as(u8, 0), pixel(img, 30, 5)[3]);
+    // The blue one under both clips, in its own (translated) space: the
+    // top-left quarter of it only.
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, pixel(img, 5, 25));
+    try std.testing.expectEqual(@as(u8, 0), pixel(img, 30, 25)[3]);
+    try std.testing.expectEqual(@as(u8, 0), pixel(img, 5, 35)[3]);
 }

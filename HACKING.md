@@ -948,7 +948,10 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   `zig-out/webshot-cache`; `WEBSHOT_DUMP=needle` prints box subtrees by
   id/class, `WEBSHOT_FRAG=text` the fragments holding a string,
   `WEBSHOT_AT=x,y` / `WEBSHOT_BOX=n` what is at a point or above a box;
-  `WEBSHOT_PAGE=1` reproduces the page domain's memory limits. The
+  `WEBSHOT_PAGE=1` reproduces the page domain's memory limits;
+  `WEBSHOT_DARK=1` is the dark appearance, `WEBSHOT_VH` the viewport's
+  height, and `WEBSHOT_CLICK=x,y` (with `WEBSHOT_SCRIPTS=1`) clicks
+  where the user did and names the element the hit test gave. The
   reference is headless Chrome with the page's User-Agent:
   `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   --headless=new --window-size=W,H --user-agent="Mozilla/5.0 (moss; aarch64) Moss/0.1"

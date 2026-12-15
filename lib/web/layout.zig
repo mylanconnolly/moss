@@ -44,6 +44,9 @@ pub const Font = struct {
     /// The computed `font-family` list, first choice first: a provider
     /// with faces of its own (`@font-face`) picks by name.
     families: []const []const u8 = &.{},
+    /// How opaque the text draws (the colour's alpha, 0-255): what a
+    /// glyph covers is blended by this much. A measure ignores it.
+    alpha: u8 = 255,
 };
 
 /// A picture the page has for an element: its pixels, RGBA rows of `w`.
@@ -142,6 +145,8 @@ pub const FixedFonts = struct {
     }
 
     fn drw(_: *anyopaque, canvas: *const ui.Canvas, font: Font, x: f64, baseline: f64, text: []const u8, color: u32) void {
+        // Cells are solid: half opaque or more draws.
+        if (font.alpha < 128) return;
         const cw = cellW(font);
         const asc = @round(font.size * 0.8);
         const top = baseline - asc;
@@ -860,6 +865,9 @@ fn placeFloat(l: *Layout, id: BoxId, bfc: *const Bfc, cb_x: f64, cb_w: f64, y_st
     for (l.floats.items) |f| if (f.bfc == bfc.root) {
         y = @max(y, f.y);
     };
+    // Its own `clear`: below the earlier floats it names (CSS 2.1
+    // §9.5.2; Wikipedia's footer stacks its two sidebars this way).
+    if (b.style.clear != .none) y = clearY(l, bfc, b.style.clear, y);
     while (true) {
         const bounds = floatBounds(l, bfc, y, y + @max(outer_h, 1), cb_x, cb_x + cb_w);
         if (bounds.right - bounds.left >= outer_w or nextFloatEdge(l, bfc, y) == null) {
@@ -4211,6 +4219,7 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
             if (f.dead or !(x >= f.x and x < f.x + f.w)) continue;
             const yy = (if (inFixed(l, f.box)) y - scroll_y else y) - flowOffset(l, f.box, scroll_y);
             if (!(yy >= f.y and yy < f.y + f.h)) continue;
+            if (!hittable(l, f.box, x, y, scroll_y)) continue;
             const depth = boxDepth(l, f.box);
             if (best == null or depth >= best_depth) {
                 best = f.box;
@@ -4229,6 +4238,7 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
             const id: BoxId = @intCast(base + k);
             const yy = (if (inFixed(l, id)) y - scroll_y else y) - flowOffset(l, id, scroll_y);
             if (!(yy >= b.y and yy < b.y + b.h)) continue;
+            if (!hittable(l, id, x, y, scroll_y)) continue;
             const depth = boxDepth(l, id);
             if (best == null or depth >= best_depth) {
                 best = id;
@@ -4243,6 +4253,44 @@ pub fn hitTest(l: *const Layout, x: f64, y: f64, scroll_y: f64) ?NodeId {
         b = l.get(p);
     }
     return b.node;
+}
+
+/// Whether the pointer can hit a box at a point already inside it: not
+/// when it is invisible (`visibility: hidden` takes it from hit testing
+/// as from painting — CSS 2.1 §11.2, and its text with it), nor where an
+/// ancestor that clips its overflow hides it (CSS Overflow 3 §3: the
+/// clipped part is not there to hit). An absolutely positioned box
+/// escapes the clips between it and its containing block, a fixed one
+/// every clip; the painter clips the same way.
+fn hittable(l: *const Layout, id: BoxId, x: f64, y: f64, scroll_y: f64) bool {
+    const b0 = l.get(id);
+    if (b0.style.visibility != .visible) return false;
+    // Above an absolute box, only a positioned ancestor clips it, and
+    // that one ends the escape (it is the containing block).
+    var escaping = b0.style.position == .absolute;
+    if (b0.style.position == .fixed) return true;
+    var cur = b0.parent;
+    while (cur) |c| : (cur = l.get(c).parent) {
+        const a = l.get(c);
+        if (escaping) {
+            if (a.style.position == .static) continue;
+            escaping = false;
+        }
+        if (clipsOverflow(a)) {
+            const ox = a.style.overflow_x;
+            const oy = a.style.overflow_y;
+            const clip_x = ox != .visible or (oy != .visible and oy != .clip);
+            const clip_y = oy != .visible or (ox != .visible and ox != .clip);
+            const yy = (if (inFixed(l, c)) y - scroll_y else y) - flowOffset(l, c, scroll_y);
+            const x0 = a.x + a.border[3];
+            const y0 = a.y + a.border[0];
+            if (clip_x and !(x >= x0 and x < x0 + a.w - a.border[1] - a.border[3])) return false;
+            if (clip_y and !(yy >= y0 and yy < y0 + a.h - a.border[0] - a.border[2])) return false;
+        }
+        if (a.style.position == .absolute) escaping = true;
+        if (a.style.position == .fixed) return true;
+    }
+    return true;
 }
 
 fn boxDepth(l: *const Layout, id: BoxId) usize {
@@ -4270,6 +4318,51 @@ test "layout: hit test finds the link under a point" {
     try std.testing.expect(doc.isHtml(before, "p"));
     const above = hitTest(l, 5, 10, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expect(doc.isHtml(above, "div"));
+}
+
+// Wikipedia's portal on the board (2026-12-15): the language list the
+// "Read Wikipedia in your language" button opens is `visibility: hidden`
+// in a `max-height: 0; overflow: hidden` box; its links, deeper than the
+// button, took the pointer over the button's lower half (so the click
+// never reached it) and over the app block below.
+test "layout: hit testing skips what visibility hides and overflow clips" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<body style='margin:0;font-size:16px;line-height:20px'><p id=t style='margin:0;height:20px'>under</p><div style='height:0;overflow:hidden'><a href=x style='display:block;height:40px'>clipped</a></div><p id=u style='margin:0;height:20px'>below</p><div style='visibility:hidden;margin-top:-20px'><a href=y style='display:block;height:20px'>hidden</a><b id=v style='visibility:visible'>v</b></div><div style='position:relative;height:0;overflow:hidden'><div style='height:0'><a href=z style='position:absolute;top:0;left:0;height:40px;width:40px'>abs</a></div></div><div style='height:0;overflow:hidden'><div style='height:0'><a href=w style='position:absolute;top:100px;left:0;height:40px;width:40px'>out</a></div></div>", 400);
+    const doc = l.doc;
+    // The clipped link and the hidden one lie over the second paragraph.
+    const hit = hitTest(l, 5, 30, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(doc.isHtml(hit, "p"));
+    try std.testing.expectEqualStrings("u", doc.getAttr(hit, "id").?);
+    // A visible child of a hidden box is hit.
+    const vis = hitTest(l, 2, 50, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(doc.isHtml(vis, "b"));
+    // Below the clipping box: nothing of the link that overflows it.
+    if (hitTest(l, 5, 75, 0)) |below| try std.testing.expect(!doc.isHtml(below, "a"));
+    // An absolute box escapes a clip between it and its containing block
+    // (the initial one, here) but not its positioned container's.
+    const out = hitTest(l, 5, 110, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(doc.isHtml(out, "a"));
+}
+
+// Wikipedia's portal footer (2026-12-15): two `float: left; clear: left;
+// width: 35%` sidebars and an `inline-block` nav 65% wide. The second
+// float ignored its `clear`, sat beside the first, and pushed the nav
+// to start at 70% and run off the page.
+test "layout: a float's clear puts it below the earlier floats" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'><div style='width:400px'><div id=a style='float:left;clear:left;width:35%;height:50px'></div><div id=b style='float:left;clear:left;width:35%;height:30px;margin-top:5px'></div><nav id=n style='display:inline-block;width:65%;height:10px'></nav><div id=r style='float:right;width:10px;height:5px'></div><div id=c style='float:right;clear:both;width:10px;height:5px'></div></div>", 400);
+    const doc = l.doc;
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, doc, "#b").x);
+    try std.testing.expectEqual(@as(f64, 55), boxOf(l, doc, "#b").y);
+    // The nav beside them, on the first line.
+    try std.testing.expectEqual(@as(f64, 140), boxOf(l, doc, "#n").x);
+    try std.testing.expect(boxOf(l, doc, "#n").y < 20);
+    // `clear: both` clears the left floats as well.
+    try std.testing.expectEqual(@as(f64, 85), boxOf(l, doc, "#c").y);
 }
 
 /// A stand-in picture provider: every `img` is a `w`×`h` bitmap.

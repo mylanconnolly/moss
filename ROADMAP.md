@@ -2305,6 +2305,28 @@ not fix, each verified by reading:
   lines on Wikipedia's main page at 1880×980 are the evidence to take
   next.
 
+- **Web engine residuals from Wikipedia's portal (2026-12-15; DESIGN,
+  "Wikipedia's portal, lower half").** Fixed that round: positioned
+  inlines in the layer, `outline`, a float's `clear`, transparent text,
+  SVG clip paths, hit testing past `visibility` and overflow clips.
+  Still open, each seen on that page: `::before`/`::after` generated
+  content (parsed, matching nothing — every clearfix fails, so floats
+  hang out of their containers); CSS `filter` (the dark sheet's
+  `filter: url(data:…#filter)` inverts the wordmark and the Wikimedia
+  logo; they stay black); multi-column layout (`column-width`: the
+  opened language list is one long column); a hit test by box depth
+  rather than paint order, with no `pointer-events` and no transforms;
+  `objectBoundingBox` clip paths in `lib/svg`; transitions of
+  `visibility` (it switches at once, so a collapsing list vanishes
+  before its height animates) and of the outline; dotted and dashed
+  outlines draw solid. And no face covers Arabic script: the portal's
+  فارسی (Persian) link shows as boxes — a face to ship with the shaper
+  the complex-scripts deferral (below, "Not in this arc") waits for.
+  Unresolved: the board still showed en.wikipedia.org's Main Page off
+  its centred column after 6182453, and the host does not reproduce it
+  under any viewport, zoom, appearance or script setting tried (DESIGN,
+  same entry); it wants the Pi's screendump and log, or today's page.
+
 - **A web browser** (arc planned 2026-09-18; the decision row "The web"
   in the table above). The next application, and the largest arc here:
   an engine that powers the shell (`fetch` a site, parse it, pull the

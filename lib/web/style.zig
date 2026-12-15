@@ -237,6 +237,12 @@ pub const Computed = struct {
     border_style: [4]BorderStyle = .{ .none, .none, .none, .none },
     border_color: [4]?Color = .{ null, null, null, null }, // null: currentcolor
     inset: [4]LengthAuto = .{ .auto, .auto, .auto, .auto }, // top right bottom left
+    /// The outline (CSS UI 4 §4): a line around the border box, outside
+    /// it by `outline_offset`, taking no room. `auto` draws as solid.
+    outline_width: f64 = 3,
+    outline_style: BorderStyle = .none,
+    outline_color: ?Color = null, // null: currentcolor (and `invert`)
+    outline_offset: f64 = 0,
     color: Color = Color.rgb(0, 0, 0),
     background_color: Color = Color.transparent,
     font_size: f64 = 16,
@@ -359,6 +365,14 @@ pub const Computed = struct {
         };
     }
 
+    /// The outline's used width: zero unless its style draws.
+    pub fn outlineWidth(c: *const Computed) f64 {
+        return switch (c.outline_style) {
+            .none, .hidden => 0,
+            else => c.outline_width,
+        };
+    }
+
     pub fn borderColor(c: *const Computed, side: usize) Color {
         return c.border_color[side] orelse c.color;
     }
@@ -405,6 +419,10 @@ pub const Prop = enum {
     border_right_color,
     border_bottom_color,
     border_left_color,
+    outline_width,
+    outline_style,
+    outline_color,
+    outline_offset,
     top,
     right,
     bottom,
@@ -1306,6 +1324,10 @@ fn expand(a: std.mem.Allocator, d: css.Declaration, decls: *std.ArrayList(Declar
     const one_side = [_]struct { n: []const u8, side: usize }{ .{ .n = "border-top", .side = 0 }, .{ .n = "border-right", .side = 1 }, .{ .n = "border-bottom", .side = 2 }, .{ .n = "border-left", .side = 3 } };
     if (eq(name, "border")) {
         try expandBorder(a, vals, &.{ 0, 1, 2, 3 }, d.important, decls);
+        return;
+    }
+    if (eq(name, "outline")) {
+        try expandOutline(a, vals, d.important, decls);
         return;
     }
     for (one_side) |os| if (eq(name, os.n)) {
@@ -2616,6 +2638,27 @@ fn expandBorder(a: std.mem.Allocator, vals: []const css.Value, which: []const us
     }
 }
 
+/// `outline: [width] [style] [color]`, any order; what it does not
+/// mention is reset.
+fn expandOutline(a: std.mem.Allocator, vals: []const css.Value, important: bool, decls: *std.ArrayList(Declaration)) Error!void {
+    const props = [_]Prop{ .outline_width, .outline_style, .outline_color };
+    if (wideKeyword(vals) != null) {
+        for (props) |p| try push(a, decls, p, vals, important);
+        return;
+    }
+    var got: [3]?css.Value = .{ null, null, null };
+    for (vals) |v| {
+        if (got[1] == null and outlineStyleOf(v) != null) {
+            got[1] = v;
+        } else if (got[2] == null and (color.parseValue(v) != null or (ident(v) != null and std.ascii.eqlIgnoreCase(ident(v).?, "invert")))) {
+            got[2] = v;
+        } else if (got[0] == null and borderWidthOf(v, 16, .{ .width = 0, .height = 0 }) != null) {
+            got[0] = v;
+        } else return;
+    }
+    for (props, got) |p, g| try push(a, decls, p, if (g) |v| try single(a, v) else &.{}, important);
+}
+
 /// `font: [style] [weight] size[/line-height] family`.
 fn expandFont(a: std.mem.Allocator, vals: []const css.Value, important: bool, decls: *std.ArrayList(Declaration)) Error!void {
     if (wideKeyword(vals) != null) {
@@ -2762,6 +2805,9 @@ pub fn propertyText(c: *const Computed, name: []const u8, buf: []u8) ?[]const u8
     if (std.mem.startsWith(u8, name, "border-") and std.mem.endsWith(u8, name, "-style")) {
         if (P.side(name[0 .. name.len - "-style".len], "border-")) |i| return @tagName(c.border_style[i]);
     }
+    if (eq(u8, name, "outline-width")) return P.px(a, c.outlineWidth());
+    if (eq(u8, name, "outline-style")) return @tagName(c.outline_style);
+    if (eq(u8, name, "outline-offset")) return P.px(a, c.outline_offset);
     if (eq(u8, name, "top")) return P.lengthAuto(a, c.inset[0]);
     if (eq(u8, name, "right")) return P.lengthAuto(a, c.inset[1]);
     if (eq(u8, name, "bottom")) return P.lengthAuto(a, c.inset[2]);
@@ -3582,6 +3628,10 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         .border_top_width, .border_right_width, .border_bottom_width, .border_left_width => out.border_width[sideOf(p)] = from.border_width[sideOf(p)],
         .border_top_style, .border_right_style, .border_bottom_style, .border_left_style => out.border_style[sideOf(p)] = from.border_style[sideOf(p)],
         .border_top_color, .border_right_color, .border_bottom_color, .border_left_color => out.border_color[sideOf(p)] = from.border_color[sideOf(p)],
+        .outline_width => out.outline_width = from.outline_width,
+        .outline_style => out.outline_style = from.outline_style,
+        .outline_color => out.outline_color = from.outline_color,
+        .outline_offset => out.outline_offset = from.outline_offset,
         .top, .right, .bottom, .left => out.inset[sideOf(p)] = from.inset[sideOf(p)],
         .color => out.color = from.color,
         .background_color => out.background_color = from.background_color,
@@ -3926,6 +3976,14 @@ fn borderStyleOf(v: css.Value) ?BorderStyle {
     return keyword(BorderStyle, v);
 }
 
+/// An outline's style: a border's, less `hidden`, and `auto` (the
+/// user agent's own, drawn solid here).
+fn outlineStyleOf(v: css.Value) ?BorderStyle {
+    if (ident(v)) |w| if (std.ascii.eqlIgnoreCase(w, "auto")) return .solid;
+    const bs = keyword(BorderStyle, v) orelse return null;
+    return if (bs == .hidden) null else bs;
+}
+
 const font_size_keywords = [_]struct { n: []const u8, px: f64 }{ .{ .n = "xx-small", .px = 9 }, .{ .n = "x-small", .px = 10 }, .{ .n = "small", .px = 13 }, .{ .n = "medium", .px = 16 }, .{ .n = "large", .px = 18 }, .{ .n = "x-large", .px = 24 }, .{ .n = "xx-large", .px = 32 }, .{ .n = "xxx-large", .px = 48 } };
 
 /// Apply component values to a property; `error.Invalid` leaves `out`
@@ -4174,6 +4232,13 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
             .current => null,
         },
         .top, .right, .bottom, .left => out.inset[sideOf(p)] = lengthAuto(v, font_size, env) orelse return error.Invalid,
+        .outline_width => out.outline_width = borderWidthOf(v, font_size, env) orelse return error.Invalid,
+        .outline_style => out.outline_style = outlineStyleOf(v) orelse return error.Invalid,
+        .outline_color => out.outline_color = if (ident(v) != null and std.ascii.eqlIgnoreCase(ident(v).?, "invert")) null else switch (color.parseValue(v) orelse return error.Invalid) {
+            .color => |c| c,
+            .current => null,
+        },
+        .outline_offset => out.outline_offset = lengthPx(v, font_size, env) orelse return error.Invalid,
         .color => out.color = switch (color.parseValue(v) orelse return error.Invalid) {
             .color => |c| c,
             .current => parent.color,
