@@ -2,5 +2,8 @@
 # 3) and stays up, so the caller on node 2 can look it up and call it
 # across the wire. Holds a spawner (to run the worker), the fabric (to
 # publish), and a view + store (to stage the worker's image).
-{ image: mshrun, script: scripts/svc-pub.msh, grant: [log, spawner, bootfs], budget: { user: 20mb }, profiles: [flogin],
+# 24 MB: its own mshrun image and the worker's, each charged whole at
+# spawn (about 10.3 MB each on x86_64 since 2026-12-15); 20 MB fitted
+# two only while the image stayed under 10.2 MB.
+{ image: mshrun, script: scripts/svc-pub.msh, grant: [log, spawner, bootfs], budget: { user: 24mb }, profiles: [flogin],
   give: [{ tag: view, fs: "", ro: false }, { tag: store, fs: img, ro: true }, { tag: fabric, unit: fabsvc }] }

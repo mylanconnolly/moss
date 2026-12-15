@@ -600,9 +600,10 @@ const FieldBuf = struct {
     secret: bool = false,
     /// `align: "end"`: the text sits at the right end (`paint.fieldShift`).
     end: bool = false,
-    /// Made this render: the view's `caret` and `select` place the
-    /// caret once, on the field's first sight, and never again.
-    fresh: bool = true,
+    /// Seen by a render already: the view's `caret` and `select` place
+    /// the caret once, on the field's first sight, and never again.
+    /// (False is the new field, so a cleared FieldBuf is all zeroes.)
+    placed: bool = false,
     /// `follow: true`: the hash of the view's `value` the field last
     /// took, and of its text then or as the app last saw it in an
     /// event's `fields` (`commitFields`). Text still hashing to `seen` is
@@ -610,11 +611,23 @@ const FieldBuf = struct {
     taken: u64 = 0,
     seen: u64 = 0,
 };
-var field_bufs: [max_fields]FieldBuf = @splat(.{});
+// All zeroes, and cleared by `clearField`'s memset, never by assigning
+// a FieldBuf: the sixteen are 330 KB since a field holds a URL
+// (2026-12-15), and a `.{}` whose defaults are not all zero put them in
+// every mshrun's loaded data, with a template of one (and of all
+// sixteen, in resetFields) in its constants beside: 510 KB more image
+// for every script, GUI or not. A spawn is charged its image, and the
+// `flogin` drill's svc-pub (20 MB, a 12 MB child) no longer fitted.
+// Zero-filled they are pages nobody is charged for until a field is
+// used.
+var field_bufs: [max_fields]FieldBuf = std.mem.zeroes([max_fields]FieldBuf);
+fn clearField(f: *FieldBuf) void {
+    @memset(std.mem.asBytes(f), 0);
+}
 
 fn resetFields() void {
     for (&field_bufs) |*f| if (f.used and f.secret) wipeField(f);
-    field_bufs = @splat(.{});
+    for (&field_bufs) |*f| if (f.used) clearField(f);
     field_drag = null;
 }
 
@@ -625,8 +638,7 @@ fn resetFields() void {
 /// earlier attempt's text stayed in its buffer, and in every event's
 /// `fields`, for as long as the window was up.
 fn wipeField(f: *FieldBuf) void {
-    @memset(&f.edit.buf, 0);
-    f.* = .{};
+    clearField(f);
 }
 fn sweepSecretFields() void {
     for (&field_bufs) |*f| if (f.used and f.secret and f.last_seen != render_serial) wipeField(f);
@@ -656,7 +668,9 @@ fn fieldFor(id: []const u8, seed: []const u8) *FieldBuf {
         return &field_bufs[0];
     };
     const f = slot.?;
-    f.* = .{ .used = true, .last_seen = render_serial };
+    clearField(f);
+    f.used = true;
+    f.last_seen = render_serial;
     f.id_len = @min(id.len, f.id.len);
     @memcpy(f.id[0..f.id_len], id[0..f.id_len]);
     f.edit.seed(seed);
@@ -2245,8 +2259,8 @@ fn drawField(rec: mshl.Record, x: usize, y: usize, avail_w: usize) Size {
     const bh = lineOf(R_UI) + 2 * fpy;
     fb.secret = boolField(rec, "secret", false);
     fb.end = std.mem.eql(u8, strField(rec, "align"), "end");
-    if (fb.fresh) {
-        fb.fresh = false;
+    if (!fb.placed) {
+        fb.placed = true;
         seedCaret(&fb.edit, rec);
         if (boolField(rec, "autofocus", false) and !focus_suppressed) autofocus_id = id;
     } else if (boolField(rec, "follow", false)) {
@@ -2628,14 +2642,14 @@ fn listClick(id: []const u8, x: usize, screen_y: usize) ListClick {
 /// without the script counting bytes.
 fn mkEvent(it: *mshl.Interp, id: []const u8) mshl.Error!Value {
     var nf: usize = 0;
-    for (field_bufs) |f| {
+    for (&field_bufs) |*f| {
         if (f.used) nf += 1;
     }
     const fkeys = try it.arena.alloc([]const u8, nf);
     const fvals = try it.arena.alloc(Value, nf);
     const cvals = try it.arena.alloc(Value, nf);
     var i: usize = 0;
-    for (field_bufs) |f| {
+    for (&field_bufs) |*f| {
         if (!f.used) continue;
         const ed = &f.edit;
         const text = ed.buf[0..ed.len];
