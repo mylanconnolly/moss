@@ -744,7 +744,10 @@ fn defaultJobs() u16 {
 
 /// The host's one-minute load average, 0 where it cannot be read.
 fn hostLoad() f64 {
-    const text = cwd.readFileAlloc(io, "/proc/loadavg", gpa, .limited(256)) catch return 0;
+    // By `readGrowing`: /proc files say they are 0 bytes long, and std's
+    // whole-file read believed it (the load read as 0, and every run took
+    // eight).
+    const text = readGrowing("/proc/loadavg", 256) orelse return 0;
     // The greater of the one- and five-minute averages: builds beside a
     // gate come in bursts, and a gate that started in a lull took eight
     // (2026-12-15: load 7 then, 20 over the five minutes before).
@@ -9609,6 +9612,9 @@ fn nodevmDrive(spec: Spec, log_path: []const u8, polls: *u64) !bool {
     const row = nodeRow(readLog(log_path), "2") orelse return sfail(spec, log_path, "the table never said which row is node 2");
     if (!clickScanout(&q, g[0], g[1] + g[2] * row + g[2] / 2)) return sfail(spec, log_path, "select node 2");
     sleepMs(400);
+    // Waited for: the button comes with the selection's redraw, which a
+    // fixed sleep twice did not outlast on a loaded host (2026-12-15).
+    if (!try waitLogN(log_path, "gui: widget check at", 1, "the Check button never appeared", spec, polls)) return false;
     const check = widgetCenter(readLog(log_path), "check") orelse return sfail(spec, log_path, "no Check button was logged");
     if (!clickScanout(&q, check[0], check[1])) return sfail(spec, log_path, "click Check");
     if (!try waitLogN(log_path, "fab: remote node=2 ok=true", 1, "the guest did not answer the check", spec, polls)) return false;
