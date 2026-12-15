@@ -277,8 +277,9 @@ it back), a magnifier for Find and a plus for a new tab. The glyphs'
 labels are their names for the keyboard and the drills (hover shows
 nothing yet). The address field follows the page: a redirect, a link
 or a form's result shows there as the page reports it, except while
-you are typing in it. Under the title row are the tabs, each with an X
-to close it while there is another; the page starts below them. The
+you are typing in it. With two tabs or more, under the title row are the tabs, each with an X
+to close it, and the page starts below them; with one tab there is no
+such bar and the page starts under the title row. The
 row keeps a stretch beside the address field free to drag the window
 by; when it is short (larger text, a narrow window) the bookmark
 glyphs, the Site glyph and the zoom leave it first, and when even the

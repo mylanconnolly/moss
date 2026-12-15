@@ -494,7 +494,8 @@ let final = (gui {
               { kind: "button", id: "newtab", label: "New Tab", icon: "plus", icon_only: true, variant: "quiet" }
             ]) }
         # The tabs are the bar under the title row, edge to edge, each
-        # with its close glyph while there is another to show.
+        # with its close glyph. With one tab there is no bar: the title
+        # row's New Tab glyph (and File > New Tab) brings it.
         let tabs = { kind: "tabs", id: "tabs", bar: true, items: ($state.tabs | map { match $it.title { "" => "New Tab"; _ => $it.title } }), selected: $idx, close: (match $many { true => "closetab"; _ => "" }) }
         # Find is a bar of its own while it is open (the glyph, Cmd F or
         # File > Find…), its field taking the keyboard as it opens; Enter
@@ -537,7 +538,7 @@ let final = (gui {
         # The pages share one gap-less column: a hidden tab's leaf takes no
         # room at all, so the window's height is the shown page's. (`map`
         # yields a table; adding a list makes the list `children` wants.)
-        { kind: "column", gap: 8, header: $toolbar, menus: (browser-menus $state $cur), children: ([$tabs] + $findbar + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $downloads + $status) }
+        { kind: "column", gap: 8, header: $toolbar, menus: (browser-menus $state $cur), children: ((match $many { true => [$tabs]; _ => [] }) + $findbar + $panel + [{ kind: "column", gap: 0, grow: true, children: ([] + $pages) }] + $downloads + $status) }
       })
     # The pages' localStorage: the storage/ folder of this app's view.
     storage: "storage"
