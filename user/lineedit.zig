@@ -20,6 +20,20 @@
 //! Words are runs of anything but a space, as in the desktop's fields.
 //! Output is written once for each batch of keys read (`put`/`flush`).
 //!
+//! The line is UTF-8, and every key that moves or deletes takes a whole
+//! extended grapheme cluster (UAX #29, `lib/grapheme.zig`): a letter and
+//! its accents, a Hangul syllable, an emoji sequence, a flag. Backspace
+//! deletes the cluster before the cursor whole, as fish and reedline do
+//! (readline and zsh take one code point, which leaves a bare base
+//! after a combining accent is "deleted" from the screen's point of
+//! view). The cursor's column is the clusters' cells — 2 for a wide
+//! character or an emoji, 1 otherwise — the same arithmetic the
+//! Terminal draws with, and what a terminal emulator on a serial line
+//! does under UAX #11, so the redraw's `CSI n D` lands where the cursor
+//! is. Bytes arriving from the terminal are decoded as a stream: a
+//! character split across reads is whole when it lands, and a byte that
+//! is not UTF-8 becomes U+FFFD, never a broken line.
+//!
 //! History is text: the lines, oldest first, each ended by a newline,
 //! in a fixed buffer whose oldest lines make room for new ones. That
 //! is also what a host keeps between sessions: `history()` after a
@@ -60,6 +74,9 @@ pub const Io = struct {
 
 pub const Editor = struct {
     io: Io,
+    /// The UTF-8 decoder over the keys read (a character may arrive in
+    /// pieces).
+    dec: grapheme.Stream = .{},
     prompt: []const u8,
     buf: [max_line]u8 = undefined,
     len: usize = 0,
@@ -207,16 +224,10 @@ pub const Editor = struct {
                     // `CSI 1;5C` is Ctrl-Right, `CSI 1;3C` Alt-Right: a word.
                     'C' => if (e.csi_arg == 5 or e.csi_arg == 3) {
                         e.moveTo(wordRight(e.buf[0..e.len], e.cursor));
-                    } else if (e.cursor < e.len) {
-                        e.cursor += 1;
-                        e.put("\x1b[C");
-                    },
+                    } else e.stepRight(),
                     'D' => if (e.csi_arg == 5 or e.csi_arg == 3) {
                         e.moveTo(wordLeft(e.buf[0..e.len], e.cursor));
-                    } else if (e.cursor > 0) {
-                        e.cursor -= 1;
-                        e.put("\x1b[D");
-                    },
+                    } else e.stepLeft(),
                     'H' => e.home(),
                     'F' => e.end(),
                     '~' => switch (e.csi_arg) {
@@ -239,9 +250,8 @@ pub const Editor = struct {
                 0x12, 0x0e => e.searchMove(true),
                 0x10 => e.searchMove(false),
                 0x7f, 0x08 => if (e.query_len > 0) {
-                    e.query_len -= 1;
-                    // A whole character, not a byte of one.
-                    while (e.query_len > 0 and e.query[e.query_len] & 0xc0 == 0x80) e.query_len -= 1;
+                    // A whole cluster, not a byte of one.
+                    e.query_len = grapheme.prevStart(e.query[0..e.query_len], e.query_len);
                     e.searchFind();
                 },
                 0x15 => {
@@ -262,19 +272,13 @@ pub const Editor = struct {
             0x1b => e.esc = .esc,
             0x12 => e.searchBegin(),
             0x7f, 0x08 => if (e.cursor > 0) {
-                e.cursor -= 1;
+                e.cursor = e.clusterStart();
                 e.deleteAt();
             },
             0x01 => e.home(),
             0x05 => e.end(),
-            0x02 => if (e.cursor > 0) {
-                e.cursor -= 1;
-                e.put("\x1b[D");
-            },
-            0x06 => if (e.cursor < e.len) {
-                e.cursor += 1;
-                e.put("\x1b[C");
-            },
+            0x02 => e.stepLeft(),
+            0x06 => e.stepRight(),
             0x0b => e.cut(e.cursor, e.len), // ctrl-k: to the end
             0x15 => e.cut(0, e.cursor), // ctrl-u: to the start
             0x17 => e.cut(wordLeft(e.buf[0..e.len], e.cursor), e.cursor), // ctrl-w: the word before
@@ -289,33 +293,87 @@ pub const Editor = struct {
                 e.redraw();
             },
             0x09 => e.complete(),
-            // Printable ASCII, and every byte of a UTF-8 sequence.
-            else => if ((c >= 0x20 and c < 0x7f) or c >= 0x80) e.insert(c),
+            // Printable ASCII; the bytes of a character beyond it are
+            // gathered until it is whole.
+            else => if (c >= 0x20 and c < 0x7f) {
+                e.insert(&.{c});
+            } else if (c >= 0x80) {
+                var cps: [2]u21 = undefined;
+                for (cps[0..e.dec.feed(c, &cps)]) |cp| {
+                    var enc: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &enc) catch continue;
+                    e.insert(enc[0..n]);
+                }
+            },
         }
         return .none;
     }
 
-    fn insert(e: *Editor, c: u8) void {
-        if (e.len == max_line) return;
-        var i = e.len;
-        while (i > e.cursor) : (i -= 1) e.buf[i] = e.buf[i - 1];
-        e.buf[e.cursor] = c;
-        e.len += 1;
-        e.cursor += 1;
-        if (e.cursor == e.len) {
-            e.put(&[_]u8{c});
-        } else e.redraw();
+    /// Put `text` (one character's bytes, or ASCII) at the cursor. At the
+    /// end of the line it is echoed as it is (a mark joins the cluster
+    /// on screen as in the line); inside, the line is redrawn and the
+    /// cursor stays after what was typed, at a cluster's edge.
+    fn insert(e: *Editor, text: []const u8) void {
+        if (e.len + text.len > max_line) return;
+        const at_end = e.cursor == e.len;
+        std.mem.copyBackwards(u8, e.buf[e.cursor + text.len .. e.len + text.len], e.buf[e.cursor..e.len]);
+        @memcpy(e.buf[e.cursor..][0..text.len], text);
+        e.len += text.len;
+        e.cursor += text.len;
+        if (at_end) {
+            e.put(text);
+        } else {
+            e.cursor = grapheme.snapForward(e.buf[0..e.len], e.cursor);
+            e.redraw();
+        }
     }
 
+    /// Delete the cluster under the cursor.
     fn deleteAt(e: *Editor) void {
         if (e.cursor >= e.len) return;
-        for (e.cursor..e.len - 1) |i| e.buf[i] = e.buf[i + 1];
-        e.len -= 1;
+        const n = grapheme.next(e.buf[0..e.len], e.cursor).len;
+        std.mem.copyForwards(u8, e.buf[e.cursor..], e.buf[e.cursor + n .. e.len]);
+        e.len -= n;
         e.redraw();
     }
 
-    /// Cut [lo, hi) into the kill buffer and redraw.
-    fn cut(e: *Editor, lo: usize, hi: usize) void {
+    /// The cluster before the cursor, and the one after it: where Left
+    /// and Right go.
+    fn clusterStart(e: *const Editor) usize {
+        return grapheme.prevStart(e.buf[0..e.len], e.cursor);
+    }
+    fn clusterEnd(e: *const Editor) usize {
+        return e.cursor + grapheme.next(e.buf[0..e.len], e.cursor).len;
+    }
+
+    /// Move a cluster left or right, telling the terminal by its cells.
+    fn stepLeft(e: *Editor) void {
+        if (e.cursor == 0) return;
+        const to = e.clusterStart();
+        const w = grapheme.width(e.buf[to..e.cursor]);
+        e.cursor = to;
+        e.moveCells(w, 'D');
+    }
+    fn stepRight(e: *Editor) void {
+        if (e.cursor >= e.len) return;
+        const to = e.clusterEnd();
+        const w = grapheme.width(e.buf[e.cursor..to]);
+        e.cursor = to;
+        e.moveCells(w, 'C');
+    }
+    fn moveCells(e: *Editor, w: usize, final: u8) void {
+        if (w == 0) return;
+        if (w == 1) return e.put(if (final == 'C') "\x1b[C" else "\x1b[D");
+        var seq: [16]u8 = undefined;
+        e.put(seq[0..fmtCsi(&seq, w, final)]);
+    }
+
+    /// Cut [lo, hi) into the kill buffer and redraw. The ends are taken
+    /// to clusters' edges (a word's edge after a space is one, unless a
+    /// mark sits on that space).
+    fn cut(e: *Editor, lo_at: usize, hi_at: usize) void {
+        const lo = grapheme.snapBack(e.buf[0..e.len], lo_at);
+        const hi = grapheme.snapForward(e.buf[0..e.len], hi_at);
         if (hi <= lo) return;
         e.kill_len = hi - lo;
         @memcpy(e.kill[0..e.kill_len], e.buf[lo..hi]);
@@ -334,7 +392,8 @@ pub const Editor = struct {
         e.redraw();
     }
 
-    fn moveTo(e: *Editor, at: usize) void {
+    fn moveTo(e: *Editor, to: usize) void {
+        const at = if (to < e.cursor) grapheme.snapBack(e.buf[0..e.len], to) else grapheme.snapForward(e.buf[0..e.len], to);
         if (at == e.cursor) return;
         e.cursor = at;
         e.redraw();
@@ -356,9 +415,11 @@ pub const Editor = struct {
         e.put(e.prompt);
         e.put(e.buf[0..e.len]);
         e.put("\x1b[K");
-        if (e.cursor < e.len) {
+        // Back from the end by the cells after the cursor.
+        const back = grapheme.width(e.buf[e.cursor..e.len]);
+        if (back > 0) {
             var seq: [16]u8 = undefined;
-            const n = fmtCsi(&seq, e.len - e.cursor, 'D');
+            const n = fmtCsi(&seq, back, 'D');
             e.put(seq[0..n]);
         }
     }
@@ -578,12 +639,12 @@ pub const Editor = struct {
                 lines += 1;
             }
             e.put(if (i == e.sel) "> " else "  ");
-            e.put(cutTo(e.entry(s), e.cols - 3));
+            e.put(grapheme.prefixFitting(e.entry(s), e.cols - 3));
         }
         var seq: [16]u8 = undefined;
         e.put(seq[0..fmtCsi(&seq, lines, 'A')]);
         e.put("\r");
-        e.put(seq[0..fmtCsi(&seq, search_prompt.len + chars(q), 'C')]);
+        e.put(seq[0..fmtCsi(&seq, search_prompt.len + grapheme.width(q), 'C')]);
     }
 
     // --------------------------------------------------------- completion
@@ -618,7 +679,7 @@ pub const Editor = struct {
         }
         if (n == 1) {
             const last = cands[0][lens[0] - 1];
-            if (last != '/') e.insert(' ');
+            if (last != '/') e.insert(" ");
             return;
         }
         // Ambiguous: show the candidates, then repaint the line.
@@ -672,26 +733,6 @@ pub fn killRight(text: []const u8, at: usize) usize {
     return p;
 }
 
-/// Characters in UTF-8 text (what a terminal's cursor moves by).
-fn chars(text: []const u8) usize {
-    var n: usize = 0;
-    for (text) |c| {
-        if (c & 0xc0 != 0x80) n += 1;
-    }
-    return n;
-}
-
-/// The first `max` characters of `text`.
-fn cutTo(text: []const u8, max: usize) []const u8 {
-    var n: usize = 0;
-    for (text, 0..) |c, i| {
-        if (c & 0xc0 == 0x80) continue;
-        if (n == max) return text[0..i];
-        n += 1;
-    }
-    return text;
-}
-
 fn lower(c: u8) u8 {
     return if (c >= 'A' and c <= 'Z') c + 32 else c;
 }
@@ -742,6 +783,7 @@ fn eql(a: []const u8, b: []const u8) bool {
 // ---------------------------------------------------------------- tests
 
 const std = @import("std");
+const grapheme = @import("mosslib").grapheme;
 
 /// A terminal for the tests: keys to be read, and what was written.
 const Fake = struct {
@@ -945,4 +987,44 @@ test "a key's drawing is one write: the search list is not dozens" {
     _ = e.readLine(&b);
     // A write per key read (Fake gives one byte a read), never more.
     try std.testing.expect(Count.writes <= f.keys.len + 1);
+}
+
+test "the line by clusters: wide and combining text, moved over, deleted, and the cursor's cells" {
+    var f: Fake = .{};
+    var e = f.editor();
+    var b: [max_line]u8 = undefined;
+    // "a한e\u{301}b": Left twice crosses b, then é (two code points) whole.
+    try std.testing.expectEqualStrings("a\xed\x95\x9cXe\xcc\x81b", f.line(&e, "a\xed\x95\x9ce\xcc\x81b\x1b[D\x1b[DX\r", &b));
+    // Backspace takes é whole; then the wide 한, whose redraw backs up by
+    // cells: the 1 cell of "b" after the cursor.
+    try std.testing.expectEqualStrings("ab", f.line(&e, "a\xed\x95\x9ce\xcc\x81b\x1b[D\x7f\x7f\r", &b));
+    try std.testing.expect(f.wrote("\r> ab\x1b[K\x1b[1D"));
+    // Moving left over a wide character tells the terminal two cells.
+    _ = f.line(&e, "\xe4\xbd\xa0\x1b[D\r", &b);
+    try std.testing.expect(f.wrote("\x1b[2D"));
+    // Inserting before a wide character redraws and backs up two cells.
+    try std.testing.expectEqualStrings("x\xe4\xbd\xa0", f.line(&e, "\xe4\xbd\xa0\x01x\r", &b));
+    try std.testing.expect(f.wrote("\r> x\xe4\xbd\xa0\x1b[K\x1b[2D"));
+    // A flag (two regional indicators) and a family emoji: one step each.
+    try std.testing.expectEqualStrings("Z\xf0\x9f\x87\xb0\xf0\x9f\x87\xb7", f.line(&e, "\xf0\x9f\x87\xb0\xf0\x9f\x87\xb7\x1b[DZ\r", &b));
+    // Delete under the cursor takes the conjunct क्ष whole.
+    try std.testing.expectEqualStrings("a", f.line(&e, "a\xe0\xa4\x95\xe0\xa5\x8d\xe0\xa4\xb7\x1b[D\x04\r", &b));
+    // A character arriving in pieces is inserted once whole; a byte that
+    // is not UTF-8 becomes U+FFFD.
+    try std.testing.expectEqualStrings("\xef\xbf\xbdx", f.line(&e, "\xffx\r", &b));
+    // Ctrl-W cuts a word of wide text; Ctrl-Y puts it back.
+    try std.testing.expectEqualStrings("echo \xed\x95\x9c\xea\xb5\xad", f.line(&e, "echo \xed\x95\x9c\xea\xb5\xad\x17\x19\r", &b));
+}
+
+test "the search's list is cut by cells, and its cursor counts them" {
+    var f: Fake = .{};
+    var e = f.editor();
+    e.loadHistory("echo \xed\x95\x9c\xea\xb5\xad\xec\x96\xb4\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4\n");
+    var b: [max_line]u8 = undefined;
+    // 23 cells across: 20 after "> ": "echo " is 5, then 7 syllables (14),
+    // and the 8th would make 21.
+    _ = f.line(&e, "\x12\x1b[24;23Recho\r\r", &b);
+    try std.testing.expect(f.wrote("> echo \xed\x95\x9c\xea\xb5\xad\xec\x96\xb4\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4\xed\x95\x9c\x1b"));
+    // The query "echo" (4) after "search> " (8): back to column 12.
+    try std.testing.expect(f.wrote("\x1b[12C"));
 }
