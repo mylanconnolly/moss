@@ -396,19 +396,20 @@ caught by the Users app's `try`; others not audited one by one).
 wants moss to display the world's languages. Landed: the Unicode
 Bidirectional Algorithm as a library, `lib/bidi.zig` (Landed: "The
 bidirectional algorithm, as a library"), every case of both UCD 18.0.0
-conformance files agreeing. Open, in order: (1) **integration** into
-the web engine's inline layout (a paragraph string with `unicode-bidi`/
-`direction` mapped to controls, shaping split at level boundaries, a
-line's runs placed in display order) and into the line editor (visual
-Left/Right, a caret bias, selection pieces), with mirroring at draw
-time — DESIGN, "Bidirectional text: the algorithm as a library", says
-where each call goes; (2) Arabic joining forms (ArabicShaping.txt is
-installed; nothing shapes yet) and keeping a base with its marks when
-a run is drawn backwards (L3); (3) ~~faces with Hebrew and Arabic glyphs
-in the font service~~ bundled 2026-12-15 (world scripts, stage 1: Plex
-Sans Hebrew and Arabic, drawn as boxes until `script.met` has `.bidi`);
-(4) grapheme-cluster caret stops. The entry point a shaped, ordered run
-goes through is `lib/shape.zig` (DESIGN, "World scripts").
+conformance files agreeing; the OpenType shaper joined to the run entry
+point (Landed: "The world's scripts: the shaper joined"), whose Arabic
+and Hebrew shapers wait only for ordered runs. Open, in order: (1)
+**integration** into the web engine's inline layout (a paragraph string
+with `unicode-bidi`/`direction` mapped to controls, shaping split at
+level boundaries, a line's runs placed in display order) and into the
+line editor (visual Left/Right, a caret bias, selection pieces), with
+mirroring at draw time — DESIGN, "Bidirectional text: the algorithm as
+a library", says where each call goes, and "World scripts", "For the
+right-to-left stage", what the joined entry point already carries; (2)
+`script.met` gains `.bidi` (Plex Sans Hebrew and Arabic are bundled);
+(3) a caret's stops are clusters already (`textrun.Stops`): an rtl
+run's want the bias. The entry point a shaped, ordered run goes through
+is `lib/textrun.zig` (DESIGN, "World scripts").
 
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
@@ -2290,60 +2291,56 @@ not fix, each verified by reading:
   setting saying "this forwarder only", refusing rather than falling
   through, is not built.
 - **The world's scripts (asked 2026-12-15: "an accessible operating
-  system"). Landed: the shaper, a library.** `lib/shape.zig` (DESIGN:
-  Shaping): an OpenType Layout engine (GDEF, GSUB 1-8, GPOS 1-9, bounded
-  against hostile fonts) and the shapers — default (Latin, Cyrillic,
-  Greek, ...), Hebrew, Arabic (with Persian, Urdu incl. Nastaliq,
-  Pashto, Sindhi, Kurdish), Indic (Devanagari, Bengali, Gurmukhi,
-  Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam), USE (Sinhala,
-  Meetei Mayek), Thai, Lao, Khmer, Myanmar — held to hb-shape on 47
-  runs, 3633/3653 exact. Open: **integration** — the toolkit's text
-  runs, the web engine and the font service still draw a glyph per code
-  point; once the run itemizing (`lib/bidi.zig` runs × script × face,
-  font fallback) lands they call `shape` per run. Then: vowel-letter
-  constraint circles, fallback mark positioning and `kern` for fonts
-  without GPOS, presentation-form fallback for fonts without GSUB,
-  feature variations, Hangul jamo, vertical text, and hb-shape corpora
-  for the USE long tail (Tibetan, Javanese, Balinese, ...).
-
-- **World scripts (arc started 2026-12-15; DESIGN, "World scripts").**
-  The user's list of Wikipedia languages, by what each script needs.
-  ✅ Stage 1 (landed 2026-12-15): every script that needs no shaping is
-  drawn, in the web engine and the toolkit, from 29 bundled OFL faces
-  attached on first use (fontsvc from the archive; a page through its
-  host's read-only view of `assets/scripts`), through one run-based
-  entry point (`lib/shape.zig`) and a per-script switch (`script.met`).
-  Left, in order:
-  1. **Stage 2 — bidi and Arabic.** `lib/bidi.zig` (UAX #9, landed
-     standalone 2026-12-15; its integration is "The world's scripts:
-     right-to-left text" above, whose item 3, the faces, this stage
-     bundled) into inline layout (levels per block, items cut at
-     level changes, lines reordered L1–L2; `dir`, `direction`,
-     `unicode-bidi`; `start`/`end`, indent and markers by direction)
-     and the toolkit's line editor (visual caret, logical selection drawn
-     as rectangles); Arabic joining (ArabicShaping.txt) with GSUB
-     `isol/init/medi/fina/rlig/calt` and GPOS `mark/mkmk`; then
-     `script.met` gains `.bidi`. Hebrew needs only bidi and marks.
-  2. **Stage 3 — an OpenType shaper.** GDEF/GSUB/GPOS (written
-     standalone on another branch, not merged; `hb-shape` the reference) and the Indic shaper for
-     Devanagari, Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu,
-     Kannada, Malayalam, Sinhala; then Khmer, Myanmar, and the Universal
-     Shaping Engine for Meetei Mayek and the rest; clusters for line
-     breaking and the caret; a shaped-run cache. `script.met` gains
-     `.shaper`.
-  3. **The callers that position text themselves** (DESIGN lists them):
-     a cluster ↔ x query on a shaped run for the web's field caret,
-     selection and find, the toolkit's editor, `drawTrunc` and
-     `wrapText`; the Terminal's cells as graphemes with a width (it is a
-     byte model: non-ASCII prints as blank cells).
-  4. Residuals: `lang` in the computed font (Urdu and Shahmukhi in Noto
-     Nastaliq, not bundled yet); faces for Tibetan, Thaana, Syriac, N'Ko,
-     Syloti Nagri (the portal's remaining boxes) and colour emoji; line
-     breaking without spaces (Thai, Lao, Khmer, Myanmar); line boxes that
-     grow for a fallback face's tall glyphs if the board shows clipping;
-     one machine-wide copy of each face (fontsvc's), which wants a
-     read-only mapping right on shared memory; fontsvc's atlas never
-     evicts (1024² since stage 1).
+  system"; arc started 2026-12-15; DESIGN, "World scripts", "Shaping",
+  "Bidirectional text").** The user's list of Wikipedia languages, by
+  what each script needs. ✅ Stage 1 (every script that needs no
+  shaping), ✅ the shaper as a library (`lib/shape.zig`, 3633/3653
+  runs exact against hb-shape) and ✅ the shaper joined (2026-12-15):
+  every left-to-right script with a bundled face is drawn shaped in
+  the web engine and the toolkit — Devanagari (Hindi, Marathi, Nepali,
+  Sanskrit), Bengali/Assamese, Gurmukhi, Gujarati, Odia, Tamil, Telugu,
+  Kannada, Malayalam, Sinhala, Meetei Mayek, Khmer, Myanmar (Burmese,
+  Shan), Thai and Lao with their marks placed, Latin/Greek/Cyrillic
+  combining marks by the faces' anchors — with clusters for the caret,
+  selection, find, truncation and line breaks. Left, in order:
+  1. **Right-to-left: bidi and Arabic/Hebrew (next).** `lib/bidi.zig`
+     into inline layout and the line editor (DESIGN, "Bidirectional
+     text", "For the integrators"; and "World scripts", "For the
+     right-to-left stage", which says what joining the shaper taught:
+     `textrun.Run.direction` is plumbed but every caller passes `.ltr`;
+     `Stops` are logical and left to right, an rtl run's stops fall;
+     `FaceFonts.runs` and fontsvc pass `face_key` per face and the
+     cache keys direction already; the shaper's Arabic/Hebrew shapers
+     are compared with hb-shape and need only `.bidi` in `script.met`
+     once runs come ordered; word items cut at spaces suit Arabic,
+     whose joining never crosses a space). Then `script.met` gains
+     `.bidi`: Hebrew, Arabic, Persian, Urdu (Nastaliq by `lang` once
+     the face is bundled), Pashto, Sindhi, Kurdish, Uyghur.
+  2. **The Terminal's cells** as graphemes with a width (it is a byte
+     model: non-ASCII prints as blank cells), `lineedit.zig` (moves by
+     byte) and `medit`'s columns (`uwidth.cellWidth`).
+  3. **Input methods** (a separate arc): typing a script needs a
+     keyboard layout or an IME; today only ASCII reaches a field
+     (`Command.insert` is one printable byte); pasting works.
+  4. Residuals: dictionary line breaking for Thai, Lao, Khmer, Myanmar
+     (today any cluster boundary: UAX #14 class SA without a
+     dictionary; Chrome breaks at words); Latin kerning and ligatures
+     (off by decision: DESIGN, "World scripts", Latin; the measured
+     cost and the Chrome difference are there); Devanagari words in
+     Chrome are 2-7 px wider a line (its spaces come from the script's
+     face; ours are the requested face's); `line-height: normal` is
+     1.2 em here and the font's own metrics in Chrome (1.4 px a line
+     on every line, not a scripts matter); a password field's dots are
+     one per byte; vertical text; Hangul conjoining jamo; Nastaliq by
+     `lang` (Noto Nastaliq Urdu not bundled); faces for Tibetan,
+     Thaana, Syriac, N'Ko, Syloti Nagri (the portal's remaining
+     boxes), the USE long tail (Balinese, Javanese, Tai Tham…: boxes,
+     `script.shaped`) and colour emoji; one machine-wide copy of each
+     face (fontsvc's), which wants a read-only mapping right on shared
+     memory; fontsvc's atlas never evicts (1024²); the shaper's own
+     residuals (vowel-letter constraint circles, fallback mark
+     positioning and `kern` for fonts without GPOS, feature variations,
+     hb-shape corpora for the USE long tail).
 
 - **An app switcher (asked 2026-12-15, "at some point"; not designed).**
   Today Alt-Tab is the compositor's and walks windows in the order they
@@ -6736,6 +6733,42 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The world's scripts: the shaper joined (2026-12-15).** Hindi,
+  Marathi, Nepali, Sanskrit, Bengali, Assamese, Punjabi, Gujarati, Odia,
+  Tamil, Telugu, Kannada, Malayalam, Sinhala, Meetei Mayek, Khmer,
+  Burmese and Shan draw shaped in web pages and in the toolkit; Thai and
+  Lao get their marks placed; Latin, Greek and Cyrillic their combining
+  marks by the faces' anchors. `lib/textrun.zig` calls `lib/shape.zig`
+  for the runs that need it (one glyph type, the shaper's; the Script
+  property mapped to ISO 15924 by a table `tools/scriptgen.py` now
+  writes; `lang` from the document to an OpenType language system) and
+  keeps `simple` for the rest (116 ns a Latin word against 5 µs
+  shaped). A `textrun.Shaper` per caller — fixed scratch (97,848 bytes,
+  the shaper's own bound for a 128-byte piece; longer runs cut at
+  clusters) and a bounded cache of shaped runs in font units — comes
+  from one block mapped at first need (`usys.lifeBlock`: 528 KB in a
+  page, 160 KB in fontsvc; a Latin page never maps it). Cache hits:
+  92–95% on the portal, en.wikipedia's Main Page and the scripts
+  fixture, no clears; an all-Latin page lays out and paints as before
+  (13.0 ms against 13.0), a scripts page's relayout costs 0.3–1 ms more
+  than drawing its boxes did. Cluster stops (`textrun.Stops`, from
+  `layout.Fonts.stops` and `ui.Typeface.stops`) under the web field's
+  caret, selection, hit test and find, and the toolkit's editor (arrows
+  by cluster, Backspace a code point), field, truncation, wrapping and
+  click. Thai, Lao, Khmer and Myanmar break between clusters (UAX #14
+  SA without a dictionary); a line of `line-height: normal` grows for a
+  taller fallback face, as Chrome's does (Myanmar's 15 px in both).
+  Latin kerning and ligatures stay off: kerning every word made
+  relayout 24% dearer and came out no closer to Chrome. Found: the
+  shaper's bounds overflowed a `u10` at comptime; fontsvc folded each
+  glyph's offset into its pen, so a client could not find a cluster's
+  x, and left out glyphs the atlas could not hold. The shaper's tests
+  read 18 of their faces from `assets/fonts/`. Gate rows: `webpage`
+  (the fixture, 18 more lines, boxes only for its Hebrew word; the
+  Myanmar face read for the pages), `fontscale` (कि, கொ, น้ำ, ကြ from
+  fontsvc, each one cluster). DESIGN, "World scripts", "The shaper
+  joined".
 
 - ✅ **The world's scripts, stage 1: every script that needs no shaping
   (2026-12-15).** Wikipedia's portal showed rows of boxes. Korean,

@@ -15604,9 +15604,9 @@ every sequence has its types; I1–I2 now run once, after all of them.
   draw nothing.
 ## Shaping: OpenType layout and the script shapers
 
-(As built, 2026-12-15; a library, not yet called by the toolkit, the web
-engine or the font service: text runs, font fallback and `lib/bidi.zig`
-were being reworked beside it, and integration follows them.)
+(As built, 2026-12-15; called through `lib/textrun.zig` by the web
+engine and the font service since the same day: "World scripts", "The
+shaper joined". `lib/bidi.zig` is not joined yet.)
 
 moss drew one glyph per code point with its advance. That is Latin's
 model and no other script's: Arabic letters join, Brahmic scripts
@@ -15790,9 +15790,13 @@ substitution, and they come out exact.
 `lib/shape/testdata/` holds per-script corpora (common words, the
 language's name as Wikipedia's portal writes it, each script's known
 hard cases, labelled), `runs.txt` (corpus × face × script × direction ×
-language), `fonts.txt` (the face paths, one place; today the system's
-Noto and IBM Plex faces, to repoint at `assets/fonts/`; an absent face
-skips its runs with a line saying so) and `expect/`: hb-shape's output
+language), `fonts.txt` (the face paths, one place: the 18 faces
+bundled byte-identical under `assets/fonts/` are read from there, so
+their runs work on any checkout; on system paths stay the faces not
+bundled — Noto Sans Hebrew, Arabic and Thai, Noto Naskh Arabic, Noto
+Nastaliq Urdu, IBM Plex Sans Devanagari — and IBM Plex Sans, whose
+bundled file is another build; an absent face skips its runs with a
+line saying so) and `expect/`: hb-shape's output
 for every line (`--utf8-clusters`, font units), with the HarfBuzz
 version, made by `tools/shape-expect.sh`. The unit test shapes every run
 and counts **exact** agreement — glyph ids, clusters, offsets and
@@ -19241,12 +19245,11 @@ without it.
 while the shaper was being built beside it, and both called their file
 `lib/shape.zig`. The shaper kept the name ("Shaping: OpenType layout
 and the script shapers"); the run-based entry point described here is
-`lib/textrun.zig` (`mosslib.textrun`). Where this section says
+`lib/textrun.zig` (`mosslib.textrun`). Where stage 1's text below says
 `lib/shape.zig` or `shape.shape`/`shape.simple`/`shape.Segmenter`, read
-`lib/textrun.zig`. The two are not joined yet: `textrun` still makes one
-glyph a code point, and its `Glyph` and script names differ from the
-shaper's (`shape.Glyph`, ISO 15924 `shape.Script`). Joining them, with
-`lib/bidi.zig`, is the next stage.
+`lib/textrun.zig`. The two are joined now ("The shaper joined", below:
+one glyph type, one script naming, the shaper behind `textrun.shape`,
+clusters for every caller); `lib/bidi.zig` is the next stage.
 
 Wikipedia's portal on the board (2026-12-15) showed rows of empty
 rectangles: of its 317 distinct characters the system faces lacked,
@@ -19355,7 +19358,9 @@ box. A combining mark the current face has stays in its base's segment.
 The `lang` attribute is not read yet (the computed `layout.Font` has no
 language); it is how Urdu would pick Nastaliq.
 
-**Line metrics.** A line box takes the asked-for face's ascent and
+**Line metrics** (stage 1's; a line of `line-height: normal` now
+grows for a taller fallback face, as Chrome's does: "The shaper
+joined"). A line box takes the asked-for face's ascent and
 descent only; a fallback face sets its glyphs on the same baseline at
 the same size. So a paragraph of Latin and Hangul does not jump (Plex
 Sans KR's hhea is 1.085/0.415 em against Plex Sans's 1.025/0.275), and
@@ -19385,8 +19390,8 @@ Per script:
 - *Boxes until stage 2*: Hebrew and every right-to-left script. Logical
   order drawn left to right is every word backwards: wrong, not merely
   rough. Arabic is worse — unjoined isolated forms, backwards.
-- *Boxes until stage 3*: the Brahmic scripts, Khmer, Myanmar, Sinhala,
-  Meetei Mayek. Their pre-base vowel signs (Devanagari ि, Bengali ি,
+- *Boxes until stage 3* (drawn shaped since "The shaper joined"):
+  the Brahmic scripts, Khmer, Myanmar, Sinhala, Meetei Mayek. Their pre-base vowel signs (Devanagari ि, Bengali ি,
   Tamil ெ, Sinhala ෙ, Myanmar ေ, Khmer េ) are stored after the consonant
   and drawn before it: unshaped, the vowel is on the wrong side and the
   word reads as another; conjuncts show as virama sequences. Meetei
@@ -19442,8 +19447,349 @@ already wrong for wide characters.
   three faces. One segmenter now serves both, so the toolkit and the web
   agree on which face draws a letter.
 
-### The run-based entry point (settled 2026-12-15)
+### The shaper joined (as built, 2026-12-15)
 
+The three pieces of 2026-12-15 — the run entry point (`lib/textrun.zig`),
+the OpenType shaper (`lib/shape.zig`, "Shaping" below) and the bidi
+library (`lib/bidi.zig`) — were not joined: every run was one glyph per
+code point, and the Brahmic scripts, Khmer, Myanmar, Sinhala and Meetei
+Mayek were boxes. Now the shaper is behind the entry point, and every
+left-to-right script with a bundled face is drawn shaped in the web
+engine and in the toolkit. Right to left is the next stage.
+
+**One interface.** One glyph type, the shaper's; one script name, the
+Script property's, mapped to ISO 15924 in one place:
+
+```zig
+// lib/textrun.zig
+pub const Glyph = shape.Glyph; // {glyph_id: u16, cluster: u32 (byte in the run),
+                               //  x_advance, y_advance, x_offset, y_offset: i32} font units
+pub const Run = struct { text: []const u8, script: script.Script, direction: Direction = .ltr, lang: []const u8 = "" };
+pub fn shape(sh: ?*Shaper, face: *const font.Font, face_key: u16, run: Run, out: []Glyph) []Glyph;
+pub fn simple(face, run, out) []Glyph;          // one glyph a code point, no tables
+pub fn needsShaper(s: Script, text) bool;       // which path
+pub fn otScript(s: Script) shape.Script;        // script.iso(s): ISO 15924 from the table
+pub fn otLanguage(bcp47: []const u8) ?u32;      // "mr" → 'MAR ', "ne-NP" → 'NEP ', "ur" → 'URD '
+```
+
+`script_table.zig` carries each script's ISO 15924 code beside its
+enum (`tools/scriptgen.py` reads PropertyValueAliases.txt from the
+same UCD directory), so `otScript` is an index, and `shape.Script` stays
+the shaper's own (any ISO code). `shape` never fails: a box for a
+script not met, `simple` when the run needs nothing more or the caller
+has no `Shaper`, else the shaper; past `out.len` glyphs it stops
+(callers hold `2 × segment` glyphs: a shaped run can have more glyphs
+than bytes — a split vowel, a dotted circle). The language comes from
+the document: the computed style carries the inherited `lang`
+attribute (`Computed.lang`, set beside the custom properties, copied to
+anonymous boxes and pseudo-elements), `layout.Font.lang` takes it, and
+`FaceFonts` passes it into each run. The toolkit has no language: its
+runs take the script's default system.
+
+**Which runs are shaped** (`needsShaper`): every run of a `.shaper`
+script; Thai and Lao always (their tone marks clear the upper vowels
+only by GPOS); any other script's run that carries a combining mark
+(`Script == inherited`, U+0300 and up). Everything else — ASCII, which
+the web engine never segments, precomposed Latin, Greek, Cyrillic,
+Hangul, Han — takes `simple`. Measured per run on the Framework
+(ReleaseFast, the words of the scripts fixture, `runbench`):
+
+| Run | `simple` | shaped | from the cache |
+|---|---|---|---|
+| Latin word, Plex Sans (6.5 B) | 116 ns | 5.1 µs | 18 ns |
+| Latin with marks, Noto Sans (7.3 B) | 119 ns | 5.0 µs | 21 ns |
+| Devanagari word, Noto (20 B) | 174 ns | 38 µs | 17 ns |
+| Tamil (20 B) | 125 ns | 7.1 µs | 18 ns |
+| Thai, Plex Thai (23 B) | 158 ns | 8.6 µs | 20 ns |
+| Myanmar (25 B) | 151 ns | 18 µs | 30 ns |
+
+Shaping costs 40 to 220 times a cmap walk (a run compiles its feature
+plan: ~19 KB of lookups sorted per call), so the fast path stays and
+the cache is what makes shaped text affordable. (A cache hit is a hash,
+a compare and a copy of a few glyphs, cheaper than `simple`'s cmap
+searches; Latin could be cached too, but needs nothing of it.)
+
+**Latin, Greek, Cyrillic: marks yes, kerning and ligatures no.** A
+Latin run reaches the shaper only for its marks, so it is shaped with
+`kern`, `liga`, `clig` and `calt` off (`defaultFeatures`): a word's
+width must not depend on whether it carries an accent, and every
+Latin layout on screen stays as it was (the drills' pixels, every
+`webref` baseline). Kerning everything would mean shaping every Latin
+word: 5 µs uncached against 0.1 µs, and the cache's memory in every
+page and in fontsvc from the first word. Measured against Chrome
+(`webref --same-fonts`, en.wikipedia Main_Page, 1280 px): an experimental build that shaped every Latin word with every default
+feature on (and no ASCII fast path) came out no closer to Chrome on the
+all-Latin `long.html` fixture — 841 one-line inline elements, moss −
+Chrome: mean −0.30 px (|d| 0.47 px, 94% within 1 px) as built, −0.34 px
+(|d| 0.50 px, 94%) kerned: Plex Sans's kerning pairs barely move a
+word, and Chrome's remaining difference is elsewhere — while
+relayout + paint cost 24% more (14.2 → 17.7 ms, 237,696 cache hits
+and 358 shapings a 6-pass run) and the first layout twice as much
+(6–8 → 13 ms).
+Kerning is a decision for later, with a cache in every text process.
+The scripts that are always shaped keep every default feature.
+
+**Memory: a fixed scratch, a per-caller block, nothing for a process
+that does not shape.** The shaper allocates; the callers have fixed
+budgets. `textrun.Shaper` is made over one block a caller hands it the
+first time a run needs shaping (`Shaper.bytesFor(cfg)`): the shaper's
+scratch for one piece (`scratch_bytes` =
+`shape.scratchBound(128) + resultBound(128)` = 97,848 bytes: the worst
+case for any 128 bytes of text in any face, as a `FixedBufferAllocator`
+reset per run — the shaper's own bound, tested by the 42-viramas case)
+and the cache. A run is shaped in pieces of at most `max_shaped` =
+128 bytes (42 Devanagari code points; longer than any word), cut at a
+cluster boundary by `safeCut`: after the last space, else before a code
+point that starts a cluster (not a mark, a joiner, or the consonant
+after a virama — the shaper's own syllable rule in miniature), never
+inside one; a cluster longer than 128 bytes (a letter with 60 marks)
+is cut at a code point, as the shaper caps syllables. Nothing refuses
+to draw: no block, no shaper — `simple`. Where the blocks come from:
+
+- *Page domain*: `FaceFonts.shaper_block = usys.lifeBlock` — a fresh
+  shared-memory buffer of the page's own, mapped (one window), its
+  handle dropped, the first time a page needs the shaper. `.web`:
+  4,096 entries, 24,576 glyphs, 64 KB of text = 528 KB. A page in
+  Latin never maps it; nothing is in the image's BSS.
+- *fontsvc*: the same, `.ui` (512 entries, 4,096 glyphs, 8 KB text) =
+  160 KB, logged `fontsvc: shaper up (N KB)` when the first string
+  needs it.
+- *webshot* and the tests: an allocator's block.
+
+Image sizes (aarch64, the check build, against a445479): the page domain
++122 KB text, +41 KB rodata, +9 KB BSS (its glyph buffer doubled);
+fontsvc +119 KB text, +42 KB rodata, +6 KB BSS; `mshrun`, a script
+host that draws no text, +4 KB text (the editor's cluster step, no
+tables); `jsrun` unchanged. Used, a page adds its 528 KB block and
+fontsvc its 160 KB (both mapped at first need, charged to the domain
+then); unused, nothing beyond the image. The Pi's `kernel8.img`
+77,709,328 → 78,438,416 bytes (+712 KB: the shaper's code and tables in each
+program that shapes text).
+The shaper's code and its 19 KB of Unicode tables are linked only where
+text is shaped (`textrun.shape` → `shape.shape`): the page domain,
+fontsvc, `webshot`. A GUI app links only `textrun.Stop`/`Stops` and
+`codePointStops` (no tables): the cluster stops come from fontsvc.
+
+**The cache** (`Shaper`, in `FaceFonts` and in fontsvc): keyed by
+(face key, script, direction, OpenType language, text bytes) → the
+glyph run in font units (so one entry serves every size and zoom),
+open-addressed over Wyhash with the text compared on a hit, glyphs
+packed to 10 bytes (`id, cluster, x_advance, x_offset, y_offset`:
+pieces are ≤128 bytes and font units fit 16 bits; a run that does not
+fit is shaped every time), cleared whole when the entries are ¾ full
+or the glyph or text pool is full (as the glyph cache is). A face key
+is the caller's face index, so a page's web faces clear it when they
+go (`forgetWebFaces`), as `setSystem` does. Measured with `webshot`
+(1280 px, the first layout and paint, then 5 relayouts and paints; the
+medians of 5 runs; `base` is a445479 with the same timers):
+
+| Page | first layout | first paint | relayout + paint (each of 5) | shaped runs: from the cache / shaped | boxes |
+|---|---|---|---|---|---|
+| `long.html`, 79 KB of Latin, base | 6 ms | 13.3 ms | 13.0 ms | — | 0 |
+| `long.html`, joined | 7 ms | 13.0 ms | 13.0 ms | none (the shaper never made) | 0 |
+| en.wikipedia Main_Page, base | 5 ms | 28.5 ms | 18.1 ms | — | 204 |
+| en.wikipedia Main_Page, joined | 10 ms | 29.9 ms | 19.1 ms | 1,501 / 68 (95%) | 73 (rtl and no face) |
+| www.wikipedia.org portal, base | 2 ms | 25.4 ms | 6.3 ms | — | 222 |
+| www.wikipedia.org portal, joined | 5 ms | 32.2 ms | 6.9 ms | 1,456 / 76 (95%) | 90 |
+| `scripts.html` fixture, base | 1 ms | 12.5 ms | 1.1 ms | — | 203 |
+| `scripts.html` fixture, joined | 5 ms | 26.0 ms | 1.4 ms | 1,461 / 121 (92%) | 5 (Hebrew) |
+
+The all-Latin page does not move (it never segments: ASCII). Where
+scripts are shaped, the first layout pays for reading the faces and
+shaping each word once, and the first paint for rasterizing glyphs that
+were boxes before (a box is one glyph for every letter); after that a
+relayout and paint costs 0.3–1 ms more than drawing boxes did, all of
+it cache hits (no clears: the pages hold 68–121 distinct shaped runs).
+Without the cache every pass would shape its ~260 runs again: at the
+measured 5–38 µs a run (~10 µs on this page's mix), ~2.6 ms of shaping
+a pass on top of the 1.4 ms a whole relayout and paint takes now.
+
+**Clusters everywhere a position is taken.** A cluster is what the
+shaper says it is (a syllable, a letter and its marks), and a caret,
+a selection edge, a cut and a line break rest only between clusters.
+One helper serves every caller, on a shaped run:
+
+```zig
+pub const Stop = struct { at: u32, x: f32 };   // a cluster's first byte, the pen there
+pub fn appendStops(glyphs, base, x0, scale, extra, out, n) f32; // a shaped run's stops
+pub const Stops = struct { list: []const Stop,
+    x(at), width(at), hit(px), fit(w), next(at), prev(at), floor(at), isStop(at) };
+pub fn codePointStops(text, ctx, measure, out) []Stop;          // a measurer with no runs
+```
+
+A text's stops run from {0, 0} to {len, width}, taken from the whole
+text as shaped — a prefix's width is its stop, never the prefix shaped
+alone (half a conjunct shapes to other glyphs). Providers:
+`layout.Fonts.stops` (`FaceFonts`: the runs' stops with emboldening;
+optional in the vtable, `codePointStops` for the test fonts) and
+`ui.Typeface.stops` (the frame: fontsvc's run, whose `pen_x` is now
+the pen — each glyph's own offset moved into its bitmap's `left`/`top`,
+which every blitter adds anyway — and every glyph is in the run, a
+zero-size one where the atlas is full, so every cluster has its
+entry; the bitmap fallback: one stop a byte). Callers moved onto it:
+
+- *Web*: `paint.control` (a field's caret and selection: the value's
+  stops, cut at 1 KB), `webpage.fieldPosAt` (`hit`), `caretOpts`
+  (`x`), `collectMatches` (a match's edges are stops, snapped out to
+  whole clusters), the field's editor (below). `layout.textItems`
+  already measured whole words (clusters never span a space);
+  `Fragment` stays `{x, w, text}`.
+- *Toolkit*: `typeface.drawTrunc` (`fit` on the string's stops, the
+  cut at the 184-byte window never a stop unless it is the end),
+  `paint.field` (caret, selection, scroll and the visible end from one
+  shaping from `first`, a 256-byte window), `paint.wrapText` (`fit` on
+  the line's stops, then the last space; the old binary search over
+  measured prefixes is gone — two font-service calls a long line),
+  `guicmds.fieldClick` (`hit`), `seedCaret` (counts clusters now).
+- *The editor* (`ui.text.EditorSized`): `clusters: ?Clusters` (a
+  stops function: `Typeface.clusters()` for the toolkit, the field's
+  font for a page). Left/Right, Shift-Left/Right, Delete and word
+  motion step clusters; **Backspace deletes the last code point of
+  the cluster before the caret** (Blink's rule and most platforms':
+  a vowel sign typed by mistake goes and the consonant stays;
+  deleting the whole syllable would throw away a conjunct to fix its
+  matra). A step shapes only the word around the caret (clusters never
+  span a space; 96 bytes each side); ASCII beside the caret is its own
+  cluster unless a combining mark follows, so typing English asks the
+  face for nothing. Without `clusters`, code points as before.
+
+Not moved: `windowframe.strW` without fontsvc (bytes, the bitmap
+font), `typeface.Fixed` (the test face counts code points), a
+password field's dots (one per byte), the Terminal, `lineedit`,
+`medit` (below).
+
+**Line breaking without spaces.** Thai, Lao, Khmer and Myanmar write
+words without spaces. Without a dictionary, a line may break between
+any two of their clusters (UAX #14 class SA resolved without a
+dictionary: `textrun.breaksAnywhere`): `layout.wordItems` cuts such a
+word into one item per cluster (from the word's stops, each measured
+alone as paint draws it) with `Item.break_after` between two clusters
+of those scripts, which the line breaker and the min-content measure
+read as they read an ideograph's end. Latin letters in the same word
+stay together; no other script's word is cut; a cluster is never
+split. Chrome breaks Thai at dictionary words; ours breaks at any
+syllable — a long sentence wraps instead of overflowing, at less
+pleasing places. The toolkit's `wrapText` falls to the last cluster
+that fits when a line has no space.
+
+**Line metrics.** A line of `line-height: normal` grows to hold every
+face its text is set in: `Fonts.extent(font, text)` is the requested
+face's ascent and descent, or a fallback face's where larger, and a
+text item carries the excess (`Item.grow_above/grow_below`), which the
+line adds to its strut-relative box. A fixed `line-height` does not
+grow (the glyphs overflow, as in Chrome; cull's ink reach of a font
+size around each fragment covers them, tested with lines at a third of
+their font size). Against Chrome (`webref --same-fonts`, the scripts
+fixture, 18 px):
+
+| Line | width moss / Chrome (Δ) | line height moss / Chrome (Δ) |
+|---|---|---|
+| Korean | 289.9 / 288.0 (+1.9) | 25.6 / 27.0 (-1.4) |
+| Armenian | 422.9 / 430.0 (-7.1) | 22.6 / 24.0 (-1.4) |
+| Georgian | 489.5 / 487.0 (+2.5) | 22.6 / 24.0 (-1.4) |
+| Amharic | 240.6 / 240.0 (+0.6) | 22.6 / 24.0 (-1.4) |
+| Tifinagh | 160.2 / 161.0 (-0.8) | 22.6 / 24.0 (-1.4) |
+| Ol Chiki | 197.2 / 195.0 (+2.2) | 22.6 / 24.0 (-1.4) |
+| Thai | 252.7 / 256.0 (-3.3) | 28.6 / 30.0 (-1.4) |
+| Lao | 172.8 / 172.0 (+0.8) | 27.6 / 29.0 (-1.4) |
+| Hindi | 220.9 / 228.0 (-7.1) | 23.6 / 23.0 (+0.6) |
+| Marathi | 176.2 / 182.0 (-5.8) | 23.6 / 23.0 (+0.6) |
+| Nepali | 123.4 / 126.0 (-2.6) | 23.6 / 23.0 (+0.6) |
+| Sanskrit | 135.7 / 138.0 (-2.3) | 23.6 / 23.0 (+0.6) |
+| Bengali | 187.5 / 191.0 (-3.5) | 23.6 / 25.0 (-1.4) |
+| Assamese | 149.6 / 151.0 (-1.4) | 23.6 / 25.0 (-1.4) |
+| Punjabi | 124.8 / 127.0 (-2.2) | 23.6 / 25.0 (-1.4) |
+| Gujarati | 131.7 / 133.0 (-1.3) | 23.6 / 25.0 (-1.4) |
+| Odia | 161.7 / 162.0 (-0.3) | 22.6 / 24.0 (-1.4) |
+| Tamil | 274.2 / 275.0 (-0.8) | 23.6 / 25.0 (-1.4) |
+| Telugu | 144.8 / 144.0 (+0.8) | 25.6 / 27.0 (-1.4) |
+| Kannada | 152.3 / 151.0 (+1.3) | 26.6 / 28.0 (-1.4) |
+| Malayalam | 244.0 / 243.0 (+1.0) | 23.6 / 25.0 (-1.4) |
+| Sinhala | 168.0 / 166.0 (+2.0) | 21.6 / 23.0 (-1.4) |
+| Meetei Mayek | 175.9 / 179.0 (-3.1) | 23.6 / 25.0 (-1.4) |
+| Khmer | 136.0 / 135.0 (+1.0) | 22.6 / 24.0 (-1.4) |
+| Burmese | 239.8 / 236.0 (+3.8) | 37.6 / 39.0 (-1.4) |
+| Shan | 105.9 / 104.0 (+1.9) | 37.6 / 39.0 (-1.4) |
+| Latin + marks | 336.7 / 328.0 (+8.7) | 22.6 / 24.0 (-1.4) |
+| Hebrew (boxes) | 42.5 / 46.0 (-3.5) | 22.6 / 24.0 (-1.4) |
+
+Every line is 1.4 px shorter than Chrome's, Latin included: `normal`
+is 1.2 em here and the font's own line height in Chrome (Plex Sans:
+1.3 em) — an old difference, not a scripts one. The growth agrees:
+Myanmar and Shan lines are 15 px taller than Latin in both, Thai 6,
+Lao 5, Kannada 4, Telugu and Korean 3. The Devanagari lines are the
+exception (0.6 px taller here, 1 px shorter than Latin in Chrome):
+for `lang=hi|mr|ne|sa` Chrome's fontconfig resolves `sans-serif` to
+Noto Sans Devanagari itself, so the line's primary font, its spaces
+and its strut are that face's; ours stay Plex Sans's, which is also
+why those lines are 2–7 px narrower here (Armenian's 7 px likewise).
+Widths agree within 1–4 px elsewhere; the Latin line with marks is
+8.7 px wider here (Chrome kerns). Glyph positions within a word agree
+with HarfBuzz by construction (the shaper is compared with hb-shape;
+`textrun`'s tests compare the joined path with the shaper itself).
+Pictures: `zig-out/webref/www.moss.test_8080_scripts.html-900x1000-samefonts/side.png`.
+
+**What is on and off** (`script.renders`: `met` is `.none` and
+`.shaper`; a `.shaper` script must also be `script.shaped`):
+
+- *Drawn, shaped*: Devanagari (Hindi, Marathi with `MAR`, Nepali,
+  Sanskrit), Bengali (Bengali, Assamese), Gurmukhi, Gujarati, Oriya,
+  Tamil, Telugu, Kannada, Malayalam (the Indic shaper), Sinhala and
+  Meetei Mayek (USE), Khmer, Myanmar (Burmese, Shan); Thai and Lao
+  (marks by GPOS now); Latin, Greek, Cyrillic with combining marks.
+- *Drawn as before*: every `.none` script without marks.
+- *Boxes*: every right-to-left script (`.bidi` is not met: Hebrew,
+  Arabic and the rest — the next stage); the `.shaper` scripts with no
+  bundled face or no compared model (Tibetan, Balinese, Javanese, Tai
+  Tham, Syloti Nagri…).
+
+The fixture's log line now names only Hebrew:
+`webpage: 5 characters had no glyph (hebrew 5)` (the `webpage` drill
+holds it, and that the Myanmar face was read for the pages); the
+`fontscale` drill checks fontsvc's runs for कि, கொ, น้ำ and ကြ (each
+one cluster, the right number of glyphs, none a box).
+
+**For the right-to-left stage.** What the joined entry point already
+carries, and what it will need:
+
+- `Run.direction` reaches the shaper and the cache key; every caller
+  passes `.ltr` today. A run longer than a piece is shaped in pieces
+  whose order is swapped for rtl (`Shaper.run`), untested beyond that.
+- `Stops` are logical and assume x rises with the offset: an rtl run's
+  stops fall, and `hit`/`fit`/`x` want a visual walk (bidi's
+  `Line.edgeOf`/`caretAt` over cells, with a cluster's cells joined).
+  `appendStops` takes a glyph run in visual order and emits a stop at
+  each new cluster: for rtl, read the glyphs from the right.
+- `FaceFonts.runs` segments a text by script and face; bidi's level
+  runs must cut it first (a shaped run never crosses a level), and
+  the line's runs are placed in `Line.runs` order.
+- The editor's `clusters` gives logical boundaries; visual Left/Right
+  is bidi's `move`, and Backspace's code point rule stays.
+- `textItems` cuts words at spaces, which suits Arabic (joining never
+  crosses a space); `wordItems` cuts SA scripts only.
+- `script.met` gains `.bidi`; the Arabic and Hebrew shapers are
+  compared with hb-shape already (arabic, persian, urdu… runs).
+- `lang` is in the computed font: Urdu and Shahmukhi can pick a
+  Nastaliq face once one is bundled (`otLanguage("ur")` is `URD `).
+
+**Lessons.**
+- The shaper's bound functions overflowed at comptime: `@max` of two
+  comptime-known values is a comptime integer the size of its value,
+  and `2 * glyphs * 2 * @sizeOf(Info)` overflowed a `u10` the first time
+  a caller asked for the bound of a constant. A bound is typed `usize`
+  before it is multiplied.
+- `fontsvc`'s `pen_x` folded the glyph's x offset in, so a client could
+  not tell where a cluster began; moving the offset into `left` (which
+  every blitter adds to the pen anyway) changed no pixel and made the
+  run a caret map.
+- A glyph the atlas had no room for was left out of fontsvc's run, so a
+  cluster could vanish from the client's view of the text: every glyph
+  is in the run now, zero-size where it has no ink.
+
+### The run-based entry point (settled 2026-12-15; stage 1's types)
+
+(The types as joined are in "The shaper joined" above: the glyph is the
+shaper's, `shape` takes a `Shaper` and a face key and cannot fail.)
 Every text path calls `lib/shape.zig`'s `shape` per run; stage 2 and 3
 replace what is behind it, not the callers. The types, exactly:
 
@@ -19498,6 +19844,13 @@ and fontsvc's `layout` (behind every `Typeface` and `wf.strW/drawStr`).
 `webshot` uses `FaceFonts`.
 
 ### What still assumes one code point is one glyph
+
+(Stage 1's list. Joining the shaper moved the web's field caret,
+selection, hit test and find, and the toolkit's truncation, editor,
+field, wrapping and click onto cluster stops: "The shaper joined",
+"Clusters everywhere a position is taken". Left: the Terminal,
+`lineedit`, `medit`, a password's dots, `windowframe.strW` without
+fontsvc, `typeface.Fixed`.)
 
 Found 2026-12-15 (file:function). The funnels above now shape; these
 compute positions themselves, and each wants a cluster ↔ x query on a
@@ -19564,7 +19917,7 @@ shaped run (both directions) before stage 2 makes them wrong:
   `curs` where a face has it (Nastaliq relies on it). ZWJ/ZWNJ force or
   break joining. Hebrew needs only marks (`mark`) and bidi.
 
-### Stage 3: an OpenType shaper for the Brahmic scripts (designed, not built)
+### Stage 3: an OpenType shaper for the Brahmic scripts (built: "Shaping" below; joined: "The shaper joined" above)
 
 - **The engine** (written standalone on another branch, not merged):
   GDEF glyph classes and mark attachment classes/sets; GSUB lookup types
