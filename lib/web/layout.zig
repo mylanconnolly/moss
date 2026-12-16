@@ -258,6 +258,10 @@ pub const Box = struct {
     /// A multicol container: its column rows (for the rules) are its
     /// entries in `Layout.column_rows` (`columnRows`).
     multicol: bool = false,
+    /// A `::before`/`::after` box or the text inside one (`node` null):
+    /// it lays out and paints as any box, a hit on it is its originating
+    /// element's, and find and selection pass its text by.
+    generated: bool = false,
 
     pub fn contentX(b: *const Box) f64 {
         return b.x + b.border[3] + b.padding[3];
@@ -478,8 +482,10 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     // Columns size nothing yet (their widths are not read): no boxes.
     if (st.display == .table_column or st.display == .table_column_group) return;
     if (st.display == .contents) {
+        try buildGenerated(l, parent, id, .before);
         var c = n.first_child;
         while (c) |cid| : (c = doc.get(cid).next) try buildBoxes(l, parent, cid);
+        try buildGenerated(l, parent, id, .after);
         return;
     }
     const replaced = isReplaced(l, id);
@@ -495,8 +501,97 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     const bid = try addBox(l, parent, .{ .kind = kind, .node = id, .style = st });
     if (kind == .br or replaced) return;
     if (st.display == .list_item) l.box(bid).marker_text = try markerText(l, id, st);
+    try buildGenerated(l, bid, id, .before);
     var c = n.first_child;
     while (c) |cid| : (c = doc.get(cid).next) try buildBoxes(l, bid, cid);
+    try buildGenerated(l, bid, id, .after);
+    try finishContainer(l, bid);
+}
+
+/// The `::before` or `::after` box of element `id` (CSS Generated
+/// Content 3, CSS Pseudo-Elements 4 §2), when its style makes one: a box
+/// of its own display with no node, first or last among `parent`'s
+/// children, holding its generated text as a text box. Replaced
+/// elements and `br` have none (as in every engine).
+fn buildGenerated(l: *Layout, parent: BoxId, id: NodeId, pe: style.PseudoElement) Error!void {
+    const st = l.styles.pseudoOf(id, pe) orelse return;
+    const items = switch (st.content) {
+        .items => |it| it,
+        else => return,
+    };
+    var kind: Kind = .inline_box;
+    if (isBlockDisplay(st.display)) {
+        kind = .block;
+    } else if (isInlineBlockDisplay(st.display)) {
+        kind = .inline_block;
+    }
+    const bid = try addBox(l, parent, .{ .kind = kind, .node = null, .style = st, .generated = true });
+    const text = try generatedText(l, id, items);
+    if (text.len > 0) _ = try addBox(l, bid, .{ .kind = .text, .node = null, .style = st, .text = text, .generated = true });
+    if (kind != .inline_box) try finishContainer(l, bid);
+}
+
+/// A `content` list as text: strings as written, `attr()` the
+/// originating element's attribute (empty when absent), quotes the
+/// English pair, `counter(list-item)` the element's ordinal; another
+/// counter is not tracked and reads 0.
+fn generatedText(l: *Layout, id: NodeId, items: []const style.ContentItem) Error![]const u8 {
+    if (items.len == 1 and items[0] == .text) return items[0].text;
+    var out: std.ArrayList(u8) = .empty;
+    for (items) |it| switch (it) {
+        .text => |t| try out.appendSlice(l.a, t),
+        .attr => |name| try out.appendSlice(l.a, l.doc.getAttr(id, name) orelse ""),
+        .open_quote => try out.appendSlice(l.a, "\u{201c}"),
+        .close_quote => try out.appendSlice(l.a, "\u{201d}"),
+        .counter => |c| {
+            const n: usize = if (std.ascii.eqlIgnoreCase(c.name, "list-item")) listOrdinal(l, id) else 0;
+            try appendCounter(l, &out, n, c.style);
+        },
+    };
+    return out.items;
+}
+
+/// The ordinal of a list item among its parent's list-item children
+/// (`start` honoured), or of the nearest list-item ancestor's.
+fn listOrdinal(l: *Layout, id_in: NodeId) usize {
+    const doc = l.doc;
+    var id = id_in;
+    while (doc.get(id).kind != .element or l.styles.get(id).display != .list_item) id = doc.get(id).parent orelse return 0;
+    var n: usize = 1;
+    if (doc.get(id).parent) |p| {
+        if (doc.getAttr(p, "start")) |s| n = std.fmt.parseInt(usize, s, 10) catch 1;
+        var s = doc.get(p).first_child;
+        while (s) |sid| : (s = doc.get(sid).next) {
+            if (sid == id) break;
+            if (doc.get(sid).kind == .element and l.styles.get(sid).display == .list_item) n += 1;
+        }
+    }
+    return n;
+}
+
+fn appendCounter(l: *Layout, out: *std.ArrayList(u8), n: usize, st: style.ListStyleType) Error!void {
+    var buf: [16]u8 = undefined;
+    switch (st) {
+        .none => {},
+        .disc => try out.appendSlice(l.a, "\u{2022}"),
+        .circle => try out.appendSlice(l.a, "\u{25e6}"),
+        .square => try out.appendSlice(l.a, "\u{25aa}"),
+        .lower_alpha, .upper_alpha => if (n >= 1) {
+            const base: usize = if (st == .upper_alpha) 'A' else 'a';
+            try out.append(l.a, @intCast(base + (n - 1) % 26));
+        } else try out.append(l.a, '0'),
+        .lower_roman => try out.appendSlice(l.a, roman(&buf, n, false)),
+        .upper_roman => try out.appendSlice(l.a, roman(&buf, n, true)),
+        .decimal => try out.print(l.a, "{d}", .{n}),
+    }
+}
+
+/// What a container's children become once they are all built: a flex
+/// or grid container's items, a block's table parts and anonymous
+/// blocks.
+fn finishContainer(l: *Layout, bid: BoxId) Error!void {
+    const st = l.get(bid).style;
+    const kind = l.get(bid).kind;
     if (isFlexDisplay(st.display) or isGridDisplay(st.display)) {
         // A grid's children become items exactly as a flex container's.
         try wrapFlexItems(l, bid);
@@ -5626,4 +5721,61 @@ test "layout: nowrap and a word split by markup do not wrap" {
     // In wrapping white-space an atomic inline may start a line.
     try std.testing.expect(boxOf(l, l.doc, "#o2").y > boxOf(l, l.doc, "#o1").y);
     try std.testing.expectEqual(@as(f64, 0), boxOf(l, l.doc, "#o2").x);
+}
+
+// ------------------------------------------------- generated content
+
+/// The text of `id`'s line fragments, in order, joined.
+fn lineText(l: *const Layout, b: *const Box, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (b.lines.items) |ln| {
+        var k: u32 = 0;
+        while (k < ln.frag_count) : (k += 1) {
+            const f = l.fragments.get(ln.first_frag + k);
+            if (f.kind != .text) continue;
+            @memcpy(buf[n .. n + f.text.len], f.text);
+            n += f.text.len;
+        }
+    }
+    return buf[0..n];
+}
+
+// Every clearfix on the web (`.cf::after{content:"";display:table;
+// clear:both}`) and the portal's "(bokmål · nynorsk)" separators: the
+// engine parsed `::before`/`::after` and built no box, so floats hung
+// out of their lists (the portal's badges, 0 px tall instead of 46).
+test "layout: ::before and ::after generate boxes: text, attr(), a clearfix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><style>" ++
+        "p::before{content:'ab'} p::after{content:attr(data-x) '!'} " ++
+        ".cf::after{content:'';display:table;clear:both} " ++
+        "#n::before{content:none} #n::after{color:red} " ++
+        "#b::before{content:'x';display:block;height:30px}</style>" ++
+        "<body style='margin:0;font-size:16px;line-height:20px'>" ++
+        "<p id=p data-x=yz style='margin:0'>cd</p>" ++
+        "<div id=c class=cf><div style='float:left;width:10px;height:46px'></div></div>" ++
+        "<div id=n>q</div><div id=b>k</div>", 400);
+    var buf: [64]u8 = undefined;
+    const p = boxOf(l, l.doc, "#p");
+    try std.testing.expectEqualStrings("abcdyz!", lineText(l, p, &buf));
+    // The element's own text sits after the two generated cells.
+    for (0..l.fragments.len) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.kind == .text and std.mem.eql(u8, f.text, "cd")) try std.testing.expectEqual(@as(f64, 16), f.x);
+    }
+    // The clearfix's table clears the float: the list holds it.
+    try std.testing.expectEqual(@as(f64, 46), boxOf(l, l.doc, "#c").h);
+    // `content: none`, or no `content` at all: no box.
+    const nb = boxOf(l, l.doc, "#n");
+    try std.testing.expectEqualStrings("q", lineText(l, nb, &buf));
+    try std.testing.expectEqual(@as(usize, 1), nb.children.items.len);
+    // A block `::before`: its own height, the element's text after it.
+    try std.testing.expectEqual(@as(f64, 50), boxOf(l, l.doc, "#b").h);
+    // A hit on generated text is its originating element's.
+    try std.testing.expectEqual(p.node, hitTest(l, 4, p.y + 5, 0));
+    // The generated boxes carry no node and say so.
+    const first = l.get(p.children.items[0]);
+    try std.testing.expect(first.generated and first.node == null);
 }

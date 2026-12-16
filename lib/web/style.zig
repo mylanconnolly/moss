@@ -27,6 +27,7 @@ const weburl = @import("url.zig");
 const color = @import("color.zig");
 const media = @import("media.zig");
 const selectors = @import("selectors.zig");
+pub const PseudoElement = selectors.PseudoElement;
 const dom = @import("dom.zig");
 
 pub const Error = error{OutOfMemory};
@@ -219,6 +220,19 @@ pub const BackgroundImage = union(enum) {
 /// `background-size`: `auto` (the picture's own), `cover`, `contain`, or
 /// a width and height (either `auto`).
 pub const BackgroundSize = union(enum) { auto, cover, contain, size: [2]LengthAuto };
+/// One piece of a `content` value (CSS Generated Content 3 §1.1): a
+/// string, the originating element's attribute (`attr()`), a quote, or
+/// a counter (only `list-item` is kept; others count as zero).
+pub const ContentItem = union(enum) {
+    text: []const u8,
+    attr: []const u8,
+    open_quote,
+    close_quote,
+    counter: struct { name: []const u8, style: ListStyleType },
+};
+/// `content`: `normal` (on `::before`/`::after`, `none`), `none`, or
+/// the pieces of the generated text.
+pub const Content = union(enum) { normal, none, items: []const ContentItem };
 pub const VerticalAlign = union(enum) { baseline, top, middle, bottom, sub, super, text_top, text_bottom, length: LengthPercent };
 pub const LineHeight = union(enum) { normal, number: f64, px: f64 };
 
@@ -376,6 +390,8 @@ pub const Computed = struct {
     /// The custom properties in force, inherited: the parent's list,
     /// shared unless this element declares some of its own.
     customs: ?*const CustomScope = null,
+    /// `content` (read on `::before` and `::after` only).
+    content: Content = .normal,
 
     /// The four sides' order everywhere: top, right, bottom, left.
     pub const top = 0;
@@ -552,6 +568,7 @@ pub const Prop = enum {
     break_before,
     break_after,
     break_inside,
+    content,
 
     pub fn inherited(p: Prop) bool {
         return switch (p) {
@@ -3013,7 +3030,48 @@ pub fn propertyText(c: *const Computed, name: []const u8, buf: []u8) ?[]const u8
     if (eq(u8, name, "flex-shrink")) return std.fmt.allocPrint(a, "{d}", .{c.flex_shrink}) catch null;
     if (eq(u8, name, "justify-content")) return P.kebab(a, @tagName(c.justify_content));
     if (eq(u8, name, "align-items")) return P.kebab(a, @tagName(c.align_items));
+    if (eq(u8, name, "content")) return contentText(a, c.content);
     return null;
+}
+
+/// `content` serialized as `getComputedStyle` gives it: strings quoted,
+/// the functions as written.
+fn contentText(a: std.mem.Allocator, content: Content) ?[]const u8 {
+    const items = switch (content) {
+        .normal => return "normal",
+        .none => return "none",
+        .items => |it| it,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    for (items, 0..) |it, i| {
+        if (i > 0) out.append(a, ' ') catch return null;
+        switch (it) {
+            .text => |t| {
+                out.append(a, '"') catch return null;
+                for (t) |ch| {
+                    if (ch == '"' or ch == '\\') out.append(a, '\\') catch return null;
+                    out.append(a, ch) catch return null;
+                }
+                out.append(a, '"') catch return null;
+            },
+            .attr => |n| out.print(a, "attr({s})", .{n}) catch return null,
+            .open_quote => out.appendSlice(a, "open-quote") catch return null,
+            .close_quote => out.appendSlice(a, "close-quote") catch return null,
+            .counter => |cn| out.print(a, "counter({s})", .{cn.name}) catch return null,
+        }
+    }
+    return out.items;
+}
+
+/// `getComputedStyle(element, '::before' | '::after')`: the generated
+/// box's computed value; when the element makes no such box, the
+/// values an unstyled one would have (inherited from the element,
+/// `content: none`), as engines answer.
+pub fn pseudoPropertyText(styles: *const Styles, id: NodeId, pe: PseudoElement, name: []const u8, buf: []u8) ?[]const u8 {
+    if (styles.pseudoOf(id, pe)) |st| return propertyText(st, name, buf);
+    var none = anonymous(styles.get(id));
+    none.content = .none;
+    return propertyText(&none, name, buf);
 }
 
 // ------------------------------------------------------- animation
@@ -3149,9 +3207,28 @@ pub fn applyKeyframe(a: std.mem.Allocator, base: *const Computed, parent: *const
 
 pub const Styles = struct {
     computed: []*const Computed,
+    /// The styles of the `::before` and `::after` boxes, by originating
+    /// element: only those whose `content` makes a box (not `none` or
+    /// `normal`, display not `none`).
+    pseudo: std.AutoHashMapUnmanaged(NodeId, [2]?*const Computed) = .empty,
 
     pub fn get(s: *const Styles, id: NodeId) *const Computed {
         return s.computed[id];
+    }
+
+    /// A copy whose element styles can be overwritten (an animation
+    /// frame's), sharing the generated boxes' styles: a copy of the
+    /// element list alone dropped every `::before`/`::after` from the
+    /// frames.
+    pub fn dupe(s: *const Styles, a: std.mem.Allocator) Error!Styles {
+        return .{ .computed = try a.dupe(*const Computed, s.computed), .pseudo = s.pseudo };
+    }
+
+    /// The style of `id`'s generated `pe` box, when it has one.
+    pub fn pseudoOf(s: *const Styles, id: NodeId, pe: selectors.PseudoElement) ?*const Computed {
+        if (s.pseudo.count() == 0) return null;
+        const both = s.pseudo.get(id) orelse return null;
+        return both[@intFromEnum(pe)];
     }
 };
 
@@ -3276,6 +3353,10 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
     const ancestors = try a.alloc(Bloom, doc.nodes.len);
     ancestors[dom.document_id] = @splat(0);
     var candidates: std.ArrayList(u32) = .empty;
+    // The rules matched as `::before` / `::after` of the element at hand.
+    var pe_rules: [2]std.ArrayList(u32) = .{ .empty, .empty };
+    var pseudo: std.AutoHashMapUnmanaged(NodeId, [2]?*const Computed) = .empty;
+    var contents: std.ArrayList([]const ContentItem) = .empty;
     var w = doc.walk(dom.document_id);
     while (w.next()) |id| {
         const parent_id = doc.get(id).parent orelse dom.document_id;
@@ -3287,11 +3368,18 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         try index.candidatesFor(a, doc, id, &candidates);
         ancestors[id] = if (id == dom.document_id) @as(Bloom, @splat(0)) else ancestors[parent_id] | bloomOfElement(doc, parent_id);
         const have = ancestors[id];
+        pe_rules[0].clearRetainingCapacity();
+        pe_rules[1].clearRetainingCapacity();
         for (candidates.items) |gi| {
             const need = index.need_of[gi];
             if (@reduce(.Or, need & ~have) != 0) continue;
             const sheet = sheets[index.sheet_of[gi]];
             const rule = sheet.rules[index.rule_of[gi]];
+            if (index.pe_of[gi] != 0) {
+                const pe: selectors.PseudoElement = @enumFromInt(index.pe_of[gi] - 1);
+                if (selectors.Selector.matchesOneAs(doc, id, rule.selector, pe)) try pe_rules[@intFromEnum(pe)].append(a, gi);
+                continue;
+            }
             if (!selectors.Selector.matchesOne(doc, id, rule.selector)) continue;
             for (rule.declarations) |d| {
                 order += 1;
@@ -3350,8 +3438,88 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         if (tmp.font_family.len > 0) tmp.font_family = try internFamily(a, &families, tmp.font_family);
         computed[id] = try intern(a, &interned, &tmp);
         if (parent_id == dom.document_id and doc.get(id).kind == .element) root_font_size = tmp.font_size;
+        if (pe_rules[0].items.len > 0 or pe_rules[1].items.len > 0) {
+            var both: [2]?*const Computed = .{ null, null };
+            for (&pe_rules, 0..) |list, k| if (list.items.len > 0) {
+                both[k] = try computePseudo(a, sheets, &index, list.items, computed[id], &interned, &families, &contents, &pending_scratch, env);
+            };
+            if (both[0] != null or both[1] != null) try pseudo.put(a, id, both);
+        }
     }
-    return .{ .computed = computed };
+    return .{ .computed = computed, .pseudo = pseudo };
+}
+
+/// A generated box's style (CSS Pseudo-Elements 4 §2): the cascade of
+/// the rules that selected it, inheriting from its originating
+/// element. Null when it generates no box: `content` `none` or
+/// `normal`, or `display: none`.
+fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const RuleIndex, rules: []const u32, element: *const Computed, interned: *std.HashMapUnmanaged(*const Computed, void, InternCtx, 80), families: *std.ArrayList(FontFamily), contents: *std.ArrayList([]const ContentItem), pending_scratch: *ScratchFallback, env: Env) Error!?*const Computed {
+    var winners: [@typeInfo(Prop).@"enum".fields.len]?Candidate = undefined;
+    @memset(&winners, null);
+    // The custom-property winners are temporaries, in the scratch.
+    pending_scratch.reset();
+    var custom_winners: std.ArrayList(Candidate) = .empty;
+    var order: u32 = 0;
+    for (rules) |gi| {
+        const sheet = sheets[index.sheet_of[gi]];
+        const rule = sheet.rules[index.rule_of[gi]];
+        for (rule.declarations) |d| {
+            order += 1;
+            const cand: Candidate = .{ .decl = d, .origin = sheet.origin, .specificity = rule.specificity, .order = order, .base = sheet.base, .layer = rule.layer };
+            if (d.name.len > 0 and d.value != .pending) {
+                try customCandidate(pending_scratch.allocator(), &custom_winners, cand);
+                continue;
+            }
+            const slot = &winners[@intFromEnum(d.prop)];
+            if (slot.* == null or cand.rank() > slot.*.?.rank()) slot.* = cand;
+        }
+    }
+    // Most pseudo rules only restyle a box another rule makes: no
+    // `content` among them, no box.
+    if (winners[@intFromEnum(Prop.content)] == null) return null;
+    var customs = element.customs;
+    if (custom_winners.items.len > 0) customs = try ownCustoms(a, element.customs, custom_winners.items);
+    pending_scratch.reset();
+    const sa = pending_scratch.allocator();
+    for (&winners) |*slot| if (slot.*) |*c| if (c.decl.value == .pending) {
+        c.decl.value = try resolvePending(sa, c.decl, customs);
+    };
+    var tmp: Computed = .{};
+    try computeOne(a, &tmp, element, &winners, env);
+    tmp.customs = customs;
+    if (tmp.content != .items or tmp.display == .none) return null;
+    if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
+        tmp.background_base = c.base;
+    };
+    if (winners[@intFromEnum(Prop.mask_image)]) |c| if (tmp.mask_image == .url) {
+        tmp.mask_base = c.base;
+    };
+    if (tmp.font_family.len > 0) tmp.font_family = try internFamily(a, families, tmp.font_family);
+    tmp.content = .{ .items = try internContent(a, contents, tmp.content.items) };
+    return try intern(a, interned, &tmp);
+}
+
+/// A content list's shared copy: each generated box parses its own, and
+/// a style holding a fresh slice never equals another, so the Main
+/// Page's hundred-odd separators and clearfixes were a 2.3 KB style
+/// each — 285 KB of the cascade (2026-12-15).
+fn internContent(a: std.mem.Allocator, known: *std.ArrayList([]const ContentItem), items: []const ContentItem) Error![]const ContentItem {
+    outer: for (known.items) |k| {
+        if (k.len != items.len) continue;
+        for (k, items) |x, y| {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y)) continue :outer;
+            const same = switch (x) {
+                .text => |t| std.mem.eql(u8, t, y.text),
+                .attr => |t| std.mem.eql(u8, t, y.attr),
+                .open_quote, .close_quote => true,
+                .counter => |c| std.mem.eql(u8, c.name, y.counter.name) and c.style == y.counter.style,
+            };
+            if (!same) continue :outer;
+        }
+        return k;
+    }
+    try known.append(a, items);
+    return items;
 }
 
 /// The rules of every sheet bucketed by what their subject compound
@@ -3362,6 +3530,9 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
 const RuleIndex = struct {
     sheet_of: []u32,
     rule_of: []u32,
+    /// The pseudo-element a rule's subject names: 0 none, else 1 +
+    /// `selectors.PseudoElement` (matched apart, for the generated box).
+    pe_of: []u8,
     /// What a rule's ancestor compounds need (tags, ids, classes), as
     /// Bloom bits: an element whose ancestors lack any is not matched.
     need_of: []Bloom,
@@ -3375,11 +3546,12 @@ const RuleIndex = struct {
     fn build(a: std.mem.Allocator, sheets: []const Sheet) Error!RuleIndex {
         var total: usize = 0;
         for (sheets) |sh| total += sh.rules.len;
-        var ix: RuleIndex = .{ .sheet_of = try a.alloc(u32, total), .rule_of = try a.alloc(u32, total), .need_of = try a.alloc(Bloom, total) };
+        var ix: RuleIndex = .{ .sheet_of = try a.alloc(u32, total), .rule_of = try a.alloc(u32, total), .need_of = try a.alloc(Bloom, total), .pe_of = try a.alloc(u8, total) };
         var gi: u32 = 0;
         for (sheets, 0..) |sh, si| for (sh.rules, 0..) |r, ri| {
             ix.sheet_of[gi] = @intCast(si);
             ix.rule_of[gi] = @intCast(ri);
+            ix.pe_of[gi] = if (selectors.pseudoElementOf(r.selector)) |pe| @as(u8, @intFromEnum(pe)) + 1 else 0;
             const comps = r.selector.compounds;
             // A compound whose own combinator (the one to its right) is
             // child or descendant sits at an ancestor of the subject —
@@ -3967,6 +4139,7 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         .justify_self => out.justify_self = from.justify_self,
         .box_sizing => out.box_sizing = from.box_sizing,
         .z_index => out.z_index = from.z_index,
+        .content => out.content = from.content,
     }
 }
 
@@ -4227,6 +4400,61 @@ const font_size_keywords = [_]struct { n: []const u8, px: f64 }{ .{ .n = "xx-sma
 /// untouched. `font_size` is the element's (for em), `parent` the
 /// parent's computed style (for font-size's own em and the relative
 /// weights).
+/// A `content` value: `normal`, `none`, or a list of strings,
+/// `attr()`, `counter()` and quotes; an alternative text after `/` is
+/// read past. `url()` and an image are not drawn (invalid here, so the
+/// rule is as if unwritten).
+fn contentOf(a: std.mem.Allocator, vals: []const css.Value) ParseFail!Content {
+    if (vals.len == 1) if (ident(vals[0])) |w| {
+        if (std.ascii.eqlIgnoreCase(w, "normal")) return .normal;
+        if (std.ascii.eqlIgnoreCase(w, "none")) return .none;
+    };
+    var items: std.ArrayList(ContentItem) = .empty;
+    for (vals) |v| {
+        if (isWs(v)) continue;
+        if (isDelim(v, '/')) break;
+        switch (v) {
+            .token => |t| switch (t) {
+                .string => |str| try items.append(a, .{ .text = try a.dupe(u8, str) }),
+                .ident => |w| {
+                    if (std.ascii.eqlIgnoreCase(w, "open-quote")) {
+                        try items.append(a, .open_quote);
+                    } else if (std.ascii.eqlIgnoreCase(w, "close-quote")) {
+                        try items.append(a, .close_quote);
+                    } else if (std.ascii.eqlIgnoreCase(w, "no-open-quote") or std.ascii.eqlIgnoreCase(w, "no-close-quote")) {
+                        // Quote depth is not tracked: nothing to draw.
+                    } else return error.Invalid;
+                },
+                else => return error.Invalid,
+            },
+            .function => |f| {
+                var args: [4]css.Value = undefined;
+                var n: usize = 0;
+                for (f.values) |fv| {
+                    if (isWs(fv) or (fv == .token and fv.token == .comma)) continue;
+                    if (n == args.len) return error.Invalid;
+                    args[n] = fv;
+                    n += 1;
+                }
+                if (std.ascii.eqlIgnoreCase(f.name, "attr")) {
+                    const name = if (n >= 1) ident(args[0]) orelse return error.Invalid else return error.Invalid;
+                    try items.append(a, .{ .attr = try a.dupe(u8, name) });
+                } else if (std.ascii.eqlIgnoreCase(f.name, "counter") or std.ascii.eqlIgnoreCase(f.name, "counters")) {
+                    const name = if (n >= 1) ident(args[0]) orelse return error.Invalid else return error.Invalid;
+                    var st: ListStyleType = .decimal;
+                    // counters(name, "sep", style): the style is last.
+                    if (n >= 2) if (ident(args[n - 1])) |w| {
+                        st = keyword(ListStyleType, .{ .token = .{ .ident = w } }) orelse .decimal;
+                    };
+                    try items.append(a, .{ .counter = .{ .name = try a.dupe(u8, name), .style = st } });
+                } else return error.Invalid;
+            },
+            else => return error.Invalid,
+        }
+    }
+    return .{ .items = items.items };
+}
+
 fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *const Computed, font_size: f64, env: Env, a: std.mem.Allocator) ParseFail!bool {
     var scratch: [16]css.Value = undefined;
     var n: usize = 0;
@@ -4242,6 +4470,10 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
         return true;
     }
     switch (p) {
+        .content => {
+            out.content = try contentOf(a, vals);
+            return true;
+        },
         .background_image => {
             out.background_image = (try backgroundImageOf(vals, font_size, env, a)) orelse return error.Invalid;
             return true;
@@ -4657,7 +4889,7 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
         .transform, .transform_origin, .clip_path, .overflow_clip_margin, .transition_property, .transition_duration, .transition_delay, .transition_timing_function, .animation_name, .animation_duration, .animation_delay, .animation_timing_function, .animation_iteration_count, .animation_direction, .animation_fill_mode, .animation_play_state, .mask_image, .mask_position_x, .mask_position_y, .mask_size, .mask_repeat, .grid_template_columns, .grid_template_rows, .grid_template_areas, .grid_auto_columns, .grid_auto_rows, .grid_auto_flow, .grid_row_start, .grid_column_start, .grid_row_end, .grid_column_end => unreachable,
         .justify_items => out.justify_items = keyword(AlignItems, v) orelse return error.Invalid,
         .justify_self => out.justify_self = keyword(AlignSelf, v) orelse return error.Invalid,
-        .background_image, .background_size, .background_repeat, .background_attachment, .background_position_x, .background_position_y, .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => unreachable,
+        .content, .background_image, .background_size, .background_repeat, .background_attachment, .background_position_x, .background_position_y, .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => unreachable,
         .row_gap, .column_gap => {
             const normal = ident(v) != null and std.ascii.eqlIgnoreCase(ident(v).?, "normal");
             const lp: LengthPercent = if (normal) .{ .px = 0 } else lengthPercent(v, font_size, env) orelse return error.Invalid;
@@ -5382,4 +5614,61 @@ test "style: a rule dropped for a class no element had comes back when a script 
     const sheets2 = try collectDocumentSheetsWatched(a, doc, env, ua, null, null, &again);
     try std.testing.expectEqual(@as(f64, 100), (try compute(a, doc, sheets2, env)).get(list).max_height.px);
     try std.testing.expect(!try again.appeared(a, doc));
+}
+
+// `::before`/`::after` parsed and matched nothing (2026-12-15): the
+// generated boxes' styles are a cascade of their own, over the rules
+// whose subject names them, inheriting from the element.
+test "style: ::before and ::after cascade apart from their element" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .width = 1000, .height = 800, .dark = false };
+    const doc = try html.parse(a,
+        \\<!DOCTYPE html><style>
+        \\  p { color: red; font-size: 20px }
+        \\  p::before { content: "a" attr(title) counter(list-item); width: 5px }
+        \\  #x::before { content: 'b' / 'alt'; color: blue }
+        \\  p:after { content: "z"; display: none }
+        \\  .off::before { content: none }
+        \\  .plain::after { color: green }
+        \\  .bad::before { content: url(x.png) }
+        \\</style>
+        \\<p id=x title=T>1</p><p class=off>2</p><p class=plain title=Q>3</p><p class=bad>4</p>
+    , .{});
+    const sheets = try collectDocumentSheets(a, doc, env);
+    const styles = try compute(a, doc, sheets, env);
+    const sel = struct {
+        fn one(al: std.mem.Allocator, d: *const dom.Document, s: []const u8) NodeId {
+            const p = selectors.Selector.parse(al, s) catch unreachable;
+            return p.queryFirst(d, dom.document_id).?;
+        }
+    }.one;
+    const x = sel(a, doc, "#x");
+    // An element never matches a pseudo-element selector.
+    try std.testing.expectEqualStrings("rgb(255, 0, 0)", try styles.get(x).color.serialize(a));
+    try std.testing.expect(styles.get(x).content == .normal);
+    const xb = styles.pseudoOf(x, .before).?;
+    // The id rule wins on specificity; the rest inherits from the p.
+    try std.testing.expectEqual(@as(usize, 1), xb.content.items.len);
+    try std.testing.expectEqualStrings("b", xb.content.items[0].text);
+    try std.testing.expectEqualStrings("rgb(0, 0, 255)", try xb.color.serialize(a));
+    try std.testing.expectEqual(@as(f64, 20), xb.font_size);
+    try std.testing.expectEqual(@as(f64, 5), xb.width.px);
+    // `display: none` and `content: none` make no box.
+    try std.testing.expect(styles.pseudoOf(x, .after) == null);
+    try std.testing.expect(styles.pseudoOf(sel(a, doc, ".off"), .before) == null);
+    // Rules without `content` style a box another rule makes (none here:
+    // `p:after` is `display: none`); the p rule's `::before` still applies.
+    const plain = sel(a, doc, ".plain");
+    try std.testing.expect(styles.pseudoOf(plain, .after) == null);
+    const pb = styles.pseudoOf(plain, .before).?;
+    try std.testing.expectEqual(@as(usize, 3), pb.content.items.len);
+    try std.testing.expectEqualStrings("title", pb.content.items[1].attr);
+    try std.testing.expectEqualStrings("list-item", pb.content.items[2].counter.name);
+    // A value this engine cannot draw is invalid: the earlier rule stands.
+    try std.testing.expectEqual(@as(usize, 3), styles.pseudoOf(sel(a, doc, ".bad"), .before).?.content.items.len);
+    // A pseudo-element counts as a type.
+    try std.testing.expectEqual(@as(u32, 2), selectors.specificity((try selectors.Selector.parse(a, "p::before")).list[0]));
+    try std.testing.expectEqual(@as(u32, (1 << 10) + 1), selectors.specificity((try selectors.Selector.parse(a, ".a:after")).list[0]));
 }

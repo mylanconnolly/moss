@@ -55,9 +55,16 @@ pub const Pseudo = union(enum) {
     focus,
     focus_within,
     /// A state no static match has (`:visited`, `:target`…), or a
-    /// pseudo-element (the boxes they make are not built): parsed so
-    /// the rest of a selector list stands, matched by nothing.
+    /// pseudo-element whose boxes are not built (`::marker`,
+    /// `::first-line`…): parsed so the rest of a selector list stands,
+    /// matched by nothing.
     never,
+    /// `::before` / `::after`: the subject is not the element but the
+    /// box generated inside it. An element never matches one
+    /// (`matchesOne`); the cascade asks `matchesOneAs` for the
+    /// generated box's style.
+    before,
+    after,
     required,
     optional,
     read_write,
@@ -159,6 +166,16 @@ pub const Selector = struct {
         return matchComplex(doc, id, c, null);
     }
 
+    /// Does this complex selector select `id`'s `pe` box (`::before` or
+    /// `::after`)? Its subject compound must name that pseudo-element;
+    /// the rest of the compound, and the compounds to its left, are
+    /// matched against the originating element.
+    pub fn matchesOneAs(doc: *const Document, id: NodeId, c: Complex, pe: PseudoElement) bool {
+        if (doc.get(id).kind != .element) return false;
+        if (pseudoElementOf(c) != pe) return false;
+        return matchFromAs(doc, id, c, c.compounds.len - 1, null, true);
+    }
+
     pub fn queryFirst(sel: *const Selector, doc: *const Document, root: NodeId) ?NodeId {
         var w = doc.walk(root);
         while (w.next()) |id| if (sel.matches(doc, id)) return id;
@@ -168,6 +185,21 @@ pub const Selector = struct {
 
 // -------------------------------------------------------------- matching
 
+/// The generated boxes a selector can style.
+pub const PseudoElement = enum { before, after };
+
+/// The pseudo-element a complex selector's subject names, if one of
+/// those this engine generates boxes for.
+pub fn pseudoElementOf(c: Complex) ?PseudoElement {
+    if (c.compounds.len == 0) return null;
+    for (c.compounds[c.compounds.len - 1].simples) |sm| if (sm == .pseudo) switch (sm.pseudo) {
+        .before => return .before,
+        .after => return .after,
+        else => {},
+    };
+    return null;
+}
+
 /// Match right to left: the rightmost compound against `id`, then walk
 /// the combinators leftward. `anchor` bounds a relative selector.
 fn matchComplex(doc: *const Document, id: NodeId, c: Complex, anchor: ?NodeId) bool {
@@ -175,8 +207,19 @@ fn matchComplex(doc: *const Document, id: NodeId, c: Complex, anchor: ?NodeId) b
 }
 
 fn matchFrom(doc: *const Document, id: NodeId, c: Complex, index: usize, anchor: ?NodeId) bool {
+    return matchFromAs(doc, id, c, index, anchor, false);
+}
+
+/// `matchFrom`, with the subject's pseudo-element simples taken as met
+/// when `as_pseudo` (they say which box, not which element).
+fn matchFromAs(doc: *const Document, id: NodeId, c: Complex, index: usize, anchor: ?NodeId, as_pseudo: bool) bool {
     const comp = c.compounds[index];
-    if (!matchCompound(doc, id, comp.simples)) return false;
+    if (as_pseudo) {
+        for (comp.simples) |sm| {
+            if (sm == .pseudo and (sm.pseudo == .before or sm.pseudo == .after)) continue;
+            if (!matchSimple(doc, id, sm)) return false;
+        }
+    } else if (!matchCompound(doc, id, comp.simples)) return false;
     if (index == 0) {
         // The leftmost compound of a relative selector must sit in the
         // right relation to the anchor.
@@ -357,7 +400,7 @@ fn matchPseudo(doc: *const Document, id: NodeId, ps: Pseudo) bool {
         .active => return inChain(doc, doc.active, id),
         .focus => return doc.focused == id,
         .focus_within => return inChain(doc, doc.focused, id),
-        .never => return false,
+        .never, .before, .after => return false,
         .required => return isFormField(n.name) and attrValue(doc, id, "required") != null,
         .optional => return isFormField(n.name) and attrValue(doc, id, "required") == null,
         .read_write => return isEditable(doc, id),
@@ -562,6 +605,8 @@ pub fn specificity(c: Complex) u32 {
                 types += best & 0x3ff;
             },
             .where => {},
+            // A pseudo-element counts as a type (Selectors 4 §17).
+            .before, .after => types += 1,
             else => classes += 1,
         },
     };
@@ -801,6 +846,8 @@ const Parser = struct {
         };
         if (!known) return error.Invalid;
         if (p.peek() == '(') try p.skipParens();
+        if (std.ascii.eqlIgnoreCase(name, "before")) return .before;
+        if (std.ascii.eqlIgnoreCase(name, "after")) return .after;
         return .never;
     }
 
@@ -822,7 +869,9 @@ const Parser = struct {
         const name = try p.ident();
         const eq = std.ascii.eqlIgnoreCase;
         // The legacy single-colon pseudo-elements.
-        if (eq(name, "before") or eq(name, "after") or eq(name, "first-line") or eq(name, "first-letter")) return .never;
+        if (eq(name, "before")) return .before;
+        if (eq(name, "after")) return .after;
+        if (eq(name, "first-line") or eq(name, "first-letter")) return .never;
         if (p.peek() == '(' and (eq(name, "lang"))) {
             p.pos += 1;
             p.skipWs();

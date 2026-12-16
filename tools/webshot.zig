@@ -592,7 +592,7 @@ fn framesBench(doc: *dom.Document, sheets_then: []const web.style.Sheet, env: we
     while (n < 200) : (n += 1) {
         const ta = Clock.awake.now(io);
         const st = try gpa.create(web.style.Styles);
-        st.* = .{ .computed = try gpa.dupe(*const web.style.Computed, base.computed) };
+        st.* = try base.dupe(gpa);
         const more = try engine.apply(gpa, doc, sheets, st, env, now);
         const tb = Clock.awake.now(io);
         const l = try web.layout.layoutDocumentWith(gpa, doc, st, fonts, images, @floatFromInt(vw), @floatFromInt(vh));
@@ -1031,6 +1031,14 @@ fn scriptComputed(ctx: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) 
     return web.style.propertyText(st.get(id), name, buf);
 }
 
+fn scriptComputedPseudo(ctx: *anyopaque, id: dom.NodeId, pe: u8, name: []const u8, buf: []u8) ?[]const u8 {
+    const c = ctxOf(ctx);
+    c.layoutNow();
+    const st = c.styles orelse return null;
+    if (id >= st.computed.len) return null;
+    return web.style.pseudoPropertyText(st, id, @enumFromInt(pe), name, buf);
+}
+
 fn scriptNavigate(_: *anyopaque, abs_url: []const u8) void {
     std.debug.print("webshot: script navigates to {s} (not followed)\n", .{abs_url});
 }
@@ -1081,7 +1089,7 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     // see what the scan keeps alive; unsafe under natives).
     if (std.c.getenv("WEBSHOT_NOSCAN") != null) vm.heap.stack_hi = 0;
     vm.step_limit = steps_mb * 1_000_000;
-    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .request = scriptRequest, .navigate = scriptNavigate, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
+    page.init(&vm, doc, meta, .{ .ctx = @ptrCast(&ctx), .log = scriptLog, .fetch = scriptFetch, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .request = scriptRequest, .navigate = scriptNavigate, .ua_sheet = ua, .scratch = scriptScratch, .clock = hostClock, .ran = scriptRan }) catch {
         std.debug.print("webshot: the bindings did not fit\n", .{});
         return;
     };

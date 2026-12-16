@@ -59,6 +59,9 @@ pub const Host = struct {
     /// A computed property's value as CSS text, into `buf`; null when the
     /// property is not one the cascade computes.
     computed: ?*const fn (ctx: *anyopaque, id: NodeId, name: []const u8, buf: []u8) ?[]const u8 = null,
+    /// The same for the element's generated box (`getComputedStyle(el,
+    /// '::before')`): `pe` 0 is `::before`, 1 `::after`.
+    computed_pseudo: ?*const fn (ctx: *anyopaque, id: NodeId, pe: u8, name: []const u8, buf: []u8) ?[]const u8 = null,
     /// Scroll the viewport to a document position (CSS pixels).
     scroll: ?*const fn (ctx: *anyopaque, x: f64, y: f64) void = null,
     /// An element's own scroll offset (a scroll container's): read it
@@ -136,6 +139,9 @@ const slot_event: u32 = 2;
 /// An element's `style` (flags 0) or its computed style (flags 1).
 const slot_style: u32 = 3;
 const style_computed: u32 = 1;
+/// A computed style of the element's `::before` / `::after` box.
+const style_before: u32 = 2;
+const style_after: u32 = 4;
 /// A Storage: flags 0 = the host's `localStorage`, 1 = `sessionStorage`.
 const slot_storage: u32 = 4;
 const storage_session: u32 = 1;
@@ -5375,8 +5381,18 @@ fn getComputedStyle(vm: *Vm, _: Value, args: []const Value, _: Value) Error!Valu
     const p = pageOf(vm);
     const id = try thisElement(vm, arg(args, 0));
     if (p.doc.get(id).kind != .element) return vm.throwTypeError("getComputedStyle needs an element");
+    var flags: u32 = style_computed;
+    const which = arg(args, 1);
+    if (which.isString()) {
+        var sc = Scratch.init(vm);
+        defer sc.deinit();
+        const t = try strArg(vm, which, sc.a());
+        const name = std.mem.trimStart(u8, t, ":");
+        if (t.len > name.len and std.ascii.eqlIgnoreCase(name, "before")) flags |= style_before;
+        if (t.len > name.len and std.ascii.eqlIgnoreCase(name, "after")) flags |= style_after;
+    }
     const o = try vm.objects.create(p.protosOf()[I.style].asValue(), .dom, @sizeOf(Slot));
-    o.internal(Slot).* = .{ .kind = slot_style, .id = id, .flags = style_computed, .doc = p.cur };
+    o.internal(Slot).* = .{ .kind = slot_style, .id = id, .flags = flags, .doc = p.cur };
     return o.asValue();
 }
 
@@ -6158,14 +6174,14 @@ fn getStyle(vm: *Vm, this: Value, _: []const Value, _: Value) Error!Value {
     return o.asValue();
 }
 
-const StyleRef = struct { id: NodeId, computed: bool, doc: u32 };
+const StyleRef = struct { id: NodeId, computed: bool, doc: u32, flags: u32 = 0 };
 
 fn thisStyle(vm: *Vm, this: Value) Error!StyleRef {
     if (this.isObject()) {
         const o = Vm.asObject(this);
         if (o.class == .dom and o.internal(Slot).kind == slot_style) {
             pageOf(vm).switchTo(o.internal(Slot).doc);
-            return .{ .id = o.internal(Slot).id, .computed = o.internal(Slot).flags & style_computed != 0, .doc = o.internal(Slot).doc };
+            return .{ .id = o.internal(Slot).id, .computed = o.internal(Slot).flags & style_computed != 0, .doc = o.internal(Slot).doc, .flags = o.internal(Slot).flags };
         }
     }
     return vm.throwTypeError("Illegal invocation (wrong receiver for thisStyle)");
@@ -6214,6 +6230,13 @@ fn stylePropertyGet(vm: *Vm, this: Value, name: []const u8) Error!Value {
     const ref = try thisStyle(vm, this);
     var sc = Scratch.init(vm);
     defer sc.deinit();
+    if (ref.computed and ref.flags & (style_before | style_after) != 0) {
+        // A generated box has no `style` attribute to fall back on.
+        const f = p.host.computed_pseudo orelse return jsStr(vm, "");
+        var buf: [256]u8 = undefined;
+        const pe: u8 = if (ref.flags & style_before != 0) 0 else 1;
+        return jsStr(vm, f(p.host.ctx, ref.id, pe, name, &buf) orelse "");
+    }
     if (ref.computed) {
         if (ref.doc != 0) {
             var buf: [256]u8 = undefined;
@@ -8423,6 +8446,19 @@ const TestHost = struct {
         if (std.mem.eql(u8, name, "color")) return std.fmt.bufPrint(buf, "rgb(0, 0, 0)", .{}) catch null;
         return null;
     }
+    fn computedPseudo(ctx: *anyopaque, id: NodeId, pe: u8, name: []const u8, buf: []u8) ?[]const u8 {
+        const h: *TestHost = @ptrCast(@alignCast(ctx));
+        const doc = h.doc orelse return null;
+        const ua = h.ua orelse return null;
+        var arena = std.heap.ArenaAllocator.init(h.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const env: stylelib.Env = .{ .width = 1024, .height = 768 };
+        const sheets = stylelib.collectDocumentSheetsWith(a, doc, env, ua.*) catch return null;
+        const styles = stylelib.compute(a, doc, sheets, env) catch return null;
+        if (id >= styles.computed.len) return null;
+        return stylelib.pseudoPropertyText(&styles, id, @enumFromInt(pe), name, buf);
+    }
     fn scroll(ctx: *anyopaque, x: f64, y: f64) void {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
         h.scrolled_to = .{ x, y };
@@ -8599,7 +8635,7 @@ const TestPage = struct {
         tp.host.doc = tp.doc;
         tp.host.ua = &tp.ua;
         tp.host.page = &tp.page;
-        try tp.page.init(tp.vm, tp.doc, ta, .{ .ctx = tp.host, .log = TestHost.log, .rect = TestHost.rect, .computed = TestHost.computed, .scroll = TestHost.scroll, .request = TestHost.request, .fetch = TestHost.fetch, .navigate = TestHost.navigate, .changed = TestHost.changed, .submit = TestHost.submit, .activate = TestHost.activate, .storage = TestHost.storage, .ua_sheet = &tp.ua });
+        try tp.page.init(tp.vm, tp.doc, ta, .{ .ctx = tp.host, .log = TestHost.log, .rect = TestHost.rect, .computed = TestHost.computed, .computed_pseudo = TestHost.computedPseudo, .scroll = TestHost.scroll, .request = TestHost.request, .fetch = TestHost.fetch, .navigate = TestHost.navigate, .changed = TestHost.changed, .submit = TestHost.submit, .activate = TestHost.activate, .storage = TestHost.storage, .ua_sheet = &tp.ua });
         try tp.page.setUrl("http://example.test:8080/dir/page.html?q=1#top");
         return tp;
     }
@@ -8799,6 +8835,24 @@ test "script: the style object reads and writes the attribute, computed style an
     , tp.host.lines.items);
     // The last scroll asked was scrollIntoView's: the element's top.
     try std.testing.expectEqual(@as(f64, 188), tp.host.scrolled_to[1]);
+}
+
+test "script: getComputedStyle reads a ::before and an ::after box" {
+    const tp = try TestPage.open(
+        \\<head><style>#q::before { content: "ab" attr(id); display: block } #q:after { color: red }</style></head>
+        \\<body><p id="q">y</p>
+        \\<script>
+        \\  var q = document.getElementById('q');
+        \\  var b = getComputedStyle(q, '::before'), a = getComputedStyle(q, ':after');
+        \\  console.log([b.content, b.display, a.content, a.display, getComputedStyle(q).content].join('|'));
+        \\</script></body>
+    );
+    defer tp.close();
+    tp.page.runScripts();
+    try std.testing.expectEqualStrings(
+        \\log:"ab" attr(id)|block|none|inline|normal
+        \\
+    , tp.host.lines.items);
 }
 
 test "script: fetch and XMLHttpRequest go through the host, same-origin only" {

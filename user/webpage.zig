@@ -357,6 +357,13 @@ fn scriptComputed(_: *anyopaque, id: dom.NodeId, name: []const u8, buf: []u8) ?[
     return web.style.propertyText(styles.get(id), name, buf);
 }
 
+fn scriptComputedPseudo(_: *anyopaque, id: dom.NodeId, pe: u8, name: []const u8, buf: []u8) ?[]const u8 {
+    if (scripts_up and scripts.takeDirty()) forcedRelayout();
+    const styles = page.styles orelse return null;
+    if (id >= styles.computed.len) return null;
+    return web.style.pseudoPropertyText(styles, id, @enumFromInt(pe), name, buf);
+}
+
 /// A script's request: the resource whole through the host's broker,
 /// any status (a 404 is an answer, not a refusal), capped at 4 MB.
 fn scriptRequest(_: *anyopaque, a: std.mem.Allocator, url_text: []const u8, post: bool, body: []const u8, origin: []const u8, out: *script.Response) bool {
@@ -539,7 +546,7 @@ fn runScripts(doc: *dom.Document) void {
     // The bindings cascade a frame's document themselves (the page lays
     // out only its own): they need the user-agent sheet, parsed once.
     _ = uaSheet(env());
-    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
+    scripts.init(&vm, doc, js_meta.allocator(), .{ .ctx = @ptrCast(&page), .log = scriptLog, .fetch = scriptFetch, .release = scriptRelease, .roots = scriptRoots, .swept = scriptSwept, .rect = scriptRect, .computed = scriptComputed, .computed_pseudo = scriptComputedPseudo, .scroll = scriptScroll, .element_scroll = scriptElementScroll, .request = scriptRequest, .storage = scriptStorage, .navigate = scriptNavigate, .changed = scriptChanged, .submit = scriptSubmit, .activate = scriptActivate, .ran = scriptRan, .ua_sheet = &ua_sheet.?, .scratch = scriptScratch, .clock = scriptClock }) catch {
         _ = usys.warn(glog, "webpage: the bindings did not fit");
         return;
     };
@@ -1757,7 +1764,7 @@ var style_mark: usize = 0;
 fn animated(base: *const web.style.Styles, now_ms: f64) *web.style.Styles {
     const a = layoutArena();
     const styles = a.create(web.style.Styles) catch outOfMemory();
-    styles.* = .{ .computed = a.dupe(*const web.style.Computed, base.computed) catch outOfMemory() };
+    styles.* = base.dupe(a) catch outOfMemory();
     _ = anim.apply(a, page.doc.?, page.sheets, styles, env(), now_ms) catch outOfMemory();
     page.styles = styles;
     return styles;
@@ -2336,7 +2343,7 @@ fn hitFragment(x: u64, y: u64) ?usize {
     for (0..l.fragments.len) |i| {
         const f = l.fragments.get(i);
         if (f.dead) continue;
-        if (f.kind != .text) continue;
+        if (f.kind != .text or l.get(f.box).generated) continue;
         const dx = if (fx < f.x) f.x - fx else if (fx > f.x + f.w) fx - (f.x + f.w) else 0;
         const dy = if (fy < f.y) f.y - fy else if (fy > f.y + f.h) fy - (f.y + f.h) else 0;
         const d = dy * 1000 + dx;
@@ -2894,7 +2901,7 @@ fn selectionHighlights(out: []web.paint.Highlight) usize {
     var i = lo;
     while (i <= hi and i < l.fragments.len and n < out.len) : (i += 1) {
         const f = l.fragments.get(i);
-        if (f.kind != .text or f.dead) continue;
+        if (f.kind != .text or f.dead or l.get(f.box).generated) continue;
         out[n] = .{ .x = f.x, .y = f.y, .w = f.w, .h = f.h, .color = 0x3b82f6 };
         n += 1;
     }
@@ -2914,7 +2921,7 @@ fn selectionText(out: []u8) usize {
     var i = lo;
     while (i <= hi and i < l.fragments.len) : (i += 1) {
         const f = l.fragments.get(i);
-        if (f.kind != .text or f.dead) continue;
+        if (f.kind != .text or f.dead or l.get(f.box).generated) continue;
         if (last_y) |ly| {
             const sep: u8 = if (f.y != ly) '\n' else ' ';
             if (n < out.len) {
@@ -3090,7 +3097,7 @@ fn collectMatches() void {
     for (0..l.fragments.len) |fi| {
         const f = l.fragments.get(fi);
         if (f.dead) continue;
-        if (f.kind != .text) continue;
+        if (f.kind != .text or l.get(f.box).generated) continue;
         var start: usize = 0;
         while (std.ascii.indexOfIgnoreCasePos(f.text, start, needle)) |at| {
             if (page.n_matches == max_highlights) return;
