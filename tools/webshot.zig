@@ -228,6 +228,8 @@ pub fn main(init: std.process.Init) !u8 {
         const bytes = cwd.readFileAlloc(io, path, gpa, .limited(32 << 20)) catch continue;
         faces.setSystem(i, font.Font.parse(bytes) catch null);
     }
+    // The scripts' faces, on first use, as a page asks its host.
+    faces.face_loader = scriptFace;
 
     const t0 = std.Io.Clock.awake.now(io);
     const doc_f = fetch(url_arg) orelse return 1;
@@ -517,6 +519,10 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.c.getenv("WEBSHOT_FRAMES")) |fz| try framesBench(doc, sheets, env, faces.fonts(), images, vw, vh, std.mem.span(fz));
     const ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
     std.debug.print("webshot: {s}: {d} nodes, extent {d}px, {d} ms\n", .{ doc_f.url, doc.nodes.len, extent, ms });
+    if (faces.missing.distinct > 0) {
+        var sb: [512]u8 = undefined;
+        std.debug.print("webshot: {d} characters had no glyph ({s})\n", .{ faces.missing.distinct, faces.missing.scripts(&sb) });
+    }
 
     var ppm: std.ArrayList(u8) = .empty;
     try ppm.print(gpa, "P6\n{d} {d}\n255\n", .{ vw, h });
@@ -1421,6 +1427,11 @@ fn dumpBox(doc: *const dom.Document, l: *const web.layout.Layout, id: u32, depth
     std.debug.print("{s}[{d}] {s} {s}.{s} at {d:.1},{d:.1} {d:.1}x{d:.1} disp={s} pos={s} order={d} w={any} h={any} minw={any} maxw={any} ws={s} m={any} text=\"{s}\"\n", .{ ind[0..@min(16, depth * 2)], id, @tagName(b.kind), name, cls[0..@min(cls.len, 40)], b.x, b.y, b.w, b.h, @tagName(st.display), @tagName(st.position), st.order, st.width, st.height, st.min_width, st.max_width, @tagName(st.white_space), b.margin, b.text[0..@min(b.text.len, 48)] });
     if (depth >= 3) return;
     for (b.children.items) |c| dumpBox(doc, l, c, depth + 1);
+}
+
+fn scriptFace(f: mosslib.script.Face) ?[]const u8 {
+    const path = std.fmt.allocPrint(gpa, "assets/fonts/{s}", .{f.file()}) catch return null;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch null;
 }
 
 const system_faces = [_][]const u8{

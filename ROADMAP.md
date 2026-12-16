@@ -404,8 +404,11 @@ Left/Right, a caret bias, selection pieces), with mirroring at draw
 time — DESIGN, "Bidirectional text: the algorithm as a library", says
 where each call goes; (2) Arabic joining forms (ArabicShaping.txt is
 installed; nothing shapes yet) and keeping a base with its marks when
-a run is drawn backwards (L3); (3) faces with Hebrew and Arabic glyphs
-in the font service; (4) grapheme-cluster caret stops.
+a run is drawn backwards (L3); (3) ~~faces with Hebrew and Arabic glyphs
+in the font service~~ bundled 2026-12-15 (world scripts, stage 1: Plex
+Sans Hebrew and Arabic, drawn as boxes until `script.met` has `.bidi`);
+(4) grapheme-cluster caret stops. The entry point a shaped, ordered run
+goes through is `lib/shape.zig` (DESIGN, "World scripts").
 
 **Files, after the basics (2026-12-11).** Files makes, renames and
 deletes (with a counted confirmation), sorts by column and has the
@@ -2302,6 +2305,46 @@ not fix, each verified by reading:
   without GPOS, presentation-form fallback for fonts without GSUB,
   feature variations, Hangul jamo, vertical text, and hb-shape corpora
   for the USE long tail (Tibetan, Javanese, Balinese, ...).
+
+- **World scripts (arc started 2026-12-15; DESIGN, "World scripts").**
+  The user's list of Wikipedia languages, by what each script needs.
+  ✅ Stage 1 (landed 2026-12-15): every script that needs no shaping is
+  drawn, in the web engine and the toolkit, from 29 bundled OFL faces
+  attached on first use (fontsvc from the archive; a page through its
+  host's read-only view of `assets/scripts`), through one run-based
+  entry point (`lib/shape.zig`) and a per-script switch (`script.met`).
+  Left, in order:
+  1. **Stage 2 — bidi and Arabic.** `lib/bidi.zig` (UAX #9, landed
+     standalone 2026-12-15; its integration is "The world's scripts:
+     right-to-left text" above, whose item 3, the faces, this stage
+     bundled) into inline layout (levels per block, items cut at
+     level changes, lines reordered L1–L2; `dir`, `direction`,
+     `unicode-bidi`; `start`/`end`, indent and markers by direction)
+     and the toolkit's line editor (visual caret, logical selection drawn
+     as rectangles); Arabic joining (ArabicShaping.txt) with GSUB
+     `isol/init/medi/fina/rlig/calt` and GPOS `mark/mkmk`; then
+     `script.met` gains `.bidi`. Hebrew needs only bidi and marks.
+  2. **Stage 3 — an OpenType shaper.** GDEF/GSUB/GPOS (written
+     standalone on another branch, not merged; `hb-shape` the reference) and the Indic shaper for
+     Devanagari, Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu,
+     Kannada, Malayalam, Sinhala; then Khmer, Myanmar, and the Universal
+     Shaping Engine for Meetei Mayek and the rest; clusters for line
+     breaking and the caret; a shaped-run cache. `script.met` gains
+     `.shaper`.
+  3. **The callers that position text themselves** (DESIGN lists them):
+     a cluster ↔ x query on a shaped run for the web's field caret,
+     selection and find, the toolkit's editor, `drawTrunc` and
+     `wrapText`; the Terminal's cells as graphemes with a width (it is a
+     byte model: non-ASCII prints as blank cells).
+  4. Residuals: `lang` in the computed font (Urdu and Shahmukhi in Noto
+     Nastaliq, not bundled yet); faces for Tibetan, Thaana, Syriac, N'Ko,
+     Syloti Nagri (the portal's remaining boxes) and colour emoji; line
+     breaking without spaces (Thai, Lao, Khmer, Myanmar); line boxes that
+     grow for a fallback face's tall glyphs if the board shows clipping;
+     one machine-wide copy of each face (fontsvc's), which wants a
+     read-only mapping right on shared memory; fontsvc's atlas never
+     evicts (1024² since stage 1).
+
 - **An app switcher (asked 2026-12-15, "at some point"; not designed).**
   Today Alt-Tab is the compositor's and walks windows in the order they
   opened, with nothing on screen. Wanted: a visible switcher (the
@@ -2443,9 +2486,9 @@ not fix, each verified by reading:
   `objectBoundingBox` clip paths in `lib/svg`; transitions of
   `visibility` (it switches at once, so a collapsing list vanishes
   before its height animates) and of the outline; dotted and dashed
-  outlines draw solid. And no face covers Arabic script: the portal's
-  فارسی (Persian) link shows as boxes — a face to ship with the shaper
-  the complex-scripts deferral (below, "Not in this arc") waits for.
+  outlines draw solid. The portal's Arabic-script, Hebrew and Brahmic
+  names (فارسی among them) are boxes until the world-scripts arc's
+  stages 2 and 3 (below); its faces ship since 2026-12-15.
   Unresolved: the board still showed en.wikipedia.org's Main Page off
   its centred column after 6182453, and the host does not reproduce it
   under any viewport, zoom, appearance or script setting tried (DESIGN,
@@ -3691,7 +3734,8 @@ not fix, each verified by reading:
     come later), WebAssembly (a smaller project than JavaScript and a
     candidate for after it), complex text shaping — Arabic and Indic
     scripts and bidi are deferred behind Latin, Greek, Cyrillic and
-    CJK, since there is no shaper in `lib/font` — and sites that need
+    CJK, since there is no shaper in `lib/font` (taken up by the
+    world-scripts arc, 2026-12-15) — and sites that need
     one vendor's engine's bugs: the target is the web a
     standards-compliant engine renders, and a page that is not that is
     a page moss shows wrong, honestly.
@@ -6694,6 +6738,35 @@ What medit has that the Editor does not, after the editing core
   in-window drag selection, local kill/yank, and stable Tab ownership.
 
 ### Landed (the story, with the bugs each piece found)
+
+- ✅ **The world's scripts, stage 1: every script that needs no shaping
+  (2026-12-15).** Wikipedia's portal showed rows of boxes. Korean,
+  Armenian, Georgian, Amharic, Tifinagh, Ol Chiki, Thai, Lao, Cherokee,
+  Inuktitut syllabics, Glagolitic, Gothic and Tai Le now draw, and the
+  Latin letters Plex lacks (`ɔ ɛ ʋ ḓ ḥ`… of Fon, Ewe, Venda, Tashelhit);
+  of the portal's 317 characters without a glyph, 222 are left, all in
+  scripts that need bidi or a shaper (stages 2 and 3, Open above) or
+  have no face. 29 OFL faces (IBM Plex Sans KR, Arabic, Hebrew, Thai;
+  Noto for the rest, chosen by measured cmap coverage) live in
+  `assets/scripts/`. `lib/script.zig` is the Script property
+  (Scripts.txt 18.0 through `tools/scriptgen.py`, 6.9 KB) with each
+  script's face and need; `lib/shape.zig` is the one run-based entry
+  point — run of text + face + script + direction → glyphs with offsets,
+  advances and clusters — which the web engine's `FaceFonts` and
+  fontsvc's `layout` both call, today one glyph per code point, and
+  which draws as boxes a script whose need is not met (Hebrew and Arabic
+  read backwards, Devanagari's vowels on the wrong side: wrong, not
+  rough). Owners: fontsvc parses a face in place from the archive on a
+  string's first need, so a GUI client gets it by the channel it holds;
+  a web host derives a read-only view of `scripts/` and reads a face on
+  its first page's `attach_face`, which every asking page maps; a page
+  or app in Latin pays nothing. A line keeps its face's metrics, so
+  Latin with Hangul does not jump. Each load logs `webpage: N characters
+  had no glyph (scripts…)`. Found: the CJK fallback's comment promised
+  Hangul and its cmap has 3 syllables; the toolkit's text had no
+  fallback face at all. Gate rows `webpage` (a fixture of the scripts,
+  its count of boxes exactly its one Hebrew word) and `fontscale`
+  (fontsvc draws each script, none a box). DESIGN, "World scripts".
 
 - ✅ **The bidirectional algorithm, as a library (2026-12-15).** The
   first piece of right-to-left support: `lib/bidi.zig`, UAX #9 at the

@@ -133,7 +133,7 @@ const specs = [_]Spec{
     .{ .name = "desktop", .kind = .desktop, .pass = "desktop-test: PASS", .extra = "gui: Alpha moved to", .always_extra = "comp: surface raised", .extra2 = "win-beta: closed", .append = "profile=desktop", .timeout_s = 120 },
     .{ .name = "topbar", .kind = .topbar, .pass = "topbar-test: PASS", .extra = "topbar: exit note=logging out", .always_extra = "topbar: popup at", .append = "profile=topbar", .timeout_s = 120 },
     .{ .name = "dock", .kind = .dock, .pass = "dock-test: PASS", .extra = "dock: activate win-alpha", .always_extra = "win-alpha: closed", .append = "profile=dock", .timeout_s = 120 },
-    .{ .name = "fontscale", .pass = "fontscale-test: PASS", .extra = "fontpush: login ui=24px", .always_extra = "fontsvc: reconfigured (ui 24px, scale 1.50)", .extra2 = "fontpush: logout ui=16px", .append = "profile=fontscale", .timeout_s = 120 },
+    .{ .name = "fontscale", .pass = "fontscale-test: PASS", .extra = "fontpush: login ui=24px", .always_extra = "fontsvc: reconfigured (ui 24px, scale 1.50)", .extra2 = "fontpush: logout ui=16px", .extra3 = "fontpush: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki drawn, none a box", .append = "profile=fontscale", .timeout_s = 120 },
     .{ .name = "seat", .kind = .seat, .pass = "seat-test: PASS", .extra = "gsh: line hi", .append = "profile=seat" },
     .{ .name = "gseat", .kind = .gseat, .pass = "gseat-test: PASS", .extra = "msh: up, serving the console", .append = "profile=gseat", .timeout_s = 120 },
     .{ .name = "comp", .kind = .comp, .pass = "comp-test: PASS", .extra = "comp: surfaces up", .extra2 = "compcli: top layer refused to a client, granted to chrome", .append = "profile=comp" },
@@ -310,7 +310,7 @@ const specs = [_]Spec{
     .{ .name = "browser", .kind = .browser, .pass = "browser-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: load done", .extra2 = "topbar: exit note=logging out", .append = "profile=browser", .timeout_s = 270 },
     .{ .name = "webfab", .kind = .webfab, .pass = "webfab-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: hosted on node 2", .extra2 = "topbar: exit note=logging out", .append = "profile=webfab", .timeout_s = 240 },
     .{ .name = "webexit", .kind = .webexit, .pass = "webexit-test: PASS", .extra = "browser: closed tabs=1", .always_extra = "page t1: fetching through node 2", .extra2 = "topbar: exit note=logging out", .append = "profile=webfab", .timeout_s = 240 },
-    .{ .name = "webpage", .kind = .web, .pass = "webpage-test: PASS", .extra = "webpagecli: page domains ok", .extra2 = "webpagecli: the page that read past its arena died, as it should", .extra3 = "webpage: reclaimed ", .extra4 = "webpage: click on <button #langs>", .extra5 = "webpage: animation ran ", .append = "profile=webpage", .timeout_s = 200 },
+    .{ .name = "webpage", .kind = .web, .pass = "webpage-test: PASS", .extra = "webpagecli: page domains ok", .extra2 = "webpagecli: the page that read past its arena died, as it should", .extra3 = "webpage: reclaimed ", .extra4 = "webpage: click on <button #langs>", .extra5 = "webpage: animation ran ", .extra6 = "webpage: 5 characters had no glyph (hebrew 5) in http://www.moss.test:8080/scripts.html", .extra7 = "webhost: face IBMPlexSansKR-Regular.ttf read for the pages", .append = "profile=webpage", .timeout_s = 200 },
     .{
         .name = "users",
         .kind = .blk,

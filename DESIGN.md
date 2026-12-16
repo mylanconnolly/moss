@@ -19171,6 +19171,400 @@ for real time). It cannot fetch: a page whose cache lacks what Chrome
 asks for (the Main Page's late `load.php` modules, three footer
 images; Google's scripts) says so in the report, and both engines go
 without it.
+## World scripts
+
+*A name changed at the merge (2026-12-15).* This section was written
+while the shaper was being built beside it, and both called their file
+`lib/shape.zig`. The shaper kept the name ("Shaping: OpenType layout
+and the script shapers"); the run-based entry point described here is
+`lib/textrun.zig` (`mosslib.textrun`). Where this section says
+`lib/shape.zig` or `shape.shape`/`shape.simple`/`shape.Segmenter`, read
+`lib/textrun.zig`. The two are not joined yet: `textrun` still makes one
+glyph a code point, and its `Glyph` and script names differ from the
+shaper's (`shape.Glyph`, ISO 15924 `shape.Script`). Joining them, with
+`lib/bidi.zig`, is the next stage.
+
+Wikipedia's portal on the board (2026-12-15) showed rows of empty
+rectangles: of its 317 distinct characters the system faces lacked,
+some were in scripts nothing could draw honestly yet (Arabic, Hebrew,
+the Brahmic scripts), but most were in scripts that need nothing but a
+face — Korean, Armenian, Georgian, Amharic, Tifinagh, Ol Chiki — and a
+handful were Latin letters IBM Plex Sans does not have (`ɔ ɛ ɩ ʋ` of
+Fon, Kabiyè, Ewe; `ḓ ḥ ṳ` of Venda, Tashelhit, Min Dong; a combining
+`̤`). The arc is three stages. Stage 1 (built) draws every script that
+needs no shaping, in the web engine and the toolkit, by one run-based
+entry point the later stages plug into. Stage 2 is the bidirectional
+algorithm and Arabic shaping; stage 3 an OpenType shaper for the
+Brahmic scripts. `lib/bidi.zig` landed beside it as a standalone
+library ("Bidirectional text: the algorithm as a library"), and the
+OpenType layout engine is written on another branch; integrating them
+is the step after stage 1.
+
+### Stage 1, as built (2026-12-15)
+
+**The faces.** 29 Regular faces, one per script the system faces lack,
+under the SIL OFL 1.1 (`assets/fonts/README` lists each file, its
+version and source; a `<Family>-OFL.txt` beside each carries the font's
+own name-table copyright, ID 0, and licence strings, IDs 13 and 14).
+IBM Plex where Plex has the script and covers it as well, Noto
+otherwise. Coverage of each script's assigned code points (Unicode 16):
+
+| Script | Face | Coverage | Why |
+|---|---|---|---|
+| Hangul | IBM Plex Sans KR (unhinted, 2.4 MB) | 11,172/11,172 syllables | the only one here with the syllables; Droid Sans Fallback, the web's CJK face, has 3 of them |
+| Arabic | IBM Plex Sans Arabic | 340/400 letters, 336/772 presentation | matches the UI; misses only 06A2 and the Extended-A African/Quranic block; its line (1.5 em) beside Noto Sans Arabic's 2.1 em. Urdu/Shahmukhi prefer Nastaliq: a `lang` choice for later |
+| Hebrew | IBM Plex Sans Hebrew | 84/134 | matches the UI; misses only cantillation and four presentation forms (biblical text) |
+| Thai | IBM Plex Sans Thai | 87/87 | matches the UI; marks have no advance |
+| Devanagari | Noto Sans Devanagari | 160/160 | Plex Devanagari has 102: no Vedic marks (Sanskrit), no 0900, 093A/B, 094E/F, 0973–097F (Kashmiri, Sindhi); and one family's conventions for all nine Brahmic faces is one shaper test matrix |
+| Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam, Sinhala | Noto Sans … | each 100% | no Plex face |
+| Khmer, Myanmar, Meetei Mayek | Noto Sans … | 100% | no Plex face |
+| Armenian, Georgian (incl. Mtavruli), Ethiopic (incl. Extended), Tifinagh, Ol Chiki | Noto Sans … | 100% | no Plex face |
+| Lao, Cherokee, Canadian syllabics, Glagolitic, Gothic, Tai Le | Noto Sans … | 100% | on the portal; small; need no shaping |
+| Latin/Greek/Cyrillic beyond Plex | Noto Sans | Latin 527/527 of Basic..Extended-B | IPA, Latin Extended Additional, combining marks |
+
+Together 6.3 MB of font files (the archive grows by that: see the image
+sizes below). Not bundled: Noto Nastaliq Urdu (a later `lang` choice),
+Tibetan, Thaana, Syriac, N'Ko, Syloti Nagri (on the portal; each needs
+bidi or a shaper and was not on the user's list), colour emoji.
+
+**Who holds the bytes, and how a reader gets them.** No kernel change,
+no new syscall, no file access for a page.
+
+- *The toolkit*: `fontsvc` already maps the boot archive read-only for
+  its life. A script's face is parsed in place (`marcFind` +
+  `Font.parse`, which reads the table directory alone) the first time a
+  string needs it, and never copied. Its glyphs go into the shared atlas
+  like any other, so a GUI client gets Korean by the capability it
+  already holds (its fontsvc channel) and pays nothing more.
+- *The web*: the page host (`webhost`, inside the browser, `webnode`,
+  `webpagecli`, `web-render`) derives a read-only view of
+  `<assets>/scripts` alone when it packs the system faces (with a buffer
+  of its own, so the serving thread reads through it while the
+  program's other threads use the parent view's). A page asks
+  `PageReq.attach_face { face }` the first time its text needs a script
+  face (`FaceFonts.face_loader`, from inside layout's measure — the page
+  calls its host, the host never calls the page, so this cannot
+  deadlock); the host reads that one file into a buffer of its own on
+  the first ask (`webhost: face … read for the pages`), keeps it for its
+  life, and hands every asking page a copy of the cap. Today's path for
+  the CJK fallback face is the model: the host's buffer, mapped by its
+  pages.
+- *Costs.* A page or an app whose text is Latin asks for nothing and
+  maps nothing: its cost is the code (the script table, 6.9 KB of
+  `start << 8 | script` words, and the segmenter) and FaceFonts' slots
+  (a parsed `Font` per script face, unparsed until used, and the missing
+  set, and the buffer a run is shaped in), measured on the aarch64 build:
+  the page domain +13 KB text, +10 KB rodata, +20 KB BSS — 43 KB of
+  its 118 MB budget, charged at spawn; fontsvc +8 KB text, +11 KB
+  rodata, +75 KB BSS (its glyph table is 4,096 slots now, keyed by face
+  and glyph), and its atlas is 1024² (1 MB of shared memory, made once
+  and mapped by every GUI client; it was 512², which a page of Hangul at
+  two sizes fills). A page that uses one script maps one buffer
+  (the face's size, charged once to the shared-buffer account by the
+  host, plus the page's page-table pages and one of its 64 mapping
+  windows); all the stage-1 scripts at once are 14 windows and 4.1 MB
+  mapped, of which only the Korean face is large (2.4 MB). Each browser
+  window's host reads its own copy (a host per window): two windows in
+  Korean are two 2.4 MB buffers. One copy for the whole machine would be
+  fontsvc's buffer mapped by every host, which wants a read-only mapping
+  right on shared memory first (see Risks).
+- *Images*: the faces ride in the host archive only (not the guest
+  kernel's, which the host's carries inside it: that would have doubled
+  them). Measured against c00c846: the aarch64 boot archive 69.19 MB →
+  75.95 MB (6.3 MB of faces; the rest is what landed on main between),
+  the Pi's `kernel8.img` 71.1 MB → 77.2 MB (77.5 MB rebased on main).
+  The archive is in memory for the machine's life, so that is 6.3 MB of
+  RAM whether a script is used or not; a face read by a web host is a
+  second copy while that host lives.
+
+**Selection.** `lib/script.zig` is Unicode's Script property for every
+code point (`tools/scriptgen.py` from `/usr/share/unicode-data/Scripts.txt`,
+18.0, into `lib/script_table.zig`: 1,732 ranges, a binary search), the
+face for a script (`faceFor`), and what a script needs (`need`). Text is
+itemized into runs of one script (`Itemizer`: Common and Inherited code
+points — spaces, digits, punctuation, marks — join the run they sit
+in), and each run is cut where the face that has the next code point
+changes (`shape.Segmenter`): the face the style asked for, else the
+run's script's face, else the code point's own script's face (a symbol
+in a Hangul run), else another system face, else the asked-for face's
+box. A combining mark the current face has stays in its base's segment.
+The `lang` attribute is not read yet (the computed `layout.Font` has no
+language); it is how Urdu would pick Nastaliq.
+
+**Line metrics.** A line box takes the asked-for face's ascent and
+descent only; a fallback face sets its glyphs on the same baseline at
+the same size. So a paragraph of Latin and Hangul does not jump (Plex
+Sans KR's hhea is 1.085/0.415 em against Plex Sans's 1.025/0.275), and
+a tall script's marks may reach past the line (Myanmar's 1.32/0.86 em):
+a later stage can grow the line box for a run whose glyphs overflow, as
+`line-height: normal` does in browsers, if the board shows clipping.
+`fonts: a line of Latin and Hangul is as tall as a line of Latin` holds
+it.
+
+**The one switch.** `script.need(s)` is `.none`, `.bidi` or `.shaper`;
+`script.met` lists the needs built (stage 1: `.none`), and
+`shape.shape` draws every letter of a script whose need is not met as
+the face's `.notdef` box — and the segmenter attaches no face for it.
+Per script:
+
+- *Drawn*: Latin, Greek, Cyrillic, Armenian, Georgian, Ethiopic,
+  Tifinagh, Ol Chiki, Hangul (precomposed syllables; conjoining jamo
+  would need the `ljmo/vjmo/tjmo` features), Han and kana, Lao, Cherokee,
+  the syllabics, Glagolitic, Gothic, Tai Le — and **Thai**: Thai keeps
+  its pre-base vowels in visual order in the text, so logical order is
+  the drawing order, and every Thai mark in both Plex and Noto Thai has
+  no advance, so it sits over its consonant. Without GPOS a tone mark
+  over an upper vowel collides with it and a mark on a tall consonant is
+  not shifted left: legible, not polished. Thai has no spaces between
+  words, so a long Thai paragraph breaks only where it has spaces (a
+  dictionary line breaker is later work).
+- *Boxes until stage 2*: Hebrew and every right-to-left script. Logical
+  order drawn left to right is every word backwards: wrong, not merely
+  rough. Arabic is worse — unjoined isolated forms, backwards.
+- *Boxes until stage 3*: the Brahmic scripts, Khmer, Myanmar, Sinhala,
+  Meetei Mayek. Their pre-base vowel signs (Devanagari ि, Bengali ি,
+  Tamil ெ, Sinhala ෙ, Myanmar ေ, Khmer េ) are stored after the consonant
+  and drawn before it: unshaped, the vowel is on the wrong side and the
+  word reads as another; conjuncts show as virama sequences. Meetei
+  Mayek is the mildest of these (no pre-base vowels) and could be turned
+  on earlier if a reader finds it legible — it is one line.
+
+**What is still missing, and where it is said.** Each page load logs
+`webpage: N characters had no glyph (hebrew 12, arabic 41, …) in URL`
+when N > 0 (distinct code points, by script, most first), so the next
+board log names what a page still lacks; `webshot` prints the same
+line. The portal from the webshot cache, after stage 1:
+
+| Characters without a glyph | Count | Languages | Left because |
+|---|---|---|---|
+| Arabic | 46 | ar arz ary azb ckb fa glk ks mzn pnb ps sd skr ur ug kk-Arab | stage 2 (bidi + joining) |
+| Hebrew | 12 | he yi lad | stage 2 |
+| Devanagari 32, Bengali 17, Gujarati 7, Kannada 7, Gurmukhi 6, Malayalam 6, Odia 5, Tamil 5, Telugu 5, Sinhala 5, Meetei Mayek 7, Khmer 8, Myanmar 22 | 132 | hi mr ne mai new sa bn as bpy gu kn tcy pa ml or ta te si mni km my shn mnw blk | stage 3 |
+| Tibetan 11, Thaana 9, Syriac 5, Syloti Nagri 4, N'Ko 3 | 32 | bo dz dv arc syl nqo | no face bundled; each needs bidi or a shaper too |
+
+Before stage 1 the same page lacked 317, among them every Korean,
+Armenian, Georgian, Amharic, Tifinagh, Ol Chiki, Thai, Lao, Cherokee,
+Inuktitut, Gothic, Old Church Slavonic and Tai Le name, and the Latin
+letters `ɔ ɛ ɩ ʋ ḓ ḥ ṳ ̤` (din fon kbp ee kus ve shi cdo). (The Kurdish
+`ku` and Tahitian `pf` names on the portal are all in Plex Sans; the
+partly drawn Latin names were those eight letters.)
+
+**The Terminal** is a byte model (`user/term.zig`: a cell per byte,
+glyphs cached by byte, bytes ≥ 0x80 drawn as blank cells), so a Korean
+or Armenian line prints as blanks there, one per UTF-8 byte, before and
+after this stage: its cells want graphemes with a width
+(`lib/medit/uwidth.zig` has the table) before shaping means anything.
+The Editor (`medit`) draws through `drawStr`, so it gets the script
+faces now, but its caret and selection are `cellWidth × cell`, which is
+already wrong for wide characters.
+
+**Lessons.**
+- The fallback face's comment said "Han, kana and Hangul". Its cmap has
+  3 Hangul syllables. Measure a face's coverage against the blocks the
+  languages use (`tools`-free: a 60-line Python cmap reader did it)
+  before trusting a name or a comment.
+- `glyphIndex` walked a cmap linearly. Plex Sans KR's format-12 table
+  has 5,459 groups, so measuring a Korean string cost 125 µs a letter
+  per face tried: 200,000 measures of "한국어 text" took 25 s on the
+  host. Both formats are binary searches now (sorted by the spec), and
+  the same measure takes 0.3 s.
+- A 6 KB glyph buffer declared `undefined` on the stack is a 6 KB fill
+  per call in a safe build: the first run-based measure of a number was
+  ten times the old per-code-point loop. The buffer is a field now, and
+  ASCII (most of what a page measures) takes one run in the asked-for
+  face without itemizing; a number measures as fast as before.
+- The UI text path had no fallback at all: one family per role, a
+  missing letter a box. The web engine had per-code-point fallback over
+  three faces. One segmenter now serves both, so the toolkit and the web
+  agree on which face draws a letter.
+
+### The run-based entry point (settled 2026-12-15)
+
+Every text path calls `lib/shape.zig`'s `shape` per run; stage 2 and 3
+replace what is behind it, not the callers. The types, exactly:
+
+```zig
+pub const Direction = enum(u1) { ltr, rtl };
+
+/// What is shaped: a run the caller itemized (one script, one face,
+/// one direction — the bidi level's parity).
+pub const Run = struct {
+    /// UTF-8, logical order. Default-ignorable code points (ZWJ, ZWNJ,
+    /// the direction marks, variation selectors) stay in it: a shaper
+    /// reads them; none of them is drawn.
+    text: []const u8,
+    script: Script, // lib/script.zig's, from Scripts.txt
+    direction: Direction = .ltr,
+    /// A BCP 47 language subtag, lowercase ("ur", "pa"), or "".
+    lang: []const u8 = "",
+};
+
+/// One positioned glyph, in the face's units (scale by size / upem).
+pub const Glyph = struct {
+    id: u16, // glyph index in the run's face; 0 = .notdef
+    /// Byte offset in Run.text of the first code point of this glyph's
+    /// cluster; glyphs of one cluster share it. Rises (ltr) or falls
+    /// (rtl) along the visual order.
+    cluster: u32,
+    x_advance: i32,
+    y_advance: i32 = 0,
+    x_offset: i32 = 0, // moves the glyph, not the pen
+    y_offset: i32 = 0, // upward
+};
+
+pub const Error = error{NoRoom};
+
+/// Glyphs in visual order (an rtl run's first glyph is its last
+/// cluster) into `out`; `out.len >= run.text.len` always suffices for
+/// `simple`, a shaper may need more and says NoRoom.
+pub fn shape(face: *const font.Font, run: Run, out: []Glyph) Error![]Glyph;
+```
+
+Stage 1's `shape` is `simple` (cmap, `hmtx` advance, one glyph per code
+point, invisibles dropped, reversed for rtl) or `boxes` for a script not
+yet met. `shape.Segmenter(Ctx, pick, has)` cuts a text into
+`Segment{ start, end, script, face }`, at most `max_len` bytes and after
+a space where it must cut (a shaper's clusters never span a space).
+fontsvc's `FontGlyph` carries `cluster` (a byte offset in the request's
+text) so a client can map x to text once glyphs are not code points.
+
+Callers today: `lib/web/fonts.zig` `FaceFonts.runs` (behind both
+`layout.Fonts.advance` and `.draw`, so all of the web engine's text),
+and fontsvc's `layout` (behind every `Typeface` and `wf.strW/drawStr`).
+`webshot` uses `FaceFonts`.
+
+### What still assumes one code point is one glyph
+
+Found 2026-12-15 (file:function). The funnels above now shape; these
+compute positions themselves, and each wants a cluster ↔ x query on a
+shaped run (both directions) before stage 2 makes them wrong:
+
+- *Web.* `layout.textItems` cuts text into words at ASCII spaces and
+  measures each alone (joining across a space or an inline box's edge
+  is lost; fine for Arabic, whose joining never crosses a space, and for
+  Indic clusters, which never span a word); `layoutInlineContent` places
+  items left to right and has no bidi reordering, `text-align: end` is
+  right, indent and outside markers are on the left; `Fragment` is
+  `{x, w, text}` with no direction or cluster map. `paint.control`: a
+  field's caret and selection are `advance(value[0..i])`, its password
+  dots one per byte. `webpage.collectMatches` (find): `advance` of a
+  prefix of one fragment; `fieldPosAt`, `caretOpts`: nearest prefix
+  advance; `fieldKey` backspace removes one code point; selection is by
+  fragment index, logical = visual.
+- *Toolkit.* `typeface.drawTrunc` grows a prefix one code point at a
+  time and puts "…" on the right; `text.Editor.prev/next` step one code
+  point (a base + combining mark splits); `paint.field`: caret and
+  selection by prefix width, secret dots per byte; `paint.wrapText`
+  breaks at ASCII spaces by prefix widths; `guicmds.fieldClick` and
+  `seedCaret` by prefix width and `next()`; `typeface.Fixed` (the test
+  face) counts code points; `windowframe.strW` without fontsvc counts
+  bytes.
+- *Terminal and console.* `term.zig` (bytes per cell, above);
+  `lineedit.zig` moves and deletes by byte; `medit` columns by
+  `uwidth.cellWidth`.
+- *Behind the funnel, so already run-based:* every label, menu, tab and
+  breadcrumb width; the web engine's word widths and text drawing;
+  min/max-content measure.
+
+### Stage 2: bidi and Arabic (designed, not built)
+
+- **UAX #9 in `lib/bidi.zig`** (landed standalone, 2026-12-15): the
+  paragraph's embedding levels from the explicit isolates, embeddings
+  and overrides (X1–X10), weak types (W1–W7), neutrals with bracket
+  pairs (N0–N2), implicit levels (I1–I2) — the whole algorithm, as
+  BidiTest.txt and BidiCharacterTest.txt test it; then per line L1
+  (trailing whitespace to the paragraph level) and L2 (reverse runs by
+  level). Mirroring (BidiMirroring.txt) maps `(` to `)` in rtl runs.
+- **Where it sits in the web engine.** In `layoutInlineContent`, before
+  `textItems`: the inline formatting context's text (with U+FFFC for an
+  atomic inline, the isolate controls CSS `unicode-bidi: isolate`/
+  `plaintext`/`bidi-override` map to, and `direction` from `dir` and the
+  `direction` property) is resolved once per block into levels per
+  byte; items are cut at level changes as they are at script changes;
+  each item keeps its level; after a line is broken, L1–L2 reorder that
+  line's items (and an rtl item's glyphs are already reversed by
+  `shape`). `text-align: start/end`, `text-indent`, list markers and the
+  initial containing block's scrollbar side follow the block's
+  direction. `Fragment` gains `level: u8` and a source byte range.
+- **The toolkit**: `wrapText` and labels resolve a paragraph the same
+  way; the line editor (`lib/ui/text.zig`) keeps the logical cursor and
+  asks the shaped line for x (cluster → x) and for the cursor at a
+  pointer (x → cluster); arrow keys move visually (the next cluster to
+  the right on screen), a selection is one logical range drawn as
+  several rectangles in visual order.
+- **Arabic shaping.** Joining types from ArabicShaping.txt (R, D, C, U,
+  T: transparent marks); each letter's form (`isol`, `init`, `medi`,
+  `fina`) from its neighbours skipping transparent ones; then GSUB
+  lookups for those features, `rlig` (lam-alef is a required ligature),
+  `calt`, `liga`; then GPOS `mark` and `mkmk` for the harakat and
+  `curs` where a face has it (Nastaliq relies on it). ZWJ/ZWNJ force or
+  break joining. Hebrew needs only marks (`mark`) and bidi.
+
+### Stage 3: an OpenType shaper for the Brahmic scripts (designed, not built)
+
+- **The engine** (written standalone on another branch, not merged):
+  GDEF glyph classes and mark attachment classes/sets; GSUB lookup types
+  1 single, 2 multiple, 3 alternate, 4 ligature, 5 context, 6 chaining
+  context, 7 extension, 8 reverse chaining (types 1, 4, 6 do most of
+  the work in Noto's Indic faces; 2 splits two-part vowels in Tamil,
+  Malayalam, Bengali, Odia); GPOS types 1 single, 2 pair (kerning), 4
+  mark-to-base, 5 mark-to-ligature, 6 mark-to-mark, 7–8 context and 9
+  extension (3 cursive for Nastaliq); lookup flags (ignore marks /
+  base / ligatures, mark filtering sets). `hb-shape` (installed) gives
+  the expected runs to test against, face by face.
+- **Per-script shapers vs. the Universal Shaping Engine.** HarfBuzz runs
+  the nine Indic scripts (Devanagari … Malayalam, plus Sinhala) through
+  its Indic shaper — syllable state machine from IndicSyllabicCategory /
+  IndicPositionalCategory, reph and pre-base matra reordering, then the
+  features in the Indic order (`locl nukt akhn rphf rkrf pref blwf abvf
+  half pstf vatu cjct` per syllable, then `init pres abvs blws psts
+  haln calt`) — and Khmer, Myanmar and the rest (Meetei Mayek, Balinese,
+  Javanese…) through dedicated or USE shapers. Plan: the Indic shaper
+  (one machine, a table per script for its virama, reph and pre-base
+  rules) first, since nine of the user's languages are there; Khmer and
+  Myanmar next (each a small reordering pass on the same engine); USE
+  for Meetei Mayek and the long tail. Noto's faces use the `<script>2`
+  (`dev2`, `bng2` …) feature tags.
+- **Clusters.** A syllable is one cluster: line breaking never breaks
+  inside it, a caret steps over it, and a hit test lands at its start or
+  end. Line break opportunities come from UAX #14 classes at syllable
+  boundaries (Thai, Lao, Khmer, Myanmar need a dictionary or a
+  syllable-based fallback for breaks without spaces).
+- **Caching shaped runs.** Shaping is dearer than a cmap walk: the web
+  engine measures a word once in layout and again in every paint. A
+  small cache keyed by (face, script, direction, lang, text hash) →
+  glyph run in font units, bounded like the glyph cache (cleared whole
+  when full), in `FaceFonts`, and per request in fontsvc (strings
+  repeat: a label is laid out every frame). Font units make a run good
+  at every size and zoom.
+
+### Sizing and risks
+
+- Stage 2: the bidi algorithm is a few days with its conformance tests
+  (done: `lib/bidi.zig`); wiring it into inline layout and reordering lines
+  is about a week, the toolkit's editor (visual caret, multi-rectangle
+  selection) another few days; Arabic joining + GSUB single/ligature +
+  GPOS mark is a week with `hb-shape` comparisons.
+- Stage 3: the GSUB/GPOS engine is one to two weeks to pass the
+  Noto Indic faces against `hb-shape`; the Indic shaper another one to
+  two (reordering rules are where the time goes); Khmer, Myanmar and USE
+  a week each. Larger than stage 2.
+- Risks. *Mapping windows*: a page has 64; every script face a page uses
+  is one (all 29 faces at once would be over half). If a portal-like page
+  in stage 3 meets the limit, faces could be packed in a few buffers by
+  region instead. *Shared writable memory*: shm has no read-only mapping
+  right, so a page can scribble on the face buffer its host's other pages
+  map (the same exposure the existing system-face pack and fontsvc's
+  atlas have); a read-only map right closes all three, and would let
+  fontsvc hold one copy for the machine. *Atlas*: fontsvc's atlas and
+  glyph cache never evict (a recorded run points into the atlas); it is
+  now 1024² (1 MB, shared), four times the glyphs, and a long-running
+  desktop that shows enough Hangul or Han at several sizes still fills
+  it and then draws new glyphs as nothing. Eviction needs an atlas
+  generation in the protocol. *Line breaking* without spaces (Thai, Lao,
+  Khmer, Myanmar, CJK) is its own piece of work. *Performance*:
+  segmenting is a cmap lookup per code point per face tried, as before;
+  a shaper is not, hence the run cache.
 
 ## JavaScript
 

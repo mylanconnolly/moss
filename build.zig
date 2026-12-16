@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const check_filter = @import("tools/check_filter.zig");
+const script_lib = @import("lib/script.zig");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -1037,7 +1038,7 @@ pub fn build(b: *std.Build) void {
         "web/hello.txt.gz",                  "scripts/worker-demo.msh",
         "web/visits.html",                   "web/long.html",
         "web/portal.html",                   "web/portal.js",
-        "web/img/sprite.svg",
+        "web/img/sprite.svg",                "web/scripts.html",
         "conf/units/svc-pub.msh",            "scripts/svc-pub.msh",
         "conf/units/doubler.msh",            "scripts/doubler.msh",
         "conf/units/gpusvc.msh",             "conf/units/gpucli.msh",
@@ -1281,6 +1282,21 @@ pub fn build(b: *std.Build) void {
     for (asset_files) |a| {
         pack.addPrefixedFileArg(b.fmt("{s}=", .{a.at}), b.path(a.from));
         pack_guest.addPrefixedFileArg(b.fmt("{s}=", .{a.at}), b.path(a.from));
+    }
+    // The scripts' faces (OFL; assets/fonts/README): one file per script
+    // the system faces lack, under scripts/ where neither fontsvc's
+    // family registry nor the web host's pack looks. Each is read on the
+    // first use of its script: fontsvc maps it from the archive, a web
+    // host reads it from its view for the pages that ask. The host's
+    // archive only: the guest kernel's archive rides inside the host's
+    // (img/moss-guest), so 6.3 MB there would be 12.7 in every image, and
+    // a guest node's text in these scripts is boxes (its web host says
+    // it has no view of them).
+    inline for (@typeInfo(script_lib.Face).@"enum".fields) |fld| {
+        const face: script_lib.Face = @enumFromInt(fld.value);
+        if (face != .han) {
+            pack.addPrefixedFileArg(b.fmt("assets/{s}=", .{face.path()}), b.path(b.fmt("assets/fonts/{s}", .{face.file()})));
+        }
     }
 
     const user_blobs = b.addWriteFiles();

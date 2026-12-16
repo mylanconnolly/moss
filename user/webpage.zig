@@ -854,6 +854,33 @@ fn loadPack(pack: []const u8) void {
     }
 }
 
+/// A script's face, the first time the page's text needs it: the host
+/// maps it for every page that asks (read once, from the assets tier).
+/// The mapping lasts the page domain's life, as the faces do.
+fn loadScriptFace(face: mosslib.script.Face) ?[]const u8 {
+    const f = callCap(.{ .attach_face = .{ .face = @intFromEnum(face) } });
+    if (f.cap == 0) return null;
+    defer _ = usys.capDrop(f.cap);
+    const len = switch (f.rep) {
+        .fonts => |ff| ff.len,
+        else => return null,
+    };
+    const m = usys.shmMap(f.cap);
+    if (m.err != .ok) return null;
+    return @as([*]const u8, @ptrFromInt(m.data[0]))[0..@min(len, m.data[1] * 4096)];
+}
+
+/// What the page drew as boxes, said once a load is laid out: the
+/// characters no face had, or whose script is not shaped yet, by script
+/// (a board log then says what a page still lacks).
+fn sayMissingGlyphs() void {
+    const m = &page_fonts.missing;
+    if (m.distinct == 0) return;
+    var sb: [160]u8 = undefined;
+    var line: [256]u8 = undefined;
+    _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: {d} characters had no glyph ({s}) in {s}", .{ m.distinct, m.scripts(&sb), page.url()[0..@min(page.url().len, 80)] }) catch "webpage: characters had no glyph");
+}
+
 fn webFaceUsed(name: []const u8) void {
     logLine("webpage: web face in use: ", name);
 }
@@ -1301,6 +1328,7 @@ fn present(markup: []const u8, failure: u64) void {
         var line: [256]u8 = undefined;
         _ = usys.log(glog, std.fmt.bufPrint(&line, "webpage: loaded in {d} ms: fetch {d}, parse {d}, scripts {d}, sheets {d}, fonts {d}, style+layout {d}, paint {d}, pictures {d} ({d} nodes; document {d} KB, layout {d} KB of {d}; {d} scripts, {d} errors, script heap {d} KB)", .{ t_pictures - load_t0, fetch_ms, t_parsed - t_parse, t_scripts - t_parsed, t_sheets - t_scripts, t_fonts - t_sheets, last_layout_ms, last_paint_ms, t_pictures - t_laid, doc.nodes.len, doc_heap.live / 1024, (region.len - reg_hi) / 1024, region.len / 1024, if (scripts_up) scripts.scripts_run else 0, if (scripts_up) scripts.script_errors else 0, if (scripts_up) js_meta.live / 1024 else 0 }) catch "webpage: loaded");
     }
+    if (failure == 0) sayMissingGlyphs();
     event(.load, @intFromEnum(if (failure == 0) wire.LoadState.done else wire.LoadState.failed), failure);
 }
 
@@ -3193,6 +3221,7 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     picture_scratch_fba = std.heap.FixedBufferAllocator.init(&picture_scratch);
     page_fonts.initIn(&glyph_heap);
     page_fonts.on_web_face_used = webFaceUsed;
+    page_fonts.face_loader = loadScriptFace;
     attach();
     _ = usys.log(glog, "webpage: up");
     // The user-agent sheet parsed now, while nothing is typed yet: it

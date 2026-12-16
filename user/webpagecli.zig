@@ -543,6 +543,20 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         _ = usys.log(glog, "webpagecli: the portal's sprite drew and its button opened the list");
     }
 
+    // 8. The world's scripts (2026-12-15): Korean, Armenian, Georgian,
+    // Amharic, Tifinagh, Ol Chiki, Thai and the African Latin letters,
+    // each from its script's face, attached on first use through the
+    // host. The page's own count of boxes says only its one Hebrew word
+    // (the runner reads that line); here, that the lines painted.
+    {
+        const e = host.spawn(stage.handle, 800, 480) orelse fail("spawn refused for the scripts", 190);
+        loadPage(e, "http://www.moss.test:8080/scripts.html");
+        const ink = countColour(e, 0x2244aa);
+        webhost.logf(glog, "webpagecli: scripts: {d} ink pixels", .{ink});
+        demand(ink > 400, "the scripts' lines were not painted", 191);
+        host.destroy(e);
+    }
+
     _ = usys.log(glog, "webpagecli: page domains ok");
     host.deinit();
     usys.exit(0);

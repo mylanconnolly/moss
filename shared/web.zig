@@ -89,6 +89,11 @@ pub const PageReq = union(enum(u64)) {
     /// Something happened; `kind` is an `Event`, text (when the event
     /// carries one) at data[0..a].
     event: struct { kind: u64, a: u64, b: u64 },
+    /// A script's face (`lib/script`'s `Face`, by its number), the first
+    /// time the page's text needs it: `fonts` with the cap of a buffer
+    /// holding the one file (`len` bytes, the host's own copy, mapped by
+    /// every page of the host that asks), or `none`.
+    attach_face: struct { face: u64 },
 };
 
 pub const HostResp = union(enum(u64)) {

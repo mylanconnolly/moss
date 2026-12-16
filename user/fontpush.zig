@@ -116,6 +116,43 @@ fn layoutWidth(px: u64) u64 {
     };
 }
 
+/// Lay `text` out in the ui role; the glyphs, from the buffer.
+fn layoutRun(text: []const u8) []const shared.FontGlyph {
+    @memcpy(fbuf[0..text.len], text);
+    const n = switch (usys.callTyped(shared.FontReq, shared.FontResp, fontc, .{ .layout = .{ .role = 0, .px = 0, .len = text.len } }, 0)) {
+        .ok => |v| switch (v) {
+            .laid => |run| run.count,
+            else => fail("fontpush: scripts layout refused"),
+        },
+        .err => fail("fontpush: scripts layout failed"),
+    };
+    return @as([*]const shared.FontGlyph, @ptrCast(@alignCast(fbuf)))[0..@intCast(n)];
+}
+
+/// The world's scripts the toolkit's text draws (2026-12-15): each
+/// string's glyphs come from its script's face, and none is the box an
+/// unassigned code point gets (fontsvc caches a glyph by face and glyph,
+/// so every box of the ui family sits at one place in the atlas).
+fn checkScripts() void {
+    const box = layoutRun("\u{0378}");
+    if (box.len != 1) fail("fontpush: no box for an unassigned code point");
+    const bx = box[0].atlas_x;
+    const by = box[0].atlas_y;
+    const texts = [_][]const u8{ "한국어", "Հայերեն", "ქართული", "አማርኛ", "ⵜⴰⵎⴰⵣⵉⵖⵜ", "ᱥᱟᱱᱛᱟᱲᱤ" };
+    for (texts) |t| {
+        const run = layoutRun(t);
+        if (run.len == 0) fail("fontpush: a script laid out no glyphs");
+        var prev: i32 = -1;
+        for (run) |g| {
+            if (g.atlas_x == bx and g.atlas_y == by) fail("fontpush: a script's letter is a box");
+            if (g.w == 0 or g.h == 0) fail("fontpush: a script's letter has no ink");
+            if (g.pen_x <= prev) fail("fontpush: a script's letters do not advance");
+            prev = g.pen_x;
+        }
+    }
+    _ = usys.log(glog, "fontpush: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki drawn, none a box");
+}
+
 export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {
     glog = log_h;
     const setup = boot.take(chan_h);
@@ -139,6 +176,8 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         .ok => {},
         .err => fail("fontpush: attach_buf failed"),
     }
+
+    checkScripts();
 
     // Login: apply the user's layer; logout: revert to the system layer.
     const login_px = pushLayer(cfg);

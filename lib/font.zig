@@ -289,10 +289,18 @@ pub const Font = struct {
         const delta_o = start_o + segx2;
         const range_o = delta_o + segx2;
         const c: u16 = @intCast(cp);
-        var i: usize = 0;
-        while (i < segs) : (i += 1) {
-            const end = u16be(s, end_o + i * 2);
-            if (c > end) continue;
+        if (range_o + segx2 > s.len) return 0;
+        // The first segment whose end is at or past c: a binary search
+        // (the end codes are sorted). A linear walk cost Plex Sans KR's
+        // thousands of segments per letter (2026-12-15).
+        var lo: usize = 0;
+        var hi: usize = segs;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (u16be(s, end_o + mid * 2) < c) lo = mid + 1 else hi = mid;
+        }
+        if (lo < segs) {
+            const i = lo;
             const start = u16be(s, start_o + i * 2);
             if (c < start) return 0;
             const delta = u16be(s, delta_o + i * 2);
@@ -310,17 +318,22 @@ pub const Font = struct {
     fn cmapFmt12(f: *const Font, cp: u21) u16 {
         const s = f.cmap_sub;
         if (s.len < 16) return 0;
-        const ngroups = u32be(s, 12);
-        var i: usize = 0;
-        while (i < ngroups) : (i += 1) {
-            const g = 16 + i * 12;
-            if (g + 12 > s.len) return 0;
-            const start = u32be(s, g);
-            const end = u32be(s, g + 4);
-            const gid = u32be(s, g + 8);
-            if (cp >= start and cp <= end) return @intCast(gid + (cp - start));
+        // Groups are sorted by start code: a binary search for the last
+        // group starting at or before cp (a font's word for how many it
+        // has is bounded by the bytes there are).
+        const ngroups = @min(@as(usize, u32be(s, 12)), (s.len - 16) / 12);
+        var lo: usize = 0;
+        var hi: usize = ngroups;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (u32be(s, 16 + mid * 12) <= cp) lo = mid + 1 else hi = mid;
         }
-        return 0;
+        if (lo == 0) return 0;
+        const g = 16 + (lo - 1) * 12;
+        const end = u32be(s, g + 4);
+        if (cp > end) return 0;
+        const gid = @as(u64, u32be(s, g + 8)) + (cp - u32be(s, g));
+        return if (gid > 0xffff) 0 else @intCast(gid);
     }
 
     /// The bytes of table `tag` (e.g. 0x47535542 'GSUB'), or empty when the

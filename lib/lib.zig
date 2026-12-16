@@ -20,8 +20,13 @@ pub const fabcert = @import("fabcert.zig");
 /// caret and selection maps for right-to-left text.
 pub const bidi = @import("bidi.zig");
 pub const font = @import("font.zig");
+pub const script = @import("script.zig");
 /// Text shaping: OpenType layout and the script shapers.
 pub const shape = @import("shape.zig");
+/// The run-based entry point every text path draws through: text cut
+/// into runs of one script and face, each run to glyphs. One glyph a
+/// code point today; `bidi` and `shape` go in behind it.
+pub const textrun = @import("textrun.zig");
 pub const http = @import("http.zig");
 pub const json = @import("json.zig");
 pub const locale = @import("locale.zig");
@@ -65,6 +70,8 @@ pub const hub = @import("hub.zig");
 pub const download = @import("download.zig");
 
 test {
+    _ = script;
+    _ = shape;
     _ = download;
     _ = rnghealth;
     _ = logkeep;

@@ -1,0 +1,52 @@
+The faces moss ships, where they came from, and their licences.
+
+System families (registered by fontsvc from assets/fonts/ in the archive):
+  IBMPlexSans.ttf            IBM Plex Sans 3.201          OFL 1.1, IBMPlexSans-OFL.txt
+  IBMPlexMono-Regular.ttf    IBM Plex Mono                OFL 1.1, IBMPlexMono-OFL.txt
+Installable (assets/available/): IBMPlexSerif.woff, SourceCodePro-Regular.otf
+  (OFL 1.1, IBMPlexSerif-OFL.txt, SourceCodePro-OFL.txt).
+The web's CJK fallback (assets/fallback/): DroidSansFallbackFull.ttf
+  (Apache 2.0, DroidSansFallbackFull-NOTICE.txt). Han and kana; despite
+  its name it has 3 of the 11,172 Hangul syllables.
+
+The scripts' faces (assets/scripts/ in the archive and the assets tier;
+lib/script.zig's `Face` names each). Each is a Regular face copied
+unmodified from the files the Gentoo packages media-fonts/ibm-plex and
+media-fonts/noto install under /usr/share/fonts/, taken 2026-12-15. Each
+is under the SIL Open Font License 1.1: its <Family>-OFL.txt beside it
+holds the face's own copyright (name ID 0), licence description (ID 13)
+and licence URL (ID 14) as the font states them, then the licence text.
+
+File                                   Version (name ID 5)  Scripts
+IBMPlexSansKR-Regular.ttf              1.001 (unhinted)     Hangul (all 11,172 syllables)
+IBMPlexSansArabic-Regular.ttf          1.1                  Arabic (stage 2)
+IBMPlexSansHebrew-Regular.ttf          1.2                  Hebrew (stage 2)
+IBMPlexSansThai-Regular.ttf            1.1                  Thai
+NotoSans-Regular.ttf                   2.015                Latin, Greek, Cyrillic beyond Plex (IPA, Latin Extended Additional, marks)
+NotoSansDevanagari-Regular.ttf         2.007                Devanagari (stage 3)
+NotoSansBengali-Regular.ttf            3.011                Bengali, Assamese (stage 3)
+NotoSansGurmukhi-Regular.ttf           2.004                Gurmukhi (stage 3)
+NotoSansGujarati-Regular.ttf           2.106                Gujarati (stage 3)
+NotoSansOriya-Regular.ttf              2.007                Odia (stage 3)
+NotoSansTamil-Regular.ttf              2.004                Tamil (stage 3)
+NotoSansTelugu-Regular.ttf             2.005                Telugu (stage 3)
+NotoSansKannada-Regular.ttf            2.006                Kannada (stage 3)
+NotoSansMalayalam-Regular.ttf          2.104                Malayalam (stage 3)
+NotoSansSinhala-Regular.ttf            3.000                Sinhala (stage 3)
+NotoSansKhmer-Regular.ttf              2.004                Khmer (stage 3)
+NotoSansMyanmar-Regular.ttf            2.107                Myanmar (stage 3)
+NotoSansMeeteiMayek-Regular.ttf        2.002                Meetei Mayek (stage 3)
+NotoSansArmenian-Regular.ttf           2.008                Armenian
+NotoSansGeorgian-Regular.ttf           2.005                Georgian
+NotoSansEthiopic-Regular.ttf           2.102                Ethiopic
+NotoSansTifinagh-Regular.ttf           2.006                Tifinagh
+NotoSansOlChiki-Regular.ttf            2.003                Ol Chiki
+NotoSansLao-Regular.ttf                2.003                Lao
+NotoSansCherokee-Regular.ttf           2.001                Cherokee
+NotoSansCanadianAboriginal-Regular.ttf 2.004                Canadian Aboriginal syllabics
+NotoSansGlagolitic-Regular.ttf         2.004                Glagolitic
+NotoSansGothic-Regular.ttf             2.001                Gothic
+NotoSansTaiLe-Regular.ttf              2.002                Tai Le
+
+Source paths: ibm-plex/IBM-Plex-Sans-<KR|Arabic|Hebrew|Thai>/fonts/complete/ttf/
+(KR from its unhinted/ directory) and noto/<File>.

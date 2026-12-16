@@ -2684,7 +2684,11 @@ pub const ClipResp = union(enum(u64)) {
 /// from the atlas to (origin_x + pen_x + left, baseline_y + top), blending
 /// its own foreground by the coverage. `top` is the bitmap top edge as a
 /// signed device-y offset from the baseline — negative for the usual case
-/// of a glyph reaching above it. A 16-byte record (align 4).
+/// of a glyph reaching above it. `cluster` is the byte offset in the
+/// request's text of the first code point of the cluster the glyph draws
+/// (glyphs of one cluster share it): what a caret or a hit test maps
+/// x to and from once text is shaped (several code points one glyph, or
+/// one several). A 20-byte record (align 4).
 pub const FontGlyph = extern struct {
     pen_x: i32, // cumulative advance before this glyph, device px
     atlas_x: u16,
@@ -2693,6 +2697,8 @@ pub const FontGlyph = extern struct {
     h: u16,
     left: i16, // bitmap left edge, from the pen
     top: i16, // bitmap top edge from the baseline (negative = above)
+    cluster: u16 = 0,
+    _pad: u16 = 0,
 };
 
 /// The text roles a client asks for; fontsvc maps each to a family and a

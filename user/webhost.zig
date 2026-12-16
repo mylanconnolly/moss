@@ -531,6 +531,17 @@ pub const Host = struct {
     fonts_shm: u64 = 0,
     fonts_va: u64 = 0,
     fonts_len: usize = 0,
+    /// The scripts' faces (`mosslib.script.Face`): a read-only view of
+    /// the assets tier's `scripts/` alone, with a buffer of its own (so
+    /// the serving thread reads through it while the program's other
+    /// threads use theirs), and each face read on the first page's ask
+    /// into a buffer every page of this host that asks then maps. A host
+    /// whose pages never leave Latin reads none.
+    face_view: u64 = 0,
+    face_view_buf: u64 = 0,
+    face_shm: [mosslib.script.Face.count]u64 = @splat(0),
+    face_len: [mosslib.script.Face.count]u32 = @splat(0),
+    face_tried: [mosslib.script.Face.count]bool = @splat(false),
     /// The reply token of the call being served.
     cur_token: u64 = 0,
     /// A POST's body, copied out of the page's buffer.
@@ -801,7 +812,78 @@ pub const Host = struct {
         h.fonts_shm = s.data[0];
         h.fonts_va = m.data[0];
         h.fonts_len = off;
+        h.deriveFaceView(view, view_buf, prefix);
         return true;
+    }
+
+    /// The scripts' faces' view: `<prefix>scripts`, read-only, with its
+    /// own buffer. Best effort: without it, every script the system
+    /// faces lack is boxes.
+    fn deriveFaceView(h: *Host, view: u64, view_buf: [*]u8, prefix: []const u8) void {
+        var pb: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&pb, "{s}scripts", .{prefix}) catch return;
+        const v = fsc.fsDerive(view, view_buf, path, true) orelse {
+            warnf(h.log, "webhost: no view of {s}: the scripts' faces stay unread", .{path});
+            return;
+        };
+        const s = usys.shmCreate(shared.fs_buf_pages);
+        if (s.err != .ok) {
+            _ = usys.capDrop(v);
+            return;
+        }
+        const m = usys.shmMap(s.data[0]);
+        if (m.err != .ok) {
+            _ = usys.capDrop(s.data[0]);
+            _ = usys.capDrop(v);
+            return;
+        }
+        const attached = usys.callTyped(shared.FsReq, shared.FsResp, v, .attach_buf, s.data[0]);
+        _ = usys.capDrop(s.data[0]);
+        if (attached != .ok) {
+            _ = usys.shmUnmap(m.data[0]);
+            _ = usys.capDrop(v);
+            return;
+        }
+        h.face_view = v;
+        h.face_view_buf = m.data[0];
+    }
+
+    /// A script's face for a page: read on the first ask (once: a face
+    /// that cannot be read is not tried again), then the same buffer for
+    /// every page that asks. The bytes are charged once, to the shared
+    /// buffers' account; a page pays the mapping.
+    fn faceFor(h: *Host, n: u64) ?struct { shm: u64, len: u64 } {
+        if (n >= mosslib.script.Face.count) return null;
+        const i: usize = @intCast(n);
+        if (h.face_shm[i] != 0) return .{ .shm = h.face_shm[i], .len = h.face_len[i] };
+        if (h.face_tried[i] or h.face_view == 0) return null;
+        h.face_tried[i] = true;
+        const face: mosslib.script.Face = @enumFromInt(i);
+        if (face == .han) return null; // in the pack already
+        const buf: [*]u8 = @ptrFromInt(h.face_view_buf);
+        const st = fsc.fsStat(h.face_view, buf, face.file()) orelse {
+            warnf(h.log, "webhost: no face {s}", .{face.file()});
+            return null;
+        };
+        if (st.size == 0 or st.size > 8 << 20) return null;
+        const s = usys.shmCreate((st.size + 4095) / 4096);
+        if (s.err != .ok) return null;
+        const m = usys.shmMap(s.data[0]);
+        if (m.err != .ok) {
+            _ = usys.capDrop(s.data[0]);
+            return null;
+        }
+        defer _ = usys.shmUnmap(m.data[0]);
+        const dst = @as([*]u8, @ptrFromInt(m.data[0]))[0..@intCast(st.size)];
+        const got = fsc.readWhole(h.face_view, buf, face.file(), dst) orelse {
+            _ = usys.capDrop(s.data[0]);
+            warnf(h.log, "webhost: face {s} unreadable", .{face.file()});
+            return null;
+        };
+        h.face_shm[i] = s.data[0];
+        h.face_len[i] = @intCast(got.len);
+        logf(h.log, "webhost: face {s} read for the pages ({d} KB)", .{ face.file(), got.len / 1024 });
+        return .{ .shm = s.data[0], .len = got.len };
     }
 
     /// Spawn a page from a staged `webpage` image with a `w` × `h`
@@ -993,6 +1075,11 @@ pub const Host = struct {
         if (h.pump_up) while (!h.pump_done.load(.acquire)) usys.sleepMs(10);
         if (h.fonts_va != 0) _ = usys.shmUnmap(h.fonts_va);
         if (h.fonts_shm != 0) _ = usys.capDrop(h.fonts_shm);
+        for (h.face_shm) |c| if (c != 0) {
+            _ = usys.capDrop(c);
+        };
+        if (h.face_view_buf != 0) _ = usys.shmUnmap(h.face_view_buf);
+        if (h.face_view != 0) _ = usys.capDrop(h.face_view);
         if (h.lz_va != 0) _ = usys.shmUnmap(h.lz_va);
         h.lz_va = 0;
         // The pump no longer accesses this host. Its stack stays mapped
@@ -1225,6 +1312,7 @@ pub const Host = struct {
             .attach_pixels => if (p.px_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h } }, p.px_shm) else h.reply(.none, 0),
             .attach_back => if (p.back_shm != 0) h.reply(.{ .pixels = .{ .w = p.w, .h = p.h } }, p.back_shm) else h.reply(.none, 0),
             .attach_fonts => if (h.fonts_shm != 0) h.reply(.{ .fonts = .{ .len = h.fonts_len } }, h.fonts_shm) else h.reply(.none, 0),
+            .attach_face => |q| if (h.faceFor(q.face)) |f| h.reply(.{ .fonts = .{ .len = f.len } }, f.shm) else h.reply(.none, 0),
             .next => {
                 h.flush_ready = true;
                 if (p.qlen > 0) h.answerNext(id, r.token) else p.parked = r.token;

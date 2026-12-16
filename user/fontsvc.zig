@@ -9,6 +9,14 @@
 //! its own colour — so fontsvc never draws and never sees anyone's pixels.
 //! It is the single place fonts are parsed, rasterized, cached, and scaled,
 //! which is what makes type consistent and the accessibility scale global.
+//!
+//! A string is set in runs (`lib/textrun`): itemized by script, each code
+//! point in the role's family when it has it, else in its script's face
+//! (`lib/script`: Hangul, Armenian, Georgian, Ethiopic… and Droid Sans
+//! Fallback for Han and kana, all under the archive's `assets/scripts/`
+//! and `assets/fallback/`, parsed in place the first time a string needs
+//! one), each run shaped in its face. Line metrics stay the role's
+//! family's: a fallback face draws on the same baseline at the same size.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -20,6 +28,8 @@ const font = mosslib.font;
 const tthint = mosslib.tthint;
 const mshl = mosslib.mshl;
 const settings = mosslib.settings;
+const script = mosslib.script;
+const shape = mosslib.textrun;
 
 comptime {
     asm (usys.imageHeader("fontsvc"));
@@ -31,6 +41,9 @@ fn uPanic(_: []const u8, _: ?usize) noreturn {
 }
 
 var glog: u64 = 0;
+/// The boot archive (mapped read-only for the program's life): where the
+/// scripts' faces are read from, in place, on first use.
+var g_blob: []const u8 = &.{};
 
 // The font registry: every .ttf found (the bundled families in the boot
 // archive's assets/fonts, and any a user installs there) parsed and keyed
@@ -139,6 +152,67 @@ fn familyIndex(name: []const u8) ?u8 {
     }
     return null;
 }
+
+// The scripts' faces, by `script.Face`: parsed from the archive the first
+// time a string needs one (the bytes stay the archive's; parsing reads the
+// table directory alone), so a system whose text is Latin pays nothing.
+var script_faces: [script.Face.count]?font.Font = @splat(null);
+var script_tried: [script.Face.count]bool = @splat(false);
+/// A face index: a registered family below `script_base`, a script's face
+/// from it.
+const script_base: u8 = 16;
+comptime {
+    std.debug.assert(max_families <= script_base);
+}
+
+fn faceAt(idx: u8) *const font.Font {
+    if (idx >= script_base) return &script_faces[idx - script_base].?;
+    return &families[idx].font;
+}
+
+fn scriptFace(f: script.Face) ?u8 {
+    const i = @intFromEnum(f);
+    if (!script_tried[i]) {
+        script_tried[i] = true;
+        var pb: [96]u8 = undefined;
+        const path = std.fmt.bufPrint(&pb, "assets/{s}", .{f.path()}) catch return null;
+        if (shared.marcFind(g_blob, path)) |bytes| {
+            script_faces[i] = font.Font.parse(bytes) catch null;
+            var b: [128]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&b, "fontsvc: face {s} for {s}", .{ f.file(), @tagName(f) }) catch "fontsvc: face");
+        }
+    }
+    return if (script_faces[i] != null) script_base + i else null;
+}
+
+/// The face for one code point of a run in `run` script, in a string of
+/// the role whose family is `want`: the family's, else the script's face,
+/// else another registered family's, else the family's box. A script not
+/// shaped yet stays in the family (`shape` makes its letters boxes).
+fn pickFace(want: u8, cp: u21, run: script.Script) u8 {
+    if (!script.renders(run)) return want;
+    if (cp < 0x80 or faceAt(want).glyphIndex(cp) != 0) return want;
+    for ([_]script.Script{ run, script.of(cp) }) |sc| if (script.faceFor(sc)) |f| {
+        if (scriptFace(f)) |idx| if (faceAt(idx).glyphIndex(cp) != 0) return idx;
+    };
+    for (families[0..nfamilies], 0..) |*fam, i| {
+        if (i != want and fam.font.glyphIndex(cp) != 0) return @intCast(i);
+    }
+    return want;
+}
+
+fn segPick(want: u8, cp: u21, run: script.Script) u8 {
+    return pickFace(want, cp, run);
+}
+fn segHas(_: u8, idx: u8, cp: u21) bool {
+    return faceAt(idx).glyphIndex(cp) != 0;
+}
+const Segments = shape.Segmenter(u8, segPick, segHas);
+/// The layout request's text, copied out (the reply overwrites the
+/// buffer), and its runs' glyphs: statics, not stack (a safe build fills
+/// `undefined` locals on every request).
+var layout_text: [2048]u8 = undefined;
+var layout_glyphs: [256]shape.Glyph = undefined;
 
 // The effective font settings: the scale, and per-role base sizes and
 // family names (conf/font.msh, the system settings layer). Every size is
@@ -333,8 +407,10 @@ fn logEffective(label: []const u8) void {
 }
 
 // The shared glyph atlas: an 8-bit coverage bitmap, packed by shelves.
-const atlas_w = 512;
-const atlas_h = 512;
+// 1024 square (1 MB, mapped by every GUI client, made once): a page of
+// Hangul or Han at two sizes is a thousand glyphs, which filled 512 square.
+const atlas_w = 1024;
+const atlas_h = 1024;
 const atlas_pages = (atlas_w * atlas_h + 4095) / 4096;
 var atlas: [*]u8 = undefined;
 var atlas_shm: u64 = 0;
@@ -349,7 +425,7 @@ fn packRect(w: usize, h: usize) ?struct { x: usize, y: usize } {
         at_y += shelf_h;
         shelf_h = 0;
     }
-    if (at_y + h > atlas_h) return null; // full (the GUI never fills 512×512)
+    if (at_y + h > atlas_h) return null; // full: the glyph is not drawn
     const x = at_x;
     const y = at_y;
     at_x += w + 1;
@@ -357,21 +433,31 @@ fn packRect(w: usize, h: usize) ?struct { x: usize, y: usize } {
     return .{ .x = x, .y = y };
 }
 
-// The glyph cache: (family, px, codepoint) → its atlas rect + metrics.
+// The glyph cache: (face, px, glyph, hinted) → its atlas rect + metrics,
+// open-addressed. Never evicted: the atlas under it is not either (a
+// client's recorded runs point into it), so both fill and then a new
+// glyph is not drawn.
 const Cached = struct {
     used: bool = false,
-    fam: u8 = 0,
+    face: u8 = 0,
+    hinted: bool = false,
     px: u16 = 0,
-    cp: u21 = 0,
+    gid: u16 = 0,
     ax: u16 = 0,
     ay: u16 = 0,
     w: u16 = 0,
     h: u16 = 0,
     left: i16 = 0,
     top: i16 = 0,
-    adv: i32 = 0,
 };
-var cache: [1024]Cached = @splat(.{});
+const cache_slots = 4096;
+var cache: [cache_slots]Cached = @splat(.{});
+
+fn cacheSlot(face: u8, px: u16, gid: u16, hinted: bool) usize {
+    var k: u64 = @as(u64, face) << 40 | @as(u64, px) << 24 | @as(u64, gid) << 1 | @intFromBool(hinted);
+    k *%= 0x9e3779b97f4a7c15;
+    return @intCast((k >> 40) & (cache_slots - 1));
+}
 
 // Rasterization scratch: a fixed arena reset per glyph (a glyph's coverage
 // is copied into the atlas immediately, so nothing needs to persist).
@@ -429,26 +515,29 @@ fn hinterFor(fam: u8, ppem: u16) ?*tthint.Hinter {
     return &hinters[idx].h;
 }
 
-fn ensureGlyph(role: u64, px_dev: u16, cp: u21) ?*Cached {
-    if (nfamilies == 0) return null;
-    const fam = roleFontIndex(role);
-    for (&cache) |*c| {
-        if (c.used and c.fam == fam and c.px == px_dev and c.cp == cp) return c;
-    }
-    const f = &families[fam].font;
-    var fba = std.heap.FixedBufferAllocator.init(&raster_heap);
-    const gid = f.glyphIndex(cp);
+fn ensureGlyph(face: u8, want_hint: bool, px_dev: u16, gid: u16) ?*Cached {
     // Hinting is grid-fitting — it snaps stems to the pixel grid for crisp,
     // even monospace, so the terminal (the `mono` role) uses it. Proportional
     // UI text renders *unhinted* instead: its outlines follow the true curve
     // and the heavy supersampled AA smooths them, the macOS look (softer, not
     // grid-snapped), which reads better on the high-res/Retina display than
     // grid-fit small type. Hinting a glyph is best-effort — any failure falls
-    // back to the plain fill so rendering never breaks.
-    const want_hint = role == @intFromEnum(shared.FontRole.mono);
+    // back to the plain fill so rendering never breaks. A script's face is
+    // never hinted (its hinter would be one more per size for a few glyphs).
+    const hint = want_hint and face < script_base;
+    var slot = cacheSlot(face, px_dev, gid, hint);
+    var probes: usize = 0;
+    while (cache[slot].used) : (slot = (slot + 1) & (cache_slots - 1)) {
+        const c = &cache[slot];
+        if (c.face == face and c.px == px_dev and c.gid == gid and c.hinted == hint) return c;
+        probes += 1;
+        if (probes == cache_slots) return null; // full
+    }
+    const f = faceAt(face);
+    var fba = std.heap.FixedBufferAllocator.init(&raster_heap);
     const g = blk: {
-        if (want_hint) {
-            if (hinterFor(fam, px_dev)) |hn| {
+        if (hint) {
+            if (hinterFor(face, px_dev)) |hn| {
                 if (font.rasterizeHinted(f, fba.allocator(), hn, gid, @floatFromInt(px_dev))) |gg| {
                     break :blk gg;
                 } else |_| fba.reset();
@@ -463,27 +552,19 @@ fn ensureGlyph(role: u64, px_dev: u16, cp: u21) ?*Cached {
         const dst = (pos.y + r) * atlas_w + pos.x;
         @memcpy(atlas[dst .. dst + g.w], g.cov[r * g.w .. r * g.w + g.w]);
     }
-    // Store in a free (or reused) cache slot.
-    var slot: ?*Cached = null;
-    for (&cache) |*c| {
-        if (!c.used) {
-            slot = c;
-            break;
-        }
-    }
-    const c = slot orelse &cache[0]; // full: clobber slot 0 (rare at these sizes)
+    const c = &cache[slot];
     c.* = .{
         .used = true,
-        .fam = fam,
+        .face = face,
+        .hinted = hint,
         .px = px_dev,
-        .cp = cp,
+        .gid = gid,
         .ax = @intCast(pos.x),
         .ay = @intCast(pos.y),
         .w = @intCast(g.w),
         .h = @intCast(g.h),
         .left = @intCast(g.left),
         .top = @intCast(g.top),
-        .adv = @intFromFloat(@round(g.advance)),
     };
     return c;
 }
@@ -601,6 +682,7 @@ fn fclientFree(badge: u64) void {
 
 export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {
     glog = log_h;
+    if (blob_va != 0) g_blob = @as([*]const u8, @ptrFromInt(blob_va))[0..blob_len];
     // Consume init's boot handshake on the serve channel (the fonts come
     // from the archive and/or a fonts view, but init's `go` must be
     // answered or it deems the unit unwired). Then serve FontReq on it.
@@ -722,33 +804,47 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                 const buf: [*]u8 = @ptrFromInt(req_va);
                 const px_f = rolePx(q.role, q.px);
                 const px_dev: u16 = @intFromFloat(@round(px_f));
-                // Decode the UTF-8 input first (the output overwrites it).
-                var cps: [512]u21 = undefined;
-                var ncp: usize = 0;
-                var it = std.unicode.Utf8Iterator{ .bytes = buf[0..@intCast(q.len)], .i = 0 };
-                while (it.nextCodepoint()) |cp| {
-                    if (ncp >= cps.len) break;
-                    cps[ncp] = cp;
-                    ncp += 1;
-                }
-                // Lay them out, writing a FontGlyph run into the buffer.
+                // Copy the UTF-8 input out first (the output overwrites it).
+                const text_buf = &layout_text;
+                const tn: usize = @min(@as(usize, @intCast(q.len)), text_buf.len);
+                @memcpy(text_buf[0..tn], buf[0..tn]);
+                const text = text_buf[0..tn];
+                // Lay it out in runs, writing a FontGlyph run into the buffer.
                 const run: [*]shared.FontGlyph = @ptrFromInt(req_va);
+                const want = if (nfamilies == 0) 0 else roleFontIndex(q.role);
+                const hint = q.role == @intFromEnum(shared.FontRole.mono);
                 var pen: i32 = 0;
                 var count: usize = 0;
-                for (cps[0..ncp]) |cp| {
-                    if ((count + 1) * @sizeOf(shared.FontGlyph) > req_len) break;
-                    const c = ensureGlyph(q.role, px_dev, cp) orelse continue;
-                    run[count] = .{
-                        .pen_x = pen,
-                        .atlas_x = c.ax,
-                        .atlas_y = c.ay,
-                        .w = c.w,
-                        .h = c.h,
-                        .left = c.left,
-                        .top = c.top,
-                    };
-                    pen += c.adv;
-                    count += 1;
+                var segs = Segments.init(want, text);
+                const glyphs = &layout_glyphs;
+                segs.max_len = glyphs.len;
+                lay: while (nfamilies > 0) {
+                    const seg = segs.next() orelse break;
+                    const face = faceAt(seg.face);
+                    const fscale = @as(f32, @floatFromInt(px_dev)) / @as(f32, @floatFromInt(face.units_per_em));
+                    const shaped = shape.shape(face, .{ .text = text[seg.start..seg.end], .script = seg.script }, glyphs) catch continue;
+                    for (shaped) |sg| {
+                        if ((count + 1) * @sizeOf(shared.FontGlyph) > req_len) break :lay;
+                        const adv: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_advance)) * fscale));
+                        const c = ensureGlyph(seg.face, hint, px_dev, sg.id) orelse {
+                            pen += adv;
+                            continue;
+                        };
+                        const ox: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_offset)) * fscale));
+                        const oy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.y_offset)) * fscale));
+                        run[count] = .{
+                            .pen_x = pen + ox,
+                            .atlas_x = c.ax,
+                            .atlas_y = c.ay,
+                            .w = c.w,
+                            .h = c.h,
+                            .left = c.left,
+                            .top = @intCast(c.top - oy),
+                            .cluster = @intCast(seg.start + sg.cluster),
+                        };
+                        pen += adv;
+                        count += 1;
+                    }
                 }
                 const mm = roleMetrics(q.role, px_f);
                 _ = usys.replyTyped(shared.FontResp, chan_h, .{ .laid = .{

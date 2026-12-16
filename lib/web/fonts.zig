@@ -2,15 +2,24 @@
 //! `layout.Fonts` provider the page domain (and the host's `webshot`)
 //! set a page in. The system faces come first — sans, then mono, then
 //! any fallbacks — and the `@font-face` faces a page fetched are picked
-//! by the family names its styles list. A code point the chosen face
-//! lacks is looked for in the others in order, so a script the page's
-//! face does not cover still reads; one no face has is a box. Invisible
-//! format characters (direction marks, joiners, the soft hyphen) take no
-//! room and draw nothing. Glyphs are rasterized by `lib/font` into a
-//! bounded cache over a buffer the caller owns.
+//! by the family names its styles list. Text is set in runs
+//! (`lib/textrun`): itemized by script, cut where the face that has the
+//! next code point changes, and each run shaped in its face. A code
+//! point the chosen face lacks is looked for in its script's bundled
+//! face (`lib/script`'s `faceFor`, attached through `face_loader` the
+//! first time a page needs it), then in the other system faces; one no
+//! face has is a box, and so is every letter of a script whose shaping
+//! is not built yet (`script.renders`). Invisible format characters
+//! (direction marks, joiners, the soft hyphen) take no room and draw
+//! nothing. Glyphs are rasterized by `lib/font` into a bounded cache
+//! over a buffer the caller owns. Line metrics are the chosen face's
+//! alone: a fallback face sets its glyphs on the same baseline at the
+//! same size, so a line of Latin and Hangul is as tall as one of Latin.
 const std = @import("std");
 const font = @import("../font.zig");
 const ui = @import("../ui.zig");
+const script = @import("../script.zig");
+const shape = @import("../textrun.zig");
 const layout = @import("layout.zig");
 
 pub const max_system = 6;
@@ -41,13 +50,29 @@ pub const FaceFonts = struct {
     /// Called once when a web face first draws a glyph (the browser
     /// drill checks a page's text really is set in what it fetched).
     on_web_face_used: ?*const fn (name: []const u8) void = null,
+    /// The scripts' own faces (`script.Face`), each attached the first
+    /// time a run needs it: `face_loader` hands back the face's bytes
+    /// (the page domain asks its host, which maps them read from the
+    /// assets tier; `webshot` reads the file), or null for none. A page
+    /// in Latin alone never asks, and pays nothing.
+    script_faces: [script.Face.count]?font.Font = @splat(null),
+    script_asked: [script.Face.count]bool = @splat(false),
+    face_loader: ?*const fn (face: script.Face) ?[]const u8 = null,
+    /// The characters drawn as boxes since the page began: no face had
+    /// them, or their script's shaping is not built yet.
+    missing: Missing = .{},
+    /// Where a run is shaped (a field: 6 KB of `undefined` on the stack
+    /// is a 6 KB fill per measure in a safe build, ten times the old
+    /// cost of measuring a number).
+    shape_buf: [max_seg]shape.Glyph = undefined,
 
     pub const WebFace = struct { name: [64]u8, name_len: usize, face: font.Font, used: bool = false };
     const Entry = struct { key: u64, glyph: font.Glyph };
     const cache_slots = 4096;
     const cache_fill = cache_slots * 3 / 4;
     const empty_key: u64 = 0;
-    const web_base: u8 = max_system;
+    const script_base: u8 = max_system;
+    const web_base: u8 = max_system + script.Face.count;
 
     pub fn init(glyph_heap: []u8) FaceFonts {
         var self: FaceFonts = .{ .glyph_fba = std.heap.FixedBufferAllocator.init(glyph_heap) };
@@ -97,6 +122,7 @@ pub const FaceFonts = struct {
     /// A new page: its web faces go (their bytes went with its arena),
     /// and the glyph cache with them (their indices are reused).
     pub fn forgetWebFaces(self: *FaceFonts) void {
+        self.missing = .{};
         if (self.n_web == 0) return;
         self.n_web = 0;
         self.dropCache();
@@ -123,7 +149,21 @@ pub const FaceFonts = struct {
 
     fn faceAt(self: *FaceFonts, idx: u8) *const font.Font {
         if (idx >= web_base) return &self.web[idx - web_base].face;
+        if (idx >= script_base) return &self.script_faces[idx - script_base].?;
         return &self.system[idx].?;
+    }
+
+    /// A script's face, attached on its first use (once: a face the
+    /// loader has not is not asked for again).
+    fn scriptFace(self: *FaceFonts, f: script.Face) ?u8 {
+        const i = @intFromEnum(f);
+        if (!self.script_asked[i]) {
+            self.script_asked[i] = true;
+            if (self.face_loader) |load| if (load(f)) |bytes| {
+                self.script_faces[i] = font.Font.parse(bytes) catch null;
+            };
+        }
+        return if (self.script_faces[i] != null) script_base + i else null;
     }
 
     /// The face the style asks for: the computed family list, first
@@ -142,28 +182,77 @@ pub const FaceFonts = struct {
         unreachable; // fonts() hands out this vtable only with a face
     }
 
-    const Pick = struct { idx: u8, gid: u16 };
-
-    /// The face and glyph for one code point: the chosen face's, else
-    /// the first system face that has it, else the chosen face's box.
-    fn pick(self: *FaceFonts, want: u8, cp: u21) Pick {
-        const first = self.faceAt(want).glyphIndex(cp);
-        if (first != 0 or cp < 0x80) return .{ .idx = want, .gid = first };
+    /// The face for one code point in a run of `run` script: the chosen
+    /// face's, else the script's own face, else the first system face
+    /// that has it, else the chosen face (its box). The letters of a
+    /// script not drawn yet stay in the chosen face: `shape` makes them
+    /// boxes, and no face is attached for them.
+    fn pickFace(self: *FaceFonts, want: u8, cp: u21, run: script.Script) u8 {
+        if (!script.renders(run)) return want;
+        if (cp < 0x80 or self.faceAt(want).glyphIndex(cp) != 0) return want;
+        const own = script.of(cp);
+        for ([_]script.Script{ run, own }) |sc| if (script.faceFor(sc)) |f| {
+            // Han and kana: the packed fallback face, a system one.
+            if (f == .han) continue;
+            if (self.scriptFace(f)) |idx| if (self.faceAt(idx).glyphIndex(cp) != 0) return idx;
+        };
         for (&self.system, 0..) |*s, i| if (s.*) |*face| {
             if (i == want) continue;
-            const g = face.glyphIndex(cp);
-            if (g != 0) return .{ .idx = @intCast(i), .gid = g };
+            if (face.glyphIndex(cp) != 0) return @intCast(i);
         };
-        return .{ .idx = want, .gid = 0 };
+        return want;
+    }
+
+    const Pick = struct { self: *FaceFonts, want: u8 };
+    fn segPick(p: Pick, cp: u21, run: script.Script) u8 {
+        return p.self.pickFace(p.want, cp, run);
+    }
+    fn segHas(p: Pick, idx: u8, cp: u21) bool {
+        // ASCII is always the asked-for face's (`pickFace`).
+        if (cp < 0x80 and idx == p.want) return true;
+        return p.self.faceAt(idx).glyphIndex(cp) != 0;
+    }
+    const Segments = shape.Segmenter(Pick, segPick, segHas);
+    const max_seg = 256;
+
+    /// Each run of `text` shaped in its face: `each(ctx, face index,
+    /// face, glyphs)` in order, until it says stop. A glyph that is a
+    /// box (id 0) is counted as missing, by the code point it stands for.
+    fn runs(self: *FaceFonts, want: u8, text: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), u8, *const font.Font, []const shape.Glyph) bool) void {
+        const buf = &self.shape_buf;
+        // ASCII, the most of what a page measures (a churning page lays
+        // out a thousand numbers two hundred times): one run in the
+        // asked-for face, as segmenting would make it, without asking.
+        if (isAscii(text)) {
+            const face = self.faceAt(want);
+            var at: usize = 0;
+            while (at < text.len) {
+                const end = @min(text.len, at + max_seg);
+                const glyphs = shape.simple(face, .{ .text = text[at..end], .script = .latin }, buf) catch return;
+                for (glyphs) |g| if (g.id == 0) self.missing.note(text[at + g.cluster], .latin);
+                if (!each(ctx, want, face, glyphs)) return;
+                at = end;
+            }
+            return;
+        }
+        var segs = Segments.init(.{ .self = self, .want = want }, text);
+        segs.max_len = max_seg;
+        while (segs.next()) |seg| {
+            const face = self.faceAt(seg.face);
+            const sub = text[seg.start..seg.end];
+            const glyphs = shape.shape(face, .{ .text = sub, .script = seg.script }, buf) catch continue;
+            for (glyphs) |g| if (g.id == 0) self.missing.note(script.decode(sub, g.cluster).cp, seg.script);
+            if (!each(ctx, seg.face, face, glyphs)) return;
+        }
+    }
+
+    fn isAscii(text: []const u8) bool {
+        for (text) |c| if (c >= 0x80) return false;
+        return true;
     }
 
     fn scaleOf(face: *const font.Font, size: f64) f64 {
         return size / @as(f64, @floatFromInt(face.units_per_em));
-    }
-
-    fn advanceOf(self: *FaceFonts, p: Pick, size: f64) f64 {
-        const face = self.faceAt(p.idx);
-        return @as(f64, @floatFromInt(face.advance(p.gid))) * scaleOf(face, size);
     }
 
     /// Bold without a bold face: every face here is a regular one, so a
@@ -174,17 +263,22 @@ pub const FaceFonts = struct {
         return @max(1, @round(f.size / 20));
     }
 
+    const Measure = struct { size: f64, bold: f64, total: f64 = 0 };
+    fn measureRun(m: *Measure, _: u8, face: *const font.Font, glyphs: []const shape.Glyph) bool {
+        const scale = scaleOf(face, m.size);
+        for (glyphs) |g| {
+            m.total += @as(f64, @floatFromInt(g.x_advance)) * scale;
+            // Emboldening widens what has width (a mark has none).
+            if (g.x_advance != 0) m.total += m.bold;
+        }
+        return true;
+    }
+
     fn adv(ctx: *anyopaque, f: layout.Font, text: []const u8) f64 {
         const self: *FaceFonts = @ptrCast(@alignCast(ctx));
-        const want = self.chosen(f);
-        const bold = emboldening(f);
-        var total: f64 = 0;
-        var it = CodePoints{ .s = text };
-        while (it.next()) |cp| {
-            if (invisible(cp)) continue;
-            total += self.advanceOf(self.pick(want, cp), f.size) + bold;
-        }
-        return total;
+        var m: Measure = .{ .size = f.size, .bold = emboldening(f) };
+        self.runs(self.chosen(f), text, &m, measureRun);
+        return m.total;
     }
 
     fn met(ctx: *anyopaque, f: layout.Font) layout.FontMetrics {
@@ -231,31 +325,33 @@ pub const FaceFonts = struct {
         return &self.cache[slot].glyph;
     }
 
-    fn draw(ctx: *anyopaque, canvas: *const ui.Canvas, f: layout.Font, x: f64, baseline: f64, text: []const u8, color: u32) void {
-        const self: *FaceFonts = @ptrCast(@alignCast(ctx));
-        if (f.alpha == 0) return;
-        const want = self.chosen(f);
-        const bold = emboldening(f);
-        const smear: usize = @intFromFloat(bold);
-        var pen = x;
-        var it = CodePoints{ .s = text };
-        while (it.next()) |cp| {
-            if (invisible(cp)) continue;
+    const Pen = struct { self: *FaceFonts, canvas: *const ui.Canvas, f: layout.Font, pen: f64, baseline: f64, color: u32, bold: f64 };
+
+    fn drawRun(p: *Pen, idx: u8, face: *const font.Font, glyphs: []const shape.Glyph) bool {
+        const canvas = p.canvas;
+        const scale = scaleOf(face, p.f.size);
+        const smear: usize = @intFromFloat(p.bold);
+        const space = face.glyphIndex(' ');
+        const nbsp = face.glyphIndex(0xa0);
+        for (glyphs) |sg| {
             // Past the clip's right edge: the run reads left to right, so
             // nothing after this pen would show (nor needs rasterizing).
-            if (pen >= @as(f64, @floatFromInt(canvas.clip_x1))) break;
-            const p = self.pick(want, cp);
-            if (cp != ' ' and cp != 0xa0) if (self.glyph(p.idx, p.gid, f.size)) |g| {
+            if (p.pen >= @as(f64, @floatFromInt(canvas.clip_x1))) return false;
+            const blank = sg.id != 0 and (sg.id == space or sg.id == nbsp);
+            if (!blank) if (p.self.glyph(idx, sg.id, p.f.size)) |g| {
+                const ox = @as(f64, @floatFromInt(sg.x_offset)) * scale;
+                const oy = @as(f64, @floatFromInt(sg.y_offset)) * scale;
                 // Halves round up, never away from zero: a baseline at
                 // -1.5 on the canvas (a line scrolled half out of view)
                 // rounded to -2 where the same line at 10.5 rounded to
                 // 11, so a glyph stood a row higher once its line crossed
                 // the top edge, and a scrolled frame kept the other row
                 // (2026-12-15).
-                const gx: i64 = @as(i64, @intFromFloat(@floor(pen + 0.5))) + g.left;
+                const gx: i64 = @as(i64, @intFromFloat(@floor(p.pen + ox + 0.5))) + g.left;
                 // `top` is the bitmap's top from the baseline, downward
-                // (negative above it), as the toolkit reads it.
-                const gy: i64 = @as(i64, @intFromFloat(@floor(baseline + 0.5))) + g.top;
+                // (negative above it), as the toolkit reads it; a glyph's
+                // y offset is upward.
+                const gy: i64 = @as(i64, @intFromFloat(@floor(p.baseline - oy + 0.5))) + g.top;
                 // Wholly outside the clip: not a pixel to blend.
                 const off = gy + canvas.offset_y;
                 const inside = gx < @as(i64, @intCast(canvas.clip_x1)) and gx + @as(i64, @intCast(g.w + smear)) > @as(i64, @intCast(canvas.clip_x0)) and off < @as(i64, @intCast(canvas.clip_y1)) and off + @as(i64, @intCast(g.h)) > @as(i64, @intCast(canvas.clip_y0));
@@ -274,41 +370,68 @@ pub const FaceFonts = struct {
                             if (col < d or col - d >= g.w) continue;
                             cov = @max(cov, g.cov[row * g.w + col - d]);
                         }
-                        canvas.blend(@intCast(xx), @intCast(y), color, if (f.alpha == 255) cov else (@as(u32, cov) * f.alpha + 127) / 255);
+                        canvas.blend(@intCast(xx), @intCast(y), p.color, if (p.f.alpha == 255) cov else (@as(u32, cov) * p.f.alpha + 127) / 255);
                     }
                 }
             };
-            pen += self.advanceOf(p, f.size) + bold;
+            p.pen += @as(f64, @floatFromInt(sg.x_advance)) * scale;
+            if (sg.x_advance != 0) p.pen += p.bold;
         }
+        return true;
+    }
+
+    fn draw(ctx: *anyopaque, canvas: *const ui.Canvas, f: layout.Font, x: f64, baseline: f64, text: []const u8, color: u32) void {
+        const self: *FaceFonts = @ptrCast(@alignCast(ctx));
+        if (f.alpha == 0) return;
+        var p: Pen = .{ .self = self, .canvas = canvas, .f = f, .pen = x, .baseline = baseline, .color = color, .bold = emboldening(f) };
+        self.runs(self.chosen(f), text, &p, drawRun);
     }
 };
 
-/// Unicode's default-ignorable format characters a page's text carries
-/// for bidi and line breaking: they have no glyph and no width.
-pub fn invisible(cp: u21) bool {
-    return switch (cp) {
-        0xad, 0x34f, 0x61c, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180b...0x180f, 0x200b...0x200f, 0x202a...0x202e, 0x2060...0x206f, 0x3164, 0xfe00...0xfe0f, 0xfeff, 0xffa0, 0xfff0...0xfff8, 0xe0000...0xe0fff => true,
-        else => false,
-    };
-}
+/// Unicode's default-ignorable format characters: no glyph, no width.
+pub const invisible = shape.invisible;
 
-const CodePoints = struct {
-    s: []const u8,
-    i: usize = 0,
+/// The characters a page drew as boxes: each distinct code point once
+/// (a bounded set; past it, still counted by script), by script, so a
+/// page load can say what it could not show.
+pub const Missing = struct {
+    seen: [slots]u21 = @splat(0),
+    distinct: u32 = 0,
+    by_script: [256]u16 = @splat(0),
 
-    fn next(it: *CodePoints) ?u21 {
-        if (it.i >= it.s.len) return null;
-        const len = std.unicode.utf8ByteSequenceLength(it.s[it.i]) catch {
-            it.i += 1;
-            return 0xfffd;
-        };
-        if (it.i + len > it.s.len) {
-            it.i = it.s.len;
-            return 0xfffd;
+    const slots = 512;
+
+    pub fn note(m: *Missing, cp: u21, run: script.Script) void {
+        if (cp == 0 or cp == ' ' or cp == 0xa0) return;
+        var i: usize = (@as(usize, cp) *% 0x9e3779b1) % slots;
+        var probes: usize = 0;
+        while (m.seen[i] != 0 and probes < slots) : (i = (i + 1) % slots) {
+            if (m.seen[i] == cp) return;
+            probes += 1;
         }
-        const cp = std.unicode.utf8Decode(it.s[it.i .. it.i + len]) catch 0xfffd;
-        it.i += len;
-        return cp;
+        if (probes < slots) m.seen[i] = cp;
+        m.distinct += 1;
+        const own = script.of(cp);
+        const s = if (own == .common or own == .inherited) run else own;
+        m.by_script[@intFromEnum(s)] +|= 1;
+    }
+
+    /// "hebrew 12, arabic 41": the scripts with boxes, most first.
+    pub fn scripts(m: *const Missing, out: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(out);
+        var done: [256]bool = @splat(false);
+        var first = true;
+        while (true) {
+            var best: ?usize = null;
+            for (m.by_script, 0..) |n, i| if (n > 0 and !done[i] and (best == null or n > m.by_script[best.?])) {
+                best = i;
+            };
+            const b = best orelse break;
+            done[b] = true;
+            w.print("{s}{s} {d}", .{ if (first) "" else ", ", @tagName(@as(script.Script, @enumFromInt(b))), m.by_script[b] }) catch break;
+            first = false;
+        }
+        return w.buffered();
     }
 };
 
@@ -350,4 +473,131 @@ test "fonts: a line half out of the canvas sets its glyphs where it does in view
         if (b[r * 40 + x] != 0xffffff) inked += 1;
     };
     try std.testing.expect(inked > 0);
+}
+
+// The world-scripts faces, read from assets/fonts as `zig build test`
+// runs (from the repository's root).
+var test_bytes: [script.Face.count]?[]u8 = @splat(null);
+fn testLoader(f: script.Face) ?[]const u8 {
+    const i = @intFromEnum(f);
+    if (test_bytes[i] == null) {
+        var path: [128]u8 = undefined;
+        const p = std.fmt.bufPrint(&path, "assets/fonts/{s}", .{f.file()}) catch return null;
+        test_bytes[i] = std.Io.Dir.cwd().readFileAlloc(std.testing.io, p, std.heap.page_allocator, .limited(8 << 20)) catch return null;
+    }
+    return test_bytes[i];
+}
+
+fn testFaces(heap: []u8) !*FaceFonts {
+    const ff = try std.testing.allocator.create(FaceFonts);
+    ff.initIn(heap);
+    const sans = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "assets/fonts/IBMPlexSans.ttf", std.heap.page_allocator, .limited(4 << 20));
+    ff.setSystem(0, try font.Font.parse(sans));
+    ff.setSystem(1, try font.Font.parse(@embedFile("../tthint/plexmono.ttf")));
+    ff.face_loader = testLoader;
+    return ff;
+}
+
+test "fonts: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki set in their own faces" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const fs = ff.fonts();
+    const f: layout.Font = .{ .size = 20 };
+    const cases = [_]struct { text: []const u8, face: script.Face, cps: usize }{
+        .{ .text = "한국어", .face = .hangul, .cps = 3 },
+        .{ .text = "Հայերեն", .face = .armenian, .cps = 7 },
+        .{ .text = "ქართული", .face = .georgian, .cps = 7 },
+        .{ .text = "አማርኛ", .face = .ethiopic, .cps = 4 },
+        .{ .text = "ⵜⴰⵎⴰⵣⵉⵖⵜ", .face = .tifinagh, .cps = 8 },
+        .{ .text = "ᱥᱟᱱᱛᱟᱲᱤ", .face = .ol_chiki, .cps = 7 },
+        .{ .text = "Ɔbɛ ʋ ḓ", .face = .noto_sans, .cps = 4 },
+    };
+    for (cases) |c| {
+        // Not attached before its first use.
+        try std.testing.expect(ff.script_faces[@intFromEnum(c.face)] == null);
+        const w = fs.advance(f, c.text);
+        try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+        try std.testing.expect(ff.script_faces[@intFromEnum(c.face)] != null);
+        // Sane advances: each letter between a fifth of an em and one and a half.
+        const n: f64 = @floatFromInt(c.cps);
+        try std.testing.expect(w > n * f.size * 0.2 and w < n * f.size * 1.5);
+        // Its first letter not in the system face is the script face's, not a box.
+        var at: usize = 0;
+        var first = script.decode(c.text, 0).cp;
+        while (ff.faceAt(0).glyphIndex(first) != 0) {
+            at += script.decode(c.text, at).len;
+            first = script.decode(c.text, at).cp;
+        }
+        const idx = ff.pickFace(0, first, script.of(first));
+        try std.testing.expectEqual(FaceFonts.script_base + @intFromEnum(c.face), idx);
+        try std.testing.expect(ff.faceAt(idx).glyphIndex(first) != 0);
+        // And it inks.
+        var px: [200 * 40]u32 = @splat(0xffffff);
+        const cv = ui.Canvas.init(&px, 200, 40);
+        fs.draw(&cv, f, 2, 28, c.text, 0);
+        var inked: usize = 0;
+        for (px) |p| if (p != 0xffffff) {
+            inked += 1;
+        };
+        try std.testing.expect(inked > 10 * c.cps);
+    }
+    // A page in these scripts asked for nothing more.
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.arabic)] == null);
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.devanagari)] == null);
+}
+
+test "fonts: scripts not shaped yet are boxes, counted, and attach no face" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const fs = ff.fonts();
+    const f: layout.Font = .{ .size = 16 };
+    _ = fs.advance(f, "שלום עולם"); // ש ל ו ם ע: 5 distinct letters
+    _ = fs.advance(f, "मराठी"); // म र ा ठ ी
+    _ = fs.advance(f, "שלום"); // counted once
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.hebrew)] == null);
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.devanagari)] == null);
+    try std.testing.expectEqual(@as(u32, 5 + 5), ff.missing.distinct);
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("devanagari 5, hebrew 5", ff.missing.scripts(&buf));
+    ff.forgetWebFaces();
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+}
+
+test "fonts: a line of Latin and Hangul is as tall as a line of Latin" {
+    const html = @import("html.zig");
+    const style = @import("style.zig");
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var heights: [2]f64 = undefined;
+    var widths: [2]f64 = undefined;
+    for ([_][]const u8{ "<p>Hello world, this is moss</p>", "<p>Hello 한국어, this is moss</p>" }, 0..) |src, k| {
+        const doc = try html.parse(a, src, .{});
+        const env: style.Env = .{ .width = 400, .height = 300 };
+        const sheets = try style.collectDocumentSheets(a, doc, env);
+        const styles = try a.create(style.Styles);
+        styles.* = try style.compute(a, doc, sheets, env);
+        const l = try layout.layoutDocument(a, doc, styles, ff.fonts(), 400, 300);
+        var found = false;
+        for (0..l.boxes.len) |bi| {
+            const b = l.boxes.get(bi);
+            if (b.lines.items.len == 0) continue;
+            try std.testing.expectEqual(@as(usize, 1), b.lines.items.len);
+            heights[k] = b.lines.items[0].h;
+            widths[k] = b.lines.items[0].w;
+            found = true;
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expectEqual(heights[0], heights[1]);
+    try std.testing.expect(widths[1] > 0);
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
 }
