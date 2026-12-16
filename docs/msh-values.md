@@ -528,7 +528,9 @@ Single quotes do not make strings.
 Inside double quotes, a backslash gives the next character a special
 meaning: `\n` is a new line, `\t` a tab, `\"` a quote, `\\` a
 backslash and `\$` a dollar sign (needed only before a `{` or a
-letter, where a variable would begin).
+letter, where a variable would begin). `\u{…}` is a character by its
+code point in hex, for what a keyboard does not type: `\u{e9}` is é,
+`\u{d55c}` is 한, `\u{1f600}` is 😀.
 
 ```msh
 > "one\ntwo"
@@ -540,6 +542,8 @@ say "hi"
 it costs $5
 > "a\\b"
 a\b
+> "caf\u{e9} \u{d55c}\u{ad6d}"
+café 한국
 ```
 
 ### Putting a variable in a string

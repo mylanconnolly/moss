@@ -7827,6 +7827,20 @@ const Parser = struct {
         var plain = true;
         while (i < raw.len) : (i += 1) {
             const c = raw[i];
+            if (c == '\\' and i + 2 < raw.len and raw[i + 1] == 'u' and raw[i + 2] == '{') {
+                // `\u{1F600}`: a character by its code point, one to six
+                // hex digits — what a keyboard cannot type.
+                const from = i + 3;
+                var j = from;
+                while (j < raw.len and raw[j] != '}') j += 1;
+                const cp = if (j < raw.len and j > from and j - from <= 6) std.fmt.parseInt(u21, raw[from..j], 16) catch null else null;
+                var enc: [4]u8 = undefined;
+                const n = if (cp) |v| std.unicode.utf8Encode(v, &enc) catch 0 else 0;
+                if (n == 0) return p.syntax("in a string, `\\u{{...}}` wants a code point in hex, as `\\u{{e9}}`", .{});
+                try text.appendSlice(p.a(), enc[0..n]);
+                i = j;
+                continue;
+            }
             if (c == '\\' and i + 1 < raw.len) {
                 i += 1;
                 try text.append(p.a(), switch (raw[i]) {
@@ -8812,6 +8826,11 @@ test "strings are UTF-8, bytes are bytes" {
     defer t.stop();
     const it = &t.it;
     try expectOut(it, "\"héllo\" | len", "5\n");
+    try expectOut(it, "\"caf\\u{e9} \\u{D55C}\\u{ad6d} \\u{1f600}\"", "café 한국 😀\n");
+    try expectOut(it, "\"e\\u{301}\" | to-bytes | len", "3\n");
+    try expectSyntax(it, "\"\\u{d800}\"", "in a string, `\\u{...}` wants a code point in hex, as `\\u{e9}`");
+    try expectSyntax(it, "\"\\u{110000}\"", "in a string, `\\u{...}` wants a code point in hex, as `\\u{e9}`");
+    try expectSyntax(it, "\"\\u{zz}\"", "in a string, `\\u{...}` wants a code point in hex, as `\\u{e9}`");
     try expectOut(it, "\"héllo\" | to-bytes | len", "6\n");
     try expectOut(it, "\"héllo\" | to-bytes | from-bytes", "héllo\n");
     try expectOut(it, "\"héllo\" | to-bytes | from-bytes | type", "result\n");
