@@ -1075,7 +1075,7 @@ fn clearY(l: *const Layout, bfc: *const Bfc, clear: style.Clear, y: f64) f64 {
     for (l.floats.items) |f| {
         if (f.bfc != bfc.root) continue;
         const wanted = switch (clear) {
-            .none => false,
+            .none, .inline_start, .inline_end => false, // resolved by the cascade
             .left => f.left,
             .right => !f.left,
             .both => true,
@@ -1406,6 +1406,8 @@ fn positionEmptyBlock(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w:
     b.y = y;
     // Its own width when it has one: the floats it places go by it.
     b.w = if (resolveLA(b.style.width, cb_w)) |w| (if (b.style.box_sizing == .border_box) w else w + horizontalExtras(b)) else @max(0, cb_w - b.margin[1] - b.margin[3]);
+    // From the right in a right-to-left containing block.
+    if (cbRtl(l, b)) b.x = cb_x + cb_w - b.margin[1] - b.w;
     b.h = 0;
     b.laid_out = true;
     const children = try l.a.dupe(BoxId, b.children.items);
@@ -1500,6 +1502,12 @@ fn centresBlocks(l: *Layout, b: *const Box) bool {
     return l.box(p).style.text_align == ._webkit_center;
 }
 
+/// Whether `b`'s containing block (its parent box) reads right to left.
+fn cbRtl(l: *const Layout, b: *const Box) bool {
+    const p = b.parent orelse return false;
+    return l.get(p).style.direction == .rtl;
+}
+
 /// Lay out a block-level box with its border box's top at `y`, inside
 /// a containing block of content width `cb_w` at `cb_x`.
 fn layoutBlockAt(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64) Error!void {
@@ -1552,8 +1560,11 @@ fn layoutBlockAt(l: *Layout, id: BoxId, bfc: *Bfc, cb_x: f64, y: f64, cb_w: f64)
             // than its container is centred, margins or not.
             ml = ml.? + (rest - ml.? - mr.?) / 2;
             mr = rest - ml.?;
+        } else if (cbRtl(l, b)) {
+            // Over-constrained: the end margin gives (CSS 2.1 §10.3.3) —
+            // the left one in a right-to-left containing block.
+            ml = rest - mr.?;
         } else {
-            // Over-constrained: the right margin gives (ltr).
             mr = rest - ml.?;
         }
     } else {
@@ -2194,6 +2205,15 @@ const ColRowCtx = struct {
     cap: ?f64,
     fill_auto: bool,
     floats: []const ColFloat,
+    /// Right to left: the first column at the right (Multi-column 1 §3:
+    /// columns are ordered in the inline direction).
+    rtl: bool = false,
+
+    /// How far column `k` is from the strip the content was laid in.
+    fn dx(r: ColRowCtx, k: usize) f64 {
+        const i = if (r.rtl) @as(usize, r.n) -| 1 -| k else k;
+        return @as(f64, @floatFromInt(i)) * (r.col_w + r.gap);
+    }
 };
 
 /// Deal one row's units into its columns and move everything there:
@@ -2206,10 +2226,9 @@ fn colRow(l: *Layout, f: *ColFlat, r: ColRowCtx) Error!f64 {
     const cols = try sa(l).alloc(u32, units.len);
     var tops: std.ArrayList(f64) = .empty;
     const fit = try colAssign(l, f, r.run_top, c, cols, &tops);
-    const pitch = r.col_w + r.gap;
     for (units, 0..) |u, i| {
         const k = cols[i];
-        const dx = @as(f64, @floatFromInt(k)) * pitch;
+        const dx = r.dx(k);
         const dy = r.base_y - tops.items[k];
         if (u.line == no_line) try moveBox(l, u.owner, dx, dy) else try moveLine(l, u.owner, u.line, dx, dy);
     }
@@ -2218,7 +2237,7 @@ fn colRow(l: *Layout, f: *ColFlat, r: ColRowCtx) Error!f64 {
     for (f.spans.items) |sp| {
         const k0 = cols[sp.first];
         const k1 = cols[sp.last];
-        const dx0 = @as(f64, @floatFromInt(k0)) * pitch;
+        const dx0 = r.dx(k0);
         const dy0 = r.base_y - tops.items[k0];
         // A list item's outside marker beside block content is a line
         // of its own, not a unit.
@@ -2240,7 +2259,7 @@ fn colRow(l: *Layout, f: *ColFlat, r: ColRowCtx) Error!f64 {
         while (k <= k1) : (k += 1) {
             const s0 = if (k == k0) sp.y else tops.items[k];
             const s1 = if (k == k1) sp.y + sp.h else tops.items[k + 1];
-            const px = sp.x + @as(f64, @floatFromInt(k)) * pitch;
+            const px = sp.x + r.dx(k);
             const py = s0 + r.base_y - tops.items[k];
             const ph = @max(0, s1 - s0);
             try l.column_pieces.append(l.a, .{ .box = sp.box, .dx = px, .dy = py, .w = sp.w, .h = ph, .first = k == k0, .last = k == k1 });
@@ -2271,7 +2290,7 @@ fn colRow(l: *Layout, f: *ColFlat, r: ColRowCtx) Error!f64 {
         if (rec.x != fl.x or rec.y != fl.y) continue;
         var k: usize = 0;
         while (k + 1 < tops.items.len and tops.items[k + 1] <= fl.y) k += 1;
-        try moveBox(l, fl.box, @as(f64, @floatFromInt(k)) * pitch, r.base_y - tops.items[k]);
+        try moveBox(l, fl.box, r.dx(k), r.base_y - tops.items[k]);
     }
     if (units.len > 0) {
         const cb = l.get(r.id);
@@ -2329,7 +2348,7 @@ fn layoutMulticol(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         },
     }
     const fill_auto = st.column_fill == .auto;
-    var row: ColRowCtx = .{ .id = id, .x0 = x0, .base_y = y0, .run_top = y0, .run_end = std.math.inf(f64), .n = used.n, .col_w = used.w, .gap = gap, .cap = cap, .fill_auto = fill_auto, .floats = floats.items };
+    var row: ColRowCtx = .{ .id = id, .x0 = x0, .base_y = y0, .run_top = y0, .run_end = std.math.inf(f64), .n = used.n, .col_w = used.w, .gap = gap, .cap = cap, .fill_auto = fill_auto, .floats = floats.items, .rtl = st.direction == .rtl };
     if (inline_content) {
         var f: ColFlat = .{};
         try colFlattenLines(l, &f, id);
@@ -2882,7 +2901,14 @@ fn layoutGridContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
             .end, .flex_end, .self_end, .right => dx = free_w,
             else => {},
         }
-        try layoutFlexItem(l, it.box, col_x[it.col0] + dx, 0, w, null);
+        // A right-to-left grid's first column is at its right (CSS Grid
+        // §5.1: columns run in the inline direction): the area and the
+        // item's place in it mirrored in the content box.
+        if (st.direction == .rtl) {
+            const outer = w + extras + cb.margin[1] + cb.margin[3];
+            const area_x = 2 * content_x + content_w - col_x[it.col0] - area_w;
+            try layoutFlexItem(l, it.box, area_x + (area_w - outer - dx), 0, w, null);
+        } else try layoutFlexItem(l, it.box, col_x[it.col0] + dx, 0, w, null);
     }
     const heights = try sizeTracks(l, rows.tracks, placed.nrows, st.grid_auto_rows, placed.items, true, definite_h, row_gap, rowContrib, definite_h != null);
     const row_y = try l.a.alloc(f64, placed.nrows + 1);
@@ -3265,6 +3291,9 @@ fn layoutTableContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
         cb.x = col_x[c.col];
         cb.y = 0;
         cb.w = col_x[c.col + c.cols] - g.spacing_x - col_x[c.col];
+        // A right-to-left table's first column is at its right (CSS 2.1
+        // §17.5: the columns follow the table's direction).
+        if (t.style.direction == .rtl) cb.x = 2 * content_x + content_w - cb.x - cb.w;
         var inner: Bfc = .{ .root = c.box };
         try layoutBlockContents(l, c.box, &inner, cb.w);
         if (c.rows == 1) row_h[c.row] = @max(row_h[c.row], l.get(c.box).h);
@@ -5052,7 +5081,9 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     const container = l.box(id);
     const st = container.style;
     const row = st.flex_direction == .row or st.flex_direction == .row_reverse;
-    const reverse_main = st.flex_direction == .row_reverse or st.flex_direction == .column_reverse;
+    // A row's main start is the inline start: the right of a
+    // right-to-left container (Flexbox §2), so `row` there runs leftwards.
+    const reverse_main = (st.flex_direction == .row_reverse or st.flex_direction == .column_reverse) != (row and st.direction == .rtl);
     const content_w = container.contentW();
     // The container's definite height, when it has one: the column's
     // main size and the row's cross size to align against.
@@ -5318,6 +5349,9 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
                 .center => cross_offset = (line.cross - cross_size) / 2,
                 else => {},
             }
+            // A column's cross start is the inline start: the right of a
+            // right-to-left container (`left` and `right` stay physical).
+            if (!row and st.direction == .rtl and !cross_auto_margins and alignment != .left and alignment != .right) cross_offset = line.cross - cross_size - cross_offset;
             const main_pos = if (reverse_main) main_origin + avail - (pos - main_origin) - outer_main else pos;
             const x = if (row) main_pos + cb.margin[3] else cross_pos + cross_offset + cb.margin[3];
             const y = if (row) cross_pos + cross_offset + cb.margin[0] else main_pos + cb.margin[0];
@@ -7129,4 +7163,92 @@ test "layout: bidi — an ordered list right to left has its markers at the righ
     }
     try std.testing.expectEqualStrings(" .1", marker.?.text);
     try std.testing.expectEqual(li.contentX() + li.contentW(), marker.?.x);
+}
+
+test "layout: bidi — dir, dir=auto, bdi, bdo and isolates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [256]u8 = undefined;
+    const l = try layoutText(a, "<body style='margin:0'>" ++
+        // dir=rtl on the block: a right-to-left paragraph.
+        "<p id=d dir=rtl style='margin:0'>abc אבג</p>" ++
+        // dir=auto: the first strong character decides (Hebrew here).
+        "<p id=u dir=auto style='margin:0'>אבג abc</p>" ++
+        // bdo dir=rtl: everything inside drawn right to left, letters too.
+        "<p id=o style='margin:0'>x <bdo dir=rtl>abc</bdo> y</p>" ++
+        // An isolate: the user name in Hebrew does not pull the number
+        // after it into its run ("אבג - 3" without bdi reads "3 - גבא").
+        "<p id=i style='margin:0'><bdi>אבג</bdi> - 3</p><p id=n style='margin:0'>אבג - 3</p>" ++
+        "</body>", 400);
+    const d = boxOf(l, l.doc, "#d");
+    try std.testing.expectEqual(style.Direction.rtl, d.style.direction);
+    try std.testing.expectEqualStrings("גבא abc", visualLine(l, d, 0, &buf));
+    try std.testing.expectEqual(@as(f64, 400), lineRight(l, d, 0));
+    const u = boxOf(l, l.doc, "#u");
+    try std.testing.expectEqual(style.Direction.rtl, u.style.direction);
+    try std.testing.expectEqualStrings("abc גבא", visualLine(l, u, 0, &buf));
+    try std.testing.expectEqualStrings("x cba y", visualLine(l, boxOf(l, l.doc, "#o"), 0, &buf));
+    try std.testing.expectEqualStrings("גבא - 3", visualLine(l, boxOf(l, l.doc, "#i"), 0, &buf));
+    try std.testing.expectEqualStrings("3 - גבא", visualLine(l, boxOf(l, l.doc, "#n"), 0, &buf));
+}
+
+test "layout: bidi — logical properties and floats follow the direction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<body style='margin:0'>" ++
+        "<div dir=rtl><div id=m style='margin-inline-start:30px;padding-inline-end:5px;border-inline-start:2px solid'>x</div>" ++
+        "<div id=f style='float:inline-start;width:50px;height:10px'></div></div>" ++
+        "<div><div id=l style='margin-inline-start:30px'>x</div><div id=g style='float:inline-start;width:50px;height:10px'></div></div>" ++
+        // A physical declaration later in the cascade wins over the logical one on its side.
+        "<div dir=rtl><div id=w style='margin-inline-start:30px;margin-right:7px'>x</div></div>" ++
+        // A right-to-left list indents on the right (the UA sheet's padding-inline-start).
+        "<ul dir=rtl id=ul><li>x</li></ul>" ++
+        "</body>", 400);
+    const m = boxOf(l, l.doc, "#m");
+    try std.testing.expectEqual(@as(f64, 30), m.margin[1]);
+    try std.testing.expectEqual(@as(f64, 0), m.margin[3]);
+    try std.testing.expectEqual(@as(f64, 5), m.padding[3]);
+    try std.testing.expectEqual(@as(f64, 2), m.border[1]);
+    try std.testing.expectEqual(@as(f64, 350), boxOf(l, l.doc, "#f").x);
+    try std.testing.expectEqual(@as(f64, 30), boxOf(l, l.doc, "#l").margin[3]);
+    try std.testing.expectEqual(@as(f64, 0), boxOf(l, l.doc, "#g").x);
+    try std.testing.expectEqual(@as(f64, 7), boxOf(l, l.doc, "#w").margin[1]);
+    const ul = boxOf(l, l.doc, "#ul");
+    try std.testing.expectEqual(@as(f64, 40), ul.padding[1]);
+    try std.testing.expectEqual(@as(f64, 0), ul.padding[3]);
+}
+
+test "layout: rtl blocks — over-constrained margins, tables, flex, grid and columns from the right" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<body style='margin:0'>" ++
+        // Width and both margins given: the left margin gives in rtl.
+        "<div dir=rtl><div id=m style='width:100px;margin:0 10px'></div></div>" ++
+        "<div><div id=n style='width:100px;margin:0 10px'></div></div>" ++
+        "<table dir=rtl style='border-spacing:0;width:200px'><tr><td id=t1 style='width:50px;padding:0'>a</td><td id=t2 style='padding:0'>b</td></tr></table>" ++
+        "<div dir=rtl style='display:flex'><div id=f1 style='width:50px'>a</div><div id=f2 style='width:60px'>b</div></div>" ++
+        "<div dir=rtl style='display:flex;flex-direction:column;align-items:flex-start'><div id=c1 style='width:50px'>a</div></div>" ++
+        "<div dir=rtl style='display:grid;grid-template-columns:50px 70px'><div id=g1>a</div><div id=g2>b</div></div>" ++
+        "<div dir=rtl style='columns:2;column-gap:0;width:400px'><p id=p1 style='margin:0;height:20px'>a</p><p id=p2 style='margin:0;height:20px'>b</p></div>" ++
+        "</body>", 400);
+    const m = boxOf(l, l.doc, "#m");
+    try std.testing.expectEqual(@as(f64, 290), m.x);
+    try std.testing.expectEqual(@as(f64, 10), boxOf(l, l.doc, "#n").x);
+    // The first cell at the table's right, the second at its left.
+    const t1 = boxOf(l, l.doc, "#t1");
+    try std.testing.expectApproxEqAbs(@as(f64, 200), t1.x + t1.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0), boxOf(l, l.doc, "#t2").x, 0.001);
+    try std.testing.expectEqual(@as(f64, 350), boxOf(l, l.doc, "#f1").x);
+    try std.testing.expectEqual(@as(f64, 290), boxOf(l, l.doc, "#f2").x);
+    try std.testing.expectEqual(@as(f64, 350), boxOf(l, l.doc, "#c1").x);
+    try std.testing.expectEqual(@as(f64, 350), boxOf(l, l.doc, "#g1").x);
+    try std.testing.expectEqual(@as(f64, 280), boxOf(l, l.doc, "#g2").x);
+    const p1 = boxOf(l, l.doc, "#p1");
+    const p2 = boxOf(l, l.doc, "#p2");
+    try std.testing.expectEqual(@as(f64, 200), p1.x);
+    try std.testing.expectEqual(@as(f64, 0), p2.x);
+    try std.testing.expectEqual(p1.y, p2.y);
 }

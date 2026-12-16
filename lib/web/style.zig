@@ -101,8 +101,11 @@ pub const GridLine = union(enum) { auto, line: i32, span: u32, name: []const u8 
 pub const GridArea = struct { name: []const u8, row0: u32, row1: u32, col0: u32, col1: u32 };
 pub const GridAutoFlow = struct { column: bool = false, dense: bool = false };
 pub const AlignContent = enum { stretch, flex_start, flex_end, center, space_between, space_around, space_evenly, start, end };
-pub const Float = enum { none, left, right };
-pub const Clear = enum { none, left, right, both };
+/// `inline-start` and `inline-end` are the cascade's to resolve: by the
+/// direction of the containing block, to `left` or `right` (layout
+/// never sees them).
+pub const Float = enum { none, left, right, inline_start, inline_end };
+pub const Clear = enum { none, left, right, both, inline_start, inline_end };
 pub const BorderStyle = enum { none, hidden, solid, dashed, dotted, double, groove, ridge, inset, outset };
 pub const FontStyle = enum { normal, italic, oblique };
 /// `_webkit_center` (written `-webkit-center`) is `center` that also
@@ -632,6 +635,12 @@ pub const Declaration = struct {
     value: Declared,
     important: bool,
     name: []const u8 = "",
+    /// Declared as an inline-direction logical property
+    /// (`margin-inline-start`, `padding-inline`…) and kept as its
+    /// left-to-right physical one: on an element whose direction is
+    /// right to left the cascade takes it as the mirror side
+    /// (`mirrorProp`), competing there by its own rank.
+    flip: bool = false,
 };
 
 /// An element's custom properties: the ones its own declarations
@@ -1421,8 +1430,49 @@ fn push(a: std.mem.Allocator, decls: *std.ArrayList(Declaration), prop: Prop, va
     try decls.append(a, .{ .prop = prop, .value = .{ .values = values }, .important = important });
 }
 
-/// One declaration into its longhands.
+/// One declaration into its longhands; an inline-direction logical one
+/// marked to flip on a right-to-left element.
 fn expand(a: std.mem.Allocator, d: css.Declaration, decls: *std.ArrayList(Declaration)) Error!void {
+    const start = decls.items.len;
+    try expandOne(a, d, decls);
+    if (isInlineLogical(d.name)) for (decls.items[start..]) |*x| {
+        x.flip = true;
+    };
+}
+
+/// A logical property whose sides follow the inline direction.
+fn isInlineLogical(name: []const u8) bool {
+    if (std.ascii.indexOfIgnoreCase(name, "-inline") != null and std.ascii.indexOfIgnoreCase(name, "inline-size") == null) return true;
+    const radii = [_][]const u8{ "border-start-start-radius", "border-start-end-radius", "border-end-start-radius", "border-end-end-radius" };
+    for (radii) |r| if (std.ascii.eqlIgnoreCase(name, r)) return true;
+    return false;
+}
+
+/// The property on the other side, left for right (what a flipped
+/// declaration sets on a right-to-left element); any other as it is.
+pub fn mirrorProp(p: Prop) Prop {
+    return switch (p) {
+        .margin_left => .margin_right,
+        .margin_right => .margin_left,
+        .padding_left => .padding_right,
+        .padding_right => .padding_left,
+        .border_left_width => .border_right_width,
+        .border_right_width => .border_left_width,
+        .border_left_style => .border_right_style,
+        .border_right_style => .border_left_style,
+        .border_left_color => .border_right_color,
+        .border_right_color => .border_left_color,
+        .left => .right,
+        .right => .left,
+        .border_top_left_radius => .border_top_right_radius,
+        .border_top_right_radius => .border_top_left_radius,
+        .border_bottom_left_radius => .border_bottom_right_radius,
+        .border_bottom_right_radius => .border_bottom_left_radius,
+        else => p,
+    };
+}
+
+fn expandOne(a: std.mem.Allocator, d: css.Declaration, decls: *std.ArrayList(Declaration)) Error!void {
     const eq = std.ascii.eqlIgnoreCase;
     // `-webkit-mask…` is `mask…`, as every engine now takes it; a
     // logical property is its physical one (left to right, top down).
@@ -3366,6 +3416,9 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
     root_font_size = 16 * px_scale;
     var winners: [@typeInfo(Prop).@"enum".fields.len]?Candidate = undefined;
     var custom_winners: std.ArrayList(Candidate) = .empty;
+    // Inline-direction logical declarations, placed once the element's
+    // direction is known.
+    var flips: std.ArrayList(Candidate) = .empty;
     var order: u32 = 0;
     const index = try RuleIndex.build(a, sheets);
     var pending_scratch = try ScratchFallback.init(a, 64 << 10);
@@ -3385,6 +3438,7 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         const parent = computed[parent_id];
         @memset(&winners, null);
         custom_winners.clearRetainingCapacity();
+        flips.clearRetainingCapacity();
         order = 0;
         try index.candidatesFor(a, doc, id, &candidates);
         ancestors[id] = if (id == dom.document_id) @as(Bloom, @splat(0)) else ancestors[parent_id] | bloomOfElement(doc, parent_id);
@@ -3409,6 +3463,10 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
                     try customCandidate(a, &custom_winners, cand);
                     continue;
                 }
+                if (d.flip) {
+                    try flips.append(a, cand);
+                    continue;
+                }
                 const slot = &winners[@intFromEnum(d.prop)];
                 if (slot.* == null or cand.rank() > slot.*.?.rank()) slot.* = cand;
             }
@@ -3429,9 +3487,22 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
                     try customCandidate(a, &custom_winners, cand);
                     continue;
                 }
+                if (d.flip) {
+                    try flips.append(a, cand);
+                    continue;
+                }
                 const slot = &winners[@intFromEnum(d.prop)];
                 if (slot.* == null or cand.rank() > slot.*.?.rank()) slot.* = cand;
             }
+        }
+        // The element's direction (its `direction`, else HTML's `dir`,
+        // else its parent's), then the logical declarations on the sides
+        // it names, each against the physical one there by rank.
+        const own_dir = elementDirection(doc, id, parent, winners[@intFromEnum(Prop.direction)]);
+        for (flips.items) |c| {
+            const p = if (own_dir == .rtl) mirrorProp(c.decl.prop) else c.decl.prop;
+            const slot = &winners[@intFromEnum(p)];
+            if (slot.* == null or c.rank() > slot.*.?.rank()) slot.* = c;
         }
         // The custom properties first: the parent's, then this element's
         // own, each computed (its own `var()`s substituted) as it is set.
@@ -3454,6 +3525,10 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         // Page drew its tracking pixel's markup as two lines of text.
         if (doc.scripting and doc.isHtml(id, "noscript")) tmp.display = .none;
         tmp.lang = doc.getAttr(id, "lang") orelse parent.lang;
+        // HTML's `dir` (beneath any `direction` the sheets declare), and
+        // the logical floats by the containing block's direction.
+        if (winners[@intFromEnum(Prop.direction)] == null) tmp.direction = own_dir;
+        resolveInlineSides(&tmp, parent.direction);
         if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
             tmp.background_base = c.base;
         };
@@ -3473,6 +3548,88 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         }
     }
     return .{ .computed = computed, .pseudo = pseudo };
+}
+
+/// An element's direction before its style is computed (the logical
+/// properties need it): a `direction` its rules declare, else HTML's
+/// `dir` attribute (`ltr`, `rtl`; `auto`, and a `bdi` without a valid
+/// one, from the first strong character of its text), else its
+/// parent's.
+fn elementDirection(doc: *const Document, id: NodeId, parent: *const Computed, declared: ?Candidate) Direction {
+    if (declared) |c| switch (c.decl.value) {
+        .values => |v| if (v.len >= 1) if (keyword(Direction, v[0])) |d| return d,
+        .inherit, .unset => return parent.direction,
+        .initial => return .ltr,
+        else => {},
+    };
+    return dirAttribute(doc, id) orelse parent.direction;
+}
+
+/// HTML's `dir`: its direction, or null when it has none that counts.
+pub fn dirAttribute(doc: *const Document, id: NodeId) ?Direction {
+    if (doc.get(id).kind != .element) return null;
+    const eq = std.ascii.eqlIgnoreCase;
+    if (doc.getAttr(id, "dir")) |v| {
+        if (eq(v, "ltr")) return .ltr;
+        if (eq(v, "rtl")) return .rtl;
+        if (eq(v, "auto")) return autoDirection(doc, id);
+    }
+    if (doc.isHtml(id, "bdi")) return autoDirection(doc, id);
+    return null;
+}
+
+/// HTML's `dir=auto`: the direction of the first strong character in
+/// the element's text, passing over what has a direction of its own
+/// (an element with `dir`, `bdi`) and what is not text a reader sees
+/// (`script`, `style`, `textarea`); left to right when there is none. A
+/// text field's is its value's.
+pub fn autoDirection(doc: *const Document, id: NodeId) Direction {
+    if (doc.isHtml(id, "input") or doc.isHtml(id, "textarea")) {
+        const v = doc.getAttr(id, "value") orelse "";
+        return if (bidiFirstStrong(v)) |d| d else .ltr;
+    }
+    return autoIn(doc, id, 0) orelse .ltr;
+}
+
+fn autoIn(doc: *const Document, id: NodeId, depth: usize) ?Direction {
+    if (depth > 64) return null;
+    var c = doc.get(id).first_child;
+    while (c) |cid| : (c = doc.get(cid).next) {
+        const n = doc.get(cid);
+        switch (n.kind) {
+            .text => if (bidiFirstStrong(n.text.items)) |d| return d,
+            .element => {
+                if (doc.getAttr(cid, "dir") != null or doc.isHtml(cid, "bdi") or doc.isHtml(cid, "script") or doc.isHtml(cid, "style") or doc.isHtml(cid, "textarea")) continue;
+                if (autoIn(doc, cid, depth + 1)) |d| return d;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn bidiFirstStrong(text: []const u8) ?Direction {
+    const bidi = @import("../bidi.zig");
+    return switch (bidi.firstStrong(text) orelse return null) {
+        .rtl => .rtl,
+        else => .ltr,
+    };
+}
+
+/// `float` and `clear` of `inline-start`/`inline-end`, made physical by
+/// the containing block's direction.
+fn resolveInlineSides(c: *Computed, cb_dir: Direction) void {
+    const rtl = cb_dir == .rtl;
+    switch (c.float) {
+        .inline_start => c.float = if (rtl) .right else .left,
+        .inline_end => c.float = if (rtl) .left else .right,
+        else => {},
+    }
+    switch (c.clear) {
+        .inline_start => c.clear = if (rtl) .right else .left,
+        .inline_end => c.clear = if (rtl) .left else .right,
+        else => {},
+    }
 }
 
 /// A generated box's style (CSS Pseudo-Elements 4 §2): the cascade of
@@ -3496,7 +3653,9 @@ fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const Rule
                 try customCandidate(pending_scratch.allocator(), &custom_winners, cand);
                 continue;
             }
-            const slot = &winners[@intFromEnum(d.prop)];
+            // A generated box takes its element's direction for its
+            // logical sides.
+            const slot = &winners[@intFromEnum(if (d.flip and element.direction == .rtl) mirrorProp(d.prop) else d.prop)];
             if (slot.* == null or cand.rank() > slot.*.?.rank()) slot.* = cand;
         }
     }
@@ -3514,6 +3673,7 @@ fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const Rule
     try computeOne(a, &tmp, element, &winners, env);
     tmp.customs = customs;
     tmp.lang = element.lang;
+    resolveInlineSides(&tmp, element.direction);
     if (tmp.content != .items or tmp.display == .none) return null;
     if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
         tmp.background_base = c.base;
@@ -5013,12 +5173,12 @@ pub const ua_sheet =
     \\h6 { font-size: 0.67em; margin: 2.33em 0; font-weight: bold }
     \\p, dl, ul, ol, menu, dir, pre, listing, xmp, plaintext { margin: 1em 0 }
     \\blockquote, figure { margin: 1em 40px }
-    \\ul, menu, dir { list-style-type: disc; padding-left: 40px }
-    \\ol { list-style-type: decimal; padding-left: 40px }
+    \\ul, menu, dir { list-style-type: disc; padding-inline-start: 40px }
+    \\ol { list-style-type: decimal; padding-inline-start: 40px }
     \\ul ul, ol ul { list-style-type: circle }
     \\ul ul ul, ol ul ul, ol ol ul, ul ol ul { list-style-type: square }
     \\li { display: list-item }
-    \\dd { margin-left: 40px }
+    \\dd { margin-inline-start: 40px }
     \\pre, listing, xmp, plaintext { font-family: monospace; white-space: pre }
     \\code, kbd, samp, tt { font-family: monospace }
     \\b, strong { font-weight: bolder }
@@ -5054,6 +5214,9 @@ pub const ua_sheet =
     \\iframe { border: 2px inset }
     \\br { display: inline }
     \\ruby { display: inline } rt { display: inline; font-size: 50% }
+    \\bdi, [dir] { unicode-bidi: isolate }
+    \\bdo, bdo[dir] { unicode-bidi: isolate-override }
+    \\textarea[dir=auto], pre[dir=auto] { unicode-bidi: plaintext }
 ;
 
 // ------------------------------------------------------------------ tests
