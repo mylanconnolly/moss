@@ -683,6 +683,8 @@ fn fieldFor(id: []const u8, seed: []const u8) *FieldBuf {
     // The caret steps the clusters the field's face draws.
     field_face = wf.face();
     f.edit.clusters = field_face.clusters();
+    // Left and Right move on screen across right-to-left text.
+    f.edit.visual = field_face.visuals();
     f.taken = std.hash.Wyhash.hash(0, seed);
     f.seen = std.hash.Wyhash.hash(0, f.edit.buf[0..f.edit.len]);
     return f;
@@ -717,6 +719,15 @@ fn fieldClick(focus: Focus, x: usize, select: bool) void {
     const room = ui.paint.fieldRoom(focus.bw);
     const shift = if (ed.first == 0 and strW(R_UI, shown) <= room) ui.paint.fieldShift(wf.brush(), focus.bw, shown, f.end) else 0;
     const local = x -| (focus.bx + ui.paint.field_inset + shift);
+    // Right-to-left letters in it: the caret at the nearest display edge,
+    // on the side of a direction boundary drawn there.
+    if (!f.secret) {
+        var cells: [ui.paint.field_window + 1]mosslib.textrun.Cell = undefined;
+        if (ui.paint.fieldBidi(wf.brush(), room, shown, .{ .offset = ed.cursor, .bias = ed.bias }, &cells)) |fb| {
+            const lx: f32 = @as(f32, @floatFromInt(x)) - @as(f32, @floatFromInt(focus.bx + ui.paint.field_inset));
+            return ed.moveCaret(fb.v.hit(lx - fb.x0), select);
+        }
+    }
     // The nearest cluster stop on the text as drawn from `first`.
     var st: [ui.paint.field_window + 1]mosslib.textrun.Stop = undefined;
     const stops = ui.paint.fieldStops(wf.brush(), shown, ed.first, &st);

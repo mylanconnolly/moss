@@ -596,6 +596,13 @@ fn faceStops(ctx: *anyopaque, role: ui.typeface.Role, s: []const u8, out: []text
     }
     const l = fontLayout(r, s);
     const run: [*]const shared.FontGlyph = @ptrCast(@alignCast(font_buf));
+    // A line of both directions: the stops of its logical prefixes, each
+    // the width of the clusters before it wherever they are drawn.
+    if (runIsBidi(run[0..l.count])) {
+        var cells: [512]textrun.Cell = undefined;
+        const v = runVisual(run[0..l.count], s.len, l.w, &cells);
+        return v.logicalStops(out);
+    }
     out[0] = .{ .at = 0, .x = 0 };
     n = 1;
     for (run[0..l.count]) |g| {
@@ -608,7 +615,36 @@ fn faceStops(ctx: *anyopaque, role: ui.typeface.Role, s: []const u8, out: []text
     out[n] = .{ .at = @intCast(s.len), .x = @floatFromInt(l.w) };
     return out[0 .. n + @intFromBool(s.len > 0)];
 }
-const face_vtable: ui.Typeface.VTable = .{ .measure = faceMeasure, .metrics = faceMetrics, .draw = faceDraw, .stops = faceStops };
+fn runIsBidi(run: []const shared.FontGlyph) bool {
+    for (run) |g| if (g.level & 1 == 1 or g.flags & shared.glyph_flag_rtl != 0) return true;
+    return false;
+}
+
+/// A glyph run as cells in display order (`textrun.Visual.fromRun`).
+fn runVisual(run: []const shared.FontGlyph, len: usize, w: usize, out: []textrun.Cell) textrun.Visual {
+    const R = struct {
+        fn at(r: []const shared.FontGlyph, i: usize) textrun.Visual.RunGlyph {
+            return .{ .x = @floatFromInt(r[i].pen_x), .cluster = r[i].cluster, .rtl = r[i].level & 1 == 1 };
+        }
+    };
+    const rtl = run.len > 0 and run[0].flags & shared.glyph_flag_rtl != 0;
+    return textrun.Visual.fromRun(len, @floatFromInt(w), rtl, run.len, run, R.at, out);
+}
+
+/// `s` as displayed: fontsvc's run (one bidi paragraph, in display
+/// order) as cells. Without fontsvc, the bitmap font's cells, left to
+/// right.
+fn faceVisual(ctx: *anyopaque, role: ui.typeface.Role, s: []const u8, out: []textrun.Cell) textrun.Visual {
+    if (!font_ok) {
+        var n: usize = 0;
+        while (n < s.len and n < out.len) : (n += 1) out[n] = .{ .start = @intCast(n), .end = @intCast(n + 1), .x0 = @floatFromInt(n * gw), .x1 = @floatFromInt((n + 1) * gw) };
+        return .{ .cells = out[0..n], .len = s.len, .width = @floatFromInt(s.len * gw) };
+    }
+    const l = fontLayout(frameRole(ctx, role), s);
+    const run: [*]const shared.FontGlyph = @ptrCast(@alignCast(font_buf));
+    return runVisual(run[0..l.count], s.len, l.w, out);
+}
+const face_vtable: ui.Typeface.VTable = .{ .measure = faceMeasure, .metrics = faceMetrics, .draw = faceDraw, .stops = faceStops, .visual = faceVisual };
 var face_ctx: u8 = R_UI;
 var role_face_ctx: [n_roles]u8 = .{ 0, 1, 2, 3 };
 pub fn face() ui.Typeface {

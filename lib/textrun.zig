@@ -733,6 +733,57 @@ pub const Visual = struct {
         return p;
     }
 
+    /// One glyph of a laid-out line, as a font service hands it over (in
+    /// display order): its pen x, its cluster's first byte, its direction.
+    pub const RunGlyph = struct { x: f32, cluster: u32, rtl: bool };
+
+    /// The cells of a line laid out already (a font service's glyph run,
+    /// display order): each run of glyphs of one cluster a cell, its
+    /// extent to the next cell's pen (the last to `width`), its end the
+    /// next cluster in logical order. `glyph(ctx, i)` reads glyph `i`.
+    pub fn fromRun(len: usize, width: f32, base_rtl: bool, n: usize, ctx: anytype, comptime glyph: fn (@TypeOf(ctx), usize) RunGlyph, out: []Cell) Visual {
+        var k: usize = 0;
+        var i: usize = 0;
+        while (i < n and k < out.len) {
+            const g = glyph(ctx, i);
+            var j = i + 1;
+            while (j < n and glyph(ctx, j).cluster == g.cluster) j += 1;
+            const x1 = if (j < n) glyph(ctx, j).x else width;
+            out[k] = .{ .start = g.cluster, .end = @intCast(len), .x0 = @min(g.x, x1), .x1 = @max(g.x, x1), .rtl = g.rtl };
+            k += 1;
+            i = j;
+        }
+        const cells = out[0..k];
+        for (cells) |*c| for (cells) |o| {
+            if (o.start > c.start and o.start < c.end) c.end = o.start;
+        };
+        return .{ .cells = cells, .len = len, .width = width, .rtl = base_rtl };
+    }
+
+    /// The line's stops in logical order, each at the width of the text
+    /// before it (`Stops` for truncation and wrapping, which cut a
+    /// logical prefix: its width is the sum of its cells wherever they
+    /// are drawn). `out` needs `cells.len + 1`.
+    pub fn logicalStops(v: Visual, out: []Stop) []Stop {
+        var n: usize = 0;
+        var at: u32 = 0;
+        var pen: f32 = 0;
+        while (n + 1 < out.len) {
+            // The cell starting at `at` (or the next one after it).
+            var best: ?Cell = null;
+            for (v.cells) |c| if (c.start >= at and (best == null or c.start < best.?.start)) {
+                best = c;
+            };
+            const c = best orelse break;
+            out[n] = .{ .at = if (n == 0) 0 else c.start, .x = pen };
+            n += 1;
+            pen += c.x1 - c.x0;
+            at = c.start + 1;
+        }
+        out[n] = .{ .at = @intCast(v.len), .x = pen };
+        return out[0 .. n + 1];
+    }
+
     /// The cells of a line from its visual runs (`bidi.Line.runs`: byte
     /// ranges of `text`, left to right) and each run's stops
     /// (`stopsOf(ctx, run text, rtl, buf)`: logical order, x from the

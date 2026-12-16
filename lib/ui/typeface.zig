@@ -7,6 +7,7 @@ const std = @import("std");
 const Canvas = @import("canvas.zig").Canvas;
 const textrun = @import("../textrun.zig");
 const Clusters = @import("text.zig").Clusters;
+const Visuals = @import("text.zig").Visuals;
 
 /// A text role: the system font's sizes. Values match the wire's
 /// FontRole, which the frame maps at its boundary.
@@ -35,6 +36,11 @@ pub const Typeface = struct {
         /// from 0 to s.len) as the text is shaped whole. Null: one stop
         /// per code point at its prefix's width.
         stops: ?*const fn (ctx: *anyopaque, role: Role, s: []const u8, out: []textrun.Stop) []textrun.Stop = null,
+        /// `s` as displayed: its clusters left to right, the text one
+        /// bidi paragraph whose direction is its first strong character
+        /// (`textrun.Visual`; the font service lays it out so). Null:
+        /// every cluster left to right, from the stops.
+        visual: ?*const fn (ctx: *anyopaque, role: Role, s: []const u8, out: []textrun.Cell) textrun.Visual = null,
     };
 
     pub fn measure(self: Typeface, role: Role, s: []const u8) usize {
@@ -66,6 +72,32 @@ pub const Typeface = struct {
         const self: *const Typeface = @ptrCast(@alignCast(ctx));
         return self.stops(.ui, s, out).list;
     }
+    /// `s` as displayed (`VTable.visual`): what a caret, a click and a
+    /// selection on a line of both directions are measured against.
+    pub fn visual(self: Typeface, role: Role, s: []const u8, out: []textrun.Cell) textrun.Visual {
+        if (self.vtable.visual) |f| return f(self.ctx, role, s, out);
+        var st: [257]textrun.Stop = undefined;
+        const list = self.stops(role, s[0..@min(s.len, st.len - 1)], &st).list;
+        var n: usize = 0;
+        var k: usize = 0;
+        while (k + 1 < list.len and n < out.len) : (k += 1) {
+            out[n] = .{ .start = list[k].at, .end = list[k + 1].at, .x0 = list[k].x, .x1 = list[k + 1].x };
+            n += 1;
+        }
+        return .{ .cells = out[0..n], .len = s.len, .width = if (list.len > 0) list[list.len - 1].x else 0 };
+    }
+
+    /// The editor's view of the displayed line in `role` `.ui`
+    /// (`text.Visuals`): Left and Right move on screen. `self` must
+    /// outlive the editor.
+    pub fn visuals(self: *const Typeface) Visuals {
+        return .{ .ctx = @ptrCast(@constCast(self)), .line = visualLine };
+    }
+    fn visualLine(ctx: *anyopaque, s: []const u8, out: []textrun.Cell) textrun.Visual {
+        const self: *const Typeface = @ptrCast(@alignCast(ctx));
+        return self.visual(.ui, s, out);
+    }
+
     pub fn line(self: Typeface, role: Role) usize {
         return self.vtable.metrics(self.ctx, role).line;
     }

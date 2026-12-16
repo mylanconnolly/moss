@@ -18,6 +18,7 @@ const tabs = @import("tabs.zig");
 const flow = @import("flow.zig");
 const palette = @import("palette.zig");
 const textrun = @import("../textrun.zig");
+const bidi = @import("../bidi.zig");
 
 pub const Brush = struct {
     canvas: *const Canvas,
@@ -157,6 +158,11 @@ pub fn field(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
     const room = fieldRoom(r.w);
     var dots: [@TypeOf(ed.*).capacity]u8 = @splat('*');
     const shown: []const u8 = if (style.secret) dots[0..ed.len] else ed.buf[0..ed.len];
+    // Right-to-left letters in it: the text as a bidi line.
+    if (!style.secret) {
+        var cells: [field_window + 1]textrun.Cell = undefined;
+        if (fieldBidi(b, room, shown, .{ .offset = ed.cursor, .bias = ed.bias }, &cells)) |fb| return fieldBidiPaint(b, r, ed, fb, focused, ink, bg);
+    }
     // Positions come from the text shaped from `first` (a cluster stop):
     // the caret, the selection's edges and the visible end are stops on
     // that one shaping, never widths of prefixes shaped alone.
@@ -193,6 +199,61 @@ pub fn field(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
         b.face.draw(b.canvas, sx + sw, y, .ui, shown[hi..last], p.text, p.field_bg);
     } else b.face.draw(b.canvas, x, y, .ui, shown[ed.first..last], ink, bg);
     if (focused) b.canvas.fillRect(x + xAt(stops, ed.first, ed.cursor), y, 2, b.line(), p.focus);
+}
+
+/// A field whose text holds right-to-left letters, as displayed: its
+/// line (one bidi paragraph, its direction its first strong character,
+/// from the face: `Typeface.visual`) and where it starts from the text
+/// area's left — at the right for a right-to-left paragraph, moved so the
+/// caret is inside. Null for text all left to right (the plain path).
+/// The painter and the click that places a caret use the same numbers.
+pub const FieldBidi = struct { v: textrun.Visual, x0: f32 };
+pub fn fieldBidi(b: Brush, room: usize, shown: []const u8, caret: textrun.Caret, cells: []textrun.Cell) ?FieldBidi {
+    const s = shown[0..codePointAt(shown, @min(shown.len, field_window))];
+    if (!bidi.needsResolution(s)) return null;
+    const v = b.face.visual(.ui, s, cells);
+    const roomf: f32 = @floatFromInt(room);
+    var x0: f32 = if (v.rtl) roomf - v.width else 0;
+    const cx = x0 + v.x(caret);
+    if (cx < 0) x0 -= cx;
+    if (cx > roomf - 2) x0 -= cx - (roomf - 2);
+    return .{ .v = v, .x0 = x0 };
+}
+
+fn fieldBidiPaint(b: Brush, r: Rect, ed: anytype, fb: FieldBidi, focused: bool, ink: u32, bg: u32) void {
+    const p = b.pal;
+    const room = fieldRoom(r.w);
+    const tx0 = r.x + field_inset;
+    const y = r.y + (r.h -| b.line()) / 2;
+    // Clipped to the text area: a line longer than it scrolls.
+    var c = b.canvas.*;
+    c.clip_x0 = @max(c.clip_x0, tx0);
+    c.clip_x1 = @min(c.clip_x1, tx0 + room + 2);
+    const xs: f32 = @as(f32, @floatFromInt(tx0)) + fb.x0;
+    const at = struct {
+        fn f(v: f32) usize {
+            return @intFromFloat(@max(0, @round(v)));
+        }
+    }.f;
+    const text_x = at(xs);
+    const s = ed.buf[0..@min(ed.len, fb.v.len)];
+    b.face.draw(&c, text_x, y, .ui, s, ink, bg);
+    if (focused and ed.high() > ed.low()) {
+        // Each stretch of the selection on screen: its ground, and the
+        // line drawn again inside it in the selection's ink.
+        var rects: [32][2]f32 = undefined;
+        for (fb.v.selection(ed.low(), ed.high(), &rects)) |sr| {
+            var sc = c;
+            const x0 = at(xs + sr[0]);
+            const x1 = at(xs + sr[1]);
+            sc.clip_x0 = @max(c.clip_x0, x0);
+            sc.clip_x1 = @min(c.clip_x1, x1);
+            if (sc.clip_x1 <= sc.clip_x0) continue;
+            sc.fillRect(x0, y, x1 - x0, b.line(), p.primary);
+            b.face.draw(&sc, text_x, y, .ui, s, p.primary_ink, p.primary);
+        }
+    }
+    if (focused) c.fillRect(at(xs + fb.v.x(.{ .offset = ed.cursor, .bias = ed.bias })), y, 2, b.line(), p.focus);
 }
 
 /// How much of a field's text from its first shown byte is shaped for
@@ -1556,4 +1617,88 @@ test "wrapped text breaks at spaces, then inside long words on a UTF-8 boundary,
     try std.testing.expectEqualStrings("ééé", lines[0]);
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqual(@as(usize, 1), wrapText(b, "x", 8, lines[0..1]));
+}
+
+/// The fixed face with a displayed line as the font service makes one:
+/// bidi resolved by the first strong character, 8 px a code point.
+const BidiFace = struct {
+    var vt: typeface.Typeface.VTable = undefined;
+    fn stopsOf(_: void, t: []const u8, rtl: bool, buf: []textrun.Stop) []const textrun.Stop {
+        var count: f32 = 0;
+        var i: usize = 0;
+        while (i < t.len) : (i += std.unicode.utf8ByteSequenceLength(t[i]) catch 1) count += 1;
+        var n: usize = 0;
+        var at: usize = 0;
+        var k: f32 = 0;
+        while (true) {
+            buf[n] = .{ .at = @intCast(at), .x = if (rtl) (count - k) * 8 else k * 8 };
+            n += 1;
+            if (at >= t.len) break;
+            at += std.unicode.utf8ByteSequenceLength(t[at]) catch 1;
+            k += 1;
+        }
+        return buf[0..n];
+    }
+    fn visual(_: *anyopaque, _: typeface.Role, s: []const u8, out: []textrun.Cell) textrun.Visual {
+        var mem: [16 << 10]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&mem);
+        const a = fba.allocator();
+        const levels = a.alloc(bidi.Level, s.len) catch unreachable;
+        const para = bidi.resolve(a, s, .auto, levels) catch unreachable;
+        const lv = a.alloc(bidi.Level, s.len) catch unreachable;
+        const runs = a.alloc(bidi.Run, @max(1, s.len)) catch unreachable;
+        const l = para.line(0, s.len, lv, runs);
+        var st: [256]textrun.Stop = undefined;
+        return textrun.Visual.build(s, l.runs, para.base & 1 == 1, {}, stopsOf, &st, out);
+    }
+    fn of(b: Brush) Brush {
+        vt = b.face.vtable.*;
+        vt.visual = visual;
+        var out = b;
+        out.face = .{ .ctx = b.face.ctx, .vtable = &vt };
+        return out;
+    }
+};
+
+test "a field of right-to-left text sits at its right, its caret on the side its bias says" {
+    var bench: Bench = .{};
+    const b = BidiFace.of(bench.brush());
+    var ed: text.Editor = .{ .visual = b.face.visuals() };
+    const r: Rect = .{ .x = 0, .y = 0, .w = 120, .h = 24 };
+    // An Arabic word and a number: the paragraph is right to left.
+    ed.seed("مرحبا 42");
+    field(b, r, &ed, .{ .focused = true });
+    const room = fieldRoom(r.w);
+    var cells: [64]textrun.Cell = undefined;
+    const fb = fieldBidi(b, room, ed.buf[0..ed.len], .{ .offset = ed.cursor, .bias = ed.bias }, &cells).?;
+    try std.testing.expect(fb.v.rtl);
+    // Eight cells, 64 px, flush with the text area's right.
+    try std.testing.expectEqual(@as(f32, @floatFromInt(room)) - 64, fb.x0);
+    // The caret after "42" (the logical end) is at 42's right edge: the
+    // number is at the left of the line, so that is 16 px in.
+    try std.testing.expectEqual(@as(f32, 16), fb.v.x(.{ .offset = ed.cursor, .bias = ed.bias }));
+    const caret_x = field_inset + @as(usize, @intFromFloat(fb.x0)) + 16;
+    try std.testing.expectEqual(b.pal.focus, bench.canvas.at(caret_x, 12));
+    // Left from the end walks onto the number (visually leftwards: past
+    // "4", then the left edge).
+    ed.apply(.left);
+    try std.testing.expectEqual(@as(f32, 8), fb.v.x(.{ .offset = ed.cursor, .bias = ed.bias }));
+    // A text with no right-to-left letter takes the plain path.
+    try std.testing.expect(fieldBidi(b, room, "hello", .{ .offset = 0 }, &cells) == null);
+}
+
+test "truncation keeps the logical start and the ellipsis reads at the paragraph's end" {
+    // The ellipsis is drawn after the kept prefix in one string, so the
+    // bidi algorithm places it: at the left of a right-to-left label.
+    var mem: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&mem);
+    const s = "אבגדה…";
+    const levels = try fba.allocator().alloc(bidi.Level, s.len);
+    const para = try bidi.resolve(fba.allocator(), s, .auto, levels);
+    var lv: [32]bidi.Level = undefined;
+    var runs: [32]bidi.Run = undefined;
+    const line = para.line(0, s.len, &lv, &runs);
+    try std.testing.expectEqual(@as(usize, 1), line.runs.len);
+    try std.testing.expect(line.runs[0].rtl());
+    try std.testing.expectEqual(@as(usize, 0), line.cellOf(s.len - 3)); // "…" in the leftmost cell
 }

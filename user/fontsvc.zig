@@ -21,6 +21,13 @@
 //! offset is in its bitmap's edges, so a client reads cluster stops from
 //! the run. Line metrics stay the role's family's: a fallback face draws
 //! on the same baseline at the same size.
+//!
+//! A string with right-to-left letters in it (or one the client says reads
+//! right to left) is one bidi paragraph (`lib/bidi`, its scratch a block
+//! mapped the first time one comes): its level runs are laid out in
+//! display order, each shaped in its direction, and every glyph carries
+//! its level and the paragraph's direction (`FontGlyph.level`, `flags`),
+//! so a client draws the run as it comes and maps x to text with them.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -34,6 +41,7 @@ const mshl = mosslib.mshl;
 const settings = mosslib.settings;
 const script = mosslib.script;
 const shape = mosslib.textrun;
+const bidi = mosslib.bidi;
 
 comptime {
     asm (usys.imageHeader("fontsvc"));
@@ -243,6 +251,121 @@ fn shaperOf() ?*shape.Shaper {
             return &shaper;
         },
     }
+}
+
+/// One `layout` request being written: glyphs into the client's run,
+/// the pen moving left to right.
+const Lay = struct {
+    run: [*]shared.FontGlyph,
+    cap: usize,
+    px_dev: u16,
+    want: u8,
+    hint: bool,
+    pen: i32 = 0,
+    count: usize = 0,
+    flags: u8 = 0,
+
+    /// `text` (at byte `base` of the request) cut into face segments,
+    /// each shaped in `dir` and appended — a right-to-left run's segments
+    /// from its last. False when the client's buffer is full.
+    fn segments(l: *Lay, text: []const u8, base: usize, dir: shape.Direction, level: u8) bool {
+        var segs = Segments.init(l.want, text);
+        segs.max_len = layout_glyphs.len / 2;
+        if (dir == .ltr) {
+            while (segs.next()) |seg| if (!l.emit(text, seg, base, dir, level)) return false;
+            return true;
+        }
+        var list: [64]shape.Segment = undefined;
+        var n: usize = 0;
+        while (n < list.len) {
+            list[n] = segs.next() orelse break;
+            n += 1;
+        }
+        // A longer run: what follows (further left) first.
+        if (n == list.len) if (segs.next()) |seg| {
+            if (!l.segments(text[seg.start..], base + seg.start, dir, level)) return false;
+        };
+        while (n > 0) {
+            n -= 1;
+            if (!l.emit(text, list[n], base, dir, level)) return false;
+        }
+        return true;
+    }
+
+    fn emit(l: *Lay, text: []const u8, seg: shape.Segment, base: usize, dir: shape.Direction, level: u8) bool {
+        const face = faceAt(seg.face);
+        const fscale = @as(f32, @floatFromInt(l.px_dev)) / @as(f32, @floatFromInt(face.units_per_em));
+        const sub = text[seg.start..seg.end];
+        const shp = if (script.renders(seg.script) and shape.needsShaper(seg.script, sub)) shaperOf() else null;
+        const shaped = shape.shape(shp, face, seg.face, .{ .text = sub, .script = seg.script, .direction = dir }, &layout_glyphs);
+        for (shaped) |sg| {
+            if (l.count + 1 > l.cap) return false;
+            const adv: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_advance)) * fscale));
+            // `pen_x` is the pen (where the glyph's cluster starts: a
+            // caret's x); the glyph's own offset goes in its bitmap's
+            // edges. A glyph the atlas has no room for is still in the run
+            // (no ink), so every cluster has its entry.
+            const ox: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_offset)) * fscale));
+            const oy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.y_offset)) * fscale));
+            const c: Cached = if (ensureGlyph(seg.face, l.hint, l.px_dev, sg.glyph_id)) |cc| cc.* else .{};
+            l.run[l.count] = .{
+                .pen_x = l.pen,
+                .atlas_x = c.ax,
+                .atlas_y = c.ay,
+                .w = c.w,
+                .h = c.h,
+                .left = @intCast(@as(i32, c.left) + ox),
+                .top = @intCast(@as(i32, c.top) - oy),
+                .cluster = @intCast(base + seg.start + sg.cluster),
+                .level = level,
+                .flags = l.flags,
+            };
+            l.pen += adv;
+            l.count += 1;
+        }
+        return true;
+    }
+};
+
+/// The bidi algorithm's scratch (`bidi.resolve`'s ~29 bytes a code point,
+/// the levels, a line's runs) for a request of up to `layout_text.len`
+/// bytes: a block mapped the first time a string needs it, as the
+/// shaper's is — a desktop whose text is all left to right never maps it.
+const bidi_bytes: usize = 160 << 10;
+var bidi_block: []u8 = &.{};
+var bidi_state: enum { unasked, ready, refused } = .unasked;
+
+/// Lay `text` out as one bidi paragraph: resolved (base `dir`), its
+/// line's runs left to right, each in its direction at its level. False
+/// (nothing written) when there is no scratch for it: the caller lays it
+/// out left to right, as before the algorithm was joined.
+fn layBidi(l: *Lay, text: []const u8, dir: shared.TextDir) bool {
+    if (bidi_state == .unasked) {
+        bidi_state = .refused;
+        if (usys.lifeBlock(bidi_bytes)) |b| {
+            bidi_block = b;
+            bidi_state = .ready;
+            var m: [96]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&m, "fontsvc: bidi up ({d} KB)", .{bidi_bytes >> 10}) catch "fontsvc: bidi up");
+        } else _ = usys.warn(glog, "fontsvc: no memory for bidi; right-to-left text laid out left to right");
+    }
+    if (bidi_state != .ready) return false;
+    var fba = std.heap.FixedBufferAllocator.init(bidi_block);
+    const a = fba.allocator();
+    const levels = a.alloc(bidi.Level, text.len) catch return false;
+    const para = bidi.resolve(a, text, switch (dir) {
+        .ltr => .ltr,
+        .rtl => .rtl,
+        .auto => .auto,
+    }, levels) catch return false;
+    const lv = a.alloc(bidi.Level, text.len) catch return false;
+    const runs = a.alloc(bidi.Run, @max(1, text.len)) catch return false;
+    const line = para.line(0, text.len, lv, runs);
+    l.flags = if (para.base & 1 == 1) shared.glyph_flag_rtl else 0;
+    for (line.runs) |r| {
+        if (!l.segments(text[r.start..r.end], r.start, if (r.rtl()) .rtl else .ltr, r.level)) break;
+    }
+    return true;
 }
 
 // The effective font settings: the scale, and per-role base sizes and
@@ -832,59 +955,39 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                     _ = usys.replyTyped(shared.FontResp, chan_h, .{ .font_err = .{ .code = 4 } }, 0);
                     continue;
                 }
+                // The role, and in bits 8-9 the paragraph's direction.
+                const role = q.role & 0xff;
+                const dir: shared.TextDir = switch ((q.role >> 8) & 3) {
+                    1 => .ltr,
+                    2 => .rtl,
+                    else => .auto,
+                };
                 const buf: [*]u8 = @ptrFromInt(req_va);
-                const px_f = rolePx(q.role, q.px);
-                const px_dev: u16 = @intFromFloat(@round(px_f));
+                const px_f = rolePx(role, q.px);
                 // Copy the UTF-8 input out first (the output overwrites it).
                 const text_buf = &layout_text;
                 const tn: usize = @min(@as(usize, @intCast(q.len)), text_buf.len);
                 @memcpy(text_buf[0..tn], buf[0..tn]);
                 const text = text_buf[0..tn];
                 // Lay it out in runs, writing a FontGlyph run into the buffer.
-                const run: [*]shared.FontGlyph = @ptrFromInt(req_va);
-                const want = if (nfamilies == 0) 0 else roleFontIndex(q.role);
-                const hint = q.role == @intFromEnum(shared.FontRole.mono);
-                var pen: i32 = 0;
-                var count: usize = 0;
-                var segs = Segments.init(want, text);
-                const glyphs = &layout_glyphs;
-                segs.max_len = glyphs.len / 2;
-                lay: while (nfamilies > 0) {
-                    const seg = segs.next() orelse break;
-                    const face = faceAt(seg.face);
-                    const fscale = @as(f32, @floatFromInt(px_dev)) / @as(f32, @floatFromInt(face.units_per_em));
-                    const sub = text[seg.start..seg.end];
-                    const shp = if (script.renders(seg.script) and shape.needsShaper(seg.script, sub)) shaperOf() else null;
-                    const shaped = shape.shape(shp, face, seg.face, .{ .text = sub, .script = seg.script }, glyphs);
-                    for (shaped) |sg| {
-                        if ((count + 1) * @sizeOf(shared.FontGlyph) > req_len) break :lay;
-                        const adv: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_advance)) * fscale));
-                        // `pen_x` is the pen (where the glyph's cluster
-                        // starts: a caret's x); the glyph's own offset
-                        // goes in its bitmap's edges. A glyph the atlas
-                        // has no room for is still in the run (no ink),
-                        // so every cluster has its entry.
-                        const ox: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_offset)) * fscale));
-                        const oy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.y_offset)) * fscale));
-                        const c: Cached = if (ensureGlyph(seg.face, hint, px_dev, sg.glyph_id)) |cc| cc.* else .{};
-                        run[count] = .{
-                            .pen_x = pen,
-                            .atlas_x = c.ax,
-                            .atlas_y = c.ay,
-                            .w = c.w,
-                            .h = c.h,
-                            .left = @intCast(@as(i32, c.left) + ox),
-                            .top = @intCast(@as(i32, c.top) - oy),
-                            .cluster = @intCast(seg.start + sg.cluster),
-                        };
-                        pen += adv;
-                        count += 1;
-                    }
+                var lay: Lay = .{
+                    .run = @ptrFromInt(req_va),
+                    .cap = req_len / @sizeOf(shared.FontGlyph),
+                    .px_dev = @intFromFloat(@round(px_f)),
+                    .want = if (nfamilies == 0) 0 else roleFontIndex(role),
+                    .hint = role == @intFromEnum(shared.FontRole.mono),
+                };
+                // Right to left, or text with right-to-left letters in it:
+                // one bidi paragraph, its level runs in display order.
+                if (nfamilies > 0 and (dir == .rtl or bidi.needsResolution(text)) and layBidi(&lay, text, dir)) {} else if (nfamilies > 0) {
+                    lay.count = 0;
+                    lay.pen = 0;
+                    _ = lay.segments(text, 0, .ltr, 0);
                 }
-                const mm = roleMetrics(q.role, px_f);
+                const mm = roleMetrics(role, px_f);
                 _ = usys.replyTyped(shared.FontResp, chan_h, .{ .laid = .{
-                    .count = count,
-                    .pen = shared.packPair(@intCast(pen), @intCast(mm.line)),
+                    .count = lay.count,
+                    .pen = shared.packPair(@intCast(lay.pen), @intCast(mm.line)),
                 } }, 0);
             },
         }

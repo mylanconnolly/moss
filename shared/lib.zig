@@ -2511,7 +2511,12 @@ pub const FontReq = union(enum(u64)) {
     /// Lay out and rasterize buf[0..len] in `role` at `px` device pixels
     /// (0 = the role's effective size, scale already applied). fontsvc
     /// ensures each glyph is in the atlas and writes `count` FontGlyph
-    /// records back into the buffer.
+    /// records back into the buffer, in display order: the text is one
+    /// bidi paragraph (`lib/bidi.zig`), its base direction in `role`'s
+    /// bits 8-9 (`layoutRole`: 0 its first strong character, 1 left to
+    /// right, 2 right to left; a client from before them sends 0), each
+    /// level run shaped in its direction and placed left to right; a
+    /// glyph's `level` and `flags` say how its run reads.
     layout: struct { role: u64, px: u64, len: u64 },
     /// The effective metrics for a role (its size after scaling, and the
     /// line height) — so a client can lay a column out before drawing.
@@ -2698,8 +2703,21 @@ pub const FontGlyph = extern struct {
     left: i16, // bitmap left edge, from the pen (the glyph's own x offset in it, so `pen_x` is the pen: at a cluster's first glyph, a caret stop)
     top: i16, // bitmap top edge from the baseline (negative = above; y offset in it)
     cluster: u16 = 0,
-    _pad: u16 = 0,
+    /// The bidi level of the glyph's run (odd: right to left, its
+    /// clusters falling along the run), so a client maps x to text on a
+    /// line of both directions (`textrun.Visual`). Was padding: a client
+    /// from before reads every glyph as left to right.
+    level: u8 = 0,
+    /// Bit 0: the paragraph reads right to left (a field aligns right).
+    flags: u8 = 0,
 };
+
+/// A paragraph's base direction for `FontReq.layout`, in its role's bits 8-9.
+pub const TextDir = enum(u2) { auto = 0, ltr = 1, rtl = 2 };
+pub const glyph_flag_rtl: u8 = 1;
+pub fn layoutRole(role: u64, dir: TextDir) u64 {
+    return (role & 0xff) | (@as(u64, @intFromEnum(dir)) << 8);
+}
 
 /// The text roles a client asks for; fontsvc maps each to a family and a
 /// base size, then applies the accessibility scale.
