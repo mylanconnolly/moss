@@ -266,6 +266,9 @@ pub const Box = struct {
     /// (CSS 2.1 §9.2.1.1, `splitInline`): the blocks hoisted out of it
     /// are still its content for geometry (`hoistedRect`).
     split: bool = false,
+    /// A flex or grid item: it lays its contents out in a context of its
+    /// own, so no margin collapses through it (`isBfcRoot`).
+    item: bool = false,
 
     pub fn contentX(b: *const Box) f64 {
         return b.x + b.border[3] + b.padding[3];
@@ -679,7 +682,7 @@ fn wrapFlexItems(l: *Layout, id: BoxId) Error!void {
         if (cb.kind == .text) {
             if (isBlank(cb.text) and cb.style.white_space != .pre and cb.style.white_space != .pre_wrap) continue;
             if (anon == null) {
-                try l.boxes.append(l.a, .{ .kind = .anon_block, .node = null, .style = try anonStyle(l, l.get(id).style), .parent = id });
+                try l.boxes.append(l.a, .{ .kind = .anon_block, .node = null, .style = try anonStyle(l, l.get(id).style), .parent = id, .item = true });
                 anon = @intCast(l.boxes.len - 1);
                 try l.box(id).children.append(l.a, anon.?);
             }
@@ -688,6 +691,7 @@ fn wrapFlexItems(l: *Layout, id: BoxId) Error!void {
             continue;
         }
         anon = null;
+        l.box(c).item = true;
         // Blockified: an inline element, an inline-block, a br, a marker
         // all lay out as a block-level item of their own. (`wrapInlines`
         // appends boxes, so the box is fetched again after it: a pointer
@@ -1124,6 +1128,10 @@ fn isBfcRoot(b: *const Box) bool {
     // The root element's box: its margins never collapse with its
     // children's (CSS 2.1 §8.3.1), so body's margin stays inside html.
     if (b.parent == 0 and b.node != null and b.kind == .block) return true;
+    // A flex or grid item (CSS Flexbox §4, Grid §6): a child's margin
+    // stays inside it. Vector's site notice (`margin: 24px 0`) in a grid
+    // item at 1920 px lost its 24 px through the item (2026-12-15).
+    if (b.item) return true;
     // A multicol container (CSS Multicol 1 §2: it establishes one).
     if (b.kind == .block and hasColumns(b)) return true;
     if (b.isOutOfFlow()) return true;
@@ -6319,4 +6327,24 @@ test "layout: width: min-content, max-content and fit-content" {
     try std.testing.expectEqual(@as(f64, 16), boxOf(l, l.doc, "#f").w);
     try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#i").w);
     try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#x").w);
+}
+
+// Vector's grid at 1920 px: the site notice (`margin: 24px 0`, empty)
+// inside a grid item. A grid or flex item is a formatting context of its
+// own; the margin collapsed through it and was lost.
+test "layout: a margin does not collapse through a flex or grid item" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0'>" ++
+        "<div style='display:grid'><div id=g><div id=n style='margin:24px 0'></div></div><div id=g2 style='height:5px'></div></div>" ++
+        "<div style='display:flex;flex-direction:column'><div id=f><p id=p style='margin:10px 0;height:5px'></p></div></div>", 400);
+    // The empty notice's two margins are one, inside the item (Chrome:
+    // the item 24 tall, the notice at its foot).
+    try std.testing.expectEqual(@as(f64, 24), boxOf(l, l.doc, "#g").h);
+    try std.testing.expectEqual(@as(f64, 24), boxOf(l, l.doc, "#n").y);
+    try std.testing.expectEqual(@as(f64, 24), boxOf(l, l.doc, "#g2").y);
+    const f = boxOf(l, l.doc, "#f");
+    try std.testing.expectEqual(@as(f64, 25), f.h);
+    try std.testing.expectEqual(f.y + 10, boxOf(l, l.doc, "#p").y);
 }
