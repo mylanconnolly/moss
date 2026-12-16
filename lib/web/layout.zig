@@ -347,6 +347,9 @@ pub const Layout = struct {
     column_pieces: std.ArrayList(ColumnPiece) = .empty,
     column_rows: std.ArrayList(ColumnRow) = .empty,
     root_style: Computed = .{},
+    /// The viewport's `overflow` (x, y), propagated from the root
+    /// element or the body (`propagatedOverflow`).
+    viewport_overflow: [2]style.Overflow = .{ .visible, .visible },
 
     pub fn box(l: *Layout, id: BoxId) *Box {
         return l.boxes.at(id);
@@ -477,7 +480,7 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
         .element => {},
         else => return,
     }
-    const st = l.styles.get(id);
+    const st = try propagatedOverflow(l, id, l.styles.get(id));
     if (st.display == .none) return;
     // Columns size nothing yet (their widths are not read): no boxes.
     if (st.display == .table_column or st.display == .table_column_group) return;
@@ -506,6 +509,39 @@ fn buildBoxes(l: *Layout, parent: BoxId, id: NodeId) Error!void {
     while (c) |cid| : (c = doc.get(cid).next) try buildBoxes(l, bid, cid);
     try buildGenerated(l, bid, id, .after);
     try finishContainer(l, bid);
+}
+
+/// CSS Overflow 3 §3.3: the root element's `overflow` applies to the
+/// viewport — or, when the root's is `visible`, the first `body`
+/// child's — and the element it came from is `visible` in use: no
+/// clip, no formatting context of its own. Wikipedia's portal sets
+/// `body { overflow-x: hidden }`; taken as the body's own, it made the
+/// body a BFC that kept `main`'s 40 px top margin inside it (2026-12-15).
+/// The element's used style is a copy; the computed one (what
+/// `getComputedStyle` reads) is unchanged.
+fn propagatedOverflow(l: *Layout, id: NodeId, st: *const Computed) Error!*const Computed {
+    if (st.overflow_x == .visible and st.overflow_y == .visible) return st;
+    const doc = l.doc;
+    const p = doc.get(id).parent orelse return st;
+    if (doc.get(p).kind != .document) {
+        // The body: a child of an html root whose own overflow is visible.
+        if (!doc.isHtml(id, "body") or !doc.isHtml(p, "html")) return st;
+        const pp = doc.get(p).parent orelse return st;
+        if (doc.get(pp).kind != .document) return st;
+        const root_st = l.styles.get(p);
+        if (root_st.overflow_x != .visible or root_st.overflow_y != .visible) return st;
+        var s = doc.get(p).first_child;
+        while (s) |sid| : (s = doc.get(sid).next) {
+            if (sid == id) break;
+            if (doc.isHtml(sid, "body")) return st;
+        }
+    }
+    l.viewport_overflow = .{ st.overflow_x, st.overflow_y };
+    const used = try l.a.create(Computed);
+    used.* = st.*;
+    used.overflow_x = .visible;
+    used.overflow_y = .visible;
+    return used;
 }
 
 /// The `::before` or `::after` box of element `id` (CSS Generated
@@ -1034,6 +1070,9 @@ const Margin = struct {
 
 fn isBfcRoot(b: *const Box) bool {
     if (b.kind == .root or b.kind == .inline_block) return true;
+    // The root element's box: its margins never collapse with its
+    // children's (CSS 2.1 §8.3.1), so body's margin stays inside html.
+    if (b.parent == 0 and b.node != null and b.kind == .block) return true;
     // A multicol container (CSS Multicol 1 §2: it establishes one).
     if (b.kind == .block and hasColumns(b)) return true;
     if (b.isOutOfFlow()) return true;
@@ -1453,7 +1492,7 @@ fn layoutBlockContents(l: *Layout, id: BoxId, bfc: *Bfc, cb_w: f64) Error!void {
             }
         }
     }
-    const cb_h: ?f64 = if (b.parent) |p| (if (l.get(p).style.height == .auto and l.get(p).kind != .root) null else l.get(p).contentH()) else null;
+    const cb_h: ?f64 = if (b.parent) |p| definiteContentH(l, p) else null;
     if (st.height == .px or ((st.height == .percent or st.height == .calc) and cb_h != null)) {
         content_h = resolveLA(st.height, cb_h orelse 0).?;
         if (st.box_sizing == .border_box) content_h -= verticalExtras(b);
@@ -1507,6 +1546,29 @@ fn floatsContained(l: *const Layout, id: BoxId, bfc: *const Bfc, content_h: f64)
         h = @max(h, f.y + f.h - top);
     };
     return h;
+}
+
+/// The content height a percentage `height` inside a box resolves
+/// against: definite when the box's own `height` is a length, or a
+/// percentage of a definite one, up to the initial containing block
+/// (the viewport); null (the percentage behaves as `auto`) otherwise.
+/// Read from the styles, not the laid-out box: a block has its height
+/// only after its children, so `html, body { height: 100% }` gave the
+/// body 0 (2026-12-15). An anonymous block passes its parent's through.
+fn definiteContentH(l: *const Layout, id: BoxId) ?f64 {
+    const b = l.get(id);
+    if (b.kind == .root) return l.viewport_h;
+    if (b.kind == .anon_block) return definiteContentH(l, b.parent orelse return null);
+    const st = b.style;
+    const v: f64 = switch (st.height) {
+        .px => |x| x,
+        .percent, .calc => blk: {
+            const ph = definiteContentH(l, b.parent orelse return null) orelse return null;
+            break :blk resolveLA(st.height, ph).?;
+        },
+        .auto => return null,
+    };
+    return @max(0, if (st.box_sizing == .border_box) v - verticalExtras(b) else v);
 }
 
 fn layoutAbsolute(l: *Layout, id: BoxId, cb: BoxId) Error!void {
@@ -2042,7 +2104,7 @@ fn layoutMulticol(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
     };
     // How tall the columns may be: a definite height (or max-height) caps
     // them, and under `column-fill: auto` they fill to it in turn.
-    const parent_h: ?f64 = if (b.parent) |p| (if (l.get(p).style.height == .auto and l.get(p).kind != .root) null else l.get(p).contentH()) else null;
+    const parent_h: ?f64 = if (b.parent) |p| definiteContentH(l, p) else null;
     const bs_extra: f64 = if (st.box_sizing == .border_box) verticalExtras(b) else 0;
     var cap: ?f64 = null;
     if (st.height == .px or ((st.height == .percent or st.height == .calc) and parent_h != null)) cap = resolveLA(st.height, parent_h orelse 0).? - bs_extra;
@@ -2532,7 +2594,7 @@ fn layoutGridContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     const content_w = g.contentW();
     const col_gap = resolveLP(st.column_gap, content_w);
     const row_gap = resolveLP(st.row_gap, content_w);
-    const parent_h: ?f64 = if (g.parent) |p| (if (l.get(p).style.height == .auto and l.get(p).kind != .root) null else l.get(p).contentH()) else null;
+    const parent_h: ?f64 = if (g.parent) |p| definiteContentH(l, p) else null;
     var definite_h: ?f64 = null;
     if (st.height == .px) definite_h = st.height.px - (if (st.box_sizing == .border_box) verticalExtras(g) else 0);
     if ((st.height == .percent or st.height == .calc) and parent_h != null) definite_h = resolveLA(st.height, parent_h.?).? - (if (st.box_sizing == .border_box) verticalExtras(g) else 0);
@@ -4230,7 +4292,7 @@ fn layoutFlexContents(l: *Layout, id: BoxId, cb_w: f64) Error!f64 {
     const content_w = container.contentW();
     // The container's definite height, when it has one: the column's
     // main size and the row's cross size to align against.
-    const parent_h: ?f64 = if (container.parent) |p| (if (l.get(p).style.height == .auto and l.get(p).kind != .root) null else l.get(p).contentH()) else null;
+    const parent_h: ?f64 = if (container.parent) |p| definiteContentH(l, p) else null;
     var definite_h: ?f64 = null;
     if (st.height == .px) definite_h = st.height.px - (if (st.box_sizing == .border_box) verticalExtras(container) else 0);
     if ((st.height == .percent or st.height == .calc) and parent_h != null) definite_h = resolveLA(st.height, parent_h.?).? - (if (st.box_sizing == .border_box) verticalExtras(container) else 0);
@@ -5877,3 +5939,45 @@ test "layout: every formatting-context root grows to hold its floats" {
     try std.testing.expectEqual(@as(f64, 0), boxOf(l, l.doc, "#plain").h);
 }
 
+// ------------------------------------------------------------ the root
+
+// Wikipedia's portal sat 36 px high (2026-12-15): `body`'s margin
+// collapsed through `html` (a root's never does), and `body { overflow-x:
+// hidden }` was taken as the body's own — it belongs to the viewport — so
+// the body was a formatting context that kept `main`'s margin inside.
+test "layout: the root's margins do not collapse; body's overflow is the viewport's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><html><body style='margin:8px;overflow-x:hidden'><main id=m style='margin-top:40px;height:10px'></main></body></html>", 400);
+    const html_box = boxOf(l, l.doc, "html");
+    const body_box = boxOf(l, l.doc, "body");
+    try std.testing.expectEqual(@as(f64, 0), html_box.y);
+    // main's margin collapses with body's (8 and 40: 40), inside html.
+    try std.testing.expectEqual(@as(f64, 40), body_box.y);
+    try std.testing.expectEqual(@as(f64, 40), boxOf(l, l.doc, "#m").y);
+    try std.testing.expectEqual(@as(f64, 58), html_box.h);
+    // The body does not clip; the viewport has its overflow.
+    try std.testing.expect(!clipsOverflow(body_box));
+    try std.testing.expectEqual(style.Overflow.hidden, l.viewport_overflow[0]);
+    // html's own overflow goes to the viewport before body's does.
+    const l2 = try layoutText(a, "<!DOCTYPE html><html style='overflow:hidden'><body style='overflow:auto'>x</body></html>", 400);
+    try std.testing.expect(!clipsOverflow(boxOf(l2, l2.doc, "html")));
+    try std.testing.expect(clipsOverflow(boxOf(l2, l2.doc, "body")));
+}
+
+// `html, body { height: 100% }` gave body 0: a percentage height
+// resolved against its parent's laid-out height, which a block only has
+// once its children are done.
+test "layout: a percentage height against a definite ancestor chain" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><html style='height:100%'><body style='height:100%;margin:0'><div id=a style='height:50%'><div id=b style='height:50%;box-sizing:border-box;padding:5px'></div></div><div id=c style='height:20px'><div id=d style='height:50%'></div></div><div id=e><div id=f style='height:50%'>x</div></div></body></html>", 400);
+    try std.testing.expectEqual(@as(f64, 300), boxOf(l, l.doc, "body").h);
+    try std.testing.expectEqual(@as(f64, 150), boxOf(l, l.doc, "#a").h);
+    try std.testing.expectEqual(@as(f64, 75), boxOf(l, l.doc, "#b").h);
+    try std.testing.expectEqual(@as(f64, 10), boxOf(l, l.doc, "#d").h);
+    // Against an auto height: auto.
+    try std.testing.expect(boxOf(l, l.doc, "#f").h < 30);
+}
