@@ -422,6 +422,7 @@ pub fn layoutDocumentWith(a: std.mem.Allocator, doc: *const Document, styles: *c
         height = @max(height, b.y + b.h + b.margin[2]);
     }
     for (l.floats.items) |f| height = @max(height, f.y + f.h);
+    height = @max(height, try flowOverflow(l));
     root.h = @max(viewport_h, height);
     // Absolutely positioned boxes, against their containing blocks.
     // By index: laying one out can add those inside it to the list.
@@ -1644,6 +1645,32 @@ fn intrinsicWidth(l: *Layout, id: BoxId, avail: f64) Error!?f64 {
         .max_content => pref.max - extras,
         .fit_content => @min(@max(pref.min - extras, avail), pref.max - extras),
     };
+}
+
+/// How far the in-flow content reaches down the document: the
+/// viewport's scrollable overflow, which is more than the root
+/// element's box once that box has a height of its own. Wikipedia sets
+/// `html, body { height: 100% }`; with that resolved (900 px), the
+/// document measured its html box and the Main Page could not be
+/// scrolled to its last 134 px (2026-12-15). What an ancestor clips
+/// does not count; fixed boxes do not either, and absolutes are the
+/// caller's.
+fn flowOverflow(l: *Layout) Error!f64 {
+    const mark = l.scratch_fba.end_index;
+    defer l.scratch_fba.end_index = mark;
+    var stack: std.ArrayList(BoxId) = .empty;
+    try stack.append(sa(l), l.root);
+    var bottom: f64 = 0;
+    while (stack.pop()) |id| {
+        const b = l.get(id);
+        if (id != l.root) {
+            if (b.kind == .text or b.isPositioned()) continue;
+            if (b.laid_out) bottom = @max(bottom, b.y + b.h + b.margin[2]);
+            if (clipsOverflow(b)) continue;
+        }
+        try stack.appendSlice(sa(l), b.children.items);
+    }
+    return bottom;
 }
 
 /// CSS 2.1 §10.6.7: an `auto` height of a block formatting context root
@@ -6347,4 +6374,17 @@ test "layout: a margin does not collapse through a flex or grid item" {
     const f = boxOf(l, l.doc, "#f");
     try std.testing.expectEqual(@as(f64, 25), f.h);
     try std.testing.expectEqual(f.y + 10, boxOf(l, l.doc, "#p").y);
+}
+
+// Wikipedia's `html, body { height: 100% }`: the root element's box is
+// the viewport's height, the content runs on below it, and the
+// document is as tall as the content (the scrollable overflow).
+test "layout: the document reaches the content past a root of fixed height" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><html style='height:100%'><body style='height:100%;margin:0'><div style='height:700px'></div><div style='overflow:hidden;height:10px'><div style='height:5000px'></div></div></body></html>", 400);
+    try std.testing.expectEqual(@as(f64, 300), boxOf(l, l.doc, "body").h);
+    // 710: the clipped child does not count.
+    try std.testing.expectEqual(@as(f64, 710), l.height);
 }
