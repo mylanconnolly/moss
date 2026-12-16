@@ -230,6 +230,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     // The scripts' faces, on first use, as a page asks its host.
     faces.face_loader = scriptFace;
+    // The shaper's block, as the page domain maps it on first need;
+    // WEBSHOT_NOSHAPE=1 leaves it out (every run unshaped, to compare).
+    if (std.c.getenv("WEBSHOT_NOSHAPE") == null) faces.shaper_block = shaperBlock;
 
     const t0 = std.Io.Clock.awake.now(io);
     const doc_f = fetch(url_arg) orelse return 1;
@@ -484,7 +487,26 @@ pub fn main(init: std.process.Init) !u8 {
     const px = try gpa.alloc(u32, vw * h);
     const canvas = ui.Canvas.init(px.ptr, vw, h);
     canvas.fillAll(0xffffff);
+    const t_p0 = std.Io.Clock.awake.now(io);
     try web.paint.paint(l, &canvas, 0);
+    std.debug.print("webshot: paint {d} us\n", .{@divTrunc(t_p0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us)});
+    // WEBSHOT_RELAYOUT=N: the page laid out and painted N more times
+    // (a resize's relayout, an animation's frames), the mean timed.
+    if (std.c.getenv("WEBSHOT_RELAYOUT")) |rz| {
+        const n = std.fmt.parseInt(usize, std.mem.span(rz), 10) catch 1;
+        const t_r0 = std.Io.Clock.awake.now(io);
+        for (0..n) |_| {
+            const l2 = try web.layout.layoutDocumentWith(gpa, doc, styles, faces.fonts(), images, @floatFromInt(vw), @floatFromInt(vh));
+            canvas.fillAll(0xffffff);
+            try web.paint.paint(l2, &canvas, 0);
+        }
+        std.debug.print("webshot: relayout+paint x{d}: {d} us each\n", .{ n, @divTrunc(t_r0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_us * @as(i96, @intCast(n))) });
+    }
+    if (faces.shaper_state == .ready) {
+        const sh = &faces.shaper;
+        const total = sh.hits + sh.misses;
+        std.debug.print("webshot: shaped runs: {d} from the cache, {d} shaped ({d}% hits), cache cleared {d}x, holding {d} runs\n", .{ sh.hits, sh.misses, if (total == 0) 0 else sh.hits * 100 / total, sh.clears - 1, sh.n_entries });
+    }
     // WEBSHOT_SCROLL=N: paint the viewport again scrolled to N, timed.
     if (std.c.getenv("WEBSHOT_SCROLL")) |sc| {
         const at = std.fmt.parseFloat(f64, std.mem.span(sc)) catch 0;
@@ -1450,6 +1472,10 @@ fn dumpBox(doc: *const dom.Document, l: *const web.layout.Layout, id: u32, depth
     std.debug.print("{s}[{d}] {s} {s}.{s} at {d:.1},{d:.1} {d:.1}x{d:.1} disp={s} pos={s} order={d} w={any} h={any} minw={any} maxw={any} ws={s} m={any} text=\"{s}\"\n", .{ ind[0..@min(16, depth * 2)], id, @tagName(b.kind), name, cls[0..@min(cls.len, 40)], b.x, b.y, b.w, b.h, @tagName(st.display), @tagName(st.position), st.order, st.width, st.height, st.min_width, st.max_width, @tagName(st.white_space), b.margin, b.text[0..@min(b.text.len, 48)] });
     if (depth >= 3) return;
     for (b.children.items) |c| dumpBox(doc, l, c, depth + 1);
+}
+
+fn shaperBlock(len: usize) ?[]u8 {
+    return gpa.alignedAlloc(u8, .@"16", len) catch null;
 }
 
 fn scriptFace(f: mosslib.script.Face) ?[]const u8 {

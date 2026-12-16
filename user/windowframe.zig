@@ -16,6 +16,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const ui = @import("mosslib").ui;
+const textrun = @import("mosslib").textrun;
 const usys = @import("usys.zig");
 const font = shared.font8x16;
 
@@ -577,7 +578,37 @@ fn faceDraw(ctx: *anyopaque, canvas: *const ui.Canvas, x: usize, y_top: usize, r
     }
     drawStr(x, y_top, frameRole(ctx, role), s, fg, bg);
 }
-const face_vtable: ui.Typeface.VTable = .{ .measure = faceMeasure, .metrics = faceMetrics, .draw = faceDraw };
+/// The cluster stops of `s` from fontsvc's run: a stop where each
+/// cluster's first glyph sits (`pen_x` is the pen there; a glyph's own
+/// offset is in its bitmap's edge), and the end at the run's width.
+/// Without fontsvc, the bitmap font's cells (one per byte).
+fn faceStops(ctx: *anyopaque, role: ui.typeface.Role, s: []const u8, out: []textrun.Stop) []textrun.Stop {
+    if (out.len == 0) return out;
+    const r = frameRole(ctx, role);
+    var n: usize = 0;
+    if (!font_ok) {
+        var i: usize = 0;
+        while (i <= s.len and n < out.len) : (i += 1) {
+            out[n] = .{ .at = @intCast(i), .x = @floatFromInt(i * gw) };
+            n += 1;
+        }
+        return out[0..n];
+    }
+    const l = fontLayout(r, s);
+    const run: [*]const shared.FontGlyph = @ptrCast(@alignCast(font_buf));
+    out[0] = .{ .at = 0, .x = 0 };
+    n = 1;
+    for (run[0..l.count]) |g| {
+        if (n + 1 >= out.len) break;
+        if (g.cluster > out[n - 1].at and g.cluster < s.len) {
+            out[n] = .{ .at = g.cluster, .x = @floatFromInt(g.pen_x) };
+            n += 1;
+        }
+    }
+    out[n] = .{ .at = @intCast(s.len), .x = @floatFromInt(l.w) };
+    return out[0 .. n + @intFromBool(s.len > 0)];
+}
+const face_vtable: ui.Typeface.VTable = .{ .measure = faceMeasure, .metrics = faceMetrics, .draw = faceDraw, .stops = faceStops };
 var face_ctx: u8 = R_UI;
 var role_face_ctx: [n_roles]u8 = .{ 0, 1, 2, 3 };
 pub fn face() ui.Typeface {

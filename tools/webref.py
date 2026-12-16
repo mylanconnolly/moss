@@ -25,7 +25,8 @@ One page, one viewport, two renderers over the same bytes:
     numbered on both renderings.
 
 --same-fonts runs Chrome with a fontconfig that knows only moss's own
-faces (IBM Plex Sans, IBM Plex Mono, Droid Sans Fallback), so text is
+faces (IBM Plex Sans, IBM Plex Mono, Droid Sans Fallback, and the
+scripts' faces of assets/fonts), so text is
 measured in the same faces and what is left is layout. The default run
 uses the machine's fonts: the unmodified truth.
 
@@ -205,7 +206,11 @@ def fontconfig(out):
     """A fontconfig that knows moss's system faces and nothing else."""
     fd = os.path.join(out, "fonts")
     os.makedirs(fd, exist_ok=True)
-    for f in ("IBMPlexSans.ttf", "IBMPlexMono-Regular.ttf", "DroidSansFallbackFull.ttf"):
+    # The system faces, and the scripts' faces a page falls back to
+    # (lib/script.zig's `Face`, all of assets/fonts/'s TrueType files):
+    # Chrome's fallback then lands on the same face moss's does.
+    faces = sorted(f for f in os.listdir(os.path.join(ROOT, "assets/fonts")) if f.endswith(".ttf"))
+    for f in faces:
         dst = os.path.join(fd, f)
         if not os.path.exists(dst):
             shutil.copy(os.path.join(ROOT, "assets/fonts", f), dst)

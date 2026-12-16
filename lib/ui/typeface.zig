@@ -5,6 +5,8 @@
 //! runs on the host and its pixels can be asserted.
 const std = @import("std");
 const Canvas = @import("canvas.zig").Canvas;
+const textrun = @import("../textrun.zig");
+const Clusters = @import("text.zig").Clusters;
 
 /// A text role: the system font's sizes. Values match the wire's
 /// FontRole, which the frame maps at its boundary.
@@ -29,10 +31,40 @@ pub const Typeface = struct {
         /// for a bitmap fallback that paints whole cells; a coverage
         /// renderer ignores it.
         draw: *const fn (ctx: *anyopaque, canvas: *const Canvas, x: usize, y_top: usize, role: Role, s: []const u8, fg: u32, bg: u32) void,
+        /// The cluster stops of `s` (`textrun.Stop`: byte offset and x,
+        /// from 0 to s.len) as the text is shaped whole. Null: one stop
+        /// per code point at its prefix's width.
+        stops: ?*const fn (ctx: *anyopaque, role: Role, s: []const u8, out: []textrun.Stop) []textrun.Stop = null,
     };
 
     pub fn measure(self: Typeface, role: Role, s: []const u8) usize {
         return self.vtable.measure(self.ctx, role, s);
+    }
+
+    /// Where a caret may rest in `s` and at what x, a cluster at a time
+    /// (a Devanagari syllable, a base and its marks): `textrun.Stops`
+    /// maps x to text and back. `out` holds `s.len + 1` stops at most.
+    pub fn stops(self: Typeface, role: Role, s: []const u8, out: []textrun.Stop) textrun.Stops {
+        if (self.vtable.stops) |f| return .{ .list = f(self.ctx, role, s, out) };
+        const M = struct {
+            face: Typeface,
+            role: Role,
+            fn w(m: @This(), prefix: []const u8) f32 {
+                return @floatFromInt(m.face.measure(m.role, prefix));
+            }
+        };
+        return .{ .list = textrun.codePointStops(s, M{ .face = self, .role = role }, M.w, out) };
+    }
+
+    /// The editor's view of this face in `role`: its cluster stops, for
+    /// a caret that steps a cluster at a time (`text.Clusters`). `self`
+    /// must outlive the editor that holds it.
+    pub fn clusters(self: *const Typeface) Clusters {
+        return .{ .ctx = @ptrCast(@constCast(self)), .stops = clusterStops };
+    }
+    fn clusterStops(ctx: *anyopaque, s: []const u8, out: []textrun.Stop) []const textrun.Stop {
+        const self: *const Typeface = @ptrCast(@alignCast(ctx));
+        return self.stops(.ui, s, out).list;
     }
     pub fn line(self: Typeface, role: Role) usize {
         return self.vtable.metrics(self.ctx, role).line;
@@ -44,20 +76,26 @@ pub const Typeface = struct {
         self.vtable.draw(self.ctx, canvas, x, y_top, role, s, fg, bg);
     }
 
-    /// Draw `s`, truncated with an ellipsis to fit `maxw` pixels, never
-    /// splitting a UTF-8 character — a list cell in a fixed column.
+    /// Draw `s`, truncated with an ellipsis to fit `maxw` pixels, cut
+    /// between clusters (never inside a syllable or between a letter and
+    /// its mark) — a list cell in a fixed column. The prefix's width is
+    /// its stop on the whole string as shaped, not the prefix shaped
+    /// alone.
     pub fn drawTrunc(self: Typeface, canvas: *const Canvas, x: usize, y_top: usize, role: Role, s: []const u8, maxw: usize, fg: u32, bg: u32) void {
         if (self.measure(role, s) <= maxw) return self.draw(canvas, x, y_top, role, s, fg, bg);
         const ell = "…";
         const ellw = self.measure(role, ell);
         var buf: [192]u8 = undefined;
-        var i: usize = 0;
-        while (i < s.len and i + 8 < buf.len) {
-            const cl = utf8Len(s[i]);
-            if (i + cl > s.len) break;
-            if (self.measure(role, s[0 .. i + cl]) + ellw > maxw) break;
-            i += cl;
-        }
+        var st: [buf.len - 8 + 1]textrun.Stop = undefined;
+        // At most what the buffer holds, at a code point; where that is
+        // short of the end it may be inside a cluster, so its end is no
+        // stop to cut at.
+        var cut = @min(s.len, buf.len - 8);
+        while (cut > 0 and cut < s.len and s[cut] & 0xc0 == 0x80) cut -= 1;
+        const head = s[0..cut];
+        const stops_ = self.stops(role, head, &st);
+        var i = stops_.fit(@floatFromInt(maxw -| ellw));
+        if (i == head.len and head.len < s.len) i = stops_.prev(i);
         @memcpy(buf[0..i], s[0..i]);
         @memcpy(buf[i .. i + ell.len], ell);
         self.draw(canvas, x, y_top, role, buf[0 .. i + ell.len], fg, bg);
@@ -270,4 +308,52 @@ test "truncation keeps whole characters and always fits" {
     try std.testing.expectEqual(@as(u32, 0), c.at(51, 5)); // nothing past the limit
     face.drawTrunc(&c, 0, 0, .ui, "ab", 48, 0xff, 0); // fits: painted whole
     try std.testing.expectEqual(@as(u32, 0xff), c.at(11, 5));
+}
+
+test "truncation cuts between clusters, at their widths on the whole string" {
+    // The fixed face whose clusters are pairs of non-ASCII code points
+    // (a consonant and its sign), each pair one cell wide as a shaper
+    // would make it: a cut never lands between the two.
+    const Paired = struct {
+        fn stops(ctx: *anyopaque, role: Role, s: []const u8, out: []textrun.Stop) []textrun.Stop {
+            _ = role;
+            const self: *Fixed = @ptrCast(@alignCast(ctx));
+            var n: usize = 0;
+            var at: usize = 0;
+            var x: usize = 0;
+            while (n < out.len) {
+                out[n] = .{ .at = @intCast(at), .x = @floatFromInt(x) };
+                n += 1;
+                if (at >= s.len) break;
+                const two = s[at] >= 0x80;
+                at += utf8Len(s[at]);
+                if (two and at < s.len) at += utf8Len(s[at]);
+                x += self.cell_w;
+            }
+            return out[0..n];
+        }
+        fn draw(ctx: *anyopaque, canvas: *const Canvas, x: usize, y_top: usize, role: Role, s: []const u8, fg: u32, bg: u32) void {
+            seen_len = s.len;
+            @memcpy(seen[0..s.len], s);
+            Fixed.draw(ctx, canvas, x, y_top, role, s, fg, bg);
+        }
+        fn measure(ctx: *anyopaque, role: Role, s: []const u8) usize {
+            var st: [64]textrun.Stop = undefined;
+            const l = stops(ctx, role, s, &st);
+            return @intFromFloat(l[l.len - 1].x);
+        }
+        var seen: [64]u8 = undefined;
+        var seen_len: usize = 0;
+        const vtable: Typeface.VTable = .{ .measure = measure, .metrics = Fixed.metrics, .draw = draw, .stops = stops };
+    };
+    var fixed: Fixed = .{};
+    const face: Typeface = .{ .ctx = @ptrCast(&fixed), .vtable = &Paired.vtable };
+    var buf: [64 * 16]u32 = @splat(0);
+    const c = Canvas.init(&buf, 64, 16);
+    // 28 px less the ellipsis' cell is 20: "कि " (two cells) fits, and
+    // the next stop is after मी, never between म and ी.
+    face.drawTrunc(&c, 0, 0, .ui, "कि मी री", 28, 0xff, 0);
+    try std.testing.expectEqualStrings("कि …", Paired.seen[0..Paired.seen_len]);
+    face.drawTrunc(&c, 0, 0, .ui, "किमीरीदी", 24, 0xff, 0);
+    try std.testing.expectEqualStrings("किमी…", Paired.seen[0..Paired.seen_len]);
 }

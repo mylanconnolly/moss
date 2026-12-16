@@ -74,6 +74,21 @@ pub const deep_stack = struct {
     pub const ctx: *anyopaque = @ptrCast(&nothing);
 };
 
+/// `bytes` of fresh memory for the rest of the program's life, made when
+/// first wanted rather than in the image (which every instance pays for
+/// at spawn): one shared-memory buffer of this program's own, mapped,
+/// its handle dropped (the mapping holds it). One mapping window; null
+/// when the domain's quota or windows refuse. The text shaper's scratch
+/// and run cache come from here (`FaceFonts.shaper_block`, fontsvc).
+pub fn lifeBlock(bytes: usize) ?[]u8 {
+    const made = shmCreate((bytes + 4095) / 4096);
+    if (made.err != .ok) return null;
+    const mapped = shmMap(made.data[0]);
+    _ = capDrop(made.data[0]);
+    if (mapped.err != .ok) return null;
+    return @as([*]u8, @ptrFromInt(mapped.data[0]))[0..bytes];
+}
+
 pub fn imageHeaderStack(comptime name: []const u8, comptime stack_pages: u32) []const u8 {
     if (name.len > 15) @compileError("image name too long: " ++ name);
     return std.fmt.comptimePrint(

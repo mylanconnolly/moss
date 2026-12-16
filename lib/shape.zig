@@ -133,7 +133,7 @@ pub const max_growth = 4;
 /// within its first allocation: (n + n/2 + 16) glyphs × 2 × @sizeOf(Info)
 /// plus the positions, ~90 bytes per code point.
 pub fn scratchBound(text_len: usize) usize {
-    const glyphs = @max(text_len * max_growth + 16, 32);
+    const glyphs: usize = @max(text_len * max_growth + 16, 32);
     // Growing doubles the two arrays; an allocator that cannot resize in
     // place holds the old ones until the copy is done: twice the final.
     return 2 * glyphs * 2 * @sizeOf(Info) + glyphs * @sizeOf(ot.Pos) + @sizeOf(Shaping) + 4096;
@@ -141,7 +141,8 @@ pub fn scratchBound(text_len: usize) usize {
 
 /// Bytes of the result for `text_len` bytes of text, at most.
 pub fn resultBound(text_len: usize) usize {
-    return @max(text_len * max_growth + 16, 32) * @sizeOf(Glyph);
+    const glyphs: usize = @max(text_len * max_growth + 16, 32);
+    return glyphs * @sizeOf(Glyph);
 }
 
 /// Shape `text` (UTF-8; invalid bytes become U+FFFD) with `f`. The result

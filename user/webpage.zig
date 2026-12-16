@@ -2523,6 +2523,23 @@ fn fieldSync(id: dom.NodeId) void {
     field.seed(value);
     field_node = id;
     field_shift = 0;
+    // The caret steps the clusters the field's font draws (a password's
+    // dots are each their own).
+    if (kind != .password) field.clusters = .{ .ctx = @ptrCast(&field_node), .stops = fieldClusterStops };
+}
+
+/// The focused field's editor's cluster steps: its font's stops.
+fn fieldClusterStops(_: *anyopaque, text: []const u8, out: []mosslib.textrun.Stop) []const mosslib.textrun.Stop {
+    const l = page.layout orelse return out[0..0];
+    const id = field_node orelse return out[0..0];
+    const bid = boxOfNode(l, id) orelse return out[0..0];
+    return l.fonts.stops(web.layout.fontOf(l.get(bid).style), text, out).list;
+}
+
+/// The cluster stops of the focused field's text as painted.
+fn fieldStops(l: *const web.layout.Layout, fnt: web.layout.Font, out: []mosslib.textrun.Stop) mosslib.textrun.Stops {
+    const shown = fieldShown();
+    return l.fonts.stops(fnt, shown[0..web.paint.fieldCut(shown)], out);
 }
 
 /// The field's text as painted (a password's is dots).
@@ -2623,20 +2640,9 @@ fn fieldPosAt(id: dom.NodeId, x: u64) usize {
     const fnt = web.layout.fontOf(b.style);
     const cx = b.x + b.border[3] + b.padding[3];
     const target = @as(f64, @floatFromInt(x)) - cx + field_shift;
-    const shown = fieldShown();
-    var best: usize = 0;
-    var best_d: f64 = std.math.inf(f64);
-    var pos: usize = 0;
-    while (true) {
-        const d = @abs(l.fonts.advance(fnt, shown[0..@min(pos, shown.len)]) - target);
-        if (d < best_d) {
-            best_d = d;
-            best = pos;
-        }
-        if (pos >= field.len) break;
-        pos = field.next(pos);
-    }
-    return best;
+    // The nearest cluster stop of the value as painted.
+    var st: [web.paint.field_stops]mosslib.textrun.Stop = undefined;
+    return fieldStops(l, fnt, &st).hit(@floatCast(target));
 }
 
 /// The painter's view of the editor, for the focused field — with its
@@ -2648,8 +2654,8 @@ fn caretOpts() ?web.paint.Caret {
         const b = l.get(bid);
         const fnt = web.layout.fontOf(b.style);
         const cw = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
-        const shown = fieldShown();
-        const at = l.fonts.advance(fnt, shown[0..@min(field.cursor, shown.len)]);
+        var st: [web.paint.field_stops]mosslib.textrun.Stop = undefined;
+        const at: f64 = fieldStops(l, fnt, &st).x(field.cursor);
         const bar: f64 = 2;
         if (at - field_shift > cw - bar) field_shift = at - (cw - bar);
         if (at - field_shift < 0) field_shift = at;
@@ -3106,11 +3112,21 @@ fn collectMatches() void {
         if (f.dead) continue;
         if (f.kind != .text or l.get(f.box).generated) continue;
         var start: usize = 0;
+        var st: [web.paint.field_stops]mosslib.textrun.Stop = undefined;
+        var stops: ?mosslib.textrun.Stops = null;
         while (std.ascii.indexOfIgnoreCasePos(f.text, start, needle)) |at| {
             if (page.n_matches == max_highlights) return;
             const fnt = web.layout.fontOf(l.get(f.box).style);
-            const x0 = f.x + l.fonts.advance(fnt, f.text[0..at]);
-            const w = l.fonts.advance(fnt, f.text[at .. at + needle.len]);
+            // The match's edges are the fragment's cluster stops, snapped
+            // out to whole clusters (a match ending inside a syllable
+            // highlights the syllable).
+            const s = stops orelse blk: {
+                stops = l.fonts.stops(fnt, f.text[0..web.paint.fieldCut(f.text)], &st);
+                break :blk stops.?;
+            };
+            const hi_at = if (s.isStop(at + needle.len)) at + needle.len else s.next(at + needle.len);
+            const x0 = f.x + s.x(at);
+            const w = s.x(hi_at) - s.x(at);
             page.matches[page.n_matches] = .{ .x = x0, .y = f.y, .w = w, .h = f.h, .color = 0xffe066 };
             page.n_matches += 1;
             start = at + needle.len;
@@ -3250,6 +3266,9 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, _: u64, _: u64) callconv(.c) 
     page_fonts.initIn(&glyph_heap);
     page_fonts.on_web_face_used = webFaceUsed;
     page_fonts.face_loader = loadScriptFace;
+    // The shaper's scratch and run cache, mapped when a page first needs
+    // them (a page whose text needs no shaping never does).
+    page_fonts.shaper_block = usys.lifeBlock;
     attach();
     _ = usys.log(glog, "webpage: up");
     // The user-agent sheet parsed now, while nothing is typed yet: it

@@ -746,7 +746,7 @@ fn layOut(a: std.mem.Allocator, src: []const u8, w: usize, h: usize) !Rendered {
     const styles = try a.create(style.Styles);
     styles.* = try style.compute(a, doc, sheets, env);
     var fixed: layout.FixedFonts = .{};
-    const l = try layout.layoutDocument(a, doc, styles, fixed.fonts(), @floatFromInt(w), @floatFromInt(h));
+    const l = try layout.layoutDocument(a, doc, styles, test_fonts orelse fixed.fonts(), @floatFromInt(w), @floatFromInt(h));
     return .{ .l = l, .w = w, .h = h };
 }
 
@@ -1142,4 +1142,59 @@ test "scroll: an arrow turning frame by frame repaints around itself, as a whole
     const tail = "deg)}</style><p>above</p><p>left <i></i> right</p><p>below</p><p>more</p><p>and more</p><p>the end</p>";
     const painted = try framesLikeWhole(&.{ head ++ "0" ++ tail, head ++ "30" ++ tail, head ++ "95" ++ tail, head ++ "180" ++ tail }, 0, 120, 160);
     try std.testing.expect(painted < 3 * 120 * 160 / 2);
+}
+
+/// The faces layOut sets text in, when a test gives real ones (else the
+/// fixed cells).
+var test_fonts: ?layout.Fonts = null;
+
+const shaped_lines =
+    \\<p style="font-size:30px;line-height:10px;margin:0">हिन्दी क्षत्रिय ภาษาไทย น้ำ ปั้น</p>
+    \\<p style="font-size:24px;line-height:8px;margin:0">မြန်မာ ကြွ ಕನ್ನಡ ರ್ಕ தமிழ் கொ ស្ត្រី</p>
+    \\<p style="margin:0">ಕನ್ನಡ ವಿಕಿಪೀಡಿಯ and မြန်မာဘာသာ on a line of their own height</p>
+;
+
+test "cull: shaped glyphs (marks above, below, before their base) are inside the inks" {
+    // The mixed page with lines of shaped scripts in their own faces, two
+    // of them so tight that every mark stands outside its line box: bands
+    // painted over the inks equal bands painted whole, and scrolling
+    // through it banded equals whole paints.
+    const fonts = @import("fonts.zig");
+    const heap = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try fonts.testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    test_fonts = ff.fonts();
+    defer test_fonts = null;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = mixed_head ++ shaped_lines ++ mixed_tail;
+    const r = try layOut(a, src, 160, 240);
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+    const ink = try cull.compute(a, r.l);
+    const got = try a.alloc(u32, r.w * r.h);
+    const ref = try a.alloc(u32, r.w * r.h);
+    var y: f64 = 0;
+    while (y < 300) : (y += 23) {
+        const whole = ui.Canvas.init(ref.ptr, r.w, r.h);
+        whole.fillAll(0xffffff);
+        try paint.paintWith(r.l, &whole, y, .{});
+        var y0: usize = 0;
+        while (y0 < r.h) : (y0 += 7) {
+            const y1 = @min(r.h, y0 + 9);
+            @memcpy(got, ref);
+            var c = ui.Canvas.init(got.ptr, r.w, r.h);
+            c.clip_y0 = y0;
+            c.clip_y1 = y1;
+            c.fillRect(0, y0, r.w, y1 - y0, 0xffffff);
+            try paint.paintWith(r.l, &c, y, .{ .ink = ink });
+            for (got, ref, 0..) |g, wv, i| if (g != wv) {
+                std.debug.print("scroll {d}, band {d}..{d}: first difference at ({d}, {d})\n", .{ y, y0, y1, i % r.w, i / r.w });
+                return error.TestExpectedEqual;
+            };
+        }
+    }
+    const steps = [_]f64{ 7, 13, 1, 40, 25, 60, 3, 90, 119, 33, -5, -48, -1, -100, -20, -77, -200, 300, -64 };
+    _ = try scrollsLikeWhole(mixed_scroll_page ++ shaped_lines, &steps, false, 160, 240, .{});
 }

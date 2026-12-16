@@ -397,6 +397,10 @@ pub const Computed = struct {
     customs: ?*const CustomScope = null,
     /// `content` (read on `::before` and `::after` only).
     content: Content = .normal,
+    /// The content language: the nearest `lang` attribute up the tree
+    /// (HTML's rule), "" for none. Not a CSS property; text shaping reads
+    /// it (`layout.Font.lang`).
+    lang: []const u8 = "",
 
     /// The four sides' order everywhere: top, right, bottom, left.
     pub const top = 0;
@@ -3437,6 +3441,7 @@ pub fn compute(a: std.mem.Allocator, doc: *const Document, sheets: []const Sheet
         // (its content was raw text to the parser). Wikipedia's Main
         // Page drew its tracking pixel's markup as two lines of text.
         if (doc.scripting and doc.isHtml(id, "noscript")) tmp.display = .none;
+        tmp.lang = doc.getAttr(id, "lang") orelse parent.lang;
         if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
             tmp.background_base = c.base;
         };
@@ -3496,6 +3501,7 @@ fn computePseudo(a: std.mem.Allocator, sheets: []const Sheet, index: *const Rule
     var tmp: Computed = .{};
     try computeOne(a, &tmp, element, &winners, env);
     tmp.customs = customs;
+    tmp.lang = element.lang;
     if (tmp.content != .items or tmp.display == .none) return null;
     if (winners[@intFromEnum(Prop.background_image)]) |c| if (tmp.background_image == .url) {
         tmp.background_base = c.base;
@@ -4013,6 +4019,7 @@ fn applyDeclared(a: std.mem.Allocator, out: *Computed, p: Prop, d: Declared, par
 pub fn anonymous(parent: *const Computed) Computed {
     var out: Computed = .{};
     inline for (comptime std.enums.values(Prop)) |p| if (p.inherited()) copyProp(&out, parent, p);
+    out.lang = parent.lang;
     return out;
 }
 

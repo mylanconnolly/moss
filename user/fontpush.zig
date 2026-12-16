@@ -151,6 +151,31 @@ fn checkScripts() void {
         }
     }
     _ = usys.log(glog, "fontpush: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki drawn, none a box");
+    checkShaped(bx, by);
+}
+
+/// The scripts the shaper draws (2026-12-15): a syllable is one cluster
+/// whose glyphs are not one per code point — कि is ि before क, கொ is
+/// ெ + க + ா, น้ำ's tone mark and nikhahit stack, ကြ's medial ra wraps
+/// its consonant — and every glyph's pen is its cluster's.
+fn checkShaped(bx: u16, by: u16) void {
+    const Case = struct { text: []const u8, glyphs: usize };
+    const cases = [_]Case{
+        .{ .text = "कि", .glyphs = 2 }, // Devanagari: the pre-base vowel first
+        .{ .text = "கொ", .glyphs = 3 }, // Tamil: a split vowel, three glyphs of two code points
+        .{ .text = "น้ำ", .glyphs = 4 }, // Thai: sara am split, its nikhahit under the tone mark
+        .{ .text = "ကြ", .glyphs = 2 }, // Myanmar: medial ra
+    };
+    for (cases) |c| {
+        const run = layoutRun(c.text);
+        if (run.len != c.glyphs) fail("fontpush: a shaped syllable has the wrong number of glyphs");
+        for (run) |g| {
+            if (g.cluster != 0) fail("fontpush: a syllable's glyphs are not one cluster");
+            if (g.atlas_x == bx and g.atlas_y == by and g.w != 0) fail("fontpush: a shaped letter is a box");
+            if (g.pen_x < 0) fail("fontpush: a glyph's pen is before its run");
+        }
+    }
+    _ = usys.log(glog, "fontpush: Hindi, Tamil, Thai and Burmese syllables shaped, each one cluster");
 }
 
 export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {

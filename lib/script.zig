@@ -8,15 +8,16 @@
 //! marks — take the script of the text around them), and a run is set
 //! in the first face that has its glyphs: the face the style asked for,
 //! then the script's own face (`faceFor`), loaded on first use. The
-//! faces live under `assets/scripts/` (`Face.path`): the font service
+//! faces live under the archive's `assets/scripts/` (`Face.path`; the
+//! repository's `assets/fonts/`): the font service
 //! reads them from the boot archive, the web host from its view.
 //!
 //! `need` is the switch each stage of the world-scripts arc turns: a
 //! script whose need is not yet met (`renders` false) is drawn as boxes
 //! even where a face has its glyphs, because its glyphs in logical order
-//! without the bidirectional algorithm or a shaper read wrongly (Hebrew
-//! backwards, Arabic unjoined and backwards, Devanagari with its vowel
-//! signs on the wrong side). DESIGN.md "World scripts" has the reasons.
+//! without the bidirectional algorithm read wrongly (Hebrew backwards,
+//! Arabic unjoined and backwards). DESIGN.md "World scripts" has the
+//! reasons.
 const std = @import("std");
 const table = @import("script_table.zig");
 
@@ -60,15 +61,35 @@ pub fn need(s: Script) Need {
     };
 }
 
-/// The stages built so far: the one switch. Stage 2 adds `.bidi`,
-/// stage 3 `.shaper`.
-pub const met: []const Need = &.{.none};
+/// The stages built so far: the one switch. The world-scripts arc's
+/// shaping stage (2026-12-15) met `.shaper` for the scripts the OpenType
+/// shaper (`lib/shape.zig`) has a model for and a bundled face covers
+/// (`shaped`); the right-to-left stage adds `.bidi`.
+pub const met: []const Need = &.{ .none, .shaper };
+
+/// The `.shaper` scripts that are drawn: each has its shaper model
+/// (Indic, USE, Khmer, Myanmar) compared with HarfBuzz on its bundled
+/// face. The rest of the `.shaper` scripts stay boxes: no face is
+/// bundled for them (Tibetan, Balinese, Javanese, Tai Tham…), and most
+/// want the Universal Shaping Engine's long tail as well.
+pub fn shaped(s: Script) bool {
+    return switch (s) {
+        .devanagari, .bengali, .gurmukhi, .gujarati, .oriya, .tamil, .telugu, .kannada, .malayalam, .sinhala, .meetei_mayek, .khmer, .myanmar => true,
+        else => false,
+    };
+}
 
 /// Whether text in `s` is drawn from its glyphs (else as boxes).
 pub fn renders(s: Script) bool {
     const n = need(s);
-    for (met) |m| if (m == n) return true;
+    for (met) |m| if (m == n) return n != .shaper or shaped(s);
     return false;
+}
+
+/// The script's ISO 15924 code as a big-endian tag ('Deva'), the name
+/// the shaper and OpenType use (`textrun.otScript`).
+pub fn iso(s: Script) u32 {
+    return table.iso[@intFromEnum(s)];
 }
 
 /// The faces bundled for scripts the system faces (IBM Plex Sans and
@@ -273,8 +294,8 @@ test "script: code points land in their scripts" {
 
 test "script: the switch draws only the scripts whose needs are met" {
     const t = std.testing;
-    for ([_]Script{ .latin, .hangul, .armenian, .georgian, .ethiopic, .tifinagh, .ol_chiki, .thai, .lao, .han, .common }) |s| try t.expect(renders(s));
-    for ([_]Script{ .hebrew, .arabic, .devanagari, .bengali, .tamil, .khmer, .myanmar, .sinhala, .meetei_mayek, .thaana }) |s| try t.expect(!renders(s));
+    for ([_]Script{ .latin, .hangul, .armenian, .georgian, .ethiopic, .tifinagh, .ol_chiki, .thai, .lao, .han, .common, .devanagari, .bengali, .tamil, .khmer, .myanmar, .sinhala, .meetei_mayek }) |s| try t.expect(renders(s));
+    for ([_]Script{ .hebrew, .arabic, .thaana, .tibetan, .balinese }) |s| try t.expect(!renders(s));
     try t.expectEqual(Face.hangul, faceFor(.hangul).?);
     try t.expectEqualStrings("scripts/IBMPlexSansKR-Regular.ttf", Face.hangul.path());
     try t.expectEqualStrings("NotoSansTaiLe-Regular.ttf", Face.tai_le.file());

@@ -22,13 +22,15 @@
 //! `layoutMulticol`).
 //!
 //! Not built (the arc's stage 9): subgrid, `position: sticky` beyond
-//! relative, merged collapsed table borders, bidi and complex shaping,
+//! relative, merged collapsed table borders, bidi (shaping is joined:
+//! `Fonts.stops`, `wordItems`, `Fonts.extent`),
 //! hyphenation, `overflow: scroll` scrolling inside a box.
 const std = @import("std");
 const store = @import("store.zig");
 const dom = @import("dom.zig");
 const style = @import("style.zig");
 const ui = @import("../ui.zig");
+const textrun = @import("../textrun.zig");
 
 pub const Error = error{OutOfMemory};
 pub const Document = dom.Document;
@@ -49,6 +51,10 @@ pub const Font = struct {
     /// How opaque the text draws (the colour's alpha, 0-255): what a
     /// glyph covers is blended by this much. A measure ignores it.
     alpha: u8 = 255,
+    /// The content language (the inherited `lang` attribute), which picks
+    /// a face's OpenType language system (Marathi's forms of its letters
+    /// in a Devanagari face). Part of what a shaped run is cached by.
+    lang: []const u8 = "",
 };
 
 /// A picture the page has for an element: its pixels, RGBA rows of `w`.
@@ -96,6 +102,13 @@ pub const Fonts = struct {
         advance: *const fn (ctx: *anyopaque, font: Font, text: []const u8) f64,
         metrics: *const fn (ctx: *anyopaque, font: Font) FontMetrics,
         draw: *const fn (ctx: *anyopaque, canvas: *const ui.Canvas, font: Font, x: f64, baseline: f64, text: []const u8, color: u32) void,
+        /// The cluster stops of `text` (`textrun.Stop`: offset and x from
+        /// 0 to text.len), from the whole text as shaped. Null: one per
+        /// code point at the prefix's advance (`codePointStops`).
+        stops: ?*const fn (ctx: *anyopaque, font: Font, text: []const u8, out: []textrun.Stop) []textrun.Stop = null,
+        /// How far the faces `text` is set in reach (a fallback face can
+        /// be taller than the font's own). Null: `metrics`.
+        extent: ?*const fn (ctx: *anyopaque, font: Font, text: []const u8) FontMetrics = null,
     };
 
     pub fn advance(f: Fonts, font: Font, text: []const u8) f64 {
@@ -106,6 +119,25 @@ pub const Fonts = struct {
     }
     pub fn draw(f: Fonts, canvas: *const ui.Canvas, font: Font, x: f64, baseline: f64, text: []const u8, color: u32) void {
         f.vtable.draw(f.ctx, canvas, font, x, baseline, text, color);
+    }
+    /// Where a caret may rest in `text` and at what x, a cluster at a
+    /// time (`textrun.Stops` answers the questions: x of an offset, the
+    /// offset at an x, the next and previous cluster). `out` holds
+    /// `text.len + 1` stops at most; a shorter `out` stops early.
+    pub fn stops(f: Fonts, font: Font, text: []const u8, out: []textrun.Stop) textrun.Stops {
+        if (f.vtable.stops) |s| return .{ .list = s(f.ctx, font, text, out) };
+        const M = struct {
+            fonts: Fonts,
+            font: Font,
+            fn w(m: @This(), prefix: []const u8) f32 {
+                return @floatCast(m.fonts.advance(m.font, prefix));
+            }
+        };
+        return .{ .list = textrun.codePointStops(text, M{ .fonts = f, .font = font }, M.w, out) };
+    }
+    pub fn extent(f: Fonts, font: Font, text: []const u8) FontMetrics {
+        if (f.vtable.extent) |e| return e(f.ctx, font, text);
+        return f.metrics(font);
     }
 };
 
@@ -185,7 +217,7 @@ pub fn fontOf(c: *const Computed) Font {
         if (std.ascii.eqlIgnoreCase(f, "serif")) serif = true;
         break;
     }
-    return .{ .size = c.font_size, .weight = c.font_weight, .italic = c.font_style != .normal, .monospace = mono, .serif = serif, .families = c.font_family };
+    return .{ .size = c.font_size, .weight = c.font_weight, .italic = c.font_style != .normal, .monospace = mono, .serif = serif, .families = c.font_family, .lang = c.lang };
 }
 
 // ------------------------------------------------------------- the tree
@@ -3388,7 +3420,7 @@ fn measureWidths(l: *Layout, id: BoxId, contents_only: bool) Error!Widths {
                     word += it.min_w orelse it.w;
                     if (it.kind == .atomic or it.kind == .text) {
                         min = @max(min, word);
-                        if (it.kind == .atomic or (it.kind == .text and !it.no_break and endsWithBreakAfter(it.text))) word = 0;
+                        if (it.kind == .atomic or (it.kind == .text and !it.no_break and (it.break_after or endsWithBreakAfter(it.text)))) word = 0;
                     }
                 },
                 .space => {
@@ -3510,6 +3542,15 @@ const Item = struct {
     no_break: bool = false,
     /// Measuring: an atomic's min-content width (`w` is its max).
     min_w: ?f64 = null,
+    /// A line may break after this text item though no space follows: a
+    /// cluster of a script written without spaces (Thai, Lao, Khmer,
+    /// Myanmar; `textrun.breaksAnywhere`).
+    break_after: bool = false,
+    /// How far a fallback face's ascent and descent reach past the
+    /// font's own (`Fonts.extent`): a line of `line-height: normal`
+    /// grows by them, as browsers include every used face's metrics.
+    grow_above: f64 = 0,
+    grow_below: f64 = 0,
 };
 
 /// Whether a break may occur between two ideographs (each is a word).
@@ -3668,9 +3709,47 @@ fn textItems(l: *Layout, id: BoxId, fonts: Fonts, items: *std.ArrayList(Item), p
             if (j > i + cl and j < text.len and breaksAfter(cp, text[j])) break;
         }
         const word = text[i..j];
-        try items.append(sa(l), .{ .kind = .text, .box = id, .text = word, .w = fonts.advance(font, word), .h = m.ascent + m.descent, .baseline = m.ascent, .no_break = no_break });
+        try wordItems(l, id, fonts, font, m, word, no_break, items);
         prev_space.* = false;
         i = j;
+    }
+}
+
+/// The items of one word (text between spaces): one item, or — for a
+/// word with text of a script written without spaces (Thai, Lao, Khmer,
+/// Myanmar) — one item per cluster, each a break opportunity after it
+/// (UAX #14's class SA without a dictionary: a line breaks between
+/// clusters rather than overflowing; never inside one). Each item is
+/// measured alone, as paint draws it.
+fn wordItems(l: *Layout, id: BoxId, fonts: Fonts, font: Font, m: FontMetrics, word: []const u8, no_break: bool, items: *std.ArrayList(Item)) Error!void {
+    const ext = fonts.extent(font, word);
+    const base: Item = .{ .kind = .text, .box = id, .text = word, .h = m.ascent + m.descent, .baseline = m.ascent, .no_break = no_break, .grow_above = @max(0, ext.ascent - m.ascent), .grow_below = @max(0, ext.descent - m.descent) };
+    if (no_break or !textrun.hasBreakAnywhere(word)) {
+        var it = base;
+        it.w = fonts.advance(font, word);
+        return items.append(sa(l), it);
+    }
+    var buf: [257]textrun.Stop = undefined;
+    var start: usize = 0;
+    while (start < word.len) {
+        // A word longer than the stop buffer is taken a piece at a time,
+        // each cut at a cluster (`safeCut`).
+        const end = textrun.safeCut(word, start, buf.len - 1);
+        const piece = word[start..end];
+        const st = fonts.stops(font, piece, &buf);
+        var k: usize = 0;
+        while (k + 1 < st.list.len) : (k += 1) {
+            const a = st.list[k].at;
+            const b = st.list[k + 1].at;
+            var it = base;
+            it.text = piece[a..b];
+            it.w = fonts.advance(font, it.text);
+            // Between two clusters of such a script (Latin letters in the
+            // same word stay together, and so does the word's end).
+            it.break_after = k + 2 < st.list.len and textrun.hasBreakAnywhere(it.text) and textrun.hasBreakAnywhere(piece[b..st.list[k + 2].at]);
+            try items.append(sa(l), it);
+        }
+        start = end;
     }
 }
 
@@ -4078,7 +4157,7 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
             try pending.append(sa(l), .{ .item = it, .x = x, .item_index_after = consumed + 1 });
             x += it.w;
             if (it.kind == .space and !it.no_break) last_break = pending.items.len - 1;
-            if (it.kind == .text and !it.no_break and (endsWithCjk(it.text) or endsWithBreakAfter(it.text))) last_break = pending.items.len - 1;
+            if (it.kind == .text and !it.no_break and (it.break_after or endsWithCjk(it.text) or endsWithBreakAfter(it.text))) last_break = pending.items.len - 1;
             if (it.kind == .atomic and atomicWraps(l, it.box)) last_break = pending.items.len - 1;
             if (it.kind == .inline_open) try line_open.append(sa(l), it.box);
             if (it.kind == .inline_close) {
@@ -4152,8 +4231,13 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
                     // A fragment sits `shift` above the baseline (placed
                     // below at baseline - shift - its own ascent).
                     const shift = baselineShift(ib.style, it.h, it.baseline);
-                    above = @max(above, it.baseline + half + shift);
-                    below = @max(below, (it.h - it.baseline) + half - shift);
+                    // `line-height: normal` holds every face the text is
+                    // set in: a fallback face taller than the font's own
+                    // grows the line by what it adds (CSS Inline 3's
+                    // "normal" uses each used font's metrics; Chrome).
+                    const grow = ib.style.line_height == .normal;
+                    above = @max(above, it.baseline + half + shift + if (grow) it.grow_above else 0);
+                    below = @max(below, (it.h - it.baseline) + half - shift + if (grow) it.grow_below else 0);
                 },
                 .atomic => {
                     const va = ib.style.vertical_align;

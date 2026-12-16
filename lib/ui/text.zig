@@ -5,6 +5,7 @@
 //! Emacs control codes — to these; the editor and its tests know only what
 //! the user meant.
 const std = @import("std");
+const textrun = @import("../textrun.zig");
 
 pub const Command = union(enum) {
     /// One printable ASCII character.
@@ -38,6 +39,15 @@ pub const Command = union(enum) {
     yank,
     undo,
     redo,
+};
+
+/// Where a caret may rest in a field's text: the cluster stops of the
+/// text as its face shapes it (`textrun.Stop`), from whoever draws the
+/// field (`Typeface.clusters`, the web engine's fonts). Without one an
+/// editor steps a code point at a time.
+pub const Clusters = struct {
+    ctx: *anyopaque,
+    stops: *const fn (ctx: *anyopaque, text: []const u8, out: []textrun.Stop) []const textrun.Stop,
 };
 
 /// The chrome's fields: a name, a search, a passphrase.
@@ -76,6 +86,12 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
         /// breaks, and `paste("\n")` is how a newline is typed. A
         /// single-line field flattens them to spaces.
         multiline: bool = false,
+        /// The face's cluster stops: arrows, Delete and word motion step
+        /// a cluster (a Devanagari syllable, a letter and its marks);
+        /// Backspace takes the last code point of the cluster before the
+        /// caret (a vowel sign typed by mistake goes, the consonant
+        /// stays: Blink's and most platforms' rule). Null: code points.
+        clusters: ?Clusters = null,
 
         undo_items: [depth]Snapshot = undefined,
         redo_items: [depth]Snapshot = undefined,
@@ -164,15 +180,53 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
         pub fn high(self: *const Self) usize {
             return @max(self.cursor, self.anchor);
         }
+        /// The caret stop before `pos`: the previous cluster's start.
         pub fn prev(self: *const Self, pos: usize) usize {
+            return self.step(pos, false);
+        }
+        /// The caret stop after `pos`: the next cluster's start.
+        pub fn next(self: *const Self, pos: usize) usize {
+            return self.step(pos, true);
+        }
+        /// The code point before `pos` (Backspace's unit).
+        pub fn prevCodePoint(self: *const Self, pos: usize) usize {
             var p = pos -| 1;
             while (p > 0 and continuation(self.buf[p])) p -= 1;
             return p;
         }
-        pub fn next(self: *const Self, pos: usize) usize {
+        pub fn nextCodePoint(self: *const Self, pos: usize) usize {
             var p = @min(pos + 1, self.len);
             while (p < self.len and continuation(self.buf[p])) p += 1;
             return p;
+        }
+        /// A cluster step: shape the word around `pos` (clusters never
+        /// span a space; at most `window` bytes each side) and take the
+        /// neighbouring stop. ASCII next to the caret is its own cluster
+        /// (nothing joins it but a combining mark, U+0300 and up), so
+        /// typing English asks the face for nothing.
+        fn step(self: *const Self, pos: usize, forward: bool) usize {
+            const b = self.buf[0..self.len];
+            if (forward) {
+                if (pos >= b.len) return b.len;
+                if (b[pos] < 0x80 and (pos + 1 == b.len or b[pos + 1] < 0x80)) return pos + 1;
+            } else {
+                if (pos == 0) return 0;
+                if (b[pos - 1] < 0x80) return pos - 1;
+            }
+            const c = self.clusters orelse return if (forward) self.nextCodePoint(pos) else self.prevCodePoint(pos);
+            const window = 96;
+            var lo = pos;
+            while (lo > 0 and pos - lo < window and b[lo - 1] != ' ') lo -= 1;
+            while (lo < pos and continuation(b[lo])) lo += 1;
+            var hi = pos;
+            while (hi < b.len and hi - pos < window and b[hi] != ' ') hi += 1;
+            while (hi > pos and hi < b.len and continuation(b[hi])) hi -= 1;
+            if (forward and hi == pos) return self.nextCodePoint(pos);
+            if (!forward and lo == pos) return self.prevCodePoint(pos);
+            var out: [2 * window + 2]textrun.Stop = undefined;
+            const stops: textrun.Stops = .{ .list = c.stops(c.ctx, b[lo..hi], &out) };
+            if (stops.list.len == 0) return if (forward) self.nextCodePoint(pos) else self.prevCodePoint(pos);
+            return lo + if (forward) stops.next(pos - lo) else stops.prev(pos - lo);
         }
         pub fn move(self: *Self, pos: usize, select: bool) void {
             self.typing = false;
@@ -271,7 +325,7 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
                     self.anchor = 0;
                     self.cursor = self.len;
                 },
-                .backspace => self.erase(if (selected) self.low() else self.prev(self.cursor), self.high(), false),
+                .backspace => self.erase(if (selected) self.low() else self.prevCodePoint(self.cursor), self.high(), false),
                 .delete => self.erase(self.low(), if (selected) self.high() else self.next(self.cursor), false),
                 .kill_to_end => self.erase(if (selected) self.low() else self.cursor, if (selected) self.high() else self.len, true),
                 .kill_to_start => self.erase(if (selected) self.low() else 0, self.high(), true),
@@ -404,4 +458,59 @@ test "Alt-D cuts the word after the caret, as the shell's prompt does" {
     try std.testing.expectEqualStrings("one  three", e.buf[0..e.len]);
     e.apply(.yank);
     try std.testing.expectEqualStrings("one two three", e.buf[0..e.len]);
+}
+
+/// A face whose clusters are two non-ASCII code points each (as a
+/// consonant and its vowel sign are), every code point 10 px.
+const PairClusters = struct {
+    fn stops(_: *anyopaque, s: []const u8, out: []textrun.Stop) []textrun.Stop {
+        var n: usize = 0;
+        var at: usize = 0;
+        var cps: usize = 0;
+        var in_pair = false;
+        while (true) {
+            if (!in_pair and n < out.len) {
+                out[n] = .{ .at = @intCast(at), .x = @floatFromInt(cps * 10) };
+                n += 1;
+            }
+            if (at >= s.len) break;
+            const len = std.unicode.utf8ByteSequenceLength(s[at]) catch 1;
+            in_pair = !in_pair and s[at] >= 0x80;
+            at += len;
+            cps += 1;
+        }
+        return out[0..n];
+    }
+    var dummy: u8 = 0;
+    const clusters: Clusters = .{ .ctx = @ptrCast(&dummy), .stops = stops };
+};
+
+test "a caret steps clusters; Backspace takes a code point, Delete a cluster" {
+    var e: Editor = .{ .clusters = PairClusters.clusters };
+    e.seed("aकिमीb"); // a | कि | मी | b
+    e.apply(.home);
+    e.apply(.right);
+    try std.testing.expectEqual(@as(usize, 1), e.cursor);
+    e.apply(.right);
+    try std.testing.expectEqual(@as(usize, 7), e.cursor); // over कि whole
+    e.apply(.right);
+    try std.testing.expectEqual(@as(usize, 13), e.cursor);
+    e.apply(.left);
+    try std.testing.expectEqual(@as(usize, 7), e.cursor);
+    e.apply(.select_right);
+    try std.testing.expectEqual(@as(usize, 13), e.high());
+    e.apply(.right);
+    // Backspace after मी removes the vowel sign alone.
+    e.apply(.backspace);
+    try std.testing.expectEqualStrings("aकिमb", e.buf[0..e.len]);
+    // Delete before कि removes the cluster.
+    e.apply(.home);
+    e.apply(.right);
+    e.apply(.delete);
+    try std.testing.expectEqualStrings("aमb", e.buf[0..e.len]);
+    // Without clusters, code points as before.
+    var p: Editor = .{};
+    p.seed("कि");
+    p.apply(.left);
+    try std.testing.expectEqual(@as(usize, 3), p.cursor);
 }

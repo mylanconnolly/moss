@@ -13,6 +13,19 @@ const layout = @import("layout.zig");
 const style = @import("style.zig");
 const color = @import("color.zig");
 const cull = @import("cull.zig");
+const textrun = @import("../textrun.zig");
+
+/// A field's value is shaped for its caret and selection up to this
+/// many bytes (`fieldCut`); past it the caret is drawn at the end.
+pub const field_stops = 1025;
+
+/// Where a field's value is cut for its stops: at most `field_stops - 1`
+/// bytes, at a code point.
+pub fn fieldCut(value: []const u8) usize {
+    var i = @min(value.len, field_stops - 1);
+    while (i > 0 and i < value.len and value[i] & 0xc0 == 0x80) i -= 1;
+    return i;
+}
 
 const Layout = layout.Layout;
 const Box = layout.Box;
@@ -1481,10 +1494,14 @@ const Painter = struct {
         const inner_h = m.ascent + m.descent;
         const baseline = if (kind == .textarea) cy + m.ascent else cy + (ch - inner_h) / 2 + m.ascent;
         const tx = if (kind == .button) cx + @max(0, (cw - p.l.fonts.advance(font, value)) / 2) else cx - (if (caret) |c| c.shift else 0);
+        // Caret and selection x from the value's cluster stops (its
+        // shaping as drawn), not prefixes shaped alone.
+        var stop_buf: [field_stops]textrun.Stop = undefined;
+        const stops: textrun.Stops = if (caret != null) p.l.fonts.stops(font, value[0..fieldCut(value)], &stop_buf) else .{ .list = &.{} };
         if (caret) |c| {
             const lo = @min(c.lo, value.len);
             const hi = @min(c.hi, value.len);
-            if (hi > lo) q.fill(tx + p.l.fonts.advance(font, value[0..lo]), baseline - m.ascent, p.l.fonts.advance(font, value[lo..hi]), inner_h, c.color);
+            if (hi > lo) q.fill(tx + stops.x(lo), baseline - m.ascent, stops.x(hi) - stops.x(lo), inner_h, c.color);
         }
         // An empty field shows its placeholder, greyed.
         if (value.len == 0 and (kind == .text or kind == .textarea or kind == .password)) if (doc.getAttr(node, "placeholder")) |ph| {
@@ -1495,7 +1512,7 @@ const Painter = struct {
         // The caret: a bar the text's height and colour, one pixel at
         // 16 px, wider as the font grows (a zoomed page keeps its look).
         if (caret) |c| if (c.shown) {
-            const at = tx + p.l.fonts.advance(font, value[0..@min(c.cursor, value.len)]);
+            const at = tx + stops.x(@min(c.cursor, value.len));
             q.fill(at, baseline - m.ascent, @max(1, @round(st.font_size / 14)), inner_h, st.color.word());
         };
     }

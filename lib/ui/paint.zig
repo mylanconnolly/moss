@@ -17,6 +17,7 @@ const text = @import("text.zig");
 const tabs = @import("tabs.zig");
 const flow = @import("flow.zig");
 const palette = @import("palette.zig");
+const textrun = @import("../textrun.zig");
 
 pub const Brush = struct {
     canvas: *const Canvas,
@@ -156,27 +157,62 @@ pub fn field(b: Brush, r: Rect, ed: anytype, style: FieldStyle) void {
     const room = fieldRoom(r.w);
     var dots: [@TypeOf(ed.*).capacity]u8 = @splat('*');
     const shown: []const u8 = if (style.secret) dots[0..ed.len] else ed.buf[0..ed.len];
+    // Positions come from the text shaped from `first` (a cluster stop):
+    // the caret, the selection's edges and the visible end are stops on
+    // that one shaping, never widths of prefixes shaped alone.
+    var st: [field_window + 1]textrun.Stop = undefined;
     ed.first = @min(ed.first, ed.cursor);
-    while (ed.first < ed.cursor and b.width(shown[ed.first..ed.cursor]) > room) ed.first = ed.next(ed.first);
-    var last = ed.first;
-    while (last < ed.len) {
-        const next = ed.next(last);
-        if (b.width(shown[ed.first..next]) > room) break;
-        last = next;
+    if (ed.cursor - ed.first > field_window / 2) ed.first = codePointAt(shown, ed.cursor - field_window / 2);
+    var stops = fieldStops(b, shown, ed.first, &st);
+    if (stops.x(ed.cursor - ed.first) > @as(f32, @floatFromInt(room))) {
+        // Scroll: the first stop from which the caret fits.
+        const need = stops.x(ed.cursor - ed.first) - @as(f32, @floatFromInt(room));
+        var k: usize = 0;
+        while (k < stops.list.len and stops.list[k].x < need) k += 1;
+        if (k < stops.list.len) ed.first += stops.list[k].at;
+        stops = fieldStops(b, shown, ed.first, &st);
     }
+    var last = ed.first + stops.fit(@floatFromInt(room));
+    // The window's own end is a cut, not a stop, unless it is the text's.
+    if (last < ed.len and last == windowEnd(shown, ed.first)) last = ed.first + stops.prev(last - ed.first);
     const x = r.x + field_inset + (if (ed.first == 0 and last == ed.len) fieldShift(b, r.w, shown, style.end) else 0);
     const y = r.y + (r.h -| b.line()) / 2;
-    const lo = @max(ed.first, ed.low());
-    const hi = @min(last, ed.high());
+    const lo = ed.first + stops.floor(@max(ed.first, ed.low()) - ed.first);
+    const hi = ed.first + stops.floor(@min(last, ed.high()) - ed.first);
+    const xAt = struct {
+        fn f(s: textrun.Stops, first: usize, at: usize) usize {
+            return @intFromFloat(@round(s.x(at - first)));
+        }
+    }.f;
     if (focused and hi > lo) {
-        const sx = x + b.width(shown[ed.first..lo]);
-        const sw = b.width(shown[lo..hi]);
+        const sx = x + xAt(stops, ed.first, lo);
+        const sw = xAt(stops, ed.first, hi) - xAt(stops, ed.first, lo);
         b.canvas.fillRect(sx, y, sw, b.line(), p.primary);
         b.face.draw(b.canvas, x, y, .ui, shown[ed.first..lo], p.text, p.field_bg);
         b.face.draw(b.canvas, sx, y, .ui, shown[lo..hi], p.primary_ink, p.primary);
         b.face.draw(b.canvas, sx + sw, y, .ui, shown[hi..last], p.text, p.field_bg);
     } else b.face.draw(b.canvas, x, y, .ui, shown[ed.first..last], ink, bg);
-    if (focused) b.canvas.fillRect(x + b.width(shown[ed.first..ed.cursor]), y, 2, b.line(), p.focus);
+    if (focused) b.canvas.fillRect(x + xAt(stops, ed.first, ed.cursor), y, 2, b.line(), p.focus);
+}
+
+/// How much of a field's text from its first shown byte is shaped for
+/// positions: more than a field shows (256 bytes is 30-odd px a byte at
+/// the narrowest; a field is a few hundred px).
+pub const field_window = 256;
+
+fn codePointAt(s: []const u8, at: usize) usize {
+    var i = @min(at, s.len);
+    while (i > 0 and i < s.len and s[i] & 0xc0 == 0x80) i -= 1;
+    return i;
+}
+
+fn windowEnd(shown: []const u8, first: usize) usize {
+    return codePointAt(shown, @min(shown.len, first + field_window));
+}
+
+/// The cluster stops of a field's text from `first` (window bytes).
+pub fn fieldStops(b: Brush, shown: []const u8, first: usize, out: []textrun.Stop) textrun.Stops {
+    return b.face.stops(.ui, shown[first..windowEnd(shown, first)], out);
 }
 
 // --------------------------------------------------------------- toggle
@@ -765,13 +801,16 @@ pub fn chart(b: Brush, r: Rect, title: []const u8, caption: []const u8, samples:
 
 // ------------------------------------------------------------ wrapped text
 
+const wrap_window = 384;
+
 /// Break `text` into lines no wider than `width`: at newlines, else at
-/// the last space that fits, else inside a word on a UTF-8 boundary (a
-/// word longer than the line). Each line found is written to `out`;
-/// returns how many (capped at `out.len`). The search is a binary one
-/// over measured prefixes, so a long paragraph costs logarithmically
-/// many measurements per line — a measurement is a font-service round
-/// trip in the frame.
+/// the last space that fits, else (a word longer than the line, or Thai,
+/// Lao, Khmer, Myanmar, written without spaces) at the last cluster that
+/// fits — never inside a cluster. Each line found is written to `out`;
+/// returns how many (capped at `out.len`). A line too long costs two
+/// measurements (its width, its cluster stops: each a font-service round
+/// trip in the frame), not a search over measured prefixes, which shaped
+/// differently from the whole line.
 pub fn wrapText(b: Brush, s: []const u8, width: usize, out: [][]const u8) usize {
     var n: usize = 0;
     var start: usize = 0;
@@ -779,17 +818,15 @@ pub fn wrapText(b: Brush, s: []const u8, width: usize, out: [][]const u8) usize 
         const line_end = if (std.mem.indexOfScalarPos(u8, s, start, '\n')) |at| at else s.len;
         var end = line_end;
         if (b.width(s[start..end]) > width) {
-            var lo = start;
-            var hi = end;
-            while (lo < hi) {
-                var mid = lo + (hi - lo + 1) / 2;
-                while (mid < line_end and s[mid] & 0xc0 == 0x80) mid += 1;
-                if (b.width(s[start..mid]) <= width) lo = mid else {
-                    hi = mid - 1;
-                    while (hi > start and s[hi] & 0xc0 == 0x80) hi -= 1;
-                }
-            }
-            end = lo;
+            // The longest run of whole clusters that fits, from the line
+            // shaped whole (a window of it: a line is far shorter).
+            var st: [wrap_window + 1]textrun.Stop = undefined;
+            var cut = @min(line_end, start + wrap_window);
+            while (cut > start and cut < line_end and s[cut] & 0xc0 == 0x80) cut -= 1;
+            const stops = b.face.stops(.ui, s[start..cut], &st);
+            end = start + stops.fit(@floatFromInt(width));
+            if (end == cut and cut < line_end) end = start + stops.prev(cut - start);
+            if (end == start) end = start + stops.next(0);
             if (end == start) end = @min(line_end, start + (std.unicode.utf8ByteSequenceLength(s[start]) catch 1));
             if (end < line_end) {
                 if (std.mem.lastIndexOfScalar(u8, s[start..end], ' ')) |at| if (at > 0) {

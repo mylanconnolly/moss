@@ -4,10 +4,12 @@
 <meta charset="utf-8">
 <title>moss fixture: scripts</title>
 <style>
-  /* The world's scripts the first stage draws (2026-12-15): each in its
-     own face, picked by script, on lines as tall as the Latin ones. One
-     Hebrew word, which waits for the bidirectional algorithm, is boxes:
-     the page's log line names it and nothing else. */
+  /* The world's scripts (2026-12-15): each in its own face, picked by
+     script, the ones that need it shaped by the OpenType shaper — one
+     line each with its hard cases (each in a span, so a comparison has its width: conjuncts, reph, split and pre-base
+     vowels, stacked marks, medials). One Hebrew word, which waits for
+     the bidirectional algorithm, is boxes: the page's log line names it
+     and nothing else. */
   body { margin: 8px; background: #ffffff; color: #1a1a1a; font: 18px sans-serif; }
   p { margin: 4px 0; }
   .ink { color: #2244aa; }
@@ -15,14 +17,33 @@
 </head>
 <body>
 <h1>Scripts</h1>
-<p lang="ko" class="ink">한국어 위키백과에 오신 것을 환영합니다</p>
-<p lang="hy" class="ink">Հայերեն Վիքիպեդիա՝ ազատ հանրագիտարան</p>
-<p lang="ka" class="ink">ქართული ვიკიპედია — თავისუფალი ენციკლოპედია</p>
-<p lang="am" class="ink">አማርኛ ውክፔዲያ ነፃ መዝገበ ዕውቀት</p>
-<p lang="zgh" class="ink">ⵜⴰⵎⴰⵣⵉⵖⵜ ⵜⴰⵏⴰⵡⴰⵢⵜ</p>
-<p lang="sat" class="ink">ᱥᱟᱱᱛᱟᱲᱤ ᱣᱤᱠᱤᱯᱤᱰᱤᱭᱟ</p>
-<p lang="th" class="ink">ภาษาไทย วิกิพีเดีย สารานุกรมเสรี</p>
-<p lang="ee" class="ink">Eʋegbe · Fɔ̀ngbè · Tshivenḓa · Ɔbɛ</p>
-<p>Latin, Ελληνικά, Русский and 中文 as before; <span lang="he">עברית</span> waits for stage 2.</p>
+<p lang="ko" class="ink"><span>한국어 위키백과에 오신 것을 환영합니다</span></p>
+<p lang="hy" class="ink"><span>Հայերեն Վիքիպեդիա՝ ազատ հանրագիտարան</span></p>
+<p lang="ka" class="ink"><span>ქართული ვიკიპედია — თავისუფალი ენციკლოპედია</span></p>
+<p lang="am" class="ink"><span>አማርኛ ውክፔዲያ ነፃ መዝገበ ዕውቀት</span></p>
+<p lang="zgh" class="ink"><span>ⵜⴰⵎⴰⵣⵉⵖⵜ ⵜⴰⵏⴰⵡⴰⵢⵜ</span></p>
+<p lang="sat" class="ink"><span>ᱥᱟᱱᱛᱟᱲᱤ ᱣᱤᱠᱤᱯᱤᱰᱤᱭᱟ</span></p>
+<p lang="th" class="ink"><span>ภาษาไทย วิกิพีเดีย น้ำ ที่นี่ ปั้น กำลัง</span></p>
+<p lang="lo" class="ink"><span>ພາສາລາວ ວິກິພີເດຍ ນ້ຳ ຄໍາ</span></p>
+<p lang="hi" class="ink"><span>हिन्दी विकिपीडिया क्षत्रिय र्कि द्ध श्री</span></p>
+<p lang="mr" class="ink"><span>मराठी विकिपीडिया झाला ल</span></p>
+<p lang="ne" class="ink"><span>नेपाली विकिपिडिया</span></p>
+<p lang="sa" class="ink"><span>संस्कृतम् विकिपीडिया</span></p>
+<p lang="bn" class="ink"><span>বাংলা উইকিপিডিয়া কৌ র্ক</span></p>
+<p lang="as" class="ink"><span>অসমীয়া ৱিকিপিডিয়া</span></p>
+<p lang="pa" class="ink"><span>ਪੰਜਾਬੀ ਵਿਕੀਪੀਡੀਆ</span></p>
+<p lang="gu" class="ink"><span>ગુજરાતી વિકિપીડિયા</span></p>
+<p lang="or" class="ink"><span>ଓଡ଼ିଆ ଉଇକିପିଡ଼ିଆ କୌ</span></p>
+<p lang="ta" class="ink"><span>தமிழ் விக்கிப்பீடியா கொ கோ</span></p>
+<p lang="te" class="ink"><span>తెలుగు వికీపీడియా క్ష</span></p>
+<p lang="kn" class="ink"><span>ಕನ್ನಡ ವಿಕಿಪೀಡಿಯ ರ್ಕ</span></p>
+<p lang="ml" class="ink"><span>മലയാളം വിക്കിപീഡിയ കൊ</span></p>
+<p lang="si" class="ink"><span>සිංහල විකිපීඩියා ශ්‍රී</span></p>
+<p lang="mni" class="ink"><span>ꯃꯤꯇꯩ ꯂꯣꯟ ꯋꯤꯀꯤꯄꯦꯗꯤꯌꯥ</span></p>
+<p lang="km" class="ink"><span>ភាសាខ្មែរ វិគីភីឌា ស្ត្រី</span></p>
+<p lang="my" class="ink"><span>မြန်မာဘာသာ ဝီကီပီးဒီးယား ကြွ</span></p>
+<p lang="shn" class="ink"><span>လိၵ်ႈတႆး ဝီႇၶီႇ</span></p>
+<p lang="ee" class="ink"><span>Eʋegbe · Fɔ̀ngbè · Tshivenḓa · Ɔbɛ · e&#x301; n&#x303; a&#x300;&#x323;</span></p>
+<p>Latin, Ελληνικά, Русский and 中文 as before; <span lang="he">עברית</span> waits for the right-to-left stage.</p>
 </body>
 </html>

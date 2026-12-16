@@ -12,9 +12,15 @@
 //! is not built yet (`script.renders`). Invisible format characters
 //! (direction marks, joiners, the soft hyphen) take no room and draw
 //! nothing. Glyphs are rasterized by `lib/font` into a bounded cache
-//! over a buffer the caller owns. Line metrics are the chosen face's
-//! alone: a fallback face sets its glyphs on the same baseline at the
-//! same size, so a line of Latin and Hangul is as tall as one of Latin.
+//! over a buffer the caller owns. A run that needs the OpenType shaper
+//! (the Brahmic scripts, Thai, a letter with a combining mark) is shaped
+//! by a `textrun.Shaper` made the first time one does, from memory the
+//! caller hands over then (`shaper_block`), which also caches shaped
+//! runs: layout measures and paint draws the same words again and again.
+//! Line metrics are the chosen face's (`metrics`); a fallback face sets
+//! its glyphs on the same baseline at the same size, and says how far
+//! its own ascent and descent reach (`extent`), which a line of
+//! `line-height: normal` grows to hold, as browsers do.
 const std = @import("std");
 const font = @import("../font.zig");
 const ui = @import("../ui.zig");
@@ -64,7 +70,16 @@ pub const FaceFonts = struct {
     /// Where a run is shaped (a field: 6 KB of `undefined` on the stack
     /// is a 6 KB fill per measure in a safe build, ten times the old
     /// cost of measuring a number).
-    shape_buf: [max_seg]shape.Glyph = undefined,
+    /// Twice a segment: a shaped run can have more glyphs than bytes (a
+    /// split vowel, a dotted circle).
+    shape_buf: [2 * max_seg]shape.Glyph = undefined,
+    /// Hands over `len` bytes (8-aligned) for the shaper, once, the first
+    /// time a run needs it; null keeps such runs unshaped (`simple`). The
+    /// page domain maps fresh memory then, so a page in Latin pays
+    /// nothing for the shaper.
+    shaper_block: ?*const fn (len: usize) ?[]u8 = null,
+    shaper: shape.Shaper = undefined,
+    shaper_state: enum { unasked, ready, refused } = .unasked,
 
     pub const WebFace = struct { name: [64]u8, name_len: usize, face: font.Font, used: bool = false };
     const Entry = struct { key: u64, glyph: font.Glyph };
@@ -105,6 +120,7 @@ pub const FaceFonts = struct {
     pub fn setSystem(self: *FaceFonts, slot: usize, face: ?font.Font) void {
         self.system[slot] = face;
         self.dropCache();
+        if (self.shaper_state == .ready) self.shaper.clear();
     }
 
     /// Add a fetched face under its family name.
@@ -126,6 +142,26 @@ pub const FaceFonts = struct {
         if (self.n_web == 0) return;
         self.n_web = 0;
         self.dropCache();
+        // Shaped runs are keyed by face index, and these indices are
+        // the next page's faces.
+        if (self.shaper_state == .ready) self.shaper.clear();
+    }
+
+    /// The shaper, made on first use (null when the caller gave no
+    /// memory for it, or could not).
+    fn shaperOf(self: *FaceFonts) ?*shape.Shaper {
+        switch (self.shaper_state) {
+            .ready => return &self.shaper,
+            .refused => return null,
+            .unasked => {
+                self.shaper_state = .refused;
+                const get = self.shaper_block orelse return null;
+                const block = get(shape.Shaper.bytesFor(.web)) orelse return null;
+                self.shaper = shape.Shaper.init(block, .web);
+                self.shaper_state = .ready;
+                return &self.shaper;
+            },
+        }
     }
 
     pub fn dropCache(self: *FaceFonts) void {
@@ -140,7 +176,7 @@ pub const FaceFonts = struct {
         return .{ .ctx = @ptrCast(self), .vtable = &vtable };
     }
 
-    const vtable: layout.Fonts.VTable = .{ .advance = adv, .metrics = met, .draw = draw };
+    const vtable: layout.Fonts.VTable = .{ .advance = adv, .metrics = met, .draw = draw, .stops = stopsOf, .extent = extent };
 
     fn primary(self: *FaceFonts) ?*const font.Font {
         for (&self.system) |*f| if (f.*) |*face| return face;
@@ -216,9 +252,10 @@ pub const FaceFonts = struct {
     const max_seg = 256;
 
     /// Each run of `text` shaped in its face: `each(ctx, face index,
-    /// face, glyphs)` in order, until it says stop. A glyph that is a
-    /// box (id 0) is counted as missing, by the code point it stands for.
-    fn runs(self: *FaceFonts, want: u8, text: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), u8, *const font.Font, []const shape.Glyph) bool) void {
+    /// face, glyphs, the run's first byte in text)` in order, until it
+    /// says stop. A glyph that is a box (id 0) is counted as missing, by
+    /// the code point it stands for.
+    fn runs(self: *FaceFonts, want: u8, lang: []const u8, text: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), u8, *const font.Font, []const shape.Glyph, usize) bool) void {
         const buf = &self.shape_buf;
         // ASCII, the most of what a page measures (a churning page lays
         // out a thousand numbers two hundred times): one run in the
@@ -228,9 +265,9 @@ pub const FaceFonts = struct {
             var at: usize = 0;
             while (at < text.len) {
                 const end = @min(text.len, at + max_seg);
-                const glyphs = shape.simple(face, .{ .text = text[at..end], .script = .latin }, buf) catch return;
-                for (glyphs) |g| if (g.id == 0) self.missing.note(text[at + g.cluster], .latin);
-                if (!each(ctx, want, face, glyphs)) return;
+                const glyphs = shape.simple(face, .{ .text = text[at..end], .script = .latin }, buf);
+                for (glyphs) |g| if (g.glyph_id == 0) self.missing.note(text[at + g.cluster], .latin);
+                if (!each(ctx, want, face, glyphs, at)) return;
                 at = end;
             }
             return;
@@ -240,9 +277,11 @@ pub const FaceFonts = struct {
         while (segs.next()) |seg| {
             const face = self.faceAt(seg.face);
             const sub = text[seg.start..seg.end];
-            const glyphs = shape.shape(face, .{ .text = sub, .script = seg.script }, buf) catch continue;
-            for (glyphs) |g| if (g.id == 0) self.missing.note(script.decode(sub, g.cluster).cp, seg.script);
-            if (!each(ctx, seg.face, face, glyphs)) return;
+            const run: shape.Run = .{ .text = sub, .script = seg.script, .lang = lang };
+            const sh = if (script.renders(seg.script) and shape.needsShaper(seg.script, sub)) self.shaperOf() else null;
+            const glyphs = shape.shape(sh, face, seg.face, run, buf);
+            for (glyphs) |g| if (g.glyph_id == 0) self.missing.note(script.decode(sub, g.cluster).cp, seg.script);
+            if (!each(ctx, seg.face, face, glyphs, seg.start)) return;
         }
     }
 
@@ -264,7 +303,7 @@ pub const FaceFonts = struct {
     }
 
     const Measure = struct { size: f64, bold: f64, total: f64 = 0 };
-    fn measureRun(m: *Measure, _: u8, face: *const font.Font, glyphs: []const shape.Glyph) bool {
+    fn measureRun(m: *Measure, _: u8, face: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
         const scale = scaleOf(face, m.size);
         for (glyphs) |g| {
             m.total += @as(f64, @floatFromInt(g.x_advance)) * scale;
@@ -277,8 +316,49 @@ pub const FaceFonts = struct {
     fn adv(ctx: *anyopaque, f: layout.Font, text: []const u8) f64 {
         const self: *FaceFonts = @ptrCast(@alignCast(ctx));
         var m: Measure = .{ .size = f.size, .bold = emboldening(f) };
-        self.runs(self.chosen(f), text, &m, measureRun);
+        self.runs(self.chosen(f), f.lang, text, &m, measureRun);
         return m.total;
+    }
+
+    const StopPen = struct { size: f64, bold: f64, pen: f32 = 0, out: []shape.Stop, n: usize = 0 };
+    fn stopRun(p: *StopPen, _: u8, face: *const font.Font, glyphs: []const shape.Glyph, base: usize) bool {
+        p.pen = shape.appendStops(glyphs, base, p.pen, @floatCast(scaleOf(face, p.size)), @floatCast(p.bold), p.out, &p.n);
+        return true;
+    }
+
+    /// The cluster stops of `text` (`textrun.Stops`): where each cluster
+    /// begins along the whole text as shaped, and its end.
+    fn stopsOf(ctx: *anyopaque, f: layout.Font, text: []const u8, out: []shape.Stop) []shape.Stop {
+        const self: *FaceFonts = @ptrCast(@alignCast(ctx));
+        if (out.len < 2) return out[0..0];
+        // Stop 0 is always {0, 0} (an invisible first code point draws
+        // nothing, so no glyph would say so).
+        out[0] = .{ .at = 0, .x = 0 };
+        var p: StopPen = .{ .size = f.size, .bold = emboldening(f), .out = out[0 .. out.len - 1], .n = 1 };
+        self.runs(self.chosen(f), f.lang, text, &p, stopRun);
+        out[p.n] = .{ .at = @intCast(text.len), .x = p.pen };
+        return out[0 .. p.n + @intFromBool(text.len > 0)];
+    }
+
+    /// How far the faces `text` is set in reach above and below the
+    /// baseline: the chosen face's metrics, or more where a fallback
+    /// face's ascent or descent is larger (Myanmar's 1.32 em ascent
+    /// beside Plex Sans's 1.025).
+    fn extent(ctx: *anyopaque, f: layout.Font, text: []const u8) layout.FontMetrics {
+        const self: *FaceFonts = @ptrCast(@alignCast(ctx));
+        var m = met(ctx, f);
+        if (isAscii(text)) return m;
+        const want = self.chosen(f);
+        var segs = Segments.init(.{ .self = self, .want = want }, text);
+        segs.max_len = max_seg;
+        while (segs.next()) |seg| {
+            if (seg.face == want) continue;
+            const face = self.faceAt(seg.face);
+            const scale = scaleOf(face, f.size);
+            m.ascent = @max(m.ascent, @round(@as(f64, @floatFromInt(face.ascent)) * scale));
+            m.descent = @max(m.descent, @round(-@as(f64, @floatFromInt(face.descent)) * scale));
+        }
+        return m;
     }
 
     fn met(ctx: *anyopaque, f: layout.Font) layout.FontMetrics {
@@ -327,7 +407,7 @@ pub const FaceFonts = struct {
 
     const Pen = struct { self: *FaceFonts, canvas: *const ui.Canvas, f: layout.Font, pen: f64, baseline: f64, color: u32, bold: f64 };
 
-    fn drawRun(p: *Pen, idx: u8, face: *const font.Font, glyphs: []const shape.Glyph) bool {
+    fn drawRun(p: *Pen, idx: u8, face: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
         const canvas = p.canvas;
         const scale = scaleOf(face, p.f.size);
         const smear: usize = @intFromFloat(p.bold);
@@ -337,8 +417,8 @@ pub const FaceFonts = struct {
             // Past the clip's right edge: the run reads left to right, so
             // nothing after this pen would show (nor needs rasterizing).
             if (p.pen >= @as(f64, @floatFromInt(canvas.clip_x1))) return false;
-            const blank = sg.id != 0 and (sg.id == space or sg.id == nbsp);
-            if (!blank) if (p.self.glyph(idx, sg.id, p.f.size)) |g| {
+            const blank = sg.glyph_id != 0 and (sg.glyph_id == space or sg.glyph_id == nbsp);
+            if (!blank) if (p.self.glyph(idx, sg.glyph_id, p.f.size)) |g| {
                 const ox = @as(f64, @floatFromInt(sg.x_offset)) * scale;
                 const oy = @as(f64, @floatFromInt(sg.y_offset)) * scale;
                 // Halves round up, never away from zero: a baseline at
@@ -384,7 +464,7 @@ pub const FaceFonts = struct {
         const self: *FaceFonts = @ptrCast(@alignCast(ctx));
         if (f.alpha == 0) return;
         var p: Pen = .{ .self = self, .canvas = canvas, .f = f, .pen = x, .baseline = baseline, .color = color, .bold = emboldening(f) };
-        self.runs(self.chosen(f), text, &p, drawRun);
+        self.runs(self.chosen(f), f.lang, text, &p, drawRun);
     }
 };
 
@@ -488,13 +568,14 @@ fn testLoader(f: script.Face) ?[]const u8 {
     return test_bytes[i];
 }
 
-fn testFaces(heap: []u8) !*FaceFonts {
+pub fn testFaces(heap: []u8) !*FaceFonts {
     const ff = try std.testing.allocator.create(FaceFonts);
     ff.initIn(heap);
     const sans = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "assets/fonts/IBMPlexSans.ttf", std.heap.page_allocator, .limited(4 << 20));
     ff.setSystem(0, try font.Font.parse(sans));
     ff.setSystem(1, try font.Font.parse(@embedFile("../tthint/plexmono.ttf")));
     ff.face_loader = testLoader;
+    ff.shaper_block = testShaperBlock;
     return ff;
 }
 
@@ -548,7 +629,7 @@ test "fonts: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki set in t
     try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.devanagari)] == null);
 }
 
-test "fonts: scripts not shaped yet are boxes, counted, and attach no face" {
+test "fonts: right-to-left scripts are boxes, counted, and attach no face" {
     const heap = try std.testing.allocator.alloc(u8, 2 << 20);
     defer std.testing.allocator.free(heap);
     const ff = try testFaces(heap);
@@ -556,18 +637,20 @@ test "fonts: scripts not shaped yet are boxes, counted, and attach no face" {
     const fs = ff.fonts();
     const f: layout.Font = .{ .size = 16 };
     _ = fs.advance(f, "שלום עולם"); // ש ל ו ם ע: 5 distinct letters
-    _ = fs.advance(f, "मराठी"); // म र ा ठ ी
+    _ = fs.advance(f, "مرحبا"); // م ر ح ب ا
     _ = fs.advance(f, "שלום"); // counted once
+    _ = fs.advance(f, "मराठी"); // shaped now: drawn
     try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.hebrew)] == null);
-    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.devanagari)] == null);
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.arabic)] == null);
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.devanagari)] != null);
     try std.testing.expectEqual(@as(u32, 5 + 5), ff.missing.distinct);
     var buf: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("devanagari 5, hebrew 5", ff.missing.scripts(&buf));
+    try std.testing.expectEqualStrings("arabic 5, hebrew 5", ff.missing.scripts(&buf));
     ff.forgetWebFaces();
     try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
 }
 
-test "fonts: a line of Latin and Hangul is as tall as a line of Latin" {
+test "fonts: a taller fallback face grows a line of line-height normal, not a fixed one" {
     const html = @import("html.zig");
     const style = @import("style.zig");
     const heap = try std.testing.allocator.alloc(u8, 2 << 20);
@@ -577,9 +660,12 @@ test "fonts: a line of Latin and Hangul is as tall as a line of Latin" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var heights: [2]f64 = undefined;
-    var widths: [2]f64 = undefined;
-    for ([_][]const u8{ "<p>Hello world, this is moss</p>", "<p>Hello 한국어, this is moss</p>" }, 0..) |src, k| {
+    // Chrome measured (tools/webref --same-fonts, scripts.html): a line
+    // of Korean in Plex Sans KR (hhea 1.085/0.415 em) is 3 px taller at
+    // 18 px than one of Latin in Plex Sans (1.025/0.275), Myanmar's 15.
+    var heights: [4]f64 = undefined;
+    var widths: [4]f64 = undefined;
+    for ([_][]const u8{ "<p>Hello world, this is moss</p>", "<p>Hello 한국어, this is moss</p>", "<p style='line-height:30px'>Hello world</p>", "<p style='line-height:30px'>Hello 한국어</p>" }, 0..) |src, k| {
         const doc = try html.parse(a, src, .{});
         const env: style.Env = .{ .width = 400, .height = 300 };
         const sheets = try style.collectDocumentSheets(a, doc, env);
@@ -597,7 +683,109 @@ test "fonts: a line of Latin and Hangul is as tall as a line of Latin" {
         }
         try std.testing.expect(found);
     }
-    try std.testing.expectEqual(heights[0], heights[1]);
+    try std.testing.expect(heights[1] > heights[0]);
+    try std.testing.expect(heights[1] - heights[0] < 4.5);
+    try std.testing.expectEqual(heights[2], heights[3]); // a fixed line height holds
     try std.testing.expect(widths[1] > 0);
     try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+}
+
+fn testShaperBlock(len: usize) ?[]u8 {
+    return std.heap.page_allocator.alignedAlloc(u8, .@"16", len) catch null;
+}
+
+fn layOutWith(a: std.mem.Allocator, ff: *FaceFonts, src: []const u8, w: f64) !*layout.Layout {
+    const html = @import("html.zig");
+    const style = @import("style.zig");
+    const doc = try html.parse(a, src, .{});
+    const env: style.Env = .{ .width = w, .height = 300 };
+    const sheets = try style.collectDocumentSheets(a, doc, env);
+    const styles = try a.create(style.Styles);
+    styles.* = try style.compute(a, doc, sheets, env);
+    return layout.layoutDocument(a, doc, styles, ff.fonts(), w, 300);
+}
+
+test "fonts: a shaped word's stops are its clusters, at x along the word as drawn" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    const fs = ff.fonts();
+    const f: layout.Font = .{ .size = 20 };
+    var buf: [64]shape.Stop = undefined;
+    // क्ष | त्रि | य, and the end.
+    const s = fs.stops(f, "क्षत्रिय", &buf);
+    try std.testing.expectEqual(@as(usize, 4), s.list.len);
+    try std.testing.expectEqual(@as(u32, 9), s.list[1].at);
+    try std.testing.expectEqual(@as(u32, 21), s.list[2].at);
+    try std.testing.expectApproxEqAbs(fs.advance(f, "क्षत्रिय"), s.list[3].x, 0.01);
+    try std.testing.expect(ff.shaper_state == .ready);
+    // A Latin prefix and a shaped word: one list over both runs.
+    const m = fs.stops(f, "ab कि", &buf);
+    try std.testing.expectEqual(@as(usize, 5), m.list.len); // a b ␠ कि end
+    try std.testing.expectEqual(@as(u32, 3), m.list[3].at);
+    // A web field's editor steps those clusters.
+    const Ctx = struct {
+        var fonts_: layout.Fonts = undefined;
+        fn stops(_: *anyopaque, text: []const u8, out: []shape.Stop) []const shape.Stop {
+            return fonts_.stops(.{ .size = 20 }, text, out).list;
+        }
+    };
+    Ctx.fonts_ = fs;
+    var e: ui.text.EditorOf(64) = .{};
+    var dummy: u8 = 0;
+    e.clusters = .{ .ctx = @ptrCast(&dummy), .stops = Ctx.stops };
+    e.seed("क्षत्रिय");
+    e.apply(.left);
+    try std.testing.expectEqual(@as(usize, 21), e.cursor);
+    e.apply(.left);
+    try std.testing.expectEqual(@as(usize, 9), e.cursor);
+    e.apply(.end);
+    e.apply(.backspace); // य goes, a code point
+    try std.testing.expectEqualStrings("क्षत्रि", e.buf[0..e.len]);
+    e.apply(.backspace); // the vowel sign alone
+    try std.testing.expectEqualStrings("क्षत्र", e.buf[0..e.len]);
+}
+
+test "fonts: Thai, Lao, Khmer and Myanmar wrap between clusters; Hindi between words" {
+    const heap = try std.testing.allocator.alloc(u8, 2 << 20);
+    defer std.testing.allocator.free(heap);
+    const ff = try testFaces(heap);
+    defer std.testing.allocator.destroy(ff);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const texts = [_][]const u8{ "ภาษาไทยวิกิพีเดียสารานุกรมเสรีน้ำที่นี่ปั้นกำลัง", "ພາສາລາວວິກິພີເດຍສາລານຸກົມເສລີນ້ຳ", "ភាសាខ្មែរវិគីភីឌាសព្វវចនាធិប្បាយស្ត្រី", "မြန်မာဘာသာဝီကီပီးဒီးယားလွတ်လပ်သောကြွ" };
+    for (texts) |t| {
+        const src = try std.fmt.allocPrint(a, "<body style='margin:0'><p style='margin:0;width:120px;font-size:16px'>{s}</p>", .{t});
+        const l = try layOutWith(a, ff, src, 400);
+        var lines: usize = 0;
+        for (0..l.boxes.len) |bi| {
+            const b = l.boxes.get(bi);
+            for (b.lines.items) |ln| {
+                lines += 1;
+                try std.testing.expect(ln.w <= 120.5);
+            }
+        }
+        try std.testing.expect(lines >= 2);
+        // Never inside a cluster: every line starts at a stop of the whole.
+        var st: [512]shape.Stop = undefined;
+        const whole = ff.fonts().stops(.{ .size = 16 }, t, &st);
+        for (0..l.fragments.len) |fi| {
+            const fr = l.fragments.get(fi);
+            if (fr.kind != .text or fr.text.len == 0) continue;
+            const at = std.mem.indexOf(u8, t, fr.text) orelse continue;
+            try std.testing.expect(whole.isStop(at));
+        }
+    }
+    // Hindi has spaces: its words are not cut.
+    const l = try layOutWith(a, ff, "<body style='margin:0'><p style='margin:0;width:120px;font-size:16px'>हिन्दी विकिपीडिया क्षत्रिय श्री हिन्दी</p>", 400);
+    const words = [_][]const u8{ "हिन्दी", "विकिपीडिया", "क्षत्रिय", "श्री", " " };
+    for (0..l.fragments.len) |fi| {
+        const fr = l.fragments.get(fi);
+        if (fr.kind != .text) continue;
+        var whole_word = false;
+        for (words) |w| whole_word = whole_word or std.mem.eql(u8, w, fr.text);
+        try std.testing.expect(whole_word);
+    }
 }

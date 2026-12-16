@@ -2695,8 +2695,8 @@ pub const FontGlyph = extern struct {
     atlas_y: u16,
     w: u16,
     h: u16,
-    left: i16, // bitmap left edge, from the pen
-    top: i16, // bitmap top edge from the baseline (negative = above)
+    left: i16, // bitmap left edge, from the pen (the glyph's own x offset in it, so `pen_x` is the pen: at a cluster's first glyph, a caret stop)
+    top: i16, // bitmap top edge from the baseline (negative = above; y offset in it)
     cluster: u16 = 0,
     _pad: u16 = 0,
 };

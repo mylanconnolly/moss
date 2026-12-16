@@ -15,8 +15,12 @@
 //! (`lib/script`: Hangul, Armenian, Georgian, Ethiopic… and Droid Sans
 //! Fallback for Han and kana, all under the archive's `assets/scripts/`
 //! and `assets/fallback/`, parsed in place the first time a string needs
-//! one), each run shaped in its face. Line metrics stay the role's
-//! family's: a fallback face draws on the same baseline at the same size.
+//! one), each run shaped in its face — by the OpenType shaper where the
+//! script needs it (`textrun.Shaper`, made the first time a string does,
+//! with its cache of shaped runs). A glyph's `pen_x` is the pen and its
+//! offset is in its bitmap's edges, so a client reads cluster stops from
+//! the run. Line metrics stay the role's family's: a fallback face draws
+//! on the same baseline at the same size.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -212,7 +216,34 @@ const Segments = shape.Segmenter(u8, segPick, segHas);
 /// buffer), and its runs' glyphs: statics, not stack (a safe build fills
 /// `undefined` locals on every request).
 var layout_text: [2048]u8 = undefined;
-var layout_glyphs: [256]shape.Glyph = undefined;
+/// Twice a segment's bytes: a shaped run can have more glyphs than bytes.
+var layout_glyphs: [512]shape.Glyph = undefined;
+
+/// The shaper (scratch and a cache of shaped runs, `textrun.Config.ui`),
+/// made the first time a string needs it from a block mapped then
+/// (`usys.lifeBlock`): a desktop whose text is Latin never maps it.
+var shaper: shape.Shaper = undefined;
+var shaper_state: enum { unasked, ready, refused } = .unasked;
+
+fn shaperOf() ?*shape.Shaper {
+    switch (shaper_state) {
+        .ready => return &shaper,
+        .refused => return null,
+        .unasked => {
+            shaper_state = .refused;
+            const bytes = shape.Shaper.bytesFor(.ui);
+            const block = usys.lifeBlock(bytes) orelse {
+                _ = usys.warn(glog, "fontsvc: no memory for the shaper; complex scripts drawn unshaped");
+                return null;
+            };
+            shaper = shape.Shaper.init(block, .ui);
+            shaper_state = .ready;
+            var b: [96]u8 = undefined;
+            _ = usys.log(glog, std.fmt.bufPrint(&b, "fontsvc: shaper up ({d} KB)", .{bytes >> 10}) catch "fontsvc: shaper up");
+            return &shaper;
+        },
+    }
+}
 
 // The effective font settings: the scale, and per-role base sizes and
 // family names (conf/font.msh, the system settings layer). Every size is
@@ -817,29 +848,33 @@ export fn umain(log_h: u64, chan_h: u64, arg: u64, blob_va: u64, blob_len: u64) 
                 var count: usize = 0;
                 var segs = Segments.init(want, text);
                 const glyphs = &layout_glyphs;
-                segs.max_len = glyphs.len;
+                segs.max_len = glyphs.len / 2;
                 lay: while (nfamilies > 0) {
                     const seg = segs.next() orelse break;
                     const face = faceAt(seg.face);
                     const fscale = @as(f32, @floatFromInt(px_dev)) / @as(f32, @floatFromInt(face.units_per_em));
-                    const shaped = shape.shape(face, .{ .text = text[seg.start..seg.end], .script = seg.script }, glyphs) catch continue;
+                    const sub = text[seg.start..seg.end];
+                    const shp = if (script.renders(seg.script) and shape.needsShaper(seg.script, sub)) shaperOf() else null;
+                    const shaped = shape.shape(shp, face, seg.face, .{ .text = sub, .script = seg.script }, glyphs);
                     for (shaped) |sg| {
                         if ((count + 1) * @sizeOf(shared.FontGlyph) > req_len) break :lay;
                         const adv: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_advance)) * fscale));
-                        const c = ensureGlyph(seg.face, hint, px_dev, sg.id) orelse {
-                            pen += adv;
-                            continue;
-                        };
+                        // `pen_x` is the pen (where the glyph's cluster
+                        // starts: a caret's x); the glyph's own offset
+                        // goes in its bitmap's edges. A glyph the atlas
+                        // has no room for is still in the run (no ink),
+                        // so every cluster has its entry.
                         const ox: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.x_offset)) * fscale));
                         const oy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(sg.y_offset)) * fscale));
+                        const c: Cached = if (ensureGlyph(seg.face, hint, px_dev, sg.glyph_id)) |cc| cc.* else .{};
                         run[count] = .{
-                            .pen_x = pen + ox,
+                            .pen_x = pen,
                             .atlas_x = c.ax,
                             .atlas_y = c.ay,
                             .w = c.w,
                             .h = c.h,
-                            .left = c.left,
-                            .top = @intCast(c.top - oy),
+                            .left = @intCast(@as(i32, c.left) + ox),
+                            .top = @intCast(@as(i32, c.top) - oy),
                             .cluster = @intCast(seg.start + sg.cluster),
                         };
                         pen += adv;
