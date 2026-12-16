@@ -1,0 +1,39 @@
+# N'Ko: the portal's name, words, each tone mark, nasalization with a
+# tone, lajanyalan and dantayalan, digits (right to left), punctuation
+ߒߞߏ
+ߒߞߏ ߞߊ߲ߜߍ
+ߡߊ߲߬ߘߋ߲߬ߞߊ߲
+ߓߊ߯ߙߊ
+ߞߊ߬ߙߊ߲߬ߠߊ
+ߘߎ߰ߢߊ
+ߥߞߌߔߋߘߌߦߊ
+ߊ߲ ߧߋ ߞߊ߬ ߞߊ߲
+# each tone mark on a vowel
+ߊ߫
+ߊ߬
+ߊ߭
+ߊ߮
+ߊ߯
+ߊ߰
+ߊ߱
+ߊ߲
+ߊ߳
+ߞߊ߫ߟߊ߬
+ߓߊ߲߬ߓߊ߲
+# nasalization and a tone mark together
+ߛߊ߲߬
+ߘߐ߲߬
+ߞߊ߲߫
+# lajanyalan (elongation), dantayalan
+ߞߺߊ
+ߛߺߺߊ
+ߞߊ߽
+# digits, punctuation, gbakurunen, currency
+߁߂߃
+߂߀߂߄
+ߒߞߏ߸ ߞߊ߲߹
+ߒߞߏ ߷
+߾ ߿
+# letters alone
+ߊ ߋ ߌ ߍ ߎ ߏ ߐ ߑ
+ߓ ߔ ߕ ߖ ߗ ߘ ߙ ߚ ߛ ߜ ߝ ߞ ߟ ߠ ߡ ߢ ߣ ߤ ߥ ߦ ߧ

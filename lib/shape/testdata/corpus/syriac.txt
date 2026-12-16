@@ -1,0 +1,72 @@
+# Syriac (Aramaic): the portal's name, words, Alaph's forms (fina, fin2,
+# fin3, med2), dalath and rish, the vowel points, seyame, the
+# abbreviation mark
+ܐܬܘܪܝܐ
+ܐܪܡܝܐ
+ܠܫܢܐ ܣܘܪܝܝܐ
+ܫܠܡܐ
+ܐܠܗܐ
+ܡܠܟܐ
+ܟܬܒܐ
+ܥܕܬܐ
+ܒܝܬܐ
+ܢܘܗܪܐ
+# Alaph initial, and final after a letter that joins (fina)
+ܐܒܐ
+ܐܡܐ
+ܫܡܝܐ
+# Alaph final after a letter that does not join (fin2)
+ܘܐ
+ܙܐ
+ܨܐ
+ܐܐ
+ܚܘܐ
+ܐ
+# Alaph final after dalath or rish (fin3)
+ܕܐ
+ܪܐ
+ܓܒܪܐ
+ܡܕܐ
+ܖܐ
+ܯܐ
+# Alaph inside a word (med2)
+ܡܐܢܐ
+ܫܐܠ
+ܒܐܪܐ
+ܟܐܦܐ
+ܡܐܐ
+# dalath and rish
+ܕܪ
+ܕܘܪܐ
+ܪܕܐ
+# lamadh with alaph, taw with alaph
+ܠܐ
+ܬܐ
+ܫܠܐ
+# East Syriac vowels (dots), West Syriac (Greek letters)
+ܫܠܳܡܳܐ
+ܡܰܠܟܳܐ
+ܐܰܒܳܐ
+ܫܠܴܡܴܐ
+ܡܲܠܟܵܐ
+ܟܬ݂ܳܒ݂ܳܐ
+ܒܶܝܬܳܐ
+ܐܺܝܬ݂
+ܢܽܘܗܪܳܐ
+ܡܱܠܰܟ
+# seyame (plural dots), qushshaya
+ܡ̈ܠܟܐ
+ܟܬ̈ܒܐ
+ܒ݁ܝܬܐ
+# the abbreviation mark
+܏ܡܪܢ
+܏ܐ܏ܒ
+ܡܪܝ ܏ܐ
+# punctuation, letters as numbers
+ܐ܀ ܒ܁ ܓ܂
+ܫܢܬ ܐܬܩܥ
+# Sogdian and Persian letters, with tatweel and ZWNJ, ZWJ
+ܡܢ ݍ ݎ ݏ
+ܡـܠ
+ܡ‌ܠ
+ܡ‍

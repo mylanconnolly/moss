@@ -48,3 +48,13 @@ khmer-noto 48
 stress-khmer-noto 160
 myanmar-noto 52
 stress-myanmar-noto 158
+tibetan-noto 82
+stress-tibetan-noto 160
+stress-syloti-noto 160
+syriac-noto 58
+thaana-noto 43
+syloti-noto 35
+nko-noto 32
+nastaliq-noto 20
+nastaliq-ks 20
+nastaliq-plex 20

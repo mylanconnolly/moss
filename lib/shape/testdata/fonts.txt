@@ -2,7 +2,7 @@
 # skip their runs (the test prints which). Faces bundled under
 # assets/fonts/ (byte-identical to the system's) are read from there, so
 # those runs work on any checkout; the rest are not bundled (Noto Sans
-# Hebrew/Arabic/Thai, Noto Naskh and Nastaliq, Plex Devanagari) or differ
+# Hebrew/Arabic/Thai, Noto Naskh Arabic, Plex Devanagari) or differ
 # from the bundled file (IBM Plex Sans), and stay on system paths.
 noto-sans assets/fonts/NotoSans-Regular.ttf
 plex-sans /usr/share/fonts/ibm-plex/IBM-Plex-Sans/fonts/complete/ttf/IBMPlexSans-Regular.ttf
@@ -10,7 +10,7 @@ noto-hebrew /usr/share/fonts/noto/NotoSansHebrew-Regular.ttf
 plex-hebrew assets/fonts/IBMPlexSansHebrew-Regular.ttf
 noto-arabic /usr/share/fonts/noto/NotoSansArabic-Regular.ttf
 noto-naskh /usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf
-noto-nastaliq /usr/share/fonts/noto/NotoNastaliqUrdu-Regular.ttf
+noto-nastaliq assets/fonts/NotoNastaliqUrdu-Regular.ttf
 plex-arabic assets/fonts/IBMPlexSansArabic-Regular.ttf
 noto-devanagari assets/fonts/NotoSansDevanagari-Regular.ttf
 plex-devanagari /usr/share/fonts/ibm-plex/IBM-Plex-Sans-Devanagari/fonts/complete/ttf/IBMPlexSansDevanagari-Regular.ttf
@@ -29,3 +29,8 @@ plex-thai assets/fonts/IBMPlexSansThai-Regular.ttf
 noto-lao assets/fonts/NotoSansLao-Regular.ttf
 noto-khmer assets/fonts/NotoSansKhmer-Regular.ttf
 noto-myanmar assets/fonts/NotoSansMyanmar-Regular.ttf
+noto-tibetan assets/fonts/NotoSerifTibetan-Regular.ttf
+noto-syriac assets/fonts/NotoSansSyriac-Regular.ttf
+noto-thaana assets/fonts/NotoSansThaana-Regular.ttf
+noto-syloti assets/fonts/NotoSansSylotiNagri-Regular.ttf
+noto-nko assets/fonts/NotoSansNKo-Regular.ttf

@@ -81,7 +81,7 @@ test "shape: a fixed buffer of scratchBound + resultBound is enough" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const data = loadFont(a, "/usr/share/fonts/noto/NotoNastaliqUrdu-Regular.ttf") orelse return;
+    const data = loadFont(a, "assets/fonts/NotoNastaliqUrdu-Regular.ttf") orelse return;
     const f = try shape.font.Font.parse(data);
     for ([_][]const u8{ "پ", "پاکستان", "اردو " ** 40 }) |text| {
         const mem = try a.alloc(u8, shape.scratchBound(text.len) + shape.resultBound(text.len));

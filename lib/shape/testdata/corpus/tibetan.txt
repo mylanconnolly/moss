@@ -1,0 +1,96 @@
+# Tibetan and Dzongkha: the portal's names, everyday words, and the hard
+# cases: stacks of superscribed and subjoined letters, several vowel
+# signs on one stack, Sanskrit stacks, marks, punctuation, broken clusters
+བོད་ཡིག
+རྫོང་ཁ
+ཝེ་ཁེ་རིག་མཛོད
+བཀྲ་ཤིས་བདེ་ལེགས།
+ཐུགས་རྗེ་ཆེ།
+སྐད་ཡིག
+ལྷ་ས
+རྒྱལ་ཁབ
+བོད་ཀྱི་སྐད་ཡིག
+འབྲུག་ཡུལ
+ཕྱག་འཚལ་ལོ།
+# superscribed ra, la, sa over subjoined letters
+རྐ
+རྒྱ
+བརྒྱད
+སྒྲ
+བསྒྲུབས
+བསྐྱེད
+སྤྱོད
+ལྡན
+ལྷོ
+སྨྲ
+རྩྭ
+# subjoined ya, ra, la, wa
+ཀྱ
+ཁྲ
+ཟླ
+རླུང
+གྲྭ
+# one vowel sign, two, long vowels
+ཀི
+ཀུ
+ཀེ
+ཀོ
+ཀཻ
+ཀཽ
+ཀྀ
+ཀཱ
+ཀཱི
+ཀཱུ
+ཀཱྀ
+ཀེེ
+ཀོོ
+ཀིུ
+སྒྲིུ
+བསྒྲུབས་ཀཱེ
+# Sanskrit stacks and marks
+ཀྵ
+ཛྙཱ་ན
+ཤྲཱི
+མཎྜལ
+ཧཱུྃ
+ཨོཾ
+ༀ
+ཧཱུྂ
+ཏྟ
+ནྡྲ
+བཛྲ
+# fixed-form ra and the fixed-form subjoined letters
+ཪྐ
+ཀྺ
+ཀྻ
+ཀྼ
+# halanta, visarga, tsa-phru, the yar tshes
+ཀ྄
+ཀཿ
+ཙ༹
+ཀ༾
+# underline marks, astrological signs
+ཀ༵
+ཀ༷
+ཀ༘
+# head marks, tsheg and shad, digits, brackets
+༄༅། །
+ཀ་ཁ་ག།
+༡༢༣༤༥
+༼ཀ༽
+༎
+ཀ༌ཁ
+# broken clusters: a vowel sign alone, a subjoined letter alone, after a
+# space or a tsheg (no dotted circle there), after a vowel or a halanta
+# (one), after the visarga (none: HarfBuzz takes it for a base)
+ི
+ྐ
+ཀ ྐ
+ཀ་ྐ
+ཀིྐ
+ཀ྄ྐ
+ཀ༾ི
+ཿ
+ཀཿྐ
+ཀཿི
+ཀ ཿ

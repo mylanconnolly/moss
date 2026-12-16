@@ -1,0 +1,44 @@
+# Syloti Nagri (Sylheti): the portal's name, words, each vowel sign,
+# dvisvara and anusvara, conjuncts written with hasanta, the alternate
+# hasanta, poetry marks, broken clusters
+ꠍꠤꠟꠐꠤ
+ꠍꠤꠟꠐꠤ ꠘꠣꠉꠞꠤ
+ꠝꠣꠔꠞꠤ
+ꠀꠝꠞꠣ
+ꠛꠣꠋꠟꠣ
+ꠇꠤꠔꠣꠛ
+ꠡꠣꠟꠣꠝ
+ꠞꠣꠎꠣ
+# each vowel sign
+ꠇꠣ
+ꠇꠤ
+ꠇꠥ
+ꠇꠦ
+ꠇꠧ
+# dvisvara, anusvara
+ꠇꠂ
+ꠇꠋ
+ꠇꠣꠋ
+ꠀꠇꠣꠋ
+# hasanta: conjuncts with a visible virama
+ꠇ꠆ꠔ
+ꠡ꠆ꠔ
+ꠘ꠆ꠖ
+ꠝ꠆ꠛꠤ
+ꠇ꠆ꠔꠣ
+ꠡ꠆ꠔꠞꠤ
+ꠇ꠆
+ꠇ꠆ꠔ꠆ꠞ
+# the alternate hasanta
+ꠇ꠬
+ꠇ꠬ꠔ
+# poetry marks
+ꠇꠤꠔꠣꠛ꠨
+꠩ ꠪ ꠫
+# broken: a sign alone, after a space, after another vowel sign
+ꠤ
+ꠥ
+꠆
+ꠇ ꠤ
+ꠇꠤꠤ
+ꠇꠋꠤ

@@ -1,0 +1,26 @@
+# The languages set in Nastaliq beside Urdu: the portal's names, words,
+# their own letters, and Urdu sentences with digits, Latin and punctuation
+# Punjabi (Shahmukhi)
+پنجابی (شاہ مکھی)
+پنجابی
+لہور
+ساڈا
+تہاڈا
+ڳل
+# Saraiki: implosives ٻ ڄ ݙ ڳ
+سرائیکی
+ٻولی
+ڄاݨ
+ݙینہہ
+ڳالھ
+# Kashmiri: ٲ ٳ ۄ ێ and the vowel marks
+كٲشُر
+کٲشُر زَبان
+ژٕ
+سۄن
+# Urdu sentences
+پاکستان کا دارالحکومت اسلام آباد ہے۔
+اردو ۱۹۴۷ء سے قومی زبان ہے۔
+یہ 2024 کی بات ہے۔
+وکی‌پیڈیا (Wikipedia) ایک آزاد دائرۃ المعارف ہے۔
+کیا آپ ٹھیک ہیں؟

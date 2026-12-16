@@ -1,0 +1,50 @@
+# Thaana (Dhivehi): the portal's name, words, each fili on a short and a
+# tall letter, sukun, the Arabic loan letters, digits and punctuation
+ދިވެހިބަސް
+ދިވެހި
+ވިކިޕީޑިއާ
+މާލެ
+ރާއްޖެ
+ދިވެހިރާއްޖެ
+ސަލާމް
+ޝުކުރިއްޔާ
+ކިހިނެއް
+ބަދަލްވުން
+ޙަޤީޤަތް
+ޘާނީ
+# each fili on kaafu
+ކަ
+ކާ
+ކި
+ކީ
+ކު
+ކޫ
+ކެ
+ކޭ
+ކޮ
+ކޯ
+ކް
+# each fili on alifu
+އަ
+އާ
+އި
+އީ
+އު
+އޫ
+އެ
+އޭ
+އޮ
+އޯ
+އް
+# on a tall letter, and the loan letters
+ޅަ
+ޅި
+ޅު
+ޅޫ
+ޘ ޙ ޚ ޛ ޜ ޝ ޞ ޟ ޠ ޡ ޢ ޣ ޤ ޥ ޱ
+# punctuation, digits and Latin inside
+ދިވެހި، ބަސް؟
+2024 ވަނަ އަހަރު
+ދިވެހި (Dhivehi)
+# a fili with no letter
+ަ

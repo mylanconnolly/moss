@@ -50,3 +50,13 @@ khmer-noto noto-khmer Khmr ltr khmer.txt
 stress-khmer-noto noto-khmer Khmr ltr stress-khmer.txt
 myanmar-noto noto-myanmar Mymr ltr myanmar.txt
 stress-myanmar-noto noto-myanmar Mymr ltr stress-myanmar.txt
+tibetan-noto noto-tibetan Tibt ltr tibetan.txt
+stress-tibetan-noto noto-tibetan Tibt ltr stress-tibetan.txt
+stress-syloti-noto noto-syloti Sylo ltr stress-syloti.txt
+syriac-noto noto-syriac Syrc rtl syriac.txt
+thaana-noto noto-thaana Thaa rtl thaana.txt
+syloti-noto noto-syloti Sylo ltr syloti.txt
+nko-noto noto-nko Nkoo rtl nko.txt
+nastaliq-noto noto-nastaliq Arab rtl nastaliq.txt URD_:ur
+nastaliq-ks noto-nastaliq Arab rtl nastaliq.txt KSH_:ks
+nastaliq-plex plex-arabic Arab rtl nastaliq.txt

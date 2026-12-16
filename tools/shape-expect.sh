@@ -18,14 +18,16 @@ grep -v '^#' runs.txt | while read -r name key script dir corpus lang; do
     want=0; for n in $FILTER; do [ "$n" = "$name" ] && want=1; done
     [ $want = 1 ] || continue
   fi
-  font=$(awk -v k="$key" '$1 == k { print $2 }' fonts.txt)
+  shown=$(awk -v k="$key" '$1 == k { print $2 }' fonts.txt)
+  # A relative path is the repository's (assets/fonts/...), as the tests read it.
+  case "$shown" in /*) font="$shown" ;; *) font="../../../$shown" ;; esac
   if [ ! -f "$font" ]; then echo "shape-expect: $name: $font absent; skipped"; continue; fi
   grep -v '^#' "corpus/$corpus" | grep -v '^$' > "$TMP/text"
   LANGARG=""
   if [ -n "$lang" ]; then LANGARG="--language=${lang#*:}"; fi
   hb-shape --no-glyph-names --utf8-clusters --script="$script" --direction="$dir" $LANGARG --text-file="$TMP/text" "$font" > "$TMP/out"
   {
-    echo "# $VERSION: $font $script $dir ${lang:-}"
+    echo "# $VERSION: $shown $script $dir ${lang:-}"
     paste "$TMP/text" "$TMP/out"
   } > "expect/$name.txt"
   echo "shape-expect: $name $(wc -l < "$TMP/text") runs"

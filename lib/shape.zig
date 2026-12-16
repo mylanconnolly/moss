@@ -78,6 +78,7 @@ pub const Script = enum(u32) {
     myanmar = iso("Mymr"),
     khmer = iso("Khmr"),
     meetei_mayek = iso("Mtei"),
+    syloti_nagri = iso("Sylo"),
     han = iso("Hani"),
     hangul = iso("Hang"),
     hiragana = iso("Hira"),
@@ -284,7 +285,7 @@ fn shaperFor(script: Script) ShaperKind {
         .khmer => .khmer,
         .myanmar => .myanmar,
         .thai, .lao => .thai,
-        .sinhala, .meetei_mayek, .tibetan => .use,
+        .sinhala, .meetei_mayek, .tibetan, .syloti_nagri => .use,
         else => .default,
     };
 }
@@ -471,7 +472,14 @@ pub const Shaping = struct {
         _ = s;
         const p = props(g.cp);
         var f: u8 = @intFromEnum(p.gc);
-        g.ccc = shapingCcc(p.ccc);
+        g.ccc = switch (g.cp) {
+            // Tibetan's tsa-phru goes before the vowel signs (it modifies
+            // the consonant), the padma gdan after them; Tai Tham's sakot
+            // after the tone marks (as HarfBuzz orders them).
+            0x0F39 => 127,
+            0x0FC6, 0x1A60 => 254,
+            else => shapingCcc(p.ccc),
+        };
         if (isMarkGc(p.gc)) f |= ot.UF_CONTINUATION;
         if (p.ignorable) {
             f |= ot.UF_IGNORABLE;
@@ -868,6 +876,7 @@ pub const Shaping = struct {
         if (s.zero_marks == .late) s.zeroMarks();
         ot.propagateAttachments(b);
         s.hideIgnorables();
+        if (s.kind == .arabic) arabic.applyStretch(s);
     }
 
     fn zeroMarks(s: *Shaping) void {

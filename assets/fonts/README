@@ -12,7 +12,8 @@ The web's CJK fallback (assets/fallback/): DroidSansFallbackFull.ttf
 The scripts' faces (assets/scripts/ in the archive and the assets tier;
 lib/script.zig's `Face` names each). Each is a Regular face copied
 unmodified from the files the Gentoo packages media-fonts/ibm-plex and
-media-fonts/noto install under /usr/share/fonts/, taken 2026-12-15. Each
+media-fonts/noto install under /usr/share/fonts/, taken 2026-12-15 (the last
+six 2026-12-16). Each
 is under the SIL Open Font License 1.1: its <Family>-OFL.txt beside it
 holds the face's own copyright (name ID 0), licence description (ID 13)
 and licence URL (ID 14) as the font states them, then the licence text.
@@ -47,6 +48,12 @@ NotoSansCanadianAboriginal-Regular.ttf 2.004                Canadian Aboriginal 
 NotoSansGlagolitic-Regular.ttf         2.004                Glagolitic
 NotoSansGothic-Regular.ttf             2.001                Gothic
 NotoSansTaiLe-Regular.ttf              2.002                Tai Le
+NotoSerifTibetan-Regular.ttf           2.103                Tibetan (Tibetan, Dzongkha); no Noto Sans Tibetan is packaged, and a serif face is the conventional one
+NotoSansSyriac-Regular.ttf             3.000                Syriac, Estrangela (the unmarked form and Unicode's reference glyphs; Eastern and Western are regional styles)
+NotoSansThaana-Regular.ttf             3.001                Thaana (Dhivehi)
+NotoSansSylotiNagri-Regular.ttf        2.004                Syloti Nagri (Sylheti)
+NotoSansNKo-Regular.ttf                2.004                N'Ko
+NotoNastaliqUrdu-Regular.ttf           4.000                Arabic in Nastaliq, by language: Urdu, Punjabi (Shahmukhi), Saraiki, Kashmiri
 
 Source paths: ibm-plex/IBM-Plex-Sans-<KR|Arabic|Hebrew|Thai>/fonts/complete/ttf/
 (KR from its unhinted/ directory) and noto/<File>.
