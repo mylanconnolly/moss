@@ -19630,6 +19630,132 @@ shaped run (both directions) before stage 2 makes them wrong:
   segmenting is a cmap lookup per code point per face tried, as before;
   a shaper is not, hence the run cache.
 
+### Fidelity against Chrome, the first list worked down (as built, 2026-12-15)
+
+The harness's first ranked list (ROADMAP "Fidelity against Chrome,
+measured"), worked down in its order of value, each fault reduced to a
+few lines of HTML with a unit test that fails without the fix, and the
+harness run again over every page state after each one. Two lessons
+first, because they changed what the list said.
+
+*A list of causes is a list of symptoms until each is reduced.* Three
+entries were not what they looked like: "a 24 px gap, suspected a grid
+property on a block" was margins collapsing through an empty first
+child (and, at 1920 px, through a grid item); "42 items one column off"
+was not the balancing rule — run with Chrome on moss's faces, every
+list whose items are as tall in both engines is balanced identically,
+and each list that differs holds one item Chrome wraps after an en dash
+and moss did not; "a hidden banner keeps scale(.5)" was the geometry
+dump reporting a transform for an element with no box, which Chrome
+resolves to `none`. Each fix was then a rule, not a guess.
+
+*Fixing one fault uncovers the one it hid.* Generated content made
+Vector's `.mw-body-content::after` clearfix real, and it measured 52 px
+of `noscript` markup drawn as text (with scripting on, `noscript` is not
+rendered); resolving `html, body { height: 100% }` made the document's
+height the root box's 900 px, and the Main Page's last 134 px could
+not be scrolled to until the document became its scrollable overflow;
+the static position of an absolute box, recorded in inline content by
+an item of no width, briefly gave an inline holding only such a box a
+line. Rerunning the harness after every step is what caught each.
+
+**Generated content.** `::before`/`::after` (and the single-colon
+forms) parse to pseudo-classes an element never matches; the cascade
+matches the rules whose subject names one apart (the rule index marks
+them), per element, and computes the generated box's style inheriting
+from its element — only when some rule gives it `content`, and it is
+not `none`/`normal` or `display: none` (`Styles.pseudo`, `pseudoOf`).
+`content` takes strings, `attr()`, `counter()` (the `list-item` ordinal;
+other counters read 0), quotes, an alt text after `/`; `url()` is
+invalid, so the rule is as if unwritten. The box is built first or last
+among the element's children, of its own display, with no node
+(`Box.generated`), its text a text box: it lays out, paints, culls,
+fragments across columns and animates as any box. A hit on it is its
+element's (the hit test walks up past nodeless boxes); find, selection
+and copy pass its text by. `getComputedStyle(el, '::before')` goes
+through a host hook beside the element one. Two costs measured: a
+fresh content list per box made every separator's style unique (285 KB
+of the Main Page's cascade) until content lists were interned like
+family lists — the cascade now grows 74 KB, layout 131 KB (194 boxes;
+a clearfix is one box of 296 B and no text); and a host that copied the
+element styles for an animation frame dropped the generated ones
+(`Styles.dupe`).
+
+**Floats in a formatting-context root.** CSS 2.1 §10.6.7 was applied
+only to a root whose children were blocks; with whitespace between the
+floats the children are inline content (the portal's
+`nav.other-projects`: 0 px for 360). The test is now the layout's own:
+a box is a root exactly when its contents were given a context of their
+own (`bfc.root == id`), so every kind is covered by the callers that
+make one. Behind it: a flex container was not a root to `isBfcRoot`,
+so one holding only whitespace and floats "collapsed through" and put
+its floats in the context outside; and floats counted for nothing in a
+shrink-to-fit width among inline content (the Main Page's float of
+floats was 0 px wide).
+
+**The root.** The root element's margins never collapse (its box is a
+formatting-context root); `overflow` on the root, or else on the body,
+is the viewport's and the element's used value is `visible`
+(`propagatedOverflow`; the portal's `body { overflow-x: hidden }` had
+made body a context that kept main's 40 px margin inside); a
+percentage height resolves against the chain of specified heights up
+to the viewport (`definiteContentH`), not against a parent's laid-out
+height, which a block has only after its children.
+
+**Static position.** An absolute box with both insets of an axis auto
+sits where the flow would have put it: recorded by the layout that
+skipped it, relative to the content box of its flow's box (final by the
+time absolutes are laid out): after the collapsed margins in block
+flow, at the pen in inline flow, and in a flex container as its only
+item would be — justify-content and align-self as a share of the room,
+applied once the box's size is known (Vector's labels, 720–1,229 px off,
+now 3–9 px off: the buttons they centre in differ by that).
+
+**Margins through empty first children.** The parent's collapsed top
+already stands above it; it stayed "above" only for the first child, so
+a paragraph after an empty span had its margin counted twice (8 px low
+beside its float: the "lines return to full width a line early" entry),
+and the bottom margins of empty first children were added again below
+(the 24 px gap). A flex or grid item is a root too (`Box.item`).
+
+**An inline split by blocks** keeps its geometry: its pieces are marked,
+and the blocks hoisted from it count in its rect (`hoistedRect`), as
+Chrome's client rect does (Google's `span#footer`: no box before, now
+within 2 px of Chrome's, the blocks' own text heights).
+
+**Lines.** A line may break after a dash inside a word (UAX #14 BA, B2,
+HY before a non-digit), in layout and in the min-content measure.
+
+**Small ones.** `width: min-content | max-content | fit-content`
+(Vector's dropdowns are `max-content`, absolutely positioned in a narrow
+button: 64 px short as `auto`).
+
+**Measured, before → after** (structural causes; document height
+moss − Chrome; elements differing):
+
+| page state | causes | height diff | differing |
+|---|---|---|---|
+| portal 1900×1000, closed (light, dark; opened-and-closed alike) | 7 → 2 | −41 → −12 px | 407 → 370 |
+| portal, list opened (light, dark) | 7 → 2 | −65 → −12 px | 407 → 370 |
+| portal opened, `--same-fonts` | 8 → 0 | −65 → −12 px | 275 → 129 |
+| Main Page 1920×900 | 16 → 14 | +71 → +15 px | 665 → 629 |
+| Main Page 1920, `--same-fonts` | 8 → 7 | +81 → +25 px | 624 → 541 |
+| Main Page 1000×900 | 13 → 9 | +120 → +8 px | 659 → 561 |
+| Main Page 1000, `--same-fonts` | 7 → 3 | +133 → +21 px | 624 → 495 |
+| Google 1900×900 | 5 → 5 (one box absent → none) | 0 → 0 | 14 → 14 |
+
+The portal's two remaining causes are its language lists, each with one
+item wrapped differently in the default faces (none with
+`--same-fonts`). Main Page memory in the page domain's arenas: cascade
+1,219 → 1,295 KB, layout 4,168 → 4,301 KB.
+
+*Not done, re-ranked in ROADMAP:* the footer icons' width (two
+uncached pictures Chrome replaces with alt text: picture fallback, not
+float layout); Vector's flex rows 6–10 px apart; tables 3 px narrow;
+the rest are text: widths of words in moss's faces wrap lines
+differently (an `hlist` one line more; the portal's lists one item
+taller), which the font work owns.
+
 ## JavaScript
 
 The decision row "JavaScript" (2026-09-24) fixes the shape: `lib/js/` is

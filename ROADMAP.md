@@ -2430,65 +2430,52 @@ not fix, each verified by reading:
   pages …, commit …`) say which of these is the board's next cost.
 
 - **Fidelity against Chrome, measured (2026-12-15; DESIGN, "A
-  reference browser was on the machine all day").** `tools/webref`
-  compares moss's layout with headless Chrome's over the same cached
-  bytes; this is its first ranked list, by size of effect, from the
-  portal (1900×1000; closed, opened, opened-then-closed, light and
+  reference browser was on the machine all day" and "Fidelity against
+  Chrome, the first list worked down").** `tools/webref` compares
+  moss's layout with headless Chrome's over the same cached bytes, on
+  the portal (1900×1000; closed, opened, opened-then-closed, light and
   dark), the Main Page (1920×900, 1000×900) and Google (1900×900).
-  Rerun it after each fix; the list should shrink.
-  1. **Floats inside a new block formatting context are not
-     contained.** An `inline-block` holding floats is 0 px tall (the
-     portal's `nav.other-projects`, 12 floated projects: 0 vs 360),
-     a float holding floats is 0×0 (the Main Page's `#footer-icons`:
-     0×0 vs 423×56, which takes 44 px off `.mw-footer-container`).
-  2. **`::before`/`::after` generated content** (already open below):
-     the clearfix `ul::after` leaves the portal's app badges list 0 px
-     tall (vs 46); 7 `::after` and 4 `::before` on the portal, 106
-     `::after` on the Main Page.
-  3. **Percentage height of `body`**: `html,body{height:100%}` gives
-     `html` 900 and `body` 0 (Chrome 900 both); what depends on it
-     (a full-height flex column) collapses.
-  4. **Margins at the root**: moss collapses `body`'s top margin
-     through `html` (the root's margins never collapse) and keeps
-     `main`'s 40 px margin out of `body` because `body{overflow-x:
-     hidden}` is not propagated to the viewport (it makes `body` a
-     BFC): the portal's whole page sits 36 px higher.
-  5. **Static position of an absolutely positioned box**: Vector's
-     visually-hidden "Save" and "Search" labels (`position:absolute`,
-     `left:auto`) land 720–1230 px left of Chrome's.
-  6. **A 24 px gap in Vector's page container** (`.mw-page-container-
-     inner`, `display:block` in Chrome at 1000 px with `column-gap:
-     24px` and grid areas set): the site notice or the columns start
-     24 px low. Suspected: a grid-only property honoured on a block.
-  7. **Floats and line boxes**: beside a floated thumbnail, moss's
-     lines go full width about one line early (Chrome keeps the float's
-     margin box), so paragraphs wrap differently (seen with
-     `--same-fonts`, where nothing else differs).
-  8. **Multi-column balancing**: the opened language list now has
-     Chrome's columns and container heights; 42 of its items sit one
-     column off (where a column breaks).
-  9. **Small**: tables 3 px narrower (`#mwJQ`, Google's search table
-     4 px); a shrink-to-fit absolutely positioned dropdown 64 px
-     narrower (`.vector-dropdown-content`, `max-width:none`); `#sister-
-     projects-list` flex rows 2–10 px apart; an inline holding blocks
-     (Google's `span#footer`) has no box; a hidden banner's
-     `scale(.5)` and its svg's 180° rotation computed where Chrome has
-     the end state (selector or transition end).
-  Fonts, measured apart from the above: with the default faces most
-  remaining differences are text widths (median 6 px) and a first line
-  within 1 px of Chrome's; text runs alone are not on this list.
-  Confirmed: the chevron after open-then-close has transform `none` in
-  both (the board's stuck one is not the cascade's). Not measurable
-  here, still open below: CSS `filter` (6 elements in the dark
-  portal), the Persian glyphs, hit testing by depth, dotted outlines.
+  Rerun it after each fix; the list should shrink. Fixed from its first
+  list: ~~floats in a new formatting context~~ (any root, inline content
+  too; flex containers and items are roots; floats count in
+  shrink-to-fit widths); ~~`::before`/`::after`~~ (built: boxes, cascade,
+  `getComputedStyle`; not built: `::marker`, `::first-line`,
+  `::first-letter`, `::selection`, `content: url()`, counters other
+  than `list-item`, which read 0); ~~percentage height of
+  `body`~~ (and the document as tall as its content past it); ~~margins
+  at the root and `overflow` on `body`~~; ~~static position~~ (block,
+  inline, flex); ~~the 24 px gap~~ (margins through empty first
+  children, and through a grid item: not a grid property);
+  ~~lines beside a float~~ (the same margin fault, 8 px); ~~multicol
+  balancing~~ (it agreed; a break after a dash was missing); ~~an inline
+  holding blocks has no box~~; ~~a dropdown 64 px narrow~~
+  (`width: max-content`); ~~the banner's scale and rotation~~ (the
+  geometry dump's, for an unrendered element; and `noscript` is not
+  rendered with scripting on). Measured after (structural causes,
+  height difference): portal 2, −12 px (7, −41 to −65 before; 0 with
+  `--same-fonts`); Main Page 1920 14, +15 (16, +71); 1000 9, +8 (13,
+  +120); Google 5, 0, nothing absent. What remains, ranked:
+  1. **Picture fallback**: `#footer-icons` is 98 px wide for Chrome's
+     423 because its two pictures are not in the cache and Chrome
+     draws a missing image's `alt` text inline (204 px each); moss
+     draws nothing. Its float layout now agrees.
+  2. **Text**: in moss's faces words measure 1–2 px wider or narrower,
+     so lists wrap differently (the portal's language lists, one item
+     a list; the Main Page's hlists, a line more) — the font work's.
+  3. **Flex rows 6–10 px apart** (`#sister-projects-list`), not yet
+     reduced.
+  4. **Small**: tables 3 px narrower (`#mwJQ`; Google's search table
+     4 px), `#simpleSearch` 3 px, `.mw-footer-container` 7.5 px taller,
+     `a.mw-logo` 4 px.
+  Not measurable here, still open below: CSS `filter` (6 elements in
+  the dark portal), the Persian glyphs, hit testing by depth, dotted
+  outlines.
 
 - **Web engine residuals from Wikipedia's portal (2026-12-15; DESIGN,
   "Wikipedia's portal, lower half").** Fixed that round: positioned
   inlines in the layer, `outline`, a float's `clear`, transparent text,
   SVG clip paths, hit testing past `visibility` and overflow clips.
-  Still open, each seen on that page: `::before`/`::after` generated
-  content (parsed, matching nothing — every clearfix fails, so floats
-  hang out of their containers); CSS `filter` (the dark sheet's
+  Still open, each seen on that page: CSS `filter` (the dark sheet's
   `filter: url(data:…#filter)` inverts the wordmark and the Wikimedia
   logo; they stay black); a hit test by box depth
   rather than paint order, with no `pointer-events` and no transforms;

@@ -34,11 +34,15 @@ queries, `style` the cascade (with a `Loader` for linked sheets and
 their imports, a direct parse mode that keeps a sheet at a tenth
 of what its parse needs, cascade layers, custom properties and
 `var()`, `calc()`, logical properties, masks, HTML's
-presentational hints, and the page zoom as `px_scale`, device pixels
-per CSS pixel); `fonts` sets text in real faces with fallback across
-them and synthesized bold; `layout` places boxes and lines (tables,
-flexbox, grid and multi-column layout included — balanced columns,
-rules, spanners and `break-*` — quirks mode's line heights too)
+presentational hints, `::before`/`::after` with `content` — strings,
+`attr()`, quotes, `counter(list-item)` — and the page zoom as
+`px_scale`, device pixels per CSS pixel); `fonts` sets text in real
+faces with fallback across them and synthesized bold; `layout` places
+boxes and lines (tables, flexbox, grid and multi-column layout
+included — balanced columns, rules, spanners and `break-*` — the
+generated boxes, static positions of absolutely positioned boxes,
+`width: min-content | max-content | fit-content`, the root's overflow
+propagated to the viewport, quirks mode's line heights too)
 (CSS 2.1's visual formatting model, with a `Fonts` vtable for text and an
 `Images` provider for pictures), and `paint` draws them into the
 toolkit's canvas (backgrounds, gradients and rounded corners
@@ -114,7 +118,7 @@ attributes, `classList`, `addEventListener` and `dispatchEvent`,
 `setTimeout`/`setInterval`, `requestAnimationFrame`, `queueMicrotask`,
 `element.style` (over the `style` attribute, camelCase properties and
 `setProperty`/`cssText`), `getComputedStyle` (the page's cascade, as CSS
-text), `getBoundingClientRect` and the offset/client sizes (the page's
+text; with `'::before'`/`'::after'`, the generated box's), `getBoundingClientRect` and the offset/client sizes (the page's
 layout, brought up to date first), `scrollTo` and `scrollIntoView`,
 `fetch` and `XMLHttpRequest` (through the page's broker like everything
 else it loads, cross-origin when the answer's
@@ -519,8 +523,11 @@ edge is stairs) and the hit test ignores them, no merged `border-collapse` borde
 no subgrid or masonry, no `transitionend`/`animationend` events, no WebP,
 animated GIF (the first frame shows) or `srcset`; SVG draws its shapes,
 paths, strokes, `use`s and user-space clip paths but not gradients
-(their mean colour), masks, filters or text; no `::before`/`::after`
-generated content (so a clearfix does not contain its floats); the
+(their mean colour), masks, filters or text; generated content is
+`::before`/`::after` only (no `::marker`, `::first-line`,
+`::first-letter` or `::selection` styling, no `content: url()`, and
+counters other than `list-item` read 0: `counter-reset` and
+`counter-increment` are not kept); the
 hit test takes the deepest box under the pointer, not the topmost
 painted one, and knows `visibility` and overflow clips but not
 `pointer-events`; outlines draw solid whatever their style; the

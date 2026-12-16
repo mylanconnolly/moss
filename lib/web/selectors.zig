@@ -9,7 +9,8 @@
 //! here knows about style.
 //!
 //! Not built: namespaces, `:lang()`, the link and user-action
-//! pseudo-classes (`:hover`, `:focus`, …: no user yet), pseudo-elements,
+//! pseudo-classes (`:hover`, `:focus`, …: no user yet), pseudo-elements
+//! other than `::before` and `::after` (matched apart: `matchesOneAs`),
 //! `:nth-col()`. An unknown pseudo-class fails the parse rather than
 //! silently matching nothing.
 const std = @import("std");
