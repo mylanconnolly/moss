@@ -256,6 +256,19 @@ pub const FaceFonts = struct {
     /// says stop. A glyph that is a box (id 0) is counted as missing, by
     /// the code point it stands for.
     fn runs(self: *FaceFonts, want: u8, lang: []const u8, text: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), u8, *const font.Font, []const shape.Glyph, usize) bool) void {
+        return self.runsDir(want, lang, false, text, ctx, each);
+    }
+
+    /// `runs` in a direction: a right-to-left text's segments are handed
+    /// over right to left (the last first), each shaped right to left, so
+    /// `each` always sees glyphs in visual order from the left.
+    fn runsDir(self: *FaceFonts, want: u8, lang: []const u8, rtl: bool, text: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), u8, *const font.Font, []const shape.Glyph, usize) bool) void {
+        if (rtl) {
+            var segs = Segments.init(.{ .self = self, .want = want }, text);
+            segs.max_len = max_seg;
+            _ = self.rtlSegments(&segs, lang, ctx, each);
+            return;
+        }
         const buf = &self.shape_buf;
         // ASCII, the most of what a page measures (a churning page lays
         // out a thousand numbers two hundred times): one run in the
@@ -283,6 +296,32 @@ pub const FaceFonts = struct {
             for (glyphs) |g| if (g.glyph_id == 0) self.missing.note(script.decode(sub, g.cluster).cp, seg.script);
             if (!each(ctx, seg.face, face, glyphs, seg.start)) return;
         }
+    }
+
+    /// Up to 32 segments from `segs`, then (the rest of the text being
+    /// further left) the rest first, then these from the last: the right
+    /// to left order without a buffer the size of the text.
+    fn rtlSegments(self: *FaceFonts, segs: *Segments, lang: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), u8, *const font.Font, []const shape.Glyph, usize) bool) bool {
+        var mine: [32]shape.Segment = undefined;
+        var n: usize = 0;
+        while (n < mine.len) {
+            mine[n] = segs.next() orelse break;
+            n += 1;
+        }
+        if (n == mine.len) if (!self.rtlSegments(segs, lang, ctx, each)) return false;
+        const text = segs.items.text;
+        while (n > 0) {
+            n -= 1;
+            const seg = mine[n];
+            const face = self.faceAt(seg.face);
+            const sub = text[seg.start..seg.end];
+            const run: shape.Run = .{ .text = sub, .script = seg.script, .direction = .rtl, .lang = lang };
+            const sh = if (script.renders(seg.script) and shape.needsShaper(seg.script, sub)) self.shaperOf() else null;
+            const glyphs = shape.shape(sh, face, seg.face, run, &self.shape_buf);
+            for (glyphs) |g| if (g.glyph_id == 0) self.missing.note(script.decode(sub, g.cluster).cp, seg.script);
+            if (!each(ctx, seg.face, face, glyphs, seg.start)) return false;
+        }
+        return true;
     }
 
     fn isAscii(text: []const u8) bool {
@@ -316,13 +355,14 @@ pub const FaceFonts = struct {
     fn adv(ctx: *anyopaque, f: layout.Font, text: []const u8) f64 {
         const self: *FaceFonts = @ptrCast(@alignCast(ctx));
         var m: Measure = .{ .size = f.size, .bold = emboldening(f) };
-        self.runs(self.chosen(f), f.lang, text, &m, measureRun);
+        self.runsDir(self.chosen(f), f.lang, f.rtl, text, &m, measureRun);
         return m.total;
     }
 
-    const StopPen = struct { size: f64, bold: f64, pen: f32 = 0, out: []shape.Stop, n: usize = 0 };
+    const StopPen = struct { size: f64, bold: f64, pen: f32 = 0, out: []shape.Stop, n: usize = 0, rtl: bool = false };
     fn stopRun(p: *StopPen, _: u8, face: *const font.Font, glyphs: []const shape.Glyph, base: usize) bool {
-        p.pen = shape.appendStops(glyphs, base, p.pen, @floatCast(scaleOf(face, p.size)), @floatCast(p.bold), p.out, &p.n);
+        const f = if (p.rtl) &shape.appendStopsRtl else &shape.appendStops;
+        p.pen = f(glyphs, base, p.pen, @floatCast(scaleOf(face, p.size)), @floatCast(p.bold), p.out, &p.n);
         return true;
     }
 
@@ -331,6 +371,7 @@ pub const FaceFonts = struct {
     fn stopsOf(ctx: *anyopaque, f: layout.Font, text: []const u8, out: []shape.Stop) []shape.Stop {
         const self: *FaceFonts = @ptrCast(@alignCast(ctx));
         if (out.len < 2) return out[0..0];
+        if (f.rtl) return self.stopsRtl(f, text, out);
         // Stop 0 is always {0, 0} (an invisible first code point draws
         // nothing, so no glyph would say so).
         out[0] = .{ .at = 0, .x = 0 };
@@ -338,6 +379,25 @@ pub const FaceFonts = struct {
         self.runs(self.chosen(f), f.lang, text, &p, stopRun);
         out[p.n] = .{ .at = @intCast(text.len), .x = p.pen };
         return out[0 .. p.n + @intFromBool(text.len > 0)];
+    }
+
+    /// A right-to-left text's stops: walked from the left (the text's
+    /// end, {len, 0}), each cluster's stop its right edge, then put in
+    /// logical order — x falls as the offset rises, {0, width} first.
+    fn stopsRtl(self: *FaceFonts, f: layout.Font, text: []const u8, out: []shape.Stop) []shape.Stop {
+        out[0] = .{ .at = @intCast(text.len), .x = 0 };
+        var p: StopPen = .{ .size = f.size, .bold = emboldening(f), .out = out[0 .. out.len - 1], .n = 1, .rtl = true };
+        self.runsDir(self.chosen(f), f.lang, true, text, &p, stopRun);
+        var n = p.n;
+        // Cluster 0's right edge is the width; an invisible first code
+        // point has no glyph to say so.
+        if (text.len > 0 and (n == 1 or out[n - 1].at != 0)) {
+            out[n] = .{ .at = 0, .x = p.pen };
+            n += 1;
+        }
+        if (text.len == 0) n = 1;
+        std.mem.reverse(shape.Stop, out[0..n]);
+        return out[0..n];
     }
 
     /// How far the faces `text` is set in reach above and below the
@@ -464,7 +524,7 @@ pub const FaceFonts = struct {
         const self: *FaceFonts = @ptrCast(@alignCast(ctx));
         if (f.alpha == 0) return;
         var p: Pen = .{ .self = self, .canvas = canvas, .f = f, .pen = x, .baseline = baseline, .color = color, .bold = emboldening(f) };
-        self.runs(self.chosen(f), f.lang, text, &p, drawRun);
+        self.runsDir(self.chosen(f), f.lang, f.rtl, text, &p, drawRun);
     }
 };
 
@@ -629,23 +689,59 @@ test "fonts: Korean, Armenian, Georgian, Amharic, Tifinagh and Ol Chiki set in t
     try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.devanagari)] == null);
 }
 
-test "fonts: right-to-left scripts are boxes, counted, and attach no face" {
+test "fonts: Hebrew and Arabic in their faces, right to left; what no face has is counted" {
     const heap = try std.testing.allocator.alloc(u8, 2 << 20);
     defer std.testing.allocator.free(heap);
     const ff = try testFaces(heap);
     defer std.testing.allocator.destroy(ff);
     const fs = ff.fonts();
-    const f: layout.Font = .{ .size = 16 };
-    _ = fs.advance(f, "שלום עולם"); // ש ל ו ם ע: 5 distinct letters
-    _ = fs.advance(f, "مرحبا"); // م ر ح ب ا
-    _ = fs.advance(f, "שלום"); // counted once
-    _ = fs.advance(f, "मराठी"); // shaped now: drawn
-    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.hebrew)] == null);
-    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.arabic)] == null);
-    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.devanagari)] != null);
-    try std.testing.expectEqual(@as(u32, 5 + 5), ff.missing.distinct);
+    const f: layout.Font = .{ .size = 16, .rtl = true };
+    const he = fs.advance(f, "שלום עולם");
+    const ar = fs.advance(f, "مرحبا");
+    try std.testing.expect(he > 40 and ar > 20);
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.hebrew)] != null);
+    try std.testing.expect(ff.script_faces[@intFromEnum(script.Face.arabic)] != null);
+    try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
+    // The stops run in logical order with x falling: the first letter's
+    // stop is the right edge, the end's the left.
+    var st: [32]shape.Stop = undefined;
+    const s = fs.stops(f, "שלום", &st);
+    try std.testing.expectEqual(@as(usize, 5), s.list.len);
+    try std.testing.expectEqual(@as(u32, 0), s.list[0].at);
+    try std.testing.expectApproxEqAbs(fs.advance(f, "שלום"), s.list[0].x, 0.01);
+    try std.testing.expectEqual(@as(u32, 8), s.list[4].at);
+    try std.testing.expectEqual(@as(f32, 0), s.list[4].x);
+    for (s.list[1..], 1..) |x, i| try std.testing.expect(x.x < s.list[i - 1].x and x.at > s.list[i - 1].at);
+    // Arabic joins: the first letter of مرحبا is drawn in its initial
+    // form (not the cmap's isolated glyph), at the right.
+    const Probe = struct {
+        first: u16 = 0,
+        last: u16 = 0,
+        fn each(p: *@This(), _: u8, _: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
+            p.first = glyphs[glyphs.len - 1].glyph_id; // the visually last is logically first
+            p.last = glyphs[0].glyph_id;
+            return true;
+        }
+    };
+    var probe: Probe = .{};
+    ff.runsDir(0, "", true, "مرحبا", &probe, Probe.each);
+    const arabic = ff.faceAt(FaceFonts.script_base + @intFromEnum(script.Face.arabic));
+    try std.testing.expect(probe.first != 0 and probe.first != arabic.glyphIndex(0x645));
+    // A bracket in a right-to-left run is drawn as its mirror.
+    const Ids = struct {
+        id: u16 = 0,
+        fn each(p: *@This(), _: u8, _: *const font.Font, glyphs: []const shape.Glyph, _: usize) bool {
+            p.id = glyphs[0].glyph_id;
+            return true;
+        }
+    };
+    var ids: Ids = .{};
+    ff.runsDir(0, "", true, "(", &ids, Ids.each);
+    try std.testing.expectEqual(ff.faceAt(0).glyphIndex(')'), ids.id);
+    // Thaana has no bundled face: boxes, counted.
+    _ = fs.advance(f, "ދިވެހި");
     var buf: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("arabic 5, hebrew 5", ff.missing.scripts(&buf));
+    try std.testing.expectEqualStrings("thaana 3", ff.missing.scripts(&buf));
     ff.forgetWebFaces();
     try std.testing.expectEqual(@as(u32, 0), ff.missing.distinct);
 }

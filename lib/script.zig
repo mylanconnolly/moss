@@ -12,11 +12,13 @@
 //! repository's `assets/fonts/`): the font service
 //! reads them from the boot archive, the web host from its view.
 //!
-//! `need` is the switch each stage of the world-scripts arc turns: a
-//! script whose need is not yet met (`renders` false) is drawn as boxes
-//! even where a face has its glyphs, because its glyphs in logical order
-//! without the bidirectional algorithm read wrongly (Hebrew backwards,
-//! Arabic unjoined and backwards). DESIGN.md "World scripts" has the
+//! `need` is the switch each stage of the world-scripts arc turned: a
+//! script whose need is not met (`renders` false) is drawn as boxes even
+//! where a face has its glyphs, because its glyphs drawn without what it
+//! needs read wrongly (Hebrew backwards without the bidirectional
+//! algorithm, Devanagari's vowels on the wrong side without a shaper).
+//! Every need is met now; what stays boxes is a `.shaper` script with no
+//! compared model and face (`shaped`). DESIGN.md "World scripts" has the
 //! reasons.
 const std = @import("std");
 const table = @import("script_table.zig");
@@ -64,8 +66,11 @@ pub fn need(s: Script) Need {
 /// The stages built so far: the one switch. The world-scripts arc's
 /// shaping stage (2026-12-15) met `.shaper` for the scripts the OpenType
 /// shaper (`lib/shape.zig`) has a model for and a bundled face covers
-/// (`shaped`); the right-to-left stage adds `.bidi`.
-pub const met: []const Need = &.{ .none, .shaper };
+/// (`shaped`); the right-to-left stage (the same day) met `.bidi`: the
+/// web engine and the font service resolve `lib/bidi.zig` and shape each
+/// level run in its direction. A right-to-left script with no bundled
+/// face (Thaana, Syriac, N'Ko…) still shows boxes: no face has it.
+pub const met: []const Need = &.{ .none, .shaper, .bidi };
 
 /// The `.shaper` scripts that are drawn: each has its shaper model
 /// (Indic, USE, Khmer, Myanmar) compared with HarfBuzz on its bundled
@@ -294,8 +299,8 @@ test "script: code points land in their scripts" {
 
 test "script: the switch draws only the scripts whose needs are met" {
     const t = std.testing;
-    for ([_]Script{ .latin, .hangul, .armenian, .georgian, .ethiopic, .tifinagh, .ol_chiki, .thai, .lao, .han, .common, .devanagari, .bengali, .tamil, .khmer, .myanmar, .sinhala, .meetei_mayek }) |s| try t.expect(renders(s));
-    for ([_]Script{ .hebrew, .arabic, .thaana, .tibetan, .balinese }) |s| try t.expect(!renders(s));
+    for ([_]Script{ .latin, .hangul, .armenian, .georgian, .ethiopic, .tifinagh, .ol_chiki, .thai, .lao, .han, .common, .devanagari, .bengali, .tamil, .khmer, .myanmar, .sinhala, .meetei_mayek, .hebrew, .arabic, .thaana }) |s| try t.expect(renders(s));
+    for ([_]Script{ .tibetan, .balinese }) |s| try t.expect(!renders(s));
     try t.expectEqual(Face.hangul, faceFor(.hangul).?);
     try t.expectEqualStrings("scripts/IBMPlexSansKR-Regular.ttf", Face.hangul.path());
     try t.expectEqualStrings("NotoSansTaiLe-Regular.ttf", Face.tai_le.file());

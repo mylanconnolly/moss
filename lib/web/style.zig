@@ -109,6 +109,10 @@ pub const FontStyle = enum { normal, italic, oblique };
 /// centres block children: what `<center>` and `align=center` mean.
 pub const TextAlign = enum { left, right, center, justify, start, end, _webkit_center };
 pub const TextTransform = enum { none, uppercase, lowercase, capitalize };
+/// CSS Writing Modes 3 §2: the inline base direction, and how an
+/// element's text takes part in the bidirectional algorithm.
+pub const Direction = enum { ltr, rtl };
+pub const UnicodeBidi = enum { normal, embed, isolate, bidi_override, isolate_override, plaintext };
 pub const WhiteSpace = enum { normal, nowrap, pre, pre_wrap, pre_line, break_spaces };
 pub const ListStyleType = enum { disc, circle, square, decimal, lower_alpha, upper_alpha, lower_roman, upper_roman, none };
 pub const ListStylePosition = enum { inside, outside };
@@ -283,6 +287,9 @@ pub const Computed = struct {
     text_indent: LengthPercent = .{ .px = 0 },
     text_transform: TextTransform = .none,
     white_space: WhiteSpace = .normal,
+    /// Inherited; set by `dir` (HTML) as well as the property.
+    direction: Direction = .ltr,
+    unicode_bidi: UnicodeBidi = .normal,
     vertical_align: VerticalAlign = .baseline,
     list_style_type: ListStyleType = .disc,
     list_style_position: ListStylePosition = .outside,
@@ -498,6 +505,8 @@ pub const Prop = enum {
     text_indent,
     text_transform,
     white_space,
+    direction,
+    unicode_bidi,
     vertical_align,
     list_style_type,
     list_style_position,
@@ -581,7 +590,7 @@ pub const Prop = enum {
 
     pub fn inherited(p: Prop) bool {
         return switch (p) {
-            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_indent, .text_transform, .white_space, .list_style_type, .list_style_position, .visibility, .cursor, .border_spacing_x, .border_spacing_y, .border_collapse, .fill => true,
+            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_indent, .text_transform, .white_space, .direction, .list_style_type, .list_style_position, .visibility, .cursor, .border_spacing_x, .border_spacing_y, .border_collapse, .fill => true,
             else => false,
         };
     }
@@ -3006,6 +3015,8 @@ pub fn propertyText(c: *const Computed, name: []const u8, buf: []u8) ?[]const u8
     if (eq(u8, name, "text-decoration") or eq(u8, name, "text-decoration-line")) return if (c.text_decoration.underline) "underline" else if (c.text_decoration.line_through) "line-through" else if (c.text_decoration.overline) "overline" else "none";
     if (eq(u8, name, "text-transform")) return @tagName(c.text_transform);
     if (eq(u8, name, "white-space")) return P.kebab(a, @tagName(c.white_space));
+    if (eq(u8, name, "direction")) return @tagName(c.direction);
+    if (eq(u8, name, "unicode-bidi")) return P.kebab(a, @tagName(c.unicode_bidi));
     if (eq(u8, name, "list-style-type")) return P.kebab(a, @tagName(c.list_style_type));
     if (eq(u8, name, "opacity")) return std.fmt.allocPrint(a, "{d}", .{c.opacity}) catch null;
     if (eq(u8, name, "z-index")) return if (c.z_index) |z| (std.fmt.allocPrint(a, "{d}", .{z}) catch null) else "auto";
@@ -3279,6 +3290,7 @@ const InternCtx = struct {
         for (c.border_style) |x| f(&h, x);
         f(&h, c.text_align);
         f(&h, c.white_space);
+        f(&h, c.direction);
         h.update(std.mem.asBytes(&@intFromPtr(c.customs)));
         h.update(std.mem.asBytes(&@intFromPtr(c.font_family.ptr)));
         return h.final();
@@ -4060,6 +4072,8 @@ pub fn copyProp(out: *Computed, from: *const Computed, p: Prop) void {
         .text_indent => out.text_indent = from.text_indent,
         .text_transform => out.text_transform = from.text_transform,
         .white_space => out.white_space = from.white_space,
+        .direction => out.direction = from.direction,
+        .unicode_bidi => out.unicode_bidi = from.unicode_bidi,
         .vertical_align => out.vertical_align = from.vertical_align,
         .list_style_type => out.list_style_type = from.list_style_type,
         .list_style_position => out.list_style_position = from.list_style_position,
@@ -4849,6 +4863,8 @@ fn applyValues(out: *Computed, p: Prop, vals_in: []const css.Value, parent: *con
         .text_indent => out.text_indent = lengthPercent(v, font_size, env) orelse return error.Invalid,
         .text_transform => out.text_transform = keyword(TextTransform, v) orelse return error.Invalid,
         .white_space => out.white_space = keyword(WhiteSpace, v) orelse return error.Invalid,
+        .direction => out.direction = keyword(Direction, v) orelse return error.Invalid,
+        .unicode_bidi => out.unicode_bidi = keyword(UnicodeBidi, v) orelse return error.Invalid,
         .vertical_align => {
             if (keyword(enum { baseline, top, middle, bottom, sub, super, text_top, text_bottom }, v)) |k| {
                 out.vertical_align = switch (k) {

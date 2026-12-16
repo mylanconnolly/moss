@@ -21,9 +21,17 @@
 //!   it could not get) draws such a run `simple`: wrong, but never
 //!   nothing.
 //!
-//! A script whose need is not yet built (`script.renders` false: the
-//! right-to-left scripts until bidi is joined) is drawn as boxes
-//! (`.notdef`), honestly, rather than wrongly.
+//! A script whose need is not yet built (`script.renders` false: a
+//! script with no compared shaper model) is drawn as boxes (`.notdef`),
+//! honestly, rather than wrongly.
+//!
+//! A right-to-left run (`Run.direction`, the bidi level's parity: the
+//! caller resolves `lib/bidi.zig` and cuts its text at level changes) is
+//! handed over in logical order and comes back in visual order; a
+//! paired bracket in it is mirrored here (`simple`) or by the shaper, as
+//! HarfBuzz does, so callers pass the text's own characters. `Visual`
+//! is a line's clusters in display order, the caret and selection model
+//! the editors share.
 //!
 //! Units are the face's (font units, `face.units_per_em` to the em): a
 //! run shaped once is good at every size and zoom, which is what lets
@@ -32,6 +40,7 @@ const std = @import("std");
 const font = @import("font.zig");
 const script = @import("script.zig");
 const shaper = @import("shape.zig");
+const bidi = @import("bidi.zig");
 
 pub const Script = script.Script;
 
@@ -80,18 +89,18 @@ pub fn otLanguage(lang: []const u8) ?u32 {
     for (primary, 0..) |c, i| low[i] = std.ascii.toLower(c);
     const p = low[0..primary.len];
     const table = [_]struct { []const u8, []const u8 }{
-        .{ "hi", "HIN " }, .{ "mr", "MAR " }, .{ "ne", "NEP " }, .{ "sa", "SAN " },
+        .{ "hi", "HIN " },  .{ "mr", "MAR " },  .{ "ne", "NEP " },  .{ "sa", "SAN " },
         .{ "kok", "KOK " }, .{ "mai", "MTH " }, .{ "bho", "BHO " }, .{ "new", "NEW " },
-        .{ "bn", "BEN " }, .{ "as", "ASM " }, .{ "pa", "PAN " }, .{ "gu", "GUJ " },
-        .{ "or", "ORI " }, .{ "ta", "TAM " }, .{ "te", "TEL " }, .{ "kn", "KAN " },
-        .{ "ml", "MAL " }, .{ "si", "SNH " }, .{ "mni", "MNI " }, .{ "km", "KHM " },
-        .{ "my", "BRM " }, .{ "shn", "SHN " }, .{ "mnw", "MON " }, .{ "th", "THA " },
-        .{ "lo", "LAO " }, .{ "ur", "URD " }, .{ "fa", "FAR " }, .{ "sd", "SND " },
-        .{ "ks", "KSH " }, .{ "ps", "PAS " }, .{ "ug", "UYG " }, .{ "ar", "ARA " },
-        .{ "he", "IWR " }, .{ "yi", "JII " }, .{ "sr", "SRB " }, .{ "mk", "MKD " },
-        .{ "bg", "BGR " }, .{ "ru", "RUS " }, .{ "uk", "UKR " }, .{ "ro", "ROM " },
-        .{ "mo", "MOL " }, .{ "pl", "PLK " }, .{ "tr", "TRK " }, .{ "az", "AZE " },
-        .{ "vi", "VIT " }, .{ "nl", "NLD " }, .{ "ca", "CAT " },
+        .{ "bn", "BEN " },  .{ "as", "ASM " },  .{ "pa", "PAN " },  .{ "gu", "GUJ " },
+        .{ "or", "ORI " },  .{ "ta", "TAM " },  .{ "te", "TEL " },  .{ "kn", "KAN " },
+        .{ "ml", "MAL " },  .{ "si", "SNH " },  .{ "mni", "MNI " }, .{ "km", "KHM " },
+        .{ "my", "BRM " },  .{ "shn", "SHN " }, .{ "mnw", "MON " }, .{ "th", "THA " },
+        .{ "lo", "LAO " },  .{ "ur", "URD " },  .{ "fa", "FAR " },  .{ "sd", "SND " },
+        .{ "ks", "KSH " },  .{ "ps", "PAS " },  .{ "ug", "UYG " },  .{ "ar", "ARA " },
+        .{ "he", "IWR " },  .{ "yi", "JII " },  .{ "sr", "SRB " },  .{ "mk", "MKD " },
+        .{ "bg", "BGR " },  .{ "ru", "RUS " },  .{ "uk", "UKR " },  .{ "ro", "ROM " },
+        .{ "mo", "MOL " },  .{ "pl", "PLK " },  .{ "tr", "TRK " },  .{ "az", "AZE " },
+        .{ "vi", "VIT " },  .{ "nl", "NLD " },  .{ "ca", "CAT " },
     };
     for (table) |e| if (std.mem.eql(u8, e[0], p)) return std.mem.readInt(u32, e[1][0..4], .big);
     return null;
@@ -105,8 +114,10 @@ pub fn otLanguage(lang: []const u8) ?u32 {
 /// point, as before.
 pub fn needsShaper(s: Script, text: []const u8) bool {
     switch (script.need(s)) {
-        .shaper => return true,
-        .bidi => return false, // boxes until bidi is joined
+        // The right-to-left scripts: Arabic's joining forms, Hebrew's
+        // marks and presentation forms, a mirrored bracket by the face's
+        // own `rtlm` — always shaped (cached: a word is shaped once).
+        .shaper, .bidi => return true,
         .none => {},
     }
     if (s == .thai or s == .lao) return true;
@@ -141,17 +152,23 @@ fn defaultFeatures(s: Script) []const shaper.Feature {
 }
 
 /// One glyph per code point from the cmap, each at the font's advance,
-/// in logical order reversed for a right-to-left run. Default-ignorable
-/// code points take no glyph (they shape nothing here). Stops at
-/// `out.len` glyphs.
+/// in logical order reversed for a right-to-left run, whose paired
+/// brackets are mirrored (L4, as the shaper does: the face's glyph for
+/// the mirror where it has one). Default-ignorable code points take no
+/// glyph (they shape nothing here). Stops at `out.len` glyphs.
 pub fn simple(face: *const font.Font, run: Run, out: []Glyph) []Glyph {
     var n: usize = 0;
     var at: usize = 0;
+    const rtl = run.direction == .rtl;
     while (at < run.text.len and n < out.len) {
         const d = script.decode(run.text, at);
         defer at += d.len;
         if (invisible(d.cp)) continue;
-        const gid = face.glyphIndex(d.cp);
+        var gid = face.glyphIndex(d.cp);
+        if (rtl) if (bidi.mirrorOf(d.cp)) |m| {
+            const mg = face.glyphIndex(m);
+            if (mg != 0) gid = mg;
+        };
         out[n] = .{ .glyph_id = gid, .cluster = @intCast(at), .x_advance = face.advance(gid), .y_advance = 0, .x_offset = 0, .y_offset = 0 };
         n += 1;
     }
@@ -466,6 +483,28 @@ pub fn appendStops(glyphs: []const Glyph, base: usize, x0: f32, scale: f32, extr
     return pen;
 }
 
+/// `appendStops` for a right-to-left run (glyphs in visual order, the
+/// clusters falling): a cluster's caret stop is its right edge, where its
+/// first character begins. Stops are appended in visual order (offsets
+/// falling); the caller reverses what it built so that the list runs in
+/// logical order with x falling.
+pub fn appendStopsRtl(glyphs: []const Glyph, base: usize, x0: f32, scale: f32, extra: f32, out: []Stop, n: *usize) f32 {
+    var pen = x0;
+    var k: usize = 0;
+    while (k < glyphs.len) {
+        const c = glyphs[k].cluster;
+        while (k < glyphs.len and glyphs[k].cluster == c) : (k += 1) {
+            pen += @as(f32, @floatFromInt(glyphs[k].x_advance)) * scale;
+            if (glyphs[k].x_advance != 0) pen += extra;
+        }
+        if (n.* < out.len and (n.* == 0 or out[n.* - 1].at > base + c)) {
+            out[n.*] = .{ .at = @intCast(base + c), .x = pen };
+            n.* += 1;
+        }
+    }
+    return pen;
+}
+
 /// The one helper for everything that maps between text and x on a
 /// shaped line: a caret rests only on a stop, an x maps to the nearest
 /// stop, the width of a prefix is the x of its stop — taken from the
@@ -540,6 +579,159 @@ pub const Stops = struct {
     pub fn isStop(s: Stops, at: usize) bool {
         for (s.list) |st| if (st.at == at) return true;
         return false;
+    }
+};
+
+// ------------------------------------------------------------ visual lines
+
+/// Which side of a direction boundary a caret belongs to (`bidi.Bias`):
+/// `next` draws it at the character starting at its offset, `prev` at
+/// the one ending there. Typing leaves a caret `prev`.
+pub const Bias = bidi.Bias;
+pub const Caret = bidi.Caret;
+pub const Side = bidi.Side;
+
+/// One cluster of a line as drawn: bytes `[start, end)` of the line's
+/// text, its x extent, and whether its run reads right to left.
+pub const Cell = struct { start: u32, end: u32, x0: f32, x1: f32, rtl: bool = false };
+
+/// A line of text as displayed — its clusters left to right — and the
+/// caret and selection model every editor shares (the web engine's
+/// fields, the toolkit's): `bidi.Line`'s edges with a cluster for a
+/// cell. Display edges run from 0 (left of the leftmost cell) to
+/// `cells.len`; a caret is an offset and a bias, and `caretAt`/`edgeOf`
+/// are inverses, so `move` visits every edge once, crossing a direction
+/// boundary where the two sides of one offset are drawn apart. A
+/// selection is logical and drawn as the cells inside it.
+pub const Visual = struct {
+    cells: []const Cell,
+    /// The text's length (an empty line has no cells).
+    len: usize = 0,
+    width: f32 = 0,
+    /// The paragraph's direction: a right-to-left field aligns right, and
+    /// an empty line's caret stands at its right.
+    rtl: bool = false,
+
+    /// Whether anything reads right to left (else this is the logical
+    /// model, and a caller may keep its plain path).
+    pub fn mixed(v: Visual) bool {
+        if (v.rtl) return true;
+        for (v.cells) |c| if (c.rtl) return true;
+        return false;
+    }
+
+    /// The x of display edge `e`.
+    pub fn edgeX(v: Visual, e: usize) f32 {
+        if (v.cells.len == 0) return if (v.rtl) v.width else 0;
+        if (e == 0) return v.cells[0].x0;
+        return v.cells[@min(e, v.cells.len) - 1].x1;
+    }
+
+    /// The display edge where caret `c` is drawn.
+    pub fn edgeOf(v: Visual, c: Caret) usize {
+        var starts: ?usize = null; // the cell starting at the offset
+        var ends: ?usize = null; // the cell ending there
+        var inside: ?usize = null;
+        for (v.cells, 0..) |cell, i| {
+            if (cell.start == c.offset) starts = i;
+            if (cell.end == c.offset) ends = i;
+            if (cell.start < c.offset and c.offset < cell.end) inside = i;
+        }
+        if (starts == null and ends == null) if (inside) |i| {
+            starts = i; // inside a cluster: at its start
+        };
+        if (starts) |i| if (c.bias == .next or ends == null) return if (v.cells[i].rtl) i + 1 else i;
+        if (ends) |i| return if (v.cells[i].rtl) i else i + 1;
+        if (v.cells.len == 0) return 0;
+        // Nothing starts or ends there (invisible characters): the
+        // logical start or end, wherever the paragraph draws it.
+        const at_end = c.offset >= v.len;
+        return if (at_end != v.rtl) v.cells.len else 0;
+    }
+
+    /// The caret drawn at display edge `e`: the cell right of it decides,
+    /// or at the rightmost edge the one left of it.
+    pub fn caretAt(v: Visual, e: usize) Caret {
+        const n = v.cells.len;
+        if (n == 0) return .{ .offset = 0 };
+        if (e < n) {
+            const c = v.cells[e];
+            return if (c.rtl) .{ .offset = c.end, .bias = .prev } else .{ .offset = c.start, .bias = .next };
+        }
+        const c = v.cells[n - 1];
+        return if (c.rtl) .{ .offset = c.start, .bias = .next } else .{ .offset = c.end, .bias = .prev };
+    }
+
+    /// The caret's x.
+    pub fn x(v: Visual, c: Caret) f32 {
+        return v.edgeX(v.edgeOf(c));
+    }
+
+    /// The caret nearest a click at `px`.
+    pub fn hit(v: Visual, px: f32) Caret {
+        var best: usize = 0;
+        var best_d: f32 = std.math.inf(f32);
+        for (0..v.cells.len + 1) |e| {
+            const d = @abs(v.edgeX(e) - px);
+            if (d < best_d) {
+                best_d = d;
+                best = e;
+            }
+        }
+        return v.caretAt(best);
+    }
+
+    /// One display edge left or right, clamped at the line's ends.
+    pub fn move(v: Visual, c: Caret, side: Side) Caret {
+        const e = v.edgeOf(c);
+        return switch (side) {
+            .left => v.caretAt(e -| 1),
+            .right => v.caretAt(@min(e + 1, v.cells.len)),
+        };
+    }
+
+    /// The logical selection `[a, b)` as x ranges, left to right, the
+    /// touching ones merged: one highlight rectangle each.
+    pub fn selection(v: Visual, a: usize, b: usize, out: [][2]f32) [][2]f32 {
+        var n: usize = 0;
+        for (v.cells) |c| {
+            if (c.start < a or c.end > b or c.start == c.end) continue;
+            if (n > 0 and @abs(out[n - 1][1] - c.x0) < 0.01) {
+                out[n - 1][1] = c.x1;
+                continue;
+            }
+            if (n == out.len) break;
+            out[n] = .{ c.x0, c.x1 };
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// The cells of a line from its visual runs (`bidi.Line.runs`: byte
+    /// ranges of `text`, left to right) and each run's stops
+    /// (`stopsOf(ctx, run text, rtl, buf)`: logical order, x from the
+    /// run's left, falling for a right-to-left run). `out` needs a cell
+    /// per cluster; `stop_buf` holds one run's stops.
+    pub fn build(text: []const u8, runs: []const bidi.Run, base_rtl: bool, ctx: anytype, comptime stopsOf: fn (@TypeOf(ctx), []const u8, bool, []Stop) []const Stop, stop_buf: []Stop, out: []Cell) Visual {
+        var n: usize = 0;
+        var pen: f32 = 0;
+        for (runs) |r| {
+            const rtl = r.rtl();
+            const st = stopsOf(ctx, text[r.start..r.end], rtl, stop_buf);
+            if (st.len == 0) continue;
+            const w = if (rtl) st[0].x else st[st.len - 1].x;
+            const first = n;
+            var k: usize = 0;
+            while (k + 1 < st.len and n < out.len) : (k += 1) {
+                const xa = st[k].x;
+                const xb = st[k + 1].x;
+                out[n] = .{ .start = @intCast(r.start + st[k].at), .end = @intCast(r.start + st[k + 1].at), .x0 = pen + @min(xa, xb), .x1 = pen + @max(xa, xb), .rtl = rtl };
+                n += 1;
+            }
+            if (rtl) std.mem.reverse(Cell, out[first..n]);
+            pen += w;
+        }
+        return .{ .cells = out[0..n], .len = text.len, .width = pen, .rtl = base_rtl };
     }
 };
 
@@ -678,7 +870,7 @@ test "textrun: simple is one glyph per code point at the font's advance, cluster
 test "textrun: a script whose need is not met is boxes, its spaces spaces" {
     const face = try plexMono();
     var buf: [16]Glyph = undefined;
-    const g = shape(null, &face, 0, .{ .text = "\u{5e9} \u{5dc}", .script = .hebrew, .direction = .rtl }, &buf);
+    const g = shape(null, &face, 0, .{ .text = "\u{f40} \u{f41}", .script = .tibetan, .direction = .rtl }, &buf);
     try testing.expectEqual(@as(usize, 3), g.len);
     try testing.expectEqual(@as(u16, 0), g[0].glyph_id);
     try testing.expect(g[1].glyph_id != 0); // the space
@@ -706,7 +898,8 @@ test "textrun: which runs reach the shaper" {
     try testing.expect(!needsShaper(.hangul, "한국어"));
     try testing.expect(needsShaper(.thai, "ไทย"));
     try testing.expect(needsShaper(.devanagari, "हिन्दी"));
-    try testing.expect(!needsShaper(.hebrew, "\u{5e9}\u{5b8}")); // boxes for now
+    try testing.expect(needsShaper(.hebrew, "\u{5e9}\u{5b8}"));
+    try testing.expect(needsShaper(.arabic, "\u{628}\u{627}"));
 }
 
 test "textrun: cuts fall between clusters" {

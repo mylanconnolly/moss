@@ -965,8 +965,9 @@ const Painter = struct {
         const kind = bulletKind(f.text) orelse return false;
         const size = @max(3, @round(st.font_size * 0.36));
         // Whole pixels: a small shape is crisper on the grid.
-        // Half an em before the marker's end (where the text starts).
-        const x = @round(@max(f.x, f.x + f.w - st.font_size * 0.5 - size));
+        // Half an em before the marker's end (where the text starts: at
+        // its left in a right-to-left list).
+        const x = if (f.level & 1 == 1) @round(@min(f.x + f.w - size, f.x + st.font_size * 0.5)) else @round(@max(f.x, f.x + f.w - st.font_size * 0.5 - size));
         const y = @round(f.baseline - st.font_size * 0.32 - size / 2);
         const r = size / 2;
         switch (kind) {
@@ -1529,6 +1530,9 @@ const Painter = struct {
         // black over them, 2026-12-15).
         if (st.color.a <= 0) return;
         font.alpha = @intFromFloat(@round(@min(1, st.color.a) * 255));
+        // An odd bidi level reads right to left (layout cut the text at
+        // level changes, so a fragment is one direction).
+        font.rtl = f.level & 1 == 1;
         // Outside the clip: nothing to draw, and no glyph to rasterize.
         if (!p.glyphRows(f)) return;
         if (f.x >= @as(f64, @floatFromInt(p.canvas.clip_x1)) or f.x + f.w <= @as(f64, @floatFromInt(p.canvas.clip_x0))) return;

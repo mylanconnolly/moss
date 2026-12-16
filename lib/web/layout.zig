@@ -30,6 +30,7 @@ const store = @import("store.zig");
 const dom = @import("dom.zig");
 const style = @import("style.zig");
 const ui = @import("../ui.zig");
+const bidi = @import("../bidi.zig");
 const textrun = @import("../textrun.zig");
 
 pub const Error = error{OutOfMemory};
@@ -55,6 +56,11 @@ pub const Font = struct {
     /// a face's OpenType language system (Marathi's forms of its letters
     /// in a Devanagari face). Part of what a shaped run is cached by.
     lang: []const u8 = "",
+    /// The run reads right to left (its bidi level is odd): it is shaped
+    /// as such, drawn from its last character at the left, and its stops
+    /// fall (`Fonts.stops`). Inline layout cuts text at level changes, so
+    /// a string handed over with one font is one direction.
+    rtl: bool = false,
 };
 
 /// A picture the page has for an element: its pixels, RGBA rows of `w`.
@@ -251,6 +257,9 @@ pub const Fragment = struct {
     h: f64,
     baseline: f64,
     text: []const u8 = "",
+    /// The bidi embedding level of a text fragment (`lib/bidi.zig`): odd
+    /// reads right to left — drawn with `Font.rtl`, its stops falling.
+    level: u8 = 0,
 };
 
 pub const Box = struct {
@@ -396,6 +405,10 @@ pub const Layout = struct {
     column_pieces: std.ArrayList(ColumnPiece) = .empty,
     column_rows: std.ArrayList(ColumnRow) = .empty,
     root_style: Computed = .{},
+    /// The inline formatting context being collected is resolved by the
+    /// bidi algorithm (`needsBidi`): its words wait for their levels to
+    /// be measured.
+    bidi_collect: bool = false,
     /// The viewport's `overflow` (x, y), propagated from the root
     /// element or the body (`propagatedOverflow`).
     viewport_overflow: [2]style.Overflow = .{ .visible, .visible },
@@ -3551,6 +3564,12 @@ const Item = struct {
     /// grows by them, as browsers include every used face's metrics.
     grow_above: f64 = 0,
     grow_below: f64 = 0,
+    /// Bidi (`bidiItems`): the item's embedding level, its paragraph's
+    /// level (0 or 1), and — for a word cut at a level change — that it
+    /// runs on into the next item with no break opportunity between.
+    level: u8 = 0,
+    base: u8 = 0,
+    glued: bool = false,
 };
 
 /// Whether a break may occur between two ideographs (each is a word).
@@ -3595,6 +3614,12 @@ fn collectItems(l: *Layout, id: BoxId, fonts: Fonts) Error![]const Item {
 fn collectItemsFor(l: *Layout, id: BoxId, fonts: Fonts, measure: bool) Error![]const Item {
     var items: std.ArrayList(Item) = .empty;
     const b = l.get(id);
+    // Bidi: decided before the items are made (one scan of the text), so
+    // a word is measured once, in the direction it is drawn.
+    const bidi_here = needsBidi(l, id);
+    const saved = l.bidi_collect;
+    l.bidi_collect = bidi_here;
+    defer l.bidi_collect = saved;
     if (b.marker_text.len > 0 and b.style.list_style_position == .inside) {
         const font = fontOf(b.style);
         const m = fonts.metrics(font);
@@ -3602,6 +3627,7 @@ fn collectItemsFor(l: *Layout, id: BoxId, fonts: Fonts, measure: bool) Error![]c
     }
     var prev_space = true; // a line starts as if after a space
     try collectInto(l, id, fonts, &items, &prev_space, measure);
+    if (bidi_here) return bidiItems(l, id, fonts, items.items);
     return items.items;
 }
 
@@ -3633,9 +3659,14 @@ fn collectInto(l: *Layout, id: BoxId, fonts: Fonts, items: *std.ArrayList(Item),
                 const cb_w = containerWidth(l, c);
                 _ = resolveEdges(cb, cb_w);
                 cb.margin = .{ 0, resolveLA(cb.style.margin[1], cb_w) orelse 0, 0, resolveLA(cb.style.margin[3], cb_w) orelse 0 };
-                try items.append(sa(l), .{ .kind = .inline_open, .box = c, .w = cb.margin[3] + cb.border[3] + cb.padding[3] });
+                // The open item carries the start edge, the close the end
+                // edge: the right ones for a right-to-left box.
+                const left_edge = cb.margin[3] + cb.border[3] + cb.padding[3];
+                const right_edge = cb.margin[1] + cb.border[1] + cb.padding[1];
+                const rtl_box = cb.style.direction == .rtl;
+                try items.append(sa(l), .{ .kind = .inline_open, .box = c, .w = if (rtl_box) right_edge else left_edge });
                 try collectInto(l, c, fonts, items, prev_space, measure);
-                try items.append(sa(l), .{ .kind = .inline_close, .box = c, .w = cb.margin[1] + cb.border[1] + cb.padding[1] });
+                try items.append(sa(l), .{ .kind = .inline_close, .box = c, .w = if (rtl_box) left_edge else right_edge });
             },
             .inline_block, .block, .anon_block => {
                 if (measure) {
@@ -3652,6 +3683,207 @@ fn collectInto(l: *Layout, id: BoxId, fonts: Fonts, items: *std.ArrayList(Item),
             else => {},
         }
     }
+}
+
+// ------------------------------------------------------------------ bidi
+//
+// CSS Writing Modes 3 §2.4: a block container's inline content is one or
+// more bidi paragraphs (a forced break ends one). Its text is built in
+// order, an atomic inline as U+FFFC, the controls `unicode-bidi` and
+// `direction` stand for inserted where inline boxes open and close;
+// `lib/bidi.zig` resolves a level per byte, once; each word is cut where
+// the level changes and measured in its direction. Lines are broken in
+// logical order as ever; then each line is reordered (L1, L2) by
+// `placeBidiLine`. A paragraph with no right-to-left text in a
+// left-to-right block takes none of this (`needsBidi`: one scan).
+
+/// Whether this block's inline content needs the bidi algorithm: the
+/// block reads right to left, an inline box embeds or isolates right to
+/// left, or the text holds a right-to-left character or an explicit
+/// control (`bidi.needsResolution`).
+fn needsBidi(l: *const Layout, id: BoxId) bool {
+    if (l.get(id).style.direction == .rtl) return true;
+    return subtreeNeedsBidi(l, id);
+}
+
+fn subtreeNeedsBidi(l: *const Layout, id: BoxId) bool {
+    for (l.get(id).children.items) |c| {
+        const cb = l.get(c);
+        switch (cb.kind) {
+            .text => if (bidi.needsResolution(cb.text)) return true,
+            .inline_box => {
+                if (cb.style.direction == .rtl and cb.style.unicode_bidi != .normal) return true;
+                if (subtreeNeedsBidi(l, c)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// The controls an inline box's `unicode-bidi` and `direction` insert
+/// where it opens (§2.4.2's table) and where it closes.
+fn bidiOpen(st: *const Computed) []const u8 {
+    const rtl = st.direction == .rtl;
+    return switch (st.unicode_bidi) {
+        .normal => "",
+        .embed => if (rtl) "\u{202b}" else "\u{202a}",
+        .isolate => if (rtl) "\u{2067}" else "\u{2066}",
+        .bidi_override => if (rtl) "\u{202e}" else "\u{202d}",
+        .isolate_override => if (rtl) "\u{2067}\u{202e}" else "\u{2066}\u{202d}",
+        .plaintext => "\u{2068}",
+    };
+}
+
+fn bidiClose(st: *const Computed) []const u8 {
+    return switch (st.unicode_bidi) {
+        .normal => "",
+        .embed, .bidi_override => "\u{202c}",
+        .isolate, .plaintext => "\u{2069}",
+        .isolate_override => "\u{202c}\u{2069}",
+    };
+}
+
+/// A paragraph's opening: the block's own override (`bidi-override` on
+/// a block container reaches its inline content), and the controls of
+/// the inline boxes still open across a forced break.
+fn bidiParagraphStart(l: *Layout, text: *std.ArrayList(u8), block: *const Computed, open: []const BoxId) Error!void {
+    if (block.unicode_bidi == .bidi_override or block.unicode_bidi == .isolate_override)
+        try text.appendSlice(sa(l), if (block.direction == .rtl) "\u{202e}" else "\u{202d}");
+    for (open) |b| try text.appendSlice(sa(l), bidiOpen(l.get(b).style));
+}
+
+/// Levels for the items of block `id` (in logical order, as collected):
+/// the paragraph text built and resolved, each text item cut at its
+/// level changes and measured in its direction (a word of a script
+/// written without spaces then cut into its clusters, as `wordItems`
+/// does), the rest given the level of where they stand.
+fn bidiItems(l: *Layout, id: BoxId, fonts: Fonts, raw: []const Item) Error![]const Item {
+    const block = l.get(id).style;
+    const a = sa(l);
+    var text: std.ArrayList(u8) = .empty;
+    const pos = try a.alloc(u32, raw.len);
+    var open: std.ArrayList(BoxId) = .empty;
+    try bidiParagraphStart(l, &text, block, open.items);
+    for (raw, 0..) |it, k| {
+        pos[k] = @intCast(text.items.len);
+        switch (it.kind) {
+            .text, .space => try text.appendSlice(a, it.text),
+            .atomic => if (!l.get(it.box).isOutOfFlow()) try text.appendSlice(a, "\u{fffc}"),
+            .marker => try text.appendSlice(a, "\u{fffc}"),
+            .inline_open => {
+                try text.appendSlice(a, bidiOpen(l.get(it.box).style));
+                try open.append(a, it.box);
+            },
+            .inline_close => {
+                try text.appendSlice(a, bidiClose(l.get(it.box).style));
+                if (open.items.len > 0) open.items.len -= 1;
+            },
+            .br, .newline => {
+                try text.append(a, '\n');
+                try bidiParagraphStart(l, &text, block, open.items);
+            },
+        }
+    }
+    const all = text.items;
+    const levels = try a.alloc(bidi.Level, all.len);
+    // Each paragraph's level, by where it ends.
+    var bases: std.ArrayList(struct { end: usize, base: u8 }) = .empty;
+    var s: usize = 0;
+    while (s < all.len) {
+        const e = bidi.paragraphEnd(all, s);
+        const dir: bidi.Direction = if (block.unicode_bidi == .plaintext) .auto else if (block.direction == .rtl) .rtl else .ltr;
+        const para = try bidi.resolve(a, all[s..e], dir, levels[s..e]);
+        try bases.append(a, .{ .end = e, .base = para.base });
+        s = e;
+    }
+    const block_base: u8 = if (block.direction == .rtl) 1 else 0;
+    var out: std.ArrayList(Item) = .empty;
+    try out.ensureTotalCapacity(a, raw.len);
+    var pi: usize = 0;
+    for (raw, 0..) |it_in, k| {
+        var it = it_in;
+        const p = pos[k];
+        while (pi < bases.items.len and p >= bases.items[pi].end) pi += 1;
+        it.base = if (pi < bases.items.len) bases.items[pi].base else if (bases.items.len > 0) bases.items[bases.items.len - 1].base else block_base;
+        const at_p: u8 = if (p < all.len) levels[p] else it.base;
+        const before_p: u8 = if (p > 0) levels[p - 1] else it.base;
+        switch (it.kind) {
+            .text => {
+                const lv = levels[p..][0..it.text.len];
+                const st = l.get(it.box).style;
+                var font = fontOf(st);
+                const m = fonts.metrics(font);
+                var a0: usize = 0;
+                while (a0 < lv.len) {
+                    var a1 = a0 + 1;
+                    while (a1 < lv.len and lv[a1] == lv[a0]) a1 += 1;
+                    var piece = it;
+                    piece.text = it.text[a0..a1];
+                    piece.level = lv[a0];
+                    piece.glued = a1 < lv.len;
+                    font.rtl = lv[a0] & 1 == 1;
+                    if (!font.rtl and !it.no_break and textrun.hasBreakAnywhere(piece.text)) {
+                        const first = out.items.len;
+                        try wordItems(l, it.box, fonts, font, m, piece.text, it.no_break, &out);
+                        for (out.items[first..]) |*q| {
+                            q.level = piece.level;
+                            q.base = piece.base;
+                        }
+                        if (out.items.len > first) out.items[out.items.len - 1].glued = piece.glued;
+                    } else {
+                        piece.w = fonts.advance(font, piece.text);
+                        try out.append(a, piece);
+                    }
+                    a0 = a1;
+                }
+                continue;
+            },
+            .space, .marker => it.level = at_p,
+            .atomic => it.level = if (l.get(it.box).isOutOfFlow()) before_p else at_p,
+            .inline_open, .inline_close => it.level = at_p,
+            .br, .newline => it.level = it.base,
+        }
+        try out.append(a, it);
+    }
+    return out.items;
+}
+
+/// `text` as a reader sees it, left to right, for a paragraph of base
+/// direction `rtl`: each right-to-left run reversed by code point and
+/// its brackets mirrored. For short labels drawn as one left-to-right
+/// string (a list marker: "1. " in a right-to-left list reads " .1").
+fn visualText(l: *Layout, text: []const u8, rtl: bool) Error![]const u8 {
+    if (!rtl and !bidi.needsResolution(text)) return text;
+    const a = sa(l);
+    const levels = try a.alloc(bidi.Level, text.len);
+    const para = try bidi.resolve(a, text, if (rtl) .rtl else .ltr, levels);
+    const lv = try a.alloc(bidi.Level, text.len);
+    const runs = try a.alloc(bidi.Run, @max(1, text.len));
+    const line = para.line(0, text.len, lv, runs);
+    var out = try l.a.alloc(u8, text.len);
+    var n: usize = 0;
+    for (line.runs) |r| {
+        if (!r.rtl()) {
+            @memcpy(out[n..][0 .. r.end - r.start], text[r.start..r.end]);
+            n += r.end - r.start;
+            continue;
+        }
+        var i = r.end;
+        while (i > r.start) {
+            var k = i - 1;
+            while (k > r.start and text[k] & 0xc0 == 0x80) k -= 1;
+            const cp = std.unicode.utf8Decode(text[k..i]) catch 0xfffd;
+            const m = bidi.displayCodepoint(cp, r.level);
+            const len = std.unicode.utf8CodepointSequenceLength(m) catch 1;
+            if (len == i - k) {
+                _ = std.unicode.utf8Encode(m, out[n..][0..len]) catch {};
+            } else @memcpy(out[n..][0 .. i - k], text[k..i]);
+            n += i - k;
+            i = k;
+        }
+    }
+    return out[0..n];
 }
 
 fn containerWidth(l: *const Layout, id: BoxId) f64 {
@@ -3709,7 +3941,11 @@ fn textItems(l: *Layout, id: BoxId, fonts: Fonts, items: *std.ArrayList(Item), p
             if (j > i + cl and j < text.len and breaksAfter(cp, text[j])) break;
         }
         const word = text[i..j];
-        try wordItems(l, id, fonts, font, m, word, no_break, items);
+        if (l.bidi_collect) {
+            // Measured once its level is known (`bidiItems`).
+            const ext = fonts.extent(font, word);
+            try items.append(sa(l), .{ .kind = .text, .box = id, .text = word, .h = m.ascent + m.descent, .baseline = m.ascent, .no_break = no_break, .grow_above = @max(0, ext.ascent - m.ascent), .grow_below = @max(0, ext.descent - m.descent) });
+        } else try wordItems(l, id, fonts, font, m, word, no_break, items);
         prev_space.* = false;
         i = j;
     }
@@ -4064,6 +4300,14 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
     const mark = l.scratch_fba.end_index;
     defer l.scratch_fba.end_index = mark;
     const items = try collectItems(l, id, l.fonts);
+    // Bidi: some item is not at level 0 (`bidiItems` ran and found right
+    // to left text, or the block reads right to left). Otherwise every
+    // line is placed as it always was.
+    var bidi_on = false;
+    for (items) |it| if (it.level != 0 or it.base != 0) {
+        bidi_on = true;
+        break;
+    };
     const strut_font = fontOf(st);
     const strut_m = l.fonts.metrics(strut_font);
     const strut_lh = st.lineHeightPx();
@@ -4076,8 +4320,10 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         // The line's horizontal extent between floats.
         const bounds = floatBounds(l, bfc, y, y + strut_lh, cx, cx + cw);
         const indent: f64 = if (first_line) resolveLP(st.text_indent, cw) else 0;
-        const line_x = bounds.left + indent;
-        var avail = bounds.right - line_x;
+        // The paragraph's direction: the indent is on its start side.
+        const para_rtl = if (i < items.len) items[i].base & 1 == 1 else st.direction == .rtl;
+        const line_x = if (para_rtl) bounds.left else bounds.left + indent;
+        var avail = bounds.right - line_x - (if (para_rtl) indent else 0);
         // Marker outside: painted left of the first line.
         var x: f64 = line_x;
         pending.clearRetainingCapacity();
@@ -4260,33 +4506,52 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         const baseline = y + above;
         // Horizontal alignment.
         var used: f64 = if (pending.items.len > 0) pending.items[pending.items.len - 1].x + pending.items[pending.items.len - 1].item.w - line_x else 0;
-        avail = bounds.right - line_x;
+        avail = bounds.right - line_x - (if (para_rtl) indent else 0);
         var shift_x: f64 = 0;
         var justify_extra: f64 = 0;
         const last_line = i >= items.len or forced;
-        switch (st.text_align) {
-            .right, .end => shift_x = @max(0, avail - used),
-            .center, ._webkit_center => shift_x = @max(0, (avail - used) / 2),
-            .justify => if (!last_line) {
+        // `start` and `end` by the paragraph's direction; a line too long
+        // for its box overflows at its end (CSS Text 3 §7.1): leftwards
+        // in a right-to-left paragraph.
+        const Side = enum { left, right, center, justify };
+        const side: Side = switch (st.text_align) {
+            .left => .left,
+            .right => .right,
+            .center, ._webkit_center => .center,
+            .start => if (para_rtl) .right else .left,
+            .end => if (para_rtl) .left else .right,
+            .justify => if (last_line) (if (para_rtl) .right else .left) else .justify,
+        };
+        switch (side) {
+            .right => shift_x = @max(0, avail - used),
+            .center => shift_x = @max(0, (avail - used) / 2),
+            .justify => {
                 var spaces: f64 = 0;
                 for (pending.items) |p| if (p.item.kind == .space) {
                     spaces += 1;
                 };
                 if (spaces > 0) justify_extra = @max(0, avail - used) / spaces;
+                if (para_rtl and spaces == 0) shift_x = @max(0, avail - used);
             },
-            else => {},
+            .left => {},
         }
+        if (para_rtl and used > avail) shift_x = avail - used;
+        // Bidi: the line's items in display order (L1, L2), each inline
+        // box cut into the pieces reordering leaves it in.
+        const placed: ?BidiLine = if (bidi_on) try placeBidiLine(l, id, pending.items, if (para_rtl) 1 else 0, justify_extra) else null;
+        if (placed) |pl| used = pl.used - (if (justify_extra > 0) justify_extra * spaceCount(pending.items) else 0);
         var extra_so_far: f64 = 0;
-        for (pending.items) |p| {
+        for (pending.items, 0..) |p, pk| {
             const it = p.item;
             const ib = l.get(it.box);
             var fx = p.x + shift_x + extra_so_far;
+            if (placed) |pl| fx = line_x + shift_x + pl.x[pk];
             if (it.kind == .space) extra_so_far += justify_extra;
             const fw = if (it.kind == .space) it.w + justify_extra else it.w;
             switch (it.kind) {
                 .text, .space, .marker => {
                     const shift = baselineShift(ib.style, it.h, it.baseline);
-                    try l.fragments.append(l.a, .{ .box = it.box, .kind = if (it.kind == .marker) .marker else .text, .x = fx, .y = baseline - shift - it.baseline, .w = fw, .h = it.h, .baseline = baseline - shift, .text = it.text });
+                    try l.fragments.append(l.a, .{ .box = it.box, .kind = if (it.kind == .marker) .marker else .text, .x = fx, .y = baseline - shift - it.baseline, .w = fw, .h = it.h, .baseline = baseline - shift, .text = it.text, .level = it.level });
                 },
                 .atomic => {
                     const va = ib.style.vertical_align;
@@ -4305,8 +4570,11 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
             _ = &fx;
         }
         // Inline boxes spanning this line: one span fragment each, from
-        // its open (or the line start) to its close (or the line end).
-        try spanFragments(l, id, first_frag, line_x + shift_x, line_x + shift_x + used + extra_so_far, y, line_h, baseline);
+        // its open (or the line start) to its close (or the line end) —
+        // with bidi, one for each piece reordering made of it.
+        if (placed) |pl| {
+            for (pl.spans) |sp| try appendSpan(l, sp.box, line_x + shift_x + sp.x0, line_x + shift_x + sp.x1, baseline, sp.left, sp.right);
+        } else try spanFragments(l, id, first_frag, line_x + shift_x, line_x + shift_x + used + extra_so_far, y, line_h, baseline);
         used = used;
         stat_lines += 1;
         if (b.lines.items.len == b.lines.capacity) stat_line_growth += 1;
@@ -4321,13 +4589,17 @@ noinline fn layoutInlineContent(l: *Layout, id: BoxId, bfc: *Bfc) Error!f64 {
         if (i >= items.len and !forced) break;
         if (i >= items.len and forced and pending.items.len == 0) break;
     }
-    // An outside marker sits left of the first line.
+    // An outside marker sits before the first line: at its left, or at
+    // its right in a right-to-left list item, read as a right-to-left
+    // label (" .1").
     if (b.marker_text.len > 0 and st.list_style_position == .outside and b.lines.items.len > 0) {
         const font = fontOf(st);
         const m = l.fonts.metrics(font);
-        const mw = l.fonts.advance(font, b.marker_text);
+        const rtl = st.direction == .rtl;
+        const mtext = try visualText(l, b.marker_text, rtl);
+        const mw = l.fonts.advance(font, mtext);
         const ln = b.lines.items[0];
-        try l.fragments.append(l.a, .{ .box = id, .kind = .marker, .x = ln.x - mw, .y = ln.baseline - m.ascent, .w = mw, .h = m.ascent + m.descent, .baseline = ln.baseline, .text = b.marker_text });
+        try l.fragments.append(l.a, .{ .box = id, .kind = .marker, .x = if (rtl) ln.x + ln.w else ln.x - mw, .y = ln.baseline - m.ascent, .w = mw, .h = m.ascent + m.descent, .baseline = ln.baseline, .text = mtext, .level = @intFromBool(rtl) });
         b.lines.items[0].frag_count += 1;
         // Fragments must be contiguous per line: this one is appended
         // after the first line's, which is fine only when it is the last
@@ -4450,6 +4722,216 @@ fn baselineShift(st: *const Computed, h: f64, baseline: f64) f64 {
         .text_bottom => -((h - baseline) - st.font_size * 0.2),
         .length => |lp| resolveLP(lp, st.lineHeightPx()),
     };
+}
+
+/// One inline box's span on a line, `[x0, x1)`, with its left and right
+/// edges drawn where they are its own (`o` and `c` in its text).
+fn appendSpan(l: *Layout, bid: BoxId, x0: f64, x1: f64, baseline: f64, left: bool, right: bool) Error!void {
+    const ib = l.get(bid);
+    const m = l.fonts.metrics(fontOf(ib.style));
+    const top = baseline - m.ascent - ib.padding[0] - ib.border[0];
+    const bottom = baseline + m.descent + ib.padding[2] + ib.border[2];
+    try l.fragments.append(l.a, .{ .box = bid, .kind = .inline_span, .x = x0, .y = top, .w = @max(0, x1 - x0), .h = bottom - top, .baseline = baseline, .text = if (left) (if (right) "oc" else "o") else (if (right) "c" else "") });
+}
+
+fn spaceCount(items: []const Pending) f64 {
+    var n: f64 = 0;
+    for (items) |p| if (p.item.kind == .space) {
+        n += 1;
+    };
+    return n;
+}
+
+/// A bidi line placed: each pending item's x from the line's start, the
+/// width used, and the inline boxes' pieces.
+const BidiLine = struct { x: []f64, used: f64, spans: []const BidiSpan };
+const BidiSpan = struct { box: BoxId, x0: f64, x1: f64, left: bool, right: bool };
+
+/// Reorder one line (UAX #9 L1 and L2 over its items, each of one
+/// level) and place it from the left. Inline boxes are not reordered as
+/// items: each content item knows the boxes around it, and walking the
+/// line in display order a box opens where it first appears and closes
+/// where its run of items ends, so a box that reordering splits becomes
+/// several pieces. A box's left edge (margin, border, padding) is drawn
+/// on its leftmost piece and only on the line where that edge is its own
+/// — the start edge of a left-to-right box where it opens, the end edge
+/// of a right-to-left one where it closes — and its right edge likewise
+/// (CSS 2.1 §9.10, Writing Modes 3 §2.4.4). An inline box with no content
+/// on the line stands as an empty item where it opens.
+fn placeBidiLine(l: *Layout, id: BoxId, items: []Pending, base: u8, justify: f64) Error!BidiLine {
+    const a = sa(l);
+    const n = items.len;
+    // L1: whitespace at the line's end takes the paragraph's level.
+    var k = n;
+    while (k > 0) {
+        k -= 1;
+        const it = &items[k].item;
+        if (it.kind == .inline_open or it.kind == .inline_close) continue;
+        if (it.kind != .space) break;
+        it.level = base;
+    }
+    const Unit = struct { item: ?usize, level: u8, chain: []const BoxId };
+    var units: std.ArrayList(Unit) = .empty;
+    // The inline boxes this line touches, with whether each opens and
+    // closes on it.
+    const Seen = struct { box: BoxId, opens: bool = false, closes: bool = false, has: bool = false, first: usize = 0, last: usize = 0 };
+    var seen: std.ArrayList(Seen) = .empty;
+    const find = struct {
+        fn f(list: []Seen, b: BoxId) ?*Seen {
+            for (list) |*e| if (e.box == b) return e;
+            return null;
+        }
+    }.f;
+    var last_level: u8 = base;
+    for (items, 0..) |p, pk| {
+        const it = p.item;
+        switch (it.kind) {
+            .inline_open, .inline_close => {
+                const e = find(seen.items, it.box) orelse blk: {
+                    try seen.append(a, .{ .box = it.box });
+                    break :blk &seen.items[seen.items.len - 1];
+                };
+                if (it.kind == .inline_open) e.opens = true else e.closes = true;
+                continue;
+            },
+            .br, .newline => continue,
+            else => {},
+        }
+        // The inline boxes around the item, outermost first.
+        const from: ?BoxId = if (it.kind == .marker) null else l.get(it.box).parent;
+        const chain = try inlineChain(l, id, from, null);
+        try units.append(a, .{ .item = pk, .level = it.level, .chain = chain });
+        last_level = it.level;
+    }
+    // Boxes with no content here: an empty item each, where they first
+    // appear, so their edges are placed (an icon drawn by its padding).
+    for (seen.items) |*e| {
+        for (units.items) |u| for (u.chain) |cb| if (cb == e.box) {
+            e.has = true;
+        };
+    }
+    for (seen.items) |e| if (!e.has) {
+        // Where it appears in the line: after the units before it.
+        var at: usize = 0;
+        var lvl: u8 = base;
+        for (items, 0..) |p, pk| {
+            if (p.item.box == e.box and (p.item.kind == .inline_open or p.item.kind == .inline_close)) break;
+            while (at < units.items.len and units.items[at].item == null) at += 1;
+            if (at < units.items.len and units.items[at].item == pk) {
+                lvl = units.items[at].level;
+                at += 1;
+            }
+        }
+        const chain = try inlineChain(l, id, l.get(e.box).parent, e.box);
+        try units.insert(a, at, .{ .item = null, .level = lvl, .chain = chain });
+    };
+    // L2: display order.
+    const order = try a.alloc(usize, units.items.len);
+    for (order, 0..) |*o, j| o.* = j;
+    var hi: u8 = 0;
+    var lo_odd: u8 = 255;
+    for (units.items) |u| {
+        hi = @max(hi, u.level);
+        if (u.level & 1 == 1) lo_odd = @min(lo_odd, u.level);
+    }
+    if (lo_odd != 255) {
+        var lvl = hi;
+        while (lvl >= lo_odd) : (lvl -= 1) {
+            var j: usize = 0;
+            while (j < order.len) {
+                if (units.items[order[j]].level < lvl) {
+                    j += 1;
+                    continue;
+                }
+                var e = j;
+                while (e < order.len and units.items[order[e]].level >= lvl) e += 1;
+                std.mem.reverse(usize, order[j..e]);
+                j = e;
+            }
+            if (lvl == 0) break;
+        }
+    }
+    // Each box's first and last place in display order.
+    for (seen.items) |*e| e.has = false;
+    for (order, 0..) |uix, vi| for (units.items[uix].chain) |cb| {
+        const e = find(seen.items, cb) orelse blk: {
+            // Open from an earlier line and closing on a later one.
+            try seen.append(a, .{ .box = cb, .first = vi });
+            break :blk &seen.items[seen.items.len - 1];
+        };
+        if (!e.has or vi < e.first) e.first = vi;
+        e.has = true;
+        e.last = @max(e.last, vi);
+    };
+    const xs = try a.alloc(f64, n);
+    @memset(xs, 0);
+    var spans: std.ArrayList(BidiSpan) = .empty;
+    const Open = struct { box: BoxId, x0: f64, left: bool };
+    var stack: std.ArrayList(Open) = .empty;
+    var x: f64 = 0;
+    for (0..order.len + 1) |vi| {
+        const chain: []const BoxId = if (vi < order.len) units.items[order[vi]].chain else &.{};
+        var common: usize = 0;
+        while (common < stack.items.len and common < chain.len and stack.items[common].box == chain[common]) common += 1;
+        while (stack.items.len > common) {
+            const o = stack.pop().?;
+            const e = find(seen.items, o.box).?;
+            const bx = l.get(o.box);
+            const rtl_box = bx.style.direction == .rtl;
+            const right = e.last + 1 == vi and (if (rtl_box) e.opens else e.closes);
+            if (right) x += bx.margin[1] + bx.border[1] + bx.padding[1];
+            try spans.append(a, .{ .box = o.box, .x0 = o.x0, .x1 = x, .left = o.left, .right = right });
+        }
+        if (vi == order.len) break;
+        for (chain[common..]) |cb| {
+            const e = find(seen.items, cb).?;
+            const bx = l.get(cb);
+            const rtl_box = bx.style.direction == .rtl;
+            const left = e.first == vi and (if (rtl_box) e.closes else e.opens);
+            const x0 = x;
+            if (left) x += bx.margin[3] + bx.border[3] + bx.padding[3];
+            try stack.append(a, .{ .box = cb, .x0 = x0, .left = left });
+        }
+        const u = units.items[order[vi]];
+        if (u.item) |pk| {
+            xs[pk] = x;
+            x += items[pk].item.w;
+            if (items[pk].item.kind == .space) x += justify;
+        }
+    }
+    // An inline box's own open and close items stand where its first
+    // piece begins (nothing draws them; spans carry the edges).
+    for (items, 0..) |p, pk| if (p.item.kind == .inline_open or p.item.kind == .inline_close) {
+        for (spans.items) |sp| if (sp.box == p.item.box) {
+            xs[pk] = sp.x0;
+            break;
+        };
+    };
+    return .{ .x = xs, .used = x, .spans = spans.items };
+}
+
+/// The inline boxes from `from` up to the block `id`, outermost first,
+/// then `last` if given.
+fn inlineChain(l: *Layout, id: BoxId, from: ?BoxId, last: ?BoxId) Error![]const BoxId {
+    var n: usize = @intFromBool(last != null);
+    var p = from;
+    while (p) |pid| : (p = l.get(pid).parent) {
+        if (pid == id or l.get(pid).kind != .inline_box) break;
+        n += 1;
+    }
+    const out = try sa(l).alloc(BoxId, n);
+    var k = n;
+    if (last) |lb| {
+        k -= 1;
+        out[k] = lb;
+    }
+    p = from;
+    while (p) |pid| : (p = l.get(pid).parent) {
+        if (pid == id or l.get(pid).kind != .inline_box) break;
+        k -= 1;
+        out[k] = pid;
+    }
+    return out;
 }
 
 /// For each inline box with content on this line, a span fragment from
@@ -6471,4 +6953,180 @@ test "layout: the document reaches the content past a root of fixed height" {
     try std.testing.expectEqual(@as(f64, 300), boxOf(l, l.doc, "body").h);
     // 710: the clipped child does not count.
     try std.testing.expectEqual(@as(f64, 710), l.height);
+}
+
+// ------------------------------------------------------------ bidi tests
+
+/// A line as a reader sees it: its text fragments by x, each
+/// right-to-left one reversed by code point (FixedFonts' cells are all
+/// one width, so only the order shows).
+fn visualLine(l: *const Layout, b: *const Box, line: usize, buf: []u8) []const u8 {
+    const ln = b.lines.items[line];
+    var idx: [64]u32 = undefined;
+    var n: usize = 0;
+    var k: u32 = 0;
+    while (k < ln.frag_count) : (k += 1) {
+        const f = l.fragments.get(ln.first_frag + k);
+        if (f.kind != .text and f.kind != .marker) continue;
+        idx[n] = ln.first_frag + k;
+        n += 1;
+    }
+    std.mem.sort(u32, idx[0..n], l, struct {
+        fn lt(lay: *const Layout, x: u32, y: u32) bool {
+            return lay.fragments.get(x).x < lay.fragments.get(y).x;
+        }
+    }.lt);
+    var o: usize = 0;
+    for (idx[0..n]) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.level & 1 == 0) {
+            @memcpy(buf[o..][0..f.text.len], f.text);
+            o += f.text.len;
+            continue;
+        }
+        var i = f.text.len;
+        while (i > 0) {
+            var s = i - 1;
+            while (s > 0 and f.text[s] & 0xc0 == 0x80) s -= 1;
+            const cp = std.unicode.utf8Decode(f.text[s..i]) catch '?';
+            const m = bidi.displayCodepoint(cp, f.level);
+            o += std.unicode.utf8Encode(m, buf[o..]) catch 0;
+            i = s;
+        }
+    }
+    return buf[0..o];
+}
+
+fn fragOf(l: *const Layout, text: []const u8) *const Fragment {
+    for (0..l.fragments.len) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.kind == .text and std.mem.eql(u8, f.text, text)) return f;
+    }
+    unreachable;
+}
+
+fn lineRight(l: *const Layout, b: *const Box, line: usize) f64 {
+    const ln = b.lines.items[line];
+    var right: f64 = 0;
+    for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.kind == .text) right = @max(right, f.x + f.w);
+    }
+    return right;
+}
+
+fn lineLeft(l: *const Layout, b: *const Box, line: usize) f64 {
+    const ln = b.lines.items[line];
+    var left: f64 = 1e9;
+    for (ln.first_frag..ln.first_frag + ln.frag_count) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.kind == .text) left = @min(left, f.x);
+    }
+    return left;
+}
+
+test "layout: bidi — Hebrew in English and English in Hebrew read in order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [256]u8 = undefined;
+    // Cells are 8 px at 16 px.
+    const l = try layoutText(a, "<body style='margin:0'><p id=a style='margin:0'>abc אבג דהו def</p><p id=b style='margin:0;direction:rtl'>abc אבג def</p><p id=c style='margin:0'>אבג 123 דהו</p>", 400);
+    try std.testing.expectEqualStrings("abc והד גבא def", visualLine(l, boxOf(l, l.doc, "#a"), 0, &buf));
+    // The Hebrew words swap places and each reads right to left.
+    try std.testing.expectEqual(@as(f64, 32), fragOf(l, "דהו").x);
+    try std.testing.expectEqual(@as(f64, 64), fragOf(l, "אבג").x);
+    try std.testing.expectEqual(@as(u8, 1), fragOf(l, "אבג").level);
+    // A right-to-left paragraph: English words at level 2, the line set
+    // from the right (11 cells, 88 px).
+    const b = boxOf(l, l.doc, "#b");
+    try std.testing.expectEqualStrings("def גבא abc", visualLine(l, b, 0, &buf));
+    try std.testing.expectEqual(@as(f64, 400), lineRight(l, b, 0));
+    try std.testing.expectEqual(@as(f64, 312), lineLeft(l, b, 0));
+    // Numbers keep their order inside right-to-left text.
+    try std.testing.expectEqualStrings("והד 123 גבא", visualLine(l, boxOf(l, l.doc, "#c"), 0, &buf));
+}
+
+test "layout: bidi — brackets mirror, words cut at a level change stay one word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [256]u8 = undefined;
+    const l = try layoutText(a, "<body style='margin:0'><p id=a style='margin:0;direction:rtl'>אבג (abc) דהו</p><p id=b style='margin:0;width:48px'>abcאבג def</p>", 400);
+    // "(abc)" in a right-to-left paragraph: the brackets are level 1,
+    // drawn mirrored, so it reads "(abc)" between the Hebrew words.
+    try std.testing.expectEqualStrings("והד (abc) גבא", visualLine(l, boxOf(l, l.doc, "#a"), 0, &buf));
+    // "abcאבג" is two fragments (two levels) but no break between them:
+    // too wide for 48 px, it overflows rather than wrapping inside.
+    const b = boxOf(l, l.doc, "#b");
+    try std.testing.expectEqual(@as(usize, 2), b.lines.items.len);
+    try std.testing.expectEqualStrings("abcגבא", visualLine(l, b, 0, &buf));
+}
+
+test "layout: bidi — an inline box split by reordering has a piece each side" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [256]u8 = undefined;
+    // אבג <span>דהו abc</span>: the span's Hebrew joins the run before
+    // it, read right to left, and its English stays at the end.
+    const l = try layoutText(a, "<body style='margin:0'><p id=a style='margin:0'>אבג <span style='border-left:2px solid;border-right:3px solid'>דהו abc</span></p>", 400);
+    try std.testing.expectEqualStrings("והד גבא abc", visualLine(l, boxOf(l, l.doc, "#a"), 0, &buf));
+    var spans: [4]*const Fragment = undefined;
+    var n: usize = 0;
+    for (0..l.fragments.len) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.kind == .inline_span) {
+            spans[n] = f;
+            n += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), n);
+    std.mem.sort(*const Fragment, spans[0..n], {}, struct {
+        fn lt(_: void, x: *const Fragment, y: *const Fragment) bool {
+            return x.x < y.x;
+        }
+    }.lt);
+    // The left piece holds דהו, its left border (the box's start) drawn;
+    // the right piece " abc" its right border.
+    try std.testing.expectEqualStrings("o", spans[0].text);
+    try std.testing.expectEqualStrings("c", spans[1].text);
+    try std.testing.expectEqual(@as(f64, 0), spans[0].x);
+    try std.testing.expectEqual(@as(f64, 2), fragOf(l, "דהו").x);
+    try std.testing.expectEqual(@as(f64, 2 + 24), spans[0].x + spans[0].w);
+    try std.testing.expectEqual(fragOf(l, "abc").x + 24 + 3, spans[1].x + spans[1].w);
+}
+
+test "layout: bidi — text-align start and end, the indent, trailing spaces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [256]u8 = undefined;
+    const l = try layoutText(a, "<body style='margin:0'><p id=s style='margin:0;direction:rtl;text-align:start'>אבג</p><p id=e style='margin:0;direction:rtl;text-align:end'>אבג</p><p id=i style='margin:0;direction:rtl;text-indent:16px'>אבג</p><p id=w style='margin:0;direction:rtl;width:72px'>אבג דהו זחט טיכ</p>", 400);
+    try std.testing.expectEqual(@as(f64, 376), lineLeft(l, boxOf(l, l.doc, "#s"), 0));
+    try std.testing.expectEqual(@as(f64, 0), lineLeft(l, boxOf(l, l.doc, "#e"), 0));
+    try std.testing.expectEqual(@as(f64, 360), lineLeft(l, boxOf(l, l.doc, "#i"), 0));
+    // Wrapped right to left: each line flush right, its first word
+    // rightmost, the space at the break gone from the line's end.
+    const w = boxOf(l, l.doc, "#w");
+    try std.testing.expectEqual(@as(usize, 2), w.lines.items.len);
+    try std.testing.expectEqualStrings("והד גבא", visualLine(l, w, 0, &buf));
+    try std.testing.expectEqualStrings("כיט טחז", visualLine(l, w, 1, &buf));
+    try std.testing.expectEqual(@as(f64, 72), lineRight(l, w, 0));
+    try std.testing.expectEqual(@as(f64, 72), lineRight(l, w, 1));
+}
+
+test "layout: bidi — an ordered list right to left has its markers at the right" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<body style='margin:0'><ol style='direction:rtl;margin:0;padding:0 40px 0 0'><li id=a>אבג</li></ol>", 400);
+    const li = boxOf(l, l.doc, "#a");
+    var marker: ?*const Fragment = null;
+    for (0..l.fragments.len) |fi| {
+        const f = l.fragments.get(fi);
+        if (f.kind == .marker) marker = f;
+    }
+    try std.testing.expectEqualStrings(" .1", marker.?.text);
+    try std.testing.expectEqual(li.contentX() + li.contentW(), marker.?.x);
 }
