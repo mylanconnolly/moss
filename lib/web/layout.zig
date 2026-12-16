@@ -262,6 +262,10 @@ pub const Box = struct {
     /// it lays out and paints as any box, a hit on it is its originating
     /// element's, and find and selection pass its text by.
     generated: bool = false,
+    /// A piece of an inline box that block-level children broke apart
+    /// (CSS 2.1 §9.2.1.1, `splitInline`): the blocks hoisted out of it
+    /// are still its content for geometry (`hoistedRect`).
+    split: bool = false,
 
     pub fn contentX(b: *const Box) f64 {
         return b.x + b.border[3] + b.padding[3];
@@ -838,6 +842,7 @@ fn splitInline(l: *Layout, ib: BoxId, container: BoxId, out: *std.ArrayList(BoxI
     var cur = ib;
     l.box(cur).children = .empty;
     l.box(cur).parent = container;
+    l.box(cur).split = true;
     var first = true;
     for (kids) |k| {
         const kb = l.get(k);
@@ -871,8 +876,44 @@ fn splitInline(l: *Layout, ib: BoxId, container: BoxId, out: *std.ArrayList(BoxI
 
 fn newPiece(l: *Layout, like: BoxId, container: BoxId) Error!BoxId {
     const src = l.get(like);
-    try l.boxes.append(l.a, .{ .kind = .inline_box, .node = src.node, .style = src.style, .parent = container });
+    try l.boxes.append(l.a, .{ .kind = .inline_box, .node = src.node, .style = src.style, .parent = container, .split = true });
     return @intCast(l.boxes.len - 1);
+}
+
+/// The blocks a split inline box's element holds, hoisted beside its
+/// pieces: the union of their border boxes, which an inline's geometry
+/// takes with its fragments' (CSSOM View: the client rects of an inline
+/// split by blocks include the blocks; Google's `span#footer`, two
+/// blocks and no text of its own, had no box at all, 2026-12-15).
+/// Null for a box that was not split or holds no block.
+pub fn hoistedRect(l: *const Layout, id: BoxId) ?[4]f64 {
+    const b = l.get(id);
+    if (!b.split) return null;
+    const node = b.node orelse return null;
+    var container = b.parent orelse return null;
+    if (l.get(container).kind == .anon_block) container = l.get(container).parent orelse return null;
+    const stop = l.get(container).node;
+    var have = false;
+    var r: [4]f64 = .{ 0, 0, 0, 0 };
+    for (l.get(container).children.items) |c| {
+        const cb = l.get(c);
+        if (cb.kind == .anon_block or !cb.isBlockLevel() or cb.isOutOfFlow()) continue;
+        // Inside the element, by the document: it was hoisted from it.
+        var n = cb.node;
+        const inside = while (n) |nid| {
+            if (nid == node) break true;
+            if (stop != null and nid == stop.?) break false;
+            n = l.doc.get(nid).parent;
+        } else false;
+        if (!inside) continue;
+        const x0 = if (have) @min(r[0], cb.x) else cb.x;
+        const y0 = if (have) @min(r[1], cb.y) else cb.y;
+        const x1 = if (have) @max(r[0] + r[2], cb.x + cb.w) else cb.x + cb.w;
+        const y1 = if (have) @max(r[1] + r[3], cb.y + cb.h) else cb.y + cb.h;
+        r = .{ x0, y0, x1 - x0, y1 - y0 };
+        have = true;
+    }
+    return if (have) r else null;
 }
 
 /// An empty piece is dropped, except the first, which carries the
@@ -6159,4 +6200,31 @@ test "layout: an empty first child's bottom margin is in the collapsed top" {
     try std.testing.expectEqual(@as(f64, 25), c.y);
     try std.testing.expectEqual(c.y, boxOf(l, l.doc, "#s").y);
     try std.testing.expectEqual(@as(f64, 10), c.h);
+}
+
+// ------------------------------------------- an inline holding blocks
+
+// Google's `span#footer` holds two blocks and no text: split around
+// them (CSS 2.1 §9.2.1.1), its one piece had no fragment and the span no
+// box at all, where Chrome's covers the blocks.
+test "layout: an inline broken by blocks still covers them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try layoutText(a, "<!DOCTYPE html><body style='margin:0;font-size:16px;line-height:20px'><div>x<span id=s><div id=d style='height:10px;margin-left:5px'></div><p style='margin:0;height:5px'></p></span><span id=n>y</span></div>", 400);
+    // The first piece (empty, kept for the inline's opening edge).
+    var first: ?BoxId = null;
+    for (0..l.boxes.len) |i| if (l.boxes.get(i).node == boxOf(l, l.doc, "#s").node) {
+        if (first == null) first = @intCast(i);
+        try std.testing.expect(l.boxes.get(i).split);
+    };
+    const r = hoistedRect(l, first.?).?;
+    try std.testing.expectEqual(@as(f64, 20), r[1]);
+    try std.testing.expectEqual(@as(f64, 15), r[3]);
+    try std.testing.expectEqual(@as(f64, 0), r[0]);
+    try std.testing.expectEqual(@as(f64, 400), r[2]);
+    // An inline that was not split holds no blocks.
+    for (0..l.boxes.len) |i| if (l.boxes.get(i).node == boxOf(l, l.doc, "#n").node) {
+        try std.testing.expect(hoistedRect(l, @intCast(i)) == null);
+    };
 }

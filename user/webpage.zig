@@ -2304,12 +2304,19 @@ fn nodeRect(id: dom.NodeId) ?[4]f64 {
         const b = l.boxes.get(i);
         if (b.node != id) continue;
         switch (b.kind) {
-            .inline_box, .text => for (0..l.fragments.len) |fi| {
-                const f = l.fragments.get(fi);
-                if (f.dead) continue;
-                if (f.box != @as(web.layout.BoxId, @intCast(i))) continue;
-                r = if (have) union4(r, .{ f.x, f.y, f.w, f.h }) else .{ f.x, f.y, f.w, f.h };
-                have = true;
+            .inline_box, .text => {
+                for (0..l.fragments.len) |fi| {
+                    const f = l.fragments.get(fi);
+                    if (f.dead) continue;
+                    if (f.box != @as(web.layout.BoxId, @intCast(i))) continue;
+                    r = if (have) union4(r, .{ f.x, f.y, f.w, f.h }) else .{ f.x, f.y, f.w, f.h };
+                    have = true;
+                }
+                // An inline broken by blocks holds them too.
+                if (web.layout.hoistedRect(l, @intCast(i))) |h| {
+                    r = if (have) union4(r, h) else h;
+                    have = true;
+                }
             },
             else => {
                 r = if (have) union4(r, .{ b.x, b.y, b.w, b.h }) else .{ b.x, b.y, b.w, b.h };
