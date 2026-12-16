@@ -2377,6 +2377,59 @@ not fix, each verified by reading:
   …`, the scroll's commits and relayouts, `gui: action … waited for the
   pages …, commit …`) say which of these is the board's next cost.
 
+- **Fidelity against Chrome, measured (2026-12-15; DESIGN, "A
+  reference browser was on the machine all day").** `tools/webref`
+  compares moss's layout with headless Chrome's over the same cached
+  bytes; this is its first ranked list, by size of effect, from the
+  portal (1900×1000; closed, opened, opened-then-closed, light and
+  dark), the Main Page (1920×900, 1000×900) and Google (1900×900).
+  Rerun it after each fix; the list should shrink.
+  1. **Floats inside a new block formatting context are not
+     contained.** An `inline-block` holding floats is 0 px tall (the
+     portal's `nav.other-projects`, 12 floated projects: 0 vs 360),
+     a float holding floats is 0×0 (the Main Page's `#footer-icons`:
+     0×0 vs 423×56, which takes 44 px off `.mw-footer-container`).
+  2. **`::before`/`::after` generated content** (already open below):
+     the clearfix `ul::after` leaves the portal's app badges list 0 px
+     tall (vs 46); 7 `::after` and 4 `::before` on the portal, 106
+     `::after` on the Main Page.
+  3. **Percentage height of `body`**: `html,body{height:100%}` gives
+     `html` 900 and `body` 0 (Chrome 900 both); what depends on it
+     (a full-height flex column) collapses.
+  4. **Margins at the root**: moss collapses `body`'s top margin
+     through `html` (the root's margins never collapse) and keeps
+     `main`'s 40 px margin out of `body` because `body{overflow-x:
+     hidden}` is not propagated to the viewport (it makes `body` a
+     BFC): the portal's whole page sits 36 px higher.
+  5. **Static position of an absolutely positioned box**: Vector's
+     visually-hidden "Save" and "Search" labels (`position:absolute`,
+     `left:auto`) land 720–1230 px left of Chrome's.
+  6. **A 24 px gap in Vector's page container** (`.mw-page-container-
+     inner`, `display:block` in Chrome at 1000 px with `column-gap:
+     24px` and grid areas set): the site notice or the columns start
+     24 px low. Suspected: a grid-only property honoured on a block.
+  7. **Floats and line boxes**: beside a floated thumbnail, moss's
+     lines go full width about one line early (Chrome keeps the float's
+     margin box), so paragraphs wrap differently (seen with
+     `--same-fonts`, where nothing else differs).
+  8. **Multi-column balancing**: the opened language list now has
+     Chrome's columns and container heights; 42 of its items sit one
+     column off (where a column breaks).
+  9. **Small**: tables 3 px narrower (`#mwJQ`, Google's search table
+     4 px); a shrink-to-fit absolutely positioned dropdown 64 px
+     narrower (`.vector-dropdown-content`, `max-width:none`); `#sister-
+     projects-list` flex rows 2–10 px apart; an inline holding blocks
+     (Google's `span#footer`) has no box; a hidden banner's
+     `scale(.5)` and its svg's 180° rotation computed where Chrome has
+     the end state (selector or transition end).
+  Fonts, measured apart from the above: with the default faces most
+  remaining differences are text widths (median 6 px) and a first line
+  within 1 px of Chrome's; text runs alone are not on this list.
+  Confirmed: the chevron after open-then-close has transform `none` in
+  both (the board's stuck one is not the cascade's). Not measurable
+  here, still open below: CSS `filter` (6 elements in the dark
+  portal), the Persian glyphs, hit testing by depth, dotted outlines.
+
 - **Web engine residuals from Wikipedia's portal (2026-12-15; DESIGN,
   "Wikipedia's portal, lower half").** Fixed that round: positioned
   inlines in the layer, `outline`, a float's `clear`, transparent text,

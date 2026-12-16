@@ -19080,6 +19080,98 @@ against hand-placed boxes; and the mixed page of the cull and scroll
 tests. A WPT `css-multicol` subset would have measured more; it is not
 fetched.
 
+### A reference browser was on the machine all day (as built, 2026-12-15)
+
+Every agent fixing a rendering fault on 2026-12-15 reported "no
+reference browser to compare against" and judged its result by eye and
+by what the page ought to look like. Google Chrome was installed the
+whole time, at `/usr/bin/google-chrome-stable`; HACKING named only the
+Mac's path, so nobody looked. `tools/webref` makes it the reference.
+
+*How.* One cached page, one viewport, two renderers over the same
+bytes. moss's side is `zig build webshot` with scripts on and
+`WEBSHOT_GEOM=PATH`, which writes every element's border box (an
+inline's as the union of its fragments), computed display, position,
+font size and transform, and for text held directly the text and the
+tops of the lines it landed on. Chrome's side is headless Chrome driven
+over `--remote-debugging-pipe` from Python: the DevTools `Fetch` domain
+intercepts every request (frames and workers too, by auto-attach) and
+answers it from `zig-out/webshot-cache` (FNV-1a of the URL names the
+body and the meta of status, type and final URL; a redirect the cache
+followed is answered as a 302), refusing what is not there; then
+`tools/webref-geom.js` evaluated in the page returns the same JSON. The
+paths are built identically on both sides (a `tag#id` anchors one;
+otherwise the parent's path, the tag and its index among same-tag
+siblings), so elements match by path. A click is a real pointer press
+at the element's centre in both (`WEBSHOT_CLICK=#id`, repeated by
+`WEBSHOT_CLICKS`), and Chrome's pointer then leaves the page so no
+`:hover` lingers that moss does not have.
+
+*No network.* Both run under `unshare --user --net --map-current-user`:
+a namespace whose only interface is a downed loopback, so nothing
+leaves the machine whatever the browser decides (Chrome refuses to run
+as namespace root, hence `--map-current-user`); Chrome also gets
+`--host-resolver-rules=MAP * ~NOTFOUND`, a dead proxy and the
+background-networking switches off, and writes a NetLog that the report
+summarises. The first runs showed why the namespace matters: with the
+switches off Chrome still tried its time service, autofill, its own
+search host and the update service — 37 to 48 connect attempts a run,
+every one failed (`NAME_NOT_RESOLVED`, `PROXY_CONNECTION_FAILED`,
+`ADDRESS_UNREACHABLE`); webshot's `curl` likewise cannot resolve
+anything in there.
+
+*Ranking.* A wall of differing rectangles is noise: a header 4 px
+taller moves everything under it. So a difference is charged to its
+cause. Horizontally top-down: a box of another width explains its
+descendants' x and width, and the heights there (its text wrapped
+differently). Vertically bottom-up: a container taller because a child
+is taller is the child's; a box lower because an earlier sibling is
+taller is the sibling's; what remains is a height that differs while
+every child agrees or a place that differs while every earlier sibling
+agrees. Siblings differing the same way are their parent's layout
+(columns, flex, float placement) and become one entry there. Inlines
+are compared across only: Chrome's rect for an inline is its line-box
+fragment, moss's covers its content (an image inside a span made the
+span 166 px tall here and 17 there), so their heights say nothing.
+A cause is "text" when the fonts explain it — a shrink-to-fit box
+whose width is its text's, an inline placed after text, a block whose
+lines wrapped differently or are another face's height — and
+"structural" otherwise; each carries the CSS features Chrome computed
+on it and its children, which is usually the diagnosis.
+`--same-fonts` gives Chrome a fontconfig holding moss's three faces
+only: on the portal it cut the elements that differ from 407 to 275
+and the median text difference from 6 to 2.7 px; on the Main Page it
+removed the structural noise (16 causes to 8) but not the text count,
+because what is left there is wrapping beside floats, which is layout.
+It is a lens, not the default: the default run is the page as a user's
+Chrome shows it.
+
+*What it measured first* (2026-12-15, ROADMAP "Fidelity against Chrome,
+measured" has the ranked list): no float containment by an inline-block
+or a float (Wikipedia's sister-projects nav is 0 px tall instead of
+360; the Main Page's footer icons 0×0 instead of 423×56); `html,body
+{height:100%}` gives `body` 0 height; the root collapses its first
+child's margin and `overflow` on `body` is not propagated to the
+viewport (the portal sits 36 px high); the clearfix `::after` missing
+(a 46 px list of floated badges at 0 height); an absolutely positioned
+box's static position (Vector's "Save" and "Search" labels 900–1200 px
+off); a 24 px gap inside Vector's page container (suspected: a grid
+property read on a block); columns balanced one
+item differently; tables 3 px narrow. And confirmed by two states the
+board had shown wrong: after the language button is clicked twice, the
+chevron's transform is `none` in both engines (open: a 180° rotation in
+both), so the board's stuck chevron is a repaint or timing fault on the
+device, not the cascade's.
+
+*What it cannot see*: paint (colours, `filter` — 6 elements in the
+portal's dark sheet —, glyph coverage such as the Persian boxes, which
+measure as a width difference only), hover, scrolling, and an
+animation mid-flight (both settle first; moss on a fake clock, Chrome
+for real time). It cannot fetch: a page whose cache lacks what Chrome
+asks for (the Main Page's late `load.php` modules, three footer
+images; Google's scripts) says so in the report, and both engines go
+without it.
+
 ## JavaScript
 
 The decision row "JavaScript" (2026-09-24) fixes the shape: `lib/js/` is

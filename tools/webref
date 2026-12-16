@@ -1,0 +1,5 @@
+#!/bin/sh
+# tools/webref URL [--size WxH] [--dark] [--click #id] [--same-fonts] ...
+# moss's layout of a cached page against headless Chrome's, offline:
+# see tools/webref.py and HACKING.md ("A site that renders wrong").
+exec python3 "$(dirname "$0")/webref.py" "$@"

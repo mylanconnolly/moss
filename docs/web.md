@@ -583,7 +583,18 @@ the element hit. Headless
 Chrome with the page's User-Agent (`Mozilla/5.0 (moss; aarch64) Moss/0.1`,
 `x86_64` on that port; `lib/web/agent.zig`, the one string requests
 carry and `navigator.userAgent` reads) makes the
-reference.
+reference, and `tools/webref` makes the comparison: one cached page,
+one viewport, both renderers over the same bytes and no network (each in
+an empty network namespace; Chrome's requests answered from
+`zig-out/webshot-cache` over the DevTools protocol, the rest refused),
+every element's box matched by its path (`WEBSHOT_GEOM=PATH` writes
+moss's side; `tools/webref-geom.js` Chrome's) and the differences ranked
+by cause: structural (a layout feature) apart from text (fonts), with
+the CSS features Chrome says the element uses, transforms compared, and
+a picture, moss | Chrome | the pixels that differ. `WEBSHOT_CLICK=#id`
+clicks an element's centre and `WEBSHOT_CLICKS=N` repeats the click.
+HACKING.md has the workflow; DESIGN.md, "A reference browser was on
+the machine all day", what it measured first.
 
 On the device, `tools/guidrive.py LOG PORT URL...` drives a headless
 desktop: start `run-gui`'s QEMU by hand with `-display none -qmp

@@ -35,6 +35,11 @@
 //! whole one; WEBSHOT_TRACE=1 names each damaged box); WEBSHOT_FRESH=1
 //! starts each scroll-bench mode with no glyph rasterized, and
 //! WEBSHOT_GLYPH_KB sizes the glyph heap (the page's is 2048).
+//!
+//! WEBSHOT_GEOM=PATH writes every element's box as JSON for
+//! `tools/webref`, which compares it with headless Chrome's;
+//! WEBSHOT_CLICK=#id clicks that element's centre and WEBSHOT_CLICKS=N
+//! clicks N times, settling after each.
 const std = @import("std");
 const mosslib = @import("mosslib");
 const web = mosslib.web;
@@ -469,6 +474,9 @@ pub fn main(init: std.process.Init) !u8 {
             }
         };
     }
+    // WEBSHOT_GEOM=PATH: every element's box as JSON, the shape
+    // `tools/webref` takes from headless Chrome, to compare the two.
+    if (std.c.getenv("WEBSHOT_GEOM")) |gp| try writeGeom(doc, styles, l, vw, vh, std.mem.span(gp));
     const extent: usize = @intFromFloat(@max(1, l.get(l.root).h));
     const h = @min(max_h, @max(extent, vh));
     const px = try gpa.alloc(u32, vw * h);
@@ -1107,23 +1115,35 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
     if (std.c.getenv("WEBSHOT_CLICK")) |cz| {
         const at = std.mem.span(cz);
         const comma = std.mem.indexOfScalar(u8, at, ',') orelse 0;
-        const cx = std.fmt.parseFloat(f64, at[0..comma]) catch 0;
-        const cy = std.fmt.parseFloat(f64, at[comma + 1 ..]) catch 0;
-        ctx.layout = null;
-        ctx.layoutNow();
-        if (ctx.layout) |cl| if (web.layout.hitTest(cl, cx, cy, 0)) |hit| {
-            const n = doc.get(hit);
-            std.debug.print("webshot: click at {d},{d} hits <{s} class=\"{s}\" id=\"{s}\">\n", .{ cx, cy, n.name, doc.getAttr(hit, "class") orelse "", doc.getAttr(hit, "id") orelse "" });
-            const go_on = page.click(hit);
-            std.debug.print("webshot: click default {s}\n", .{if (go_on) "goes on" else "prevented"});
-            const end = fake_now + settle_ms;
-            while (page.nextDue()) |due| : (ticks += 1) {
-                const t = @max(fake_now + 1, due);
-                if (t > end or ticks > 40_000) break;
-                fake_now = t;
-                _ = page.runDue(t);
-            }
-        } else std.debug.print("webshot: click at {d},{d} hits nothing\n", .{ cx, cy });
+        // WEBSHOT_CLICKS=N: the click N times, each after the last settled
+        // (twice: the portal's list opened and closed again).
+        const clicks: usize = if (std.c.getenv("WEBSHOT_CLICKS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1 else 1;
+        for (0..clicks) |_| {
+            var cx = std.fmt.parseFloat(f64, at[0..comma]) catch 0;
+            var cy = std.fmt.parseFloat(f64, at[comma + 1 ..]) catch 0;
+            ctx.layout = null;
+            ctx.layoutNow();
+            // WEBSHOT_CLICK=#id: at the centre of that element's box, where
+            // `tools/webref` has Chrome's pointer press (the hit test still
+            // decides what is clicked).
+            if (at.len > 1 and at[0] == '#') if (elementById(doc, at[1..])) |el| if (scriptRect(@ptrCast(&ctx), el)) |r| {
+                cx = r[0] + r[2] / 2;
+                cy = r[1] + r[3] / 2;
+            };
+            if (ctx.layout) |cl| if (web.layout.hitTest(cl, cx, cy, 0)) |hit| {
+                const n = doc.get(hit);
+                std.debug.print("webshot: click at {d},{d} hits <{s} class=\"{s}\" id=\"{s}\">\n", .{ cx, cy, n.name, doc.getAttr(hit, "class") orelse "", doc.getAttr(hit, "id") orelse "" });
+                const go_on = page.click(hit);
+                std.debug.print("webshot: click default {s}\n", .{if (go_on) "goes on" else "prevented"});
+                const end = fake_now + settle_ms;
+                while (page.nextDue()) |due| : (ticks += 1) {
+                    const t = @max(fake_now + 1, due);
+                    if (t > end or ticks > 40_000) break;
+                    fake_now = t;
+                    _ = page.runDue(t);
+                }
+            } else std.debug.print("webshot: click at {d},{d} hits nothing\n", .{ cx, cy });
+        }
     }
     const t_settle = std.Io.Clock.awake.now(io);
     var rbuf: [1024]u8 = undefined;
@@ -1152,6 +1172,244 @@ fn runPageScripts(doc: *dom.Document, ua: *const web.style.Sheet, env: web.style
         }
     }
     std.debug.print("webshot: scripts: {d} scripts ran in {d} ms, {d} errors; settled {d} ticks to {d} ms of page time in {d} ms wall ({d} timers left); {d} layouts for script reads ({d} ms); {d} requests; heap {d} KB of {d}, meta {d} KB of {d}\n", .{ page.scripts_run, @divTrunc(t0.durationTo(t_run).nanoseconds, std.time.ns_per_ms), page.script_errors, ticks, @as(u64, @intFromFloat(fake_now)), @divTrunc(t_run.durationTo(t_settle).nanoseconds, std.time.ns_per_ms), page.pendingTimers(), ctx.layouts, ctx.layout_ms, ctx.requests, vm.heap.live_bytes / 1024, js_region.len / 1024, js_meta.live / 1024, js_meta_buf.len / 1024 });
+}
+
+// ------------------------------------------------------------ geometry
+
+/// The first element in tree order whose `id` is `want`.
+fn elementById(doc: *const dom.Document, want: []const u8) ?dom.NodeId {
+    var stack: std.ArrayList(dom.NodeId) = .empty;
+    stack.append(gpa, 0) catch return null;
+    while (stack.pop()) |n| {
+        const node = doc.get(n);
+        if (node.kind == .element) if (doc.getAttr(n, "id")) |v| if (std.mem.eql(u8, v, want)) return n;
+        // Children pushed last first, so the walk is in tree order.
+        var c = node.last_child;
+        while (c) |cc| : (c = doc.get(cc).prev) stack.append(gpa, cc) catch return null;
+    }
+    return null;
+}
+
+/// Elements `tools/webref` leaves out on both sides: what never has a
+/// box, and the inside of an `svg` (a picture here, a tree there).
+fn geomSkips(name: []const u8) bool {
+    for ([_][]const u8{ "head", "script", "style", "link", "meta", "title", "base", "noscript", "template" }) |s| if (std.mem.eql(u8, name, s)) return true;
+    return false;
+}
+
+fn geomLP(lp: web.style.LengthPercent, of: f64) f64 {
+    return switch (lp) {
+        .px => |x| x,
+        .percent => |pc| of * pc / 100,
+        .calc => |c| c.of(of),
+    };
+}
+
+fn jsonStr(out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(gpa, '"');
+    for (s) |ch| switch (ch) {
+        '"' => try out.appendSlice(gpa, "\\\""),
+        '\\' => try out.appendSlice(gpa, "\\\\"),
+        0...0x1f => try out.print(gpa, "\\u{x:0>4}", .{ch}),
+        else => try out.append(gpa, ch),
+    };
+    try out.append(gpa, '"');
+}
+
+/// Every element's border box in page coordinates, with its computed
+/// display, position and font size, and for an element holding text
+/// directly, that text and the tops of the lines it landed on — one
+/// JSON object per element, keyed by a path built the same way in
+/// `tools/webref-geom.js` (a `tag#id` anchors it; otherwise the
+/// parent's path, `>`, the tag and its index among same-tag siblings).
+fn writeGeom(doc: *const dom.Document, styles: *const web.style.Styles, l: *const web.layout.Layout, vw: usize, vh: usize, path: []const u8) !void {
+    const n_nodes = doc.nodes.len;
+    // Boxes by node, and fragments by box, as linked lists.
+    const none = std.math.maxInt(u32);
+    const first_box = try gpa.alloc(u32, n_nodes);
+    @memset(first_box, none);
+    const next_box = try gpa.alloc(u32, l.boxes.len);
+    var bi: usize = l.boxes.len;
+    while (bi > 0) {
+        bi -= 1;
+        const b = l.boxes.get(bi);
+        next_box[bi] = none;
+        const nd = b.node orelse continue;
+        if (nd >= n_nodes) continue;
+        next_box[bi] = first_box[nd];
+        first_box[nd] = @intCast(bi);
+    }
+    const first_frag = try gpa.alloc(u32, l.boxes.len);
+    @memset(first_frag, none);
+    const next_frag = try gpa.alloc(u32, l.fragments.len);
+    var fi: usize = l.fragments.len;
+    while (fi > 0) {
+        fi -= 1;
+        const f = l.fragments.get(fi);
+        next_frag[fi] = none;
+        if (f.dead or f.box >= l.boxes.len) continue;
+        next_frag[fi] = first_frag[f.box];
+        first_frag[f.box] = @intCast(fi);
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    const root = l.get(l.root);
+    try out.print(gpa, "{{\"engine\":\"moss\",\"viewport\":[{d},{d}],\"doc\":[{d:.2},{d:.2}],\"elements\":[\n", .{ vw, vh, root.w, root.h });
+    var seen: std.StringHashMapUnmanaged(u32) = .empty;
+    var paths = try gpa.alloc(?[]const u8, n_nodes);
+    @memset(paths, null);
+    var count: usize = 0;
+    const cap = 20000;
+
+    // Tree order from the document node.
+    var stack: std.ArrayList(dom.NodeId) = .empty;
+    try stack.append(gpa, 0);
+    while (stack.pop()) |n| {
+        const node = doc.get(n);
+        if (node.kind == .element) {
+            if (node.namespace == .html and geomSkips(node.name)) continue;
+            // The path: an id anchors it, else parent > tag:k.
+            const idv = doc.getAttr(n, "id") orelse "";
+            var p: []const u8 = undefined;
+            if (idv.len > 0) {
+                p = try std.fmt.allocPrint(gpa, "{s}#{s}", .{ node.name, idv });
+            } else {
+                var k: usize = 1;
+                var s = node.prev;
+                while (s) |ss| : (s = doc.get(ss).prev) {
+                    const sn = doc.get(ss);
+                    if (sn.kind == .element and std.mem.eql(u8, sn.name, node.name)) k += 1;
+                }
+                const pp: []const u8 = if (node.parent) |par| (if (par < n_nodes) paths[par] orelse "" else "") else "";
+                p = if (pp.len == 0) try gpa.dupe(u8, node.name) else try std.fmt.allocPrint(gpa, "{s}>{s}:{d}", .{ pp, node.name, k });
+            }
+            const gop = try seen.getOrPut(gpa, p);
+            if (gop.found_existing) {
+                gop.value_ptr.* += 1;
+                p = try std.fmt.allocPrint(gpa, "{s}~{d}", .{ p, gop.value_ptr.* });
+            } else gop.value_ptr.* = 1;
+            paths[n] = p;
+
+            if (count < cap) {
+                if (count > 0) try out.appendSlice(gpa, ",\n");
+                count += 1;
+                try out.appendSlice(gpa, "{\"path\":");
+                try jsonStr(&out, p);
+                try out.appendSlice(gpa, ",\"tag\":");
+                try jsonStr(&out, node.name);
+                if (idv.len > 0) {
+                    try out.appendSlice(gpa, ",\"id\":");
+                    try jsonStr(&out, idv);
+                }
+                if (doc.getAttr(n, "class")) |c| {
+                    try out.appendSlice(gpa, ",\"cls\":");
+                    try jsonStr(&out, c[0..@min(c.len, 120)]);
+                }
+                if (node.parent) |par| if (par < n_nodes) if (paths[par]) |pp| {
+                    try out.appendSlice(gpa, ",\"parent\":");
+                    try jsonStr(&out, pp);
+                };
+                // The border box: a block-level or atomic box whole, an
+                // inline's own fragments (one a line).
+                var have = false;
+                var r: [4]f64 = .{ 0, 0, 0, 0 };
+                var bx = first_box[n];
+                while (bx != none) : (bx = next_box[bx]) {
+                    const b = l.get(bx);
+                    switch (b.kind) {
+                        .text, .marker => {},
+                        .inline_box => {
+                            var q = first_frag[bx];
+                            while (q != none) : (q = next_frag[q]) {
+                                const f = l.fragments.get(q);
+                                r = if (have) union4(r, .{ f.x, f.y, f.w, f.h }) else .{ f.x, f.y, f.w, f.h };
+                                have = true;
+                            }
+                        },
+                        else => {
+                            r = if (have) union4(r, .{ b.x, b.y, b.w, b.h }) else .{ b.x, b.y, b.w, b.h };
+                            have = true;
+                        },
+                    }
+                }
+                if (have) try out.print(gpa, ",\"rect\":[{d:.2},{d:.2},{d:.2},{d:.2}]", .{ r[0], r[1], r[2], r[3] });
+                if (n < styles.computed.len) {
+                    const st = styles.get(n);
+                    var dbuf: [32]u8 = undefined;
+                    const dn = @tagName(st.display);
+                    for (dn, 0..) |ch, i| dbuf[i] = if (ch == '_') '-' else ch;
+                    try out.print(gpa, ",\"display\":\"{s}\",\"position\":\"{s}\",\"fs\":{d:.2}", .{ dbuf[0..dn.len], @tagName(st.position), st.font_size });
+                    // The transform as a matrix without its origin (what
+                    // Chrome's computed `transform` says), when not none.
+                    if (st.has_transform) {
+                        const bw = if (have) r[2] else 0;
+                        const bh = if (have) r[3] else 0;
+                        var m: [6]f64 = .{ 1, 0, 0, 1, geomLP(st.translate[0], bw), geomLP(st.translate[1], bh) };
+                        for (st.transform_fns) |f| {
+                            const fm: [6]f64 = switch (f) {
+                                .translate => |t| .{ 1, 0, 0, 1, geomLP(t[0], bw), geomLP(t[1], bh) },
+                                .scale => |s| .{ s[0], 0, 0, s[1], 0, 0 },
+                                .rotate => |deg| .{ @cos(deg * std.math.pi / 180), @sin(deg * std.math.pi / 180), -@sin(deg * std.math.pi / 180), @cos(deg * std.math.pi / 180), 0, 0 },
+                                .skew => |sk| .{ 1, @tan(sk[1] * std.math.pi / 180), @tan(sk[0] * std.math.pi / 180), 1, 0, 0 },
+                                .matrix => |mm| mm,
+                            };
+                            m = .{ m[0] * fm[0] + m[2] * fm[1], m[1] * fm[0] + m[3] * fm[1], m[0] * fm[2] + m[2] * fm[3], m[1] * fm[2] + m[3] * fm[3], m[0] * fm[4] + m[2] * fm[5] + m[4], m[1] * fm[4] + m[3] * fm[5] + m[5] };
+                        }
+                        try out.print(gpa, ",\"tf\":[{d:.4},{d:.4},{d:.4},{d:.4},{d:.2},{d:.2}]", .{ m[0], m[1], m[2], m[3], m[4], m[5] });
+                    }
+                }
+                // Text held directly, and the tops of its lines.
+                var text: std.ArrayList(u8) = .empty;
+                var tops: std.ArrayList(f64) = .empty;
+                var c = node.first_child;
+                while (c) |cc| : (c = doc.get(cc).next) {
+                    const cn = doc.get(cc);
+                    if (cn.kind != .text) continue;
+                    var space = text.items.len > 0;
+                    for (cn.text.items) |ch| {
+                        if (std.ascii.isWhitespace(ch)) {
+                            space = text.items.len > 0;
+                        } else if (text.items.len < 80) {
+                            if (space) try text.append(gpa, ' ');
+                            space = false;
+                            try text.append(gpa, ch);
+                        }
+                    }
+                    var tb = if (cc < n_nodes) first_box[cc] else none;
+                    while (tb != none) : (tb = next_box[tb]) {
+                        var q = first_frag[tb];
+                        while (q != none) : (q = next_frag[q]) {
+                            const f = l.fragments.get(q);
+                            if (f.w > 0 and tops.items.len < 200) try tops.append(gpa, f.y);
+                        }
+                    }
+                }
+                if (text.items.len > 0) {
+                    // Cut at a character boundary, not inside one.
+                    var end = text.items.len;
+                    var lead = end;
+                    while (lead > 0 and (text.items[lead - 1] & 0xc0) == 0x80) lead -= 1;
+                    if (lead > 0 and text.items[lead - 1] >= 0xc0) {
+                        const want: usize = std.unicode.utf8ByteSequenceLength(text.items[lead - 1]) catch 1;
+                        if (end - (lead - 1) < want) end = lead - 1;
+                    }
+                    try out.appendSlice(gpa, ",\"text\":");
+                    try jsonStr(&out, text.items[0..end]);
+                    try out.appendSlice(gpa, ",\"tops\":[");
+                    for (tops.items, 0..) |t, i| try out.print(gpa, "{s}{d:.1}", .{ if (i > 0) "," else "", t });
+                    try out.append(gpa, ']');
+                }
+                try out.append(gpa, '}');
+            }
+            // An svg's inside is a picture here.
+            if (node.namespace == .svg) continue;
+        }
+        var c = node.last_child;
+        while (c) |cc| : (c = doc.get(cc).prev) try stack.append(gpa, cc);
+    }
+    try out.appendSlice(gpa, "\n]}\n");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+    std.debug.print("webshot: geometry of {d} elements to {s}\n", .{ count, path });
 }
 
 fn dumpBox(doc: *const dom.Document, l: *const web.layout.Layout, id: u32, depth: usize) void {

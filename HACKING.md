@@ -952,10 +952,33 @@ barriers in the virtio drivers, and `user/vmm.zig`.
   `WEBSHOT_DARK=1` is the dark appearance, `WEBSHOT_VH` the viewport's
   height, and `WEBSHOT_CLICK=x,y` (with `WEBSHOT_SCRIPTS=1`) clicks
   where the user did and names the element the hit test gave. The
-  reference is headless Chrome with the page's User-Agent:
-  `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  --headless=new --window-size=W,H --user-agent="Mozilla/5.0 (moss; aarch64) Moss/0.1"
-  --screenshot=out.png URL`.
+  reference is headless Chrome with the page's User-Agent: on the
+  Mac `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`,
+  on the Linux machine `/usr/bin/google-chrome-stable` (it is there:
+  a day of "no reference browser to compare against" was a day of
+  guessing with one installed). Do not judge a rendering by eye: run
+  `tools/webref URL --size W×H [--dark] [--click '#id' [--clicks N]]
+  [--same-fonts]` on a page webshot has cached. It renders the page in
+  both engines offline (both run under `unshare --user --net`, a
+  namespace with no interface; Chrome's every request is answered from
+  `zig-out/webshot-cache` over `--remote-debugging-pipe` or refused,
+  and the report ends with what Chrome's NetLog saw: connect attempts,
+  all failed), dumps every element's border box from each
+  (`WEBSHOT_GEOM`, `tools/webref-geom.js`), and writes
+  `zig-out/webref/NAME/report.txt`: the causes of what differs,
+  structural first (a box whose own width or place is wrong, charged
+  for the descendants it moved; siblings that differ alike folded into
+  their parent; the CSS features Chrome computed there), then text
+  (fonts), transforms, elements boxed in one engine only, and the
+  requests refused as uncached; `side.png` is moss | Chrome | the
+  pixels that differ, the top causes boxed and numbered.
+  `--same-fonts` gives Chrome a fontconfig of moss's three faces only,
+  which halves the font noise. `--compare-only` redoes the report
+  from the last run. It cannot see paint (colour, `filter`, glyph
+  coverage), hover, scrolling, or an animation mid-flight; a missing
+  subresource is refused on both sides, never fetched — render the page
+  with `zig build webshot` first to cache it. Needs Python's PIL for
+  the picture.
 - Budgets: the kernel charges a child's *image* (text, data, BSS,
   stack) to the parent chain at spawn and refuses when the parent's room
   is short of it; a child's own limit is its cap, not what it costs
