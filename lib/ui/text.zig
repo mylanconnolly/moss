@@ -108,8 +108,11 @@ pub fn EditorSized(comptime capacity_: usize, comptime depth: usize) type {
         /// Which side of a direction boundary the caret is on: where one
         /// offset is drawn in two places, the character it belongs to
         /// (`next`: the one after it; `prev`: the one before — where
-        /// typing leaves it).
-        bias: textrun.Bias = .prev,
+        /// typing and every logical move leave it). Its default is `next`,
+        /// the zero value: an editor at rest is all zeroes, so it stays in
+        /// BSS (`prev` here moved every program's editors, 137 KB in the page
+        /// domain, into its data).
+        bias: textrun.Bias = .next,
 
         undo_items: [depth]Snapshot = undefined,
         redo_items: [depth]Snapshot = undefined,

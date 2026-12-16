@@ -176,6 +176,41 @@ fn checkShaped(bx: u16, by: u16) void {
         }
     }
     _ = usys.log(glog, "fontpush: Hindi, Tamil, Thai and Burmese syllables shaped, each one cluster");
+    checkRtl(bx, by);
+}
+
+/// Right to left (2026-12-15): "abc שלום" comes back in display order —
+/// "abc" at levels 0 on the left, then the Hebrew at level 1 from its
+/// last letter — and an Arabic word joins (its glyphs are not the
+/// isolated forms one per letter would be: fewer glyphs or other ids
+/// than "م ر ح ب ا" laid out apart), its paragraph flagged right to left.
+fn checkRtl(bx: u16, by: u16) void {
+    const mixed = layoutRun("abc \u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+    if (mixed.len != 8) fail("fontpush: abc shalom has the wrong number of glyphs");
+    if (mixed[0].cluster != 0 or mixed[0].level != 0) fail("fontpush: abc is not first, left to right");
+    if (mixed[4].cluster != 10 or mixed[4].level != 1) fail("fontpush: the Hebrew is not drawn from its last letter");
+    if (mixed[7].cluster != 4) fail("fontpush: the Hebrew's first letter is not rightmost");
+    if (mixed[0].flags & shared.glyph_flag_rtl != 0) fail("fontpush: abc shalom is not a left-to-right paragraph");
+    for (mixed) |g| if (g.atlas_x == bx and g.atlas_y == by and g.w != 0) fail("fontpush: a Hebrew letter is a box");
+    const word = layoutRun("\u{645}\u{631}\u{62d}\u{628}\u{627}");
+    if (word.len == 0 or word[0].flags & shared.glyph_flag_rtl == 0) fail("fontpush: an Arabic word is not right to left");
+    if (word[0].cluster != 8 or word[word.len - 1].cluster != 0) fail("fontpush: an Arabic word is not drawn from its end");
+    // The word's glyphs, kept: each layout below overwrites the buffer.
+    var mine: [16]u32 = undefined;
+    const wn = @min(word.len, mine.len);
+    for (word[0..wn], 0..) |g, i| mine[i] = @as(u32, g.atlas_x) << 16 | g.atlas_y;
+    var apart: [5]u32 = undefined;
+    const letters = [_][]const u8{ "\u{645}", "\u{631}", "\u{62d}", "\u{628}", "\u{627}" };
+    for (letters, 0..) |t, i| {
+        const g = layoutRun(t)[0];
+        apart[i] = @as(u32, g.atlas_x) << 16 | g.atlas_y;
+    }
+    var same: usize = 0;
+    for (mine[0..wn]) |k| for (apart) |a| {
+        if (k == a) same += 1;
+    };
+    if (same == wn) fail("fontpush: an Arabic word is drawn in isolated forms");
+    _ = usys.log(glog, "fontpush: Hebrew and Arabic laid out right to left, in display order, Arabic joined");
 }
 
 export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) callconv(.c) noreturn {

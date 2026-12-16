@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>moss fixture: right to left</title>
+<style>
+  /* Right to left (2026-12-15): one line per case, every word in a
+     span so a comparison with Chrome (tools/webref --same-fonts) has
+     each word's place: the order of the spans on a line is the
+     visual order. */
+  body { margin: 8px; background: #ffffff; color: #1a1a1a; font: 18px sans-serif; width: 860px; }
+  p { margin: 4px 0; }
+  .box { border: 2px solid #c03030; padding: 0 4px; }
+  .cols { columns: 2; column-gap: 20px; }
+  table { border-spacing: 0; } td { border: 1px solid #888; padding: 2px 6px; }
+  .flex { display: flex; gap: 10px; } .flex div { border: 1px solid #888; padding: 2px; }
+</style>
+</head>
+<body>
+<p id="l0" lang="he" dir="rtl"><span id="w0_0">שלום</span> <span id="w0_1">עולם,</span> <span id="w0_2">זהו</span> <span id="w0_3">מבחן</span> <span id="w0_4">של</span> <span id="w0_5">כיווניות.</span></p>
+<p id="l1" lang="yi" dir="rtl"><span id="w1_0">ייִדיש</span> <span id="w1_1">איז</span> <span id="w1_2">אַ</span> <span id="w1_3">שפּראַך</span> <span id="w1_4">פֿון</span> <span id="w1_5">אַשכּנז.</span></p>
+<p id="l2" lang="ar" dir="rtl"><span id="w2_0">مرحبا</span> <span id="w2_1">بالعالم،</span> <span id="w2_2">هذا</span> <span id="w2_3">اختبار</span> <span id="w2_4">للنص.</span></p>
+<p id="l3" lang="fa" dir="rtl"><span id="w3_0">زبان</span> <span id="w3_1">فارسی</span> <span id="w3_2">(پارسی)</span> <span id="w3_3">۱۲۳</span> <span id="w3_4">سال.</span></p>
+<p id="l4" lang="ur" dir="rtl"><span id="w4_0">اردو</span> <span id="w4_1">زبان</span> <span id="w4_2">پاکستان</span> <span id="w4_3">کی</span> <span id="w4_4">قومی</span> <span id="w4_5">زبان</span> <span id="w4_6">ہے۔</span></p>
+<p id="l5" lang="ps" dir="rtl"><span id="w5_0">پښتو</span> <span id="w5_1">ژبه</span> <span id="w5_2">ډېره</span> <span id="w5_3">ښکلې</span> <span id="w5_4">ده.</span></p>
+<p id="l6" lang="sd" dir="rtl"><span id="w6_0">سنڌي</span> <span id="w6_1">ٻولي</span> <span id="w6_2">ڪراچي</span> <span id="w6_3">۾</span> <span id="w6_4">ڳالهائي</span> <span id="w6_5">ويندي</span> <span id="w6_6">آهي.</span></p>
+<p id="l7" lang="ckb" dir="rtl"><span id="w7_0">کوردی</span> <span id="w7_1">سۆرانی</span> <span id="w7_2">ڕۆژی</span> <span id="w7_3">باش.</span></p>
+<p id="l8" lang="en" dir="ltr"><span id="w8_0">abc</span> <span id="w8_1">אבג</span> <span id="w8_2">דהו</span> <span id="w8_3">def</span></p>
+<p id="l9" lang="en" dir="ltr"><span id="w9_0">The</span> <span id="w9_1">word</span> <span id="w9_2">مرحبا</span> <span id="w9_3">means</span> <span id="w9_4">hello</span> <span id="w9_5">(in</span> <span id="w9_6">Arabic).</span></p>
+<p id="l10" lang="he" dir="rtl"><span id="w10_0">המחיר</span> <span id="w10_1">הוא</span> <span id="w10_2">$1,234.50</span> <span id="w10_3">היום,</span> <span id="w10_4">לא</span> <span id="w10_5">99%.</span></p>
+<p id="l11" lang="ar" dir="rtl"><span id="w11_0">زوروا</span> <span id="w11_1">https://www.example.com/path?q=1</span> <span id="w11_2">اليوم.</span></p>
+<p id="l12" lang="ar" dir="rtl"><span id="w12_0">(مرحبا)</span> <span id="w12_1">[عالم]</span> <span id="w12_2">{٣}</span> <span id="w12_3">-</span> <span id="w12_4">12:30</span></p>
+<p id="l13" lang="he" dir="rtl"><span id="w13_0">גרסה</span> <span id="w13_1">2.0</span> <span id="w13_2">של</span> <span id="w13_3">moss</span> <span id="w13_4">יצאה</span> <span id="w13_5">ב-2026.</span></p>
+<p id="b1" dir="rtl" lang="he"><span id="b1a">שלום</span> <b id="b1b" class="box">עולם abc</b> <span id="b1c">סוף</span></p>
+<p id="b2" dir="ltr" lang="he"><span id="b2a">אבג</span> <i id="b2b" class="box">דהו xyz</i> <span id="b2c">end</span></p>
+<ol id="ol" dir="rtl" lang="ar"><li id="li1">الأول</li><li id="li2">الثاني</li><li id="li3">الثالث 3</li></ol>
+<table id="tb" dir="rtl" lang="he"><tr><td id="td1">אחד</td><td id="td2">שתיים</td><td id="td3">שלוש</td></tr></table>
+<div class="flex" id="fx" dir="rtl" lang="fa"><div id="fx1">یک</div><div id="fx2">دو</div><div id="fx3">سه</div></div>
+<div class="cols" id="mc" dir="rtl" lang="ar"><p id="mc1">العمود الأول</p><p id="mc2">العمود الثاني</p></div>
+</body>
+</html>

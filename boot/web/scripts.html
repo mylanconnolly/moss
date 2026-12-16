@@ -7,9 +7,9 @@
   /* The world's scripts (2026-12-15): each in its own face, picked by
      script, the ones that need it shaped by the OpenType shaper — one
      line each with its hard cases (each in a span, so a comparison has its width: conjuncts, reph, split and pre-base
-     vowels, stacked marks, medials). One Hebrew word, which waits for
-     the bidirectional algorithm, is boxes: the page's log line names it
-     and nothing else. */
+     vowels, stacked marks, medials). Hebrew and Arabic read right to
+     left (the bidirectional algorithm, the same day): nothing on the
+     page is a box, so the page logs no "no glyph" line. */
   body { margin: 8px; background: #ffffff; color: #1a1a1a; font: 18px sans-serif; }
   p { margin: 4px 0; }
   .ink { color: #2244aa; }
@@ -44,6 +44,8 @@
 <p lang="my" class="ink"><span>မြန်မာဘာသာ ဝီကီပီးဒီးယား ကြွ</span></p>
 <p lang="shn" class="ink"><span>လိၵ်ႈတႆး ဝီႇၶီႇ</span></p>
 <p lang="ee" class="ink"><span>Eʋegbe · Fɔ̀ngbè · Tshivenḓa · Ɔbɛ · e&#x301; n&#x303; a&#x300;&#x323;</span></p>
-<p>Latin, Ελληνικά, Русский and 中文 as before; <span lang="he">עברית</span> waits for the right-to-left stage.</p>
+<p>Latin, Ελληνικά, Русский and 中文 as before; <span lang="he">עברית</span> and <span lang="ar">العربية</span> read right to left.</p>
+<p dir="rtl" lang="ar" class="ink">ويكيبيديا الموسوعة الحرة (2026)</p>
+<p dir="rtl" lang="he" class="ink">ויקיפדיה האנציקלופדיה החופשית</p>
 </body>
 </html>

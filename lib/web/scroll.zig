@@ -1123,6 +1123,14 @@ test "scroll: a list opening frame by frame paints its edge and equals whole pai
     _ = try framesLikeWhole(&frames, 20, 160, 240);
 }
 
+test "scroll: right-to-left lines in a list opening frame by frame equal whole paints" {
+    const head = "<!DOCTYPE html><style>body{margin:0;background:#101418;color:#eee;font:14px sans-serif} .btn{display:block;height:30px;background:#202122} .list{overflow:hidden;background:#223;max-height:";
+    const tail = "px} p{margin:0}</style><div class=btn dir=rtl>שפות abc</div><div class=list dir=rtl><p>אבג <b style='border:1px solid #fff'>דהו abc</b> 12</p><p>العربية (عالم)</p><p>three ثلاثة</p></div><p dir=rtl>אחרי הרשימה</p><p>and מעט more</p>";
+    const frames = [_][]const u8{ head ++ "0" ++ tail, head ++ "12" ++ tail, head ++ "30.5" ++ tail, head ++ "60" ++ tail, head ++ "300" ++ tail };
+    _ = try framesLikeWhole(&frames, 0, 160, 240);
+    _ = try framesLikeWhole(&frames, 20, 160, 240);
+}
+
 test "scroll: a colour changing on hover repaints that box alone, as a whole paint would" {
     const a = "<!DOCTYPE html><style>body{margin:0} a{display:block;height:20px;color:#00f;background:#eee} #h{background:#eee}</style><a>one</a><a id=h>two</a><a>three</a><p>text below</p>";
     const b = "<!DOCTYPE html><style>body{margin:0} a{display:block;height:20px;color:#00f;background:#eee} #h{background:#fc0;color:#000}</style><a>one</a><a id=h>two</a><a>three</a><p>text below</p>";
@@ -1152,6 +1160,9 @@ const shaped_lines =
     \\<p style="font-size:30px;line-height:10px;margin:0">हिन्दी क्षत्रिय ภาษาไทย น้ำ ปั้น</p>
     \\<p style="font-size:24px;line-height:8px;margin:0">မြန်မာ ကြွ ಕನ್ನಡ ರ್ಕ தமிழ் கொ ស្ត្រី</p>
     \\<p style="margin:0">ಕನ್ನಡ ವಿಕಿಪೀಡಿಯ and မြန်မာဘာသာ on a line of their own height</p>
+    \\<p dir="rtl" style="font-size:26px;line-height:9px;margin:0">مَرْحَبًا بِالعالَم (abc) שָׁלוֹם 123</p>
+    \\<p dir="rtl" style="margin:0;width:120px">אבג <b style="border:2px solid #c00">דהו abc</b> الثالث ويكيبيديا الموسوعة</p>
+    \\<p style="margin:0">left אבג <i style="background:#ccf">דהו xyz</i> end</p>
 ;
 
 test "cull: shaped glyphs (marks above, below, before their base) are inside the inks" {
