@@ -468,6 +468,13 @@ and takes input meanwhile. `WEBSHOT_FRAMES=CLASS` runs a class's
 transitions on the host frame by frame, both ways, and checks each
 damaged frame against a whole paint.
 
+A page that ends says why where it was: "This page stopped: WHY.
+Reload to try again." — its last word (a fault in its engine, out of
+memory while doing what), or that the window stopped it after 30 s
+on one command without a word to its host, or that it gave none (the
+kernel's line in the log says what) — and the log's `page ID: crashed:
+WHY`. Reload starts a fresh page domain in its place.
+
 Three host commands serve the app: `save-as NAME DATA` (the Save
 dialog; answers with the chosen name), `page-info ID` (a page
 domain's memory and whether it is alive) and `log TEXT` (a line to the

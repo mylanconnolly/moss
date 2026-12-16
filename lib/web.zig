@@ -59,6 +59,7 @@ test {
     _ = scroll;
     _ = cull;
     _ = damage;
+    _ = animate;
     _ = fonts;
     _ = https_first;
 }

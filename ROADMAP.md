@@ -2399,6 +2399,15 @@ not fix, each verified by reading:
   time, boxes entered, px kept, whole paints by size, events to the
   app) say whether a step holds 60 fps.
 
+- **What ended the board's portal page (2026-12-15; DESIGN, "A giant
+  chevron on hover").** The giant chevron is fixed; the end is not
+  explained: the host never saw the page die, the log ends after two
+  compositor presses the app did not answer. The next board log says
+  which of a hung page (now stopped after 30 s and named), a hung
+  window or a stopped system it was. A domain the kernel kills still
+  gives the window no reason but "without a word": a supervisor's
+  fault message for page domains would carry it.
+
 - **A page's frames and clicks: what is left after the portal's
   language list (2026-12-15; DESIGN, "The portal's language list").**
   A transition frame keeps the cascade and paints only what changed, but
@@ -2483,7 +2492,9 @@ not fix, each verified by reading:
   `filter: url(data:…#filter)` inverts the wordmark and the Wikimedia
   logo; they stay black); a hit test by box depth
   rather than paint order, with no `pointer-events` and no transforms;
-  `objectBoundingBox` clip paths in `lib/svg`; transitions of
+  `objectBoundingBox` clip paths in `lib/svg`; a transition's
+  transform lists past eight functions (they switch) and a `matrix()`
+  to or from none (it switches: no decomposition); transitions of
   `visibility` (it switches at once, so a collapsing list vanishes
   before its height animates) and of the outline; dotted and dashed
   outlines draw solid. The portal's Arabic-script, Hebrew and Brahmic

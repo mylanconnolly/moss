@@ -52,6 +52,11 @@ const Animation = struct {
 
 const Snap = struct { node: NodeId, computed: Computed };
 
+/// The most transform functions a transition's end or a snapshot keeps
+/// of its own; a longer list is not transitioned (it switches).
+pub const max_fns = 8;
+const Fns = [max_fns]style.TransformFn;
+
 pub const Engine = struct {
     // The slots are `undefined` with their `used` flags beside them: a
     // slot's defaults are not zero (a computed style's never are), and
@@ -64,6 +69,17 @@ pub const Engine = struct {
     /// What the elements with transitions looked like before the restyle.
     snap: [max_snapshot]Snap = undefined,
     n_snap: usize = 0,
+    /// The transform lists of the snapshot and of each transition's ends,
+    /// in the engine's own memory. A computed style's slices live in the
+    /// arena its cascade ran in, which the next restyle resets and fills
+    /// again: until 2026-12-15 a snapshot's `transform` pointed into the
+    /// arena the new cascade had just written over, so every restyle
+    /// while the portal's chevron was turned (a hover over another link)
+    /// "started" a transition from whatever lay there — the board drew a
+    /// giant arrow, scaled by garbage, over the page.
+    snap_fns: [max_snapshot]Fns = undefined,
+    from_fns: [max_transitions]Fns = undefined,
+    to_fns: [max_transitions]Fns = undefined,
 
     /// Before a restyle: remember the computed style of every element
     /// that declares transitions, so the restyle's result can be held
@@ -79,6 +95,7 @@ pub const Engine = struct {
             if (!hasTransitions(c)) continue;
             if (e.n_snap == max_snapshot) break;
             e.snap[e.n_snap] = .{ .node = id, .computed = c.* };
+            if (!ownFns(&e.snap_fns[e.n_snap], &e.snap[e.n_snap].computed)) e.snap[e.n_snap].computed.transform_fns = &unknown_fns;
             e.n_snap += 1;
         }
     }
@@ -134,8 +151,12 @@ pub const Engine = struct {
                 e.t_used[ti] = false;
             }
             if (propEql(&from, new, prop)) continue;
+            // A list too long to keep, or not known before: it switches.
+            if (prop == .transform and (@intFromPtr(from.transform_fns.ptr) == @intFromPtr(&unknown_fns) or new.transform_fns.len > max_fns)) continue;
             const si = e.freeTransition() orelse return;
             e.transitions[si] = .{ .node = id, .prop = prop, .from = from, .to = new.*, .start_ms = now_ms + spec.delay, .duration_ms = spec.duration, .timing = spec.timing };
+            const t = &e.transitions[si];
+            if (!ownFns(&e.from_fns[si], &t.from) or !ownFns(&e.to_fns[si], &t.to)) continue;
             e.t_used[si] = true;
         }
     }
@@ -314,13 +335,34 @@ fn attached(doc: *const dom.Document, id: NodeId) bool {
     return false;
 }
 
-/// Whether a transitionable property reads the same on two styles.
+/// Whether a transitionable property reads the same on two styles: by
+/// value — a transform list made by another cascade is another slice
+/// with the same functions in it.
 fn propEql(x: *const Computed, y: *const Computed, prop: style.Prop) bool {
     var ax: Computed = .{};
     var ay: Computed = .{};
     style.copyProp(&ax, x, prop);
     style.copyProp(&ay, y, prop);
+    if (prop == .transform) {
+        if (ax.transform_fns.len != ay.transform_fns.len) return false;
+        for (ax.transform_fns, ay.transform_fns) |fx, fy| if (!std.meta.eql(fx, fy)) return false;
+        ax.transform_fns = &.{};
+        ay.transform_fns = &.{};
+    }
     return std.meta.eql(ax, ay);
+}
+
+/// A snapshot's transform that was too long to keep: matches nothing.
+var unknown_fns = [_]style.TransformFn{.{ .rotate = 0 }};
+
+/// Copy a style's transform list into `buf` and point the style at it;
+/// false when it does not fit.
+fn ownFns(buf: *Fns, c: *Computed) bool {
+    const n = c.transform_fns.len;
+    if (n > max_fns) return false;
+    if (c.transform_fns.ptr != buf) @memcpy(buf[0..n], c.transform_fns);
+    c.transform_fns = buf[0..n];
+    return true;
 }
 
 const html = @import("html.zig");
@@ -330,15 +372,18 @@ test "animate: a transition interpolates a width over its duration" {
     defer arena.deinit();
     const a = arena.allocator();
     const env: style.Env = .{ .width = 400, .height = 300 };
-    const doc = try html.parse(a, "<style>.b { width: 100px; transition: width 1s linear; } .b.wide { width: 300px; }</style><div class=b></div>", .{});
+    // The class is there when the sheets are read (a rule for a class
+    // no element has is dropped then), and gone for the first cascade.
+    const doc = try html.parse(a, "<style>.b { width: 100px; transition: width 1s linear; } .b.wide { width: 300px; }</style><div class='b wide'></div>", .{});
     const sheets = try style.collectDocumentSheets(a, doc, env);
-    var styles = try style.compute(a, doc, sheets, env);
-    var e: Engine = .{};
     var div: NodeId = 0;
     var w = doc.walk(dom.document_id);
     while (w.next()) |id| if (doc.isHtml(id, "div")) {
         div = id;
     };
+    try doc.setAttr(div, "class", "b");
+    var styles = try style.compute(a, doc, sheets, env);
+    var e: Engine = .{};
     e.snapshot(doc, &styles);
     try doc.setAttr(div, "class", "b wide");
     var styles2 = try style.compute(a, doc, sheets, env);
@@ -386,4 +431,83 @@ test "animate: keyframes drive an animation through its frames" {
     s3.computed = try a.dupe(*const Computed, styles.computed);
     try std.testing.expect(!try e.apply(a, doc, sheets, &s3, env, 2500));
     try std.testing.expectApproxEqAbs(@as(f64, 200), s3.computed[div].width.px, 0.01); // forwards: holds the end
+}
+
+test "animate: a restyle in a reused arena starts nothing for a transform that did not change" {
+    // The page domain's layout arena: reset whole for each restyle, the
+    // new cascade writing over the old one's memory.
+    const buf = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(buf);
+    var keep = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer keep.deinit();
+    const ka = keep.allocator();
+    const env: style.Env = .{ .width = 400, .height = 300 };
+    const doc = try html.parse(ka, "<style>.a { width: 14px; height: 14px; transition: transform .2s ease-out } .open .a { transform: rotate(180deg) } a:hover { color: red }</style><body class=open><i class=a></i><a href=x>link</a></body>", .{});
+    const sheets = try style.collectDocumentSheets(ka, doc, env);
+    var fba = std.heap.FixedBufferAllocator.init(buf);
+    var styles = try style.compute(fba.allocator(), doc, sheets, env);
+    var e: Engine = .{};
+    e.onRestyle(fba.allocator(), doc, sheets, &styles, 0);
+    try std.testing.expect(!e.running());
+    var link: NodeId = 0;
+    var arrow: NodeId = 0;
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| {
+        if (doc.isHtml(id, "a")) link = id;
+        if (doc.isHtml(id, "i")) arrow = id;
+    }
+    // A hover over the link: snapshot, the arena reset and refilled (a
+    // little further along, and over what was there), the cascade again.
+    e.snapshot(doc, &styles);
+    @memset(buf, 0x5a);
+    fba.reset();
+    _ = try fba.allocator().alloc(u8, 4096);
+    doc.hovered = link;
+    styles = try style.compute(fba.allocator(), doc, sheets, env);
+    e.onRestyle(fba.allocator(), doc, sheets, &styles, 1000);
+    try std.testing.expect(!e.running());
+    var s2 = styles;
+    s2.computed = try fba.allocator().dupe(*const Computed, styles.computed);
+    _ = try e.apply(fba.allocator(), doc, sheets, &s2, env, 1100);
+    const fns = s2.computed[arrow].transform_fns;
+    try std.testing.expectEqual(@as(usize, 1), fns.len);
+    try std.testing.expectApproxEqAbs(@as(f64, 180), fns[0].rotate, 1e-9);
+}
+
+test "animate: a transform from none turns through the angles between" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: style.Env = .{ .width = 400, .height = 300 };
+    const doc = try html.parse(a, "<style>.a { width: 14px; height: 14px; transition: transform 1s linear } .open .a { transform: rotate(180deg) }</style><body class=open><i class=a></i></body>", .{});
+    const sheets = try style.collectDocumentSheets(a, doc, env);
+    var e: Engine = .{};
+    var arrow: NodeId = 0;
+    var body: NodeId = 0;
+    var w = doc.walk(dom.document_id);
+    while (w.next()) |id| {
+        if (doc.isHtml(id, "i")) arrow = id;
+        if (doc.isHtml(id, "body")) body = id;
+    }
+    try doc.setAttr(body, "class", "");
+    var styles = try style.compute(a, doc, sheets, env);
+    e.snapshot(doc, &styles);
+    try doc.setAttr(body, "class", "open");
+    styles = try style.compute(a, doc, sheets, env);
+    e.onRestyle(a, doc, sheets, &styles, 0);
+    try std.testing.expect(e.running());
+    var s2 = styles;
+    s2.computed = try a.dupe(*const Computed, styles.computed);
+    _ = try e.apply(a, doc, sheets, &s2, env, 250);
+    try std.testing.expectApproxEqAbs(@as(f64, 45), s2.computed[arrow].transform_fns[0].rotate, 1e-6);
+    // And back to none, from where it stood.
+    e.snapshot(doc, &s2);
+    try doc.setAttr(body, "class", "");
+    styles = try style.compute(a, doc, sheets, env);
+    e.onRestyle(a, doc, sheets, &styles, 250);
+    var s3 = styles;
+    s3.computed = try a.dupe(*const Computed, styles.computed);
+    _ = try e.apply(a, doc, sheets, &s3, env, 750);
+    const r = s3.computed[arrow].transform_fns;
+    try std.testing.expect(r.len == 1 and r[0].rotate > 0 and r[0].rotate < 45);
 }

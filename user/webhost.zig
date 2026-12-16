@@ -276,6 +276,16 @@ pub const Page = struct {
     load_state: wire.LoadState = .loading,
     load_code: u64 = 0,
     extent: u64 = 0,
+    /// Why the page ended, in its last word (`ended`) or the host's own
+    /// (`watchdog`); empty: it died without one.
+    end_reason: [200]u8 = undefined,
+    end_len: usize = 0,
+    /// Since when the page has had a command and not asked for the next
+    /// (ms; 0: waiting for one), which command, and when it last called
+    /// the host at all: `watchdog` stops a page silent past its limit.
+    busy_since: u64 = 0,
+    busy_cmd: []const u8 = "",
+    heard_ms: u64 = 0,
     commits: usize = 0,
     /// The last commit: what the page said its command cost it (us,
     /// from the command's arrival; 0 when it did not time one) and when
@@ -1203,6 +1213,8 @@ pub const Host = struct {
     fn answerNext(h: *Host, id: PageId, token: u64) void {
         const p = &h.pages[id];
         const q = &p.queue[0];
+        p.busy_since = usys.nowMs();
+        p.busy_cmd = @tagName(q.cmd);
         const rep: wire.HostResp = switch (q.cmd) {
             .load => blk: {
                 const url_slice = p.texts[0][0..p.text_len[0]];
@@ -1303,6 +1315,7 @@ pub const Host = struct {
         };
         if (r.cap != 0) _ = usys.capDrop(r.cap); // a page sends no caps
         const p = &h.pages[id];
+        p.heard_ms = usys.nowMs();
         const req = shared.decodeMsg(wire.PageReq, r.data) orelse {
             h.reply(.none, 0);
             return .{ .served = id };
@@ -1315,6 +1328,7 @@ pub const Host = struct {
             .attach_face => |q| if (h.faceFor(q.face)) |f| h.reply(.{ .fonts = .{ .len = f.len } }, f.shm) else h.reply(.none, 0),
             .next => {
                 h.flush_ready = true;
+                p.busy_since = 0;
                 if (p.qlen > 0) h.answerNext(id, r.token) else p.parked = r.token;
             },
             .open => |o| if (h.relay) h.relayOpen(id, o.off, o.len, o.flags) else {
@@ -1568,6 +1582,10 @@ pub const Host = struct {
                 p.load_state = std.enums.fromInt(wire.LoadState, a) orelse .failed;
                 p.load_code = b;
             },
+            .ended => {
+                p.end_len = @min(@min(a, d.len), p.end_reason.len);
+                @memcpy(p.end_reason[0..p.end_len], d[0..p.end_len]);
+            },
             .commit => {
                 p.commits += 1;
                 p.commit_work_us = shared.unpackLo(a);
@@ -1603,6 +1621,35 @@ pub const Host = struct {
 
     /// The clock the pages cannot hold: every page whose wake is due gets
     /// a `tick`. A host's loop calls this on its own tick.
+    /// Why a page ended, for the window to show where it was: its last
+    /// word, or that it gave none.
+    pub fn endText(h: *Host, id: PageId) []const u8 {
+        const p = &h.pages[id];
+        if (p.end_len > 0) return p.end_reason[0..p.end_len];
+        return "it stopped without a word (a fault or its memory budget; the log has the kernel's line)";
+    }
+
+    /// Stop every page that has held a command for `limit_ms` without a
+    /// call to the host — a loop that never ends, a wait on nothing —
+    /// saying so in the log and as the page's end; its death then
+    /// reaches the window as any other. A page in a call to the host (a
+    /// slow fetch) is the host's to time, not this.
+    pub fn watchdog(h: *Host, limit_ms: u64) void {
+        h.lock.acquire();
+        defer h.lock.release();
+        const now = usys.nowMs();
+        for (&h.pages, 0..) |*p, i| {
+            if (!p.used or p.dead or p.remote != null or p.ctl == 0 or p.busy_since == 0) continue;
+            const quiet = now -| @max(p.busy_since, p.heard_ms);
+            if (quiet < limit_ms) continue;
+            const why = std.fmt.bufPrint(&p.end_reason, "it stopped answering: {d} s on a {s} command without a word, so it was stopped", .{ quiet / 1000, p.busy_cmd }) catch "it stopped answering, so it was stopped";
+            p.end_len = why.len;
+            warnf(h.log, "webhost: page {d}: {s}", .{ i, why });
+            p.busy_since = 0;
+            _ = usys.domainDestroy(p.ctl);
+        }
+    }
+
     pub fn tickWakes(h: *Host) void {
         h.lock.acquire();
         defer h.lock.release();

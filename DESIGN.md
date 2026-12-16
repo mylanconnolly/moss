@@ -17265,6 +17265,70 @@ what an animation changes is known before it lays out, and what it
 painted is known after; a lock held across a wait on the network is the
 network's latency on every thread that takes it.
 
+**A giant chevron on hover, and a page that ends in silence (2026-12-15).**
+On the board (build 0fe501a), with the portal's language list opened,
+moving the pointer across the globe's links "overlays a giant arrow
+over the page (very pixelated)", the button's chevron, which "changed
+direction at the same time"; then the page "crashed" — and no line of
+the log said so. The chevron is `.svg-arrow-down-blue` with
+`transition: transform .2s ease-out`, turned by `rotate(180deg)` while
+the list is open. The cause was in the transition engine. Before each
+restyle `animate.Engine.snapshot` keeps a copy of every element with
+transitions, and after it compares (`propEql`) and starts transitions
+from the copy; but a computed style is a flat struct whose slices
+point into the layout arena the cascade ran in, which the restyle
+resets and the new cascade writes over. The copy's `transform` list
+pointed at whatever the new cascade had put there; `propEql` compared
+slices by address, so a list made again by the new cascade differed
+whenever the cascade's allocations had shifted — a hover over a link
+earlier in the document than the chevron shifts them — and a
+transition started *from that memory*: functions of any kind with any
+values, a scale of whatever number lay there, painted through the
+transformed layer, whose pixels are sampled nearest (so: giant and
+pixelated), for 0.2 s, at every hover. The drill's portal now has the
+chevron (turning with the list), a globe of links before the button
+in the document, and hovers with the list open, closing and opening:
+with the old engine the first hover over the open list started an
+animation (the drill fails, "a hover over the globe started an
+animation"; its log shows a 193 ms run nobody asked for). Fixed: the
+engine keeps the transform lists of its snapshot and of each
+transition's ends in its own memory (`snap_fns`, `from_fns`, `to_fns`,
+eight functions each; a longer list switches rather than transitions),
+and compares transform lists by value. A unit test resets and refills
+the arena between the snapshot and the cascade, as the page domain
+does, and fails without the fix. With it, a transform to or from
+`none` now interpolates against the other list at rest (CSS Transforms
+§9) instead of switching at the half, so the chevron turns through the
+angles between. Running the engine's own tests (they were not in
+`lib/web.zig`'s list) found `@keyframes` empty since the sheets'
+direct parse: their frames were left as items in a block the code read
+as rules, so no CSS animation ever moved; the frames are read from the
+items now. Checked against the other partial paints: a transformed box
+is composited through its inverse transform from a layer, clamped to
+the canvas's clip, the same for a whole paint, a scroll's band, a
+damage rect or a column piece, and frames over a turning arrow equal
+whole paints (`scroll.zig`'s test). *The silence.* A page that panics
+or runs out of memory logged it, but the window showed its last frame
+and said "crashed" only under the page; a page that loops or waits for
+ever says nothing at all; and a page killed by the kernel (a fault, a
+budget) has only the kernel's line. Now a page's last word reaches its
+host before it exits (the `ended` event: "a fault in the page's engine
+(…)", "the page ran out of memory while …"); the host stops a page that
+has held a command for 30 s without a single call to it
+(`Host.watchdog`, from the window's tick: "it stopped answering: N s on
+a pointer command without a word, so it was stopped", in the log); and
+the window shows "This page stopped: WHY. Reload to try again." where
+the page was, with the log's `page t1: crashed: WHY`, and Reload starts
+a fresh page domain in the slot (a dead page takes no command). What ended the board's page is not settled: no
+"page N died" from the host means its domain did not die while the
+host served it, so it hung (the watchdog now stops and names that) or
+the window or the system stopped — the log ends after two compositor
+presses the app never answered. The webpage drill checks the out of
+memory page's last word. *Lessons:* a copy of a struct is not a copy
+of what its slices point at, and an arena reset makes every such
+pointer a lie that only fails on the board; an end that says nothing is
+the hardest fault there is.
+
 **The reload loop (2026-09-24).** The user typed wikipedia.org, clicked
 English, and watched the two pages load in turn forever. Reproduced in
 the headless desktop with that exact URL (typing

@@ -197,6 +197,11 @@ pub const Event = enum(u64) {
     /// ms (0 = now): a `tick` then, please. The page cannot wait on a
     /// clock and its host at once, so the host keeps the clock.
     wake = 13,
+    /// The page is about to end, and why, in data[0..a] (a panic, out
+    /// of memory): its last word, for the window to show where the page
+    /// was. A page that dies without one (a fault) is said to have
+    /// stopped without a word.
+    ended = 14,
 };
 
 pub const ThemeFlags = struct {

@@ -1127,7 +1127,15 @@ fn layoutPage(rec: mshl.Record, x: usize, y: usize, avail_w: usize, avail_h: usi
     s.blit_render = render_serial;
     s.blit_clip = .{ wf.clip_x0, wf.clip_y0, wf.clip_x1, wf.clip_y1 };
     s.blit_offset_y = wf.draw_offset_y;
-    if (!guipage.blit(s, @ptrCast(&ctx), blitRow)) fillRect(x, y, avail_w, h, pal.bg);
+    if (!guipage.blit(s, @ptrCast(&ctx), blitRow)) {
+        fillRect(x, y, avail_w, h, pal.bg);
+        // A page that ended says why where it was, in plain words.
+        if (guipage.endedText(s)) |why| {
+            var msg: [256]u8 = undefined;
+            const text = std.fmt.bufPrint(&msg, "This page stopped: {s}. Reload to try again.", .{why}) catch "This page stopped. Reload to try again.";
+            drawStrTrunc(x + 16, y + 16, R_UI, text, avail_w -| 32, pal.text, pal.bg);
+        }
+    }
     wf.clip_x0 = sx0;
     wf.clip_y0 = sy0;
     wf.clip_x1 = sx1;

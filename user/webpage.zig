@@ -34,6 +34,7 @@ pub const panic = std.debug.FullPanic(uPanic);
 fn uPanic(msg: []const u8, ret_addr: ?usize) noreturn {
     var line: [240]u8 = undefined;
     _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: panic: {s} (at 0x{x})", .{ msg, ret_addr orelse 0 }) catch "webpage: panic");
+    lastWord(std.fmt.bufPrint(&line, "a fault in the page's engine ({s})", .{msg[0..@min(msg.len, 120)]}) catch "a fault in the page's engine");
     var fp: usize = @frameAddress();
     var depth: usize = 0;
     while (fp != 0 and depth < 12) : (depth += 1) {
@@ -674,6 +675,18 @@ var picture_scratch_fba: std.heap.FixedBufferAllocator = undefined;
 /// What the page is doing, for the out-of-memory line.
 var phase: []const u8 = "loading";
 
+/// The page's last word to its host before it exits (once: a panic in
+/// the saying of it must not recurse): the window shows it where the
+/// page was.
+var said_last = false;
+fn lastWord(why: []const u8) void {
+    if (said_last or host == 0 or data_len == 0) return;
+    said_last = true;
+    const n = @min(why.len, data_len);
+    @memcpy(data[0..n], why[0..n]);
+    _ = usys.callTyped(wire.PageReq, wire.HostResp, host, .{ .event = .{ .kind = @intFromEnum(wire.Event.ended), .a = n, .b = 0 } }, 0);
+}
+
 fn outOfMemory() noreturn {
     var line: [256]u8 = undefined;
     // The node count and the scripts run say whether the page is big
@@ -687,6 +700,7 @@ fn outOfMemory() noreturn {
     if (web.layout.in_progress) |l| {
         _ = usys.warn(glog, std.fmt.bufPrint(&line, "webpage: the layout so far: {d} boxes, {d} fragments, {d} nodes", .{ l.boxes.len, l.fragments.len, l.doc.nodes.len }) catch "webpage: layout so far");
     }
+    lastWord(std.fmt.bufPrint(&line, "the page ran out of memory while {s}", .{phase}) catch "the page ran out of memory");
     usys.exit(137);
 }
 

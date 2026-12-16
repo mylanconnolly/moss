@@ -181,6 +181,74 @@ fn typeKeys(id: webhost.PageId, text: []const u8) void {
     for (text) |ch| pressKey(id, ch);
 }
 
+/// The portal fixture's chevron colour, and the most of it a frame may
+/// hold: the chevron is 14x8 and turns (a scale or a garbage transform
+/// would multiply it).
+const chev_orange: u32 = 0xff7700;
+const chev_most: usize = 300;
+
+/// Run the page's frames for `ms`, checking each for the chevron.
+fn watchChevron(id: webhost.PageId, ms: u64, comptime what: []const u8) void {
+    const pd = host.page(id);
+    const t0 = usys.nowMs();
+    while (usys.nowMs() - t0 < ms) {
+        const n = countColour(id, chev_orange);
+        if (n > chev_most) {
+            webhost.warnf(glog, "webpagecli: portal: {d} chevron pixels in a frame " ++ what, .{n});
+            fail("the portal's chevron was drawn larger than itself", 188);
+        }
+        host.tickWakes();
+        if (pd.parked == null) serveUntilParked(id);
+        usys.sleepMs(10);
+    }
+}
+
+/// The pointer over the globe's links `from` to `to`, a frame check
+/// after each.
+/// `still`: nothing is animating, and a hover must start nothing (the
+/// chevron's transform did not change) — the board's giant chevron was
+/// a transition a hover started from a stale copy of it.
+fn hoverGlobe(id: webhost.PageId, from: usize, to: usize, comptime what: []const u8, still: bool) void {
+    var i = from;
+    while (i < to) : (i += 1) {
+        const x: u32 = @intCast(300 + 70 * i + 35);
+        demand(host.send(id, .{ .pointer = .{ .kind = .move, .x = x, .y = 23 } }), "send move", 193);
+        serveUntilParked(id);
+        if (still and host.wakeDelay(id) != null) fail("a hover over the globe started an animation (" ++ what ++ ")", 197);
+        watchChevron(id, 120, what);
+    }
+}
+
+/// Serve the page's frames until it wants none, at most `ms`.
+fn settleFrames(id: webhost.PageId, ms: u64) void {
+    const pd = host.page(id);
+    const t0 = usys.nowMs();
+    while (usys.nowMs() - t0 < ms and host.wakeDelay(id) != null) {
+        if (host.wakeDelay(id)) |w| if (w > 0) usys.sleepMs(@min(w, 30));
+        host.tickWakes();
+        if (pd.parked == null) serveUntilParked(id);
+    }
+}
+
+/// Whether the frame shown is what a whole paint of the same layout
+/// shows: an empty find paints the viewport whole.
+var shown_copy: [1000 * 600]u32 = undefined;
+fn sameAsWhole(id: webhost.PageId) bool {
+    const px = host.page(id).pixels();
+    const n = @min(px.len, shown_copy.len);
+    @memcpy(shown_copy[0..n], px[0..n]);
+    demand(host.send(id, .{ .find = .{ .text = "", .index = 0 } }), "send find", 194);
+    waitEvent(id, .found, 200);
+    serveUntilParked(id);
+    const now = host.page(id).pixels();
+    var differ: usize = 0;
+    for (shown_copy[0..n], now[0..n]) |a, b| if (a != b) {
+        differ += 1;
+    };
+    if (differ > 0) webhost.warnf(glog, "webpagecli: portal: {d} pixels differ from a whole paint", .{differ});
+    return differ == 0;
+}
+
 /// A click at a viewport point.
 fn click(id: webhost.PageId, x: u64, y: u64) void {
     demand(host.send(id, .{ .pointer = .{ .kind = .down, .x = @intCast(x), .y = @intCast(y) } }), "send down", 80);
@@ -327,7 +395,13 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
     const b = host.spawn(stage.handle, 640, 100) orelse fail("second spawn refused", 47);
     demand(host.send(b, .{ .load = boom }), "send boom", 48);
     switch (waitLoad(b, 20000)) {
-        .dead => _ = usys.log(glog, "webpagecli: the page that read past its arena died, as it should"),
+        .dead => {
+            // And said why first: the window shows its last word.
+            const why = host.endText(b);
+            webhost.logf(glog, "webpagecli: its last word: {s}", .{why});
+            demand(std.mem.indexOf(u8, why, "out of memory") != null, "the page that ran out of memory did not say so", 198);
+            _ = usys.log(glog, "webpagecli: the page that read past its arena died, as it should");
+        },
         .done => fail("the boom page loaded", 49),
         .failed => {
             webhost.logf(glog, "webpagecli: boom refused with code {d}", .{host.page(b).load_code});
@@ -499,8 +573,17 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         webhost.logf(glog, "webpagecli: portal: {d} sprite pixels, extent {d}", .{ green, pd.extent });
         demand(green > 500, "the portal's sprite icons were not drawn", 181);
         const extent0 = pd.extent;
-        demand(host.send(d, .{ .key = .{ .code = '\t', .ch = '\t' } }), "send tab", 182);
-        const btn = waitFocus(d, "button");
+        // Tab past the globe's ten links (before the button, as on the
+        // portal) to the button.
+        const btn = blk: {
+            var tabs: usize = 0;
+            while (tabs < 12) : (tabs += 1) {
+                demand(host.send(d, .{ .key = .{ .code = '\t', .ch = '\t' } }), "send tab", 182);
+                waitEvent(d, .focus, 400);
+                if (std.mem.eql(u8, pd.noteText(), "button")) break :blk wire.unpackRect(pd.focus_rect);
+            }
+            fail("the portal's button never took the focus", 195);
+        };
         // Its lower half: where the hidden list's links lay over it.
         click(d, btn[0] + btn[2] / 2, btn[1] + btn[3] - 4);
         var opened = false;
@@ -530,6 +613,26 @@ export fn umain(log_h: u64, chan_h: u64, _: u64, blob_va: u64, blob_len: u64) ca
         commits_open = pd.commits - commits_open;
         webhost.logf(glog, "webpagecli: portal: opened to extent {d} in {d} ms after the click, {d} commits after the first", .{ pd.extent, usys.nowMs() - t_open, commits_open });
         demand(pd.extent > extent0 + 8000, "the portal's list did not open to its length", 184);
+        // The board (2026-12-15): with the list open, hovers over the
+        // globe's links drew a giant chevron over the page. Each hover
+        // now: every frame's chevron no bigger than a chevron, and the
+        // settled frame what a whole paint makes of it; then the list
+        // closed with hovers in its transition, and opened again.
+        demand(countColour(d, chev_orange) > 40, "the portal's chevron was not drawn", 187);
+        hoverGlobe(d, 0, 5, "with the list open", true);
+        demand(sameAsWhole(d), "the portal's frames after hovers differ from a whole paint", 189);
+        // Its top edge: the open list lies over its lower half.
+        click(d, btn[0] + btn[2] / 2, btn[1] + 3);
+        hoverGlobe(d, 5, 10, "while the list closes", false);
+        settleFrames(d, 3000);
+        demand(pd.extent < extent0 + 100, "the portal's button did not close its list", 196);
+        demand(sameAsWhole(d), "the portal's closed frame differs from a whole paint", 190);
+        click(d, btn[0] + btn[2] / 2, btn[1] + btn[3] - 4);
+        hoverGlobe(d, 0, 4, "while the list opens", false);
+        settleFrames(d, 4000);
+        demand(pd.extent > extent0 + 8000, "the portal's list did not open again", 191);
+        demand(sameAsWhole(d), "the portal's reopened frame differs from a whole paint", 192);
+        webhost.logf(glog, "webpagecli: portal: hovers over the globe with the chevron turning and turned drew it its own size, and every settled frame was a whole paint's", .{});
         // A scroll through the open list, the way a wheel does it; the
         // gesture's line comes with the idle after it.
         var k: usize = 0;

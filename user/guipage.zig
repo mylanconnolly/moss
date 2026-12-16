@@ -64,6 +64,9 @@ pub const Slot = struct {
     blit_render: u32 = 0,
     blit_clip: [4]usize = .{ 0, 0, 0, 0 },
     blit_offset_y: isize = 0,
+    /// Why its page ended, shown where the page was (empty: alive).
+    ended: [200]u8 = undefined,
+    ended_len: usize = 0,
     /// What the page was last told: its zoom, the appearance, the find,
     /// whether scripts run, its navigations' HTTPS mode.
     scripts: ?bool = null,
@@ -338,8 +341,16 @@ fn serve(_: u64) callconv(.c) void {
                 }
             },
             .dead => |d| {
-                if (slotOfPage(d)) |i| webhost.logf(log_h, "page {s}: crashed", .{slots[i].idText()});
-                push(d, .crashed, 0, "");
+                // Never silent: the log and the page's place say why
+                // (its last word, the watchdog's, or that it gave none).
+                const why = host.endText(d);
+                if (slotOfPage(d)) |i| {
+                    const s = &slots[i];
+                    webhost.logf(log_h, "page {s}: crashed: {s}", .{ s.idText(), why });
+                    s.ended_len = @min(why.len, s.ended.len);
+                    @memcpy(s.ended[0..s.ended_len], why[0..s.ended_len]);
+                }
+                push(d, .crashed, 0, why);
             },
             .served, .stale => {},
         }
@@ -557,6 +568,17 @@ pub fn info(s: *Slot) Info {
 /// `webhost.Client.https_mode`); `exact`: the load `nav` commands is
 /// the user's explicit `http://` (under `upgrade`, loaded as asked).
 pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, exit: u64, https: mosslib.web.https_first.Mode, exact: bool) void {
+    // A page that ended takes the next load (Reload) in a fresh domain
+    // in the same slot: the dead one cannot take a command.
+    if (s.ended_len > 0 and nav != s.nav and s.node == 0) if (stage) |st| {
+        host.destroy(s.page);
+        if (host.spawn(st.handle, 0, 0)) |page| {
+            webhost.logf(log_h, "page {s}: a fresh page domain after the last one stopped", .{s.idText()});
+            const keep = s.*;
+            s.* = .{ .used = true, .seen = keep.seen, .page = page, .id_len = keep.id_len, .x = keep.x, .y = keep.y, .sy = keep.sy };
+            @memcpy(s.id[0..s.id_len], keep.id[0..keep.id_len]);
+        }
+    };
     // The exit goes before the load that fetches through it. A dial
     // that fails leaves the page fetching from here, and says so.
     if (s.exit != exit) {
@@ -616,8 +638,16 @@ pub fn sync(s: *Slot, url: []const u8, nav: i64, w: u32, h: u32, scripts: bool, 
 /// Hand the page's pixels to the runtime row by row (it knows its
 /// surface and clip); false when the page has painted nothing yet, so
 /// the runtime shows its own background instead of a black buffer.
+/// Why the slot's page ended, while it is dead: the window shows it in
+/// the page's place rather than the page's last frame.
+pub fn endedText(s: *const Slot) ?[]const u8 {
+    if (s.ended_len == 0) return null;
+    return s.ended[0..s.ended_len];
+}
+
 pub fn blit(s: *Slot, ctx: *anyopaque, row: *const fn (ctx: *anyopaque, index: usize, src: []const u32) void) bool {
     if (s.w == 0 or s.h == 0) return false;
+    if (s.ended_len > 0) return false;
     const t0 = usys.cycles();
     host.lock.acquire();
     lock_wait +%= usys.cycles() -| t0;
@@ -688,8 +718,12 @@ const idle_after_ms: u64 = 250;
 /// Every tick: a page whose input has been quiet for a while is told
 /// `idle`, once — its cue for the work that must not slow a scroll
 /// (fetching the pictures that came into view).
+/// A page silent this long on a command is stopped (`Host.watchdog`).
+const page_silence_limit_ms: u64 = 30_000;
+
 pub fn tick() void {
     host.tickWakes(); // the pages' timers: the host keeps the clock
+    host.watchdog(page_silence_limit_ms);
     const now = usys.nowMs();
     for (&slots) |*s| {
         if (!s.used or s.idle_sent) continue;

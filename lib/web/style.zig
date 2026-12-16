@@ -1169,7 +1169,14 @@ fn collectRulesFaces(a: std.mem.Allocator, rules: []const css.Rule, env: Env, ou
                     if (v == .token and v.token == .string) name = v.token.string;
                 }
                 const kname = name orelse continue;
-                const rs = at.rules orelse blk: {
+                // The direct parse leaves the body as items (the frames
+                // as nested qualified rules), and its `block` empty: read
+                // only as rules, every page's keyframes had no frames and
+                // no CSS animation moved (found 2026-12-15, when the
+                // engine's own animation tests were first run).
+                var from_items: std.ArrayList(css.Rule) = .empty;
+                if (at.rules == null) if (at.items) |items| for (items) |it| if (it == .qualified) try from_items.append(a, .{ .qualified = it.qualified });
+                const rs = at.rules orelse if (at.items != null) from_items.items else blk: {
                     const block = at.block orelse continue;
                     break :blk try rulesOfBlock(a, block, scratch);
                 };
@@ -3095,10 +3102,39 @@ pub fn interpolate(a: std.mem.Allocator, x: *const Computed, y: *const Computed,
             };
             out.transform_fns = fns;
         }
-    } else if (x.transform_fns.len == 0 and y.transform_fns.len > 0 and t < 0.5) {
-        // From none: the identity is the other list with its functions
-        // at rest — approximated as a switch at the half.
-        out.transform_fns = &.{};
+    } else if ((x.transform_fns.len == 0) != (y.transform_fns.len == 0)) {
+        // To or from none: none is the other list with each function at
+        // rest (CSS Transforms 1 §9), so `rotate(180deg)` from none turns
+        // through every angle (the portal's chevron) rather than flipping
+        // at the half; a matrix has no such rest here and switches.
+        const list = if (x.transform_fns.len > 0) x.transform_fns else y.transform_fns;
+        const fns = try a.alloc(TransformFn, list.len);
+        var ok = true;
+        for (list, 0..) |f, i| {
+            const rest: TransformFn = switch (f) {
+                .translate => .{ .translate = .{ .{ .px = 0 }, .{ .px = 0 } } },
+                .scale => .{ .scale = .{ 1, 1 } },
+                .rotate => .{ .rotate = 0 },
+                .skew => .{ .skew = .{ 0, 0 } },
+                .matrix => blk: {
+                    ok = false;
+                    break :blk f;
+                },
+            };
+            const fx = if (x.transform_fns.len > 0) f else rest;
+            const fy = if (x.transform_fns.len > 0) rest else f;
+            fns[i] = switch (fx) {
+                .translate => |tx| .{ .translate = .{ lerpLP(tx[0], fy.translate[0], t), lerpLP(tx[1], fy.translate[1], t) } },
+                .scale => |sx| .{ .scale = .{ lerp(sx[0], fy.scale[0], t), lerp(sx[1], fy.scale[1], t) } },
+                .rotate => |rx| .{ .rotate = lerp(rx, fy.rotate, t) },
+                .skew => |kx| .{ .skew = .{ lerp(kx[0], fy.skew[0], t), lerp(kx[1], fy.skew[1], t) } },
+                .matrix => f,
+            };
+        }
+        if (ok) {
+            out.transform_fns = fns;
+            out.has_transform = true;
+        } else a.free(fns);
     }
     return out;
 }

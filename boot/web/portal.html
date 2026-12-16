@@ -21,6 +21,15 @@
   .wrap { text-align: center; margin-top: 20px; }
   .btn { display: inline; position: relative; z-index: 1; padding: 6px 12px; outline: 16px solid #101418; border: 1px solid #72777d; background: #202122; color: #88a3e8; font-weight: bold; }
   .btn:hover { background: #27292d; }
+  /* The button's chevron turns as the list opens (the portal's
+     .svg-arrow-down-blue), and the globe's links round the logo light
+     on hover: the board drew a giant chevron over the page when a hover
+     restyled the page with it turned (2026-12-15). */
+  .chev { display: inline-block; width: 14px; height: 8px; margin-left: 6px; background: #ff7700; border-bottom: 3px solid #00ff77; transition: transform .2s ease-out; }
+  .open .chev { transform: rotate(180deg); }
+  .globe { position: absolute; top: 8px; right: 0; height: 30px; }
+  .globe a { display: inline-block; width: 70px; height: 30px; color: #c8ccd1; text-decoration: none; }
+  .globe a:hover { background: #27292d; color: #fff; }
   .btn:active { background: #101418; color: #fff; }
   .rule { display: block; position: relative; width: 80%; max-width: 460px; height: 1px; margin: -16px auto 16px; background: #54595d; }
   .list { visibility: hidden; position: relative; overflow: hidden; max-height: 0; width: 80%; margin: -16px auto 48px; background: #202122; transition: max-height .5s ease-out .16s, visibility .5s ease-in 1s; }
@@ -38,7 +47,8 @@
 </head>
 <body>
 <div class="icons"><i class="sprite i-spokes"></i> <i class="sprite i-rings"></i> <i class="sprite i-square"></i> <i class="sprite i-badge"></i></div>
-<div class="wrap"><button id="langs" class="btn"><span>Read in your language</span></button></div>
+<div class="globe"><a href="/about.html">English</a><a href="/about.html">Deutsch</a><a href="/about.html">Français</a><a href="/about.html">Español</a><a href="/about.html">日本語</a><a href="/about.html">Русский</a><a href="/about.html">Italiano</a><a href="/about.html">中文</a><a href="/about.html">Polski</a><a href="/about.html">Português</a></div>
+<div class="wrap"><button id="langs" class="btn"><span>Read in your language</span><i class="chev"></i></button></div>
 <div class="rule"></div>
 <div class="list"><div class="tall">
 <h2>1000000+ articles</h2><ul><li><a href="/about.html" lang="x0">English 0</a></li><li><a href="/about.html" lang="x1">Deutsch 1</a></li><li><a href="/about.html" lang="x2">Français 2</a></li><li><a href="/about.html" lang="x3">Español 3</a></li><li><a href="/about.html" lang="x4">Italiano 4</a></li><li><a href="/about.html" lang="x5">Nederlands 5</a></li><li><a href="/about.html" lang="x6">Polski 6</a></li><li><a href="/about.html" lang="x7">Português 7</a></li><li><a href="/about.html" lang="x8">Русский 8</a></li><li><a href="/about.html" lang="x9">日本語 9</a></li><li><a href="/about.html" lang="x10">中文 10</a></li><li><a href="/about.html" lang="x11">العربية 11</a></li><li><a href="/about.html" lang="x12">Svenska 12</a></li><li><a href="/about.html" lang="x13">Українська 13</a></li><li><a href="/about.html" lang="x14">Tiếng Việt 14</a></li><li><a href="/about.html" lang="x15">한국어 15</a></li><li><a href="/about.html" lang="x16">English 16</a></li><li><a href="/about.html" lang="x17">Deutsch 17</a></li><li><a href="/about.html" lang="x18">Français 18</a></li><li><a href="/about.html" lang="x19">Español 19</a></li><li><a href="/about.html" lang="x20">Italiano 20</a></li><li><a href="/about.html" lang="x21">Nederlands 21</a></li><li><a href="/about.html" lang="x22">Polski 22</a></li><li><a href="/about.html" lang="x23">Português 23</a></li><li><a href="/about.html" lang="x24">Русский 24</a></li><li><a href="/about.html" lang="x25">日本語 25</a></li><li><a href="/about.html" lang="x26">中文 26</a></li><li><a href="/about.html" lang="x27">العربية 27</a></li><li><a href="/about.html" lang="x28">Svenska 28</a></li><li><a href="/about.html" lang="x29">Українська 29</a></li><li><a href="/about.html" lang="x30">Tiếng Việt 30</a></li><li><a href="/about.html" lang="x31">한국어 31</a></li><li><a href="/about.html" lang="x32">English 32</a></li><li><a href="/about.html" lang="x33">Deutsch 33</a></li><li><a href="/about.html" lang="x34">Français 34</a></li><li><a href="/about.html" lang="x35">Español 35</a></li><li><a href="/about.html" lang="x36">Italiano 36</a></li><li><a href="/about.html" lang="x37">Nederlands 37</a></li><li><a href="/about.html" lang="x38">Polski 38</a></li><li><a href="/about.html" lang="x39">Português 39</a></li><li><a href="/about.html" lang="x40">Русский 40</a></li><li><a href="/about.html" lang="x41">日本語 41</a></li><li><a href="/about.html" lang="x42">中文 42</a></li><li><a href="/about.html" lang="x43">العربية 43</a></li><li><a href="/about.html" lang="x44">Svenska 44</a></li><li><a href="/about.html" lang="x45">Українська 45</a></li><li><a href="/about.html" lang="x46">Tiếng Việt 46</a></li><li><a href="/about.html" lang="x47">한국어 47</a></li><li><a href="/about.html" lang="x48">English 48</a></li><li><a href="/about.html" lang="x49">Deutsch 49</a></li></ul>
