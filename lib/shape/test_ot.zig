@@ -785,10 +785,10 @@ test "truncated and corrupted layout tables fail lookups, never read out of boun
     // Real fonts: random bytes of GSUB/GPOS/GDEF overwritten.
     const io = testing.io;
     const fonts = [_]struct { path: []const u8, script: shape.Script, dir: shape.Direction, texts: []const []const u8 }{
-        .{ .path = "/usr/share/fonts/noto/NotoSans-Regular.ttf", .script = .latin, .dir = .ltr, .texts = &.{ "office affine", "Ṏ̈ ệ", "AVATAR" } },
+        .{ .path = "assets/fonts/NotoSans-Regular.ttf", .script = .latin, .dir = .ltr, .texts = &.{ "office affine", "Ṏ̈ ệ", "AVATAR" } },
         .{ .path = "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf", .script = .arabic, .dir = .rtl, .texts = &.{ "السلام عليكم", "لا إله", "مُحَمَّدٌ" } },
-        .{ .path = "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf", .script = .devanagari, .dir = .ltr, .texts = &.{ "क्षत्रिय", "र्कि", "हिन्दी" } },
-        .{ .path = "/usr/share/fonts/noto/NotoSansMyanmar-Regular.ttf", .script = .myanmar, .dir = .ltr, .texts = &.{ "မြန်မာ", "ကင်္ဂ" } },
+        .{ .path = "assets/fonts/NotoSansDevanagari-Regular.ttf", .script = .devanagari, .dir = .ltr, .texts = &.{ "क्षत्रिय", "र्कि", "हिन्दी" } },
+        .{ .path = "assets/fonts/NotoSansMyanmar-Regular.ttf", .script = .myanmar, .dir = .ltr, .texts = &.{ "မြန်မာ", "ကင်္ဂ" } },
     };
     var prng = std.Random.DefaultPrng.init(0x5ba9e);
     const rnd = prng.random();

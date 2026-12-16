@@ -40,7 +40,7 @@ test "shape: user features turn defaults off and ranges on" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const data = loadFont(a, "/usr/share/fonts/noto/NotoSans-Regular.ttf") orelse return;
+    const data = loadFont(a, "assets/fonts/NotoSans-Regular.ttf") orelse return;
     const f = try shape.font.Font.parse(data);
     const on = try shape.shape(a, &f, .{ .script = .latin, .direction = .ltr }, "office");
     try testing.expectEqual(@as(usize, 4), on.len); // o, ffi, c, e
