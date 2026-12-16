@@ -19426,14 +19426,12 @@ letters `ɔ ɛ ɩ ʋ ḓ ḥ ṳ ̤` (din fon kbp ee kus ve shi cdo). (The Kurdi
 `ku` and Tahitian `pf` names on the portal are all in Plex Sans; the
 partly drawn Latin names were those eight letters.)
 
-**The Terminal** is a byte model (`user/term.zig`: a cell per byte,
+**The Terminal** was a byte model (`user/term.zig`: a cell per byte,
 glyphs cached by byte, bytes ≥ 0x80 drawn as blank cells), so a Korean
-or Armenian line prints as blanks there, one per UTF-8 byte, before and
-after this stage: its cells want graphemes with a width
-(`lib/medit/uwidth.zig` has the table) before shaping means anything.
-The Editor (`medit`) draws through `drawStr`, so it gets the script
-faces now, but its caret and selection are `cellWidth × cell`, which is
-already wrong for wide characters.
+or Armenian line printed as blanks there, one per UTF-8 byte, and the
+Editor's caret and selection were `cellWidth × cell`, wrong for wide
+characters. Both hold clusters with a width since 2026-12-16 ("The
+Terminal's text: cells of clusters", below).
 
 **Lessons.**
 - The fallback face's comment said "Han, kana and Hangul". Its cmap has
@@ -19661,10 +19659,10 @@ entry; the bitmap fallback: one stop a byte). Callers moved onto it:
   cluster unless a combining mark follows, so typing English asks the
   face for nothing. Without `clusters`, code points as before.
 
-Not moved: `windowframe.strW` without fontsvc (bytes, the bitmap
-font), `typeface.Fixed` (the test face counts code points), a
-password field's dots (one per byte), the Terminal, `lineedit`,
-`medit` (below).
+Not moved: `typeface.Fixed` (the test face counts code points).
+`windowframe.strW` without fontsvc, a password field's dots, the
+Terminal, `lineedit` and `medit` moved on 2026-12-16 ("The Terminal's
+text", below).
 
 **Line breaking without spaces.** Thai, Lao, Khmer and Myanmar write
 words without spaces. Without a dictionary, a line may break between
@@ -20274,6 +20272,254 @@ the six faces' 1.02 MB and the code).
 - The comparison harness must pick fallbacks as moss does, or it
   measures fontconfig: adding a face to the shared directory changed
   Chrome's fallback for every Arabic page.
+### The Terminal's text: cells of clusters (as built, 2026-12-16)
+
+The Terminal (`user/term.zig`) kept a byte per cell and drew bytes
+≥ 0x80 as nothing, so every Korean, Chinese, accented or Devanagari
+line printed as blank cells, one per UTF-8 byte (`café` was `caf` and
+two blanks). The prompt's line editor (`user/lineedit.zig`) moved and
+deleted a byte at a time, so Left inside `é` put the cursor between its
+two bytes and Backspace left half a character; the Editor's columns
+came from medit's hand-written subset of ranges and disagreed with the
+glyphs. Now all three hold text as extended grapheme clusters with a
+width in cells, from one table.
+
+**What displays now.** Every cluster in a cell, its glyph from the font
+service: Latin with accents (precomposed or combining), Greek,
+Cyrillic, Korean syllables (one spelled in conjoining jamo is one
+two-cell cluster, its jamo fitted side by side: the faces' jamo
+features are not used), Chinese and Japanese in two cells, Devanagari and the other shaped scripts shaped across their
+cells, Hebrew and Arabic letters (isolated, in logical order: below),
+U+FFFD for a byte that is not UTF-8. An emoji takes two cells and is
+the fallback face's box: no colour emoji face is bundled (Open). A
+cell is never blank where the line has a character; the drill checks
+the pixels of each one.
+
+**One width model: `lib/grapheme.zig`.** UAX #29 extended grapheme
+clusters (rules GB3-GB999 as Unicode 18 states them; the local
+`GraphemeBreakTest.txt`, 853/853 agree) and a cluster's cells: **2**
+when any code point in it is East Asian Wide or Fullwidth or has
+Emoji_Presentation, or when it carries VS16 (U+FE0F); **0** for a
+control; **1** otherwise — ambiguous width is 1, and marks standing
+alone are 1. That is "the cluster's widest code point", what the
+terminals that segment by cluster do (kitty, WezTerm, foot, Ghostty,
+the mode-2027 proposal): a family emoji (five code points) is one
+cluster of 2, a Devanagari conjunct `क्ष` one cluster of 1. The tables
+are generated, `zig build ucdgen -- grapheme`, from the system's
+`/usr/share/unicode-data` (GraphemeBreakProperty, emoji-data's
+Extended_Pictographic and Emoji_Presentation, DerivedCoreProperties'
+InCB and Default_Ignorable, EastAsianWidth) into
+`lib/grapheme_tables.zig`: 2,335 runs of one property set, one u32
+each (`start << 11 | props`), **9.3 KB of rodata**, a binary search
+with printable ASCII answered at once. It is linked only by what calls
+it: the Terminal, the shell (the line editor), medit, and the GUI
+programs through `windowframe` (its bitmap fallback). The API: `next`
+(the cluster at an offset and its width), `prevStart`, `snapBack/
+Forward`, `width`, `prefixFitting`, a `Breaker` that segments a stream
+one code point at a time, and `Stream`, the incremental UTF-8 decoder
+(a sequence split across writes completes when its last byte comes; a
+malformed one is U+FFFD per maximal subpart — overlongs, surrogates,
+past U+10FFFF, stray continuations — and the byte that cut a sequence
+short is read afresh, so a stream never loses its place).
+`lib/medit/uwidth.zig` is now a front for it: the Editor, the Terminal
+and the prompt agree on every column.
+
+**The cell model.** A cell is a `u32`: a code point (a cluster of one —
+nearly every cell, so ASCII and a BMP character cost what a byte did to
+compare and draw), `0x110000` the right half of a wide cluster, or
+`0x120000 + i` a cluster of several code points in the side store. The
+store keeps each distinct cluster once by its bytes (a hash table):
+1,024 clusters in 16 KB, at most 32 bytes each (a pile of marks past
+that is dropped and counted). When it fills, a sweep keeps only the
+clusters a line still holds and renumbers their cells (the glyph caches
+and what is on screen are forgotten); when it is still full, a new long
+cluster keeps its first code point alone, and the Terminal says so once.
+
+Committed lines live in a **pool of cells** (256 K cells, 1 MB), each
+line where the last ended, the oldest overwritten first, at most 1,000
+lines; a fixed slot per line would have been 2.5 MB at four bytes a
+cell. Memory, aarch64 build: committed scrollback 640 KB (bytes) → 1
+MB (cells), the lines left under the cursor 15 → 61 KB, the record of
+what each row shows 131 KB (its bytes) → 6 KB (a Wyhash of its cells),
+the cluster store and the glyph caches +64 KB. All BSS: data+BSS 849
+KB → 1.26 MB, text 64 → 79 KB, rodata 14 → 21 KB (the width table and
+the script table).
+
+**Writing it.** The output stream is decoded and segmented as it
+arrives. A code point that does not start a cluster joins the cell the
+last one went into while the cursor is still just after it (`e` then
+U+0301, a jamo after a jamo, a ZWJ sequence, the second regional
+indicator); after the cursor moved, a mark goes on the cell left of the
+cursor, as xterm puts a combining character. A cluster that widens as
+it grows (VS16, a flag's second letter) takes the next cell and moves
+the cursor. Writing over either half of a wide cluster clears the other
+half; `CSI K` from a right half takes the whole cluster; `CSI @`/`CSI P`
+(insert and delete cells, new) clear a wide cluster they cut. A logical
+line still wraps when drawn (the model is width-independent: reflow and
+scrollback as before); a wide cluster that would straddle the right
+edge goes whole to the next row and that row's last column stays empty,
+as xterm wraps. The cursor, a mouse position and a selection are cells
+in the line; a selection covers a wide cluster whole, and a copy writes
+each cluster's text once. `CSI 6n` answers in cells.
+
+**Drawing and fitting.** ASCII is drawn as before (the mono face's
+glyph cached by byte). A cluster beyond ASCII is laid out by the font
+service alone in the mono role, left to right, so fontsvc picks the
+mono face or a fallback face the way the toolkit's text does. Fitting
+it to the grid: the box is its cells (1 or 2 × the mono advance). A run
+no wider than its box is centred in it at the mono size — a Korean
+syllable or a CJK ideograph (about 1 em) sits in two cells (1.2 em) with
+room either side. A run wider than its box is laid out again at a size
+in proportion (never under half) and centred: a Tamil letter wider than
+0.6 em, a conjunct. Glyphs keep the mono baseline and are clipped to
+their row. Glyphs are cached by cell value (the atlas never moves a
+glyph): 512 entries of up to four glyphs. Without the font service the
+bitmap face draws ASCII and `?` for the rest.
+
+**Shaped runs, and right to left, in a grid.** A grid is a row of
+cells, and shaping and bidi both reach across cells. Two decisions:
+
+- *Scripts that need a shaper* (`script.need` is `.shaper`: Devanagari
+  and the other Brahmic scripts, Khmer, Myanmar, Sinhala…) are shaped
+  a run at a time: adjacent cells on a row in one such script, with the
+  spaces and other common characters between them when the script
+  resumes, are one piece of text through the font service, drawn across
+  those cells' combined box and fitted as a cluster is. So `नमस्ते` is
+  three cells (न, म, स्ते — three clusters) drawn as one shaped word,
+  its vowel sign and conjunct right; the cursor and the selection stay
+  by cell. A word is usually wider than its cells (Devanagari letters
+  are wider than 0.6 em), so it is drawn smaller: legible, not pretty.
+  The honest alternative — cells as wide as the shaped text — is a
+  proportional layout, not a terminal. Shaped runs are cached by their
+  cells (32 runs), so a scroll does not ask the font service again.
+- *Right to left* is **left in logical order**: an Arabic or Hebrew
+  line's letters are in the cells in the order they were written, left
+  to right, each drawn alone (Arabic in its isolated forms). It reads
+  backwards. That is what xterm, Alacritty, kitty, Windows Terminal and
+  the Linux console do, and it is the only order in which the cursor is
+  where the next character will be written and a program's column
+  arithmetic (the prompt's `CSI n D`, a full-screen program's cursor
+  addressing) means what it says. Reordering each row for display only
+  (mlterm, Konsole, the BiDi-in-terminals proposal's implicit mode)
+  draws a typed letter somewhere other than the cursor and needs the
+  terminal and the program to agree on who reorders; it is recorded as
+  Open rather than half done.
+
+**Input.** Keys arrive as before. Text beyond ASCII reaches the prompt
+by paste (the clipboard's bytes, UTF-8, drained to the shell a byte per
+read, as typed); the line editor decodes them as a stream and echoes
+whole characters. The Terminal has no bracketed paste (a shell that
+asks for it gets nothing; Open). Typing a script needs a keyboard
+layout or an input method: another arc.
+
+**Costs, measured.** The `terminal` drill logs every render that
+painted most of the window (`term: painted N rows in U us`,
+debug=term), x86_64 under KVM on the dev machine, the 23-row window,
+three runs of the old Terminal (with the same timing line) and two of
+the new, back to back (the machine was shared; p90 ~0.65 ms in both):
+
+| Screen | Before (bytes) | After (cells) |
+|---|---|---|
+| ASCII (the history lines), a full repaint | 0.44 ms (median of 150) | 0.43 ms (median of 100) |
+| mixed (the drill's line ×40), a full repaint | 0.45 ms (median of 24; its non-ASCII drawn as nothing) | 0.44 ms (median of 16) |
+| mixed, the first paint (every glyph a font-service call) | — | 8.0 ms |
+
+A scrolled line costs a full repaint in both (a scroll changes every
+row; the frame pacing folds a burst of lines into one), so one line
+scrolled is ~0.43 ms either way, and a burst costs one repaint a 16 ms
+frame. Nothing got slower: the u32 compare and a row's hash cost what
+the byte compare did, and a cluster beyond ASCII is a cache hit after
+its first paint. Before the
+shaped-run cache a mixed repaint was 0.9-1.6 ms (each Devanagari row
+asked the font service twice, laid out and then fitted).
+
+**The prompt's line editor** moves, deletes, cuts and completes by
+cluster: Left/Right (and Ctrl-B/F) step a cluster and tell the terminal
+its cells (`CSI 2D` over a wide one); Delete and Ctrl-D take the
+cluster under the cursor, **Backspace the cluster before it** (fish
+and reedline do so; readline and zsh take one code point, which on
+screen leaves a bare base after "deleting" an accent — the field's
+rule in the toolkit, a code point of a Brahmic cluster, is right for
+editing a syllable but not for a prompt whose user cannot see code
+points); word motion and Ctrl-W/U/K/Y keep to cluster edges; the redraw
+backs up by the cells after the cursor; the history search's list is
+cut by cells and its cursor counts them. Keys are decoded as a UTF-8
+stream (a character split across reads is whole when it lands; a stray
+byte becomes U+FFFD). On the serial console the same widths apply: the
+host's emulator will follow UAX #11 for what most text holds (ASCII,
+accents, CJK, Hangul syllables, a single emoji). An emulator that sums
+code points' widths (VTE, xterm) draws a ZWJ emoji sequence or a
+conjunct wider than the prompt counts it, and the cursor lands short
+after one on such a line: the price of one model that the Terminal can
+draw.
+
+**The Editor (`medit`)**: `cellStep` steps a cluster (a tab to its
+stop, a control one visible cell, a malformed byte one U+FFFD cell),
+and every column — the caret, the selection, the footer's `Col`,
+horizontal scroll, the click-to-position, the problem underlines —
+comes from it. Moving left and right steps clusters (the buffer's
+`prevPos`/`nextPos`, which absorbed "zero-width" code points from the
+upstream subset). A cluster beyond ASCII is drawn alone, fitted to its
+cells (`windowframe.drawStrFit`, the Terminal's rule), so a wide or
+fallback glyph no longer pushes the rest of the line off its columns.
+**A file with a few bytes that are not UTF-8** (an old Latin-1 letter)
+now opens: the document broker's rule is UTF-8, no NUL, at most one
+byte in sixteen malformed (`editorfile.mostlyUtf8`, which also decides
+"not text" vs "too large"); the Editor keeps those bytes, shows each as
+U+FFFD, and saves them back unchanged. What is typed or pasted is UTF-8
+as before.
+
+**Smaller ones.** A password field shows one dot per character (per
+code point: GTK, Chrome and Android do so), not per byte, which said
+how many bytes a non-ASCII password has (`paint.secretField`, the
+caret and selection mapped onto the dots). `windowframe.strW` without
+the font service counts cells, not bytes, and the bitmap face draws a
+cluster beyond ASCII as one `?` in its cells. msh strings take
+`\u{…}` (a code point in hex: `"\u{d55c}"` is 한), which the drills
+need — QMP's keys type ASCII only — and so does anyone without a
+keyboard for a script.
+
+**Under test.** Host: `lib/grapheme.zig` (the stream decoder, widths,
+moving by cluster, GraphemeBreakTest.txt in the corpus style, skipped
+with a line when absent), `user/term.zig`'s model (7 tests: split
+UTF-8, joins and widening, half a wide cluster overwritten, insert and
+delete cells, wrap, the pool's eviction, the store's sweep and its
+full behaviour), `user/lineedit.zig` (editing by cluster, the column
+arithmetic, the search list cut by cells), `lib/editor.zig` (columns
+and moves over a wide, a combining, a ZWJ, a flag, a conjunct and a
+VS16 cluster; a malformed byte loaded, moved over and kept),
+`editorfile` (the one-in-sixteen rule), `paint` (a dot a character),
+`mshl` (`\u{…}`). The `terminal` drill (both architectures) prints the
+mixed line with `echo` and checks its cells as the Terminal logs them
+(`term: line cells=23 [1 1 1 1 1 2- 2- 1 2- 2- 1 1+ 1 2- 1 1 1 1+]`)
+and that every character cell has ink in the screendump; copies the
+line by a drag (47 bytes), pastes it after a typed `echo `, moves Left
+over a conjunct, an emoji and a combining sequence, deletes that
+sequence whole, backspaces a wide character whole, runs it, and checks
+the result the same way. Not tested by a drill: typing beyond ASCII
+(QMP), the serial console with a real emulator on the other end, and
+the Editor drawing a wide or malformed character (host tests only).
+
+*Lessons.*
+- Unicode 18 rewrote GB9c: a Linker now binds a following consonant
+  with no consonant before it (rule 9.3), and ten lines of the local
+  test file failed against the rule as written from memory. The
+  conformance file, read every `zig build test`, is the specification.
+- The old active line kept the previous line's bytes past its end: a
+  program that moved the cursor right on an empty line and wrote showed
+  the last line's text in the gap. Extending the line now fills the gap
+  with blanks.
+- A scroll repaints every row, and the first version of shaped runs
+  made a mixed screen's repaint 2-3× an ASCII one (two font-service
+  calls a Devanagari row, every frame). A 32-entry cache by the run's
+  cells brought it back to the ASCII screen's cost.
+- The password field's first version painted its dots by calling
+  `field` again on a masked copy of the editor. `field` is generic over
+  the editor's type, and the masked type's own secret branch made a
+  masked copy of that: the compiler instantiated without end and the
+  check build of every GUI program sat at full CPU for twenty minutes
+  (host tests never instantiated the chain). The masked copy now goes
+  straight to the text painter.
 
 ### The run-based entry point (settled 2026-12-15; stage 1's types)
 
@@ -20339,7 +20585,8 @@ selection, hit test and find, and the toolkit's truncation, editor,
 field, wrapping and click onto cluster stops: "The shaper joined",
 "Clusters everywhere a position is taken". Left: the Terminal,
 `lineedit`, `medit`, a password's dots, `windowframe.strW` without
-fontsvc, `typeface.Fixed`.)
+fontsvc, `typeface.Fixed`; all but the last moved on 2026-12-16: "The
+Terminal's text".)
 
 Found 2026-12-15 (file:function). The funnels above now shape; these
 compute positions themselves, and each wants a cluster ↔ x query on a
@@ -20367,7 +20614,8 @@ shaped run (both directions) before stage 2 makes them wrong:
   bytes.
 - *Terminal and console.* `term.zig` (bytes per cell, above);
   `lineedit.zig` moves and deletes by byte; `medit` columns by
-  `uwidth.cellWidth`.
+  `uwidth.cellWidth`. (All three by cluster and cell since
+  2026-12-16.)
 - *Behind the funnel, so already run-based:* every label, menu, tab and
   breadcrumb width; the web engine's word widths and text drawing;
   min/max-content measure.
